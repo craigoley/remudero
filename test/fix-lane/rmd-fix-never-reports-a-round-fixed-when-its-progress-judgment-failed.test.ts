@@ -221,7 +221,7 @@ test("W1-T12701 criterion 5: in runSweep a no-round result stands down, and is n
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t12701-sweep-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const ledgerPath = join(dir, "ledger.ndjson");
-  const at = "2026-11-14T16:54:00.000Z";
+  const at = new Date(Date.now() - 60 * 60_000).toISOString();
   const view = { prNumber: PR, prUrl: PR_URL, taskId: TASK, headSha: "f".repeat(40), headRefName: `run-${TASK}-1794675190690`,
     reviewState: "failure", checksState: "green", priorStrikes: 0, lastActivityAt: at, autoMergeArmed: false,
     unmetCriteria: [{ claim: "a criterion", proof: "unit test: fixture", met: false, reason: "not done", proof_exec: "not_executable" }],

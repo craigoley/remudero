@@ -54,7 +54,8 @@ test("the package.json typecheck script resolves to the incremental, slotted wra
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, "package.json"), "utf8")) as { scripts: Record<string, string> };
   assert.equal(pkg.scripts.typecheck, "node --import tsx scripts/typecheck.mjs");
   assert.doesNotMatch(pkg.scripts.typecheck, /^tsc\b/);
-  assert.match(readFileSync(SCRIPT, "utf8"), /import \{ runTypecheck \} from "\.\.\/src\/lib\/typecheck-run\.ts"/);
+  // Loaded after the script has registered tsx (W1-T18896), so a plain `node scripts/typecheck.mjs` reaches it too.
+  assert.match(readFileSync(SCRIPT, "utf8"), /const \{ runTypecheck \} = await import\("\.\.\/src\/lib\/typecheck-run\.ts"\);/);
   assert.match(readFileSync(join(REPO_ROOT, "scripts", "check.mjs"), "utf8"), /"typecheck\.mjs"/, "npm run check's tsc rides the same wrapper");
 });
 

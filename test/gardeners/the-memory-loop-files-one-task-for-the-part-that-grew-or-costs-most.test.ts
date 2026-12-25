@@ -1,0 +1,307 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { systemClock } from "#src/lib/clock.js";
+import { fileMeasuredShardVia } from "#src/lib/efficiency-gardener.js";
+import type { Escalation } from "#src/lib/escalate.js";
+import { machineSplitChildJudge } from "#src/lib/machine-filing-judge.js";
+import type { MemoryDecision } from "#src/lib/memory-decisions.js";
+import { MEMORY_WASTE_OFF, memoryShard, runMemoryWaste, type MemoryFinding, type MemoryWastePorts } from "#src/lib/memory-waste.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+type Row = Record<string, unknown>;
+const DAY = 86_400_000;
+const MIB = 1024 * 1024;
+const FIRST = Date.UTC(2026, 11, 1);
+/** One day of the fleet, in MiB of one process. */
+interface Day { closed?: number; other?: number; unnamed?: number; waitHeap?: number; waitAdded?: number; builds?: number; sha?: string; engine?: string; free?: number; buffers?: number }
+
+function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
+  const stateDir = mkdtempSync(join(tmpdir(), "rmd-memory-waste-"));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const rows: Row[] = [];
+  const events: Array<{ step: string; fields: Row }> = [];
+  const filed: MemoryFinding[] = [];
+  const raised: Escalation[] = [];
+  const tasks = new Map<string, { id: string; state: "open" | "closed" | "withdrawn" }>();
+  let days = 0;
+  let unread = false;
+  const ports: MemoryWastePorts = {
+    stateDir, decisions, filesTasks: true, log: (step, fields) => void events.push({ step, fields }), tasks: async () => tasks,
+    file: async (finding) => {
+      filed.push(finding);
+      tasks.set(finding.origin, { id: `W1-T${filed.length}`, state: "open" });
+      return `https://github.com/o/r/pull/${filed.length}`;
+    },
+    escalate: (e) => { raised.push(e); return "https://github.com/o/r/issues/1"; },
+    clock: { now: () => FIRST + days * DAY + 3_600_000 },
+    rows: async function* (_dir, since, onUnread) {
+      if (unread) onUnread("ledger.1.ndjson.gz");
+      yield* rows.filter((row) => String(row.ts) >= since);
+    },
+  };
+  const addDay = (day: Day = {}): void => {
+    const start = FIRST + days * DAY;
+    const row = (minute: number, step: string, fields: Row): void => void rows.push({ ts: new Date(start + minute * 60_000).toISOString(), step, ...fields });
+    const { closed = 20, other = 10, unnamed = 30, waitHeap = 5, waitAdded = 1, builds = 24, sha = `sha${days}`, engine = sha, free = 7000, buffers } = day;
+    for (let i = 0; i < 24; i++) {
+      const uptime = i % 4 === 0 ? 300 : 7200; // One reading in four comes from a young daemon, which holds little.
+      const holders = [{ name: "board-snapshot.closed", bytes: closed * MIB }, { name: "plan-copies", bytes: other * MIB }];
+      const live = (closed + other + unnamed) * MIB;
+      row(i * 60, "daemon.memory", { boot_head_sha: sha, uptime_s: uptime, live_after_gc_bytes: uptime < 1800 ? MIB : live, unattributed_live_bytes: unnamed * MIB,
+        ...(buffers === undefined ? {} : { array_buffers_bytes: buffers * MIB, external_bytes: (buffers + 5) * MIB }), holders: uptime < 1800 ? [] : holders });
+      for (const minute of [1, 2]) row(i * 60 + minute, "daemon.alive", { worker_heaps: { threads: [{ role: "board-reader", state: "fresh", used_heap_bytes: 4 * MIB }, { role: "board-reader", state: "stale", used_heap_bytes: 3 * MIB },
+        { role: "unmapped", site: "x:y", state: "fresh", used_heap_bytes: MIB }, { role: "board-reader", state: "exited", used_heap_bytes: 90 * MIB }] } });
+      row(i * 60 + 1, "host_memory.shared", { measured_mib: i === 5 ? free - 4000 : free });
+    }
+    row(1400, "daemon.heap_profile", { top: [{ frame: "parse file:///app/x.js:1:2", live_bytes: 90 * MIB, callers: ["readRows file:///app/y.js:3:4"] }] });
+    for (let i = 0; i < builds; i++) {
+      const at = Math.floor(i * 1320 / builds), task_id = `W1-T${days}${String(i).padStart(3, "0")}`;
+      row(at - 5, "run_child.spawned", { task_id, engine_sha: engine });
+      row(at, "run.agent_wait_heap", { task_id, lane: "run-task", waiting_on: "implementing", heap_used_after_bytes: waitHeap * MIB });
+      row(at + 10, "run.agent_wait_memory", { task_id, heap_used_bytes: (waitHeap + waitAdded) * MIB, heap_total_bytes: (waitHeap + waitAdded) * MIB, malloc_bytes: 2 * MIB, other_private_bytes: (waitHeap + waitAdded + 1) * MIB });
+      row(at + 110, "run_child.settled", { task_id });
+    }
+    rows.sort((a, b) => String(a.ts) < String(b.ts) ? -1 : 1);
+    days += 1;
+  };
+  const next = async (day?: Day): Promise<void> => { addDay(day); await runMemoryWaste(ports); };
+  const steps = (step: string): Row[] => events.filter((e) => e.step === step).map((e) => e.fields);
+  return { stateDir, ports, addDay, next, steps, filed, raised, tasks, decisions, events, setUnread: (value: boolean) => { unread = value; } };
+}
+const finding = (over: Partial<MemoryFinding> = {}): MemoryFinding => ({ reason: "steady", kind: "daemon", part: "unnamed", origin: "memory:daemon:unnamed", bytes: 1400 * MIB,
+  level: 0, hostBytes: 1400 * MIB, alive: 1, day: "2026-12-24", frames: ["90 MiB parse file:///app/x.js:1:2 < readRows file:///app/y.js:3:4"], ...over });
+
+test("W1-T18929: each ended day is measured once, from settled daemons and waiting children, with the low points of free memory", async (t) => {
+  const f = fleet(t);
+  await f.next({ closed: 21, unnamed: 31 });
+  await runMemoryWaste(f.ports);
+  const [day, ...more] = f.steps("memory_waste.day");
+  assert.equal(more.length, 0);
+  assert.deepEqual([day!.day, day!.free_min_mib, day!.free_p5_mib, day!.load], ["2026-12-01", 3000, 7000, 24]);
+  const kinds = day!.kinds as Record<string, { alive: number; readings: number; parts: Record<string, number>; shas: string[] }>;
+  assert.deepEqual(kinds.daemon, { readings: 18, alive: 1, parts: { total: 62 * MIB, unnamed: 31 * MIB, "board-snapshot.closed": 21 * MIB, "plan-copies": 10 * MIB, "thread: board-reader": 7 * MIB, "thread: x:y": MIB }, shas: ["sha0"] });
+  // 24 builds of 110 minutes: nearly two alive at any time.
+  assert.equal(kinds.build!.alive, 1.8);
+  assert.deepEqual(kinds.build!.parts, { total: 9 * MIB, "heap at the agent's start": 5 * MIB, "C allocator": 2 * MIB, "heap added while the agent works": MIB, unnamed: MIB });
+  assert.deepEqual(kinds.build!.shas, ["sha0"]);
+  assert.deepEqual(f.filed, []);
+});
+
+test("W1-T18929: a part that stays above its past for two days is filed once, with the commits between", async (t) => {
+  const f = fleet(t);
+  for (const closed of [20, 22, 21, 20, 22, 21]) await f.next({ closed });
+  await f.next({ closed: 120 });
+  assert.deepEqual(f.filed, [], "one day is not a growth");
+  await f.next({ closed: 122 });
+  assert.equal(f.filed.length, 1);
+  const { reason, kind, part, origin, commits } = f.filed[0]!;
+  assert.deepEqual([reason, kind, part, origin, commits], ["growth", "daemon", "board-snapshot.closed", "memory:daemon:board-snapshot-closed", "sha5..sha7"]);
+  await f.next({ closed: 125 });
+  assert.equal(f.filed.length, 1, "its task is open");
+
+  // Main moved while the daemon waited for its restart: a child's growth is between the engines the children ran.
+  const g = fleet(t);
+  for (let day = 0; day < 6; day++) await g.next({ waitHeap: 5, builds: 48, sha: "daemon", engine: `engine${day}` });
+  for (let day = 6; day < 8; day++) await g.next({ waitHeap: 105, builds: 48, sha: "daemon", engine: `engine${day}` });
+  assert.deepEqual(g.filed.map((x) => [x.kind, x.part, x.commits]), [["build", "heap at the agent's start", "engine5..engine7"]]);
+});
+
+test("W1-T18929: a slow rise that lifts the recent days with it is still seen against the best week", async (t) => {
+  const f = fleet(t, [{ task: "W1-T1", kind: "daemon", part: "board-snapshot.closed", outcome: "accepted", bytes: 200 * MIB, reason: "needed" }]);
+  for (let day = 0; day < 25; day++) await f.next({ closed: 200 + day * 4 });
+  assert.equal(f.filed.length, 1);
+  assert.deepEqual([f.filed[0]!.reason, f.filed[0]!.part], ["growth", "board-snapshot.closed"]);
+  assert.ok(f.filed[0]!.level < 220 * MIB, "measured against the best week or the accepted size, not the days that rose with it");
+});
+
+test("W1-T18929: days in their own spread, few days, few readings and a small rise file nothing", async (t) => {
+  const f = fleet(t);
+  for (const closed of [20, 40, 25, 45]) await f.next({ closed });
+  for (const closed of [44, 45, 47, 48]) await f.next({ closed, builds: 3 });
+  assert.deepEqual(f.filed, []);
+  assert.equal((f.steps("memory_waste.day").at(-1)!.kinds as Row).build, undefined);
+});
+
+test("W1-T18929: the part that costs the host most is filed though it never grew, one at a time", async (t) => {
+  // What the fleet's own days held: the closed pull requests in the daemon, and the worker-state rows in each waiting build.
+  const f = fleet(t);
+  await f.next({ closed: 226, waitAdded: 95, builds: 48 });
+  assert.equal(f.filed.length, 0, "one day may be a burst");
+  await f.next({ closed: 226, waitAdded: 95, builds: 48 });
+  assert.equal(f.filed.length, 1);
+  assert.deepEqual([f.filed[0]!.reason, f.filed[0]!.kind, f.filed[0]!.part], ["steady", "build", "heap added while the agent works"]);
+  assert.deepEqual(f.steps("memory_waste.filed")[0]!.next, ["daemon: board-snapshot.closed, 226 MiB"]);
+  await f.next({ closed: 226, waitAdded: 95, builds: 48 });
+  assert.equal(f.filed.length, 1, "none while one is open");
+  f.tasks.set(f.filed[0]!.origin, { id: "W1-T1", state: "closed" });
+  await f.next({ closed: 226, waitAdded: 95, builds: 48, sha: "old" });
+  assert.equal(f.steps("memory_waste.checked").length, 0, "the day it closed says nothing");
+  await f.next({ closed: 226, waitAdded: 2, builds: 48, sha: "old" });
+  assert.equal(f.steps("memory_waste.checked").length, 0, "nor a day that still ran the old code");
+  await f.next({ closed: 226, waitAdded: 2, builds: 20 });
+  assert.equal(f.steps("memory_waste.checked").length, 0, "nor a day with a load no earlier day had");
+  await f.next({ closed: 226, waitAdded: 2, builds: 48 });
+  assert.deepEqual(f.steps("memory_waste.checked").map((e) => [e.verdict, e.after_bytes]), [["saved", 2 * MIB]]);
+  assert.deepEqual([f.filed.length, f.filed[1]!.part], [2, "board-snapshot.closed"]);
+
+  // A child's saving is judged on the children's new code: a daemon that restarted is not it, and one that did not is no reason to wait.
+  const g = fleet(t);
+  const day = { builds: 48, sha: "daemon", engine: "engine1" };
+  for (let i = 0; i < 2; i++) await g.next({ ...day, waitAdded: 95 });
+  g.tasks.set(g.filed[0]!.origin, { id: "W1-T1", state: "closed" });
+  await g.next({ ...day, waitAdded: 95 });
+  await g.next({ ...day, waitAdded: 95, sha: "daemon2" });
+  assert.equal(g.steps("memory_waste.checked").length, 0, "the children still ran the old engine");
+  await g.next({ ...day, waitAdded: 2, engine: "engine2" });
+  assert.deepEqual(g.steps("memory_waste.checked").map((e) => [e.verdict, e.after_bytes]), [["saved", 2 * MIB]]);
+});
+
+test("W1-T18929: memory V8 counts outside the heap is a part too, and its task says where to look", async (t) => {
+  const f = fleet(t);
+  await f.next({ buffers: 94 });
+  await f.next({ buffers: 94 });
+  assert.equal((f.steps("memory_waste.day")[0]!.kinds as Record<string, { parts: Row }>).daemon!.parts["other memory outside the heap"], 5 * MIB);
+  assert.deepEqual([f.filed[0]!.part, f.filed[0]!.bytes], ["buffers outside the heap", 94 * MIB]);
+  assert.match(String(memoryShard(f.filed[0]!, REPO_ROOT).record("W1-T1", "2026-12-25").design), /heap census and the heap profile do not show it/);
+});
+
+test("W1-T18929: a part with a share nothing names counts as a holder, and an accepted part does not", async (t) => {
+  const accepted: MemoryDecision = { task: "W1-T1", kind: "daemon", part: "unnamed", outcome: "accepted", bytes: 900 * MIB, reason: "needed" };
+  const f = fleet(t);
+  await f.next({ unnamed: 900 });
+  await f.next({ unnamed: 900 });
+  assert.deepEqual([f.filed[0]!.part, f.filed[0]!.frames], ["unnamed", ["90 MiB parse file:///app/x.js:1:2 < readRows file:///app/y.js:3:4"]]);
+  f.decisions.push(accepted);
+  f.tasks.set(f.filed[0]!.origin, { id: "W1-T1", state: "closed" });
+  await f.next({ unnamed: 900 });
+  assert.equal(f.steps("memory_waste.checked")[0]!.verdict, "accepted");
+  await f.next({ unnamed: 910 });
+  assert.equal(f.filed.length, 1);
+});
+
+test("W1-T18929: no saving files one more task that names the first, and then goes to the operator", async (t) => {
+  const f = fleet(t);
+  const day = { closed: 226 };
+  await f.next(day);
+  await f.next(day);
+  for (const n of [1, 2]) {
+    f.tasks.set(f.filed[n - 1]!.origin, { id: `W1-T${n}`, state: "closed" });
+    await f.next(day);
+    await f.next(day);
+    assert.equal(f.steps("memory_waste.checked").at(-1)!.verdict, "no-saving");
+  }
+  assert.deepEqual(f.filed.map((x) => [x.origin, x.previous]), [["memory:daemon:board-snapshot-closed", undefined], ["memory:daemon:board-snapshot-closed:2", "https://github.com/o/r/pull/1"]]);
+  assert.equal(f.raised.length, 1);
+  assert.match(f.raised[0]!.detail, /226 MiB.*pull\/1 and https:\/\/github\.com\/o\/r\/pull\/2/);
+  for (let i = 0; i < 3; i++) await f.next(day);
+  assert.equal(f.filed.length, 2, "never a third");
+});
+
+test("W1-T18929: a withdrawn task is a ruling, a filing that never landed is dropped, and a day never comparable is unmeasured", async (t) => {
+  const f = fleet(t);
+  await f.next({ closed: 226 });
+  await f.next({ closed: 226 });
+  f.tasks.set(f.filed[0]!.origin, { id: "W1-T1", state: "withdrawn" });
+  await f.next({ closed: 226 });
+  await f.next({ closed: 226 });
+  assert.deepEqual([f.steps("memory_waste.checked").map((e) => e.verdict), f.filed.length], [["withdrawn"], 1]);
+
+  const g = fleet(t);
+  await g.next({ closed: 226 });
+  await g.next({ closed: 226 });
+  g.tasks.clear();
+  for (let i = 0; i < 6; i++) await g.next({ closed: 226 });
+  assert.equal(g.filed.length, 1);
+  await g.next({ closed: 226 });
+  assert.deepEqual([g.steps("memory_waste.checked").map((e) => e.verdict), g.filed.length, g.filed[1]!.previous], [["not-landed"], 2, undefined]);
+
+  const h = fleet(t);
+  await h.next({ closed: 226 });
+  await h.next({ closed: 226 });
+  h.tasks.set(h.filed[0]!.origin, { id: "W1-T1", state: "closed" });
+  for (let i = 0; i < 8; i++) await h.next({ closed: 226, builds: 40 });
+  assert.deepEqual(h.steps("memory_waste.checked").map((e) => e.verdict), ["unmeasured"]);
+  assert.deepEqual([h.filed.length, h.raised.length], [1, 0], "nothing was measured, so there is no second task and nobody is asked");
+  await h.next({ closed: 226, unnamed: 400, builds: 40 });
+  await h.next({ closed: 226, unnamed: 400, builds: 40 });
+  assert.deepEqual([h.filed.length, h.filed[1]!.part], [2, "unnamed"], "another part no longer waits for it");
+  await h.next({ closed: 226, unnamed: 400 });
+  assert.deepEqual(h.steps("memory_waste.checked").map((e) => [e.verdict, e.part]), [["unmeasured", "board-snapshot.closed"], ["no-saving", "board-snapshot.closed"]], "a comparable day still settles it");
+});
+
+test("W1-T18929: while the loop only records, it names what it would file and files nothing", async (t) => {
+  const f = fleet(t);
+  delete f.ports.filesTasks; // The mode the fleet runs in.
+  for (let i = 0; i < 3; i++) await f.next({ closed: 226 });
+  const found = f.steps("memory_waste.found");
+  assert.equal(found.length, 3);
+  assert.match(String((found.at(-1)!.would_file as string[])[0]), /^\S+ daemon: /);
+  assert.ok((found.at(-1)!.steady as string[]).length > 0);
+  assert.deepEqual([f.filed.length, f.steps("memory_waste.filed").length, f.steps("memory_waste.raised").length], [0, 0, 0]);
+});
+
+test("W1-T18929: an unread log, a failed filing, a busy lock and the off switch are named, and lose no day", async (t) => {
+  const f = fleet(t);
+  f.setUnread(true);
+  await f.next({ closed: 226 });
+  assert.deepEqual([f.steps("memory_waste.day").length, f.steps("memory_waste.declined")[0]!.reason], [0, "ledger read incomplete"]);
+  f.setUnread(false);
+  const file = f.ports.file;
+  f.ports.file = async () => { throw new Error("the judge was not reached"); };
+  await f.next({ closed: 226 });
+  assert.deepEqual([f.steps("memory_waste.day").length, f.steps("memory_waste.declined")[1]!.reason], [2, "Error: the judge was not reached"]);
+  f.ports.file = file;
+  f.ports.tasks = async () => { throw new Error("no ops catalog"); };
+  await f.next({ closed: 226 });
+  assert.equal(f.steps("memory_waste.declined").at(-1)!.reason, "Error: no ops catalog");
+  f.ports.tasks = async () => f.tasks;
+  await f.next({ closed: 226 });
+  assert.equal(f.filed.length, 1);
+  writeFileSync(join(f.stateDir, MEMORY_WASTE_OFF), "");
+  const before = f.events.length;
+  await f.next({ closed: 226 });
+  assert.equal(f.events.length, before);
+});
+
+test("W1-T18929: the default reader takes the days from the ledger's own files", async (t) => {
+  const f = fleet(t);
+  const at = (hour: number): string => new Date(FIRST + hour * 3_600_000).toISOString();
+  writeFileSync(join(f.stateDir, "ledger.ndjson"), Array.from({ length: 20 }, (_, i) => JSON.stringify({ ts: at(i), step: "host_memory.shared", measured_mib: 5000 + i }) + "\n").join(""));
+  await runMemoryWaste({ ...f.ports, rows: undefined, clock: { now: () => FIRST + DAY + 1 } });
+  assert.deepEqual(f.steps("memory_waste.day").map((d) => [d.day, d.free_min_mib, d.free_p5_mib]), [["2026-12-01", 5000, 5001]]);
+});
+
+test("W1-T18929: a finding becomes a task the fleet can build, judged before it lands", async (t) => {
+  const findings = [finding(), finding({ part: "board-snapshot.closed" }), finding({ part: "incremental-union:sweep.repair-history" }), finding({ kind: "review", part: "total" }), finding({ part: "thread: board-reader" }),
+    finding({ kind: "build", part: "heap added while the agent works", reason: "growth", level: 40 * MIB, commits: "aaa..bbb", previous: "https://github.com/o/r/pull/1", frames: [] })];
+  const root = mkdtempSync(join(tmpdir(), "rmd-memory-shard-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const each of findings) {
+    const shard = memoryShard(each, REPO_ROOT);
+    const files = shard.record("W1-T900001", "x").files as string[];
+    assert.ok(files.length >= 3 && files.every((file) => existsSync(join(REPO_ROOT, file))), files.join());
+    for (const path of files) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), "");
+    }
+  }
+  let shard = "";
+  const gate = machineSplitChildJudge({ clock: systemClock, log: () => {}, riskJudge: async () => ({ verdict: "low", confidence: 1, reasons: ["It changes what is kept in memory"] }) });
+  const file = fileMeasuredShardVia(() => ({ root, branch: "memory-fixture", dispose: () => {}, land: ({ paths, body }) => {
+    shard = readFileSync(join(root, paths[0]!), "utf8");
+    assert.match(body, /proof: grep: memory:/);
+    return "https://github.com/o/r/pull/9";
+  } }), () => "W1-T900001", gate, () => {}, root, "memory");
+  for (const each of findings) {
+    assert.equal(await file(() => memoryShard(each, REPO_ROOT)), "https://github.com/o/r/pull/9");
+    const task = loadPlanFromYaml(shard, "shard.yaml").tasks[0]!;
+    assert.deepEqual([task.verify, task.origin, task.risk_ruling?.action], ["auto", each.origin, "proceed"]);
+  }
+  assert.match(shard, /grew from 40 MiB to 1,400 MiB/);
+  assert.match(shard, /aaa\.\.\.?bbb/);
+  assert.match(shard, /no measured saving: https:\/\/github\.com\/o\/r\/pull\/1/);
+});
