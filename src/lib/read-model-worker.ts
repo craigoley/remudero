@@ -2560,7 +2560,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     oldSaves() {
       return units.flatMap((unit) => {
         const { view, slot } = unit;
-        if (unit.heavy !== true || !isViewFactory(view) || !slot?.db) return [];
+        if (unit.heavy !== true || !isViewFactory(view) || slot === undefined || slot.db === undefined) return [];
         const named = { view: view.name, instance: slot.instance.name };
         try {
           return view.savedIsOld?.(slot.db) ? [named] : [];
