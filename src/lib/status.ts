@@ -14,6 +14,7 @@ import { gunzipSync as nodeGunzipSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
+import { enterKeptRead } from "./kept-reads.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
@@ -1198,45 +1199,40 @@ export function readLedgerLines(
 function parseLedgerContent(path: string, content: string, onTorn?: (raw: string) => void, keep?: (line: string) => boolean): LedgerLines {
   const out: Array<Record<string, unknown>> = [];
   let torn = 0;
+  let bytes = 0;
   for (const raw of content.split("\n")) {
     const l = raw.trim();
     if (!l || (keep && !keep(l))) continue;
     try {
       out.push(JSON.parse(l) as Record<string, unknown>);
+      bytes += l.length;
     } catch {
       torn++;
       onTorn?.(l);
       console.error(`ledger: dropping unparseable line in ${path}: ${l}`);
     }
   }
-  return withReadMeta(out, torn, true);
+  return enterKeptRead("live-read", withReadMeta(out, torn, true), { entries: out.length, bytes });
 }
 
-/** W1-T6358: one fd read a selection pass shares; absent is `identity: undefined`, other errors propagate. */
+/** W1-T6358: the rows and index one selection pass shares. Its rows can be another reader's (W1-T18962), so they are
+ *  read-only. */
 export interface LedgerSnapshot {
-  identity: string | undefined;
-  content: string;
-  lines: LedgerLines;
-  index: LedgerIndex;
+  readonly lines: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  readonly index: LedgerIndex;
 }
 
-export function readLedgerSnapshot(path: string): LedgerSnapshot {
-  let fd: number;
+export function readLedgerSnapshot(path: string): LedgerSnapshot & { readonly lines: LedgerLines } {
+  let content: string;
   try {
-    fd = fs.openSync(path, "r");
+    content = fs.readFileSync(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     const lines = withReadMeta([], 0, false);
-    return { identity: undefined, content: "", lines, index: buildLedgerIndex(lines) };
+    return { lines, index: buildLedgerIndex(lines) };
   }
-  try {
-    const stat = fs.fstatSync(fd);
-    const content = fs.readFileSync(fd, "utf8");
-    const lines = parseLedgerContent(path, content);
-    return { identity: `${stat.dev}:${stat.ino}`, content, lines, index: buildLedgerIndex(lines) };
-  } finally {
-    fs.closeSync(fd);
-  }
+  const lines = parseLedgerContent(path, content);
+  return { lines, index: buildLedgerIndex(lines) };
 }
 
 /** The two ways a {@link readLedgerLines} call can be answered, and the only two a caller may declare. Neither
@@ -2017,7 +2013,7 @@ export function evaluateDispatchBreakerDetailed(
     maxDispatches?: number;
     ledgerFs?: LedgerFsDeps;
     openHeadBranches?: OpenHeadBranchesSource;
-    snapshot?: Pick<LedgerSnapshot, "lines" | "index">;
+    snapshot?: LedgerSnapshot;
   } = {},
 ): DispatchBreakerDetail {
   const maxDispatches = opts.maxDispatches ?? DEFAULT_MAX_TASK_DISPATCHES;
@@ -2123,7 +2119,7 @@ export function evaluateDispatchBreakerCorroboratedDetailed(
   taskId: string,
   cache: DispatchBreakerCache,
   openHeadBranches: OpenHeadBranchesSource,
-  opts: { maxDispatches?: number; ledgerFs?: LedgerFsDeps; snapshot?: Pick<LedgerSnapshot, "lines" | "index"> } = {},
+  opts: { maxDispatches?: number; ledgerFs?: LedgerFsDeps; snapshot?: LedgerSnapshot } = {},
 ): DispatchBreakerDetail {
   return evaluateDispatchBreakerDetailed(ledgerPath, taskId, cache, { ...opts, openHeadBranches });
 }

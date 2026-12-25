@@ -23,7 +23,7 @@ const readers: Record<string, (dir: string) => Promise<Read>> = {
   memo: async (dir) => {
     const memo = createLedgerRotationMemo((rows) => rows, { holder: "packed", durableDigest: { reducerVersion: "1" } });
     const { rows } = await readLedgerUnionRecordsMemoized(dir, memo);
-    return { rows, archiveOpened: memo.retention().digestMisses !== 0, bytes: memo.approxBytes() };
+    return { rows, archiveOpened: memo.retention().digestMisses !== 0, bytes: memo.digestBytes() };
   },
 };
 

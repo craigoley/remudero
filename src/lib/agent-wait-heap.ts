@@ -18,6 +18,7 @@ import { readFileSync } from "node:fs";
 import { getHeapStatistics } from "node:v8";
 
 import { fullCollection } from "./daemon-memory-policy.js";
+import { forgetRebuildableCaches, type ForgottenCaches } from "./rebuildable-caches.js";
 
 /** The row a run child writes at the start of each agent wait: the heap before and after its collection. */
 export const RUN_AGENT_WAIT_HEAP_STEP = "run.agent_wait_heap";
@@ -37,7 +38,7 @@ export interface PrivateMemorySplit {
   swap_bytes?: number;
 }
 
-export interface AgentWaitHeap extends PrivateMemorySplit {
+export interface AgentWaitHeap extends PrivateMemorySplit, ForgottenCaches {
   heap_used_before_bytes: number;
   heap_used_after_bytes: number;
   heap_total_after_bytes: number;
@@ -58,6 +59,7 @@ export interface AgentWaitHeapIo {
   maxRssBytes?: () => number;
   clock?: () => number;
   smaps?: () => string;
+  forget?: () => ForgottenCaches;
 }
 
 /** Costs about 5 ms of CPU for a 585 MiB process (MEASURED 2026-12-25), so it runs at most twice per wait. */
@@ -90,7 +92,7 @@ export function privateMemorySplit(smaps: () => string = () => readFileSync("/pr
   return { malloc_bytes: malloc, other_private_bytes: other, swap_bytes: swap };
 }
 
-/** Collects once and measures around it. Rejects only when the collection itself does; the caller ledgers that. */
+/** Drops the caches the next read can rebuild, then collects once and measures around both. Rejects only when the collection itself does; the caller ledgers that. */
 export async function collectAtAgentWait(io: AgentWaitHeapIo = {}): Promise<AgentWaitHeap> {
   const heap = io.heap ?? getHeapStatistics;
   const clock = io.clock ?? (() => performance.now());
@@ -98,6 +100,7 @@ export async function collectAtAgentWait(io: AgentWaitHeapIo = {}): Promise<Agen
   const before = heap().used_heap_size;
   const rssBefore = rss();
   const start = clock();
+  const forgotten = (io.forget ?? forgetRebuildableCaches)();
   await (io.collect ?? fullCollection)();
   const collectMs = Math.round(clock() - start);
   const after = heap();
@@ -110,6 +113,7 @@ export async function collectAtAgentWait(io: AgentWaitHeapIo = {}): Promise<Agen
     rss_after_bytes: rss(),
     max_rss_bytes: (io.maxRssBytes ?? (() => process.resourceUsage().maxRSS * 1024))(),
     collect_ms: collectMs,
+    ...forgotten,
     ...privateMemorySplit(io.smaps),
   };
 }

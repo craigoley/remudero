@@ -4,7 +4,8 @@ import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { FOLLOW_UP_BATCH_ID, autoTriageMarkerPath, decideAutoTriage, readAutoTriageMarker, recordAutoTriageFire, recordFollowUpBatch, withFollowUpBatch } from "#src/lib/auto-triage.js";
-import { feedbackLandingSweepRungs, LANDING_BRANCH, queuedFeedbackLandings } from "#src/lib/feedback-landing.js";
+import { fixedClock } from "#src/lib/clock.js";
+import { feedbackLandingSweepRungs, LANDING_BRANCH, LANDING_COMPANY_WAIT_MS, queuedFeedbackLandings } from "#src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { FOLLOW_UP_BATCH_TOOLS, sortFollowUps } from "#src/lib/triage.js";
 import { loadPolicy, policyPath, type Policy } from "#src/lib/policy.js";
@@ -98,8 +99,9 @@ function fixture(t: TestContext, notes: string[]) {
       const said = answer(args.prompt);
       return typeof said === "string" ? workerResult(said) : { ...workerResult(""), ...said };
     }) as never }));
+  /** The daemon's pass an hour on, when closures have waited their time for company. */
   const sweep = () => inEnv(() => feedbackLandingSweepRungs(join(root, "repos", "remudero"),
-    { stateRoot: root, planDestinationStateDir: join(root, "state") }).perPoll());
+    { stateRoot: root, planDestinationStateDir: join(root, "state"), clock: fixedClock(Date.now() + LANDING_COMPANY_WAIT_MS) }).perPoll());
   const ledger = () => readFileSync(join(root, "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
   const marker = () => readAutoTriageMarker(autoTriageMarkerPath(root));
   return { root, ops, core, run, sweep, ledger, marker, asked, shim };
