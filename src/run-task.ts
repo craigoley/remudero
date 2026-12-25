@@ -6305,6 +6305,23 @@ function fixRoundCommitMessage(report: string, subject: string, prTaskId?: strin
   return carried ? subject : [subject, line].join("\n\n");
 }
 
+/** W1-T10047: what `anchoredCommitMessage` or commitlint could not use in a plan round's report. */
+function unusableCommitMessageForm(report: string): string {
+  const subject = [...report.matchAll(/^[ \t]*COMMIT_MESSAGE:(.*)$/gim)].at(-1)?.[1]!.trim();
+  if (subject === undefined) return /COMMIT_MESSAGE[^\w\n]*:/i.test(report) ? "unanchored" : "absent";
+  if (subject.length > CONVENTIONAL_LIMITS.headerMaxLength) return "over-length";
+  return `invalid:${checkCommitMessage(subject).map((violation) => violation.rule).join(",")}`;
+}
+
+/** W1-T10047: `derivedFixCommit` for a plan round. A check name is CI text, so only its plain characters are kept. */
+function derivedPlanRoundSubject(check: string | undefined, prNumber: number): string {
+  const prefix = "chore(plan): repair ";
+  const suffix = ` on #${prNumber}`;
+  const name = (check ?? "").toLowerCase().replace(/[^a-z0-9_./-]+/g, " ").trim()
+    .slice(0, CONVENTIONAL_LIMITS.headerMaxLength - prefix.length - suffix.length).trimEnd();
+  return `${prefix}${name || "plan checks"}${suffix}`;
+}
+
 export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Promise<{ outcome: "pushed" | "refused" | "metadata-repaired" | "not-started"; headSha?: string; reason?: string; preflight?: PlanPrPreflightResult }> {
   if (input.conflict === true) return runPlanScopedConflictRound(input);
   const { pr, deps, worktreePath } = input;
@@ -6319,10 +6336,11 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
   const roundFields = () => ({ task_id: input.task.id, pr_number: pr.prNumber, head_sha: pr.headSha,
     ...(target === undefined ? {} : { repository: `${target.owner}/${target.repo}` }),
     round_id: roundId, strike: pr.priorStrikes + 1, mode: "plan-gate" });
+  let subjectFields: Record<string, unknown> = {};
   const refuse = (reason: string, verdict?: PlanPrPreflightResult) => {
     if (roundId) {
       deps.log("fix.commit_refused", { ...roundFields(), reason });
-      deps.log("fix.done", { ...roundFields(), subtype: "commit_refused" });
+      deps.log("fix.done", { ...roundFields(), ...subjectFields, subtype: "commit_refused" });
     }
     return { outcome: "refused" as const, reason, preflight: verdict };
   };
@@ -6387,8 +6405,15 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
     if (!filingSelfCreditCheck(metadata.body, introduced).ok || !acceptanceAuthorTimeCheck(metadata.body).ok) return refuse("the proposed filing body fails author-time acceptance");
     let sha = pr.headSha;
     if (changed.length) {
-      const subject = parseReport(report)?.commitMessage;
-      if (!subject || checkCommitMessage(subject).length) return refuse("the plan round needs a valid COMMIT_MESSAGE");
+      let subject = parseReport(report)?.commitMessage;
+      subjectFields = { subject_source: "worker-authored" };
+      if (!subject || checkCommitMessage(subject).length) {
+        const form = unusableCommitMessageForm(report);
+        subject = `${derivedPlanRoundSubject((initial.failures[0] ?? initial.unreadable[0])?.check ?? pr.ciFailures?.[0]?.name,
+          pr.prNumber)}\n\nHarness-derived subject: ${form}`;
+        subjectFields = { subject_source: "harness-derived", commit_message_form: form,
+          report_tail: report.slice(-REFUSED_REPORT_TAIL_CHARS) };
+      }
       const message = fixRoundCommitMessage(report, subject);
       const alreadyDeleted = stagedDeletionPaths(status, worktreePath);
       const addable = changed.filter((path) => !alreadyDeleted.has(path));
@@ -6409,7 +6434,7 @@ export async function runPlanScopedFixRound(input: PlanScopedFixRoundInput): Pro
       return { outcome: "metadata-repaired", headSha: sha, preflight: verdict };
     }
     await deps.push(sha);
-    deps.log("fix.done", { ...roundFields(), subtype: "success", pushed_head_sha: sha });
+    deps.log("fix.done", { ...roundFields(), ...subjectFields, subtype: "success", pushed_head_sha: sha });
     return { outcome: "pushed", headSha: sha, preflight: verdict };
   } catch (error) {
     if (error instanceof WorkerNotStartedError) return planRoundNotStarted(error, roundId ? roundFields() : undefined, deps.log);
@@ -32292,7 +32317,24 @@ export async function harnessCommitForShellLessWorker(
   input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
   deps: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[1] = {},
 ): Promise<number> {
-  if (!input.harnessOwnsGit || input.commitCount !== 0) return input.commitCount;
+  // A fix round (it names its PR's task) counts from its own start, so a count there is the worker's own commit: leave it.
+  if (!input.harnessOwnsGit || (input.commitCount !== 0 && input.prTaskId !== undefined)) return input.commitCount;
+  // W1-T16762: a branch with earlier commits goes on with them after a refusal, so its row and the operator line say what was left.
+  const prior = input.commitCount === 0 ? {} : { prior_commits: input.commitCount };
+  const refused = (reason: string, undeclared: readonly string[] = [], conflictMarkerFiles?: readonly string[]): number => {
+    input.onRefusal?.(reason, undeclared, conflictMarkerFiles);
+    if (input.commitCount !== 0) input.say(`harness commit refused, and the edits stay uncommitted beside the branch's earlier commits (${input.commitCount}): ${reason}`);
+    return input.commitCount;
+  };
+  if (input.commitCount !== 0) {
+    try {
+      if (!(input.leftEdits ?? (() => worktreeHasUncommittedChanges(input.worktreePath)))()) return input.commitCount;
+    } catch (error) {
+      const reason = `could not read the worktree status for pending edits: ${String((error as Error)?.message ?? error).slice(0, 300)}`;
+      input.log("implement.harness_commit_refused", { reason, ...prior });
+      return refused(reason);
+    }
+  }
   if (input.requireMergeHead && !mergeHeadPresent(worktreeGitRunner(input.worktreePath))) {
     input.log("implement.harness_commit_refused", { reason: MERGE_HEAD_ABSENT_REASON });
     input.onRefusal?.(MERGE_HEAD_ABSENT_REASON, []);
@@ -32305,9 +32347,8 @@ export async function harnessCommitForShellLessWorker(
     const reason = workerLeftEdits(input) ? MISSING_COMMIT_MESSAGE_REASON : WORKER_CHANGED_NOTHING_REASON;
     // W1-T4450: the tail of the report that was parsed, so the next diagnosis has evidence instead
     // of a transcript a later round overwrote.
-    input.log("implement.harness_commit_refused", { reason, report_tail: input.report.slice(-REFUSED_REPORT_TAIL_CHARS) });
-    input.onRefusal?.(reason, []);
-    return input.commitCount;
+    input.log("implement.harness_commit_refused", { reason, report_tail: input.report.slice(-REFUSED_REPORT_TAIL_CHARS), ...prior });
+    return refused(reason);
   }
   const prTaskId = typeof input.prTaskId === "function" ? await input.prTaskId() : input.prTaskId;
   const message = withAssignmentTrailer(
@@ -32337,15 +32378,12 @@ export async function harnessCommitForShellLessWorker(
     ...(committed.proofMatchedTests?.length ? { proofMatchedTests: committed.proofMatchedTests } : {}),
     ...(ledgerEdit.recorded ? { record_only_steps: ledgerEdit.recorded } : {}),
     ...(ledgerEdit.refused ? { ledger_edit_refused: ledgerEdit.refused } : {}),
-    ...(!committed.committed ? { reason: refusalReason } : {}),
+    ...(!committed.committed ? { reason: refusalReason, ...prior } : {}),
     ...(committed.undeclared.length > 0 ? { undeclared: committed.undeclared } : {}),
     ...(committed.conflictMarkerFiles?.length ? { conflict_marker_files: committed.conflictMarkerFiles } : {}),
     ...aliasRewriteFields(committed.aliasRewrite),
   });
-  if (!committed.committed) {
-    input.onRefusal?.(refusalReason, committed.undeclared, committed.conflictMarkerFiles);
-    return input.commitCount;
-  }
+  if (!committed.committed) return refused(refusalReason, committed.undeclared, committed.conflictMarkerFiles);
   if (committed.sha) input.onCommit?.(committed.sha, committed.undeclared, committed.admittedTestPaths ?? []);
   input.say(`harness committed the worker's edits (${committed.sha?.slice(0, 8)}) — it had no shell of its own`);
   return ahead(input.worktreePath, "origin/main");

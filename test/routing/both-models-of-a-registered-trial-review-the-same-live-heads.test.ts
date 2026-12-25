@@ -12,7 +12,8 @@ import { evaluateModelTrial, modelTrialPublication, modelTrialResultPath, MODEL_
 import { MODEL_TRIAL_REVIEW_STEP, scoreTrialReviews } from "#src/lib/model-trial-reviews.js";
 import { liveReviewPairHook, pairTrialReviews, postedReviewsOfLastDay, reviewingTrials, reviewTrialHook, TRIAL_HEAD_SHARES, trialReviewOrder, trialReviewsHead,
   type ReviewTrialPorts } from "#src/lib/review-trial-pairs.js";
-import type { ShadowReviewOutcome } from "#src/lib/review-shadow-pairs.js";
+import { REVIEW_SHADOW_HEAD_MOVED_STEP, shadowReviewOutcome, type ShadowReviewOutcome } from "#src/lib/review-shadow-pairs.js";
+import { REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP } from "#src/lib/reviewer-health.js";
 import { VERDICT_OUTCOME_STEP } from "#src/lib/verdict-calibration.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
 
@@ -78,6 +79,43 @@ test("an undecided head, another trial's pair and a head's second pair are not s
   const skipped = { ...pairRow(5, [true, false], null, null), outcome: "skipped" };
   const { detection, cleanPass } = score([...open, ...movedOn, ...twice, ...other, skipped]);
   assert.deepEqual([tally(detection), tally(cleanPass)], [[0, 1, 0, 0], [0, 0, 0, 0]]);
+});
+
+/** An arm as the pairing logs it when the real reader finds `rows` under the review's attempt id. */
+const armFrom = (n: number, live: boolean[], rows: Row[], exit: { code: number | undefined; failure?: string }): Row => {
+  const { verdict, criteria: judged, costUsd, reason } = shadowReviewOutcome({ headSha: sha(n), criteria: criteria(...live) },
+    { provider: "claude", model: "claude-new" }, rows, exit);
+  return { verdict, criteria: judged, cost_usd: costUsd, reason };
+};
+const movedRow = (judged: boolean): Row => ({ step: `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEW_SHADOW_HEAD_MOVED_STEP}`, current_head_sha: sha(9_999), judged });
+const moved = (n: number): Row => armFrom(n, [true, false], [movedRow(false)], { code: 0 });
+const failed = (n: number): Row => armFrom(n, [true, false], [], { code: 1, failure: "the reviewer crashed" });
+/** A confirmed defect, with one arm as the reader left it. */
+const defectWith = (n: number, arm: "baseline" | "candidate", left: Row): Row[] => defect(n, [true, false], [true, false]).map((row) =>
+  (row.step === MODEL_TRIAL_REVIEW_STEP ? { ...row, arms: { ...(row.arms as Row), [arm]: left } } : row));
+
+test("a pair one of whose models was never asked leaves the score, whichever model it was, and is counted for that model", () => {
+  const both = defect(4, null, null).map((row) => (row.step === MODEL_TRIAL_REVIEW_STEP ? { ...row, arms: { baseline: moved(4), candidate: moved(4) } } : row));
+  const { detection } = score([...defect(1, [true, false], [true, false]), ...defectWith(2, "candidate", moved(2)), ...defectWith(3, "baseline", moved(3)), ...both]);
+  assert.deepEqual(tally(detection), [1, 0, 0, 0]);
+  assert.deepEqual(detection.notAsked, { baseline: 2, candidate: 2 });
+  assert.deepEqual([detection.noVerdict, detection.costReviews], [{ baseline: 0, candidate: 0 }, { baseline: 1, candidate: 1 }]);
+});
+
+test("a review of a pull request whose criteria had changed leaves the score too", () => {
+  const verdictRow = { step: `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEWER_SHADOW_VERDICT_STEP}`, head_sha: sha(1), state: "success", reviewer_outcome: "success",
+    criteria: [{ claim: "another claim", met: true }] };
+  const reviewer = { step: `${REVIEWER_SHADOW_STEP_PREFIX}review.reviewer`, provider: "claude", model: "claude-new" };
+  const changed = armFrom(1, [true, false], [movedRow(true), reviewer, verdictRow], { code: 0 });
+  assert.equal(changed.reason, "the pull request's criteria changed after the live review");
+  const { detection } = score(defectWith(1, "candidate", changed));
+  assert.deepEqual([tally(detection), detection.notAsked], [[0, 0, 0, 0], { baseline: 0, candidate: 1 }]);
+});
+
+test("a review that started and then failed still counts as wrong for its model", () => {
+  const { detection } = score([...defectWith(1, "candidate", failed(1)), ...defectWith(2, "baseline", failed(2))]);
+  assert.deepEqual(tally(detection), [0, 1, 1, 0]);
+  assert.deepEqual([detection.noVerdict, detection.notAsked], [{ baseline: 1, candidate: 1 }, { baseline: 0, candidate: 0 }]);
 });
 
 /** `n` builds an arm, equal and cheap, so that only the reviews can decide. */

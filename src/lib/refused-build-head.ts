@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { WorkerBoundaryCheckpoint } from "./daemon.js";
 
 /** The row a refused PR open writes for the finished branch it left on origin, with the contract it was refused under. */
 export const REFUSED_HEAD_KEPT_STEP = "implement.refused_head_kept";
@@ -26,6 +25,13 @@ export function refusedHeadKeptRow(taskId: string, task: RefusedBuildContract, b
   return { task_id: taskId, source_branch: branch, head_sha: headSha, ...contractDigests(task) };
 }
 
+/** A finished build to re-check and open: the shape of the daemon's own worker checkpoint, already past its worker. */
+export interface RefusedBuildCheckpoint {
+  branch: string;
+  headSha: string;
+  resumePhase: "preopen";
+}
+
 /**
  * The finished build of `taskId` whose PR open was refused and whose record has since had its proofs corrected.
  * Undefined while the proofs are unchanged (the open would be refused the same way), once the claims change (the
@@ -35,13 +41,24 @@ export function refusedBuildToReopen(
   rawLines: readonly string[],
   taskId: string,
   task: RefusedBuildContract,
-): WorkerBoundaryCheckpoint | undefined {
+): RefusedBuildCheckpoint | undefined {
   const needle = JSON.stringify(taskId);
-  let refused: Record<string, unknown> | undefined;
+  const rows: Record<string, unknown>[] = [];
   for (const raw of rawLines) {
     if (!raw.includes(needle)) continue;
-    let row: Record<string, unknown>;
-    try { row = JSON.parse(raw); } catch (error) { /* a torn row names no refused build */ continue; }
+    try { rows.push(JSON.parse(raw)); } catch (error) { /* a torn row names no refused build */ }
+  }
+  return refusedBuildInRows(rows, taskId, task);
+}
+
+/** {@link refusedBuildToReopen} over rows that are already parsed. */
+export function refusedBuildInRows(
+  rows: Iterable<Record<string, unknown>>,
+  taskId: string,
+  task: RefusedBuildContract,
+): RefusedBuildCheckpoint | undefined {
+  let refused: Record<string, unknown> | undefined;
+  for (const row of rows) {
     if (row?.task_id !== taskId) continue;
     if (row.step === REFUSED_HEAD_KEPT_STEP) refused = row;
     else if (row.step === "implement.checkpoint_dropped") {
