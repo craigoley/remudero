@@ -4452,12 +4452,17 @@ export async function writeRecordOnlyReview(args: {
     // W1-T15919: the path is left alone. The write is whole or nothing, so any record there is an earlier complete
     // decision, readable only for its own request (W1-T15438 C5).
     // ENOSPC can refuse the ledger append too (one filesystem): the command still exits 1, naming both on stderr.
+    // W1-T15925: a stage the failed write could not remove stays on disk; name it beside the record path.
+    const { stage, stageError } = error as { stage?: unknown; stageError?: unknown };
+    const leftover = typeof stage === "string" ? { leftover_stage: stage, leftover_stage_error: String(stageError ?? "") } : {};
+    const leftoverNote = typeof stage === "string" ? `; the staging file ${stage} could not be removed (${String(stageError ?? "")})` : "";
     try {
-      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error) });
+      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error), ...leftover });
     } catch (logError) {
       console.error(`rmd review: the record was not written (${String((error as Error)?.message ?? error)}) and its ` +
         `${REVIEW_RECORDED_STEP} row was refused too (${String((logError as Error)?.message ?? logError)})`);
     }
+    if (typeof stage === "string") console.error(`rmd review: the record at ${args.path} was not written${leftoverNote}`);
     return 1;
   }
   try {

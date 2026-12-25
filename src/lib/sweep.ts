@@ -24336,7 +24336,7 @@ export interface PrFileStatus {
 }
 
 /** W1-T13994: the undeclared paths split by whether the merge base holds them. A path the file list does not show,
- *  or a list that could not be read, counts as existing at base: an existing test edit is never added to scope. */
+ *  or a list that could not be read, counts as existing at base: an existing test is told to keep its assertions. */
 export interface ScopeExceededPaths {
   newOnHead: string[];
   existingAtBase: string[];
@@ -24350,9 +24350,9 @@ export function splitScopeExceededPaths(paths: readonly string[],
 
 const isTestPath = (path: string) => path.startsWith("test/");
 
-/** W1-T13994: the kind each undeclared path is handled as. An existing test file and any plan path go to
- *  revert-or-justify and are never fleet-amended; every other path (new on the head, or an existing non-test file)
- *  goes to the scope-amendment request, which applies its own refusals. */
+/** W1-T13994: the kind each undeclared path is handled as. A plan path goes to revert-or-justify and is never
+ *  fleet-amended; every other path, an outdated existing test included (W1-T19002, operator-approved trial), goes to
+ *  the scope-amendment request, which applies its own refusals. */
 export type ScopeExceededPathKind = "existing-test" | "plan" | "new-on-head" | "existing-non-test";
 
 export function scopeExceededPathKind(split: ScopeExceededPaths, path: string): ScopeExceededPathKind {
@@ -24361,7 +24361,7 @@ export function scopeExceededPathKind(split: ScopeExceededPaths, path: string): 
   return isTestPath(path) ? "existing-test" : "existing-non-test";
 }
 
-const REVERT_OR_JUSTIFY_KINDS: ReadonlySet<ScopeExceededPathKind> = new Set(["existing-test", "plan"]);
+const REVERT_OR_JUSTIFY_KINDS: ReadonlySet<ScopeExceededPathKind> = new Set(["plan"]);
 
 /** W1-T13994: the fix round's prompt line for each undeclared path, by its kind. */
 export function scopeExceededFixConstraint(split: ScopeExceededPaths): string {
@@ -24381,8 +24381,9 @@ export function scopeExceededFixConstraint(split: ScopeExceededPaths): string {
       ? `- ${path} (exists at the merge base): if the task needs the edit, keep it and request a scope amendment ` +
         `for it; otherwise restore its merge-base content.`
       : kind === "existing-test"
-      ? `- ${path} (a test file that exists at the merge base): ${revertOrJustify(path, "The fleet never adds an edit " +
-        "to an existing test file to scope, because a sibling-suite edit can weaken an assertion")}`
+      ? `- ${path} (a test file that exists at the merge base): if the task's change makes it outdated, keep the smallest ` +
+        `edit, keep every assertion that still applies, and request a scope amendment for it; otherwise restore its ` +
+        `merge-base content.`
       : `- ${path} (a plan path): ${revertOrJustify(path, "The fleet never amends a task's scope to take a plan path; " +
         "a plan record changes in its own plan PR")}`);
   }
@@ -29470,7 +29471,8 @@ async function runSweepPinned(
     };
     observeReviewEligibility(openPrs, deps, policy, now, ledgerLines, eligibilityOutcomes, "full");
     // W1-T17608: a full pass that first sees a head eligible puts the same ask; its claim then waits on the ruling.
-    await startEligibilityRefreshes(openPrs, deps, policy, now, ledgerLines, eligibilityOutcomes);
+    await startEligibilityRefreshes(openPrs, deps, policy, now, ledgerLines, eligibilityOutcomes,
+      headsNextInLine(openPrs, policy, now, ledgerLines, eligibilityOutcomes, needsPersonPredicate(ledgerLines), reviewInputQueuedAt(ledgerLines, now)));
   }
   // Rotation retains arm_skipped receipts; sweep.disposed may prefer an older acted:true row.
   const idleHeads = new Map<number, string>();
@@ -32079,7 +32081,7 @@ async function runSweepPinned(
         actionHold: deps.actionable?.("post-review", pr) === false
           ? deps.standDownReasonFor?.("post-review") ?? "post-review deferred by this pass" : undefined,
         ...(disposition === "blocked-fixable" || heldRepeatDue ? { repairLane: { live: () => liveFixOfHead(pr, deps.now?.() ?? systemClock.now()),
-          admits: disposition === "blocked-fixable" && (deps.actionable?.("blocked-fixable", pr) ?? true), turns: fixClaims.repairTurns } } : {}) }) : undefined;
+          owns: disposition === "blocked-fixable", admits: disposition === "blocked-fixable" && (deps.actionable?.("blocked-fixable", pr) ?? true), turns: fixClaims.repairTurns } } : {}) }) : undefined;
     // W1-T18830: a held repeat leaves the failure to the repair lane, so the disposition stands.
     if (codeAdvance !== undefined && codeAdvance.kind !== "held") {
       if (codeAdvance.kind === "queued" && repeatHold?.head_sha === pr.headSha) endRepeatHold("run");
@@ -40180,7 +40182,9 @@ function readTaskHolds(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "taskHo
 /** W1-T17608: each open pull request's newest head the sweep put the refresh-before-review ask for, by PR url, and its
  *  ruling once the ask settles. One ask per head per process; a newer head replaces the entry. */
 const eligibilityRefreshes = new Map<string, EligibilityRefresh>();
-interface EligibilityRefresh { headSha: string; startedAtMs: number; release: AbortController; nextInLine: boolean; ruling?: BeforeReviewRefresh }
+interface EligibilityRefresh { headSha: string; startedAtMs: number; release: AbortController; nextInLine: boolean; ruling?: BeforeReviewRefresh;
+  /** The ask can still rule that this head is replaced, so its review waits for the ruling. */
+  holdsReview: boolean }
 
 /** W1-T17750: how long one refresh ask may hold its head's review. The hold only saves a reviewer slot: `rmd review` puts the
  *  same ask at its own start. On 2026-12-21 the hold had no limit, and #23103, the expedited one, stood down in three passes
@@ -40195,6 +40199,8 @@ export function eligibilityRefreshWait(pr: Pick<OpenPrView, "prUrl" | "headSha">
   const asked = eligibilityRefreshes.get(pr.prUrl);
   if (asked?.headSha !== pr.headSha) return undefined;
   if (asked.ruling === undefined) {
+    // The rule updates only a head next in line; of any other it can only say that an earlier update replaced it.
+    if (!asked.holdsReview) return undefined;
     const heldMs = systemClock.now() - asked.startedAtMs;
     if (heldMs < ELIGIBILITY_REFRESH_HOLD_MS) return `${ELIGIBILITY_REFRESH_RUNNING_REASON}, ${Math.round(heldMs / 1000)} s so far`;
     // W1-T17750: the ask is told first that it may no longer write, so it cannot replace the head under the review.
@@ -40235,7 +40241,8 @@ export async function startEligibilityRefreshes(prs: readonly OpenPrView[], deps
     // W1-T17850: a head ruled not due while it was far back is asked about once more when it is next in line.
     const askedAlready = earlier?.headSha === pr.headSha && (!next || earlier.nextInLine || earlier.ruling === undefined || earlier.ruling.outcome === "refreshed");
     if (askedAlready || !eligibilityRefreshDue(pr, policy, now, lines, outcomes)) continue;
-    const entry: EligibilityRefresh = { headSha: pr.headSha, startedAtMs: systemClock.now(), release: new AbortController(), nextInLine: next };
+    const entry: EligibilityRefresh = { headSha: pr.headSha, startedAtMs: systemClock.now(), release: new AbortController(), nextInLine: next,
+      holdsReview: next || lines.some((row) => row.step === "automerge.direct_merge_updated" && row.pr_url === pr.prUrl && row.prior_head_sha === pr.headSha) };
     eligibilityRefreshes.set(pr.prUrl, entry);
     const named = { pr_number: pr.prNumber, head_sha: pr.headSha };
     deps.log?.("sweep.eligibility_refresh.started", named);
@@ -42568,6 +42575,14 @@ export const MAX_ESCALATION_REJUDGES_PER_CYCLE = 20;
  *  StaleEscalationRejudgeOptions.alreadyJudgedStateKeys} so a later pass over UNCHANGED state costs
  *  nothing (design clause v). */
 export const ESCALATION_REJUDGED_STEP = "escalation.rejudged";
+/** A failed auto-resolve is durable and must not be retried on later state changes. */
+export const ESCALATION_AUTO_RESOLVE_FAILED_STEP = "escalation.auto_resolve_failed";
+
+/** Issues whose auto-resolve attempt already failed stay in the operator queue until handled. */
+export function escalationAutoResolveFailureIssueUrls(rows: ReadonlyArray<Record<string, unknown>>): Set<string> {
+  return new Set(rows.filter((row) => row.step === ESCALATION_AUTO_RESOLVE_FAILED_STEP && typeof row.issue_url === "string")
+    .map((row) => row.issue_url as string));
+}
 
 /** One OPEN needs-human/fleet-notice issue eligible for re-judging, paired with everything only
  *  the passage of time can supply and the birth judge could never have seen (design clause iii):
@@ -42785,6 +42800,10 @@ export async function runStaleEscalationRejudge(
       try {
         await deps.triage.autoResolve(c, triaged.action);
       } catch (err) {
+        appendLine(deps.ledgerPath, {
+          run_id: deps.runId, task_id: c.escalation.taskId, step: ESCALATION_AUTO_RESOLVE_FAILED_STEP,
+          issue_url: c.issueUrl, state_key: c.stateKey, triage_action: triaged.action, reason: String(err),
+        });
         log("sweep.escalation_auto_resolve.failed", { issue_url: c.issueUrl, reason: String(err) });
       }
     }
@@ -42894,7 +42913,7 @@ export interface EscalationTriageSlice {
 /** The rung's own slice (W1-T9390): its births and the state keys it already rejudged. */
 export const ESCALATION_TRIAGE_HISTORY_SLICE: EscalationTriageSlice = {
   holder: "sweep.escalation-triage-history", steps: [...ESCALATION_TRIAGE_BIRTH_STEPS, ESCALATION_REJUDGED_STEP, "escalation.auto_resolve_handed_off",
-    "escalation.auto_resolve_handoff_commented"],
+    "escalation.auto_resolve_handoff_commented", ESCALATION_AUTO_RESOLVE_FAILED_STEP],
 };
 
 /**
@@ -43202,12 +43221,19 @@ export function indexEscalationTriageHistory(rows: readonly Record<string, unkno
 } {
   const births = new Map<string, Record<string, unknown>>();
   const judgedStateKeys = new Set<string>();
+  const failedAutoResolveIssueUrls = new Set<string>();
   for (const row of rows) {
-    if (row.step === ESCALATION_REJUDGED_STEP && typeof row.state_key === "string") judgedStateKeys.add(row.state_key);
-    else if (typeof row.issue_url === "string" && row.triage_subject && ESCALATION_TRIAGE_BIRTH_STEPS.includes(String(row.step))) {
+    if ((row.step === ESCALATION_REJUDGED_STEP || row.step === ESCALATION_AUTO_RESOLVE_FAILED_STEP) &&
+      typeof row.state_key === "string") judgedStateKeys.add(row.state_key);
+    if (row.step === ESCALATION_AUTO_RESOLVE_FAILED_STEP && typeof row.issue_url === "string") {
+      failedAutoResolveIssueUrls.add(row.issue_url);
+    } else if (typeof row.issue_url === "string" && row.triage_subject && ESCALATION_TRIAGE_BIRTH_STEPS.includes(String(row.step))) {
       births.set(row.issue_url, row);
     }
   }
+  // Production only constructs re-judge candidates from births. Once an auto-resolve
+  // fails, the issue stays operator-owned even if its editable body or referent changes.
+  for (const issueUrl of failedAutoResolveIssueUrls) births.delete(issueUrl);
   return { births, judgedStateKeys };
 }
 
