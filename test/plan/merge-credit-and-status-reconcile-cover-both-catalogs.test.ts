@@ -14,7 +14,7 @@ import { planPrPreflightAtCommitAsync, type PlanPrPreflightAsyncChecks } from "#
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import type { OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
-import { PLAN_RECONCILE_LANDING_FILE_LIMIT, PLAN_RECONCILE_LANDING_RECORD_LIMIT } from "#src/lib/plan-reconcile-batch.js";
+import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_FILE_LIMIT, PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcileBatches } from "#src/lib/plan-reconcile-batch.js";
 
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
 const publicIds = Array.from({ length: 10 }, (_, i) => `W1-T${900000 + i}`);
@@ -281,6 +281,49 @@ test("the ops group retains the existing bounded lowest-task-first landing prefi
   assert.equal(ops.paths.length, PLAN_RECONCILE_LANDING_RECORD_LIMIT);
   const expected = [...opsIds, ...extra].slice(0, PLAN_RECONCILE_LANDING_RECORD_LIMIT).map(id => `plan/tasks.d/${id}.yaml`);
   assert.deepEqual(ops.paths, expected); assert.equal(f.calls.filter(call => call.root === f.publicRoot).length, 1);
+});
+// OBSERVED 2026-12-25: 366 merged tasks still read `queued`. About 180 merge in a day, and each of the two to four runs a day
+// landed one batch of 50.
+function backlog(t: TestContext) {
+  const extra = Array.from({ length: 2 * PLAN_RECONCILE_LANDING_RECORD_LIMIT + 5 - opsIds.length }, (_, i) => `W1-T${900200 + i}`);
+  const f = fixture(t, true, false, false, root => {
+    for (const id of extra) writeFileSync(join(root, "plan", "tasks.d", id + ".yaml"), shard(id));
+  });
+  f.options.creditedMergedIds = (plan = f.publicPlan) => new Set(plan.tasks.map(task => task.id));
+  return { f, paths: [...opsIds, ...extra].map(id => `plan/tasks.d/${id}.yaml`) };
+}
+test("W1-T18845 criterion 1: one run lands every merged ops task, in as many pull requests as the review bound needs", async t => {
+  const { f, paths } = backlog(t), original = f.options.land; let open = 0, most = 0; const owners: unknown[] = [];
+  f.options.land = async (root, inputs, opts) => {
+    if (root !== f.opsRoot) return original(root, inputs, opts);
+    owners.push(opts.landingOwner); most = Math.max(most, ++open);
+    await new Promise<void>(resolve => setImmediate(resolve)); open--;
+    return original(root, inputs, opts);
+  };
+  const input = await buildPlanReconcileProductionInput(f.options); assert.ok(input);
+  const report = planReconcileCadence(input); await input.settled();
+  const ops = f.calls.filter(call => call.root === f.opsRoot);
+  assert.deepEqual(ops.map(call => call.paths.length), [PLAN_RECONCILE_LANDING_RECORD_LIMIT, PLAN_RECONCILE_LANDING_RECORD_LIMIT, 5]);
+  assert.deepEqual(ops.flatMap(call => call.paths), paths, "every record once, lowest task number first");
+  assert.deepEqual(owners, ["measurement-cadence", "measurement-cadence-2", "measurement-cadence-3"], "each on a branch of its own");
+  assert.equal(most, 1, "one landing at a time");
+  assert.equal(report.drift, publicIds.length + paths.length);
+});
+test("W1-T18845 criterion 2: a refused batch fails the run and does not stop the batches after it", async t => {
+  const { f } = backlog(t), original = f.options.land;
+  f.options.land = async (root, inputs, opts) => {
+    const result = await original(root, inputs, opts);
+    return opts.landingOwner === "measurement-cadence-2" ? { landed: false, files: [], error: "second batch refused" } : result;
+  };
+  const input = await buildPlanReconcileProductionInput(f.options); assert.ok(input);
+  planReconcileCadence(input); await assert.rejects(input.settled(), /second batch refused/);
+  assert.equal(f.calls.filter(call => call.root === f.opsRoot).length, 3);
+});
+test("W1-T18845 criterion 3: no two batches share a file", () => {
+  const items = Array.from({ length: 7 }, (_, i) => ({ taskId: `W1-T${i + 1}`, file: i === 0 || i === 4 ? "plan/tasks.yaml" : `plan/tasks.d/W1-T${i + 1}.yaml` }));
+  const batches = planReconcileBatches(items, item => item.file, { files: 3, bodyChars: PLAN_RECONCILE_LANDING_BODY_BUDGET });
+  assert.deepEqual(batches.map(batch => batch.map(item => item.taskId)), [["W1-T1", "W1-T2", "W1-T3"], ["W1-T4", "W1-T6", "W1-T7"]],
+    "the second record of the shared file waits for the next run");
 });
 test("an operator-retired ops task remains untouched despite public merge credit", async t => {
   const f = fixture(t, true, false, false, root => {
