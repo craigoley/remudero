@@ -19,7 +19,7 @@ import { instanceRegistryRuntimePresent, runtimeInstanceRegistryText, runtimeIns
   runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryDigest, type RegistryFileIO } from "./instance-registry-selection.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { selectedInstanceRegistryEnvPath } from "./instance-registry-selection.js";
-import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
+import { buildFixProgressInput as buildBaseFixProgressInput, fixRedClass, progressHeadMoved, resolveFixProgress, parseFixProgressVerdict, scopeEscalationStandDown, priorRoundHold, PRIOR_ROUND_HOLD_FIELD,
   scopeAmendmentsWithoutMergeTime, priorRoundRuling, unfiledScopeGrantAfterRound, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, FIX_PROGRESS_REDESIGN_SITE, type PriorRoundFacts,
   type FixProgressWitness, type FixProgressHostedProofResult,
   type FixProgressInput, type FixProgressJudge, type FixProgressResult, type FixProgressVerdict,
@@ -712,9 +712,9 @@ export async function planHostGapRereview(
   }
   if (prior >= 1) {
     const { decision: progress, receipt } = await resolveFixProgress(opts.input, opts.ledger ?? [], opts);
-    opts.log?.(receipt.step, { ...receipt, site: "host-gap-rereview", pr_number: opts.input.prNumber,
+    opts.log?.(receipt.step, { site: "host-gap-rereview", pr_number: opts.input.prNumber,
       head_sha: opts.input.headSha, parked_reason: opts.input.parkedReason, round_count: opts.input.rounds.length,
-      signals: opts.input.signals, ...failureEvidenceField(opts.input), ...progress });
+      signals: opts.input.signals, ...failureEvidenceField(opts.input), ...progress, ...receipt });
     if (progress.verdict === "unavailable") return { kind: "hold", reason: progress.reason, progress };
     if (progress.verdict === "escalate") {
       return { kind: "escalate", progress, reason: `host gap persists across ${prior} re-review(s) — ` +
@@ -14121,6 +14121,15 @@ function postRefreshHeadReader(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLi
   return deps.readLiveState === undefined ? undefined : liveHeadShaFrom(deps.readLiveState);
 }
 
+/** W1-T11146 — the live head read made before the progress judge is asked about `pr`; none when neither seam is wired.
+ *  It asks for a fresh answer: the read broker's cached one can still name the head a push has just replaced. */
+function judgeLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
+  { readLiveHead?: () => Promise<string | undefined> } {
+  const { readLiveState, readLiveHeadSha } = deps;
+  if (readLiveState !== undefined) return { readLiveHead: async () => (await readLiveState(pr, true)).headSha };
+  return readLiveHeadSha === undefined ? {} : { readLiveHead: async () => readLiveHeadSha(pr) };
+}
+
 /** W1-T16834 — the live head read a parked-PR close-and-rebuild makes for `pr` before it acts; none when neither seam is wired. */
 function parkedPrLiveHead(deps: Pick<SweepDeps, "readLiveHeadSha" | "readLiveState">, pr: OpenPrView):
   { readLiveHead?: () => Promise<string | undefined> } {
@@ -20586,6 +20595,7 @@ export interface FixDispatchHoldOptions {
   sweepPassMs?: number;
   fleetHold?: () => string | undefined;
   judge?: FixProgressJudge;
+  readLiveHead?: () => Promise<string | undefined>;
   record?: (row: Record<string, unknown> & { step: string }) => void;
   onProgress?: (progress: FixProgressResult) => void;
   /** W1-T13750: the stuck-state registry's probe for a cause it names (task catalog unreadable: ops-<outcome>). */
@@ -20747,11 +20757,11 @@ function* fixDispatchHoldAtHeadSteps(
       parkedReason: `fix dispatch cause: ${cause}`, signals: { noOpRounds: consecutive, identicalRedSets: consecutive,
         identicalDiffs: 0, oscillating: false, refusedRounds: consecutive, incompleteRounds: 0, reviewerOnlyFailurePersists: 0 } };
     const watched = watchWithheldFixProgressJudge(options.judge);
-    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge }));
+    const judged = yield* step(() => resolveFixProgress(input, lines, { judge: watched.judge, readLiveHead: options.readLiveHead }));
     progress = judged.decision;
     // W1-T14916: a judge a retired daemon withheld ruled nothing. Its receipt would stand in for a judgment at this
     // failure key, so the successor would never ask; with none written, the successor's next pass judges it.
-    if (watched.withheld() === undefined) options.record?.({ ...judged.receipt, ...progress, site: "fix-dispatch-cause",
+    if (watched.withheld() === undefined) options.record?.({ ...progress, ...judged.receipt, site: "fix-dispatch-cause",
       pr_number: pr.prNumber, head_sha: pr.headSha, cause, failure_key: failureKey });
   }
   options.onProgress?.(progress);
@@ -29187,7 +29197,9 @@ async function runSweepPinned(
   };
   const progressWitness = (pr: OpenPrView): FixProgressWitness => ({ reviewInputDigest: pr.reviewInputDigest,
     contractRevision: pr.taskId === undefined || pr.taskId === "unfiled" || pr.taskId === `PR-${pr.prNumber}`
-      ? null : readWitnessContractRevision(pr.taskId) });
+      ? null : readWitnessContractRevision(pr.taskId),
+    // The stand-in for an unwired judge asks no one, so it needs no read.
+    ...(deps.fixProgressJudge ? judgeLiveHead(deps, pr) : {}) });
   // W1-T14872: the pending claims' heartbeats, read once per pass off the loop (an injected ledger is read as given).
   const claimHeartbeats = await sweepClaimHeartbeats(openPrs, deps, ledgerLines, now);
   if (deps.repairAdmissionSurface !== "light") await readTaskHolds(openPrs, deps, ledgerLines);
@@ -29534,6 +29546,7 @@ async function runSweepPinned(
       ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}) };
     if (!deps.dryRun) {
       opts.judge = deps.fixProgressJudge;
+      opts.readLiveHead = judgeLiveHead(deps, pr).readLiveHead;
       opts.record = row => appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", ...row });
     }
     dispatchCauseHolds.set(pr.prNumber, await fixDispatchHoldAtHeadAsync(pr, ledgerLines, existsSync,
@@ -30758,13 +30771,18 @@ async function runSweepPinned(
           history.push({ rung: "rebuild", atMs: now, atThisHead: false });
         }
         // Remedy selection already ran. The judge decides whether the proposed repair can make progress.
+        const progressInput = await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
+          currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults);
+        const moved = await progressHeadMoved(progressInput, judgeLiveHead(deps, pr).readLiveHead);
+        if (moved) {
+          record("fix.progress_deferred", { site: "rebuild", live_head_sha: moved.liveHeadSha, ...moved.notYet });
+          return hold(moved.notYet.reason);
+        }
         const progress = await judgeSloRebuild({
           blocker: slo?.blocker ?? "strikes-exhausted", owner: slo?.owner ?? "strike-ladder",
           blockerAgeMs: slo?.ageMs ?? 0, deadlineMs: slo?.deadlineMs, repairAlreadySelected: true, reasonClass: "no-op-hold",
           nowMs: now, rungHistory: history, unavailable: ["refresh"],
-        }, await buildFixProgressInputWithHostedProofs({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha,
-          currentRed: redCheckNames(pr), ledger: strikeLadderRows, operatorAnswer: pr.pendingAnswer?.constraint }, deps.readHostedProofResults),
-        deps.fixProgressJudge, record, slo?.held);
+        }, progressInput, deps.fixProgressJudge, record, slo?.held);
         if (progress.rung === "none") return hold(progress.reason);
         decision = { rung: progress.rung, reason: progress.reason };
         judged = true;
@@ -33062,7 +33080,13 @@ async function runSweepPinned(
           prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
           ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
         }) : undefined;
-        const action = deps.fixProgressJudge && cappedInput
+        const moved = cappedInput && pr.priorStrikes >= ceiling
+          ? await progressHeadMoved(cappedInput, judgeLiveHead(deps, pr).readLiveHead) : undefined;
+        if (moved) {
+          appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? `PR-${pr.prNumber}`, step: "fix.progress_deferred",
+            site: "capped-repair", pr_number: pr.prNumber, head_sha: pr.headSha, live_head_sha: moved.liveHeadSha, ...moved.notYet });
+        }
+        const action = moved ? { kind: "hold" as const, reason: moved.notYet.reason } : deps.fixProgressJudge && cappedInput
           ? await judgeCappedRepair({ bodyStrikes: pr.priorStrikes, planRepairStrikes }, ceiling, {
               planRepairCapable, judge: deps.fixProgressJudge,
               input: { ...cappedInput, remedyHistory: ledgerLines.filter(row => row.step === PLAN_REPAIR_DISPATCH_STEP && row.task_id === pr.taskId) },
