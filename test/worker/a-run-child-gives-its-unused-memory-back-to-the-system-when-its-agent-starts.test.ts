@@ -25,6 +25,7 @@ const probe: RunChildProbe = { process: () => ({ state: "alive", start: "proc:1"
 const CREDENTIAL = JSON.stringify({ claudeAiOauth: { accessToken: "a", refreshToken: "r", expiresAt: Date.now() + 86_400_000 } });
 const HEAP: AgentWaitHeap = {
   heap_used_before_bytes: 5, heap_used_after_bytes: 2, heap_total_after_bytes: 3, external_bytes: 1, rss_before_bytes: 9, rss_after_bytes: 4, max_rss_bytes: 10, collect_ms: 1,
+  forgotten_cache_bytes: 0, largest_forgotten_caches: "", cache_load_ms: 0,
 };
 
 /** One real worker start whose provider only records the order it was reached in. */

@@ -59,6 +59,9 @@ entry names the waiting task, the model and a control model the account is known
 that names only the task. While the control is missing or an account is unreadable, the answer is `unknown`, never "not
 listed". The rows are `model.successor.*` with source `wanted-models`; none carries a model name.
 
+The watch's read of the Codex catalog waits up to 60 seconds and starts a second try after 6. Its rows carry
+`codex_read_ms` and `codex_second_try`. A pass still refuses the whole comparison when Codex does not answer.
+
 **A same-price Claude release is adopted by the fleet itself.** The `model-adoption` garden
 (`src/lib/model-adoption-gardener.ts`) reconciles `.remudero/mounts.yaml` and
 `.remudero/model-trials.json` with settled evidence, one reviewed PR at a time:

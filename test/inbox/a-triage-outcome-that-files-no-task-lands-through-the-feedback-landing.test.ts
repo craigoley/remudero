@@ -500,3 +500,26 @@ test("W1-T12790 criterion 3: the async landing lands what the synchronous landin
     viaRefused.cleanup();
   }
 });
+
+test("triage leaves a closed incident to the shared landing while a daemon sweeps", async () => {
+  const feedbackId = "incident-0123456789abcdef";
+  for (const swept of [true, false]) {
+    const f = fixture({ feedbackId, privateHome: true });
+    try {
+      const pending = join(dirname(dirname(f.repoDir)), "state", "feedback-landing-pending");
+      mkdirSync(pending, { recursive: true });
+      if (swept) writeFileSync(join(pending, ".destination-swept"), new Date().toISOString());
+      const r = await f.run(() => NO_TASK_VERDICT);
+      assert.deepEqual([r.error, r.code], [undefined, 0]);
+      const steps = f.ledger().map((l) => l.step);
+      assert.equal(f.ghCalls().filter((c) => c.includes("pr create")).length, swept ? 0 : 1);
+      assert.equal(statusAt(f.homeBare, LANDING_BRANCH, feedbackId), swept ? undefined : "rejected");
+      assert.deepEqual([steps.includes("triage.closure_queued"), steps.includes("pr.opened"), steps.includes("triage.error")], [swept, !swept, false]);
+      const queued = join(pending, "plan", "feedback", `${feedbackId}.yaml`);
+      assert.equal(existsSync(queued) && /^status: rejected$/m.test(readFileSync(queued, "utf8")), swept, "the closure waits only in the queue");
+      assert.equal(git(f.repoDir, "worktree", "list", "--porcelain").split("\n").filter((l) => l.startsWith("worktree ")).length, 1);
+    } finally {
+      f.cleanup();
+    }
+  }
+});

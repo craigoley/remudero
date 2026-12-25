@@ -811,6 +811,9 @@ export interface FixDeps {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T11146: names the pull request's head now, so a judgment is never asked about a head it has left. */
   readLiveState?: SweepDeps["readLiveState"];
+  /** W1-T15751: the epoch millisecond PR age is judged at; unset ⇒ the wall clock. A spread `SweepDeps` carries its
+   *  clock function under this name, which `routeFix` does not read. */
+  now?: number | SweepDeps["now"];
 }
 
 /** Only complete ci-shard TypeScript evidence outside the PR diff can be inherited. */
@@ -2342,7 +2345,7 @@ async function routeFix(
   if (terminal) {
     return { outcome: "refused", reason: terminal };
   }
-  let { disposition, reason } = deriveDisposition(pr, policy);
+  let { disposition, reason } = deriveDisposition(pr, policy, typeof deps.now === "number" ? deps.now : undefined);
   let securityFix = disposition === "mergeable" &&
     pr.codeqlHeadAlerts?.headSha === pr.headSha && pr.codeqlHeadAlerts.alerts.length > 0 &&
     (pr.ciFailures ?? []).some(failure => failure.name === CODEQL_CHECK_NAME);
@@ -8915,7 +8918,7 @@ export async function fixCommand(
   rest: string[],
   // Injectable like approveCommand/inboxCommand, so tests grade the REST lookup. `route` (default `routeFix`) lets a
   // test reach this `buildSweepEffects` call site. `self` is the checkout's owner/repo, else from `origin`.
-  deps: { config?: Config; fetch?: GhApiFetcher; route?: ReturnType<typeof fixCommandHelpers>["routeFix"]; self?: { owner: string; repo: string }; contributorAdmission?: AdmissionObserver; taskLookup?: TaskLookupOptions; readRequiredContexts?: (owner: string, repo: string) => string[] | undefined | Promise<string[] | undefined> } = {},
+  deps: { config?: Config; fetch?: GhApiFetcher; route?: ReturnType<typeof fixCommandHelpers>["routeFix"]; self?: { owner: string; repo: string }; contributorAdmission?: AdmissionObserver; taskLookup?: TaskLookupOptions; readRequiredContexts?: (owner: string, repo: string) => string[] | undefined | Promise<string[] | undefined>; now?: number } = {},
 
   host: FixCommandHost,
 ): Promise<number> {
@@ -8939,7 +8942,7 @@ export async function fixCommand(
   const self = deps.self ?? resolveOwnerRepo();
   const repo = flagValue(rest, "--repo") ?? self.repo;
   const owner = self.owner;
-  const runId = `FIX-${Date.now()}`;
+  const runId = `FIX-${deps.now ?? Date.now()}`;
   const operatorRequested = rest.includes("--requested");
   const log = (step: string, extra: Record<string, unknown> = {}) =>
     appendLedger(ledgerPath, { run_id: runId, task_id: "FIX", step, lane: "fix", ...extra });
@@ -9088,7 +9091,7 @@ export async function fixCommand(
   const { outcome, reason } = await (deps.route ?? routeFix)(
     raw.state,
     operatorRequested ? requestedFixView(pr) : pr,
-    { ...effects, ledgerLines: () => readLedgerLines(ledgerPath), ledgerPath, log },
+    { ...effects, ledgerLines: () => readLedgerLines(ledgerPath), ledgerPath, log, now: deps.now },
     DEFAULT_SWEEP_POLICY,
   );
 

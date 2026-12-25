@@ -15,6 +15,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const KIB = 1024;
 const HEAP: AgentWaitHeap = {
   heap_used_before_bytes: 5, heap_used_after_bytes: 2, heap_total_after_bytes: 3, external_bytes: 1, rss_before_bytes: 9, rss_after_bytes: 4, max_rss_bytes: 10, collect_ms: 1,
+  forgotten_cache_bytes: 0, largest_forgotten_caches: "", cache_load_ms: 0,
 };
 const settle = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve); });
 
