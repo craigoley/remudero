@@ -187,13 +187,13 @@ test("the recycle reason names each drifted limit as expected and actual", () =>
   };
   try {
     // THE SHIPPED READER, on the incident's HostConfig: the build policy's real output (15625 MiB
-    // host - 2048 reserve - the others' recorded peaks 5120 = 8457 MiB, +4096 MiB swap, core's 2800 shares).
+    // host - 2048 reserve - the others' recorded peaks 5120 = 8457 MiB, +8192 MiB swap (W1-T18939), core's 2800 shares).
     const drift = withEnv({ RMD_RESOURCE_POLICY_CONTAINER: undefined, RMD_RESOURCE_POLICY_ROLE: undefined }, () =>
       shippedReader(root, execFile)(),
     );
     assert.deepEqual(drift, [
       { field: "Memory", expected: 8457 * MIB, actual: 0 },
-      { field: "MemorySwap", expected: 12553 * MIB, actual: 0 },
+      { field: "MemorySwap", expected: 16649 * MIB, actual: 0 },
       { field: "CpuShares", expected: 2800, actual: 0 }, // W1-T17897: core's own share
       { field: "MemoryHigh", expected: 8034 * MIB, actual: 0 }, // core's 8192 MiB floor, held at 95% of max
     ]);
@@ -202,7 +202,7 @@ test("the recycle reason names each drifted limit as expected and actual", () =>
     const d = decideDeployTrigger({ ...tick, resourcePolicyDrift: drift });
     assert.equal(d.deploy, true);
     assert.match(d.reason, new RegExp(`Memory expected=${8457 * MIB} actual=0`));
-    assert.match(d.reason, new RegExp(`MemorySwap expected=${12553 * MIB} actual=0`));
+    assert.match(d.reason, new RegExp(`MemorySwap expected=${16649 * MIB} actual=0`));
     assert.match(d.reason, /CpuShares expected=2800 actual=0/);
     assert.doesNotMatch(d.reason, /MemoryReservation/, "a field that matches is not named");
 
@@ -221,8 +221,8 @@ test("the recycle reason names each drifted limit as expected and actual", () =>
     ]);
 
     // A container already on the policy reads NO drift (Docker's -1 swap is drift, not unknown).
-    const onPolicy = { Memory: 8457 * MIB, MemorySwap: 12553 * MIB, CpuShares: 512, MemoryReservation: 0 };
-    assert.deepEqual(resourcePolicyDriftFrom("--cpu-shares=512\n--memory=8457m\n--memory-swap=12553m\n", JSON.stringify(onPolicy)), []);
+    const onPolicy = { Memory: 8457 * MIB, MemorySwap: 16649 * MIB, CpuShares: 512, MemoryReservation: 0 };
+    assert.deepEqual(resourcePolicyDriftFrom("--cpu-shares=512\n--memory=8457m\n--memory-swap=16649m\n", JSON.stringify(onPolicy)), []);
     assert.deepEqual(resourcePolicyDriftFrom("--memory=1m\n--memory-swap=2m\n", JSON.stringify({ ...UNLIMITED, Memory: MIB, MemorySwap: -1 })), [
       { field: "MemorySwap", expected: 2 * MIB, actual: -1 },
     ]);

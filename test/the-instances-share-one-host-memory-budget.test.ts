@@ -91,13 +91,14 @@ test("each instance's memory.high sits above its working set and below its share
   try {
     const hostMib = Math.floor(HOST_KB / 1024);
     const baseSwap = { build: 4096, serve: 2048 };
+    const swapOf = (container: string, role: "serve" | "build") => container === "remudero-daemon" ? 8192 : baseSwap[role]; // W1-T18939
     // Each memory.max follows the shared budget (R1, W1-T11130), on the 15.6 GiB host too. Its floors exceed
     // that host's budget, so it is overcommitted there and each container keeps its own floor.
     for (const { container, role } of INSTANCES) {
       const p = policyOf(root, env, role, container);
       const max = sharedMax(hostMib, container, role);
       assert.equal(p.max, max * MIB, `${container}: memory.max is the shared budget's share, not total - 5120 - 2048`);
-      assert.equal(p.swap, max > 0 ? (max + baseSwap[role]) * MIB : 0, `${container}: swap follows the ceiling`);
+      assert.equal(p.swap, max > 0 ? (max + swapOf(container, role)) * MIB : 0, `${container}: swap follows the ceiling`);
       assert.ok(p.high > 0, `${container}: memory.high is sized`);
       if (max > 0) assert.ok(p.high < p.max, `${container}: memory.high ${p.high / MIB} MiB below memory.max ${p.max / MIB} MiB`);
     }

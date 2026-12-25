@@ -22,6 +22,9 @@
 
 RMD_SERVE_MEMORY_RESERVE_MIB="${RMD_SERVE_MEMORY_RESERVE_MIB:-5120}" # active gen peaks 4.95 GiB (2026-10-02)
 RMD_HOST_OVERHEAD_MIB="${RMD_HOST_OVERHEAD_MIB:-2048}"               # OS, cloudflared, the small daemons
+# W1-T18939: core alone may page 8 GiB (operator ruling 2026-12-25); its 4 GiB sat full while the host had swap free.
+# RMD_CORE_SWAP_MIB overrides it, and an explicit RMD_BUILD_SWAP_MIB still gives every daemon that one value.
+RMD_CORE_SWAP_MIB="${RMD_CORE_SWAP_MIB:-${RMD_BUILD_SWAP_MIB:-8192}}"
 RMD_BUILD_SWAP_MIB="${RMD_BUILD_SWAP_MIB:-4096}"                     # a build container pages its OWN memory
 RMD_MIN_BUILD_CEILING_MIB="${RMD_MIN_BUILD_CEILING_MIB:-2048}"
 RMD_SERVE_MEMORY_LIMIT_MIB="${RMD_SERVE_MEMORY_LIMIT_MIB:-}"         # empty = the shared budget; set = operator override (0 = none)
@@ -594,9 +597,9 @@ resource_policy_serve_args() {
 # OOM-kills inside THAT container (its largest process, a test runner) — never serve.
 # $1 names the container (default the core daemon): its memory.high is its own share, not a shared one.
 resource_policy_build_args() {
-  local total ceiling container="${1:-remudero-daemon}" shares="${RMD_QUIET_CPU_SHARES}"
+  local total ceiling container="${1:-remudero-daemon}" shares="${RMD_QUIET_CPU_SHARES}" swap="${RMD_BUILD_SWAP_MIB}"
   # NOT RMD_DAEMON_CONTAINER: every quiet fleet's launch sets that to its own name, so each would read as core.
-  if [ "${container}" = "${RMD_CORE_CONTAINER_NAME:-remudero-daemon}" ]; then shares="${RMD_CORE_CPU_SHARES}"; fi
+  if [ "${container}" = "${RMD_CORE_CONTAINER_NAME:-remudero-daemon}" ]; then shares="${RMD_CORE_CPU_SHARES}" swap="${RMD_CORE_SWAP_MIB}"; fi
   resource_policy_glibc_args
   RESOURCE_POLICY_BUILD_ARGS=("--cpu-shares=${shares}" "${RP_GLIBC_ARGS[@]+"${RP_GLIBC_ARGS[@]}"}")
   # shellcheck disable=SC2034 # RP_HIGH_POLICY is read by the tuner and the drift check
@@ -604,8 +607,8 @@ resource_policy_build_args() {
   # W1-T15298: the operator override replaces the shared budget for the site daemon alone, as serve's does.
   if [ "${container}" = "${RMD_SITE_CONTAINER_NAME:-remudero-site-daemon}" ] && [[ "${RMD_SITE_MEMORY_LIMIT_MIB}" =~ ^[1-9][0-9]*$ ]]; then
     ceiling="${RMD_SITE_MEMORY_LIMIT_MIB}"
-    RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
+    RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + swap))m")
+    RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${swap} MiB swap) from operator override RMD_SITE_MEMORY_LIMIT_MIB=${ceiling}"
     resource_policy_memory_high "${container}" "${ceiling}"
     [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
@@ -638,8 +641,8 @@ resource_policy_build_args() {
     RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
     return 0
   fi
-  RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + RMD_BUILD_SWAP_MIB))m")
-  RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${RMD_BUILD_SWAP_MIB} MiB swap), ${RP_MAX_NOTE}"
+  RESOURCE_POLICY_BUILD_ARGS+=("--memory=${ceiling}m" "--memory-swap=$((ceiling + swap))m")
+  RESOURCE_POLICY_NOTE="build: cpu-shares ${shares}; memory ceiling ${ceiling} MiB (+${swap} MiB swap), ${RP_MAX_NOTE}"
   resource_policy_memory_high "${container}" "${ceiling}"
   [ -n "${RP_HIGH}" ] && RESOURCE_POLICY_BUILD_ARGS+=("$(resource_policy_memory_high_arg "${RP_HIGH}")")
   RESOURCE_POLICY_NOTE="${RESOURCE_POLICY_NOTE}; ${container} ${RP_HIGH_NOTE}"
