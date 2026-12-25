@@ -229,7 +229,7 @@ export function resolveReservedIds(remote, cwd, opts = {}) {
     ids.add(m[1]);
     if (!opts.readHoldersFor?.has(m[1])) continue;
     // W1-T6025: `holders` keeps the rightful holder's old shape; `records` adds its fields and any takeover.
-    const record = adjudicateReservationHolder(readReservationHolderRecord(remote, cwd, ref));
+    const record = adjudicateReservationHolder(readReservationHolderRecord(remote, cwd, ref, git, FETCH_PAUSES_MS));
     holders.set(m[1], record.holder);
     records.set(m[1], record);
   }
@@ -240,9 +240,17 @@ export function readReservationHolder(remote, cwd, ref, runGit = git) {
   return readReservationHolderRecord(remote, cwd, ref, runGit).holder;
 }
 
+const FETCH_PAUSES_MS = [1000, 3000];
+
 // Read one bounded, head-first chain; an unweighable chain keeps the head.
-export function readReservationHolderRecord(remote, cwd, ref, runGit = git) {
-  const fetched = runGit(["fetch", remote, ref], { cwd });
+// W1-T18889: a ref the remote has just listed can miss from the next fetch, so the fetch is tried again after each pause.
+export function readReservationHolderRecord(remote, cwd, ref, runGit = git, pauseMs = []) {
+  let fetched = runGit(["fetch", remote, ref], { cwd });
+  for (const ms of pauseMs) {
+    if (!fetched.error && fetched.status === 0) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    fetched = runGit(["fetch", remote, ref], { cwd });
+  }
   if (fetched.error || fetched.status !== 0) return { holder: { status: "unreadable", reason: `could not fetch ${ref}` } };
   const body = runGit(["log", "--first-parent", "-n", "16", "--format=%B%x00", "FETCH_HEAD"], { cwd });
   if (body.error || body.status !== 0) return { holder: { status: "unreadable", reason: `could not read ${ref}` } };
