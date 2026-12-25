@@ -123,6 +123,21 @@ export function takePlanReconcileBatch<T extends { readonly taskId: string }>(
   return batch;
 }
 
+/** Every batch a run may land, each cut by {@link takePlanReconcileBatch}. No file is in two batches, because their pull
+ *  requests are open together: a record whose file an earlier batch took waits for the next run. */
+export function planReconcileBatches<T extends { readonly taskId: string }>(
+  items: readonly T[], fileOf: (item: T) => string, limits: { readonly files: number; readonly bodyChars: number },
+): T[][] {
+  const batches: T[][] = [];
+  for (let rest = [...items]; rest.length > 0;) {
+    const batch = takePlanReconcileBatch(rest, fileOf, limits);
+    batches.push(batch);
+    const taken = new Set(batch.map(fileOf));
+    rest = rest.filter((item) => !taken.has(fileOf(item)));
+  }
+  return batches;
+}
+
 /** A git runner bound to one checkout: resolves with stdout, rejects on a nonzero exit. */
 export type PlanReconcileSourceGit = (args: readonly string[]) => Promise<string>;
 

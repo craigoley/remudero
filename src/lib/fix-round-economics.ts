@@ -315,6 +315,9 @@ function meanMergedRounds(prs: Iterable<PrRoundHistory>): number | undefined {
   return merged.length > 0 ? merged.reduce((sum, pr) => sum + pr.reds.length, 0) / merged.length : undefined;
 }
 
+/** Exactly `owner/name` in GitHub's alphabet; a dot-only segment is a relative path. */
+const OWNER_NAME = /^(?!\.+\/)[\w.-]+\/(?!\.+$)[\w.-]+$/;
+
 /** The medians of worker time per fix round, per review, and per build run, and the share of build runs that merged. */
 export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: number; buildMs?: number; buildMergeRate?: number } {
   const fix: number[] = [], review: number[] = [];
@@ -326,7 +329,9 @@ export function laneCosts(rows: readonly Row[]): { roundMs?: number; reviewMs?: 
     const ms = num(row.worker_duration_ms);
     const runId = text(row.run_id);
     const taskId = text(row.task_id);
-    const repo = (prUrlKey(row.pr_url)?.split("#", 1)[0] ?? text(row.repo))?.toLowerCase();
+    const named = prUrlKey(row.pr_url)?.split("#", 1)[0] ?? text(row.repo);
+    // A bare name stays a name to join on; a folder path or URL names no repository.
+    const repo = named?.includes("/") && !OWNER_NAME.test(named) ? undefined : named?.toLowerCase();
     if (repo?.includes("/")) {
       const slug = repo.split("/").at(-1)!;
       const owners = ownersBySlug.get(slug) ?? ownersBySlug.set(slug, new Set()).get(slug)!;
