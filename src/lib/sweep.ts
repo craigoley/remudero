@@ -24030,7 +24030,11 @@ export function fixSeedRead(
     // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
     earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
       line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
-    if (earlyStandDown === undefined) return undefined;
+    // W1-T15837: a child that died without writing any row is confirmed gone only by a LATER complete adoption census
+    // that adopted no child naming this task; a missing row alone proves nothing, and an adopted or uncertain census keeps it live.
+    if (earlyStandDown === undefined &&
+        (seed.runId === undefined || !continuationEndedAtTaskBoot(lines, seedAt, seed.runId, taskId, runId)) &&
+        fixSeedSettlementAt(lines, pr, seed) <= seedAt) return undefined;
   }
   // W1-T11169: a written settlement for this (PR, head, seed) is read back until a later dispatch starts a new seed.
   const settledAt = fixSeedSettlementAt(lines, pr, seed);
