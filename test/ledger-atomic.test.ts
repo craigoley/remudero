@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { appendLedger } from "#src/lib/ledger.js";
+import { realWriteAtomicIo } from "#src/lib/fs-race-safe.js";
+import {
+  LEDGER_APPEND_LOCK_MAX_WAIT_MS, appendLedger, ledgerAppendLockPath, rotateLedger, snapshotState,
+} from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 
 // ── W1-T206: the ledger is the provenance spine AND the dispatch breaker's backing store —
@@ -141,6 +144,207 @@ test("appendLedger: a record too large for one write(2) syscall is still readabl
     const big = parsed.find((l) => l.worker_index === 999);
     assert.ok(big, "the large record's line is present, intact, and was found among the others");
     assert.equal((big!.filler as string).length, bigPayloadSize, "the large record parsed as ONE line with its full payload, never truncated");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ── W1-T15596: every writer in ledger.ts shares one append lock with the rotator. ──
+
+const CEILING = 4096;
+
+/** A real second OS process: waits for `go`, says it is `calling`, makes one append, says it is `done`. */
+const WRITER = `
+import { existsSync, writeFileSync } from "node:fs";
+const [mod, path, writer, mark] = process.argv.slice(1);
+const ledger = await import(mod);
+const row = { step: "review.posted", run_id: writer, task_id: "W1-T15596" };
+writeFileSync(mark + ".ready", "");
+while (!existsSync(mark + ".go")) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+writeFileSync(mark + ".calling", "");
+if (writer === "appendProducerLedger") ledger.appendProducerLedger(path, "daemon", { step: row.step, run_id: writer }, { ceilingBytes: 1e12 });
+else ledger[writer](path, row, { ceilingBytes: 1e12 });
+writeFileSync(mark + ".done", "");
+`;
+
+function writeOversized(ledgerPath: string): void {
+  const row = JSON.stringify({ step: "ci.polling", run_id: "noise", task_id: "W1-NOISE", detail: "x".repeat(64) });
+  writeFileSync(ledgerPath, `${row}\n`.repeat(Math.ceil((CEILING * 2) / row.length)));
+}
+
+function waitFor(paths: string[]): void {
+  const deadline = process.hrtime.bigint() + 60_000_000_000n;
+  while (!paths.every((path) => existsSync(path))) {
+    assert.ok(process.hrtime.bigint() < deadline, `timed out waiting for ${paths.join(", ")}`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+  }
+}
+
+/** Rotate while one child per `writers` entry appends inside the window between tail capture and rename. */
+async function appendDuringRotation(writers: string[]): Promise<void> {
+  const dir = tmpLedgerDir();
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    writeOversized(ledgerPath);
+    const marks = writers.map((writer) => join(dir, writer));
+    const { NODE_V8_COVERAGE: _c, NODE_OPTIONS: _o, NODE_TEST_CONTEXT: _t, ...env } = process.env;
+    const children = writers.map((writer, i) => {
+      const moduleUrl = new URL("../src/lib/ledger.ts", import.meta.url).href;
+      const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", WRITER, moduleUrl, ledgerPath, writer, marks[i]!], { cwd: REPO_ROOT, env, stdio: ["ignore", "ignore", "pipe"] });
+      let stderr = "";
+      child.stderr.on("data", (d) => (stderr += d));
+      const exited = new Promise<void>((resolve, reject) => {
+        child.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`${writer} exited ${code}: ${stderr}`))));
+      });
+      return { child, exited };
+    });
+    try {
+      waitFor(marks.map((mark) => `${mark}.ready`));
+      const inWindow: { writer: string; done: boolean; onOldFile: boolean }[] = [];
+      const result = rotateLedger(ledgerPath, {
+        ceilingBytes: CEILING,
+        smoothingWindowMs: 0,
+        beforeRename: () => {
+          for (const mark of marks) writeFileSync(`${mark}.go`, "");
+          waitFor(marks.map((mark) => `${mark}.calling`));
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 500); // ample for an unblocked append
+          const old = readFileSync(ledgerPath, "utf8");
+          writers.forEach((writer, i) => inWindow.push({ writer, done: existsSync(`${marks[i]}.done`), onOldFile: old.includes(`"run_id":"${writer}"`) }));
+        },
+      });
+      assert.equal(result.rotated, true);
+      assert.deepEqual(inWindow, writers.map((writer) => ({ writer, done: false, onOldFile: false })), "each writer waits while the rotation replaces the file");
+      await Promise.all(children.map((c) => c.exited));
+      const live = readFileSync(ledgerPath, "utf8");
+      for (const writer of writers) assert.equal(live.split(`"run_id":"${writer}"`).length - 1, 1, `${writer}'s row is in the new live file once`);
+      assert.equal(existsSync(ledgerAppendLockPath(ledgerPath)), false, "the append lock is released");
+    } finally {
+      for (const { child } of children) child.kill("SIGKILL");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test("rotateLedger: an append arriving after tail capture is preserved across atomic replacement", async () => {
+  await appendDuringRotation(["appendLedger"]);
+});
+
+test("appendLedger: live-ledger writers wait for rotation to finish before appending", async () => {
+  await appendDuringRotation(["appendLedger", "appendLedgerWhole", "appendProducerLedger"]);
+});
+
+test("appendLedger: append-triggered rotation releases the append lock before rotating", (t) => {
+  const dir = tmpLedgerDir();
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    writeOversized(ledgerPath);
+    const lockPath = ledgerAppendLockPath(ledgerPath);
+    let appendHolder: string | undefined;
+    let rotationHolder: string | undefined;
+    const rename = realWriteAtomicIo.renameSync;
+    t.mock.method(realWriteAtomicIo, "renameSync", (from: string, to: string) => {
+      if (to === ledgerPath) rotationHolder = readFileSync(lockPath, "utf8");
+      rename(from, to);
+    });
+
+    appendLedger(ledgerPath, { step: "run.start", run_id: "trigger", task_id: "W1-T15596" }, {
+      ceilingBytes: CEILING,
+      writeSync: (_fd, buffer, _offset, length) => {
+        appendHolder = readFileSync(lockPath, "utf8");
+        writeFileSync(ledgerPath, buffer, { flag: "a" });
+        return length;
+      },
+    });
+
+    assert.ok(appendHolder, "the row is written under the append lock");
+    assert.ok(rotationHolder, "the append triggered a rotation, which replaces the file under the append lock");
+    assert.notEqual(rotationHolder, appendHolder, "the rotation took the lock afresh: the append had released its own");
+    assert.equal(existsSync(lockPath), false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Append against a pre-written lock. Each poll the writer sleeps advances the clock by `stepMs`. */
+function appendAgainstLock(t: import("node:test").TestContext, holder: string, stepMs: number, ageMs = 0) {
+  const dir = tmpLedgerDir();
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    const lockPath = ledgerAppendLockPath(ledgerPath);
+    writeFileSync(lockPath, holder);
+    const then = new Date(Date.now() - ageMs);
+    utimesSync(lockPath, then, then);
+    let now = Date.now();
+    let polls = 0;
+    t.mock.method(Date, "now", () => now);
+    t.mock.method(Atomics, "wait", () => {
+      polls++;
+      now += stepMs;
+      return "timed-out";
+    });
+    const logged: string[] = [];
+    t.mock.method(console, "error", (message: unknown) => void logged.push(String(message)));
+    appendLedger(ledgerPath, { step: "run.start", run_id: "waiter", task_id: "W1-T15596" });
+    assert.match(readFileSync(ledgerPath, "utf8"), /"run_id":"waiter"/, "the row is never skipped");
+    return { polls, logged: logged.join("\n"), lockLeft: existsSync(lockPath) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const holderJson = (host: string, pid = process.pid) => JSON.stringify({ pid, host, startedAt: new Date().toISOString() });
+
+test("appendLedger: a live append-lock holder that outlasts the bound is logged, left in place, and the row still lands", (t) => {
+  const got = appendAgainstLock(t, holderJson(hostname()), LEDGER_APPEND_LOCK_MAX_WAIT_MS);
+  assert.equal(got.polls, 1, "it waited before giving up");
+  assert.match(got.logged, /still held after 60000ms/);
+  assert.equal(got.lockLeft, true, "the live holder's lock is not removed");
+});
+
+test("appendLedger: a foreign host's append lock is waited on, then reclaimed once it is older than the bound", (t) => {
+  const got = appendAgainstLock(t, holderJson("another-host"), LEDGER_APPEND_LOCK_MAX_WAIT_MS + 1);
+  assert.equal(got.polls, 1);
+  assert.doesNotMatch(got.logged, /still held/);
+  assert.equal(got.lockLeft, false);
+});
+
+test("appendLedger: a dead holder's append lock is reclaimed without waiting", (t) => {
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+  const got = appendAgainstLock(t, holderJson(hostname(), dead), 0);
+  assert.equal(got.polls, 0);
+  assert.equal(got.lockLeft, false);
+});
+
+test("appendLedger: an empty append lock is waited on while fresh and reclaimed once old", (t) => {
+  const fresh = appendAgainstLock(t, "", 10_000);
+  assert.equal(fresh.polls, 1, "a writer between create and write is not robbed");
+  assert.equal(fresh.lockLeft, false);
+  t.mock.restoreAll();
+  const old = appendAgainstLock(t, "", 0, 60_000);
+  assert.equal(old.polls, 0);
+  assert.equal(old.lockLeft, false);
+});
+
+test("appendLedger: a lock that cannot be created for a reason other than a holder throws, and nothing is written", () => {
+  const dir = tmpLedgerDir();
+  try {
+    const ledgerPath = join(dir, `${"l".repeat(240)}.ndjson`); // the ledger name fits NAME_MAX, the lock name does not
+    assert.throws(() => appendLedger(ledgerPath, { step: "run.start", run_id: "r", task_id: "W1-T15596" }), { code: "ENAMETOOLONG" });
+    assert.deepEqual(readdirSync(dir), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("snapshotState: the transient append lock is not copied into a state backup", () => {
+  const dir = tmpLedgerDir();
+  try {
+    const stateDir = join(dir, "state");
+    const ledgerPath = join(stateDir, "ledger.ndjson");
+    appendLedger(ledgerPath, { step: "run.start", run_id: "r", task_id: "W1-T15596" });
+    writeFileSync(ledgerAppendLockPath(ledgerPath), holderJson(hostname()));
+    assert.deepEqual(snapshotState(stateDir, join(dir, "backups")).entries, ["ledger.ndjson"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

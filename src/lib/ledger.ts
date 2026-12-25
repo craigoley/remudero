@@ -222,8 +222,8 @@ function futureStampRow(record: Record<string, unknown>, mtimeMs: number): Recor
 }
 
 /** Append with one checked writeSync: never split a record around another appender's write.
- * O_APPEND provides concurrency safety, not a lock; short writes are loud and never retried
- * (W1-T206; test/ledger-atomic.test.ts; docs/forensics/ledger.md#appendledger).
+ * O_APPEND keeps appenders whole; the append lock keeps them off a rotation's replacement (W1-T15596).
+ * Short writes are loud and never retried (W1-T206; docs/forensics/ledger.md#appendledger).
  * Stamp host last using identity, injectable for test/ledger-host-identity.test.ts (W1-T972).
  * Stamp actor via opts.actor or deriveLedgerActor (W1-T2697 design i), plus the writer's actor_pid
  * for hand-run-census.ts (design ii). Do not use pid: fix.spawn_reclaimed already uses that key
@@ -405,12 +405,14 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
   };
   const buf = Buffer.from(JSON.stringify(record) + "\n", "utf8");
   const rows = [buf];
-  let behind: Buffer[];
   let whole = false;
   // The row's own write, through the seam when a test supplies one; named as the import so the call reads as on main.
   const writeSync = opts.writeSync ?? fsWriteSync;
-  const fd = openLedgerForAppend(path, opts.expectedLiveVersion);
+  // W1-T15596: waits out a rotation. Released before this append's own rotation below.
+  const releaseAppend = acquireLedgerAppendLock(path);
+  let fd: number | undefined;
   try {
+    fd = openLedgerForAppend(path, opts.expectedLiveVersion);
     const checkedSize = opts.expectedLiveVersion === undefined ? undefined : verifyLedgerBeforeAppend(fd, opts.expectedLiveVersion);
     // W1-T15438 C2: a short write by an earlier append leaves the live tail unterminated, and a row appended after it
     // joins that tail into one line the readers drop as torn. This row's own write opens with the missing newline, so
@@ -435,11 +437,12 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
       rows.push(Buffer.from(JSON.stringify(flag) + "\n", "utf8"));
       writeSync(fd, rows[1]!, 0, rows[1]!.length);
     }
-    behind = rowsBehindRotationSeal(fd, rows);
+    const behind = rowsBehindRotationSeal(fd, rows);
+    if (behind.length > 0) reappendBehindSeal(path, behind);
   } finally {
-    closeSync(fd);
+    if (fd !== undefined) closeSync(fd);
+    releaseAppend();
   }
-  if (behind.length > 0) reappendBehindSeal(path, behind);
   // W1-T209: check growth here via stat/sidecar; read and rewrite only above the effective ceiling.
   // W1-T13236: a backstop-only process (serve) rotates only past the backstop; below it the daemon rotates.
   const due = rotationRole === "backstop-only"
@@ -2016,6 +2019,65 @@ export function tryAcquireRotationLock(lockPath: string, runId?: string): (() =>
   };
 }
 
+/** W1-T15596: how long a writer waits for the append lock, and how old a foreign host's holder may grow. */
+export const LEDGER_APPEND_LOCK_MAX_WAIT_MS = 60_000;
+/** A lock file is empty only between its create and its write; an older empty one was left by a dead writer. */
+const APPEND_LOCK_EMPTY_GRACE_MS = 5_000;
+const APPEND_LOCK_MAX_POLL_MS = 20;
+
+/** W1-T15596: the lock every live-ledger writer in this module and the rotator share. Dot-prefixed, so the
+ *  union reader's `ledger.*` sweep never lists it. */
+export function ledgerAppendLockPath(ledgerPath: string): string {
+  return join(dirname(ledgerPath), `.${basename(ledgerPath)}.append.lock`);
+}
+
+/** Locks this thread holds. Its own nested append (inside a rotation) passes: the drain carries that row. */
+const heldAppendLocks = new Set<string>();
+
+/**
+ * W1-T15596: take `ledgerPath`'s append lock, WAITING for a live holder, and return its release. A dead
+ * holder is reclaimed at once, a foreign host's by age. A holder that outlasts the bound is logged and the
+ * caller proceeds unlocked: a row is never skipped, and the rotation's seal and drain still cover it.
+ */
+function acquireLedgerAppendLock(ledgerPath: string): () => void {
+  const lockPath = resolve(ledgerAppendLockPath(ledgerPath));
+  if (heldAppendLocks.has(lockPath)) return () => {};
+  const deadline = systemClock.now() + LEDGER_APPEND_LOCK_MAX_WAIT_MS;
+  for (let pollMs = 1; ; pollMs = Math.min(pollMs * 2, APPEND_LOCK_MAX_POLL_MS)) {
+    const raw = JSON.stringify({ pid: process.pid, host: hostname(), startedAt: systemClock.iso(), owner: randomUUID() });
+    try {
+      writeFileSync(lockPath, raw, { flag: "wx" });
+      heldAppendLocks.add(lockPath);
+      return () => {
+        heldAppendLocks.delete(lockPath);
+        reclaimStaleLock(lockPath, { parseHolder: (bytes) => bytes, isStale: (bytes) => bytes === raw, onReclaim: () => {} });
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    const result = reclaimStaleLock<DrainLockInfo | "unwritten">(lockPath, {
+      parseHolder: (bytes) => (bytes === "" ? "unwritten" : parseDrainLockInfo(bytes)),
+      isStale: (held) => isAppendLockHolderStale(lockPath, held),
+    });
+    if (result.outcome !== "live") continue;
+    if (systemClock.now() >= deadline) {
+      console.error(`ledger: ${lockPath} still held after ${LEDGER_APPEND_LOCK_MAX_WAIT_MS}ms; writing without it`);
+      return () => {};
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, pollMs);
+  }
+}
+
+function isAppendLockHolderStale(lockPath: string, held: DrainLockInfo | "unwritten"): boolean {
+  if (held === "unwritten") {
+    const written = statSync(lockPath, { throwIfNoEntry: false });
+    return written !== undefined && systemClock.now() - written.mtimeMs > APPEND_LOCK_EMPTY_GRACE_MS;
+  }
+  if (sameHost(held.host, hostname())) return isRotationLockHolderStale(held);
+  const ageMs = systemClock.now() - Date.parse(held.startedAt);
+  return !(ageMs <= LEDGER_APPEND_LOCK_MAX_WAIT_MS);
+}
+
 function datedArchivePath(path: string, now: Date): string {
   const base = basename(path).replace(/\.ndjson$/, "");
   const stamp = now.toISOString().replace(/[:.]/g, "-");
@@ -2176,18 +2238,21 @@ export interface LedgerRotationResult {
  * the breaker, not the file size. Only the snapshot is gzipped (W1-T2482), and this is a no-op when
  * the ledger is absent or under `ceilingBytes`.
  *
+ * Appenders (W1-T15596): the append lock is held from the snapshot through the drain, so a writer in
+ * ledger.ts waits and then writes to the new file.
+ *
  * Two rotators (R-1, 2026-09-05). Four invariants, all falsified by
  * test/ledger-rotation-is-locked.test.ts:
  *   1. {@link tryAcquireRotationLock} serialises rotation across processes, taken after the cheap
  *      ceiling check and before the snapshot.
- *   2. A rotator meeting a live holder returns `{ rotated: false }` at once, because append is the
- *      priority and the holder's catch-up read folds that append in.
+ *   2. A rotator meeting a live holder returns `{ rotated: false }` at once: the holder is already
+ *      shrinking the file.
  *   3. The ceiling is re-checked once the lock is held, or a rotator queued behind a completed
  *      rotation re-archives the freshly shrunk file.
  *   4. The rename is withdrawn when a `dev`+`ino` compare shows the live path is no longer the
  *      snapshotted inode, leaving the archive already written on disk.
  *
- * Concurrent appenders (W1-T5514): rows landing after the catch-up read hit the old inode. An fd held
+ * Writers that take no lock (W1-T5514): their rows landing after the catch-up read hit the old inode. An fd held
  * across the rename seals it and drains every row before the seal into the new live file; an appender
  * that finds its row AFTER the seal on an unlinked inode re-appends it. No row is lost or doubled.
  * Why: without the lock the second rotator's catch-up saw the first's smaller live file, took an
@@ -2364,7 +2429,10 @@ export function rotateLedger(
 
   const release = tryAcquireRotationLock(ledgerRotationLockPath(path));
   if (release === null) return { rotated: false }; // a live rotator holds it — its catch-up covers us
+  let releaseAppend: (() => void) | undefined;
   try {
+    // W1-T15596: lock order is rotation, then append, held from the snapshot through the drain.
+    releaseAppend = acquireLedgerAppendLock(path);
     // Re-check under the lock: if the holder we queued behind just rotated, the file is
     // already small and there is nothing left to do (see the doc above).
     if (!ledgerExceedsRotationCeiling(path, ceilingBytes, fsDeps)) return { rotated: false };
@@ -2396,6 +2464,7 @@ export function rotateLedger(
     }
     return result;
   } finally {
+    releaseAppend?.();
     release();
   }
 }
@@ -2940,7 +3009,7 @@ function listStateFiles(root: string, excluded: ReadonlySet<string> = new Set(),
       ancestors.add(identity);
       for (const d of readdirSync(absDir, { withFileTypes: true })) {
         const rel = relDir ? join(relDir, d.name) : d.name;
-        if (excluded.has(rel)) continue;
+        if (excluded.has(rel) || rel === ledgerAppendLockPath(STATE_BACKUP_LEDGER_RELPATH)) continue;
         if (evidenceOnly && engineTreePath(relDir) === relDir && !isEngineEvidenceName(d.name)) continue;
         if (d.isSymbolicLink() && isEngineDependencyLinkPath(rel)) {
           out.push(rel);
