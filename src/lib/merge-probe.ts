@@ -469,6 +469,16 @@ function materializedTypecheck(
   return { materialise, typecheck };
 }
 
+/** W1-T13421: the trees {@link typecheckPartialRepair} passed, by worktree, so the push that follows does not compile the
+ *  same tree again. A commit or tree id names its content, so an entry never goes stale. */
+const passedTrees = new Set<string>();
+const PASSED_TREES_MAX = 256;
+const passedTreeKey = (wt: string, treeish: string): string => `${wt}#${treeish}`;
+function rememberPassedTree(wt: string, treeish: string): void {
+  passedTrees.add(passedTreeKey(wt, treeish));
+  if (passedTrees.size > PASSED_TREES_MAX) passedTrees.delete(passedTrees.values().next().value as string);
+}
+
 export type PartialRepairTypecheck =
   | { outcome: "passes" }
   | { outcome: "fails"; text: string }
@@ -493,7 +503,10 @@ export async function typecheckPartialRepair(
     const result = await typecheck(dir, join(dir, "node_modules"));
     if (result.timedOut) return { outcome: "skipped", reason: "typecheck timed out" };
     if (result.status === null) return { outcome: "skipped", reason: `typecheck could not run: ${result.output.slice(-200)}` };
-    if (result.status === 0) return { outcome: "passes" };
+    if (result.status === 0) {
+      rememberPassedTree(wt, tree);
+      return { outcome: "passes" };
+    }
     const comparisonTrees = [...new Set([candidateTree, scopedWorkerTree].filter((value): value is string => value !== undefined))];
     const comparisonReasons: string[] = [];
     for (const [index, comparisonTree] of comparisonTrees.entries()) {
@@ -558,6 +571,9 @@ export async function mergedHeadTypechecks(wt: string, ports: MergedTypecheckPor
     if (containsMain && fixRound === undefined) return { outcome: "skipped", reason: "head contains main" };
     const probe = containsMain ? undefined : await probeMerge({ headSha, mainSha, git });
     if (probe !== undefined && probe.verdict !== "clean") return { outcome: "skipped", reason: `merge ${probe.verdict}` };
+    // The round's own preflight compiles most candidates: this check is for the head it could not judge or never saw.
+    if (containsMain && (passedTrees.has(passedTreeKey(wt, headSha)) ||
+      passedTrees.has(passedTreeKey(wt, (await git(["rev-parse", `${headSha}^{tree}`])).stdout.trim())))) return { outcome: "passes", mainSha };
     const inputs = typecheckInputs(wt);
     if ("reason" in inputs) return { outcome: "skipped", reason: inputs.reason };
     const root = mkdtempSync(join(tmpdir(), "rmd-merged-typecheck-"));

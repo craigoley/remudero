@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { defaultMergeProbeGit, fixPushTypecheckVerdict, mergedHeadTypechecks, type MergedTypecheckPorts, type MergeProbeGit, type TypecheckRun } from "#src/lib/merge-probe.js";
+import { defaultMergeProbeGit, fixPushTypecheckVerdict, mergedHeadTypechecks, typecheckPartialRepair, type MergedTypecheckPorts, type MergeProbeGit, type TypecheckRun } from "#src/lib/merge-probe.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { gitRepo, originWithClone } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -96,6 +96,28 @@ test("W1-T13421 criterion 1: only a fix push compiles a head that contains main;
   const result = await mergedHeadTypechecks(fx.dir, { typecheck: fix.typecheck, fixRound: { startSha: start } });
   assert.deepEqual(result, { outcome: "head_fails", mainSha: fx.git("rev-parse", "origin/main"), text: "round.ts(1,1): error TS2322: broken\n", origin: { round: true, startSha: start } });
   assert.deepEqual(fix.trees, ["head", "start"], "the start is compiled only once the head has failed");
+});
+
+test("W1-T13421: a head the round's preflight already passed is not compiled again, and any other head is", async (t) => {
+  const fx = lane(t);
+  let start = fx.commit("round.ts", GOOD);
+  fx.publish();
+  for (const treeish of ["HEAD", "HEAD^{tree}"]) { // a scope repair hands the preflight a tree, every other round a commit
+    const head = fx.commit("round.ts", `${GOOD}// ${treeish}\n`);
+    const checked = fx.git("rev-parse", treeish);
+    assert.deepEqual(await typecheckPartialRepair(fx.dir, checked, { typecheck: compiler().typecheck }), { outcome: "passes" });
+    const again = compiler();
+    assert.deepEqual(await push(fx, start, { typecheck: again.typecheck }), { rows: [] });
+    assert.deepEqual(again.trees, [], treeish);
+    assert.equal(fx.remote(), head);
+    start = head;
+  }
+  const broken = fx.commit("round.ts", BAD);
+  assert.equal((await typecheckPartialRepair(fx.dir, broken, { typecheck: compiler().typecheck })).outcome, "fails");
+  const judged = compiler();
+  const { refused } = await push(fx, start, { typecheck: judged.typecheck });
+  assert.deepEqual(refused?.refusal?.censuses, ["head-typecheck"]);
+  assert.deepEqual(judged.trees, ["head", "start"], "a failed preflight is never taken for a pass");
 });
 
 test("W1-T13421 criterion 1: an operator-session round is judged against the pull request's head when it holds no lease", async (t) => {
