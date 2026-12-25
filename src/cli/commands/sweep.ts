@@ -1121,9 +1121,13 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
  */
 export async function readPassBehindMain(
   owner: string, repo: string, prs: readonly OpenPrView[], effects: { readMainTip?: () => string | undefined | Promise<string | undefined> },
-  nowMs: number, baseChangedFilesOut: Map<number, BaseChangedFiles>, fetch?: GhApiFetcher,
+  nowMs: number, baseChangedFilesOut: Map<number, BaseChangedFiles>,
+  log: (step: string, extra?: Record<string, unknown>) => void, fetch?: GhApiFetcher,
 ): Promise<Map<number, number>> {
-  const mainSha = await Promise.resolve(effects.readMainTip?.()).catch(() => undefined);
+  const mainSha = await Promise.resolve(effects.readMainTip?.()).catch((error: unknown) => {
+    log("sweep.behind_main.main_tip_unreadable", { error: String(error) });
+    return undefined;
+  });
   return buildBehindMainByPrAsync(owner, repo, prs, fetch, nowMs, baseChangedFilesOut, mainSha);
 }
 
@@ -1446,7 +1450,7 @@ export function buildSweepHook(
       const updatedForWorkflow = await prelude.time("updated_for_workflow", () => updatedForWorkflowFromLedger(ledgerPath));
       const freshBaseChangedFiles = new Map<number, BaseChangedFiles>();
       const behindMainByPr = await prelude.time("behind_main", () => tickRead?.behindMainByPr
-        ?? readPassBehindMain(owner, repo, prsForFixRung, effects, nextDistanceProbe(), freshBaseChangedFiles));
+        ?? readPassBehindMain(owner, repo, prsForFixRung, effects, nextDistanceProbe(), freshBaseChangedFiles, log));
       const baseChangedFilesByPr = tickRead?.baseChangedFilesByPr ?? freshBaseChangedFiles;
       // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
       await prelude.time("base_delta_local", () =>

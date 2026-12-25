@@ -188,15 +188,19 @@ test("unit test: the sweep pass hands its own main-tip sha to the behind-main re
   let tipReads = 0;
   const fetch = (argv: string[]): unknown => { calls.push(argv[1]!); return { ahead_by: 2 }; };
   const files = new Map<number, BaseChangedFiles>();
-  const behind = await readPassBehindMain("o", "r", [pr(5021)], { readMainTip: async () => { tipReads += 1; return TIP; } }, NOW, files, fetch);
+  const behind = await readPassBehindMain("o", "r", [pr(5021)], { readMainTip: async () => { tipReads += 1; return TIP; } }, NOW, files, () => {}, fetch);
   assert.equal(tipReads, 1, "the pass's own tip read is the only one");
   assert.deepEqual(calls, [`repos/o/r/compare/head5021...${TIP}`]);
   assert.equal(behind.get(5021), 2);
   // an unreadable tip keeps the main ref rather than failing the read
   const fallback: string[] = [];
+  const logged: Array<[string, Record<string, unknown> | undefined]> = [];
   await readPassBehindMain("o", "r", [pr(5022)], { readMainTip: async () => { throw new Error("boom"); } }, NOW, files,
+    (step, extra) => logged.push([step, extra]),
     (argv: string[]) => { fallback.push(argv[1]!); return { ahead_by: 0 }; });
   assert.deepEqual(fallback, ["repos/o/r/compare/head5022...main"]);
+  assert.equal(logged[0]?.[0], "sweep.behind_main.main_tip_unreadable");
+  assert.match(String(logged[0]?.[1]?.error), /boom/);
 });
 
 test("unit test: a behind-main read given no main-tip sha still compares against main", async () => {
