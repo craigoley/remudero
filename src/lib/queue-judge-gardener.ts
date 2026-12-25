@@ -243,8 +243,65 @@ export function openEscalations(rows: readonly Row[]): Row[] {
   return rows.filter((r) => r.step === "escalation.issue_opened" && typeof r.issue_url === "string" && !settled.has(r.issue_url));
 }
 
+/** W1-T18775: one pass's evidence rows, looked up by task or pull request. The catalog holds over a thousand queued tasks, and
+ *  a pack that scans every row for itself made a pass take 49 minutes on 2026-12-24. */
+export interface EvidenceIndex {
+  /** The newest `sweep.disposed` row of each open pull request, newest first. */
+  openPrRows: ReadonlyMap<number, Row>;
+  /** `run.start` rows by task, in row order. */
+  starts: ReadonlyMap<string, readonly Row[]>;
+  /** `verdict` and `verdict.merged` rows by task, newest first. */
+  verdicts: ReadonlyMap<string, readonly Row[]>;
+  /** `escalation.issue_opened` rows by task, in row order. */
+  escalations: ReadonlyMap<string, readonly Row[]>;
+  /** `sweep.disposed` rows with a stuck disposition by task, in row order. */
+  stuck: ReadonlyMap<string, readonly Row[]>;
+  /** The newest `dispatch.cost_of_delay.ready` row. */
+  costOfDelay: Row | undefined;
+}
+
+export function evidenceIndex(rows: readonly Row[], openPrs: ReadonlySet<number>): EvidenceIndex {
+  const starts = new Map<string, Row[]>(), verdicts = new Map<string, Row[]>(), escalations = new Map<string, Row[]>(), stuck = new Map<string, Row[]>();
+  const newestByPr = new Map<number, Row>();
+  let costOfDelay: Row | undefined;
+  const newer = (r: Row, than: Row | undefined): boolean => than === undefined || tsMs(r) > tsMs(than);
+  const file = (into: Map<string, Row[]>, r: Row): void => {
+    if (typeof r.task_id !== "string") return;
+    const held = into.get(r.task_id);
+    if (held === undefined) into.set(r.task_id, [r]);
+    else held.push(r);
+  };
+  for (const r of rows) {
+    if (r.step === "run.start") file(starts, r);
+    else if (r.step === "verdict" || r.step === "verdict.merged") file(verdicts, r);
+    else if (r.step === "escalation.issue_opened") file(escalations, r);
+    else if (r.step === "dispatch.cost_of_delay.ready") { if (newer(r, costOfDelay)) costOfDelay = r; }
+    else if (r.step === "sweep.disposed") {
+      if (STUCK_DISPOSITION.test(String(r.disposition))) file(stuck, r);
+      const pr = r.pr_number;
+      if (typeof pr === "number" && openPrs.has(pr) && newer(r, newestByPr.get(pr))) newestByPr.set(pr, r);
+    }
+  }
+  for (const [id, of] of verdicts) verdicts.set(id, newestFirst(of));
+  return { openPrRows: new Map(newestFirst([...newestByPr.values()]).map((r) => [r.pr_number as number, r])), starts, verdicts, escalations, stuck, costOfDelay };
+}
+
+/** The open tasks that wait on each task, in plan order. */
+export function openDependents(all: readonly Task[], openIds: ReadonlySet<string>): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  for (const t of all) {
+    if (!openIds.has(t.id)) continue;
+    for (const d of new Set(t.depends_on)) {
+      const held = out.get(d);
+      if (held === undefined) out.set(d, [t.id]);
+      else held.push(t.id);
+    }
+  }
+  return out;
+}
+
 export interface EvidenceContext {
-  rows: readonly Row[];
+  evidence: EvidenceIndex;
   now: Date;
   /** Median open-to-first-start wait in ms, when at least one filed task has started. */
   medianWaitMs: number | undefined;
@@ -274,8 +331,8 @@ export function heldBy(task: Task, openIds: ReadonlySet<string>, now: Date, inFl
 }
 
 export function buildEvidencePack(
-  task: Task, shardText: string, all: readonly Task[], openIds: ReadonlySet<string>, fanout: ReadonlyMap<string, number>,
-  ctx: EvidenceContext & { filed: ReadonlyMap<string, number>; incidents: readonly IncidentLifecycleRecord[]; escalations: readonly Row[]; openPrs: ReadonlySet<number>; inFlight: ReadonlyMap<string, readonly string[]> },
+  task: Task, shardText: string, waitingOn: ReadonlyMap<string, readonly string[]>, openIds: ReadonlySet<string>, fanout: ReadonlyMap<string, number>,
+  ctx: EvidenceContext & { filed: ReadonlyMap<string, number>; incidents: readonly IncidentLifecycleRecord[]; escalations: readonly Row[]; inFlight: ReadonlyMap<string, readonly string[]> },
 ): EvidencePack {
   const facts: EvidenceFact[] = [];
   const add = (ref: string, text: string, source: string): void => void facts.push({ ref, text, source });
@@ -284,15 +341,13 @@ export function buildEvidencePack(
   const text = `${task.title}\n${task.rationale ?? ""}\n${shardText}`;
 
   // Dependents: the open tasks that wait on this one, with the count the dispatch score reads.
-  const direct = all.filter((t) => openIds.has(t.id) && t.depends_on.includes(task.id)).map((t) => t.id);
-  const reverse = new Map<string, string[]>();
-  for (const t of all) if (openIds.has(t.id)) for (const d of t.depends_on) reverse.set(d, [...(reverse.get(d) ?? []), t.id]);
+  const direct = waitingOn.get(task.id) ?? [];
   const transitive = new Set<string>();
   for (const stack = [...direct]; stack.length > 0;) {
     const id = stack.pop()!;
     if (transitive.has(id)) continue;
     transitive.add(id);
-    stack.push(...(reverse.get(id) ?? []));
+    stack.push(...(waitingOn.get(id) ?? []));
   }
   const dependents = [...transitive].sort();
   if (dependents.length > 0) add("dependents", `${fanout.get(task.id) ?? dependents.length} open dependent(s): ${dependents.join(", ")} (direct: ${direct.join(", ") || "none"})`, `plan depends_on (${task.id})`);
@@ -308,12 +363,9 @@ export function buildEvidencePack(
   }
 
   // Red PRs it would fix: the newest disposition of each open PR, naming the task or a ledger step the shard cites.
-  const newestByPr = new Map<number, Row>();
-  for (const r of newestFirst(ctx.rows.filter((x) => x.step === "sweep.disposed" && typeof x.pr_number === "number"))) if (!newestByPr.has(r.pr_number as number)) newestByPr.set(r.pr_number as number, r);
   const prs: number[] = [];
   const stuck: number[] = [];
-  for (const [n, r] of newestByPr) {
-    if (!ctx.openPrs.has(n)) continue;
+  for (const [n, r] of ctx.evidence.openPrRows) {
     const reason = typeof r.reason === "string" ? r.reason : "";
     if (r.task_id !== task.id && !reason.includes(task.id) && !cited.some((s) => reason.includes(s))) continue;
     prs.push(n);
@@ -330,8 +382,8 @@ export function buildEvidencePack(
   }
 
   // Attempts and failures.
-  const runs = ctx.rows.filter((r) => r.step === "run.start" && r.task_id === task.id);
-  const verdicts = newestFirst(ctx.rows.filter((r) => (r.step === "verdict" || r.step === "verdict.merged") && r.task_id === task.id));
+  const runs = ctx.evidence.starts.get(task.id) ?? [];
+  const verdicts = ctx.evidence.verdicts.get(task.id) ?? [];
   const refusals = verdicts.filter((r) => streakRefusal(r) !== undefined).length;
   if (runs.length > 0 || task.attempts > 0 || verdicts.length > 0) {
     add("attempts", `${runs.length} run.start row(s), ${refusals} non-worker refusal(s), shard attempts=${task.attempts}, last verdict=${String(verdicts[0]?.verdict ?? "none")}`, "ledger run.start/verdict");
@@ -346,7 +398,7 @@ export function buildEvidencePack(
   const held = heldBy(task, openIds, ctx.now, ctx.inFlight);
   if (held !== undefined) add(`held:${held}`, `not dispatching because of ${held}, not its rank`, `shard ${task.id}`);
 
-  const unscored = newestFirst(ctx.rows.filter((r) => r.step === "dispatch.cost_of_delay.ready"))[0];
+  const unscored = ctx.evidence.costOfDelay;
   if (unscored && Array.isArray(unscored.unscored) && unscored.unscored.includes(task.id)) add("score", "unscored by the dispatch cost-of-delay context", `ledger dispatch.cost_of_delay.ready ${String(unscored.ts)}`);
 
   const pinned = shard.operatorPin || shard.editedSinceMarker;
@@ -644,7 +696,7 @@ export interface ScoredOutcome {
 }
 
 export interface ScoreContext {
-  rows: readonly Row[];
+  evidence: EvidenceIndex;
   now: Date;
   openIds: ReadonlySet<string>;
   incidents: readonly IncidentLifecycleRecord[];
@@ -664,21 +716,19 @@ export function scorePrediction(p: Row, ctx: ScoreContext): ScoredOutcome | unde
   if (!resolved && !expired) return undefined;
   const base = { task_id: id, prediction_ts: String(p.ts), class: cls };
   const holder = (typeof p.held_by === "string" ? p.held_by : undefined) ?? (resolved ? undefined : ctx.holderNow(id));
-  const firstStart = ctx.rows.filter((r) => r.step === "run.start" && r.task_id === id && tsMs(r) >= predMs).map(tsMs).sort((a, b) => a - b)[0];
+  const firstStart = (ctx.evidence.starts.get(id) ?? []).map(tsMs).filter((at) => at >= predMs).sort((a, b) => a - b)[0];
   if (holder !== undefined && (firstStart === undefined || cls === "lower")) return { ...base, verdict: "not_ranking", holder, observed: { held_by: holder, first_start: firstStart ?? null } };
   const o = (p.expected_outcome ?? {}) as Partial<ExpectedOutcome>;
   if (cls === "raise") {
     const startedInWindow = firstStart !== undefined && firstStart <= deadline;
-    const dependentsStarted = (o.unblocks_tasks ?? []).filter((d) => ctx.rows.some((r) => r.step === "run.start" && r.task_id === d && firstStart !== undefined && tsMs(r) >= firstStart));
+    const dependentsStarted = (o.unblocks_tasks ?? []).filter((d) => firstStart !== undefined && (ctx.evidence.starts.get(d) ?? []).some((r) => tsMs(r) >= firstStart));
     const incidentsVerified = (o.ends_incidents ?? []).filter((f) => ctx.incidents.some((i) => i.fingerprint === f && i.status === "verified"));
-    const newest = new Map<number, Row>();
-    for (const r of newestFirst(ctx.rows.filter((x) => x.step === "sweep.disposed" && typeof x.pr_number === "number"))) if (!newest.has(r.pr_number as number)) newest.set(r.pr_number as number, r);
-    const prsUnstuck = (o.unsticks_prs ?? []).filter((n) => !ctx.openPrs.has(n) || !STUCK_DISPOSITION.test(String(newest.get(n)?.disposition ?? "")));
+    const prsUnstuck = (o.unsticks_prs ?? []).filter((n) => !ctx.openPrs.has(n) || !STUCK_DISPOSITION.test(String(ctx.evidence.openPrRows.get(n)?.disposition ?? "")));
     const claimsHold = dependentsStarted.length === (o.unblocks_tasks ?? []).length && incidentsVerified.length === (o.ends_incidents ?? []).length && prsUnstuck.length === (o.unsticks_prs ?? []).length;
     return { ...base, verdict: startedInWindow && claimsHold ? "hit" : "miss", observed: { first_start: firstStart ?? null, started_in_window: startedInWindow, deadline_ms: deadline, dependents_started: dependentsStarted, incidents_verified: incidentsVerified, prs_unstuck: prsUnstuck, resolved } };
   }
-  const escalations = ctx.rows.filter((r) => r.step === "escalation.issue_opened" && r.task_id === id && tsMs(r) > predMs).map((r) => String(r.issue_url));
-  const stuck = ctx.rows.filter((r) => r.step === "sweep.disposed" && r.task_id === id && tsMs(r) > predMs && STUCK_DISPOSITION.test(String(r.disposition))).map((r) => Number(r.pr_number));
+  const escalations = (ctx.evidence.escalations.get(id) ?? []).filter((r) => tsMs(r) > predMs).map((r) => String(r.issue_url));
+  const stuck = (ctx.evidence.stuck.get(id) ?? []).filter((r) => tsMs(r) > predMs).map((r) => Number(r.pr_number));
   const incidents = ctx.incidents.filter((i) => i.title.includes(id) && i.firstSeenMs > predMs).map((i) => i.fingerprint);
   return { ...base, verdict: escalations.length + stuck.length + incidents.length === 0 ? "hit" : "miss", observed: { escalations, stuck_prs: stuck, incidents, resolved } };
 }
@@ -888,7 +938,8 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const predictions = own.filter((r) => r.step === QUEUE_JUDGE_PREDICTION_STEP && typeof r.task_id === "string");
   const priorOutcomes = own.filter((r) => r.step === QUEUE_JUDGE_OUTCOME_STEP);
   const scoredKeys = new Set(priorOutcomes.map((o) => `${String(o.task_id)}@${String(o.prediction_ts)}`));
-  const scoreCtx: ScoreContext = { rows: recent, now, openIds, incidents, openPrs, holderNow, churnSince: (sinceMs) => sources.churn({ atMs: sinceMs }) };
+  const evidence = evidenceIndex(recent, openPrs);
+  const scoreCtx: ScoreContext = { evidence, now, openIds, incidents, openPrs, holderNow, churnSince: (sinceMs) => sources.churn({ atMs: sinceMs }) };
   const scored = predictions.filter((p) => !scoredKeys.has(`${String(p.task_id)}@${String(p.ts)}`))
     .flatMap((p) => { const s = scorePrediction(p, scoreCtx); return s ? [s] : []; });
   if (scored.length > 0) {
@@ -906,6 +957,7 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
 
   // 3. One evidence pack per queued task, then one judge spawn.
   const fanout = openDependentFanout(plan.all, openIds);
+  const waitingOn = openDependents(plan.all, openIds);
   const escalations = openEscalations(recent);
   const medianWaitMs = measuredMedianWaitMs(recent, filed);
   const packs = new Map<string, EvidencePack>();
@@ -917,11 +969,11 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
     if (!rel) continue;
     // The machine-filing judge prices an unjudged machine task when it rules; ranking it first races that write.
     if (task.author_class === "machine" && task.risk_ruling === undefined) continue;
-    // The ops catalog holds over a thousand queued records, and each pack scans the evidence rows: the loop gets its turn between.
+    // The ops catalog holds over a thousand queued records, and each pack reads its record's text: the loop gets its turn between.
     if (++read % PACKS_PER_TURN === 0) await new Promise<void>((resolve) => setImmediate(resolve));
     const text = opsRecords.has(task) ? plan.ops!.sources.get(rel)! : sources.readShard(rel);
     if (readShardPriority(text).unreadable) continue;
-    packs.set(task.id, buildEvidencePack(task, text, plan.all, openIds, fanout, { rows: recent, now, medianWaitMs, filed, incidents, escalations, openPrs, inFlight }));
+    packs.set(task.id, buildEvidencePack(task, text, waitingOn, openIds, fanout, { evidence, now, medianWaitMs, filed, incidents, escalations, inFlight }));
   }
   if (packs.size === 0) return { ...emptyInventory("empty-queue", plan.open.length), scored, records };
 

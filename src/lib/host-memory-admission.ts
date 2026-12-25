@@ -49,6 +49,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { fixedClock } from "./clock.js";
@@ -687,10 +688,18 @@ export function waitingStarts(): ReadonlyArray<Readonly<Waiter>> {
   return [...waiting];
 }
 
+/** W1-T18797: who to tell that the work running here has begun to wait for memory. A light pass runs each action inside
+ *  one and stops awaiting an action that tells it (W1-T9780). The default back-off tells it, so a start made anywhere
+ *  under the action does, a run child's included: until 2026-12-24 only an in-process worker's did. */
+export const memoryWaitScope = new AsyncLocalStorage<{ onMemoryWait: () => void }>();
+
 function defaultAdmissionPorts(): AdmissionPorts {
   return {
     ...defaultShadowMemoryPorts(),
-    sleep: (ms, signal) => delay(ms, undefined, { signal }),
+    sleep: (ms, signal) => {
+      memoryWaitScope.getStore()?.onMemoryWait();
+      return delay(ms, undefined, { signal });
+    },
     random: Math.random,
     enforceHere: () => daemonOwnedProcess(),
     withLock: withMemoryAdmissionLock,
