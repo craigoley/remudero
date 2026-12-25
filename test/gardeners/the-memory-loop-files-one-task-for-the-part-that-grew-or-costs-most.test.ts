@@ -17,7 +17,7 @@ const DAY = 86_400_000;
 const MIB = 1024 * 1024;
 const FIRST = Date.UTC(2026, 11, 1);
 /** One day of the fleet, in MiB of one process. */
-interface Day { closed?: number; other?: number; unnamed?: number; waitHeap?: number; waitAdded?: number; builds?: number; sha?: string; free?: number; buffers?: number }
+interface Day { closed?: number; other?: number; unnamed?: number; waitHeap?: number; waitAdded?: number; builds?: number; sha?: string; engine?: string; free?: number; buffers?: number }
 
 function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   const stateDir = mkdtempSync(join(tmpdir(), "rmd-memory-waste-"));
@@ -46,7 +46,7 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
   const addDay = (day: Day = {}): void => {
     const start = FIRST + days * DAY;
     const row = (minute: number, step: string, fields: Row): void => void rows.push({ ts: new Date(start + minute * 60_000).toISOString(), step, ...fields });
-    const { closed = 20, other = 10, unnamed = 30, waitHeap = 5, waitAdded = 1, builds = 24, sha = `sha${days}`, free = 7000, buffers } = day;
+    const { closed = 20, other = 10, unnamed = 30, waitHeap = 5, waitAdded = 1, builds = 24, sha = `sha${days}`, engine = sha, free = 7000, buffers } = day;
     for (let i = 0; i < 24; i++) {
       const uptime = i % 4 === 0 ? 300 : 7200; // One reading in four comes from a young daemon, which holds little.
       const holders = [{ name: "board-snapshot.closed", bytes: closed * MIB }, { name: "plan-copies", bytes: other * MIB }];
@@ -60,6 +60,7 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
     row(1400, "daemon.heap_profile", { top: [{ frame: "parse file:///app/x.js:1:2", live_bytes: 90 * MIB, callers: ["readRows file:///app/y.js:3:4"] }] });
     for (let i = 0; i < builds; i++) {
       const at = Math.floor(i * 1320 / builds), task_id = `W1-T${days}${String(i).padStart(3, "0")}`;
+      row(at - 5, "run_child.spawned", { task_id, engine_sha: engine });
       row(at, "run.agent_wait_heap", { task_id, lane: "run-task", waiting_on: "implementing", heap_used_after_bytes: waitHeap * MIB });
       row(at + 10, "run.agent_wait_memory", { task_id, heap_used_bytes: (waitHeap + waitAdded) * MIB, heap_total_bytes: (waitHeap + waitAdded) * MIB, malloc_bytes: 2 * MIB, other_private_bytes: (waitHeap + waitAdded + 1) * MIB });
       row(at + 110, "run_child.settled", { task_id });
@@ -80,12 +81,13 @@ test("W1-T18929: each ended day is measured once, from settled daemons and waiti
   await runMemoryWaste(f.ports);
   const [day, ...more] = f.steps("memory_waste.day");
   assert.equal(more.length, 0);
-  assert.deepEqual([day!.day, day!.free_min_mib, day!.free_p5_mib, day!.load, day!.shas], ["2026-12-01", 3000, 7000, 24, ["sha0"]]);
-  const kinds = day!.kinds as Record<string, { alive: number; readings: number; parts: Record<string, number> }>;
-  assert.deepEqual(kinds.daemon, { readings: 18, alive: 1, parts: { total: 62 * MIB, unnamed: 31 * MIB, "board-snapshot.closed": 21 * MIB, "plan-copies": 10 * MIB, "thread: board-reader": 7 * MIB, "thread: x:y": MIB } });
+  assert.deepEqual([day!.day, day!.free_min_mib, day!.free_p5_mib, day!.load], ["2026-12-01", 3000, 7000, 24]);
+  const kinds = day!.kinds as Record<string, { alive: number; readings: number; parts: Record<string, number>; shas: string[] }>;
+  assert.deepEqual(kinds.daemon, { readings: 18, alive: 1, parts: { total: 62 * MIB, unnamed: 31 * MIB, "board-snapshot.closed": 21 * MIB, "plan-copies": 10 * MIB, "thread: board-reader": 7 * MIB, "thread: x:y": MIB }, shas: ["sha0"] });
   // 24 builds of 110 minutes: nearly two alive at any time.
   assert.equal(kinds.build!.alive, 1.8);
   assert.deepEqual(kinds.build!.parts, { total: 9 * MIB, "heap at the agent's start": 5 * MIB, "C allocator": 2 * MIB, "heap added while the agent works": MIB, unnamed: MIB });
+  assert.deepEqual(kinds.build!.shas, ["sha0"]);
   assert.deepEqual(f.filed, []);
 });
 
@@ -100,6 +102,12 @@ test("W1-T18929: a part that stays above its past for two days is filed once, wi
   assert.deepEqual([reason, kind, part, origin, commits], ["growth", "daemon", "board-snapshot.closed", "memory:daemon:board-snapshot-closed", "sha5..sha7"]);
   await f.next({ closed: 125 });
   assert.equal(f.filed.length, 1, "its task is open");
+
+  // Main moved while the daemon waited for its restart: a child's growth is between the engines the children ran.
+  const g = fleet(t);
+  for (let day = 0; day < 6; day++) await g.next({ waitHeap: 5, builds: 48, sha: "daemon", engine: `engine${day}` });
+  for (let day = 6; day < 8; day++) await g.next({ waitHeap: 105, builds: 48, sha: "daemon", engine: `engine${day}` });
+  assert.deepEqual(g.filed.map((x) => [x.kind, x.part, x.commits]), [["build", "heap at the agent's start", "engine5..engine7"]]);
 });
 
 test("W1-T18929: a slow rise that lifts the recent days with it is still seen against the best week", async (t) => {
@@ -139,6 +147,17 @@ test("W1-T18929: the part that costs the host most is filed though it never grew
   await f.next({ closed: 226, waitAdded: 2, builds: 48 });
   assert.deepEqual(f.steps("memory_waste.checked").map((e) => [e.verdict, e.after_bytes]), [["saved", 2 * MIB]]);
   assert.deepEqual([f.filed.length, f.filed[1]!.part], [2, "board-snapshot.closed"]);
+
+  // A child's saving is judged on the children's new code: a daemon that restarted is not it, and one that did not is no reason to wait.
+  const g = fleet(t);
+  const day = { builds: 48, sha: "daemon", engine: "engine1" };
+  for (let i = 0; i < 2; i++) await g.next({ ...day, waitAdded: 95 });
+  g.tasks.set(g.filed[0]!.origin, { id: "W1-T1", state: "closed" });
+  await g.next({ ...day, waitAdded: 95 });
+  await g.next({ ...day, waitAdded: 95, sha: "daemon2" });
+  assert.equal(g.steps("memory_waste.checked").length, 0, "the children still ran the old engine");
+  await g.next({ ...day, waitAdded: 2, engine: "engine2" });
+  assert.deepEqual(g.steps("memory_waste.checked").map((e) => [e.verdict, e.after_bytes]), [["saved", 2 * MIB]]);
 });
 
 test("W1-T18929: memory V8 counts outside the heap is a part too, and its task says where to look", async (t) => {
@@ -206,6 +225,12 @@ test("W1-T18929: a withdrawn task is a ruling, a filing that never landed is dro
   h.tasks.set(h.filed[0]!.origin, { id: "W1-T1", state: "closed" });
   for (let i = 0; i < 8; i++) await h.next({ closed: 226, builds: 40 });
   assert.deepEqual(h.steps("memory_waste.checked").map((e) => e.verdict), ["unmeasured"]);
+  assert.deepEqual([h.filed.length, h.raised.length], [1, 0], "nothing was measured, so there is no second task and nobody is asked");
+  await h.next({ closed: 226, unnamed: 400, builds: 40 });
+  await h.next({ closed: 226, unnamed: 400, builds: 40 });
+  assert.deepEqual([h.filed.length, h.filed[1]!.part], [2, "unnamed"], "another part no longer waits for it");
+  await h.next({ closed: 226, unnamed: 400 });
+  assert.deepEqual(h.steps("memory_waste.checked").map((e) => [e.verdict, e.part]), [["unmeasured", "board-snapshot.closed"], ["no-saving", "board-snapshot.closed"]], "a comparable day still settles it");
 });
 
 test("W1-T18929: while the loop only records, it names what it would file and files nothing", async (t) => {
