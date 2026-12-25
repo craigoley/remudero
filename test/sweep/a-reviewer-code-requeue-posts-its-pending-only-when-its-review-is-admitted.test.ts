@@ -6,6 +6,7 @@ import {
   type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 function fixture(t: TestContext) {
   const now = Date.now();
@@ -17,10 +18,11 @@ function fixture(t: TestContext) {
     headSha: "a".repeat(40), reviewInputDigest: "v2:t17049", reviewState: "failure", checksState: "green",
     unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }], priorStrikes: 0, autoMergeArmed: false, lastActivityAt: verdictAt,
   };
-  const { path: ledgerPath } = writeLedger([{
+  const failed = {
     ts: verdictAt, run_id: "review-original", task_id: pr.taskId, step: "review.posted", state: "failure",
     pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest, reviewer_code_sha: code,
-  }], { scope: t });
+  };
+  const { path: ledgerPath } = writeLedger([failed, spentRepairTurn({ ...failed, task_id: "W1-T95049" }, pr.prNumber)], { scope: t });
   const effects: string[] = [];
   let status: string = pr.reviewState;
   const deps: SweepDeps = {
