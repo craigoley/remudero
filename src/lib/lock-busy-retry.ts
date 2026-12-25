@@ -25,3 +25,41 @@ export async function retryWhileLockBusy<T>(
     }
   }
 }
+
+/** How often a build looks at the checkout lock again, and how long it lets ONE holder keep it: the longest hold seen on
+ *  2026-12-24 was 198 s, with ten builds starting together on a busy host. */
+export const CHECKOUT_LOCK_POLL_MS = 5_000;
+export const CHECKOUT_LOCK_HOLDER_PATIENCE_MS = 9 * 60_000;
+
+/**
+ * W1-T18779: wait for a lock while it passes from holder to holder, and at most {@link CHECKOUT_LOCK_HOLDER_PATIENCE_MS} for
+ * any one of them. {@link retryWhileLockBusy} counts 75 s whoever holds the lock, so four builds that waited behind one slow
+ * worktree were thrown away together. The acquirer itself takes over a dead holder's lock, so the bound is only for a live
+ * holder that never finishes. `holderOf` names the holder that a busy error met.
+ */
+export async function waitOutLockHolders<T>(
+  attempt: () => T,
+  isLockBusy: (error: unknown) => boolean,
+  holderOf: (error: unknown) => string,
+  opts: { log?: (step: string, extra?: Record<string, unknown>) => void; sleep?: (ms: number) => Promise<void> } = {},
+): Promise<T> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let holder: string | undefined;
+  let waitedMs = 0;
+  for (;;) {
+    try {
+      return attempt();
+    } catch (error) {
+      if (!isLockBusy(error)) throw error;
+      const met = holderOf(error);
+      if (met !== holder) {
+        // One row for each holder waited for, not one for each look.
+        opts.log?.("lock.busy_wait", { holder: met });
+        holder = met;
+        waitedMs = 0;
+      } else if (waitedMs >= CHECKOUT_LOCK_HOLDER_PATIENCE_MS) throw error;
+      await sleep(CHECKOUT_LOCK_POLL_MS);
+      waitedMs += CHECKOUT_LOCK_POLL_MS;
+    }
+  }
+}

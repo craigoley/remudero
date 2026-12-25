@@ -4,7 +4,7 @@ import type { PlanLintOutcome } from "../../lib/review.js";
 import type { QuarantinedTask } from "../../lib/plan.js";
 import { type FixProgressJudge, type FixProgressVerdict } from "../../lib/fix-progress-judge.js";
 import { type BranchUpdateRecorder } from "../../lib/branch-update.js";
-import { retryWhileLockBusy } from "../../lib/lock-busy-retry.js";
+import { waitOutLockHolders } from "../../lib/lock-busy-retry.js";
 import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
@@ -5923,11 +5923,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4193 below. A refusal here is that same deferral, raised before a worktree exists.
   let checkoutRefresh: ManagedCheckoutRefresh;
   try {
-    checkoutRefresh = await retryWhileLockBusy(
+    checkoutRefresh = await waitOutLockHolders(
       () => refreshManagedCheckout(repoDir, join(config.root, "state", `managed-checkout-${task.repo}.lock`), log, opts.managedCheckoutInstall, (failure) => {
         void tryEscalate(managedCheckoutInstallEscalation(failure, task.id, runId), { issues: opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo), ledgerPath, runId });
       }),
       isManagedCheckoutLockBusy,
+      (error) => (error as ManagedCheckoutRefreshRefusedError).reason,
       { log },
     );
   } catch (e) {
