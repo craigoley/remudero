@@ -141,3 +141,11 @@ test("W1-T17997: a proof re-check whose claim cannot be posted runs as before", 
   assert.equal(run.of("review.pending_post.error").length, 1);
   assert.deepEqual(run.of("review.posted").map((row) => row.state), ["success"]);
 });
+
+test("W1-T18807 criterion 2: a proof re-check under its daemon's claim beats and leaves that claim to the daemon", async (t) => {
+  const run = await recheck(t, { live: "remudero-review: review in progress (owned by run DAEMON-1798146674647-7)" });
+  assert.deepEqual(run.of("review.pending_posted"), [], "setup: it holds no claim of its own");
+  assert.deepEqual(run.of("review.heartbeat").map((row) => row.phase), ["claimed", "merge-base", "proof"]);
+  const early = await recheck(t, { live: "remudero-review: review in progress (owned by run DAEMON-1798146674647-7)", noWorktree: true });
+  assert.deepEqual(early.atFullReview, [], "it does not free a claim that is not its own");
+});
