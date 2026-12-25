@@ -113,19 +113,46 @@ successor_pid=""
 # A stop that arrives while no process can take it (between the daemon's exit 79 and the watch on its
 # successor) is kept here and forwarded once the successor is known, never dropped.
 pending_signal=""
-# W1-T15596: append one row from stdin to the live ledger. A rotation seals the file it replaces after copying it,
-# so a row that landed after that seal is appended again. Nothing waits. Every copy in deploy/ is identical.
+# W1-T15596: append one row from stdin to the live ledger, under the append lock src/lib/ledger.ts shares with
+# rotation, so the row waits a rotation out. A row written after the wait ran out, and found behind that rotation's
+# seal, is appended again. Every copy in deploy/ is identical.
 ledger_append() { # <ledger>
-  local row=""
+  local row="" lock="" mine="" held="" stale="" owned="" late="" failed="" misses=0 deadline=0
+  local holder='"pid":([0-9]+),"host":"([^"]*)"'
   IFS= read -r row || [ -n "${row}" ] || return 1
+  case "$1" in */*) lock="${1%/*}/.${1##*/}.append.lock" ;; *) lock=".$1.append.lock" ;; esac
+  mine="{\"pid\":${BASHPID:-$$},\"host\":\"${HOSTNAME:-}\",\"startedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"owner\":\"$$-${RANDOM}${RANDOM}\"}"
+  deadline=$((SECONDS + 60))
+  while :; do
+    if (set -C; printf '%s' "${mine}" >"${lock}") 2>/dev/null; then owned=1; break; fi
+    if [ -e "${lock}" ]; then misses=0; else misses=$((misses + 1)); fi
+    [ "${misses}" -lt 20 ] || break # no lock can be made here, and the write below reports why
+    held="$(cat "${lock}" 2>/dev/null)" || held=""
+    stale=""
+    if [[ "${held}" =~ ${holder} ]] && [ "${BASH_REMATCH[2]}" = "${HOSTNAME:-}" ]; then
+      if [ -d /proc/self ] && [ ! -d "/proc/${BASH_REMATCH[1]}" ]; then stale=1; fi
+    elif [ -n "$(find "${lock}" -mmin +1 2>/dev/null)" ]; then
+      stale=1
+    fi
+    if [ -n "${stale}" ] && [ "$(cat "${lock}" 2>/dev/null)" = "${held}" ]; then rm -f "${lock}" && continue; fi
+    if [ "${SECONDS}" -ge "${deadline}" ]; then
+      echo "ledger_append: ${lock} still held after 60s; writing without it" >&2
+      break
+    fi
+    sleep 0.05
+  done
   {
-    printf '%s\n' "${row}" >&9 || return 1
-    if [ ! /dev/fd/9 -ef "$1" ] &&
+    if ! printf '%s\n' "${row}" >&9; then
+      failed=1
+    elif [ ! /dev/fd/9 -ef "$1" ] &&
       LEDGER_ROW="${row}" awk 'index($0, "\"step\":\"ledger.rotation_sealed\"") { sealed = 1; next }
         sealed && $0 == ENVIRON["LEDGER_ROW"] { late = 1 } END { exit !late }' /proc/self/fd/9 2>/dev/null; then
-      printf '%s\n' "${row}" | ledger_append "$1" || return 1
+      late=1
     fi
-  } 9>>"$1"
+  } 9>>"$1" || failed=1
+  if [ -n "${owned}" ] && [ "$(cat "${lock}" 2>/dev/null)" = "${mine}" ]; then rm -f "${lock}"; fi
+  [ -z "${failed}" ] || return 1
+  [ -z "${late}" ] || printf '%s\n' "${row}" | ledger_append "$1" || return 1
 }
 
 forward_signal() {
