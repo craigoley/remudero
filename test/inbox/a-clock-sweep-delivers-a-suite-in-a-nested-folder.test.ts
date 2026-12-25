@@ -3,6 +3,8 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import type { AsyncIssueGateway } from "#src/lib/escalate.js";
+import { ingestWorkflowAlerts } from "#src/lib/workflow-alert-intake.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -98,15 +100,14 @@ test("W1-T13404 criterion 1: a nested suite and every suite listed after it are 
     `clock-sweep: ${NESTED} drifts on the wall clock (fails by +14 days)`,
     `clock-sweep: ${LAST} drifts on the wall clock (fails by +21 days)`,
   ]);
-  assert.ok(created[1]![created[1]!.indexOf("--body") + 1]!.startsWith("<!-- needs-human:clock-sweep:learning/a-nested-suite -->\n"));
+  assert.ok(created[1]![created[1]!.indexOf("--body") + 1]!.startsWith("<!-- needs-human:clock-sweep:learning:a-nested-suite -->\n"));
 
   // The next sweep finds that thread by the same marker.
-  const again = fakeGh([{ number: 5, title: "t", body: `${markerFor(`clock-sweep:${NESTED}`)}\n`, labels: [] }]);
+  const again = fakeGh([{ number: 5, title: "t", body: `${markerFor("clock-sweep:learning:a-nested-suite")}\n`, labels: [] }]);
   assert.equal(deliver({ ...issueFor(entries[1], {}), anyLabel: true }, again.exec).number, 5);
 });
 
-test("W1-T13404 criterion 1: a hosted sweep queues the suites after a nested one and names the one it cannot queue", (t) => {
-  // The daemon refuses a whole alert file that holds one source it cannot read, so a nested source must never reach it.
+test("W1-T13404 criterion 1: a hosted sweep queues every suite, and the daemon's intake opens one issue for each", async (t) => {
   const { dir } = ownedFixtureDir(t, "nested-suite-alerts");
   const file = join(dir, "rmd-workflow-alerts.jsonl");
   const errors: string[] = [];
@@ -115,11 +116,30 @@ test("W1-T13404 criterion 1: a hosted sweep queues the suites after a nested one
     env: { RMD_WORKFLOW_ALERT_FILE: file, GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1" },
     log: () => {}, error: (m: string) => errors.push(m),
   });
-  const queued = readFileSync(file, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line).source);
-  assert.deepEqual(queued, [`clock-sweep:${FLAT}`, `clock-sweep:${LAST}`]);
-  assert.equal(code, 1);
-  assert.equal(errors.length, 1);
-  assert.match(errors[0]!, /DELIVERY FAILED for learning\/a-nested-suite/);
+  assert.deepEqual([code, errors], [0, []]);
+  const archived = spawnSync("python3", ["-I", "-c", "import sys,zipfile; zipfile.ZipFile(sys.argv[1],'w').write(sys.argv[2],'rmd-workflow-alerts.jsonl')", join(dir, "a.zip"), file]);
+  assert.equal(archived.status, 0, String(archived.stderr));
+
+  const sha = "a".repeat(40);
+  const created: Array<{ title: string; body: string }> = [];
+  await ingestWorkflowAlerts({
+    owner: "o", repo: "r", stateDir: dir, destination: () => ({ outcome: "named", repository: "o/private" }),
+    readText: async ([, path]) => !path!.includes("/actions/artifacts") ? "[]" : JSON.stringify({ artifacts: [{ id: 1, name: "rmd-workflow-alerts", expired: false, size_in_bytes: 1000,
+      created_at: "2026-12-01T00:00:00Z", workflow_run: { id: 42, head_branch: "main", head_sha: sha } }] }),
+    readJson: async ([, path]) => path === "repos/o/private" ? { private: true, full_name: "o/private" } : {
+      id: 42, path: ".github/workflows/clock-sweep.yml", head_sha: sha, head_branch: "main", event: "schedule", run_number: 7,
+      run_attempt: 1, status: "completed", repository: { full_name: "o/r" }, head_repository: { full_name: "o/r" } },
+    readZip: async () => readFileSync(join(dir, "a.zip")),
+    makeIssues: () => ({
+      listOpen: async () => [], listRecentlyClosed: async () => [],
+      create: async (title: string, body: string) => { created.push({ title, body }); return `https://github.com/o/private/issues/${created.length}`; },
+    }) as unknown as AsyncIssueGateway,
+  });
+  assert.deepEqual(created.map(({ title, body }) => [title, body.split("\n")[0]]), [
+    [`clock-sweep: ${FLAT} drifts on the wall clock (fails by +7 days)`, `<!-- needs-human:clock-sweep:${FLAT} -->`],
+    [`clock-sweep: ${NESTED} drifts on the wall clock (fails by +14 days)`, "<!-- needs-human:clock-sweep:learning:a-nested-suite -->"],
+    [`clock-sweep: ${LAST} drifts on the wall clock (fails by +21 days)`, `<!-- needs-human:clock-sweep:${LAST} -->`],
+  ]);
 });
 
 test("W1-T13404 criterion 2: delivery and recovery find the record behind 100 newer issues", () => {
