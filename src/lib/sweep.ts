@@ -5141,11 +5141,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // moment ago. No job id resolvable (rollup unreadable, or neither URL nor external id carries one) degrades to a NAMED no-op — never a guessed target, exactly like
     // `requeueCheck`'s own contract above.
     reaggregateCiGate: async (pr, transition) => {
-      let jobId: string | undefined;
+      const jobIds: string[] = [];
       try {
         const rollup = await restRollupFor(owner, repo, pr.headSha, readJsonImpl);
-        const gate = ciGateReaggregateTarget(rollup, transition.gateRunId);
-        jobId = gate && checkJobId(gate);
+        for (const runId of transition.gateRunIds ?? [transition.gateRunId]) {
+          const gate = ciGateReaggregateTarget(rollup, runId);
+          const jobId = gate && checkJobId(gate);
+          if (jobId) jobIds.push(jobId);
+        }
       } catch (e) {
         log("sweep.ci_gate_reaggregate.rollup_error", {
           pr_number: pr.prNumber,
@@ -5153,24 +5156,26 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           error: String((e as Error)?.message ?? e),
         });
       }
-      if (!jobId) {
+      if (jobIds.length === 0) {
         log("sweep.ci_gate_reaggregate.no_job_id", { pr_number: pr.prNumber, sibling_name: transition.siblingName });
         return;
       }
-      try {
-        ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${jobId}/rerun`]);
-        log("sweep.ci_gate_reaggregate.dispatched", {
-          pr_number: pr.prNumber,
-          job_id: jobId,
-          sibling_name: transition.siblingName,
-          sibling_started_at: transition.siblingStartedAt,
-        });
-      } catch (e) {
-        log("sweep.ci_gate_reaggregate.error", {
-          pr_number: pr.prNumber,
-          job_id: jobId,
-          error: String((e as Error)?.message ?? e),
-        });
+      for (const jobId of jobIds) {
+        try {
+          ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${jobId}/rerun`]);
+          log("sweep.ci_gate_reaggregate.dispatched", {
+            pr_number: pr.prNumber,
+            job_id: jobId,
+            sibling_name: transition.siblingName,
+            sibling_started_at: transition.siblingStartedAt,
+          });
+        } catch (e) {
+          log("sweep.ci_gate_reaggregate.error", {
+            pr_number: pr.prNumber,
+            job_id: jobId,
+            error: String((e as Error)?.message ?? e),
+          });
+        }
       }
     },
     // W1-T13470: two GET reads, the first through the security metadata mapping. No write.
@@ -12355,6 +12360,8 @@ export function earlyFixRoundCheckReader(
 export interface StaleCiGateTransition {
   /** Bind fresh retry targeting to the failed aggregate's run, never a same-named independent job. */
   gateRunId?: number;
+  /** Set when more than one workflow's ci-gate failed and all of them are stale: each run's own job is re-run. */
+  gateRunIds?: readonly number[];
   jobId?: string;
   /** The required sibling whose later terminal success makes ci-gate's own verdict stale. */
   siblingName: string;
@@ -12372,31 +12379,40 @@ function ciGateReaggregateTarget(rollup: readonly RollupCheckEntry[], gateRunId?
   return failed[0];
 }
 
+/** The failed gates a later sibling success can make stale: the one target, or, when each workflow that posts a ci-gate has
+ *  failed its own, all of them. One that is still running, or whose run is not known, leaves nothing to re-run. */
+function failedCiGates(rollup: readonly RollupCheckEntry[]): RollupCheckEntry[] {
+  const single = ciGateReaggregateTarget(rollup);
+  if (single) return [single];
+  const gates = rollup.filter((c) => (c.name ?? c.context) === CI_GATE_CHECK_NAME && !REQUIRED_CHECK_OK.has(rollupState(c)));
+  return gates.every((c) => REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunId(c) !== undefined) ? gates : [];
+}
+
 /** W1-T1275 — detect the ONE shape design note iii pins, and nothing wider. `ci-gate` must have a
  *  CONCLUDED failing attempt, since a still-pending gate has no verdict to be stale, and only a
- *  literal SUCCESS started STRICTLY LATER qualifies as the sibling. A genuinely failing suite is
- *  never re-run by this path. */
+ *  literal SUCCESS started STRICTLY LATER than every failed gate qualifies as the sibling. A genuinely
+ *  failing suite is never re-run by this path. */
 export function staleCiGateTransition(rollup: RollupCheckEntry[] | undefined): StaleCiGateTransition | undefined {
   const all = (rollup ?? []).filter((c) => c.name !== REVIEW_CONTEXT && c.context !== REVIEW_CONTEXT);
   if (all.length === 0) return undefined;
   const deduped = dedupeRollupByLatestAttempt(all);
-  const gate = ciGateReaggregateTarget(deduped);
-  if (!gate || !gate.startedAt) return undefined;
-  const gateState = (gate.state ?? gate.conclusion ?? gate.status ?? "").toUpperCase();
-  if (!REQUIRED_CHECK_FAIL.has(gateState)) return undefined;
+  const failed = failedCiGates(deduped);
+  if (failed.length === 0 || failed.some((c) => !c.startedAt)) return undefined;
+  const gate = failed.reduce((newest, c) => (c.startedAt! > newest.startedAt! ? c : newest));
 
   let latest: RollupCheckEntry | undefined;
   for (const c of deduped) {
     if ((c.name ?? c.context ?? "") === CI_GATE_CHECK_NAME) continue;
     const state = (c.state ?? c.conclusion ?? c.status ?? "").toUpperCase();
     if (state !== "SUCCESS") continue;
-    if (!c.startedAt || c.startedAt <= gate.startedAt) continue;
+    if (!c.startedAt || c.startedAt <= gate.startedAt!) continue;
     if (!latest || c.startedAt > (latest.startedAt ?? "")) latest = c;
   }
   if (!latest) return undefined;
   const gateRunId = rollupRunId(gate);
   return { siblingName: latest.name ?? latest.context ?? "unknown", siblingStartedAt: latest.startedAt!,
-    ...(gateRunId === undefined ? {} : { gateRunId }) };
+    ...(gateRunId === undefined ? {} : { gateRunId }),
+    ...(failed.length > 1 ? { gateRunIds: failed.map((c) => rollupRunId(c)!) } : {}) };
 }
 
 /** The (head, sibling-transition) identity {@link CI_GATE_REAGGREGATE_STEP}'s rows are keyed on.
