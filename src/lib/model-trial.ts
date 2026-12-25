@@ -31,6 +31,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { appendLedger } from "./ledger.js";
 import { isMergedLedgerRow } from "./ledger-carry.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { MODEL_TRIAL_REVIEW_STEPS, REVIEW_METRICS, scoreTrialReviews, type ReviewMetric, type TrialReviewCounts } from "./model-trial-reviews.js";
 import type { CapabilityLadder } from "./mounts.js";
@@ -540,14 +541,15 @@ export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: 
   const nowMs = opts.nowMs ?? systemClock.now();
   const day = fixedClock(nowMs).iso().slice(0, 10);
   const trials = (opts.trials ?? readModelTrials()).filter((trial) => trial.startedOn <= day);
-  if (trials.length === 0) return [];
+  const ids = trials.map((trial) => trial.id);
+  if (trials.length === 0 || dailyPassCovered(opts.stateDir, MODEL_TRIAL_RESULT_STEP, day, ids)) return [];
   const unread: string[] = [];
   const rows = await readLedgerUnionRecords(opts.stateDir, {
     step: [...MODEL_TRIAL_STEPS, MODEL_TRIAL_RESULT_STEP, ...(trials.some((trial) => trial.reviews) ? MODEL_TRIAL_REVIEW_STEPS : [])],
     since: `${trials.map((trial) => trial.startedOn).sort()[0]}T00:00:00.000Z`,
     onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
   if (unread.length > 0) throw new Error(`model trial ledger unreadable: ${unread.join(", ")}`);
-  return trials.flatMap((trial) => {
+  const recorded = trials.flatMap((trial) => {
     const earlier = rows.filter((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id) as Array<Row & ModelTrialResult>;
     if (earlier.some((row) => row.day === day)) return [];
     const latest = readModelTrialResult(opts.stateDir, trial.id);
@@ -557,6 +559,8 @@ export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: 
     opts.onResult?.(trial, result, earlier);
     return [result];
   });
+  noteDailyPass(opts.stateDir, MODEL_TRIAL_RESULT_STEP, day, ids);
+  return recorded;
 }
 
 /** The counts-only shape the public trial page is derived from: no task, pull request, title or reason leaves with it. */

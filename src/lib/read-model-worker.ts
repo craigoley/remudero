@@ -1226,8 +1226,6 @@ interface Slot {
   catchUp?: { startedAt: number; ticks: number; maxTickMs: number; lines: number; sourceBytes: number; loggedAt: number };
   /** Present while work is outstanding and nothing commits: the watchdog's episode. */
   stall?: { since: number; generation: number; reopened: boolean; escalated: boolean };
-  /** W1-T18787: the last try found an instance that is declared but not installed; one ledger row per episode. */
-  notInstalled?: boolean;
   /** The next background integrity check: at once after an unclean shutdown, else on the interval. */
   integrity?: { at: number; reason: string; running: boolean };
 }
@@ -1464,7 +1462,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       }
       Object.assign(slot.state, { tickedAt, generation: Number(db.meta("generation")), failures: 0, newestTs: newest == null ? null : fixedClock(Number(newest)).iso() });
       delete slot.state.reason;
-      slot.notInstalled = false;
+      delete slot.state.notInstalled;
       if (result.unread.length > 0) slot.state.reason = `unread archives: ${result.unread.join("; ")}`;
       trackCatchUp(slot, result, now, tickedAt);
       slot.backoffUntil = 0;
@@ -1477,7 +1475,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       watchProgress(slot, tickedAt, result.pending || result.unread.length > 0);
     } catch (error) {
       if (isNotInstalled(slot, error)) return waitForInstall(slot, now);
-      slot.notInstalled = false;
+      delete slot.state.notInstalled;
       // failSlot logs it, backs this instance off, and closes the slot on a lost lease.
       failSlot(slot, now, error);
       watchProgress(slot, now, true);
@@ -1505,8 +1503,8 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     slot.state.reason = "not installed: this server has no folder for the instance and has never read a row from it";
     slot.backoffUntil = now + READ_MODEL_MAX_BACKOFF_MS;
     watchProgress(slot, now, false);
-    if (slot.notInstalled) return;
-    slot.notInstalled = true;
+    if (slot.state.notInstalled) return;
+    slot.state.notInstalled = true;
     log("read_model.not_installed", { instance: slot.instance.name, retryInMs: READ_MODEL_MAX_BACKOFF_MS });
   }
 
