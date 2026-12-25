@@ -9,7 +9,8 @@ import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-gi
 
 /**
  * `localTo` is set only when OLD was a function-local name wherever it was renamed: the repo paths of those files.
- * `retained` is set only when every one of those files still names OLD in code after the round, so nothing removed it.
+ * `retained` is set only when every one of those files still uses OLD after the round. A declaration alone is no use: an
+ * alias left behind the moved call sites still starves their readers.
  */
 type RenamePair = { old: string; next: string; localTo?: readonly string[]; retained?: true };
 
@@ -336,7 +337,7 @@ export function renamePairs(diff: string): RenamePair[] {
 }
 
 function pairsInHunks(
-  hunks: readonly SourceHunk[], before?: CodeByPath, after?: CodeByPath, stillNames?: (file: string, name: string) => boolean,
+  hunks: readonly SourceHunk[], before?: CodeByPath, after?: CodeByPath, stillUses?: (file: string, name: string, local: boolean) => boolean,
 ): RenamePair[] {
   const pairs = new Map<string, { pair: RenamePair; hunks: SourceHunk[] }>();
   const codeNames = (lines: readonly string[], numbers: readonly number[], source?: ReadonlyMap<number, NameToken[]>) =>
@@ -369,7 +370,7 @@ function pairsInHunks(
       [...before.get(hunk.previousFile ?? hunk.file)!.values()].flat()
         .every((token) => token.text !== pair.old || token.name === false || token.local === true));
     // With no tree after the round, OLD is not known to remain anywhere.
-    const retained = stillNames !== undefined && renamedIn.every((hunk) => stillNames(hunk.file, pair.old));
+    const retained = stillUses !== undefined && renamedIn.every((hunk) => stillUses(hunk.file, pair.old, local));
     return {
       ...pair,
       ...(local ? { localTo: [...new Set(renamedIn.flatMap((hunk) => [hunk.previousFile ?? hunk.file, hunk.file]))] } : {}),
@@ -511,19 +512,30 @@ function functionLocalOffsets(path: string, source: string): Set<number> {
   return offsets;
 }
 
+/** A token after which a name is declared, not used. */
+const DECLARES = /^(?:const|let|var|function|class|interface|type|enum|namespace)$/;
+
 /**
- * Whether a file still names `old` in code. A comment, a literal, a type keyword in a type and a contextual keyword
- * spelled as syntax (`type Id =`, `} from "a"`, `get size()`) are not that name.
+ * Whether a file still uses `old` in code. A declaration, an import, a comment, a literal, a type keyword in a type and
+ * a contextual keyword spelled as syntax (`type Id =`, `} from "a"`, `get size()`) are not that use. For a name that was
+ * not local, a parameter or function-local binding of the same spelling is another name.
  */
-function namesInCode(path: string, source: string, old: string): boolean {
+function usesInCode(path: string, source: string, old: string, local: boolean): boolean {
   const { tokens, values } = producerTokens(path, source);
+  const locals = local ? undefined : functionLocalOffsets(path, source);
+  let importing = false;
   const inferred = values === undefined ? typePositions(tokens) : undefined;
   return tokens.some((token, i) => {
-    if (token.text !== old) return false;
+    const previous = tokens[i - 1]?.text ?? "";
+    // `import(` and `import.meta` are expressions; any other import runs up to its module name.
+    if (token.text === "import" && !/^[(.]$/.test(tokens[i + 1]?.text ?? "")) importing = true;
+    else if (importing && /^["']/.test(token.text)) importing = false;
+    if (token.text !== old || importing || locals?.has(token.start)) return false;
+    if (DECLARES.test(previous) || (previous === "*" && tokens[i - 2]?.text === "function")) return false;
     const { name, typePosition } = classifyName(token, values, inferred?.[i] ?? false);
     if (name === false || typePosition) return false;
     return name === "identifier" ||
-      (VALUE_POSITION.test(tokens[i - 1]?.text ?? "") && !/^[\w$"'`{*#]/.test(tokens[i + 1]?.text ?? ""));
+      (VALUE_POSITION.test(previous) && !/^[\w$"'`{*#]/.test(tokens[i + 1]?.text ?? ""));
   });
 }
 
@@ -585,8 +597,8 @@ async function renamesInTrees(diff: string, readBefore: ReadSource, readAfter: R
     afterSources.set(file, source);
     return source;
   })]);
-  const stillNames = (file: string, name: string) => namesInCode(file, afterSources.get(file)!, name);
-  return { pairs: pairsInHunks(hunks, oldCode, newCode, stillNames), bindingRewrites: bindingsInHunks(hunks, oldCode, newCode) };
+  const stillUses = (file: string, name: string, local: boolean) => usesInCode(file, afterSources.get(file)!, name, local);
+  return { pairs: pairsInHunks(hunks, oldCode, newCode, stillUses), bindingRewrites: bindingsInHunks(hunks, oldCode, newCode) };
 }
 
 interface RenameDodgeInput {
@@ -931,7 +943,7 @@ export async function renameDodgeRefusal({ pairs, bindingRewrites = [], changedP
   const locations = new Map<string, Array<{ at: string; source: string; path: string }>>();
   const refusals: string[] = [];
   for (const { old, next, localTo, retained } of pairs) {
-    // A swap that leaves OLD in each file it touched removed no name from them, so it is not a rename.
+    // A swap that leaves OLD in use in each file it touched removed no name from them, so it is not a rename.
     if (retained) continue;
     let readers = locations.get(old);
     if (!readers) {

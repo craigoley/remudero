@@ -17,7 +17,7 @@ const SOURCE = "src/publish.ts";
 const READER = "test/status-census.test.ts";
 const REGEX_READER = `// This census reads the call sites.\nconst publishCall = /\\b${OLD}\\(/g;\n`;
 const BEFORE = `function ${OLD}() {}\nexport function call() { ${OLD}(); }\n`;
-const AFTER = `function ${NEXT}() {}\nexport function call() { ${NEXT}(); }\n`;
+const AFTER = `function ${NEXT}() {}\nconst ${OLD} = ${NEXT};\nexport function call() { ${NEXT}(); }\n`;
 const TASK = "W1-T15207";
 // A fragment of the pattern scan in knowledge-gardener.ts.
 const NAME_PATTERN_LOOP = "for (const m of readFile(path).matchAll(/([\"'`])([\\w.-]+)\\1/g)) {";
@@ -144,7 +144,7 @@ test("W1-T15207 criterion 1: contextual names and code before template tails rem
   }
 });
 
-test("W1-T15207 criterion 2: a full rename of the definition and its call sites starves both readers", async () => {
+test("W1-T15207 criterion 2: moving the call sites and leaving an alias still starves both readers", async () => {
   const { renamePairs, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
   const script = "scripts/status-census.mjs";
   const diff = patch(SOURCE, BEFORE, AFTER);
@@ -637,7 +637,7 @@ async function judgeRound(t: TestContext, before: Record<string, string>, after:
   repo.git("commit", "-qm", "seed the sources and their reader");
   const base = repo.git("rev-parse", "HEAD");
   put(after);
-  const { readRenameDodgeRound, renameDodgeRefusal } = await import(["#src/lib", "fix-round-rename-dodge.js"].join("/"));
+  const { readRenameDodgeRound, renameDodgeRefusal } = await import("#src/lib/fix-round-rename-dodge.js");
   const input = await readRenameDodgeRound(repo.dir, base);
   assert.ok(input, "the round holds a swap the gate judges");
   const refusal = await renameDodgeRefusal(input);
@@ -654,7 +654,6 @@ test("W1-T15207 criterion 4: identifier swap with old name retained in the chang
   const swapped = kept.replace(`call() { ${OLD}`, `call() { ${NEXT}`);
   for (const [label, before, after] of [
     ["another call and the definition remain", kept, swapped],
-    ["an alias declaration remains", BEFORE, `function ${NEXT}() {}\nconst ${OLD} = ${NEXT};\nexport function call() { ${NEXT}(); }\n`],
   ] as const) {
     await t.test(label, async (sub) => {
       assert.deepEqual(await judgeRound(sub, { [SOURCE]: before }, { [SOURCE]: after }), { pairs: retained, refusal: undefined });
@@ -678,6 +677,21 @@ test("W1-T15207 criterion 4: identifier swap with old name retained in the chang
 test("W1-T15207 criterion 5: a full-file rename still refuses an unchanged literal reader", async (t) => {
   const refused = (old: string, next: string, line: number) =>
     `census-rename-dodge: ${old} → ${next} leaves an unchanged reader at ${READER}:${line}`;
+  const full = BEFORE.replaceAll(OLD, NEXT);
+  await t.test("the definition and its call site are both renamed", async (sub) => {
+    assert.deepEqual(await judgeRound(sub, { [SOURCE]: BEFORE }, { [SOURCE]: full }),
+      { pairs: [{ old: OLD, next: NEXT }], refusal: refused(OLD, NEXT, 2) });
+  });
+  for (const [label, left] of [
+    ["an alias", `const ${OLD} = ${NEXT};\n`],
+    ["an import", `import { ${OLD} } from ${JSON.stringify("./b.js")};\n`],
+    ["a generator declaration", `function* ${OLD}() {}\n`],
+    ["a parameter of the same spelling", `export function other(${OLD}: string) { return ${OLD}; }\n`],
+  ] as const) {
+    await t.test(`${label} left behind does not retain the old name`, async (sub) => {
+      assert.equal((await judgeRound(sub, { [SOURCE]: BEFORE }, { [SOURCE]: left + full })).refusal, refused(OLD, NEXT, 2));
+    });
+  }
   await t.test("a comment and a string that spell the old name do not retain it", async (sub) => {
     const mention = `// ${OLD} was here\nconst note = "${OLD}";\n`;
     assert.deepEqual(await judgeRound(sub, { [SOURCE]: mention + BEFORE }, { [SOURCE]: mention + AFTER }),
