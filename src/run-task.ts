@@ -675,7 +675,7 @@ import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsy
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
 import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
-import { escalationSpoolDrain, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear } from "./lib/host-escalation-spool.js";
+import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear, type SpoolEntry } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
@@ -731,6 +731,10 @@ import {
   taskContractRevision,
   ghIssueGateway,
   ghIssueGatewayAsync,
+  hostEscalationDestination,
+  matchDuplicateEscalation,
+  NEEDS_HUMAN_LABEL,
+  type EscalationDestinationRead,
   maintenanceOperatorChannel,
   presenceMode,
   setPresenceMode,
@@ -861,7 +865,7 @@ import {
   type TaskFilesLandingResult,
 } from "./lib/feedback-landing.js";
 export { readStandingDecisions };
-import { PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
+import { registryEscalationRoute, PLAN_DESTINATION_KINDS, resolvePlanDestination, resolvePlanDestinationForTarget, planDestinationPath, planDestinationRepository, type PlanDestinationKind, type PlanDestination, type PlanDestinationRepository } from "./lib/plan-destination.js";
 import {
   reconcileFeedbackLanding,
   type FeedbackReconcileRoot,
@@ -3193,7 +3197,7 @@ import { branchCitationPattern, branchNamesFingerprint, containingPullState, dec
 // (e.g. test/repo-root-identity.test.ts) keeps working unchanged; `repoRoot`/`resolveOwnerRepo`
 // were not exported before this move and stay that way, used here under their original names.
 import { repoRoot, resolveOwnerRepo, resolveRepoRoot } from "./lib/repo-location.js";
-import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type VerbPlanRoot } from "./lib/repo-location.js";
+import { daemonTargetRecordPath, readDaemonTargetRecord, resolveVerbPlanRoot, type DaemonTargetRecord, type VerbPlanRoot } from "./lib/repo-location.js";
 import { catalogTasksForVerb, resolveVerbTask } from "./lib/verb-task-lookup.js";
 import { planAmendmentReceipt, recordReplacedProof, taskAwaitsAmendment, triageAmendmentCandidate, verifiedProofProposal } from "./lib/refusal-amendment.js";
 import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GIT_FETCH_KILL_GRACE_MS, killAfterGrace, type AsyncGitRunner } from "./lib/git-fetch-retry.js";
@@ -6936,10 +6940,26 @@ export function daemonFreshnessReads(repoDir: string, env: NodeJS.ProcessEnv = p
   return { checkFreshness: read };
 }
 
-/** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. */
-function fleetIssueGatewayAsync(): AsyncIssueGateway {
-  const self = resolveOwnerRepo();
-  return ghIssueGatewayAsync(self.owner, self.repo);
+/** The product this instance's daemon drains, or undefined for the engine's own daemon. */
+function productTarget(config: Config): DaemonTargetRecord | undefined {
+  const target = readDaemonTargetRecord(join(config.root, "state"));
+  return target.kind === "record" && !target.record.isSelf ? target.record : undefined;
+}
+
+/** W1-T18954: where a product's daemon files. An unrouted product files in itself, and every named repository, an
+ *  operator's override too, must be private. */
+function productEscalationRoute(code: string): ReturnType<EscalationDestinationRead> {
+  const route = hostEscalationDestination();
+  const named = route.outcome === "unfiled" && route.unrouted === true ? registryEscalationRoute(code) ?? { outcome: "named" as const, repository: code } : route;
+  return named.outcome === "named" ? { ...named, checkPrivate: true } : named;
+}
+
+/** The fleet's own needs-human transport, as the daemon (which holds the App token) speaks it. W1-T18954: a product's
+ *  daemon runs the engine's code, so its route is its product's, never that of the checkout it runs from. */
+function fleetIssueGatewayAsync(config: Config, exec?: (args: string[]) => Promise<string>): AsyncIssueGateway {
+  const product = productTarget(config);
+  const { owner, repo } = product ?? resolveOwnerRepo();
+  return ghIssueGatewayAsync(owner, repo, { ...(exec ? { exec } : {}), ...(product ? { destination: () => productEscalationRoute(`${owner}/${repo}`) } : {}) });
 }
 
 /** W1-T16312 — the gateway for the issue a spooled close or comment names: its own repository, whatever the host's
@@ -6957,14 +6977,24 @@ function spooledIssueGatewayAt(exec?: (args: string[]) => Promise<string>): (url
 /** The daemon's drain of what host-side code spooled because it could not post (host-escalation-spool.ts).
  *  `exec` injects the `gh` transport (tests); production passes none. */
 export function escalationSpoolDrainWiring(config: Config, clock: Clock = systemClock, exec?: (args: string[]) => Promise<string>): ReturnType<typeof escalationSpoolDrain> {
-  const issues = exec ? (): AsyncIssueGateway => { const self = resolveOwnerRepo(); return ghIssueGatewayAsync(self.owner, self.repo, { exec }); } : fleetIssueGatewayAsync;
-  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues, clock }, spooledIssueGatewayAt(exec));
+  // W1-T18954: while core's page says that these starts wait for memory, a product's page would say it twice.
+  const toldByCore = async (entry: SpoolEntry): Promise<boolean> => {
+    const product = entry.kind === "escalate" && entry.source === HOST_MEMORY_ALERT_SOURCE ? productTarget(config) : undefined;
+    if (entry.kind !== "escalate" || product === undefined) return false;
+    const route = productEscalationRoute(`${product.owner}/${product.repo}`);
+    if (route.outcome !== "named") return false;
+    const core = resolveOwnerRepo();
+    const open = await ghIssueGatewayAsync(core.owner, core.repo, { ...(exec ? { exec } : {}), destination: () => route }).listOpen?.(NEEDS_HUMAN_LABEL);
+    return matchDuplicateEscalation(entry.escalation, open ?? []) !== undefined;
+  };
+  return escalationSpoolDrain({ stateDir: join(config.root, "state"), ledgerPath: ledgerPathFor(config), issues: () => fleetIssueGatewayAsync(config, exec), clock },
+    spooledIssueGatewayAt(exec), toldByCore);
 }
 
 /** The daemon's live-edit ladder (live-edit-ladder.ts): its own tree and the install tree, escalating
  *  through the needs-human channel as the fleet's GitHub identity, which the host's watchdog lacks. */
 export function liveEditLadderWiring(config: Config, clock: Clock = systemClock): LiveEditLadderWiring {
-  const issues = fleetIssueGatewayAsync;
+  const issues = (): AsyncIssueGateway => fleetIssueGatewayAsync(config);
   return {
     daemonRepoDir: repoRoot,
     installRepoDir: resolveInstallRoot(config),
@@ -26544,8 +26574,8 @@ export async function runRepositoryMaintenanceRung(
   const limits = policy ?? loadDefaultPolicy().values.objectReap;
   // W1-T10750: the gateway is resolved at first use, so a store that never escalates never reads the repo identity.
   const operator = {
-    open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync()).open(note),
-    close: (repo: string, url: string | undefined, comment: string) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync()).close(repo, url, comment),
+    open: (note: Parameters<ReturnType<typeof maintenanceOperatorChannel>["open"]>[0]) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).open(note),
+    close: (repo: string, url: string | undefined, comment: string) => maintenanceOperatorChannel(issues ?? fleetIssueGatewayAsync(config)).close(repo, url, comment),
   };
   const roots = new Set<string>();
   const reposRoot = join(config.root, "repos");
@@ -45376,7 +45406,7 @@ async function main(
   // W1-T17591: one row per ten minutes naming the code that inflated this process's gzip ledger rotations.
   installLedgerRotationReadSink((reads) => appendLedger(ledgerPathFor(loadConfig()),
     { run_id: "ledger-union", task_id: "_ledger", step: LEDGER_ROTATION_READS_STEP, host: hostname(), pid: process.pid, verb: process.argv[2] ?? "", ...reads }));
-  const starvationSpool = { source: "memory-budget", host: hostname(), clock: systemClock };
+  const starvationSpool = { source: HOST_MEMORY_ALERT_SOURCE, host: hostname(), clock: systemClock };
   installStarvationAlertSink(spoolingStarvationAlert(starvationSpool), spoolingStarvationClear(starvationSpool));
   // W1-T2893: `arg` (== rest[0]) is no longer read here — each HANDLERS entry that needs it
   // (registry.ts's REGISTRY, built above) derives its own from `rest`, since the old flat
