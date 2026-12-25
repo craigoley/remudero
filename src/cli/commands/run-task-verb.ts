@@ -72,7 +72,8 @@ import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
+import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
+import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
@@ -516,6 +517,8 @@ export interface RunTaskCommandHost {
   gitAdd: (worktreePath: string, relPath: string) => void;
   gitCommit: (worktreePath: string, message: string) => string;
 };
+  readonly buildOpsScopeAmendmentIo: (config: Config, publicRepo: { owner: string; repo: string }, log: (step: string, extra?: Record<string, unknown>) => void,
+    io?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">) => OpsScopeAmendmentIo;
   readonly buildProofAmendmentWritePorts: (params: {
     taskId: string;
     worktreePath: string;
@@ -1083,6 +1086,8 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   implementScopeAmendment?: (request: ScopeAmendmentRequest) => ScopeAmendmentOutcome;
   implementScopeAmendmentPortsIo?: Parameters<RunTaskCommandHost["buildProofAmendmentWritePorts"]>[1];
   implementScopeAmendmentState?: (url: string) => Promise<"open" | "merged" | "closed">;
+  /** W1-T18795: test seam for the landing of an ops record's amendment; production lands through the ops plan landing. */
+  implementOpsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">;
   spawnWallClockBoundMs?: number;
   workerRuleHeadlinesEnabled?: boolean;
   worktreeBaseDeps?: Parameters<typeof worktreeAdd>[4];
@@ -4484,6 +4489,7 @@ export async function runTask(
     implementScopeAmendment?: RunTaskBodyOptions["implementScopeAmendment"];
     implementScopeAmendmentPortsIo?: RunTaskBodyOptions["implementScopeAmendmentPortsIo"];
     implementScopeAmendmentState?: RunTaskBodyOptions["implementScopeAmendmentState"];
+    implementOpsScopeAmendment?: RunTaskBodyOptions["implementOpsScopeAmendment"];
     instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
     selectedModeFileIO?: RegistryFileIO;
     selectedRegistryIntent?: SelectedRegistryIntent;
@@ -7318,10 +7324,25 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     for (const { sha, undeclared } of [...harnessCommitRecords].reverse()) {
       scopeNeeded = await askScopeForLeftOutImports({
         taskId, branch, commit: { sha, undeclared }, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options),
-        amend: opts.implementScopeAmendment ?? ((request) => requestScopeAmendment(request, buildProofAmendmentWritePorts({
-          taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [], log,
-          gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
-        }, opts.implementScopeAmendmentPortsIo))),
+        amend: opts.implementScopeAmendment ?? (async (request) => {
+          const ops = task.catalog === "ops";
+          const ports = buildProofAmendmentWritePorts({
+            taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [],
+            log: ops ? (step, fields) => log(step, { ...fields, catalog: "ops" }) : log,
+            gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
+          }, opts.implementScopeAmendmentPortsIo);
+          if (!ops) return requestScopeAmendment(request, ports);
+          // W1-T18795: the record of an ops task is not in the public plan. It is amended where a fix round amends it.
+          const undeclared = (request.importers ?? []).filter((path) => !pathIsUnderDeclaredSurface(path, task.files ?? []));
+          return requestOpsScopeAmendment({ ...request,
+            // A test the harness admitted by its proof title needs no entry in files.
+            importers: undeclared.filter((path) => !path.startsWith("test/")),
+            buildSource: { repo: task.repo, dir: worktreePath, sha: await buildScopeSourceCommit(worktreePath, request.headSha, request.paths) },
+          }, task.sourcePath, {
+            ...host.buildOpsScopeAmendmentIo(config, { owner, repo: task.repo }, log, opts.implementOpsScopeAmendment),
+            lookupIdentity: ports.lookupIdentity, recordIdentity: ports.recordIdentity,
+          });
+        }),
       });
       if (scopeNeeded) break;
     }
