@@ -289,17 +289,19 @@ function sameTreeWithoutCodeRemedy(diff: GateRepairCompare, pair: CiFailurePair)
 /** W1-T15729: the repaired pairs an earlier pass read and found no evidence for, by {@link repairNoEvidenceKey}. */
 export const REPAIR_NO_EVIDENCE_FILE = "gate-gardener-repair-no-evidence.json";
 
-/** W1-T15729: a pair's red and green commits are immutable, and so is its compare; whether a suite is enrolled is
- *  the rule set's, so the key carries the enrolled gates: a pass under another rule set reads the pair again. */
-export function repairNoEvidenceKey(rules: readonly GateRepairRule[], pair: CiFailurePair): string {
-  const enrolled = [...new Set(rules.map((rule) => rule.gate))].sort().join(",");
-  return [pair.gate, pair.producerKey ?? "", pair.redSha, pair.greenSha ?? "", enrolled].join("|");
+/** W1-T15729: a pair's red and green commits are immutable, and so is its compare: they alone key its answer. */
+export function repairNoEvidenceKey(pair: CiFailurePair): string {
+  return [pair.gate, pair.producerKey ?? "", pair.redSha, pair.greenSha ?? ""].join("|");
 }
+
+/** W1-T18723: a no-evidence answer changes only when one of `reopenedBy` is enrolled. Any other rule-set change
+ *  leaves it as it was, so the pair is neither read nor ledgered again. */
+interface RepairNoEvidence { reason: string; reopenedBy: string[] }
 
 export async function loadGateRepairObservations(rules: readonly GateRepairRule[], sources: GateDefuseSources = {},
   log: GardenerDeps["log"] = () => {}, noEvidencePath?: string): Promise<GateRepairObservation[]> {
-  const known = (noEvidencePath !== undefined && existsSync(noEvidencePath) ? readJson(noEvidencePath) : {}) as Record<string, string>;
-  const learned: Record<string, string> = {};
+  const known = (noEvidencePath !== undefined && existsSync(noEvidencePath) ? readJson(noEvidencePath) : {}) as Record<string, RepairNoEvidence>;
+  const learned: Record<string, RepairNoEvidence> = {};
   try {
     return await readGateRepairObservations(rules, sources, log, known, learned);
   } finally {
@@ -310,7 +312,8 @@ export async function loadGateRepairObservations(rules: readonly GateRepairRule[
 }
 
 async function readGateRepairObservations(rules: readonly GateRepairRule[], sources: GateDefuseSources,
-  log: GardenerDeps["log"], known: Readonly<Record<string, string>>, learned: Record<string, string>): Promise<GateRepairObservation[]> {
+  log: GardenerDeps["log"], known: Readonly<Record<string, RepairNoEvidence>>, learned: Record<string, RepairNoEvidence>): Promise<GateRepairObservation[]> {
+  const enrolled = new Set(rules.map((rule) => rule.gate));
   const readJsonAsync = sources.ghJson ?? ((args: string[]) => ghJsonAsync(args));
   const readTextAsync = sources.ghText ?? ((args: string[]) => ghTextAsync(args));
   const repo = await readJsonAsync(["repo", "view", "--json", "nameWithOwner"]) as { nameWithOwner: string };
@@ -350,11 +353,11 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
     const corpus = collectCiFailureCorpus({ prs: [{ number: pr.number, commits: corpusCommits }] });
     for (const pair of corpus.pairs.filter((pair) => pair.state === "repaired")) {
       // W1-T15729: a pair an earlier pass found no evidence for gives the same answer: it is not read again.
-      const key = repairNoEvidenceKey(rules, pair);
-      if (known[key] !== undefined) continue;
+      const key = repairNoEvidenceKey(pair);
+      if (known[key] !== undefined && !known[key].reopenedBy.some((gate) => enrolled.has(gate))) continue;
       const comparePath = `${api}/compare/${pair.redSha}...${pair.greenSha}`;
-      const unavailable = (reason: string): void => {
-        learned[key] = reason;
+      const unavailable = (reason: string, reopenedBy: string[]): void => {
+        learned[key] = { reason, reopenedBy };
         log("gate.repair_evidence_unavailable", {
           pr_number: pr.number, gate: pair.gate, red_sha: pair.redSha, green_sha: pair.greenSha,
           reason, evidence_state: "unknown",
@@ -364,7 +367,7 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
       const files = diff.files ?? [];
       if (files.length === 0) {
         if (!sameTreeWithoutCodeRemedy(diff, pair)) throw new Error(`gate repair diff unreadable for PR #${pr.number}`);
-        unavailable("same-tree-no-code-remedy");
+        unavailable("same-tree-no-code-remedy", []);
         continue;
       }
       const direct = rules.filter((rule) => rule.gate === pair.gate);
@@ -373,12 +376,12 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
       let failedLog = "";
       if (!direct.length) {
         const jobId = failed && (checkJobId(rollupFromRest([failed], [])[0] ?? {}) ?? actionsJobIdOf(failed));
-        if (jobId === undefined) { unavailable("no-actions-job"); continue; }
+        if (jobId === undefined) { unavailable("no-actions-job", [pair.gate]); continue; }
         failedLog = await readTextAsync(["run", "view", "--job", jobId, "--log-failed"]);
       }
       const failedSuites = failedSuitesInLog(failedLog);
       const implicated = direct.length ? direct : rules.filter((rule) => failedSuites.has(rule.gate));
-      if (!implicated.length) { unavailable("no-enrolled-failed-suite"); continue; }
+      if (!implicated.length) { unavailable("no-enrolled-failed-suite", [pair.gate, ...failedSuites]); continue; }
       const raw = files.some(file => typeof file.patch !== "string")
         ? await readTextAsync(["api", comparePath, "-H", "Accept: application/vnd.github.diff"]) : "";
       const repairDiff = files.map(file => `diff --git a/${file.filename} b/${file.filename}\n${
