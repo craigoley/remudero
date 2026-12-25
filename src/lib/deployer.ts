@@ -2233,7 +2233,9 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   let decision = decide();
   // W1-T13981: limits that only rise reach the running container, so the recycle they alone asked for is not needed. Every
   // hold on that recycle (STOP, a recent failure) has already been weighed; a raise that does not take keeps the recycle.
-  if (decision.recycle === "create-drift" && !mountPlanDrift?.length && resourcePolicyOnlyRises(resourcePolicyDrift ?? [])
+  // An unread mount plan asks for no recreate by itself, so it does not stop a raise that needs none.
+  const mountsUnchanged = mountPlanDrift === undefined || mountPlanDrift.length === 0;
+  if (decision.recycle === "create-drift" && mountsUnchanged && resourcePolicyOnlyRises(resourcePolicyDrift ?? [])
     && deps.raiseResourcePolicy && opts.dryRun !== true) {
     const drift = resourcePolicyDrift!;
     try {
