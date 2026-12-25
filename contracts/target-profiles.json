@@ -1,7 +1,7 @@
 {
   "manifest": "target-profiles",
   "schemaVersion": "target-profiles-v1",
-  "description": "Core-owned, reviewed suite roots and quality profiles per target repository, read from the harness's own tree and never from a target checkout. A repository with no row refuses. A consumer profile is reviewed against that repository's package.json and .github/workflows/ci.yml (or the other workflows it names), so a changed declaration there needs a reviewed change here.",
+  "description": "Core-owned, reviewed suite roots and quality profiles per target repository, read from the harness's own tree and never from a target checkout. A repository with no row refuses. A repository under declaredEmpty has no suite and no quality command, so its preflight runs commit policy only and reads none of its files. A consumer profile is reviewed against that repository's package.json and .github/workflows/ci.yml (or the other workflows it names), so a changed declaration there needs a reviewed change here.",
   "targets": [
     {
       "owner": "craigoley",
@@ -154,5 +154,8 @@
         "tools": ["eslint", "tsc", "vite", "vitest"]
       }
     }
+  ],
+  "declaredEmpty": [
+    { "owner": "craigoley", "repo": "remudero-sandbox" }
   ]
 }

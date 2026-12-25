@@ -3,7 +3,7 @@ import { join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
-import { targetProfileFor } from "./target-profiles.js";
+import { targetDeclaredEmpty, targetProfileFor } from "./target-profiles.js";
 import { commitlintStep, defaultPreflightSpawn, emitterChecksStep, type PreflightDeps } from "./commit-message.js";
 import { boundedSuiteLeaf, LOCAL_FULL_SUITE_TIMEOUT_MS, type CiParityStepResult } from "./ci-parity.js";
 import { acquireTestSlot, lowPriorityCommand, readMemoryHeadroom, testSlotExecutionAllowed, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
@@ -51,6 +51,14 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       const recordLint = resolve(root, OPS_RECORD_LINT);
       accessSync(recordLint, constants.R_OK);
       return { kind: "consumer", root: resolve(root), repository, harnessRoot: resolve(HARNESS_ROOT), commands: [], recordLint };
+    }
+    if (targetDeclaredEmpty(target.owner, target.repo)) {
+      // W1-T15863: zero quality commands, and no package, CI or tool file of the target is read.
+      if (options.proofs) throw new Error("consumer proof discrimination is unavailable in this preflight profile");
+      if (options.coverage) throw new Error("target declares no coverage command");
+      accessSync(join(HARNESS_ROOT, "node_modules/.bin/commitlint"), constants.R_OK);
+      accessSync(join(HARNESS_ROOT, "commitlint.config.mjs"), constants.R_OK);
+      return { kind: "consumer", root, repository, harnessRoot: HARNESS_ROOT, commands: [] };
     }
     const quality = targetProfileFor(target.owner, target.repo)?.preflight;
     if (quality?.kind === "core") return { kind: "core", root, repository };
@@ -157,6 +165,8 @@ export function runProjectPreflight(
     if (lint) steps.push(lint);
     return { ok: steps.every(step => step.ok), steps };
   }
+  // With no target command there is nothing to admit: commit policy must not be refused for memory or a test slot.
+  if (project.commands.length === 0) return { ok: steps.every(step => step.ok), steps };
   let slot: TestSlotLease | undefined;
   try {
     const memory = (deps.testSlot?.memoryHeadroom ?? readMemoryHeadroom)();
