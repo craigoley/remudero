@@ -24336,7 +24336,7 @@ export interface PrFileStatus {
 }
 
 /** W1-T13994: the undeclared paths split by whether the merge base holds them. A path the file list does not show,
- *  or a list that could not be read, counts as existing at base: an existing test edit is never added to scope. */
+ *  or a list that could not be read, counts as existing at base: an existing test is told to keep its assertions. */
 export interface ScopeExceededPaths {
   newOnHead: string[];
   existingAtBase: string[];
@@ -24350,9 +24350,9 @@ export function splitScopeExceededPaths(paths: readonly string[],
 
 const isTestPath = (path: string) => path.startsWith("test/");
 
-/** W1-T13994: the kind each undeclared path is handled as. An existing test file and any plan path go to
- *  revert-or-justify and are never fleet-amended; every other path (new on the head, or an existing non-test file)
- *  goes to the scope-amendment request, which applies its own refusals. */
+/** W1-T13994: the kind each undeclared path is handled as. A plan path goes to revert-or-justify and is never
+ *  fleet-amended; every other path, an outdated existing test included (W1-T19002, operator-approved trial), goes to
+ *  the scope-amendment request, which applies its own refusals. */
 export type ScopeExceededPathKind = "existing-test" | "plan" | "new-on-head" | "existing-non-test";
 
 export function scopeExceededPathKind(split: ScopeExceededPaths, path: string): ScopeExceededPathKind {
@@ -24361,7 +24361,7 @@ export function scopeExceededPathKind(split: ScopeExceededPaths, path: string): 
   return isTestPath(path) ? "existing-test" : "existing-non-test";
 }
 
-const REVERT_OR_JUSTIFY_KINDS: ReadonlySet<ScopeExceededPathKind> = new Set(["existing-test", "plan"]);
+const REVERT_OR_JUSTIFY_KINDS: ReadonlySet<ScopeExceededPathKind> = new Set(["plan"]);
 
 /** W1-T13994: the fix round's prompt line for each undeclared path, by its kind. */
 export function scopeExceededFixConstraint(split: ScopeExceededPaths): string {
@@ -24381,8 +24381,9 @@ export function scopeExceededFixConstraint(split: ScopeExceededPaths): string {
       ? `- ${path} (exists at the merge base): if the task needs the edit, keep it and request a scope amendment ` +
         `for it; otherwise restore its merge-base content.`
       : kind === "existing-test"
-      ? `- ${path} (a test file that exists at the merge base): ${revertOrJustify(path, "The fleet never adds an edit " +
-        "to an existing test file to scope, because a sibling-suite edit can weaken an assertion")}`
+      ? `- ${path} (a test file that exists at the merge base): if the task's change makes it outdated, keep the smallest ` +
+        `edit, keep every assertion that still applies, and request a scope amendment for it; otherwise restore its ` +
+        `merge-base content.`
       : `- ${path} (a plan path): ${revertOrJustify(path, "The fleet never amends a task's scope to take a plan path; " +
         "a plan record changes in its own plan PR")}`);
   }
@@ -32080,7 +32081,7 @@ async function runSweepPinned(
         actionHold: deps.actionable?.("post-review", pr) === false
           ? deps.standDownReasonFor?.("post-review") ?? "post-review deferred by this pass" : undefined,
         ...(disposition === "blocked-fixable" || heldRepeatDue ? { repairLane: { live: () => liveFixOfHead(pr, deps.now?.() ?? systemClock.now()),
-          admits: disposition === "blocked-fixable" && (deps.actionable?.("blocked-fixable", pr) ?? true), turns: fixClaims.repairTurns } } : {}) }) : undefined;
+          owns: disposition === "blocked-fixable", admits: disposition === "blocked-fixable" && (deps.actionable?.("blocked-fixable", pr) ?? true), turns: fixClaims.repairTurns } } : {}) }) : undefined;
     // W1-T18830: a held repeat leaves the failure to the repair lane, so the disposition stands.
     if (codeAdvance !== undefined && codeAdvance.kind !== "held") {
       if (codeAdvance.kind === "queued" && repeatHold?.head_sha === pr.headSha) endRepeatHold("run");
