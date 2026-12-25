@@ -8,7 +8,7 @@ import { copyIntoLane } from "./architect-source-copy.js";
 import { systemClock, type Clock } from "./clock.js";
 import { writeAtomicAsync } from "./fs-race-safe.js";
 import { mutationVerdictArtifactZipRestArgs, zipTextMembers } from "./mutation-verdict-pull.js";
-import { PLAY_REPORT_ID, PRODUCT_NOTE_TEXT_BYTES, playNoteState, productNoteViews, readProductNotes, saveProductNote } from "./product-notes.js";
+import { PLAY_REPORT_ID, EARLIER_LOOKS_FILE, PRODUCT_NOTE_TEXT_BYTES, earlierLooksText, earlierPlayNotes, playNoteState, productNoteViews, readProductNotes, saveProductNote } from "./product-notes.js";
 
 export const PLAY_ARTIFACT_NAME = "play-report";
 export const PLAY_WORKFLOW = "play.yml";
@@ -44,16 +44,20 @@ const artifactsSchema = z.object({ artifacts: z.array(z.object({ id: z.number().
 const compareSchema = z.object({
   ahead_by: z.number().int().nonnegative(),
   commits: z.array(z.object({ sha: z.string(), commit: z.object({ message: z.string() }) })),
-  files: z.array(z.object({ filename: z.string() })).optional(),
 });
+const commitFilesSchema = z.object({ files: z.array(z.object({ filename: z.string() })).optional() });
 /** Runs of the play workflow looked through for one that kept its report. */
 const PLAY_RUNS_READ = 10;
-/** The most later commits and files the note names. */
-const LATER_COMMITS_IN_NOTE = 25;
-const LATER_FILES_IN_NOTE = 25;
+/** The most later commits whose files are asked for, each one read of GitHub. */
+const LATER_COMMITS_READ = 25;
+/** The most files the note names for one commit, and the room all later commits get in it, so what the players saw keeps its place. */
+const LATER_FILES_IN_NOTE = 12;
+const LATER_BYTES_IN_NOTE = 4 * 1024;
+/** Beside the pictures: every later commit that was read, with all its files. */
+export const LATER_CHANGES_FILE = "later-changes.txt";
 
-/** What merged on the game's main since the play, as the note names it. */
-export type LaterChanges = { known: true; total: number; commits: Array<{ sha: string; title: string }>; files: string[] } | { known: false };
+/** What merged on the game's main since the play, as the note names it. A commit whose files GitHub did not name has `undefined`. */
+export type LaterChanges = { known: true; total: number; commits: Array<{ sha: string; title: string; files: string[] | undefined }> } | { known: false };
 
 const stateSchema = z.object({
   version: z.literal(1), checkedAt: z.string().datetime(),
@@ -76,14 +80,22 @@ async function readState(stateDir: string): Promise<State | undefined> {
 export const playIsBroken = (report: PlayReport): boolean =>
   report.sessions.length === 0 || report.sessions.some((session) => !session.finished || session.crashes.length > 0);
 
-/** The lines that say what merged after the play; the pictures are older than all of it. */
-function laterChangesText(later: LaterChanges): string[] {
+function changedFilesText(files: string[] | undefined, most: number): string {
+  if (files === undefined) return "its files are unknown: GitHub did not answer";
+  if (files.length === 0) return "changed no file";
+  const more = files.length - most;
+  return `changed ${files.slice(0, most).join(", ")}${more > 0 ? ` and ${more} more` : ""}`;
+}
+
+/** The lines that say what merged after the play; the pictures are older than all of it. With `room`, the commits that fit in it. */
+function laterChangesText(later: LaterChanges, room?: { bytes: number; files: number }): string[] {
   if (!later.known) return ["What merged since this play is unknown: GitHub did not answer, so the pictures may be older than some change."];
   if (later.total === 0) return ["Nothing has merged since this play."];
+  let used = 0;
+  const lines = later.commits.map(({ sha, title, files }) => `- ${sha.slice(0, 9)} ${title} (${changedFilesText(files, room?.files ?? Infinity)})`)
+    .filter((line) => room === undefined || (used += Buffer.byteLength(line) + 1) <= room.bytes);
   return [`Merged since this play (${later.total}); the pictures are older than all of it:`,
-    ...later.commits.map(({ sha, title }) => `- ${sha.slice(0, 9)} ${title}`),
-    ...(later.total > later.commits.length ? [`- and ${later.total - later.commits.length} more`] : []),
-    ...(later.files.length > 0 ? [`Files they changed: ${later.files.join(", ")}`] : [])];
+    ...lines, ...(later.total > lines.length ? [`- and ${later.total - lines.length} more${lines.length < later.commits.length ? `; ${LATER_CHANGES_FILE} beside the pictures lists ${later.commits.length}` : ""}`] : [])];
 }
 
 /** What the planner reads first. The pictures and the whole report travel beside it. */
@@ -92,7 +104,7 @@ export function playNoteText(report: PlayReport, later?: LaterChanges): string {
     `The fleet played ${report.game} at commit ${report.commit.slice(0, 9)}.`,
     ...(report.changes === undefined || report.changes.length === 0 ? []
       : ["What this play did that the last plays of main did not:", ...report.changes.map((line) => `- ${line}`)]),
-    ...(later === undefined ? [] : laterChangesText(later)),
+    ...(later === undefined ? [] : laterChangesText(later, { bytes: LATER_BYTES_IN_NOTE, files: LATER_FILES_IN_NOTE })),
     ...(report.sessions.length === 0 ? ["No player got as far as opening the game."] : []),
     ...report.sessions.flatMap((session) => [
       `${session.name}: ${session.outcome}`,
@@ -162,14 +174,28 @@ export function playReportIntake(options: PlayReportsOptions): () => Promise<num
     return undefined;
   };
 
-  /** What merged on main after the played commit: one read of GitHub's compare. GitHub not answering is no reason to skip the look. */
+  const clip = (text: string, length: number) => text.replaceAll(/[\u0000-\u001f]/g, " ").trim().slice(0, length);
+  /** The files one commit changed. GitHub's compare names the files of all commits together, so each commit is asked for its own. */
+  const changedFiles = async (sha: string): Promise<string[] | undefined> => {
+    try {
+      const { files } = commitFilesSchema.parse(await options.readJson(["api", `repos/${repo}/commits/${sha}`]));
+      return (files ?? []).map(({ filename }) => clip(filename, 80));
+    } catch (error) {
+      log("play_report.read_failed", { repo, commit: sha, error: reason(error) });
+      return undefined;
+    }
+  };
+
+  /** What merged on main after the played commit: one read of GitHub's compare, then one for each commit it names. GitHub not
+   *  answering is no reason to skip the look. */
   const laterChanges = async (commit: string): Promise<{ later: LaterChanges; error?: string }> => {
     try {
       const compared = compareSchema.parse(await options.readJson(["api", `repos/${owner}/${name}/compare/${commit}...main?per_page=100`]));
-      const clip = (text: string, length: number) => text.replaceAll(/[\u0000-\u001f]/g, " ").trim().slice(0, length);
-      return { later: { known: true, total: compared.ahead_by,
-        commits: compared.commits.slice(0, LATER_COMMITS_IN_NOTE).map(({ sha, commit: { message } }) => ({ sha, title: clip(message.split("\n")[0] ?? "", 100) })),
-        files: (compared.files ?? []).slice(0, LATER_FILES_IN_NOTE).map(({ filename }) => clip(filename, 80)) } };
+      const commits: Array<{ sha: string; title: string; files: string[] | undefined }> = [];
+      for (const { sha, commit: { message } } of compared.commits.slice(0, LATER_COMMITS_READ)) {
+        commits.push({ sha, title: clip(message.split("\n")[0] ?? "", 100), files: await changedFiles(sha) });
+      }
+      return { later: { known: true, total: compared.ahead_by, commits } };
     } catch (error) { return { later: { known: false }, error: reason(error) }; }
   };
 
@@ -215,6 +241,9 @@ export function playReportIntake(options: PlayReportsOptions): () => Promise<num
     await rm(reports, { recursive: true, force: true });
     await mkdir(join(reports, id), { recursive: true });
     for (const member of members) await writeFile(join(reports, id, member.name), member.body);
+    const earlier = earlierPlayNotes(stateDir);
+    if (earlier.length > 0) await writeFile(join(reports, id, EARLIER_LOOKS_FILE), earlierLooksText(earlier));
+    if (later.known && later.commits.length > 0) await writeFile(join(reports, id, LATER_CHANGES_FILE), laterChangesText(later).join("\n"));
     const saved = saveProductNote(stateDir, { text: playNoteText(report, later), submissionKey: id, playReport: id,
       ...(followsLook === undefined ? {} : { followUp: followsLook }), ...(lookDue ? { weekly: true } : {}) }, clock);
     if (saved.state === "conflict") throw new Error(`${id} was already noted with another text`);

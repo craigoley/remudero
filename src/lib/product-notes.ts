@@ -151,8 +151,11 @@ export function playNoteState(stateDir: string, playReport: string): ProductNote
   return note === undefined ? undefined : productNoteViews(stateDir).find((view) => view.id === note.id)?.state;
 }
 
-/** How many earlier looks a brief lists: the newest ones, so a brief stays inside the one argument a plan run takes. */
-export const EARLIER_LOOKS_IN_BRIEF = 12;
+/** In a play's folder, beside its pictures: every earlier look at the game, however many fit in the planner's brief. */
+export const EARLIER_LOOKS_FILE = "earlier-looks.txt";
+/** The room earlier looks may take in a brief, which must stay inside the one argument a plan run takes (128 KiB on Linux).
+ *  The looks that do not fit are not lost: the play's folder holds all of them, and the brief says so. */
+export const EARLIER_LOOKS_BRIEF_BYTES = 48 * 1024;
 
 /** What became of one earlier look at the game. */
 export interface EarlierPlayNote {
@@ -180,7 +183,7 @@ export function earlierPlayNotes(stateDir: string, exceptNoteId?: string): Earli
     if (view.state === "closed") return [{ ...base, state: "closed", ...(view.prUrl ? { prUrl: view.prUrl } : {}) }];
     if (view.state === "covered" || view.state === "question") return [{ ...base, state: "none", reason: view.detail ?? "" }];
     return [];
-  }).slice(0, EARLIER_LOOKS_IN_BRIEF);
+  });
 }
 
 function validateProductNote(body: unknown): { error: string } | { text: string; submissionKey: string } {
@@ -237,7 +240,8 @@ export function productNotesBrief(repository: { owner: string; name: string }, n
 /** The most tasks one look at a game may add, so the plan gets the best of it and not a list. */
 export const PLAY_NOTE_TASKS = 3;
 
-function earlierLooksText(earlier: readonly EarlierPlayNote[]): string {
+/** Every earlier look in `earlier`, newest first. With `room`, the looks that fit in that many bytes and a line that says where the rest is. */
+export function earlierLooksText(earlier: readonly EarlierPlayNote[], room?: { bytes: number; rest: string }): string {
   const lines = earlier.map((look) => {
     const head = `- ${look.play}, looked at ${look.at}:`;
     const tasks = look.tasks.length > 0 ? `tasks ${look.tasks.join(", ")}` : "no task";
@@ -246,7 +250,11 @@ function earlierLooksText(earlier: readonly EarlierPlayNote[]): string {
     if (look.state === "closed") return `${head} ${tasks}, closed without a merge${look.prUrl ? ` (${look.prUrl})` : ""}.`;
     return `${head} no task. The reason, in full:\n    ${(look.reason || "(none was given)").replaceAll("\n", "\n    ")}`;
   });
-  return `Earlier looks at this game, newest first, with their tasks and what became of them:\n${lines.join("\n")}`;
+  let used = 0;
+  const fitting = room === undefined ? lines.length : lines.filter((line) => (used += Buffer.byteLength(line) + 1) <= room.bytes).length;
+  const left = lines.length - fitting;
+  return ["Earlier looks at this game, newest first, with their tasks and what became of them:", ...lines.slice(0, fitting),
+    ...(left > 0 ? [`- and ${left} older, listed the same way in ${room!.rest}: read that file before you add a task.`] : [])].join("\n");
 }
 
 /** The brief for a look at what the fleet saw when it played the game. Money, player data, accounts and leaderboard scoring stay the owner's. */
@@ -287,7 +295,7 @@ export function playNoteBrief(repository: { owner: string; name: string }, note:
       `- Write ${note.id} in the \`rationale:\` of every task you add.`,
       "- Do not GRILL. Answer CLEAR when you add no task."].join("\n"),
     ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress:\n" + openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
-    ...(earlier.length > 0 ? [earlierLooksText(earlier)] : []),
+    ...(earlier.length > 0 ? [earlierLooksText(earlier, { bytes: EARLIER_LOOKS_BRIEF_BYTES, rest: `${note.playReport}/${EARLIER_LOOKS_FILE}` })] : []),
     `Play note ${note.id}, ${note.submittedAt}:\n  ${note.text.replaceAll("\n", "\n  ")}`,
   ].join("\n\n");
 }

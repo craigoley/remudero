@@ -7,7 +7,7 @@ import { deflateRawSync } from "node:zlib";
 import { daemonDrainedQueueDeps } from "#src/cli/commands/daemon.js";
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import { copyPlayReportIntoLane, PLAY_CHECK_MS, PLAY_LOOK_MS, playNoteText, playReportIntake, type PlayReport } from "#src/lib/play-reports.js";
-import { PRODUCT_NOTE_TEXT_BYTES, PRODUCT_NOTES_PROGRESS_FILE, playNoteBrief, productNotesPlanner, readProductNotes, saveProductNote } from "#src/lib/product-notes.js";
+import { PRODUCT_NOTE_TEXT_BYTES, PRODUCT_NOTES_PROGRESS_FILE, earlierPlayNotes, playNoteBrief, productNotesPlanner, readProductNotes, saveProductNote } from "#src/lib/product-notes.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -51,6 +51,8 @@ function fixture(t: TestContext) {
   const asked: string[] = [], started: string[][] = [];
   /** What GitHub answers to a compare of the played commit with main: nothing has merged until a test says so. */
   const later: { value: unknown } = { value: { ahead_by: 0, commits: [], files: [] } };
+  /** The files each later commit changed, by the letter its sha repeats. GitHub does not answer for any other commit. */
+  const changed: Record<string, string[]> = {};
   const options = {
     repository, stateDir, clock,
     readJson: async (args: string[]) => {
@@ -60,6 +62,12 @@ function fixture(t: TestContext) {
       if (path.includes("/compare/")) {
         if (later.value instanceof Error) throw later.value;
         return later.value;
+      }
+      const sha = /\/commits\/([0-9a-f]{40})$/.exec(path)?.[1];
+      if (sha) {
+        const files = changed[sha[0]!];
+        if (files === undefined) throw new Error("HTTP 503");
+        return { files: files.map((filename) => ({ filename })) };
       }
       // The runs of the play workflow, newest first, as GitHub filters them by branch and cuts them to a page.
       if (path.includes("/actions/workflows/play.yml/runs?")) {
@@ -83,7 +91,7 @@ function fixture(t: TestContext) {
   };
   const outcomes = (byNote: Record<string, unknown>) => writeFileSync(join(stateDir, PRODUCT_NOTES_PROGRESS_FILE), JSON.stringify({ version: 1,
     notes: Object.fromEntries(Object.entries(byNote).map(([id, outcome]) => [id, { failures: 0, outcome }])) }));
-  return { root, stateDir, clock, plays, rows, asked, started, later, outcomes, options, intake: playReportIntake(options),
+  return { root, stateDir, clock, plays, rows, asked, started, later, changed, outcomes, options, intake: playReportIntake(options),
     notes: () => readProductNotes(stateDir), pass: (ms: number) => { nowMs += ms; },
     answer: () => writeFileSync(join(stateDir, PRODUCT_NOTES_PROGRESS_FILE), JSON.stringify({ version: 1,
       notes: Object.fromEntries(readProductNotes(stateDir).map(({ id }) => [id, { failures: 0, outcome: { state: "covered", detail: "CLEAR" } }])) })) };
@@ -321,6 +329,31 @@ test("W1-T18694 the brief lists earlier looks with their tasks, their state and 
   assert.doesNotMatch(brief.slice(0, at(/Earlier looks/)), /play-5, /, "the look being planned is not an earlier one");
 });
 
+test("W1-T18694 the brief leaves out no earlier look, and names the file with those that do not fit", async (t) => {
+  const f = fixture(t);
+  const looks = (count: number, detail: string) => {
+    const ids = Array.from({ length: count }, (_, n) => { f.pass(1000); const saved = playerNote(f, `look ${n}`, `play-${n + 1}`); return saved.state === "conflict" ? "" : saved.note.id; });
+    f.outcomes(Object.fromEntries(ids.map((id) => [id, { state: "covered", detail }])));
+  };
+  const note = { version: 1 as const, id: "note-0123456789abcdef", text: "x", submittedAt: "2026-12-24T15:00:00.000Z", playReport: "play-99" };
+  looks(13, "It played well.");
+  const listed = (text: string) => [...text.matchAll(/^- (play-\d+), looked at/gm)].map((match) => match[1]);
+  const all = Array.from({ length: 13 }, (_, n) => `play-${13 - n}`);
+  const brief = playNoteBrief(repository, note, [], earlierPlayNotes(f.stateDir));
+  assert.deepEqual(listed(brief), all);
+  assert.doesNotMatch(brief, /older, listed the same way/);
+
+  // Reasons too long for one brief: the newest looks stay in it, and the play's folder holds every one.
+  f.outcomes(Object.fromEntries(f.notes().map(({ id }) => [id, { state: "covered", detail: "é".repeat(5000) }])));
+  const long = playNoteBrief(repository, note, [], earlierPlayNotes(f.stateDir));
+  assert.deepEqual(listed(long), all.slice(0, 4));
+  assert.match(long, /\n- and 9 older, listed the same way in play-99\/earlier-looks\.txt: read that file before you add a task\./);
+  assert.ok(Buffer.byteLength(long) < 64 * 1024, "far inside the one argument a plan run takes");
+  f.plays.push({ id: 99, report: reportOf(session()) });
+  await f.intake();
+  assert.deepEqual(listed(readFileSync(join(f.stateDir, "play-reports", "play-99", "earlier-looks.txt"), "utf8")), all);
+});
+
 test("W1-T18694 the brief calls a fault gone only when this play reached the moment the task names", () => {
   const note = { version: 1 as const, id: "note-0123456789abcdef", text: "x", submittedAt: "2026-12-24T15:00:00.000Z", playReport: "play-3" };
   const brief = playNoteBrief(repository, note);
@@ -394,16 +427,33 @@ test("W1-T18694 the note lists what merged since the play", async (t) => {
   const f = fixture(t);
   const commit = (letter: string, message: string) => ({ sha: letter.repeat(40), commit: { message } });
   f.later.value = { ahead_by: 30, files: [{ filename: "src/ui/start.ts" }, { filename: "src/board.ts" }],
-    commits: [commit("b", "fix: the start button shows\n\nlong body"), ...Array.from({ length: 29 }, (_, n) => commit("c", `chore: change ${n}`))] };
+    commits: [commit("b", "fix: the start button shows\n\nlong body"), commit("d", "chore: empty"), commit("e", "chore: big"), commit("f", "chore: unread"),
+      ...Array.from({ length: 26 }, (_, n) => commit("c", `chore: change ${n}`))] };
+  Object.assign(f.changed, { b: ["src/ui/start.ts"], c: ["src/board.ts", "src/rules.ts"], d: [], e: Array.from({ length: 14 }, (_, n) => `f${n}.ts`) });
   f.plays.push({ id: 1, report: reportOf(session()) });
   await f.intake();
   const text = f.notes()[0]!.text;
   assert.ok(f.asked.includes(`repos/craigoley/arcade/compare/${"a".repeat(40)}...main?per_page=100`), "one read of the compare");
   assert.equal(f.asked.filter((path) => path.includes("/compare/")).length, 1);
-  assert.match(text, /Merged since this play \(30\); the pictures are older than all of it:\n- bbbbbbbbb fix: the start button shows\n- ccccccccc chore: change 0\n/);
-  assert.match(text, /\n- and 5 more\nFiles they changed: src\/ui\/start\.ts, src\/board\.ts\nphone, touch:/);
+  assert.match(text, /Merged since this play \(30\); the pictures are older than all of it:\n- bbbbbbbbb fix: the start button shows \(changed src\/ui\/start\.ts\)\n/);
+  assert.match(text, /\n- ccccccccc chore: change 0 \(changed src\/board\.ts, src\/rules\.ts\)\n/, "each commit is listed with its own files");
+  assert.match(text, /\n- ddddddddd chore: empty \(changed no file\)\n- eeeeeeeee chore: big \(changed f0\.ts, .*f11\.ts and 2 more\)\n/);
+  assert.match(text, /\n- fffffffff chore: unread \(its files are unknown: GitHub did not answer\)\n/, "one unread commit stops nothing");
+  assert.match(text, /\n- and 5 more\nphone, touch:/);
   assert.doesNotMatch(text, /long body/);
   assert.equal(f.rows.find(({ step }) => step === "play_report.noted")!.later, 30);
+
+  // Commits that touch many files never push out what the players saw; the folder beside the pictures holds every one.
+  const many = fixture(t);
+  many.later.value = { ahead_by: 20, commits: Array.from({ length: 20 }, (_, n) => commit("e", `chore: wide ${n}`)) };
+  many.changed.e = Array.from({ length: 14 }, (_, n) => `src/a/long/enough/folder/name/file-${n}.ts`);
+  many.plays.push({ id: 1, report: reportOf(session()) });
+  await many.intake();
+  const wide = many.notes()[0]!.text;
+  assert.match(wide, /\n- and 13 more; later-changes\.txt beside the pictures lists 20\nphone, touch:/);
+  assert.match(wide, /- frame times are not real here[^\n]*$/, "the note still ends with the last session");
+  const whole = readFileSync(join(many.stateDir, "play-reports", "play-1", "later-changes.txt"), "utf8");
+  assert.equal(whole.match(/^- eeeeeeeee chore: wide \d+ \(changed .*file-13\.ts\)$/gm)?.length, 20);
 
   const brief = playNoteBrief(repository, f.notes()[0]!);
   assert.match(brief, /The pictures are older than those commits, so a picture can never show that\s+one of them failed/);
