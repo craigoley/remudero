@@ -582,9 +582,12 @@ print_class_summary() {
 # keeps appending to it). The newest LOG_KEEP siblings are kept. A rotation that fails at any step leaves the live
 # log as it was, so this pass's lines still reach it. Only a log this pass's uid owns is rotated: the root tmp sweep
 # shares the cron log and must not leave root-owned siblings. A dry run rotates nothing.
-# INVARIANT the-current-run-is-logged: each log's size is read here, before this pass writes its first line, and
-# only those bytes are rotated. A pass that waits behind the lock logs "WAIT pass" first; that line, and every line
-# written after this point, stays in the live log.
+# INVARIANT the-current-run-is-logged: only the bytes a log held before this pass wrote to it are rotated.
+# INVARIANT every-queued-pass-keeps-its-wait-line (W1-T15600): before it logs "WAIT pass", a pass records each log's
+# size in <lock>.waiter.<pid> and holds a flock on that record while it lives. A rotation cuts no further than the
+# smallest offset of any live waiter, then moves every live waiter's offsets back by what it cut, so a queued pass
+# never applies a size read before a rotation. <lock>.registry serialises recording with rotating. A dead pass's
+# record is unlocked, so it is ignored and removed.
 LOG_MAX_MB="${RMD_CLEANUP_LOG_MAX_MB:-64}"
 LOG_KEEP="${RMD_CLEANUP_LOG_KEEP:-4}"
 LOG_ROTATE_PATHS="${RMD_CLEANUP_LOG_ROTATE_PATHS-$SCRIPT_DIR/host-cleanup.log:$AUDIT_LOG:$DECISION_LOG}"
@@ -594,16 +597,88 @@ esac
 log_bytes() { stat -c %s -- "$1" 2>/dev/null || stat -f %z -- "$1" 2>/dev/null; }
 IFS=: read -r -a LOG_ROTATE_LIST <<< "$LOG_ROTATE_PATHS"
 LOG_ROTATE_START=()
-for rotate_path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
-  rotate_start=""
-  [ -f "$rotate_path" ] && rotate_start=$(log_bytes "$rotate_path")
-  LOG_ROTATE_START+=("${rotate_start:-}")
-done
+log_sizes_now() {
+  local path size
+  LOG_ROTATE_START=()
+  for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+    size=0
+    [ -f "$path" ] && size=$(log_bytes "$path")
+    LOG_ROTATE_START+=("${size:-0}")
+  done
+}
+REGISTRY_FILE="$LOCK_FILE.registry"
+WAITER_FILE="$LOCK_FILE.waiter.$$"
+registry_lock() {   # fd 7
+  ( set -C; umask 022; : > "$REGISTRY_FILE" ) 2>/dev/null
+  [ ! -L "$REGISTRY_FILE" ] && { exec 7<"$REGISTRY_FILE"; } 2>/dev/null && $FLOCK_CMD -w 60 -E 73 7
+}
+registry_unlock() { { exec 7<&-; } 2>/dev/null; }
+waiter_register() {   # under registry_lock; fd 8 stays locked while this pass waits
+  local i=0 path
+  log_sizes_now
+  rm -f -- "$WAITER_FILE"
+  ( set -C; umask 022
+    for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+      printf '%s %s\n' "${LOG_ROTATE_START[$i]}" "$path"; i=$(( i + 1 ))
+    done > "$WAITER_FILE" ) 2>/dev/null && { exec 8<"$WAITER_FILE"; } 2>/dev/null && $FLOCK_CMD -n -E 73 8
+}
+waiter_offset() {   # waiter_offset <record> <log>: the offset the record holds for that log
+  local offset path
+  while read -r offset path; do
+    [ "$path" != "$2" ] || { printf '%s' "$offset"; return 0; }
+  done < "$1"
+  return 1
+}
+waiter_resume() {   # this pass's offsets as earlier rotations left them; with no record, nothing is rotated
+  local path offset
+  LOG_ROTATE_START=()
+  for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+    offset=0
+    [ -f "$WAITER_FILE" ] && offset=$(waiter_offset "$WAITER_FILE" "$path")
+    LOG_ROTATE_START+=("${offset:-0}")
+  done
+  rm -f -- "$WAITER_FILE"; { exec 8<&-; } 2>/dev/null
+}
+LIVE_WAITERS=()
+waiters_clamp() {   # under registry_lock: lowers this pass's offsets to the smallest of any live waiter
+  local record i path offset held
+  LIVE_WAITERS=()
+  for record in "$LOCK_FILE".waiter.*; do
+    [ -f "$record" ] && [ ! -L "$record" ] && { exec 8<"$record"; } 2>/dev/null || continue
+    $FLOCK_CMD -n -E 73 8; held=$?
+    exec 8<&-
+    if [ "$held" = 0 ]; then rm -f -- "$record"; continue; fi
+    LIVE_WAITERS+=("$record")
+    i=0
+    for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+      if offset=$(waiter_offset "$record" "$path"); then
+        # A record this pass cannot rewrite could not follow a cut, so that log is not cut at all.
+        [ -w "$record" ] || offset=0
+        [ "$offset" -ge "${LOG_ROTATE_START[$i]}" ] || LOG_ROTATE_START[$i]="$offset"
+      fi
+      i=$(( i + 1 ))
+    done
+  done
+}
+waiter_shift() {   # waiter_shift <record>: moves its offsets back by what this pass cut
+  local offset path i candidate next=""
+  [ -w "$1" ] || return 0
+  while read -r offset path; do
+    i=0
+    for candidate in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+      [ "$candidate" != "$path" ] || offset=$(( offset - ${LOG_ROTATE_CUT[$i]:-0} ))
+      i=$(( i + 1 ))
+    done
+    next+="$offset $path"$'\n'
+  done < "$1"
+  printf '%s' "$next" > "$1"   # in place: the waiter's flock is on this inode
+}
 
 # The lock is created once (O_EXCL, so never through a symlink) and then opened READ-ONLY: flock
 # needs no write access, so whichever identity created it, any mode the other can read works, and
 # an open without O_CREAT is outside fs.protected_regular entirely.
 [ "$DRY_RUN" = 1 ] || ( set -C; umask 022; : > "$LOCK_FILE" ) 2>/dev/null
+waited=0
 if [ "$DRY_RUN" = 1 ] && [ ! -e "$LOCK_FILE" ] && [ ! -L "$LOCK_FILE" ]; then
   log "rmd-host-cleanup: dry run without the pass lock ($LOCK_FILE is absent and a dry run creates nothing)"
 else
@@ -613,10 +688,17 @@ else
   $FLOCK_CMD -n -E 73 9
   lock_status=$?
   if [ "$lock_status" = 73 ] && [ "$LOCK_WAIT_SECONDS" -gt 0 ]; then
+    waited=1
+    # A dry run creates nothing, so it records nothing.
+    if [ "$DRY_RUN" != 1 ]; then
+      registry_lock && waiter_register || printf '%s\n' "WARN pass: cannot record this waiting pass beside $LOCK_FILE; it will rotate no log"
+    fi
     log "WAIT pass: another janitor pass holds the lock; waiting up to ${LOCK_WAIT_SECONDS} s"
-    $FLOCK_CMD -w "$LOCK_WAIT_SECONDS" -E 73 9
+    registry_unlock
+    $FLOCK_CMD -w "$LOCK_WAIT_SECONDS" -E 73 9 8<&-
     lock_status=$?
     if [ "$lock_status" = 73 ]; then
+      [ "$DRY_RUN" = 1 ] || rm -f -- "$WAITER_FILE"
       log "KEEP pass: another janitor pass still holds the lock after ${LOCK_WAIT_SECONDS} s"; exit 0
     fi
   fi
@@ -627,10 +709,12 @@ else
   esac
 fi
 
-# Rotates the first <bytes at pass start> bytes of a log; whatever this pass (or anything else) wrote after that
-# point is put back as the new live log.
+if [ "$waited" = 1 ] && [ "$DRY_RUN" != 1 ]; then waiter_resume; else log_sizes_now; fi
+
+# Rotates the first <bytes> bytes of a log; whatever was written after that point is put back as the new live log.
 rotate_log() {
   local f="$1" bytes="$2" owner stamp sib old n=0
+  ROTATED_BYTES=0
   [ -f "$f" ] && [ ! -L "$f" ] || return 0
   case "$bytes" in ""|*[!0-9]*) return 0 ;; esac
   [ "$bytes" -gt $(( 10#$LOG_MAX_MB * 1048576 )) ] || return 0
@@ -647,6 +731,7 @@ rotate_log() {
     && tail -c "+$(( bytes + 1 ))" -- "$f" > "$f.tail.part" 2>/dev/null && mv -f -- "$sib.part" "$sib"; then
     cat -- "$f.tail.part" > "$f"
     rm -f -- "$f.tail.part"
+    ROTATED_BYTES="$bytes"
     printf '%s\n' "ROTATE $f: $bytes bytes to $sib"
   else
     rm -f -- "$sib.part" "$f.tail.part" 2>/dev/null
@@ -658,11 +743,27 @@ rotate_log() {
     [ "$n" -le "$(( 10#$LOG_KEEP ))" ] || rm -f -- "$old"
   done
 }
-rotate_i=0
-for rotate_path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
-  [ -n "$rotate_path" ] && [ "$rotate_path" != /dev/null ] && rotate_log "$rotate_path" "${LOG_ROTATE_START[$rotate_i]}"
-  rotate_i=$(( rotate_i + 1 ))
-done
+LOG_ROTATE_CUT=()
+rotate_logs() {
+  local i=0 path
+  for path in ${LOG_ROTATE_LIST[@]+"${LOG_ROTATE_LIST[@]}"}; do
+    ROTATED_BYTES=0
+    [ -n "$path" ] && [ "$path" != /dev/null ] && rotate_log "$path" "${LOG_ROTATE_START[$i]}"
+    LOG_ROTATE_CUT[$i]="$ROTATED_BYTES"
+    i=$(( i + 1 ))
+  done
+}
+if [ "$DRY_RUN" = 1 ]; then
+  rotate_logs
+elif registry_lock; then
+  waiters_clamp
+  rotate_logs
+  for record in ${LIVE_WAITERS[@]+"${LIVE_WAITERS[@]}"}; do waiter_shift "$record"; done
+  registry_unlock
+else
+  registry_unlock
+  printf '%s\n' "WARN pass: cannot lock $REGISTRY_FILE; no log is rotated"
+fi
 
 # Every mutation goes through here, so DRY_RUN=1 has exactly one place to hold.
 act() {
