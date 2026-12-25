@@ -58,7 +58,7 @@ import { createProofCache, ProofCacheUnavailableError, type ProofCache, type Pro
 import { acquireProofCpuAdmission, acquireTestSlotAsync, defaultTestSlots, lowPriorityCommand, PROOF_CPU_ADMISSION_WAIT_STEP, proofCpuLine, readHostLoad, REVIEW_PROOF_SLOT_LABEL, testRunArgv, testRunConcurrency, testSlotExecutionAllowed, type BinaryProbe, type HostLoad, type ProofCpuAdmission, type ProofCpuAdmissionPorts, type ProofCpuLine, type TestSlotLease } from "./test-slot.js";
 import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool, type InstallTool } from "./install-tool.js";
-import { dependencySeedRootChoice, primeRefusalReceipt, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
+import { dependencySeedRootChoice, primeRefusalReceipt, privateCopyIdentity, SEED_LOCK_RECLAIMED, type DependencyGenerationRefusalReceipt } from "./dependency-seeds.js";
 import { filledCompiledSourceStore, withCompiledSources } from "./compiled-source-store.js";
 import { configPath } from "./config.js";
 import { noteReviewLaneChild } from "./review-lane-children.js";
@@ -3732,14 +3732,15 @@ export function refreshProofToolchain(
   }
 }
 
-/** W1-T17820: what identifies the shared install a proof run loads from, when {@link refreshProofToolchain} would leave it
- *  alone: a borrowed dependency generation, or an install whose marker matches its own lockfile. Undefined when a refresh
- *  could change the install, or when that cannot be told. */
+/** W1-T17820: what identifies the install a proof run loads from, when a refresh would bring nothing new: a borrowed
+ *  dependency generation, an install whose marker matches its own lockfile, or (W1-T18891) the checkout's own intact copy of a
+ *  generation, which is what a review's checkout holds. Undefined when a refresh could change the packages, or when that
+ *  cannot be told. */
 function settledToolchain(cwd: string): string | undefined {
   if (!reviewerOwnedCheckouts.has(resolve(cwd))) return undefined;
   try {
     const link = join(cwd, "node_modules");
-    if (!lstatSync(link).isSymbolicLink()) return undefined;
+    if (!lstatSync(link).isSymbolicLink()) return privateCopyIdentity(cwd);
     const modules = realpathSync(link), root = dirname(modules);
     const identity = `${modules}\0${statSync(modules).ino}`;
     if (existsSync(join(root, "ready.json"))) return identity;

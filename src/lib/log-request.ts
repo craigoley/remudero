@@ -277,10 +277,10 @@ function classTable(title: string, columns: string[], rows: string[][], classAt:
 
 /** The nearest-rank percentile of an ascending list. */
 const rank = (sorted: Float64Array, p: number): number => sorted[Math.max(0, Math.ceil(p * sorted.length) - 1)]!;
-const SPREAD_COLUMNS = ["rows", "sum", "median", "p90", "max"];
+const SPREAD_COLUMNS = ["rows", "sum", "min", "p5", "median", "p90", "max"];
 function spread(values: readonly number[]): string[] {
   const sorted = Float64Array.from(values).sort();
-  return [String(sorted.length), round(sorted.reduce((a, b) => a + b, 0)), round(rank(sorted, 0.5)), round(rank(sorted, 0.9)), round(sorted.at(-1)!)];
+  return [String(sorted.length), round(sorted.reduce((a, b) => a + b, 0)), round(sorted[0]!), round(rank(sorted, 0.05)), round(rank(sorted, 0.5)), round(rank(sorted, 0.9)), round(sorted.at(-1)!)];
 }
 
 /** Counts of value tuples. A rare class folds into "other" when the counts are read, never while they grow. */
@@ -617,7 +617,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | --- | --- | --- |
 | count | rows per period | \`per\`: hour or day |
 | count_by | rows by up to three fields | \`by\` |
-| numbers | rows, sum, median, p90 and max of one number | \`field\`, optional \`by\` |
+| numbers | rows, sum, min, 5th percentile, median, p90 and max of one number | \`field\`, optional \`by\` |
 | first_last | first and last time each step was seen | none |
 | timeline | the steps of named runs or tasks in order | \`runs\` or \`tasks\`, up to 20 of each |
 | next | what followed each row, and how soon | \`then\`: \`steps\`, \`where\`, \`match\` (${MATCH_FIELDS.join(", ")}), \`within_minutes\`, optional \`by\` |
