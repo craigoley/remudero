@@ -4871,6 +4871,8 @@ export async function runTask(
   });
   };
   if (hasQualifiedSelectedRegistryRunContext()) {
+    // Copied now: the pre-dispatch guard may wait on git, and a caller's later change to its object must not reach this run.
+    if (Object.hasOwn(opts, "selectedRegistryIntent")) opts = { ...opts, selectedRegistryIntent: copySelectedRegistryIntent(opts.selectedRegistryIntent) };
     return execute();
   }
   const config = opts.config ?? loadConfig();
