@@ -7,6 +7,8 @@ import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { reviewCommand, resolveReviewTaskId, runReview } from "#src/run-task.js";
+import { resolvePlanCriteriaAtHeadAsync } from "#src/lib/review.js";
+import type { runReview as commandRunReview } from "#src/cli/commands/review.js";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
 const HEAD_SHA = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
@@ -119,4 +121,43 @@ test("W1-T2846: a positively marked plan-only filing never inherits its run-bran
 
 test("W1-T2846: a manual non-run branch with no trailer remains unattributed", () => {
   assert.equal(resolveReviewTaskId("## Acceptance\n- claim | grep: x in src/x.ts", "codex/manual-fix", false), undefined);
+});
+
+type CommandReviewArgs = Parameters<typeof commandRunReview>[1];
+
+async function reviewedArgs(root: string): Promise<CommandReviewArgs> {
+  const sentinel = "stop after the review arguments are captured";
+  let captured: CommandReviewArgs | undefined;
+  await assert.rejects(
+    () =>
+      reviewCommand("42", ["--repo", "acme/remudero"], {
+        fetchView: () => restView(""),
+        loadConfig: () => ({ root }) as Config,
+        fetchHead: () => {},
+        postReviewPending: async () => ({ posted: true }) as never,
+        materialize: stoppedMaterialization,
+        runReview: (async (args: CommandReviewArgs) => {
+          captured = args;
+          throw new Error(sentinel);
+        }) as never,
+      }),
+    (error: Error) => error.message === sentinel,
+  );
+  assert.ok(captured);
+  return captured;
+}
+
+test("W1-T15852 criterion 1: rmd review forwards task-record criteria provenance to judgeReview", async () => {
+  const args = await reviewedArgs(mkdtempSync(join(tmpdir(), "rmd-review-criteria-provenance-")));
+  assert.equal(args.task.id, "W1-T2846");
+  assert.ok((args.task.acceptance?.length ?? 0) > 0, "the criteria came from the task record, not an empty body");
+  assert.equal(args.criteriaFromTaskRecord, true, "the resolved source reaches the judge's evidence, not the scope-derived default");
+});
+
+test("W1-T15852 criterion 2: forwarding task-record criteria provenance preserves selected review criteria", async () => {
+  const args = await reviewedArgs(mkdtempSync(join(tmpdir(), "rmd-review-criteria-selection-")));
+  const record = await resolvePlanCriteriaAtHeadAsync("Remudero-Task: W1-T2846", REPO_ROOT, "plan/tasks.yaml", HEAD_SHA);
+  assert.ok(record.criteria.length > 0);
+  assert.equal(args.criteriaFromTaskRecord, true);
+  assert.deepEqual(args.task.acceptance, record.criteria, "the provenance flag changes which criteria are judged by nothing");
 });
