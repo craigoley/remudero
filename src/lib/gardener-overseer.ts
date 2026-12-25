@@ -64,11 +64,20 @@ export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_faile
  *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
 const OVERSEER_ROW_FIELDS = ["step", "ts", "name", "exit", "error", "reason", "heap_exhausted", "streak_failures", "delivered", "issue_url", "gardener",
   "filing_failed", "landing_refused", "pr_url", "acting", "actions", "awaiting", "causes", "total_pr_hours", "class", "hours", "failures",
-  "gardener_origin", "lane", "exit_class", "untracked"] as const;
+  "gardener_origin", "lane", "exit_class", "untracked", "executionMs"] as const;
 const PRICE_LINE_FIELDS = ["cause", "key", "state", "minutes", "hours"] as const;
 /** A cause is its name, or an object that names its kind too. */
 const CAUSE_FIELDS = ["kind", "name"] as const;
 const NAMING_FIELDS: ReadonlySet<string> = new Set(["class", "cause", "key", "kind", "name"]);
+
+/** W1-T18951: the line of a failed pass's stderr that names its error: the `GardenPassError` line its child writes
+ *  (W1-T15726), else the last line that names one, else the last line. */
+function passErrorLine(stderr: unknown): string | undefined {
+  if (typeof stderr !== "string") return undefined;
+  const lines = stderr.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  const line = lines.findLast((l) => l.startsWith("GardenPassError: ")) ?? lines.findLast((l) => /^\w*Error\b.*: /.test(l)) ?? lines.at(-1);
+  return line?.slice(0, 500);
+}
 
 /** W1-T18785: cuts a row to those fields. A cause's name can be a whole refusal text and returns in every pass's rows, so
  *  each name is held once for all the rows of one read. */
@@ -92,6 +101,8 @@ export function overseerRowCut(): (row: Row) => Row {
   };
   return (row) => {
     const kept = cut(row, OVERSEER_ROW_FIELDS);
+    const said = passErrorLine(row.stderr);
+    if (said !== undefined) kept.stderr = said;
     for (const list of ["ladder", "priced"]) {
       if (Array.isArray(row[list])) kept[list] = row[list].map((line: unknown) => isRecord(line) ? cut(line, PRICE_LINE_FIELDS) : line);
       else if (row[list] !== undefined) kept[list] = row[list];
@@ -454,6 +465,14 @@ function retroStreakEvent(attempt: Pick<RetroAttemptRecord, "retroAttemptAt" | "
       (typeof check === "string" ? `the newest failed pre-publish check ended \`${check}\`` : "no pre-publish check recorded a failure") } };
 }
 
+/** W1-T18951: how many passes failed. A failed pass writes its garden's own failure rows and then one `garden.pass` row, so
+ *  the rows written while that pass ran are the same failure. A row with no such pass around it counts on its own. */
+function failedPassCount(failures: readonly GardenerEvent[]): number {
+  const passes = failures.filter((e) => e.row.step === "garden.pass");
+  const within = (e: GardenerEvent) => passes.some((p) => typeof p.row.executionMs === "number" && e.at <= p.at && e.at >= p.at - p.row.executionMs);
+  return passes.length + failures.filter((e) => e.row.step !== "garden.pass" && !within(e)).length;
+}
+
 function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: number | undefined, failureOnly: boolean): { health?: Health; cadence?: number } {
   const cadence = gardenerCadenceMs(events.map((e) => e.at));
   const registryPasses = events.filter(e => e.row.step === "garden.pass");
@@ -465,12 +484,12 @@ function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: n
   if (failed.length + filing.length > 0) {
     const last = [...failed, ...filing].sort((a, b) => a.at - b.at).at(-1)!;
     const lastError = String(last.row.error ?? last.row.reason ?? (last.row.heap_exhausted === true ? "heap_exhausted" :
-      last.row.step === "garden.pass" ? `garden.pass exited ${String(last.row.exit)}` : ""));
+      last.row.step === "garden.pass" ? passErrorLine(last.row.stderr) ?? `garden.pass exited ${String(last.row.exit)}` : ""));
     // The retro's own publication notice owns the streak it already raised, unless that notice was never delivered.
     const owned = failed.every((e) => e.row.streak_failures !== undefined) &&
       since.some((e) => e.kind === "filing_escalated" && e.row.delivered !== false);
     const streak = failed.find((e) => e.row.streak_failures !== undefined)?.row.streak_failures;
-    return { cadence, health: { kind: "failure", failures: Math.max(failed.length + filing.length, typeof streak === "number" ? streak : 0), lastError, owned } };
+    return { cadence, health: { kind: "failure", failures: Math.max(failedPassCount([...failed, ...filing]), typeof streak === "number" ? streak : 0), lastError, owned } };
   }
   if (cadence !== undefined && !failureOnly) {
     const lastActivity = Math.max(events.at(-1)?.at ?? Number.NEGATIVE_INFINITY, mtimeMs ?? Number.NEGATIVE_INFINITY);

@@ -3688,6 +3688,8 @@ export function watchDispatchSpawn(
     log: (step: string, fields: Record<string, unknown>) => void;
     /** The daemon's recycle-PAUSE reader: a pending recycle ends the round on the checkpoint path. */
     recyclePending?: () => string | undefined;
+    /** Only a run child gives its collection here: it then forgets the bound's history once the bound is derived. */
+    collectAfterBound?: () => Promise<unknown>;
   },
   seams: {
     runWatchdog?: typeof runQuietWorkerWatchdog;
@@ -28677,8 +28679,8 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         let openings: FixLanePrOpenings | undefined;
         const spec = fixLaneGardenSpec(d, {
           ...sources,
-          interventions: (prs, sinceMs, records) => {
-            const read = readOperatorInterventions(sources, prs, sinceMs, records);
+          interventions: async (prs, sinceMs, records) => {
+            const read = await readOperatorInterventions(sources, prs, sinceMs, records);
             return openings === undefined ? read : filterFixLaneInterventions(read, openings);
           },
         });
@@ -41622,7 +41624,9 @@ export async function openMainRepairRevertPr(
     const evidence = { testFiles, revertDiff, revertDiffBytes, readFile: (path: string) => decode(readFileBytes(path)), readFileBytes, treeChecks };
     const { criteria, stale } = await mainRepairRevertCriteria(request, evidence, grade);
     const staleProofEvidence = stale.length > 0 ? { stale_proofs: stale } : {};
-    const refusalRow = { branch, offending_sha: request.offendingSha, ...staleProofEvidence };
+    const anchor = diffAnchor(revertDiff); // W1-T15820: a refusal also says why the diff offered no line to grep
+    const anchorEvidence = anchor.kind === "unavailable" ? { anchor_reason: anchor.reason } : {};
+    const refusalRow = { branch, offending_sha: request.offendingSha, ...anchorEvidence, ...staleProofEvidence };
     return await publishRevertOrRefuse(criteria, refusalRow, log, async () => {
       const body = renderMainRepairRevertBody(request, criteria);
       await gitPushRunBranchAsync(worktreePath, { stdio: "ignore" });

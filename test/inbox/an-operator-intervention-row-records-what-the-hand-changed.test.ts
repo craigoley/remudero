@@ -151,8 +151,8 @@ test("W1-T12836 criterion 2: a merged session PR on a run branch of a task the f
   const read = await withGh(t, [
     { when: "api graphql", stdout: JSON.stringify({ data: { repository: { p7: { ...FLEET_NODE, commits: { nodes: [] } } } } }) },
     { when: "pr list", stdout: JSON.stringify([SESSION_PR]) },
-  ], (calls) => {
-    const r = readOperatorInterventions({ owner: "acme", repo: "remudero" }, [7], 0, [FLEET_FAILED]);
+  ], async (calls) => {
+    const r = await readOperatorInterventions({ owner: "acme", repo: "remudero" }, [7], 0, [FLEET_FAILED]);
     assert.match(calls().find((c) => c.includes("api graphql"))!, /additions deletions parents\(first:1\) \{ totalCount nodes \{ oid \} \}/);
     assert.match(calls().find((c) => c.includes("pr list"))!, /number,headRefName,author,createdAt,files,state,mergedAt,mergeCommit/);
     return r;

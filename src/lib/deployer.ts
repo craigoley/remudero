@@ -222,6 +222,49 @@ export function readResourcePolicyDrift(
   }
 }
 
+const LIVE_POLICY_FLAGS = {
+  Memory: "memory", MemorySwap: "memory-swap", CpuShares: "cpu-shares", MemoryReservation: "memory-reservation",
+} as const;
+type LivePolicyField = keyof typeof LIVE_POLICY_FLAGS;
+
+/** W1-T13981: whether every drift is a limit already set that only rises, which `docker update` gives a running container.
+ *  memory.high is an annotation and needs a new container. Memory-swap counts memory too, so it must rise by at least as
+ *  much as memory does, or the container's swap allowance would shrink. */
+export function resourcePolicyOnlyRises(drift: readonly ResourcePolicyDrift[]): boolean {
+  const rise = (field: LivePolicyField): number => drift.filter((d) => d.field === field).reduce((sum, d) => sum + d.expected - d.actual, 0);
+  return drift.length > 0 && drift.every(({ field, expected, actual }) => field !== "MemoryHigh" && actual > 0 && expected > actual)
+    && rise("MemorySwap") >= rise("Memory");
+}
+
+/** W1-T13981: raise `container`'s limits to `drift`'s expected values without a new container. Docker keeps the values in
+ *  its HostConfig, so they hold after a restart. Every raised field is read back there, and memory.max and memory.swap.max
+ *  from the live cgroup; a difference throws and names the field, and the caller recycles as before. */
+export function applyResourcePolicyLive(
+  exec: (cmd: string, args: string[]) => string, installPath: string, container: string, drift: readonly ResourcePolicyDrift[],
+): void {
+  const read = (): Record<LivePolicyField, number> =>
+    JSON.parse(exec("docker", ["inspect", container, "--format", "{{json .HostConfig}}"])) as Record<LivePolicyField, number>;
+  const want = read();
+  for (const { field, expected } of drift) if (field !== "MemoryHigh") want[field] = expected;
+  const raised = new Set(drift.map((d) => d.field));
+  // Docker refuses a memory limit above the stored memory-swap, so the pair always goes together.
+  if (raised.has("Memory") || raised.has("MemorySwap")) raised.add("Memory").add("MemorySwap");
+  const fields = (Object.keys(LIVE_POLICY_FLAGS) as LivePolicyField[]).filter((field) => raised.has(field));
+  exec("docker", ["update", ...fields.map((field) => `--${LIVE_POLICY_FLAGS[field]}=${want[field]}`), container]);
+  const stored = read();
+  for (const field of fields) {
+    if (stored[field] !== want[field]) throw new Error(`${field} reads ${stored[field]} after the update, not ${want[field]}`);
+  }
+  if (!raised.has("Memory")) return;
+  const live = exec("bash", ["-c",
+    'source "$1" && cg="$(mht_cgroup_dir "$(docker inspect --format "{{.Id}}" "$2")")" && cat "$cg/memory.max" "$cg/memory.swap.max"',
+    "live-limits", join(installPath, "deploy", "memory-high-tuner.sh"), container]).trim().split(/\s+/);
+  const limits = [["memory.max", want.Memory], ["memory.swap.max", want.MemorySwap - want.Memory]] as const;
+  limits.forEach(([file, bytes], n) => {
+    if (live[n] !== String(bytes)) throw new Error(`${file} reads ${live[n] ?? "nothing"} after the update, not ${bytes}`);
+  });
+}
+
 export interface MountPlanDrift {
   target: string; // a bind's container path, or `env <NAME>`
   expected: string;
@@ -1714,6 +1757,8 @@ export interface DeployDeps {
   imageBakedCommitsBehind?: () => number | undefined;
   /** W1-T4267: compare policy arguments with Docker HostConfig. Undefined means UNKNOWN. */
   resourcePolicyDrift?: () => ResourcePolicyDrift[] | undefined;
+  /** W1-T13981: raise the running container's limits to `drift`'s expected values; throws when one does not take. */
+  raiseResourcePolicy?: (drift: readonly ResourcePolicyDrift[]) => void;
   mountPlanDrift?: () => MountPlanDrift[] | undefined; // W1-T6110; undefined means UNKNOWN
   // ── SERVE POLICY CONVERGENCE (serve-policy-convergence.ts) ── wired for the primary instance only.
   /** remudero-serve's live HostConfig against the serve role's policy; undefined is UNKNOWN. */
@@ -2134,7 +2179,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     }
   }
   const imageBakedCommitsBehind = deps.imageBakedCommitsBehind?.();
-  const resourcePolicyDrift = opts.imageDriftOnly === true ? deps.resourcePolicyDrift?.() : undefined;
+  let resourcePolicyDrift = opts.imageDriftOnly === true ? deps.resourcePolicyDrift?.() : undefined;
   const mountPlanDrift = opts.imageDriftOnly === true ? deps.mountPlanDrift?.() : undefined;
   const imageDrift = opts.imageDriftOnly === true && (imageBakedCommitsBehind ?? 0) > 0;
   const newestBakedSha = imageDrift ? deps.newestBakedSha?.() : undefined;
@@ -2163,7 +2208,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
           unsettled: drainRecord.blockers.filter((b) => deps.blockerSettled!(b, drainRecord) !== true),
         }
       : undefined;
-  const decision = decideDeployTrigger({
+  const decide = (): Decision => decideDeployTrigger({
     markerPresent: markerWasPresent,
     autoMode,
     autoRestartPressure,
@@ -2185,6 +2230,28 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     nowMs: deps.now(),
     ...(drainRefusal ? { drainRefusal } : {}),
   });
+  let decision = decide();
+  // W1-T13981: limits that only rise reach the running container, so the recycle they alone asked for is not needed. Every
+  // hold on that recycle (STOP, a recent failure) has already been weighed; a raise that does not take keeps the recycle.
+  // An unread mount plan asks for no recreate by itself, so it does not stop a raise that needs none.
+  const mountsUnchanged = mountPlanDrift === undefined || mountPlanDrift.length === 0;
+  if (decision.recycle === "create-drift" && mountsUnchanged && resourcePolicyOnlyRises(resourcePolicyDrift ?? [])
+    && deps.raiseResourcePolicy && opts.dryRun !== true) {
+    const drift = resourcePolicyDrift!;
+    try {
+      deps.raiseResourcePolicy(drift);
+      const left = deps.resourcePolicyDrift?.();
+      if (left === undefined || left.length > 0) {
+        throw new Error(`limits read back off the policy (${left?.map((d) => d.field).join(", ") ?? "unreadable"})`);
+      }
+      resourcePolicyDrift = left;
+      deps.log("deploy.resource_policy_applied_live", { drift });
+      decision = decide();
+    } catch (err) {
+      // deliberate: the recycle this decision already names is the fallback, and this row says why it was needed
+      deps.log("deploy.resource_policy_live_failed", { drift, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
   if (!decision.deploy) {
     deps.clearDeferredSince?.(); // nothing being deferred — no active deploy attempt
     // W1-T1239: no later tick revisits the `up-to-date` skip, so a request it satisfies is CONSUMED here,
@@ -3134,6 +3201,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         process.env.RMD_RESOURCE_POLICY_CONTAINER || imageShaContainer,
         o.stateRoot, // a learned memory.high (deploy/memory-high-tuner.sh) is current, not drift
       ),
+    raiseResourcePolicy: (drift) =>
+      applyResourcePolicyLive(exec, o.installPath, process.env.RMD_RESOURCE_POLICY_CONTAINER || imageShaContainer, drift),
     mountPlanDrift: () => // the launcher's own scratch_plan, from the checkout the recycle launches with
       readMountPlanDrift(exec, o.installPath, o.stateRoot, process.env.RMD_RESOURCE_POLICY_CONTAINER || imageShaContainer),
     newestBakedSha: () => drive((function* (): DeploySteps<string | undefined> {
