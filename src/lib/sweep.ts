@@ -340,7 +340,7 @@ import {
 import {
   buildHeldForHostMemorySince, flushLateSharedHostMemoryPass, flushSharedHostMemoryPass, openSharedHostMemoryPass, type SharedHostMemoryPass,
 } from "./lane-governor.js";
-import { BUILD_HOLD_MAX_READING_AGE_MS, fixChildPrecedenceHold, recordChildAdmissionReading, recordReviewStarted, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
+import { BUILD_HOLD_MAX_READING_AGE_MS, fixChildPrecedenceHold, recordChildAdmissionReading, recordReviewMemoryHold, recordReviewStarted, yieldingFixClaim, type PassWidthDecision } from "./review-precedence.js";
 import {
   capacityDecisionText,
   publishReviewDemand,
@@ -36626,7 +36626,7 @@ async function runSweepPinned(
   // child joins that same PR@head entry with its launched pid, and that pid's own tree RSS is what is read. A review
   // that runs in this process is read by the processes it started (W1-T18465).
   const memoryHigh = deps.reviewMemoryHigh ?? productionReviewMemoryHighReaders(deps);
-  const reviewMemoryHighHold = (): string | undefined => {
+  const reviewMemoryHighHold = (pr: OpenPrView): string | undefined => {
     if (memoryHigh === undefined) return undefined;
     const estimateMib = memoryHigh.estimateMib();
     const admittedPids = inFlightFullReviewPids();
@@ -36636,6 +36636,8 @@ async function runSweepPinned(
       admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib,
       // Every kind of review counts here, a plan review and one hosted in its own child as well: each ends and frees its room.
       nothingRunning: inFlightReviewCount() + childWorkCount("review") === 0 && sweepActiveWorkerCount(deps) === 0 });
+    const sinceMs = Date.parse(pr.checksGreenSince ?? fullQueuedAt(pr) ?? pr.createdAt ?? "");
+    recordReviewMemoryHold(verdict.admit ? undefined : { prNumber: pr.prNumber, sinceMs, atMs: deps.now?.() ?? systemClock.now() });
     return verdict.admit ? undefined : verdict.reason;
   };
 
@@ -36669,7 +36671,7 @@ async function runSweepPinned(
     const job = lane.jobs[index];
     if (job === undefined) return undefined;
     if (job.mode.kind === "full-review") {
-      const held = reviewMemoryHighHold();
+      const held = reviewMemoryHighHold(job.pr);
       if (held !== undefined) {
         closeAdmissions(held);
         return undefined;
