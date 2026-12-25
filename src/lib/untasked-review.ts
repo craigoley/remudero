@@ -68,7 +68,7 @@ export function extractTaskTrailerId(body: string): string | undefined {
 
 /** A positive record from the plan-only filing flows (`pr.opened` with `plan_only: true`). W1-T14902 moved it, with
  *  {@link resolveReviewTaskId}, from tick-read-worker.ts (which re-exports both) so the one PR task resolver reuses them. */
-export function isPlanOnlyFilingPr(ledger: Array<Record<string, unknown>>, prUrl: string): boolean {
+export function isPlanOnlyFilingPr(ledger: ReadonlyArray<Record<string, unknown>>, prUrl: string): boolean {
   return ledger.some((l) => l.step === "pr.opened" && l.pr_url === prUrl && l.plan_only === true);
 }
 

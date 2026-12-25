@@ -14,7 +14,6 @@
  * No fixed threshold gates a draft (operator ruling 2026-10-09, "I hate hard ceilings"): classes are RANKED by price and
  * the machine-filing judge decides whether the top one merits a draft.
  */
-import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
@@ -87,8 +86,8 @@ export const FIX_LANE_LADDER: LadderKind = {
   fallbackFiles: FIX_LANE_CODE,
   ownModules: ["src/lib/fix-lane-gardener.ts"],
   // W1-T17862: about nine in ten rows a pass holds are sweep rows, and it reads only these of their fields.
-  sweepFields: ["ts", "run_id", "round_id", "pr_number", "pr_url", "head_sha", "blocker", "blocker_owner", "disposition", "acted", "arm_armed",
-    "arm_outcome", "reason", "red_checks", "elapsed_ms", FAILED_RULE_SUITES_FIELD],
+  rowFields: { "sweep.disposed": ["ts", "run_id", "round_id", "pr_number", "pr_url", "head_sha", "blocker", "blocker_owner", "disposition", "acted",
+    "arm_armed", "arm_outcome", "reason", "red_checks", "elapsed_ms", FAILED_RULE_SUITES_FIELD] },
   classKey: fixLaneClassKey,
 };
 
@@ -181,19 +180,26 @@ const isCoverage = (f: Failure) => /diff.coverage|coverage-ratchet/i.test(`${f.c
 const isCensus = (f: Failure) => /rule-checks|\bcensus\b|reach[-_ ]ratchet|affected-suite-reach-ratchet|negative-reachability-ratchet|coverage-session-blanking|env[-_ ](?:var[-_ ])?registry/i
   .test(`${f.check} ${f.signature ?? ""}`);
 
-function missingSeam(source: string, line: number): string | undefined {
-  const scanner = createScanner(true, undefined, source);
+/**
+ * For each line of one source file, the imported call that line's catch arm or default implementation makes with no seam.
+ * W1-T18965: the file is scanned once for all its lines, and a position's line comes from the list of line starts.
+ * Splitting the text again for every function took 8 CPU seconds for one line of a 2.7 MB file.
+ * The answers are kept on disk: a change that can alter one needs a new {@link SEAM_READER}.
+ */
+export function seamReader(source: string, scannerOf: typeof createScanner = createScanner): (line: number) => string | undefined {
+  const unread = (): undefined => undefined;
+  const scanner = scannerOf(true, undefined, source);
   const tokens: Array<{ text: string; start: number; end: number }> = [];
   const templates: number[] = [];
   let braceDepth = 0;
   for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
     if (kind === SyntaxKind.SlashToken && /^(?:=|\(|\[|\{|,|:|\?|return|case|=>|!|&&|\|\||\?\?)$/.test(tokens.at(-1)?.text ?? "=")) kind = scanner.reScanSlashToken();
-    if (scanner.isUnterminated() || kind === SyntaxKind.Unknown) return undefined;
+    if (scanner.isUnterminated() || kind === SyntaxKind.Unknown) return unread;
     const start = scanner.getTokenStart();
     if (kind === SyntaxKind.CloseBraceToken && templates.at(-1) === braceDepth - 1) {
       tokens.push({ text: "}", start, end: start + 1 }); braceDepth--;
       kind = scanner.reScanTemplateToken(false);
-      if (scanner.isUnterminated()) return undefined;
+      if (scanner.isUnterminated()) return unread;
       if (kind === SyntaxKind.TemplateTail) { templates.pop(); continue; }
     }
     if (kind === SyntaxKind.TemplateHead) templates.push(braceDepth);
@@ -208,11 +214,11 @@ function missingSeam(source: string, line: number): string | undefined {
     if (["(", "{", "["].includes(t)) stack.push(i);
     else if ([")", "}", "]"].includes(t)) {
       const open = stack.pop();
-      if (open === undefined || tokens[open]!.text !== ({ ")": "(", "}": "{", "]": "[" } as Record<string, string>)[t]) return undefined;
+      if (open === undefined || tokens[open]!.text !== ({ ")": "(", "}": "{", "]": "[" } as Record<string, string>)[t]) return unread;
       pairs.set(open, i); pairs.set(i, open);
     }
   }
-  if (stack.length) return undefined;
+  if (stack.length) return unread;
   const imported = new Set<string>();
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.text !== "import") continue;
@@ -224,7 +230,11 @@ function missingSeam(source: string, line: number): string | undefined {
   for (let i = 0; i < tokens.length; i++) {
     if (tokens[i]!.text !== "function" && tokens[i]!.text !== "=>") continue;
     const arrow = tokens[i]!.text === "=>";
-    const params = arrow ? (pairs.get(i - 1) ?? i - 1) : tokens.findIndex((t, n) => n > i && t.text === "(");
+    let params = arrow ? (pairs.get(i - 1) ?? i - 1) : i + 1;
+    if (!arrow) {
+      while (params < tokens.length && tokens[params]!.text !== "(") params++;
+      if (params === tokens.length) params = -1;
+    }
     const close = pairs.get(params) ?? params;
     let body = arrow ? i + 1 : close + 1;
     if (!arrow) while (body < tokens.length && !["{", ";", "=>"].includes(tokens[body]!.text)) body++;
@@ -244,8 +254,17 @@ function missingSeam(source: string, line: number): string | undefined {
     while ([".", "?."].includes(tokens[next]?.text ?? "")) next += 2;
     return tokens[next]?.text === "(" ? [t.text] : [];
   });
-  const lineOf = (pos: number) => source.slice(0, pos).split("\n").length;
-  const contains = (start: number, end: number) => line >= lineOf(tokens[start]!.start) && line <= lineOf(tokens[end]!.end);
+  const lineStarts = [0];
+  for (let at = source.indexOf("\n"); at >= 0; at = source.indexOf("\n", at + 1)) lineStarts.push(at + 1);
+  const lineOf = (pos: number): number => {
+    let low = 0, high = lineStarts.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (lineStarts[middle]! <= pos) low = middle + 1; else high = middle;
+    }
+    return low;
+  };
+  const contains = (line: number, start: number, end: number) => line >= lineOf(tokens[start]!.start) && line <= lineOf(tokens[end]!.end);
   const dependency = (fn: typeof functions[number], start: number, end: number) => {
     const params = new Set(tokens.slice(fn.params, fn.close + 1).map(t => t.text));
     const used = calls(start, end);
@@ -258,20 +277,22 @@ function missingSeam(source: string, line: number): string | undefined {
     if (used.some(name => params.has(name))) return undefined;
     return [...new Set(used.filter(name => imported.has(name)))].join(", ") || undefined;
   };
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i]!.text !== "catch") continue;
-    const body = tokens[i + 1]?.text === "(" ? (pairs.get(i + 1) ?? i) + 1 : i + 1;
-    const end = pairs.get(body), tryEnd = i - 1, tryStart = pairs.get(tryEnd);
-    if (end === undefined || tryStart === undefined || !contains(body, end)) continue;
-    const fn = functions.filter(f => f.body < i && f.end > end).sort((a, b) => b.body - a.body)[0];
-    if (fn) return dependency(fn, tryStart + 1, tryEnd);
-  }
-  for (const fn of functions) {
-    if (!contains(fn.body, fn.end)) continue;
-    const parent = functions.find(f => f.params < fn.params && f.close > fn.end);
-    if (parent && tokens.slice(parent.params, fn.params).some(t => t.text === "=")) return dependency(fn, fn.body + (tokens[fn.body]!.text === "{" ? 1 : 0), fn.end);
-  }
-  return undefined;
+  return (line) => {
+    for (let i = 0; i < tokens.length; i++) {
+      if (tokens[i]!.text !== "catch") continue;
+      const body = tokens[i + 1]?.text === "(" ? (pairs.get(i + 1) ?? i) + 1 : i + 1;
+      const end = pairs.get(body), tryEnd = i - 1, tryStart = pairs.get(tryEnd);
+      if (end === undefined || tryStart === undefined || !contains(line, body, end)) continue;
+      const fn = functions.filter(f => f.body < i && f.end > end).sort((a, b) => b.body - a.body)[0];
+      if (fn) return dependency(fn, tryStart + 1, tryEnd);
+    }
+    for (const fn of functions) {
+      if (!contains(line, fn.body, fn.end)) continue;
+      const parent = functions.find(f => f.params < fn.params && f.close > fn.end);
+      if (parent && tokens.slice(parent.params, fn.params).some(t => t.text === "=")) return dependency(fn, fn.body + (tokens[fn.body]!.text === "{" ? 1 : 0), fn.end);
+    }
+    return undefined;
+  };
 }
 
 function unseamedCoverage(r: LedgerRecord, sources: FixLaneEvidence): string | undefined {
@@ -286,13 +307,16 @@ function unseamedCoverage(r: LedgerRecord, sources: FixLaneEvidence): string | u
   if (!parsed || parsed.unlisted > 0 || !parsed.targets.length) return undefined;
   const evidence: string[] = [];
   for (const target of parsed.targets) {
-    let source: string | undefined;
+    let read: ReturnType<typeof seamReader> | undefined;
     for (const line of target.lines) {
       let dependency = sources.seamAt?.(r.head_sha, target.file, line);
       if (dependency === undefined) {
-        source ??= sources.readHeadSource?.(r.head_sha, target.file);
-        if (source === undefined) return undefined;
-        dependency = missingSeam(source, line) ?? null;
+        if (read === undefined) {
+          const source = sources.readHeadSource?.(r.head_sha, target.file);
+          if (source === undefined) return undefined;
+          read = seamReader(source);
+        }
+        dependency = read(line) ?? null;
       }
       if (dependency === null) return undefined;
       evidence.push(`${target.file}:${line} — ${dependency}: missing injectable seam`);
@@ -325,15 +349,18 @@ interface KeptEvidence {
   seams: Record<string, Record<string, string | null>>;
 }
 
-const evidenceReader = (): string => createHash("sha256").update(`${missingSeam}${diffCoverageLines}`).digest("hex").slice(0, 16);
+/** Names what worked the kept answers out: give it a new value when seamReader or diffCoverageLines can answer differently. */
+const SEAM_READER = "seam-reader-2";
+/** W1-T18965: the reader before it named itself by a hash of its own code. There was only one, and its answers are the same. */
+const FIRST_SEAM_READER = /^[0-9a-f]{16}$/;
 
 function readKeptEvidence(stateDir: string | undefined): KeptEvidence {
-  const reader = evidenceReader();
+  const reader = SEAM_READER;
   const text = stateDir === undefined ? undefined : readFileIfExists(join(stateDir, FIX_LANE_EVIDENCE_FILE));
   if (text !== undefined) {
     try {
       const kept = JSON.parse(text) as KeptEvidence;
-      if (kept.reader === reader) return { reader, logs: { ...kept.logs }, seams: { ...kept.seams } };
+      if (kept.reader === reader || FIRST_SEAM_READER.test(kept.reader)) return { reader, logs: { ...kept.logs }, seams: { ...kept.seams } };
     } catch {
       // deliberate: a torn file is only a cache. Every head is read again, as without one.
     }
@@ -370,10 +397,11 @@ export async function readFixLaneEvidence(
   records: readonly LedgerRecord[],
   log?: (step: string, extra?: Record<string, unknown>) => void,
   stateDir?: string,
+  seamsOf: (source: string) => ReturnType<typeof seamReader> = seamReader,
 ): Promise<FixLaneEvidence> {
   const kept = readKeptEvidence(stateDir);
   const logCache = new Map<string, string | undefined>();
-  const sourceCache = new Map<string, string | undefined>();
+  const injectedSources = new Map<string, string | undefined>();
   let changed = false;
   const readCoverageLog = async (head: string): Promise<string | undefined> => {
     if (logCache.has(head)) return logCache.get(head);
@@ -426,12 +454,10 @@ export async function readFixLaneEvidence(
     return lines;
   };
   const readHeadSource = async (head: string, file: string): Promise<string | undefined> => {
-    const key = `${head}:${file}`;
-    if (sourceCache.has(key)) return sourceCache.get(key);
     if (sources.readHeadSource) {
-      const source = sources.readHeadSource(head, file);
-      sourceCache.set(key, source);
-      return source;
+      const key = `${head}:${file}`;
+      if (!injectedSources.has(key)) injectedSources.set(key, sources.readHeadSource(head, file));
+      return injectedSources.get(key);
     }
     let body = await askTwice(() => ghJsonAsync(contentRestArgs(sources.owner, sources.repo, file, head))) as { encoding?: string; content?: string; sha?: string };
     if (body.encoding === "none" && typeof body.sha === "string" && /^[a-f0-9]{40}$/.test(body.sha)) {
@@ -440,27 +466,36 @@ export async function readFixLaneEvidence(
       if (body.sha !== sha) throw new Error(`fix-lane source blob identity mismatch: ${file}@${head}`);
     }
     if (body.encoding !== "base64" || typeof body.content !== "string") throw new Error(`fix-lane source unreadable: ${file}@${head}`);
-    const source = Buffer.from(body.content, "base64").toString("utf8");
-    sourceCache.set(key, source);
-    return source;
+    return Buffer.from(body.content, "base64").toString("utf8");
   };
+  // W1-T18965: a text is held only while its own lines are answered. One of 2.7 MB takes 6 MiB, and a pass reads over a hundred heads.
   const readSeams = async (head: string, file: string, lines: readonly number[]): Promise<void> => {
     if (lines.every(line => kept.seams[head]?.[`${file}:${line}`] !== undefined)) return;
     const source = await readHeadSource(head, file);
     if (source === undefined || sources.readHeadSource) return;
-    const answers = kept.seams[head] ??= {};
-    for (const line of lines) answers[`${file}:${line}`] = missingSeam(source, line) ?? null;
+    const answers = kept.seams[head] ??= {}, read = seamsOf(source);
+    for (const line of lines) {
+      const answer = read(line);
+      // A copy: V8 can hold a name cut from a text as a view of it, and a kept answer would then keep the whole text.
+      answers[`${file}:${line}`] = answer === undefined ? null : Buffer.from(answer).toString();
+    }
+    "".match(/^/); // V8 keeps the last text a pattern matched (RegExp.input), here a name cut from this file: match an empty one.
     changed = true;
   };
-  const readHead = async (head: string, failures: readonly Failure[]): Promise<void> => {
-    const tails = failures.flatMap(f => typeof f.logTail === "string" ? [f.logTail] : []);
-    if (tails.length !== failures.length) {
-      const read = await readCoverageLog(head);
-      if (read !== undefined) tails.push(read);
+  /** Every round of a head at once: two rounds can name other lines of one file, which is still read and scanned once. */
+  const readHead = async (head: string, rounds: ReadonlyArray<readonly Failure[]>): Promise<void> => {
+    const linesOf = new Map<string, Set<number>>();
+    for (const failures of rounds) {
+      const tails = failures.flatMap(f => typeof f.logTail === "string" ? [f.logTail] : []);
+      if (tails.length !== failures.length) {
+        const read = await readCoverageLog(head);
+        if (read !== undefined) tails.push(read);
+      }
+      const parsed = diffCoverageTargets(tails.map(tail => tail.replace(/^\d{4}-\d\d-\d\dT\S+ ?/gm, "")));
+      if (!parsed || parsed.unlisted > 0) continue;
+      for (const target of parsed.targets) linesOf.set(target.file, new Set([...linesOf.get(target.file) ?? [], ...target.lines]));
     }
-    const parsed = diffCoverageTargets(tails.map(tail => tail.replace(/^\d{4}-\d\d-\d\dT\S+ ?/gm, "")));
-    if (!parsed || parsed.unlisted > 0 || !parsed.targets.length) return;
-    for (const target of parsed.targets) await readSeams(head, target.file, target.lines);
+    for (const [file, lines] of linesOf) await readSeams(head, file, [...lines]);
   };
   const keep = (): void => {
     if (!changed || stateDir === undefined) return;
@@ -470,22 +505,22 @@ export async function readFixLaneEvidence(
 
   // Prefetch sequentially through the paced async transport. This makes the returned evidence readers pure cache
   // lookups, so `defectEventsOf` stays synchronous and cannot spawn `gh` from the daemon's inventory path.
-  const named = new Set<string>(), unread = new Set<string>();
-  let finished = 0, unansweredInARow = 0, lastUnread: HeadUnreadError | undefined;
+  const named = new Map<string, Failure[][]>();
   for (const row of records) {
     if (row.step !== "fix.dispatch" || typeof row.head_sha !== "string") continue;
-    const failures = failuresOf(row).filter(isCoverage), head = row.head_sha;
+    const failures = failuresOf(row).filter(isCoverage), rounds = named.get(row.head_sha);
     if (!failures.length) continue;
-    named.add(head);
-    if (unread.has(head)) continue;
+    if (rounds) rounds.push(failures); else named.set(row.head_sha, [failures]);
+  }
+  let finished = 0, unansweredInARow = 0, lastUnread: HeadUnreadError | undefined;
+  for (const [head, rounds] of named) {
     try {
-      await readHead(head, failures);
+      await readHead(head, rounds);
       finished++;
       unansweredInARow = 0;
     } catch (error) {
       if (!(error instanceof HeadUnreadError)) throw error;
-      log?.("fix-lane.evidence_unreadable", { head_sha: head, check: failures.map(f => f.check).join(", "), reason: error.message });
-      unread.add(head);
+      log?.("fix-lane.evidence_unreadable", { head_sha: head, check: [...new Set(rounds.flat().map(f => f.check))].join(", "), reason: error.message });
       if (!error.gone) {
         lastUnread = error;
         if (++unansweredInARow >= 2) throw error.answer;
@@ -498,7 +533,7 @@ export async function readFixLaneEvidence(
   }
   keep();
   return {
-    readHeadSource: (head, file) => sourceCache.get(`${head}:${file}`),
+    readHeadSource: (head, file) => injectedSources.get(`${head}:${file}`),
     readCoverageLog: head => logCache.get(head),
     // A failure with one unread file stays unknown: unseamedCoverage needs an answer for every line it names.
     seamAt: (head, file, line) => kept.seams[head]?.[`${file}:${line}`],
@@ -622,11 +657,14 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
   return events;
 }
 
-/** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. */
+/** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. An event recorded
+ *  after its PR ended blocked nothing. A reopened PR is open, or the sweep read it again after the event. */
 function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, terminal: ReadonlyMap<number, number>, outcomes: ReadonlyMap<number, PrOutcome>, now: number): number {
   if (e.pr <= 0) return e.at + (e.elapsedMs ?? 0);
   const released = sweeps.get(e.pr)?.find(r => tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
   const ended = terminal.get(e.pr) ?? (() => { const o = outcomes.get(e.pr); const at = Date.parse(o?.at ?? ""); return o && o.state !== "open" && Number.isFinite(at) ? at : undefined; })();
+  const reopened = outcomes.get(e.pr)?.state === "open" || (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at);
+  if (ended !== undefined && ended < e.at && !reopened) return e.at;
   const candidates = [released ? tsOf(released) : undefined, ended].filter((n): n is number => n !== undefined && n >= e.at);
   return candidates.length ? Math.min(...candidates) : now;
 }

@@ -168,7 +168,9 @@ export function renderProofDialectPage(grammar, headerRe, bulletRe, dialect, nar
       "and is refused by `proof-resolvability` (`looksLikeScenarioNarrative`, src/lib/task-linter.ts), " +
       `when it carries ${narrativeBounds.commasToRefuseAlone}+ commas, or carries \`"; "\` plus ` +
       `${narrativeBounds.commasToRefuseWithSemicolon}+ comma(s). No length limit applies: a long single ` +
-      "title passes filing, and whether it resolves is judged when the build runs the proof.",
+      "title passes filing, and whether it resolves is judged when the build runs the proof. " +
+      "Exception: a body that STARTS with a task id (such as `W1-T123` or `CONSOLE-T12`) is one title, " +
+      "whatever its commas and semicolons; filing accepts it, and the build fails it when no test matches.",
   );
   lines.push("");
   lines.push("## Verdict -> exit code (`rmd check-proof`, `CHECK_PROOF_EXIT`)");
