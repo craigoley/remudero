@@ -2,9 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { pathToFileURL } from "node:url";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /**
  * W1-T15936: the proof-discrimination gate judges a dialect `grep:` proof by the shared stale-proof rule
@@ -23,7 +21,7 @@ type Evaluation = {
 };
 type Classify = (criteria: Criterion[], mergeBase: string) => Array<{ proof: string }>;
 
-const gate = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "proof-discrimination-gate.mjs")).href)) as {
+const gate = (await import("#scripts/proof-discrimination-gate.mjs")) as unknown as {
   evaluateProofDiscrimination: (criteria: Criterion[], base: string, run: (proof: string, base: string) => ProofResult,
     opts?: { classifyGreps?: Classify }) => Evaluation;
   sharedStaleGreps: (root: string) => Classify;
