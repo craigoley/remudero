@@ -8,10 +8,12 @@
 import { threadName } from "./thread-names.js";
 import type { ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { setFlagsFromString } from "node:v8";
 import { closeSync, constants, existsSync, fstatSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { isMainThread, parentPort, SHARE_ENV, Worker, workerData } from "node:worker_threads";
+import { heapGrowingFlag } from "./daemon-memory-policy.js";
 import { installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, setLedgerMemoRetentionContext } from "./ledger-union.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { captureSelectedRegistryIntent, copySelectedRegistryIntent, selectedRegistryObserverFromIntent,
@@ -3170,14 +3172,19 @@ function hostOf(slowLane: SlowLaneConfig | undefined): { host?: HostViewConfig }
  * W1-T13205: the read-model child process. The parent sends {type:"init", data, stopReceipt} first; this runs the same
  * {@link runReadModelWorker} over the IPC channel, writes the stop receipt once the leases are released, applies
  * {type:"env"} token updates, and exits when the parent goes away.
+ *
+ * W1-T18790: before any thread starts it takes the init's `heapGrowingPercent`, which V8 applies to every thread of the
+ * process. OBSERVED 2026-12-24: at V8's default the slow lane held 1,301 MiB while each file it reads is under 103 MiB
+ * once parsed, and its own SLOW_LANE_HEAP_MB did not stop it.
  */
 export function runReadModelProcessChild(): void {
   const send = (value: unknown): void => { if (process.connected) process.send!(value as never); };
   // W1-T17591: this process's rotation inflates, booked to the code that asked for each.
   installLedgerRotationReadSink((reads) => send({ type: "log", step: LEDGER_ROTATION_READS_STEP, extra: { thread: "read-model", pid: process.pid, ...reads } }));
   process.on("disconnect", () => process.exit(0));
-  process.once("message", (first: { type?: string; data?: Omit<ReadModelWorkerData, "signal">; stopReceipt?: string }) => {
+  process.once("message", (first: { type?: string; data?: Omit<ReadModelWorkerData, "signal">; stopReceipt?: string; heapGrowingPercent?: number }) => {
     if (first?.type !== "init" || !first.data) return void process.exit(1);
+    if (first.heapGrowingPercent !== undefined) setFlagsFromString(heapGrowingFlag(first.heapGrowingPercent));
     const receipt = first.stopReceipt;
     const listeners: Array<(msg: { type?: string }) => void> = [];
     const profileChildThreads = createThreadProfileResponder("read-model", (step, extra) => send({ type: "log", step, extra }));
@@ -3494,6 +3501,9 @@ export interface ReadModelWorkerOptions {
   escalationRepository?: string;
   /** W1-T10290: handed to the worker thread in its data for the oracle child's command line. */
   childHeapArgs?: readonly string[];
+  /** W1-T18790: the growth percent the child process collects its threads' heaps under. A worker thread never takes it: V8
+   *  would apply it to the whole of serve. */
+  processHeapGrowingPercent?: number;
   /** Opens or closes a recycle loop's issue off serve's event loop; absent, one thread per request on `escalationRepository`. */
   issueRequest?: (request: ReadModelIssueRequest) => Promise<ReadModelIssueAnswer>;
   every?: (run: () => void, ms: number) => () => void;
@@ -3639,8 +3649,9 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
   let readProcessMemory: (() => Promise<ChildProcessMemory>) | undefined;
   // W1-T13683: the environment switch, or else switches.json's `process`; one row names which.
   const processMode = readModelProcessMode(process.env, readModelSwitchesPath(opts.stateDir));
-  opts.log?.(READ_MODEL_PROCESS_MODE_STEP, processMode);
   const asChild = processMode.mode === "child";
+  const growth: { heapGrowingPercent?: number } = asChild && opts.processHeapGrowingPercent !== undefined ? { heapGrowingPercent: opts.processHeapGrowingPercent } : {};
+  opts.log?.(READ_MODEL_PROCESS_MODE_STEP, { ...processMode, ...(growth.heapGrowingPercent === undefined ? {} : { heap_growing_percent: growth.heapGrowingPercent }) });
   const sendToken = (): void => {
     const token = process.env.GH_TOKEN;
     if (!asChild || !worker || token === sentToken) return;
@@ -3835,7 +3846,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       const pid = launched.child.pid;
       readProcessMemory = pid === undefined ? undefined : () => readChildProcessMemory({ name: "read-model", pid, ask: asker.ask });
       sentToken = undefined;
-      launched.child.send({ type: "init", data: plain, stopReceipt } as never);
+      launched.child.send({ type: "init", data: plain, stopReceipt, ...growth } as never);
       signal = undefined;
       worker = spawned;
       sendToken();

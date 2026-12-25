@@ -3611,6 +3611,8 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     ? recordChildHeapGrowingPercent(readDaemonMemoryPolicy(policyPath(deps.questionsRoot)).policy) : [];
   const readModel = deps.readModel && withNeedsYouView(createReadModelWorker({ stateDir: dirname(deps.ledgerPath), instances: readModelInstances(deps), log: deps.log, escalationRepository: deps.assistantRepository,
     childHeapArgs,
+    // W1-T18790: the read-model process collects as early as the daemons do; serve's own heap keeps V8's default.
+    processHeapGrowingPercent: readDaemonMemoryPolicy(policyPath(deps.questionsRoot)).policy.heapGrowingPercent,
     selectedRegistryObservation: deps.selectedRegistryObservation,
     registry: { repoPath: deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot), hostPath: deps.registry?.hostRegistryPath ?? DEFAULT_HOST_INSTANCE_REGISTRY_PATH },
     ...(keepWarm ? { github: { serve: keepWarm, ...walk } } : {}), ...deps.readModel, modelApprovalConfig }), systemClock, {

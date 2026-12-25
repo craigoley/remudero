@@ -218,3 +218,25 @@ test("W1-T18776 criterion 3: a success with no verdict recorded for this input i
   } finally { f.cleanup(); }
   assert.equal(mergeStepReader([otherInput], DEFAULT_SWEEP_POLICY, NOW)({ ...pr, isPlanFiling: false, changedFiles: ["src/a.ts"] }), false);
 });
+
+test("W1-T18798 criterion 1: a plan PR whose listed attempt count predates its recorded pass gets its merge turn", async () => {
+  // #23844, 2026-12-24 23:08Z: passed at 23:06:35Z from outside the fleet, while the list in use still counted no review of it.
+  const { pr, posted } = statusAfterRow(1879801, { priorReviewAttemptsForInput: 0, reviewInputLastAttemptAt: undefined, reviewVerdictPostedAt: at(120_000) });
+  const f = fixture([pr], [posted]);
+  try {
+    await runSweepLightPass([pr], f.deps);
+    assert.deepEqual(f.attempts, [pr.prNumber]);
+    assert.equal(f.deferred(pr).length, 0);
+  } finally { f.cleanup(); }
+});
+
+test("invariant:no-pass-no-turn: a plan PR with no recorded pass, or a recorded failure, gets no merge turn", async () => {
+  for (const [n, row] of [[1879802, undefined], [1879803, { state: "failure" }]] as const) {
+    const { pr, posted } = statusAfterRow(n, { priorReviewAttemptsForInput: 0, reviewInputLastAttemptAt: undefined, reviewVerdictPostedAt: at(120_000) });
+    const f = fixture([pr], row === undefined ? [] : [{ ...posted, ...row }]);
+    try {
+      await runSweepLightPass([pr], f.deps);
+      assert.deepEqual(f.attempts, []);
+    } finally { f.cleanup(); }
+  }
+});

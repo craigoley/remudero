@@ -102,6 +102,17 @@ function asWorkerProvider(value: string): WorkerProviderId | undefined {
   return value === "claude" || value === "codex" ? value : undefined;
 }
 
+/** W1-T18778: the draw that puts one run in the explored fraction, from the run and its cell alone, so it can be made before
+ *  the cells are read. */
+export function explorationSampleUnit(input: Pick<ExploreMountInput, "runId" | "taskId" | "taskType" | "risk" | "taskClass">): number {
+  return stableUnit([input.runId, input.taskId ?? "", cellKeyOf(input)]);
+}
+
+/** Whether a run can explore at all. One that cannot never needs the cells, whose read unpacks the whole ledger history. */
+function canExplore(input: Pick<ExploreMountInput, "runId" | "taskId" | "taskType" | "risk" | "taskClass">, policy: MountExplorationPolicy): boolean {
+  return input.risk !== "high" && !EXCLUDED_LANES.has(input.taskType) && explorationSampleUnit(input) < policy.fraction;
+}
+
 function armSummary(arm: MountHeadroomArm): MountExplorationArm | undefined {
   const provider = asWorkerProvider(arm.provider);
   if (!provider) return undefined;
@@ -221,7 +232,7 @@ export function exploreMount(input: ExploreMountInput): MountExplorationDecision
     });
   }
 
-  const sample = input.sampleUnit ?? stableUnit([input.runId, input.taskId ?? "", cellKey, onPolicyArm.armKey, runnerUp.arm.armKey]);
+  const sample = input.sampleUnit ?? explorationSampleUnit(input);
   if (!(sample >= 0 && sample < policy.fraction)) {
     return refuse(
       policy,
@@ -423,10 +434,10 @@ export async function resolveMountExplorationDispatch(
   },
 ): Promise<{ mount: Mount; config: Config }> {
   try {
-    // A high-risk task is excluded by policy, so the sweep is not even read — the dynamic import
-    // costs real time and this arm can never explore. `exploreMount` refuses it independently; this
-    // is the cheap short-circuit, not the decision.
-    const cells = input.risk === "high" ? [] : await deps.loadCells();
+    // Most runs are outside the sample or excluded by policy, so the draw comes before the read: on 2026-12-24 the read took
+    // a median of 117 s and every low- and medium-risk build waited for it. `exploreMount` still decides on its own.
+    if (!canExplore(input, MOUNT_EXPLORATION_POLICY)) return { mount: input.currentMount, config: input.config };
+    const cells = await deps.loadCells();
     const exploration = exploreMount({
       cells,
       mounts: deps.loadMountsTable(),
