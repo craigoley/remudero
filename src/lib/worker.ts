@@ -2927,7 +2927,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
   const forgetWorker = nameWorker(args);
-  noteAgentStart();
+  const noteAgentEnd = noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });
@@ -4210,6 +4210,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   } finally {
+    noteAgentEnd();
     releaseWorkerOccupancy();
     forgetWorker();
     memoryReservation?.releaseOccupancy();
