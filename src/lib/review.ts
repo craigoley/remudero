@@ -1547,11 +1547,13 @@ export function looksLikeProseDescription(body: string): boolean {
 
 /**
  * Multi-clause narrative (two commas, or `"; "` with one): only this may degrade to `prose-no-match`
- * (W1-T14715). Every other title must resolve or fail (W1-T14658). Mirrors task-linter.ts
+ * (W1-T14715). Every other title must resolve or fail (W1-T14658). A body that STARTS with a task id is one title
+ * whatever its commas (W1-T18867). Mirrors task-linter.ts
  * `looksLikeScenarioNarrative`; test/a-task-id-prefixed-title-that-matches-nothing-fails-at-build.test.ts keeps
  * them agreeing.
  */
 function readsAsScenarioNarrative(body: string): boolean {
+  if (/^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/.test(body)) return false; // W1-T18867: a leading task id makes it one title
   const commas = (body.match(/,/g) ?? []).length;
   return commas >= 2 || (body.includes("; ") && commas >= 1);
 }
