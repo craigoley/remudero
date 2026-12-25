@@ -36,7 +36,7 @@ function worker(text: string): WorkerResult {
 
 function planText(withProof: boolean): string {
   return `- id: ${ID}\n  title: reconcile fixture\n  repo: remudero\n  type: implement\n  verify: auto\n  risk: medium\n  origin: test\n  status: queued\n  files: [src/change.ts]\n` +
-    (withProof ? "  acceptance:\n    - claim: the change exists\n      proof: \"grep: value = 1 in src/change.ts\"\n" : "");
+    (withProof ? "  acceptance:\n    - claim: the change exists\n      proof: \"grep: value = 4 in src/change.ts\"\n" : "");
 }
 
 const PACKAGE = "w1-t10752-fixture";

@@ -1416,6 +1416,7 @@
     "dispatch.product_share_error": "W1-T17976: names the share-file read or write that failed and why, for the operator; the daemon already built as if no product waited.",
     "dispatch.product_share_hold": "W1-T17976: names the product whose waiting build core left a place for; the after-check two days live counts these rows, and the hold itself is decided from the shared files.",
     "dispatch.product_share_released": "W1-T17976: records that no product took the place within the bound, so core built; the after-check counts these rows, and nothing decides on them.",
+    "dispatch.proof_stale_at_base": "W1-T8759: names the filed proofs main already satisfies, or that main could not be read; the refusal itself goes through lint.blocked and the repair path.",
     "dispatch.refill_read": "Observability for W1-T14893: whether each lane refill reused the published tick read or read afresh, and why; no decision reads it.",
     "dispatch.selection_timing": "Observability for W1-T13286: per-probe selection timing that an operator reads to pick the next speed fix; no decision reads it (invariant measuring-changes-no-decision).",
     "dispatch.task_record": "W1-T16182: records whether an implement dispatch delivered a resolved task record and how it was delivered, so record-less runs are countable; the worker input is the decision surface and nothing reads this ledger receipt.",
