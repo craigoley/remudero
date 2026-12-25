@@ -322,11 +322,9 @@ export interface WipeTestAttemptVerdict {
   openPr: boolean;
 }
 
-/** W1-T17654: whether a task id is a wipe-test arm subject, the `wt-sbx-<n>` id generateSandboxTask emits. An arm may
- *  not merge by design and the pair closes its PR, so an escalation for one is never an operator page. */
-export function isWipeTestArmSubject(taskId: string): boolean {
-  return /^wt-sbx-\d+$/.test(taskId);
-}
+/** W1-T17654: the arm-subject test lives in escalate.ts (which wipe-test.ts's imports reach, so it cannot import this
+ *  file back without a cycle); it is re-exported here as the wipe-test module's one name for it. */
+export { isWipeTestArmSubject } from "./escalate.js";
 
 /** Classify wipe-test attempt branches against the pair rows that name their run id. PURE: it takes branch
  *  facts and parsed ledger rows and returns verdicts — no exec, push, close or delete. A branch outside the

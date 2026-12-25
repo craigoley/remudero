@@ -8,7 +8,6 @@ import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSec
 import { OwnerRepoUnresolvableError, resolveOwnerRepoAt } from "./owner-repo.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { appendLedger } from "./ledger.js";
-import { isWipeTestArmSubject } from "./wipe-test.js";
 import { appendThreadMessage } from "./inbox-thread.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
@@ -50,6 +49,12 @@ import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUni
  * History: docs/forensics/escalate.md; pre-compression source at commit 2b52efd75 (W1-T11034).
  */
 export type EscalationClass = "BLOCKED" | "MANUAL" | "HARD_STOP" | "GRILL";
+
+/** W1-T17654: whether a task id is a wipe-test arm subject, the `wt-sbx-<n>` id generateSandboxTask emits. An arm may
+ *  not merge by design and the pair closes its PR, so an escalation for one is never an operator page. */
+export function isWipeTestArmSubject(taskId: string): boolean {
+  return /^wt-sbx-\d+$/.test(taskId);
+}
 
 export type EscalationHeadDedup = "dependent" | "independent";
 

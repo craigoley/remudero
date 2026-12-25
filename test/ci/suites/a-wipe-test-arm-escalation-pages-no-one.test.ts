@@ -19,7 +19,7 @@ const toOps: EscalationDestinationRead = () => ({ outcome: "named", repository: 
 
 function escalation(taskId: string): Escalation {
   return {
-    class: "CAPPED", taskId,
+    class: "BLOCKED", taskId,
     summary: `${taskId} hit its attempt cap`,
     detail: `The run for ${taskId} stopped at its cap.`,
     options: [{ label: "retry", detail: "run it again" }, { label: "drop", detail: "abandon it" }],
@@ -63,7 +63,7 @@ test("W1-T17654 criterion 1: a wipe-test arm escalation opens no issue and recor
   const row = rows().find((r) => r.step === "escalation.not_filed");
   assert.equal(row?.reason, "wipe-test-arm");
   assert.equal(row?.task_id, "wt-sbx-27");
-  assert.equal(row?.class, "CAPPED");
+  assert.equal(row?.class, "BLOCKED");
   assert.equal(row?.summary, "wt-sbx-27 hit its attempt cap");
   assert.equal(rows().some((r) => r.step === "escalation.issue_opened"), false);
 });
