@@ -63,7 +63,7 @@ export const PROCESS_PROBE_VERDICTS = createProbeVerdictCache();
 
 /** The descriptor a build process finds the daemon's end of the pipe on. */
 export const PROBE_VERDICTS_FD = 4;
-/** A shared pass is proven again after this long, also when nothing the probes read has changed. */
+/** BACKSTOP: a changed key normally ends a pass; after this long it is proven again though nothing the probes read has changed. */
 export const SHARED_PROBE_PASS_MAX_AGE_MS = 4 * 60 * 60_000;
 /** BACKSTOP: a daemon that is too busy to answer in this time costs the build one probe, about 45 s. */
 export const PROBE_VERDICTS_WAIT_MS = 5_000;
