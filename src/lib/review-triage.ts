@@ -311,11 +311,12 @@ export async function readReviewTriageLines(stateDir: string): Promise<Record<st
     step: [DECISION_ANSWERED_STEP, REVIEW_POSTED_STEP, REVIEW_POST_REFUSED_STEP, REVIEW_VERDICT_CONFLICT_STEP,
       "review.cannot_evaluate_escalated"], dedupe: false,
   })) {
-    if (line.step === DECISION_ANSWERED_STEP ? line.role === REVIEW_TRIAGE_ROLE
-      : typeof line.head_sha === "string" && (line.step === REVIEW_POSTED_STEP
+    if (line.step === DECISION_ANSWERED_STEP) { if (line.role === REVIEW_TRIAGE_ROLE) lines.push(line); }
+    // W1-T18832: a review outcome is read from these four fields; the rest of its row is prose.
+    else if (typeof line.head_sha === "string" && (line.step === REVIEW_POSTED_STEP
         || line.step === REVIEW_POST_REFUSED_STEP || line.step === REVIEW_VERDICT_CONFLICT_STEP
         || ESCALATED_STEP.test(String(line.step))))
-      lines.push(line);
+      lines.push({ step: line.step, head_sha: line.head_sha, outcome: line.outcome, state: line.state });
   }
   return lines;
 }

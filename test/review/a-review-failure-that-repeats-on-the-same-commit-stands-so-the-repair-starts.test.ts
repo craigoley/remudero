@@ -17,6 +17,7 @@ import { DEFAULT_SWEEP_POLICY, REVIEW_REQUEUED_STEP, runSweep, type OpenPrView, 
 import { makeTempDir } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const PR = 17902;
 const URL = `https://github.com/acme/scratch/pull/${PR}`;
@@ -88,12 +89,15 @@ function fixture(t: TestContext) {
     return { did: [...seen], row: readLedgerLines(ledgerPath).findLast((line) => line.step === "sweep.disposed") };
   };
   const requeues = () => readLedgerLines(ledgerPath).filter((line) => line.step === REVIEW_REQUEUED_STEP).length;
-  return { deliver, requeue, sweep, requeues, posts: () => gh.calls().filter((call) => call.includes(`statuses/${HEAD}`)) };
+  // W1-T18830: the repair gets the first turn, so these cases start with that turn spent.
+  const repairHadItsTurn = (run: string) => appendLedger(ledgerPath, spentRepairTurn({ run_id: run, task_id: TASK, head_sha: HEAD }, PR));
+  return { deliver, repairHadItsTurn, requeue, sweep, requeues, posts: () => gh.calls().filter((call) => call.includes(`statuses/${HEAD}`)) };
 }
 
 test("W1-T18786 criterion 1: a failure the re-review repeats stands and the fix starts", async (t) => {
   const f = fixture(t);
   f.deliver("review-1", HISTORY.first);
+  f.repairHadItsTurn("review-1");
   const once = await f.sweep();
   assert.deepEqual([once.did, f.requeues()], [["review"], 1], `the first failure is judged again: ${JSON.stringify(once.row)}`);
   f.deliver("review-2", HISTORY.second);
@@ -138,11 +142,13 @@ test("W1-T18786 criterion 5: a failure after a withdrawn pass or on another inpu
   afterPass.deliver("review-1", HISTORY.first, { state: "success" });
   afterPass.requeue("review-1", HISTORY.first, "success");
   afterPass.deliver("review-2", HISTORY.second);
+  afterPass.repairHadItsTurn("review-2");
   assert.deepEqual([(await afterPass.sweep()).did, afterPass.requeues()], [["review"], 2]);
 
   const otherInput = fixture(t);
   otherInput.deliver("review-1", HISTORY.first, { review_input_digest: "v2:older-input" });
   otherInput.deliver("review-2", HISTORY.second);
+  otherInput.repairHadItsTurn("review-2");
   assert.deepEqual([(await otherInput.sweep()).did, otherInput.requeues()], [["review"], 1]);
 });
 

@@ -195,3 +195,51 @@ test("W1-T10674: consumer failures and unavailable checks never become success",
   assert.equal(calls, 0);
   assert.match(result.steps[0]!.detail, /unavailable/i);
 });
+
+test("W1-T15686 criterion 1: isolated consumer fixture runs its declared quality command from the target checkout and preserves failure", async t => {
+  const f = fixture();
+  t.after(() => f.cleanup());
+  f.git("commit", "--allow-empty", "-m", "test(preflight): isolated consumer quality command");
+  const range = { from: "HEAD^", to: "HEAD" };
+  const record = `import {appendFileSync} from 'node:fs'; appendFileSync('commands.ndjson', JSON.stringify({file:process.argv[1],args:process.argv.slice(2),cwd:process.cwd()})+'\\n');`;
+  // The declared typecheck command is the one real child that fails; its siblings stay green.
+  f.put("node_modules/.bin/tsc", `#!${process.execPath}\n${record}\nprocess.stderr.write('isolated typecheck failure'); process.exitCode = 3;`);
+  chmodSync(join(f.dir, "node_modules/.bin/tsc"), 0o755);
+  const result = runProjectPreflight(resolveProjectPreflight(f.dir), { range, testSlot: f.testSlot });
+  assert.equal(result.ok, false);
+  const typecheck = result.steps.find(step => step.name === "project:typecheck")!;
+  assert.equal(typecheck.ok, false);
+  assert.match(typecheck.detail, /isolated typecheck failure/);
+  assert.equal(result.steps.find(step => step.name === "project:test:unit")?.ok, true);
+  const records = readFileSync(join(f.dir, "commands.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const ran = records.find(row => row.file === join(f.dir, "node_modules/.bin/tsc"));
+  assert.ok(ran, "the target's own declared typecheck binary ran");
+  assert.deepEqual(ran.args, ["--noEmit"]);
+  assert.ok(records.every(row => row.cwd === f.dir), "every quality command ran in the target checkout");
+});
+
+test("W1-T15686 criterion 2: Core preflight keeps its existing command selection and failure behavior", async t => {
+  const core = resolveProjectPreflight(REPO_ROOT);
+  assert.equal(core.kind, "core");
+  let spawned = 0;
+  const refused = runProjectPreflight(core, { spawn: () => { spawned++; return passing("", []); } });
+  assert.equal(refused.ok, false);
+  assert.equal(spawned, 0);
+  assert.match(refused.steps[0]!.detail, /Core requires its existing preflight engine/);
+  const f = fixture();
+  t.after(() => f.cleanup());
+  assert.equal(resolveProjectPreflight(f.dir).kind, "consumer");
+  const calls: string[][] = [];
+  const log = console.log;
+  console.log = () => {};
+  try {
+    assert.equal(await preflightCommand(["--no-fast"], { spawn: (file, args, opts) => {
+      calls.push([file, ...args]);
+      return passing(file, args, opts);
+    } }), 0);
+    assert.ok(calls.some(call => call.includes(join(REPO_ROOT, "node_modules/.bin/tsc"))));
+    assert.equal(calls.some(call => call.some(arg => /console-parity|scripts\/check-core-/.test(arg))), false);
+    const failing = await preflightCommand(["--no-fast"], { spawn: () => ({ status: 7, stdout: "", stderr: "core fixture failure" }) });
+    assert.notEqual(failing, 0);
+  } finally { console.log = log; }
+});

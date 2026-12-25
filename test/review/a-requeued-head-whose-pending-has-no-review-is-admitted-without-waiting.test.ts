@@ -25,6 +25,7 @@ import {
 import { makeTempDir } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const OWNER = "craigoley";
 const REPO = "remudero";
@@ -65,6 +66,7 @@ function fixture({ withdrawn = "failure", checks = "green" }: Shape = {}) {
   write({ ts: iso(95), run_id: firstRun, step: "review.pending_posted", owner_pid: process.pid, owner_started_at: iso(95), head_hold: true });
   write({ ts: iso(90), run_id: firstRun, step: "review.posted", state: withdrawn, reviewer_code_sha: CODE, reviewer_outcome: withdrawn,
     decision_verdict: { ...judged, state: withdrawn } });
+  write(spentRepairTurn({ ts: iso(90), run_id: firstRun, task_id: taskId, head_sha: headSha }, prNumber));
 
   const view: OpenPrView = {
     prNumber, prUrl, taskId, headSha, reviewInputDigest, reviewState: withdrawn, reviewedHeadSha: headSha, checksState: checks,
