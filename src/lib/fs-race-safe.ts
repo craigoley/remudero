@@ -731,6 +731,7 @@ export function writeAtomic(
     try {
       io.rmSync?.(tmpPath, { force: true });
     } catch (removeError) {
+      // Not erased: the removal failure rides on the rethrown error as stage/stageError below.
       if (typeof error === "object" && error !== null && Object.isExtensible(error)) {
         Object.assign(error, { stage: tmpPath, stageError: String((removeError as Error)?.message ?? removeError) });
       }
