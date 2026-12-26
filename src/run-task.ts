@@ -11739,12 +11739,15 @@ export function planTreeIsBehindMain(source: string, repoDir: string): boolean {
 
 export { feedbackLandingSweepRungs };
 
+/** W1-T18738: GitHub dropped a read's socket (PR 22865). Only a GET says this, so no write is left in doubt. */
+const LANDING_REVIEW_DROPPED_READ = /in-process read failed to reach GitHub: (?:UND_ERR_SOCKET|ECONNRESET|EPIPE|ETIMEDOUT)\b/;
+
 /**
  * Builds the {@link LandingReviewRequest} callback `daemonBoot` wires into `sweepFeedbackLanding` (W1-T3990) — exported so its parse/dispatch/log behaviour
  * is unit-testable without booting the full daemon. Parses the PR number out of `prUrl`; an unparseable URL logs and returns without calling
  * `runReviewCommand` at all. Reusing an open landing PR can request review every poll. Keep one request per PR in flight so a repeated poll does not
  * contend with its own review claim. The callback returns synchronously and releases the PR after settlement so later sweeps can retry. A non-zero exit
- * code or a rejection logs `feedback.landing_review.failed`. The review is registered with {@link trackInFlightReview} as a {@link LANDING_REVIEW_KIND}, so
+ * code or a rejection logs `feedback.landing_review.failed`; a dropped GitHub read runs the review once more first, logging `feedback.landing_review.retried`. The review is registered with {@link trackInFlightReview} as a {@link LANDING_REVIEW_KIND}, so
  * a restart drains or counts it and the sweep's pending ceiling can abort it. Falsifier: test/feedback-landing.test.ts's `makeLandingReviewRequest` cases.
  */
 export function makeLandingReviewRequest(
@@ -11764,7 +11767,13 @@ export function makeLandingReviewRequest(
     reviewing.add(prNumber);
     // The review runs in this process, so it registers where the restart drain and the sweep's pending ceiling look:
     // unregistered, a freshness exit killed it mid-run with nothing counted, and its claim held the PR until a takeover.
-    void track(() => runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
+    const review = () => runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" });
+    void track(() => review().catch((error) => {
+      const dropped = String((error as Error)?.message ?? error);
+      if (!LANDING_REVIEW_DROPPED_READ.test(dropped)) throw error;
+      log("feedback.landing_review.retried", { pr_number: Number(prNumber), error: dropped });
+      return review();
+    }).then(
       (code) => {
         if (code !== 0) log("feedback.landing_review.failed", { pr_url: prUrl, exit_code: code });
       },

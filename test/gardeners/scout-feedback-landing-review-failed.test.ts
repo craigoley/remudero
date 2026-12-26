@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import { setImmediate } from "node:timers/promises";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { test } from "node:test";
 import type { LandingReviewRequest } from "#src/lib/feedback-landing.js";
+import { configureGithubHttpRead, githubHttpRead, parseGhApiRead } from "#src/lib/github-http-read.js";
 
 /** makeLandingReviewRequest's signature in src/run-task.ts, narrowed to the review-command arguments these cases read. */
 type MakeLandingReviewRequest = (
@@ -68,4 +72,59 @@ test("a completed landing review releases the PR for a later sweep even on failu
     ["feedback.landing_review.failed", { pr_url: prUrl, error: "review unavailable" }],
     ["feedback.landing_review.failed", { pr_url: prUrl, exit_code: 1 }],
   ]);
+});
+
+/** Runs one landing review whose first `drops` GitHub reads lose their socket, through the real in-process client. */
+async function reviewOverDroppedSocket(drops: number) {
+  const makeLandingReviewRequest = await loadLandingReviewRequest();
+  let requests = 0;
+  const server = createServer((req, res) => {
+    if (++requests <= drops) req.socket.destroy();
+    else res.end("{}");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  configureGithubHttpRead({ origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}` });
+  const events: Array<[string, Record<string, unknown> | undefined]> = [];
+  const codes: number[] = [];
+  let reviews = 0;
+  let settled = false;
+  try {
+    const request = makeLandingReviewRequest((step, fields) => events.push([step, fields]), async () => {
+      reviews++;
+      try {
+        await githubHttpRead(parseGhApiRead(["api", "repos/o/r/pulls/19"])!, "local-token");
+        codes.push(0);
+        return 0;
+      } finally {
+        // The last attempt is the one that answered, or the second to lose its socket.
+        settled = reviews > drops || reviews === 2;
+      }
+    }, "o/r");
+    request("https://github.com/o/r/pull/19");
+    for (let i = 0; !settled && i < 500; i++) await delay(10);
+    await setImmediate();
+  } finally {
+    configureGithubHttpRead(undefined);
+    server.closeAllConnections();
+    server.close();
+  }
+  return { events, reviews, codes };
+}
+
+test("W1-T18738: feedback.landing_review.failed no longer recurs", async () => {
+  const { events, reviews, codes } = await reviewOverDroppedSocket(1);
+  assert.equal(reviews, 2);
+  assert.deepEqual(codes, [0]);
+  assert.deepEqual(events.map(([step]) => step), ["feedback.landing_review.retried"]);
+  assert.equal(events[0]![1]!.pr_number, 19, "the retry row names its pull request");
+  assert.match(String(events[0]![1]!.error), /in-process read failed to reach GitHub/);
+});
+
+test("W1-T18738: the symptom is still recorded when its failure occurs", async () => {
+  const { events, reviews, codes } = await reviewOverDroppedSocket(2);
+  assert.equal(reviews, 2);
+  assert.deepEqual(codes, []);
+  assert.deepEqual(events.map(([step]) => step), ["feedback.landing_review.retried", "feedback.landing_review.failed"]);
+  assert.match(String(events[1]![1]!.error), /in-process read failed to reach GitHub/);
 });
