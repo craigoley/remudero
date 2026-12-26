@@ -9,7 +9,9 @@ import type { PrState } from "./gardener.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { loadManagedRepos } from "./managed-repos.js";
 import { appendPanelLedger, bearerTokenId, jsonAction, sendJson } from "./panel-actions.js";
-import { drainedQueueRun, planRunState, type PlanHandoffPort } from "./product-plan-operation.js";
+import {
+  drainedQueueRun, openPullRequestList, planRunState, readOpenPullRequests, type OpenPullRequest, type OpenPullRequests, type PlanHandoffPort,
+} from "./product-plan-operation.js";
 import type { Route } from "./service.js";
 
 /**
@@ -220,7 +222,7 @@ export function buildProductNoteRoutes(deps: Pick<ProductNotesPlannerOptions, "s
 }
 
 /** The brief one run gets. A note's text is indented, so none of it reads as a harness heading. */
-export function productNotesBrief(repository: { owner: string; name: string }, notes: readonly ProductNote[], openPrTitles: readonly string[] = []): string {
+export function productNotesBrief(repository: { owner: string; name: string }, notes: readonly ProductNote[], openPrs: readonly OpenPullRequest[] = []): string {
   return [
     `Turn the operator's feedback on ${repository.owner}/${repository.name} into tasks in its plan. Each note below names something the operator saw or wants.`,
     ["How to answer:",
@@ -232,7 +234,7 @@ export function productNotesBrief(repository: { owner: string; name: string }, n
       "- Name in your last line every note you added no task for, with the id of the task that covers it. Answer CLEAR only",
       "  when that is true of every note.",
       "- Do not GRILL over a detail. Take the reading the operator most likely means and write that assumption in the rationale."].join("\n"),
-    ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress:\n" + openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
+    ...(openPrs.length > 0 ? [`Open pull requests, already in progress:\n${openPullRequestList(openPrs)}`] : []),
     ...notes.map((note) => `Operator note ${note.id}, sent ${note.submittedAt}:\n  ${note.text.replaceAll("\n", "\n  ")}`),
   ].join("\n\n");
 }
@@ -258,7 +260,7 @@ export function earlierLooksText(earlier: readonly EarlierPlayNote[], room?: { b
 }
 
 /** The brief for a look at what the fleet saw when it played the game. Money, player data, accounts and leaderboard scoring stay the owner's. */
-export function playNoteBrief(repository: { owner: string; name: string }, note: ProductNote, openPrTitles: readonly string[] = [],
+export function playNoteBrief(repository: { owner: string; name: string }, note: ProductNote, openPrs: readonly OpenPullRequest[] = [],
   earlier: readonly EarlierPlayNote[] = []): string {
   return [
     `The fleet played ${repository.owner}/${repository.name}. Find what would make the game better for a player, and add it to its plan.`,
@@ -294,7 +296,7 @@ export function playNoteBrief(repository: { owner: string; name: string }, note:
       "- Add nothing else that an existing task covers, unless a picture shows that its fault is still there.",
       `- Write ${note.id} in the \`rationale:\` of every task you add.`,
       "- Do not GRILL. Answer CLEAR when you add no task."].join("\n"),
-    ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress:\n" + openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
+    ...(openPrs.length > 0 ? [`Open pull requests, already in progress:\n${openPullRequestList(openPrs)}`] : []),
     ...(earlier.length > 0 ? [earlierLooksText(earlier, { bytes: EARLIER_LOOKS_BRIEF_BYTES, rest: `${note.playReport}/${EARLIER_LOOKS_FILE}` })] : []),
     `Play note ${note.id}, ${note.submittedAt}:\n  ${note.text.replaceAll("\n", "\n  ")}`,
   ].join("\n\n");
@@ -317,7 +319,8 @@ export function tasksAnsweringNotes(worktree: string, files: readonly string[], 
 }
 
 export interface ProductNotesTick {
-  openPrTitles?: readonly string[];
+  /** A function is called only when a plan is about to start. */
+  openPrTitles?: OpenPullRequests;
   /** Asked only right before a start: why no worker may start now, or `undefined`. */
   admissionHold: () => string | undefined;
   inPlan: (taskId: string) => boolean;
@@ -457,15 +460,21 @@ export function productNotesPlanner(options: ProductNotesPlannerOptions): (tick:
     const batch = isAlone(due[0]!) ? [due[0]!] : due.filter((note) => !isAlone(note)).slice(0, PRODUCT_NOTES_PER_RUN);
     const ids = batch.map(({ id }) => id);
 
-    const other = drainedQueueRun(options.stateDir, options.repository);
-    const held = other !== undefined && ["live", "unread"].includes(await runState(other)) ? "another_plan_run_is_live"
-      : options.gateway.productPlan === undefined ? "handoff_unavailable" : tick.admissionHold();
+    const holdNow = async () => {
+      const other = drainedQueueRun(options.stateDir, options.repository);
+      return other !== undefined && ["live", "unread"].includes(await runState(other)) ? "another_plan_run_is_live"
+        : options.gateway.productPlan === undefined ? "handoff_unavailable" : tick.admissionHold();
+    };
+    let held = await holdNow();
+    // Read once nothing else stops the plan. The read takes time, so the holds are asked again.
+    const openPrs = held === undefined ? await readOpenPullRequests(tick.openPrTitles) : [];
+    held ??= await holdNow();
     if (held !== undefined) return { outcome: "held", notes: ids, reason: held, hold: true };
     const startedAt = clock.iso();
     const operationId = digest(`product-notes\n${ids.join("\n")}\n${startedAt}`);
     // The operation id makes each try's brief its own, so a retry never reads an earlier run's rows as its answer.
-    const asked = batch[0]!.playReport === undefined ? productNotesBrief(options.repository, batch, tick.openPrTitles)
-      : playNoteBrief(options.repository, batch[0]!, tick.openPrTitles, earlierPlayNotes(options.stateDir, batch[0]!.id));
+    const asked = batch[0]!.playReport === undefined ? productNotesBrief(options.repository, batch, openPrs)
+      : playNoteBrief(options.repository, batch[0]!, openPrs, earlierPlayNotes(options.stateDir, batch[0]!.id));
     const brief = `${asked}\n\nOperation: ${operationId}`;
     // Written before the hand-off: a crash after this line never starts a second run beside the first.
     write({ ...progress, run: { operationId, startedAt, briefDigest: digest(brief), notes: ids } });
