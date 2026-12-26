@@ -887,6 +887,7 @@ import {
   runCiParityAdmitted,
   runPreflightCoverage,
   runPreflightFast,
+  fastProfileFor,
   createPreflightStepLog,
   preflightStepLogPlan,
   runTreeAdvisoryLine,
@@ -20030,7 +20031,11 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   // comment-load shape, 12s green). `--fast` stays accepted and is now a no-op, so every existing
   // call site and worker prompt is byte-identical; `--no-fast` is the escape, because a bound with
   // no escape is a wall and an operator on a slow host must still be able to push.
-  const fast = !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+  // W1-T15966: a repository with a registered fast profile (the sandbox) runs that profile, chosen by the identity resolved above.
+  const fastProfile = core ? undefined : fastProfileFor(project.repository);
+  const fast = fastProfile !== undefined && !rest.includes("--no-fast")
+    ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository }))
+    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
   // W1-T4108 — RIDE THE SAME `--no-fast` ESCAPE AS `fast` ABOVE. Both are further, GitHub-free
   // additions to the same default tier that #6677/#6687/#6690/#6693 (2026-09-23) show CI, not
   // preflight, was catching: console-parity/the two census suites cost seconds like every other
