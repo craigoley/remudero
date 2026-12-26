@@ -525,7 +525,7 @@ function directGit(pin: PinnedWorktreeGit, args: readonly string[], spawn: Omit<
   input: string | undefined, route: ReturnType<typeof spawnRoute>): Promise<{ stdout: string }> {
   const began = performance.now();
   const command = execFileLoopBounded("git", argv(pin, args), spawn);
-  route.helper?.noteDirect("git", performance.now() - began, route.why ?? "helper_passed_over");
+  route.helper?.noteDirect("git", performance.now() - began, route.why ?? "helper_passed_over", argv(pin, args));
   const fed = input === undefined ? Promise.resolve(undefined) : new Promise<Error | undefined>((resolve) => {
     const stdin = command.child.stdin!;
     stdin.once("error", resolve);
