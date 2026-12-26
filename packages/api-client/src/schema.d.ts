@@ -4016,7 +4016,7 @@ export interface components {
       eligible: boolean;
       selected: boolean;
       windows: (ProviderRoutingWindowStatus)[];
-      reason?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve";
+      reason?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "divergence-incident";
     };
     CodexModelDecisionStatus: {
       requestedCapability: "economy" | "balanced" | "frontier";
@@ -4026,7 +4026,7 @@ export interface components {
       selectedModel?: string;
       selectedEffort?: string;
       preferredModel?: string;
-      preferenceBypass?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "not-visible";
+      preferenceBypass?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "not-visible" | "divergence-incident";
     };
     ProviderRoutingProviderStatus: {
       provider: "claude" | "codex" | "cash" | "openweight";

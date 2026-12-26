@@ -76,7 +76,7 @@ export interface CodexModelDecisionOptionStatus {
   eligible: boolean;
   selected: boolean;
   windows: ProviderRoutingWindowStatus[];
-  reason?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve";
+  reason?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "divergence-incident";
 }
 
 export interface CodexModelDecisionStatus {
@@ -87,7 +87,7 @@ export interface CodexModelDecisionStatus {
   selectedModel?: string;
   selectedEffort?: string;
   preferredModel?: string;
-  preferenceBypass?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "not-visible";
+  preferenceBypass?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "not-visible" | "divergence-incident";
 }
 
 export interface ProviderRoutingSelectedStatus {
@@ -618,7 +618,8 @@ function parseModelDecision(value: unknown): CodexModelDecisionStatus | undefine
       reason !== "unmapped" &&
       reason !== "unsupported-effort" &&
       reason !== "quota-unreadable" &&
-      reason !== "below-reserve"
+      reason !== "below-reserve" &&
+      reason !== "divergence-incident"
     ) return undefined;
     options.push({
       id,
@@ -639,7 +640,8 @@ function parseModelDecision(value: unknown): CodexModelDecisionStatus | undefine
     preferenceBypass !== "unsupported-effort" &&
     preferenceBypass !== "quota-unreadable" &&
     preferenceBypass !== "below-reserve" &&
-    preferenceBypass !== "not-visible"
+    preferenceBypass !== "not-visible" &&
+    preferenceBypass !== "divergence-incident"
   ) return undefined;
   return {
     requestedCapability,
