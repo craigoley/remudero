@@ -8,6 +8,7 @@
  *   serve               per hour without a start, by thread
  *   child: <kind>       per run child, by source file; one child in {@link RUN_CHILD_CPU_ONE_IN} writes a row
  *   garden: <name>      per pass, with the programs it started
+ *   Field Trials        per daily pass that took a snapshot, with the programs it started
  *
  * THREE FINDINGS, each on two days running; growth worth at least {@link GROWTH_CORES} on the host, a steady part {@link STEADY_CORES}.
  * - dearer: one run, pass or hour costs more. An hour must also cost more for each run child of its day, or the day was only
@@ -28,6 +29,7 @@ import { join } from "node:path";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { CONTAINER_CPU_STEP } from "./container-cpu-census.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import { FIELD_TRIALS_REFRESH_STEP } from "./field-trials-refresh.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { GARDEN_PASS_STEP } from "./garden-registry.js";
 import { openLedgerUnion } from "./ledger-union.js";
@@ -71,7 +73,7 @@ const COMMIT_ROWS: Record<string, readonly [runner: keyof Running, field: string
   [BOOT_STEP]: ["daemon", "head_sha"], [SPAWNED_STEP]: ["child", "engine_sha"],
   "serve.supervisor_start": ["supervisor", "sha"], "serve.supervisor_ready": ["serve", "sha"], "serve.handoff_done": ["serve", "toSha"],
 };
-const READ_STEPS = [MAIN_THREAD_STEP, CONTAINER_CPU_STEP, SERVE_STEP, RUN_CHILD_CPU_STEP, GARDEN_PASS_STEP, ...Object.keys(COMMIT_ROWS)];
+const READ_STEPS = [MAIN_THREAD_STEP, CONTAINER_CPU_STEP, SERVE_STEP, RUN_CHILD_CPU_STEP, GARDEN_PASS_STEP, FIELD_TRIALS_REFRESH_STEP, ...Object.keys(COMMIT_ROWS)];
 /** Container lines that a kind of their own already splits. */
 const SPLIT_ELSEWHERE = /^(?:daemon|run-child\.mjs|rmd garden)$/;
 /** Children that write a run child's row and are counted elsewhere: each garden pass by its own row, a measurement by the container's. */
@@ -236,9 +238,10 @@ export async function foldCpuDays(rows: AsyncIterable<Row>, fromDay: string, thr
       if (own === undefined || NO_RUN_CHILD.test(String(row.kind))) continue;
       const [parts, unseen] = files(RUN_CHILD_CPU_FRAMES);
       add(`child: ${String(row.kind)}`, "child", 1, own + started, [...parts, ["programs it started", started]], unseen, engines.get(row.actor_pid) ?? running.child, RUN_CHILD_CPU_ONE_IN);
-    } else if (row.step === GARDEN_PASS_STEP) {
+    } else if (row.step === GARDEN_PASS_STEP || row.step === FIELD_TRIALS_REFRESH_STEP) {
+      // The Field Trials row names no commit. Its pass brings the daemon's checkout up to date first, so the daemon's is the nearest known.
       const own = num(row.cpuMs), started = num(row.descendantCpuMs) ?? 0;
-      if (own !== undefined) add(`garden: ${String(row.name)}`, "pass", 1, own + started, [["its own process", own], ["programs it started", started]], 0);
+      if (own !== undefined) add(row.step === GARDEN_PASS_STEP ? `garden: ${String(row.name)}` : "Field Trials", "pass", 1, own + started, [["its own process", own], ["programs it started", started]], 0);
     }
   }
   return [...drafts.values()].sort((a, b) => a.day.day < b.day.day ? -1 : 1).map(({ day, sums }) => {
