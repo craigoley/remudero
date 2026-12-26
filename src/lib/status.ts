@@ -219,7 +219,7 @@ const BOARD_GH_SERVER_RETRY_DELAY_MS = 250;
 function isTransientGhServerFailure(err: unknown): boolean {
   const e = err as { message?: unknown; stderr?: unknown } | null;
   const detail = `${String(e?.stderr ?? "")}\n${String(e?.message ?? "")}`;
-  return /\bHTTP\s+(?:502|503|504)\b/i.test(detail);
+  return /\bHTTP\s+(?:500|502|503|504)\b/i.test(detail);
 }
 
 /** Retry only an individual, idempotent board API page; persistent errors still reach the gateway catch. */
@@ -1104,6 +1104,8 @@ export function readLedgerUnionBounded(
     rotationRecords?: LedgerRotationHook;
     /** W1-T9981: parses only the raw lines this accepts, live and rotated alike; omitted, every line is parsed. */
     keep?: (line: string) => boolean;
+    /** W1-T19031: receives each archive whose read failed; the answer keeps the rows of the others, as without it. */
+    onUnreadArchive?: (path: string) => void;
   } = {},
 ): LedgerLines {
   const ledgerFs = opts.ledgerFs ?? realLedgerFs;
@@ -1126,6 +1128,7 @@ export function readLedgerUnionBounded(
     },
     statusLedgerUnionFsDeps(ledgerFs, opts),
   );
+  for (const archive of read.unread) opts.onUnreadArchive?.(archive);
   return withReadMeta(read.rows, (live.torn ?? 0) + read.torn, live.present);
 }
 
@@ -1664,11 +1667,9 @@ function latestLedgerTsMs(lines: ReadonlyArray<Record<string, unknown>>): number
 /** W1-T3523: orphaned historical run_ids have only their own `run.start` and exceed
  *  {@link DEFAULT_LIVENESS_BOUND_MS}, the same bound {@link deriveStatus} uses. Quiet is not stale:
  *  a start ten seconds behind ledger "now" still counts as running.
- *  Derive from existing rows via {@link latestLedgerTsMs}; no writer/schema change needed.
  *  Missing run_id (pre-W1-T2423), start timestamp, or ledger "now" means unknown stays counted
- *  by {@link dispatchesWithoutNewOwnedPr}; malformed rows never buy extra dispatches.
- *  Evidence, 2026-09-13: 97/203 runs (47%) had only a start. deploy/recycle-container.sh's
- *  `docker stop` kills process-probed workers before they can write another row. */
+ *  by {@link dispatchesWithoutNewOwnedPr}; malformed rows never buy extra dispatches. Host death can
+ *  stop a worker before it writes another row. */
 export function orphanedRunIds(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -1682,14 +1683,12 @@ export function orphanedRunIds(
   return provenOrphanRunIds(indexedTaskRows(lines, taskId, index), nowMs, livenessBoundMs, taskId);
 }
 
-/** P29(ii): starts since the latest owned `pr.opened` or {@link isMergeCreditLine} reset.
- *  Merge resets prevent slug-branch tasks reading merged to backfill but stalled here;
- *  docs/forensics/status.md#second-pass-2026-09-06. Successful loops belong to {@link dispatchesEver}.
- *  Exclude W1-T2423 preflight refusals and W1-T3523 {@link orphanedRunIds}: host death must not
- *  spend task budget. Any other run-produced row defeats orphan status; only recognized infrastructure
- *  refusals can then exclude it. Unrecognized failures count.
- *  W1-T4691: attributable `dispatch.breaker_released` resets halted tasks without a new PR;
- *  {@link seedCountFromCircuitBreak} handles the cross-restart half. */
+/** P29(ii): starts since the latest owned `pr.opened` or {@link isMergeCreditLine} reset; successful
+ *  loops belong to {@link dispatchesEver}. Exclude W1-T2423 preflight refusals and W1-T3523
+ *  {@link orphanedRunIds}, since host death must not spend task budget. Any other run-produced row
+ *  defeats orphan status; only recognized infrastructure refusals exclude it. Unrecognized failures
+ *  count. W1-T4691: `dispatch.breaker_released` resets halted tasks without a new PR;
+ *  {@link seedCountFromCircuitBreak} handles restart. */
 interface DispatchStreakTally {
   count: number;
   excludedDispatches: number;
@@ -1792,16 +1791,11 @@ export function isDispatchBreakerTripped(
   return dispatchesWithoutNewOwnedPr(lines, taskId, index, opts) >= maxDispatches;
 }
 
-/** SIBLING LIFETIME DISPATCH COUNTER (W1-T271). The streak counter resets on every `pr.opened` — correct for
- *  the failure IT guards, but BLIND BY CONSTRUCTION to a task that re-dispatches forever while merging a
- *  genuine no-op PR each time. This counts EVERY `run.start` and no step resets it.
- *  Why: W1-T254 dispatched five times in eighty minutes, each merge resetting the streak counter
- *
- *  W1-T3523 design (ii): DELIBERATELY UNTOUCHED BY THE ORPHAN EXCLUSION ABOVE. This guards a DIFFERENT failure
- *  — a task that keeps getting re-dispatched at all, streak resets notwithstanding — and an orphan dispatch is
- *  still a dispatch by that measure: the host spent a worker slot on it whether or not the worker ever wrote a
- *  second row. Excluding orphans here would let a task that reliably kills its own worker (an OOM, a poison
- *  input) re-dispatch forever with NOTHING counting it — exactly what this task's own rationale forbids. */
+/** SIBLING LIFETIME DISPATCH COUNTER (W1-T271). The streak counter resets on each `pr.opened`, so it
+ *  misses tasks that re-dispatch forever while merging genuine no-op PRs. This counts EVERY `run.start`
+ *  and no step resets it. W1-T3523 design (ii): orphan exclusions deliberately do not apply here. This
+ *  guards repeated dispatch regardless of streak resets; a host-killed worker still spent a slot, and
+ *  excluding it would let a task that repeatedly kills its worker (OOM, poison input) re-dispatch forever. */
 export function dispatchesEver(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -3544,6 +3538,11 @@ export const INDEPENDENT_BLOCK_BASE_BACKOFF_MS = 60 * 60 * 1000;
 /** The stops that release on a back-off plus new evidence. Data a build could not fetch arrives as a merge or a changed
  *  record, and until this list named that stop nothing could start such a task again. */
 const LATCH_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr", EXTERNAL_DATA_VERDICT]);
+/** W1-T18880: how long a `failed`/`no_pr` latch waits with no merge and no changed record before the clock alone re-offers
+ *  its task; each further failure in a row doubles it, counted from the block. */
+export const INDEPENDENT_BLOCK_QUIET_WAIT_MS = 24 * 60 * 60 * 1000;
+/** W1-T18880: the verdicts a quiet wait may release. A stop for data a build could not fetch keeps waiting for evidence. */
+const QUIET_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr"]);
 /** W1-T7533: the ledger step a writer records once per released latch, keyed by `blocking_run_id`. */
 export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_released";
 
@@ -3553,8 +3552,9 @@ export interface IndependentBlockRelease {
   blockingRunId: string;
   blockedAt: string;
   /** W1-T18537, `scope_granted`: the record now declares every file that the stopped build asked for.
-   *  W1-T18774, `proof_corrected`: the record no longer holds the proof that kept the finished build from opening. */
-  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted" | "proof_corrected";
+   *  W1-T18774, `proof_corrected`: the record no longer holds the proof that kept the finished build from opening.
+   *  W1-T18880, `waited_alone`: no merge and no changed record came, and the quiet wait ended. */
+  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted" | "proof_corrected" | "waited_alone";
   /** For `main_moved`: the first merge credit (any task) dated after the block. */
   mergedTaskId?: string;
   mergedAt?: string;
@@ -3565,7 +3565,7 @@ export interface IndependentBlockRelease {
   recoveredStep?: string;
   /** Consecutive `failed`/`no_pr` latches on this task, this one included. */
   latchCount: number;
-  /** The back-off served: the base doubled for each earlier consecutive latch. */
+  /** The back-off served: the base doubled for each earlier consecutive latch; for `waited_alone`, the quiet wait. */
   backoffMs: number;
   /** A {@link INDEPENDENT_BLOCK_RELEASED_STEP} row already names this blocking run, so it is not re-ledgered. */
   receiptRecorded: boolean;
@@ -3701,18 +3701,14 @@ export function isIdenticalPrOpenRefusal(
     latest.runner_config_digest === previous.runner_config_digest;
 }
 
-/** W1-T7533: a `failed`/`no_pr` latch blocked the run.start that alone could clear it. It now releases
- * once main moved (a merge credit after the block) or the task's contract revision changed, AND the block
- * is older than a back-off doubling per consecutive latch. A stop for data the build could not fetch follows the
- * same rule. Other verdict classes keep their own rules.
- * W1-T18537: a stop that asked for more files releases at once when the record declares them all (`declaredFiles`): the
- * record holds the very answer the build waited for. A stop that already saw this record's revision stays.
- * W1-T18774: a finished build that could not open releases at once when the record replaced the proof that stopped it
- * (`record`): it is checked again, not built again. A record that still holds that proof keeps the wait.
- * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
- * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
- * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
- * and only a revised contract releases it. A run handed off before it opened a PR keeps the streak. */
+/** W1-T7533: a `failed`/`no_pr` latch releases after a merge credit or contract revision, and after
+ *  a back-off doubling per consecutive latch. Data-unavailable stops follow the same rule; other verdicts
+ *  keep their own. W1-T18537: a request for more files releases when `declaredFiles` includes them; the
+ *  same revision stays blocked. W1-T18774: a finished build releases when `record` replaces the failed
+ *  proof; otherwise it stays blocked. W1-T8676: a worker-error latch releases after the same provider
+ *  later succeeds. W1-T18880: unreleased `failed`/`no_pr` retries after 24 h, doubled per consecutive
+ *  failure; an identical refusal never does. W1-T17685: a same-contract refused PR open keeps its streak
+ *  across a merge; only a revised contract releases it. A handoff before PR open keeps the streak. */
 export function independentFailureLatch(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -3928,6 +3924,15 @@ export function independentFailureLatch(
       const merge = hold === undefined ? firstMergeAfter(lines, failureLatch.ms, index) : undefined;
       if (merge) {
         return { blocked: false, release: { ...served, evidence: "main_moved", mergedTaskId: merge.taskId, mergedAt: merge.ts } };
+      }
+      // W1-T18880: nothing changed, so only the clock can end the hold; an identical refusal gets neither release nor retry time,
+      // and neither does a harness commit refusal still standing (W1-T17841: time alone does not release it).
+      if (hold === undefined && harnessRefusalRun === undefined && typeof failureLatch.verdict === "string" && QUIET_RELEASING_VERDICTS.has(failureLatch.verdict)) {
+        const quietMs = INDEPENDENT_BLOCK_QUIET_WAIT_MS * 2 ** (latchCount - 1);
+        if (now - failureLatch.ms >= quietMs) {
+          return { blocked: false, release: { ...served, backoffMs: quietMs, evidence: "waited_alone" } };
+        }
+        retryAtMs = failureLatch.ms + quietMs;
       }
     } else retryAtMs = failureLatch.ms + backoffMs;
   }
@@ -5172,17 +5177,12 @@ export function resetDefaultGhCallPacerForTest(pacer?: GhCallPacer): void {
 }
 
 // ── W1-T2440 — THE PRE-WARM'S WALK, OFF THE REQUEST-SERVING THREAD ──────────────────────────
-// `GitHub.warm?(): void` is fire-and-forget and cannot be awaited. Before this task it called the two index
-// builders DIRECTLY, and both walk the same synchronous call {@link GH_CALL_TIMEOUT_MS} names as parking the
-// whole process: a COLD walk is 18-22s, so a request arriving during it queued behind a refresh it never asked
-// for. Widening the signature to a promise reaches every implementer and caller, which this task does not own.
-// SO THE WALK MOVES TO A SEPARATE OS THREAD, reusing the same exported fetch helpers UNCHANGED. THIS FILE IS
-// LOADED TWICE, `isMainThread`/`workerData` gating the branch; `workerData` is structured-cloned, so an
-// injected exec keeps the sync path.
-/** W1-T14998 — the board's needs-human issues: those where the fleet files them (the private route) and, when that is
- *  another repository, the legacy ones still on the code repository, which keep their open or closed state there. Each
- *  repository walks its own delta from the `known` rows whose URL names it, so two repositories' equal issue numbers
- *  never share one stop test. */
+// `GitHub.warm?(): void` is fire-and-forget. The two index builders can block the process for 18-22s,
+// and widening the signature to a promise reaches unowned implementers and callers. Move the walk to an
+// OS thread and reuse the exported fetch helpers. This file loads twice; `isMainThread`/`workerData`
+// selects the branch, and structured-cloned `workerData` keeps injected execs on the sync path.
+/** W1-T14998 — needs-human issues filed by the fleet and legacy issues on the code repository. Each
+ *  repository walks its own delta from `known` rows whose URL names it, so equal issue numbers never share a stop test. */
 export function fetchEscalationIssuesRest(owner: string, repo: string, fetch: Parameters<typeof fetchLabelledIssuesRest>[3],
   known?: readonly BoardIssueRest[]): ReturnType<typeof fetchLabelledIssuesRest> {
   const rows: BoardIssueRest[] = [];

@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 
 import { CENSUS_COUNTS_STEP_JOB } from "#src/lib/ci-parity.js";
-import { HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW, type HostedGatePorts, type HostedGateRun } from "#src/lib/preopen-gate-hosted.js";
+import { HOSTED_GATE_JOB, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW, type HostedGatePorts, type HostedGateRun } from "#src/lib/preopen-gate-hosted.js";
 import type { GateRun } from "#src/lib/preopen-gate.js";
 
 export const NOW = 1_700_000_000_000;
@@ -75,6 +75,9 @@ export interface World {
   zip?: (gateId: string) => Buffer;
   run?: Record<string, unknown>;
   artifact?: Record<string, unknown>;
+  /** The light gate's job, and the suite jobs that GitHub lists around it. */
+  job?: Record<string, unknown>;
+  suiteJobs?: Array<Record<string, unknown>>;
   /** Refs another builder left on origin. */
   leftRefs?: string[];
 }
@@ -112,7 +115,11 @@ export function hostedWorld(world: World = {}) {
           { id: 7, display_title: `preopen-gate ${gateId}`, status: "completed", conclusion: "success", created_at: at(0), ...world.run },
         ] };
       }
-      if (path.includes("/runs/7/jobs")) return { jobs: [{ started_at: at(12), completed_at: at(132) }] };
+      if (path.includes("/runs/7/jobs")) {
+        const status = world.run?.status ?? "completed";
+        const [first, ...others] = world.suiteJobs ?? [];
+        return { jobs: [...(first ? [first] : []), { name: HOSTED_GATE_JOB, status, started_at: at(12), completed_at: status === "completed" ? at(132) : null, ...world.job }, ...others] };
+      }
       assert.match(path, /\/runs\/7\/artifacts/);
       return { artifacts: [{ id: 9, name: `preopen-gate-${gateId}`, size_in_bytes: 900, expired: false, ...world.artifact }] };
     },

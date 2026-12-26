@@ -280,6 +280,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "arm-error-ignored",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
       "no-merge-boundary-refused",
     ],
   },
@@ -302,6 +303,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "direct-merge-preflight-refused",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
       "plan-pr-held",
       "skipped",
     ],
@@ -338,6 +340,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "arm-error-ignored",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
     ],
   },
   {
@@ -588,6 +591,17 @@ const SEED_ROWS: readonly SeedRow[] = [
       "whether it was right. pairScores folds these rows into per-model false-FAIL and detection rates with counts.",
     writer: ["pairLiveReview"],
     outcomes: ["PASS", "FAIL"],
+  },
+  {
+    // W1-T15449: the reviewer a risk level's measured accuracy names; the router reads each level's newest row.
+    step: "review.reviewer.learned_preference",
+    meaning:
+      "The reviewer provider learned for one risk level changed. from and to are the provider before and after " +
+      "(null: the reviewer preference the mounts table declares). The row gives each provider's false-FAIL rate on " +
+      "controls and detection rate on escaped defects over the cases both judged, with their counts, and the " +
+      "sequential test's p-value per metric and for the decision. The router reads each level's newest row.",
+    writer: ["refreshLearnedReviewers"],
+    outcomes: ["claude", "codex", "null"],
   },
   {
     // W1-T12546: a fix dispatch whose head moved before the checkout claim.

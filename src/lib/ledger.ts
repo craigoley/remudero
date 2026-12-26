@@ -37,7 +37,7 @@ import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
   droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, settledLapRow,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, riskGateRowTest, settledLapRow,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -682,6 +682,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.in_flight_review_abandoned", // W1-T12229: restart-cycle recovery needs the pre-cancel review identity and age after rotation.
   DISPATCH_PICK_SCORED_STEP, // W1-T15198: boot restores measured waits even after a quiet week.
   "dispatch.claim", // W1-T9001: promise recovery uses the earliest claim to bound its archive read.
+  // reclaimSilentDispatchClaim (dispatch-claim.ts) dedups by judged sha; daemon.ts's claim reader finds the last row by ref and sha.
+  "dispatch.claim_unrenewed",
   "memory_read.recovered", // W1-T7720: past recovery durations derive the sustained-unreadable bound.
   "sweep.fix.owner_residue_preserved", // W1-T6434: the next fix round reads the preserved patch it names.
   "host_resource.janitor_pass", // Recover the cursor if the gardener stopped after appending the row.
@@ -2344,6 +2346,7 @@ function rotateLedgerLocked(
 
   // ── PASS 4: newest MAX_RETAINED_LINES_PER_STEP per step (review.posted: REVIEW_POSTED_RETAINED_ROWS);
   // sweep.disposed, health, deploy, render and refused remedy rows have their own bounds. ──────
+  const gateNeeds = riskGateRowTest(candidates);
   const byStep = new Map<string, ParsedLedgerLine[]>();
   const refusedRemedies: ParsedLedgerLine[] = [];
   const capped: ParsedLedgerLine[] = [];
@@ -2353,7 +2356,8 @@ function rotateLedgerLocked(
       refusedRemedies.push(p);
       continue;
     }
-    if (p.json !== undefined && isOpenPrReceiptRow(p.json)) { // W1-T17015: no newest-N cap; carry prunes it at merge or close.
+    // W1-T17015: no newest-N cap; carry prunes it at merge or close. W1-T19072: nor on what the merge gate reads of an open PR.
+    if (p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json))) {
       capped.push(p);
       continue;
     }
@@ -2448,7 +2452,7 @@ function rotateLedgerLocked(
     const opsHoldsByBoot = new Map(keptCandidates.filter(p => p.step === OPS_CATALOG_HOLD_STEP).map(p => [p.json?.run_id, p]));
     const sheddable = keptCandidates.filter((p) => p.step !== OPS_CATALOG_HOLD_STEP && p.step !== "correction.provenance" &&
       !(p.step === "sweep.disposed" && p.json?.repeat_escalated === true) &&
-      !(p.json !== undefined && isOpenPrReceiptRow(p.json))); // W1-T17015: an open PR's receipts are never shed.
+      !(p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json)))); // W1-T17015, W1-T19072: never shed for an open PR.
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {
@@ -2779,6 +2783,15 @@ function datedStateBackupDir(backupsRoot: string, now: Date): string {
   return join(backupsRoot, `state-backup.${stamp}`);
 }
 
+function freeStateBackupDir(backupsRoot: string, now: Date): string {
+  const dated = datedStateBackupDir(backupsRoot, now);
+  let candidate = dated;
+  for (let counter = 1; existsSync(candidate); counter++) {
+    candidate = `${dated}-${process.pid}-${String(counter).padStart(10, "0")}`;
+  }
+  return candidate;
+}
+
 export const STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE = true;
 
 /** Stage, verify from disk, then rename under backupsRoot, never inside stateDir.
@@ -2836,8 +2849,18 @@ export function snapshotState(stateDir: string, backupsRoot: string, opts: Snaps
     }
     if (staged.includes(STATE_BACKUP_LEDGER_RELPATH)) assertStagedLedgerParses(join(tmpDir, STATE_BACKUP_LEDGER_RELPATH), stateDir);
 
-    const archiveDir = datedStateBackupDir(backupsRoot, now());
-    renameSync(tmpDir, archiveDir);
+    const stamp = now();
+    let archiveDir: string;
+    for (;;) {
+      archiveDir = freeStateBackupDir(backupsRoot, stamp);
+      try {
+        renameSync(tmpDir, archiveDir);
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST" && code !== "ENOTEMPTY") throw err;
+      }
+    }
     tmpDir = undefined;
     return { archiveDir, entries: staged, ...report };
   } catch (err) {

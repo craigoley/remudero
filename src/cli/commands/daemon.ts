@@ -61,7 +61,7 @@ import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTar
 import { playReportIntake, type PlayReportsOptions } from "../../lib/play-reports.js";
 import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
 import { gardenPrState } from "../../lib/gardener.js";
-import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
+import { drainedQueuePlanner, findRegisteredProduct, openPullRequestReader, type OpenPullRequestRow, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
 import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
@@ -114,7 +114,7 @@ import {
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type LedgerSnapshot, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
-import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
+import { addedLinesFromPullFiles, DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
@@ -126,6 +126,7 @@ import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
 import { enterKeptRead, keptLedgerReads, keptReads } from "../../lib/kept-reads.js";
+import { githubHttpReadStoreSize } from "../../lib/github-http-read.js";
 import { sharedLiveLedgerRowsSize } from "../../lib/live-ledger-tail.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
 import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
@@ -193,7 +194,10 @@ export function daemonDrainedQueueDeps(ctx: {
   operation?: Partial<ProductPlanOperationOptions>;
   prState?: ProductNotesPlannerOptions["prState"];
   plays?: Partial<PlayReportsOptions>;
-}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
+  /** This target's open pull requests as last read, and a test seam for the read of their files. */
+  openRows?: () => readonly OpenPullRequestRow[] | undefined;
+  readPullFiles?: Parameters<typeof openPullRequestReader>[0]["text"];
+}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes" | "openPrTitles"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
   const wanted = `${target.owner}/${target.repo}`.toLowerCase();
@@ -228,6 +232,7 @@ export function daemonDrainedQueueDeps(ctx: {
     ...ctx.plays,
   });
   return {
+    openPrTitles: ctx.openRows && openPullRequestReader({ repository, rows: ctx.openRows, addedLines: addedLinesFromPullFiles, text: ctx.readPullFiles }),
     // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
     planProductNotes: async (tick) => {
       const nextLookMs = await readPlays();
@@ -2906,7 +2911,7 @@ export async function daemonCommand(
       planCopies: daemonPlanCopies,
       sizedMemos: { terminalUnionScans: terminalUnionScans.size, mergeLogEvidenceByRoot: mergeLogEvidenceByRoot.size,
         dispatchFilingCache: dispatchFilingCache.size, baseReproductionHostCache: baseReproductionHostCache.size,
-        liveLedgerRows: sharedLiveLedgerRowsSize },
+        liveLedgerRows: sharedLiveLedgerRowsSize, githubReads: githubHttpReadStoreSize },
       boardSnapshots: boardSnapshotFor.built,
       tickRead: () => tickReadGeneration?.facts,
       ledgerMemos: ledgerMemoHolders,
@@ -3105,7 +3110,6 @@ export async function daemonCommand(
         heldPageDueAtMs: mainHealthRung.heldPageDueAtMs,
         independentFailureRetryAtMs: (id) => lastProj?.get(id)?.independentFailureRetryAtMs,
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
-        openPrTitles: () => (lastOpenRows ?? []).map((pr) => `#${pr.number} ${pr.title ?? "(title unread)"}`),
         onPlanReload: (fresh) => {
           // W1-T18933: this command waits here for the daemon's whole life, so its own name must not keep the boot plan.
           plan = fresh;
@@ -3410,7 +3414,7 @@ export async function daemonCommand(
         ...daemonKickPort(config.root, target),
         ...daemonDrainedQueueDeps({
           target, explicitPlan: flagValue(rest, "--plan") !== undefined, engineRoot: effectiveRepoRoot, root: config.root,
-          checkout: targetCheckoutRoot, ledgerPath, gateway: fleetRatify,
+          checkout: targetCheckoutRoot, ledgerPath, gateway: fleetRatify, openRows: () => lastOpenRows,
           operatorUserIds: () => (config.serve?.operatorIdentity ?? operatorIdentityFromFile())?.operatorUserIds ?? [],
           expandGateway: (spawnExpand) => fleetRatifyGateway(repoRoot, join(config.root, "state", "logs"), ledgerPath, { spawn: spawnExpand }),
         }),

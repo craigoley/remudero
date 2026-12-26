@@ -11,7 +11,7 @@ import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
-import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
+import { recyclePauseDetail, recycleStepAsideDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
 import { observeAgentWait, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
@@ -122,6 +122,7 @@ import { computeMatchedLearningsForArm, REAL_LEARNINGS_INJECTION_DEPS, resolveWi
 import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
 import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
+import { noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
 import { decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
@@ -139,7 +140,7 @@ import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../
 import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
 import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
-import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
+import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, recordSelfCheckProofs, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
@@ -2668,7 +2669,9 @@ function taskRecordContextLine(
 export interface DispatchTaskRecord<T extends Task> {
   workerRecordPath: string | undefined;
   recordPath: string | undefined;
+  recordAbsent: boolean;
   opsContract: TaskRecordContract | undefined;
+  reconRecordContract: TaskRecordContract | undefined;
   recordContract: TaskRecordContract | undefined;
   /** `task` as the implement brief may see it: an inlined record's criteria carry no holdout. */
   promptTask: T;
@@ -2698,19 +2701,26 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   // A daemon launched with --plan may have a record at another worker-visible location.
   const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
   const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
-  const alternateRecordPath = !opsContract && selectedWorkerPlan !== workerPlanPath
-    ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, task.id))
+  const alternateWorkerRecordPath = !opsContract && selectedWorkerPlan !== workerPlanPath
+    ? taskRecordPath(selectedWorkerPlan, task.id)
     : undefined;
+  const alternateRecordPath = workerVisibleRecordPath(selectedWorkerPlan, alternateWorkerRecordPath);
   // An ops contract travels inline, so it never points at a record file.
   const candidate = opsContract
     ? undefined
     : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
   const recordPath = taskRecordInBase(worktreePath, candidate) === "present" ? candidate : undefined;
 
-  const recordContract = opsContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
+  const recordAbsent = workerRecordPath === undefined && alternateWorkerRecordPath === undefined;
+  const reconRecordContract = !opsContract && recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined;
+  // Recon keeps the public task summary. Implement gives an explicit notice when that summary has no design or proofs.
+  const hasPublicRecordContent = reconRecordContract !== undefined && (reconRecordContract.criteria.length > 0 ||
+    reconRecordContract.taskNarrative?.design !== undefined || reconRecordContract.taskFalsifier !== undefined);
+  const recordContract = opsContract ?? (recordAbsent && hasPublicRecordContent ? reconRecordContract : undefined);
   // The implement prompt also lists proof titles in its file-scope guidance.
-  const promptTask = recordContract ? { ...task, acceptance: recordContract.criteria } : task;
-  return { workerRecordPath, recordPath, opsContract, recordContract, promptTask };
+  const promptContract = opsContract ?? reconRecordContract;
+  const promptTask = promptContract ? { ...task, acceptance: promptContract.criteria } : task;
+  return { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask };
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -2720,7 +2730,7 @@ function nonEmptyLines(s: string): string[] {
     .filter((l) => l.length > 0);
 }
 
-function reconObservedToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, recon: WorkerResult, taskId: string, recordPath?: string, contract?: TaskRecordContract): string {
+function reconObservedToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, recon: WorkerResult, taskId: string, recordPath?: string, contract?: TaskRecordContract, recordAbsent?: boolean): string {
   const { renderReconClaimLines } = helperHost;
   const parsed = parseReconReport(workerTranscript(recon));
   const lines = nonEmptyLines(parsed?.observed ?? "");
@@ -2728,7 +2738,7 @@ function reconObservedToContext(helperHost: Pick<RunTaskHelperHost, "renderRecon
   // Each line becomes a cited CONTEXT claim (provenance from recon). The record line leads: it is
   // stable per task, while recon's output is per-run (cache-aware ordering, W1-T35). Gaps come
   // LAST so the prompt reads observations-then-caveats, and each carries the prefix above.
-  return [renderTaskRecordContext({ taskId, recordPath, contract }), ...renderReconClaimLines(taskId, lines, gaps)]
+  return [renderTaskRecordContext({ taskId, recordPath, contract, recordAbsent }), ...renderReconClaimLines(taskId, lines, gaps)]
     .filter((s) => s.length > 0)
     .join("\n");
 }
@@ -2739,6 +2749,7 @@ function reconDegradedContextNote(
   recordPath?: string,
   acceptance: ReadonlyArray<AcceptanceCriterion> = [],
   contract?: TaskRecordContract,
+  recordAbsent?: boolean,
 ): string {
   const lines = [
     `- RECON CONTEXT ABSENT: the recon worker errored twice in a row (${subtype}) and the ` +
@@ -2748,7 +2759,7 @@ function reconDegradedContextNote(
   ];
 
   // Use the same record renderer as healthy recon. The degraded pointer also carries the criteria.
-  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract });
+  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract, recordAbsent });
   if (recordLine) lines.push(recordLine);
   return lines.join("\n");
 }
@@ -2758,6 +2769,7 @@ function reconMaskedContextNote(
   recordPath?: string,
   acceptance: ReadonlyArray<AcceptanceCriterion> = [],
   contract?: TaskRecordContract,
+  recordAbsent?: boolean,
 ): string {
   const lines = [
     "- RECON CONTEXT MASKED: this run is arm B of a RECON-factor wipe-test pair (W1-T2512) — " +
@@ -2766,7 +2778,7 @@ function reconMaskedContextNote(
       "rely only on the CONTEXT/TASK below and your own read-only inspection. " +
       `${citation(`recon#${taskId}`)}`,
   ];
-  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract });
+  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract, recordAbsent });
   if (recordLine) lines.push(recordLine);
   return lines.join("\n");
 }
@@ -2836,7 +2848,7 @@ function writeReconArtifact(root: string, artifact: ReconArtifact): void {
   writeFileSync(p, JSON.stringify(artifact, null, 2));
 }
 
-function reconArtifactToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, artifact: ReconArtifact, taskId: string, recordPath?: string, contract?: TaskRecordContract): string {
+function reconArtifactToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, artifact: ReconArtifact, taskId: string, recordPath?: string, contract?: TaskRecordContract, recordAbsent?: boolean): string {
   const { renderReconClaimLines } = helperHost;
   const lines = nonEmptyLines(artifact.observed);
   const gaps = nonEmptyLines(artifact.couldnt_verify);
@@ -2844,7 +2856,7 @@ function reconArtifactToContext(helperHost: Pick<RunTaskHelperHost, "renderRecon
     `- REUSED RECON ARTIFACT from a prior dispatch of this task (written ${artifact.written_at}): ` +
     "the claims below are EVIDENCE to VERIFY-AND-EXTEND, not settled fact — confirm each before " +
     `building on it, the same as you would recon's own OBSERVED output. ${citation(`recon#${taskId}`)}`;
-  return [header, renderTaskRecordContext({ taskId, recordPath, contract }), ...renderReconClaimLines(taskId, lines, gaps)]
+  return [header, renderTaskRecordContext({ taskId, recordPath, contract, recordAbsent }), ...renderReconClaimLines(taskId, lines, gaps)]
     .filter((s) => s.length > 0)
     .join("\n");
 }
@@ -4630,7 +4642,7 @@ export async function runTask(
     // W1-T7807: the quiet-worker watchdog rides every REAL dispatch spawn (an injected spawn has no process tree to read).
     const watchedSpawn = watchDispatchSpawn(rawSpawn, {
       enabled: !opts.spawn, taskId, runId, ledgerPath, fallbackBoundMs: workerStallFallbackMs, spawnArgs: effectiveSpawnArgs, task, log,
-      provider: () => selectionAssignment?.selected.provider, recyclePending: opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)),
+      provider: () => selectionAssignment?.selected.provider, recyclePending: () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle),
       collectAfterBound: opts.atAgentWait,
     });
     return recordBenchmarkWorkerAttempt(() => providerProof.launch(() => watchedSpawn({
@@ -5489,6 +5501,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let restoredReconcile: { mainSha: string; paths: string[] } | undefined;
   let reopenedRefusedBuild = false;
   let reconcilePrompt = "";
+  let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
   let provisionedInstallHash: string | undefined;
   /** Relink `node_modules` to the tree this checkout's own lockfile keys, when `package.json`/`package-lock.json` moved since
@@ -6130,6 +6143,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
                 `${harnessOwnsGit ? "; the harness completes the merge commit." : ", stage them and complete the merge commit."}\n`;
             }
           }
+          modePrompt = `\nMode: FINISHING prior work. Your worktree already holds this task's earlier work, restored at ${restored.headSha}. ` +
+            "Read what it changed first, then finish what is left.\n";
           reprovisionInstallIfDrifted("checkpoint_restored");
         }
       } catch (error) {
@@ -6172,10 +6187,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const operatorNotesBlock = [renderOperatorNotes(operatorNotes), renderTaskInputAnswer(task, task.needs_input ? taskInputAnswerWithLedger(repoRoot, ledgerPath)(task.id) : undefined)]
       .filter((part) => part !== "").join("\n");
     log("operator_notes.injected", { count: operatorNotes.length });
-    const { workerRecordPath, recordPath, opsContract, recordContract, promptTask } =
+    const { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
-    const reconRecordContext = recordContract?.absentInWorktree
-      ? renderTaskRecordContext({ taskId, recordPath, contract: recordContract })
+    const reconRecordContext = reconRecordContract
+      ? renderTaskRecordContext({ taskId, recordPath, contract: reconRecordContract })
       : "";
     // W1-T11396: the bounded prerequisite-outcome block for DECLARED depends_on only, built ONCE
     // from the projection and plan snapshot this run already prepared (no per-dependency read) and
@@ -6394,12 +6409,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       });
     }
     const reconContext = reconMasked
-      ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], recordContract)
+      ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], recordContract, recordAbsent)
       : reusedReconArtifact
-        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, recordContract)
+        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, recordContract, recordAbsent)
         : reconDegradedSubtype
-          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], recordContract)
-          : reconObservedToContext(recon!, taskId, recordPath, recordContract);
+          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], recordContract, recordAbsent)
+          : reconObservedToContext(recon!, taskId, recordPath, recordContract, recordAbsent);
     const learningsSelectionText = [
       task.title,
       task.rationale ?? "",
@@ -6486,9 +6501,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ONE call yields both the text the worker gets and the parts it was assembled from. The
     // manifest below is ledgered from THESE parts; deriving them a second time is what let the
     // manifest disagree with the prompt (see renderImplementPromptWithParts).
+    const recordDelivery = taskRecordDelivery(recordContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
     );
     // This is an output-only contract, deliberately outside `# CONTEXT`; the provenance manifest
     // still hashes the exact prompt sent to the worker below. The companion anchor append keeps a
@@ -6503,7 +6519,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
       SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
     ].join("\n");
-    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${modePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
@@ -6511,7 +6527,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // run is about to spawn with, so `rmd receipt <pr>` (src/lib/receipt.ts's buildReceipt) has a
     // ground-truth field to read instead of a fabricated one. Rides the SAME `prompt.linted` line
     // (a one-line addition, per the task's own design), never a second ledger step.
-    const recordDelivery = taskRecordDelivery(recordContract);
     log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts returned by the render, including skills.
@@ -6521,7 +6536,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
     // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
-    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${implementContractTail}${publicationRestriction}`;
+    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit, recordDelivery)}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.
@@ -6567,8 +6582,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const branch = await readPapercutRepositoryPaths(worktreePath, "HEAD", declared);
       return new Set([...base, ...declared.filter(path => branch.has(path))]);
     };
+    // The providers the build's workers really ran on, repair turns included, so its self-check can prefer another lab.
+    const implementWriters = new Set<WorkerProviderId>();
     const accountImplement = async (result: WorkerResult): Promise<WorkerResult> => {
       const worker = account(result);
+      noteWriter(implementWriters, worker);
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
@@ -6589,12 +6607,15 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
+    // A build keeps working while the recycle still waits for a fix round or a review. A CI wait never asks this.
+    const recycleCallsBuildIn = () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle);
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
-    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
+    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen,
+      recyclePending: () => string | undefined = recycleCallsBuildIn): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
       // W1-T18536: a finished build goes on to its gate and push; sent back, it would only be started again to do nothing.
       const freshness = waitingOn === "worker" ? undefined : await opts.externalWaitFreshness?.();
-      const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
+      const recycle = freshness ? undefined : recyclePending();
       if (!freshness && !recycle) return undefined;
       let undeclared: readonly string[] = [];
       try {
@@ -7239,12 +7260,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
     const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
       const settled = new AbortController();
-      const pending = opts.externalWaitRecycle;
-      const recycle = recycleYieldSignal(config.root, { release: settled.signal, ...(pending ? { readDetail: () => pending() } : {}) });
+      const recycle = recycleYieldSignal(config.root, { release: settled.signal, readDetail: recycleCallsBuildIn });
       try {
         const result = await onPushedTree(() => gate(worktreePath, recycle));
         const stopped = recycle.aborted && result.kind === "unmeasured";
-        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true) : undefined;
+        // A stopped gate measured nothing, so the run hands off even when the recycle would now let it go on.
+        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true,
+          opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root))) : undefined;
         return yielded ? { yielded } : { result };
       } finally {
         settled.abort();
@@ -7331,6 +7353,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
       task: { ...task, acceptance: [...((opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [])] },
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
+      writers: implementWriters,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
         const next = await accountImplement(await spawn({
@@ -8636,6 +8659,8 @@ export async function maybeRunImplementSelfCheck(input: {
   reviewerMount: Pick<Mount, "model" | "provider" | "effort" | "maxTurns">;
   settingsFile: string;
   config: Config;
+  /** The providers this run's workers ran on, read at each check: a continuation can add one. */
+  writers?: ReadonlySet<WorkerProviderId>;
   budgetUsd?: number;
   runId: string;
   taskId: string;
@@ -8643,20 +8668,28 @@ export async function maybeRunImplementSelfCheck(input: {
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
   timeoutMs?: number;
+  runProof?: SelfCheckProofRunner;
 }): Promise<ImplementSelfCheckOutcome | undefined> {
   const criteria = input.task.acceptance ?? [];
   const runner = input.runner;
   if (!runner || !input.gateRan || input.workerOpenedPr || criteria.length === 0) return undefined;
   const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
+  let reviewerFields: Record<string, unknown> = {};
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
-    check: async (_attempt, commitSha) => {
+    recordProofs: (headSha) => recordSelfCheckProofs({ criteria, worktreePath: input.worktreePath, headSha,
+      target: { owner: input.owner, repo: input.repo }, runProof: input.runProof }),
+    check: async (_attempt, commitSha, proofEvidencePath) => {
       const bound = new AbortController();
+      const preference = selfCheckReviewerPreference({ runWriters: input.writers ?? [], pinnedReviewer: input.reviewerMount.provider });
+      reviewerFields = selfCheckReviewerFields(preference);
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
-        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
+        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha, proofEvidencePath }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
-        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId }), bound, timeoutMs);
+        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId, excludeProviders: preference.excludeProviders }), bound, timeoutMs);
+      reviewerFields = selfCheckReviewerFields(preference, result.worker);
       return result.transcript;
     },
+    reviewerFields: () => reviewerFields,
   });
 }

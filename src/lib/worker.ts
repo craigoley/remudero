@@ -28,7 +28,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
 import { fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, type GitRunner } from "./git-fetch-retry.js";
 import { ensureWorktreeConfigEnabledAsync } from "./worktree-config.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { SDKAssistantMessageError } from "@anthropic-ai/claude-agent-sdk";
 import {
   appendFileSync,
@@ -115,7 +115,7 @@ import {
   routingExperimentFor,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
-import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
+import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { noteReviewLaneChild } from "./review-lane-children.js";
@@ -262,6 +262,7 @@ import {
   type CapabilityPreferenceStandAside,
   type EffectiveProviderRoutingPolicy,
   type ProviderRoutingPreference,
+  type ReviewerRiskPreference,
 } from "./provider-routing-policy.js";
 import { cashDeploymentEndpoint } from "./config-schema.js";
 import { FIX_ROUTING_LEARNER, fixRoutingDecisionFields, mountedFixArms, type FixLearnedArms, type FixRoutingWeights } from "./fix-routing-learner.js";
@@ -1017,7 +1018,6 @@ function logClaudeCredentialSeed(event: ClaudeCredentialSeedEvent): void {
 // ── Toolchain resolution ──────────────────────────────────────────────────
 //
 // TRAP: disk-cached config.claudeBin goes stale after auto-update (W1-T113; MASTER-PLAN Field Finding 12).
-// Resolve at spawn: override, live PATH, install table; memoize per process and preflight before home/keychain work.
 
 /** Operator escape hatch: an explicit path always wins over PATH/the table. */
 export const CLAUDE_BIN_ENV_OVERRIDE = "REMUDERO_CLAUDE_BIN";
@@ -1345,7 +1345,10 @@ export interface SpawnWorkerArgs {
   excludeProviders?: readonly WorkerProviderId[];
   /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
+  /** W1-T15449: the reviewed task's risk and the learned reviewers; only the disposable reviewer's auction reads them. */
+  reviewerPreference?: ReviewerRiskPreference;
   modelTrial?: ModelTrialAssignment;
+  codexTrial?: ModelTrialAssignment; // the Codex model trial's assignment, set by the router whichever provider serves
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
    *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
@@ -1380,6 +1383,7 @@ export interface SpawnWorkerArgs {
   /** Capacity-reader seams for provider-routing tests; production reads both subscriptions live. */
   providerRouting?: {
     modelTrials?: () => readonly ModelTrial[];
+    codexModelTrials?: () => readonly ModelTrial[];
     readClaudeHealth?: () => Promise<ClaudeModelHealthReading>;
     readClaude?: (request?: Pick<ClaudeCapacityDeps, "forceRefresh">) => Promise<ProviderCapacity>;
     readCodex?: (
@@ -1618,9 +1622,6 @@ export const DISPATCH_LANE_TOOL_BOUNDS = {
   retro: { claude: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
   // Acceptance reviewer (runReview, run-task.ts), added after W1-T3726. Claude mirrors SPECIALIST_TOOLS;
   // test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts pins it without a cyclic specialist-panel.ts import.
-  // OPENWEIGHT_CHECKS covers read-only git/checks; harness ProofExecContext.exec (lib/review.ts) owns proofs.
-  // The read-only lane promises no commits. 2026-09-17 weekly exhaustion produced
-  // "not implementable by cash (Read, Grep, Glob, Bash)" -> spawn_error, blocking the required remudero-review board.
   review: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
   // alert_fix commits and pushes, which the check-runner deliberately cannot do (no git write, no
   // forge). It has no open-weight equivalent and stays Claude-only until one is ruled on.
@@ -1831,8 +1832,6 @@ function harnessOwnsGitForProvider(args: SpawnWorkerArgs, provider: WorkerProvid
 export function cashCanServeToolSurface(tools: readonly string[] | undefined): boolean {
   // Empty is declared, not absent: RISK_JUDGE_TOOLS (lib/risk-judge.ts) and both feedback judges
   // need no exploration ("everything it needs is in the prompt — no exploration"); every([]) is true.
-  // Sharing undefined's early return caused retro's 2026-09-17 squeeze refusal:
-  // cash_fallback_refused "not implementable by cash ()". Undefined still inherits Bash and refuses.
   if (tools === undefined) return false;
   return tools.every((tool) => OPENWEIGHT_FUNCTIONS[tool] !== undefined);
 }
@@ -2056,6 +2055,8 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
+      // Cash keeps one elsewhere, and the Claude trial's wins.
+      ...(args.codexTrial ? { [input.provider === "codex" ? "model_trial" : "model_trial_elsewhere"]: args.codexTrial } : {}),
       ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
@@ -2117,7 +2118,7 @@ function routingDecision(args: SpawnWorkerArgs, input: Parameters<typeof workerS
   const learner = input.selection?.draw?.learned ? FIX_ROUTING_LEARNER : undefined;
   // W1-T12172: a role preference serves the provider but the task keeps the arm it drew, so the row still joins the experiment.
   const drawn = rule === "headroom-auction" || (input.rolePreference !== undefined && (rule === "role-preference" || rule === "preference-bypassed"));
-  const ab = drawn && learner === undefined && !args.modelTrial && experimentTaskIdentity(args.taskId) !== undefined
+  const ab = drawn && learner === undefined && !args.modelTrial && !args.codexTrial && experimentTaskIdentity(args.taskId) !== undefined
     ? routingExperimentFor({ capability: input.capability, effort: args.effort, considered: experimentArms(considered) })
     : undefined;
   return {
@@ -2175,7 +2176,7 @@ function emitWorkerSelectionAssignment(
 
 /** W1-T4617: key the auction's draw on the TASK when it joins an experiment, else on this attempt's decision point. */
 export function auctionDrawSeed(
-  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial">,
+  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial" | "codexTrial">,
   policy: { preference: ProviderRoutingPreference; reservePercent: number },
   capacities: readonly ProviderCapacity[],
   capability: CodexModelTier | undefined,
@@ -2195,8 +2196,9 @@ export function auctionDrawSeed(
     : undefined;
   const experiment = ROUTING_EXPERIMENTS.find((candidate) => candidate.id === id);
   const unit = experimentTaskIdentity(args.taskId);
-  if (args.modelTrial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
-    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${args.modelTrial.id}`, order: ["claude", "codex"] };
+  const trial = args.modelTrial ?? args.codexTrial;
+  if (trial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
+    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${trial.id}`, order: ["claude", "codex"] };
   }
   if (experiment && unit) return experimentDrawSeed(experiment, unit);
   return { unit: "spawn", taskId: args.taskId ?? "no-task", attempt: args.runId ?? "no-run", point: spawnDecisionPoint(args) };
@@ -2766,7 +2768,7 @@ export function withWorkerPidReport<A extends unknown[], R extends { pid: number
 export interface WorkerContinuationReceipt {
   mode: "resumed" | "fresh-handoff";
   reason: "same-provider" | "provider-changed" | "origin-unavailable" | "provider-fresh-only" | "session-unavailable"
-    | "private-registry-fresh-only";
+    | "private-registry-fresh-only" | "codex-writer-fresh-only";
   from?: WorkerProviderId;
   to: WorkerProviderId;
 }
@@ -2813,7 +2815,7 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
     receipt: { mode: "fresh-handoff",
       reason: !args.resumeSessionId ? "session-unavailable" : from === undefined ? "origin-unavailable"
         : from !== to ? "provider-changed" : privateFreshOnly && (to === "claude" || codexReadOnly(args))
-          ? "private-registry-fresh-only" : "provider-fresh-only",
+          ? "private-registry-fresh-only" : to === "codex" ? "codex-writer-fresh-only" : "provider-fresh-only",
       ...(from === undefined ? {} : { from }), to } };
 }
 
@@ -3021,8 +3023,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     args.excludeProviders = [...new Set(args.excludeProviders.map((provider) => canonicalWorkerProviderId(provider) as WorkerProviderId))];
   }
   // A reviewer mount normally pins its provider. A re-admission exclusion takes precedence only when it names that provider.
-  // Overflow is reached only after the auction has no eligible alternative; keep its explicit Claude mount so the
-  // API-credit last resort runs once instead of re-entering the same excluded-provider auction.
   if (args.mountProvider && args.excludeProviders?.includes(args.mountProvider) &&
       args.routingFallback?.rule !== "overflow-fallback") args.mountProvider = undefined;
   if (args.mountProvider && !enabledWorkerProviders(config).includes(args.mountProvider)) {
@@ -3053,6 +3053,19 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
   if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
   const requestedCapability = args.model && capabilities ? codexCapabilityForRequestedModel(capabilities, args.model) : undefined;
+  // A Codex model trial sets its arm ahead of the row's order (model-trial.ts). An operator's own Codex model outranks it.
+  const codexTrialFor = (tier: CodexModelTier | undefined): ReturnType<typeof routeCodexModelTrial> => {
+    const pinned = routingPolicy.codexModelPreference;
+    if (!tier || args.mountProvider || !providers.includes("codex") || config.workerProviders?.codexModel !== undefined ||
+        config.workerProviders?.codexModels?.[tier] !== undefined ||
+        (pinned?.capability === tier && pinned.effort === (args.effort ?? "default"))) return undefined;
+    const byEffort = capabilities?.codex[tier];
+    return routeCodexModelTrial({ taskId: args.taskId, workerClass: workerClassOf(args),
+      row: (args.effort ? byEffort?.[args.effort] : undefined) ?? byEffort?.medium,
+      stateDir: join(config.root, "state"), trials: args.providerRouting?.codexModelTrials });
+  };
+  let codexArm = codexTrialFor(requestedCapability);
+  if (codexArm) args = { ...args, codexTrial: codexArm.assignment };
   const operatorPreference = args.mountProvider !== undefined || routingPolicy.preference !== "automatic" ||
     routingPolicy.codexModelPreference !== undefined || config.workerProviders?.codexModel !== undefined;
   const economyFirst = operatorPreference ? undefined : args.economyFirst;
@@ -3130,14 +3143,17 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const refusedModels = args.sandboxIntent === "disposable-review" && providers.includes("codex")
       ? (await refusedReviewerModels(join(config.root, "state"))).filter((entry) => (entry.provider ?? "codex") === "codex")
       : [];
-    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) =>
-      (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
+    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) => {
+      const tier = codexCapability ?? requestedCapability;
+      const arm = codexTrialFor(tier);
+      return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
         requestedModel: args.model,
         requestedEffort: args.effort,
         // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
         // preference says whether it is the operator's console policy or the fix learner's re-read.
         ...(args.taskId ? { taskId: args.taskId } : {}),
-        ...(preferred ? { preferredModel: preferred,
+        // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
+        ...(arm ? { preferredModel: { capability: tier!, effort: args.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
@@ -3146,6 +3162,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         headroomTiming,
         ...(args.model && capabilities ? { capabilities } : {}),
       });
+    };
     let capacities = await Promise.all(
       providers.map((provider) => {
         if (provider === "codex") return readCodexFor(routingPolicy.codexModelPreference, economyCapability);
@@ -3174,6 +3191,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }
       economyFirst.onDecision?.(startsOnEconomy ? "economy-first" : "no-codex-capacity");
     }
+    if (startsOnEconomy) {
+      codexArm = codexTrialFor(economyCapability);
+      args = { ...args, codexTrial: codexArm?.assignment };
+    }
     const statusBase = {
       enabledProviders: providers,
       reservePercent,
@@ -3200,7 +3221,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           requestedCapability,
           capabilities?.providerPreference,
           // W1-T12172: the disposable review sandbox identifies the reviewer role for the router.
-          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference },
+          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference,
+            ...args.reviewerPreference },
           // W1-T14298: use this decision's capacities, exclusions and W1-T14200's clock and curve.
           { capacities, timing: headroomTiming, ...(args.excludeProviders ? { excludeProviders: args.excludeProviders } : {}) },
         );
@@ -3229,7 +3251,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           const preferred = byPreference(capacities);
           const learning = await applyFixLearner({
             args, learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
-            codexPreference: routingPolicy.codexModelPreference, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
+            codexPreference: routingPolicy.codexModelPreference ?? args.codexTrial, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
             ...(preferred && !preferred.preferenceBypass ? { only: preferred.selection.provider } : {}),
           });
           capacities = learning.capacities;
@@ -3273,8 +3295,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }
     } catch (error) {
       // W1-T3692: a blocked auction may make one bounded cash retry outside the capacity auction.
-      // The retry sets `mountProvider`, which bypasses this auction and prevents a second fallback.
-      // Inbox drafts use the stronger whole-run gate on the actual ladder and log its refusals there.
       const checkDraftFit = args.draftRouting?.cashFit;
       const allowanceRefusal = (models: readonly string[]) => checkDraftFit ? undefined
         : cashAllowanceFallbackRefusal(config, executionFor("cash").prompt, models,
@@ -3466,8 +3486,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         assertLiveSpawnAllowed(`spawnCodexWorker for task ${args.taskId ?? "<no taskId>"}`);
       }
       // The ledger sink runs before any Codex worker home is materialized or capacity is charged.
-      // It records the router's assignment, not an unsupported claim about what the provider will
-      // report serving after the call.
       const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
         provider: "codex",
         model: selection.capacity.model,
@@ -3493,6 +3511,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
         const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, selection.capacity);
+        // A trial arm is costed at its registered price: a new release has no price row, and a trial needs its cost.
+        if (codexArm?.price && codexArm.model === selection.capacity.model && result.tokenUsageState === "observed") {
+          result.notionalCostUsd = codexTrialCostUsd(codexArm.price, result.tokens);
+        }
         result.promptChars = execution.prompt.length;
         result.continuation = execution.receipt;
         result.routedModel = selection.capacity.model ?? result.model;
@@ -3619,8 +3641,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       assertLiveSpawnAllowed(`spawnOpenWeightWorker for task ${args.taskId ?? "<no taskId>"}`);
     }
     // The capability table resolves model and effort for cash, which has no capacity window.
-    // W1-T3619: a conservative prompt token estimate rejects undersized context windows before
-    // reservation. Tool schemas and the output contract contribute a bounded preamble.
     const [foundryLead, ...foundryNext] = foundryClaudeLadder(args.model, args.cashOpusEmergency === true ? "frontier" : "balanced", capabilities);
     let openWeight: OpenWeightModelSelection = args.cashOpusEmergency === true
       ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "frontier", alternatives: foundryNext }
@@ -3851,7 +3871,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // Keychain-unlock gate, macOS only: guarantee the DEDICATED always-unlocked worker keychain before any spawn and point
     // the redirected HOME's slot at it, so a LOCKED login keychain can no longer kill the spawn "Not logged in" at $0. A
     // credential problem throws WorkerKeychainError HERE, pre-spawn, with a named reason class.
-    // Why: a $0 zero-write death read as "containment UNPROVEN" (2026-07-21, W1-T235).
     let workerKeychainPath: string | undefined;
     const platform = args.keychain?.platform ?? process.platform;
     // Resolved fresh per spawn on EVERY platform, never captured once at boot, matching account-usage.ts's
@@ -3883,15 +3902,12 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     } else {
       // Seed before checking so the shared credential store can heal. Refuse only unusable files
       // with a named `WorkerKeychainError` before the containment probe would pay for a spawn.
-      // Report expiry and let the CLI refresh (recon-cloud-workers-spike stop 6).
       seedClaudeFleetCredentials({ realHome, onEvent: logClaudeCredentialSeed });
       assertWorkerCredentialFile(workerCredentialFilePath(realHome), args.keychain?.readCredentialFile);
     }
     // A grant that FAILED is not a grant that was OPTIONAL. The absent-target skip stays silent, but a target that EXISTS and
     // could not be reached is a LOST CAPABILITY the worker then runs without. Carried on the RESULT rather than logged here,
     // since this module writes no ledger rows by design.
-    // Why: a real `.claude` DIRECTORY in the symlink slot left the usage probe logged out for days with nothing on disk
-    //      saying so (W1-T417-adjacent).
     const workerHomeGrants = materializeWorkerHome({ workerHome, realHome, workerKeychainPath, platform });
     const lostGrants = lostWorkerHomeGrants(workerHomeGrants);
 
@@ -3912,10 +3928,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     delete childEnv.RMD_INSTANCE_REGISTRY;
     delete childEnv.RMD_SELECTED_INSTANCE_REGISTRY;
     // W1-T2699: every spawn's env routes through secretBoundaryEnv, a no-op absent a model boundary (see its doc).
-    // MUTATING `childEnv` in place, never rebinding it: W1-T2800's structural falsifier (test/codex-worker-home-
-    // redirection.test.ts) greps this file for the literal `const childEnv = buildWorkerEnv(...)` above, so the
-    // substitution is a second, visible step over the SAME object every downstream read (options.env,
-    // collectWorkerResult's childEnvKeys) closes over.
     if (args.secretBoundary) {
       const boundedEnv = secretBoundaryEnv(childEnv, args.secretBoundary);
       if (!("CLAUDE_CODE_OAUTH_TOKEN" in boundedEnv)) delete childEnv.CLAUDE_CODE_OAUTH_TOKEN;
@@ -3927,11 +3939,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // W1-T15510: off darwin the home's `.claude` is private, so the CLI is told where the shared credential lives.
     Object.assign(childEnv, workerClaudeStoreEnv(workerHomeGrants));
     // The git-credential half of the boundary (design (ii)): a LOCAL, per-worktree config write.
-    // Best-effort and guarded, mirroring `lostWorkerHomeGrants`'s never-throw contract above.
-    // NOT SWALLOWED. A failure here means the boundary DID NOT APPLY and git falls back to the
-    // ambient `$GH_TOKEN` helper — the exposure this shard closes. Every other decision here is
-    // ledgered, so this one rides `lostGrants`' own channel: the result, rendered by
-    // `workerLedgerFields`, absent when the wiring landed. Still never throws.
     let credentialHelperUnwired: string | undefined;
     const credentialSocketPath = args.secretBoundary?.credentialHelperSocketPath;
     if (credentialSocketPath && !credentialHelperSocketWired(args.cwd, credentialSocketPath)) {
@@ -4035,10 +4042,6 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
 
     // LIVE-SPAWN GUARD — the final authority gate before the SDK invocation, the only line that creates a paid worker.
-    // Everything above is local and free and refuses on its own for bad input, so guarding higher would mask three of those
-    // refusals. Scoped to a REAL spawn: an injected `args.queryFn` creates no process; what this stops is a test reaching the
-    // real SDK through an un-stubbed dep or an `as never` cast.
-    // Why: test/mounts-wiring.test.ts once spent $1.42+ and left six ghost branches (impl-EM).
     if (args.queryFn === undefined) {
       assertLiveSpawnAllowed(`spawnWorker for task ${args.taskId ?? "<no taskId>"}`);
     }
@@ -4622,9 +4625,7 @@ export class WorkerStateTracker {
 
 // ── W1-T4049: flight signals on the live stream ─────────────────────────────────────────────
 // The two flight-signals predicates whose input the observer did not carry — repetition (name + input) and the error loop
-// (fingerprinted text) — evaluated AS TURNS ARRIVE over a bounded window, never at run end. Stall is deliberately not wired:
-// the quiet floor and W1-T2557's runaway bound already ledger it. A trip is ledgered and nothing else: no kill, no defer,
-// until a measured trip precision earns one (the order W1-T2557's runaway signal took).
+// (fingerprinted text) — evaluated AS TURNS ARRIVE over a bounded window, never at run end. Stall is deliberately not wired; a trip is only ledgered.
 
 /** The ledger `step` a flight-signal trip rides: at most once per run per predicate, never a halt. */
 export const FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP = "worker.flight_signal.tripped";
@@ -4632,6 +4633,7 @@ export const FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP = "worker.flight_signal.tripped";
 export const FLIGHT_SIGNAL_ERROR_LEDGER_STEP = "worker.flight_signal.error";
 /** Fingerprints are 16 hex characters: bounded, stable, and carrying no byte of the payload they stand for. */
 const FLIGHT_FINGERPRINT_CHARS = 16;
+const FLIGHT_FINGERPRINT_KEY = randomBytes(32);
 /** Turns the rolling window keeps per run; older turns fall out, so the hot path's cost is capped however long a run is. */
 export const FLIGHT_SIGNAL_WINDOW_TURNS = 24;
 /** Occurrences inside the window that trip either live predicate. Five, not the module's N>=3 default: re-running one
@@ -4643,7 +4645,8 @@ const FLIGHT_SIGNAL_MAX_RUNS = 64;
 
 /** A bounded identity for one tool call — the same name + stable-stringified input {@link hashToolCall} keys on. */
 export function toolCallFingerprint(name: string, input: unknown, cwd?: string): string {
-  return hashToolCall({ name, input: canonicalToolInput(name, input, cwd) }).slice(0, FLIGHT_FINGERPRINT_CHARS);
+  const identity = hashToolCall({ name, input: canonicalToolInput(name, input, cwd) });
+  return createHmac("sha256", FLIGHT_FINGERPRINT_KEY).update(identity).digest("hex").slice(0, FLIGHT_FINGERPRINT_CHARS);
 }
 
 /** A bounded identity for one error tool_result, normalised as flight-signals' own reducer normalises error text: numbers
@@ -5333,8 +5336,6 @@ export async function collectWorkerResult(
 
 // ── Deny-floor containment probe: the dontAsk fallback state machine ───────
 // The deterministic deny-floor hook is expected to block a forbidden write even under `bypassPermissions`.
-// TRAP: claude-code#20946 reports an async race where the block can leak under bypass, so the probe re-runs
-// under `dontAsk`. Extracted from spike.ts so the fallback is unit-testable without a real worker.
 
 /** The permission mode the deny-floor probe falls back to when bypass leaks. */
 export const DENY_FLOOR_FALLBACK_MODE: PermissionMode = "dontAsk";
@@ -6184,7 +6185,6 @@ export type NodeModulesLinkOutcome =
   | "failed"
   // The link was made, but the source's `package.json`+`package-lock.json` hash differed from the worktree's: the worktree
   // was cut from `origin/main` at HEAD while its `node_modules` came from `repoDir`, which may sit arbitrarily far behind.
-  // Telling the caller stops a worker reading the resulting "module not found" as a defect in its own diff (W1-T2777).
   | "linked-lockfile-mismatch";
 
 interface SeedPrimeChildFailureReceipt {
@@ -7168,7 +7168,6 @@ export function worktreeBasePath(worktreePath: string): string {
 export function recordWorktreeBase(worktreePath: string, base: string, gitDir?: string): void {
   // W1-T6106: the gitdir this worktree was cut with rides on the same record, the anchor the host git leaf
   // pins every call to; the base sha stays the first line, which is all readWorktreeBase reads.
-  // W1-T6148: so does its origin URL, which the leaf then requires the pinned config to still name.
   const remote = gitDir === undefined ? undefined : originUrlAtCut(gitDir);
   writeFileSync(worktreeBasePath(worktreePath), `${base}\n${gitDir === undefined ? "" : `${GITDIR_RECORD_PREFIX}${gitDir}\n`}` +
     `${remote === undefined ? "" : `${REMOTE_RECORD_PREFIX}${remote}\n`}`);
@@ -7514,8 +7513,6 @@ function recordWorktreeNodeModules(
 
 function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: WorktreeAddDepsArg): void {
   // The link above is ROOT-only and cannot reach a dependency npm installed beneath a declared workspace (e.g.
-  // apps/dashboard/node_modules) -- link those too, through the SAME observability channel `worktree.add` already uses, so a
-  // missing local tool is attributable to provisioning rather than misdiagnosed as the worker's own diff (W1-T4003).
   const workspaceLinkResults = linkWorkspaceNodeModules(repoDir, worktreePath);
   if (workspaceLinkResults.length > 0) {
     deps.log?.("worktree.workspace_node_modules", {
@@ -7759,8 +7756,6 @@ export function worktreeRemove(repoDir: string, worktreePath: string): void {
   removeWorktreeBase(worktreePath); // the sibling base record dies with its worktree
   // Accumulation control, orchestrator-side so it survives a killed worker: reap STALE ORPHAN scratch under the same
   // claude-<uid> root, the fixtures a SIGKILL'd `npm test` leaves behind, which the boot sweep over os.tmpdir() never scans.
-  // The 4h ceiling is far above the longest task and far below the 24h boot ceiling, so a live fixture is never reaped and
-  // orphans clear within a task cycle. Never throws.
   sweepStaleWorkerScratch({ maxAgeMs: DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS });
 }
 
@@ -9291,9 +9286,6 @@ export interface WorkerReapOpts {
  * older than `ageBoundS`. Both conditions are required — orphanhood alone would repeat W1-T208's
  * age-alone defect on a process instead of a worktree, and age alone would leave the 2026-09-16
  * outage's `npm ci` running for as long as the host stays up.
- *
- * FAILS CLOSED ON AN UNREADABLE OWNER LOCK: a `corrupt` reading is treated as POSSIBLY LIVE and the
- * worker is SPARED, never as proof the owning run is gone (see {@link WorkerKeepReason}).
  */
 export function reapOrphanedWorkerProcesses(
   processes: readonly WorkerProcess[],

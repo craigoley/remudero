@@ -12,6 +12,12 @@
 # gate-side ships (W1-T15600, W1-T15807, W1-T15808, W1-T15821 and seven more) outside the merge-state join, unexplained.
 # R138: closure prints src at 1.92 (48 merges of 25 attempts) as a rate, unrefused; docs prints 6 of 2, plan-lint 4 of 1,
 # design 1 of 0. Types and classes reconcile at 32 runs / $22.496 / 4 merged a third cycle (a covered window, DR-18(i)).
+# R140: closure prints src at 1.031 (66 merges of 64 attempts) and plan-lint 3 of 0; G-17 prices 4 triage rows at $0.27
+# while calibration prices the lane's 4 runs at $0.000. Types and classes reconcile at 40 runs / $59.374 a fifth cycle.
+# R141: closure counts 24 src merges of 36 attempts while the class table prices n=12; G-17 prices R140's retro row at $2.07 and
+# 3 triage rows at $0.17 that calibration prices at $0.000. Types and classes reconcile at 40 runs / $17.703 a sixth cycle.
+# R142: the SHIPPED union's 26 ships price $36.68 / 268 turns against calibration's window total of $15.851 / ~43 implement turns;
+# the fourteen pre-marker runs carry $28.40 and 244 turns (W1-T17715 alone 75). G-17 prices 6 triage rows at $0.36, calibration $0.000.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

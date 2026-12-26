@@ -1248,18 +1248,23 @@ export async function readLedgerUnionRecords(
     const archives: string[] = [], live: string[] = [], directories: Array<[string, unknown]> = [];
     const rows = await collectLedgerUnion(stateDir, { ...opts, rotationLines, onUnreadArchive: (path) => archives.push(path),
       onUnreadLive: (path) => live.push(path), onUnreadDirectory: (path, error) => directories.push([path, error]) });
-    // Compaction merges old archives into one and moves the originals away, so a file listed before it is gone when a
-    // long read reaches it, and its rows are in a file this pass did not list. Each pass lists the files anew, and
-    // compaction only ever lowers their number, so the passes end. A file still listed is reported as before.
-    if (archives.length > 0) {
-      const listed = new Set(listedLedgerFiles(stateDir, realLedgerUnionStreamIO).rotations.map((entry) => entry.path));
-      if (archives.some((path) => !listed.has(path))) continue;
-    }
+    if (archives.length > 0 && mergedAwaySinceListed(stateDir, archives)) continue;
     for (const path of archives) opts.onUnreadArchive?.(path);
     for (const path of live) opts.onUnreadLive?.(path);
     for (const [path, error] of directories) opts.onUnreadDirectory?.(path, error);
     return rows;
   }
+}
+
+/**
+ * Whether a read must start over: an archive it could not read is no longer listed. Compaction merges old archives into
+ * one and moves the originals away, so a file listed before it is gone when a long read reaches it, and its rows are in
+ * a file that pass did not list. Each pass lists the files anew, and compaction only ever lowers their number, so the
+ * passes end. A file still listed is reported as unread.
+ */
+function mergedAwaySinceListed(stateDir: string, unreadArchives: readonly string[]): boolean {
+  const listed = new Set(listedLedgerFiles(stateDir, realLedgerUnionStreamIO).rotations.map((entry) => entry.path));
+  return unreadArchives.some((path) => !listed.has(path));
 }
 
 const UNREPEATABLE_READ_OPTIONS = ["corpusSnapshot", "onAcceptedRecord", "onSourceRead", "onLiveRead", "onMalformedRow", "onOversizedRow",
@@ -2363,6 +2368,22 @@ function firstKey(row: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/** The rows of `added` that a whole read would keep after `kept`, its deduplicated rows before them. */
+function newRowsAfter(kept: ReadonlyArray<Record<string, unknown>>, added: ReadonlyArray<Record<string, unknown>>): Array<Record<string, unknown>> {
+  if (added.some((row) => LEDGER_LINE_FINGERPRINT in row)) {
+    const fingerprintOf = (row: Record<string, unknown>): unknown => row[LEDGER_LINE_FINGERPRINT];
+    const asked = new Set(added.map(fingerprintOf));
+    const held = new Set(kept.map(fingerprintOf).filter((fingerprint) => asked.has(fingerprint)));
+    return added.filter((row) => !held.has(fingerprintOf(row)) && held.add(fingerprintOf(row)));
+  }
+  // A replay has its original's `ts`, so no other kept row is written out to be compared.
+  const tsOf = ({ ts }: Record<string, unknown>): string | undefined => typeof ts === "string" ? ts : undefined;
+  const times = new Set(added.map(tsOf));
+  const seen = createLedgerLineSeen();
+  for (const row of kept) if (times.has(tsOf(row))) seen.add(row);
+  return added.filter((row) => seen.add(row));
+}
+
 function createLedgerLineSeen(): { has: (line: string) => boolean; add: (sighting: LedgerSighting) => boolean } {
   const byTs = new Map<string, LedgerSighting[]>();
   const untimed = new Set<string>();
@@ -2807,11 +2828,43 @@ export interface IncrementalLedgerUnionHandle {
 const LIVE_ANCHOR_BYTES = 64;
 
 interface IncrementalReadPart {
+  /** For a packed rotation, only its rows without a key; `packed` holds every row. */
   read: LedgerRotationRecords;
   size: MemoSize;
+  packed?: PackedRotationRows;
 }
 
+/** W1-T19044: one rotation's rows as compressed JSON, with the keys a caller can ask for them by. */
+interface PackedRotationRows { bytes: Uint8Array; keys: ReadonlySet<string>; rows: number }
+
+const PACKED_ROWS_OPTIONS = { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } };
+
+type RowKeys = (row: Record<string, unknown>) => readonly string[];
+
+function packedPart(read: LedgerRotationRecords, packBy: RowKeys | undefined): Omit<IncrementalReadPart, "size"> {
+  if (packBy === undefined) return { read };
+  const keys = new Set<string>();
+  const open = read.rows.filter((row) => {
+    const own = packBy(row);
+    for (const key of own) keys.add(key);
+    return own.length === 0;
+  });
+  if (keys.size === 0) return { read };
+  // A short zlib result is a view of a larger buffer, so the copy holds only the packed bytes.
+  const bytes = new Uint8Array(zstdCompressSync(JSON.stringify(read.rows), PACKED_ROWS_OPTIONS));
+  return { read: { ...read, rows: open }, packed: { bytes, keys, rows: read.rows.length } };
+}
+
+function everyRow({ read, packed }: Omit<IncrementalReadPart, "size">): LedgerRotationRecords["rows"] {
+  return packed === undefined ? read.rows : JSON.parse(zstdDecompressSync(packed.bytes).toString("utf8")) as LedgerRotationRecords["rows"];
+}
+
+/** A packed piece of the live file takes new rows until it holds this many, so each new row packs only a short piece again. */
+const LIVE_PIECE_ROWS = 256;
+
 type IncrementalUnionReadOptions = LedgerUnionRecordReadOptions & {
+  /** With `packBy`: give only the rows that have one of these keys, and those that have none. Left out, every row. */
+  onlyKeys?: ReadonlySet<string>;
   onKeptRotations?: (rotations: ReadonlyMap<string, { key: string; read: LedgerRotationRecords }>) => void;
 };
 
@@ -2821,7 +2874,11 @@ interface IncrementalLiveState extends IncrementalReadPart {
   /** End of the last complete line read; a line still being written is re-read on the next call. */
   committed: number;
   anchor: Buffer;
+  /** With `packBy`, the rows in order, packed; `read` then has only the torn lines. */
+  pieces: IncrementalReadPart[];
 }
+const openLiveRows = (live: IncrementalLiveState | undefined): number =>
+  live === undefined ? 0 : live.pieces.reduce((sum, piece) => sum + piece.read.rows.length, live.read.rows.length);
 
 interface IncrementalUnionState {
   rotations: Map<string, IncrementalReadPart & { key: string }>;
@@ -2838,9 +2895,23 @@ interface IncrementalUnionState {
 }
 
 /** Share and size only newly parsed/projected rows (W1-T18941), so an ignored append adds zero. */
-function incrementalReadSize(read: LedgerRotationRecords, texts: KeptTexts): MemoSize {
-  return { entries: read.rows.length, approx_bytes: texts.share(read.rows) +
+function incrementalReadSize(read: LedgerRotationRecords, texts: KeptTexts, packed?: PackedRotationRows): MemoSize {
+  let packedBytes = packed?.bytes.length ?? 0;
+  for (const key of packed?.keys ?? []) packedBytes += PACKED_KEY_BYTES + STRING_HEADER_BYTES + aligned(key.length);
+  return { entries: packed?.rows ?? read.rows.length, approx_bytes: packedBytes + texts.share(read.rows) +
     read.tornLines.reduce((sum, line) => sum + STRING_HEADER_BYTES + aligned(line.length), 0) };
+}
+/** What a Set takes for one string beside the string itself. */
+const PACKED_KEY_BYTES = 24;
+
+/** What a whole read would answer after `prior` when the live file only gained `added`: the live file is read last, so its new
+ *  rows go at the end. A long history is then not filtered and compared again for each row the ledger gains. */
+function answerGrownBy(prior: LedgerUnionRecordRead, added: LedgerRotationRecords, wanted: (row: Record<string, unknown>) => boolean): LedgerUnionRecordRead {
+  const rows = [...prior.rows, ...newRowsAfter(prior.rows, added.rows.filter(wanted))];
+  const result = { ...prior, rows: bookedRecordRead(rows, { entries: rows.length, bytes: 0 }), torn: prior.torn + added.torn };
+  Object.defineProperty(result, "tornLines", { value: [...(prior.tornLines ?? []), ...added.tornLines], enumerable: false });
+  Object.freeze(result.rows);
+  return result;
 }
 
 /** Shared by incremental reads, rotation preloads, and their snapshots. */
@@ -2870,6 +2941,9 @@ export function createIncrementalLedgerUnion(
   opts: { holder: string; reducerVersion: string; rawPattern?: RegExp;
     project?: (row: Record<string, unknown>) => Record<string, unknown>; strictFileIdentity?: boolean;
     verifyRotationContents?: boolean;
+    /** W1-T19044: the keys a caller can ask for a row by (`onlyKeys`). Each rotation's rows are then kept compressed, and
+     *  a read opens only the rotations that hold an asked key. Rows without a key stay open and go to every caller. */
+    packBy?: RowKeys;
     /** Runs as the union forgets, so that an owner that tracks what the union holds starts over with it. Returns the
      *  milliseconds the owner spent loading for the union since the last time. */
     onForget?: () => number },
@@ -2893,8 +2967,8 @@ export function createIncrementalLedgerUnion(
       approx_bytes += part.size.approx_bytes + Buffer.byteLength(path) + Buffer.byteLength(part.key);
     }
     if (state.live) {
-      entries += state.live.size.entries;
-      approx_bytes += state.live.size.approx_bytes + state.live.anchor.length;
+      approx_bytes += state.live.anchor.length;
+      for (const { size } of [state.live, ...state.live.pieces]) { entries += size.entries; approx_bytes += size.approx_bytes; }
     }
     if (state.last) {
       approx_bytes += Buffer.byteLength(state.last.signature);
@@ -2916,7 +2990,7 @@ export function createIncrementalLedgerUnion(
     }
   };
   const readOnce = (stateDir: string, readOpts: IncrementalUnionReadOptions): LedgerUnionRecordRead => {
-    const { step, refuseIncomplete, requireArchives, onKeptRotations, rotationWindowMs, minRotations, ...rest } = readOpts;
+    const { step, refuseIncomplete, requireArchives, onKeptRotations, rotationWindowMs, minRotations, onlyKeys, ...rest } = readOpts;
     if (step === undefined || Object.values(rest).some((value) => value !== undefined)) {
       return readLedgerUnionRecordsSync(stateDir, readOpts, fsDeps);
     }
@@ -2950,27 +3024,27 @@ export function createIncrementalLedgerUnion(
         state.verified = verified;
         if (unread.length > 0) return { ...result, unread, ok: false, rows: [] };
       }
-      if (result.ok && state.rotations.size === result.archiveCount) onKeptRotations?.(state.rotations);
+      if (opts.packBy === undefined && result.ok && state.rotations.size === result.archiveCount) onKeptRotations?.(state.rotations);
       return result;
     };
     const pendingSizes: Array<{ lastOnly: boolean; measure: () => void }> = [];
     const extraSizes: MemoSize[] = [];
-    const partSize = (read: LedgerRotationRecords, prior?: MemoSize, lastOnly = false): MemoSize => {
+    const partSize = (read: LedgerRotationRecords, prior?: MemoSize, lastOnly = false, packed?: PackedRotationRows): MemoSize => {
       const size = { entries: prior?.entries ?? 0, approx_bytes: prior?.approx_bytes ?? 0 };
       pendingSizes.push({ lastOnly, measure: () => {
         if (lastOnly && !state.last) return;
-        const added = incrementalReadSize(read, state.texts);
+        const added = incrementalReadSize(read, state.texts, packed);
         size.entries += added.entries; size.approx_bytes += added.approx_bytes;
       } });
       return size;
     };
     const measureSizes = (): void => {
-      const parts: IncrementalReadPart[] = [...state.rotations.values(), ...(state.live ? [state.live] : [])];
+      const parts: IncrementalReadPart[] = [...state.rotations.values(), ...(state.live ? [state.live, ...state.live.pieces] : [])];
       const renew = keptTextsAreStale(state.leftRows, parts.reduce((sum, part) => sum + part.read.rows.length, 0));
       if (renew) {
         state.texts = createKeptTexts();
         state.leftRows = 0;
-        for (const part of parts) part.size = incrementalReadSize(part.read, state.texts);
+        for (const part of parts) part.size = incrementalReadSize(part.read, state.texts, part.packed);
       }
       for (const { lastOnly, measure } of pendingSizes) if (lastOnly || !renew) measure();
     };
@@ -2998,13 +3072,14 @@ export function createIncrementalLedgerUnion(
       // deliberate: an unstattable live file is never a cache hit; the union's own read decides what it costs.
       liveKey = undefined;
     }
-    const archives = JSON.stringify([unclassified, auxiliary, rotations.map((entry) => [entry.path, keys.get(entry.path) ?? null])]);
+    const asked = opts.packBy === undefined || onlyKeys === undefined ? null : [...onlyKeys].sort();
+    const archives = JSON.stringify([asked, unclassified, auxiliary, rotations.map((entry) => [entry.path, keys.get(entry.path) ?? null])]);
     const signature = JSON.stringify([archives, liveKey ?? null]);
     const cacheable = !(refuseIncomplete && directoryUnread) && liveKey !== undefined &&
       (!opts.strictFileIdentity || keys.size === rotations.length);
     if (cacheable && state.last?.signature === signature) return finish(state.last.result);
     if (liveKey === "absent") {
-      state.leftRows += state.live?.read.rows.length ?? 0;
+      state.leftRows += openLiveRows(state.live);
       state.live = undefined;
     }
 
@@ -3015,33 +3090,51 @@ export function createIncrementalLedgerUnion(
     };
     let digests: ReturnType<typeof ledgerRotationDigests> | undefined;
     const kept = new Map<string, IncrementalReadPart & { key: string }>();
+    const keep = (path: string, key: string, read: LedgerRotationRecords): LedgerRotationRecords => {
+      const part = packedPart(read, opts.packBy);
+      kept.set(path, { ...part, key, size: partSize(part.read, undefined, false, part.packed) });
+      return askedOf(read);
+    };
+    const isAsked = (row: Record<string, unknown>): boolean => {
+      const own = opts.packBy?.(row) ?? [];
+      return own.length === 0 || own.some((key) => onlyKeys?.has(key));
+    };
+    const askedOf = (read: LedgerRotationRecords): LedgerRotationRecords =>
+      asked === null ? read : { ...read, rows: read.rows.filter(isAsked) };
+    // The rows opened for this answer share their texts with each other only, and leave with it.
+    const opened = createKeptTexts();
+    const openedSize: MemoSize = { entries: 0, approx_bytes: 0 };
+    const given = (part: IncrementalReadPart): LedgerRotationRecords => {
+      const { read, packed } = part;
+      if (packed === undefined || (asked !== null && !asked.some((key) => packed.keys.has(key)))) return read;
+      const own = askedOf({ ...read, rows: everyRow(part) });
+      openedSize.approx_bytes += opened.share(own.rows);
+      return own;
+    };
     const rotationRecords: LedgerRotationHook = (entry, parse) => {
       const key = keys.get(entry.path);
       if (key === undefined) {
         const parsed = parse();
         const read = { ...parsed, rows: reduce(parsed.rows) };
         extraSizes.push(partSize(read, undefined, true));
-        return read;
+        return askedOf(read);
       }
       const hit = state.rotations.get(entry.path);
       if (hit?.key === key) {
         kept.set(entry.path, hit);
-        return hit.read;
+        return given(hit);
       }
       const seeded = seeds.get(entry.path);
       if (seeded?.key === key && (!opts.verifyRotationContents || typeof seeded.read.archiveFingerprint === "string")) {
-        kept.set(entry.path, { key, read: seeded.read, size: partSize(seeded.read) });
         pass.seededRotations += 1;
-        return seeded.read;
+        return keep(entry.path, key, seeded.read);
       }
       digests ??= ledgerRotationDigests(stateDir, reduce, {
         holder: opts.holder, reducerVersion: incrementalLedgerDigestVersion(opts.reducerVersion, steps, opts.rawPattern),
         rawPattern: opts.rawPattern,
         projectLine, statKey: opts.strictFileIdentity ? statKey : undefined, verifyRotationContents: opts.verifyRotationContents,
       }, fsDeps);
-      const read = digests.rotationRecords(entry, parse);
-      kept.set(entry.path, { key, read, size: partSize(read) });
-      return read;
+      return keep(entry.path, key, digests.rotationRecords(entry, parse));
     };
 
     const scan = (buf: Buffer): LedgerRotationRecords => {
@@ -3054,8 +3147,9 @@ export function createIncrementalLedgerUnion(
       pass.parsedLines += torn;
       return { rows, torn, tornLines };
     };
-    let liveDelta: { rescanned: boolean; added: number; fragment: number } | undefined;
-    const liveRecords = (path: string): LedgerRotationRecords => {
+    let liveDelta: { rescanned: boolean; added: LedgerRotationRecords; fragment: number } | undefined;
+    /** Reads what the live file gained; its rows are opened only when the answer is put together. */
+    const liveRecords = (path: string): (() => LedgerRotationRecords) => {
       const stat = statSync(path);
       const strictKey = opts.strictFileIdentity ? rotationStatKey(stat, true) : undefined;
       const previous = state.live;
@@ -3069,27 +3163,43 @@ export function createIncrementalLedgerUnion(
         start = 0;
         buf = readRange(path, 0, stat.size);
       }
-      if (base === undefined) state.leftRows += previous?.read.rows.length ?? 0;
+      if (base === undefined) state.leftRows += openLiveRows(previous);
       const body = base ? buf.subarray(base.anchor.length) : buf;
       const complete = body.subarray(0, body.lastIndexOf(0x0a) + 1);
       const added = scan(complete);
+      const pieces = base ? [...base.pieces] : [];
+      let whole = added;
+      if (opts.packBy !== undefined) {
+        whole = { ...added, rows: [] };
+        const newest = pieces.at(-1);
+        const isShort = newest !== undefined && (newest.packed?.rows ?? newest.read.rows.length) < LIVE_PIECE_ROWS;
+        const short = isShort && added.rows.length > 0 ? pieces.pop() : undefined;
+        state.leftRows += short?.read.rows.length ?? 0;
+        const rows = [...(short === undefined ? [] : everyRow(short)), ...added.rows];
+        const piece = packedPart({ rows, torn: 0, tornLines: [] }, opts.packBy);
+        if (rows.length > 0) pieces.push({ ...piece, size: partSize(piece.read, undefined, false, piece.packed) });
+      }
       const read: LedgerRotationRecords = base
-        ? { rows: [...base.read.rows, ...added.rows], torn: base.read.torn + added.torn, tornLines: [...base.read.tornLines, ...added.tornLines] }
-        : added;
+        ? { rows: [...base.read.rows, ...whole.rows], torn: base.read.torn + whole.torn, tornLines: [...base.read.tornLines, ...whole.tornLines] }
+        : whole;
       const committed = (base ? base.committed : 0) + complete.length;
       const anchorFrom = Math.max(0, committed - LIVE_ANCHOR_BYTES) - start;
       state.live = { ino: stat.ino, strictKey, committed,
-        anchor: Buffer.from(buf.subarray(Math.max(0, anchorFrom), committed - start)), read,
-        size: partSize(added, base?.size) };
+        anchor: Buffer.from(buf.subarray(Math.max(0, anchorFrom), committed - start)), read, pieces,
+        size: partSize(whole, base?.size) };
       // A final line with no newline yet is read, exactly as a whole-file read reads it, but never committed.
-      const fragment = scan(body.subarray(complete.length));
-      liveDelta = { rescanned: base === undefined, added: added.rows.length + added.torn, fragment: fragment.rows.length + fragment.torn };
-      if (fragment.rows.length === 0 && fragment.torn === 0) return read;
+      const fragment = askedOf(scan(body.subarray(complete.length)));
+      liveDelta = { rescanned: base === undefined, added, fragment: fragment.rows.length + fragment.torn };
+      const committedRows = () => pieces.length === 0 ? read : { ...read, rows: pieces.flatMap((piece) => given(piece).rows) };
+      if (fragment.rows.length === 0 && fragment.torn === 0) return committedRows;
       extraSizes.push(partSize(fragment, undefined, true));
-      return { rows: [...read.rows, ...fragment.rows], torn: read.torn + fragment.torn, tornLines: [...read.tornLines, ...fragment.tornLines] };
+      return () => {
+        const own = committedRows();
+        return { rows: [...own.rows, ...fragment.rows], torn: own.torn + fragment.torn, tornLines: [...own.tornLines, ...fragment.tornLines] };
+      };
     };
 
-    let liveAhead: { read: LedgerRotationRecords } | { error: unknown } | undefined;
+    let liveAhead: { read: () => LedgerRotationRecords } | { error: unknown } | undefined;
     const prior = state.last;
     if (cacheable && prior !== undefined && prior.archives === archives && prior.liveCommitted && liveKey !== "absent" &&
         state.live !== undefined && keys.size === rotations.length && state.rotations.size === rotations.length &&
@@ -3099,10 +3209,16 @@ export function createIncrementalLedgerUnion(
       } catch (thrown) {
         liveAhead = { error: thrown };
       }
-      if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.added === 0 && liveDelta.fragment === 0) {
-        state.last = { ...prior, signature };
-        measureSizes();
-        return finish(prior.result);
+      if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.fragment === 0) {
+        const { added } = liveDelta;
+        const unchanged = added.rows.length + added.torn === 0;
+        if (unchanged || opts.packBy === undefined) {
+          const result = unchanged ? prior.result : answerGrownBy(prior.result, added, (row) => recordMatchesFilters(row, { step }, undefined));
+          state.last = { ...prior, signature, result };
+          measureSizes();
+          if (!unchanged) states.set(stateKey, state);
+          return finish(result);
+        }
       }
     }
     let liveInResult = false;
@@ -3112,7 +3228,7 @@ export function createIncrementalLedgerUnion(
       if (ahead !== undefined && "error" in ahead) throw ahead.error;
       const read = ahead === undefined ? liveRecords(path) : ahead.read;
       liveInResult = true;
-      return read;
+      return askedOf(read());
     };
 
     const tornLines: string[] = [];
@@ -3131,7 +3247,10 @@ export function createIncrementalLedgerUnion(
     Object.freeze(result.rows);
     for (const [path, part] of state.rotations) if (kept.get(path) !== part) state.leftRows += part.read.rows.length;
     state.rotations = kept;
-    state.last = cacheable && result.unread.length === 0
+    openedSize.approx_bytes += opened.bytes();
+    extraSizes.push(openedSize);
+    // Every packed row at once is never kept open.
+    state.last = cacheable && result.unread.length === 0 && (opts.packBy === undefined || asked !== null)
       ? { signature, result, extraSizes, archives, liveCommitted: liveInResult && liveDelta?.fragment === 0 }
       : undefined;
     // Outside the union's read catches, just as the old set-time measurement was: a size error must
@@ -3236,13 +3355,27 @@ function keyedUnionOptions(query: LedgerKeyQuery): Pick<OpenLedgerUnionOptions, 
  * since window, plus the live file. A task lookup needs ~14 rows of ~9 million; it no longer decompresses
  * every archive to find them, and it never retains a row the query does not keep. Rows, order and replay
  * dedupe are the union's own: a skipped archive holds no matching row, so it can hold no duplicate of one.
+ * An archive merged away during the read starts it over ({@link mergedAwaySinceListed}); the counts are the last pass's.
  */
 export async function ledgerRowsFor(
   stateDir: string,
   query: LedgerKeyQuery,
   opts: LedgerRowsForOptions = {},
 ): Promise<LedgerRowsForResult> {
+  for (;;) {
+    const { answer, unreadArchives } = await ledgerRowsForPass(stateDir, query, opts);
+    if (unreadArchives.length === 0 || !mergedAwaySinceListed(stateDir, unreadArchives)) return answer;
+  }
+}
+
+/** One pass of {@link ledgerRowsFor} over the files listed when it starts. */
+async function ledgerRowsForPass(
+  stateDir: string,
+  query: LedgerKeyQuery,
+  opts: LedgerRowsForOptions,
+): Promise<{ answer: LedgerRowsForResult; unreadArchives: string[] }> {
   const unread: string[] = [];
+  const unreadArchives: string[] = [];
   const corpus = listedLedgerFiles(stateDir, realLedgerUnionStreamIO, (path) => { unread.push(path); });
   const { rotations } = corpus;
   if (unread.length === 0) pruneLedgerKeyManifests(stateDir, new Set(rotations.map((entry) => basename(entry.path))));
@@ -3267,13 +3400,13 @@ export async function ledgerRowsFor(
     corpusSnapshot: corpus,
     selectRotation: (entry) => open.has(entry.path),
     onSourceRead: (source) => { if (source.form !== "live") archivesOpened.push(source.path); },
-    onUnreadArchive: (path) => { unread.push(path); },
+    onUnreadArchive: (path) => { unread.push(path); unreadArchives.push(path); },
     onUnreadLive: (path) => { unread.push(path); },
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.rotationLines ? { rotationLines: opts.rotationLines } : {}),
   })) rows.push(row);
   const ok = !(opts.refuseIncomplete && unread.length > 0);
-  return { rows: ok ? rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread, ok };
+  return { answer: { rows: ok ? rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread, ok }, unreadArchives };
 }
 
 /** Every step the ledger holds, or `ok: false` when a part of it could not be read. */
