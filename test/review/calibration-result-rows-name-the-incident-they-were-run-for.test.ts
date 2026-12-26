@@ -98,3 +98,24 @@ test("a calibration pass run without an incident writes result rows with no inci
     resultRows(plain).map((r) => Object.keys(r)),
   );
 });
+
+test("a calibration pass run without an incidentId while a divergence incident is open keeps that incident's id on its rows", async (t) => {
+  const stateDir = ownedFixtureDir(t, "w1t16383-open").dir;
+  const rows: Row[] = [];
+  const pass = async (usedPercent: number): Promise<Row[]> => {
+    const from = rows.length;
+    await cal.scoreReviewersAgainstKnownAnswers({
+      ...fakePorts(stateDir, rows),
+      divergenceIncidents: async () => [{ id: INCIDENT_ID, model: "gpt-6.2-sol", provider: "codex", baselineModels: ["claude-sonnet-5-5"] }],
+      capacity: async (provider) => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent }] }),
+      reservePercent: 20,
+    });
+    return rows.slice(from).filter((r) => r.step === cal.REVIEW_CALIBRATION_RESULT_STEP);
+  };
+  await pass(10); // freezes the epoch
+  const refused = (await pass(95)).filter((r) => r.outcome === "refused");
+  const scored = (await pass(10)).filter((r) => r.outcome === "scored");
+  assert.ok(refused.length > 0);
+  assert.equal(scored.length, MODELS.length);
+  assert.ok([...refused, ...scored].every((r) => r.incident_id === INCIDENT_ID));
+});
