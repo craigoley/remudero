@@ -13,7 +13,9 @@ import { FOUNDRY_CLAUDE_API_KEY_ENV, FOUNDRY_CLAUDE_ENDPOINT_ENV, FOUNDRY_CLAUDE
 import { setProcessEnv } from "#test/helpers/process-env.js";
 
 type Row = Record<string, unknown>;
-type Answer = "reads" | "absent" | "limited" | "offline";
+type Answer = "reads" | "absent" | "limited" | "limited, no JSON" | "offline";
+/** The made-up deployment every start asks for first, to learn that the account can say "not found". */
+const CONTROL = "rmd-absent-";
 const BUSY = "muse-ember-1.1";
 const OTHER = "Kimi-K3.1-Pro";
 const LOST = `Worker providers lost at startup: cash:${BUSY}`;
@@ -32,8 +34,11 @@ function scenario(t: TestContext, foundry = false) {
     const url = new URL(String(input));
     const name = url.pathname.startsWith("/anthropic") ? (JSON.parse(String(init?.body)) as { model: string }).model
       : decodeURIComponent(url.pathname.split("/")[3] ?? "");
-    switch (answers[name] ?? "absent") {
+    // A Claude deployment exists only behind the Foundry endpoint; the other route answers that it has none.
+    const elsewhere = Object.hasOwn(FOUNDRY_CLAUDE_PRICES, name) && !url.pathname.startsWith("/anthropic");
+    switch (elsewhere ? "absent" : answers[name.startsWith(CONTROL) ? CONTROL : name] ?? "absent") {
       case "limited": return Response.json({ error: { code: "RateLimitReached" } }, { status: 429 });
+      case "limited, no JSON": return new Response("Too Many Requests", { status: 429 });
       case "offline": return Response.json({ error: { code: "ServiceUnavailable" } }, { status: 503 });
       case "absent": return Response.json({ error: { code: "DeploymentNotFound" } }, { status: 404 });
       default: return Response.json({ error: { code: "invalid_request_error", param: "messages", message: "messages must be non-empty" } }, { status: 400 });
@@ -84,6 +89,39 @@ test("W1-T14016 criterion 1: a rate-limited Foundry Claude deployment raises not
   s.answers[name] = "limited";
   assert.deepEqual((await s.start()).cash_rate_limited_starts, { [name]: 1 });
   assert.equal(s.alerts.length, 0);
+});
+
+test("W1-T14016 criterion 1: a 429 whose body is not JSON is still a rate limit, on both kinds of deployment", async (t) => {
+  const s = scenario(t, true);
+  const claude = Object.keys(FOUNDRY_CLAUDE_PRICES)[0];
+  s.answers[claude] = "reads";
+  await s.start();
+  s.answers[claude] = s.answers[BUSY] = "limited, no JSON";
+  assert.deepEqual((await s.start()).cash_rate_limited_starts, { [claude]: 1, [BUSY]: 1 });
+  assert.equal(s.alerts.length, 0);
+});
+
+test("W1-T14016 criterion 1: when the whole account is rate limited, its deployments are rate limited and not lost", async (t) => {
+  const s = scenario(t, true);
+  const claude = Object.keys(FOUNDRY_CLAUDE_PRICES)[0];
+  s.answers[claude] = "reads";
+  await s.start();
+  for (const name of [CONTROL, claude, BUSY]) s.answers[name] = "limited";
+  assert.deepEqual((await s.start()).cash_rate_limited_starts, { [claude]: 1, [BUSY]: 1, [OTHER]: 1 },
+    "OTHER answers, but nothing vouches for the answer at this start");
+  s.answers[claude] = "reads";
+  assert.deepEqual((await s.start()).cash_rate_limited_starts, { [claude]: 2, [BUSY]: 2, [OTHER]: 2 });
+  assert.equal(s.alerts.length, 0);
+
+  // A limited control proves nothing about a deployment that answers anything else, so that one stays unreadable.
+  s.answers[CONTROL] = "absent";
+  s.answers[BUSY] = "reads";
+  await s.start();
+  s.answers[CONTROL] = "limited";
+  s.answers[BUSY] = "absent";
+  const row = await s.start();
+  assert.ok((row.cash_unreadable_deployments as string[]).includes(BUSY));
+  assert.deepEqual(s.alerts.map((e) => e.summary), [LOST]);
 });
 
 test("W1-T14016 criterion 2: a deployment confirmed absent, or rate limited at three starts in a row, still raises the escalation", async (t) => {

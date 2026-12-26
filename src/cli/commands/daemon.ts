@@ -425,7 +425,10 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
   // PRIMARY CONTROL: all account controls and deployment checks share one startup deadline.
   const signal = AbortSignal.timeout(GATEWAY_FETCH_TIMEOUT_MS);
   const unread = (name: string) => (signal.aborted ? timedOutDeployments : unreadableDeployments).add(name);
-  const controls = new Map<string, Promise<boolean>>();
+  /** A limited control vouches for nothing at this start: a deployment that answers 429 or answers normally is only
+   *  rate limited, and any other answer stays unreadable. */
+  type Control = "distinguishes" | "limited" | "cannot-distinguish";
+  const controls = new Map<string, Promise<Control>>();
   const probe = async (endpoint: string, key: string, name: string) => {
     const base = endpoint.endsWith("/") ? endpoint : `${endpoint}/`;
     const url = new URL(`openai/deployments/${encodeURIComponent(name)}/chat/completions?api-version=2024-10-21`, base);
@@ -452,16 +455,17 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
       let control = controls.get(account);
       if (!control) {
         control = probe(target.endpoint, target.key, `rmd-absent-${randomUUID()}`).then((reply) =>
-          reply.status === 404 && reply.error?.code === "DeploymentNotFound");
+          reply.status === 429 ? "limited" : reply.status === 404 && reply.error?.code === "DeploymentNotFound" ? "distinguishes" : "cannot-distinguish");
         controls.set(account, control);
       }
-      if (!await control) throw new Error("account cannot distinguish an absent deployment from request validation");
-      const reply = await probe(target.endpoint, target.key, name);
-      if (reply.status === 429) {
+      const controlled = await control;
+      const reply = controlled === "cannot-distinguish" ? undefined : await probe(target.endpoint, target.key, name);
+      if (reply?.status === 429 || (reply && controlled === "limited" && cashProbeReplyReadsReachable(reply))) {
         rateLimitedDeployments.add(name);
         errors.add(`cash deployment ${name}: rate limited (HTTP 429)`);
         return;
       }
+      if (!reply || controlled === "limited") throw new Error("account cannot distinguish an absent deployment from request validation");
       if (reply.status === 404 && reply.error?.code === "DeploymentNotFound") {
         confirmedAbsentDeployments.add(name);
         return;
@@ -500,6 +504,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
             body: JSON.stringify({ model, messages: [], max_tokens: 1 }),
             signal,
           });
+          if (response.status === 429) return { status: response.status, error: undefined };
           const payload = await response.json() as { error?: { code?: string; type?: string; message?: string } };
           return { status: response.status, error: payload.error };
         };
@@ -508,20 +513,21 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
           (control.error?.code === "DeploymentNotFound" || control.error?.type === "not_found_error");
         for (const name of Object.keys(FOUNDRY_CLAUDE_PRICES).sort()) {
           try {
-            if (!controlConfirmsAbsence) {
-              throw new Error("Foundry account cannot distinguish an absent deployment from request validation");
-            }
-            const reply = await probeFoundry(name);
-            if (reply.status === 429) {
+            const reply = controlConfirmsAbsence || control.status === 429 ? await probeFoundry(name) : undefined;
+            const reads = reply?.status === 400 && /messages/i.test(reply.error?.message ?? "");
+            if (reply?.status === 429 || (reads && control.status === 429)) {
               rateLimitedDeployments.add(name);
               errors.add(`Foundry Claude deployment ${name}: rate limited (HTTP 429)`);
               continue;
+            }
+            if (!reply || !controlConfirmsAbsence) {
+              throw new Error("Foundry account cannot distinguish an absent deployment from request validation");
             }
             if (reply.status === 404 && (reply.error?.code === "DeploymentNotFound" || reply.error?.type === "not_found_error")) {
               confirmedAbsentDeployments.add(name);
               continue;
             }
-            if (reply.status === 400 && /messages/i.test(reply.error?.message ?? "")) {
+            if (reads) {
               deployments.push(name);
               continue;
             }
