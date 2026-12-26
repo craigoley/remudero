@@ -8925,7 +8925,7 @@ function deliveredFailureView(
 export const REVIEW_RERUN_CONTRADICTION_STEP = "sweep.review_rerun_contradiction";
 
 /** W1-T12994 — why a review the disposition asked for did not start. */
-export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed";
+export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed" | "merged";
 
 const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   delivered: "a verdict is already recorded delivered for this head and input",
@@ -8933,6 +8933,7 @@ const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   refused: "a review post was already refused for this head and input",
   backoff: "the review retry is inside its backoff",
   claimed: "a review of this head and input is already claimed",
+  merged: "the ledger records this pull request merged",
 };
 
 /** W1-T12994 — the disposition's sentence once its review did not start: it no longer says a review is being run, and it names
@@ -19980,7 +19981,10 @@ async function amendmentMergeTimes(rows: readonly Record<string, unknown>[], tas
  *  newest; each side keeps its own order, and a row with no readable ts is taken where it stands. */
 export function mergePriorRoundHistory(union: readonly Record<string, unknown>[], snapshot: readonly Record<string, unknown>[]):
   Record<string, unknown>[] {
-  const seen = new Set(union.map(row => JSON.stringify(row)));
+  // W1-T19042: equal rows carry the same time, so of the whole history only rows of a snapshot row's time are written out.
+  const timeText = (row: Record<string, unknown>) => typeof row.ts === "string" ? row.ts : undefined;
+  const times = new Set(snapshot.map(timeText));
+  const seen = new Set(union.filter(row => times.has(timeText(row))).map(row => JSON.stringify(row)));
   const extra = snapshot.filter(row => !seen.has(JSON.stringify(row)));
   const time = (row: Record<string, unknown>) => typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
   const merged: Record<string, unknown>[] = [];
@@ -24030,7 +24034,11 @@ export function fixSeedRead(
     // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
     earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
       line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
-    if (earlyStandDown === undefined) return undefined;
+    // W1-T15837: a child that died without writing any row is confirmed gone only by a LATER complete adoption census
+    // that adopted no child naming this task; a missing row alone proves nothing, and an adopted or uncertain census keeps it live.
+    if (earlyStandDown === undefined &&
+        (seed.runId === undefined || !continuationEndedAtTaskBoot(lines, seedAt, seed.runId, taskId, runId)) &&
+        fixSeedSettlementAt(lines, pr, seed) <= seedAt) return undefined;
   }
   // W1-T11169: a written settlement for this (PR, head, seed) is read back until a later dispatch starts a new seed.
   const settledAt = fixSeedSettlementAt(lines, pr, seed);
@@ -30626,6 +30634,14 @@ async function runSweepPinned(
     registration.reviewKey = reviewKey;
     try {
       const freshLines = readLedger(deps.ledgerPath);
+      // W1-T9908: a merge is final. It is matched by URL, because two repositories can share a PR number.
+      const prKey = prUrlKey(pr.prUrl);
+      const merge = prKey && freshLines.find(row => isMergedLedgerRow(row) && prUrlKey(row.pr_url) === prKey);
+      if (merge) {
+        claimedReviewKeys.delete(reviewKey);
+        return { ok: false, deduped: true, cause: "merged",
+          reason: `PR #${pr.prNumber} is recorded merged (${merge.step} at ${merge.ts}) — no review is admitted for a merged PR` };
+      }
       const fresh = priorActionsFromLedger(freshLines, openPrs, deps.sampleLoad, now);
       const proofWait = fresh.reviewProofWait.get(reviewKey);
       if (proofWait !== undefined) {

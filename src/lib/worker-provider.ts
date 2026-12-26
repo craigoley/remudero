@@ -4935,12 +4935,12 @@ export function openWeightTemperatureField(deployment: string): { temperature?: 
   return value === null ? {} : { temperature: value };
 }
 
-/** The endpoint answered 404: no deployment by this name exists (yet). Distinct from every other
+/** The endpoint answered 404 (no deployment by this name, yet) or 410 (retired). Distinct from every other
  *  failure because the NEXT rung can succeed and a retry of this one cannot (W1-T4079). */
 export class OpenWeightDeploymentNotFoundError extends RmdError {
   readonly deployment: string;
-  constructor(deployment: string) {
-    super("usage", 1, `openweight deployment ${JSON.stringify(deployment)} does not exist on the endpoint (HTTP 404)`, { deployment });
+  constructor(deployment: string, readonly status: 404 | 410) {
+    super("usage", 1, `openweight deployment ${JSON.stringify(deployment)} does not exist on the endpoint (HTTP ${status})`, { deployment, status });
     this.name = "OpenWeightDeploymentNotFoundError";
     this.deployment = deployment;
   }
@@ -5150,7 +5150,7 @@ async function cashRequestJson<T>(input: {
           // Unreadable headers teach nothing; a failing response reports them itself in `cashHttpFailure`.
           console.error(JSON.stringify({ event: "cash.capacity.headers_unreadable", reason: error instanceof Error ? error.name : "unknown" }));
         }
-        if (response.status === 404) throw new OpenWeightDeploymentNotFoundError(input.deployment);
+        if (response.status === 404 || response.status === 410) throw new OpenWeightDeploymentNotFoundError(input.deployment, response.status);
         if (!response.ok) {
           try {
             const failure = await cashHttpFailure(response, input.source, controller.signal);
@@ -5196,7 +5196,7 @@ async function cashRequestJson<T>(input: {
   }
 }
 
-/** How long a 404 keeps a deployment out of selection before one request asks again. */
+/** How long a 404 or 410 keeps a deployment out of selection before one request asks again. */
 export const OPENWEIGHT_ABSENT_TTL_MS = 30 * 60_000;
 
 /**
@@ -5208,7 +5208,7 @@ export const OPENWEIGHT_ABSENT_TTL_MS = 30 * 60_000;
 export type ModelSurface = "text" | "decisions";
 export const MODEL_SURFACES: readonly ModelSurface[] = ["text", "decisions"];
 
-/** Where a 404 is recorded: a surface and, for a caller with its own endpoint, that endpoint and path. */
+/** Where a 404 or 410 is recorded: a surface and, for a caller with its own endpoint, that endpoint and path. */
 export interface OpenWeightAbsenceScope { surface?: ModelSurface; route?: string }
 
 /**
@@ -5223,7 +5223,7 @@ export function openWeightAbsenceKey(deployment: string, surface: ModelSurface, 
 
 const openWeightAbsentUntil = new Map<string, number>();
 
-/** Record a definitive 404. Only a 404 changes the reading; a timeout or any other failure leaves it.
+/** Record a definitive 404 or 410. Nothing else changes the reading; a timeout or any other failure leaves it.
  *  A caller that names no surface marks the text surface. */
 export function markOpenWeightDeploymentAbsent(deployment: string, nowMs = systemClock.now(), scope: OpenWeightAbsenceScope = {}): void {
   openWeightAbsentUntil.set(openWeightAbsenceKey(deployment, scope.surface ?? "text", scope.route), nowMs + OPENWEIGHT_ABSENT_TTL_MS);
@@ -5251,7 +5251,7 @@ export type CashRequestOutcome =
 /**
  * W1-T12413: ONE paid cash request for a caller that is not a worker. The same core as a worker
  * turn: reserve before transport (normal cap only), deadline and abort, 429 retry inside the
- * deadline, 404 absent mark, instance-registry check, late-receipt settlement. A refusal or a
+ * deadline, 404/410 absent mark, instance-registry check, late-receipt settlement. A refusal or a
  * failure is a result, never a throw.
  */
 export async function sendCashRequest(config: Config, input: CashTransportOptions & {
@@ -5274,7 +5274,7 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
   if (isFoundryClaudeDeployment(input.deployment)) return failed("not-ready", "a Foundry Claude deployment has its own adapter");
   const absence: OpenWeightAbsenceScope = { surface: input.surface ?? "text",
     ...(input.target ? { route: `${input.target.endpoint} ${input.path}` } : {}) };
-  if (openWeightDeploymentKnownAbsent(input.deployment, clock.now(), absence)) return failed("deployment-absent", `${input.deployment} answered 404 inside ${OPENWEIGHT_ABSENT_TTL_MS}ms`);
+  if (openWeightDeploymentKnownAbsent(input.deployment, clock.now(), absence)) return failed("deployment-absent", `${input.deployment} answered 404 or 410 inside ${OPENWEIGHT_ABSENT_TTL_MS}ms`);
   const target = input.target ? { ok: true as const, ...input.target } : cashDeploymentTarget(config, input.deployment, input.env ?? process.env);
   if (!target.ok) return failed("not-ready", target.reason === "no-endpoint" ? "no cash endpoint" : `${target.keyEnv} is not set`);
   const base = URL.parse(target.endpoint.endsWith("/") ? target.endpoint : `${target.endpoint}/`);
@@ -5347,13 +5347,13 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
     return { ok: true, envelope, servedModel: cashResponseModel((envelope as { model?: unknown } | null)?.model),
       latencyMs: clock.now() - startedAt, reservedUsd, settledUsd, heldUsd };
   } catch (error) {
-    const absent = error instanceof OpenWeightDeploymentNotFoundError;
+    const absent = error instanceof OpenWeightDeploymentNotFoundError ? error : undefined;
     if (absent) markOpenWeightDeploymentAbsent(input.deployment, clock.now(), absence);
     const detail = error instanceof Error ? error.message : String(error);
     if (pending) settle(pending, { ...(unbilledCashRefusal(error, azureOpenAi429Unbilled) ? { actualUsd: 0, unbilled: true } : {}), reason: detail });
     if (error instanceof OpenWeightUnpricedDeploymentError) return failed("not-ready", detail);
     if (error instanceof OpenWeightAllowanceExhaustedError) return failed("budget-refused", detail);
-    if (absent) return failed("deployment-absent", detail, 404);
+    if (absent) return failed("deployment-absent", detail, absent.status);
     if (error instanceof OpenWeightRequestTimeoutError) return failed("timeout", detail);
     if (input.signal?.aborted) return failed("aborted", detail);
     if (error instanceof CashHttpFailure) return failed("http", detail, error.status);
@@ -7300,7 +7300,7 @@ export async function spawnFoundryClaudeWorker(
         actualUsd: 0, unbilled: true, atIso: pending.atIso, reason: error.message });
       throw error;
     }
-    // An unknown transport outcome remains charged. Only a definite 404 is known to cost zero.
+    // An unknown transport outcome remains charged. Only a definite 404 or 410 is known to cost zero.
     if (pending) {
       const unbilled = error instanceof OpenWeightDeploymentNotFoundError;
       const recorded = pending.receipt ?? settleOpenWeightBudget(config, { requestId: pending.requestId, identity: pending.identity,

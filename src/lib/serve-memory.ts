@@ -40,7 +40,7 @@ import type { ConsoleSnapshotStore } from "./console-snapshot-store.js";
 import { FEEDBACK_VIEW_NAME } from "./feedback-view.js";
 import { INBOX_VIEW_NAME } from "./inbox-view.js";
 import {
-  invariantFindingLedgerLine, LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP,
+  invariantFindingLedgerLine, LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_DIP_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP,
 } from "./incident-invariants.js";
 import type { LedgerLine } from "./ledger.js";
 import { NOW_VIEW_NAME } from "./now-view.js";
@@ -49,7 +49,7 @@ import type { RouteHandler } from "./service.js";
 import type { EffectiveViewMode } from "./views.js";
 import type { ChildProcessMemory } from "./worker-heaps.js";
 
-export { LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP };
+export { LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_DIP_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP };
 export const SERVE_MEMORY_SAMPLE_FAILED_STEP = "serve.memory_sample_failed";
 export const SERVE_MEMORY_ESCALATION_FAILED_STEP = "serve.memory_escalation_failed";
 /** The `incident.event` name a repeated relief files under. */
@@ -60,12 +60,6 @@ export const REFRESHABLE_RELIEF_HEADROOM = 0.1;
 export const SERVE_MEMORY_ESCALATE_AFTER = 2;
 /** W1-T18982: the `incident.event` name of one reading that leaves the container almost no memory. */
 export const SERVE_MEMORY_DIP_RULE_ID = "serve-memory-dip";
-/**
- * PRIMARY CONTROL (W1-T18982): a reading below this fraction of the container's limit is an incident at once. REPLAYED on
- * 277 samples of 14 starts, 2026-12-24 19:20Z to 12-25 18:44Z (limit 7.77 GiB, so the line is 0.97 GiB): four starts fall
- * below it (0.28 to 0.91 GiB), all before the memory cuts; both starts with the cuts stay above it (2.24 and 2.66 GiB).
- */
-export const SERVE_MEMORY_DIP_HEADROOM = 1 / 8;
 /** Nodes one {@link approxBytes} walk visits before it stops: the estimate is a lower bound past it. */
 export const APPROX_BYTES_NODE_BUDGET = 200_000;
 /** Distinct reads one route cache's size book keeps, above `console-snapshot-cache.ts`'s 16 entries per route. */
