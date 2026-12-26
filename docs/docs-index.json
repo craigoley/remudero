@@ -1239,9 +1239,9 @@
     },
     {
       "path": "docs/forensics/sweep-quiet-poll-drain.md",
-      "title": "Does the sweep quiet poll still guard late gh calls at zero gap?",
+      "title": "Does the sweep quiet poll still guard late gh calls at zero gap? Restart and views-timing loops wait 20 quiet rounds.",
       "summary": "Yes, within its observation window. All six fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
-      "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap?"
+      "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap? Restart and views-timing loops wait 20 quiet rounds."
     },
     {
       "path": "docs/forensics/sweep.md",
