@@ -291,8 +291,8 @@ test("W1-T16971 criterion 3: a review the off-list walk released first is not re
   const next = pr(22398, NOW);
   await hungReview(t, host, { ...newer, reviewState: "none" }, NOW + 2 * MINUTE);
   await host.pass(later, [next], undefined, { readLiveStateAtAct: read });
-  assert.deepEqual(host.reclaims(), [["aborted", 22312, newer.headSha], ["aborted", 22312, old.headSha]],
-    "the control: both walks aborted the old head's review, under different heads");
+  assert.deepEqual(host.reclaims(), [["aborted", 22312, old.headSha], ["aborted", 22312, old.headSha]],
+    "the control: both walks aborted the old head's review, and each row names that review's own head (W1-T18990)");
   // A batch of other PRs under a lagging list: the newer head is still listed, so only the off-list walk releases here.
   await host.pass(later + 10_000, [next], [next, newer]);
   await host.pass(later + 20_000, [next]);
