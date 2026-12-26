@@ -592,9 +592,8 @@ const readMarker = (instance: LivenessInstance, ledgerPath: string): string => j
 function rememberRead(instance: LivenessInstance, ledgerPath: string): void {
   const marker = readMarker(instance, ledgerPath);
   try {
-    if (existsSync(marker)) return;
     mkdirSync(dirname(marker), { recursive: true });
-    writeFileSync(marker, "");
+    writeFileSync(marker, "", { flag: "a" });
   } catch (error) {
     void error; // Reason: the liveness judgement never depends on this memory, and the next tick tries again.
   }
