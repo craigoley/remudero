@@ -51,6 +51,7 @@ function bundleModules(readText: (path: string | URL) => string, unreadable: (er
       try {
         index = bundleSourceModules(readText(new URL(url)));
       } catch (error) {
+        // Carried: the row's `profile_failed` names it, and frames keep their bundle's address.
         unreadable(error);
         index = { lines: [], paths: [] };
       }
@@ -76,6 +77,7 @@ export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields:
       const [{ profile }] = await Promise.all([session.post("Profiler.stop"), ...(reopen ? [session.post("Profiler.start")] : [])] as const);
       use = foldThreadUse(use, profile, LOOP_STALL_FORWARDING_FRAMES, foldStallChunk, sourceOf);
     } catch (error) {
+      // Carried: the row's `profile_failed` names it, and the profiles closed before it still count.
       fail(error);
     }
   };
@@ -86,6 +88,7 @@ export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields:
     await session.post("Profiler.setSamplingInterval", { interval: SAMPLING_INTERVAL_US });
     await session.post("Profiler.start");
   } catch (error) {
+    // Carried: the row's `profile_failed` names it, and the row still holds the CPU times.
     fail(error);
     session = undefined;
   }
