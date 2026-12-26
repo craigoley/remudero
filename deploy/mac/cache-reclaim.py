@@ -32,6 +32,8 @@ import uuid
 
 AGE_SECONDS = 6 * 3600
 MAX_SECONDS = 45
+# W1-T19174: a Node cache scan stops here and the pass removes what it saw. The process checks and the removal need the rest.
+NODE_BATCH_SECONDS = 20
 MAX_ENTRIES = 500_000
 MAX_READ_BYTES = 2 * 1024**3
 MAX_PROGRESS_BYTES = 16 * 1024**2
@@ -1296,13 +1298,28 @@ def remove_target(workspace, target, kind, metadata, budget, anchor=None):
 
 
 def node_compile_files(root, budget):
+    """The recognized entries of a Node compile cache, the old files among them, and whether that is the whole cache.
+
+    A cache too large for one pass, or one a running test adds to meanwhile, yields the part inspected so far.
+    """
     if root.name != "node-compile-cache" or root.resolve() != root:
         raise Hold("node-cache-provenance-unavailable")
     for parent in [root, *root.parents]:
         if (parent / ".git").exists() or parent.name in {"node_modules", ".ssh", ".claude", "state"} or any((parent / name).exists() for name in KEEP):
             raise Hold("node-cache-protected-parent")
     entries, selected = {}, {}
-    for p, s in walk(root, budget):
+    until = time.monotonic() + NODE_BATCH_SECONDS
+    found = walk(root, budget)
+    while True:
+        try:
+            p, s = next(found)
+        except StopIteration:
+            return entries, selected, True
+        except NamespaceChanged:
+            return entries, selected, False
+        if time.monotonic() > until:
+            found.close()
+            return entries, selected, False
         rel = p.relative_to(root)
         if s.st_uid != os.getuid() or getattr(s, "st_flags", 0):
             raise Hold("node-cache-foreign-or-flagged")
@@ -1326,20 +1343,23 @@ def node_compile_files(root, budget):
         else:
             raise Hold("node-cache-unrecognized-or-special-entry")
         entries[p] = identity(s)
-    return entries, selected
 
 
 def reclaim_node_compile(root, budget, apply):
     row = {"path": str(root), "kind": "node-compile", "action": "keep"}
     try:
-        entries, selected = node_compile_files(root, budget)
+        entries, selected, whole = node_compile_files(root, budget)
+        if not whole:
+            row["partial"] = True
         if not selected:
             raise Hold("node-cache-no-old-files")
         inactive(root, next(iter(selected)))
         if apply:
-            current, eligible = node_compile_files(root, budget)
-            if current != entries or eligible != selected:
-                raise Hold("node-cache-namespace-or-metadata-changed")
+            if whole:
+                current, eligible, complete = node_compile_files(root, budget)
+                if complete and (current != entries or eligible != selected):
+                    raise Hold("node-cache-namespace-or-metadata-changed")
+            # A partial scan has no whole to compare; each file below is still bound to the identity it was inspected with.
             inactive(root, next(iter(selected)))
             removed = 0
             for path, expected in selected.items():

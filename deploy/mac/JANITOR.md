@@ -362,6 +362,16 @@ remain. Whole-cache process/CWD/open-file probes run before the bounded batch,
 and file/parent identities are rechecked before fd-bound staged unlinks. Unknown
 data or an absent helper has no generic deletion fallback.
 
+One scan runs for at most 20 seconds. A cache that is larger than that, or that a
+running test adds files to meanwhile, is trimmed in part: the pass removes the old
+files it inspected, marks its receipt `partial`, and leaves the rest to the next hour.
+
+`rmd-test-slots` is a kept name, because its slot records carry no lock or pid file.
+Its child `node-compile-cache` is the one exception: test runs that hold a slot write
+there, up to 1 GiB a day, so it is trimmed by the same six-hour rule. Slot records,
+`host-memory` and every other entry of that folder stay, whatever their age. Any
+other kept name above or inside that cache still holds it.
+
 `cache-reclaim:` JSON receipts include inspection duration, bytes/entries read,
 per-target removal/retention reasons and filesystem free bytes before/after.
 The `inspection` object reports stage/root, each root's elapsed time, inspected
