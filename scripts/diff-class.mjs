@@ -667,7 +667,8 @@ function trackedFileWalkers(code, areas) {
 }
 
 function calls(code, name) {
-  return new RegExp(`(?<![\\w$.])${name.replace(/\$/g, "\\$")}\\s*\\(`).test(code);
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w$.])${escapedName}\\s*\\(`).test(code);
 }
 
 /**

@@ -5,7 +5,6 @@ import fs, { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
 
 import { runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
@@ -14,7 +13,7 @@ import { branch, fixture, prUrl, taskId } from "#test/helpers/fix-preflight-roun
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
-const { callsHelperWalker, censusSuiteFiles } = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "diff-class.mjs")).href)) as {
+const { callsHelperWalker, censusSuiteFiles } = (await import("#scripts/diff-class.mjs")) as {
   callsHelperWalker: (content: string, testDir: string, root: string, areas: Set<string>) => boolean;
   censusSuiteFiles: (changedFiles: string[]) => string[];
 };
