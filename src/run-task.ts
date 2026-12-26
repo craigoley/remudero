@@ -200,6 +200,7 @@ import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
 import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { cpuHistory, runCpuWaste } from "./lib/cpu-waste.js";
 import { gitMemoryHistory, memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
@@ -210,7 +211,7 @@ import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type B
 import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapabilityReplays,
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
-import { fixRoundClaimId } from "./lib/sweep.js";
+import { fixRoundClaimId, mergedRiskStops, type ClosedPrFact } from "./lib/sweep.js";
 import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
@@ -1646,6 +1647,7 @@ import {
   DEFAULT_RISK_POLICY,
   readRiskPolicy,
   realRiskJudge,
+  RISK_JUDGE_TOOLS,
   resolveRiskJudgeMount,
   resolveRiskJudgeRoleMount,
   riskJudgeDiffInputBudget,
@@ -1660,6 +1662,11 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
+import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
+import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
+import { outsideRunMode } from "./lib/risk-judgment-gate.js";
+import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
+import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
 import { evaluateRiskJudgeDisposition } from "./lib/risk-judge-eval.js";
@@ -2958,6 +2965,54 @@ export function codeScanningJudgeDeps(
   };
 }
 
+const riskStopChecks = newRiskStopCheckLane();
+
+/**
+ * W1-T19073 — check one stopped, merged pull request against main, beside the pass: the change over GitHub, main's text from the
+ * code checkout, the filing judge's mount (its answer files work, as that judge's does) and the feedback queue. Without a
+ * `spawn` of its own a test starts nothing.
+ */
+export function checkMergedRiskStops(
+  closed: Iterable<ClosedPrFact>, config: Config, ledgerPath: string, runId: string,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<RiskStopCheckPorts & RiskStopFiling>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+): void {
+  if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+  const github = over.github ?? ghJsonAsync;
+  startRiskStopCheck(mergedRiskStops(closed, ledgerPath, over.clock), {
+    covers: (prUrl) => outsideRunMode(prUrl, undefined) !== undefined,
+    mainHoldsMerge: async (prUrl) => {
+      const merge = ((await github(headShaRestArgs(prUrl))) as { merge_commit_sha?: unknown }).merge_commit_sha;
+      if (typeof merge !== "string") throw new Error("GitHub names no merge commit");
+      return (await hostWorktreeGitAsync(repoRoot, ["branch", "--remotes", "--list", "origin/main", "--contains", merge])).trim() !== "";
+    },
+    settle: (stop, signal) => {
+      const mounts = loadMounts(mountsPath(repoRoot));
+      const mount = mounts.machine_filing_judge ?? resolveRiskJudgeRoleMount(mounts);
+      const install = resolveInstallRoot(config);
+      const settingsFile = renderWorkerSettings({ templatePath: join(install, "settings", "worker.json"), hooksDir: join(install, "hooks"),
+        outPath: join(config.root, "tmp", `risk-stop-check-settings-${runId}.json`) });
+      const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+      const main = originMainReader(repoRoot);
+      let spent = 0;
+      return settleRiskStop(stop, {
+        view: (prUrl) => changeViewAsync(prUrl, github),
+        main: { read: main.read, commit: main.commit! },
+        ask: async (prompt) => {
+          const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
+            maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, signal });
+          if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+          spent += result.costUsd ?? 0;
+          return result.text;
+        },
+        ports: liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath))),
+        log, spentUsd: () => spent, judgeModel: mount.model, ...over.ports,
+      });
+    },
+    ...over.ports,
+  }, over.lane ?? riskStopChecks, over.clock);
+}
+
 /**
  * W1-T5403 — the sweep's risk judge for a head whose run ended `handed_off`: the SAME judge mount, live risk policy, spend collector and BLOCKED escalation
  * the in-run call in runTaskBody uses, with the change view read at judgment time over the async transport (W1-T5523: off the sweep pass). A settings or
@@ -2980,6 +3035,8 @@ export function handedOffHeadRiskJudge(
     const spend = riskJudgeSpendCollector();
     let viewRead: Promise<RiskJudgeChangeView> | undefined;
     const readViewOnce = (): Promise<RiskJudgeChangeView> => (viewRead ??= (async () => readChangeView(pr.prUrl))());
+    let ruledOn: string | undefined;
+    const headFiles = pullRequestHeadFiles(pr.prUrl, pr.headSha);
     return {
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
@@ -3003,6 +3060,8 @@ export function handedOffHeadRiskJudge(
         },
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
+        headFiles,
+        captureInput: () => (ruledOn === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOn)),
         computedFacts: async () => riskJudgeComputedFacts({
           view: await readViewOnce(),
           dependsOn: task?.depends_on ?? [],
@@ -3024,7 +3083,7 @@ export function handedOffHeadRiskJudge(
             if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             return result;
           };
-          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log })(judged);
+          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log, onRuled: (prompt) => { ruledOn = prompt; } })(judged);
         },
         escalate: (verdict, action) =>
           escalateImpl(
@@ -27870,6 +27929,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
               ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
           ]),
         });
+        await runCpuWaste({ stateDir, log, ...cpuHistory(gitMemoryHistory(repoRoot, async () => []), { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), github: ghJsonAsync }) });
       };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
@@ -28231,13 +28291,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
   }
 }
 
-/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. */
+/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. The CPU
+ *  shares it measures are kept in `stateDir`. */
 export function daemonGardenPassSpawn(
   log: (step: string, extra?: Record<string, unknown>) => void,
   injected?: GardenPassSpawn,
   childOpts: Parameters<typeof childGardenPassSpawn>[0] = {},
+  stateDir?: string,
 ): GardenPassSpawn {
-  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }));
+  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }), { stateDir, log });
 }
 
 export function registeredGardenDueProbe(name: RegisteredGardenName, ctx: GardenBuildContext): () => boolean | Promise<boolean> {
@@ -45254,7 +45316,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     sweepPostFixReverification,
     updatedForWorkflowFromLedger,
     runOneShotSweep,
-    handedOffHeadRiskJudge,
+    handedOffHeadRiskJudge, checkMergedRiskStops,
     codeScanningJudgeDeps,
     sweepEscalationReconcile,
     sweepEscalationTriage,
