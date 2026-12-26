@@ -944,9 +944,8 @@ export async function readEscalationAnswers(
       }
       // Resolve reaction permissions before landing answers so an unreadable permission defers the issue.
       let reactions: EscalationIssueReaction[] = [];
-      const ownerLogin = gateway.operatorLogins === undefined
-        ? (gateway.ownerLoginForIssue?.(issue.url) ?? gateway.ownerLogin)?.toLowerCase()
-        : undefined;
+      const repositoryOwner = (gateway.ownerLoginForIssue?.(issue.url) ?? gateway.ownerLogin)?.toLowerCase();
+      const ownerLogin = gateway.operatorLogins === undefined ? repositoryOwner : undefined;
       const reactionRefusal = (reaction: EscalationIssueReaction) => operatorRefusal(reaction, gateway.operatorLogins,
         reaction.authorLogin.toLowerCase() === ownerLogin);
       if (gateway.listReactions && (ownerLogin || gateway.operatorLogins !== undefined || gateway.isRepoAdmin)) {
@@ -960,6 +959,8 @@ export async function readEscalationAnswers(
       const legacyAnswerAt = legacyReactionAnswers.get(`${taskId}:${issue.number}`);
       // W1-T16077: the old writer posted +1 after recording a reaction answer and kept neither its id nor its author,
       // so a +1 from then on may be the fleet's own, under the owner's or an admin's login.
+      // Sole-vote harm, measured in the daemon ledger 2026-12-26: 0. Its one reaction answer, the admin vote on core #13236
+      // (created 14:41:37Z, recorded 14:57:46Z on 2026-11-17) that the census left UNKNOWN, predates its own anchor.
       const isUnattributedAcknowledgement = (reaction: EscalationIssueReaction): boolean => {
         if (reaction.content !== "+1" || legacyAnswerAt === undefined) return false;
         const createdAt = Date.parse(reaction.createdAt ?? "");
@@ -1057,8 +1058,9 @@ export async function readEscalationAnswers(
           acceptedAnswers.push({ origin, text: answer, namesOption, reaction: true });
           continue;
         }
-        // The owner path. An explicit operatorLogins list is its own authority and is not judged here.
-        if (gateway.operatorLogins === undefined && isUnattributedAcknowledgement(reaction)) {
+        // The owner's vote, listed or not. W1-T15283: another listed operator's vote stays the list's to authorize.
+        if ((gateway.operatorLogins === undefined || reaction.authorLogin.toLowerCase() === repositoryOwner) &&
+            isUnattributedAcknowledgement(reaction)) {
           ignored++;
           if (botIgnored.has(origin)) continue;
           rememberBotIgnored(botIgnored, origin);

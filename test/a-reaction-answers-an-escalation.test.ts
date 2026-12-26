@@ -352,6 +352,14 @@ test("W1-T16077 criterion 1: a post-answer owner +1 is refused as an unattribute
     f.rows("escalation_answer.ignored").map((r) => [r.origin, r.reason, r.author_login]),
     [["issue#1101:reaction:11", UNATTRIBUTED, OWNER_LOGIN]],
   );
+
+  // A configured operator list that names the owner changes nothing, whatever the login's case.
+  const listed = anchoredFixture(1107, [humanReaction(71, "CraigOley", "+1", AFTER_ANSWER)]);
+  Object.assign(listed.gateway, { operatorLogins: [OWNER_LOGIN] });
+  assert.deepEqual(await listed.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  assert.deepEqual(await listed.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  assert.deepEqual(listed.landed(), []);
+  assert.deepEqual(listed.rows("escalation_answer.ignored").map((r) => r.reason), [UNATTRIBUTED]);
 });
 
 test("W1-T16077 criterion 2: a post-answer admin +1 lands no answer on either path", async () => {
