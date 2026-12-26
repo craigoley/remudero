@@ -1234,10 +1234,10 @@ export function keepPublicTextInOutbox(ledgerPath: string, prUrl: string, inputD
 }
 
 /** W1-T12053: the verdict this run's pending step just posted from the outbox, read back from the row that step wrote. */
-function keptVerdictPosted(ledgerPath: string, runId: string, headSha: string): ReviewRunResult | undefined {
-  // ledger-read-intent: live — this process wrote the row a moment ago.
-  const row = readLedgerLines(ledgerPath).findLast((line) => line.step === "review.posted" && line.run_id === runId &&
-    line.head_sha === headSha && line.outbox_run_id !== undefined);
+async function keptVerdictPosted(ledgerPath: string, runId: string, headSha: string): Promise<ReviewRunResult | undefined> {
+  // The live rows only, off the event loop: this process wrote the row a moment ago.
+  const row = (await readLedgerUnionRecords(dirname(ledgerPath), { selectRotation: () => false, step: ["review.posted"],
+    where: (line) => line.run_id === runId && line.head_sha === headSha && line.outbox_run_id !== undefined })).at(-1);
   if (row === undefined) return undefined;
   return { ...row.decision_verdict as ReviewVerdict, headSha, reviewerOutcome: String(row.reviewer_outcome ?? "unrecorded"),
     reviewDecisionDigest: String(row.review_decision_digest), decisionDisposition: "replayed",
@@ -2429,7 +2429,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   }
   // W1-T12053: the pending step posted a kept verdict, or its post failed again. Either way no second reviewer starts.
   if (keptVerdict !== undefined) {
-    const kept = keptVerdict.outbox === "posted" ? keptVerdictPosted(args.ledgerPath, args.runId, headSha) : undefined;
+    const kept = keptVerdict.outbox === "posted" ? await keptVerdictPosted(args.ledgerPath, args.runId, headSha) : undefined;
     if (kept !== undefined) {
       reportPhase("posted");
       say(`remudero-review=${kept.state} for ${headSha.slice(0, 7)} — ${keptVerdict.reason}`);
@@ -5242,7 +5242,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T12053: the pending step posted a kept verdict, or its post failed again. A posted one ends the command as that
     // verdict ends any review: the same arm, exit code and cause. A held one is a review with nothing to post yet.
     if (keptVerdict !== undefined) {
-      const kept = keptVerdict.outbox === "posted" ? keptVerdictPosted(ledgerPath, runId, view.headRefOid) : undefined;
+      const kept = keptVerdict.outbox === "posted" ? await keptVerdictPosted(ledgerPath, runId, view.headRefOid) : undefined;
       if (kept === undefined) {
         const reason = keptVerdictReason(keptVerdict);
         log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason });
