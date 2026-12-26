@@ -28228,13 +28228,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
   }
 }
 
-/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. */
+/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. The CPU
+ *  shares it measures are kept in `stateDir`. */
 export function daemonGardenPassSpawn(
   log: (step: string, extra?: Record<string, unknown>) => void,
   injected?: GardenPassSpawn,
   childOpts: Parameters<typeof childGardenPassSpawn>[0] = {},
+  stateDir?: string,
 ): GardenPassSpawn {
-  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }));
+  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }), { stateDir, log });
 }
 
 export function registeredGardenDueProbe(name: RegisteredGardenName, ctx: GardenBuildContext): () => boolean | Promise<boolean> {

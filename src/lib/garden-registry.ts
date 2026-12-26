@@ -53,7 +53,7 @@ import { awaitMemoryAdmission, endDeferralStreak, type AdmissionPorts } from "./
 import { readHostLoad, TEST_RUN_HEADROOM_CORES, type HostLoad } from "./test-slot.js";
 import { daemonOwnedProcess, openLearnedReservation, type LearnedReservation } from "./host-memory-learning.js";
 import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
-import { writeAtomic } from "./fs-race-safe.js";
+import { writeAtomic, writeAtomicAsync } from "./fs-race-safe.js";
 import { randomUUID } from "node:crypto";
 import { GARDENER_RUNTIME_FILE, medianMs, parseGardenerRuntime, standingDueInterval, type DueInterval, type GardenerRuntimeEvent } from "./gardener-runtime.js";
 import { GARDENER_ORIGIN_ENV, gardenerOriginEnv } from "./worker-containment.js";
@@ -237,6 +237,26 @@ export function boundedGardenPassSpawn(spawnPass: GardenPassSpawn, width: number
  *  start admits two passes at once, as the fixed width of two did. */
 export const UNMEASURED_GARDEN_CPU_SHARE = 0.5;
 
+/** Each garden's last measured CPU share, beside the ledger, so a restarted daemon does not charge every garden as
+ *  unmeasured again. MEASURED 2026-12-26: after a restart, two passes that used about 0.05 of a core each were charged half
+ *  a core each, and fourteen gardens waited 18 minutes behind them on a loaded host. */
+export const GARDEN_CPU_SHARES_FILE = "garden-cpu-shares.json";
+export const GARDEN_CPU_SHARES_FAILED_STEP = "garden.cpu_shares_failed";
+
+/** The shares an earlier daemon saved. A missing file is a first boot; an unreadable one is logged, and both charge every
+ *  garden as unmeasured. An entry that names no garden, or holds no share, is left out. */
+function savedGardenCpuShares(path: string, log: (step: string, extra?: Record<string, unknown>) => void): Map<RegisteredGardenName, number> {
+  const shares = new Map<RegisteredGardenName, number>();
+  try {
+    for (const [name, share] of Object.entries(JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>)) {
+      if (isRegisteredGardenName(name) && typeof share === "number" && Number.isFinite(share) && share >= 0) shares.set(name, share);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(GARDEN_CPU_SHARES_FAILED_STEP, { stage: "read", error: String((error as Error)?.message ?? error) });
+  }
+  return shares;
+}
+
 /** W1-T15725: the cores the garden lane may fill: what the host has left after its headroom and the load the running
  *  passes do not account for, and never less than one core, so a garden always runs. Pure. */
 export function gardenCpuBudget(load: HostLoad, runningShare: number): number {
@@ -252,10 +272,14 @@ export function gardenCpuBudget(load: HostLoad, runningShare: number): number {
  * its process start to its settle), and passes start in queue order while the running shares fit
  * {@link gardenCpuBudget}. The first pass that does not fit waits for running passes to settle, and no later pass
  * starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden keeps its own
- * pending pass.
+ * pending pass. With a `stateDir`, the shares outlive the daemon ({@link GARDEN_CPU_SHARES_FILE}).
  */
-export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: { load?: () => HostLoad; nowMs?: () => number } = {}): GardenPassSpawn {
+export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
+  load?: () => HostLoad; nowMs?: () => number; stateDir?: string; log?: (step: string, extra?: Record<string, unknown>) => void;
+} = {}): GardenPassSpawn {
   const load = opts.load ?? readHostLoad;
+  const log = opts.log ?? (() => {});
+  const sharesPath = opts.stateDir === undefined ? undefined : join(opts.stateDir, GARDEN_CPU_SHARES_FILE);
   const nowMs = opts.nowMs ?? Date.now;
   type Pending = {
     name: RegisteredGardenName;
@@ -265,7 +289,13 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: { load
     reject: (error: unknown) => void;
   };
   const pending: Pending[] = [];
-  const shares = new Map<RegisteredGardenName, number>();
+  const shares = sharesPath === undefined ? new Map<RegisteredGardenName, number>() : savedGardenCpuShares(sharesPath, log);
+  let saving = Promise.resolve();
+  /** One write at a time, so an older set of shares never replaces a newer one. */
+  const save = (path: string): void => {
+    saving = saving.then(() => writeAtomicAsync(path, JSON.stringify(Object.fromEntries(shares)) + "\n"))
+      .catch((error: unknown) => log(GARDEN_CPU_SHARES_FAILED_STEP, { stage: "write", error: String((error as Error)?.message ?? error) }));
+  };
   const running = new Set<{ share: number }>();
   const runningShare = (): number => [...running].reduce((sum, pass) => sum + pass.share, 0);
   const start = (next: Pending, share: number): void => {
@@ -289,7 +319,10 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: { load
       .finally(() => {
         running.delete(slot);
         const elapsedMs = startedMs === undefined ? 0 : nowMs() - startedMs;
-        if (cpuMs !== undefined && elapsedMs > 0) shares.set(next.name, cpuMs / elapsedMs);
+        if (cpuMs !== undefined && elapsedMs > 0) {
+          shares.set(next.name, cpuMs / elapsedMs);
+          if (sharesPath !== undefined) save(sharesPath);
+        }
         admit();
       });
   };
