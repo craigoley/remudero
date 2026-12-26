@@ -302,6 +302,30 @@ test("the reap rung LEDGERS an undecidable keep — the row that bounds disk gro
   }
 });
 
+test("cwd-unknown keep is recorded in the worktree-reap ledger row", (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-cwd-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const name = "run-W1-T16247-blind-cwd";
+  const entry = join(root, "worktrees", name);
+  mkdirSync(entry, { recursive: true });
+  utimesSync(entry, ago(120), ago(120));
+
+  const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  const summary = runWorktreeReapRung({ root, claudeBin: "/bin/true" } as Config, (step, extra) => {
+    rows.push({ step, extra });
+  }, {
+    reap: (worktreesRoot, opts) => reapStaleWorktrees(worktreesRoot, {
+      ...opts,
+      processCwdCensus: () => ({ state: "unknown", scanned: 1, reason: "cwd_unreadable" }),
+    }),
+  });
+
+  const keptReasons = [{ name, reason: "cwd-unknown" }];
+  assert.deepEqual(summary.keptReasons, keptReasons);
+  assert.deepEqual(rows, [{ step: "worktree.reap.undecidable", extra: { kept: [name], keptReasons } }]);
+  assert.equal(existsSync(entry), true);
+});
+
 test("runWorktreeReapRung hands an injected pid namespace to the worktree reaper it runs", (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-pid-ns-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -322,7 +346,7 @@ test("runWorktreeReapRung hands an injected pid namespace to the worktree reaper
   assert.deepEqual(summary.reaped, ["namespace-fixture"], "the dead same-namespace pid outranks recent activity");
 });
 
-test("REGRESSION LOCK: the rung does NOT ledger an undecidable row for ordinary keeps", () => {
+test("known keeps do not create undecidable worktree-reap ledger rows", () => {
   // A row on every healthy pass would be noise, and noise is how the W1-T181 outage stayed
   // invisible for hours. Only the keeps that bound disk get a line.
   const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-reap-rung-quiet-")));

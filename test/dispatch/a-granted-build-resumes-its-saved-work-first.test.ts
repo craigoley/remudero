@@ -42,6 +42,7 @@ async function savedBuild(t: TestContext, leftOut: Record<string, string>, main:
   const git = (args: string[]) => hostWorktreeGit(repo.dir, args);
   commit({ [DECLARED]: lines("declared"), [ASKED]: lines("asked") }, "base");
   const base = git(["rev-parse", "HEAD"]).trim();
+  git(["update-ref", "refs/remotes/origin/main", base]);
   commit({ [DECLARED]: lines("declared", { 2: "export const built = true;" }) }, "the build");
   write(leftOut);
   const path = await saveBuildScopeRecovery({ root: join(repo.dir, ".git", "fixture"), taskId: TASK, branch: `run-${TASK}-1`, amendmentUrl: "",

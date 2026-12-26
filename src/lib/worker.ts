@@ -8894,11 +8894,13 @@ export function runWorktreeReapRung(
     const opts = deps.pidNamespace === undefined ? {} : { pidNamespace: deps.pidNamespace };
     reapSummary = reap(worktreesDir(config), opts);
     if (reapSummary.reaped.length || reapSummary.reapedLocks.length) log("worktree.reaped", { ...reapSummary });
-    // An `activity-unknown` keep is the one outcome needing its own row: the reaper declining to decide, and what bounds disk
-    // growth now that an ambiguous signal keeps. Logged even when nothing was reaped, and never for the ordinary keeps, which
-    // are the reaper working correctly (W1-T378).
-    const undecidable = (reapSummary.keptReasons ?? []).filter((k) => k.reason === "activity-unknown");
-    if (undecidable.length) log("worktree.reap.undecidable", { kept: undecidable.map((k) => k.name) });
+    // Indeterminate activity or process cwd can keep an otherwise reapable tree indefinitely.
+    // Report those decisions even when nothing was reaped. Ordinary keeps stay quiet.
+    const undecidable = (reapSummary.keptReasons ?? [])
+      .filter(({ reason }) => reason === "activity-unknown" || reason === "cwd-unknown");
+    if (undecidable.length) {
+      log("worktree.reap.undecidable", { kept: undecidable.map(({ name }) => name), keptReasons: undecidable });
+    }
   } catch (e) {
     log("worktree.reap.error", { error: String((e as Error)?.message ?? e) });
   }

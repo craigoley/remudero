@@ -685,6 +685,8 @@ export interface ReviewerCalibrationPorts {
   reservePercent?: number;
   /** W1-T16293: the reset-curve timing the auction judges headroom on. */
   headroomTiming?: () => ProviderHeadroomTiming | undefined;
+  /** W1-T16383: the incident this pass is run for; every result row it writes names it. */
+  incidentId?: string;
 }
 
 export interface ReviewerCalibrationPassResult {
@@ -725,9 +727,10 @@ async function incidentAdmissionRefusal(deps: ReviewerCalibrationPorts, model: C
  */
 export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibrationPorts): Promise<ReviewerCalibrationPassResult> {
   const refused: string[] = [];
+  const runFor = deps.incidentId === undefined ? {} : { incident_id: deps.incidentId };
   const refuse = (reason: string, extra: Record<string, unknown> = {}): void => {
     refused.push(reason);
-    deps.log({ step: REVIEW_CALIBRATION_RESULT_STEP, outcome: "refused", reason, at: deps.clock.iso(), ...extra });
+    deps.log({ step: REVIEW_CALIBRATION_RESULT_STEP, outcome: "refused", reason, at: deps.clock.iso(), ...extra, ...runFor });
   };
   let epoch = readCalibrationEpoch(deps.stateDir);
   if (epoch !== undefined && "unreadable" in epoch) {
@@ -850,6 +853,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
         pair: d.pair, metric: d.metric, decision: `decided: ${d.better} is right more often`, p_value: d.pValue, cases_spent: d.casesSpent,
       })),
       ...(role === undefined ? {} : { incident_id: role.incident.id, baseline_models: role.incident.baselineModels }),
+      ...runFor,
     });
   }
   return { epoch: current.epoch, ran, refused, scores, decisions };

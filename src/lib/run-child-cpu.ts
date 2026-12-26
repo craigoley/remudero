@@ -1,5 +1,6 @@
 /**
- * lib/run-child-cpu.ts — one run child in {@link RUN_CHILD_CPU_ONE_IN} says what its main thread spent its CPU on.
+ * lib/run-child-cpu.ts — one run child in {@link RUN_CHILD_CPU_ONE_IN} says what its main thread spent its CPU on. So do
+ * some garden passes and the measurement children ({@link sampleChildCpu}).
  *
  * WHY: OBSERVED 2026-12-26, in the first `daemon.container_cpu` row of core: run children and the processes they started used
  * 1.1 of the container's 5.0 cores, more than the daemon's own process. 30 children started in that half hour, so each cost
@@ -17,12 +18,15 @@ import { Session } from "node:inspector/promises";
 
 import { systemClock } from "./clock.js";
 import { descendantCpuMsFromStat } from "./garden-child-cpu.js";
+import type { LedgerLine } from "./ledger.js";
 import { bundleFunctionNames, bundleModuleAt, bundleSourceModules, foldStallChunk, foldThreadUse, LOOP_STALL_FORWARDING_FRAMES, summarizeThreadUse,
   type BundleSourceModules, type ThreadUse } from "./loop-stall-profiler.js";
 
 export const RUN_CHILD_CPU_STEP = "run_child.main_thread_cpu";
 /** Core starts some 1,400 run children a day and a row holds a few KB, so one in eight adds about 1 MB a day to the ledger. */
 export const RUN_CHILD_CPU_ONE_IN = 8;
+/** Core ran 104 garden passes in 12.7 hours on 2026-12-26, far fewer than run children, so more of them report. */
+export const BACKGROUND_CHILD_CPU_ONE_IN = 3;
 /** The functions each ranking of a row names. */
 export const RUN_CHILD_CPU_FRAMES = 12;
 /** The interval the daemon's profiler samples at. */
@@ -30,9 +34,14 @@ const SAMPLING_INTERVAL_US = 10_000;
 /** 60,000 samples, about 2 MB. A new profile walks the heap, so a shorter period costs more. */
 export const RUN_CHILD_PROFILE_MS = 600_000;
 
+const oneRunIn = (oneIn: number, runId: string): boolean => createHash("sha256").update(runId).digest().readUInt32BE(0) % oneIn === 0;
 /** True for the runs that are profiled. The run id decides, so one run is judged the same wherever it is asked. */
 export function profilesRunChild(runId: string): boolean {
-  return createHash("sha256").update(runId).digest().readUInt32BE(0) % RUN_CHILD_CPU_ONE_IN === 0;
+  return oneRunIn(RUN_CHILD_CPU_ONE_IN, runId);
+}
+/** The same for a garden pass or a measurement run. */
+export function profilesBackgroundChild(runId: string): boolean {
+  return oneRunIn(BACKGROUND_CHILD_CPU_ONE_IN, runId);
 }
 
 export interface RunChildCpuPorts {
@@ -120,4 +129,12 @@ export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields:
       process.stderr.write(`run-child: the CPU row could not be written: ${String(error)}\n`);
     }
   }
+}
+
+/** Runs one background child's `work`: a garden pass or a measurement run. One in {@link BACKGROUND_CHILD_CPU_ONE_IN} is
+ *  profiled as a run child is, and hands `append` the whole row. */
+export async function sampleChildCpu<T>(child: { run_id: string; task_id: string; kind: string }, work: () => Promise<T>,
+  append: (row: LedgerLine) => void): Promise<T> {
+  if (!profilesBackgroundChild(child.run_id)) return await work();
+  return await withRunChildCpu(work, (fields) => append({ ...child, step: RUN_CHILD_CPU_STEP, ...fields }));
 }

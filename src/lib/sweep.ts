@@ -189,8 +189,10 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_OUTCOME_STEP,
+  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_OUTCOME_STEP,
+  riskStopFindings,
 } from "./ledger-carry.js";
+import type { MergedRiskStop } from "./risk-stop-check.js";
 import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
@@ -7752,6 +7754,8 @@ export interface WithheldAttempt {
   provider: WorkerProviderId | undefined;
   routedModel: string | undefined;
   cause: string;
+  /** The stop label from this run's reviewer row, when the row recorded one. */
+  stoppedBy?: string;
 }
 
 /** W1-T13945 — the withheld attempts at one head and review input since its last terminal verdict, with the routing
@@ -8425,7 +8429,7 @@ function deadClaimReviewable(pr: SweepPrView): boolean {
  *  minute ago and is under the ceiling, no exact-input attempt, no refusal and readable contexts. */
 function alongsideCiReviewDue(pr: OpenPrView, policy: SweepPolicy, now: number): boolean {
   const age = pendingAgeMinutes(pr, now);
-  return pr.checksState === "pending" &&
+  return pr.checksState === "pending" && (pr as SweepPrView).reviewCappedPassHeld !== true &&
     pr.requiredContextsUnreadable !== true && pr.reviewPostRefused !== true &&
     (pr.priorReviewAttemptsForInput ?? 0) === 0 &&
     age !== undefined && age >= 1 && age < policy.pendingCeilingMinutes;
@@ -21558,12 +21562,13 @@ export function withheldEvaluatorsForInput(
   const reviewerRow = (runId: unknown): Record<string, unknown> | undefined =>
     lines.findLast((row) => row.step === "review.reviewer" && row.run_id === runId);
   const attempts: WithheldAttempt[] = rows.map((row) => {
-    const reviewer = isWorkerProviderId(row.provider) ? undefined : reviewerRow(row.run_id);
-    const provider = isWorkerProviderId(row.provider) ? row.provider
-      : isWorkerProviderId(reviewer?.provider) ? reviewer.provider : undefined;
+    const reviewer = reviewerRow(row.run_id);
+    const namedProvider = isWorkerProviderId(row.provider) ? row.provider : undefined;
+    const provider = namedProvider ?? (isWorkerProviderId(reviewer?.provider) ? reviewer.provider : undefined);
     const model = typeof row.routed_model === "string" ? row.routed_model
-      : typeof reviewer?.routed_model === "string" ? reviewer.routed_model : undefined;
-    return { runId: String(row.run_id), provider, routedModel: model, cause: String(row.reason ?? "withheld verdict") };
+      : namedProvider === undefined && typeof reviewer?.routed_model === "string" ? reviewer.routed_model : undefined;
+    return { runId: String(row.run_id), provider, routedModel: model, cause: String(row.reason ?? "withheld verdict"),
+      ...(typeof reviewer?.stopped_by === "string" ? { stoppedBy: reviewer.stopped_by } : {}) };
   });
   const latest = attempts.at(-1);
   const latestReviewer = latest === undefined ? undefined : reviewerRow(latest.runId);
@@ -21582,9 +21587,9 @@ export function withheldEvaluatorsForInput(
 }
 
 /** W1-T13945 — where a repeated withheld verdict at this input stands. One attempt is rung 1 (undefined here: re-admitted
- *  exactly as before). Two or more withheld attempts re-run on another provider (rung 2) until no eligible evaluator is
- *  left: every provider the latest routing found eligible has withheld, or the latest attempt's exclusion found no
- *  alternative (rung 4, a hold). An unknown eligible set never holds on its own. No fixed attempt count decides. */
+ *  exactly as before). Two or more withheld attempts re-run on another provider (rung 2). The input holds (rung 4)
+ *  when every eligible provider has withheld without a clock-bound stop or the latest exclusion found no alternative.
+ *  An unknown eligible set never holds on its own. No fixed attempt count decides. */
 export function reviewWithheldLadder(
   pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest" | "reviewPendingOwnerGone">,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -21604,8 +21609,9 @@ export function reviewWithheldLadder(
   const withheld = withheldEvaluatorsForInput(pr, lines);
   if (withheld.attempts.length < 2) return undefined;
   const tried = [...new Set(withheld.attempts.map((attempt) => attempt.provider).filter((p): p is WorkerProviderId => p !== undefined))];
+  const evaluated = new Set(withheld.attempts.filter(attempt => attempt.stoppedBy !== "clock-bound").map(attempt => attempt.provider));
   const exhausted = withheld.exclusionUnhonoured ||
-    (withheld.eligible !== undefined && withheld.eligible.every((provider) => tried.includes(provider)));
+    (withheld.eligible !== undefined && withheld.eligible.every((provider) => evaluated.has(provider)));
   if (!exhausted && tried.length === 0) return undefined;
   // PR-21708: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
   // input doubles its own tail bound (and arms none at the clock bound), so re-admitting it converges on a verdict.
@@ -21935,9 +21941,11 @@ function promiseHarvestRetryView(
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
 }
 
-/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input. */
+/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input.
+ *  W1-T15997: a list read before that pending post shows no review; while checks run, the hold still binds. */
 function cappedPassHeldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  if (pr.reviewState !== "pending" || pr.reviewInputDigest === undefined) return false;
+  const unseen = pr.reviewState === "none" && pr.checksState === "pending";
+  if ((pr.reviewState !== "pending" && !unseen) || pr.reviewInputDigest === undefined) return false;
   const key = reviewOutcomeTaskIdFor(pr);
   if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return false;
   const newest = lines.findLast(row => (row.step === "review.posted" || row.step === "review.pending_posted") &&
@@ -30369,6 +30377,29 @@ async function runSweepPinned(
     }
     return { repaired: false, reason: `; plan repair (${decision.signature}) did not take: ${result.outcome}${result.reason ? ` — ${result.reason}` : ""}` };
   };
+  // A plan PR whose every red is a failing test main also fails gets no round: its worker can only find nothing to change.
+  // Main's recorded health names checks, and lags its tip, so the tests themselves run at the tip, as before a code round.
+  // The wait is the one `decidePlanRepair` records and ends, with a refresh once main is green. A green main is not probed.
+  const planRoundHeldByMainRed = async (pr: OpenPrView): Promise<string | undefined> => {
+    const head = `${pr.prNumber}@${pr.headSha}`;
+    if (mainLatestRun?.state === "green" || planRepairHistory.has(`${head}@base-red`) ||
+        isMainRepairPrIn(pr, baseRedHistory.mainRepairPrUrls)) return undefined;
+    const failures = withoutDownstreamGateFailure(pr.ciFailures ?? []);
+    const check = failures.map((failure) => failure.name).join(", ");
+    if (planRepairHistory.has(`${head}@base-red-wait`)) return `${check} failed on main too, and main is not green yet`;
+    const files = baseReproductionFiles(failures);
+    if (mainTipSha === undefined || !deps.reproduceFailingTestsOnMain || files.length === 0 ||
+        !failures.every((failure) => baseReproductionFiles([failure]).length > 0)) return undefined;
+    const probe = await probeMain(pr, files, mainTipSha, deps.reproduceFailingTestsOnMain);
+    if (probe === undefined) return `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${files.join(", ")}`;
+    const overruled = ciContradictedProbeFiles([...ledgerLines, { ...probe, step: "sweep.base_reproduction" }]);
+    if (probe.verdict !== "reproduced" || files.every((file) => overruled.has(file))) return undefined;
+    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
+      head_sha: pr.headSha, step: PLAN_REPAIR_STEP, signature: "base-red", action: "wait", check_name: check, cause: "main-red",
+      main_sha: mainTipSha });
+    planRepairHistory.add(`${head}@base-red-wait`);
+    return `${files.join(", ")} fail at main ${mainTipSha}`;
+  };
   // W1-T13347, W1-T13559: a plan filing red only on title/body checks, commitlint or acceptance-author-gate among them, gets the
   // title/body repair the metadata arm gives every other PR, once per head. It edits no plan file; the check re-judges the edit.
   const tryPlanMetadataRepair = async (pr: OpenPrView, prior: { repaired: boolean; reason: string }) => {
@@ -32885,8 +32916,13 @@ async function runSweepPinned(
               undefined, undefined, false, undefined, priorRoundHoldFields(hold));
             continue;
           }
-          const claimed = claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) });
-          if (!claimed.ok) {
+          const mainRed = planConflictRound ? undefined : await planRoundHeldByMainRed(pr);
+          const claimed = mainRed === undefined ? claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) }) : undefined;
+          if (claimed === undefined) {
+            baseRedStandDownPrs.add(pr.prNumber);
+            repair.reason = `plan-scoped round waits on base red: ${mainRed}`;
+          }
+          else if (!claimed.ok) {
             refusedFixHolder = claimed.holder;
             repair.reason = claimed.reason;
             if (claimed.reason.includes("refused twice")) {
@@ -42362,21 +42398,29 @@ interface PrTerminalLiveCursor {
   riskStopSettled: Set<string>;
   /** W1-T19157 — `pr@head` of every ruling that names its PR. */
   riskRuled: Set<string>;
+  /** W1-T19073 — the newest stop per PR, whoever opened it, and the PRs whose stop has its label. */
+  riskFindings: Map<string, Pick<MergedRiskStop, "headSha" | "findings" | "inputDigest">>;
+  riskChecked: Set<string>;
 }
 
 const terminalLiveCursors = new Map<string, PrTerminalLiveCursor>();
 
 function newPrTerminalLiveCursor(identity = ""): PrTerminalLiveCursor {
   return { identity, offset: 0, pending: Buffer.alloc(0), named: new Map(), seq: 0, namedSeq: new Map(), namedTs: new Map(), terminalSeq: new Map(), terminalState: new Map(),
-    riskStops: new Map(), riskStopSettled: new Set(), riskRuled: new Set() };
+    riskStops: new Map(), riskStopSettled: new Set(), riskRuled: new Set(),
+    riskFindings: new Map(), riskChecked: new Set() };
 }
 
 function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Record<string, unknown>>): void {
   for (const row of rows) {
     if (row.step === RISK_STOP_OUTCOME_STEP) cursor.riskStopSettled.add(String(row.pull_request));
+    if (row.step === RISK_STOP_CHECKED_STEP) cursor.riskChecked.add(String(row.pull_request));
     const key = prUrlKey(row.pr_url);
     if (key === undefined) continue;
     if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
+    const findings = riskStopFindings(row);
+    if (findings !== undefined) cursor.riskFindings.set(key, { headSha: String(row.head_sha), findings,
+      ...(typeof row.input_digest === "string" ? { inputDigest: row.input_digest } : {}) });
     if (isOutsideRunStop(row)) cursor.riskStops.set(key, (cursor.riskStops.get(key) ?? new Set()).add(String(row.head_sha)));
     const seq = cursor.seq++;
     if (row.step === PR_TERMINAL_STEP) {
@@ -42546,6 +42590,18 @@ export async function recordMergedRulings(closed: Iterable<ClosedPrFact>, judge:
     startHandedOffHeadJudgment({ prNumber, prUrl, headSha, taskId, authorLogin: author, reviewState: "success", checksState: "green" } as OpenPrView,
       OPENED_OUTSIDE_A_RUN, judge, deps.log, pool, true);
   }
+}
+
+/** W1-T19073 — the pull requests merged in the last 24 hours that the risk judge stopped and whose stop has no label yet. */
+export function mergedRiskStops(closed: Iterable<ClosedPrFact>, ledgerPath: string, clock: Clock = systemClock): MergedRiskStop[] {
+  const since = clock.now() - RISK_RECORD_WINDOW_MS;
+  const { riskFindings, riskChecked } = readPrTerminalLiveCursor(ledgerPath);
+  if (riskFindings.size === 0) return [];
+  return [...closed].flatMap(({ prNumber, prUrl, state, at }): MergedRiskStop[] => {
+    const key = prUrlKey(prUrl);
+    const stop = key === undefined || riskChecked.has(key) ? undefined : riskFindings.get(key);
+    return stop === undefined || state !== "merged" || !(Date.parse(at ?? "") >= since) ? [] : [{ prNumber, prUrl, key: key!, ...stop }];
+  });
 }
 
 const recordedRulingPool = handedOffHeadJudgmentPool({ limit: 1 });
