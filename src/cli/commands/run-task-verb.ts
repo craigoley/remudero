@@ -321,7 +321,7 @@ export interface RunTaskCommandHost {
   readonly captureWorktreeSnapshotViaGit: (worktreePath: string) => WorktreeSnapshot | undefined;
   readonly ghUpdateBranch: (owner: string, repo: string, prNumber: number, exec?: typeof execFileSync, via?: string, record?: BranchUpdateRecorder, expectedHeadSha?: string) => { ok: boolean; error?: string };
   readonly fixBranchClaimKey: (owner: string, repo: string, branch: string) => string;
-  readonly redBaseRefreshFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: GhApiFetcher) => RedBaseRefreshFacts;
+  readonly redBaseRefreshFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: (args: string[]) => unknown) => Promise<RedBaseRefreshFacts>;
   readonly fixRebaseMergeFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: GhApiFetcher) => FixRebaseMergeFacts;
   readonly reclaimAbandonedWorker: (info: { runId: string; taskId: string; elapsedMs: number }, deps?: {
     listCandidates?: typeof defaultListCandidates;
@@ -2669,7 +2669,9 @@ function taskRecordContextLine(
 export interface DispatchTaskRecord<T extends Task> {
   workerRecordPath: string | undefined;
   recordPath: string | undefined;
+  recordAbsent: boolean;
   opsContract: TaskRecordContract | undefined;
+  reconRecordContract: TaskRecordContract | undefined;
   recordContract: TaskRecordContract | undefined;
   /** `task` as the implement brief may see it: an inlined record's criteria carry no holdout. */
   promptTask: T;
@@ -2699,19 +2701,26 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   // A daemon launched with --plan may have a record at another worker-visible location.
   const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
   const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
-  const alternateRecordPath = !opsContract && selectedWorkerPlan !== workerPlanPath
-    ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, task.id))
+  const alternateWorkerRecordPath = !opsContract && selectedWorkerPlan !== workerPlanPath
+    ? taskRecordPath(selectedWorkerPlan, task.id)
     : undefined;
+  const alternateRecordPath = workerVisibleRecordPath(selectedWorkerPlan, alternateWorkerRecordPath);
   // An ops contract travels inline, so it never points at a record file.
   const candidate = opsContract
     ? undefined
     : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
   const recordPath = taskRecordInBase(worktreePath, candidate) === "present" ? candidate : undefined;
 
-  const recordContract = opsContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
+  const recordAbsent = workerRecordPath === undefined && alternateWorkerRecordPath === undefined;
+  const reconRecordContract = !opsContract && recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined;
+  // Recon keeps the public task summary. Implement gives an explicit notice when that summary has no design or proofs.
+  const hasPublicRecordContent = reconRecordContract !== undefined && (reconRecordContract.criteria.length > 0 ||
+    reconRecordContract.taskNarrative?.design !== undefined || reconRecordContract.taskFalsifier !== undefined);
+  const recordContract = opsContract ?? (recordAbsent && hasPublicRecordContent ? reconRecordContract : undefined);
   // The implement prompt also lists proof titles in its file-scope guidance.
-  const promptTask = recordContract ? { ...task, acceptance: recordContract.criteria } : task;
-  return { workerRecordPath, recordPath, opsContract, recordContract, promptTask };
+  const promptContract = opsContract ?? reconRecordContract;
+  const promptTask = promptContract ? { ...task, acceptance: promptContract.criteria } : task;
+  return { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask };
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -2721,7 +2730,7 @@ function nonEmptyLines(s: string): string[] {
     .filter((l) => l.length > 0);
 }
 
-function reconObservedToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, recon: WorkerResult, taskId: string, recordPath?: string, contract?: TaskRecordContract): string {
+function reconObservedToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, recon: WorkerResult, taskId: string, recordPath?: string, contract?: TaskRecordContract, recordAbsent?: boolean): string {
   const { renderReconClaimLines } = helperHost;
   const parsed = parseReconReport(workerTranscript(recon));
   const lines = nonEmptyLines(parsed?.observed ?? "");
@@ -2729,7 +2738,7 @@ function reconObservedToContext(helperHost: Pick<RunTaskHelperHost, "renderRecon
   // Each line becomes a cited CONTEXT claim (provenance from recon). The record line leads: it is
   // stable per task, while recon's output is per-run (cache-aware ordering, W1-T35). Gaps come
   // LAST so the prompt reads observations-then-caveats, and each carries the prefix above.
-  return [renderTaskRecordContext({ taskId, recordPath, contract }), ...renderReconClaimLines(taskId, lines, gaps)]
+  return [renderTaskRecordContext({ taskId, recordPath, contract, recordAbsent }), ...renderReconClaimLines(taskId, lines, gaps)]
     .filter((s) => s.length > 0)
     .join("\n");
 }
@@ -2740,6 +2749,7 @@ function reconDegradedContextNote(
   recordPath?: string,
   acceptance: ReadonlyArray<AcceptanceCriterion> = [],
   contract?: TaskRecordContract,
+  recordAbsent?: boolean,
 ): string {
   const lines = [
     `- RECON CONTEXT ABSENT: the recon worker errored twice in a row (${subtype}) and the ` +
@@ -2749,7 +2759,7 @@ function reconDegradedContextNote(
   ];
 
   // Use the same record renderer as healthy recon. The degraded pointer also carries the criteria.
-  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract });
+  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract, recordAbsent });
   if (recordLine) lines.push(recordLine);
   return lines.join("\n");
 }
@@ -2759,6 +2769,7 @@ function reconMaskedContextNote(
   recordPath?: string,
   acceptance: ReadonlyArray<AcceptanceCriterion> = [],
   contract?: TaskRecordContract,
+  recordAbsent?: boolean,
 ): string {
   const lines = [
     "- RECON CONTEXT MASKED: this run is arm B of a RECON-factor wipe-test pair (W1-T2512) — " +
@@ -2767,7 +2778,7 @@ function reconMaskedContextNote(
       "rely only on the CONTEXT/TASK below and your own read-only inspection. " +
       `${citation(`recon#${taskId}`)}`,
   ];
-  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract });
+  const recordLine = renderTaskRecordContext({ taskId, recordPath, criteria: acceptance, contract, recordAbsent });
   if (recordLine) lines.push(recordLine);
   return lines.join("\n");
 }
@@ -2837,7 +2848,7 @@ function writeReconArtifact(root: string, artifact: ReconArtifact): void {
   writeFileSync(p, JSON.stringify(artifact, null, 2));
 }
 
-function reconArtifactToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, artifact: ReconArtifact, taskId: string, recordPath?: string, contract?: TaskRecordContract): string {
+function reconArtifactToContext(helperHost: Pick<RunTaskHelperHost, "renderReconClaimLines">, artifact: ReconArtifact, taskId: string, recordPath?: string, contract?: TaskRecordContract, recordAbsent?: boolean): string {
   const { renderReconClaimLines } = helperHost;
   const lines = nonEmptyLines(artifact.observed);
   const gaps = nonEmptyLines(artifact.couldnt_verify);
@@ -2845,7 +2856,7 @@ function reconArtifactToContext(helperHost: Pick<RunTaskHelperHost, "renderRecon
     `- REUSED RECON ARTIFACT from a prior dispatch of this task (written ${artifact.written_at}): ` +
     "the claims below are EVIDENCE to VERIFY-AND-EXTEND, not settled fact — confirm each before " +
     `building on it, the same as you would recon's own OBSERVED output. ${citation(`recon#${taskId}`)}`;
-  return [header, renderTaskRecordContext({ taskId, recordPath, contract }), ...renderReconClaimLines(taskId, lines, gaps)]
+  return [header, renderTaskRecordContext({ taskId, recordPath, contract, recordAbsent }), ...renderReconClaimLines(taskId, lines, gaps)]
     .filter((s) => s.length > 0)
     .join("\n");
 }
@@ -6176,10 +6187,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const operatorNotesBlock = [renderOperatorNotes(operatorNotes), renderTaskInputAnswer(task, task.needs_input ? taskInputAnswerWithLedger(repoRoot, ledgerPath)(task.id) : undefined)]
       .filter((part) => part !== "").join("\n");
     log("operator_notes.injected", { count: operatorNotes.length });
-    const { workerRecordPath, recordPath, opsContract, recordContract, promptTask } =
+    const { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
-    const reconRecordContext = recordContract?.absentInWorktree
-      ? renderTaskRecordContext({ taskId, recordPath, contract: recordContract })
+    const reconRecordContext = reconRecordContract
+      ? renderTaskRecordContext({ taskId, recordPath, contract: reconRecordContract })
       : "";
     // W1-T11396: the bounded prerequisite-outcome block for DECLARED depends_on only, built ONCE
     // from the projection and plan snapshot this run already prepared (no per-dependency read) and
@@ -6398,12 +6409,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       });
     }
     const reconContext = reconMasked
-      ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], recordContract)
+      ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], recordContract, recordAbsent)
       : reusedReconArtifact
-        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, recordContract)
+        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, recordContract, recordAbsent)
         : reconDegradedSubtype
-          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], recordContract)
-          : reconObservedToContext(recon!, taskId, recordPath, recordContract);
+          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], recordContract, recordAbsent)
+          : reconObservedToContext(recon!, taskId, recordPath, recordContract, recordAbsent);
     const learningsSelectionText = [
       task.title,
       task.rationale ?? "",

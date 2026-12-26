@@ -89,7 +89,7 @@ import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FI
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
 import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
-import { type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
+import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { headProviderClaimsOf, noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
@@ -4078,6 +4078,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (!read.ok) throw new Error(`refresh history is incomplete: ${read.unread.join(", ")}`);
     return read.rows;
   };
+  /** W1-T15591: this PR's fix-hold rows, archives included, read off the daemon loop. A file that cannot be read is
+   *  named, and the rows that were read still count, so a hold found in them stands. */
+  const readFixHoldRows = async (pr: number): Promise<ReadonlyArray<Record<string, unknown>>> => {
+    if (deps.ledgerLines) return deps.ledgerLines();
+    const read = await ledgerRowsFor(dirname(deps.ledgerPath), { prNumbers: [pr], steps: [FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP] });
+    if (read.unread.length > 0) deps.say(`fix rung: fix-hold history is incomplete, unread: ${read.unread.join(", ")}`);
+    return read.rows;
+  };
   /** W1-T14595: refresh, with no worker, when the failing suites pass with main merged into the head. Main's fix may
    *  sit in a file the CI log never names, which {@link decideRedBaseRefresh}'s path match cannot see. */
   const refreshWhenMainAlreadyFixes = async (facts: RedBaseRefreshFacts, headSha: string): Promise<FixRungOutcome | undefined> => {
@@ -4263,6 +4271,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           removed_debt: selfServe.removedDebt, removed_record_only: selfServe.removedRecordOnly, recorded_steps: selfServe.recordedSteps });
       } else if (selfServe.kind === "refused") {
         throw new host.FixRoundPushError("run-error", selfServe.refusal, selfServe.refusal.text);
+      }
+      const hold = prNumber === undefined ? undefined : fixHoldFromLedger(await readFixHoldRows(prNumber), prNumber);
+      if (hold) {
+        const reason = "per-pr-fix-hold";
+        const detail = `fix hold on #${prNumber} by ${describeHoldSetter(hold)}: ${hold.reason}`;
+        roundCommentContext = undefined;
+        roundPushFailure = { landed: false, outcome: "refused", reason };
+        deps.log("fix.commit_refused", { site, head_sha: headSha, pr_number: prNumber,
+          reason, held_by: hold.by, hold_reason: hold.reason });
+        deps.log("fix.stood_down", { site: `${site}.at_push`, head_sha: headSha, pr_number: prNumber, reason, detail });
+        deps.say(`fix rung: standing down before push — ${detail}`);
+        return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: detail };
       }
       const pushed = await prePushStandDown.run(
         async (sha) => (await standDownIfClosed(`${site}.at_push`, sha ?? headSha))?.reason, push);
@@ -6926,9 +6946,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           : { kind: "scope-needed" as const, paths: outcome.paths, testPaths: [] };
       }
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
-      const attribution = await attributeRed(outcome);
-      const paths = outcome?.kind === "NEEDS_SCOPE"
-        ? outcome.paths.filter(path => !admitFixTests || !path.startsWith("test/") || refusedTests().includes(path)) : [];
+      // W1-T15884: a path the scope amendment merged for this round already admits is the amended contract's, whether or not
+      // the catalog was readable; only a path it does not admit is a new refusal. A request naming only merged paths keeps
+      // its own route (merged-scope-admitted), so the split applies only to a mixed one.
+      const mergedAdmitted = outcome?.kind === "NEEDS_SCOPE" && verifiedScopePaths.length > 0
+        ? outcome.paths.filter(path => verifiedScopePaths.includes(path) &&
+          changedPathsOutsideDeclaredFiles([path], roundDeclaredFiles()).length === 0 && (roundDeclaredFiles()?.length ?? 0) > 0) : [];
+      const roundOutcome: typeof outcome = outcome?.kind === "NEEDS_SCOPE" && mergedAdmitted.length > 0 &&
+          mergedAdmitted.length < outcome.paths.length
+        ? { kind: "NEEDS_SCOPE", paths: outcome.paths.filter(path => !mergedAdmitted.includes(path)) } : outcome;
+      if (roundOutcome !== outcome) deps.log("fix.scope_amendment", { outcome: "merged-amendment-applied", paths: mergedAdmitted,
+        held_paths: roundOutcome?.kind === "NEEDS_SCOPE" ? roundOutcome.paths : [], head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
+      const attribution = await attributeRed(roundOutcome);
+      const paths = roundOutcome?.kind === "NEEDS_SCOPE"
+        ? roundOutcome.paths.filter(path => !admitFixTests || !path.startsWith("test/") || refusedTests().includes(path)) : [];
       const declaredAtMain = !unfiledScope && paths.length > 0
         ? await scopeDeclaredAtCatalogMain(opts.taskId, paths) : undefined;
       const declaredFiles = roundDeclaredFiles();
@@ -6936,9 +6967,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? changedPathsOutsideDeclaredFiles(paths, declaredFiles) : paths;
       const hasInScopeEdits = attribution?.kind === "diff-cannot-reach" &&
         (await readWorkerPaths())?.some((path) => fixDeclaredPaths.includes(path)) === true;
-      const action = decideFixOutcomeAction(outcome, {
+      const action = decideFixOutcomeAction(roundOutcome, {
         admitTests: admitFixTests, refusedTests: refusedTests(), attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
-        hasWorktreeEdits: outcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
+        hasWorktreeEdits: roundOutcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
       });
       if (action.kind === "tests-admitted") {
         const correctedPaths = scopeCorrection?.paths;

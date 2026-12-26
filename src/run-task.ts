@@ -427,6 +427,7 @@ import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gar
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { liveRepeatPorts } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
@@ -1730,6 +1731,7 @@ import {
   readWipeTestPairRowsAsync,
   WIPE_TEST_PAIR_STEP,
   classifyWipeTestAttemptRefs,
+  planMeasuredWipeTestAttemptDisposition,
   type WipeTestMergedState,
   type WipeTestPairSubject,
 } from "./lib/wipe-test.js";
@@ -3195,7 +3197,7 @@ import { readGithubWebhookSecret, resolveGithubWebhookSecretFilePath } from "./l
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { armCliTokenRenewal } from "./lib/cli-token-renewal.js";
 import { withManagedGardenTokenRefresh } from "./lib/managed-garden-token.js";
-import { branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readPatchIdEquivalenceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry, type PatchIdMiss } from "./lib/branch-reaper.js";
+import { disposeMeasuredWipeTestAttemptsSteps, branchCitationPattern, branchNamesFingerprint, containingPullState, decideAutomaticBranchReap, DECLARED_BRANCH_GUARDS, declaredGuardsBlockSpan, DECLARED_BRANCH_GUARDS_FILE, isDeclaredBranchGuard, movedNoPrRunBranches, nextMergedHeadCache, nextNoPrHeadCache, parseBranchCitationHits, planReverseBranchDrift, planStaleHoldArchive, readContainingPullStatesSteps, readDispatchClaimTaskIdsSteps, readPullHeadContainmentSteps, removeLeftoverPullSetsSteps, remoteBranchHeadsSteps, archiveStaleHoldsSteps, staleHoldRestoreCommand, STALE_HOLD_ARCHIVE_CAP, pruneDeletableBranchesSteps, readNamedInSourceSteps, readPatchIdEquivalenceSteps, readRemoteBranchTipsSteps, readTipInMainMembershipSteps, tipInMainFor, type AutomaticBranchReapState, type BranchReapExec, withholdActiveBranches, type BranchManifestEntry, type PatchIdMiss } from "./lib/branch-reaper.js";
 // The repo-location cluster (W1-T2260) MOVED to ./lib/repo-location.ts, together with the
 // initialiser (`resolveRepoRoot`) its own declaration (`repoRoot`) depends on — a move, never
 // an interface change. `resolveRepoRoot` is re-exported below so every existing import path
@@ -7927,23 +7929,23 @@ export function ghUpdateBranch(
  * W1-T2671's REST read. GitHub documents compare as `git log BASE..HEAD` plus the files changed between those commits. Reversing the ordinary PR comparison
  * (`headSha...baseRef`) therefore yields the base-only side of a divergent history in one response: `ahead_by` is the branch's behind count and `files[]`
  * is what changed on base. The API caps that file list at 300; omission can only cause this optimization to abstain and spend the ordinary strike, never a
- * false merge.
+ * false merge. The sweep asks this on the daemon's loop, so the reads never wait in a synchronous child.
  */
-export function redBaseRefreshFactsFromRest(
+export async function redBaseRefreshFactsFromRest(
   owner: string,
   repo: string,
   prNumber: number,
-  fetch: GhApiFetcher = ghJson,
-): RedBaseRefreshFacts {
+  fetch: (args: string[]) => unknown = ghJsonAsync,
+): Promise<RedBaseRefreshFacts> {
   try {
-    const pr = fetch(["api", `repos/${owner}/${repo}/pulls/${prNumber}`]) as {
+    const pr = await fetch(["api", `repos/${owner}/${repo}/pulls/${prNumber}`]) as {
       base?: { ref?: string };
       head?: { sha?: string };
     };
     const base = pr?.base?.ref;
     const head = pr?.head?.sha;
     if (!base || !head) return {};
-    const compare = fetch(["api", `repos/${owner}/${repo}/compare/${head}...${base}`]) as {
+    const compare = await fetch(["api", `repos/${owner}/${repo}/compare/${head}...${base}`]) as {
       ahead_by?: unknown;
       files?: unknown;
     };
@@ -7957,7 +7959,7 @@ export function redBaseRefreshFactsFromRest(
     // a base change) — a refresh merges base lines and can never cover a line the PR itself added.
     const prAddedLines =
       behindBy !== undefined && behindBy > 0 && files !== undefined && files.length > 0
-        ? prAddedLinesFromRest(owner, repo, prNumber, fetch)
+        ? await prAddedLinesFromRest(owner, repo, prNumber, fetch)
         : undefined;
     return {
       behindBy,
@@ -7970,15 +7972,15 @@ export function redBaseRefreshFactsFromRest(
 }
 
 /** W1-T7445: `GET pulls/{n}/files`, every page, folded into head-side added line numbers per path. */
-function prAddedLinesFromRest(
+async function prAddedLinesFromRest(
   owner: string,
   repo: string,
   prNumber: number,
-  fetch: GhApiFetcher,
-): Record<string, number[]> | undefined {
+  fetch: (args: string[]) => unknown,
+): Promise<Record<string, number[]> | undefined> {
   try {
     return prAddedLinesFromPullFiles(
-      fetch(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=100`]),
+      await fetch(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=100`]),
     );
   } catch {
     // Deliberate: a failed PR-files read is UNKNOWN added-line evidence, and undefined is that
@@ -13990,14 +13992,11 @@ export type ReapBranchesOpts = {
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
-/**
- * `sweep.armStaleBranchArchive` from the reaped checkout's own `plan/policy.yaml`: the committed row that decides whether that repository's stale held
- * branches are archived. An unreadable policy is NOT read as unarmed silently: it returns `{ unreadable }` with the reason, which the caller prints and
- * treats as shadow (fail closed).
- */
-function readArmStaleBranchArchive(checkoutRoot: string): boolean | { unreadable: string } {
+/** Read the archive lane's arm from the target checkout. An unreadable policy stays in shadow and reports why. */
+function readBranchReapArm(checkoutRoot: string,
+  field: "armStaleBranchArchive" | "armWipeTestAttemptDisposition"): boolean | { unreadable: string } {
   try {
-    return loadPolicy(join(checkoutRoot, "plan", "policy.yaml")).values.sweep.armStaleBranchArchive;
+    return loadPolicy(join(checkoutRoot, "plan", "policy.yaml")).values.sweep[field];
   } catch (err) {
     return { unreadable: String((err as Error)?.message ?? err) };
   }
@@ -14043,7 +14042,7 @@ function* reapBranchesSteps(
   // rung's prune pass passes it) AND `sweep.armStaleBranchArchive` is on. Not asked, nothing is read.
   let archiveStale = false;
   if (rest.includes("--archive-stale")) {
-    const armed = opts.armStaleBranchArchive ?? readArmStaleBranchArchive(checkoutRoot);
+    const armed = opts.armStaleBranchArchive ?? readBranchReapArm(checkoutRoot, "armStaleBranchArchive");
     if (typeof armed === "object") {
       printError(`rmd reap-branches: --archive-stale: plan/policy.yaml could not be read — staying in shadow mode (${armed.unreadable})`);
     }
@@ -14389,7 +14388,12 @@ function* reapBranchesSteps(
   const claims = yield* readDispatchClaimTaskIdsSteps(exec);
   const claimedTaskIds = "ids" in claims ? claims.ids : undefined;
   const hygieneNowMs = (opts.clock ?? systemClock).now();
-  const staleHolds = planStaleHoldArchive({ facts, reasons: plan.reasons, tips: remoteTips, liveShaByName: liveHeads,
+  const attemptNames = new Set(classifyWipeTestAttemptRefs({ branches: facts, pairRows: [] }).map((a) => a.name));
+  const dispositionArm = opts.ledgerPath && rest.includes("--archive-stale") && attemptNames.size > 0
+    ? readBranchReapArm(checkoutRoot, "armWipeTestAttemptDisposition") : false;
+  if (typeof dispositionArm === "object") printError(`rmd reap-branches: wipe-test disposition staying in shadow: ${dispositionArm.unreadable}`);
+  const disposeAttempts = dispositionArm === true;
+  const staleHolds = planStaleHoldArchive({ facts: disposeAttempts ? facts.filter((f) => !attemptNames.has(f.name)) : facts, reasons: plan.reasons, tips: remoteTips, liveShaByName: liveHeads,
     nowMs: hygieneNowMs, claimedTaskIds, runTaskByBranch,
     ...(creditReadSucceeded ? { creditedTaskIds } : {}) });
   const staleCount = (reason: string) => staleHolds.filter((c) => c.reason === reason).length;
@@ -14407,8 +14411,9 @@ function* reapBranchesSteps(
       orphan_unshipped_stale: staleCount("orphan_unshipped_stale"),
       candidates: staleHolds.map((c) => ({ name: c.name, sha: c.sha, reason: c.reason, age_days: Math.floor(c.ageMs / 86_400_000) })),
     });
-    // W1-T15571: classify wipe-test attempt branches against the pair rows that name their run id. Shadow only —
-    // one ledger row, nothing pushed, closed or deleted. An attempt no pair row names is unmeasured and kept.
+  }
+  if (opts.ledgerPath) {
+    // W1-T15571: the shadow is written even when the independent stale-hold archive lane is armed.
     // The read is injected: the async driver awaits it, so the daemon loop never scans the ledger inline.
     let pairRows: Array<Record<string, unknown>> = [];
     let pairReadError: string | undefined;
@@ -14436,6 +14441,19 @@ function* reapBranchesSteps(
       open_pr: attempts.filter((a) => a.openPr).length,
       names: attempts.map((a) => ({ name: a.name, measured: a.measured, reason: a.reason, open_pr: a.openPr })),
     });
+    if (disposeAttempts) {
+      const candidates = planMeasuredWipeTestAttemptDisposition({
+        branches: facts.filter((f) => !f.namedInSource && !receiptBranches.has(f.name)), pairRows, shaByName: liveHeads,
+      });
+      const outcome = yield* disposeMeasuredWipeTestAttemptsSteps(candidates, owner, repo, exec);
+      appendLedger(opts.ledgerPath, {
+        run_id: opts.runId ?? `REAP-${hygieneNowMs}`, task_id: "REAP", step: "wipe_test.attempt_disposition",
+        mode: "act", repo: `${owner}/${repo}`, ...outcome,
+        restore: outcome.archived.map((a) => staleHoldRestoreCommand(a.name, a.sha)),
+      });
+      for (const a of outcome.archived) print(`  restore: ${staleHoldRestoreCommand(a.name, a.sha)}`);
+      for (const f of outcome.failed) printError(`rmd reap-branches: wipe-test disposition refused for ${f.name}: ${f.error}`);
+    }
   }
 
   /*
@@ -14496,6 +14514,7 @@ function* reapBranchesSteps(
   };
 
   const blockedByOpenContainment = (name: string): string | undefined => {
+    if (disposeAttempts && attemptNames.has(name)) return "wipe-test attempts require the measured disposition lane";
     if (unverifiedTips.has(name)) return "its live tip differs from the local tracking ref";
     const pulls = pullsByBranch.get(name);
     if (!pulls) return undefined;
@@ -23720,7 +23739,7 @@ async function retroCommand(
         }
         const resumed = expected.mode === "resumed" && expected.reason === "same-provider";
         const freshWriter = worker.provider === "codex" && expected.mode === "fresh-handoff" &&
-          expected.reason === "provider-fresh-only";
+          expected.reason === "codex-writer-fresh-only";
         if (!worker.sessionId || !repaired.sessionId ||
             worker.sessionId.trim() === "" || repaired.sessionId.trim() === "" ||
             (resumed ? repaired.sessionId !== worker.sessionId : !freshWriter || repaired.sessionId === worker.sessionId)) {
@@ -36992,6 +37011,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   // ratified even if the registry entry itself drifted (the P19 incident).
   const ledgerLinesForRatify = readLedgerLines(ledgerPath);
 
+  const { isRatified } = ledgerProposalVerdicts(ledgerLinesForRatify);
   const classifications = proposals.map((p) =>
     classifyProposal(p, drafts[p.id], {
       retirement: lifecycleContext,
@@ -37000,7 +37020,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
       depsUnobservable,
       grepAnchorTrue: (a: EvidenceAnchor) => gitGrepAnchorTrue(repoRoot, "origin/main", a),
       openProposalIds,
-      isRatified: (id) => isRatifiedInLedger(ledgerLinesForRatify, id),
+      isRatified,
       isDeclined: declinedWithReceipts(ledgerLinesForRatify, join(config.root, "state")),
       isReleasedHumanTask: releasedHumanTaskPredicate(askPlan, ledgerLinesForRatify),
     }),
@@ -37117,7 +37137,7 @@ function loadProposalsForRatify(
     grepAnchorTrue: (a: EvidenceAnchor) => gitGrepAnchorTrue(repoRoot, "origin/main", a),
     retirement: inboxRetirementContext(join(config.root, "state"), { instance: process.env.RMD_INSTANCE_NAME ?? "core", repository: `${owner}/${repo}`, root: config.root }),
     openProposalIds: new Set(proposals.map((p) => p.id)),
-    isRatified: (id) => isRatifiedInLedger(ledgerLines, id),
+    isRatified: ledgerProposalVerdicts(ledgerLines).isRatified,
     isDeclined: declinedWithReceipts(ledgerLines, join(config.root, "state")),
     isReleasedHumanTask: releasedHumanTaskPredicate(plan, ledgerLines),
   };
@@ -37652,7 +37672,7 @@ export function productionMechanicalPort(opts: {
           const origin = task.origin ?? "";
           if (origin.startsWith("scout:")) {
             if (scoutRows === undefined) {
-              const read = reader(opts.stateDir, { sinceTs: new Date(nowMs - SCOUT_WINDOW_MS).toISOString(), step: scoutSteps, refuseIncomplete: true });
+              const read = readScoutLedgerRows(reader, opts.stateDir, new Date(nowMs - SCOUT_WINDOW_MS).toISOString(), scoutSteps);
               if (!read.ok) throw new Error(`incomplete ledger union: ${read.unread.join(", ")}`);
               scoutRows = withoutScoutWaits(read.rows);
             }

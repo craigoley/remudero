@@ -72,9 +72,10 @@ import {
   type HumanGateSource,
   type OperatorItemProjection,
 } from "./human-gate.js";
+import { createLedgerDayRowsReader, LEDGER_DAY_ROWS_HOLDER } from "./ledger-day-rows.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readTaskActivity } from "./ledger-projector.js";
-import { createLedgerRotationMemo, ledgerRotationDigests, readLedgerUnionRecordsSync, rotationStampIso, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
+import { createLedgerRotationMemo, ledgerRotationDigests, readLedgerUnionRecordsSync, realLedgerFs, rotationStampIso, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
 import {
   capDecisions,
   escalationClasses,
@@ -95,7 +96,7 @@ import { ratificationsPath, type Ratifications } from "./ratification.js";
 import { parse as parseYaml } from "yaml";
 import type { ReadModelDb, ReadModelLease } from "./read-model-db.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { buildBatchedGithub, buildLedgerIndex, ledgerGenerationOf, projectPlan, readLedgerLines, resolveEscalation, type BatchedPr, type BoardDeps, type GitHub, type LedgerIndex, type StatusProjection } from "./status.js";
+import { buildBatchedGithub, buildLedgerIndex, ledgerGenerationOf, noteLedgerGeneration, projectPlan, readLedgerLines, resolveEscalation, type BatchedPr, type BoardDeps, type GitHub, type LedgerIndex, type StatusProjection } from "./status.js";
 import { loadTargetPlanQuarantiningDuplicates } from "./drain.js";
 import { deriveOperatorItems } from "./status-board.js";
 import { deriveDayCostUsd, windowCostRows } from "./sweep.js";
@@ -1257,6 +1258,18 @@ export function createNowView(opts: NowViewOptions): {
   const isOperatorRow = (row: Record<string, unknown>): boolean => typeof row.step === "string" && operatorSteps.test(row.step);
   const gateLinePattern = /rung\.unratified|daemon\.boot|daemon\.freshness_not_stale|review\.post_refused|review\.stale_reviewer_|cost\.anomaly|daemon\.image_drift|github_app\.token_refresh/;
   const reduceGateRows = (rows: Array<Record<string, unknown>>) => keepNewestTokenRefreshRows(rows.filter((row) => isPinReviewerRow(row) || isOperatorRow(row)));
+  /** W1-T16514: the rotation bytes a build's day-spend and gate reads share, so a cold build reads each archive once;
+   *  released when its decisions stage ends. A rotation is immutable once named; the live file and digests pass through. */
+  const rotationBytes = new Map<string, Buffer>();
+  const rotationFs: typeof realLedgerFs = { ...realLedgerFs, readFileSync: (path) => {
+    if (rotationStampIso(basename(path)) === undefined || path.endsWith(".json")) return realLedgerFs.readFileSync(path);
+    const bytes = rotationBytes.get(path) ?? realLedgerFs.readFileSync(path);
+    rotationBytes.set(path, bytes);
+    return bytes;
+  } };
+  /** W1-T16514: today's cost rows from every rotation of the day, as GET /v1/status and the cost governor read them (the
+   *  board's rows are only what the projector has ingested). It takes their holder, so it shares their rotation digests. */
+  const dayRows = createLedgerDayRowsReader(LEDGER_DAY_ROWS_HOLDER, rotationFs);
   const gateMemos = new Map<string, ReturnType<typeof createLedgerRotationMemo>>();
   const gateRows = new Map<string, Array<Record<string, unknown>>>();
   /** The gate rows of one decisions build: complete, or the last complete read's rows with `complete: false`. */
@@ -1264,13 +1277,13 @@ export function createNowView(opts: NowViewOptions): {
     const memo = gateMemos.get(instance.name) ?? createLedgerRotationMemo(reduceGateRows, { holder: "now.gate" });
     gateMemos.set(instance.name, memo);
     const pass = memo.pass({ parseMissing: true });
-    const digests = ledgerRotationDigests(instance.ledgerDir, reduceGateRows, { holder: "now.gate", reducerVersion: gateReducerVersion });
+    const digests = ledgerRotationDigests(instance.ledgerDir, reduceGateRows, { holder: "now.gate", reducerVersion: gateReducerVersion }, rotationFs);
     const read = readLedgerUnionRecordsSync(instance.ledgerDir, { refuseIncomplete: true, pattern: gateLinePattern,
       rotationRecords: (entry, parse) => pass.rotationRecords(entry, () => {
         const archived = digests.rotationRecords(entry, parse);
         const tornLines = archived.tornLines.filter((line) => gateLinePattern.test(line));
         return { ...archived, torn: tornLines.length, tornLines };
-      }) });
+      }) }, rotationFs);
     pass.complete();
     // W1-T14341: a row only when the digests did something; a build the memo answered would log itself into the ledger it reads.
     const counts = digests.counts();
@@ -1492,6 +1505,8 @@ export function createNowView(opts: NowViewOptions): {
      */
     boardNewestTs?: string | null;
     snapshot?: BoardSnapshot;
+    /** W1-T16514: the day's cost rows the snapshot's `spendTodayUsd` added. */
+    spend?: Array<[string, number]>;
     /** W1-T14398: each task's newest changed row time of any step, from the store's `task_activity` projection. */
     activity?: ReadonlyMap<string, string>;
     decisions?: NowDecisionsData;
@@ -1590,6 +1605,13 @@ export function createNowView(opts: NowViewOptions): {
       b.snapshot = computeBoardSnapshot({ ...depsOf(instance, b), ledgerIndex: b.index! },
         { catalog: b.catalog ?? null, reuseProjection: (task) => projections.get(task.id), lap: decisionsLap(instance.name, "snapshot"),
           ...(projectionKey !== undefined ? { projectCatalog: (deps, catalog) => h.opsMemo(deps, catalog, projectionKey, github) } : {}) });
+      // W1-T16514: the day's spend is summed over every rotation of today, not over the board's rows. An unchanged ledger
+      // returns the same frozen array, so registering it keeps the day-cost scan once per ledger state (W1-T6253).
+      const spendAt = clock.now();
+      const today = dayRows(instance.ledgerDir, spendAt).rows;
+      noteLedgerGeneration(today, 0);
+      b.spend = dayCostRows(today, spendAt);
+      b.snapshot.spend.spendTodayUsd = b.spend.reduce((total, [, cost]) => total + cost, 0);
       // The fact store keeps only the steps a reader decides on; a task's newest row of any step is legacy's sort time.
       // The projection skips a sweep repeat as `changedActivityByTask` does, so the assemble stage dates the shown tasks by it too.
       const activity = b.activity = readTaskActivity(b.db);
@@ -1606,12 +1628,15 @@ export function createNowView(opts: NowViewOptions): {
       h.probe = probeHost(instance, instance.name === core);
       h.healthAt = b.now;
     }],
-    ["decisions", (instance, b) => void (b.decisions = decisionsOf(instance, b.db, b.snapshot!, b.rows!, b.index!, b.now, b.h!.gateway.github, b.plan, b.keys, b.state.generation, b.catalog))],
+    ["decisions", (instance, b) => {
+      b.decisions = decisionsOf(instance, b.db, b.snapshot!, b.rows!, b.index!, b.now, b.h!.gateway.github, b.plan, b.keys, b.state.generation, b.catalog);
+      rotationBytes.clear();
+    }],
     ["assemble", (instance, b) => {
       const { h, snapshot, rows, now, state } = b as Required<NowBuild>;
       const data = assembleNowView({ instance: instance.name, snapshot, rows, plan: b.plan!, recent: recentActivityEntries(h.recent, 20), health: h.probe!.health, decisions: b.decisions!, nowMs: now, ...(b.activity!.size > 0 ? { activity: b.activity! } : {}) });
       Object.assign(h, { generation: state.generation, planKey: b.keys.plan, at: now, decisionsKey: b.keys.decisions });
-      shown.set(data, { catalog: b.catalog, plan: b.plan!, planKey: b.keys.plan, gateway: b.gateway!, probe: h.probe!, builtMs: now, members: nowCountMembers(snapshot.tasks), spend: dayCostRows(rows, now),
+      shown.set(data, { catalog: b.catalog, plan: b.plan!, planKey: b.keys.plan, gateway: b.gateway!, probe: h.probe!, builtMs: now, members: nowCountMembers(snapshot.tasks), spend: b.spend!,
         sortedBy: new Map(snapshot.tasks.map((t) => [t.taskId, t.lastActivityAt])), disposedAt: new Map(snapshot.prQueue.rows.map((r) => [r.prNumber, r.observedAt])), credit: h.board.creditRead() });
       const sources: ViewSource[] = [
         // A row the projector ingested after the board stage is not in this body: its asOf must not claim it, or the
@@ -1681,6 +1706,7 @@ export function createNowView(opts: NowViewOptions): {
       } catch (error) {
         const stage = builds.get(instance.name)?.stage;
         builds.delete(instance.name);
+        rotationBytes.clear();
         const message = (error as Error).message;
         const at = seen ?? { planKey: failureKey(instance), mounted: existsSync(instance.ledgerDir) };
         const kind = !at.mounted ? "unmounted" : stage === 0 ? "plan-unreadable" : "build-failed";

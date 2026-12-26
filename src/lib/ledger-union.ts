@@ -1248,18 +1248,23 @@ export async function readLedgerUnionRecords(
     const archives: string[] = [], live: string[] = [], directories: Array<[string, unknown]> = [];
     const rows = await collectLedgerUnion(stateDir, { ...opts, rotationLines, onUnreadArchive: (path) => archives.push(path),
       onUnreadLive: (path) => live.push(path), onUnreadDirectory: (path, error) => directories.push([path, error]) });
-    // Compaction merges old archives into one and moves the originals away, so a file listed before it is gone when a
-    // long read reaches it, and its rows are in a file this pass did not list. Each pass lists the files anew, and
-    // compaction only ever lowers their number, so the passes end. A file still listed is reported as before.
-    if (archives.length > 0) {
-      const listed = new Set(listedLedgerFiles(stateDir, realLedgerUnionStreamIO).rotations.map((entry) => entry.path));
-      if (archives.some((path) => !listed.has(path))) continue;
-    }
+    if (archives.length > 0 && mergedAwaySinceListed(stateDir, archives)) continue;
     for (const path of archives) opts.onUnreadArchive?.(path);
     for (const path of live) opts.onUnreadLive?.(path);
     for (const [path, error] of directories) opts.onUnreadDirectory?.(path, error);
     return rows;
   }
+}
+
+/**
+ * Whether a read must start over: an archive it could not read is no longer listed. Compaction merges old archives into
+ * one and moves the originals away, so a file listed before it is gone when a long read reaches it, and its rows are in
+ * a file that pass did not list. Each pass lists the files anew, and compaction only ever lowers their number, so the
+ * passes end. A file still listed is reported as unread.
+ */
+function mergedAwaySinceListed(stateDir: string, unreadArchives: readonly string[]): boolean {
+  const listed = new Set(listedLedgerFiles(stateDir, realLedgerUnionStreamIO).rotations.map((entry) => entry.path));
+  return unreadArchives.some((path) => !listed.has(path));
 }
 
 const UNREPEATABLE_READ_OPTIONS = ["corpusSnapshot", "onAcceptedRecord", "onSourceRead", "onLiveRead", "onMalformedRow", "onOversizedRow",
@@ -2363,6 +2368,22 @@ function firstKey(row: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/** The rows of `added` that a whole read would keep after `kept`, its deduplicated rows before them. */
+function newRowsAfter(kept: ReadonlyArray<Record<string, unknown>>, added: ReadonlyArray<Record<string, unknown>>): Array<Record<string, unknown>> {
+  if (added.some((row) => LEDGER_LINE_FINGERPRINT in row)) {
+    const fingerprintOf = (row: Record<string, unknown>): unknown => row[LEDGER_LINE_FINGERPRINT];
+    const asked = new Set(added.map(fingerprintOf));
+    const held = new Set(kept.map(fingerprintOf).filter((fingerprint) => asked.has(fingerprint)));
+    return added.filter((row) => !held.has(fingerprintOf(row)) && held.add(fingerprintOf(row)));
+  }
+  // A replay has its original's `ts`, so no other kept row is written out to be compared.
+  const tsOf = ({ ts }: Record<string, unknown>): string | undefined => typeof ts === "string" ? ts : undefined;
+  const times = new Set(added.map(tsOf));
+  const seen = createLedgerLineSeen();
+  for (const row of kept) if (times.has(tsOf(row))) seen.add(row);
+  return added.filter((row) => seen.add(row));
+}
+
 function createLedgerLineSeen(): { has: (line: string) => boolean; add: (sighting: LedgerSighting) => boolean } {
   const byTs = new Map<string, LedgerSighting[]>();
   const untimed = new Set<string>();
@@ -2883,6 +2904,16 @@ function incrementalReadSize(read: LedgerRotationRecords, texts: KeptTexts, pack
 /** What a Set takes for one string beside the string itself. */
 const PACKED_KEY_BYTES = 24;
 
+/** What a whole read would answer after `prior` when the live file only gained `added`: the live file is read last, so its new
+ *  rows go at the end. A long history is then not filtered and compared again for each row the ledger gains. */
+function answerGrownBy(prior: LedgerUnionRecordRead, added: LedgerRotationRecords, wanted: (row: Record<string, unknown>) => boolean): LedgerUnionRecordRead {
+  const rows = [...prior.rows, ...newRowsAfter(prior.rows, added.rows.filter(wanted))];
+  const result = { ...prior, rows: bookedRecordRead(rows, { entries: rows.length, bytes: 0 }), torn: prior.torn + added.torn };
+  Object.defineProperty(result, "tornLines", { value: [...(prior.tornLines ?? []), ...added.tornLines], enumerable: false });
+  Object.freeze(result.rows);
+  return result;
+}
+
 /** Shared by incremental reads, rotation preloads, and their snapshots. */
 export function incrementalLedgerDigestVersion(version: string, steps: readonly string[], rawPattern?: RegExp): string {
   const pattern = rawPattern === undefined ? "" : `:${rawPattern.source}/${rawPattern.flags}`;
@@ -3116,7 +3147,7 @@ export function createIncrementalLedgerUnion(
       pass.parsedLines += torn;
       return { rows, torn, tornLines };
     };
-    let liveDelta: { rescanned: boolean; added: number; fragment: number } | undefined;
+    let liveDelta: { rescanned: boolean; added: LedgerRotationRecords; fragment: number } | undefined;
     /** Reads what the live file gained; its rows are opened only when the answer is put together. */
     const liveRecords = (path: string): (() => LedgerRotationRecords) => {
       const stat = statSync(path);
@@ -3158,7 +3189,7 @@ export function createIncrementalLedgerUnion(
         size: partSize(whole, base?.size) };
       // A final line with no newline yet is read, exactly as a whole-file read reads it, but never committed.
       const fragment = askedOf(scan(body.subarray(complete.length)));
-      liveDelta = { rescanned: base === undefined, added: added.rows.length + added.torn, fragment: fragment.rows.length + fragment.torn };
+      liveDelta = { rescanned: base === undefined, added, fragment: fragment.rows.length + fragment.torn };
       const committedRows = () => pieces.length === 0 ? read : { ...read, rows: pieces.flatMap((piece) => given(piece).rows) };
       if (fragment.rows.length === 0 && fragment.torn === 0) return committedRows;
       extraSizes.push(partSize(fragment, undefined, true));
@@ -3178,10 +3209,16 @@ export function createIncrementalLedgerUnion(
       } catch (thrown) {
         liveAhead = { error: thrown };
       }
-      if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.added === 0 && liveDelta.fragment === 0) {
-        state.last = { ...prior, signature };
-        measureSizes();
-        return finish(prior.result);
+      if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.fragment === 0) {
+        const { added } = liveDelta;
+        const unchanged = added.rows.length + added.torn === 0;
+        if (unchanged || opts.packBy === undefined) {
+          const result = unchanged ? prior.result : answerGrownBy(prior.result, added, (row) => recordMatchesFilters(row, { step }, undefined));
+          state.last = { ...prior, signature, result };
+          measureSizes();
+          if (!unchanged) states.set(stateKey, state);
+          return finish(result);
+        }
       }
     }
     let liveInResult = false;
@@ -3318,13 +3355,27 @@ function keyedUnionOptions(query: LedgerKeyQuery): Pick<OpenLedgerUnionOptions, 
  * since window, plus the live file. A task lookup needs ~14 rows of ~9 million; it no longer decompresses
  * every archive to find them, and it never retains a row the query does not keep. Rows, order and replay
  * dedupe are the union's own: a skipped archive holds no matching row, so it can hold no duplicate of one.
+ * An archive merged away during the read starts it over ({@link mergedAwaySinceListed}); the counts are the last pass's.
  */
 export async function ledgerRowsFor(
   stateDir: string,
   query: LedgerKeyQuery,
   opts: LedgerRowsForOptions = {},
 ): Promise<LedgerRowsForResult> {
+  for (;;) {
+    const { answer, unreadArchives } = await ledgerRowsForPass(stateDir, query, opts);
+    if (unreadArchives.length === 0 || !mergedAwaySinceListed(stateDir, unreadArchives)) return answer;
+  }
+}
+
+/** One pass of {@link ledgerRowsFor} over the files listed when it starts. */
+async function ledgerRowsForPass(
+  stateDir: string,
+  query: LedgerKeyQuery,
+  opts: LedgerRowsForOptions,
+): Promise<{ answer: LedgerRowsForResult; unreadArchives: string[] }> {
   const unread: string[] = [];
+  const unreadArchives: string[] = [];
   const corpus = listedLedgerFiles(stateDir, realLedgerUnionStreamIO, (path) => { unread.push(path); });
   const { rotations } = corpus;
   if (unread.length === 0) pruneLedgerKeyManifests(stateDir, new Set(rotations.map((entry) => basename(entry.path))));
@@ -3349,13 +3400,13 @@ export async function ledgerRowsFor(
     corpusSnapshot: corpus,
     selectRotation: (entry) => open.has(entry.path),
     onSourceRead: (source) => { if (source.form !== "live") archivesOpened.push(source.path); },
-    onUnreadArchive: (path) => { unread.push(path); },
+    onUnreadArchive: (path) => { unread.push(path); unreadArchives.push(path); },
     onUnreadLive: (path) => { unread.push(path); },
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.rotationLines ? { rotationLines: opts.rotationLines } : {}),
   })) rows.push(row);
   const ok = !(opts.refuseIncomplete && unread.length > 0);
-  return { rows: ok ? rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread, ok };
+  return { answer: { rows: ok ? rows : [], archivesOpened, archivesSkipped: skipped, unindexed, manifestsBuilt: built, unread, ok }, unreadArchives };
 }
 
 /** Every step the ledger holds, or `ok: false` when a part of it could not be read. */
