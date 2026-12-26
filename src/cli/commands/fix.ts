@@ -32,7 +32,7 @@ import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFiel
 import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { copyFile, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -872,6 +872,37 @@ export function undeclaredPathsLedgerFields(undeclared: readonly string[]): Reco
   };
 }
 
+/**
+ * W1-T15825: every dirty path in `cwd` mapped to the digest `commitGeneratorOutputViaGit` re-takes after the generator ran (`git hash-object`, or
+ * `deleted`, `non-file:*`, `unreadable:*`) — the rung's own snapshot when its caller wired none. A path with no git checkout has nothing to snapshot.
+ */
+async function dirtyPathDigests(cwd: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!existsSync(join(cwd, ".git"))) return out;
+  const digest = async (path: string): Promise<string> => {
+    let st;
+    try {
+      st = lstatSync(join(cwd, path));
+    } catch (e) {
+      return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? "deleted" : `unreadable:${(e as NodeJS.ErrnoException)?.code ?? "unknown"}`;
+    }
+    if (!st.isFile()) return `non-file:${st.isDirectory() ? "dir" : "other"}`;
+    return (await hostWorktreeGitAsync(cwd, ["hash-object", "--", path])).trim();
+  };
+  const tokens = (await hostWorktreeGitAsync(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i] ?? "";
+    if (entry.length < 4) continue;
+    const path = entry.slice(3);
+    out.set(path, await digest(path));
+    if (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C") {
+      const origin = tokens[++i] ?? "";
+      if (origin.length > 0) out.set(origin, await digest(origin));
+    }
+  }
+  return out;
+}
+
 export function fixCommandHelpers(host: FixCommandHost) {
   let helpers = helpersByHost.get(host);
   if (!helpers) {
@@ -1177,7 +1208,7 @@ async function runGeneratorFixForCiFailures(opts: {
     runScript: (script: string, cwd: string) => Promise<{ status: number; stdout: string; stderr: string }>;
     commit: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => Promise<{ sha: string; changed: boolean }> | { sha: string; changed: boolean };
     /** W1-T15825: digests of every dirty path before the first generator runs; the commit leaves those paths out and refuses a rewritten one. */
-    carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string>;
+    carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string> | Promise<ReadonlyMap<string, string>>;
     // W1-T2610: `expectedHeadSha` is the sha `commit` just returned, so `gitPushRunBranch` can confirm the push
     // landed rather than silently no-op'ing a rewound ref.
     push: (opts: { cwd: string; branch: string; expectedHeadSha?: string }) => Promise<void> | void;
@@ -1191,7 +1222,14 @@ async function runGeneratorFixForCiFailures(opts: {
     const g = generatorFixFor(f, opts.scripts);
     if (g !== undefined && !generators.includes(g)) generators.push(g);
   }
-  const carried = opts.deps.carriedSourceEditDigests?.(opts.worktreePath);
+  let carried: ReadonlyMap<string, string> | undefined;
+  try {
+    carried = await opts.deps.carriedSourceEditDigests?.(opts.worktreePath);
+  } catch (error) {
+    // Without the snapshot a dirty worker edit cannot be told from generated output, so nothing runs or commits: the ordinary strike takes the round.
+    return { applied: false, generators,
+      escalate: { generator: generators[0]!, detail: `the pre-generator dirty-path snapshot is unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` } };
+  }
   for (const generator of generators) {
     const genResult = await opts.deps.runScript(generator, opts.worktreePath);
     if (genResult.status !== 0) {
@@ -5396,7 +5434,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             if (conversation === undefined && !noConversationReader) await readGateConversation();
             return runGeneratorScript(script, cwd);
           },
-          carriedSourceEditDigests: deps.carriedSourceEditDigests,
+          // The sweep's fix caller wires only the script and the commit, so the rung snapshots for it: no caller's generator round
+          // commits a dirty worker edit unsnapshotted.
+          carriedSourceEditDigests: deps.carriedSourceEditDigests ?? dirtyPathDigests,
           commit: (o) => commitGeneratorOutput(o),
           push: async (o) => {
             const renamed = renameDodgeBaseSha === undefined ? undefined : await renameDodgeAt(renameDodgeBaseSha, "HEAD");

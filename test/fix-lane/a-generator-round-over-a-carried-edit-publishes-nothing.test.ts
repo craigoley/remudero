@@ -78,7 +78,7 @@ test("W1-T15825 criterion 2: a generator round over an untouched carried edit pu
   assert.equal(execFileSync("git", ["-C", repo.dir, "status", "--porcelain=v1"], { encoding: "utf8" }).trimEnd(), " M src.txt", "the refused edit stays dirty and unpublished");
 });
 
-test("W1-T15825 criterion 1: a generator round whose output rewrites a carried refused edit pushes nothing and records the overlap (rung)", async () => {
+async function rungOverlap(wireDigests: boolean) {
   const repo = seed();
   const head = repo.git("rev-parse", "HEAD");
   const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
@@ -105,7 +105,7 @@ test("W1-T15825 criterion 1: a generator round whose output rewrites a carried r
       log: (step: string, extra?: Record<string, unknown>) => { rows.push({ step, extra }); },
       say: () => {}, account: (r: unknown) => r,
       packageScripts: SCRIPTS,
-      carriedSourceEditDigests: (cwd: string) => runTask.carriedSourceEditDigests(cwd),
+      ...(wireDigests ? { carriedSourceEditDigests: (cwd: string) => runTask.carriedSourceEditDigests(cwd) } : {}),
       runGeneratorScript: async (script: string) => {
         if (!script.endsWith(":check")) writeFileSync(join(repo.dir, "src.txt"), "generated over the refused edit\n", "utf8");
         return { status: 0, stdout: "", stderr: "" };
@@ -113,6 +113,11 @@ test("W1-T15825 criterion 1: a generator round whose output rewrites a carried r
       commitGeneratorOutput: (o: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => runTask.commitGeneratorOutputViaGit(o),
     },
   }).catch((error: unknown) => ({ thrown: String(error) }));
+  return { rows, pushes, spawns, outcome, repo, head };
+}
+
+test("W1-T15825 criterion 1: a generator round whose output rewrites a carried refused edit pushes nothing and records the overlap (rung)", async () => {
+  const { rows, pushes, spawns, outcome, repo, head } = await rungOverlap(true);
   const overlap = rows.filter((row) => row.step === "fix.generator_fix_carried_overlap");
   assert.equal(overlap.length, 1);
   assert.deepEqual(overlap[0]?.extra?.paths, ["src.txt"]);
@@ -121,4 +126,37 @@ test("W1-T15825 criterion 1: a generator round whose output rewrites a carried r
   assert.equal(rows.some((row) => row.step === "fix.generator_fix_escalate"), false, "an overlap is not a generator failure");
   assert.equal(repo.git("rev-parse", "HEAD"), head);
   assert.ok(spawns > 0, `the ordinary strike took the round: ${JSON.stringify(outcome)}`);
+});
+
+test("W1-T15825 criterion 1: a generator round whose output rewrites a carried refused edit pushes nothing and records the overlap (rung, host snapshot when the caller wires none)", async () => {
+  const { rows, pushes, spawns, outcome, repo, head } = await rungOverlap(false);
+  const overlap = rows.filter((row) => row.step === "fix.generator_fix_carried_overlap");
+  assert.equal(overlap.length, 1);
+  assert.deepEqual(overlap[0]?.extra?.paths, ["src.txt"]);
+  assert.deepEqual(pushes, []);
+  assert.equal(rows.some((row) => row.step === "fix.generator_fix"), false, "an overlap is not a generator fix");
+  assert.equal(rows.some((row) => row.step === "fix.generator_fix_escalate"), false, "an overlap is not a generator failure");
+  assert.equal(repo.git("rev-parse", "HEAD"), head);
+  assert.ok(spawns > 0, `the ordinary strike took the round: ${JSON.stringify(outcome)}`);
+});
+
+test("W1-T15825: a generator round whose dirty-path snapshot cannot be read runs nothing and stands down to the ordinary strike", async () => {
+  const repo = seed();
+  const head = repo.git("rev-parse", "HEAD");
+  const scripts: string[] = [];
+  const pushes: string[] = [];
+  const result = await runTask.runGeneratorFixForCiFailures({
+    failures: FAILURES, scripts: SCRIPTS, worktreePath: repo.dir, taskId: "W1-T15825", branch: "run-W1-T15825-1",
+    deps: {
+      carriedSourceEditDigests: () => { throw new Error("git status failed"); },
+      runScript: async (script: string) => { scripts.push(script); return { status: 0, stdout: "", stderr: "" }; },
+      commit: () => runTask.commitGeneratorOutputViaGit({ cwd: repo.dir, message: "never" }),
+      push: (o: { expectedHeadSha?: string }) => { pushes.push(String(o.expectedHeadSha)); },
+    },
+  });
+  assert.equal(result.applied, false);
+  assert.match(String((result.escalate as { detail: string }).detail), /snapshot is unreadable: git status failed/);
+  assert.deepEqual(scripts, []);
+  assert.deepEqual(pushes, []);
+  assert.equal(repo.git("rev-parse", "HEAD"), head);
 });
