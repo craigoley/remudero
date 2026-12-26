@@ -1975,13 +1975,24 @@ export function writeOpsReviewRecord(stateDir: string, target: Parameters<typeof
   if (path === undefined) return { error: "review record target has an unsafe path segment" };
   try {
     mkdirSync(dirname(path), { recursive: true });
-    const temp = `${path}.${process.pid}.tmp`;
+    // Reviews can write the same head record from multiple worker threads in one process. A PID-only
+    // name lets one writer rename the other's temp file before its own rename runs.
+    const temp = `${path}.${randomUUID()}.tmp`;
     writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`);
     renameSync(temp, path);
     return { path };
   } catch (error) {
     return { error: String((error as Error)?.message ?? error) };
   }
+}
+
+/** Writes the record and preserves the failure symptom at its production call site. */
+export function writeOpsReviewRecordAndLog(stateDir: string, target: Parameters<typeof opsReviewRecordPath>[1], record: OpsReviewRecord,
+  log: (step: string, extra: Record<string, unknown>) => void): { path: string } | { error: string } {
+  const result = writeOpsReviewRecord(stateDir, target, record);
+  if ("error" in result) log("review.record_write_failed", { pr_number: target.prNumber ?? null,
+    head_sha: target.headSha, reason: result.error });
+  return result;
 }
 
 export type OpsReviewRecordRead = { status: "found"; record: OpsReviewRecord } | { status: "absent" } | { status: "unreadable"; reason: string };
@@ -3805,8 +3816,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const opsRecordBody = task.catalog !== "ops" ? undefined : opsReviewRecord({ taskId: task.id, prUrl, headSha,
     state: verdict.state, decisionDigest, criteria: verdict.criteria, reasons, findings: findingCapture.findings });
   const opsRecord = opsRecordBody === undefined ? undefined
-    : writeOpsReviewRecord(dirname(args.ledgerPath), { owner, repo, prNumber: reviewPrNumber(prUrl), headSha }, opsRecordBody);
-  if (opsRecord !== undefined && "error" in opsRecord) log("review.record_write_failed", { pr_number: reviewPrNumber(prUrl), head_sha: headSha, reason: opsRecord.error });
+    : writeOpsReviewRecordAndLog(dirname(args.ledgerPath), { owner, repo, prNumber: reviewPrNumber(prUrl), headSha }, opsRecordBody,
+      (step, fields) => log(step, fields));
   const reviewPostedRow = {
     context: REVIEW_CONTEXT,
     state: verdict.state,
