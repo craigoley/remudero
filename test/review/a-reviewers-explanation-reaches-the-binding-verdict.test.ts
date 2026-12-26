@@ -8,6 +8,7 @@ import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-revie
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { forgetRebuildableCaches } from "#src/lib/rebuildable-caches.js";
+import { CI_RISK_SCORED_STEP } from "#src/lib/ci-risk.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -151,8 +152,9 @@ test("W1-T18930: a review that drops its caches while its reviewer works posts t
     assert.ok(drops > 0, "the caches were dropped during the review");
     assert.equal(dropped.verdict.state, expected);
     // Each fixture commits its own head, so a head named in a reason is the one difference.
+    // The CI risk score is written beside the review, so its row lands at any point between the review's own.
     const judged = ({ verdict, rows, arms }: typeof kept) => JSON.stringify({ state: verdict.state, floor: verdict.floorState, criteria: verdict.criteria,
-      theater: verdict.testTheater, capped: verdict.capped, steps: rows.map(row => row.step), arms }).replace(/\b[0-9a-f]{7,40}\b/g, "<head>");
+      theater: verdict.testTheater, capped: verdict.capped, steps: rows.map(row => row.step).filter(step => step !== CI_RISK_SCORED_STEP), arms }).replace(/\b[0-9a-f]{7,40}\b/g, "<head>");
     assert.equal(judged(dropped), judged(kept));
   }
 });
