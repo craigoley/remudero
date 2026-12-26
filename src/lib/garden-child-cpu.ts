@@ -17,7 +17,7 @@ export const GARDEN_CPU_FD = 3;
 /** PRIMARY CONTROL: a report is one short JSON line; anything longer is not one, and the parent keeps no more of it. */
 export const GARDEN_CPU_REPORT_MAX_BYTES = 1024;
 /** `/proc/<pid>/stat` counts in USER_HZ, which the Linux user ABI fixes at 100 (include/uapi/asm-generic/param.h). */
-const USER_HZ = 100;
+export const USER_HZ = 100;
 
 export interface GardenChildCpu {
   /** The child's own user + system CPU, in milliseconds. */

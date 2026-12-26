@@ -2102,6 +2102,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/fix-round-weakening-map.md",
+      "title": "Fix-round weakening guards: who refuses what (W1-T16503)",
+      "summary": "Read at commit `120f8a52cd`. Line numbers drift, so search for the symbol name. The behaviour under",
+      "grepHint": "Fix-round weakening guards: who refuses what (W1-T16503)"
+    },
+    {
       "path": "docs/research/followup-w1-t10990-strike-ladder-entry.md",
       "title": "Strike ladder entry predicates and widening effects",
       "summary": "Sweep reaches the strike ladder through a judged strike stop, a blocker past its",

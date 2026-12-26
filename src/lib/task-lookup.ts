@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { types } from "node:util";
 import { preDispatchContractRevision } from "./dispatch-repair.js";
 import { isSafeTaskId } from "./fleet-control.js";
 import { defaultGitRunnerAsync, loadPlan, loadPlanAtRefAsync, loadPlanQuarantiningDuplicates, MOVED_FROM_VALUE, parseTasksFromJson, PlanError, TASK_RISKS, TASK_STATUSES, TASK_TYPES, taskIntentDigest, type Plan, type Task } from "./plan.js";
@@ -75,6 +76,91 @@ export function snapshotParseCount(): number {
   return snapshotParses;
 }
 
+/** One container's keys in order, or an array's length. Equal shapes are one object, so a shape is compared by identity. */
+type PlanShape = readonly string[] | { readonly length: number };
+/** One plan's tasks as last checked: each container's shape, then what it holds, depth first. No task is held. */
+interface CheckedPlan { cells: unknown[]; verdict: boolean }
+
+/** W1-T19136: what each list of tasks held when its verdict was reached. An entry leaves with its list, or when
+ *  {@link KEPT_SNAPSHOT_VERDICTS} newer lists have come. */
+const checkedPlans = new WeakMap<readonly Task[], CheckedPlan>();
+const checkedOrder: WeakRef<readonly Task[]>[] = [];
+
+/** The shapes met while one plan is written down, by key list or by length. */
+type PlanShapes = Map<string | number, PlanShape>;
+
+const isPlainList = (value: object): value is unknown[] => Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype;
+/** True when `value`'s own values decide its text: an ordinary object or array that brings no `toJSON`. */
+const isPlainContainer = (value: object): boolean =>
+  (Object.getPrototypeOf(value) === Object.prototype || isPlainList(value)) && (value as { toJSON?: unknown }).toJSON === undefined;
+
+function shapeFor(shapes: PlanShapes, name: string | number, make: () => PlanShape): PlanShape {
+  let shape = shapes.get(name);
+  if (shape === undefined) shapes.set(name, shape = make());
+  return shape;
+}
+
+/** Writes `value` onto `cells`. False when it holds anything other than plain data: a getter, a proxy, a class
+ *  instance, a function. */
+function writeCells(value: unknown, cells: unknown[], shapes: PlanShapes): boolean {
+  if (typeof value === "function") return false;
+  if (value === null || typeof value !== "object") { cells.push(value); return true; }
+  if (types.isProxy(value) || !isPlainContainer(value)) return false;
+  if (isPlainList(value)) {
+    const { length } = value;
+    cells.push(shapeFor(shapes, length, () => ({ length })));
+    for (let index = 0; index < length; index++) if (!writeCells(value[index], cells, shapes)) return false;
+    return true;
+  }
+  const keys = Object.keys(value);
+  for (const key of keys) if (Object.getOwnPropertyDescriptor(value, key)?.get !== undefined) return false;
+  cells.push(shapeFor(shapes, keys.map(key => `${key.length}:${key}`).join(), () => keys));
+  for (const key of keys) if (!writeCells((value as Record<string, unknown>)[key], cells, shapes)) return false;
+  return true;
+}
+
+/** Where `value` ends in `cells` when it still holds exactly what they say, from `at` on; -1 when it does not. */
+function matchCells(value: unknown, cells: readonly unknown[], at: number): number {
+  const cell = cells[at];
+  if (value === null || typeof value !== "object") return Object.is(cell, value) ? at + 1 : -1;
+  if (cell === null || typeof cell !== "object" || !isPlainContainer(value)) return -1;
+  const shape = cell as PlanShape;
+  let next = at + 1;
+  if (isPlainList(value)) {
+    if (Array.isArray(shape) || value.length !== shape.length) return -1;
+    for (let index = 0; index < value.length && next >= 0; index++) next = matchCells(value[index], cells, next);
+    return next;
+  }
+  if (!Array.isArray(shape)) return -1;
+  let index = 0;
+  for (const key in value) {
+    if (shape[index++] !== key) return -1;
+    next = matchCells((value as Record<string, unknown>)[key], cells, next);
+    if (next < 0) return -1;
+  }
+  return index === shape.length ? next : -1;
+}
+
+function keepChecked(tasks: readonly Task[], verdict: boolean): void {
+  const cells: unknown[] = [];
+  if (!writeCells(tasks, cells, new Map())) { checkedPlans.delete(tasks); return; }
+  if (!checkedPlans.has(tasks)) checkedOrder.push(new WeakRef(tasks));
+  checkedPlans.set(tasks, { cells, verdict });
+  if (checkedOrder.length <= KEPT_SNAPSHOT_VERDICTS) return;
+  const oldest = checkedOrder.shift()!.deref();
+  if (oldest !== undefined) checkedPlans.delete(oldest);
+}
+
+/** INVARIANT unchanged-plan-is-compared-whole (W1-T19136): the kept verdict answers only for tasks that still hold,
+ *  at every depth, the values it was reached on. Anything else is serialized and hashed as before. */
+function canonicalParseVerdict(tasks: readonly Task[]): boolean {
+  const checked = checkedPlans.get(tasks);
+  if (checked !== undefined && matchCells(tasks, checked.cells, 0) === checked.cells.length) return checked.verdict;
+  const verdict = hashedParseVerdict(tasks);
+  if (verdict !== undefined) keepChecked(tasks, verdict);
+  return verdict ?? false;
+}
+
 /** INVARIANT bounded-canonical-validation-memory (W1-T15570): tasks are serialized, hashed and visited one record at a
  *  time, so the scratch text never holds more than one task. The one-item array gives the task's text as a list element. */
 function digestRecords(tasks: readonly Task[], visit?: (record: string, index: number) => void): string {
@@ -107,7 +193,8 @@ function hasRepeatedId(count: number, idAt: (index: number) => string): boolean 
 
 const canonicalRecordId = (record: string): string => parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!.id;
 
-function canonicalParseVerdict(tasks: readonly Task[]): boolean {
+/** Undefined when the tasks read differently a second time: they are refused, and nothing is kept for them. */
+function hashedParseVerdict(tasks: readonly Task[]): boolean | undefined {
   const key = digestRecords(tasks);
   const kept = snapshotVerdicts.get(key);
   if (kept !== undefined) {
@@ -134,7 +221,7 @@ function canonicalParseVerdict(tasks: readonly Task[]): boolean {
     verdict = !hasRepeatedId(tasks.length, index => rewritesIds ? canonicalRecordId(JSON.stringify([tasks[index]])) : tasks[index]!.id);
   }
   // A snapshot that reads differently a later time is refused, and nothing is kept under either content.
-  if (inspected !== key || (rewritesIds && digestRecords(tasks) !== key)) return false;
+  if (inspected !== key || (rewritesIds && digestRecords(tasks) !== key)) return undefined;
   snapshotVerdicts.set(key, verdict);
   if (snapshotVerdicts.size > KEPT_SNAPSHOT_VERDICTS) snapshotVerdicts.delete(snapshotVerdicts.keys().next().value!);
   return verdict;
