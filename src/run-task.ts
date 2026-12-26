@@ -153,7 +153,7 @@ export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
 import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
+import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
@@ -1634,7 +1634,6 @@ import {
   filingDatesFromPlanHistory,
   planSeed,
   sortRowsByJson,
-  type DispatchValueContext,
   type CostOfDelaySnapshot,
   type OperatorHoldState,
 } from "./lib/dispatch-value.js";
@@ -25280,7 +25279,7 @@ export function dispatchValueContextForSelection(
   // W1-T14643: the release and answer state this lane's dispatch consults, so the censored tier-wait sample
   // holds back exactly the records dispatch holds back.
   holds?: OperatorHoldState,
-): DispatchValueContext | undefined {
+): DispatchObservationContext | undefined {
   const union = readLedger(stateDir, {
     step: [...DISPATCH_VALUE_LEDGER_STEPS, "dispatch.cost_of_delay.fallback", "dispatch.cost_of_delay.ready", "dispatch.refused_already_merged"],
     refuseIncomplete: true,
@@ -25329,7 +25328,9 @@ export function dispatchValueContextForSelection(
     ? buildDispatchValueContext(plan.tasks, evidence, openIds, nowMs, true, seed, filing.snapshot, holds) : filing;
   if (scheduled.kind === "refused") {
     fallback(scheduled.reasons, seed);
-    return Object.freeze({ ...calibrated.context, costOfDelayFallback: true });
+    return Object.freeze({ ...calibrated.context, costOfDelayFallback: true,
+      ...(filing.kind === "ready" ? { observationFiledAtByTaskId: filing.snapshot.filedAtByTaskId } : {}),
+    });
   }
   // W1-T7534: an open task the filing history cannot date is left unscored, never a whole-queue fallback;
   // the ready row names those ids once per plan tree so the gap stays visible.
