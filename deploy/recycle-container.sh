@@ -597,6 +597,16 @@ record_recycle_phase() {
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$(recycle_json_string "$CONTAINER_NAME")" "$1" "$2" "${3:+,$3}" \
     >> "$ledger" 2>/dev/null || true
 }
+# W1-T19161: adds container id $1 to this instance's list of removed containers. The daemon reads the list
+# (REMOVED_CONTAINERS_FILE in src/lib/object-reaper.ts) and stops counting that container's start receipt. Call it only
+# after `docker rm` succeeded. An id that could not be read is not recorded, and a failed write never stops the recycle.
+record_removed_container() {
+  local list="${STATE_DIR}/state/removed-containers"
+  [[ "$1" =~ ^[0-9a-f]{64}$ ]] || return 0
+  # A receipt counts for two days, so the newest 200 ids are far more than any that still matter.
+  { [ ! -d "$list" ] && { tail -n 199 "$list" 2>/dev/null || true; printf '%s\n' "$1"; } > "${list}.$$" && mv -f "${list}.$$" "$list"; } 2>/dev/null ||
+    { rm -f "${list}.$$" 2>/dev/null || true; echo "recycle-container: could not record the removed container in ${list}"; }
+}
 # Ends the phase in progress with its row ($2: more JSON fields for that row) and starts phase $1.
 recycle_phase() {
   [ "$RECYCLE_PHASE" = preflight ] || record_recycle_phase "$RECYCLE_PHASE" "$((SECONDS - RECYCLE_PHASE_AT_S))" "${2:-}"
@@ -3290,6 +3300,7 @@ if [ "${CONTAINER_EXISTS}" -eq 1 ]; then
   echo "recycle-container: docker stop ${CONTAINER_NAME}"
   registry_shadow_observe recycle "$INSTANCE_NAME" "${github_repo:-}" host "$STATE_DIR|$CONTAINER_NAME"
   record_recycled_cadence_child
+  RECYCLE_REMOVED_ID="$(docker inspect --format '{{.Id}}' "${CONTAINER_NAME}" 2>/dev/null | head -n 1 || true)"
   run_docker_control stop docker stop "${CONTAINER_NAME}"
   # Exit code 137 is SIGKILL: the container did not stop in its time limit, so Docker killed it.
   case "$(docker inspect --format '{{.State.ExitCode}}' "${CONTAINER_NAME}" 2>/dev/null || true)" in
@@ -3299,6 +3310,7 @@ if [ "${CONTAINER_EXISTS}" -eq 1 ]; then
   esac
   echo "recycle-container: docker rm ${CONTAINER_NAME}"
   run_docker_control rm docker rm "${CONTAINER_NAME}"
+  record_removed_container "${RECYCLE_REMOVED_ID}"
 else
   echo "recycle-container: no existing ${CONTAINER_NAME} to stop or remove"
 fi

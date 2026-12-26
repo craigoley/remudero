@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { runTask, taskRecordContextLine, workerVisibleRecordPath } from "#src/run-task.js";
+import { unresolvedTaskRecord } from "#src/cli/commands/run-task-verb.js";
 import type { Config } from "#src/lib/config.js";
 import type { GitHub } from "#src/lib/status.js";
 import { cashDivertToolsForLane } from "#src/lib/worker.js";
@@ -164,7 +165,8 @@ async function runFixture(
   // Files committed to the fixture repo, so they reach the worktree the run cuts from it.
   seedFiles: Record<string, string> = {},
   workerRuleHeadlinesEnabled?: boolean,
-  workerPlan: { text?: string; file?: string } = {},
+  workerPlan: { text?: string; file?: string; omit?: boolean } = {},
+  maskRecon?: boolean,
 ): Promise<{
   res: Awaited<ReturnType<typeof runTask>>;
   ledger: Array<Record<string, unknown>>;
@@ -177,7 +179,8 @@ async function runFixture(
   writeFileSync(planPath, planText);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
 
-  gitFixture(root, { [planFile]: workerPlan.text ?? planText, ...seedFiles });
+  // `omit` leaves the plan file out of the committed tree, so the worker's checkout lacks the record file.
+  gitFixture(root, { ...(workerPlan.omit ? {} : { [planFile]: workerPlan.text ?? planText }), ...seedFiles });
 
   const FIXED_TS = 1785100000000;
   const branch = `run-T-RECON-DEGRADE-${FIXED_TS}`;
@@ -198,6 +201,7 @@ async function runFixture(
         containmentExec: holdingContainmentExec,
         isolationExec: cleanIsolationExec,
         ...(workerRuleHeadlinesEnabled === undefined ? {} : { workerRuleHeadlinesEnabled }),
+        ...(maskRecon === undefined ? {} : { maskRecon }),
       }),
     );
     const ledger = readFileSync(join(root, "state", "ledger.ndjson"), "utf8")
@@ -955,4 +959,133 @@ test("a resolvable task record renders byte-identically to the pointer line it r
       "acceptance criteria that recon would otherwise have relayed, and nothing else in this prompt contains them. " +
       "[src: plan#T-X]",
   );
+});
+
+// ── W1-T16702: a resolvable record's holdout criteria stay out of the record bullet ──────────
+
+// A `grep:` holdout proof, so the whole-prompt assertion is about the record bullet: the
+// proof-title list is built by lib/prompt-render.ts, not by the record renderer under test.
+const HOLDOUT_PLAN = FIXTURE_PLAN_WITH_ACCEPTANCE +
+  ['    - claim: "private holdout claim"', '      proof: "grep: PRIVATE_HOLDOUT in src/lib/daemon.ts"', "      holdout: true", ""].join("\n");
+
+const FIXTURE_POINTER_WITH_CRITERIA = FIXTURE_POINTER +
+  "\n    Acceptance criteria, verbatim from that record:" +
+  "\n    (a) the widget is load-bearing\n        proof: unit test: the widget bears load" +
+  "\n    (b) the second criterion is also carried\n        proof: grep: WIDGET in src/lib/daemon.ts";
+
+/** The implement prompt of one real dispatch whose recon degraded, or was masked. */
+async function promptWithoutRecon(t: import("node:test").TestContext, planText: string, path: "degraded" | "masked"): Promise<string> {
+  const spawnCalls: SpawnWorkerArgs[] = [];
+  const reconSpawns = path === "masked" ? 0 : 2;
+  const spawn: typeof spawnWorker = async (args) => {
+    spawnCalls.push(args);
+    if (spawnCalls.length <= reconSpawns) return result({ subtype: "error_max_turns", isError: true, numTurns: 20 });
+    return result({ subtype: "error_max_budget_usd", isError: true });
+  };
+  const { ledger } = await runFixture(t, spawn, planText, {}, undefined, {}, path === "masked");
+  assert.equal(spawnCalls.length, reconSpawns + 1, `the fixture reached implement on the ${path} path`);
+  assert.equal(ledger.filter((row) => row.step === `recon.${path}`).length, 1, `the ${path} branch ran`);
+  assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "pointer", "the record resolved");
+  return String(spawnCalls.at(-1)!.prompt);
+}
+
+test("a holdout criterion on a resolvable record never reaches the worker prompt", async (t) => {
+  for (const path of ["degraded", "masked"] as const) {
+    const prompt = await promptWithoutRecon(t, HOLDOUT_PLAN, path);
+    assert.ok(prompt.includes(FIXTURE_POINTER_WITH_CRITERIA), `the visible criteria still travel on the ${path} path`);
+    assert.doesNotMatch(prompt, /private holdout claim|PRIVATE_HOLDOUT/, `no holdout text on the ${path} path`);
+  }
+});
+
+test("a resolvable record without holdout criteria renders byte-identically on the degraded path", async (t) => {
+  const prompt = await promptWithoutRecon(t, FIXTURE_PLAN_WITH_ACCEPTANCE, "degraded");
+  assert.ok(prompt.includes(FIXTURE_POINTER_WITH_CRITERIA), "pointer and criteria block, byte for byte");
+});
+
+test("the resolved and absent-record bullets filter holdouts through one visibleCriteria", () => {
+  const criteria = [
+    { claim: "a hidden claim", proof: "unit test: hidden", holdout: true },
+    { claim: "a visible claim", proof: "unit test: visible" },
+  ];
+  const block = "\n    (a) a visible claim\n        proof: unit test: visible";
+  const resolved = taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml", criteria);
+  const bullets = [
+    resolved,
+    taskRecordContextLine("T-X", undefined, criteria),
+    renderTaskRecordContext({ taskId: "T-X", recordPath: undefined, criteria }),
+  ];
+  for (const bullet of bullets) {
+    assert.ok(bullet.endsWith(`:${block}`), `only the visible criterion, lettered from (a): ${JSON.stringify(bullet)}`);
+    assert.doesNotMatch(bullet, /hidden/);
+  }
+  assert.equal(
+    taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml", criteria.slice(0, 1)),
+    taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml"),
+    "a record whose every criterion is held out renders the bare pointer, with no empty heading",
+  );
+});
+
+// ── W1-T16535: an unresolvable task record is ledgered as a named, non-refusing row ──
+
+/** Dispatch a plan whose record file never reaches the worker's checkout: recon, then implement, both run. */
+async function dispatchWithRecordNotInTree(t: import("node:test").TestContext) {
+  const prompts: string[] = [];
+  const spawn: typeof spawnWorker = async ({ prompt }) => {
+    prompts.push(String(prompt));
+    if (prompts.length === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+    return result({ subtype: "error_max_budget_usd", isError: true });
+  };
+  const out = await runFixture(t, spawn, ABSENT_PUBLIC_PLAN, {}, undefined, { omit: true });
+  return { ...out, prompts };
+}
+
+test("an absent task record is ledgered once as task_record.unresolved with its reason", async (t) => {
+  const { ledger } = await dispatchWithRecordNotInTree(t);
+  const rows = ledger.filter((row) => row.step === "task_record.unresolved");
+  assert.equal(rows.length, 1, "exactly one task_record.unresolved row per dispatch");
+  assert.equal(rows[0]!.task, "T-RECON-DEGRADE", "the row names the task id");
+  assert.equal(rows[0]!.reason, "absent_in_worktree");
+  assert.equal(rows[0]!.path, "plan/tasks.yaml", "the worker-visible relative path");
+  assert.doesNotMatch(JSON.stringify(rows[0]), /"\//, "never an absolute path");
+  // The other two reasons, decided by the same function the call site uses.
+  const tree = mkdtempSync(join(tmpdir(), "runtask-unresolved-"));
+  try {
+    assert.deepEqual(unresolvedTaskRecord(tree, true, undefined), { reason: "no_record" });
+    assert.deepEqual(unresolvedTaskRecord(tree, false, undefined), { reason: "escapes_tree" });
+    assert.deepEqual(unresolvedTaskRecord(tree, false, "plan/tasks.yaml"), { reason: "absent_in_worktree", path: "plan/tasks.yaml" });
+    mkdirSync(join(tree, "plan"));
+    writeFileSync(join(tree, "plan", "tasks.yaml"), "[]\n");
+    assert.equal(unresolvedTaskRecord(tree, false, "plan/tasks.yaml"), undefined);
+  } finally {
+    rmSync(tree, { recursive: true, force: true });
+  }
+});
+
+test("an unresolved task record still dispatches and never refuses the run", async (t) => {
+  const { ledger, prompts, res } = await dispatchWithRecordNotInTree(t);
+  assert.ok(ledger.some((row) => row.step === "task_record.unresolved"), "CONTROL: the row was written");
+  assert.equal(prompts.length, 2, "recon and implement both dispatched");
+  assert.equal(ledger.some((row) => row.step === "run.refused" || row.step === "dispatch.refused"), false);
+  assert.notEqual(res.verdict, "refused");
+  for (const prompt of prompts) assert.doesNotMatch(prompt, /task_record\.unresolved/, "the row adds no prompt text");
+});
+
+test("a resolvable task record writes no task_record row and renders identical prompt bytes", async (t) => {
+  const prompts: string[] = [];
+  const { ledger } = await runFixture(t, async ({ prompt }) => {
+    prompts.push(String(prompt));
+    if (prompts.length === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+    return result({ subtype: "error_max_budget_usd", isError: true });
+  }, FIXTURE_PLAN_WITH_ACCEPTANCE);
+  assert.equal(ledger.some((row) => row.step === "prompt.linted" && row.record_delivery === "pointer"), true, "CONTROL: the record resolved as a pointer");
+  assert.equal(ledger.filter((row) => String(row.step).startsWith("task_record.")).length, 0);
+  assert.equal(prompts.length, 2);
+  for (const prompt of prompts) {
+    assert.doesNotMatch(prompt, /task_record|COULD NOT BE LOCATED/);
+  }
+  assert.equal(prompts.at(-1)!.split("\n").find((line) => line.startsWith("- YOUR TASK'S OWN RECORD IS AT")), FIXTURE_POINTER, "the pointer line renders as before");
+});
+
+test("W1-T16535 criterion 4: the task_record.unresolved step is wired at the context-build call site", () => {
+  assert.match(runTaskSrc, /log\("task_record\.unresolved"/);
 });

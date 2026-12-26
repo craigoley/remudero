@@ -113,6 +113,7 @@ export const PRODUCER_IDENTITIES: Readonly<Record<string, ProducerIdentity>> = O
   "field-trials-refresh": producer("field-trials-refresh", "Field Trials Refresh"),
   "RECOVERY-REFS": producer("recovery-refs", "Recovery Refs"),
   HARNESS: producer("harness", "Harness Child Launch"),
+  "HOST-CPU": producer("host-cpu", "Container CPU Census"),
   DECISIONS: producer("decisions", "Decision Models"),
   "JUDGE-REPLAY": producer("judge-replay", "Judge Corpus Replay"),
 });

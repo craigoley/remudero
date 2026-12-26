@@ -540,7 +540,6 @@ interface FlowPr {
   reviewWait: Map<string, number>;
   reviewEligibleByHead: ReadonlyMap<string, readonly number[]>;
   reviewedMs?: number;
-  armedMs?: number;
   armSurface: "light" | "full";
 }
 
@@ -628,7 +627,6 @@ export function flowPrs(rows: readonly Row[]): FlowPr[] {
     }
     for (const times of reviewEligibleByHead.values()) times.sort((a, b) => a - b);
     const reviewed = list.filter((r) => r.step === "review.posted" && r.state === "success" && tsOf(r) <= mergedMs).at(-1);
-    const armed = list.find((r) => r.step === "automerge.armed");
     prs.push({
       number,
       cls: gardener ? "gardener" : plan ? "plan" : "code",
@@ -644,7 +642,6 @@ export function flowPrs(rows: readonly Row[]): FlowPr[] {
       reviewWait,
       reviewEligibleByHead,
       ...(reviewed ? { reviewedMs: tsOf(reviewed) } : {}),
-      ...(armed ? { armedMs: tsOf(armed) } : {}),
       armSurface: list.some((r) => r.arm_surface === "light") ? "light" : "full",
     });
   }
@@ -679,9 +676,11 @@ export function flowSamples(
       if (firstEligible !== undefined) add("ci_green_to_review_eligible", "all", Math.max(0, firstEligible - completed) / MIN_MS);
     }
     for (const [surface, wait] of pr.reviewWait) add("review_queue_wait", surface, wait);
-    const greenMs = [pr.reviewedMs, reading?.doneMs].filter((ms): ms is number => ms !== undefined && ms <= pr.mergedMs);
-    const readyMs = greenMs.length > 0 ? Math.max(...greenMs) : pr.armedMs;
-    if (readyMs !== undefined) add("ready_to_merged", pr.armSurface, Math.max(0, pr.mergedMs - readyMs) / MIN_MS);
+    // Ready is the later of the passing review and green CI. A pass reads CI for the newest merges only, and the review alone
+    // stood in for the rest, so CI still running was reported as a slow merge (#23955). One time without the other is no reading.
+    if (pr.reviewedMs !== undefined && reading) {
+      add("ready_to_merged", pr.armSurface, Math.max(0, pr.mergedMs - Math.max(pr.reviewedMs, reading.doneMs)) / MIN_MS);
+    }
     if (pr.heads > 0) add("pushes", "all", pr.heads);
     add("branch_updates", "all", pr.updates);
     add("fix_rounds", "all", pr.fixRounds);
