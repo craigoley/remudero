@@ -39,7 +39,7 @@ export function registryShellFixture(t: { after(fn: () => void): void }) {
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const bin = join(root, "transports"), state = join(root, "state-root"), output = join(root, "output");
   for (const dir of [bin, output, join(state, "state"), join(state, "daemon-install", ".git"),
-    join(state, "remudero", ".git"), join(root, "home"), join(root, "cgroups")]) mkdirSync(dir, { recursive: true });
+    join(state, "remudero", ".git"), join(root, "home"), join(root, "claude"), join(root, "cgroups")]) mkdirSync(dir, { recursive: true });
   mkdirSync(join(root, "config"), { mode: 0o700 });
   writeFileSync(join(root, "config/config.json"), '{"workerProviders":["claude"]}\n', { mode: 0o600 });
   // The maintained script directory is used verbatim. No production state or real git is reachable.
