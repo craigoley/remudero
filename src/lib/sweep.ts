@@ -6868,7 +6868,11 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readyDraft: (pr) => readyDraftImpl(pr),
 
     readPrHeadDiff: async (pr) => {
-      const read = await fetchPrDiff(pr.prUrl, pr.headSha, prDiffSourceAsync(repoRoot));
+      const read = await fetchPrDiff(pr.prUrl, pr.headSha, {
+        ...prDiffSourceAsync(repoRoot),
+        api: async () => (await readBufferImpl(["api", `repos/${owner}/${repo}/compare/main...${pr.headSha}`,
+          "-H", "Accept: application/vnd.github.diff"])).toString("utf8"),
+      });
       if (read.kind === "refused") throw new Error(read.reason);
       return read.diff;
     },
@@ -30615,7 +30619,7 @@ async function runSweepPinned(
   ): Promise<{ ok: true; release: () => void; restore?: { judgedHeadSha: string; regressionKey: string } } |
     { ok: false; deduped: boolean; reason: string; cause?: ReviewDedupCause; wait?: true }> {
     // The claim runs before this attempt is registered. A filing already running for this head keeps it.
-    if (reviewsInPlanLane(pr) && planReviewInFlight(pr)) {
+    if (planReviewInFlight(pr)) {
       return { ok: false, deduped: false, wait: true, reason: "a plan filing review is already running for this head" };
     }
     // W1-T17608: whichever pass selected it, no review starts on a head the sweep's refresh ask is updating or updated.
@@ -40572,9 +40576,8 @@ function rememberPlanLaneEvidence(prNumber: number, headSha: string): void {
   if (!previous || previous.headSha === headSha) planOnlyHeadDiffs.set(prNumber, { headSha, planOnly: true });
 }
 
-/** Wide review admission requires head-specific filing evidence when GitHub file classification is absent. */
+/** Reduced-memory review admission requires a verified plan-only diff for this exact head. */
 export function reviewsInPlanLane(pr: Pick<OpenPrView, "prNumber" | "headSha" | "isPlanFiling" | "planFilingSource">): boolean {
-  if (!planLaneNeedsHeadDiff(pr)) return pr.isPlanFiling === true;
   return planLaneHeadDiffReading(pr) === "plan";
 }
 
@@ -40586,8 +40589,8 @@ export function planLaneHeadDiffReading(pr: Pick<OpenPrView, "prNumber" | "headS
   return read.planOnly === "unread" ? "unread" : read.planOnly ? "plan" : "code";
 }
 
-function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "planFilingSource">): boolean {
-  return pr.planFilingSource === "unreadable" || pr.planFilingSource === "emitter-ledger";
+function planLaneNeedsHeadDiff(pr: Pick<OpenPrView, "isPlanFiling" | "planFilingSource">): boolean {
+  return pr.isPlanFiling === true || pr.planFilingSource === "unreadable" || pr.planFilingSource === "emitter-ledger";
 }
 
 const PLAN_LANE_EVIDENCE_WAIT = "waiting for the current head's file classification before admitting a likely plan filing";
@@ -40599,7 +40602,7 @@ function likelyPlanFilingNeedsHeadDiff(pr: OpenPrView): boolean {
 function planLaneEvidencePending(pr: OpenPrView): boolean {
   const read = planOnlyHeadDiffs.get(pr.prNumber);
   return likelyPlanFilingNeedsHeadDiff(pr) && read?.headSha === pr.headSha &&
-    (read.planOnly === undefined || read.planOnly === "unread");
+    read.planOnly === undefined;
 }
 
 /** W1-T17763: the longest a pass waits for the head diffs it asked for. A slower read records its answer for a later pass. */
@@ -40628,7 +40631,7 @@ export async function resolveUnreadPlanLanes(
   const reads = [...unreadByHead].map(([key, { pr, runHeadKey }]) => {
     const existing = planOnlyHeadDiffReads.get(key);
     if (existing !== undefined) return existing;
-    // A retry of an unread head keeps its unread reading until the retry answers, so the lane holds meanwhile.
+    // A retry keeps its unread reading and ordinary review admission until the retry answers.
     const previous = planOnlyHeadDiffs.get(pr.prNumber);
     const pending: PlanOnlyHeadDiff = previous?.headSha === pr.headSha && previous.planOnly === "unread"
       ? previous : { headSha: pr.headSha, planOnly: undefined };
