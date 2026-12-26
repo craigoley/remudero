@@ -1104,6 +1104,8 @@ export function readLedgerUnionBounded(
     rotationRecords?: LedgerRotationHook;
     /** W1-T9981: parses only the raw lines this accepts, live and rotated alike; omitted, every line is parsed. */
     keep?: (line: string) => boolean;
+    /** W1-T19031: receives each archive whose read failed; the answer keeps the rows of the others, as without it. */
+    onUnreadArchive?: (path: string) => void;
   } = {},
 ): LedgerLines {
   const ledgerFs = opts.ledgerFs ?? realLedgerFs;
@@ -1126,6 +1128,7 @@ export function readLedgerUnionBounded(
     },
     statusLedgerUnionFsDeps(ledgerFs, opts),
   );
+  for (const archive of read.unread) opts.onUnreadArchive?.(archive);
   return withReadMeta(read.rows, (live.torn ?? 0) + read.torn, live.present);
 }
 

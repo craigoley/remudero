@@ -2392,7 +2392,7 @@ async function routeFix(
         : pr.unmetCriteria.filter((c) => !c.met).map((c) => `review:${c.claim}`),
       ledger: persisted, formerCeiling: policy.strikeCap,
       parkedReason: "fix-strike: another operator-requested repair after prior rounds" }, deps.readHostedProofResults,
-      ledgerPath === undefined ? undefined : () => readSweepRepairHistory(ledgerPath));
+      ledgerPath === undefined ? undefined : () => readSweepRepairHistory(ledgerPath, [pr]));
     const notYet = progressNotYet(input);
     if (notYet !== undefined) {
       log("fix.progress_deferred", { pr_number: pr.prNumber, head_sha: pr.headSha, live_head_sha: liveHeadSha, site: "fix-strike", ...notYet });
@@ -3808,6 +3808,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   }
   // W1-T1278 (condition B): this rung's PR number; unparsed skips the pre-strike merge-conflict check.
   const prNumber = host.prNumberFromRef(opts.prUrl);
+  const historySubject = { taskId: opts.taskId, prNumber };
   const handOffCi = (handoff: FixCiWaitHandoff): FixRungOutcome => {
     const reason = "sweep will continue the fix round when CI settles";
     const fields = { task_id: opts.taskId, pr_number: prNumber, pr_url: opts.prUrl, head_sha: handoff.headSha,
@@ -4278,7 +4279,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
     return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
   };
-  const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath);
+  const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath, [historySubject]);
   const consultAtSite = async (parkedReason: string, forJudge = true): Promise<FixProgressResult> => {
     const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     if (currentMergeConflict !== undefined && !judgeIsStandIn) return conflictRoundDecision(persisted, "rung.parked");
@@ -4364,7 +4365,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (handoff.workerRound) {
       const { runId, attempt, round } = handoff.workerRound;
       const history = state === "green"
-        ? deps.ledgerLines?.() ?? fixRoundArchiveRows(await readSweepRepairHistory(deps.ledgerPath))
+        ? deps.ledgerLines?.() ?? fixRoundArchiveRows(await readSweepRepairHistory(deps.ledgerPath, [historySubject]))
         : undefined;
       deps.log("fix.learnings_outcome", { run_id: runId, task_id: opts.taskId, pr_number: prNumber, pr_url: opts.prUrl,
         round_id: handoff.roundId, attempt, round, head_sha: null, outcome: state, pushed_head_sha: handoff.headSha,
@@ -4451,7 +4452,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // the current PR head, and compare the carried head to that same head when selecting its cause.
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
-    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath);
+    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath, [historySubject]);
     const holdHeadSha = prNumber === undefined || repairHistory === undefined ? currentPrHeadSha : conflictRoundHeldHead(
       { taskId: opts.taskId, prNumber, prUrl: opts.prUrl, headSha: currentPrHeadSha },
       holdLedgerRows,
