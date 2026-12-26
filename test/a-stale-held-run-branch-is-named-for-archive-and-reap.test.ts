@@ -303,3 +303,204 @@ test("against a real remote, the leased atomic push archives and deletes togethe
     origin.cleanup();
   }
 });
+
+const wipeBranch = (n: number) => `run-wt-sbx-1-170000000000${n}`;
+const wipeRun = (n: number) => wipeBranch(n).slice(4);
+
+function wipeDispositionPass(opts: {
+  armed?: boolean | "absent"; indices?: number[]; measured?: number[]; states?: Record<number, string>;
+  freshStates?: Record<number, string>; moved?: number; leaseFails?: number; closeFails?: number;
+  readFails?: boolean; listFails?: boolean; malformed?: boolean; duplicatePr?: boolean; staleArchive?: boolean;
+  async?: boolean; freshSha?: number; listEmpty?: number; unreadablePolicy?: boolean; rest?: string[];
+} = {}) {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}wipe-disposition-`));
+  const indices = opts.indices ?? [1, 2, 3];
+  const measured = opts.measured ?? indices;
+  const calls: string[][] = [];
+  const ledgerPath = join(dir, "ledger.ndjson");
+  mkdirSync(join(dir, "plan"));
+  let yaml = readFileSync(join(REPO_ROOT, "plan", "policy.yaml"), "utf8");
+  if (opts.armed === "absent") yaml = yaml.replace(/\n  armWipeTestAttemptDisposition:\n    value: false\n    origin: "net-new"\n/, "");
+  else if (opts.armed) yaml = yaml.replace(/(armWipeTestAttemptDisposition:\n    value: )false/, "$1true");
+  writeFileSync(join(dir, "plan", "policy.yaml"), yaml);
+  if (opts.unreadablePolicy) rmSync(join(dir, "plan", "policy.yaml"));
+  const pairs = Array.from({ length: Math.ceil(measured.length / 2) }, (_, i) => ({
+    ts: new Date().toISOString(), run_id: `PAIR-${i}`, task_id: "wt-sbx-1", step: "wipetest.pair",
+    arm_a_run_id: wipeRun(measured[i * 2]!),
+    ...(measured[i * 2 + 1] === undefined ? {} : { arm_b_run_id: wipeRun(measured[i * 2 + 1]!) }),
+  }));
+  writeFileSync(ledgerPath, pairs.map((p) => JSON.stringify(p)).join("\n") + "\n");
+  const state = (n: number) => opts.states?.[n] ?? "open";
+  const exec = (cmd: string, args: string[]): string => {
+    calls.push([cmd, ...args]);
+    if (args[0] === "ls-remote") {
+      if (args.includes("refs/rmd-dispatch/*")) return "";
+      const single = indices.find((n) => args.includes(`refs/heads/${wipeBranch(n)}`));
+      if (single !== undefined) return `${opts.moved === single ? "moved" : `s${single}`}\trefs/heads/${wipeBranch(single)}\n`;
+      return `a1\trefs/heads/main\n${indices.map((n) => `s${n}\trefs/heads/${wipeBranch(n)}`).join("\n")}\n`;
+    }
+    if (args[0] === "for-each-ref") return args.includes("--merged=origin/main") ? "origin/main\n" :
+      `origin/main\ta1\t1\n${indices.map((n) => `origin/${wipeBranch(n)}\ts${n}\t1`).join("\n")}\n`;
+    if (args[0] === "merge-base") throw new Error("not an ancestor");
+    if (args[0] === "grep") throw Object.assign(new Error("exit 1"), { status: 1 });
+    if (args[0] === "push" && args.some((a) => a.endsWith(`:${"s" + opts.leaseFails}`))) throw new Error("lease rejected");
+    if (cmd === "gh" && args[0] === "pr" && args[1] === "close" && args[2].endsWith(`/${100 + (opts.closeFails ?? 0)}`)) throw new Error("close refused");
+    if (cmd === "gh" && args[1]?.includes("head=") && args.includes("--slurp")) {
+      if (opts.listFails) throw new Error("fresh listing unavailable");
+      const n = indices.find((i) => args[1].includes(wipeBranch(i)))!;
+      return JSON.stringify([state(n) === "none" || opts.listEmpty === n ? [] : Array.from({ length: opts.duplicatePr ? 2 : 1 }, () => ({ number: 100 + n }))]);
+    }
+    if (cmd === "gh" && /\/pulls\/\d+$/.test(args[1] ?? "")) {
+      const n = Number(args[1].split("/").at(-1)) - 100;
+      if (opts.malformed) return "not json";
+      const live = opts.freshStates?.[n] ?? state(n);
+      return JSON.stringify({ number: 100 + n, state: live === "merged" ? "closed" : live, merged: live === "merged",
+        head: { ref: wipeBranch(n), sha: opts.freshSha === n ? "new-head" : `s${n}`, repo: { full_name: "test/repo" } } });
+    }
+    if (cmd === "gh" && args[1]?.includes("state=all") && args[1].endsWith("page=1")) return indices.filter((n) => state(n) !== "none")
+      .map((n) => `${wipeBranch(n)}\t${state(n) === "merged" ? "closed" : state(n)}\t${state(n) === "merged"}\ts${n}`).join("\n");
+    return "";
+  };
+  const options = { exec, root: dir, ledgerPath, quiet: true, ownerRepo: { owner: "test", repo: "repo" },
+    armStaleBranchArchive: opts.staleArchive ?? false, loadPlan: () => ({ tasks: [] }) as never,
+    ...(opts.readFails ? { readWipeTestPairRows: () => { throw new Error("pair rows unavailable"); } } : {}) };
+  const finish = () => {
+    const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    return { calls, rows, act: rows.find((r) => r.step === "wipe_test.attempt_disposition"),
+      shadow: rows.find((r) => r.step === "wipe_test.attempt_shadow"),
+      closes: calls.filter((c) => c[0] === "gh" && c[1] === "pr" && c[2] === "close"),
+      pushes: calls.filter((c) => c[1] === "push") };
+  };
+  if (opts.async) return import("#src/run-task.js").then(async ({ reapBranchesCommandAsync }) => {
+    try { await reapBranchesCommandAsync(opts.rest ?? ["--prune", "--archive-stale"], options); return finish(); }
+    finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+  try { reapBranchesCommand(opts.rest ?? ["--prune", "--archive-stale"], options); return finish(); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+// The sync pass has a sync result; the async option additionally exercises the daemon's ledger reader.
+const wipePass = (opts: Parameters<typeof wipeDispositionPass>[0] = {}) =>
+  wipeDispositionPass(opts) as Exclude<ReturnType<typeof wipeDispositionPass>, Promise<unknown>>;
+
+test("the armed disposition closes only a PR whose attempt a pair row measured, after a fresh state read", () => {
+  const { calls, closes, pushes, act } = wipePass({ armed: true, measured: [1, 2] });
+  assert.deepEqual(act.closed, [101, 102]);
+  assert.deepEqual(act.archived.map((a: { name: string }) => a.name), [wipeBranch(1), wipeBranch(2)]);
+  assert.equal(closes.length, 2);
+  assert.equal(pushes.length, 2);
+  for (const n of [1, 2]) {
+    const read = calls.findIndex((c) => c[0] === "gh" && c[2] === `repos/test/repo/pulls/${100 + n}`);
+    const close = calls.indexOf(closes[n - 1]);
+    assert.ok(read >= 0 && read < close && close < calls.indexOf(pushes[n - 1]));
+    assert.ok(calls[read].includes("Cache-Control: no-cache"));
+    assert.match(closes[n - 1].at(-1)!, new RegExp(`${wipeRun(1)}, ${wipeRun(2)}`));
+  }
+  const stale = wipePass({ armed: true, indices: [1, 2], freshStates: { 1: "merged" } });
+  assert.deepEqual(stale.act.failed.map((f: { name: string }) => f.name), [wipeBranch(1)]);
+  assert.deepEqual(stale.act.closed, [102], "one stale PR does not block the next attempt");
+  assert.deepEqual(stale.act.archived.map((a: { name: string }) => a.name), [wipeBranch(2)]);
+});
+
+test("the armed disposition never closes or deletes an unmeasured attempt", () => {
+  for (const armed of [false, true]) for (const state of ["open", "closed", "none", "merged"]) {
+    const run = wipePass({ armed, measured: [1], indices: [1, 2], states: { 2: state }, staleArchive: true });
+    assert.equal(run.shadow.unmeasured, 1);
+    assert.ok(run.pushes.every((c) => !c.some((arg) => arg.includes(wipeBranch(2)))));
+    assert.ok(run.closes.every((c) => !c.some((arg) => arg.endsWith("/102"))));
+    assert.deepEqual(run.act?.archived.map((a: { name: string }) => a.name) ?? [], armed ? [wipeBranch(1)] : []);
+  }
+  const failedRead = wipePass({ armed: true, readFails: true });
+  assert.equal(failedRead.shadow.measured, 0);
+  assert.match(failedRead.shadow.pair_read_error, /pair rows unavailable/);
+  assert.deepEqual([failedRead.closes, failedRead.pushes, failedRead.act.archived], [[], [], []]);
+});
+
+test("the armed disposition disposes at most two attempts per pass", async () => {
+  const first = await wipeDispositionPass({ armed: true, indices: [1, 2, 3, 4, 5], async: true });
+  assert.equal(first.act.capped, 3);
+  assert.deepEqual(first.act.archived.map((a: { name: string }) => a.name), [wipeBranch(1), wipeBranch(2)]);
+  assert.equal(first.closes.length, 2);
+  assert.equal(first.pushes.length, 2);
+  const next = wipePass({ armed: true, indices: [3, 4, 5] });
+  assert.equal(next.act.capped, 1);
+  assert.deepEqual(next.act.archived.map((a: { name: string }) => a.name), [wipeBranch(3), wipeBranch(4)]);
+  const failed = wipePass({ armed: true, indices: [1, 2, 3], moved: 1 });
+  assert.equal(failed.act.capped, 1);
+  assert.deepEqual(failed.act.closed, [102]);
+  assert.deepEqual(failed.act.failed.map((f: { name: string }) => f.name), [wipeBranch(1)]);
+});
+
+test("a disposed attempt tip is archived under refs/rmd-recovery/reaped before its branch is deleted", async () => {
+  const { pushes, act } = wipePass({ armed: true, indices: [1, 2], states: { 1: "closed", 2: "none" } });
+  for (const n of [1, 2]) {
+    assert.deepEqual(pushes[n - 1], ["git", "push", "--atomic", `--force-with-lease=refs/heads/${wipeBranch(n)}:s${n}`,
+      "origin", `s${n}:refs/rmd-recovery/reaped/${wipeBranch(n)}/s${n}`, `:refs/heads/${wipeBranch(n)}`]);
+  }
+  assert.deepEqual(act.archived.map((a: { reason: string }) => a.reason), ["wipe_test_measured", "wipe_test_measured"]);
+  assert.deepEqual(act.closed, [], "closed PRs and attempts with no PR need no close");
+  const refused = wipePass({ armed: true, indices: [1, 2], leaseFails: 1 });
+  assert.deepEqual(refused.act.archived.map((a: { name: string }) => a.name), [wipeBranch(2)]);
+  assert.match(refused.act.failed[0].error, /lease rejected/);
+  const { planMeasuredWipeTestAttemptDisposition } = await import("#src/lib/wipe-test.js");
+  const { disposeMeasuredWipeTestAttemptsSteps } = await import("#src/lib/branch-reaper.js");
+  const origin = gitRepo({ bare: true, kind: "wipe-disposition-origin" });
+  const work = gitRepo({ kind: "wipe-disposition-work" });
+  try {
+    work.addRemote("origin", origin.dir);
+    work.git("push", "-q", "origin", "HEAD:refs/heads/main");
+    const shaByName = new Map<string, string>();
+    for (const n of [1, 2]) {
+      work.git("commit", "-q", "--allow-empty", "-m", `attempt ${n}`);
+      const sha = work.git("rev-parse", "HEAD");
+      work.git("push", "-q", "origin", `HEAD:refs/heads/${wipeBranch(n)}`);
+      shaByName.set(wipeBranch(n), sha);
+    }
+    const candidates = planMeasuredWipeTestAttemptDisposition({
+      branches: [1, 2].map((n) => ({ name: wipeBranch(n), prState: "none" })), shaByName,
+      pairRows: [{ step: "wipetest.pair", arm_a_run_id: wipeRun(1), arm_b_run_id: wipeRun(2) }],
+    });
+    const outcome = runStepsSync(disposeMeasuredWipeTestAttemptsSteps(candidates, "test", "repo",
+      (cmd, args) => cmd === "git" ? work.git(...args) : "[[]]"));
+    assert.deepEqual(outcome.failed, []);
+    assert.equal(outcome.archived.length, 2);
+    const refs = origin.git("for-each-ref", "--format=%(refname) %(objectname)");
+    for (const a of outcome.archived) {
+      assert.ok(refs.includes(`${a.archive_ref} ${a.sha}`));
+      assert.ok(!refs.includes(`refs/heads/${a.name} `));
+      const restore = staleHoldRestoreCommand(a.name, a.sha).split(" && ").map((cmd) => cmd.split(" "));
+      for (const argv of restore) work.git(...argv.slice(1));
+      assert.equal(origin.git("rev-parse", `refs/heads/${a.name}`), a.sha);
+    }
+  } finally { work.cleanup(); origin.cleanup(); }
+});
+
+test("the wipe-test attempt disposition is off by default and ledgers only the shadow", () => {
+  const policy = loadPolicy(join(REPO_ROOT, "plan", "policy.yaml"));
+  assert.equal(policy.values.sweep.armWipeTestAttemptDisposition, false);
+  assert.equal(policy.origin["sweep.armWipeTestAttemptDisposition"].kind, "net-new");
+  for (const armed of [false, "absent"] as const) {
+    const run = wipePass({ armed, indices: [1, 2], staleArchive: true });
+    assert.deepEqual(run.rows.filter((r) => r.step.startsWith("wipe_test.")).map((r) => r.step), ["wipe_test.attempt_shadow"]);
+    assert.equal(run.shadow.measured, 2);
+    assert.deepEqual([run.closes, run.pushes], [[], []]);
+  }
+  for (const opts of [{ unreadablePolicy: true }, { rest: [] }]) {
+    const run = wipePass({ armed: true, ...opts });
+    assert.equal(run.act, undefined);
+    assert.deepEqual([run.closes, run.pushes], [[], []]);
+  }
+});
+
+test("a refused measured attempt records its cause and preserves the next attempt's disposition", () => {
+  for (const opts of [{ moved: 1 }, { closeFails: 1 }, { freshStates: { 1: "closed" } }, { freshSha: 1 }, { listEmpty: 1 }]) {
+    const run = wipePass({ armed: true, indices: [1, 2], ...opts });
+    assert.deepEqual(run.act.failed.map((f: { name: string }) => f.name), [wipeBranch(1)]);
+    assert.deepEqual(run.act.archived.map((a: { name: string }) => a.name), [wipeBranch(2)]);
+  }
+  for (const opts of [{ listFails: true }, { malformed: true }, { duplicatePr: true }]) {
+    const run = wipePass({ armed: true, indices: [1], ...opts });
+    assert.equal(run.act.failed.length, 1);
+    assert.deepEqual([run.closes, run.pushes, run.act.archived], [[], [], []]);
+  }
+});
