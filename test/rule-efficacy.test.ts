@@ -4,16 +4,16 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { test } from "node:test";
+import * as ruleEfficacy from "#src/lib/rule-efficacy.js";
 import {
   escalateRepeatingRules,
   ruleEfficacyProposalId,
   ruleEfficacyReport,
-  RULE_EFFICACY_ESCALATION_THRESHOLD,
   RULE_SIGNATURES,
   declaredChannel,
   type MeasurableRuleSignature,
   type RuleSignature,
-} from "../src/lib/rule-efficacy.js";
+} from "#src/lib/rule-efficacy.js";
 import { parseProposalRegistry } from "../src/lib/inbox.js";
 import { configPath, type Config } from "../src/lib/config.js";
 import { ruleEfficacyCommand } from "../src/run-task.js";
@@ -42,6 +42,10 @@ const FIXTURE_RULE: MeasurableRuleSignature = {
   stepPatterns: [/^fixture\.failure$/],
 };
 const FIXTURE_TABLE: readonly RuleSignature[] = [FIXTURE_RULE];
+
+test("rule efficacy threshold is not exported", () => {
+  assert.equal(Object.hasOwn(ruleEfficacy, "RULE_EFFICACY_ESCALATION_THRESHOLD"), false);
+});
 
 // ── ruleEfficacyReport: the pure core ──────────────────────────────────────────────────────
 
@@ -208,7 +212,7 @@ test("a REPEATING rule below the escalation threshold drafts nothing", () => {
       repeatingCount: 1,
       repeatIncidentRate: 1,
     };
-    assert.equal(report.rules[0].recurrences.length < RULE_EFFICACY_ESCALATION_THRESHOLD, true);
+    assert.equal(report.rules[0].recurrences.length, 1);
     const drafted = escalateRepeatingRules(report, registryPath);
     assert.equal(drafted, null);
     assert.equal(existsSync(registryPath), false, "a no-op escalation must never touch disk");

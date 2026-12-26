@@ -140,9 +140,14 @@ export async function planTypecheckPartsAsync(
  *  no sample leaves the check with none, never a peak that is too low. */
 export function combinedObservation(parts: ReadonlyArray<TypecheckObservation | undefined>): TypecheckObservation {
   const peaks = parts.map((part) => part?.peak), rechecked = parts.map((part) => part?.rechecked);
+  const reuse = parts.map((part) => part?.reuse).filter((part) => part !== undefined);
   const known = (values: Array<number | undefined>): values is number[] => values.every((value) => value !== undefined);
   return {
     ...(known(peaks) ? { peak: Math.max(...peaks) } : {}), ...(known(rechecked) ? { rechecked: rechecked.reduce((sum, n) => sum + n, 0) } : {}),
+    // A changed source file is in every part that loads it, so the largest count and not the sum.
+    ...(reuse.length > 0 ? { reuse: {
+      changed: Math.max(...reuse.map((part) => part.changed)), ...(reuse.some((part) => part.lost) ? { lost: reuse.find((part) => part.lost)!.lost } : {}),
+    } } : {}),
   };
 }
 

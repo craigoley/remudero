@@ -265,8 +265,10 @@ function moduleUrlPlugin(bundleDir) {
   };
 }
 
-function bundleBanner(bundleDir, entryPath, { worker = false } = {}) {
-  const entryRel = relative(bundleDir, entryPath).split(sep).join("/");
+/** Stands for an entry's own path in the banner its whole pass shares; each bundle's text gets its own path instead. */
+const ENTRY_MARK = "@@rmd-entry@@";
+
+function bundleBanner({ worker = false } = {}) {
   // W1-T8777: every bundle marks its isolate, so a module it holds can tell it has no tsx loader (bundledWorkerUrl).
   const marked = ["const __rmd_bundle_url = import.meta.url;", "globalThis.__rmd_bundled = true;"];
   // A worker keeps its parent's `process.argv`: a worker module's main-module guard must not see itself as the entry.
@@ -276,8 +278,31 @@ function bundleBanner(bundleDir, entryPath, { worker = false } = {}) {
   return [
     'import { fileURLToPath as __rmd_fileURLToPath } from "node:url";',
     ...marked,
-    `process.argv[1] = __rmd_fileURLToPath(new URL(${JSON.stringify(entryRel)}, __rmd_bundle_url));`,
+    `process.argv[1] = __rmd_fileURLToPath(new URL(${JSON.stringify(ENTRY_MARK)}, __rmd_bundle_url));`,
   ].join("\n");
+}
+
+/** `text` with the entry's own path in its banner. The path stands on one line, so the source map needs no change. */
+function withEntryPath(text, entryRel) {
+  const mark = Buffer.from(JSON.stringify(ENTRY_MARK));
+  const at = text.indexOf(mark);
+  if (at < 0) throw new Error(`the bundle of ${entryRel} has no banner`);
+  return Buffer.concat([text.subarray(0, at), Buffer.from(JSON.stringify(entryRel)), text.subarray(at + mark.length)]);
+}
+
+/** Where the compiler's own memory cleaner starts to work harder: what one build held when each bundle had its own pass.
+ *  A target, never a stop. */
+const COMPILER_MEMORY_TARGET = "1100MiB";
+
+/** Runs `work` with the target set for a compiler process it starts. A value the caller already set stays. */
+async function withCompilerMemoryTarget(work) {
+  if (process.env.GOMEMLIMIT !== undefined) return work();
+  process.env.GOMEMLIMIT = COMPILER_MEMORY_TARGET;
+  try {
+    return await work();
+  } finally {
+    delete process.env.GOMEMLIMIT;
+  }
 }
 
 /** SHA-256 of a bundle's bytes: a source hash says what a bundle was built FROM, never what the file now holds. */
@@ -304,22 +329,27 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = childEntri
   // Remove the old manifest first, so a failed rebuild leaves no manifest vouching for half-written bundles.
   rmSync(join(bundleDir, MANIFEST_NAME), { force: true });
   const hashBefore = sourceHash(root, esbuild.version);
-  /** One bundle, built in memory as if at its layout path, then written where outDir says: the bytes never depend on outDir. */
-  const bundleOne = async (label, source, bundle, worker) => {
-    const entryPath = resolve(root, source);
-    if (!existsSync(entryPath)) throw new Error(`${label}: source ${source} does not exist under ${root}`);
-    const outfile = join(bundleDir, bundle);
-    const result = await esbuild.build({
+  /**
+   * One pass for all of `wanted`, so a module they share is parsed once, not once per bundle: 35 CPU seconds a build fell
+   * to 17. Built in memory as if at the layout paths, then written where outDir says: the bytes never depend on outDir.
+   */
+  const bundleAll = async (wanted, worker) => {
+    if (wanted.length === 0) return [];
+    for (const { label, source } of wanted) {
+      if (!existsSync(resolve(root, source))) throw new Error(`${label}: source ${source} does not exist under ${root}`);
+    }
+    const { outputFiles } = await esbuild.build({
       absWorkingDir: root,
-      entryPoints: [entryPath],
-      outfile: join(layout, bundle),
+      entryPoints: wanted.map(({ source, bundle }) => ({ in: resolve(root, source), out: basename(bundle, ".mjs") })),
+      outdir: layout,
+      outExtension: { ".js": ".mjs" },
       write: false,
       bundle: true,
       platform: "node",
       format: "esm",
       packages: "external",
       logLevel: "silent",
-      banner: { js: bundleBanner(layout, entryPath, { worker }) },
+      banner: { js: bundleBanner({ worker }) },
       define: { "import.meta.url": "__rmd_module_url" },
       // esbuild renames a symbol that collides across the merged modules (`spawn` -> `spawn4`); keepNames restores each
       // function's own name, which V8 prints in a stack frame, so serve.memory names a bundled spawn site as tsx does.
@@ -330,26 +360,33 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = childEntri
       sourcesContent: false,
       plugins: [moduleUrlPlugin(layout)],
     });
-    const output = result.outputFiles?.find((f) => f.path === join(layout, bundle));
-    const map = result.outputFiles?.find((f) => f.path === join(layout, `${bundle}.map`));
-    rmSync(outfile, { force: true });
-    rmSync(`${outfile}.map`, { force: true });
-    if (map) writeFileSync(`${outfile}.map`, map.contents);
-    if (output) writeFileSync(outfile, output.contents);
-    const payload = readIfPresent(outfile) ?? Buffer.alloc(0);
-    if (payload.length === 0) throw new Error(`${label}: esbuild reported success but wrote no bundle at ${outfile}`);
-    return { bundle, bytes: payload.length, sha256: payloadDigest(payload) };
+    return wanted.map(({ label, source, bundle }) => {
+      const contentsOf = (name) => outputFiles?.find((f) => f.path === join(layout, name))?.contents;
+      const outfile = join(bundleDir, bundle);
+      const output = contentsOf(bundle);
+      const map = contentsOf(`${bundle}.map`);
+      rmSync(outfile, { force: true });
+      rmSync(`${outfile}.map`, { force: true });
+      if (map) writeFileSync(`${outfile}.map`, map);
+      if (output) {
+        const text = Buffer.from(output.buffer, output.byteOffset, output.byteLength);
+        writeFileSync(outfile, worker ? text : withEntryPath(text, relative(layout, resolve(root, source)).split(sep).join("/")));
+      }
+      const payload = readIfPresent(outfile) ?? Buffer.alloc(0);
+      if (payload.length === 0) throw new Error(`${label}: esbuild reported success but wrote no bundle at ${outfile}`);
+      return { bundle, bytes: payload.length, sha256: payloadDigest(payload) };
+    });
   };
-  const built = [];
-  for (const entry of entries) {
-    built.push({ name: entry.name, source: entry.source, ...(await bundleOne(`child entry ${entry.name}`, entry.source, `${entry.name}.mjs`, false)) });
-  }
-  const builtWorkers = [];
   // A tree that lacks a declared worker module (a fixture, a consumer checkout) builds the rest; the real tree holding
   // every one is a test's claim, and a bundled parent missing one refuses loudly at the start (bundledWorkerUrl).
-  for (const module of workers.filter((declared) => existsSync(resolve(root, declared)))) {
-    builtWorkers.push({ module, ...(await bundleOne(`worker entry ${module}`, module, workerBundleName(module), true)) });
-  }
+  const present = workers.filter((declared) => existsSync(resolve(root, declared)));
+  // Two passes, one after the other: all bundles in one would hold more than twice the compiler memory.
+  const [entryFiles, workerFiles] = await withCompilerMemoryTarget(async () => [
+    await bundleAll(entries.map(({ name, source }) => ({ label: `child entry ${name}`, source, bundle: `${name}.mjs` })), false),
+    await bundleAll(present.map((module) => ({ label: `worker entry ${module}`, source: module, bundle: workerBundleName(module) })), true),
+  ]);
+  const built = entries.map(({ name, source }, i) => ({ name, source, ...entryFiles[i] }));
+  const builtWorkers = present.map((module, i) => ({ module, ...workerFiles[i] }));
   const hashAfter = sourceHash(root, esbuild.version);
   if (hashAfter !== hashBefore) throw new Error("src/ changed while the child entries were being built; rerun the build");
   const manifest = { schema: MANIFEST_SCHEMA, sourceHash: hashBefore, recipe: RECIPE_VERSION, esbuild: esbuild.version, entries: built, workers: builtWorkers };

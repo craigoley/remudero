@@ -534,6 +534,11 @@ export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): str
     ...(candidate.trailerless ? [
       "THIS PR HAS NO TASK RECORD: no amendment or retirement can land for it. Answer GRILL, and put the threat model",
       "below in the reason, so the person who rebuilds or re-scopes the PR builds against it.",
+      `${candidate.id} is the case and ledger key only, never a plan task ID.`,
+      "Do not invent a W1-T ID or infer a contract from a missing task record.",
+      `The contract is the PR body's Acceptance block at held head ${candidate.held?.headSha}.`,
+      "If the operator chooses to file remediation work, present it as a ratification candidate with a NEW-* placeholder;",
+      "rmd approve reserves the real task ID.",
       "",
     ] : []),
     `${candidate.trailerless ? "PR" : "TASK"} ${candidate.id}${candidate.trailerless ? "" : ` (shard ${candidate.shard})`}:`,
