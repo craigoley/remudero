@@ -11954,6 +11954,12 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "pushes that onto the bump's own branch. It grades nothing and gates nothing; the exact-pin rule it satisfies is " +
     "measured by the tests that read .nvmrc against deploy/Dockerfile, and those stay the instrument.",
   "plan/tasks.yaml": "plan/task DATA, not gate logic",
+  "scripts/nearby-suites.mjs":
+    "runs the tests a build is most likely to break in the hosted pre-open run and records whose failure each one is. No " +
+    "gate reads its reports yet; the change that lets one decide a build must move this path to INSTRUMENT_SURFACE.",
+  "scripts/recent-red-suites.json":
+    "a list of test files that lately failed, kept by the test gardener. It only adds tests to the author preflight and to the " +
+    "hosted pre-open run, never takes one away, and holds no rule; same shape as scripts/test-tier-manifest.json below.",
   "scripts/build-read-map.mjs": "Builds optional nightly suite-read evidence. No nightly coverage or test verdict reads its output.",
   "package-lock.json": "a dependency lockfile, not gate logic",
   "deploy/package.json": "the image's CLI manifest, an acr-build trigger input (IMAGE_BAKED_PATHS), not gate logic",

@@ -51,6 +51,7 @@ import { evidenceRevisionOf, validateEvidenceRevision } from "./feedback-evidenc
 import { feedbackPublicationSteps, type FeedbackPublicationContext } from "./contributor-admission.js";
 import {
   PlanPrPreflightRefusedError,
+  PlanPrPreflightTimedOutError,
   planPrPreflightAtCommit,
   planPrPreflightAllows,
   planPrPreflightAtCommitAsync,
@@ -602,11 +603,35 @@ export function discriminatingLandingProof(path: string, content: LandingContent
     .filter((l) => l.trim() !== "" && l === l.trimEnd() && l.length <= LANDING_PROOF_LINE_MAX && !unportable.test(l) && !baseLines.has(l));
   const line = candidates.find((l) => lifecycleLine.test(l)) ?? candidates[0];
   if (line === undefined) return undefined;
-  return `grep: ^${line.replace(/[.*$+?(){}|]/g, (c) => `[${c}]`)}$ in ${path}`;
+  return `grep: ^${grepLiteral(line)}$ in ${path}`;
+}
+
+const grepLiteral = (text: string): string => text.replace(/[.*$+?(){}|]/g, (c) => `[${c}]`);
+
+/**
+ * The proof for a change whose new lines are all too long, or hold a character no pattern may: a piece of one of them
+ * that main's copy holds nowhere. Without it the template stands, main passes that too, and the landing is refused.
+ */
+export function landingFragmentProof(path: string, content: LandingContent): string | undefined {
+  const base = content.base(path);
+  const head = content.head(path);
+  if (base === undefined || head === undefined) return undefined;
+  const baseLines = new Set(base.split("\n"));
+  for (const line of head.split("\n")) {
+    if (baseLines.has(line)) continue;
+    for (const run of line.split(/[\\^[\]\t\x00-\x08\x0b-\x1f\x7f]/)) {
+      const step = LANDING_PROOF_LINE_MAX / 2; // half-overlapping pieces: a short change on a seam is still whole in one
+      for (let at = 0; at === 0 || at + step < run.length; at += step) {
+        const piece = run.slice(at, at + LANDING_PROOF_LINE_MAX).trim();
+        if (piece !== "" && !base.includes(piece)) return `grep: ${grepLiteral(piece)} in ${path}`;
+      }
+    }
+  }
+  return undefined;
 }
 
 function landingProof(path: string, template: string, content: LandingContent | undefined): string {
-  return (content && discriminatingLandingProof(path, content)) ?? template;
+  return (content && (discriminatingLandingProof(path, content) ?? landingFragmentProof(path, content))) ?? template;
 }
 
 function feedbackCommitMessage(unlanded: string[]): string {
@@ -849,6 +874,24 @@ function* refreshLandingRef(net: LandingNet, branch: string): Generator<LandingA
     }
   }
   return false;
+}
+
+/**
+ * The landing's own files that a proof-discrimination refusal names, or none when any part of the refusal is about
+ * something else. Only a strict subset is worth setting aside: a refusal of every file leaves nothing to land.
+ */
+export function filesRefusedByName(failures: PlanPrPreflightResult["failures"], files: readonly string[]): string[] {
+  const named = new Set<string>();
+  for (const failure of failures) {
+    if (failure.check !== PROOF_DISCRIMINATION_RULE) return [];
+    for (const line of [failure.firstLine, ...(failure.lines ?? [])]) {
+      const proof = provedOfLine(line);
+      const file = proof === undefined ? undefined : files.find((f) => proof.endsWith(` in ${f}`));
+      if (file === undefined) return [];
+      named.add(file);
+    }
+  }
+  return named.size < files.length ? [...named] : [];
 }
 
 /**
@@ -1243,6 +1286,7 @@ function* finishLanding(
   rebuild: () => Generator<LandingAsk, LandingTreeBuild, AskReply>,
   env: NodeJS.ProcessEnv,
   opts: LandFeedbackOpts,
+  buildWithout?: (refused: readonly string[], reason: string) => Generator<LandingAsk, LandingTreeBuild, AskReply>,
 ): LandingSteps {
   const requestReview = opts.requestReview;
   // W1-T3561: fold a build's refusals onto a result — never onto the tree/files it names, so a
@@ -1358,7 +1402,13 @@ function* finishLanding(
   try {
     yield* pushOnce(build);
   } catch (firstErr) {
-    if (firstErr instanceof PlanPrPreflightRefusedError) return withRefused({ landed: false, files: [], error: firstErr.message }, build);
+    if (firstErr instanceof PlanPrPreflightRefusedError) {
+      const named = firstErr instanceof PlanPrPreflightTimedOutError ? [] : filesRefusedByName(firstErr.failures, build.unlanded);
+      if (buildWithout === undefined || named.length === 0) return withRefused({ landed: false, files: [], error: firstErr.message }, build);
+      // Each turn sets at least one file aside, so this ends. The files stay queued and are tried again on the next pass.
+      const rest = yield* buildWithout(named, firstErr.message);
+      return yield* finishLanding(kind, net, rest, rebuild, env, opts, buildWithout);
+    }
     if (!lostLease(firstErr)) return withRefused({ landed: false, files: [], error: pushFailure(kind.branch, firstErr) }, build);
     // W1-T3560: rebuild ONCE against the new tip on lease loss; other push failures report themselves.
     let retried: LandingTreeBuild;
@@ -1530,6 +1580,8 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
   let checkoutFollow: CheckoutFollow | undefined;
   let waitingForCompany: LandFeedbackResult["waitingForCompany"];
   const setAside: FeedbackRefusal[] = [];
+  /** Files this pass's preflight refused by name, and why: they stay pending while the rest land. */
+  const refusedByPreflight = new Map<string, string>();
   const withAcknowledgement = (result: LandFeedbackResult): LandFeedbackResult => ({
     ...result,
     ...(setAside.length === 0 ? {} : { refused: [...setAside, ...(result.refused ?? [])] }),
@@ -1585,6 +1637,8 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         ...queuedFeedbackSources(queueRoot, opts.queueScope),
       ];
       for (const [rel, abs] of candidates) {
+        const refusal = refusedByPreflight.get(rel);
+        if (refusal !== undefined) { refused.push({ path: rel, reason: refusal }); continue; }
         const gateRefusal = destinationGateRefusal(opts, rel, readFileSync(abs, "utf8"));
         if (gateRefusal) { refused.push(gateRefusal); continue; }
         const localSha = (yield* net.git(["hash-object", abs])).trim();
@@ -1668,7 +1722,12 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
       return yield* buildTree((yield* net.git(["rev-parse", "origin/main"])).trim());
     };
 
-    return withAcknowledgement(yield* finishLanding(kind, net, initialBuild, rebuild, env, opts));
+    const buildWithout = function* (named: readonly string[], reason: string): Generator<LandingAsk, LandingTreeBuild, AskReply> {
+      for (const rel of named) refusedByPreflight.set(rel, reason);
+      return yield* rebuild();
+    };
+
+    return withAcknowledgement(yield* finishLanding(kind, net, initialBuild, rebuild, env, opts, buildWithout));
   } catch (e) {
     return withAcknowledgement({ landed: false, files: [], error: String((e as Error)?.message ?? e) });
   } finally {

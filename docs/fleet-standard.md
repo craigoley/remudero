@@ -33,6 +33,7 @@ page and that list equal.
 | `dependency-updates` | Dependabot updates the packages and GitHub Actions. | `.github/dependabot.yml` |
 | `pinned-actions` | Each action is pinned to a full commit, and each container image to a version or digest. | Workflow files |
 | `time-limits` | Each job has `timeout-minutes`. | Workflow files |
+| `fork-check` | A job that may write or names a secret other than `GITHUB_TOKEN`, and checks out pull request code, has a step checking its origin when triggered by `workflow_dispatch`, `repository_dispatch`, `workflow_run`, `schedule` or `pull_request_target`. A job's `if:` does not count; `pull_request` alone and `issue_comment` are excluded. | Workflow files |
 | `live-check` | `live-check.yml` tests the live site on a schedule and opens one issue when it fails. | `live-check.yml` |
 | `build-skip` | A repository with a live site has core's `scripts/skip-vercel-build.sh`, and `vercel.json` runs it as `ignoreCommand`. | The repository |
 | `agent-rules` | There is a `CLAUDE.md` or `AGENTS.md`. | The repository |
