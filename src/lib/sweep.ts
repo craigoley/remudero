@@ -29200,7 +29200,8 @@ async function runSweepPinned(
       diagnoses.push(`fixed-on-main (branch refresh ${outcome ?? "unavailable"})`);
     }
     // PR 16213: a mergeable head the risk judge refused waits for a person, so the report names that hold.
-    const riskHold = fields.blocker === "awaiting-arm" ? riskHoldAtHead(currentRows, pr) : undefined;
+    const riskWait = fields.blocker === "escalated" ? riskWaitByPr.get(pr.prNumber) : undefined;
+    const riskHold = fields.blocker === "awaiting-arm" || riskWait !== undefined ? riskHoldAtHead(currentRows, pr) ?? riskWait : undefined;
     if (riskHold !== undefined) diagnoses.push(riskHold);
     if (stageRows.some(row => row.step === "review.posted") &&
         !stageRows.some(row => row.step === "automerge.armed")) diagnoses.push("review loop");
@@ -29218,7 +29219,7 @@ async function runSweepPinned(
     // stall nobody is told about is the defect this report exists for -- but it names the escalation it found.
     let originalEscalationOpen = false;
     let escalationFields: Record<string, unknown> = {};
-    if (fields.blocker === "escalated") {
+    if (fields.blocker === "escalated" && riskWait === undefined) {
       const original = ownEscalationAtHead(currentRows, pr);
       const answered = pr.pendingAnswer !== undefined && pr.pendingAnswer.spent !== true;
       const at = (original?.ts === undefined ? "" : ` at ${original.ts}`) +
@@ -29273,6 +29274,8 @@ async function runSweepPinned(
   const planProofBlockedPrs = new Set<number>();
   /** W1-T12709: the blocker a parked-pr remedy gave a pull request this pass; it outranks plan-proof-unrunnable. */
   const parkedBlockerByPr = new Map<number, PrBlocker>();
+  /** W1-T17135: heads a standing risk refusal keeps unarmed this pass, each with its stand-down sentence. */
+  const riskWaitByPr = new Map<number, string>();
   /** W1-T10339: taskless capped PRs, repaired in their own body by the fix lane (never plan repair). */
   const bodyProofRepairPrs = new Set<number>();
   const baseRedStandDownPrs = new Set<number>();
@@ -31408,10 +31411,13 @@ async function runSweepPinned(
     const scannerPreparationReason = extraDisposedFields?.code_scanning_fix_preparing === true &&
       typeof extraDisposedFields.code_scanning_fix_reason === "string" ? extraDisposedFields.code_scanning_fix_reason
       : extraDisposedFields?.risk_judge_fix_preparing === true ? RISK_STOP_FIX_REASON : undefined;
+    // W1-T17135: no arm and no fix round this pass, so the head waits for the risk decision. A merge hold and a blocked alert outrank it.
+    const riskWait = disposition === "mergeable" && !acted && mergeHold === undefined && securityHold?.state !== "blocked" &&
+      scannerPreparationReason === undefined ? riskWaitByPr.get(pr.prNumber) : undefined;
     const refusedMergeState = withInheritedMergeState(pr, ledgerLines, mainTipSha).refused;
     const shownReason = (mergeHold !== undefined
       ? `held by ${describeHoldSetter(mergeHold)}: ${mergeHold.reason} — auto-merge refused until an operator releases it (rmd merge-hold)`
-      : securityText ? securityText : ownFilesHold !== undefined
+      : riskWait ? riskWait : securityText ? securityText : ownFilesHold !== undefined
         ? `review success, required checks green — merge waits: ${ownFilesHold} for its refreshed head; it merges on a later pass`
       : scannerPreparationReason !== undefined ? scannerPreparationReason : notDispatched !== undefined
         ? `${reason.replace(/\bdispatching\b/g, "would dispatch")} — NOT DISPATCHED this pass: ${notDispatched}`
@@ -31431,6 +31437,7 @@ async function runSweepPinned(
         (isBlockedCi(pr) && pr.isPlanFiling === true))) || metadataWait,
       ownRed: disposition === "blocked-fixable" && (isBlockedCi(pr) || bodyProofRepairPrs.has(pr.prNumber)),
       operatorHold: mergeHold !== undefined,
+      riskRefusalStands: riskWait !== undefined,
       dispatchHeld: dispatchHold && dispatchHeldAs(pr, dispatchHold, ledgerLines),
       securityArmRefusal: securityHold,
     });
@@ -33419,6 +33426,16 @@ async function runSweepPinned(
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
         riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined;
+        if (refused && !armedByGitHub) {
+          // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
+          // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
+          const issueUrl = prior.riskRefused.get(riskRefusedKey);
+          riskWaitByPr.set(pr.prNumber, (issueUrl
+            ? `risk judge escalated this head, no operator override recorded — see ${issueUrl}`
+            : "risk judge escalated this head, no operator override recorded") +
+            (handArmStands === undefined ? "" : `; no hand arm taken: ${handArmStands}`) +
+            (riskStopFixRefused === undefined ? "" : `; no fix round: ${riskStopFixRefused}`));
+        }
         if (riskStopFixDue) alreadyDone = false;
         const idleEligible = armedByGitHub && !refused && hold === undefined && stackParentWithdrawal === undefined;
         if (!idleEligible) clearIdle(pr);
@@ -33457,14 +33474,7 @@ async function runSweepPinned(
           dedupStandDownReason = rearmReason ?? `GitHub disarmed this head after ${rearms} sweep re-arms (bound ` +
             `${MAX_REARMS_AFTER_DISARM_PER_HEAD}) — not re-armed; escalated once, see ${REARM_EXHAUSTED_STEP}`;
         } else if (refused) {
-          // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
-          // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
-          const issueUrl = prior.riskRefused.get(riskRefusedKey);
-          dedupStandDownReason = (issueUrl
-            ? `risk judge escalated this head, no operator override recorded — see ${issueUrl}`
-            : "risk judge escalated this head, no operator override recorded") +
-            (handArmStands === undefined ? "" : `; no hand arm taken: ${handArmStands}`) +
-            (riskStopFixRefused === undefined ? "" : `; no fix round: ${riskStopFixRefused}`);
+          dedupStandDownReason = riskWaitByPr.get(pr.prNumber);
         } else if (hold !== undefined) {
           dedupStandDownReason = "an operator merge hold stands over this PR — refusing to arm until it is released";
         }
