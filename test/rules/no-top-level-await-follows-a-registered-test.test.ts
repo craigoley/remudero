@@ -79,8 +79,8 @@ test("late-await criterion 1: no tracked test file awaits at the top level below
 test("late-await criterion 2: a late await is named by file and line in each form", () => {
   const head = 'import { test as check, describe } from "node:test";\n';
   const forms: Record<string, string> = {
-    "import.test.ts": `${head}check("a", () => {});\nconst { b } = await import("./b.js");\ncheck("b", () => b());\n`,
-    "cast.test.ts": `${head}describe("a", () => {});\nconst c = (await import("./c.js")) as { c: () => void };\n`,
+    "import.test.ts": `${head}check("a", () => {});\nconst { b } = await import("node:os");\ncheck("b", () => b());\n`,
+    "cast.test.ts": `${head}describe("a", () => {});\nconst c = (await import("node:path")) as { c: () => void };\n`,
     "awaited-test.test.ts": `${head}await check("a", () => {});\nawait check("b", () => {});\n`,
     "for-await.test.ts": `${head}for (const n of ["a"]) check(n, () => {});\nfor await (const n of names()) check(n, () => {});\n`,
     "block.test.ts": `${head}check.skip("a", () => {});\nif (process.env.CI) {\n  await ready();\n}\n`,
