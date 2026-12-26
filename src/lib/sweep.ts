@@ -19980,7 +19980,10 @@ async function amendmentMergeTimes(rows: readonly Record<string, unknown>[], tas
  *  newest; each side keeps its own order, and a row with no readable ts is taken where it stands. */
 export function mergePriorRoundHistory(union: readonly Record<string, unknown>[], snapshot: readonly Record<string, unknown>[]):
   Record<string, unknown>[] {
-  const seen = new Set(union.map(row => JSON.stringify(row)));
+  // W1-T19042: equal rows carry the same time, so of the whole history only rows of a snapshot row's time are written out.
+  const timeText = (row: Record<string, unknown>) => typeof row.ts === "string" ? row.ts : undefined;
+  const times = new Set(snapshot.map(timeText));
+  const seen = new Set(union.filter(row => times.has(timeText(row))).map(row => JSON.stringify(row)));
   const extra = snapshot.filter(row => !seen.has(JSON.stringify(row)));
   const time = (row: Record<string, unknown>) => typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
   const merged: Record<string, unknown>[] = [];
@@ -24030,7 +24033,11 @@ export function fixSeedRead(
     // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
     earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
       line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
-    if (earlyStandDown === undefined) return undefined;
+    // W1-T15837: a child that died without writing any row is confirmed gone only by a LATER complete adoption census
+    // that adopted no child naming this task; a missing row alone proves nothing, and an adopted or uncertain census keeps it live.
+    if (earlyStandDown === undefined &&
+        (seed.runId === undefined || !continuationEndedAtTaskBoot(lines, seedAt, seed.runId, taskId, runId)) &&
+        fixSeedSettlementAt(lines, pr, seed) <= seedAt) return undefined;
   }
   // W1-T11169: a written settlement for this (PR, head, seed) is read back until a later dispatch starts a new seed.
   const settledAt = fixSeedSettlementAt(lines, pr, seed);
