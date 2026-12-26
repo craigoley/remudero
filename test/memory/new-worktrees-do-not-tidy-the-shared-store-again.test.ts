@@ -113,7 +113,8 @@ test("W1-T19167: a held or broken git config is named on the row, the pass goes 
 
 test("W1-T19167: an object a worktree uses again while it is in that pack outlives a gc that deletes the others", async () => {
   const { store, ids } = storeWithYoungUnreachableObjects("cruft-reuse");
-  await pass(store, 1e12, 5);
+  const [row] = await pass(store, 1e12, 5);
+  assert.equal(row!.cruft_packs, "enabled", "the pack below comes from the pass, not from the default of the git that runs this");
   const tree = store.addWorktree(join(store.dir, ".git", "rmd-test-reuse"), "reuse");
   assert.equal(tidiesWhenNew(store, "first"), true);
   assert.equal(looseCount(store), 0);
