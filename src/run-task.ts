@@ -1512,7 +1512,7 @@ import {
   taskRecordPath,
   readBlobsAtRef,
   readBlobsAtRefAsync,
-  mergePlanBlobs,
+  mergeSyncedPlanBlobs,
   loadPlanAtRefAsync,
   TaskAdmissionError,
 } from "./lib/plan.js";
@@ -2803,6 +2803,7 @@ export function buildSweepEffects(
   | "fixOwnerReclaimableAtHold"
   | "readLiveState"
   | "terminalFixStandDown"
+  | "readyTerminalFixHistory"
   | "readRedBaseRefreshFacts"
   | "readOpenEscalations"
   | "depReview"
@@ -4450,7 +4451,7 @@ function syncedPlanFromBlobs(
   quarantine: ((quarantined: QuarantinedTask[]) => void) | undefined,
 ): SyncedPlan {
   const blobs = originPlanBlobs(relPath, blob, shards);
-  if (!quarantine) return { plan: mergePlanBlobs(blobs), staleDispatch };
+  if (!quarantine) return { plan: mergeSyncedPlanBlobs(relPath, blobs), staleDispatch };
   // W1-T4421: the core daemon's boot degrades on a duplicate id instead of exiting.
   const { plan, quarantined } = mergePlanBlobsQuarantiningDuplicates(blobs);
   quarantine(quarantined);
@@ -4517,7 +4518,7 @@ export async function readPlanRevisionAsync(repoDir: string, relPath: string, ru
 
 async function strictPlanOf(read: RevisionLoad, revision: PlanRevision, runGit: GitRunnerAsync): Promise<Plan> {
   if (read.quarantined.length === 0) return read.plan;
-  return mergePlanBlobs(await planBlobsAtRevision(revision, runGit));
+  return mergeSyncedPlanBlobs(revision.relPath, await planBlobsAtRevision(revision, runGit));
 }
 
 /** W1-T9763: the daemon's boot sync, lane sync (the coalescer's), reload and tick read share ONE store, so one
@@ -18453,6 +18454,16 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
     .map(violation => violation.check);
 }
 
+/** W1-T15962: the ops gate's core lint (lintTask, proofResolvability warn) holds a record it already blocked at the pinned
+ *  base, whatever its repo or source file, when the same rule still blocks after the status flip. A rule only the queued
+ *  status trips (an open record's sizing) is gone after the flip and does not hold it. */
+function opsPlanReconcileBaseLintRules(task: Task): string[] {
+  const blocking = (candidate: Task) => new Set(lintTask(candidate, { proofResolvability: "warn" }).violations
+    .filter(violation => violation.severity === "block").map(violation => violation.check));
+  const atBase = blocking(task);
+  return [...blocking({ ...task, status: "merged" })].filter(rule => atBase.has(rule));
+}
+
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
@@ -18540,7 +18551,8 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
           const landable = selected.filter(write => {
             const prior = rules(before, write.taskId);
             const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
-            const blocks = new Set([...opsPlanReconcileCandidateLintRules(opsById.get(write.taskId)!), ...gained]);
+            const record = opsById.get(write.taskId)!;
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(record), ...opsPlanReconcileBaseLintRules(record), ...gained]);
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
@@ -24586,7 +24598,7 @@ export function breakerGateFor(
       // Unavailable history keeps the live-only sensor. Pressure still never refuses dispatch.
       const tally = auditedLifetimeHistory?.tallyFor(taskId, snap);
       pressure = tally === undefined
-        ? hasRepeatedTaskAttributableLifetimeDispatches(snap.lines, taskId)
+        ? hasRepeatedTaskAttributableLifetimeDispatches(snap.lines, taskId, snap.index)
         : effectiveLifetimeDispatches(tally) > 1;
       pressures.set(taskId, pressure);
     }
@@ -27676,8 +27688,12 @@ export function queueJudgeRunTaskPorts(
   };
 }
 
-/** W1-T5114: the ONE place each registered garden is built, for the daemon's in-process mode and `rmd garden run`. */
+/** A managed target's flow pass builds over THAT target's checkout, not the self repo's: the daemon's `repoRoot` is self. */
+export function managedFlowGardenDeps(d: GardenerDeps, ctx: Pick<GardenBuildContext, "isSelf" | "targetRoot">): GardenerDeps {
+  return ctx.isSelf === false && ctx.targetRoot !== undefined ? { ...d, repoRoot: ctx.targetRoot } : d;
+}
 
+/** W1-T5114: the ONE place each registered garden is built, for the daemon's in-process mode and `rmd garden run`. */
 export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBuildContext, opts: { hourly?: boolean } = {}): RegisteredGardenPass | Promise<RegisteredGardenPass> {
   const { config, repoRoot, owner, repo, log, raiseDuplicate } = ctx;
   const stateDir = join(config.root, "state");
@@ -28066,7 +28082,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     case "flow":
       if (ctx.isSelf === false) {
-        return flowGardenPass(deps("flow"), owner, repo,
+        return flowGardenPass(managedFlowGardenDeps(deps("flow"), ctx), owner, repo,
           () => { throw new Error("managed flow cannot mint a task id"); }, { shadow: true });
       }
       return flowGardenPass(deps("flow"), owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),

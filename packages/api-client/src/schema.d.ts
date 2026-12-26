@@ -4016,7 +4016,7 @@ export interface components {
       eligible: boolean;
       selected: boolean;
       windows: (ProviderRoutingWindowStatus)[];
-      reason?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve";
+      reason?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "divergence-incident";
     };
     CodexModelDecisionStatus: {
       requestedCapability: "economy" | "balanced" | "frontier";
@@ -4026,7 +4026,7 @@ export interface components {
       selectedModel?: string;
       selectedEffort?: string;
       preferredModel?: string;
-      preferenceBypass?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "not-visible";
+      preferenceBypass?: "unmapped" | "unsupported-effort" | "quota-unreadable" | "below-reserve" | "not-visible" | "divergence-incident";
     };
     ProviderRoutingProviderStatus: {
       provider: "claude" | "codex" | "cash" | "openweight";
@@ -5219,6 +5219,83 @@ export interface components {
           results: ExternalActionResultsEnvelope;
         })[];
       };
+    };
+    /** GET /v1/views/changes[?day=&instance=] (docs/views.md, src/lib/changes-view.ts; W1-T19199): what merged in each repository over the last days, sorted by rule from the saved closed pull requests. Merged only: it does not say whether a change is live. Built in the read-model view thread, with no GitHub or ledger read. */
+    ChangesView: {
+      view: "changes";
+      version: 1;
+      generatedAt: string;
+      asOf: string | null;
+      stale: boolean;
+      /** One `github:<instance>` source per repository; its asOf is when its closed list was last seen. */
+      sources: (ViewSource)[];
+      data: (ChangesOverview) | (ChangesDay);
+    };
+    /** The body with no query, one entry per instance that names a repository and a board root. */
+    ChangesOverview: {
+      /** The first instant kept */
+      from: string;
+      repositories: (({
+        instance: string;
+        repository: string;
+        state: "ok";
+        /** One entry per UTC hour with a merge, newest first. */
+        hours: ({
+          hour: string;
+          kinds: {
+            change?: number;
+            upkeep?: number;
+            plan?: number;
+            dependencies?: number;
+          };
+          /** Changes of kind `change` per scope that a title names. */
+          areas?: Record<string, number>;
+          /** Changes of kind `change` whose title names no scope. */
+          noArea?: number;
+        })[];
+        /** Changes whose title reads without knowing the code, newest first, at most 4 per half UTC day, one per area first. */
+        plain: ({
+          number: number;
+          plainTitle: string;
+          area?: string;
+          mergedAt: string;
+        })[];
+        /** Merges that by their own account repair or take back an earlier pull request, newest first. */
+        repairs: (ChangeRow)[];
+        unchecked: (ChangeRow)[];
+      }) | ({
+        instance: string;
+        repository: string;
+        state: "unavailable";
+        reason: string;
+      }))[];
+    };
+    /** Every merge of one repository in one UTC day, newest first. */
+    ChangesDay: {
+      instance: string;
+      repository: string;
+      day: string;
+      changes: (ChangeRow)[];
+    };
+    ChangeRow: {
+      number: number;
+      title: string;
+      kind: "change" | "upkeep" | "plan" | "dependencies";
+      area?: string;
+      taskId?: string;
+      mergedAt: string;
+      author?: string;
+      /** The title's readable part; absent when it holds a code name or was cut too short. */
+      plainTitle?: string;
+      /** The earlier pull request of this repository that this one names as the cause of what it fixes or takes back. */
+      repairs?: number;
+      /** Quoted from the pull request, its opening sentences (`text`) or its first acceptance claim (`promise`). */
+      summary?: {
+        from: "text" | "promise";
+        text: string;
+      };
+      /** The author's own sentences that say something was not checked. */
+      unchecked?: (string)[];
     };
     /** GET /v1/views/agent?instance=&part= (docs/views.md, src/lib/agent-view.ts; W1-T5051, P4-T12): the agent pages' reads as one materialized body per (instance, part). Each part's `body` is what its route answers for that instance, computed by the route's own readers over the instance's `panel.*` facts in the read-model worker, from a fold persisted per instance and advanced one bounded chunk per pass. `proposals` is core's one proposal engine (the nav badge's) over the instance's committed analytics snapshot; without one it carries a `reason`, never an empty list. Dark until state/read-model/switches.json sets `agent` to `serve`. */
     AgentView: {
@@ -8952,6 +9029,18 @@ export interface paths {
             reason?: string;
             retryMs?: number;
           };
+        };
+    };
+  };
+  "/v1/views/changes": {
+    get: {
+      responses: {
+          "200": ChangesView;
+          "304": undefined;
+          "400": Error;
+          "401": Error;
+          "403": Error;
+          "404": undefined;
         };
     };
   };

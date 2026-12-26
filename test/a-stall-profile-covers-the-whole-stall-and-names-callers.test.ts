@@ -102,7 +102,7 @@ test("W1-T9361: a native leaf names its nearest JS caller", () => {
     { function: "spawn", url: "", line: 0, self_ms: 30, caller: ref(SRE_PASS), via: "execFileSync" },
     { function: "readFileUtf8", url: "", line: 0, self_ms: 12, caller: ref(LATEST_TS), via: "readFileSync" },
     { function: "parseLedgerContent", url: `${SRC}status.ts`, line: 88, self_ms: 2,
-      caller: { function: "(anonymous)", url: `${SRC}inbox-responder.ts`, line: 1 } },
+      caller: { function: "(anonymous) under tick", url: `${SRC}inbox-responder.ts`, line: 1 } },
   ]);
   // One leaf under two callers is two frames, each naming its own: the leaf alone could not tell them apart.
   const READ_PLAN = at("readPlanShards", "plan.ts", 410);

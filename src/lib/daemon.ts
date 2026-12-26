@@ -10862,6 +10862,10 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         ...(release.provider ? { provider: release.provider, recovered_task_id: release.recoveredTaskId, recovered_step: release.recoveredStep } : {}),
       });
     }
+    // W1-T19216: a finished build whose files were granted, or whose refused proof was corrected, already won its lane once. It
+    // goes on ahead of fresh starts, as a yielded build does; at its ordinary place six such builds had waited 5 to 24 hours.
+    const resumeFirst = (): Set<string> => new Set([...resumableHandoffs.keys(), ...[...independentBlockReleasesThisPass]
+      .filter(([, release]) => release.evidence === "scope_granted" || release.evidence === "proof_corrected").map(([taskId]) => taskId)]);
     let terminalPreDispatchRefusalRevisions: ReadonlyMap<string, string> = new Map();
     try {
       terminalPreDispatchRefusalRevisions = tickTiming.probe("readTerminalPreDispatchRefusalRevisions", () =>
@@ -10984,7 +10988,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       inputAnswer: deps.taskInputAnswer,
       isOpenPr: deps.isOpenPr,
       // A run the harness yielded before its PR is walked ahead of fresh starts, so a yield never costs its queue place.
-      resumableTaskIds: new Set(resumableHandoffs.keys()),
+      resumableTaskIds: resumeFirst(),
       // A parked blocker is excluded before the open-PR check, so the existing idle census names it
       // as `continued-this-pass`. Its descendants remain excluded independently by `unmet-deps`.
       excludeIds: new Set([
@@ -12046,7 +12050,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
             dispatchValueContext: timing.probe("buildDispatchValueContext", () => deps.buildDispatchValueContext?.(snapshot.plan, snapshot.isMerged)),
             machineShare: machineShareFor(snapshot.plan, tickMachineShareRows, phaseStarts),
             // Re-read at each refill: a lane that settled since the tick began may have written or spent a receipt.
-            resumableTaskIds: new Set(resumableHandoffs.keys()),
+            resumableTaskIds: resumeFirst(),
             excludeIds: new Set([...(refillDispatchOpts.excludeIds ?? []), ...pendingMergedCredit, ...passIds,
               ...[...refillProposals].map((proposal) => proposal.id)]),
             // W1-T8502: pack the pool disjoint from the occupied lanes too, so a head they block cannot crowd out the rest.

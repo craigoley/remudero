@@ -50,7 +50,7 @@ import { runWithReviewLaneChildren } from "./review-lane-children.js";
 import { fixSwapMib, memoryWaitScope, readReviewTreeResidents, reviewAdmissionCharge } from "./host-memory-admission.js";
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, webcrypto } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { daemonInstanceRegistryPath, deployFailedAlertPath, deployLastFailedPath, deployMarkerPath, IMAGE_BUILD_SHA_PATH, readDeployFactsAsync, realDeploySensorsAsync, type AsyncDeploySensors, type DeployFacts } from "./deployer.js";
 import { resolveInstallRoot } from "./install-root.js";
@@ -1194,7 +1194,7 @@ const TERMINAL_UNCREDITABLE_HISTORY_SLICE: EscalationTriageSlice = {
     step, pr_number, head_sha, head, repair_task_id, cause, reason, terminal,
   }),
 };
-let terminalUncreditableHistoryReader: EscalationTriageHistoryReader | undefined;
+let terminalUncreditableHistoryReader: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
 
 /**
  * W1-T3168: is a foreign-head PR actually STUCK, or merely not fleet-owned? The fix rung rightly refuses a branch it does not own (W1-T296), but declining to act does
@@ -1232,10 +1232,12 @@ function terminalUncreditableHeadKey(prNumber: number, headSha: string): string 
   return `${prNumber}:${headSha}`;
 }
 
+const terminalUncreditableHistory = (): ReturnType<typeof createEscalationTriageHistoryReader> =>
+  terminalUncreditableHistoryReader ??= createEscalationTriageHistoryReader({ slice: TERMINAL_UNCREDITABLE_HISTORY_SLICE });
+
 function readTerminalUncreditableHistory(ledgerPath: string): LedgerUnionRecordRead | undefined {
   const stateDir = dirname(ledgerPath);
-  const reader = terminalUncreditableHistoryReader ??= createEscalationTriageHistoryReader({ slice: TERMINAL_UNCREDITABLE_HISTORY_SLICE });
-  const history = reader.current(stateDir, { publishSnapshot: true });
+  const history = terminalUncreditableHistory().current(stateDir, { publishSnapshot: true });
   if (!history.ok) return undefined;
   try {
     if (history.liveFileRead) fs.accessSync(ledgerLivePath(stateDir), fs.constants.R_OK);
@@ -2566,6 +2568,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readLiveState",
   "readCommitParents", // W1-T15162
   "terminalFixStandDown",
+  "readyTerminalFixHistory",
   "readRedBaseRefreshFacts",
   "depReview",
   "retireDepReviewRefusedAsk", // W1-T12955
@@ -3343,6 +3346,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readLiveState"
   | "readCommitParents"
   | "terminalFixStandDown"
+  | "readyTerminalFixHistory"
   | "readRedBaseRefreshFacts"
   | "depReview"
   | "retireDepReviewRefusedAsk"
@@ -6779,6 +6783,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
 
     // W1-T2752 — the outer, synchronous admission seam `runSweep` consults before EITHER
     // dispatch surface invokes `dispatchFix`. Both share the history hold and the same head index.
+    readyTerminalFixHistory: () => terminalUncreditableHistory().hashAhead(dirname(ledgerPath)),
     terminalFixStandDown: (pr) => {
       const historyHold = terminalHistoryHold(true);
       if (historyHold) return historyHold;
@@ -11611,6 +11616,14 @@ export async function requeueCheckJobs(
     const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
     const everyFailedJob = failed !== undefined && [...names].every((n) => failed.has(n)) &&
       [...failed].every((n) => names.has(n) || failsBecauseOf(n, names));
+    // GitHub refuses a re-run of a job, or of a run's failed jobs, while that run is active. Wait for the run to settle
+    // instead of sending a request that is bound to fail; deferredRequeueGate already waits after a refusal (W1-T19148).
+    if (runId !== undefined && rollup?.some((entry) => rollupRunId(entry) === runId && (entry.status ?? "COMPLETED") !== "COMPLETED")) {
+      for (const { index, check } of group) {
+        results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, still in flight` };
+      }
+      continue;
+    }
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
       for (const { check, fields } of group) {
         append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
@@ -21096,6 +21109,10 @@ export interface SweepDeps {
    * escalated; an undelivered escalation still reaches `dispatchFix` to retry. Omitted, dispatch is unchanged.
    */
   terminalFixStandDown?: (pr: OpenPrView) => string | undefined;
+  /** Awaited when a pass starts and again right before each {@link terminalFixStandDown}. That read is synchronous and checks the
+   *  bytes of every ledger archive it has not seen: OBSERVED 2026-12-26 on core, seven minutes after a boot, 17.5 s in one stall.
+   *  Asking again covers an archive that an ordinary rotation wrote meanwhile. Omitted, nothing is prepared. */
+  readyTerminalFixHistory?: () => Promise<void>;
   /** W1-T2789 — fresh reversed-compare evidence for a checks-red PR that the strike table would
    *  otherwise make terminal. Optional or unreadable preserves the ordinary disposition. The
    *  decision itself is {@link decideRedBaseRefresh}, shared verbatim with the fix rung. */
@@ -22320,6 +22337,8 @@ export interface HandedOffHeadJudgmentPool {
   /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
    *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
   onProceed?: (key: string) => void;
+  /** W1-T19205: told the head sha at the same moment, so the daemon's one-pull-request lane merges it beside a running pass. */
+  readonly goAheadListeners: Set<(headSha: string) => void>;
 }
 
 export function handedOffHeadJudgmentPool(
@@ -22336,6 +22355,7 @@ export function handedOffHeadJudgmentPool(
     ...over,
     flights: new Map(),
     settled: new Map(),
+    goAheadListeners: new Set(),
   };
 }
 
@@ -22365,7 +22385,7 @@ const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool
 function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
   let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
-    pool = { ...sharedHandedOffHeadJudgments, settled: new Map() };
+    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), goAheadListeners: new Set() };
     handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
@@ -22384,6 +22404,14 @@ export function wakeOnProceedingHandedOffHeadJudgment(ledgerPath: string, wake: 
   return () => {
     if (pool.onProceed === wake) pool.onProceed = undefined;
   };
+}
+
+/** W1-T19205 — calls `onPass` with each open head the risk judge lets go in the pool the sweep keeps for `ledgerPath`. The
+ *  wake above only ends a sleep; a pass already running left the go-ahead unread a median 4.3 minutes (63 heads, 2026-12-26). */
+export function watchRiskGoAheads(ledgerPath: string, onPass: (headSha: string) => void): () => void {
+  const { goAheadListeners } = judgmentPoolForLedger(ledgerPath);
+  goAheadListeners.add(onPass);
+  return () => { goAheadListeners.delete(onPass); };
 }
 
 function logRiskJudgeUnavailable(
@@ -22431,7 +22459,10 @@ function startHandedOffHeadJudgment(
     }
     finished();
     // W1-T17475: a proceeding open head is armed by the next pass, so wake it rather than wait out the interval.
-    if (judgment.action === "proceed" && open) pool.onProceed?.(key);
+    if (judgment.action === "proceed" && open) {
+      pool.onProceed?.(key);
+      for (const listener of pool.goAheadListeners) listener(pr.headSha);
+    }
     if (judgment.action !== "unavailable" || unattempted) return;
     logRiskJudgeUnavailable(pr, handoff, judgment.reason, log);
   };
@@ -28910,6 +28941,7 @@ async function runSweepPinned(
       }
     },
   };
+  await sweepDeps.readyTerminalFixHistory?.();
   sweepDeps.markPrelude?.("sweep_entry");
   if (endsForRestart("sweep_entry")) return endedEarly();
   // Alias-bound call site (W1-T2393): the bare `readLedgerLines` regex cannot match a name-bound
@@ -33103,7 +33135,12 @@ async function runSweepPinned(
           semanticCurrent = semanticStandingOn === undefined || pr.taskId === undefined ? undefined : deps.readTaskSemanticRevision?.(pr.taskId);
         }
         catch (error) { unreadable = { reason: String(error) }; }
-        if (unreadable) {
+        if (unreadable && conflictRoundOutranksEscalationHold({ disposition, mergeConflict: pr.mergeConflict }, { kind: "design" })) {
+          // W1-T15842: the conflict-only round reads no contract, so an unreadable witness does not stop it; the design hold still applies at the head it pushes.
+          designHoldKept = true;
+          reason = `fix needs design at ${holdHead.slice(0, 7)} (round ${handoff.roundId}), and its task contract revision is unreadable ` +
+            `(${unreadable.reason}) — the conflict round runs, and the design hold still applies at the head it pushes: ${handoff.reason}`;
+        } else if (unreadable) {
           disposition = "wait";
           reason = `terminal design handoff task contract revision unavailable — no fix admitted: ${unreadable.reason}`;
         } else if (typeof held.read_body_sha256 === "string" && standDownBodySha !== undefined && held.read_body_sha256 !== standDownBodySha) {
@@ -33225,9 +33262,17 @@ async function runSweepPinned(
         ruleBlockerByIndex.set(prIndex, "escalated");
       }
     }
+    // W1-T15842: an unreadable witness reads as no revision here, so the conflict-only round it gates still runs.
+    const readRevisionForConflict = (): string | undefined => {
+      try { return deps.readTaskContractRevision?.(escalationTaskIdFor(pr)); }
+      catch (error) {
+        deps.log?.("sweep.stand_down_hold.unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) });
+        return undefined;
+      }
+    };
     if (disposition === "conflicted" && hasCapturedMergeConflictEvidence(pr.mergeConflict) && !deps.dryRun) {
       const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, true, isBlockedCi(pr),
-        deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
+        readRevisionForConflict());
       const open = matchDuplicateEscalation({ ...key, cause: undefined }, await readOpenEscalations());
       if (open !== undefined && openEscalationStandDownReason(pr.headSha, open, key.contractRevision,
         { conflictEvidenceCaptured: true, baseSha: mainTipSha }, undefined, pr.pendingAnswer) !== undefined &&
@@ -33249,7 +33294,7 @@ async function runSweepPinned(
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
         const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
-          pr.mergeConflict !== undefined, isBlockedCi(pr), deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
+          pr.mergeConflict !== undefined, isBlockedCi(pr), readRevisionForConflict());
         const stillOpen = openEscalationStandDownReason(pr.headSha, matchDuplicateEscalation(key, issues),
           key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
             ...(conflictAsked ? { conflictRound: true as const } : {}) },
@@ -35515,6 +35560,7 @@ async function runSweepPinned(
                     proofDiscrimination,
                   };
               // W1-T2752 keeps a delivered escalation final for the exact PR@head. Unread history holds fix work. An empty diff can still establish supersession.
+              await deps.readyTerminalFixHistory?.();
               const terminalStandDown = deps.terminalFixStandDown?.(pr);
               const canCloseSuperseded = !terminalStandDown || terminalStandDown === TERMINAL_UNCREDITABLE_HISTORY_HOLD;
               if (canCloseSuperseded && staleProofs && pr.changedFiles?.length === 0) {
@@ -35816,6 +35862,7 @@ async function runSweepPinned(
                 }
               }
               // W1-T2752: the conflicted twin of the blocked-fixable terminal check above, same reasoning — see `SweepDeps.terminalFixStandDown`'s own doc.
+              await deps.readyTerminalFixHistory?.();
               const conflictedTerminalStandDown = deps.terminalFixStandDown?.(pr);
               if (conflictedTerminalStandDown) {
                 acted = false;
@@ -37563,6 +37610,7 @@ async function runSweepPinned(
         const stale = await wedge(observed, rows);
         if (stale.hold || stale.seed?.kind === "live" || stale.seed?.kind === "held" || (tier === "wedge") !== stale.stale)
           return { outcome: "deferred", reason: stale.hold?.reason ?? "fix seed or dispatch hold changed before the round" };
+        await deps.readyTerminalFixHistory?.();
         const hold = deps.terminalFixStandDown?.(observed) ?? (await readSweepPriorRoundHold(observed))?.reason;
         if (hold) return { outcome: "deferred", reason: hold };
         if (!hasCapturedMergeConflictEvidence(observed.mergeConflict))
@@ -43229,6 +43277,10 @@ export function createEscalationTriageHistoryReader(
    *  `ok` is false when a listed file has no kept rows; `held` counts the files that needed no load. */
   rotations(stateDir: string): Promise<{ ok: boolean; unread: string[]; held: number;
     rotations: Array<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> }>;
+  /** For a slice with `verifyCurrentRotationContents`: before a `current`, reads and hashes off the loop each rotation no
+   *  `current` has checked yet, and parses one the shared snapshot lacks, such as the archive an ordinary rotation just wrote.
+   *  `current` then reads only what this could not vouch for. Overlapping calls share one run. Never throws. */
+  hashAhead(stateDir: string): Promise<void>;
 } {
   const fsDeps = io.fs ?? realLedgerFs;
   const stat = fsDeps.statSync ?? realLedgerFs.statSync;
@@ -43269,6 +43321,7 @@ export function createEscalationTriageHistoryReader(
   let loadMs = 0;
   const kept = new Map<string, TriageSliceRotationRead>();
   const snapshotKeys = new Map<string, ReadonlyMap<string, string>>();
+  const hashingAhead = new Map<string, Promise<void>>();
   const snapshotPath = (stateDir: string): string => join(stateDir, "cache", "rotation-slices",
     `${encodeURIComponent(identity.holder).replaceAll(".", "%2E")}.json`);
   const seedSnapshot = (stateDir: string): void => {
@@ -43366,6 +43419,11 @@ export function createEscalationTriageHistoryReader(
     return union(stateDir, { step: steps, refuseIncomplete: true, rotationWindowMs: slice.rotationWindowMs, onlyKeys: opts.onlyKeys,
       onKeptRotations: opts.publishSnapshot && slice.sharedSnapshot ? (parts) => publishCurrentSnapshot(stateDir, parts) : undefined });
   };
+  const rotationMemo = (source: Pick<NonNullable<Parameters<typeof createLedgerRotationMemo>[1]>, "durableDigest" | "readFile">) =>
+    createLedgerRotationMemo((rows) => {
+      const matching = rows.filter((row) => typeof row.step === "string" && steps.includes(row.step));
+      return projectLine === undefined ? matching.map(project) : matching;
+    }, { holder: identity.holder, statKey, projectLine, ...(io.parseAll ? { requireObjects: true, pattern: rawPattern } : { pattern }), ...source });
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
     lastLoad = { rotations: 0, digestHits: 0, digestMisses: 0, bytesRead: 0, rotationsRead: 0, snapshotHit: false };
     seedSnapshot(stateDir);
@@ -43391,13 +43449,7 @@ export function createEscalationTriageHistoryReader(
       if (loaded.get(entry.path) !== key) fresh.push(entry);
     }
     if (fresh.length > 0) {
-      const memo = createLedgerRotationMemo((rows) => {
-        const matching = rows.filter((row) => typeof row.step === "string" && steps.includes(row.step));
-        return projectLine === undefined ? matching.map(project) : matching;
-      }, {
-        holder: identity.holder, durableDigest, statKey, projectLine,
-        ...(io.parseAll ? { requireObjects: true, pattern: rawPattern } : { pattern }), ...(io.readFile ? { readFile: io.readFile } : {}),
-      });
+      const memo = rotationMemo({ durableDigest, ...(io.readFile ? { readFile: io.readFile } : {}) });
       if (slice.sharedSnapshot) {
         for (const entry of fresh) {
           const before = memo.retention();
@@ -43442,12 +43494,48 @@ export function createEscalationTriageHistoryReader(
     for (const path of kept.keys()) if (!stats.has(path)) kept.delete(path);
     return { entries, stats, fresh: fresh.length };
   };
+  const hashUnchecked = async (stateDir: string): Promise<void> => {
+    seedSnapshot(stateDir);
+    let names: string[] = [];
+    try {
+      names = fsDeps.readdirSync(stateDir);
+    } catch {
+      // deliberate: `current` lists the directory itself and answers for an unreadable one.
+    }
+    for (const entry of ledgerRotationEntries(names, stateDir)) {
+      try {
+        const key = statKey(entry.path);
+        if (union.vouchesFor(entry.path, key)) continue;
+        const bytes = await fs.promises.readFile(entry.path);
+        const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", bytes)).toString("hex");
+        const hit = kept.get(entry.path);
+        let read = hit?.key === key ? hit.read : undefined;
+        if (read === undefined) {
+          const memo = rotationMemo({ readFile: async () => bytes });
+          await memo.load([entry]);
+          const parsed = memo.kept(entry.path, key);
+          memo.forget();
+          if (parsed !== undefined) union.seed(entry.path, key, read = { ...parsed, archiveFingerprint: digest });
+        }
+        // Bytes that changed, do not match or do not open are left to `current`, which reads them itself and decides.
+        if (digest === read?.archiveFingerprint && statKey(entry.path) === key) union.hashed(entry.path, key, digest);
+      } catch {
+        // deliberate: `current` reads an unreadable rotation itself, and holds when it cannot.
+      }
+    }
+  };
   return Object.assign(async (stateDir: string, onlyKeys?: ReadonlySet<string>): Promise<LedgerUnionRecordRead> => {
     const { stats } = await load(stateDir);
     const read = current(stateDir, { onlyKeys });
     if (read.ok) await writeSnapshot(stateDir, stats);
     return read;
-  }, { current, lastPass: union.lastPass, lastLoad: (): EscalationTriageHistoryLoad => ({ ...lastLoad }),
+  }, { current,
+    hashAhead: (stateDir: string): Promise<void> => {
+      const hashing = hashingAhead.get(stateDir) ?? hashUnchecked(stateDir).finally(() => void hashingAhead.delete(stateDir));
+      hashingAhead.set(stateDir, hashing);
+      return hashing;
+    },
+    lastPass: union.lastPass, lastLoad: (): EscalationTriageHistoryLoad => ({ ...lastLoad }),
     rotations: async (stateDir: string) => {
       const { entries, stats, fresh } = await load(stateDir);
       const rotations: Array<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> = [];
