@@ -104,6 +104,33 @@ test("W1-T11436: every compression pin compares comment volume only on the pull 
     "a guard in one function does not cover the next");
 });
 
+// compressionPinBase answers undefined once main holds the pin. #24256 asserted that it never does: green on the
+// pull request, and red on main from the merge on.
+/** The assertions that a pin has an earlier source, outside the branch only the pull request adding the pin takes. */
+function assertsAnEarlierSource(text: string): string[] {
+  const bases = new Set([...text.matchAll(/\b(?:const|let)\s+(\w+)\s*=\s*(?:compressionPinBase|preCompressionSource)\([^\n]*\);/g)].map((m) => m[1]!));
+  return [...text.matchAll(/\bassert(?:\.(?:ok|notEqual|notStrictEqual))?\(\s*(\w+)\s*(?=[,)]|!==? undefined)/g)].filter(({ 1: name, index }) => {
+    const sinceFunctionStart = text.slice(text.lastIndexOf("\n}", index) + 1, index);
+    return bases.has(name!) && !sinceFunctionStart.includes(`if (${name} === undefined) return;`);
+  }).map(([assertion]) => assertion);
+}
+
+test("PR-pins: no compression pin demands an earlier source, which main does not have", () => {
+  const pins = compressionPins(join(REPO_ROOT, "test"));
+  assert.ok(pins.includes("test/console-api/board/compress-src-lib-status-ts.test.ts"), "positive control: the pin that turned main red is read");
+  const demanding = pins.flatMap((pin) => assertsAnEarlierSource(readFileSync(join(REPO_ROOT, pin), "utf8")).map((found) => `${pin}: ${found}`));
+  assert.deepEqual(demanding, [], "this pin would fail on main: return early with `if (before === undefined) return;`");
+
+  // The detector's own controls: each way to demand a source is caught, and a guarded or defaulted one passes.
+  const read = '  const before = compressionPinBase("src/lib/x.ts", import.meta.url);\n';
+  for (const demand of ['assert.ok(before, "needs a base");', "assert(before);", "assert.notEqual(before, undefined);", "assert.ok(before !== undefined);"]) {
+    assert.equal(assertsAnEarlierSource(`test("pin", () => {\n${read}  ${demand}\n});\n`).length, 1, demand);
+  }
+  assert.deepEqual(assertsAnEarlierSource(`${read}  if (before === undefined) return;\n  assert.ok(before);`), []);
+  assert.deepEqual(assertsAnEarlierSource(`${read.replace(");", ") ?? source;")}  assert.ok(before);`), []);
+  assert.deepEqual(assertsAnEarlierSource(`${read}  assert.ok(source);`), []);
+});
+
 test("PR-pins: the compression shard the gardener mints names compressionPinBase", () => {
   const rendered = renderCommentCompressionShard({ file: "src/subject.ts", comments: 900 }, "W1-T999903");
   assert.equal(rendered.refused, undefined);
