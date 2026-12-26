@@ -11,6 +11,7 @@ import { test } from "node:test";
 import {
   evaluateIncidentInvariants, SERVE_CPU_BUDGET_RULE_ID, SERVE_CPU_BUDGET_STEP, SERVE_STEADY_CPU_BUDGET_CORES,
 } from "#src/lib/incident-invariants.js";
+import { readServeCpuLevel, SERVE_CPU_LEVEL_FILE } from "#src/lib/serve-cpu-level.js";
 import { cgroupCpuUsageUsec, createServeSupervisor, procCpuConsumers, SERVE_CPU_PROFILE_OVER_CORES, type GenerationProcess, type PreparedSlot, type ServeSupervisorOptions } from "#src/lib/serve-supervisor.js";
 import { GENERATION_MESSAGES, type GenerationMessage } from "#src/lib/serve-generation.js";
 import { SERVE_THREAD_PROFILE_STEP } from "#src/lib/serve-thread-profile.js";
@@ -19,7 +20,7 @@ const MIN = 60_000;
 const CORE_USEC_PER_MIN = 60 * 1e6;
 
 /** A supervisor whose generations promote at once; a boot costs `boot.ms` of clock and `boot.usec` of CPU. */
-function world(blind = false, shares: Array<[string, number]> = [["node", 0.5], ["children", 0.3], ["libuv-worker", 0.2], ["V8 Worker", 0]]) {
+function world(blind = false, shares: Array<[string, number]> = [["node", 0.5], ["children", 0.3], ["libuv-worker", 0.2], ["V8 Worker", 0]], level?: NonNullable<ServeSupervisorOptions["cpuBudget"]>["level"]) {
   const state = { now: 0, usec: 0, boot: { ms: 0, usec: 0 } };
   const slots = new Map<string, PreparedSlot>();
   let forks = 0;
@@ -73,6 +74,7 @@ function world(blind = false, shares: Array<[string, number]> = [["node", 0.5], 
       usageUsec: () => (blind ? undefined : state.usec),
       consumers: () => new Map(shares.map(([name, share]) => [name, state.usec / 1e6 * share])),
       every: (_ms, fn) => (ticks.push(fn), () => {}),
+      ...(level ? { level } : {}),
     },
   });
   const rows = () => logs.filter((l) => l.step === SERVE_CPU_BUDGET_STEP).map((l) => l.extra!);
@@ -240,4 +242,37 @@ test("W1-T17581 criterion 2: invariant:named-pids-unchanged — a kernel without
   t.after(() => rmSync(proc, { recursive: true, force: true }));
   fakeProcess(proc, 10, [[10, "MainThread", 500], [11, "rmd-board", 60]], { cutime: 40 });
   assert.deepEqual([...procCpuConsumers([10, 999_999], proc)].sort(), [["MainThread", 5], ["children", 0.4], ["rmd-board", 0.6]]);
+});
+
+test("W1-T19215: serve is compared with its own level: twice that for two hours fires, and 0.3 cores alone does not", async () => {
+  const own = (hour: number, steady: number, prev: number, grew: string | null = null) => ({ ...budgetRow(hour, steady, prev), own_level_cores: 0.6, grew });
+  assert.equal(fired([own(1, 0.9, 0.9), own(2, 0.9, 0.9)], 2).length, 0, "over 0.3 cores, but no jump");
+  assert.equal(fired([own(1, 0.6, 0.6), own(2, 1.3, 0.6)], 2).length, 0, "one hour is not enough");
+  const [jump] = fired([own(1, 1.3, 0.6), own(2, 1.3, 1.3)], 2);
+  assert.match(jump!.message, /^steady 1\.3 cores \(previous hour 1\.3; its own level 0\.6\), budget 0\.3; top: node=0\.9/);
+  const [rise] = fired([own(1, 0.7, 0.7, "serve: thread: views is dearer")], 1);
+  assert.match(rise!.message, /its own level 0\.6, and it grew: serve: thread: views is dearer\)/);
+});
+
+test("W1-T19215: the hourly row carries serve's own level, and an unread or old one leaves the fixed budget in force", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-cpu-level-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const now = Date.parse("2026-12-26T12:00:00.000Z"), file = join(dir, SERVE_CPU_LEVEL_FILE);
+  assert.equal(readServeCpuLevel(dir, now), undefined, "no file");
+  writeFileSync(file, '{"day":');
+  assert.equal(readServeCpuLevel(dir, now), undefined, "a torn file");
+  writeFileSync(file, '{"day":"2026-12-22","cores":0.6}');
+  assert.equal(readServeCpuLevel(dir, now), undefined, "an old level");
+  const level = { day: "2026-12-25", cores: 0.6, grew: "serve: total is dearer" };
+  writeFileSync(file, JSON.stringify(level));
+  assert.deepEqual(readServeCpuLevel(dir, now), level);
+  for (const [read, cores, grew] of [[() => readServeCpuLevel(dir, now), 0.6, level.grew], [() => undefined, null, null]] as const) {
+    const w = world(false, undefined, read);
+    await w.supervisor.start();
+    w.state.now += 60 * MIN;
+    w.ticks[0]!();
+    assert.deepEqual([w.rows()[0]!.own_level_cores, w.rows()[0]!.grew], [cores, grew]);
+  }
+  const unknown = (hour: number) => ({ ...budgetRow(hour, 0.9, 0.9), own_level_cores: null, grew: null });
+  assert.equal(fired([unknown(1), unknown(2)], 2).length, 1, "with no level known, 0.3 cores is the bound as before");
 });
