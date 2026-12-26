@@ -141,3 +141,15 @@ test("W1-T19159 invariant: each planted fault gives the same missing and extra r
     }
   }
 });
+
+test("W1-T19159: several lost runs are numbered after a run that no line names, as in a comparison with the whole tables", (t) => {
+  const { db, rows } = store(t);
+  db.exec(`INSERT INTO run_activity VALUES('W1-T999', 'r999', 5, '', 9000); INSERT INTO run_worker VALUES('W1-T999', 'r999', 5, '', '{}', '{}', 7000);
+    DELETE FROM run_activity WHERE run_id IN ('r1', 'r2', 'r3'); DELETE FROM run_worker WHERE run_id IN ('r1', 'r2')`);
+  const got = drift(db, rows);
+  assert.deepEqual(got, drift(db, rows, WINDOW, WHOLE));
+  const numbers = (table: string): string[] => got.projectionMissing.filter((row) => row.includes(table)).map((row) => /"seq","?(\d+)/.exec(row)?.[1] ?? row).sort();
+  assert.deepEqual(numbers("run_worker"), ["7001", "7002"]);
+  assert.equal(numbers("run_activity").length, 3);
+  assert.ok(numbers("run_activity").every((n) => Number(n) > 9000), "each is numbered after the run that no line names");
+});
