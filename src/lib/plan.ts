@@ -1404,6 +1404,8 @@ type CachedPlanBlob = {
   error?: { prefix: "yaml" | "task" | "plain"; message: string };
   /** The first task whose depends_on is no list of task ids, which only {@link reloadPlanKeepingUnseenDependencies} refuses. */
   malformedDependency?: string;
+  /** What this file's parse cost, wherever it ran. */
+  parseMs?: number;
 };
 
 /**
@@ -1412,13 +1414,50 @@ type CachedPlanBlob = {
  */
 export type ParsedPlanBlob = CachedPlanBlob & { invalidExpedite?: Array<[at: number, value: string]>; text?: string };
 
+/** One file's parse as a {@link PlanParseStore} keeps it. A refused file is never kept. */
+export type KeptPlanParse = Omit<ParsedPlanBlob, "error" | "text">;
+
+/** Parses that outlive the process that made them (kept-plan-parses.ts). `name` stands for one plan read one way. */
+export interface PlanParseStore {
+  /** The parse of the file with this content hash, a copy of its own on every call, or undefined. */
+  take(name: string, hash: string): KeptPlanParse | undefined;
+  /** One load ended: `used` answers every parse it used, for a store that lacked some of them. */
+  settle(name: string, used: () => KeptPlanParse[]): void;
+}
+
+let planParseStore: PlanParseStore | undefined;
+
+/** Every {@link PlanBlobCache} with a `keptAs` name asks `store` before it parses a file, until the returned function is called. */
+export function usePlanParseStore(store: PlanParseStore): () => void {
+  const before = planParseStore;
+  planParseStore = store;
+  return () => { planParseStore = before; };
+}
+
+/** Tells the store that a load ended, with the parses it used. */
+function settleKeptParses(cache: PlanBlobCache, used: ReadonlyMap<string, CachedPlanBlob>): void {
+  if (cache.keptAs === undefined) return;
+  planParseStore?.settle(cache.keptAs, () => [...used.values()].filter((entry) => !entry.error).map(handOver));
+}
+
+/** The marks a clone drops, put beside the tasks. */
+function handOver(entry: CachedPlanBlob): ParsedPlanBlob {
+  const invalidExpedite = entry.tasks.flatMap((task, at): Array<[number, string]> => (task.expedite_invalid === undefined ? [] : [[at, task.expedite_invalid]]));
+  return { ...entry, ...(invalidExpedite.length > 0 ? { invalidExpedite } : {}) };
+}
+
+/** {@link handOver}'s other end: the marks are back on the tasks. */
+function takeOver({ invalidExpedite = [], ...entry }: Omit<ParsedPlanBlob, "text">): CachedPlanBlob {
+  for (const [at, value] of invalidExpedite) markInvalidExpedite(entry.tasks[at]!, value);
+  return entry;
+}
+
 /** The parse `cache` holds for each of `blobs`, after {@link mergePlanBlobsQuarantiningDuplicates} filled it from them. */
 export function parsedPlanBlobs(blobs: ReadonlyArray<{ label: string; text: string }>, cache: PlanBlobCache): ParsedPlanBlob[] {
   return blobs.map(({ label, text }) => {
     const entry = cache.entries.get(planBlobPath(label));
     if (!entry) throw new Error(`the plan parse holds no entry for ${label}`);
-    const invalidExpedite = entry.tasks.flatMap((task, at): Array<[number, string]> => (task.expedite_invalid === undefined ? [] : [[at, task.expedite_invalid]]));
-    return { ...entry, ...(invalidExpedite.length > 0 ? { invalidExpedite } : {}), ...(entry.error ? { text } : {}) };
+    return { ...handOver(entry), ...(entry.error ? { text } : {}) };
   });
 }
 
@@ -1431,6 +1470,8 @@ export class PlanBlobCache {
   reusedBlobs = 0;
   /** Time spent on the parses this cache keeps. */
   parseMs = 0;
+  /** `keptAs` names this plan and the one way this cache parses it to a {@link PlanParseStore}; without it nothing is kept. */
+  constructor(readonly keptAs?: string) {}
 }
 
 /** Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content. */
@@ -1468,8 +1509,16 @@ function cachedBlobParser(
       counts.reusedBlobs++;
       entry = relabelled(entry, label);
     } else {
-      counts.parsedBlobs++;
       const started = performance.now();
+      const kept = cache.keptAs === undefined ? undefined : planParseStore?.take(cache.keptAs, hash);
+      if (kept?.hash === hash) {
+        counts.reusedBlobs++;
+        entry = relabelled(takeOver(kept), label);
+        cache.parseMs += performance.now() - started;
+        next.set(path, entry);
+        return answerBlob(entry, label, onDuplicate);
+      }
+      counts.parsedBlobs++;
       entry = { hash, label, tasks: [], duplicates: [] };
       try {
         entry.tasks = parse(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
@@ -1485,7 +1534,8 @@ function cachedBlobParser(
             ? { prefix: "task", message: err.message.slice(taskPrefix.length) }
             : { prefix: "plain", message: err.message };
       }
-      cache.parseMs += performance.now() - started;
+      entry.parseMs = performance.now() - started;
+      cache.parseMs += entry.parseMs;
     }
     next.set(path, entry);
     return answerBlob(entry, label, onDuplicate);
@@ -1541,10 +1591,9 @@ export function mergeParsedPlanBlobs(blobs: ReadonlyArray<{ label: string; hash:
       next.set(path, relabelled(kept, label));
       return { label, text: "" };
     }
-    const { invalidExpedite = [], text = "", ...entry } = read();
+    const { text = "", ...entry } = read();
     if (entry.hash !== hash || entry.label !== label) throw new Error(`the handed-over parse of ${label} is not that file's`);
-    for (const [at, value] of invalidExpedite) markInvalidExpedite(entry.tasks[at]!, value);
-    next.set(path, entry);
+    next.set(path, takeOver(entry));
     return { label, text };
   });
   const read = mergeQuarantining(texts, (_text, label, onDuplicate) => answerBlob(next.get(planBlobPath(label))!, label, onDuplicate));
@@ -1893,7 +1942,7 @@ export function forgetPlanParses(): { name: string; approx_bytes: number; load_m
  *  is keyed by its content hash, so an unchanged blob is parsed once and a changed one again; one plan's shards at most. */
 function planAtRefParseCache(planRelPath: string): PlanBlobCache {
   let cache = planAtRefParseCaches.get(planRelPath);
-  if (cache === undefined) planAtRefParseCaches.set(planRelPath, cache = new PlanBlobCache());
+  if (cache === undefined) planAtRefParseCaches.set(planRelPath, cache = new PlanBlobCache(`house ${planRelPath}`));
   return cache;
 }
 
@@ -1919,6 +1968,7 @@ function mergePlanBlobsReusingParses(blobs: Array<{ label: string; text: string 
  *  PR's head in turn, so a tree seen before (A, B, then A) finds its shards, and a daemon's plan history cannot grow
  *  without limit, only keep the neighbouring trees' differing blobs. */
 function retainParsedBlobs(cache: PlanBlobCache, used: Map<string, CachedPlanBlob>, blobCount: number): void {
+  settleKeptParses(cache, used);
   for (const entry of used.values()) {
     cache.retained.delete(entry.hash);
     cache.retained.set(entry.hash, entry);
@@ -2058,6 +2108,7 @@ export function mergePlanBlobs(
     // Each entry is one blob's own parse, valid whatever validation decided. A merge that read every blob holds exactly
     // this revision's paths; one that stopped at a bad blob keeps the paths it never reached.
     if (!merged) for (const [path, entry] of opts.cache.entries) if (!next.has(path)) next.set(path, entry);
+    settleKeptParses(opts.cache, next);
     opts.cache.entries = next;
     Object.assign(opts.cache, counts);
   }
