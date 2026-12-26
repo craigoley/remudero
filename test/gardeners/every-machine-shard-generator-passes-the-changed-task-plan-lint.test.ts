@@ -258,10 +258,11 @@ function papercutShards(t: TestContext): string[] {
   });
   const finding = {
     tool: { name: "git", owner: "src/lib/worktree-git.ts" },
+    symptom: "wrong-answer" as const,
     fingerprint: "a".repeat(64),
-    runs: new Set(["implement-one", "implement-two"]),
+    runs: new Map(["implement-one", "implement-two"].map(run => [run, { provider: "claude", day: "2026-12-26" }])),
   };
-  const actions = spec.candidates({ shadow: false, recurring: [finding], unfiled: [finding] }, () => 0);
+  const actions = spec.candidates({ shadow: false, recurring: [finding], unshared: [], unfiled: [finding] }, () => 0);
   const drafted = spec.apply(workspace, { actions, acting: ["file-root-cause"] }, {}, ["W1-T998348"]);
   assert.equal(drafted?.paths.length, 1);
   return drafted!.paths.map(path => readFileSync(join(root, path), "utf8"));

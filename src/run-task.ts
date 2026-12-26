@@ -36,6 +36,7 @@ import {
   PROOF_REPAIR_FIX_MODE,
   type FixDeps,
   type FixOutcome,
+  type PinRequestJudgePorts,
 } from "./cli/commands/fix.js";
 export { DEFAULT_FIX_RETRIGGER_CAP, CI_LOG_LINE_PREFIX_RE, CI_LOG_BANNER_RE, CI_LOG_BARE_TIMESTAMP_RE, CI_LOG_DIAGNOSTIC_RE, PROOF_REPAIR_FIX_MODE_RULES, PROOF_REPAIR_FIX_MODE };
 export type { FixRoundLanding, GeneratorFixResult, FixRungGateRemedyScopeDeadlock, FixRebaseFacts, FixRebaseDecision, FixDeps, FixOutcome };
@@ -250,6 +251,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
+import { importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
@@ -517,20 +519,8 @@ export type { FixEvidence, FixMode };
  * task NAMED it as the canonical spelling for the excluded case, so no worker ever reached for it. Fixed here, ONCE, so {@link BRANCH_NAME_CONTRACT_PART}
  * (the turn-0 prompt text) and `scripts/head-identity-gate.mjs` (the refusal gate) can never name a different spelling for the same case.
  */
-/** {@link RUN_BRANCH_UNFILED_FORM} as a matchable shape (a real epoch-ms literal in place of the
- *  placeholder) — the one `scripts/head-identity-gate.mjs` tests a real head ref against. */
-export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
-
-/** A GARDENER'S OWN HEAD: `gardenCheckout` names every garden PR's branch `<gardener>-garden-<epochMs>`,
- *  and `scripts/head-identity-gate.mjs` admits exactly this shape. A garden PR tends the repo on a
- *  schedule and builds no filed task, and it is not a fleet run either — so it has its own form rather
- *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
- *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
-export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign", "model-adoption"] as const;
-// Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
-export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts" | "efficiency";
-export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
-export const GARDEN_BRANCH_RE = new RegExp(`^(?:${GARDEN_NAMES.join("|")})-garden-\\d+$`);
+import { LINT_FILING_SUBJECT_RE, type GardenName } from "./lib/head-shapes.js";
+export { GARDEN_BRANCH_FORM, GARDEN_BRANCH_RE, GARDEN_NAMES, RUN_BRANCH_UNFILED_RE, type GardenName } from "./lib/head-shapes.js";
 
 /**
  * THE BRANCH-NAME CONTRACT, CARRIED INTO THE PROMPT ITSELF (W1-T3388). CLAUDE.md's own maintenance note says a DISPATCHED WORKER never loads CLAUDE.md at
@@ -918,7 +908,6 @@ import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, 
 // default step can never independently derive a second notion of "which suites reach a changed src module".
 import {
   affectedSelectionOrFullAsync,
-  buildAffectedSuitesGraph,
   readAffectedSuitesInput,
   readAffectedSuitesInputAsync,
   selectAffectedSuites,
@@ -2713,47 +2702,6 @@ export function buildBaseReproductionProbe(
   };
 }
 
-/** W1-T8396 — the lines of a tree that can name a module: an import, a re-export, a require, or a repo
- *  path literal. One `git grep` per tree instead of a read per file. POSIX ERE: no `\s` here. */
-const MODULE_EDGE_LINE = "(from[[:space:]]*['\"]|import[[:space:]]*\\(|import[[:space:]]+['\"]|require[[:space:]]*\\(|['\"`](src|scripts|bin|test)/)";
-const CLOSURE_ROOTS = ["src", "scripts", "bin", "test"];
-
-/** W1-T8396 — each test file's import closure over `revs`, unioned: the affected-suites graph built from
- *  the edge lines of each tree. A multi-line import's `} from "x"` line is re-read as an import. A test on
- *  no tree has no entry — an unknown closure, never an empty one. */
-async function importClosureAt(
-  gitText: (args: string[]) => Promise<string>, revs: readonly string[], testFiles: readonly string[],
-): Promise<Map<string, Set<string>>> {
-  const closure = new Map<string, Set<string>>();
-  for (const rev of revs) {
-    const paths = (await gitText(["ls-tree", "-r", "--name-only", rev, "--", ...CLOSURE_ROOTS])).split("\n").filter(Boolean);
-    const edges = await gitText(["grep", "-I", "-E", MODULE_EDGE_LINE, rev, "--", ...CLOSURE_ROOTS]);
-    const files = new Map<string, string>();
-    for (const line of edges.split("\n")) {
-      const rest = line.startsWith(`${rev}:`) ? line.slice(rev.length + 1) : undefined;
-      const at = rest?.indexOf(":") ?? -1;
-      if (rest === undefined || at < 0) continue;
-      const text = rest.slice(at + 1);
-      const reread = [...text.matchAll(/\bfrom\s*["']([^"']+)["']/g)].map((m) => `import "${m[1]}";`).join("\n");
-      files.set(rest.slice(0, at), `${files.get(rest.slice(0, at)) ?? ""}${text}\n${reread}\n`);
-    }
-    const { dependencies } = buildAffectedSuitesGraph(files, paths);
-    const known = new Set(paths);
-    for (const test of testFiles.filter((file) => known.has(file))) {
-      const visited = new Set<string>();
-      const queue = [test];
-      while (queue.length > 0) {
-        const file = queue.shift()!;
-        if (visited.has(file)) continue;
-        visited.add(file);
-        queue.push(...(dependencies.get(file) ?? []));
-      }
-      closure.set(test, new Set([...(closure.get(test) ?? []), ...visited]));
-    }
-  }
-  return closure;
-}
-
 /** W1-T8396 — the production {@link ImportClosureRead} against `repoDir`: the failing tests' import closure
  *  over main's and the head's trees, fetching the head only when the checkout lacks it. A read that fails
  *  is logged and unknown, never an empty closure. */
@@ -2763,7 +2711,7 @@ export function buildImportClosureRead(repoDir: string, log: (step: string, extr
     try {
       const present = await gitText(["cat-file", "-e", `${pr.headSha}^{commit}`]).then(() => true, () => false);
       if (!present) await gitText(["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`]);
-      return await importClosureAt(gitText, [mainSha, pr.headSha], testFiles);
+      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles);
     } catch (error) {
       log("refresh.clearance.closure_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: boundedBaseProbeReason(error) });
       return undefined;
@@ -8671,6 +8619,12 @@ async function requestFixScopeAmendment(
     // A shard can be refused before the writer reaches its own cleanup block.
     if (existsSync(checkout)) ports.worktreeRemove(ports.repoDir, checkout);
   }
+}
+
+/** The machine-filing judge, asked by a repair about replaced expected values: the same mount, prompt and confidence bar. */
+export function buildPinRequestJudge(log: (step: string, extra?: Record<string, unknown>) => void, spawn?: typeof spawnWorker): PinRequestJudgePorts {
+  const { riskJudge, riskPolicy } = productionFilingRiskJudge({ repoRoot, log, ...(spawn ? { spawn } : {}) });
+  return { judge: riskJudge, confidenceThreshold: () => riskPolicy().confidenceThreshold };
 }
 
 function buildOpsScopeAmendmentIo(
@@ -17879,30 +17833,7 @@ export function duplicateCorpusOpts(
   };
 }
 
-/** Filing-family subjects are citations ABOUT a task (minting it, triaging it, renumbering it),
- *  never evidence its implementation merged. This one boundary is the failing-split classifier's
- *  whole judgment surface — moving it swung the recon's count 47 → 156 → 167
- *  (docs/research/recon-open-failing-composition.md) — which is why the printed summary names the rule
- *  and not just the counts. Includes both the current conventional-commit filing subjects
- *  (`chore(plan)`/`fix(plan)`/`chore(triage)`/`chore(feedback)`/`docs(plan)`) AND the older bare `plan:`/
- *  `docs:`/`chore:` convention this repo used before them (W1-T1078) — without the bare forms,
- *  filing commits predating the scoped convention read as implementation evidence. */
-export const LINT_FILING_SUBJECT_RE =
-  /^(?:chore\(plan\)|fix\(plan\)|chore\(triage\)|chore\(feedback\)|docs\(plan\)|plan:|docs:|chore:)/i;
-
-/** Path shapes this repository already treats as non-implementing — documentation and plan
- *  surfaces, never source (W1-T3706). ONE exported list so `scripts/head-identity-gate.mjs`'s
- *  diff-shaped admitted form matches these paths without re-spelling them per caller, the same
- *  discipline {@link LINT_FILING_SUBJECT_RE} already holds for the subject-shaped form it sits
- *  beside: `*.md` at any depth, plus everything under `plan/`, `docs/`, or `learnings/`. */
-export const NON_CODE_PATH_PATTERNS: RegExp[] = [/\.md$/i, /^plan\//, /^docs\//, /^learnings\//];
-
-/** Is `path` a non-code (documentation/plan) path per {@link NON_CODE_PATH_PATTERNS}? A path
- *  matching NONE of the patterns is code (or at least not provably non-code), and the caller
- *  must treat that as refusing the whole head — see the gate's own `isNonCodeHead`. */
-export function isNonCodePath(path: string): boolean {
-  return NON_CODE_PATH_PATTERNS.some((re) => re.test(path));
-}
+export { LINT_FILING_SUBJECT_RE, NON_CODE_PATH_PATTERNS, isNonCodePath } from "./lib/head-shapes.js";
 
 /** Splits lint-plan's failing tasks by MERGE EVIDENCE in a `git log` dump (`%s%x00%b%x01`
  *  format): a task "has a merged implementation" when any non-filing commit carries its id as a
@@ -34971,6 +34902,8 @@ async function triageCommandLocked(
       ]),
     });
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
+      await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
     const loop = await runRelintLoop<{ decision: ReturnType<typeof decideTriage>; changedFiles: string[] }>({
       lane: "triage",
       filedIds: reservedIds,
@@ -35019,9 +34952,7 @@ async function triageCommandLocked(
           changedFiles.every(file => previous.changedFiles.includes(file))
           ? { decision: { ...previous.decision, files: changedFiles }, changedFiles }
           : { decision, changedFiles };
-        changedTaskLint = result.decision.action === "propose"
-          ? await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view)
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("triage.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35087,9 +35018,7 @@ async function triageCommandLocked(
       removeLane();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint,
-      () => runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removeLane();
@@ -37704,67 +37633,12 @@ export function productionMechanicalPort(opts: {
   };
 }
 
-export function productionMachineFilingJudgePorts(opts: {
-  repoRoot: string;
-  stateDir: string;
-  worktreesRoot: string;
-  owner: string;
-  repo: string;
-  log: (step: string, extra?: Record<string, unknown>) => void;
-  spawn?: typeof spawnWorker;
-  fetcher?: GhApiFetcher;
-  clock?: Clock;
-  /** Test files main's CI failed at a sha (W1-T9694). Absent: read from GitHub, as the flake-incident gardener does. */
-  mainFailures?: SelectorShadowMainFailures;
-  /** W1-T12221: the shared landing of task files, as {@link GardenCheckoutOpts.taskFilesLanding}. */
-  taskFilesLanding?: GardenCheckoutOpts["taskFilesLanding"];
-  /** W1-T15246: the ops snapshot the judge's plan composes with. Absent: the named destination's snapshot is read. */
-  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
-}): MachineJudgePorts {
+/** The filing risk judge alone: its mount, its confidence bar and one spend row per attempt. A caller that only asks for a
+ *  ruling, as a repair does, takes this and none of the checkout and GitHub ports around it. */
+function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string, extra?: Record<string, unknown>) => void;
+  spawn?: typeof spawnWorker }): Required<Pick<MachineJudgePorts, "riskJudge" | "riskPolicy">> {
   let mount: Mount | undefined;
-  const fetcher = opts.fetcher ?? ghJson;
-  // W1-T15246: the ops-only records of the plan the pass read (held, never ruled on), and why none are composed when the ops catalog is not.
-  let ops: { ids: ReadonlySet<string>; refusal?: string } = { ids: new Set() };
-  let held: ReadonlySet<string> = new Set();
-  let refusalLogged: string | undefined;
   return {
-    ops: () => ops,
-    opsHeld: () => held,
-    codeRoot: opts.repoRoot,
-    mechanical: productionMechanicalPort({ repoRoot: opts.repoRoot, stateDir: opts.stateDir, clock: opts.clock }),
-    flakeEvidence: flakeJudgeEvidencePort({
-      stateDir: opts.stateDir, log: opts.log, clock: opts.clock ?? systemClock,
-      mainFailures: opts.mainFailures ?? selectorShadowMainFailures(opts.owner, opts.repo),
-      // ledger-read-intent: live — the main.repair rows the main-health rung itself reads.
-      repairs: () => [...mainRepairRecordsFromLedger(readLedgerLines(join(opts.stateDir, LEDGER_FILENAME))).values()],
-    }),
-    stateDir: opts.stateDir,
-    plan: async () => {
-      const mainSha = await mainTipViaGit(opts.repoRoot);
-      const committed = await loadPlanAtRefAsync(opts.repoRoot, relative(opts.repoRoot, resolveRepoLayout(opts.repoRoot).planMonolith), mainSha);
-      // The judge uses sourcePath to address the corresponding record in its fresh landing
-      // checkout. Keep those paths anchored here while every record's bytes come from mainSha.
-      const tasks = committed.tasks.map(task => ({
-        ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
-      }));
-      // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
-      // W1-T17635: the named destination's checkout anchors the ops records, also when the snapshot is handed in.
-      const destination = planDestinationRepository(opts.stateDir);
-      const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
-        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
-          ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
-      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
-      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
-      const judgeOps = source.opsCheckoutDir !== undefined;
-      held = judgeOps ? new Set() : source.opsIds;
-      ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
-      // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
-      if (source.refusal !== refusalLogged) {
-        refusalLogged = source.refusal;
-        if (source.refusal !== undefined) opts.log("machine_judge.ops_composition_refused", { outcome: source.refusal });
-      }
-      return source.plan;
-    },
     riskJudge: (input) => {
       if (!mount) {
         const mounts = loadMounts(mountsPath(opts.repoRoot));
@@ -37825,6 +37699,70 @@ export function productionMachineFilingJudgePorts(opts: {
         } })(input);
     },
     riskPolicy: () => readRiskPolicy(policyPath(opts.repoRoot)),
+  };
+}
+
+export function productionMachineFilingJudgePorts(opts: {
+  repoRoot: string;
+  stateDir: string;
+  worktreesRoot: string;
+  owner: string;
+  repo: string;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  spawn?: typeof spawnWorker;
+  fetcher?: GhApiFetcher;
+  clock?: Clock;
+  /** Test files main's CI failed at a sha (W1-T9694). Absent: read from GitHub, as the flake-incident gardener does. */
+  mainFailures?: SelectorShadowMainFailures;
+  /** W1-T12221: the shared landing of task files, as {@link GardenCheckoutOpts.taskFilesLanding}. */
+  taskFilesLanding?: GardenCheckoutOpts["taskFilesLanding"];
+  /** W1-T15246: the ops snapshot the judge's plan composes with. Absent: the named destination's snapshot is read. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
+}): MachineJudgePorts {
+  const fetcher = opts.fetcher ?? ghJson;
+  // W1-T15246: the ops-only records of the plan the pass read (held, never ruled on), and why none are composed when the ops catalog is not.
+  let ops: { ids: ReadonlySet<string>; refusal?: string } = { ids: new Set() };
+  let held: ReadonlySet<string> = new Set();
+  let refusalLogged: string | undefined;
+  return {
+    ops: () => ops,
+    opsHeld: () => held,
+    codeRoot: opts.repoRoot,
+    mechanical: productionMechanicalPort({ repoRoot: opts.repoRoot, stateDir: opts.stateDir, clock: opts.clock }),
+    flakeEvidence: flakeJudgeEvidencePort({
+      stateDir: opts.stateDir, log: opts.log, clock: opts.clock ?? systemClock,
+      mainFailures: opts.mainFailures ?? selectorShadowMainFailures(opts.owner, opts.repo),
+      // ledger-read-intent: live — the main.repair rows the main-health rung itself reads.
+      repairs: () => [...mainRepairRecordsFromLedger(readLedgerLines(join(opts.stateDir, LEDGER_FILENAME))).values()],
+    }),
+    stateDir: opts.stateDir,
+    plan: async () => {
+      const mainSha = await mainTipViaGit(opts.repoRoot);
+      const committed = await loadPlanAtRefAsync(opts.repoRoot, relative(opts.repoRoot, resolveRepoLayout(opts.repoRoot).planMonolith), mainSha);
+      // The judge uses sourcePath to address the corresponding record in its fresh landing
+      // checkout. Keep those paths anchored here while every record's bytes come from mainSha.
+      const tasks = committed.tasks.map(task => ({
+        ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
+      }));
+      // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
+      // W1-T17635: the named destination's checkout anchors the ops records, also when the snapshot is handed in.
+      const destination = planDestinationRepository(opts.stateDir);
+      const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
+        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
+          ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
+      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
+      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
+      const judgeOps = source.opsCheckoutDir !== undefined;
+      held = judgeOps ? new Set() : source.opsIds;
+      ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
+      // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
+      if (source.refusal !== refusalLogged) {
+        refusalLogged = source.refusal;
+        if (source.refusal !== undefined) opts.log("machine_judge.ops_composition_refused", { outcome: source.refusal });
+      }
+      return source.plan;
+    },
+    ...productionFilingRiskJudge(opts),
     gardenRecord: (family) => gardenFamilyRecord(opts.stateDir, family),
     operatorReleases: () => readOperatorReleaseRecords(opts.stateDir),
     releaseLedgerLines: () => readReleaseLedgerLines(join(opts.stateDir, LEDGER_FILENAME)),
@@ -45032,6 +44970,7 @@ export function fixCommandHost(): FixCommandHost {
     get buildProofAmendmentGitOps() { return buildProofAmendmentGitOps; },
     get buildProofAmendmentWritePorts() { return buildProofAmendmentWritePorts; },
     get buildOpsScopeAmendmentIo() { return buildOpsScopeAmendmentIo; },
+    get buildPinRequestJudge() { return buildPinRequestJudge; },
     get requestFixScopeAmendment() { return requestFixScopeAmendment; },
     get buildSweepEffects() { return buildSweepEffects; },
     get checkFixCensusSnapshotAsync() { return checkFixCensusSnapshotAsync; },
@@ -45231,6 +45170,17 @@ async function unlintedFilingRefusal(
     stop: "plan-lint-retried", checks: [...new Set(violations.map((v) => v.check))], violations: violations.map((v) => v.message),
   });
   return relintRefusalMessage(lane, filedIds, violations, 1, "exhausted");
+}
+
+/**
+ * W1-T15550: a lint child that refused the plan by name, about a filed id, judged the filing. It is a `plan-load`
+ * violation the worker can redraft, not an unavailable linter. Every other `ran: false` is returned unchanged.
+ */
+function filedPlanRefusal(outcome: PlanLintOutcome, filedIds: readonly string[]): PlanLintOutcome {
+  if (outcome.ran || !("refused" in outcome)) return outcome;
+  const id = filedIds.find((filed) => new RegExp(`\\b${filed}(?!\\d)`).test(outcome.reason));
+  if (id === undefined) return outcome;
+  return { ran: true, label: "lint-plan refused the filed plan", checked: 0, violations: [`${id} [plan-load] ${outcome.reason}`] };
 }
 
 /** W1-T11254: feed the review's changed-task lint back into a lane only for ids it reserved. */

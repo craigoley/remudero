@@ -112,8 +112,11 @@ const SHARD_DIR_LABEL = ["plan", "tasks.d"].join("/");
 export function planLintOutcomeFromOutput(code: number, lines: string[], mergeBase: string, hasShardDir: boolean): PlanLintOutcome {
   const summary = lines.map((l) => /rmd lint-plan: (\d+) task\(s\) checked/.exec(l)).find((m) => m !== null);
   if (code === 2 || !summary) {
-    const said = lines.find((l) => l.startsWith("### rmd lint-plan:")) ?? `lint-plan exited ${code} with no summary`;
-    return { ran: false, reason: said.replace(/^### rmd lint-plan: /, "") };
+    const named = lines.find((l) => l.startsWith("### rmd lint-plan:"));
+    const reason = (named ?? `lint-plan exited ${code} with no summary`).replace(/^### rmd lint-plan: /, "");
+    // W1-T15550: `refused` marks a child that ran and turned its input down by name; see run-task's `filedPlanRefusal`.
+    const outcome = { ran: false as const, reason, ...(code === 2 && named !== undefined ? { refused: true as const } : {}) };
+    return outcome;
   }
   const violations: string[] = [];
   let taskId = "";
