@@ -8,7 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { daemonCommand, drainCommand } from "#src/run-task.js";
 import type { Config } from "#src/lib/config.js";
 import { createIndexedLifetimeAccounting, LIFETIME_INDEX_MAX_PAGES, LIFETIME_INDEX_PAGE_BYTES } from "#src/lib/lifetime-identity-index.js";
-import { auditedLifetimeTalliesFromArchives, MAX_LIFETIME_ARCHIVE_START_IDENTITIES } from "#test/helpers/run-task-test.js";
+import { auditedLifetimeTalliesFromArchives, MAX_LIFETIME_ARCHIVE_START_IDENTITIES, MAX_LIFETIME_RESIDENT_KEYS } from "#test/helpers/run-task-test.js";
 
 test("W1-T10228: dispatch.lifetime_history_unavailable no longer recurs", async () => {
   const stateDir = mkdtempSync(join(tmpdir(), "rmd-lifetime-history-"));
@@ -48,6 +48,38 @@ test("W1-T10228: lifetime history still refuses identity overflow", async () => 
     const result = await auditedLifetimeTalliesFromArchives(stateDir);
     assert.equal(result.archiveCount, 1);
     assert.equal(result.records, rows.length);
+    assert.equal(result.unavailableReason, "start_identity_ceiling");
+    assert.equal(result.history, undefined);
+  } finally {
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("lifetime history stays readable once more tasks have started than one task may have starts", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "rmd-lifetime-tasks-"));
+  let close: (() => boolean) | undefined;
+  try {
+    // One start for each task, as a long-lived plan leaves them: more tasks than the starts one task may have.
+    const count = MAX_LIFETIME_ARCHIVE_START_IDENTITIES + 1;
+    const rows = Array.from({ length: count }, (_, n) => ({ task_id: `W1-T${n}`, run_id: `run-${n}`, step: "run.start" }));
+    writeFileSync(join(stateDir, "ledger.2026-12-26T00-00-00-000Z.ndjson"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const result = await auditedLifetimeTalliesFromArchives(stateDir);
+    close = result.history?.close;
+    assert.equal(result.unavailableReason, undefined);
+    assert.ok(result.history);
+    assert.deepEqual(result.history.tallyFor(`W1-T${count - 1}`), { starts: 1, capacityBlocked: 0 });
+  } finally {
+    close?.();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("lifetime history still refuses more tasks than its total across tasks", async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), "rmd-lifetime-tasks-"));
+  try {
+    const rows = Array.from({ length: MAX_LIFETIME_RESIDENT_KEYS + 1 }, (_, n) => ({ task_id: `W1-T${n}`, run_id: `run-${n}`, step: "run.start" }));
+    writeFileSync(join(stateDir, "ledger.2026-12-26T00-00-00-000Z.ndjson"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    const result = await auditedLifetimeTalliesFromArchives(stateDir);
     assert.equal(result.unavailableReason, "start_identity_ceiling");
     assert.equal(result.history, undefined);
   } finally {
@@ -174,6 +206,20 @@ test("resident task tallies and deferred terminal joins share the unchanged key 
   index.record({ step: "daemon.spawn_infra_blocked", task: "third" }, undefined, false);
   assert.equal(index.unavailableReason(), "start_identity_ceiling");
   assert.equal(index.tallyFor("first", new Set(), new Set()), undefined);
+});
+
+test("the total across tasks is its own budget, and an unusable one refuses the index", () => {
+  const index = createIndexedLifetimeAccounting(2, { residentKeys: 3 });
+  try {
+    for (const task of ["first", "second", "third"]) record(index, task, "run");
+    assert.equal(index.resources()?.residentLimit, 3);
+    record(index, "first", "again");
+    assert.equal(index.unavailableReason(), undefined, "a task may still have as many starts as its own budget");
+    record(index, "first", "over");
+    assert.equal(index.unavailableReason(), "start_identity_ceiling");
+    assert.match(index.error()!, /per-task start identity budget reached \(2\)/);
+  } finally { index.close(); }
+  assert.equal(createIndexedLifetimeAccounting(2, { residentKeys: 0 }).unavailableReason(), "identity_index_unavailable");
 });
 
 test("a silently ignored SQLite resource policy refuses before creating a usable index", () => {

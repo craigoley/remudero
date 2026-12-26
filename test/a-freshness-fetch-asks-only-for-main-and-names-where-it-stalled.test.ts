@@ -12,7 +12,7 @@ test("test/a-freshness-fetch-asks-only-for-main-and-names-where-it-stalled.test.
   await t.test("all freshness readers request only main, including guarded reviewers", async () => {
     const calls: string[][] = [];
     const git: GitRunner = (args) => {
-      if (args[0] === "fetch") calls.push(args);
+      if (args.includes("fetch")) calls.push(args);
       return args[0] === "rev-parse" ? "same-sha" : "";
     };
     const gitAsync: AsyncGitRunner = async (args) => { calls.push(args); return ""; };
@@ -22,7 +22,9 @@ test("test/a-freshness-fetch-asks-only-for-main-and-names-where-it-stalled.test.
     assert.equal(checkReviewerCodeFreshness("/repo", { RMD_SELF_SYNC_DONE: "1" }, { git }).status, "fresh");
     assert.equal((await checkReviewerCodeFreshnessAsync("/repo", { RMD_SELF_SYNC_DONE: "1" }, { git, gitAsync })).status, "fresh");
     assert.equal(calls.length, 5);
-    for (const args of calls) assert.deepEqual(args, MAIN_FETCH);
+    // W1-T19241: the check at the start of a command also turns git's automatic cleanup off for its one call.
+    assert.deepEqual(calls[0], ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...MAIN_FETCH]);
+    for (const args of calls.slice(1)) assert.deepEqual(args, MAIN_FETCH);
   });
 
   await t.test("full-fetch callers retain their argv", async () => {
