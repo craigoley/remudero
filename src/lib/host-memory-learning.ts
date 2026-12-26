@@ -273,10 +273,17 @@ export function readFileTail(path: string, maxBytes: number): string {
   return newline < 0 ? "" : tail.text.slice(newline + 1);
 }
 
-function parseSamples(text: string): PeakSample[] {
+/** Whether a stored line can hold a sample of this class, with or without a test file. {@link lineOf} writes the class first,
+ *  one object and no escape for these fields, so its lines are told apart unparsed; a line in any other form is parsed. */
+function mayHoldSample(line: string, workerClass: WorkerClass, ofTestFile: boolean): boolean {
+  if (!line.startsWith('{"c":"') || line.lastIndexOf("{") !== 0 || line.includes("\\")) return true;
+  return line.startsWith(`${workerClass}"`, 6) && line.includes(',"f":"') === ofTestFile;
+}
+
+function parseSamples(text: string, wanted: (line: string) => boolean = () => true): PeakSample[] {
   const out: PeakSample[] = [];
   for (const line of text.split("\n")) {
-    if (!line) continue;
+    if (!line || !wanted(line)) continue;
     try {
       const row = JSON.parse(line) as { c?: unknown; p?: unknown; at?: unknown; f?: unknown; entry_kind?: unknown; basis?: unknown; legacy_p?: unknown; cli_p?: unknown; tsc_p?: unknown; ttp_ms?: unknown; why?: unknown };
       const at = typeof row.at === "string" ? Date.parse(row.at) : NaN;
@@ -432,7 +439,8 @@ export function recordPeak(workerClass: WorkerClass, peakMib: number, opts: Peak
 
 /** Every instance's samples of one class, from a bounded tail of each store file. A failure reads as no samples. */
 export function readPeakSamples(workerClass: WorkerClass, opts: PeakStoreOptions = {}, fileSamples = false): PeakSample[] {
-  return readClassSamples(workerClass, opts, fileSamples, (path, bytes) => parseSamples((opts.readTail ?? readFileTail)(path, bytes)));
+  return readClassSamples(workerClass, opts, fileSamples, (path, bytes) =>
+    parseSamples((opts.readTail ?? readFileTail)(path, bytes), (line) => mayHoldSample(line, workerClass, fileSamples)));
 }
 
 /** Every class's samples in `WORKER_CLASSES.flatMap(readPeakSamples)` order, listing the store and reading and parsing
