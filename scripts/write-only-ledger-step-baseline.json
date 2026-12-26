@@ -1418,6 +1418,7 @@
     "escalation.auto_resolve_failed": "The sweep's history index reads this durable failure receipt in the writer file and excludes the issue from later re-judging; no other source file needs the raw row.",
     "escalation.not_filed": "W1-T14998: a host with no private escalation repository records that the escalation was not filed; the operator reads the ledger, and nothing re-reads the row.",
     "feedback.landing_review.left_to_sweep": "W1-T17088: one row per pull request and main commit when the daemon, on code behind main, leaves a landing review to the sweep; the sweep finds the pull request itself and nothing decides on this row.",
+    "feedback.landing_review.retried": "W1-T18738: the error of a landing review's dropped GitHub read, written before the review runs once more, so the drop stays on record; the retry is taken in memory and nothing decides on this row.",
     "fleet_lane.refusal_returned": "W1-T18636: one row per refused draft the fleet lane put back on its proposal for a new draft; the proposal itself carries the refusal and the draft rung reads that, so an operator counts these rows and no code decides on them.",
     "fleet_standard.notice": "W1-T18666: says when the notice was raised or closed; the open issue and the state file carry it.",
     "fleet_standard.report": "W1-T18666: what each repository lacks, does not show or excepts; the pass keeps its own state file, and operators read the row through a log request.",
