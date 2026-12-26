@@ -63,10 +63,11 @@ test("packing coverage decodes a source map once however many processes report i
   writeFileSync(join(dir, "package.json"), '{ "name": "fixture", "type": "module" }\n');
   writeFileSync(join(dir, "src", "shapes.ts"), SHAPES);
   writeFileSync(join(dir, "src", "other.ts"), "export const other = (n: number): number => (n ? n : -1);\n");
+  const loaded = (file: string): string => `await import(${JSON.stringify(pathToFileURL(join(dir, "src", file)).href)})`;
   // Four processes with different counts and different nested ranges: the third repeats the first, the last loads one file less.
   for (const [index, body] of ["s.pick(1); new s.Counter(2).next(1);", "s.pick(3); s.pick(0); o.other(0);", "s.pick(1); new s.Counter(2).next(1);", ""].entries()) {
-    const load = index < 3 ? 'const o = await import("./src/other.ts"); ' : "";
-    writeFileSync(join(dir, `run${index}.mjs`), `const s = await import("./src/shapes.ts"); ${load}void s; ${body}\n`);
+    const load = index < 3 ? `const o = ${loaded("other.ts")}; ` : "";
+    writeFileSync(join(dir, `run${index}.mjs`), `const s = ${loaded("shapes.ts")}; ${load}void s; ${body}\n`);
     const run = spawnSync(process.execPath, ["--enable-source-maps", "--import", import.meta.resolve("tsx"), join(dir, `run${index}.mjs`)],
       { cwd: dir, encoding: "utf8", env: { ...process.env, NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: raw } });
     assert.equal(run.status, 0, run.stderr);
