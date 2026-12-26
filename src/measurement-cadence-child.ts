@@ -1,15 +1,16 @@
 // W1-T5723: the measurement cadence's child-process entry, spawned by `childMeasurementCadenceSpawn`. W1-T11179: it
 // mints and renews its own App token, as the daemon does, instead of reading the GH_TOKEN it was spawned with.
 // W1-T6495: it measures the config the daemon named, never one from $HOME, resolved inside the run (a bad one fails).
+import { dirname } from "node:path";
 import type { Clock } from "./lib/clock.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { installGhHeldTokenGuard } from "./lib/github-transport.js";
 import { appendLedger, type LedgerLine } from "./lib/ledger.js";
 import { ledgerPathFor } from "./lib/ledger-path.js";
-import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measurementCadenceChildMain, measurementCadenceChildRun, namedMeasurementCadenceChildConfig } from "./lib/measurement-cadence.js";
-import { loadConfig } from "./lib/config.js";
+import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measurementCadenceChildMain, measurementCadenceChildRun, namedMeasurementCadenceChildConfig, withFixLineageCadence, type FixLineageCadencePorts } from "./lib/measurement-cadence.js";
+import { loadConfig, type Config } from "./lib/config.js";
 import { refreshReviewPublisherToken } from "./lib/review.js";
-import { buildMeasurementCadenceDaemonHooks } from "./run-task.js";
+import { buildMeasurementCadenceDaemonHooks, HANDLERS } from "./run-task.js";
 
 export async function withMeasurementCadenceChildToken(opts: {
   runId: string;
@@ -44,11 +45,26 @@ export async function withMeasurementCadenceChildToken(opts: {
   }
 }
 
+/** The cadence's ledger and the replay verb itself. The verb's ports read $HOME's config, so a fire measuring another
+ *  root refuses before it spends (W1-T6495). */
+export function fixLineageCadencePorts(named: Config | undefined): FixLineageCadencePorts {
+  const own = loadConfig();
+  const config = named ?? own;
+  return {
+    stateDir: dirname(ledgerPathFor(config)),
+    replay: async (argv) => {
+      if (config.root !== own.root) throw new Error(`the replay reads ${own.root}, not the cadence's root ${config.root}`);
+      return await HANDLERS.get("fix-lineage-replay")!(argv);
+    },
+  };
+}
+
 const [flag, statePath, runId] = process.argv.slice(2);
 if (flag === MEASUREMENT_CADENCE_CHILD_FLAG && statePath && runId) {
   const run = measurementCadenceChildRun(
     process.env,
-    (config, { recordFire }) => buildMeasurementCadenceDaemonHooks({ ...(config ? { config } : {}), recordFire }),
+    (config, { recordFire }) => withFixLineageCadence(
+      buildMeasurementCadenceDaemonHooks({ ...(config ? { config } : {}), recordFire }), () => fixLineageCadencePorts(config)),
     measurementCadenceChildAttempt(statePath, runId),
   );
   void withMeasurementCadenceChildToken({ runId, run: () => measurementCadenceChildMain(statePath, runId, run) }).then((code) => process.exit(code));

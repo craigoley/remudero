@@ -26,8 +26,12 @@ const arms = ["A", "B", "C", "D"] as const;
 type Arm = typeof arms[number];
 const armStep = "fix.lineage_replay";
 const caseStep = "fix.lineage_replay.case";
+/** A case still short of provider headroom: not its case row, so a later run finishes it. */
+const heldStep = "fix.lineage_replay.held";
 export const FIX_LINEAGE_INPUT_STEPS = ["fix.done", "review.posted", "implement.done", "review.finding"];
 export const FIX_LINEAGE_RESULT_STEPS = [armStep];
+/** The inputs plus what was already replayed. */
+export const FIX_LINEAGE_REPLAY_STEPS = [...FIX_LINEAGE_INPUT_STEPS, armStep, caseStep];
 const shaPattern = /^[0-9a-f]{40,64}$/;
 const prPattern = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/([1-9]\d*)$/;
 const errorMessage = (error: unknown): string => error instanceof Error ? error.message : String(error);
@@ -92,6 +96,13 @@ export function fixLineageCases(rows: readonly Row[], since: number, tasks: read
         { provider: reviewer.provider, model: reviewer.model } : undefined, builderSession: textOf(builder?.session_id) });
   }
   return [...cases.values()];
+}
+
+/** The cases with no case row, oldest failed review first: a case is replayed once. */
+export function pendingFixLineageCases(rows: readonly Row[], since: number, tasks: readonly string[]): FixLineageCase[] {
+  const replayed = new Set(rows.flatMap(row => row.step === caseStep ? [row.case_key] : []));
+  return fixLineageCases(rows, since, tasks).filter(trial => !replayed.has(trial.key))
+    .sort((a, b) => Date.parse(String(a.review.ts)) - Date.parse(String(b.review.ts)));
 }
 
 function reviewCriteria(review: Row): CriterionVerdict[] | undefined {
@@ -269,8 +280,14 @@ function recordGrade(before: readonly CriterionVerdict[], after: ShadowGrade) {
   return { shadow_verdict: after.verdict, unmet_after: unmet.map(c => c.id), regressed_criteria: regressions };
 }
 
-async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts): Promise<void> {
-  const common = { run_id: runId, task_id: trial.taskId, case_key: trial.key, pr_url: trial.prUrl, head_sha: trial.failedHead,
+/** An arm an earlier run settled is kept, under that run's id so its pairs still join. Returns false when headroom still
+ * holds an arm back. */
+async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: string, ports: FixLineagePorts): Promise<boolean> {
+  const earlier = rows.filter(row => row.step === armStep && row.case_key === trial.key);
+  const caseRun = textOf(earlier.at(-1)?.run_id) ?? runId;
+  const settled = new Map(earlier.filter(row => row.run_id === caseRun && row.headroom_short !== true).map(row => [row.arm, row]));
+  let held = false;
+  const common = { run_id: caseRun, task_id: trial.taskId, case_key: trial.key, pr_url: trial.prUrl, head_sha: trial.failedHead,
     reviewer_provider: trial.reviewer?.provider ?? null, reviewer_model: trial.reviewer?.model ?? null };
   const clock = ports.clock ?? systemClock;
   const before = reviewCriteria(trial.review);
@@ -292,7 +309,14 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       metCriteria: metCriteriaForFix(indexed), findings: ports.findings(rows, trial) } },
   });
   for (const arm of arms) {
+    const prior = settled.get(arm);
+    if (prior) {
+      if (prior.arm_attempted === true) attempted.push(arm);
+      if (typeof prior.skipped_reason === "string") skipped[arm] = prior.skipped_reason;
+      continue;
+    }
     const started = clock.now();
+    let short = false;
     let reason = prepared.reason;
     let pin = arm === "D" ? undefined : trial.fixer;
     let receipt: FixReceipt | undefined;
@@ -317,6 +341,7 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       if (!reason && pin && trial.reviewer && data && prompt && before) {
         reason = await headroomReason(pin, ports);
         if (!reason && pin.provider !== trial.reviewer.provider) reason = await headroomReason(trial.reviewer, ports);
+        short = reason !== undefined;
         if (!reason) {
           const reviewer = trial.reviewer;
           const continuation = arm === "B" ? { provider: pin.provider, contextPrompt: handoffOf(data) } :
@@ -326,8 +351,13 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
           await ports.attempt(trial, request, data, async (head, result) => {
             receipt = result;
             lineageHead = head?.sha;
-            reason = pinReason(result, request) ?? (head ? await headroomReason(reviewer, ports) : "fix-head-unavailable");
+            // A provider's own usage refusal is a headroom shortfall too.
+            if (result.usageRefusal) short = true;
+            reason = pinReason(result, request) ?? (head ? undefined : "fix-head-unavailable");
             if (reason || !head) return;
+            reason = await headroomReason(reviewer, ports);
+            short = reason !== undefined;
+            if (reason) return;
             const argv = [...shadowReviewArgs(`${trial.owner}/${trial.repo}`, reviewer, head.sha),
               "--execution-mode", "semantic", ...WORKER_PROVIDER_IDS.filter(p => p !== reviewer.provider)
                 .flatMap(provider => ["--exclude-provider", provider])];
@@ -342,8 +372,10 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       grade = undefined;
     }
     if (reason) skipped[arm] = reason;
+    held ||= short;
     const tokens = receipt?.tokenUsageState === "observed" ? receipt.tokens : null;
     ports.writeRow({ ...common, step: armStep, arm, skipped_reason: reason ?? null,
+      headroom_short: short, arm_attempted: attempted.includes(arm),
       fixer_provider: pin?.provider ?? null, fixer_model: pin?.model ?? null, arm_head_sha: lineageHead ?? null,
       continuation: receipt?.continuation ?? null, shadow_verdict: null, unmet_before: unmetBefore,
       unmet_after: null, regressed_criteria: null, ...grade, tokens,
@@ -351,7 +383,8 @@ async function replayCase(trial: FixLineageCase, rows: readonly Row[], runId: st
       notional_cost_usd: receipt?.notionalCostUsd ?? receipt?.sdkReportedUsageRatedUsd ?? null,
       wall_ms: clock.now() - started });
   }
-  ports.writeRow({ ...common, step: caseStep, arms_run: attempted, skipped_arms: skipped });
+  ports.writeRow({ ...common, step: held ? heldStep : caseStep, arms_run: attempted, skipped_arms: skipped });
+  return !held;
 }
 
 function median(values: number[]): number | string {
@@ -362,41 +395,57 @@ function median(values: number[]): number | string {
 
 const measured = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value >= 0;
 
-export function renderFixLineageReadout(rows: readonly Row[]): string[] {
+/** The six paired comparisons; `paid` is the left arm of a pair and `control` the right. */
+export function fixLineagePairs(rows: readonly Row[]) {
   const byCase = new Map<string, Map<unknown, Row | null>>();
-  const armRows = rows.filter(row => row.step === armStep && arms.some(arm => arm === row.arm));
-  for (const row of armRows) {
+  for (const row of rows) {
+    if (row.step !== armStep || row.skipped_reason != null || !arms.some(arm => arm === row.arm)) continue;
     if (typeof row.run_id !== "string" || typeof row.case_key !== "string") continue;
     const key = JSON.stringify([row.run_id, row.case_key]);
     const pair = byCase.get(key) ?? new Map();
     pair.set(row.arm, pair.has(row.arm) ? null : row);
     byCase.set(key, pair);
   }
-  const verdict = (row: Row | null | undefined) => row?.skipped_reason == null &&
-    (row?.shadow_verdict === "pass" || row?.shadow_verdict === "fail") ? row.shadow_verdict : undefined;
-  const paired = arms.flatMap((left, index) => arms.slice(index + 1).map(right => {
-    const stats = mcnemarExact([...byCase.values()].flatMap(pair => {
+  const verdict = (row: Row | null | undefined) =>
+    row?.shadow_verdict === "pass" || row?.shadow_verdict === "fail" ? row.shadow_verdict : undefined;
+  return arms.flatMap((left, index) => arms.slice(index + 1).map(right => ({ left, right,
+    ...mcnemarExact([...byCase.values()].flatMap(pair => {
       const paid = verdict(pair.get(left)), control = verdict(pair.get(right));
       return paid && control ? [{ paid, control }] : [];
-    }));
-    return `${left}/${right} | ${stats.bothPass} | ${stats.bothFail} | ${stats.paidOnly} | ${stats.controlOnly} | ` +
-      (stats.pairs ? Number(stats.pValue.toPrecision(12)) : "unavailable");
-  }));
+    })) })));
+}
+
+export function fixLineageArmMedians(rows: readonly Row[], arm: Arm) {
+  const attempted = rows.filter(row => row.step === armStep && row.arm === arm && row.arm_head_sha != null &&
+    row.headroom_short !== true);
+  const tokenTotals = attempted.flatMap(row => {
+    const tokens = row.tokens as TokenUsage | null;
+    if (!tokens) return [];
+    // Codex reports cached reads inside input; Claude reports its cache counters separately.
+    const values = [tokens.input, tokens.output, tokens.cacheCreation,
+      row.fixer_provider === "codex" ? 0 : tokens.cacheRead];
+    return values.every(measured) ? [values.reduce((sum, n) => sum + n, 0)] : [];
+  });
+  return { tokens: median(tokenTotals), notionalCostUsd: median(attempted.map(r => r.notional_cost_usd).filter(measured)),
+    wallMs: median(attempted.map(r => r.wall_ms).filter(measured)) };
+}
+
+/** The arm rows of every case that has a case row, one run per case (the latest), so no case counts twice. */
+export function completedFixLineageRows(rows: readonly Row[]): Row[] {
+  const runOf = new Map(rows.flatMap(row => row.step === caseStep ? [[row.case_key, row.run_id] as const] : []));
+  return rows.filter(row => row.step === armStep && runOf.has(row.case_key) && runOf.get(row.case_key) === row.run_id);
+}
+
+export function renderFixLineageReadout(rows: readonly Row[]): string[] {
   return [
     "Arms | Both pass | Both fail | Left only | Right only | Exact McNemar p",
-    ...paired, "", "Arm | Median tokens | Median notional USD | Median wall ms",
+    ...fixLineagePairs(rows).map(stats =>
+      `${stats.left}/${stats.right} | ${stats.bothPass} | ${stats.bothFail} | ${stats.paidOnly} | ${stats.controlOnly} | ` +
+      (stats.pairs ? Number(stats.pValue.toPrecision(12)) : "unavailable")),
+    "", "Arm | Median tokens | Median notional USD | Median wall ms",
     ...arms.map(arm => {
-      const attempted = armRows.filter(row => row.arm === arm && row.arm_head_sha != null);
-      const tokenTotals = attempted.flatMap(row => {
-        const tokens = row.tokens as TokenUsage | null;
-        if (!tokens) return [];
-        // Codex reports cached reads inside input; Claude reports its cache counters separately.
-        const values = [tokens.input, tokens.output, tokens.cacheCreation,
-          row.fixer_provider === "codex" ? 0 : tokens.cacheRead];
-        return values.every(measured) ? [values.reduce((sum, n) => sum + n, 0)] : [];
-      });
-      return `${arm} | ${median(tokenTotals)} | ${median(attempted.map(r => r.notional_cost_usd).filter(measured))} | ` +
-        median(attempted.map(r => r.wall_ms).filter(measured));
+      const m = fixLineageArmMedians(rows, arm);
+      return `${arm} | ${m.tokens} | ${m.notionalCostUsd} | ${m.wallMs}`;
     }),
   ];
 }
@@ -420,14 +469,17 @@ export async function fixLineageReplayCommand(argv: readonly string[], ports: Fi
     if (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(date) || !Number.isFinite(since)) {
       throw new Error("--since requires an ISO date or timestamp with timezone");
     }
-    const rows = await ports.readRows(FIX_LINEAGE_INPUT_STEPS);
-    const cases = fixLineageCases(rows, since, values.task ?? []);
+    const rows = await ports.readRows(FIX_LINEAGE_REPLAY_STEPS);
+    const cases = pendingFixLineageCases(rows, since, values.task ?? []);
     const runId = (ports.runId ?? randomUUID)();
-    for (const trial of cases) await replayCase(trial, rows, runId, ports);
-    log(`fix-lineage-replay: recorded ${cases.length} case(s) in run ${runId}`);
+    let recorded = 0;
+    for (const trial of cases) if (await replayCase(trial, rows, runId, ports)) recorded++;
+    log(`fix-lineage-replay: recorded ${recorded} case(s) in run ${runId}` +
+      (recorded < cases.length ? `; ${cases.length - recorded} held for headroom` : ""));
     return 0;
   } catch (error) {
-    log(`fix-lineage-replay: ${errorMessage(error)}`);
+    // stderr by default: a detached cadence child keeps only that stream.
+    (ports.log ?? console.error)(`fix-lineage-replay: ${errorMessage(error)}`);
     return 2;
   }
 }

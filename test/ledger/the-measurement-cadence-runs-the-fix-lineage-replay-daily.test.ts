@@ -1,0 +1,262 @@
+// W1-T16370: each measurement-cadence fire replays the failed-review fix cases that have no case row, and files a
+// proposal when the paired readout is significant. The replay entry and the ledger are real; its workers are fakes.
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { FIXTURE_CONFIG_PATH_SEGMENTS, type Config } from "#src/lib/config.js";
+import { fixLineageReplayCommand, type FixLineagePorts } from "#src/lib/fix-lineage-replay.js";
+import { clearFixRoutingEvidenceCache, fixArmEvidence, readFixRoutingRows } from "#src/lib/fix-routing-learner.js";
+import { updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
+import { appendLedger } from "#src/lib/ledger.js";
+import { ledgerLivePath } from "#src/lib/ledger-union.js";
+import {
+  runFixLineageCadence, withFixLineageCadence, type MeasurementCadenceRunResult,
+} from "#src/lib/measurement-cadence.js";
+import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
+import { withTempDir } from "#src/lib/tmp.js";
+import { fixLineageCadencePorts } from "#src/measurement-cadence-child.js";
+
+type Row = Record<string, unknown>;
+const NOW = Date.now();
+const at = (minutes: number) => new Date(NOW - 3 * 86_400_000 + minutes * 60_000).toISOString();
+const criteria = [{ claim: "patched", proof: "unit test: patched", met: false, reason: "no" }];
+
+/** One failed-review case: its builder, its failed review at `reviewed`, and the strike-1 fix that made it a case. */
+function failedCase(task: string, reviewed: number, fixed = reviewed + 1): Row[] {
+  const pr_url = `https://github.com/example/project/pull/${task.slice(4)}`;
+  const head_sha = "f".repeat(40);
+  return [
+    { step: "implement.done", task_id: task, ts: at(reviewed - 1), provider: "claude", model: "claude-builder" },
+    { step: "review.posted", task_id: task, ts: at(reviewed), pr_url, head_sha, state: "failure",
+      decision_verdict: { summary: "failed", criteria }, evaluator_provenance: { provider: "claude", routedModel: "claude-reviewer" } },
+    { step: "fix.done", task_id: task, ts: at(fixed), repair_pr_url: pr_url, head_sha, strike: 1, provider: "claude",
+      served_model: "claude-fix", subtype: "success" },
+  ];
+}
+
+const seed = (dir: string, rows: readonly Row[]) => {
+  for (const row of rows) appendLedger(ledgerLivePath(dir), { run_id: "seed", task_id: "seed", step: "seed", ...row });
+};
+const read = (dir: string, ...steps: string[]) => readGoldenReplayLedger(dir, steps);
+const caseRows = (dir: string) => read(dir, "fix.lineage_replay.case");
+
+/** The cadence over `dir`, running the real replay entry with fake workers. `used` is each provider's window use. */
+function cadence(dir: string, used: { claude: number; codex: number } = { claude: 10, codex: 10 }) {
+  const argvs: string[][] = [];
+  const spawned: string[] = [];
+  let runs = 0;
+  const ports: FixLineagePorts = {
+    readRows: steps => readGoldenReplayLedger(dir, steps),
+    writeRow: row => appendLedger(ledgerLivePath(dir), row),
+    findings: () => [],
+    reservePercent: () => 10,
+    capacity: async provider => provider === "claude" || provider === "codex"
+      ? { provider, readable: true, windows: [{ name: "weekly", usedPercent: used[provider] }], model: provider } : undefined,
+    otherModel: () => "gpt-other",
+    transcript: () => undefined,
+    prepare: async () => ({ body: "body", branch: "run-W1-T1-1", baselineFiles: [], commitBodies: [],
+      task: { id: "W1-T1", title: "t", files: [] } }),
+    attempt: async (trial, request, _prepared, judge) => {
+      spawned.push(`${trial.taskId}:${request.arm}`);
+      await judge({ dir: "/sealed", sha: "a".repeat(40) }, {
+        provider: request.pin.provider, servedModel: request.pin.model, sessionId: "fresh", isError: false, apiError: false,
+        continuation: request.arm === "B" ? { mode: "fresh-handoff", reason: "session-unavailable", from: "claude", to: "claude" } : undefined,
+        tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, tokenUsageState: "observed", notionalCostUsd: 0.1,
+      });
+    },
+    shadow: async () => ({ verdict: "pass", criteria: criteria.map(c => ({ ...c, met: true })) }),
+    log: () => {},
+    runId: () => `run-${runs++}-${argvs.length}`,
+  };
+  const fire = () => runFixLineageCadence({ stateDir: dir, replay: argv => { argvs.push(argv); return fixLineageReplayCommand(argv, ports); } });
+  return { argvs, spawned, ports, fire };
+}
+
+/** A finished case with the given arm verdicts, as an earlier fire left it. */
+const finished = (key: string, verdicts: Partial<Record<"A" | "B", "pass" | "fail">>, costs = { A: 0.5, B: 2 }): Row[] => [
+  ...(["A", "B"] as const).map(arm => ({ step: "fix.lineage_replay", run_id: `r-${key}`, case_key: key, arm,
+    shadow_verdict: verdicts[arm], skipped_reason: null, arm_head_sha: "a".repeat(40), fixer_provider: "claude",
+    tokens: { input: arm === "A" ? 100 : 300, output: 0, cacheRead: 0, cacheCreation: 0 }, notional_cost_usd: costs[arm],
+    wall_ms: arm === "A" ? 10 : 30 })),
+  { step: "fix.lineage_replay.case", run_id: `r-${key}`, case_key: key },
+];
+
+function proposals(dir: string): Proposal[] {
+  let current: Proposal[] = [];
+  updateProposalRegistry(join(dir, "inbox-proposals.json"), rows => { current = rows; return null; });
+  return current;
+}
+
+test("fix-lineage cadence: a fire replays every new failed-review case with no case row, oldest first", async () => {
+  await withTempDir("t16370", async dir => {
+    // W1-T1's review is the oldest although its fix landed last; W1-T2 already has its case row.
+    seed(dir, [...failedCase("W1-T3", 30), ...failedCase("W1-T2", 20), ...failedCase("W1-T1", 10, 50)]);
+    const f = cadence(dir);
+    seed(dir, [{ step: "fix.lineage_replay.case", run_id: "earlier",
+      case_key: JSON.stringify(["https://github.com/example/project/pull/2", "f".repeat(40), "W1-T2"]) }]);
+    const report = { autonomyRate: { status: "measured" } } as unknown as MeasurementCadenceRunResult;
+    const result = await withFixLineageCadence({ runMeasurementCadence: async () => report },
+      () => ({ stateDir: dir, replay: argv => fixLineageReplayCommand(argv, f.ports) })).runMeasurementCadence();
+    assert.deepEqual(result.autonomyRate, report.autonomyRate, "the other measurements are carried through");
+    assert.deepEqual(result.fixLineage, { status: "measured", pendingCases: 2, mintedProposalIds: [], supersededProposalIds: [] });
+    assert.deepEqual(f.spawned, ["W1-T1:A", "W1-T1:B", "W1-T1:D", "W1-T3:A", "W1-T3:B", "W1-T3:D"]);
+    assert.deepEqual((await caseRows(dir)).slice(1).map(row => row.task_id), ["W1-T1", "W1-T3"]);
+  });
+});
+
+test("fix-lineage cadence: a case skipped for headroom is replayed on the next fire", async () => {
+  await withTempDir("t16370", async dir => {
+    seed(dir, failedCase("W1-T1", 10));
+    const short = cadence(dir, { claude: 99, codex: 10 });
+    assert.equal((await short.fire()).pendingCases, 1);
+    assert.deepEqual(short.spawned, [], "claude fixes or reviews every arm");
+    assert.deepEqual(await caseRows(dir), []);
+    const next = cadence(dir);
+    assert.equal((await next.fire()).pendingCases, 1);
+    assert.deepEqual(next.spawned, ["W1-T1:A", "W1-T1:B", "W1-T1:D"]);
+    assert.equal((await caseRows(dir)).length, 1);
+  });
+});
+
+test("fix-lineage cadence: a partly run case finishes only its held arms, under the same run id", async () => {
+  await withTempDir("t16370", async dir => {
+    seed(dir, failedCase("W1-T1", 10));
+    const short = cadence(dir, { claude: 10, codex: 99 });
+    await short.fire();
+    assert.deepEqual(short.spawned, ["W1-T1:A", "W1-T1:B"]);
+    const next = cadence(dir);
+    await next.fire();
+    assert.deepEqual(next.spawned, ["W1-T1:D"], "the arms already paid for are not run again");
+    const [done] = await caseRows(dir);
+    assert.deepEqual(done?.arms_run, ["A", "B", "D"]);
+    assert.deepEqual(done?.skipped_arms, { C: "builder-transcript-absent" });
+    assert.deepEqual([...new Set((await read(dir, "fix.lineage_replay")).map(row => row.run_id))], [done?.run_id]);
+  });
+});
+
+test("fix-lineage cadence: a provider's usage refusal holds the case for the next fire", async () => {
+  await withTempDir("t16370", async dir => {
+    seed(dir, failedCase("W1-T1", 10));
+    const f = cadence(dir);
+    f.ports.attempt = async (_trial, request, _prepared, judge) => judge(null, {
+      provider: request.pin.provider, sessionId: "fresh", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+      isError: true, apiError: false,
+      usageRefusal: { reason: "weekly limit" } as never,
+    });
+    await f.fire();
+    assert.deepEqual(await caseRows(dir), []);
+    assert.equal((await read(dir, "fix.lineage_replay")).filter(row => row.headroom_short === true).length, 3);
+  });
+});
+
+test("fix-lineage cadence: a case with a case row is never replayed again", async () => {
+  await withTempDir("t16370", async dir => {
+    seed(dir, failedCase("W1-T1", 10));
+    const f = cadence(dir);
+    await f.fire();
+    const spawned = [...f.spawned];
+    assert.equal((await f.fire()).pendingCases, 0);
+    assert.equal(f.argvs.length, 1, "the entry is not run with nothing pending");
+    assert.equal(await fixLineageReplayCommand(["--since", "1970-01-01", "--confirm-spend"], f.ports), 0);
+    assert.deepEqual(f.spawned, spawned, "a hand run does not replay it either");
+    assert.equal((await caseRows(dir)).length, 1);
+  });
+});
+
+test("fix-lineage cadence: a significant arm pair mints one proposal naming its counts, p-value and costs", async () => {
+  await withTempDir("t16370", async dir => {
+    // Five discordant pairs give p=0.0625, which files nothing; the sixth gives p=0.03125.
+    for (let i = 0; i < 5; i++) seed(dir, finished(`k${i}`, { A: "pass", B: "fail" }));
+    seed(dir, finished("same", { A: "pass", B: "pass" }));
+    assert.deepEqual((await cadence(dir).fire()).mintedProposalIds, []);
+    seed(dir, finished("k5", { A: "pass", B: "fail" }));
+    assert.deepEqual((await cadence(dir).fire()).mintedProposalIds, ["fix-lineage:A-over-B"]);
+    const [proposal, ...others] = proposals(dir);
+    assert.deepEqual(others, []);
+    assert.match(proposal!.summary, /A alone passed 6, B alone passed 0, of 7; exact McNemar p=0\.03125/);
+    assert.match(proposal!.summary, /arm A median tokens 100, notional USD 0\.5, wall ms 10; arm B median tokens 300, notional USD 2, wall ms 30/);
+  });
+});
+
+test("fix-lineage cadence: an unchanged readout mints nothing and a reversed one supersedes the proposal", async () => {
+  await withTempDir("t16370", async dir => {
+    for (let i = 0; i < 6; i++) seed(dir, finished(`k${i}`, { A: "pass", B: "fail" }));
+    const f = cadence(dir);
+    await f.fire();
+    const unchanged = await f.fire();
+    assert.deepEqual([unchanged.mintedProposalIds, unchanged.supersededProposalIds], [[], []]);
+    assert.equal(proposals(dir).length, 1);
+    for (let i = 0; i < 25; i++) seed(dir, finished(`r${i}`, { A: "fail", B: "pass" }));
+    const reversed = await f.fire();
+    assert.deepEqual(reversed.mintedProposalIds, ["fix-lineage:B-over-A"]);
+    assert.deepEqual(reversed.supersededProposalIds, ["fix-lineage:A-over-B"]);
+    assert.deepEqual(proposals(dir).map(p => p.id), ["fix-lineage:B-over-A"]);
+    assert.match(proposals(dir)[0]!.summary, /Supersedes fix-lineage:A-over-B\./);
+    // Retired by the operator: the same direction is not filed again.
+    updateProposalRegistry(join(dir, "inbox-proposals.json"), () => []);
+    assert.deepEqual(proposals(dir), []);
+    assert.deepEqual((await f.fire()).mintedProposalIds, []);
+  });
+});
+
+test("fix-lineage cadence: no fix-lane routing input reads a fix.lineage_replay row", async () => {
+  await withTempDir("t16370", async dir => {
+    seed(dir, [...failedCase("W1-T1", 10), { step: "fix.dispatch", task_id: "W1-T1", ts: at(10), round_id: "r1", mode: "ci-log" }]);
+    const learner = async () => {
+      clearFixRoutingEvidenceCache();
+      return readFixRoutingRows(dir, NOW);
+    };
+    const before = await learner();
+    await cadence(dir).fire();
+    for (let i = 0; i < 6; i++) seed(dir, finished(`k${i}`, { A: "pass", B: "fail" }));
+    await cadence(dir).fire();
+    assert.equal((await read(dir, "fix.lineage_replay", "fix.lineage_replay.case")).length > 0, true, "rows were written");
+    const after = await learner();
+    assert.deepEqual(after.filter(row => String(row.step).startsWith("fix.lineage_replay")), []);
+    assert.deepEqual(fixArmEvidence(after, NOW), fixArmEvidence(before, NOW));
+  });
+});
+
+test("fix-lineage cadence: a failed or thrown replay is named on the result and never thrown", async () => {
+  await withTempDir("t16370", async dir => {
+    seed(dir, failedCase("W1-T1", 10));
+    const exited = await runFixLineageCadence({ stateDir: dir, replay: () => 2 });
+    assert.deepEqual([exited.status, exited.pendingCases], ["refused", 1]);
+    assert.match(exited.refusedReason ?? "", /exited 2/);
+    const thrown = await runFixLineageCadence({ stateDir: dir, replay: () => { throw new Error("ledger full"); } });
+    assert.deepEqual([thrown.status, thrown.refusedReason, thrown.pendingCases], ["refused", "ledger full", 1]);
+  });
+});
+
+/** Points `$HOME` at a config whose root is under `dir`, for the duration of the test. */
+function homeConfig(t: TestContext, dir: string): Config {
+  const config = { claudeBin: "/bin/true", root: join(dir, "root") } as Config;
+  const file = join(dir, ...FIXTURE_CONFIG_PATH_SEGMENTS);
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, JSON.stringify(config));
+  const home = process.env.HOME;
+  process.env.HOME = dir;
+  t.after(() => { process.env.HOME = home; });
+  return config;
+}
+
+test("fix-lineage cadence: the child's production ports run the replay verb and refuse another root", async t => {
+  await withTempDir("t16370", async dir => {
+    const config = homeConfig(t, dir);
+    const state = join(config.root, "state");
+    mkdirSync(state, { recursive: true });
+    // A review with no recorded criteria: the real verb records the case and starts no worker and no GitHub read.
+    const [builder, review, fix] = failedCase("W1-T1", 10);
+    seed(state, [builder!, { ...review, decision_verdict: null }, fix!]);
+    const elsewhere = { ...config, root: join(dir, "other") };
+    mkdirSync(join(elsewhere.root, "state"), { recursive: true });
+    seed(join(elsewhere.root, "state"), failedCase("W1-T2", 10));
+    const refused = await runFixLineageCadence(fixLineageCadencePorts(elsewhere));
+    assert.match(refused.refusedReason ?? "", /not the cadence's root/);
+    const result = await runFixLineageCadence(fixLineageCadencePorts(undefined));
+    assert.deepEqual([result.status, result.pendingCases], ["measured", 1]);
+    const [done] = await caseRows(state);
+    assert.deepEqual(done?.skipped_arms, Object.fromEntries(["A", "B", "C", "D"].map(arm => [arm, "failed-review-criteria-unavailable"])));
+  });
+});
