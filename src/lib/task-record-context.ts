@@ -60,7 +60,8 @@ export function renderTaskRecordContext({ taskId, recordPath, recordAbsent, crit
   if (recordPath === undefined && recordAbsent === true) {
     return `- TASK ${taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH. ` +
       "This prompt carries no design or acceptance criteria from the record. " +
-      "Public records live under plan/tasks.d in this worktree. Ops records live in the private ops catalog outside this worktree. " +
+      `Public records live under ${SHARD_DIRECTORY} in this worktree. ` +
+      "Ops records live in the private ops catalog outside this worktree. " +
       `Do not invent criteria. Report the absence. ${citation(`plan#${taskId}`)}`;
   }
   if (!recordPath) return criteria === undefined ? renderAbsentTaskRecordContext(taskId) : unlocatedRecord(taskId, criteria);
@@ -81,7 +82,8 @@ function renderCriteria(criteria: ReadonlyArray<AcceptanceCriterion>, heading: s
 // relative, and a reader that finds no override keeps this pure: no I/O, no absolute path).
 const HOUSE_LAYOUT = resolveRepoLayout("", () => undefined);
 const MONOLITH_LOCATION = HOUSE_LAYOUT.planMonolith;
-const SHARD_LOCATION = `${HOUSE_LAYOUT.planDir}/tasks.d/<id>-<slug>.yaml`;
+const SHARD_DIRECTORY = `${HOUSE_LAYOUT.planDir}/tasks.d`;
+const SHARD_LOCATION = `${SHARD_DIRECTORY}/<id>-<slug>.yaml`;
 
 function absentRecordNotice(taskId: string): string {
   return `- TASK ${taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH. The record is not in the worker's tree. ` +
