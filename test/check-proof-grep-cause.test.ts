@@ -121,3 +121,41 @@ test("literal wrapper diagnosis preserves genuine quote matches and absent ident
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("W1-T16683 criterion 1: below minimum count reads below minimum, never a matcher disagreement", () => {
+  const dir = markerFixture("alpha one\nalpha two\nbeta\n");
+  try {
+    const { out } = runCheckProof(["grep:", "alpha", "in", "src/marker.txt", ">=", "3"], dir);
+    assert.match(out, /^cause:\s+below-minimum — 2 matching line\(s\) found; the proof requires >= 3\.$/m);
+    assert.doesNotMatch(out, /matcher disagreement/);
+    assert.doesNotMatch(out, /^cause:\s+matched/m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16683 criterion 2: zero hits with no minimum still reads matched, never below minimum", () => {
+  const dir = markerFixture("ab+c\n");
+  try {
+    const { code, out } = runCheckProof(["grep:", "ab\\+c", "in", "src/marker.txt"], dir);
+    assert.equal(code, 1);
+    assert.match(out, /^hits:\s+0\s*$/m);
+    assert.match(out, /^cause:\s+matched —/m);
+    assert.match(out, /matcher disagreement, not a fact about the file/);
+    assert.doesNotMatch(out, /below-minimum/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("W1-T16683 criterion 3: below minimum proof still exits fail with verdict fail and its hits line", () => {
+  const dir = markerFixture("alpha one\nalpha two\nbeta\n");
+  try {
+    const { code, out } = runCheckProof(["grep:", "alpha", "in", "src/marker.txt", ">=", "3"], dir);
+    assert.equal(code, 1);
+    assert.match(out, /^hits:\s+2\s*$/m);
+    assert.match(out, /^verdict:\s+fail\s*$/m);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
