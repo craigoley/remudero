@@ -167,3 +167,13 @@ test('Semgrep source assembly stays in the isolated parent and cannot activate S
  assert.ok(controls.includes('r.create_private_venv(root, "runtime-env", self.p._run)'));
  assert.ok(controls.includes('H.assert_frozen_inputs(self.c)'));
 });
+
+for(const name of ['test_prepare_source_build.py','test_runtime_compatibility_audit.py']){
+ test(`W1-T18225 criterion 1: ${name} imports only modules it uses`,()=>{
+  const text=readFileSync(new URL('../.github/semgrep/'+name,import.meta.url),'utf8');
+  const modules=[...text.matchAll(/^import (\w+)$/gm)].map((match)=>match[1]!);
+  assert.ok(modules.length>5,'the import lines were read');
+  const body=text.replace(/^(?:import|from) .*$/gm,'');
+  assert.deepEqual(modules.filter((module)=>!new RegExp(`\\b${module}\\b`).test(body)),[]);
+ });
+}

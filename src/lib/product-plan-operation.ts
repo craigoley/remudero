@@ -5,7 +5,7 @@ import {
   readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
@@ -92,6 +92,7 @@ export const productCasePlanText = (brief: ProductBrief) => `Approved product br
 const layout = resolveRepoLayout(sep, () => undefined);
 const shardDirectory = relative(layout.root, join(layout.planDir, "tasks.d")).split(sep).join("/");
 const masterPlanFile = relative(layout.root, layout.masterPlan).split(sep).join("/");
+const planMonolithFile = relative(layout.root, layout.planMonolith).split(sep).join("/");
 const digest = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : JSON.stringify(value)).digest("hex");
 const sha = /^[a-f0-9]{40}$/;
 const revision = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -1230,8 +1231,8 @@ export const DRAINED_QUEUE_BRIEF_LIMITS = { mergedTitles: 20, excerptBytes: 16 *
 
 export interface DrainedQueue {
   merged: ReadonlyArray<{ id: string; title: string }>;
-  /** Work already in progress: `#<number> <title>` of each open pull request. */
-  openPrTitles?: readonly string[];
+  /** Work already in progress. A function is called only when a plan is about to start. */
+  openPrTitles?: OpenPullRequests;
   /** Asked only right before a start: why no worker may start now, or `undefined`. */
   admissionHold: () => string | undefined;
 }
@@ -1272,6 +1273,116 @@ export async function readPlanDirection(checkout: string): Promise<PlanDirection
   return { path, id, excerpt: text.subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes).toString("utf8").replaceAll("\0", "") };
 }
 
+// ── the tasks that open pull requests add to the plan (W1-T18974) ───────────────────────────────────────────
+
+/** PRIMARY CONTROL: how many new heads one plan reads, how many at once, and how much of a brief their tasks may fill. */
+export const OPEN_PLAN_TASK_LIMITS = { reads: 20, parallel: 5, listBytes: 8 * 1024, titleChars: 256 } as const;
+/** GitHub lists at most this many files of one pull request, and does not say when it left some out. */
+const PULL_FILES_LISTED = 3000;
+
+export interface OpenPlanTask { id: string; title: string }
+/** What a pull request adds to the plan. `unread` means that this is not known in full, which is not the same as nothing. */
+export type OpenPlanTasks = readonly OpenPlanTask[] | "unread";
+/** `title` reads `#<number> <title>`. A plain string is such a title alone. */
+export type OpenPullRequest = string | { title: string; tasks: OpenPlanTasks };
+export type OpenPullRequests = readonly OpenPullRequest[] | (() => readonly OpenPullRequest[] | Promise<readonly OpenPullRequest[]>);
+export interface OpenPullRequestRow { number: number; title?: string; headRefOid?: string }
+
+export const readOpenPullRequests = async (source: OpenPullRequests = []): Promise<readonly OpenPullRequest[]> => typeof source === "function" ? source() : source;
+
+const pullFilesSchema = z.array(z.object({ filename: z.string(), status: z.string(), additions: z.number(), previous_filename: z.string().optional() }));
+const addedRecordsSchema = z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/), title: z.string() })).nullable();
+const isPlanTaskFile = (path: string) => path === planMonolithFile || (posix.dirname(path) === shardDirectory && /\.ya?ml$/.test(path));
+/** A pull request's text is untrusted: on one line and cut to length, it cannot pass for a heading or another item. */
+const oneLine = (text: string) => {
+  const chars = [...text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim()];
+  return chars.length > OPEN_PLAN_TASK_LIMITS.titleChars ? `${chars.slice(0, OPEN_PLAN_TASK_LIMITS.titleChars - 1).join("")}…` : chars.join("");
+};
+
+/**
+ * The tasks a pull request adds, from the pages of `pulls/{n}/files` and the lines each file adds. A new file holds whole
+ * records. In a changed file the patch shows only parts of them, so an `id:` line it adds makes the answer `unread`.
+ */
+export function openPlanTasks(pages: unknown, added: Readonly<Record<string, readonly string[]>>): OpenPlanTasks {
+  const files = pullFilesSchema.parse((pages as unknown[]).flat());
+  if (files.length >= PULL_FILES_LISTED) return "unread";
+  const tasks: OpenPlanTask[] = [];
+  for (const file of files) {
+    if (file.status === "removed" || !isPlanTaskFile(file.filename)) continue;
+    const lines = added[file.filename] ?? [];
+    // GitHub sends no patch for a large file.
+    if (lines.length !== file.additions) return "unread";
+    if (file.status !== "added") {
+      const movedIn = file.previous_filename !== undefined && !isPlanTaskFile(file.previous_filename);
+      if (movedIn || lines.some((line) => /^[\s-]*(\{(.*[\s,])?)?["']?id["']?\s*:/.test(line))) return "unread";
+      continue;
+    }
+    let records: ReturnType<typeof addedRecordsSchema.safeParse>;
+    try { records = addedRecordsSchema.safeParse(parseYaml(lines.join("\n"), { logLevel: "error" })); }
+    catch (error) { void error; return "unread"; /* text that is no YAML may still hold a task */ }
+    if (!records.success) return "unread";
+    tasks.push(...(records.data ?? []).map(({ id, title }) => ({ id, title: oneLine(title) })));
+  }
+  return tasks;
+}
+
+/**
+ * Lists the open pull requests with the tasks each adds. An open row does not say which files its pull request changes, so
+ * each one is read, once for each head. A failed read is not kept: the next plan tries it again.
+ */
+export function openPullRequestReader(options: {
+  repository: { owner: string; name: string };
+  rows: () => readonly OpenPullRequestRow[] | undefined;
+  addedLines: (pages: unknown) => Record<string, string[]>;
+  text?: (args: string[], opts: { maxBuffer: number; timeout: number }) => Promise<string>;
+}): () => Promise<Array<{ title: string; tasks: OpenPlanTasks }>> {
+  const { owner, name } = options.repository;
+  const text = options.text ?? ghTextAsync;
+  const kept = new Map<number, { head: string; tasks: Promise<OpenPlanTasks> }>();
+  const read = async (number: number): Promise<OpenPlanTasks> => {
+    const pages: unknown = JSON.parse(await text(["api", "--paginate", "--slurp", `repos/${owner}/${name}/pulls/${number}/files?per_page=100`],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 20_000 }));
+    return openPlanTasks(pages, options.addedLines(pages));
+  };
+  return async () => {
+    const rows = options.rows() ?? [];
+    for (const number of kept.keys()) if (!rows.some((row) => row.number === number)) kept.delete(number);
+    let reads = 0;
+    const tasksOf = ({ number, headRefOid: head }: OpenPullRequestRow): Promise<OpenPlanTasks> | "unread" => {
+      const held = kept.get(number);
+      if (held !== undefined && held.head === head) return held.tasks;
+      if (head === undefined || reads >= OPEN_PLAN_TASK_LIMITS.reads) return "unread";
+      reads++;
+      const tasks: Promise<OpenPlanTasks> = read(number).catch((error: unknown) => {
+        void error;
+        if (kept.get(number)?.tasks === tasks) kept.delete(number);
+        return "unread"; // The brief says so, and the planner opens the pull request itself.
+      });
+      kept.set(number, { head, tasks });
+      return tasks;
+    };
+    const answers = new Map<number, OpenPlanTasks>();
+    const queue = [...rows];
+    await Promise.all(Array.from({ length: OPEN_PLAN_TASK_LIMITS.parallel }, async () => {
+      for (let row = queue.shift(); row !== undefined; row = queue.shift()) answers.set(row.number, await tasksOf(row));
+    }));
+    return rows.map(({ number, title }) => ({ title: `#${number} ${title ?? "(title unread)"}`, tasks: answers.get(number)! }));
+  };
+}
+
+/** One line for each open pull request and, below it, one for each task it adds. Tasks past the byte limit read as unread. */
+export function openPullRequestList(open: readonly OpenPullRequest[]): string {
+  let room: number = OPEN_PLAN_TASK_LIMITS.listBytes;
+  return open.flatMap((pull) => {
+    const { title, tasks } = typeof pull === "string" ? { title: pull, tasks: [] } : pull;
+    const lines = tasks === "unread" ? [] : tasks.map((task) => `  - adds ${task.id}: ${task.title}`);
+    const bytes = Buffer.byteLength(lines.join("\n"));
+    const shown = tasks !== "unread" && bytes <= room;
+    if (shown) room -= bytes;
+    return [`- ${title.replaceAll("\n", " ")}`, ...(shown ? lines : ["  - The tasks it adds are unread: open this pull request before you plan."])];
+  }).join("\n");
+}
+
 /** W1-T17980: led by a README, a third of the site and console builds of 2026-12-15..22 changed only docs or removed code. */
 const WHAT_TO_PLAN = [
   "How to choose the tasks:",
@@ -1286,7 +1397,7 @@ const WHAT_TO_PLAN = [
 
 /** The brief both routes share. The target's text is indented, so none of it reads as a harness heading. */
 export function drainedQueueBrief(repository: { owner: string; name: string }, direction: PlanDirection | undefined, merged: DrainedQueue["merged"],
-  openPrTitles: readonly string[] = []): string {
+  openPrs: readonly OpenPullRequest[] = []): string {
   const base = `https://github.com/${repository.owner}/${repository.name}`;
   const { path, excerpt = "" } = direction ?? {};
   const titles = merged.slice(-DRAINED_QUEUE_BRIEF_LIMITS.mergedTitles).map((task) => `- ${task.id}: ${task.title.replaceAll("\n", " ")}`);
@@ -1296,8 +1407,8 @@ export function drainedQueueBrief(repository: { owner: string; name: string }, d
     WHAT_TO_PLAN,
     `Research source, to cite in every new task: ${path === undefined ? base : `${base}/blob/HEAD/${path}`}`,
     `Last merged tasks:\n${titles.join("\n") || "- none yet"}`,
-    ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress. Do not repeat this work, and do not depend on it being merged:\n" +
-      openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
+    ...(openPrs.length > 0 ? ["Open pull requests, already in progress. Do not repeat this work, and do not depend on it being merged:\n" +
+      openPullRequestList(openPrs)] : []),
     path === undefined ? "The repository has no roadmap or README." : `${path}:\n  ${excerpt.replaceAll("\n", "\n  ")}`,
   ].join("\n\n");
 }
@@ -1472,12 +1583,17 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     if (!fresh && failures > 1 && clock.now() - lastPlanAt < DRAINED_QUEUE_FAILED_RETRY_MS) return report("refused", "plan_run_failed_again");
     const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : []), ...(roadmap !== undefined ? [roadmap] : [])]);
     if (refused?.key === key && clock.now() - refused.at < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", refused.reason);
-    const held = options.notesRunRecorded?.() ? "notes_plan_run_live" : queue.admissionHold();
+    const holdNow = () => options.notesRunRecorded?.() ? "notes_plan_run_live" : queue.admissionHold();
+    let held = holdNow();
+    if (held !== undefined) return report("refused", held, true);
+    // Read once nothing else stops the plan. The read takes time, so the holds are asked again.
+    const openPrs = await readOpenPullRequests(queue.openPrTitles);
+    held = holdNow();
     if (held !== undefined) return report("refused", held, true);
     const refuse = (reason: string) => { refused = { key, reason, at: clock.now() }; return report("refused", reason); };
 
     const startedAt = clock.iso();
-    const brief = drainedQueueBrief(options.repository, direction, queue.merged, queue.openPrTitles);
+    const brief = drainedQueueBrief(options.repository, direction, queue.merged, openPrs);
     const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}), ...(failures > 0 ? { failures } : {}),
       ...(roadmap !== undefined ? { roadmap } : {}) };
     if (found.state === "registered") {

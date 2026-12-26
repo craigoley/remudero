@@ -82,7 +82,7 @@ exit 1
 
 /** `appId` is null when any app may report the check, and undefined when GitHub names the check but not its source. */
 interface RequiredCheck { name: string; appId: number | null | undefined }
-export interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; images: string[]; scheduled: boolean; untimedJobs: string[] }
+export interface WorkflowFile { name: string; uses: string[]; languages: string[]; runs: string[]; images: string[]; scheduled: boolean; untimedJobs: string[]; forkUnsafeJobs: string[] }
 export interface RepositoryFacts {
   owner: string; repo: string;
   /** A repository still in shadow: its review becomes required just before it goes live. */
@@ -161,6 +161,7 @@ export const FLEET_STANDARD_POINTS: readonly StandardPoint[] = [
     ...w.uses.filter((u) => !/@[0-9a-f]{40}$/.test(u) && !u.startsWith("./")), ...w.images.filter((i) => !/@sha256:|:(?!latest$)[^/:]+$/.test(i)),
   ].map((u) => `${u} in ${w.name}`)), "not pinned to a commit or version") },
   { id: "time-limits", check: (f) => some(f.workflows.flatMap((w) => w.untimedJobs.map((j) => `${j} in ${w.name}`)), "jobs without a time limit") },
+  { id: "fork-check", check: (f) => some(f.workflows.flatMap((w) => w.forkUnsafeJobs.map((j) => `${j} in ${w.name}`)), "jobs that can run fork code with write access or a secret without a step checking its origin") },
   { id: "live-check", check: (f) => hasLiveCheck(f) || "no scheduled live-check workflow" },
   { id: "build-skip", check: skipsNeedlessBuilds },
   { id: "agent-rules", check: (f) => f.hasAgentRules || "no CLAUDE.md or AGENTS.md" },
@@ -194,6 +195,28 @@ function valuesOf(node: unknown, keys: readonly string[]): string[] {
     ...(keys.includes(key) ? (Array.isArray(value) ? value : [value]).filter((v) => typeof v === "string") : []), ...valuesOf(value, keys)]);
 }
 
+const stringsIn = (node: unknown): string[] => typeof node === "string" ? [node] :
+  (Array.isArray(node) ? node : Object.values(object(node))).flatMap(stringsIn);
+
+function unsafeForkJobs(doc: Record<string, unknown>): string[] {
+  const events = typeof doc.on === "string" ? [doc.on] : Array.isArray(doc.on) ? doc.on : Object.keys(object(doc.on));
+  if (!events.some((e) => ["workflow_dispatch", "repository_dispatch", "workflow_run", "schedule", "pull_request_target"].includes(e))) return [];
+  return Object.entries(object(doc.jobs)).filter(([, value]) => {
+    const job = object(value);
+    const permissions = job.permissions ?? doc.permissions;
+    const writes = permissions === "write-all" || Object.values(object(permissions)).includes("write");
+    const secret = stringsIn(job).some((s) => [...s.matchAll(/\bsecrets\s*(?:\.\s*(\w+)|\[\s*['"]([^'"]+)['"]\s*\])/g)]
+      .some((m) => (m[1] ?? m[2]) !== "GITHUB_TOKEN"));
+    if (!writes && !secret) return false;
+    const steps = array(job.steps).map(object);
+    // A job's if may guard only one event. Only a step's origin check counts here.
+    if (stringsIn(steps).some((s) => /head\.repo|isCrossRepository|headRepository/.test(s))) return false;
+    return steps.some((s) => typeof s.run === "string" && /\bgh\s+pr\s+checkout\b/.test(s.run) ||
+      typeof s.uses === "string" && s.uses.startsWith("actions/checkout@") && typeof object(s.with).ref === "string" &&
+      [...String(object(s.with).ref).matchAll(/\$\{\{([^]*?)\}\}/g)].some((m) => !/\bbase\b|github\.(?:base_ref|sha|ref)\b/.test(m[1]!)));
+  }).map(([id]) => id);
+}
+
 export function workflowFacts(name: string, text: string): WorkflowFile {
   const doc = object(parseYaml(text));
   const jobs = Object.entries(object(doc.jobs));
@@ -206,6 +229,7 @@ export function workflowFacts(name: string, text: string): WorkflowFile {
     scheduled: Object.hasOwn(object(doc.on), "schedule"),
     // A job that calls a reusable workflow cannot take a limit of its own.
     untimedJobs: jobs.filter(([, job]) => object(job).uses === undefined && object(job)["timeout-minutes"] === undefined).map(([id]) => id),
+    forkUnsafeJobs: unsafeForkJobs(doc),
   };
 }
 

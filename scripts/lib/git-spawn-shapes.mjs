@@ -1,5 +1,5 @@
 /**
- * W1-T6137 — the two git-spawn shapes W1-T6123's host-worktree-git census counts beyond the named
+ * W1-T6137 — the git-spawn shapes the host-worktree-git census counts beyond the named
  * `"-C", <worktree spelling>` argv, defined ONCE. The census test
  * (test/every-host-git-spawn-into-a-worktree-uses-the-hardened-leaf.test.ts) builds its widened
  * detector from these, and scripts/census-precheck.mjs reads the same patterns to decide whether a diff
@@ -15,6 +15,9 @@
  */
 export const CWD_OPTION_GIT_SPAWN = /(?<![\w$.])(?<!\bnew\s+)([A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)\s*(?:\?\.)?\(\s*(["'`])git\2\s*[,)]/g;
 
+/** A routed request's executable, including descriptors assigned before being passed to a runner. */
+export const ROUTED_GIT_DESCRIPTOR = /[{,]\s*file\s*:\s*(["'`])git\1\s*(?=[,}])/g;
+
 /** A `-C` argv element: the quoted flag, a comma, then any expression (not a closing bracket). */
 export const POSITIONAL_C = /(["'`])-C\1\s*,\s*(?=[^\s\])])/g;
 
@@ -23,7 +26,7 @@ export const POSITIONAL_C = /(["'`])-C\1\s*,\s*(?=[^\s\])])/g;
 export const NOT_A_SPAWN = new Set(["super", "keyOf"]);
 
 /**
- * Every text span in `text` that has either shape. A superset of the census's masked, comment-free
+ * Every text span in `text` that has a git-spawn shape. A superset of the census's masked, comment-free
  * detector (it does not strip comments or literals): over-triggering runs one extra suite, under-triggering
  * lets a site reach CI unchecked.
  *
@@ -33,5 +36,6 @@ export const NOT_A_SPAWN = new Set(["super", "keyOf"]);
 export function gitSpawnShapeMatches(text) {
   const out = [...text.matchAll(POSITIONAL_C)].map((m) => m[0]);
   for (const m of text.matchAll(CWD_OPTION_GIT_SPAWN)) if (!NOT_A_SPAWN.has(m[1])) out.push(m[0]);
+  for (const m of text.matchAll(ROUTED_GIT_DESCRIPTOR)) out.push(m[0]);
   return out;
 }
