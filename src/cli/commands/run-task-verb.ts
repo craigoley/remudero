@@ -104,6 +104,7 @@ import { defaultOpenFileCountAsync, reapStaleClones, reapStaleClonesAsync, type 
 import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
+import { learnedJudgeForHead } from "../../lib/risk-judge-exam-run.js";
 import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
 import { captureSettledRiskInput, recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "../../lib/pull-request-head-files.js";
@@ -8138,6 +8139,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       },
       // W1-T19178: an objection names a fault of this head, or is shown the code it lacks; the prompt it ruled on is kept.
       headFiles: pullRequestHeadFiles(prUrl, review.headSha),
+      // W1-T19191: a judge that won its exam, beside this one.
+      learned: learnedJudgeForHead({
+        location: { stateDir: dirname(ledgerPath), repoRoot }, policy: () => riskPolicy, mount: () => riskJudgeMount, headSha: review.headSha,
+        prompt: () => ruledOnRiskPrompt, spawn, at: () => ({ cwd: worktreePath, settingsFile }), spend: riskJudgeSpend,
+      }),
       captureInput: () => (ruledOnRiskPrompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOnRiskPrompt)),
       escalate: async (verdict, action) => {
         // W1-T125/W1-T975: withdraw an arm sweep may have raced in after the review posted.

@@ -1554,6 +1554,7 @@
     "risk_judge.exam_failed": "W1-T19189: says that a pass of the safety judge's exam ended on an error, by its kind only, since its text can hold a private path; the next measurement goes on from the exam's own state file.",
     "risk_judge.exam_paused": "W1-T19189: says why a pass of an open exam round ended and what the round cost so far; the next pass goes on from the exam's own state file, and the round's result row is the one that is read.",
     "risk_judge.exam_started": "W1-T19189: the rules and case counts of an exam round, written before its first question so that nobody can fit them to the result; an operator compares the two rows, and the round acts on its own constants.",
+    "risk_judge.learned_checked": "W1-T19191: the evidence of the weekly question whether a learned judge still finds the known faults; the day it last passed is kept in the exam's state file, and a judge that lost a fault writes risk_judge.learned_changed, which is read.",
     "scout.repeats_exchange_failed": "W1-T18568: one evidence row per exchange of repeated-fault requests that failed, naming the error; the next pass tries again and nothing decides on it.",
     "scout.repeats_read": "W1-T18568: what one daemon answered about its repeated endings, one row per answer; the scout's own inventory reads it back through the step's constant, to file a cause and to see whether it stopped.",
     "self_sync": "Records why the CLI admitted a detached checkout and which commits it compared. The freshness check returns its admission decision directly to the CLI.",

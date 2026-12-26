@@ -1153,6 +1153,8 @@ export interface RiskPolicy {
   /** W1-T19157 — what a ruling on a pull request no run handed off does, in the repository this checkout is of. `record`
    *  (the default): the ruling is logged and holds nothing. `block`: its merge waits for the ruling, and a stop holds it. */
   pullRequestsOutsideRuns?: OutsideRunMode;
+  /** W1-T19191 — may a judge that won its exam rule? `false` keeps the judge as this file states it, and no exam runs. */
+  learnedJudge?: boolean;
 }
 
 export type OutsideRunMode = "block" | "record";
@@ -1164,6 +1166,7 @@ export const DEFAULT_RISK_POLICY: RiskPolicy = {
   verifyHumanReleaseEnabled: true,
   borderlineBand: 0,
   pullRequestsOutsideRuns: "record",
+  learnedJudge: true,
 };
 
 function outsideRunModeRow(path: string, raw: unknown): OutsideRunMode {
@@ -1226,6 +1229,7 @@ export function parseRiskPolicy(raw: unknown): RiskPolicy {
     ),
     borderlineBand: boundedNumberRow("risk.borderlineBand", section.borderlineBand, DEFAULT_RISK_POLICY.borderlineBand ?? 0),
     pullRequestsOutsideRuns: outsideRunModeRow("risk.pullRequestsOutsideRuns", section.pullRequestsOutsideRuns),
+    learnedJudge: booleanRow("risk.learnedJudge", section.learnedJudge, true),
   };
 }
 
@@ -1463,6 +1467,8 @@ export interface RiskJudgeOrchestratorDeps extends RiskJudgeDeps {
   /** W1-T19178 — keep the prompt of the ruling that decided, privately, and return its digest, so that a labelled stop can be
    *  replayed. A capture that is refused or fails changes no ruling. */
   captureInput?: () => string | undefined;
+  /** W1-T19191 — the learned judge's word on a ruling made on the diff, beside the one of this judge. It answers in every case. */
+  learned?: (old: { verdict: RiskJudgeVerdict; action: RiskJudgeAction }) => Promise<{ verdict: RiskJudgeVerdict; action: RiskJudgeAction; fields: Record<string, unknown> }>;
 }
 
 function capturedInput(capture: () => string | undefined): Record<string, unknown> {
@@ -1664,13 +1670,18 @@ export async function runRiskJudge(
     verdict = fault === undefined || look.faultAt === "" ? look.verdict
       : { ...look.verdict, reasons: [`${fault.path}:${look.faultAt} — ${fault.breaks}`, ...look.verdict.reasons] };
   }
-  const action =
+  let action: RiskJudgeAction =
     verdict.availability === "unavailable" && config.judgeUnavailableAction === "proceed"
       ? {
           kind: "proceed" as const,
           reason: "risk judge unavailable — retaining the deterministic gate behavior; no LLM risk decision was made",
         }
       : planRiskJudgeAction(verdict, actionConfig);
+  let learnedFields: Record<string, unknown> = {};
+  if (deps.learned !== undefined && evidence !== undefined && verdict.availability !== "unavailable") {
+    ({ verdict, action, fields: learnedFields } = await deps.learned({ verdict, action }));
+    if (deps.signal?.aborted) return cancelledRiskJudgeResult();
+  }
 
   // Read once, after assessRisk's own spawning is done, onto the same row (keys OMITTED when unwired).
   const spent = deps.spend?.total();
@@ -1701,6 +1712,7 @@ export async function runRiskJudge(
     ...(look === undefined ? {} : { fault_named: look.faultAt !== "", evidence_rounds: look.rounds, evidence_supplied: look.supplied,
       ...(look.unread === undefined ? {} : { evidence_unread: look.unread }) }),
     ...(deps.captureInput === undefined || (action.kind !== "escalate" && evidence === undefined && look === undefined) ? {} : capturedInput(deps.captureInput)),
+    ...learnedFields,
     ...digest,
     ...(spent === undefined
       ? {}

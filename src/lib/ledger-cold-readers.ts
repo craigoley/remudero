@@ -197,6 +197,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/reviewer-duration-tail.ts": "reviewerTailHistory",
     "src/lib/reviewer-health.ts": "createReadStream",
     "src/lib/reviewer-model-incidents.ts": "calibrationRows",
+    "src/lib/risk-judge-exam-run.ts": "examineRiskJudge",
     "src/lib/routing-experiment-result.ts": "recordRoutingExperimentResults",
     "src/lib/routing-experiments.ts": "routingAbCommand",
     "src/lib/routing-policy-estimate.ts": "recordRoutingPolicyEstimates",
