@@ -33242,7 +33242,7 @@ async function runSweepPinned(
     const readRevisionForConflict = (): string | undefined => {
       try { return deps.readTaskContractRevision?.(escalationTaskIdFor(pr)); }
       catch (error) {
-        deps.log?.("sweep.conflict_round.revision_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) });
+        deps.log?.("sweep.stand_down_hold.unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) });
         return undefined;
       }
     };

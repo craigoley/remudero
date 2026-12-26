@@ -41,7 +41,7 @@ function fixture(t: TestContext) {
     escalate: (_pr, why) => { seen.escalations.push(why); },
     claimFixAdmission: () => ({ admitted: true }), readMainTip: () => MAIN,
     readTaskContractRevision: () => { throw new Error("plan source unavailable"); },
-    updateBranch: async pr => { seen.updates.push(pr.headSha); return "updated"; },
+    updateBranch: async pr => { seen.updates.push(pr.headSha); return "updated" as const; },
     readActiveWorkerCount: () => 0, readFixPressure: () => ({ availableMib: 8192, floorMib: 1024 }),
   };
   const view = (over: Partial<OpenPrView>): OpenPrView => ({ prNumber: PR, prUrl: PR_URL, taskId: TASK, headSha: HELD,
