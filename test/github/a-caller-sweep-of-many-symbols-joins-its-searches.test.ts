@@ -85,9 +85,10 @@ test("W1-T19202: a sweep for many names reads the tree once", (t) => {
   const { root, searches, spawn } = repo(t);
   const report = callerReachableSuites(MANY, root, spawn);
   assert.deepEqual(report.entries.slice(0, SYMBOLS.length), EXPECTED);
-  // The name with a dollar sign is still asked alone, and the few callers are still searched for together.
-  assert.deepEqual(kinds(searches), ["ls-files src/", "grep src/", "ls-files test/", "grep test/", "grep test/"]);
-  assert.ok(searches.every((args) => !args.includes("absent0")), "no plain name of the many is searched for with git");
+  // The files are listed once for src/ and test/. The name with a dollar sign is the only one git still looks for, alone.
+  assert.equal(searches.filter((args) => args[0] === "ls-files").length, 1);
+  assert.deepEqual(kinds(searches), ["ls-files test/", "grep src/", "grep test/"]);
+  for (const args of searches.slice(1)) assert.deepEqual(args.filter((arg) => /^\w/.test(arg)), ["grep", "second$", args.at(-1)]);
 });
 
 test("W1-T19202: one pass finds what the joined search finds", (t) => {

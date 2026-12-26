@@ -3450,25 +3450,43 @@ function namesIn(text: string, names: ReadonlySet<string>): Set<string> {
  */
 export const ONE_PASS_FROM_NAMES = 25;
 
+/** The files of one directory with their texts, for a search of `names` plain names; `undefined` when the caller is to ask git. */
+type TreeTexts = (under: "src/" | "test/", names: number) => readonly [string, string][] | undefined;
+
 /**
- * Each tracked file under `under` with its text, as `git grep` reads the working tree: no link, no deleted file and no
- * binary one (a NUL in the first 8,000 bytes). `undefined` when git or a file did not answer; the caller then asks git.
+ * Each tracked file under src/ and test/ with its text, as `git grep` reads the working tree: no link, no deleted file and
+ * no binary one (a NUL in the first 8,000 bytes). One sweep lists the files once and reads a directory once: for {@link ONE_PASS_FROM_NAMES} names, and then also for fewer, since
+ * its texts are at hand. When git or a file did not answer, git is asked instead.
  */
-function trackedTexts(under: string, repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): [string, string][] | undefined {
-  const res = gitAt(repoRoot, spawn, ["ls-files", "-s", "-z", "--", under]);
-  if (res.status !== 0) return undefined;
-  const paths = new Set((res.stdout ?? "").split("\0").filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
-  const texts: [string, string][] = [];
-  for (const path of paths) {
-    try {
-      const text = readFile(path);
-      if (!text.slice(0, 8_000).includes("\0")) texts.push([path, text]);
-    } catch (error) {
-      // A deleted file names nothing, as for git. For any other failure the caller asks git, which reports it.
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+function treeTexts(repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): TreeTexts {
+  let listed: { paths: string[] | undefined } | undefined;
+  const list = (): string[] | undefined => {
+    const res = gitAt(repoRoot, spawn, ["ls-files", "-s", "-z", "--", "src/", "test/"]);
+    if (res.status !== 0) return undefined;
+    // An unmerged file is listed once for each side.
+    return [...new Set((res.stdout ?? "").split("\0").filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1)))];
+  };
+  const read = (under: string): [string, string][] | undefined => {
+    listed ??= { paths: list() };
+    if (listed.paths === undefined) return undefined;
+    const texts: [string, string][] = [];
+    for (const path of listed.paths) {
+      if (!path.startsWith(under)) continue;
+      try {
+        const text = readFile(path);
+        if (!text.slice(0, 8_000).includes("\0")) texts.push([path, text]);
+      } catch (error) {
+        // A deleted file names nothing, as for git. For any other failure the caller asks git, which reports it.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      }
     }
-  }
-  return texts;
+    return texts;
+  };
+  const kept = new Map<string, ReturnType<typeof read>>();
+  return (under, names) => {
+    if (!kept.has(under) && names >= ONE_PASS_FROM_NAMES) kept.set(under, read(under));
+    return kept.get(under);
+  };
 }
 
 /**
@@ -3478,11 +3496,11 @@ function trackedTexts(under: string, repoRoot: string, spawn: PreflightSpawn, re
  * suites, never thrown. A joined sweep that did not end that way is asked again name by name, so a child cut off by
  * its output bound never reads as a shorter list. From {@link ONE_PASS_FROM_NAMES} plain names on, one pass replaces it.
  */
-function suitesNaming(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): Map<string, Set<string>> {
+function suitesNaming(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, tree: TreeTexts): Map<string, Set<string>> {
   const suites = new Map<string, Set<string>>(names.map((name) => [name, new Set()]));
   let alone = [...suites.keys()];
   const plain = alone.filter((name) => PLAIN_NAME.test(name));
-  const texts = plain.length >= ONE_PASS_FROM_NAMES ? trackedTexts("test/", repoRoot, spawn, readFile) : undefined;
+  const texts = tree("test/", plain.length);
   if (texts) {
     const wanted = new Set(plain);
     for (const [path, text] of texts) for (const name of namesIn(text, wanted)) suites.get(name)!.add(path);
@@ -3505,7 +3523,7 @@ function suitesNaming(names: readonly string[], repoRoot: string, spawn: Preflig
 }
 
 /** Each hit of `git grep -n -w -F` for `names` under src/, by name. Joined and asked again as {@link suitesNaming} is. */
-function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): Map<string, string[]> {
+function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, tree: TreeTexts): Map<string, string[]> {
   const hits = new Map<string, string[]>(names.map((name) => [name, []]));
   let alone = [...hits.keys()];
   const plain = new Set(alone.filter((name) => PLAIN_NAME.test(name)));
@@ -3513,7 +3531,7 @@ function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightS
     const content = SRC_HIT.exec(hit)?.[3];
     if (content !== undefined) for (const name of namesIn(content, plain)) hits.get(name)!.push(hit);
   };
-  const texts = plain.size >= ONE_PASS_FROM_NAMES ? trackedTexts("src/", repoRoot, spawn, readFile) : undefined;
+  const texts = tree("src/", plain.size);
   if (texts) {
     for (const [path, text] of texts) text.split("\n").forEach((line, at) => { if (line !== "") keep(`${path}:${at + 1}:${line}`); });
     alone = alone.filter((name) => !plain.has(name));
@@ -3599,10 +3617,11 @@ export function callerReachableSuites(
     }
     return read.get(path);
   };
-  const hits = srcHitsOf(changedSymbols, repoRoot, spawn, readFile);
+  const tree = treeTexts(repoRoot, spawn, readFile);
+  const hits = srcHitsOf(changedSymbols, repoRoot, spawn, tree);
   const callersOf = new Map([...hits].map(([symbol, found]) => [symbol, srcCallersOf(symbol, found, linesOf)]));
-  const direct = suitesNaming(changedSymbols, repoRoot, spawn, readFile);
-  const named = new Map([...suitesNaming([...callersOf.values()].flat().filter((name) => !direct.has(name)), repoRoot, spawn, readFile), ...direct]);
+  const direct = suitesNaming(changedSymbols, repoRoot, spawn, tree);
+  const named = new Map([...suitesNaming([...callersOf.values()].flat().filter((name) => !direct.has(name)), repoRoot, spawn, tree), ...direct]);
   for (const symbol of changedSymbols) {
     const callers = callersOf.get(symbol)!;
     const suites = new Set([symbol, ...callers].flatMap((name) => [...named.get(name)!]));
