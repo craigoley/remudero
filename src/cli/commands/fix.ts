@@ -6468,7 +6468,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : review.criteria.filter(criterion => !criterion.met).map(criterion => `review:${criterion.claim}`);
       const { rounds } = buildFixProgressInput({ taskId: opts.taskId, prNumber, headSha: currentPrHeadSha,
         currentRed, pendingChecks: pendingFixChecks, ledger });
-      const decision = fixRoundCapabilityFor({ rounds, ledger, currentHead: currentPrHeadSha });
+      // W1-T19151: a FLAKE round whose rerun went green or was deferred did not fail, so it moves no tier. A refuted one does.
+      const flakeRounds = new Set(ledger.filter(row => row.step === "fix.done" &&
+        (row.flake_claim === "confirmed" || row.flake_claim === "requeue_deferred")).map(row => row.round_id));
+      const decision = fixRoundCapabilityFor({ rounds: rounds.filter(r => !flakeRounds.has(r.id)), ledger, currentHead: currentPrHeadSha });
       if (decision.start === "mount-tier") {
         startReason = "escalated";
         const failedRoundId = decision.escalation?.failedRoundId;
@@ -7807,11 +7810,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const failures = priorCiFailures ?? [];
       let requeued = failures.length > 0 && !!priorHeadSha;
       let deferred = false;
+      let inFlight: { check: string; error: string } | undefined;
       for (const failure of failures) {
         const key = `${priorHeadSha}@${failure.name}`;
         if (!priorHeadSha || !failure.jobId || spent.has(key)) { requeued = false; continue; }
         spent.add(key);
         const row = { head_sha: priorHeadSha, check_name: failure.name, job_id: failure.jobId };
+        // W1-T19200: one refusal for a running run answers for the round. On 2026-12-26 a round went on and sent 41 of them.
+        if (inFlight) {
+          deps.log(CHECK_REQUEUE_DEFERRED_STEP, { ...row, refusal: "already_running", outcome: "deferred",
+            error: inFlight.error, refused_with: inFlight.check });
+          continue;
+        }
         deps.log(CHECK_REQUEUE_STEP, row);
         try {
           const queued = jobRequeueOutcome(await (deps.requeueCheck ??
@@ -7820,6 +7830,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // W1-T5920: refused while its run is in flight — unspent, and the sweep retries it.
           if (queued.kind === "deferred") {
             deferred = true;
+            if (queued.refusal === "already_running") inFlight = { check: failure.name, error: queued.error };
             deps.log(CHECK_REQUEUE_DEFERRED_STEP, { ...row, refusal: queued.refusal, outcome: "deferred", error: queued.error });
           }
         } catch (error) {

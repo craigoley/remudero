@@ -5,9 +5,9 @@ unsurprising on bad input. Two rules govern it.
 
 ## 1. Bad input never spawns
 
-An **unknown command**, or an **unrecognized argument** to a command, prints usage and exits
-**non-zero, spawning nothing**. The control surface never falls through to a drain on bad
-input.
+An **unknown command** prints the command list, and an **unrecognized argument** to a command
+prints that command's own usage. Both exit **non-zero, spawning nothing**. The control surface
+never falls through to a drain on bad input.
 
 ```
 $ rmd bogus-cmd                     # exit 2, prints usage

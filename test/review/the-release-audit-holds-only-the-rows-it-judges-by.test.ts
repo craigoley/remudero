@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { gzipSync } from "node:zlib";
 
 import type { Config } from "#src/lib/config.js";
-import { buildMeasurementCadenceRow, measurementCadenceChildMain, noteMeasurementCadencePhase, type MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
+import { buildMeasurementCadenceRow, measurementCadenceChildMain, noteMeasurementCadencePhase, readMeasurementCadenceCompletions, runMeasurementCadenceReportAsync, type MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
 import { readLedgerUnionBounded } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { auditMachineReleases, EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, RELEASE_AUDIT_MIN_RELEASES, runReleaseAudit } from "#src/lib/verify-human-release.js";
@@ -123,6 +123,57 @@ test("W1-T19056: a run that ends before its report names the step it was in and 
   assert.equal(phase.verb, "successor_watch");
   assert.deepEqual(Object.keys(phase.stepPeaksMb), ["routing_experiment_results", "model_trial_results", "routing_policy_estimates", "cost_export", "verify_human"]);
   assert.ok(Object.values(phase.stepPeaksMb).every((mb) => mb > 0));
+});
+
+const stepRows = (stateDir: string): Row[] => readFileSync(join(stateDir, "ledger.ndjson"), "utf8").trim().split("\n")
+  .map((line) => JSON.parse(line) as Row).filter((row) => row.step === "measurement_cadence.step_ended");
+
+test("W1-T19228: each step of a measurement run writes how long it took as it ends, before the run does", async (t) => {
+  const stateDir = scratch(t), statePath = join(stateDir, "measurement-cadence-child.json");
+  writeFileSync(statePath, JSON.stringify({ runId: "RUN-TIMES", pid: 7, attempt: 2, startedAt: at(1), status: "running" }));
+  let seenDuringSecond: Row[] = [];
+  assert.equal(await measurementCadenceChildMain(statePath, "RUN-TIMES", async () => {
+    noteMeasurementCadencePhase("first");
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    noteMeasurementCadencePhase("second");
+    seenDuringSecond = stepRows(stateDir);
+    throw new Error("the run ends here");
+  }, { committedBytes: () => 300 * 1024 * 1024, everyMs: 60_000 }), 1);
+  assert.deepEqual(seenDuringSecond.map((row) => [row.run_id, row.attempt, row.kind, row.outcome, row.heap_peak_mb]), [["RUN-TIMES", 2, "first", "ended", 300]]);
+  assert.ok(Number(seenDuringSecond[0]!.duration_ms) >= 50, `first took ${String(seenDuringSecond[0]!.duration_ms)} ms`);
+  assert.deepEqual(stepRows(stateDir).map((row) => [row.kind, row.outcome]), [["first", "ended"], ["second", "failed"]]);
+});
+
+test("W1-T19228: a step row that cannot be written costs the row and never the run", async (t) => {
+  const stateDir = scratch(t), statePath = join(stateDir, "measurement-cadence-child.json");
+  mkdirSync(join(stateDir, "ledger.ndjson"));
+  assert.equal(await measurementCadenceChildMain(statePath, "RUN-NO-LOG", async () => {
+    noteMeasurementCadencePhase("only");
+    return { ruleEfficacy: "kept" } as unknown as MeasurementCadenceRunResult;
+  }), 0);
+  assert.equal((JSON.parse(readFileSync(statePath, "utf8")) as { status: string }).status, "done");
+});
+
+test("W1-T19228: a finished run counts as finished when steps follow its report", async (t) => {
+  const stateDir = scratch(t), statePath = join(stateDir, "measurement-cadence-child.json");
+  const runId = `MEASUREMENT-CADENCE-CHILD-${Date.now() - 1000}`, startedAt = new Date().toISOString();
+  writeFileSync(statePath, JSON.stringify({ runId, pid: 7, attempt: 1, startedAt, status: "running" }));
+  await measurementCadenceChildMain(statePath, runId, async () => {
+    for (const step of ["knowledge", "spend_per_merged", "shadow_pairs"]) noteMeasurementCadencePhase(step);
+    return { knowledge: { status: "measured" } } as unknown as MeasurementCadenceRunResult;
+  });
+  const state = JSON.parse(readFileSync(statePath, "utf8")) as { phase: { stepStartedAt: Record<string, string> } };
+  assert.deepEqual(await readMeasurementCadenceCompletions(stateDir), [{ runId, pid: 7, attempt: 1, startedAt, reportedAt: state.phase.stepStartedAt.spend_per_merged }]);
+});
+
+test("W1-T19228: the refusal grouping is a step of its own", async (t) => {
+  const stateDir = scratch(t), statePath = join(stateDir, "measurement-cadence-child.json");
+  await measurementCadenceChildMain(statePath, "RUN-GROUPS", () => runMeasurementCadenceReportAsync({
+    cwd: stateDir, stateDir, now: new Date(at(9)), escalate: true, gitLog: () => ({ dump: "", ref: "fixture" }),
+    refusalClusters: { rows: async () => { throw new Error("no history in this fixture"); }, shards: async () => [], judge: async () => "",
+      openIssues: async () => [], escalate: async () => "" },
+  }));
+  assert.ok(stepRows(stateDir).some((row) => row.kind === "refusal_clusters"), JSON.stringify(stepRows(stateDir).map((row) => row.kind)));
 });
 
 /** The audit's own row, as the measurement run writes it. */

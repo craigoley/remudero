@@ -9,7 +9,7 @@ import {
 } from "./worker-tool-lineage.js";
 import { CASH_RESPONSES_DEPLOYMENTS, CashResponsesConversation } from "./cash-responses.js";
 import { randomUUID } from "node:crypto";
-import { execFileSync, spawn as spawnChild, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFileSync, spawn as spawnChild, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
 import { constants as fsConstants, accessSync, appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -31,6 +31,8 @@ import {
 } from "./capability-grant.js";
 import { reconcileExternalEffect, type ExternalEffectRequest, type ExternalEffectResult } from "./action-reconciliation.js";
 import {
+  AFFECTED_LISTING_TIMEOUT_MS,
+  affectedListingEnv,
   affectedSelectionOrFull,
   SELECTOR_EDGES_DIR,
   changedSymbols,
@@ -6404,6 +6406,9 @@ function fullSelection(reason: string): AffectedSelection {
   return { suites: [], fullRun: true, reasons: [`full run: ${reason}`], recentOnly: { floor: [] } };
 }
 
+type UnitTestSelectionOptions = NonNullable<Parameters<PreflightSpawn>[2]> & { timeout?: number };
+type UnitTestSelectionSpawnSync = (file: string, args: string[], opts?: UnitTestSelectionOptions) => ReturnType<PreflightSpawn>;
+
 /**
  * The suites a worktree's diff against its merge base with origin/main affects, by the same
  * selector `preflight-author.mjs`'s authorSelection uses: the NARROW arm (changed tests, suites
@@ -6413,7 +6418,14 @@ function fullSelection(reason: string): AffectedSelection {
  * since the worktree's own copy is model-writable code this process must not execute.
  * Anything unreadable is a FULL selection naming why — never a narrower guess.
  */
-export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpawn = (file, args, opts) => {
+export function selectOpenWeightUnitTestSuites(cwd: string, spawnSelectionSync: UnitTestSelectionSpawnSync = (file, args, opts) => {
+  if (opts?.timeout !== undefined) {
+    // Only the trusted diff-class listing uses this path. Its allowlist replaces the parent environment.
+    const result = spawnSync(file, args, { cwd: opts.cwd, env: opts.env, encoding: "utf8",
+      timeout: opts.timeout, maxBuffer: 64 * 1024 * 1024 });
+    return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "",
+      ...(result.error === undefined ? {} : { error: result.error.message }) };
+  }
   if (file !== "git") return defaultPreflightSpawn(file, args, opts);
   try {
     const stdout = hostWorktreeGit(opts?.cwd ?? cwd, args, {
@@ -6427,9 +6439,9 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
   }
 }): AffectedSelection {
   const root = realpathSync(cwd);
-  const run = (file: string, args: string[], at = root): string => {
-    const r = spawn(file, args, { cwd: at });
-    if (r.status !== 0) throw new Error(`${file} ${args.slice(0, 3).join(" ")} exited ${r.status}: ${(r.stderr ?? "").trim().slice(0, 200)}`);
+  const run = (file: string, args: string[], options: UnitTestSelectionOptions = { cwd: root }): string => {
+    const r = spawnSelectionSync(file, args, options);
+    if (r.status !== 0) throw new Error(`${file} ${args.slice(0, 3).join(" ")} exited ${r.status}: ${(r.error ?? r.stderr).trim().slice(0, 200)}`);
     return r.stdout;
   };
   const lines = (text: string) => text.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -6488,15 +6500,16 @@ export function selectOpenWeightUnitTestSuites(cwd: string, spawn: PreflightSpaw
       const list = join(dir, "changed.txt");
       writeFileSync(list, changed.join("\n") + "\n");
       const diffClass = join(HARNESS_ROOT, "scripts", "diff-class.mjs");
+      const listingOptions = { cwd: HARNESS_ROOT, env: affectedListingEnv(join(dir, "home")), timeout: AFFECTED_LISTING_TIMEOUT_MS };
       const listing = (flag: string) =>
-        lines(run(process.execPath, ["--import", "tsx", diffClass, flag, "--changed-files", list, "--plan-reading-root", root], HARNESS_ROOT));
+        lines(run(process.execPath, ["--import", "tsx", diffClass, flag, "--changed-files", list, "--plan-reading-root", root], listingOptions));
       const prose = changed.some((f) => !/^(?:src|scripts|bin|test)\//.test(f));
       const pathReaders = [...listing("--list-census-suites"), ...(prose ? listing("--list-plan-reading-suites") : [])];
       return {
         files,
         selectorEdges,
         pathReaders,
-        ...(symbolless.length > 0 ? {} : { symbolSuites: symbols.length === 0 ? [] : callerReachableSuites(symbols, root, spawn).suites }),
+        ...(symbolless.length > 0 ? {} : { symbolSuites: symbols.length === 0 ? [] : callerReachableSuites(symbols, root, spawnSelectionSync).suites }),
       };
     } finally {
       rmSync(dir, { recursive: true, force: true });

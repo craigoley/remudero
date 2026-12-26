@@ -7,6 +7,8 @@
 # incomplete cost, printed beside a 'propose a lower priority or another remedy' prompt rather than PENDING.
 # R134: G-ci-redesign, G-model-evidence and G-pr-flow print a before-value against an after of null over 7 days, cost
 # incomplete, beside the 'propose a lower priority or another remedy' prompt; no PENDING state is printed.
+# R145: after ten heading-only cycles the section again names G-ci-redesign, G-model-evidence and G-pr-flow, each with an
+# after of null over 7 days and cost incomplete, beside the 'propose a lower priority or another remedy' prompt; no PENDING.
 id: P90
 title: 'The goal-outcome rung judges a remedy on a trailing window read hours after it merged'
 status: open

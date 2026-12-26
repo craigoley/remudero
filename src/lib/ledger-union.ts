@@ -18,15 +18,17 @@ import {
 } from "./ledger-path.js";
 import { NEVER_ROTATE_FILENAME } from "./log-rotation.js";
 import { LEDGER_COLD_DIRNAME, noteLedgerColdReach, readLedgerColdIndex, type LedgerColdExcluded, type LedgerColdIndexRead } from "./ledger-cold-index.js";
+import { LINE_SEARCH_PIECE_BYTES, lineNeedles, linesHolding, streamLinesHolding } from "./ledger-line-search.js";
 import {
   LEDGER_KEY_MANIFEST_HOLDER,
   LEDGER_KEY_MANIFEST_VERSION,
   ledgerKeyManifestDirectory,
-  ledgerManifestMayHold,
+  ledgerArchiveMayHold,
+  ledgerArchiveMayHoldSync,
   ledgerRowMatchesKeys,
   pruneLedgerKeyManifests,
   readLedgerKeyManifest,
-  readLedgerKeyManifestSync,
+  rememberedArchiveSpan,
   streamLedgerKeyManifest,
   type LedgerKeyQuery,
 } from "./ledger-key-manifest.js";
@@ -680,9 +682,11 @@ function storeCoversSteps(store: LedgerRotationLineStore, want: LedgerUnionOptio
   return wanted.length > 0 && wanted.every((step) => store.steps.includes(step));
 }
 
+const stepNeedlesOf = (want: string | readonly string[]): string[] => (typeof want === "string" ? [want] : want).map((step) => JSON.stringify(step));
+
 function rawLineStepFilter(want: LedgerUnionOptions["step"]): ((line: string) => boolean) | undefined {
   if (want === undefined) return undefined;
-  const needles = (typeof want === "string" ? [want] : want).map((step) => JSON.stringify(step));
+  const needles = stepNeedlesOf(want);
   return (line) => {
     if (!needles.some((needle) => line.includes(needle))) return false;
     try {
@@ -815,7 +819,12 @@ export interface OpenLedgerUnionOptions extends LedgerUnionOptions {
   stopAfterRotation?: (path: string) => boolean;
   /** W1-T15628: answer a stored ROTATION unopened, store a missed one; its steps must cover `step`. */
   rotationLines?: LedgerRotationLineStore;
+  /** What earlier passes of this same read accepted: an archive in it is answered from here, and one read whole is added. */
+  keptRows?: KeptUnionRows;
 }
+
+/** The rows of one read's passes, by the digest of their line, and the digests each archive held, in its order. */
+interface KeptUnionRows { rows: Map<string, Record<string, unknown>>; archives: Map<string, string[]> }
 
 /** Bytes of `input` from `offset` on. */
 async function* skipBytes(input: AsyncIterable<Buffer | string>, offset: number): AsyncGenerator<Buffer> {
@@ -940,6 +949,7 @@ export async function* openLedgerUnion(
   const chosenRotations = opts.selectRotation === undefined ? selectedRotations : selectedRotations.filter(opts.selectRotation);
   const entries = opts.includeLive === false ? chosenRotations : [...chosenRotations, { path: livePath, form: "plain" as const }];
   const seen = new Set<string>();
+  const kept = opts.keptRows;
   const recentByStep = new Map<string, { order: string[]; next: number; seen: Set<string> }>();
   if (opts.dedupeSeed !== undefined) {
     for (const seed of opts.dedupeSeed) {
@@ -954,7 +964,11 @@ export async function* openLedgerUnion(
   const minimumTs = sinceMs(opts);
   const stepNeedles = lineStore !== undefined ? lineStore.steps.map((step) => JSON.stringify(step))
     : opts.step === undefined || opts.onMalformedRow !== undefined ? undefined
-    : (typeof opts.step === "string" ? [opts.step] : opts.step).map((step) => JSON.stringify(step));
+    : stepNeedlesOf(opts.step);
+  // A line holding none of these can neither be yielded nor (with no malformed-row audit) be reported, so a file is
+  // searched for them and its other lines are never decoded. A bound on row size must see every row.
+  const wantedLines = stepNeedles === undefined || opts.exactDedupe !== undefined || opts.onOversizedRow !== undefined ? undefined
+    : lineNeedles([...stepNeedles, ...(opts.stepEnds ?? []).map((end) => `${end}"`)]);
 
   const replayedInsideWindow = (step: string, line: string): boolean => {
     const limit = opts.dedupeWindowPerStep;
@@ -982,6 +996,16 @@ export async function* openLedgerUnion(
     if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
     if (opts.windows !== undefined && entry.path !== livePath && await coveredOutside(stateDir, entry, opts.windows)) continue;
+    const already = kept?.archives.get(entry.path);
+    if (already !== undefined) {
+      for (const identity of already) {
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        yield kept!.rows.get(identity)!;
+      }
+      continue;
+    }
+    const identities: string[] | undefined = kept === undefined || entry.path === livePath ? undefined : [];
     let source: Readable | undefined;
     let gunzip: ReturnType<typeof createGunzip> | undefined;
     let input: Readable | undefined;
@@ -1045,8 +1069,9 @@ export async function* openLedgerUnion(
         const decoded: AsyncIterable<Buffer> = gunzip
           ? countedBytes(input as AsyncIterable<Buffer>, (bytes) => { decompressedBytes += bytes; })
           : input as AsyncIterable<Buffer>;
-        lines = ndjsonLines(skip > 0 ? skipBytes(decoded, skip) : decoded,
-          opts.exactDedupe?.maxRowBytes ?? Infinity, exact?.rowLimitError,
+        const bytes = skip > 0 ? skipBytes(decoded, skip) : decoded;
+        lines = wantedLines !== undefined ? streamLinesHolding(bytes, wantedLines, gunzip && ((count) => { rowOrdinal += count; }))
+          : ndjsonLines(bytes, opts.exactDedupe?.maxRowBytes ?? Infinity, exact?.rowLimitError,
           opts.onOversizedRow && (() => {
             rowOrdinal += 1;
             opts.onOversizedRow!({ path: entry.path, form: entry.path === livePath ? "live" : entry.form, rowOrdinal });
@@ -1054,7 +1079,7 @@ export async function* openLedgerUnion(
       }
       for await (const raw of lines) {
         opts.signal?.throwIfAborted();
-        rowOrdinal += 1;
+        if (wantedLines === undefined || stored !== undefined) rowOrdinal += 1;
         if (pendingLiveBad) {
           opts.onMalformedRow?.(pendingLiveBad);
           pendingLiveBad = undefined;
@@ -1095,8 +1120,17 @@ export async function* openLedgerUnion(
         if (exact) {
           if ((opts.exactDedupeWhere === undefined || opts.exactDedupeWhere(parsed)) && !exact.add(line)) continue;
         } else if (opts.dedupe !== false && opts.dedupeWindowPerStep === undefined) {
-          if (seen.has(line)) continue;
-          seen.add(line);
+          // The line's digest, not the line: a kept line is as long as the row it holds, so the caller's rows would be held twice.
+          const identity = hash("sha256", line, "binary");
+          identities?.push(identity);
+          if (seen.has(identity)) continue;
+          seen.add(identity);
+          const earlier = kept?.rows.get(identity);
+          if (earlier !== undefined) { // A merged archive repeats a row an earlier pass kept: hand on that one, not its copy.
+            yield earlier;
+            continue;
+          }
+          kept?.rows.set(identity, parsed);
         }
         const step = typeof parsed.step === "string" ? parsed.step : "";
         const fingerprint = opts.dedupeWindowPerStep === undefined ? undefined : fingerprintLedgerLine(line);
@@ -1111,6 +1145,7 @@ export async function* openLedgerUnion(
       if (!archiveUnread) opts.onSourceRead?.({ path: entry.path, form: entry.path === livePath ? "live" : entry.form });
       // Only a rotation read to its end is stored: a torn or cancelled read would answer every later read short.
       if (captured !== undefined && !archiveUnread) await lineStore!.put(entry, captured);
+      if (identities !== undefined && !archiveUnread) kept!.archives.set(entry.path, identities);
     } catch (error) {
       if (exact?.isError(error)) throw error;
       if (opts.signal?.aborted) throw opts.signal.reason ?? error;
@@ -1239,14 +1274,13 @@ export async function readLedgerUnionRecords(
   // A caller that is told about rows or files as they stream, or that fixed its own file list, cannot take a second pass.
   if (UNREPEATABLE_READ_OPTIONS.some((name) => opts[name] !== undefined)) return collectLedgerUnion(stateDir, opts);
   // Compaction can come round again before a long read ends, so a repeat opens only the archives no earlier pass read whole.
-  // The lines kept are the ones the read's own dedupe holds already; a read without that dedupe, or with `where`, keeps none.
-  const steps = opts.step === undefined ? [] : [opts.step].flat();
-  const keepsLines = steps.length > 0 && opts.dedupe !== false && opts.dedupeWindowPerStep === undefined && opts.where === undefined &&
+  // The rows kept are the ones the read returns; a read without the whole-corpus dedupe, or with `where`, keeps none.
+  const keepsRows = opts.step !== undefined && [opts.step].flat().length > 0 && opts.dedupe !== false && opts.dedupeWindowPerStep === undefined && opts.where === undefined &&
     opts.rotationLines === undefined && opts.rotationStartOffset === undefined;
-  const rotationLines = keepsLines ? rotationLinesInMemory(steps) : opts.rotationLines;
+  const keptRows: KeptUnionRows | undefined = keepsRows ? { rows: new Map(), archives: new Map() } : undefined;
   for (;;) {
     const archives: string[] = [], live: string[] = [], directories: Array<[string, unknown]> = [];
-    const rows = await collectLedgerUnion(stateDir, { ...opts, rotationLines, onUnreadArchive: (path) => archives.push(path),
+    const rows = await collectLedgerUnion(stateDir, { ...opts, keptRows, onUnreadArchive: (path) => archives.push(path),
       onUnreadLive: (path) => live.push(path), onUnreadDirectory: (path, error) => directories.push([path, error]) });
     if (archives.length > 0 && mergedAwaySinceListed(stateDir, archives)) continue;
     for (const path of archives) opts.onUnreadArchive?.(path);
@@ -1348,6 +1382,9 @@ export function rotationWindowExcludedThroughMs(stateDir: string, windowMs: numb
  *  accumulated into `rawLines` one buffer (or one slice of one) at a time. */
 function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawLines: string[]; scan: (buf: Buffer, start?: number, maxLines?: number) => number; checkpoint: () => () => void } {
   const stepFilter = rawLineStepFilter(opts.step);
+  // A kept line passes every filter given, so one that names no wanted step need not be decoded. Only a global or sticky
+  // pattern must see every line: it starts each test where its last match ended.
+  const wantedLines = opts.step === undefined || opts.pattern?.global || opts.pattern?.sticky ? undefined : lineNeedles(stepNeedlesOf(opts.step));
   const seen = new Set<string>();
   const rawLines: string[] = [];
   const kept = { bytes: 0 };
@@ -1357,25 +1394,29 @@ function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawL
   // lines and +5,470 MB for the authority table (919 files, 3.84 GB; ~13.7 GB over four callers against an 8 GB
   // heap cap: the daemon's abort). The driver is the per-file string plus array, not what is kept; scanning holds
   // one decompressed buffer at a time. `buf.toString("utf8", start, end)` already yields an owned string.
+  const take = (line: string): void => {
+    if (!line || (opts.pattern && !opts.pattern.test(line)) || (stepFilter && !stepFilter(line)) || (opts.keep && !opts.keep(line))) return;
+    if (opts.dedupe !== false) {
+      if (seen.has(line)) return;
+      seen.add(line);
+    }
+    rawLines.push(line);
+    kept.bytes += line.length;
+  };
   const scan = (buf: Buffer, start = 0, maxLines = Number.POSITIVE_INFINITY): number => {
+    if (wantedLines !== undefined) {
+      // A search costs by the byte, not by the line, so a bounded call takes one piece of the buffer.
+      const cut = Number.isFinite(maxLines) ? buf.indexOf(0x0a, Math.min(start + LINE_SEARCH_PIECE_BYTES, buf.length)) : -1;
+      const end = cut < 0 ? buf.length : cut + 1;
+      for (const line of linesHolding(buf.subarray(0, end), wantedLines, start)) take(line.trim());
+      return end;
+    }
     let lines = 0;
     while (start < buf.length && lines < maxLines) {
       let end = buf.indexOf(0x0a, start);
       if (end === -1) end = buf.length;
       lines += 1;
-      if (end > start) {
-        const line = buf.toString("utf8", start, end).trim();
-        if (line && (!opts.pattern || opts.pattern.test(line)) && (!stepFilter || stepFilter(line)) && (!opts.keep || opts.keep(line))) {
-          if (opts.dedupe === false) {
-            rawLines.push(line);
-            kept.bytes += line.length;
-          } else if (!seen.has(line)) {
-            seen.add(line);
-            rawLines.push(line);
-            kept.bytes += line.length;
-          }
-        }
-      }
+      if (end > start) take(buf.toString("utf8", start, end).trim());
       start = end + 1;
     }
     return start;
@@ -1471,6 +1512,8 @@ function lineStampedWithin(line: string, minimumTs: number | undefined, maximumT
  */
 async function cachedArchiveCoverage(stateDir: string, entry: LedgerCorpusEntry): Promise<{ minTs?: string; maxTs?: string } | undefined> {
   try {
+    const remembered = rememberedArchiveSpan(stateDir, entry);
+    if (remembered !== undefined) return remembered;
     const archive = basename(entry.path);
     const stat = nodeStatSync(entry.path);
     const stored = JSON.parse(await nodeReadFile(join(ledgerKeyManifestDirectory(stateDir), `${archive}.json`), "utf8")) as Record<string, unknown> | null;
@@ -2708,25 +2751,6 @@ export interface LedgerRotationLineStore {
   counts(): LedgerRotationDigestCounts;
 }
 
-/** A {@link LedgerRotationLineStore} for the passes of one read: an archive is written once, so its name is its key. */
-function rotationLinesInMemory(steps: readonly string[]): LedgerRotationLineStore {
-  const counts: LedgerRotationDigestCounts = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0 };
-  const kept = new Map<string, string[]>();
-  return {
-    steps,
-    get: async (entry) => {
-      const lines = kept.get(entry.path);
-      if (lines) counts.hits += 1;
-      return lines;
-    },
-    put: async (entry, lines) => {
-      counts.parsed += 1;
-      kept.set(entry.path, lines);
-    },
-    counts: () => ({ ...counts }),
-  };
-}
-
 /** W1-T15628 — {@link ledgerRotationDigests} for the async stream: each rotation's `steps` lines, keyed by size:mtime,
  *  so a garden child streams only rotations it has not seen. Bump `version` when the stored form changes. */
 export function ledgerLineDigests(
@@ -2818,6 +2842,11 @@ export interface IncrementalLedgerUnionHandle {
   /** Hand the union a rotation another reader just loaded under the same size:mtime `key`; the next call keeps it
    *  rather than reading its digest. Seeds the next call does not consume are dropped. */
   seed(path: string, key: string, read: LedgerRotationRecords): void;
+  /** With `verifyRotationContents`: another reader hashed the rotation's bytes to `fingerprint` while its strict stat key
+   *  was `key`. The next call then does not read them again, unless the key or the kept rows' fingerprint differs. */
+  hashed(path: string, key: string, fingerprint: string): void;
+  /** Whether a call already checked the rotation's bytes under this strict stat key, or {@link hashed} did for the next. */
+  vouchesFor(path: string, key: string): boolean;
   lastPass(): IncrementalUnionPass;
   /** Drops every kept rotation, live tail and answer; the next call reads the digests again: each rotation it keeps by
    *  key has one. Returns the milliseconds its reads, and its owner's loads for it, took since it was last dropped. */
@@ -2959,6 +2988,7 @@ export function createIncrementalLedgerUnion(
   const statKey = (path: string): string => rotationStatKey(statSync(path), opts.strictFileIdentity);
   const readRange = fsDeps.readRangeSync as NonNullable<LedgerGrepFsDeps["readRangeSync"]>;
   const seeds = new Map<string, { key: string; read: LedgerRotationRecords }>();
+  const hashes = new Map<string, { key: string; fingerprint: string }>();
   const states = createSizedMemo<string, IncrementalUnionState>((key, state) => {
     let entries = 0;
     let approx_bytes = Buffer.byteLength(key) + state.texts.bytes();
@@ -2986,6 +3016,7 @@ export function createIncrementalLedgerUnion(
       return readOnce(stateDir, readOpts);
     } finally {
       seeds.clear();
+      hashes.clear();
       loadMs += performance.now() - started;
     }
   };
@@ -3008,7 +3039,9 @@ export function createIncrementalLedgerUnion(
           const part = state.rotations.get(path);
           if (part === undefined) return false; // The union read this rotation uncached.
           const key = opts.strictFileIdentity && part.key === keys.get(path) ? part.key : undefined;
-          if (key !== undefined && state.verified?.get(path) === key) {
+          const ahead = hashes.get(path);
+          if (key !== undefined && (state.verified?.get(path) === key ||
+              (ahead?.key === key && ahead.fingerprint === part.read.archiveFingerprint))) {
             verified.set(path, key);
             return false;
           }
@@ -3262,6 +3295,9 @@ export function createIncrementalLedgerUnion(
   const sized = Object.assign(reader, {
     size: states.size,
     seed: (path: string, key: string, read: LedgerRotationRecords): void => void seeds.set(path, { key, read }),
+    hashed: (path: string, key: string, fingerprint: string): void => void hashes.set(path, { key, fingerprint }),
+    vouchesFor: (path: string, key: string): boolean =>
+      hashes.get(path)?.key === key || [...states.keys()].some((name) => states.get(name)?.verified?.get(path) === key),
     lastPass: (): IncrementalUnionPass => ({ ...pass }),
     forget: (): number => {
       states.clear();
@@ -3385,12 +3421,12 @@ async function ledgerRowsForPass(
   let built = 0;
   for (const entry of rotations) {
     opts.signal?.throwIfAborted();
-    const read = await readLedgerKeyManifest(stateDir, entry);
+    const read = await ledgerArchiveMayHold(stateDir, entry, query);
     if (read.kind === "built") built += 1;
     if (read.kind === "unbuildable") {
       unindexed.push(entry.path);
       open.add(entry.path);
-    } else if (ledgerManifestMayHold(read.manifest, query)) open.add(entry.path);
+    } else if (read.mayHold) open.add(entry.path);
     else skipped += 1;
   }
   const archivesOpened: string[] = [];
@@ -3468,14 +3504,14 @@ export function ledgerRowsForSync(
   let skipped = 0;
   let built = 0;
   for (const entry of rotations) {
-    const read = readLedgerKeyManifestSync(stateDir, entry);
+    const read = ledgerArchiveMayHoldSync(stateDir, entry, query);
     if (read.kind === "built") built += 1;
     if (read.kind === "unbuildable") {
       unindexed.push(entry.path);
       open.add(entry.path);
     } else {
-      unscannedTorn.set(entry.path, read.manifest.torn);
-      if (ledgerManifestMayHold(read.manifest, query)) open.add(entry.path);
+      unscannedTorn.set(entry.path, read.torn);
+      if (read.mayHold) open.add(entry.path);
       else skipped += 1;
     }
   }
