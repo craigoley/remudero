@@ -391,7 +391,7 @@ test("an unattributed session is counted in the weekly digest", (t) => {
     { step: "triage.synthesized", run_id: "TRIAGE-1", session_id: "lost" }, // a lane with no run.start
     { step: "triage.filed", run_id: "TRIAGE-1", session_id: "lost" }, // one session, counted once
     { step: "recon.done", run_id: "W1-T1-100", session_id: "" }, // no session was opened
-    { step: "fleet.pause", run_id: "FLEET-1", session_id: "host-42" }, // a pause owner, not a worker
+    { step: "fleet.pause", run_id: "FLEET-1", task_id: "FLEET", session_id: "host-42" }, // a pause owner, not a worker
   ]);
   assert.match(text, / {2}src: 1 run\(s\) measured, 0 unmeasured /);
   assert.ok(text.split("\n").includes(unattributedLine(1, 2)), text);

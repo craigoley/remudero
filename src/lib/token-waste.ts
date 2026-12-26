@@ -274,9 +274,9 @@ export interface TokenWasteReport {
   sessions?: { ledgered: number; unattributed: number };
 }
 
-/** Add the worker sessions a ledger row names. `fleet.*` rows name the owner of a pause, not a worker. */
+/** Add the worker sessions a ledger row names. A `FLEET` row's `session_id` is a pause's owner, not a worker. */
 export function noteLedgeredSessions(row: Record<string, unknown>, into: Set<string>): void {
-  if (String(row.step).startsWith("fleet.")) return;
+  if (row.task_id === "FLEET") return;
   for (const id of [row.session_id, ...(Array.isArray(row.session_ids) ? row.session_ids : [])]) {
     if (typeof id === "string" && id !== "") into.add(id);
   }
