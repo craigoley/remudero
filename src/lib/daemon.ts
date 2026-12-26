@@ -2353,6 +2353,8 @@ export interface DaemonDeps {
   plainBackfill?: PlainBackfillDeps;
   /** W1-T8950: writes a recommended decision for each operator inbox item, on its own timer beside the plain backfill. */
   recommendationBackfill?: RecommendationBackfill;
+  /** W1-T19207: stores one short written summary a day of what merged here, on its own timer. Absent in tests that do not exercise it. */
+  changesSummary?: (intervalMs: number) => { stop: () => void; isBusy: () => boolean };
   /** W1-T4089: files and folds the fleet's own findings, on its own timer beside the main loop. */
   fleetLane?: FleetLaneDeps<number | Promise<number>>;
   /** W1-T9097: the lane governor's mode, memory reading and CPU count (lib/lane-governor.ts). Absent, the real ports over
@@ -5583,7 +5585,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     if (unit !== undefined) return `running:${unit.kind}`;
     if (inboxDraftBatchesInFlight() > 0) return "running:inbox-draft";
     const busy = { "pr-action": prActionPumpRef, "improvement-action": improvementActionPumpRef, "plain-backfill": plainBackfill,
-      "recommendation-backfill": recommendationBackfill, "inbox-responder": inboxResponder };
+      "recommendation-backfill": recommendationBackfill, "changes-summary": changesSummary, "inbox-responder": inboxResponder };
     const pump = Object.entries(busy).find(([, ref]) => ref?.isBusy())?.[0];
     return pump && `running:${pump}`;
   };
@@ -6755,6 +6757,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // W1-T4087: its own timer, so a main loop busy for many minutes never delays a plain message.
   const plainBackfill = deps.plainBackfill ? startPlainBackfill(deps.plainBackfill, pollIntervalMs, log) : undefined;
   const recommendationBackfill = deps.recommendationBackfill ? startRecommendationBackfill(deps.recommendationBackfill, pollIntervalMs, log) : undefined;
+  const changesSummary = deps.changesSummary?.(pollIntervalMs);
   // W1-T4089: the fleet's own findings, filed at the pace the fleet merges work.
   const fleetLaneDeps = deps.fleetLane;
   const fleetLane = fleetLaneDeps ? startFleetLane(() => triageFleetLaneAsync(fleetLaneDeps), pollIntervalMs, log) : undefined;
@@ -6800,7 +6803,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     try { if (pauseReview.clock) await stopPauseReviewClock(report); }
     catch (reason) { /* Retained in the cleanup AggregateError, after every other stop is attempted. */ failures.push(reason); }
     for (const stop of [
-      () => postedPassLaneRef.stop(), () => prActionPumpRef.stop(), () => improvementActionPumpRef.stop(), () => plainBackfill?.stop(), () => recommendationBackfill?.stop(), () => fleetLane?.stop(),
+      () => postedPassLaneRef.stop(), () => prActionPumpRef.stop(), () => improvementActionPumpRef.stop(), () => plainBackfill?.stop(), () => recommendationBackfill?.stop(), () => changesSummary?.stop(), () => fleetLane?.stop(),
       () => inboxResponder?.stop(), () => gardenerRef.stop(), () => uninstallReviewLaneTransition(),
     ]) {
       try { stop(); }

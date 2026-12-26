@@ -74,6 +74,8 @@ import { readGhRateLimitBuckets } from "../../lib/daemon-health.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, sweepOrphanWorkers, workerInstallationScope } from "../../lib/worker-containment.js";
 import { sweepStaleTempDirs } from "../../lib/tmp.js";
 import { sweepStaleWorkerScratch } from "../../lib/worker-scratch.js";
+import { changesSummaryWriter, parseSummarySettings, startChangesSummary, summarySettingsPath, type SummaryJob, type SummaryWriter } from "../../lib/changes-summary.js";
+import { resolveInstallRoot } from "../../lib/install-root.js";
 import { daemonInstanceRegistryPath, pendingCommitTaskReader } from "../../lib/deployer.js";
 import { DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS } from "../../lib/dep-review.js";
 import { singleFlightSpoolDrain, startSpoolDrainTimer, withEscalationSpoolDrain } from "../../lib/host-escalation-spool.js";
@@ -129,7 +131,7 @@ import { enterKeptRead, keptLedgerReads, keptReads } from "../../lib/kept-reads.
 import { githubHttpReadStoreSize } from "../../lib/github-http-read.js";
 import { sharedLiveLedgerRowsSize } from "../../lib/live-ledger-tail.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
-import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
+import { renderWorkerSettings, activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
 import { publishingFootprintIo, sharedDaemonFootprintPath } from "../../lib/shared-daemon-footprint.js";
 import { defaultInstance, defaultMemoryLedgerLocation, memoryStoreReadFailure, readMemoryLedger, sweepMemoryReservations } from "../../lib/host-memory-ledger.js";
 import { type DispatchGovernorDeps } from "../../lib/dispatch-governor.js";
@@ -1344,6 +1346,18 @@ export function startBoundedDaemonSreLane(
       current = await input(rate);
       return rate;
     }, log)(intervalMs);
+  };
+}
+
+/** W1-T19207: the daily summary's ports: this daemon's own saved list, the settings file and the summarize lane's worker. */
+export function dailyChangesSummary(config: Config, checkout: string, repository: string): { job: SummaryJob; write: SummaryWriter } {
+  return {
+    job: { root: config.root, repository, readSettings: () => parseSummarySettings(readFileSync(summarySettingsPath(checkout), "utf8")) },
+    write: changesSummaryWriter({ cwd: config.root, settingsFile: () => {
+      const install = resolveInstallRoot(config);
+      return renderWorkerSettings({ templatePath: join(install, "settings", "worker.json"), hooksDir: join(install, "hooks"),
+        outPath: join(config.root, "tmp", "changes-summary-settings.json") });
+    } }),
   };
 }
 
@@ -3596,6 +3610,10 @@ export async function daemonCommand(
           }, { repository: `${target.owner}/${target.repo}`, checkoutRoot: targetCheckoutRoot }),
           summarize: inboxRecommendationWriter(config, log),
           readSeed: () => readFileIfExists(join(targetCheckoutRoot, RECOMMENDATION_SEED_PATH)),
+        },
+        changesSummary: (intervalMs) => {
+          const { job, write } = dailyChangesSummary(config, repoRoot, `${target.owner}/${target.repo}`);
+          return startChangesSummary(job, write, intervalMs);
         },
         fleetLane: retiringFleetLane(retirement, {
           stateDir: join(config.root, "state"),
