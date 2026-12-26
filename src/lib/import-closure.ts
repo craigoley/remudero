@@ -44,7 +44,10 @@ function importGraphAt(repoDir: string, gitText: GitText, rev: string): Promise<
   const graph = keptGraphs.get(key) ?? readImportGraph(gitText, rev);
   keptGraphs.delete(key);
   keptGraphs.set(key, graph);
-  graph.catch(() => { if (keptGraphs.get(key) === graph) keptGraphs.delete(key); });
+  graph.then(undefined, (error: unknown) => {
+    void error; // Reason: every asker awaits this same graph and gets the error; here it only stops being kept.
+    if (keptGraphs.get(key) === graph) keptGraphs.delete(key);
+  });
   for (const oldest of keptGraphs.keys()) {
     if (keptGraphs.size <= KEPT_GRAPHS) break;
     keptGraphs.delete(oldest);

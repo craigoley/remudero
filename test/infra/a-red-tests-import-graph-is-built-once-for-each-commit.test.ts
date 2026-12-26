@@ -20,10 +20,13 @@ function fakeGit() {
         if (failing) throw new Error("no such commit");
         return "src/a.ts\nsrc/b.ts\ntest/a.test.ts\n";
       }
-      return `${rev}:src/a.ts:import { b } from "./b.js";\n${rev}:test/a.test.ts:import { a } from "../src/a.js";\n`;
+      return `${rev}:src/a.ts:${importLine("b", "./b.js")}\n${rev}:test/a.test.ts:${importLine("a", "../src/a.js")}\n`;
     },
   };
 }
+
+/** One import as `git grep` prints it from the fixture's own files. */
+const importLine = (name: string, from: string): string => `import { ${name} } from ${JSON.stringify(from)};`;
 
 const ASKED = ["test/a.test.ts", "test/gone.test.ts"];
 const REACHED = new Map([["test/a.test.ts", new Set(["test/a.test.ts", "src/a.ts", "src/b.ts"])]]);
