@@ -1,10 +1,33 @@
 import assert from "node:assert/strict";
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { reviewHostedCiFileEvidence } from "#src/cli/commands/review.js";
+import { appendLedger } from "#src/lib/ledger.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+
+test("W1-T18311: the symptom is still recorded when its failure occurs", async t => {
+  const headSha = "unavailable-head";
+  const ledgerPath = join(ownedFixtureDir(t, "review-hosted-ci-unavailable").dir, "ledger.ndjson");
+  await withGhShim([
+    { when: `/commits/${headSha}/check-runs?`, exit: 1, stderr: "HTTP 503: Service Unavailable" },
+    { when: `/commits/${headSha}/status`, stdout: '{"statuses":[]}' },
+  ], async shim => {
+    const evidence = await reviewHostedCiFileEvidence({
+      owner: "craigoley", repo: "remudero", headSha,
+      criteria: [{ claim: "hosted proof", proof: "unit test: test/passed.test.ts" }],
+      log: (step, extra) => appendLedger(ledgerPath, { run_id: "hosted-ci-unavailable", step, ...extra }),
+    });
+    assert.equal(evidence, undefined);
+    assert.ok(shim.calls().some(call => call.includes(`/commits/${headSha}/check-runs?`)));
+    const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].step, "review.hosted_ci.unavailable");
+    assert.equal(rows[0].head_sha, headSha);
+    assert.match(rows[0].reason, /HTTP 503: Service Unavailable/);
+  });
+});
 
 test("W1-T12443: review.hosted_ci.unavailable no longer recurs", async t => {
   const headSha = "judged-head";
