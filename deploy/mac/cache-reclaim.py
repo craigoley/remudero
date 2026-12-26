@@ -34,6 +34,9 @@ AGE_SECONDS = 6 * 3600
 MAX_SECONDS = 45
 # W1-T19174: a Node cache scan stops here and the pass removes what it saw. The process checks and the removal need the rest.
 NODE_BATCH_SECONDS = 20
+# A scan that took longer than this is not repeated before the removal, which would leave the removal no time.
+NODE_VERIFY_SECONDS = 5
+NODE_OPEN_FILES_SECONDS = 15
 MAX_ENTRIES = 500_000
 MAX_READ_BYTES = 2 * 1024**3
 MAX_PROGRESS_BYTES = 16 * 1024**2
@@ -522,7 +525,7 @@ def cache_owner(home):
 
 def command(argv, cwd=None, timeout=5):
     try:
-        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace",
                               timeout=timeout, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0",
                               GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0"))
     except (OSError, subprocess.TimeoutExpired) as error:
@@ -697,9 +700,29 @@ def lsof_stderr_unexplained(stderr, path):
     return False
 
 
+def no_open_file_inside(listing, root, known_file):
+    """Hold unless a listing of every open file shows this process's known file and nothing else inside `root`."""
+    if listing.returncode or lsof_stderr_unexplained(listing.stderr, root):
+        raise Hold("active-or-unknown-open-file")
+    pid, positive = None, False
+    for line in listing.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n"):
+            name = line[1:]
+            if pid == os.getpid() and name == str(known_file):
+                positive = True
+            elif name == str(root) or name.startswith(str(root) + "/"):
+                raise Hold("active-or-unknown-open-file")
+    if not positive:
+        raise Hold("open-positive-control-missing")
+
+
 def inactive(workspace, known_file=None, deadline=None):
-    def probe(argv):
-        timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+    def probe(argv, seconds=5):
+        if deadline is None:
+            return command(argv)
+        timeout = min(seconds, deadline - time.monotonic())
         if timeout <= 0:
             raise Hold("inspection-budget")
         return command(argv, timeout=timeout)
@@ -742,6 +765,11 @@ def inactive(workspace, known_file=None, deadline=None):
         raise Hold("cwd-positive-control-missing")
     known_file = known_file or workspace / "package.json"
     with known_file.open("rb"):
+        if deadline is not None:
+            # W1-T19174: `lsof +D` stats every file below the folder, so 200,000 files outlast its limit and hold them all.
+            # The list of all open files costs the same whatever the size of the folder.
+            no_open_file_inside(probe(["lsof", "-nP", "-Fn"], NODE_OPEN_FILES_SECONDS), workspace, known_file)
+            return
         known = probe(["lsof", "-nP", "-p", str(os.getpid()), "-Fn"])
         if known.returncode or "n" + str(known_file) not in known.stdout.splitlines():
             raise Hold("open-positive-control-missing")
@@ -1323,7 +1351,8 @@ def node_compile_files(root, budget, deadline):
             return entries, selected, True
         except NamespaceChanged:
             return entries, selected, False
-        if time.monotonic() >= until:
+        # One more step of the walk charges at most four entries; stop before the entry limit would hold the whole cache.
+        if time.monotonic() >= until or budget.entries + 4 > MAX_ENTRIES:
             found.close()
             return entries, selected, False
         rel = p.relative_to(root)
@@ -1355,19 +1384,21 @@ def reclaim_node_compile(root, budget, apply):
     row = {"path": str(root), "kind": "node-compile", "action": "keep"}
     deadline = budget.started + MAX_SECONDS - 1
     try:
+        began = time.monotonic()
         entries, selected, whole = node_compile_files(root, budget, deadline)
+        verify = whole and time.monotonic() - began <= NODE_VERIFY_SECONDS
         if not whole:
             row["partial"] = True
         if not selected:
             raise Hold("node-cache-no-old-files")
         inactive(root, next(iter(selected)), deadline)
         if apply:
-            if whole:
+            if verify:
                 current, eligible, complete = node_compile_files(root, budget, deadline)
                 if complete and (current != entries or eligible != selected):
                     raise Hold("node-cache-namespace-or-metadata-changed")
-            # A partial scan has no whole to compare; each file below is still bound to the identity it was inspected with.
-            inactive(root, next(iter(selected)), deadline)
+                inactive(root, next(iter(selected)), deadline)
+            # Without that second scan, each file below is still bound to the identity it was inspected with.
             removed = 0
             for path, expected in selected.items():
                 if time.monotonic() >= deadline:

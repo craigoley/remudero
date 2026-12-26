@@ -366,7 +366,12 @@ The Node cache's scan, activity probes, verification and removals share the help
 45-second pass deadline. A cache that cannot finish within that deadline, or that a
 running test adds files to meanwhile, is trimmed in part: the pass removes the old
 files it inspected before the deadline, marks its receipt `partial`, and leaves the
-rest to the next hour. Each activity command is limited by the time still available.
+rest to the next hour. A scan that nears the helper's entry limit ends the same way.
+Each activity command is limited by the time still available. The open-file probe lists
+every open file and looks for the cache in that list, so its cost does not grow with the
+cache; it must also see a cache file the helper itself holds open, or the cache stays. A
+scan of at most five seconds is repeated and compared before the removal. A longer one is
+not, and each file is then checked against its own inspected identity as it is removed.
 
 `rmd-test-slots` is a kept name, because its slot records carry no lock or pid file.
 Its child `node-compile-cache` is the one exception: test runs that hold a slot write

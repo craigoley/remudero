@@ -930,7 +930,9 @@ test("W1-T19174: a cache too large for one scan, or one still being written, is 
     "    for item in walk(root, budget, exclude):", "        yield item",
     "        if item[0].name == '00000002': (item[0].parent / 'eeeeeeee').write_bytes(bytes.fromhex('b2dbdf8a01020304'))",
     "g['walk'] = growing"].join("\n");
-  for (const [label, globals] of [["cut", cut], ["grown", grown]] as const) {
+  // The entry limit is reached at the third of the four files.
+  const crowded = "g['MAX_ENTRIES'] = 10";
+  for (const [label, globals] of [["cut", cut], ["grown", grown], ["crowded", crowded]] as const) {
     const fx = fixture();
     try {
       const slot = slotFolder(fx, globals);
@@ -943,6 +945,44 @@ test("W1-T19174: a cache too large for one scan, or one still being written, is 
   }
 });
 
+test("W1-T19174: a cache file that a live process holds open keeps the whole cache until it is closed", () => {
+  const fx = fixture();
+  let fd: number | undefined;
+  try {
+    const slot = slotFolder(fx);
+    fd = openSync(slot.old[1]!, "r"); // this test process is the live holder
+    const { out } = reclaim(fx, 40);
+    for (const path of [...slot.old, slot.young, ...slot.kept]) assert.ok(existsSync(path), path + out);
+    assert.match(out, /"action":"keep","reason":"active-or-unknown-open-file"/);
+    closeSync(fd);
+    fd = undefined;
+    const after = reclaim(fx, 40);
+    assert.deepEqual(slot.old.filter((path) => existsSync(path)), [], after.out);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    rmSync(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19174: the removal ends at the helper's 45-second bound and leaves the rest to the next pass", () => {
+  // A manual clock that only a removal moves, by 22 seconds each, so the load of the host cannot change the result.
+  const slowRemoval = ["clock = [0.0]", "ns['time'].monotonic = lambda: clock[0]", "unlink = ns['os'].unlink",
+    "def slow(*args, **kwargs):", "    unlink(*args, **kwargs)", "    clock[0] += 22", "ns['os'].unlink = slow"].join("\n");
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx, slowRemoval);
+    const { out } = reclaim(fx, 40);
+    const receipt = JSON.parse(out.match(/^cache-reclaim: (.+)$/m)?.[1] ?? "null");
+    assert.ok(receipt, out);
+    assert.equal(receipt.durationMs, 44_000, "two removals reach the 44-second work deadline and a third never starts: " + out);
+    assert.match(out, /"action":"removed","partial":true,"removedFiles":2/);
+    assert.equal(slot.old.filter((path) => existsSync(path)).length, 1, out);
+    assert.ok(existsSync(slot.young) && slot.kept.every((path) => existsSync(path)), out);
+    reclaim(fx, 40);
+    assert.deepEqual(slot.old.filter((path) => existsSync(path)), [], "the next pass takes the file that was left");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
 test("W1-T19174: a 200,000-file cache pass stays inside the helper deadline", () => {
   const fx = fixture();
   try {
@@ -953,8 +993,10 @@ test("W1-T19174: a 200,000-file cache pass stays inside the helper deadline", ()
     assert.equal(create.status, 0, create.stderr);
     const { out } = reclaim(fx, 40);
     const receipt = JSON.parse(out.match(/^cache-reclaim: (.+)$/m)?.[1] ?? "null");
-    assert.ok(receipt && receipt.durationMs < 45_000, `helper exceeded its 45-second pass bound: ${out}`);
+    assert.ok(receipt, out);
+    assert.equal(receipt.inspection.exhausted, null, "no limit of the helper ended the pass: " + out);
     assert.match(out, /"action":"removed"/);
+    assert.ok(receipt.decisions[0].removedFiles > 0, "the pass removed files, not only reached the removal: " + out);
     assert.ok(slot.kept.every((path) => existsSync(path)), out);
     assert.ok(existsSync(slot.young), out);
   } finally { rmSync(fx.base, { recursive: true, force: true }); }
