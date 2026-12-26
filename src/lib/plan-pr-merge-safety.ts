@@ -204,7 +204,7 @@ const PACKAGE_FILES: readonly string[] = ["package.json", "package-lock.json"];
 /** W1-T19116 — the suites that enforce each limits file. The merged-tree check runs them when main changed the file, so a
  *  passed PR is not sent through CI again for it (the operator's decision, 2026-12-26). A limits file not named here still
  *  refreshes the branch. */
-export const LIMITS_FILE_SUITES: ReadonlyMap<string, readonly string[]> = new Map([
+export const MERGED_TREE_SUITES: ReadonlyMap<string, readonly string[]> = new Map([
   ["scripts/bound-kind-baseline.json", ["test/bound-kind-declared.test.ts"]],
   ["scripts/census-precheck-parity-baseline.json", ["test/every-ci-census-is-asked-before-the-push.test.ts", "test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts"]],
   ["scripts/knowledge-budget-baseline.json", ["test/knowledge-budget-derivation.test.ts", "test/claude-md-rules-reach-their-scope.test.ts"]],
@@ -213,11 +213,11 @@ export const LIMITS_FILE_SUITES: ReadonlyMap<string, readonly string[]> = new Ma
 
 /** The suites the merged-tree check owes main's changes to the limits files. */
 export function limitsSuitesFor(mainFiles: readonly string[]): string[] {
-  return mainFiles.flatMap((f) => LIMITS_FILE_SUITES.get(f) ?? []);
+  return mainFiles.flatMap((f) => MERGED_TREE_SUITES.get(f) ?? []);
 }
 
 /** W1-T17930 — is everything that refreshes this PR a main change the merged-tree check judges: to the PR's own files, to the
- *  CI workflows (W1-T18476), or to the package files or a {@link LIMITS_FILE_SUITES} file (W1-T19116), which the PR must not
+ *  CI workflows (W1-T18476), or to the package files or a {@link MERGED_TREE_SUITES} file (W1-T19116), which the PR must not
  *  edit itself? The write-only ledger step baseline may stand beside either, because that check runs its
  *  gate too (W1-T18270), and with main's own edit to the gate's script it is a change of its own: the check runs that script
  *  (W1-T18529). Any other refresh-relevant path, a PR that edits that script or a file it imports, a PR that edits a CI
@@ -230,7 +230,7 @@ export function onlyOwnFilesRefresh(prFiles: readonly string[] | undefined, base
   if (workflow && prFiles.some((f) => CI_WORKFLOWS.has(f))) return false;
   const packages = base.files.some((f) => PACKAGE_FILES.includes(f));
   if (packages && prFiles.some((f) => PACKAGE_FILES.includes(f))) return false;
-  const limits = base.files.filter((f) => LIMITS_FILE_SUITES.has(f));
+  const limits = base.files.filter((f) => MERGED_TREE_SUITES.has(f));
   if ([...limits, ...limitsSuitesFor(limits)].some((f) => prFiles.includes(f))) return false;
   const judged = new Set([WRITE_ONLY_LEDGER_BASELINE, ...CI_WORKFLOWS, ...PACKAGE_FILES, ...limits]);
   const rest = { ...base, files: base.files.filter((f) => !judged.has(f)) };

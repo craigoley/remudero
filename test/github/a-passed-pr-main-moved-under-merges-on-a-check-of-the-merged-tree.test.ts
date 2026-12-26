@@ -701,8 +701,8 @@ test("W1-T19116 criterion 4: the light pass leaves such a PR to the merge step, 
 });
 
 test("W1-T19116 criterion 5: every limits file named has suites that exist and read it", () => {
-  assert.ok(mergeSafety.LIMITS_FILE_SUITES.size >= 4);
-  for (const [file, suites] of mergeSafety.LIMITS_FILE_SUITES) {
+  assert.ok(mergeSafety.MERGED_TREE_SUITES.size >= 4);
+  for (const [file, suites] of mergeSafety.MERGED_TREE_SUITES) {
     assert.ok(existsSync(join(REPO_ROOT, file)), file);
     assert.ok(suites.length > 0, file);
     for (const suite of suites) assert.ok(readFileSync(join(REPO_ROOT, suite), "utf8").includes(posix.basename(file)), `${suite} reads ${file}`);
@@ -713,7 +713,7 @@ test("W1-T19116 criterion 6: invariant:any-other-cause-still-refreshes — a PR 
   const only = (files: string[], pr: string[] = [], truncated = false) => onlyOwnFilesRefresh(["src/mine.ts", ...pr], { files, truncated });
   assert.equal(only([PACKAGE, LOCK, LIMITS]), true, "the control");
   for (const main of [PACKAGE, LOCK]) for (const own of [PACKAGE, LOCK]) assert.equal(only([main], [own]), false, `main ${main}, the PR ${own}`);
-  for (const [file, suites] of mergeSafety.LIMITS_FILE_SUITES) for (const own of [file, ...suites]) assert.equal(only([file], [own]), false, `main ${file}, the PR ${own}`);
+  for (const [file, suites] of mergeSafety.MERGED_TREE_SUITES) for (const own of [file, ...suites]) assert.equal(only([file], [own]), false, `main ${file}, the PR ${own}`);
   for (const other of ["scripts/x-baseline.json", "tsconfig.json"]) assert.equal(only([PACKAGE, LIMITS, other]), false, other);
   assert.equal(only([PACKAGE], [], true), false, "a cut list");
 });
