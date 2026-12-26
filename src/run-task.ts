@@ -37101,6 +37101,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   // ratified even if the registry entry itself drifted (the P19 incident).
   const ledgerLinesForRatify = readLedgerLines(ledgerPath);
 
+  const { isRatified } = ledgerProposalVerdicts(ledgerLinesForRatify);
   const classifications = proposals.map((p) =>
     classifyProposal(p, drafts[p.id], {
       retirement: lifecycleContext,
@@ -37109,7 +37110,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
       depsUnobservable,
       grepAnchorTrue: (a: EvidenceAnchor) => gitGrepAnchorTrue(repoRoot, "origin/main", a),
       openProposalIds,
-      isRatified: (id) => isRatifiedInLedger(ledgerLinesForRatify, id),
+      isRatified,
       isDeclined: declinedWithReceipts(ledgerLinesForRatify, join(config.root, "state")),
       isReleasedHumanTask: releasedHumanTaskPredicate(askPlan, ledgerLinesForRatify),
     }),
@@ -37226,7 +37227,7 @@ function loadProposalsForRatify(
     grepAnchorTrue: (a: EvidenceAnchor) => gitGrepAnchorTrue(repoRoot, "origin/main", a),
     retirement: inboxRetirementContext(join(config.root, "state"), { instance: process.env.RMD_INSTANCE_NAME ?? "core", repository: `${owner}/${repo}`, root: config.root }),
     openProposalIds: new Set(proposals.map((p) => p.id)),
-    isRatified: (id) => isRatifiedInLedger(ledgerLines, id),
+    isRatified: ledgerProposalVerdicts(ledgerLines).isRatified,
     isDeclined: declinedWithReceipts(ledgerLines, join(config.root, "state")),
     isReleasedHumanTask: releasedHumanTaskPredicate(plan, ledgerLines),
   };

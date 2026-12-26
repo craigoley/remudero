@@ -1057,6 +1057,9 @@ export function declinedReasonInLedger(
   return reason;
 }
 
+/** The steps {@link ledgerProposalVerdicts} reads. */
+export const PROPOSAL_VERDICT_STEPS = ["ratify.approved", "panel.proposal_declined", "panel.proposal_restored"] as const;
+
 /**
  * W1-T4261: precompute {@link isRatifiedInLedger}/{@link declinedReasonInLedger} in one ledger pass
  * instead of ~2N walks for N proposals. Preserve row order and latest-wins decline/restore;
