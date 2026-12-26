@@ -12,8 +12,8 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const TARGET = { owner: "audit", repo: "fixture-target", prNumber: 7, headSha: SHA };
 const CLOSED = { number: 7, state: "closed", html_url: "https://github.com/audit/fixture-target/pull/7",
-  head: { sha: SHA, ref: "fixture-branch" }, merged_at: null };
-const BRANCH = { number: 7, headRefOid: SHA, headRefName: "fixture-branch", body: "",
+  head: { sha: SHA, ref: "fixture-branch", repo: { full_name: "audit/fixture-target" } }, merged_at: null };
+const BRANCH = { number: 7, headRefOid: SHA, headRefName: "fixture-branch", isCrossRepository: false, body: "",
   url: "https://github.com/audit/fixture-target/pull/7" };
 const HTTP = (row: unknown) => `HTTP/2.0 200 OK\n\n${JSON.stringify(row)}`;
 function numericRoutes(row: unknown): GhShimRoute[] {

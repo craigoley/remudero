@@ -61,6 +61,7 @@ import {
 } from "./host-memory-calibration.js";
 import { readHostServeEvidence, type HostServeReading } from "./host-serve-evidence.js";
 import { readDaemonFootprint, type BootGrowth, type FootprintSample } from "./daemon-footprint.js";
+import { readSharedDaemonFootprint } from "./shared-daemon-footprint.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { DAEMON_PID_ENV, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -301,12 +302,14 @@ export interface ShadowInputs {
   strictEvidence?: StrictPressureEvidence;
   /** The learned review estimate, for the counterfactual review (W1-T7095). Absent: the class default. */
   reviewEstimateMib?: number;
-  /** W1-T15179: admitted static stages' charges. */
+  /** W1-T15179: admitted static stages' charges, and those of stages a passed pull request's merge waits for. */
   staticWork?: { records: StaticWorkCharge[] } | { unread: string };
 }
 
 /** Named peak less its tree's RSS. */
-export interface StaticWorkCharge { label: string; peakMib: number; treeMib: number; chargeMib: number; basis: string }
+export interface StaticWorkCharge { label: string; peakMib: number; treeMib: number; chargeMib: number; basis: string;
+  /** It waits for its own room, and a passed pull request's merge waits for it. */
+  waiting?: true }
 
 /** The host swap-in's parts as every memory_budget row carries them (OPERATOR RULING 2026-10-19 (4)). Pure. */
 export function swapInRowFields(numbers: Pick<ShadowVerdict["numbers"], "swapInDiskPagesPerSec" | "swapInZswapPagesPerSec" | "swapInZswapBasis">): {
@@ -518,6 +521,8 @@ export interface ShadowVerdict {
     /** W1-T15179: static charges summed, or why unread. */
     staticWorkChargeMib?: number;
     staticWorkStages?: number;
+    /** The part of `staticWorkChargeMib` kept for stages that wait and that a passed pull request's merge waits for. */
+    staticWorkWaitingMib?: number;
     staticWorkUnread?: string;
   };
 }
@@ -724,6 +729,7 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
   // W1-T15179: no static record, no charge.
   const staticRecords = inputs.staticWork !== undefined && "records" in inputs.staticWork ? inputs.staticWork.records : [];
   const staticCharge = staticRecords.reduce((sum, r) => sum + r.chargeMib, 0);
+  const staticWaiting = staticRecords.reduce((sum, r) => sum + (r.waiting ? r.chargeMib : 0), 0);
   let memAvailable: number | null = null;
   let projected: number | null = null;
   let projectedAllPeaks: number | null = null;
@@ -813,6 +819,7 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
       unattributedContainerMibApprox: containerCurrent === null || reservationRss === null ? null : containerCurrent - reservationRss,
       unattributedContainerBasis: "approximate-cgroup-current-minus-reservation-rss",
       ...(staticRecords.length > 0 ? { staticWorkChargeMib: staticCharge, staticWorkStages: staticRecords.length } : {}),
+      ...(staticWaiting > 0 ? { staticWorkWaitingMib: staticWaiting } : {}),
       ...(inputs.staticWork !== undefined && "unread" in inputs.staticWork ? { staticWorkUnread: inputs.staticWork.unread } : {}),
     },
   };
@@ -2119,7 +2126,8 @@ function subtreeOf(procs: ListedProcs, root: number): number[] {
   return found;
 }
 
-/** W1-T15179: charge max(0, peak - tree RSS). */
+/** W1-T15179: charge max(0, peak - tree RSS). W1-T18591: a stage a passed pull request's merge waits for is charged its whole peak
+ *  while it waits; its record goes when it gives up, and a dead process's record is not read as live. */
 function staticWorkOf(ports: ShadowMemoryPorts): Pick<ShadowInputs, "staticWork"> {
   if (ports.readStaticWork === undefined) return {};
   let read: ReturnType<NonNullable<ShadowMemoryPorts["readStaticWork"]>>;
@@ -2130,7 +2138,11 @@ function staticWorkOf(ports: ShadowMemoryPorts): Pick<ShadowInputs, "staticWork"
   }
   if ("unread" in read) return { staticWork: read };
   const admitted = read.records.filter((r) => r.admitted);
-  if (admitted.length === 0) return {};
+  const waiting = read.records.filter((r) => !r.admitted && r.holdsMerge === true).map((r): StaticWorkCharge => {
+    const peakMib = r.memoryBytes / 1024 ** 2;
+    return { label: r.label, peakMib, treeMib: 0, chargeMib: peakMib, waiting: true, basis: `peak ${Math.round(peakMib)} MiB kept while a passed pull request's merge waits for it` };
+  });
+  if (admitted.length === 0) return waiting.length === 0 ? {} : { staticWork: { records: waiting } };
   const daemonPid = ports.daemonPid();
   let procs: Map<number, { parent: number; start: string }> | undefined, unlisted: string | undefined;
   try {
@@ -2183,7 +2195,7 @@ function staticWorkOf(ports: ShadowMemoryPorts): Pick<ShadowInputs, "staticWork"
   const records = new Array<StaticWorkCharge>(admitted.length);
   const ofDaemon = (i: number): number => Number(holders[i] !== undefined && holders[i] === daemonPid);
   for (const i of [...admitted.keys()].sort((a, b) => ofDaemon(a) - ofDaemon(b))) records[i] = charge(admitted[i]!, holders[i]);
-  return { staticWork: { records } };
+  return { staticWork: { records: [...records, ...waiting] } };
 }
 
 /** One bounded snapshot for one start. `admitted`: its start runs whatever the verdict (a shadow-mode class). */
@@ -2224,9 +2236,10 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
   const instance = instanceOf(ports, start.root);
   const tail = readTailRows(ports, start.root, now);
   const own = { ...ownDaemonGrowth(ports, tail, now, policy, start.root), instance, own: true };
-  // Another instance's heartbeats live in its own ledger, out of reach from here: named, never assumed flat.
+  // Another instance's heartbeats live in its own ledger, out of reach from here. Its daemon publishes the same samples in
+  // the shared directory (W1-T18601); with none to read it is named, never assumed flat.
   const others = [...new Set(entries.map((e) => e.owner.split("@")[0]!))].filter((name) => name !== instance)
-    .map((name) => ({ instance: name, samples: 0, reason: "its daemon.alive rows are not readable from this instance" }));
+    .map((name) => ({ instance: name, ...otherDaemonGrowth(ports, ledger.reading?.dir, name, now, policy) }));
   const container = readContainer(ports.readFile);
   const swapIn = strict ? { unmeasured: "strict observation pending" } : readSwapIn(ports.readFile, now, policy.staleReadingMs);
   const psi = readPsi(ports.readFile);
@@ -2437,6 +2450,28 @@ function ownDaemonGrowth(
     };
   }
   return { ...series, reason: `${procReason}; ${series.reason}`, footprint, ...steady };
+}
+
+/** W1-T18601: another instance's daemon growth, by the rules of {@link ownDaemonGrowth} over the samples it published.
+ *  Its /proc is out of reach, so "now" is its newest sample. Unreadable, old or too few samples stay unmeasured. */
+function otherDaemonGrowth(
+  ports: ShadowMemoryPorts, dir: string | undefined, instance: string, now: number, policy: HostMemoryBudgetPolicy,
+): Omit<ShadowInputs["daemonGrowth"][number], "instance"> {
+  const store = dir === undefined ? { unread: "no shared directory" }
+    : readSharedDaemonFootprint(dir, instance, now, policy.staleReadingMs, ports.readFile);
+  if ("unread" in store) {
+    return { samples: 0, reason: `its daemon.alive rows are not readable from this instance; published footprint: ${store.unread}` };
+  }
+  const currentBasis = "the latest sample";
+  const boot = bootPhaseOf(store, now, undefined);
+  if (boot.phase === "boot") {
+    return { samples: boot.earlierBoots, growthMib: boot.growthMib, typicalMib: boot.typicalMib, basis: boot.basis,
+      typicalBasis: boot.typicalBasis, currentBasis, phase: "boot", phaseBasis: boot.basis };
+  }
+  const { samples, growthMib, typicalMib, reason } = footprintGrowthOf(store.samples, now, policy.daemonGrowthMinSamples, currentBootOf(store.samples));
+  const steady = { samples, phase: "steady" as const, phaseBasis: boot.phaseBasis };
+  if (growthMib === undefined || typicalMib === undefined) return { ...steady, reason: `published footprint: ${reason ?? "unmeasured"}` };
+  return { ...steady, growthMib, typicalMib, basis: "published daemon footprint", typicalBasis: `median of ${samples} footprint sample(s)`, currentBasis };
 }
 
 // ── the recorder: never in the path ───────────────────────────────────────────────────────────────────────────────

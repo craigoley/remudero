@@ -28,7 +28,7 @@ test("W1-T17142 criterion 1 reviewPrecedence yields for a green head past one ca
   assert.equal(reviewPrecedence({ waitingGreenHeads: [{ prNumber: 7, sinceMs: T0 - CADENCE }], cadenceMs: CADENCE, nowMs: T0,
     widthReason: "cpu-pressure" }), "proceed", "a head not yet past one cadence holds nothing");
   assert.equal(reviewPrecedence({ waitingGreenHeads: [], cadenceMs: CADENCE, nowMs: T0, widthReason: "cpu-pressure" }), "proceed");
-  for (const widthReason of ["memory-reserve", "cpu-pressure-not-review", "backlog-not-sustained", undefined]) {
+  for (const widthReason of ["provider-headroom", "healthy-window", "backlog-not-sustained", undefined]) {
     assert.equal(reviewPrecedence({ waitingGreenHeads, cadenceMs: CADENCE, nowMs: T0, widthReason }), "proceed", String(widthReason));
   }
 });

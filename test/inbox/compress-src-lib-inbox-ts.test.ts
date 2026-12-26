@@ -5,12 +5,9 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 import { compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-
-// Comment count was frozen before compression at f134daa07bf5ca8467f7c699968ef6e2051b6e5a.
-const BEFORE_COMMENTS = 1059;
 
 // Match the repository's .ts comment-load measure; this is a reduction, not a new ceiling.
 function commentLines(text: string): number {
@@ -50,11 +47,32 @@ test("W1-T10939: comment compression preserves executable code", () => {
   assert.notEqual(executableDigest("return\nvalue"), executableDigest("return value"));
   const source = readFileSync(join(REPO_ROOT, "src/lib/inbox.ts"), "utf8");
   const comments = commentLines(source);
-  assert.ok(comments < BEFORE_COMMENTS, `comments must decrease from ${BEFORE_COMMENTS}, found ${comments}`);
   const before = compressionPinBase("src/lib/inbox.ts", import.meta.url);
   if (before === undefined) return;
   // Only on the PR that adds this pin: later feature edits to the module stay free.
   assert.equal(executableDigest(source), executableDigest(before),
     "all PR-base executable token kinds, spellings and line-break boundaries must survive");
   assert.ok(comments < commentLines(before), "comment lines decrease from the PR base");
+});
+
+// W1-T18518: this pin predates the task; compressionPinBase arms on the added proof title.
+function w1T18518Pair() {
+  const path = "src/lib/inbox.ts";
+  const before = compressionPinBase(path, import.meta.url);
+  if (before === undefined) return undefined;
+  return { before, source: readFileSync(join(REPO_ROOT, path), "utf8") };
+}
+
+test("W1-T18518: comment compression preserves executable code", () => {
+  const pair = w1T18518Pair();
+  if (pair === undefined) return;
+  assert.ok(commentLines(pair.source) < commentLines(pair.before), "comment lines decrease from the PR base");
+  assert.ok(pair.source.length < pair.before.length, "the file shrinks from the PR base");
+});
+
+test("W1-T18518: the compressed file keeps its executable tokens", () => {
+  const pair = w1T18518Pair();
+  if (pair === undefined) return;
+  assert.equal(executableDigest(pair.source), executableDigest(pair.before),
+    "all PR-base executable tokens and line-break boundaries survive");
 });

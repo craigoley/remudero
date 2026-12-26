@@ -9,8 +9,10 @@
  * already running. A review started since the last load reading is charged against the headroom it has not yet shown.
  */
 import { execFile } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { headRepositoryRefusal } from "./open-prs-rest.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 
 export interface HostCapacityReading {
@@ -190,10 +192,13 @@ export async function reviewOnce(input: {
   claudeTokenFile?: string;
   run?: RunCommand;
   readToken?: (path: string) => string;
+  /** Names this attempt's spool record, so a retry never addresses a file an earlier attempt left. Random when not given. */
+  attemptId?: string;
 }): Promise<RemoteReviewOutcome & { usage?: { cpuCores: number; memMib: number } }> {
   const run = input.run ?? runCommand;
   const { candidate, target } = input;
-  const name = `${candidate.owner}-${candidate.repo}-${candidate.number}-${candidate.headSha}.json`;
+  const attempt = input.attemptId ?? randomBytes(4).toString("hex");
+  const name = `${candidate.owner}-${candidate.repo}-${candidate.number}-${candidate.headSha}-${attempt}.json`;
   const record = join(input.localSpoolDir, name);
   const env: NodeJS.ProcessEnv = { ...input.env };
   if (input.claudeTokenFile !== undefined) env.CLAUDE_CODE_OAUTH_TOKEN = (input.readToken ?? ((p) => readFileSync(p, "utf8")))(input.claudeTokenFile).trim();
@@ -225,9 +230,10 @@ export async function readMacCapacity(diskDir: string, run: RunCommand = runComm
 /** Open PRs and each head's remudero-review status, read with the host's own gh login (reads only). */
 export async function listReviewCandidates(at: { owner: string; repo: string }, skip: ReadonlySet<string>, run: RunCommand = runCommand): Promise<ReviewCandidate[]> {
   const pulls = await run("gh", ["api", "--paginate", `repos/${at.owner}/${at.repo}/pulls?state=open&per_page=100`,
-    "--jq", ".[] | {number, draft, created_at, head: {sha: .head.sha}}"]);
+    "--jq", ".[] | {number, draft, created_at, head: {sha: .head.sha, repo: .head.repo | {id, full_name}}, base: {repo: {id: .base.repo.id}}}"]);
   if (pulls.code !== 0) throw new Error(`gh pulls read failed: ${pulls.stderr.trim()}`);
-  const rows = pulls.stdout.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as { number: number; draft?: boolean; created_at: string; head: { sha: string } });
+  const rows = pulls.stdout.split("\n").filter((line) => line.trim() !== "").map((line) => JSON.parse(line) as { number: number; draft?: boolean; created_at: string; head: { sha: string } })
+    .filter((row) => headRepositoryRefusal(row, at.owner, at.repo) === undefined);
   const statuses = new Map<string, string | undefined>();
   for (const row of rows) {
     if (row.draft === true || skip.has(candidateKey(at.owner, at.repo, row.number, row.head.sha))) continue;

@@ -200,7 +200,7 @@ test("W1-T16788 criterion 1: an unprioritized queued remudero record in the ops 
   assert.deepEqual(asPublic.candidates.map(view), [view(inv.candidates[1]!)]);
   const evidence = inv.candidates[1]!.evidence;
   assert.deepEqual([evidence.symptoms, evidence.presentFiles, evidence.presentSymbols], [
-    [{ step: "backlog.scorecard", recent: 1, previousDay: 1, earlier: 1 }], ["src/lib/backlog-gardener.ts"], ["backlogInventory"],
+    [{ step: "backlog.scorecard", recent: 1, previousDay: 1 }], ["src/lib/backlog-gardener.ts"], ["backlogInventory"],
   ], "positive control: the band rests on its cited step, its declared file and its named symbol");
 });
 

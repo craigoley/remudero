@@ -72,16 +72,18 @@ function coverageFilesUnder(directory, includeBundles = false) {
   return files.sort();
 }
 
-function assertPinnedNodeVersion() {
-  const expected = readFileSync('.nvmrc', 'utf8').trim().replace(/^v/, '');
-  if (process.versions.node !== expected) {
+export function assertPinnedNodeVersion() {
+  const expected = readFileSync(new URL('../.nvmrc', import.meta.url), 'utf8').trim().replace(/^v/, '');
+  const running = process.version.replace(/^v/, '');
+  if (running !== expected) {
     throw new Error(
-      `raw coverage merge requires the repository-pinned Node ${expected}; running ${process.versions.node}`,
+      `raw coverage merge requires the repository-pinned Node ${expected}; running ${running}`,
     );
   }
 }
 
 function loadTestCoverage() {
+  assertPinnedNodeVersion();
   try {
     const require = createRequire(import.meta.url);
     return require('internal/test_runner/coverage').TestCoverage;
@@ -256,10 +258,14 @@ export function mergeShardLineHits(summary, lcovTexts, definePlanters = []) {
   return { shardCount: lcovTexts.length, rescuedLines, rescuedHits };
 }
 
-function readCoverageSource(file, limit = Infinity) {
+function readCoverageBytes(file, limit = Infinity) {
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.size > limit) throw new Error(`${file} exceeds its coverage file byte bound or is not regular`);
-  return readCoverageChunkBytes(file, stat.size, limit).toString('utf8');
+  return readCoverageChunkBytes(file, stat.size, limit);
+}
+
+function readCoverageSource(file, limit = Infinity) {
+  return readCoverageBytes(file, limit).toString('utf8');
 }
 
 /**
@@ -960,9 +966,10 @@ function firstDefineTexts(files) {
   const texts = new Map();
   const coverage = newTestCoverage(loadTestCoverage(), { cwd: process.cwd(), excludeGlobs: ['test/**'], includeGlobs: undefined, sourceMaps: true });
   for (const file of files) {
-    const source = readCoverageSource(file);
-    if (!source.includes('%3Cdefine:') && !source.includes('<define:')) continue;
-    const report = JSON.parse(source);
+    // W1-T17938: searched as bytes. Few reports hold such a source, and decoding each one costs several times the read.
+    const bytes = readCoverageBytes(file);
+    if (!bytes.includes('%3Cdefine:') && !bytes.includes('<define:')) continue;
+    const report = JSON.parse(bytes.toString('utf8'));
     for (const { url } of retainDescribedScripts(report.result ?? [], report['source-map-cache'], { droppedRepeatInstances: 0 })) {
       const { sources = [], sourcesContent = [] } = report['source-map-cache']?.[url]?.data ?? {};
       if (coverage.shouldSkipFileCoverage(url)) continue;
@@ -1257,6 +1264,7 @@ export async function main(argv) {
   if (lineLcovFiles.length > 0 && (!values.output || lineLcovFiles.length !== positionals.length)) {
     throw new Error('--line-lcov requires --output and exactly one shard lcov per raw shard');
   }
+  if (!values['impact-map']) assertPinnedNodeVersion();
   assertExpectedShardCount(positionals, values['shard-count']);
   if (values['impact-map']) {
     const r = await writeImpactMap(positionals, values['impact-map'], { sha: values.sha, sourceRoot: values['source-root'] });

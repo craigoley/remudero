@@ -81,7 +81,7 @@ test("W1-T5882: no worker thread is handed process.execArgv", () => {
   assert.deepEqual(offenders, []);
 });
 
-test("W1-T5882: the coverage merger builds Node's TestCoverage for either constructor shape", () => {
+test("W1-T5882: the coverage merger builds Node's TestCoverage for either constructor shape (W1-T14119 direct loader)", () => {
   const calls: unknown[][] = [];
   class Seven { constructor(...args: unknown[]) { calls.push(args); } }
   Object.defineProperty(Seven, "length", { value: 7 });
@@ -98,11 +98,12 @@ test("W1-T5882: the coverage merger builds Node's TestCoverage for either constr
   Object.defineProperty(Five, "length", { value: 5 });
   assert.throws(() => newTestCoverage(Five, { cwd: "/r", excludeGlobs: [], includeGlobs: undefined, sourceMaps: false }), /5 arguments/);
 
-  // And against the real internal class of whichever Node runs this suite: its summary must report
+  // Against the pinned Node's real internal class: its summary must report
   // the working directory it was given, which the old call shape silently dropped on Node 24.
   const out = execFileSync(process.execPath, ["--expose-internals", "--input-type=module", "-e", `
     import { createRequire } from "node:module";
-    import { newTestCoverage } from "./scripts/coverage-merge-ratchet.mjs";
+    import { assertPinnedNodeVersion, newTestCoverage } from "#scripts/coverage-merge-ratchet.mjs";
+    assertPinnedNodeVersion();
     const { TestCoverage } = createRequire(import.meta.url)("internal/test_runner/coverage");
     const collector = newTestCoverage(TestCoverage, { cwd: "/w1-t5882", excludeGlobs: ["test/**"], includeGlobs: undefined, sourceMaps: false });
     collector.getCoverageFromDirectory = () => [];

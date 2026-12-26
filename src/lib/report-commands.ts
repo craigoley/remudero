@@ -857,6 +857,16 @@ export function readCaptureSurfaceFireHistory(root: string): Array<Record<string
   }
 }
 
+/** Whether the state directory holds no ledger but the live one. */
+function noRotatedLedger(ledgerPath: string): boolean {
+  try {
+    return !readdirSync(dirname(ledgerPath)).some((name) => name.startsWith("ledger.") && name !== basename(ledgerPath));
+  } catch (error) {
+    // An absent directory holds none. Any other failure says nothing about its ledgers, so the machine is judged as a used one.
+    return (error as NodeJS.ErrnoException).code === "ENOENT";
+  }
+}
+
 /**
  * W1-T1047 — `rmd doctor`: the one LOCAL, READ-ONLY command that answers "is the fleet healthy"
  * with an exit code that means something. Every judgement lives in `src/lib/doctor.ts` as a pure
@@ -921,6 +931,7 @@ export async function doctorCommand(rest: string[], deps: DoctorDeps = {}): Prom
 
   const report = buildDoctorReport({
     nowMs,
+    noRotatedLedger: noRotatedLedger(ledgerPathFor(config)),
     ledgerLines: ledgerLines as Array<Record<string, unknown>>,
     captureSurfaceFires: (deps.readCaptureSurfaceFireHistory ?? readCaptureSurfaceFireHistory)(root),
     candidateCount: head.rows.length,
@@ -1489,7 +1500,7 @@ export function reviewPrNumber(prArg: string): number | undefined {
 export function reviewViewArgs(owner: string, repo: string, prArg: string): string[] {
   const n = reviewPrNumber(prArg);
   if (n !== undefined) return singlePrRestArgs(owner, repo, n);
-  return ["pr", "view", prArg, "--repo", `${owner}/${repo}`, "--json", "headRefOid,headRefName,body,url,number"];
+  return ["pr", "view", prArg, "--repo", `${owner}/${repo}`, "--json", "headRefOid,headRefName,body,url,number,isCrossRepository"];
 }
 
 /** Seams for {@link receiptCommand} — defaulted to the real gateways; a test injects fakes so

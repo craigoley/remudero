@@ -8,7 +8,10 @@ import { dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { clockFromMillisFn } from "#src/lib/clock.js";
+import { AFTER_CHECK_SCORECARD_STEP, AFTER_CHECK_VERDICT_STEP } from "#src/lib/after-check.js";
+import { clockFromMillisFn, fixedClock, systemClock } from "#src/lib/clock.js";
+import { listFeedback } from "#src/lib/feedback.js";
+import { overlayQueuedFeedbackEntries } from "#src/lib/feedback-landing.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { GARDEN_HOURLY_FLAG, GARDEN_PASS_STEP, gardenPacingPath, startGardenOffLoop, type GardenPassSpawn } from "#src/lib/garden-registry.js";
 import { evidenceCoverageStatePath } from "#src/lib/evidence-coverage-gardener.js";
@@ -23,6 +26,7 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { buildRegisteredGarden, registeredGardenDueProbe, type GardenBuildContext } from "#src/run-task.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 // MEASURED 2026-10-01 14:00-15:54Z, after W1-T5114 moved every garden pass into a child process: 322
 // garden.pass rows in about two hours (each garden every 3-4 minutes, median 29 s, all exit 0), about 5.4
@@ -181,10 +185,92 @@ test("the registered plan garden records live merge credit without writing a cac
   assert.ok(calls.some((call) => call.includes("/pulls?state=closed")), "the real gateway fetched closed PRs");
   assert.equal(await pass.due!(), false);
   const rows = readFileSync(join(stateDir, LEDGER_FILENAME), "utf8").trim().split("\n").map((line) => JSON.parse(line));
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].step, PLAN_STATE_AGREEMENT_STEP);
+  assert.deepEqual(rows.map((row) => row.step), [PLAN_STATE_AGREEMENT_STEP, AFTER_CHECK_SCORECARD_STEP]);
   assert.deepEqual(rows[0].counts, { agree: 0, open_but_credited: 1, closed_but_uncredited: 0, unobservable: 0 });
-  assert.deepEqual((await import("node:fs")).readdirSync(stateDir).sort(), [LEDGER_FILENAME, "plan-gardener.json"]);
+  assert.deepEqual((await import("node:fs")).readdirSync(stateDir).sort(), ["after-checks.json", LEDGER_FILENAME, "plan-gardener.json"]);
+});
+
+test("W1-T18047 criterion 6: the plan garden reports how many merged records were measured", async (t) => {
+  const fixture = gitRepo({ kind: "after-check-garden" });
+  t.after(() => fixture.cleanup());
+  const root = fixture.dir;
+  const stateDir = join(root, "state");
+  mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+  mkdirSync(join(root, "src"));
+  writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
+  const HOUR = 60 * 60_000;
+  const DAY = 24 * HOUR;
+  const iso = (ms: number): string => fixedClock(ms).iso();
+  // Rows of one step: evenly over the 7 days before the merge, and over the 7 days that start 12 hours after it.
+  const rows = (step: string, before: number, after: number): Array<Record<string, unknown>> => ([[mergedMs - 7 * DAY, before], [mergedMs + 12 * HOUR, after]] as const)
+    .flatMap(([from, n]) => Array.from({ length: n }, (_, i) => ({ ts: iso(from + Math.floor(((i + 0.5) * 7 * DAY) / n)), step })));
+  const mergedMs = Math.floor((systemClock.now() - 9 * DAY) / HOUR) * HOUR;
+  for (const [id, check] of [["W1-T1", "  after_check: {step: build.refused}\n"], ["W1-T2", ""], ["W1-T3", ""]] as const) {
+    writeFileSync(join(root, "plan", "tasks.d", `${id}-x.yaml`), `- id: ${id}\n  title: "${id}"\n  repo: remudero\n  depends_on: []\n  type: implement\n  status: queued\n  files: [src/${id}.ts]\n${check}`);
+  }
+  fixture.git("add", "plan");
+  fixture.git("commit", "-qm", "file three tasks\n\nRemudero-Task: W1-T3");
+  for (const id of ["W1-T1", "W1-T2"]) {
+    writeFileSync(join(root, "src", `${id}.ts`), "export {};\n");
+    fixture.git("add", "src");
+    fixture.git("commit", "-qm", `fix: ${id}\n\nRemudero-Task: ${id}`, "--date", iso(mergedMs));
+    fixture.git("-c", "rebase.autoStash=false", "rebase", "-q", "--committer-date-is-author-date", "HEAD~1");
+  }
+  writeLedger([...rows("build.refused", 20, 1), ...Array.from({ length: 24 }, (_, i) => rows(`other.step_${i}`, 20, 20)).flat()], { dir: stateDir });
+  writeFileSync(gardenStatePath(stateDir, "plan"), JSON.stringify({ ...initialGardenState(PLAN_GARDEN_CLASSES), lastCheap: planCheapFingerprint(root, stateDir) }));
+  const written: Array<Record<string, unknown>> = [];
+  const garden = await buildRegisteredGarden("plan", { config: { root, claudeBin: "/bin/true" }, repoRoot: root, owner: "acme", repo: "remudero",
+    raiseDuplicate: () => { throw new Error("unexpected escalation"); }, log: (step, fields) => void written.push({ step, ...fields }) });
+  assert.equal(await garden.due!(), true);
+  await withGhShim([{ when: "api repos/acme/remudero/pulls?state=open", stdout: "[]" }, { when: "api repos/acme/remudero/pulls?state=closed", stdout: "[]" }], async () => garden());
+  const { day, ...report } = written.find((r) => r.step === AFTER_CHECK_SCORECARD_STEP)!;
+  assert.match(String(day), /^\d{4}-\d\d-\d\d$/);
+  assert.deepEqual(report, { step: AFTER_CHECK_SCORECARD_STEP, window_days: 30, merged: 2, named: 1, unnamed: 1, waiting: 0, fell: 1, fell_shared: 0, did_not_fall: 0, appeared: 0, never_ran: 0, not_measured: 1, not_measured_why: { "no-step-named": 1 } },
+    "W1-T3 was only filed, not merged");
+  assert.deepEqual(written.filter((r) => r.step === AFTER_CHECK_VERDICT_STEP).map((r) => [r.checked_task, r.verdict]), [["W1-T1", "fell"]]);
+  assert.equal(await garden.due!(), false);
+});
+
+test("after-check: the daemon's plan garden stages the incident for triage, and never a second open one", async (t) => {
+  const fixture = gitRepo({ kind: "after-check-never-ran" });
+  t.after(() => fixture.cleanup());
+  const HOUR = 60 * 60_000;
+  const DAY = 24 * HOUR;
+  const iso = (ms: number): string => fixedClock(ms).iso();
+  type Row = Record<string, unknown>;
+  const root = fixture.dir;
+  const stateDir = join(root, "state");
+  mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+  mkdirSync(join(root, "src"));
+  writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
+  const mergedMs = Math.floor((systemClock.now() - 3 * DAY) / HOUR) * HOUR + 10 * 60_000;
+  writeFileSync(join(root, "plan", "tasks.d", "W1-T1-x.yaml"), "- id: W1-T1\n  title: \"W1-T1\"\n  repo: remudero\n  depends_on: []\n  type: implement\n  status: queued\n" +
+    "  files: [src/a.ts]\n  after_check: {step: build.gate, has: [hosted_outcome], appears_when: {step: build.gate}}\n");
+  fixture.git("add", "plan");
+  fixture.git("commit", "-qm", "file one task");
+  writeFileSync(join(root, "src", "a.ts"), "export {};\n");
+  fixture.git("add", "src");
+  fixture.git("commit", "-qm", "feat: a gate\n\nRemudero-Task: W1-T1", "--date", iso(mergedMs));
+  fixture.git("-c", "rebase.autoStash=false", "rebase", "-q", "--committer-date-is-author-date", "HEAD~1");
+  writeLedger(Array.from({ length: 264 }, (_, i) => ({ ts: iso(mergedMs - 8 * DAY + i * HOUR + 60_000), step: "build.gate" })), { dir: stateDir });
+  const day = async (): Promise<Row[]> => {
+    writeFileSync(gardenStatePath(stateDir, "plan"), JSON.stringify({ ...initialGardenState(PLAN_GARDEN_CLASSES), lastCheap: planCheapFingerprint(root, stateDir) }));
+    const written: Row[] = [];
+    const garden = await buildRegisteredGarden("plan", { config: { root, claudeBin: "/bin/true" }, repoRoot: root, owner: "acme", repo: "remudero",
+      raiseDuplicate: () => { throw new Error("unexpected escalation"); }, log: (step, fields) => void written.push({ step, ...fields }) });
+    await withGhShim([{ when: "api repos/acme/remudero/pulls?state=open", stdout: "[]" }, { when: "api repos/acme/remudero/pulls?state=closed", stdout: "[]" }], async () => garden());
+    return written;
+  };
+  const staged = () => overlayQueuedFeedbackEntries(listFeedback(root), root).filter((e) => e.id.startsWith("after-check-"));
+
+  assert.equal((await day()).find((r) => r.step === AFTER_CHECK_VERDICT_STEP)?.verdict, "never_ran");
+  assert.equal(staged().length, 1);
+  assert.match(staged()[0]!.raw, /W1-T1 merged and has never run/);
+  assert.match(readFileSync(join(stateDir, "after-checks.json"), "utf8"), /never_ran/);
+
+  writeFileSync(join(stateDir, "after-checks.json"), JSON.stringify({ judged: {} }));
+  await day();
+  assert.equal(staged().length, 1, "a lost state file judges again and files nothing twice");
 });
 
 test("config is due only while an active canary's tend interval has elapsed", (t) => {

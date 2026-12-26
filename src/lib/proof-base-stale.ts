@@ -1,17 +1,18 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, posix } from "node:path";
 import { visibleCriteria } from "./plan.js";
 import {
   baseBlobErrorIsAbsence,
   execWhitelistedProof,
+  execWhitelistedProofAsync,
   parseWhitelistedProof,
   preexistingProofHits,
   type ProofExecutor,
   type WhitelistedProof,
 } from "./review.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
  * W1-T4921 — A `grep:` PROOF THE REVIEWER WILL GRADE STALE, ASKED IN MILLISECONDS AND IN-PROCESS.
@@ -197,20 +198,43 @@ export function materialiseBaseGrepTree(
   return { unreadable, needsCheckout };
 }
 
+const makeBaseDir = (): string => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}proof-base-stale-`));
+
+interface JudgedGrep {
+  c: ProofCriterion;
+  w: WhitelistedProof;
+}
+
+/** The criteria both stale checks judge: visible, not credited, not a guard, with a dialect `grep:` proof. */
+function judgedGreps(criteria: readonly ProofCriterion[]): JudgedGrep[] {
+  return visibleCriteria([...criteria]).flatMap((c) => {
+    const proof = (c.proof ?? "").trim();
+    if (c.satisfied_by || c.kind === "guard" || !isDialectGrepProof(proof)) return [];
+    return [{ c, w: parseWhitelistedProof(proof) as WhitelistedProof }];
+  });
+}
+
+/** The base half both stale checks share. A target whose read broke, or that only a checkout could answer for, is
+ *  `unknown`: no certain finding either way. */
+function judgeAtBase(judged: readonly JudgedGrep[], tree: BaseGrepTree, dir: string, exec: ProofExecutor): { stale: JudgedGrep[]; unknown: JudgedGrep[] } {
+  const unreadablePaths = new Set([...tree.unreadable, ...tree.needsCheckout]);
+  return {
+    stale: judged.filter(({ w }) => preexistingProofHits(w, exec, dir, unreadablePaths, false)),
+    unknown: judged.filter(({ w }) => unreadablePaths.has(w.args[3]!)),
+  };
+}
+
 export function certainStaleProofs(
   criteria: readonly ProofCriterion[],
   cwd: string,
   baseRev: string,
   deps: StaleProofReaders = {},
 ): StaleProofRow[] {
-  const makeDir = deps.makeDir ?? (() => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}proof-base-stale-`)));
+  const makeDir = deps.makeDir ?? makeBaseDir;
   const exec = deps.exec ?? execWhitelistedProof;
 
-  const atHead: { c: ProofCriterion; w: WhitelistedProof }[] = [];
-  for (const c of visibleCriteria([...criteria])) {
-    const proof = (c.proof ?? "").trim();
-    if (c.satisfied_by || c.kind === "guard" || !isDialectGrepProof(proof)) continue;
-    const w = parseWhitelistedProof(proof) as WhitelistedProof;
+  const atHead: JudgedGrep[] = [];
+  for (const { c, w } of judgedGreps(criteria)) {
     try {
       if (exec(w, cwd) === "pass") atHead.push({ c, w });
     } catch {
@@ -225,15 +249,93 @@ export function certainStaleProofs(
     const listTree = deps.listTree ?? ((tree: string, rev: string, paths: readonly string[], recursive: boolean) =>
       lsTreeRows(hostWorktreeGit(tree, lsTreeArgv(rev, paths, recursive), LS_TREE_OPTIONS)));
     const tree = materialiseBaseGrepTree(cwd, baseRev, atHead.map(({ w }) => w.args[3]!), dir, { ...deps, listTree });
-    // A target only a checkout could answer for is no certain finding either way.
-    const unreadablePaths = new Set([...tree.unreadable, ...tree.needsCheckout]);
-    return atHead
-      .filter(({ w }) => preexistingProofHits(w, exec, dir, unreadablePaths, false))
-      .map(({ c }) => ({
-        claim: c.claim ?? "",
-        proof: (c.proof ?? "").trim(),
-        why: `the same grep also matches at the merge base ${baseRev.slice(0, 9)}, so proof-discrimination grades it executed_stale`,
-      }));
+    return judgeAtBase(atHead, tree, dir, exec).stale.map(({ c }) => ({
+      claim: c.claim ?? "",
+      proof: (c.proof ?? "").trim(),
+      why: `the same grep also matches at the merge base ${baseRev.slice(0, 9)}, so proof-discrimination grades it executed_stale`,
+    }));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** The row a dispatch writes when a filed proof already passes on main, or when main could not be read to tell. */
+export const PROOF_STALE_AT_DISPATCH_STEP = "dispatch.proof_stale_at_base";
+
+/** {@link materialiseBaseGrepTree}'s readers over answers fetched first with awaited git, so no read holds the loop. A read
+ *  that failed, or was never needed for a file target, throws: the tree then names that target unreadable. */
+async function awaitedBaseReaders(cwd: string, rev: string, targets: readonly string[]): Promise<BaseGrepTreeReaders> {
+  const trees = new Map<string, BaseTreeEntry[]>();
+  const blobs = new Map<string, Buffer>();
+  const failures = new Map<string, unknown>();
+  const keyOf = (paths: readonly string[], recursive: boolean): string => JSON.stringify([recursive, ...paths]);
+  const list = async (paths: readonly string[], recursive: boolean): Promise<BaseTreeEntry[]> => {
+    const rows = lsTreeRows(await hostWorktreeGitAsync(cwd, lsTreeArgv(rev, paths, recursive), LS_TREE_OPTIONS));
+    trees.set(keyOf(paths, recursive), rows);
+    return rows;
+  };
+  for (const rel of new Set(targets.map(repoRelTarget))) {
+    try {
+      const row = (await list([rel], true)).find((r) => r.path === rel);
+      const ancestors = ancestorsOf(rel);
+      if (row === undefined && ancestors.length > 0) await list(ancestors, false);
+      if (row?.type === "blob" && row.mode !== "120000") {
+        blobs.set(rel, Buffer.from(await hostWorktreeGitAsync(cwd, blobReadArgv(rev, rel), BLOB_READ_OPTIONS), "latin1"));
+      }
+    } catch (error) {
+      failures.set(rel, error); // kept: the reader below throws for it, so the target reads as unknown, never as absent
+    }
+  }
+  const answered = <T>(value: T | undefined, path: string): T => {
+    if (value === undefined) throw failures.get(path) ?? new Error(`${path} was not read at ${rev}`);
+    return value;
+  };
+  return {
+    listTree: (_cwd, _rev, paths, recursive) => answered(trees.get(keyOf(paths, recursive)), paths.join(" ")),
+    readBlob: (_cwd, _rev, rel) => answered(blobs.get(rel), rel),
+  };
+}
+
+/**
+ * W1-T8759: the `grep:` proofs that already pass at `baseRev`, asked before a build starts. Such a build can only end in a
+ * pull request refused as stale. The criteria and the base verdict are {@link certainStaleProofs}'s own; there is no head
+ * to run. A proof that could not be judged is named in `unknown`, never in `stale`.
+ */
+export async function staleAtDispatchBase(
+  criteria: readonly ProofCriterion[],
+  repoDir: string,
+  baseRev: string,
+  deps: StaleProofReaders = {},
+): Promise<{ stale: StaleProofRow[]; unknown: string[] }> {
+  const run = deps.exec ?? ((w: WhitelistedProof, cwd: string) => execWhitelistedProofAsync(w, cwd));
+  const judged = judgedGreps(criteria);
+  if (judged.length === 0) return { stale: [], unknown: [] };
+  const targets = judged.map(({ w }) => w.args[3]!);
+  const readers = await awaitedBaseReaders(repoDir, baseRev, targets);
+  const dir = (deps.makeDir ?? makeBaseDir)();
+  try {
+    const tree = materialiseBaseGrepTree(repoDir, baseRev, targets, dir, { ...readers, ...deps });
+    const outcomes = new Map<WhitelistedProof, ReturnType<ProofExecutor>>();
+    const broken = new Map<WhitelistedProof, unknown>();
+    for (const { w } of judged) {
+      try {
+        outcomes.set(w, await run(w, dir));
+      } catch (error) {
+        broken.set(w, error); // kept: rethrown to the shared verdict, and named unknown below when main holds the file
+      }
+    }
+    const verdict = judgeAtBase(judged, tree, dir, (w) => {
+      const outcome = outcomes.get(w);
+      if (outcome === undefined) throw broken.get(w);
+      return outcome;
+    });
+    // grep also throws on a file the base does not hold, the usual new file. Over a file it does hold, nothing was learned.
+    const unrun = judged.filter(({ w }) => broken.has(w) && existsSync(join(dir, w.args[3]!)));
+    const text = ({ c }: JudgedGrep): string => (c.proof ?? "").trim();
+    return {
+      stale: verdict.stale.map((j) => ({ claim: j.c.claim ?? "", proof: text(j), why: `it already passes over ${j.w.args[3]!} on main` })),
+      unknown: [...new Set([...verdict.unknown, ...unrun].map(text))],
+    };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

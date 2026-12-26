@@ -175,6 +175,7 @@ test("W1-T9403: serve.memory names the used heap of each thread and each held bo
     data: { stateDir: dir, instances: [], tickMs: 20, holder: "w1-t9403", fixtureHolds } as Parameters<typeof threadViews>[0]["data"],
     relay: () => {}, log: () => {}, workerUrl: pathToFileURL(fixture), every: () => () => {},
   });
+  views.read("/v1/views/now"); // W1-T18973: a start waits for a reader before it runs the heavy lane.
   onReadModelClose(t, async () => {
     views.close();
     await Promise.all(book.live().map(({ thread }) => (thread as Worker).terminate()));

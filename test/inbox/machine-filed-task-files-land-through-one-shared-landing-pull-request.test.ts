@@ -414,8 +414,8 @@ test("W1-T12199: staging the same bytes twice is a no-op, other bytes for a wait
 });
 
 test("W1-T12199 criterion 12: the escalation triage accepts an amendment that waits and names the wait in its receipt", () => {
-  assert.match(planAmendmentReceipt(A, { outcome: "waiting" }), /W1-T90001 waits for the next landing pull request of task files/);
-  assert.match(planAmendmentReceipt(A, { outcome: "drafted", prUrl: "https://github.com/acme/remudero/pull/1" }), /pull\/1 proposes the proof amendment/);
+  assert.match(planAmendmentReceipt(A, { outcome: "waiting", proofReplaced: true }), /W1-T90001 waits for the next landing pull request of task files/);
+  assert.match(planAmendmentReceipt(A, { outcome: "drafted", prUrl: "https://github.com/acme/remudero/pull/1", proofReplaced: true }), /pull\/1 proposes the proof amendment/);
   assert.throws(() => planAmendmentReceipt(A, { outcome: "text_drift" }), /amendment not opened: text_drift/);
   assert.throws(() => planAmendmentReceipt(A, undefined), /amendment not opened: unavailable/);
 });

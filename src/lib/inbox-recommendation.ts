@@ -72,6 +72,20 @@ function refusalsPath(stateDir: string): string {
   return `${stateDir}/inbox-recommendation-refusals.json`;
 }
 
+/** W1-T15592: the distinct fingerprints each proposal was refused at, by proposal id; runtime state beside the memo. */
+function refusalHistoryPath(stateDir: string): string {
+  return `${stateDir}/inbox-recommendation-refusal-history.json`;
+}
+
+/** A proposal refused at this many distinct fingerprints is parked: no writer is asked about it again. */
+const REFUSAL_PARK_FINGERPRINTS = 3;
+
+/** The distinct refused fingerprints recorded for one proposal; an absent or malformed entry reads as none. */
+function refusedFingerprints(history: Record<string, unknown>, id: string): string[] {
+  const entry = history[id];
+  return Array.isArray(entry) ? entry.filter((f): f is string => typeof f === "string") : [];
+}
+
 /** W1-T10229: writer spawns that failed, by proposal id: the fingerprint, its strikes and when it may be asked again. */
 function failuresPath(stateDir: string): string {
   return `${stateDir}/inbox-recommendation-failures.json`;
@@ -221,8 +235,9 @@ export interface PinnedRecommendationEvidence extends RecommendationEvidence {
   commit: string;
   /** Every shard task's blob and the plan-monolith task ids, at the pinned commit. */
   qualification(): Promise<RecommendationQualification>;
-  /** Throws when the selected repository's main moved off the pinned commit. */
-  assertUnchanged(): Promise<void>;
+  /** Throws when the selected repository's main moved off the pinned commit. With `reading`, a main that only moved
+   *  forward is accepted while the named task's record is unchanged (no task: any forward move). */
+  assertUnchanged(reading?: { taskId: string | undefined }): Promise<void>;
 }
 
 export type GitRunner = (args: string[]) => Promise<string>;
@@ -265,15 +280,14 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
       if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error("recommendation source commit is unreadable");
       const at = evidenceAt(git, plan, commit);
       // Include monolith records with their actual immutable blob, so unchanged IDs cannot certify changed text.
-      let pendingRecords: Promise<{ shards: Map<string, { path: string; blob: string }>; monolith: string[] }> | undefined;
-      const records = () => pendingRecords ??= (async () => {
-        const shards = await at.shards();
-        const listing = await git(["ls-tree", commit, "--", plan.planMonolith]);
+      const recordsAt = async (ref: string) => {
+        const shards = await evidenceAt(git, plan, ref).shards();
+        const listing = await git(["ls-tree", ref, "--", plan.planMonolith]);
         const monolith: string[] = [];
         if (listing.trim() !== "") {
           const match = /^\d+ blob ([0-9a-f]{40})\t([^\n]+)\n?$/.exec(listing);
           if (!match || match[2] !== plan.planMonolith) throw new Error("recommendation source monolith identity is unreadable");
-          const parsed: unknown = parseYaml(await git(["show", commit + ":" + plan.planMonolith]));
+          const parsed: unknown = parseYaml(await git(["show", ref + ":" + plan.planMonolith]));
           if (!Array.isArray(parsed)) throw new Error("recommendation source monolith is malformed");
           const seen = new Set<string>();
           for (const row of parsed) {
@@ -284,7 +298,17 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
           }
         }
         return { shards, monolith };
-      })();
+      };
+      let pendingRecords: ReturnType<typeof recordsAt> | undefined;
+      const records = () => pendingRecords ??= recordsAt(commit);
+      // W1-T18725: main merges while the writer answers, so a forward move alone says nothing about the advice.
+      const stillReads = async (now: string, taskId: string | undefined) => {
+        if (!(await succeeds(git(["merge-base", "--is-ancestor", commit, now])))) return false;
+        if (taskId === undefined) return true;
+        const before = (await records()).shards.get(taskId);
+        const after = (await recordsAt(now)).shards.get(taskId);
+        return before?.path === after?.path && before?.blob === after?.blob;
+      };
       return {
         ...at, repository: selected.repository, commit,
         shards: async () => new Map((await records()).shards),
@@ -303,10 +327,11 @@ export function gitRecommendationEvidence(git: GitRunner, plan: { planDir: strin
           for (const [id, shard] of shards) tasks[id] = shard.blob;
           return { repository: selected.repository, commit, tasks, monolith };
         },
-        assertUnchanged: async () => {
+        assertUnchanged: async (reading) => {
           await assertRepository();
           const now = (await git(["rev-parse", "--verify", "origin/main^{commit}"])).trim();
-          if (now !== commit) throw new Error(`recommendation source moved from ${commit} to ${now} during the pass`);
+          if (now === commit || (reading && (await stillReads(now, reading.taskId)))) return;
+          throw new Error(`recommendation source moved from ${commit} to ${now} during the pass`);
         },
       };
     },
@@ -552,6 +577,8 @@ export interface RecommendationTick {
   seeded: number;
   written: number;
   refused: number;
+  /** W1-T15592: items parked this tick by their third distinct refused fingerprint. */
+  parked: number;
   dropped: number;
   /** W1-T10229: items whose writer threw; each is deferred, and the tick went on to the next item. */
   failed: number;
@@ -588,10 +615,18 @@ function clearFailure(deps: RecommendationBackfill, id: string): void {
   writeAtomic(failuresPath(deps.stateDir), JSON.stringify(failures, null, 2) + "\n");
 }
 
+/** Forget an item's refused fingerprints once it is answered: a written recommendation is never parked. */
+function clearRefusalHistory(deps: RecommendationBackfill, id: string): void {
+  const history = readJsonObject<unknown>(refusalHistoryPath(deps.stateDir));
+  if (history[id] === undefined) return;
+  delete history[id];
+  writeAtomic(refusalHistoryPath(deps.stateDir), JSON.stringify(history, null, 2) + "\n");
+}
+
 /** One tick: drop recommendations whose task record changed on main, import the seed once, then write at most `max`
  *  items with no current recommendation, oldest registry order first. */
 export async function backfillRecommendations(deps: RecommendationBackfill, max: number): Promise<RecommendationTick> {
-  const tick: RecommendationTick = { seeded: 0, written: 0, refused: 0, dropped: 0, failed: 0, failures: [] };
+  const tick: RecommendationTick = { seeded: 0, written: 0, refused: 0, parked: 0, dropped: 0, failed: 0, failures: [] };
   const snapshot = readClassificationSnapshot(deps.stateDir);
   const lanes = deps.readLanes ? deps.readLanes() : snapshotLanes(snapshot);
   // One verified commit of the selected repository is read for the whole pass; a pass that cannot pin it stores nothing.
@@ -609,7 +644,7 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
   const shards = await sourceRead(() => evidence.shards());
   const captured = pinned ? await sourceRead(() => pinned.qualification()) : undefined;
   if (pinned && captured) {
-    await sourceRead(() => pinned.assertUnchanged());
+    await sourceRead(() => pinned.assertUnchanged({ taskId: undefined }));
     writeAtomic(recommendationSourcePath(deps.stateDir), JSON.stringify(captured, null, 2) + "\n");
   }
   const items = new Map<string, CurrentItem>();
@@ -638,6 +673,7 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
   if (!ask) return tick;
   const refusals = readJsonObject<string>(refusalsPath(deps.stateDir));
   const failures = readJsonObject<RecommendationFailureRecord>(failuresPath(deps.stateDir));
+  const refusalHistory = readJsonObject<unknown>(refusalHistoryPath(deps.stateDir));
   const now = (deps.clock ?? systemClock).now();
   // A failed fingerprint waits out its backoff, or stays parked, until its fingerprint changes.
   const deferred = (item: CurrentItem): boolean => {
@@ -645,7 +681,8 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
     return f?.fingerprint === item.fingerprint && (f.strikes >= FAILURE_PARK_STRIKES || f.retryAtMs > now);
   };
   const pending = [...items.values()]
-    .filter((item) => (store[item.proposal.id]?.sourceFingerprint !== item.fingerprint || (pinned && store[item.proposal.id]?.repository !== pinned.repository)) && refusals[item.proposal.id] !== item.fingerprint && !deferred(item));
+    .filter((item) => (store[item.proposal.id]?.sourceFingerprint !== item.fingerprint || (pinned && store[item.proposal.id]?.repository !== pinned.repository)) && refusals[item.proposal.id] !== item.fingerprint && !deferred(item)
+      && refusedFingerprints(refusalHistory, item.proposal.id).length < REFUSAL_PARK_FINGERPRINTS);
   const plainStore = readPlainStore(plainStorePath(deps.stateDir));
   let answered = 0;
   for (const item of pending) {
@@ -684,12 +721,22 @@ export async function backfillRecommendations(deps: RecommendationBackfill, max:
       const fresh = readJsonObject<string>(refusalsPath(deps.stateDir));
       fresh[item.proposal.id] = item.fingerprint;
       writeAtomic(refusalsPath(deps.stateDir), JSON.stringify(fresh, null, 2) + "\n");
-      tick.refused += 1;
+      // Only a fingerprint not yet recorded advances the count; the third distinct one parks the item.
+      const history = readJsonObject<unknown>(refusalHistoryPath(deps.stateDir));
+      const seen = refusedFingerprints(history, item.proposal.id);
+      if (!seen.includes(item.fingerprint)) {
+        seen.push(item.fingerprint);
+        history[item.proposal.id] = seen;
+        writeAtomic(refusalHistoryPath(deps.stateDir), JSON.stringify(history, null, 2) + "\n");
+      }
+      if (seen.length >= REFUSAL_PARK_FINGERPRINTS) tick.parked += 1;
+      else tick.refused += 1;
       continue;
     }
+    clearRefusalHistory(deps, item.proposal.id);
     const a = accepted as unknown as InboxRecommendation;
-    // A source that moved or changed during the answer is refused rather than stored as current.
-    if (pinned) await sourceRead(() => pinned.assertUnchanged());
+    // A record that changed, or a main that was rewritten, during the answer is refused rather than stored as current.
+    if (pinned) await sourceRead(() => pinned.assertUnchanged({ taskId: recommendationTaskId(item.proposal.id) }));
     latest[item.proposal.id] = {
       action: a.action, ...(typeof a.text === "string" && a.text.trim() !== "" ? { text: a.text } : {}), why: a.why, evidence: a.evidence, obsolete: a.obsolete,
       ...(typeof a.group === "string" && a.group.trim() !== "" ? { group: a.group } : {}),
@@ -717,6 +764,7 @@ export function startRecommendationBackfill(
         if (t.seeded > 0) log("inbox.recommendation_seeded", { count: t.seeded });
         if (t.written > 0) log("inbox.recommendation_written", { count: t.written });
         if (t.refused > 0) log("inbox.recommendation_refused", { count: t.refused });
+        if (t.parked > 0) log("inbox.recommendation_parked", { count: t.parked });
         if (t.dropped > 0) log("inbox.recommendation_dropped", { count: t.dropped });
         for (const f of t.failures) {
           log("inbox.recommendation_failed", { proposal_id: f.proposalId, error: f.error, strikes: f.strikes, parked: f.parked, unattempted: f.unattempted });

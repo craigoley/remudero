@@ -65,11 +65,14 @@ const LABELS = [
 /** The pre-dispatch options the ops gate's core lint passes to lintTask. */
 const PRE_DISPATCH = { proofResolvability: "warn" } as const;
 
-/** Today's (origin/main) sizing message for this record at an open status, pinned verbatim. */
+/** The sizing message for this record at an open status, pinned verbatim (suite-rename wording: W1-T17546). */
 const OPEN_SIZING_MESSAGE =
   "spans 2 distinct subsystems/concerns (relint, relint-loop) at risk:medium — Rule 19: raise to risk:high or " +
   "decompose into one task per concern — or, ONLY IF `test/relint-loop.test.ts` is THIS task's own falsifier " +
   "(the suite written to prove THESE acceptance criteria, not a suite that already exists for another concern), " +
+  "rename that suite to `test/a-triage-relint-keeps-cross-catalog-dependencies-when-it-loads-the-plan.test.ts` so its " +
+  "stem is this shard's filename slug (the rename an ops-catalog record can take: the ops gate counts a renamed shard " +
+  "as a deletion), or, for a public-plan record, " +
   "rename this shard so its filename slug is `relint-loop` and the two match: the span here exists solely because " +
   "those two names differ, and W1-T2525's own-falsifier discount then applies. If the suite is not this task's own " +
   "falsifier, the span is REAL and renaming to silence it is gaming Rule 19, not satisfying it — decompose instead";

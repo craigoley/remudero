@@ -53,3 +53,28 @@ test("W1-T16361 criterion 2: invariant:partial-is-named — a source still unrea
   // The default reader takes the same path.
   assert.equal((await readFieldTrialsLedger(dir, NOW, new Set())).state, "observed");
 });
+
+/** Each read finds one listed archive unreadable, and `merge` runs after it, as compaction does during a long read. */
+async function readWhileMerging(t: TestContext, merges: number, minutesPerRead: number) {
+  const dir = stateDir(t);
+  const archive = (n: number) => join(dir, ARCHIVE.replace("09-39", `09-4${n}`));
+  let calls = 0;
+  const read = await readFieldTrialsLedger(dir, NOW, new Set(), () => calls * minutesPerRead * 60_000, (attempt) => {
+    calls = attempt;
+    rmSync(attempt === 1 ? join(dir, ARCHIVE) : archive(attempt - 1), { force: true });
+    if (attempt < merges) writeFileSync(archive(attempt), "not a gzip stream");
+  });
+  return { calls, read };
+}
+
+test("W1-T18979 criterion 1: a read starts over as long as a listed archive was merged away", async (t) => {
+  const { calls, read } = await readWhileMerging(t, 3, 1);
+  assert.equal(calls, 4, "three merges and one clean read");
+  assert.deepEqual([read.state, read.unreadSources, read.newestTs], ["observed", 0, "2026-12-08T02:00:00.000Z"]);
+});
+
+test("W1-T18979 criterion 2: a read that started an hour ago stops and stays partial", async (t) => {
+  const { calls, read } = await readWhileMerging(t, 9, 25);
+  assert.equal(calls, 3, "50 minutes in it starts over and after 75 it stops");
+  assert.deepEqual([read.state, read.reason, read.unreadSources], ["observed-partial", "ledger-source-unreadable", 1]);
+});

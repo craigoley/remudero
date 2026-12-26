@@ -32,8 +32,8 @@ function mounts(): Mounts {
         frontier: ["opus"],
       },
       codex: {
-        economy: { low: ["gpt-5.3-codex-spark"], medium: ["gpt-5.6-luna"], high: ["gpt-5.3-codex-spark"] },
-        balanced: { low: ["gpt-5.4"], medium: ["gpt-5.6-terra"], high: ["gpt-5.5"] },
+        economy: { low: ["gpt-5.3-codex-spark"], medium: ["gpt-6-luna"], high: ["gpt-5.3-codex-spark"] },
+        balanced: { low: ["gpt-5.4"], medium: ["gpt-6.2-sol"], high: ["gpt-5.5"] },
         frontier: { low: ["gpt-5.5"], medium: ["gpt-5.6-sol"], high: ["gpt-5.6-sol"] },
       },
     },
@@ -442,10 +442,10 @@ function wiringInput(over: Partial<Parameters<typeof resolveMountExplorationDisp
     config: { workerProviders: { enabled: ["claude", "codex"] }, root: "/state-root" } as unknown as Config,
     // THE SAMPLER IS KEYED ON runId, and this path does NOT accept an explicit sampleUnit — that is
     // the whole reason the arm was unreachable. This id is a real `${taskId}-${Date.now()}` value
-    // found by search: it hashes to sampleUnit 0.0452, inside the 0.05 fraction, for this cell's arm
-    // pair. It is a FIXED string, so the test is deterministic; change the fixture's arms and it
-    // reverts to a refusal, which the assertions below will say out loud rather than pass quietly.
-    runId: "W1-T3095-1789117400019",
+    // found by search: it hashes to sampleUnit 0.0465, inside the 0.05 fraction, for this cell. It is
+    // a FIXED string, so the test is deterministic; change the fixture's cell and it reverts to a
+    // refusal, which the assertions below will say out loud rather than pass quietly.
+    runId: "W1-T3095-1789117400066",
     taskId: "W1-T3095",
     enabledProviders: ["claude", "codex"] as WorkerProviderId[],
     ...over,
@@ -488,7 +488,7 @@ test("W1-T3095: the EXPLORE arm redirects the spawn AND ledgers that it did — 
   //    the next sweep: the comparison would credit the on-policy arm with the explored arm's result.
   const row = logged.find((l) => l.step === "mount.exploration");
   assert.ok(row, `no mount.exploration row was logged; saw ${JSON.stringify(logged.map((l) => l.step))}`);
-  assert.equal(row.fields.run_id, "W1-T3095-1789117400019");
+  assert.equal(row.fields.run_id, "W1-T3095-1789117400066");
   assert.equal(row.fields.explored_arm, "codex::gpt-5.5::high", "the row must name the arm that actually ran");
   assert.equal(logged.filter((l) => l.step === "mount.exploration.error").length, 0, "a clean explore must log no error");
 });

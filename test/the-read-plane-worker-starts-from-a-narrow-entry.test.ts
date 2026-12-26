@@ -3,8 +3,8 @@
 // The daemon's read-plane worker was handed src/run-task.ts's own URL, so its isolate loaded the whole CLI
 // (758 modules, 97.9 MiB heapUsed under tsx, offline) to run createTickReadProducer. The producer and the
 // declarations only it uses now live in src/lib/tick-read-worker.ts, which is also the worker's entry.
-// These tests walk that entry's static import graph, start real workers from it (from the .ts source under
-// tsx, and from a worker bundle under plain node) and compare their tick read with the inline producer's.
+// These tests start real workers from that entry (from the .ts source under tsx, and from a worker bundle under plain
+// node) and compare their tick read with the inline producer's. a-narrow-entry-never-loads-the-cli.test.ts walks its imports.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -25,56 +25,11 @@ import { gitRepo } from "./helpers/git-repo.js";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY = "src/lib/tick-read-worker.ts";
 
-/** Every module the file at `path` loads at runtime: static `import`/`export … from` and bare imports, never `import type`. */
-function staticImports(path: string): string[] {
-  const text = readFileSync(path, "utf8");
-  const out: string[] = [];
-  for (const match of text.matchAll(/(?:^|\n)[ \t]*(import|export)\s+(type\s+)?(?:[^"'`;]*?\s+from\s+)?["']([^"']+)["']/g)) {
-    if (match[2]) continue;
-    out.push(match[3]!);
-  }
-  return out;
-}
-
-/** The repo-relative src files reachable from `entry` through runtime imports. */
-function importGraph(entry: string): Set<string> {
-  const seen = new Set<string>();
-  const queue = [resolve(REPO_ROOT, entry)];
-  while (queue.length > 0) {
-    const file = queue.pop()!;
-    const rel = relative(REPO_ROOT, file);
-    if (seen.has(rel)) continue;
-    seen.add(rel);
-    for (const spec of staticImports(file)) {
-      if (!spec.startsWith(".")) continue;
-      const target = resolve(dirname(file), spec);
-      const candidates = [target, target.replace(/\.js$/, ".ts"), target.replace(/\.mjs$/, ".mts")];
-      const found = candidates.find((c) => existsSync(c) && !c.endsWith("/"));
-      assert.ok(found, `${rel} imports ${spec}, which resolves to no file`);
-      queue.push(found);
-    }
-  }
-  return seen;
-}
-
-test("W1-T9722: the read-plane worker entry never imports run-task", () => {
-  const entry = relative(REPO_ROOT, fileURLToPath(tickReadWorkerUrl()));
-  assert.equal(entry, ENTRY, "the read-plane worker entry is this module's own URL");
-  const graph = importGraph(entry);
-  assert.ok(graph.has("src/lib/read-plane.worker.ts"), "positive control: the walk reaches the worker glue");
-  assert.ok(graph.has("src/lib/status.ts"), "positive control: the walk reaches the producer's deep imports");
-  assert.equal(graph.has("src/run-task.ts"), false, "the narrow entry never loads the CLI");
-  const runTask = importGraph("src/run-task.ts");
-  assert.ok(runTask.size > graph.size, `the narrow entry loads fewer modules (${graph.size}) than run-task.ts (${runTask.size})`);
-  // The daemon's own wiring starting its worker from this entry is test/the-tick-reads-run-off-the-event-loop.test.ts's
-  // W1-T4075 daemon test: the worker's first ledger row names the entry it was started from.
-});
-
 const T0 = "2026-10-01T00:00:00Z";
 const pull = (number: number, merged = false) => ({
   number, html_url: `https://github.com/o/r/pull/${number}`, state: merged ? "closed" : "open",
   merged_at: merged ? T0 : null, closed_at: merged ? T0 : null, title: `fix(read): implement ${number}`,
-  body: merged ? "" : "Remudero-Task: A", head: { ref: `run-A-${number}`, sha: `sha${number}` },
+  body: merged ? "" : "Remudero-Task: A", head: { ref: `run-A-${number}`, sha: `sha${number}`, repo: { full_name: "o/r" } },
   base: { ref: "main" }, created_at: T0, updated_at: T0, draft: false, labels: [],
 });
 /** Scripted `gh api` answers, first match wins; every other read answers `[]`. */

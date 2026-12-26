@@ -25,6 +25,10 @@ test("the SHIPPED .remudero/managed-repos.json keeps remudero's own public issue
     { owner: "craigoley", repo: "remudero-console" },
     { owner: "craigoley", repo: "wreckterra" },
     { owner: "craigoley", repo: "oley-arcade" },
+    { owner: "craigoley", repo: "askthebot" },
+    { owner: "craigoley", repo: "v0-word-archipelago" },
+    { owner: "craigoley", repo: "wild-trails" },
+    { owner: "craigoley", repo: "neon-drift" },
   ]);
   assert.ok(!loadManagedRepos(REPO_ROOT).some((r) => r.repo === "remudero"), "remudero's own tracker is not polled");
 });

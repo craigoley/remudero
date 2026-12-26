@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
 import { join } from "node:path";
 import {
-  buildHeldForHostMemorySince, cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, readCpuWeightShare,
+  buildHeldForHostMemorySince, cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, readCpuWeightShare, rereadSharedHostMemory,
   reReviewYieldsToBuild, sharedHostMemory, type SharedHostMemory, type SharedHostMemoryPass,
 } from "./lane-governor.js";
 import {
@@ -93,6 +93,9 @@ export interface ReviewCapacityObservation {
   /** W1-T2989 — active workers known to wait on the model provider (reviews in their provider phase). They use no local CPU,
    *  so the host worker budget does not count them. Absent or 0: every worker counts. */
   providerPhaseWorkers?: number;
+  /** W1-T17816 — active workers that are review children in their CPU phases (setup, proofs, or unread). The width this
+   *  controller returns already holds a slot for each, so no sum with the width counts them again. Absent or 0: none. */
+  cpuPhaseReviewWorkers?: number;
   memAvailableMib?: number;
   cpuPsiSomeAvg10Pct?: number;
   /** W1-T2985 — PSI `full`: the starvation signal the CPU shed decides on. */
@@ -185,6 +188,10 @@ export interface ReviewCapacityEvidence {
   activeWorkers: number;
   /** W1-T2989 — the workers the host worker budget judged: active workers less those waiting on the provider. */
   localCpuWorkers: number;
+  /** W1-T17816 — localCpuWorkers less the reviews the width already holds: what the budget and lane bound added to it. */
+  workersBesideWidth: number;
+  /** The worker count this decision was held to ({@link reviewWorkerBudget}). */
+  workerBudget: number;
   healthySamples: number;
   memAvailableMib?: number;
   cpuPsiSomeAvg10Pct?: number;
@@ -289,6 +296,15 @@ function localCpuWorkers(observation: Pick<ReviewCapacityObservation, "activeWor
   return waiting === 0 ? observation.activeWorkers : Math.max(0, observation.activeWorkers - waiting);
 }
 
+/** W1-T17816 — the local CPU workers the width does not already hold: the count that is added to a width. */
+function workersBesideWidth(
+  observation: Pick<ReviewCapacityObservation, "activeWorkers" | "providerPhaseWorkers" | "cpuPhaseReviewWorkers">,
+): number {
+  const held = finite(observation.cpuPhaseReviewWorkers) ? Math.max(0, Math.trunc(observation.cpuPhaseReviewWorkers)) : 0;
+  const local = localCpuWorkers(observation);
+  return held === 0 ? local : Math.max(0, local - held);
+}
+
 /** W1-T3031 — the names of whichever host readings are non-finite, in the fixed order
  *  `hostTelemetryAvailable` conjoins them. PURE, and deliberately NOT derived from that boolean:
  *  the whole defect being fixed is that one bit stood for three conditions.
@@ -339,6 +355,17 @@ export function cpuPressureTier(
   return { tier: "calm", calm: true };
 }
 
+/** How many workers may run before the count alone costs a review its lane. The policy row is one worker per core, but most
+ *  workers wait on a model. The lane governor's learned CPU bound is what this host was measured to carry, so it lifts the
+ *  row; it never lowers it, because a bound below the row already sheds through the CPU verdict. No bound: the row. */
+export function reviewWorkerBudget(
+  policy: Pick<ReviewCapacityPolicy, "hostWorkerBudget">,
+  observation: Pick<ReviewCapacityObservation, "laneCpuBound">,
+): number {
+  const row = Math.trunc(policy.hostWorkerBudget);
+  return finite(observation.laneCpuBound) ? Math.max(row, Math.trunc(observation.laneCpuBound)) : row;
+}
+
 /** How many CPU readings the noise band looks back over. */
 const CPU_READING_HISTORY = 16;
 
@@ -375,8 +402,10 @@ export function selectAdaptiveReviewWidth(
   let lastHealthySampleAtMs = prior.lastHealthySampleAtMs;
   let reason: ReviewCapacityReason = "backlog-not-sustained";
   const localWorkers = localCpuWorkers(observation);
+  const besideWidth = workersBesideWidth(observation);
   const readingNow = finite(observation.cpuPsiFullAvg10Pct) ? observation.cpuPsiFullAvg10Pct : undefined;
-  const pressureSource = reviewPressureSource(observation, policy.hostWorkerBudget);
+  const workerBudget = reviewWorkerBudget(policy, observation);
+  const pressureSource = reviewPressureSource(observation, workerBudget);
   const settleMs = finite(observation.settlements.cpuPhaseMs) && observation.settlements.cpuPhaseMs > 0
     ? observation.settlements.cpuPhaseMs
     : policy.telemetryCadenceMs;
@@ -400,7 +429,7 @@ export function selectAdaptiveReviewWidth(
   // the SAME path as a PSI shed, so W1-T11150's record, effect check, suspension and proportional restore treat it like
   // any shed. Its corroboration and its effect check read PSI, so it too waits for a read share.
   const overLearnedCapacity = shareKnown && readingNow !== undefined && readingNow > policy.cpuPsiLowPct &&
-    finite(observation.laneCpuBound) && localWorkers + effectiveWidth > observation.laneCpuBound;
+    finite(observation.laneCpuBound) && besideWidth + effectiveWidth > observation.laneCpuBound;
   const cpuOverloaded = cpu.tier === "shed" || overLearnedCapacity;
   const cpuCalm = cpu.calm;
 
@@ -436,7 +465,7 @@ export function selectAdaptiveReviewWidth(
     observation.hostCpuCount > 0 && observation.hostLoad1 - observation.reviewCpuChildren > observation.hostCpuCount;
   const restoreBase = (): void => {
     if (!(psiCalm || notReviewsCpu) || effectiveWidth >= baseWidth) return;
-    const room = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(localWorkers));
+    const room = workerBudget - Math.max(0, Math.trunc(besideWidth));
     effectiveWidth = Math.max(effectiveWidth, Math.min(baseWidth, room));
   };
 
@@ -448,7 +477,7 @@ export function selectAdaptiveReviewWidth(
     suspended = undefined; // the source changed, the lane's own CPU share rose, or the pressure ended
   }
   const band = cpuNoiseBand(cpuReadings, (shed?.atMs ?? observation.nowMs) - settleMs);
-  const roomNow = Math.trunc(policy.hostWorkerBudget) - Math.max(0, Math.trunc(localWorkers));
+  const roomNow = workerBudget - Math.max(0, Math.trunc(besideWidth));
   if (shed && shed.effect === "pending" && shareKnown && readingNow !== undefined && observation.nowMs - shed.atMs >= settleMs) {
     if (shed.reading - readingNow > band) {
       shed.effect = "effective";
@@ -538,7 +567,7 @@ export function selectAdaptiveReviewWidth(
     healthySamples = 0;
     lastHealthySampleAtMs = undefined;
     reason = "review-latency-expanded";
-  } else if (localWorkers + effectiveWidth > policy.hostWorkerBudget) {
+  } else if (besideWidth + effectiveWidth > workerBudget) {
     directPressure("host-worker-budget");
   } else {
     // W1-T2987 — THE TWO TELEMETRY SOURCES ARE SEPARATE, BECAUSE THEIR ABSENCES MEAN DIFFERENT
@@ -596,7 +625,7 @@ export function selectAdaptiveReviewWidth(
       healthySamples = 0;
       lastHealthySampleAtMs = undefined;
       reason = "backlog-not-sustained";
-    } else if (localWorkers + Math.min(maxWidth, effectiveWidth + 1) > policy.hostWorkerBudget) {
+    } else if (besideWidth + Math.min(maxWidth, effectiveWidth + 1) > workerBudget) {
       restoreBase();
       healthySamples = 0;
       lastHealthySampleAtMs = undefined;
@@ -638,6 +667,13 @@ export function selectAdaptiveReviewWidth(
     }
   }
 
+  // W1-T17816 — the budget holds on every path: recovery without provider telemetry widened past it, and new builds could
+  // leave a width over it for a few samples. The floor stays, so a budget other workers fill still leaves reviews one slot.
+  // A caller that names no review count may be counting reviews in both terms, so its width keeps stepping down one lane.
+  if (flowReviewShare === undefined && finite(observation.cpuPhaseReviewWorkers)) {
+    effectiveWidth = Math.min(effectiveWidth, Math.max(minWidth, roomNow));
+  }
+
   if (shed && effectiveWidth >= baseWidth) shed = undefined; // fully handed back
   const shedEffect: ReviewShedEffect | undefined = suspended ? "ineffective" : shed?.effect;
   const shedReading = shed?.reading ?? suspended?.reading;
@@ -649,6 +685,8 @@ export function selectAdaptiveReviewWidth(
     maxWidth,
     activeWorkers: Math.max(0, Math.trunc(observation.activeWorkers)),
     localCpuWorkers: Math.max(0, Math.trunc(localWorkers)),
+    workersBesideWidth: Math.max(0, Math.trunc(besideWidth)),
+    workerBudget,
     healthySamples,
     ...(finite(observation.memAvailableMib) ? { memAvailableMib: observation.memAvailableMib } : {}),
     ...(finite(observation.cpuPsiSomeAvg10Pct) ? { cpuPsiSomeAvg10Pct: observation.cpuPsiSomeAvg10Pct } : {}),
@@ -853,7 +891,11 @@ function medianPerUnit(reviews: readonly CompletedReview[]): number | undefined 
 /** Fold the reviewer outcome window already present in the sweep's ledger read. Successes, failures
  *  and timeouts count the settlement window; latency compares the median of the last
  *  {@link REVIEW_LATENCY_RECENT_SAMPLES} completions with the median of the OTHER completions in a
- *  window {@link REVIEW_LATENCY_BASELINE_WINDOWS} times longer. */
+ *  window {@link REVIEW_LATENCY_BASELINE_WINDOWS} times longer.
+ *
+ *  The time a review only waited for a CPU place or a test slot (`proof_wait_ms`) is no part of its latency. That line has
+ *  its own admission, and starting fewer reviews makes no proof in it faster. MEASURED 2026-12-23: Console's width went
+ *  4 -> 2 -> 1 for ten minutes over such waits while five green pull requests stood in line. */
 export function summarizeReviewSettlements(
   lines: ReadonlyArray<Record<string, unknown>>,
   nowMs: number,
@@ -863,6 +905,7 @@ export function summarizeReviewSettlements(
   const baselineCutoff = nowMs - windowMs * REVIEW_LATENCY_BASELINE_WINDOWS;
   const attempts = new Map<string, number>();
   const unitsBySha = new Map<string, number>();
+  const proofWaitBySha = new Map<string, number>();
   const cpuPhases: number[] = [];
   /** W1-T11150 — attempts not yet settled, by head: `sweep.post_review.attempt` is the one start mark
    *  production writes for hosted and in-process reviews alike. A `reuse` review runs no setup or
@@ -886,6 +929,7 @@ export function summarizeReviewSettlements(
     } else if (line.step === "review.posted") {
       const units = reviewSizeUnits(line);
       if (units !== undefined && typeof line.head_sha === "string") unitsBySha.set(line.head_sha, units);
+      if (typeof line.head_sha === "string") proofWaitBySha.set(line.head_sha, typeof line.proof_wait_ms === "number" ? Math.max(0, line.proof_wait_ms) : 0);
       // W1-T11150: setup-plus-proofs, when the row carries both phases; otherwise the wall time from
       // this head's attempt row to this row, which production always writes.
       const started = typeof line.head_sha === "string" ? startedByHead.get(line.head_sha) : undefined;
@@ -901,7 +945,8 @@ export function summarizeReviewSettlements(
       const startedAt = attempts.get(key);
       if (startedAt !== undefined && tsMs >= startedAt) {
         const units = typeof line.head_sha === "string" ? unitsBySha.get(line.head_sha) : undefined;
-        completed.push({ latencyMs: tsMs - startedAt, tsMs, ...(units !== undefined ? { units } : {}) });
+        const proofWaitMs = typeof line.head_sha === "string" ? proofWaitBySha.get(line.head_sha) ?? 0 : 0;
+        completed.push({ latencyMs: Math.max(0, tsMs - startedAt - proofWaitMs), tsMs, ...(units !== undefined ? { units } : {}) });
       }
       attempts.delete(key);
     } else if (line.step === "sweep.post_review.failed") {
@@ -992,6 +1037,8 @@ export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   activeWorkers: number;
   /** W1-T2989 — active workers waiting on the model provider; the sweep passes reviewPhaseSplit's judge-phase count. */
   providerPhaseWorkers?: number;
+  /** W1-T17816 — review children in their CPU phases: active workers the returned width already holds a slot for. */
+  cpuPhaseReviewWorkers?: number;
   nowMs: number;
   ledgerLines: ReadonlyArray<Record<string, unknown>>;
   policy: ReviewCapacityPolicy;
@@ -1030,14 +1077,14 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
   // W1-T14903: ONE snapshot per pass (pinned, else live) is the shared reading. The lane's OWN reading is a current
   // /proc/meminfo read (origin/main's input), never the snapshot's cached measuredMib, which can be minutes old: the
   // legacy ceiling fed it read room the kernel no longer had. The fresh read only lowers widths (width-never-grows).
-  const shared = input.memoryPass === undefined ? sharedHostMemory(input.nowMs) : pinnedSharedHostMemory(input.memoryPass, input.nowMs);
+  let shared = input.memoryPass === undefined ? sharedHostMemory(input.nowMs) : pinnedSharedHostMemory(input.memoryPass, input.nowMs);
   const host = (input.readHostObservation ?? (() => readReviewHostObservation()))();
-  const memAvailableMib = sharedMemoryAvailableMib(host.memAvailableMib, shared);
   const observation: ReviewCapacityObservation = {
     nowMs: input.nowMs,
     queueDepth: input.queueDepth,
     activeWorkers: input.activeWorkers,
     ...(finite(input.providerPhaseWorkers) ? { providerPhaseWorkers: input.providerPhaseWorkers } : {}),
+    ...(finite(input.cpuPhaseReviewWorkers) ? { cpuPhaseReviewWorkers: input.cpuPhaseReviewWorkers } : {}),
     ...host,
     ...(weightShare !== undefined ? { cpuWeightShare: weightShare } : {}),
     ...((input.laneCpuBound ?? publishedLaneCpuBound()) !== undefined ? { laneCpuBound: input.laneCpuBound ?? publishedLaneCpuBound() } : {}),
@@ -1047,29 +1094,45 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
     provider: reviewProviderObservation(providerStatus, input.nowMs),
     settlements,
   };
+  const share = input.flowReviewShare;
+  const flowPrior = flowStates.get(input.root);
+  const flowState = share === undefined ? undefined : flowPrior?.share === share ? flowPrior.state : initialReviewCapacityState(share);
   // W1-T14903: compare the shared controller with an independently advanced legacy ceiling. The latter tracks the
   // old controller's hysteresis across passes, so a shared shed cannot let a later recovery exceed that ceiling. The
   // ceiling reads the lane's OWN MemAvailable (origin/main's input): fed the projection, its one-lane reserve cut fired
   // before, and so masked, the proportional latency cut origin/main makes. Only the shared controller reads the snapshot.
-  const sharedObservation: ReviewCapacityObservation = {
-    ...observation, ...(memAvailableMib === undefined ? {} : { memAvailableMib }),
-  };
   const legacyOwn = selectAdaptiveReviewWidth(legacyPrior, input.policy, observation, input);
-  const legacyShared = selectAdaptiveReviewWidth(prior, input.policy, sharedObservation, input);
+  const own = flowState === undefined ? legacyOwn : selectAdaptiveReviewWidth(flowState, input.policy, observation, input, share);
+  const decideOn = (snapshot: SharedHostMemory | undefined) => {
+    const memAvailableMib = sharedMemoryAvailableMib(host.memAvailableMib, snapshot);
+    const sharedObservation: ReviewCapacityObservation = {
+      ...observation, ...(memAvailableMib === undefined ? {} : { memAvailableMib }),
+    };
+    const legacyShared = selectAdaptiveReviewWidth(prior, input.policy, sharedObservation, input);
+    const sharedCut = flowState === undefined ? legacyShared
+      : memAvailableMib === host.memAvailableMib ? own
+        : selectAdaptiveReviewWidth(flowState, input.policy, sharedObservation, input, share);
+    return { memAvailableMib, legacyShared, sharedCut, lowers: sharedCut.decision.effectiveWidth < own.decision.effectiveWidth };
+  };
+  let decided = decideOn(shared);
+  // W1-T17817: a snapshot can be minutes old, and one that was not read for this decision is read again before it costs a review.
+  if (decided.lowers && shared !== undefined && shared.atMs < input.nowMs) {
+    const replaced = shared;
+    const reread = rereadSharedHostMemory(input.nowMs, input.memoryPass);
+    if (reread !== undefined) {
+      if (input.memoryPass === undefined) {
+        input.log(HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload(replaced, {
+          ownMib: host.memAvailableMib ?? null, readMib: decided.memAvailableMib ?? null, width: null, yielded: "none" }));
+      }
+      shared = reread;
+      decided = decideOn(shared);
+    }
+  }
+  const { memAvailableMib, legacyShared, sharedCut } = decided;
   const legacy = legacyShared.decision.effectiveWidth < legacyOwn.decision.effectiveWidth ? legacyShared : legacyOwn;
   runtimeStates.set(input.root, legacy.state);
   legacyCeilingStates.set(input.root, legacyOwn.state);
-  let own = legacyOwn;
-  let sharedCut = legacyShared;
-  const share = input.flowReviewShare;
-  if (share !== undefined) {
-    const flowPrior = flowStates.get(input.root);
-    const state = flowPrior?.share === share ? flowPrior.state : initialReviewCapacityState(share);
-    own = selectAdaptiveReviewWidth(state, input.policy, observation, input, share);
-    sharedCut = memAvailableMib === host.memAvailableMib ? own
-      : selectAdaptiveReviewWidth(state, input.policy, sharedObservation, input, share);
-  }
-  const result = sharedCut.decision.effectiveWidth < own.decision.effectiveWidth ? sharedCut : own;
+  const result = decided.lowers ? sharedCut : own;
   if (share === undefined) flowStates.delete(input.root);
   else flowStates.set(input.root, { share, state: result.state });
   input.onDecision?.(result.decision.reason);
@@ -1103,6 +1166,7 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
       max_width: result.decision.evidence.maxWidth,
       active_workers: result.decision.evidence.activeWorkers,
       local_cpu_workers: result.decision.evidence.localCpuWorkers,
+      workers_beside_width: result.decision.evidence.workersBesideWidth,
       healthy_samples: result.decision.evidence.healthySamples,
       mem_available_mib: result.decision.evidence.memAvailableMib ?? null,
       cpu_psi_some_avg10_pct: result.decision.evidence.cpuPsiSomeAvg10Pct ?? null,
@@ -1117,6 +1181,7 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
       // W1-T11129 — the CPU verdict's two learned inputs, so a shed or hold is auditable from its own row.
       cpu_weight_share: observation.cpuWeightShare ?? null,
       lane_cpu_bound: observation.laneCpuBound ?? null,
+      worker_budget: result.decision.evidence.workerBudget,
       // Which host readings were non-finite. Empty whenever telemetry was complete.
       telemetry_absent: result.decision.evidence.absentHostReadings,
       provider_fresh: result.decision.evidence.providerFresh,
@@ -1240,21 +1305,27 @@ export interface ReviewMemoryHighCharge {
   measuredMib?: number;
   /** The candidate's learned peak, MiB. */
   candidateMib: number;
+  /** W1-T18794: this daemon runs nothing, no review and no other worker, whose end could free room. */
+  nothingRunning?: boolean;
 }
 
-export type ReviewMemoryHighVerdict = { admit: true; why: "fits" | "unbounded" | "unread" } | { admit: false; reason: string };
+export type ReviewMemoryHighVerdict = { admit: true; why: "fits" | "unbounded" | "unread" | "nothing-to-wait-for" } | { admit: false; reason: string };
 
 /**
  * W1-T15116 — admit the next review only while the daemon cgroup's working set, plus this pass's admitted reviews'
  * charge, plus the candidate, stays at or under memory.high. No count, width or time bound: room admits every
  * candidate (INVARIANT room-still-admits). `unbounded` and `unread` admit as before this task, and say which they were;
  * the memory-pressure and memory-reserve sheds of the width above are untouched. Pure.
+ * W1-T18794: a review that does not fit waits for running work to end. With none running nothing would ever free the room,
+ * so it is admitted, as the host's memory admission does for the same reason ("nothing-to-wait-for"). That admission still
+ * holds each process the review starts under observed pressure, and the container's memory.max still bounds the review.
  */
 export function reviewMemoryHighVerdict(reading: DaemonCgroupMemoryReading, charge: ReviewMemoryHighCharge): ReviewMemoryHighVerdict {
   if (reading.kind === "unbounded") return { admit: true, why: "unbounded" };
   if (reading.kind === "unread") return { admit: true, why: "unread" };
   const projected = reading.workingSetMib + charge.admittedChargeMib + charge.candidateMib;
   if (projected <= reading.highMib) return { admit: true, why: "fits" };
+  if (charge.nothingRunning === true && charge.admitted === 0) return { admit: true, why: "nothing-to-wait-for" };
   const mib = (n: number): string => `${Math.round(n)} MiB`;
   return {
     admit: false,

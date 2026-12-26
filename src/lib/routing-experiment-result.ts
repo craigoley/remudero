@@ -4,8 +4,9 @@ import { systemClock } from "./clock.js";
 import { twoProportionSampleSize } from "./eval-card.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { readLedgerUnionRecordsSync } from "./ledger-union.js";
-import { evaluateSolModelExperiment, experimentArmForTask, experimentTaskIdentity, firstSolModelTerminalResult, registerSolModelExperiment,
+import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
+import { readLedgerUnionRecords } from "./ledger-union.js";
+import { evaluateSolModelExperiment, experimentArmForTask, experimentTaskIdentity, firstSolModelTerminalResult, readSolModelExperiment, registerSolModelExperiment,
   requiredSolModelTasksPerArm, ROUTING_EXPERIMENTS, routingDayValid, type RoutingExperiment, type SolModelExperiment,
   type SolModelExperimentResult } from "./routing-experiments.js";
 
@@ -223,11 +224,20 @@ export async function recordRoutingExperimentResults(opts: {
 }): Promise<Array<RoutingExperimentResult | SolModelExperimentResult>> {
   const today = opts.today ?? systemClock.iso().slice(0, 10);
   if (!routingDayValid(today)) throw new Error(`invalid routing result day: ${today}`);
+  // The Sol trial is registered from the history, so until it is registered every pass reads the history.
+  const due = (sol: SolModelExperiment | undefined): string[] => [...(opts.experiments ?? ROUTING_EXPERIMENTS), ...(sol ? [sol] : [])]
+    .filter(experiment => today >= experiment.startedOn).map(experiment => experiment.id);
+  const registered = opts.experiments ? undefined : readSolModelExperiment(opts.stateDir);
+  if ((opts.experiments || registered) && dailyPassCovered(opts.stateDir, "routing.experiment.result", today, due(registered))) return [];
   const steps = ["worker.assignment", "worker.attempt", "worker.done", "verdict", "verdict.merged", "fix.done", "review.posted", "pr.opened", "routing.experiment.result"];
   // run.start: the Sol trial keeps a no_pr or failed build open while a retry has started since (as routing-ab does).
   if (!opts.experiments) steps.push("pr.terminal", "fix.dispatch", "fix.retrigger", "run.start", "codex_experiment.assignment", "codex_experiment.receipt", "codex_experiment.excluded");
-  const read = readLedgerUnionRecordsSync(opts.stateDir, { refuseIncomplete: true, step: steps });
-  if (!read.ok) throw new Error(`routing result ledger unreadable: ${read.unread.join(", ")}`);
+  // The day's model trial results are recorded right after this pass, so a refusal here costs them too. An archive that compaction
+  // merges away during the read is no refusal: the reader lists the files again. A file that cannot be read still is.
+  const unread: string[] = [];
+  const rows: Row[] = await readLedgerUnionRecords(opts.stateDir, { step: steps, onUnreadArchive: (path) => unread.push(path),
+    onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
+  if (unread.length > 0) throw new Error(`routing result ledger unreadable: ${unread.join(", ")}`);
   const recorded: Array<RoutingExperimentResult | SolModelExperimentResult> = [];
   const append = (result: RoutingExperimentResult | SolModelExperimentResult): void => {
     appendLedger(join(opts.stateDir, LEDGER_FILENAME), { run_id: `ROUTING-RESULT-${result.id}-${today}`,
@@ -236,20 +246,21 @@ export async function recordRoutingExperimentResults(opts: {
   };
   for (const experiment of opts.experiments ?? ROUTING_EXPERIMENTS) {
     if (today < experiment.startedOn) continue;
-    const prior = read.rows.filter(row => row.step === "routing.experiment.result" && row.experiment_id === experiment.id
+    const prior = rows.filter(row => row.step === "routing.experiment.result" && row.experiment_id === experiment.id
       && text(row.day) <= today).sort((a, b) => text(a.day).localeCompare(text(b.day)));
     if (prior.some(row => row.day === today)) continue;
     const terminal = prior.map(row => row.result as RoutingExperimentResult).find(result => result.status !== "running");
-    const result = terminal ? { ...terminal, day: today } : evaluateRoutingExperimentResult(read.rows, experiment, today);
+    const result = terminal ? { ...terminal, day: today } : evaluateRoutingExperimentResult(rows, experiment, today);
     append(result);
   }
   if (!opts.experiments) {
-    const solExperiment = registerSolModelExperiment(opts.stateDir, read.rows, today);
-    if (solExperiment && today >= solExperiment.startedOn && !read.rows.some(row =>
+    const solExperiment = registerSolModelExperiment(opts.stateDir, rows, today);
+    if (solExperiment && today >= solExperiment.startedOn && !rows.some(row =>
       row.step === "routing.experiment.result" && row.experiment_id === solExperiment.id && row.day === today)) {
-      const terminal = firstSolModelTerminalResult(read.rows, today);
-      append(terminal ? { ...terminal, day: today } : evaluateSolModelExperiment(read.rows, solExperiment, today));
+      const terminal = firstSolModelTerminalResult(rows, today);
+      append(terminal ? { ...terminal, day: today } : evaluateSolModelExperiment(rows, solExperiment, today));
     }
   }
+  noteDailyPass(opts.stateDir, "routing.experiment.result", today, due(opts.experiments ? undefined : readSolModelExperiment(opts.stateDir)));
   return recorded;
 }

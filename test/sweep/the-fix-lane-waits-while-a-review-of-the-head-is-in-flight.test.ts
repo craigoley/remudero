@@ -1694,7 +1694,7 @@ test("W1-T15455 criterion 2: the child-admission check holds only on a fresh rea
   assert.match(fixChildPrecedenceHold(15005, now + 2 * cadence - 1, cadence) ?? "", /#15006/, "one just under two cadences holds");
   recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - cadence / 2 }]);
   assert.equal(fixChildPrecedenceHold(15005, now, cadence), undefined, "a head inside one cadence holds nothing");
-  recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 10 * cadence }], "cpu-pressure-not-review");
+  recordPrecedenceReading(now, [{ prNumber: 15006, sinceMs: now - 10 * cadence }], "provider-headroom");
   assert.equal(fixChildPrecedenceHold(15005, now, cadence), undefined, "another width reason holds nothing");
 });
 
@@ -1923,6 +1923,7 @@ test("W1-T15455 criterion 2: the child-admission check decides on the pass's own
   // Review of b7b4bee10: the pass read the ledger before its width decision wrote this pass's review.capacity row, so a
   // memory-pressure cut was published as host-worker-budget (and the reverse). Review of 41eeb67a9: the claim gate must
   // stay as it was, deciding on the ledger's row at the fixed 60 s cadence; only the new check reads the pass's decision.
+  // W1-T17747: a memory cut yields too now, so provider-headroom stands here for a width decision that lets work start.
   const decides = (reason: string | Error): Partial<sweep.SweepDeps> => ({
     selectAdaptiveReviewWidth: ({ onWidthReason }) => {
       if (reason instanceof Error) throw reason;
@@ -1944,18 +1945,18 @@ test("W1-T15455 criterion 2: the child-admission check decides on the pass's own
     await f.pass(prs, over);
     return { dispatched: [...f.dispatched], child: fixChildPrecedenceHold(red.prNumber, T15455, cadenceMs) };
   };
-  const held = await run("memory-pressure", decides("host-worker-budget"));
+  const held = await run("provider-headroom", decides("host-worker-budget"));
   assert.match(held.child ?? "", /#15465/, "THE CLAIM: this pass's host-worker-budget decision holds the hosted child");
-  assert.deepEqual(held.dispatched, [15466], "the claim gate decides on the ledger's memory-pressure row, as before");
-  const freed = await run("host-worker-budget", decides("memory-pressure"));
-  assert.equal(freed.child, undefined, "THE CLAIM: this pass's memory-pressure decision holds no hosted child");
+  assert.deepEqual(held.dispatched, [15466], "the claim gate decides on the ledger's provider-headroom row, as before");
+  const freed = await run("host-worker-budget", decides("provider-headroom"));
+  assert.equal(freed.child, undefined, "THE CLAIM: this pass's provider-headroom decision holds no hosted child");
   assert.deepEqual(freed.dispatched, [], "the claim gate decides on the ledger's host-worker-budget row, as before");
-  const failed = await run("memory-pressure", decides(new Error("selector fixture failure")));
+  const failed = await run("provider-headroom", decides(new Error("selector fixture failure")));
   assert.equal(failed.child, undefined, "a failed width decision falls back to the base width and holds nothing");
   const ledger = await run("host-worker-budget", {});
   assert.match(ledger.child ?? "", /#15465/, "with no adaptive selector the ledger's row decides");
   // The reviewer's case: at --poll-ms 120000 a head waiting 100 s holds neither the claim nor the child.
-  const slow = await run("memory-pressure", decides("host-worker-budget"), 100_000, 120_000);
+  const slow = await run("provider-headroom", decides("host-worker-budget"), 100_000, 120_000);
   assert.deepEqual(slow.dispatched, [15466], "the claim reaches the capacity controller, as before");
   assert.equal(slow.child, undefined, "100 s is inside the configured 120 s cadence");
 
@@ -1967,10 +1968,10 @@ test("W1-T15455 criterion 2: the child-admission check decides on the pass's own
     await sweep.drainDetachedSweepActions();
     return fixChildPrecedenceHold(red.prNumber, T15455, DEFAULT_POLL_INTERVAL_MS);
   };
-  assert.match(await full("memory-pressure", "host-worker-budget") ?? "", /#15465/,
+  assert.match(await full("provider-headroom", "host-worker-budget") ?? "", /#15465/,
     "THE CLAIM: the full pass's own host-worker-budget decision holds the hosted child");
-  assert.equal(await full("host-worker-budget", "memory-pressure"), undefined,
-    "THE CLAIM: the full pass's own memory-pressure decision holds none");
+  assert.equal(await full("host-worker-budget", "provider-headroom"), undefined,
+    "THE CLAIM: the full pass's own provider-headroom decision holds none");
 });
 
 test("W1-T15455 criterion 2: the runtime width hands every decision's reason to its caller, logged or not", (t) => {

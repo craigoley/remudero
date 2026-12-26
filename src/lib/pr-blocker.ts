@@ -44,6 +44,10 @@ export function blockerOwnerModule(owner: string): string | undefined {
     ? PR_BLOCKER_OWNER_MODULES[owner as keyof typeof PR_BLOCKER_OWNER_MODULES] : undefined;
 }
 
+/** W1-T17721 — why a fix dispatch is held. `escalated`: the hold told a person, so no lane will move it (#10551).
+ *  `live-ci`: a CI run for the head is still going. `retry`: any other cause, with the next retry booked. */
+export type DispatchHeld = "escalated" | "live-ci" | "retry";
+
 export interface BlockerFacts {
   baseRedStandDown?: boolean;
   baseCaused?: boolean;
@@ -56,9 +60,10 @@ export interface BlockerFacts {
   ownRed?: boolean;
   /** A green, reviewed PR an operator merge hold stands over (W1-T1000002): it is waiting on a person, not on arming. */
   operatorHold?: boolean;
-  /** A fix dispatch the backstop holds at this head after escalating: no lane can move it, so it is
-   *  escalated — never the `conflict-rebase` or `fix-lane` owner that is not going to act (#10551). */
-  dispatchHeld?: boolean;
+  /** W1-T17135: the risk judge's refusal of this head stands, so it waits for a person's decision, not for its arm. */
+  riskRefusalStands?: boolean;
+  /** W1-T17721: why this pass held a fix dispatch at this head, when it did. */
+  dispatchHeld?: DispatchHeld;
   /** W1-T9633: the security merge policy refused this head's newest arm attempt. */
   securityArmRefusal?: SecurityArmRefusal;
 }
@@ -82,6 +87,20 @@ export function securityArmRefusalAtHead(
   const match = last?.step === "automerge.arm_failed" && typeof last.error === "string"
     ? SECURITY_REFUSAL.exec(last.error) : null;
   return match ? { state: match[1] as SecurityArmRefusal["state"], reason: match[2]! } : undefined;
+}
+
+/** W1-T17665 — #23069 (2026-12-21) sat green and reviewed for 30+ minutes while each sweep row said "arming
+ *  auto-merge": every direct merge was refused because the older open #23053 held a file it changes. The newest arm
+ *  attempt at this head names that hold: the holding PR and the files, or undefined when it was not an own-file hold. */
+export function ownFilesHoldAtHead(
+  lines: readonly Record<string, unknown>[], prNumber: number, headSha: string,
+): string | undefined {
+  const last = lines.findLast(row => ARM_ATTEMPT_STEPS.has(String(row.step)) &&
+    row.pr_number === prNumber && row.head_sha === headSha);
+  if (last?.outcome !== "direct-merge-preflight-refused" || typeof last.own_files_held_by !== "string") return undefined;
+  const files = Array.isArray(last.own_files_held_files)
+    ? last.own_files_held_files.filter((f): f is string => typeof f === "string") : [];
+  return `${last.own_files_held_by} holds ${files.length > 0 ? files.join(", ") : "files this PR changes"}`;
 }
 
 /** W1-T9731 — a head whose CodeQL check failed (W1-T5633), or whose newest arm the security policy refused on a
@@ -123,12 +142,16 @@ export function finalBlocker(ruleBlocker: PrBlocker, facts: BlockerFacts): PrBlo
   if (facts.reviewerEvidenceUnreadable) return "other";
   if (facts.planProofUnrunnable) return "plan-proof-unrunnable";
   if (facts.strikesExhausted) return "strikes-exhausted";
-  if (facts.dispatchHeld) return "escalated";
+  if (facts.dispatchHeld === "escalated") return "escalated";
+  if (facts.dispatchHeld === "live-ci") return "awaiting-ci";
+  // The lane that retries owns the wait, and that blocker's backstop still reports a hold that lasts too long.
+  if (facts.dispatchHeld === "retry") return ruleBlocker === "conflict" ? "conflict" : "own-red";
   if (facts.ownRed) return "own-red";
   if (facts.mergeable && facts.operatorHold) return "operator-hold";
-  if (facts.mergeable && !facts.autoMergeArmed && facts.securityArmRefusal) {
-    return facts.securityArmRefusal.state === "blocked" ? "security-alert-hold" : "security-unknown-hold";
-  }
+  const securityRefusal = facts.mergeable && !facts.autoMergeArmed ? facts.securityArmRefusal?.state : undefined;
+  if (securityRefusal === "blocked") return "security-alert-hold";
+  if (facts.mergeable && facts.riskRefusalStands) return "escalated";
+  if (securityRefusal === "unknown") return "security-unknown-hold";
   if (facts.mergeable) return facts.autoMergeArmed ? "armed-idle" : "awaiting-arm";
   return ruleBlocker;
 }
@@ -191,7 +214,7 @@ export function blockerFields(blocker: PrBlocker, prior: PriorBlocker | undefine
   const source = continues ? prior.sinceSource : prior?.since === undefined ? "first-seen" : undefined;
   return {
     blocker,
-    blocker_owner: blocker === "plan-proof-unrunnable" && !planRepairCapable ? "NONE" : PR_BLOCKER_OWNERS[blocker],
+    blocker_owner: blockerOwner(blocker, planRepairCapable),
     blocker_since: since,
     blocker_age_ms: Math.max(0, now - Date.parse(since)),
     ...(source ? { blocker_since_source: source } : {}),
@@ -279,6 +302,17 @@ const MS_PER_UTC_DAY = 86_400_000;
 export const SLO_CLIMBING_BLOCKERS: readonly PrBlocker[] = [
   "awaiting-ci", "strikes-exhausted", "escalated", "conflict", "plan-proof-unrunnable", "other",
 ];
+
+/** W1-T12840 — the blockers that deliberately have no `stageBackstops` bound in sweep.ts, each with what reports it instead.
+ *  A blocker outside both lists can hold a pull request for ever with nobody told. */
+export const BLOCKERS_REPORTED_ELSEWHERE: Partial<Record<PrBlocker, string>> = {
+  "awaiting-ci": "the SLO ladder climbs it at its class's own measured deadline",
+  "strikes-exhausted": "the strike ladder and the SLO ladder climb it",
+  "plan-proof-unrunnable": "the SLO ladder climbs it, and with no repair lane its disposition asks the operator",
+  "armed-idle": "a later full pass completes the merge itself, or the head falls back to awaiting-arm",
+  "escalated": "it has no owner, so the stuck report names it on its first pass",
+  "other": "it has no owner, so the stuck report names it on its first pass",
+};
 
 /** `no-op-hold` is `strikes-exhausted` with the repeated-refusal reason: another fix round adds no
  *  information, so the climb starts at `rebuild`. `ladder-hold` is a `decideStrikeLadderRung` hold. */

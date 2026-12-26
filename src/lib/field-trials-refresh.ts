@@ -14,6 +14,14 @@ export interface RefreshStep {
   state: "ok" | "failed" | "skipped";
   exitCode: number | null;
 }
+/** W1-T18273: the weekly site pass is no collector step, so its failure changes no step state, but it alerts like one. */
+const WEEKLY_SITE_ALERT = "site-aggregates";
+/** W1-T18980: a source read in part is no failed step either. For 20 days core's was, and every pass was recorded as ok. */
+const INCOMPLETE_SOURCE_ALERT = "sources";
+
+/** A source this pass could not read to its end, and through when its rows are all there. */
+export interface IncompleteSource { source: string; reason: string | null; completeThrough: string | null }
+
 export interface FieldTrialsRefresh {
   state: "ok" | "partial" | "failed";
   steps: readonly RefreshStep[];
@@ -21,11 +29,13 @@ export interface FieldTrialsRefresh {
   snapshotAsOf: string | null;
   lastGoodSnapshotAsOf: string | null;
   caseFilesFallback: "previous" | "none";
-  alerts: Partial<Record<RefreshStep["name"], string>>;
+  alerts: Partial<Record<RefreshStep["name"] | typeof WEEKLY_SITE_ALERT | typeof INCOMPLETE_SOURCE_ALERT, string>>;
   alertErrors: string[];
   siteImport?: SiteImportOutcome;
   siteAggregates?: SiteAggregateOutcome;
   siteAggregatesCompletedWeek?: string;
+  /** Absent when no snapshot was taken, so nothing is known of its sources. */
+  incompleteSources?: readonly IncompleteSource[];
 }
 
 export function parseRefreshSteps(values: readonly string[], recordOnly: boolean): RefreshStep[] {
@@ -116,12 +126,13 @@ function runWeeklySiteRefresh(input: WeeklySitePaths & { week: string; nowIso: s
 /** One collector outcome, including failed snapshots; alert delivery never erases the outcome. */
 export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: string; asOf: string; scriptBlob: string;
   steps: readonly RefreshStep[]; snapshotAsOf: string | null; priorSnapshotAsOf?: string | null; issues?: IssueGateway;
-  caseFilesFallback?: "previous" | "none"; repo?: string; siteImport?: SiteImportOutcome }, weekly: WeeklySiteRefresh = {}): FieldTrialsRefresh {
+  caseFilesFallback?: "previous" | "none"; repo?: string; siteImport?: SiteImportOutcome; incompleteSources?: readonly IncompleteSource[] }, weekly: WeeklySiteRefresh = {}): FieldTrialsRefresh {
   const path = join(input.outDir, "field-trials-refresh-v1.json");
   const { prior, error } = previousRefresh(path);
   const lastGood = prior.lastGoodSnapshotAsOf === undefined ? input.priorSnapshotAsOf ?? null : prior.lastGoodSnapshotAsOf;
   const result = refreshSection(input.steps, input.scriptBlob, input.snapshotAsOf, lastGood);
   if (input.siteImport) result.siteImport = input.siteImport;
+  if (input.incompleteSources) result.incompleteSources = input.incompleteSources;
   const completedWeek = prior.siteAggregatesCompletedWeek;
   if (completedWeek) result.siteAggregatesCompletedWeek = completedWeek;
   const plan = planSiteAggregateRefresh({ nowIso: input.asOf, completedWeek,
@@ -148,26 +159,46 @@ export function recordFieldTrialsRefresh(input: { outDir: string; ledgerPath: st
   const [owner, repo] = (input.repo ?? "craigoley/remudero").split("/");
   const issues = input.issues ?? ghIssueGateway(owner!, repo!);
   const runId = `field-trials-refresh-${randomUUID()}`;
-  for (const step of input.steps) {
-    const url = result.alerts[step.name];
-    if (step.state === "failed" && !url && prior.steps?.some(previous => previous.name === step.name && previous.state === "failed")) {
-      const raised = tryEscalate({ class: "MANUAL", taskId: `field-trials-refresh-${step.name}`, headDedup: "independent",
-        summary: `field trials ${step.name} failed on consecutive passes`,
-        detail: `Step ${step.name} exited ${step.exitCode} at ${input.asOf}; script blob ${input.scriptBlob}. Last good snapshot: ${lastGood ?? "none"}.`,
-        options: [{ label: "repair", detail: "Inspect the refresh log and repair the failed collector step." }], recommendation: "repair" },
+  const settle = (name: keyof FieldTrialsRefresh["alerts"], outcome: { failedTwice: boolean; ok: boolean }, detail: string) => {
+    const url = result.alerts[name];
+    if (outcome.failedTwice && !url) {
+      const raised = tryEscalate({ class: "MANUAL", taskId: `field-trials-refresh-${name}`, headDedup: "independent",
+        summary: `field trials ${name} failed on consecutive passes`,
+        detail, options: [{ label: "repair", detail: "Inspect the refresh log and repair the failed collector step." }], recommendation: "repair" },
       { issues, ledgerPath: input.ledgerPath, runId });
-      if (raised) result.alerts[step.name] = raised;
-      else result.alertErrors.push(`${step.name}: escalation not delivered`);
-    } else if (step.state === "ok" && url) {
+      if (raised) result.alerts[name] = raised;
+      else result.alertErrors.push(`${name}: escalation not delivered`);
+    } else if (outcome.ok && url) {
       try {
         if (!issues.closeWithComment) throw new Error("issue gateway cannot resolve alerts");
-        issues.closeWithComment(url, `Refresh step ${step.name} succeeded at ${input.asOf}; script blob ${input.scriptBlob}.`);
-        delete result.alerts[step.name];
+        issues.closeWithComment(url, `Refresh step ${name} succeeded at ${input.asOf}; script blob ${input.scriptBlob}.`);
+        delete result.alerts[name];
       } catch (error) {
-        const reason = `${step.name}: ${String(error)}`;
+        const reason = `${name}: ${String(error)}`;
         result.alertErrors.push(reason);
       }
     }
+  };
+  for (const step of input.steps) {
+    settle(step.name, { ok: step.state === "ok", failedTwice: step.state === "failed"
+      && (prior.steps?.some(previous => previous.name === step.name && previous.state === "failed") ?? false) },
+    `Step ${step.name} exited ${step.exitCode} at ${input.asOf}; script blob ${input.scriptBlob}. Last good snapshot: ${lastGood ?? "none"}.`);
+  }
+  const weeklyFailed = (outcome: SiteAggregateOutcome | undefined) => outcome?.state === "refused" || outcome?.state === "write-failed";
+  const site = result.siteAggregates;
+  if (site) {
+    // The issue is public and a reason can name a withheld model, so it points to the private row instead of quoting it.
+    settle(WEEKLY_SITE_ALERT, { ok: !weeklyFailed(site), failedTwice: weeklyFailed(site) && weeklyFailed(prior.siteAggregates) },
+      `The weekly site update for the week of ${site.week} ended ${site.state} at ${input.asOf}, as it did on the pass before. `
+      + "The reason is in siteAggregates of the newest field-trials.refresh ledger row.");
+  }
+  if (input.incompleteSources) {
+    // One partial pass can be a merge that hit the read; the same source twice in a row is a fault. The issue is public.
+    const before = new Set(prior.incompleteSources?.map((entry) => entry.source));
+    settle(INCOMPLETE_SOURCE_ALERT, { ok: input.incompleteSources.length === 0,
+      failedTwice: input.incompleteSources.some((entry) => before.has(entry.source)) },
+    `The daily Field Trials update could not read a source to its end at ${input.asOf}, as on the pass before, so its newest days are missing. `
+      + "The source, the reason and the last complete moment are in incompleteSources of the newest field-trials.refresh ledger row.");
   }
   appendLedger(input.ledgerPath, { run_id: runId, task_id: "field-trials-refresh", step: "field-trials.refresh", asOf: input.asOf, ...result });
   const temp = `${path}.${randomUUID()}.tmp`;

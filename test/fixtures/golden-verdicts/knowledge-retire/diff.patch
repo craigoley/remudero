@@ -1,17 +1,17 @@
 diff --git a/docs/knowledge-garden-log.md b/docs/knowledge-garden-log.md
 --- a/docs/knowledge-garden-log.md
 +++ b/docs/knowledge-garden-log.md
-@@ -161,0 +162,6 @@
+@@ -167,0 +168,6 @@
 +
-+## Pass 2026-12-11T14:05:10.095Z
++## Pass 2026-12-22T23:24:21.179Z
 +
-+- retire a-lowered-ceiling-is-rederived-on-current-main: Workers offered it have rarely used it, compared with other learnings.
++- retire rules-must-sweep-the-existing-queue: Workers offered it have rarely used it, compared with other learnings.
 +
-+Learnings used when offered: 22%. Dangling Why pointers: 1.
-diff --git a/learnings/ci.yaml b/learnings/ci.yaml
---- a/learnings/ci.yaml
-+++ b/learnings/ci.yaml
-@@ -875,1 +875,2 @@
++Learnings used when offered: 23%. Dangling Why pointers: 1.
+diff --git a/learnings/failures.yaml b/learnings/failures.yaml
+--- a/learnings/failures.yaml
++++ b/learnings/failures.yaml
+@@ -89,1 +89,2 @@
 -  lifecycle: active
-+  # knowledge gardener: retire a-lowered-ceiling-is-rederived-on-current-main
++  # knowledge gardener: retire rules-must-sweep-the-existing-queue
 +  lifecycle: superseded

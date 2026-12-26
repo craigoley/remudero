@@ -284,7 +284,7 @@ acquireTestSlot("child-waiter", { ...opts, sleep: () => {
   const out = execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: REPO_ROOT, env, encoding: "utf8", timeout: 60_000 });
   assert.equal((JSON.parse(out) as string[]).length, 1, `the child waited holding one ticket: ${out}`);
   assert.deepEqual(tickets(dir), [], "the exiting process's handler removed its ticket");
-  unlinkSync(join(dir, "slot-1.json"));
+  rmSync(join(dir, "slot-1.json"), { force: true });
   assert.deepEqual(readFileSync(join(testSlotQueueDir(dir), "hold-history.ndjson"), "utf8").split("\n").filter(Boolean)
     .map(line => (JSON.parse(line) as { label: string }).label), ["holder", "A"], "only the two holds that were released recorded one");
 });

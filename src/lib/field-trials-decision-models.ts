@@ -14,11 +14,14 @@
  * {@link decisionModelsSiteId}, and a row with fewer
  * than {@link DECISION_MODELS_MIN_SETTLED} settled answers is withheld here as well as by the site.
  * Only sources whose repository gave the owner's live aggregate consent contribute.
- * A NEW MODEL NEEDS NO HAND STEP: every model with a settled cell is a row, whatever its name.
+ * A NEW MODEL NEEDS NO HAND STEP: every model with a settled cell is a row, whatever its name, except one whose vendor
+ * has not released its results (lib/withheld-models.ts).
  */
 import { createHash } from "node:crypto";
+import { fixedClock } from "./clock.js";
 import type { JudgeTrialCell } from "./field-trials-judges.js";
 import type { ReviewTriageScoreGroup } from "./review-triage.js";
+import { namesWithheldModel } from "./withheld-models.js";
 
 /** The site withholds a row under this many settled answers (derive-decision-models.mjs MIN_SETTLED); core does too. */
 export const DECISION_MODELS_MIN_SETTLED = 10;
@@ -98,12 +101,16 @@ const isQuestion = (question: string): question is DecisionModelsTriageInput["qu
  * never enters the artifact.
  */
 export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly JudgeTrialCell[];
-  triage: readonly ReviewTriageScoreGroup[]; triageRequests: readonly DecisionModelsTriageRequest[] }): DecisionModelsDerivation {
+  triage: readonly ReviewTriageScoreGroup[]; triageRequests: readonly DecisionModelsTriageRequest[];
+  withheld?: (model: string) => boolean;
+  /** W1-T18886: when the first of the sources stops being complete, counted from the window's start; null when none does. */
+  endsAt?: (fromMs: number) => number | null }): DecisionModelsDerivation {
+  const withheld = args.withheld ?? namesWithheldModel;
   type Pool = Omit<DecisionModelsJudgeInput, "balancedAccuracy" | "costUsd"> & { costUsd: number | null; byClass: Map<string, { settled: number; correct: number }>; oldest: string; newest: string | null };
   const pools = new Map<string, Pool>();
   for (const cell of args.cells) {
     const figures = cell.settled;
-    if (cell.basis !== "live" || figures === undefined || !isRole(cell.role)) continue;
+    if (cell.basis !== "live" || figures === undefined || !isRole(cell.role) || withheld(cell.model)) continue;
     const primary = cell.side === "primary";
     const surface = cell.modelSurface === "decisions" ? "decisions" as const : "text" as const;
     const modelId = decisionModelsSiteId(cell.model);
@@ -147,6 +154,7 @@ export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly 
     || a.modelId.localeCompare(b.modelId) || a.surface.localeCompare(b.surface));
   const triage: DecisionModelsTriageInput[] = [];
   for (const group of args.triage) {
+    if (withheld(group.candidate)) continue;
     if (!isQuestion(group.question) || group.brier === null || group.right + group.wrong < DECISION_MODELS_MIN_SETTLED) { withheldRows += 1; continue; }
     triage.push({ question: group.question, modelId: decisionModelsSiteId(group.candidate), right: group.right, wrong: group.wrong, brier: group.brier });
   }
@@ -167,9 +175,12 @@ export function deriveDecisionModelsInput(args: { asOf: string; cells: readonly 
   // opens no PR: as of the newest contributing judgment or triage request, from the oldest contributing week or request.
   const times = [...newest, ...(triage.length > 0 ? triageTimes : [])].sort();
   if (times.length === 0) return { state: "withheld", reason: "no-evidence-time" };
-  const asOf = times.at(-1)!;
   const starts = [...periods.map((period) => `${period}T00:00:00.000Z`), ...(triage.length > 0 ? triageTimes.map((at) => `${at.slice(0, 10)}T00:00:00.000Z`) : [])].sort();
   const windowStart = starts[0]!;
+  // An incomplete source dates the whole artifact: the site prints this as the end of the evidence.
+  const newestMs = Date.parse(times.at(-1)!), endsAt = args.endsAt?.(Date.parse(windowStart)) ?? newestMs;
+  if (endsAt <= Date.parse(windowStart)) return { state: "withheld", reason: "source-incomplete-from-window-start" };
+  const asOf = endsAt < newestMs ? fixedClock(endsAt).iso() : times.at(-1)!;
   return { state: "derived", input: { asOf, windowStart, judges, triage, triageCost }, withheldRows };
 }
 

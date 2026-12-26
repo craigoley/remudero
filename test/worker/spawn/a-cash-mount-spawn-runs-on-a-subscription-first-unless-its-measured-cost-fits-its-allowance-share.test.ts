@@ -17,6 +17,7 @@ import {
   type WorkerSelectionAssignment,
 } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { fixedClaudeTable } from "#test/helpers/claude-ladder.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T13672. OPERATOR RULING 2026-11-18: the Claude and Codex subscriptions have headroom left, so the cash lane serves
@@ -28,7 +29,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const NOW = Date.parse("2026-11-18T11:10:00.000Z");
 const ISO = fixedClock(NOW).iso();
-const COMMITTED_MOUNTS = readFileSync(mountsPath(REPO_ROOT), "utf8");
+const MOUNTS = fixedClaudeTable();
 const ENDPOINT = "https://foundry.example.test/";
 /** A proposal draft embeds the whole plan: 550k estimated tokens, which only gpt-6-luna and claude-haiku-5-5 hold. */
 const DRAFT_PROMPT = "x".repeat(2_200_000);
@@ -87,7 +88,7 @@ function fixture(t: test.TestContext, reservations: Reservations, cap = 10): Fix
   t.after(() => rmSync(root, { recursive: true, force: true }));
   // The worker reads its capability table from its own checkout: the committed rows, unchanged.
   mkdirSync(dirname(mountsPath(root)), { recursive: true });
-  writeFileSync(mountsPath(root), COMMITTED_MOUNTS);
+  writeFileSync(mountsPath(root), MOUNTS);
   const config = {
     root, claudeBin: "/unused", workerHomeRoot: join(root, "worker-home"), dailyCapUsd: { normal: cap, squeezed: cap },
     workerProviders: { enabled: ["claude", "codex", "cash"], codexBin: "/unused/codex", reservePercent: 5, capacityCacheMs: 60_000,
@@ -300,7 +301,7 @@ test("W1-T13672 criterion 4: a deployment whose attempts today each settled seve
   const { cashAdmission } = await billing();
   const f = fixture(t, measuredDay());
   // Only gpt-6-luna is left to this spawn, and its FIRST request is cheap: the reservation alone would fit the share.
-  const avoid = ["gpt-oss-120b", "gpt-5-nano", "gpt-5.6-luna", "claude-haiku-5-5"];
+  const avoid = ["gpt-oss-120b", "gpt-5-nano", "claude-haiku-5-5"];
   const prompt = "y".repeat(40_000);
   const reading = readOpenWeightAllowance(f.config, { deployments: ["gpt-6-luna"], atIso: ISO });
   assert.equal(reading.settledToday["gpt-6-luna"]?.attempts, 1, "three paid turns are one attempt");

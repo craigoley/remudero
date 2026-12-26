@@ -1,0 +1,95 @@
+name: Pool leak search
+
+# W1-T17701: a ci-shard whose pure-test pool failed while every pooled file passes isolated has PASSED;
+# naming the leaking file takes up to ~20 more minutes. Measured 2026-12-21 on main run 50893292809:
+# shards 3/8 and 4/8 were final at 20:55Z and reported at 21:16Z, holding the whole run. The shard now
+# hands that search off as an artifact and reports, and this workflow runs it after main's CI ends.
+#
+# Not a job of ci.yml: there it would keep main's concurrency slot, and the next push's CI, waiting.
+# Main's push runs only, on main's own checkout: a pull request's shard keeps its record as an artifact
+# and its log names the failing test, but no pull request's file list runs under this event's token.
+#
+# ADVISORY: it gates nothing. A leak found is a warning, a step-summary line and an artifact; a search
+# that could not run is a red run.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  find:
+    name: pool-leak-search find
+    if: ${{ github.event.workflow_run.event == 'push' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      shards: ${{ steps.records.outputs.shards }}
+    steps:
+      - name: List the searches this run's passed shards handed off
+        id: records
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          NAMES="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts?per_page=100" --jq '.artifacts[].name')"
+          SHARDS="$(printf '%s\n' "$NAMES" | sed -nE 's/^pool-leak-search-([0-9]+)$/\1/p' | sort -nu | jq -Rnc '[inputs]')"
+          echo "shards=${SHARDS}" >> "$GITHUB_OUTPUT"
+          echo "pool-leak-search: CI run ${RUN_ID} handed off searches for shards ${SHARDS}"
+
+  search:
+    name: pool-leak-search (${{ matrix.shard }})
+    needs: [find]
+    if: ${{ needs.find.outputs.shards != '[]' }}
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.find.outputs.shards) }}
+    # The shard's own bound: the search stops itself, and says so, before this kills it.
+    timeout-minutes: 35
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Stamp this job's start
+        id: stamp
+        run: echo "started_ms=$(date +%s%3N)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Install (clean, from lockfile)
+        run: npm ci
+      - name: Download the shard's record
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pool-leak-search-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pool-leak
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - name: Locate the leaking file
+        env:
+          RMD_JOB_STARTED_MS: ${{ steps.stamp.outputs.started_ms }}
+          RMD_JOB_TIMEOUT_MINUTES: 35
+          SHARD: ${{ matrix.shard }}
+        run: |
+          node scripts/pool-leak-search.mjs --record "$RUNNER_TEMP/pool-leak/record.json" \
+            --label "ci-shard ${SHARD}/8" --output "$RUNNER_TEMP/pool-leak-finding/finding.json"
+      - name: Upload the finding
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pool-leak-finding-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pool-leak-finding
+          retention-days: 14
+          if-no-files-found: ignore

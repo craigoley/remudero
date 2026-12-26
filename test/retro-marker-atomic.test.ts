@@ -34,6 +34,7 @@ import { loadPlan, type Plan } from "../src/lib/plan.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { offlineGithub } from "./setup/offline-github.js";
 import { withHealthyRetroProbeGh } from "./helpers/w4226-g1-retro-probe-gh.js";
+import { RETRO_YIELD_EXIT_CODE } from "#src/lib/retro-subprocess.js";
 import { runRetroPrepublishPreflight, type RunRetroPrepublishPreflightOptions, type RetroPrepublishResult } from "#src/lib/retro-preflight.js";
 
 /**
@@ -682,8 +683,8 @@ function setupFakeRetroFixture(
       // A green run goes on into review, which reads the PR's own url off this row the way every real
       // REST pulls response carries it; the red-CI variants never get that far and keep the old shape.
       opts.ciGreen
-        ? `    */pulls/*) echo '{"number":999999,"html_url":"https://github.com/craigoley/remudero/pull/999999","state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef"}}'; exit 0 ;;`
-        : `    */pulls/*) echo '{"number":999999,"state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef"}}'; exit 0 ;;`,
+        ? `    */pulls/*) echo '{"number":999999,"html_url":"https://github.com/craigoley/remudero/pull/999999","state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef","repo":{"full_name":"craigoley/remudero"}}}'; exit 0 ;;`
+        : `    */pulls/*) echo '{"number":999999,"state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef","repo":{"full_name":"craigoley/remudero"}}}'; exit 0 ;;`,
       `    */check-runs*) echo '{"check_runs":[{"name":"ci","status":"completed","conclusion":"${opts.ciGreen ? "success" : "failure"}"}]}'; exit 0 ;;`,
       `    */status) echo '{"statuses":[]}'; exit 0 ;;`,
       `  esac`,
@@ -1041,7 +1042,7 @@ test("retroCommand accepts the validated Codex fresh-writer handoff only after t
     assert.match(repairs[0].continuation?.contextPrompt ?? "", /Fresh-session handoff.*[\s\S]*Workspace:/);
     const rows = readFileSync(join(fx.root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     const repaired = rows.find(row => row.step === "retro.preflight_repair");
-    assert.deepEqual(repaired.continuation, { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" });
+    assert.deepEqual(repaired.continuation, { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" });
     assert.equal(repaired.session_id, "fresh-retro-fixture");
     assert.deepEqual(rows.filter(row => /retro\.preflight_(failed|passed)$/.test(row.step)).map(row => [row.step, row.attempt]),
       [["retro.preflight_failed", 1], ["retro.preflight_passed", 2]]);
@@ -1066,7 +1067,7 @@ test("retroCommand keeps a failed second gate terminal even after a validated Co
 });
 
 test("retroCommand refuses absent inconsistent and foreign continuation receipts before rerunning gates", async (t) => {
-  const fresh = { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" } as const;
+  const fresh = { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" } as const;
   const variants: Array<{ name: string; provider: "claude" | "codex"; result: Partial<WorkerResult> }> = [
     { name: "missing fresh receipt", provider: "codex", result: { continuation: undefined } },
     { name: "foreign origin", provider: "codex", result: { continuation: { ...fresh, from: "claude" } } },
@@ -1624,5 +1625,151 @@ test("retroCommand: a real retro spawns no learnings promotion judge (retired 20
     assert.ok(fx.spawnArgs.length > 0, "the Architect itself was spawned, so an empty count below is not vacuous");
     const judgeSpawns = fx.spawnArgs.filter((args) => Array.isArray(args.tools) && args.tools.length === 0);
     assert.equal(judgeSpawns.length, 0, "no tool-less promotion judge is spawned");
+  });
+});
+
+// ── W1-T18445: a finished draft outlives a container restart ─────────────────────────────────────────────
+
+const DRAFT_LINE = "The fleet learned to keep its draft.";
+const AUTOMATED = { automated: { reason: "days" as const, mergesSinceMarker: 0, daysSinceMarker: 8 }, startTokenRefresh: () => ({ armed: false }) };
+
+/** A retro whose Architect commits one plan line and opens no PR, driven once per `retro` call over one state folder. */
+function draftFixture(t: TestContext, opts: Parameters<typeof setupFakeRetroFixture>[1] = {}) {
+  const fx = setupFakeRetroFixture(t, { noPrUrl: true, headRefName: (branch) => branch.replace(/\d+$/, (n) => String(Number(n) + 1)),
+    seedMarker: { ts: "2026-01-01T00:00:00.000Z", learnings_count: 0, runs_seen: 0 }, ...opts });
+  const draftPath = join(fx.root, "state", "retro-draft.json"), pausePath = join(fx.root, "state", "PAUSE");
+  const spawned: SpawnWorkerArgs[] = [];
+  const spawn = async (args?: SpawnWorkerArgs): Promise<WorkerResult> => {
+    spawned.push(args!);
+    const plan = join(args!.cwd, "MASTER-PLAN.md");
+    writeFileSync(plan, `${readFileSync(plan, "utf8")}\n${DRAFT_LINE}\n`);
+    execFileSync("git", ["-C", args!.cwd, "commit", "-q", "-am", "docs(plan): what the fleet learned"]);
+    return fx.fakeSpawn(args);
+  };
+  /** The container recycle pauses the fleet while the check runs, as deploy/recycle-container.sh does. */
+  const cutByRestart = async (): Promise<RetroPrepublishResult> => {
+    writeFileSync(pausePath, JSON.stringify({ reason: "container recycle (deploy/recycle-container.sh)", requestedAt: "2026-12-23T16:20:09.000Z", pid: 1, host: "fixture" }) + "\n");
+    return { ok: false, attempts: 1, suiteCount: 2, repaired: false, yielded: true, detail: "recycle" };
+  };
+  const retro = async (extra: NonNullable<Parameters<typeof retroCommand>[1]> = {}): Promise<number> => {
+    fsDefault.rmSync(pausePath, { force: true });
+    return await withLiveWritesAllowed(() => retroCommand([], { repoRoot: fx.gatherRoot, spawn: spawn as never, github: offlineGh,
+      prepublishPreflight: fx.prepublishPreflight, ...AUTOMATED, ...extra }));
+  };
+  const rows = () => readFileSync(join(fx.root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, any>);
+  const steps = (step: string) => rows().filter((row) => row.step === step);
+  const marker = () => JSON.parse(readFileSync(join(fx.root, "state", "last-retro.json"), "utf8")) as RetroMarker;
+  return { ...fx, draftPath, spawned, cutByRestart, retro, rows, steps, marker };
+}
+
+test("W1-T18445: a retro cut by a restart during its check is published by the next one without a second synthesis", async (t) => {
+  const fx = draftFixture(t);
+  await fx.run(async () => {
+    assert.equal(await fx.retro({ prepublishPreflight: fx.cutByRestart }), RETRO_YIELD_EXIT_CODE);
+    assert.deepEqual(fx.steps("retro.recycle_yield").map((row) => row.phase), ["prepublish-preflight"]);
+    assert.notEqual(RETRO_YIELD_EXIT_CODE, 1, "a retro that made way for a restart is not a failed one");
+    const draft = JSON.parse(readFileSync(fx.draftPath, "utf8"));
+    assert.match(draft.patch, new RegExp(DRAFT_LINE));
+    assert.doesNotMatch(draft.patch, /ORIENTATION/, "the harness's own files are regenerated, not kept");
+    assert.equal(fx.marker().ts, "2026-01-01T00:00:00.000Z", "nothing is published yet");
+
+    // A run that ended after the draft was written: no Architect has read it, so the marker must not pass it.
+    const unread = "2026-06-01T00:00:00.000Z";
+    fsDefault.appendFileSync(join(fx.root, "state", "ledger.ndjson"),
+      JSON.stringify({ ts: unread, run_id: "R-late", task_id: "W1-T1", step: "run.start" }) + "\n" +
+      JSON.stringify({ ts: unread, run_id: "R-late", task_id: "W1-T1", step: "run.end", verdict: "merged" }) + "\n");
+    assert.equal(await fx.retro(), 1, "the fixture's CI is red, after publication");
+    assert.equal(fx.spawned.length, 1, "the Architect wrote once");
+    assert.equal(fx.steps("retro.synthesized").length, 1, "its spend is counted once");
+    assert.equal(fx.steps("retro.draft_resumed")[0]?.draft_run_id, draft.runId);
+    assert.deepEqual(fx.steps("retro.draft_dropped").map((row) => row.reason), ["publishing"]);
+    assert.equal(existsSync(fx.draftPath), false);
+    const branches = execFileSync("git", ["-C", fx.gatherRoot, "ls-remote", "--heads", "origin", "run-RETRO-*"], { encoding: "utf8" }).trim().split("\n");
+    assert.equal(branches.length, 1, "only the resumed retro published");
+    execFileSync("git", ["-C", fx.gatherRoot, "fetch", "-q", "origin", branches[0]!.split("\t")[1]!]);
+    assert.match(execFileSync("git", ["-C", fx.gatherRoot, "show", "FETCH_HEAD:MASTER-PLAN.md"], { encoding: "utf8" }), new RegExp(DRAFT_LINE));
+    assert.deepEqual(fx.marker(), draft.marker, "the marker is the one the draft's own gather earned");
+    assert.equal(fx.marker().runs_seen, 0, "so the late run waits for the next retro");
+  });
+});
+
+test("W1-T18445: a retro whose check fails, and one an operator runs, keep no draft", async (t) => {
+  const failed = draftFixture(t, { preflightResult: { ok: false, attempts: 2, suiteCount: 2, repaired: true } });
+  await failed.run(async () => {
+    assert.equal(await failed.retro(), 1);
+    assert.deepEqual(failed.steps("retro.draft_dropped").map((row) => row.reason), ["check-failed"]);
+    assert.equal(existsSync(failed.draftPath), false);
+  });
+  const operator = draftFixture(t, { headRefName: (branch) => branch });
+  await operator.run(async () => {
+    await operator.retro({ automated: undefined });
+    assert.equal(operator.steps("pr.opened").length, 1, "the operator's retro published");
+    assert.equal(operator.steps("retro.draft_saved").length, 0);
+  });
+});
+
+test("W1-T18445: a resumed draft's repair starts a fresh session, and one that errs is dropped", async (t) => {
+  const fx = draftFixture(t);
+  await fx.run(async () => {
+    const repairWith = (result: Partial<WorkerResult>) => fx.retro({
+      prepublishPreflight: async (options) => {
+        await options.repair("bounded fixture evidence");
+        return { ok: true, attempts: 2, suiteCount: 2, repaired: true };
+      },
+      spawn: (async (args: SpawnWorkerArgs) => {
+        fx.spawned.push(args);
+        return { ...(await fx.fakeSpawn()), sessionId: "s-fresh", ...result };
+      }) as never,
+    });
+    await fx.retro({ prepublishPreflight: fx.cutByRestart });
+    const kept = readFileSync(fx.draftPath, "utf8");
+    assert.equal(await repairWith({}), 1);
+    assert.equal(fx.spawned.length, 2);
+    assert.equal(fx.spawned[1]!.prompt, "bounded fixture evidence");
+    assert.equal("resumeSessionId" in fx.spawned[1]!, false, "the draft's session is gone with its container");
+    assert.equal(fx.steps("retro.preflight_repair")[0]?.resumed_session_id, null);
+    assert.equal(fx.steps("pr.opened").length, 1);
+
+    for (const result of [{ isError: true, subtype: "error_during_execution" }, { notStarted: "admission-abandoned" as const }]) {
+      fsDefault.rmSync(join(fx.root, "state", "last-retro.json"));
+      writeFileSync(fx.draftPath, JSON.stringify({ ...JSON.parse(kept), priorMarkerTs: null }));
+      await assert.rejects(repairWith(result), /retro preflight repair failed/);
+      assert.equal(existsSync(fx.draftPath), false);
+      assert.equal(fx.steps("retro.draft_dropped").at(-1)?.reason, "resume-failed");
+      saveMarker(join(fx.root, "state", "last-retro.json"), { ts: "2026-01-01T00:00:00.000Z", learnings_count: 0, runs_seen: 0 });
+    }
+  });
+});
+
+test("W1-T18445: a fresh draft survives an error in its check, and a draft main contradicts is written anew", async (t) => {
+  const fx = draftFixture(t);
+  await fx.run(async () => {
+    await assert.rejects(fx.retro({ prepublishPreflight: async () => { throw new Error("fixture: the network went away"); } }), /network went away/);
+    assert.equal(existsSync(fx.draftPath), true, "the next retro can still take it up");
+    const draft = JSON.parse(readFileSync(fx.draftPath, "utf8"));
+    writeFileSync(fx.draftPath, JSON.stringify({ ...draft, patch: draft.patch.replaceAll("fixture.", "a line main never had.").replace(/^index .*$/m, "") }));
+    await fx.retro({ prepublishPreflight: fx.cutByRestart });
+    assert.equal(fx.steps("retro.draft_dropped")[0]?.reason, "does-not-apply");
+    assert.equal(fx.spawned.length, 2, "the Architect writes again");
+    assert.equal(existsSync(fx.draftPath), true, "and the new draft is kept");
+  });
+});
+
+test("W1-T18445: the skill draft eval runs after the retro has ended, and not at all once a restart cut it", async (t) => {
+  const fx = draftFixture(t, { headRefName: (branch) => branch });
+  await fx.run(async () => {
+    const said = () => (console.log as unknown as { mock: { calls: { arguments: unknown[] }[] } }).mock.calls.map((call) => String(call.arguments[0]));
+    assert.equal(await fx.retro(), 1, "the fixture's CI is red, after publication");
+    const lines = said(), evaluated = lines.findIndex((line) => line.includes("skill eval: "));
+    assert.ok(evaluated > lines.findIndex((line) => line.includes("PR left OPEN")), "the retro's own last word comes first");
+    assert.equal(evaluated, lines.length - 1);
+  });
+  const cut = draftFixture(t);
+  await cut.run(async () => {
+    const before = (console.log as unknown as { mock: { calls: { arguments: unknown[] }[] } }).mock.calls.length;
+    await cut.retro({ prepublishPreflight: cut.cutByRestart });
+    const lines = (console.log as unknown as { mock: { calls: { arguments: unknown[] }[] } }).mock.calls.slice(before).map((call) => String(call.arguments[0]));
+    assert.ok(lines.length > 0);
+    assert.equal(lines.some((line) => line.includes("skill eval: ")), false, "the restart does not wait for it");
   });
 });

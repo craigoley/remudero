@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decideLoopOutcome, type LoopDecisionInput } from "#src/lib/loop-decision.js";
+import { decideLoopOutcome as decideFromLedger, type LoopDecisionInput } from "#src/lib/loop-decision.js";
 import { runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 
 const TASK = "W1-T11076";
@@ -19,9 +19,50 @@ const round = (id = "round-1", outcome = "FIXED") => [
   row("fix.dispatch", { round_id: id, mode: "reviewer-unmet", unmet_claims: ["claim A"] }),
   row("fix.done", { round_id: id, fix_outcome: outcome }),
 ];
+const restructureEconomics = () => {
+  const historical = "https://github.com/acme/remudero/pull/50";
+  const built = { pr_url: "https://github.com/acme/remudero/pull/51", task_id: "W1-T51" };
+  return [
+    { step: "fix.dispatch", repair_pr_url: historical, round_id: "economics-round", head_sha: HEAD,
+      task_id: "W1-T50", mode: "reviewer-unmet", unmet_claims: ["claim A"] },
+    { step: "fix.done", repair_pr_url: historical, round_id: "economics-round", head_sha: HEAD,
+      task_id: "W1-T50", fix_outcome: "FIXED", worker_duration_ms: 100 },
+    { step: "pr.terminal", pr_url: historical, state: "closed" },
+    { step: "run.start", lane: "run-task", type: "implement", run_id: "build-51", task_id: built.task_id,
+      repo: "acme/remudero" },
+    { step: "verdict", ...built, run_id: "build-51", worker_duration_ms: 200 },
+    { step: "verdict.merged", ...built, verdict: "merged", source: "sweep.credit_backfill" },
+    { step: "pr.terminal", ...built, state: "merged" },
+    { step: "review.reviewer", worker_duration_ms: 20 },
+  ];
+};
+/**
+ * W1-T17496: a rule trigger routes past `continue` only when fix-round economics price a restructure cheaper, so a ledger
+ * that carries a rule trigger is given the lane history (restructureEconomics) that measures one. A ledger with no rule
+ * trigger, or one that already carries lane history, is returned as it is.
+ */
+function measured(ledger: readonly Record<string, unknown>[]): readonly Record<string, unknown>[] {
+  const failedClaims = (r: Record<string, unknown>) => {
+    const decision = r.decision_verdict as { criteria?: { claim?: string; met?: boolean }[] } | undefined;
+    return (decision?.criteria ?? []).filter(c => c.met === false).map(c => c.claim).sort();
+  };
+  const hasCompletedReviewerRound = (rows: readonly Record<string, unknown>[]) => rows.some(done =>
+    done.step === "fix.done" && typeof done.round_id === "string" &&
+    rows.some(dispatch => dispatch.step === "fix.dispatch" && dispatch.mode === "reviewer-unmet" &&
+      dispatch.round_id === done.round_id));
+  const hasRuleRoute = ledger.some(r => r.step === "fix.done" &&
+    (r.fix_outcome === "NEEDS_SCOPE" || r.fix_outcome === "NEEDS_DESIGN")) ||
+    ledger.some((r, index) => r.step === "review.posted" && r.state === "failure" &&
+      ledger.slice(0, index).some((previous, priorIndex) => previous.step === "review.posted" &&
+        previous.state === "failure" && hasCompletedReviewerRound(ledger.slice(priorIndex + 1, index)) &&
+        failedClaims(previous).some(claim => failedClaims(r).includes(claim))));
+  return hasRuleRoute && !ledger.some(r => r.step === "run.start") ? [...restructureEconomics(), ...ledger] : ledger;
+}
+/** Every decision this suite asserts reads a measured ledger, including one a case replaces on the input it built. */
+const decideLoopOutcome = (facts: LoopDecisionInput) => decideFromLedger({ ...facts, ledger: measured(facts.ledger) });
 function input(ledger: readonly Record<string, unknown>[] = [review(), ...round(), review()]): LoopDecisionInput {
   return { taskId: TASK, prNumber: 42, prUrl: URL, headSha: HEAD, reviewState: "failure",
-    checksGreen: true, mergeClean: true, changedFiles: ["src/lib/widget.ts"], ledger };
+    checksGreen: true, mergeClean: true, changedFiles: ["src/lib/widget.ts"], ledger: measured(ledger) };
 }
 
 test("test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.test.ts", async (t) => {
@@ -95,6 +136,8 @@ test("test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.
     assert.equal(decideLoopOutcome({ ...facts, ledger: [review(all.slice(0, 3)), ...round(), review(all.slice(0, 3))] })?.route, "close-and-rebuild");
     const duplicates = [criterion(), criterion(), criterion("C", true), criterion("D", true)];
     assert.equal(decideLoopOutcome({ ...facts, ledger: [review(duplicates), ...round(), review(duplicates)] })?.route, "close-and-rebuild");
+    // W1-T17496: the same ledgers with no lane history are unmeasured, and an unmeasured rule trigger continues.
+    assert.equal(decideFromLedger({ ...facts, ledger: [review(all.slice(0, 3)), ...round(), review(all.slice(0, 3))] })?.route, "continue");
     assert.equal(decideLoopOutcome({ ...facts, checksGreen: true })?.route, "push-through", "push-through takes precedence");
   });
   await t.test("producer tokens are counted once and sibling PR history is excluded", () => {
@@ -112,7 +155,7 @@ test("test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.
     const delayed = round();
     assert.equal(decideLoopOutcome(input([review(), delayed[1], delayed[0], review()]))?.trigger, "repeated-claim", "dispatch is written at round end");
   });
-  await t.test("the sweep records one shadow receipt across passes and heads without taking its route", async () => {
+  await t.test("a read-only pass records one shadow receipt and a later fix pass can push through", async () => {
     const rows: Record<string, unknown>[] = input().ledger.map(r => ({ ...r }));
     const actions: string[] = [];
     const pr: OpenPrView = { prNumber: 42, prUrl: URL, taskId: TASK, headSha: HEAD,
@@ -148,11 +191,15 @@ test("test/sweep/a-looping-pr-is-routed-push-through-rebuild-or-split-in-shadow.
     for (const route of ["split", "close-and-rebuild"]) {
       const all = route === "split" ? [criterion("claim A", false, "executed_fail"), criterion("B"),
         criterion("C", true), criterion("D", true)] : criteria();
-      const routeRows: Record<string, unknown>[] = [review(all), ...round(), review(all)];
+      const routeRows: Record<string, unknown>[] = [...restructureEconomics(), review(all), ...round(), review(all)];
       await runSweep([{ ...pr, changedFiles: route === "split" ? ["a.ts", "b.ts", "c.ts", "d.ts"] : ["deploy/Dockerfile"] }],
         { ...deps, readLedger: () => routeRows, appendLine: (_path, value) => { routeRows.push(value); } });
       assert.equal(routeRows.find(r => r.step === "loop.decision")?.route, route);
       assert.deepEqual(actions, [], `${route} is also only recorded`);
     }
+    await runSweep([pr], { ...deps, actionable: () => true,
+      fixProgressJudge: async () => assert.fail("the live decision admits the fix without asking the judge") });
+    assert.deepEqual(actions, ["fix"]);
+    assert.deepEqual(rows.filter(r => r.step === "loop.decision").map(r => [r.route, r.shadow]), [["push-through", false]]);
   });
 });

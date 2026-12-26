@@ -52,6 +52,8 @@ async function refreshEarly(t: TestContext, at: number, ledger: Row[] = []) {
   } as unknown as arm.ArmDeps<true>;
   const ruling = await withLiveWritesAllowed(() => arm.refreshHeadBeforeReview({ prUrl: EARLY, taskId: "PR-22801", headSha: EARLY_HEAD,
     ledgerPath, headRefName: "run-W1-T17030-early", heldBecause: async () => undefined,
+    // W1-T18401: only a head next in line still takes main in before its review.
+    nextInLine: true,
     log: (step, extra) => { written.push({ ts: iso(at), step, ...extra }); } }, () => deps));
   return { ruling, written, updates };
 }

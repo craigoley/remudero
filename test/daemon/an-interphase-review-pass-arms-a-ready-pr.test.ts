@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import { lightPassArmAdmitted, lightPassFixAdmitted, type LightPassScope } from "#src/lib/daemon.js";
+import { lightPassArmAdmitted, lightPassFixAdmitted, type LightPassScope, type RestartAdmission } from "#src/lib/daemon.js";
 import {
   CODE_SCANNING_FIX_STEP,
   decideSweepArm,
@@ -143,8 +143,25 @@ test("the interphase-review pass arms a ready code PR through the guarded path",
   } finally { f.cleanup(); }
 });
 
-test("pause drain boot and idle passes hold arms while an ordinary pass arms", async () => {
-  for (const scope of ["pause", "drain", "boot", "idle"] as const satisfies readonly LightPassScopeName[]) {
+test("W1-T18718 criterion 1: the boot pass and a container recycle's pass arm a ready PR through the guarded path", async () => {
+  const recycleWait: RestartAdmission = Object.assign(() => false, { recycleWait: true as const });
+  for (const scope of [{ reviewOnly: true, scope: "boot" }, { reviewOnly: true, scope: "pause", admit: recycleWait }] as const) {
+    assert.equal(lightPassArmAdmitted(scope), true, scope.scope);
+    const ready = readyPr(1151015);
+    const held = readyPr(1151016);
+    const f = fixture([ready, held], { liveHead: (p) => p.prNumber === held.prNumber ? "head-pushed" : p.headSha });
+    try {
+      await f.hook(scope);
+      assert.deepEqual(f.armed, [{ pr: 1151015, head: "head-1151015" }], `${scope.scope} arms the ready head, and not one that moved`);
+      assert.equal(f.disposed(1151015)?.light_pass_scope, scope.scope);
+      assert.deepEqual(f.updates, [], "arming refreshes nothing");
+      assert.deepEqual(f.fixes, []);
+    } finally { f.cleanup(); }
+  }
+});
+
+test("W1-T18718 criterion 4: invariant:an-operators-pause-merges-nothing: its passes, drain and idle hold arms while an ordinary pass arms", async () => {
+  for (const scope of ["pause", "drain", "idle"] as const satisfies readonly LightPassScopeName[]) {
     assert.equal(lightPassArmAdmitted({ reviewOnly: true, scope }), false, scope);
     const f = fixture([readyPr(1151011)]);
     try {
@@ -220,9 +237,12 @@ test("interphase pass holds compare and refresh-selected heads without update-br
   const overlapping = readyPr(1151032);
   const waiting = readyPr(1151033);
   const clean = readyPr(1151034);
-  const f = fixture([unreadable, overlapping, waiting, clean], {
+  const ownOnly = readyPr(1151035); // W1-T18065: main changed only this PR's own file, so the merge step judges it
+  const BESIDE = [{ filename: FILE }, { filename: "package.json" }];
+  const f = fixture([unreadable, overlapping, waiting, clean, ownOnly], {
     compare: (n) => n === unreadable.prNumber ? new Error("compare: HTTP 502")
-      : n === overlapping.prNumber ? { ahead_by: 2, files: [{ filename: FILE }] }
+      : n === overlapping.prNumber ? { ahead_by: 2, files: BESIDE }
+        : n === ownOnly.prNumber ? { ahead_by: 2, files: [{ filename: FILE }] }
         : { ahead_by: 0, files: [] },
     seed: [{ run_id: "R", task_id: "SWEEP", step: "sweep.base_red.refresh_admission",
       waiting: [{ pr_number: waiting.prNumber, head_sha: waiting.headSha }] }],
@@ -231,7 +251,7 @@ test("interphase pass holds compare and refresh-selected heads without update-br
     await f.hook(INTERPHASE);
     assert.deepEqual(f.updates, [], "no update-branch call");
     assert.equal(f.rows.filter((r) => String(r.step).startsWith("sweep.update_branch")).length, 0);
-    assert.deepEqual(f.armed.map((a) => a.pr), [clean.prNumber], "only the unheld ready head arms");
+    assert.deepEqual(f.armed.map((a) => a.pr), [clean.prNumber, ownOnly.prNumber], "only the unheld ready heads reach the merge step");
     assert.equal(f.disposed(unreadable.prNumber)?.stand_down_reason,
       "ready PR distance is unreadable — held until its compare succeeds");
     for (const pr of [overlapping, waiting]) {
@@ -242,7 +262,7 @@ test("interphase pass holds compare and refresh-selected heads without update-br
   } finally { f.cleanup(); }
 
   // Control: the ordinary pass refreshes the overlapping head the interphase pass held.
-  const ordinary = fixture([overlapping], { compare: () => ({ ahead_by: 2, files: [{ filename: FILE }] }) });
+  const ordinary = fixture([overlapping], { compare: () => ({ ahead_by: 2, files: BESIDE }) });
   try {
     await ordinary.hook();
     assert.deepEqual(ordinary.updates, [overlapping.prNumber]);

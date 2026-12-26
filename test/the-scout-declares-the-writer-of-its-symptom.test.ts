@@ -27,7 +27,7 @@ test("scout writer discovery finishes after nested templates and ignores later c
   const moduleUrl = new URL("../src/lib/scout-gardener.ts", import.meta.url).href;
   const shellText = '# "inbox.draft_error" is comment data\nprintf "inbox.draft_error"\n';
   const program = `import { scoutShard, countScoutStepLiterals } from ${JSON.stringify(moduleUrl)};
-    import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+    import { createScanner, SyntaxKind } from "typescript/ast";
     const result = scoutShard(${JSON.stringify(symptom)}, "W1-T99000", [5], ${JSON.stringify(repo.dir)});
     const shellCount = countScoutStepLiterals("scripts/writer.sh", ${JSON.stringify(shellText)}, "inbox.draft_error");
     const scanner = createScanner(true, undefined, "");

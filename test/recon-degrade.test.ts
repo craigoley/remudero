@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -664,6 +665,11 @@ test("an absent public record is delivered inline from the in-memory task contra
     assert.doesNotMatch(prompt, /YOUR TASK'S OWN RECORD IS AT/);
   }
   assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "inline");
+  // W1-T18822: neither the implement prompt nor the anchor sends the worker to a record file.
+  for (const contract of [prompts.at(-1)!, String(ledger.find((row) => row.step === "anchor.built")?.anchor)]) {
+    assert.match(contract, /BEFORE EDITING, read the task contract given inline in CONTEXT/);
+    assert.doesNotMatch(contract, /open your task record/);
+  }
 });
 
 test("an unresolvable task record is ledgered once as task_record.absent", async (t) => {
@@ -684,6 +690,71 @@ test("a resolvable task record writes no task_record.absent row", async (t) => {
   const { ledger } = await runFixture(t, spawn, FIXTURE_PLAN_WITH_ACCEPTANCE);
   assert.equal(ledger.some((row) => row.step === "prompt.linted" && row.record_delivery === "pointer"), true, "CONTROL: the record resolved as a pointer");
   assert.equal(ledger.filter((row) => row.step === "task_record.absent").length, 0);
+});
+
+test("every implement dispatch appends one dispatch.task_record row naming its record state", async (t) => {
+  for (const { state, delivery, workerPlan } of [
+    { state: "present", delivery: "pointer", workerPlan: FIXTURE_PLAN_WITH_ACCEPTANCE },
+    { state: "absent", delivery: "inline", workerPlan: "[]\n" },
+  ]) {
+    let calls = 0;
+    const { ledger, res } = await runFixture(t, async () => {
+      if (++calls === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+      return result({ subtype: "error_max_budget_usd", isError: true });
+    }, FIXTURE_PLAN_WITH_ACCEPTANCE, {}, undefined, { text: workerPlan });
+    assert.equal(calls, 2);
+    const rows = ledger.filter((row) => row.step === "dispatch.task_record");
+    assert.deepEqual(rows.map(({ task_id, run_id, state, delivery }) => ({ task_id, run_id, state, delivery })), [
+      { task_id: "T-RECON-DEGRADE", run_id: res.runId, state, delivery },
+    ]);
+  }
+});
+
+test("an absent record is ledgered absent with the inline delivery it received", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  assert.equal(ledger.find((row) => row.step === "run.start")?.task_record_in_base, "present", "the plan file exists");
+  assert.match(prompts[1]!, /Design:\n {6}\| Deliver the fixture design from the dispatch plan\./);
+  assert.doesNotMatch(prompts[1]!, /YOUR TASK'S OWN RECORD IS AT/);
+  const rows = ledger.filter((row) => row.step === "dispatch.task_record");
+  assert.deepEqual(rows.map(({ state, delivery }) => ({ state, delivery })), [{ state: "absent", delivery: "inline" }]);
+});
+
+test("the dispatch.task_record row adds no prompt text", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  assert.ok(ledger.some((row) => row.step === "dispatch.task_record"));
+  const recordBlock = /- TASK T-RECON-DEGRADE'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH[^\n]*\n(?:    [^\n]+\n?)+/;
+  const reconRecord = prompts[0]!.match(recordBlock)?.[0].trimEnd();
+  assert.ok(reconRecord);
+  assert.equal(prompts[1]!.match(recordBlock)?.[0].trimEnd(), reconRecord);
+  for (const prompt of prompts) assert.doesNotMatch(prompt, /dispatch\.task_record/);
+});
+
+test("the existing dispatch ledger rows keep their step names and fields", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  const steps = ["task_record.absent", "prompt.linted", "dispatch.task_record"];
+  const rows = ledger.filter((row) => steps.includes(String(row.step)));
+  assert.deepEqual(rows.map(({ ts, host, actor_pid, actor, gardener_origin, run_id, lane, ...fields }) => fields), [
+    { step: "task_record.absent", task_id: "T-RECON-DEGRADE", resolver: "taskRecordPath" },
+    {
+      step: "prompt.linted", task_id: "T-RECON-DEGRADE", provenance: "clean", record_delivery: "inline",
+      prompt_template_hash: createHash("sha256").update(prompts[1]!).digest("hex"),
+    },
+    { step: "dispatch.task_record", task_id: "T-RECON-DEGRADE", state: "absent", delivery: "inline" },
+  ]);
+});
+
+test("a context build appends at most one dispatch.task_record row", async (t) => {
+  let calls = 0;
+  const implementPrompts: string[] = [];
+  const { ledger } = await runFixture(t, async ({ prompt }) => {
+    if (++calls === 1) return result({ text: "RECON REPORT\nOBSERVED: fixture checkout\n" });
+    implementPrompts.push(String(prompt));
+    return result({ subtype: implementPrompts.length === 1 ? "error_max_turns" : "error_max_budget_usd", isError: true });
+  });
+  assert.equal(ledger.filter((row) => row.step === "implement.done").length, 2);
+  assert.equal(implementPrompts.length, 2);
+  assert.equal(implementPrompts[1], implementPrompts[0]);
+  assert.equal(ledger.filter((row) => row.step === "dispatch.task_record").length, 1);
 });
 
 test("the task_record.absent row names no absolute path or guessed filename", async (t) => {
@@ -834,4 +905,54 @@ test("W1-T501: the acceptance criteria still render beside the record line", () 
   for (const l of line.split("\n").slice(1)) {
     assert.doesNotMatch(l, /^\s*[-*+]\s/, `continuation must not be a bullet: ${JSON.stringify(l)}`);
   }
+});
+
+// ── W1-T15362: a task whose record cannot be located is said, and ledgered, never silently omitted ──
+
+const ABSENT_LINE_RE = /^- TASK T-RECON-DEGRADE'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH[^\n]*/m;
+
+test("absence-is-said-not-silent: one absence line names the task and both locations, and one ledger row names the task", async (t) => {
+  const { prompts, ledger } = await dispatchWithoutRecord(t, false);
+  for (const prompt of prompts) {
+    const line = prompt.match(ABSENT_LINE_RE)?.[0];
+    assert.ok(line, "the prompt carries the explicit absence line");
+    assert.equal(prompt.match(new RegExp(ABSENT_LINE_RE.source, "gm"))!.length, 1, "exactly one absence line");
+    assert.ok(line.includes("plan/tasks.yaml") && line.includes("plan/tasks.d/<id>-<slug>.yaml"), "both record locations");
+    assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "no absolute path");
+  }
+  const rows = ledger.filter((row) => row.step === "task_record.absent");
+  assert.equal(rows.length, 1, "ledgered once");
+  assert.equal(rows[0]!.task_id, "T-RECON-DEGRADE");
+});
+
+test("an unresolved task record renders an explicit absence line naming the task id", () => {
+  const line = taskRecordContextLine("W1-T15362", undefined);
+  assert.notEqual(line, "");
+  assert.match(line, /^- TASK W1-T15362'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH/);
+  assert.match(line, /\[src: plan#W1-T15362\]$/);
+});
+
+test("an unresolved task record is ledgered once as task_record.absent naming the task id", async (t) => {
+  const { ledger } = await dispatchWithoutRecord(t, false);
+  const rows = ledger.filter((row) => row.step === "task_record.absent");
+  assert.equal(rows.length, 1, "once per dispatch");
+  assert.equal(rows[0]!.task_id, "T-RECON-DEGRADE");
+});
+
+test("an unresolved task record never throws and never names an absolute path", () => {
+  for (const criteria of [undefined, [], [{ claim: "c", proof: "unit test: c" }]]) {
+    let line = "";
+    assert.doesNotThrow(() => { line = taskRecordContextLine("W1-T15362", undefined, criteria); });
+    assert.doesNotMatch(line, /(^|\s)\/[\w.-]+\//, "no absolute path");
+    assert.doesNotMatch(line, /W1-T15362[^\s]*\.ya?ml/, "no guessed filename");
+  }
+});
+
+test("a resolvable task record renders byte-identically to the pointer line it rendered before", () => {
+  assert.equal(
+    taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml"),
+    "- YOUR TASK'S OWN RECORD IS AT plan/tasks.d/T-X.yaml — READ IT FIRST. It carries the design, rationale and " +
+      "acceptance criteria that recon would otherwise have relayed, and nothing else in this prompt contains them. " +
+      "[src: plan#T-X]",
+  );
 });

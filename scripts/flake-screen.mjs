@@ -19,12 +19,16 @@
 // HOW MUCH LOAD: twice availableParallelism() copies at once. MEASURED on a 10-core Mac at #10660's
 // tree: 8 copies passed 197 runs in a row; 16 and 20 copies failed it in 9-20 s, 4 trials of 4.
 //
+// MEMORY BOUNDS THAT LOAD (W1-T16863): the runner was shut down (exit 143, no test result) at #20917
+// and #21093, each screening one heavy added suite 8 at a time, and a fix round was sent after a red no
+// diff could mend. So each file first runs once alone, and the width is what free memory can hold.
+//
 // SCOPE: only files the pull request ADDS. A modified file can carry an inherited flake the screen
 // cannot tell from a new one. A push, a merge group and every shard but 1 screen nothing.
 
 import { spawn as spawnChild, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync } from "node:fs";
-import { availableParallelism } from "node:os";
+import { availableParallelism, freemem } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CI_COVERAGE_SHARD_COUNT } from "./coverage-floor.mjs";
@@ -89,11 +93,37 @@ export function runTestFile(file, root = ROOT) {
   });
 }
 
+const MEMORY_SAMPLE_MS = 100;
+
+/** How many of `concurrency` copies fit in three quarters of `freeBytes`, each taking `runBytes`; never
+ *  below one. The spare quarter covers a run that peaks between samples. */
+export function memoryWidth(concurrency, freeBytes, runBytes) {
+  if (runBytes <= 0) return concurrency;
+  return Math.max(1, Math.min(concurrency, Math.floor((freeBytes * 0.75) / runBytes)));
+}
+
+/** One run of `file` with nothing beside it, and the most free memory it was seen to take. */
+async function measuredRun(file, runFile, freeMemory) {
+  const before = freeMemory();
+  let lowest = before;
+  const sample = () => (lowest = Math.min(lowest, freeMemory()));
+  const timer = setInterval(sample, MEMORY_SAMPLE_MS);
+  try {
+    const result = await runFile(file);
+    sample();
+    return { result, free: before, bytes: before - lowest };
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 /**
  * Runs `files` round-robin on `concurrency` slots until `budgetMs` has passed and every file has
  * run once, or until a run fails. Returns each file's pass count and the first failure.
+ * With `freeMemory`, each file first runs alone and `concurrency` narrows to what memory holds; those
+ * solo runs stop after a quarter of the budget, and every file still runs on the slots.
  */
-export async function screen({ files, budgetMs, concurrency, runFile, now = Date.now }) {
+export async function screen({ files, budgetMs, concurrency, runFile, now = Date.now, freeMemory, onNarrow }) {
   const passes = new Map(files.map((f) => [f, 0]));
   // #15638: a run started whenever any budget was left, so a ~67 s suite (far longer under the screen's own load)
   // overran the budget into the job's 35-minute cancel. A repeat starts only if that file's slowest run still fits.
@@ -101,19 +131,35 @@ export async function screen({ files, budgetMs, concurrency, runFile, now = Date
   const started = now();
   let next = 0;
   let failure;
+  const record = (file, result, runStarted) => {
+    slowestMs.set(file, Math.max(slowestMs.get(file), now() - runStarted));
+    if (result.ok) passes.set(file, passes.get(file) + 1);
+    else failure ??= { file, passesBefore: passes.get(file), output: result.output };
+  };
+  let width = concurrency;
+  if (freeMemory !== undefined && concurrency > 1) {
+    for (const [i, file] of files.entries()) {
+      if (failure !== undefined || (i > 0 && now() - started >= budgetMs / 4)) break;
+      const runStarted = now();
+      const { result, free, bytes } = await measuredRun(file, runFile, freeMemory);
+      record(file, result, runStarted);
+      const fits = memoryWidth(concurrency, free, bytes);
+      if (fits < width) {
+        width = fits;
+        onNarrow?.({ file, width, bytes, free });
+      }
+    }
+  }
   const slot = async () => {
     while (failure === undefined && files.length > 0) {
       const file = files[next % files.length];
       if (next >= files.length && now() - started + slowestMs.get(file) > budgetMs) break;
       next++;
       const runStarted = now();
-      const result = await runFile(file);
-      slowestMs.set(file, Math.max(slowestMs.get(file), now() - runStarted));
-      if (result.ok) passes.set(file, passes.get(file) + 1);
-      else failure ??= { file, passesBefore: passes.get(file), output: result.output };
+      record(file, await runFile(file), runStarted);
     }
   };
-  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, slot));
+  await Promise.all(Array.from({ length: Math.max(1, width) }, slot));
   return { passes, failure };
 }
 
@@ -149,6 +195,10 @@ export async function main(argv, deps = {}) {
     concurrency,
     runFile: deps.runFile ?? ((f) => runTestFile(f, root)),
     now: deps.now,
+    freeMemory: deps.freeMemory ?? freemem,
+    onNarrow: ({ file, width, bytes, free }) => log(
+      `flake-screen: ${width} at a time, not ${concurrency} — one run of ${file} takes ${Math.round(bytes / 2 ** 20)} MiB of ${Math.round(free / 2 ** 20)} MiB free.`,
+    ),
   });
   for (const [file, n] of passes) log(`flake-screen: ${file} passed ${n} run(s).`);
   if (failure === undefined) return 0;

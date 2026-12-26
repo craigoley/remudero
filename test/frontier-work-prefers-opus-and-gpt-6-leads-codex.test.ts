@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { loadMounts, MountsError, mountsPath, type CapabilityLadder } from "#src/lib/mounts.js";
+import { loadMounts, MountsError, mountsPath, claudeCandidatesFrom, resolveClaudeModelAlias, type CapabilityLadder } from "#src/lib/mounts.js";
 import {
   policyForCapability,
   selectWorkerProviderForPolicy,
@@ -17,6 +17,7 @@ import {
   type WorkerSelectionAssignment,
 } from "#src/lib/worker.js";
 import { gitWorkTreeAncestor } from "#src/lib/worker-home.js";
+import { fixedClaudeLadder } from "#test/helpers/claude-ladder.js";
 
 // 2026-09-22 model change: Opus 5 -> Opus 5.5, GPT-5.6 Luna -> GPT-6 Luna, Terra phased out, and
 // Sol 6 "only if absolutely necessary". Measured before this change: 84 of 127 Opus-requested runs
@@ -77,25 +78,25 @@ const LIVE_MODELS: CodexModelInfo[] = [
 // One shared bucket for every model, as measured: headroom ties, so row order decides.
 const LIVE_LIMITS = { rateLimitsByLimitId: { codex: { limitId: "codex", primary: { usedPercent: 71, windowDurationMins: 10080 } } } };
 
-test("Opus 5.5 leads the frontier Claude candidates and the Architect and retro ride it", () => {
+test("the Architect and retro ride the model the opus alias leads with", () => {
   const table = mounts();
-  assert.equal(table.capabilities?.claudeCandidates?.frontier[0], "claude-opus-5-5");
-  assert.equal(table.capabilities?.claudeCandidates?.frontier[1], "claude-opus-5", "Opus 5 trails as a same-capability fallback");
-  assert.equal(table.architect.model, "claude-opus-5-5");
-  assert.equal(table.synthesis.retro.model, "claude-opus-5-5");
-  assert.equal(table.capabilities?.claude["claude-opus-5-5"], "frontier");
+  const lead = resolveClaudeModelAlias("opus", table.capabilities);
+  assert.equal(table.capabilities?.claude[lead], "frontier");
+  assert.ok(claudeCandidatesFrom("opus", fixedClaudeLadder()).length > 1, "older frontier models trail as same-capability fallbacks");
+  assert.equal(table.architect.model, lead);
+  assert.equal(table.synthesis.retro.model, lead);
 });
 
-test("GPT-6 Luna leads economy, Sol leads balanced and frontier, and Terra is in no Codex row", () => {
+test("GPT-6 Luna serves economy, Sol leads balanced and frontier, and Codex omits the retired models", () => {
   const codex = ladder().codex;
   for (const [capability, byEffort] of Object.entries(codex)) {
     for (const [effort, row] of Object.entries(byEffort)) {
-      assert.equal(row.includes("gpt-5.6-terra"), false, `${capability}.${effort} still routes Terra`);
-      const old = row.indexOf("gpt-5.6-luna");
-      if (old >= 0) assert.ok(row.indexOf("gpt-6-luna") >= 0 && row.indexOf("gpt-6-luna") < old, `${capability}.${effort}`);
+      assert.equal(row.includes("gpt-5.6-terra"), false, `${capability}.${effort} still routes Terra 5.6`);
+      assert.equal(row.includes("gpt-5.6-luna"), false, `${capability}.${effort} still routes Luna 5.6`);
     }
   }
   for (const effort of ["low", "medium", "high"]) {
+    assert.ok(codex.economy[effort].includes("gpt-6-luna"));
     assert.equal(codex.balanced[effort][0], "gpt-6.2-sol");
     assert.equal(codex.balanced[effort].some((model) => model.includes("luna")), false, `no Luna in balanced/${effort}`);
   }
@@ -277,14 +278,15 @@ async function spawnFrontier(root: string, claudeUsed: number, model = "opus") {
   return { result, assignments, claudeModel, codexSpawned };
 }
 
-test("an opus lane with Claude headroom runs on claude-opus-5-5 and its assignment names the preference", async () => {
+test("an opus lane with Claude headroom runs on the frontier lead and its assignment names the preference", async () => {
   const root = workerFixtureRoot("rmd-frontier-claude-");
   try {
-    for (const model of ["opus", "claude-opus-5-5"]) {
+    const lead = resolveClaudeModelAlias("opus", loadMounts(mountsPath(REPO_ROOT)).capabilities);
+    for (const model of ["opus", lead]) {
       const run = await spawnFrontier(root, 80, model);
       assert.equal(run.codexSpawned, 0, "Codex has 95% headroom and still must not take frontier work");
       assert.equal(run.result.provider, "claude");
-      assert.equal(run.claudeModel, "claude-opus-5-5");
+      assert.equal(run.claudeModel, lead);
       const assignment = run.assignments.at(-1);
       assert.equal(assignment?.selected.provider, "claude");
       assert.deepEqual(assignment?.routing.capabilityPreference, { capability: "frontier", provider: "claude" });

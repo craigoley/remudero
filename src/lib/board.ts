@@ -6,7 +6,7 @@
  */
 // Why: the "Option A" narrow-scope decision — docs/forensics/board.md#file-header
 
-import { recentEntryFromLine, recentRunId, RECENT_ACTIVITY_HISTORY_CAP, RECENT_ACTIVITY_VERBS, type RecentActivityEntry } from "./recent-projection.js";
+import { recentEntryCode, recentEntryFromLine, recentRunId, RECENT_ACTIVITY_HISTORY_CAP, RECENT_ACTIVITY_VERBS, type RecentActivityEntry } from "./recent-projection.js";
 export { RECENT_ACTIVITY_VERBS } from "./recent-projection.js";
 export type { RecentActivityEntry, RecentActivityVerb } from "./recent-projection.js";
 import type { ServerResponse } from "node:http";
@@ -36,12 +36,12 @@ import { readLedgerDayRows, readLedgerWeekRows } from "./ledger-day-rows.js";
 import { dirname } from "node:path";
 import {
   FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_HELD_PASS_STEPS, REVIEW_RUN_SETTLED_STEPS,
-  reviewAttemptRunIndex, reviewRowNamesRun, runThrewEndsWait,
+  REVIEW_IN_PROCESS_RECLAIMED_STEP, reviewAttemptRunIndex, reviewRowNamesRun, runThrewEndsWait,
 } from "./sweep.js";
 import { REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { deriveBlockedPrSections, type BlockedPrBlocker, type MergeHeldRow } from "./status-board.js";
 import { liveRunSpendByTask, subscribeStatusStream } from "./status-stream-publisher.js";
-import { serveBoardCatalogs, publicOpsTaskFields, type BoardCatalogContext, type BoardCatalogSummary } from "./serve-plan-reload.js";
+import { sameBoardCatalogTasks, serveBoardCatalogs, publicOpsTaskFields, type BoardCatalogContext, type BoardCatalogSummary } from "./serve-plan-reload.js";
 import type { AcceptanceCriterion } from "./plan.js";
 
 // Keep the live consumer's boundary visible to the ledger render-retention census.
@@ -354,7 +354,8 @@ function derivePrQueue(
   const disposedAt = new Map<string, Record<string, unknown>>();
   const wanted = new Set([...unique.values()].flatMap((pr) => (pr.headRefOid ? [`${pr.number}\u0000${pr.headRefOid}`] : [])));
   // W1-T15005: a fix round the sweep deferred for a review of the exact head, shown while that head's review is pending.
-  // A later row ends the wait: the review run's own ending or held-pass row on that head, or a fix round dispatched on it.
+  // A later row ends the wait on that head: the review run's own ending or held-pass row, a fix round dispatched on it,
+  // or the sweep's reclaim of the PR's review lane (W1-T15620).
   const waitingOn = new Map<string, string>();
   const endWaits = (headSha: unknown, ends: (prNumber: string, run: string) => boolean) => {
     if (typeof headSha !== "string") return;
@@ -374,6 +375,9 @@ function derivePrQueue(
           endWaits(line.head_sha, (_prNumber, run) => reviewRowNamesRun(line, run) || runThrewEndsWait(line, run, reviewRuns));
         } else if (line.step === "fix.dispatch") {
           endWaits(line.head_sha, (prNumber) => typeof line.pr_number !== "number" || String(line.pr_number) === prNumber);
+        } else if (line.step === REVIEW_IN_PROCESS_RECLAIMED_STEP && line.outcome !== "abort-failed") {
+          // The row is the sweep's own, so it names the PR, not the run. A failed stop leaves the review running.
+          endWaits(line.head_sha, (prNumber) => String(line.pr_number) === prNumber);
         }
       }
       if (line.step !== "sweep.disposed" || typeof line.pr_number !== "number" || typeof line.head_sha !== "string") continue;
@@ -802,7 +806,8 @@ export function createBoardSnapshotCache(): BoardSnapshotCache {
       // Index, health or truncation changes re-derive the whole plan.
       const gatewayKey = prQueueIndexKey + "|" + ghFailed + "|" + ghTruncated;
       taskFingerprints = foldTaskFingerprints(lines, taskFingerprints);
-      if (heldGatewayKey !== gatewayKey || cached?.plan !== deps.plan || cached?.catalog !== catalog) {
+      const sameCatalog = sameBoardCatalogTasks(cached?.catalog, catalog);
+      if (heldGatewayKey !== gatewayKey || cached?.plan !== deps.plan || !sameCatalog) {
         // A new gateway key or plan invalidates every held projection.
         projectionByTask.clear();
         heldGatewayKey = gatewayKey;
@@ -908,6 +913,10 @@ interface RecentActivityState {
   retainedCandidates?: RecentActivityEntry[];
   /** This identity must not keep an old parsed plan alive between feed reads. */
   plan?: WeakRef<Plan>;
+  /** W1-T18574: the newest candidates of every task, in the order read, for a feed that is saved. Absent otherwise. */
+  log?: Array<{ entry: RecentActivityEntry; operator: boolean }>;
+  /** W1-T18574: `log` was loaded, and the entries are not yet made from it. */
+  replayLog?: boolean;
   /** Classified line cursor: never reclassify or refetch GitHub for an already-minted entry. */
   scannedLines: number;
   /** Minted entries, oldest first, capped to {@link RECENT_ACTIVITY_HISTORY_CAP}. */
@@ -931,6 +940,24 @@ export interface RecentActivityCache {
 export function createRecentActivityCache(): RecentActivityCache {
   return { state: { scannedLines: 0, entries: [], prByRun: new Map(), ledgerTail: createLedgerTailCache() } };
 }
+
+/** W1-T18574: how many candidates a saved feed replays: ten times what the feed holds, so that rows of unfiled tasks leave enough. */
+const RECENT_LOG_CAP = RECENT_ACTIVITY_HISTORY_CAP * 10;
+
+/** W1-T18574: a feed whose fold is saved. What an entry shows depends on the plan and on GitHub as well as on its row, so
+ *  the candidates are saved without either, and a loaded feed replays them under those of its first read, as a full read does. */
+export const savedRecentActivity = {
+  code: (): string => [feedRecentActivity, appendRecentCandidate, recentCandidateIdentity, decoratePrTitle, replayRecentLog, RECENT_LOG_CAP, recentEntryCode(), ...OPERATOR_ACTION_STEPS].join("\n"),
+  create(): RecentActivityCache {
+    const cache = createRecentActivityCache();
+    cache.state.log = [];
+    return cache;
+  },
+  save: ({ state }: RecentActivityCache): unknown => ({ prByRun: state.prByRun, log: state.log!.slice(-RECENT_LOG_CAP) }),
+  load({ state }: RecentActivityCache, saved: unknown): void {
+    Object.assign(state, saved as Pick<RecentActivityState, "prByRun" | "log">, { replayLog: true });
+  },
+};
 
 /** Decorate via prByRef, never gate entries (W1-T184). Missing titles stay silent;
  *  readFailed marks githubUnavailable so outages remain visible (W1-T181). */
@@ -1002,9 +1029,20 @@ function appendRecentCandidate(deps: BoardDeps, cache: RecentActivityCache, entr
   if (state.entries.length > RECENT_ACTIVITY_HISTORY_CAP) state.entries.shift();
 }
 
+/** W1-T18574: makes the entries of a loaded feed from its candidates, by the steps {@link feedRecentActivity} takes per row. */
+function replayRecentLog(deps: BoardDeps, cache: RecentActivityCache): void {
+  const state = cache.state;
+  state.replayLog = false;
+  const log = state.log!.map(({ entry, operator }) => ({ entry: { ...entry, title: deps.plan.byId.get(entry.taskId)?.title ?? entry.taskId }, operator }));
+  state.retainedCandidates = log.slice(-RECENT_ACTIVITY_HISTORY_CAP).map(({ entry }) => entry);
+  for (const { entry, operator } of log) if (operator || deps.plan.byId.has(entry.taskId)) appendRecentCandidate(deps, cache, entry);
+  state.plan = new WeakRef(deps.plan);
+}
+
 /** Replay bounded event projections after a plan replacement; never retain raw worker/tool payloads. */
 export function feedRecentActivity(deps: BoardDeps, cache: RecentActivityCache, newLines: ReadonlyArray<Record<string, unknown>>): void {
   const state = cache.state;
+  if (state.replayLog) replayRecentLog(deps, cache);
   const retained = state.retainedCandidates ??= [];
   if (state.plan !== undefined && state.plan.deref() !== deps.plan) {
     state.entries = state.entries.map(entry => ({ ...entry, title: deps.plan.byId.get(entry.taskId)?.title ?? entry.title }));
@@ -1033,6 +1071,7 @@ export function feedRecentActivity(deps: BoardDeps, cache: RecentActivityCache, 
     const entry = runId ? { ...projected, runId } : projected;
     retained.push(entry);
     if (retained.length > RECENT_ACTIVITY_HISTORY_CAP) retained.shift();
+    if (state.log && state.log.push({ entry, operator: isOperatorAction }) > 2 * RECENT_LOG_CAP) state.log = state.log.slice(-RECENT_LOG_CAP);
     if (!task && !isOperatorAction) continue;
     appendRecentCandidate(deps, cache, entry);
   }

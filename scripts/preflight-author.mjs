@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 // Author-time feedback, not a substitute for the required hosted full-suite/coverage verdict.
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { affectedSelectionOrFull, buildAffectedSuitesGraph, changedSymbols, fullRunTrigger, isPlanOnlyDiff,
-  planOnlySelectionOrFull, readAffectedSuitesInput, readPlanOnlyListing, symbollessSourceFiles } from '../src/lib/affected-suites.ts';
+  planOnlySelectionOrFull, readAffectedSuitesInput, readMapCanNarrow, readPlanOnlyListing, readReadMapInput, symbollessSourceFiles } from '../src/lib/affected-suites.ts';
 import { authorCiSplit, callerReachableSuites, readAuthorCiContract } from '../src/lib/ci-parity.ts';
 import { authorTestRunnerArgs } from '../src/lib/test-run-timeout.ts';
 import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurrency, readHostLoad, readMemoryHeadroom,
@@ -33,6 +33,7 @@ import { guardedAuthorEntry, MacAuthorCapacityRefusal, macAuthorMemorySeams, mac
 import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
 import { authorPushEligibility, failingTestsFromTap, preexistingReds, PUSH_STAGES } from './lib/author-push-eligibility.mjs';
+import { authorTaskHoldLine, readTaskHoldInChild } from './lib/author-task-hold.mjs';
 export { authorPushEligibility, failingTestsFromTap, preexistingReds } from './lib/author-push-eligibility.mjs';
 
 /** The exit status of a run whose selection the host cannot carry: distinct from pass (0) and fail (1). */
@@ -118,15 +119,22 @@ export function deadlineHostBudget(budget, { deadline, now = Date.now(), grant }
     inputs: { ...budget.inputs, deadline, pricedAtMs: now, shutdownReserveMs: AUTHOR_SHUTDOWN_RESERVE_MS } };
 }
 
-/** The priced cost of `suites` in suite-milliseconds: each at its manifest duration, an unknown file at the
- *  manifest median, never below {@link AUTHOR_MIN_SUITE_COST_MS}; times the author runtime safety factor. */
+const manifestFiles = (manifest) => (manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} });
+
+/** The raw price of one suite: its manifest duration, an unknown file at the manifest median, never below
+ *  {@link AUTHOR_MIN_SUITE_COST_MS}. */
+const rawSuiteCostMs = (suite, files, median) =>
+  Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+
+/** The priced cost of `suites` in suite-milliseconds: {@link rawSuiteCostMs} of each, times the author runtime
+ *  safety factor. It sorts the whole manifest for its median, so a caller that prices suites one by one shares it. */
 export function priceSelection(suites, manifest) {
-  const files = manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} };
+  const files = manifestFiles(manifest);
   const median = medianMeasuredDurationMs(files);
   let unmeasured = 0, total = 0;
   for (const suite of suites) {
     if (!(manifestEntryFor(files, suite) > 0)) unmeasured += 1;
-    total += Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+    total += rawSuiteCostMs(suite, files, median);
   }
   return { suites: suites.length, unmeasured, medianMs: median, rawMs: total,
     costMs: Math.ceil(total * AUTHOR_RUNTIME_SAFETY_FACTOR), safetyFactor: AUTHOR_RUNTIME_SAFETY_FACTOR };
@@ -147,23 +155,55 @@ export function capacityVerdict(suites, manifest, budget) {
     budgetSource: budget.source ?? 'legacy-wall-share' };
 }
 
+/** W1-T17921: the suites that failed in pull request CI in the last week, each with the number of branches it
+ *  failed on. The test gardener (src/lib/test-gardener.ts) keeps it. */
+export const RECENT_RED_SUITES_PATH = 'scripts/recent-red-suites.json';
+/** The share of the budget the recently red suites may use before the rest runs. */
+export const AUTHOR_RECENT_RED_SHARE = 1 / 4;
+
+/** The list `root` holds. One that is missing or cannot be read lists nothing and says why. */
+export function readRecentRedSuites(root, read = readFileSync) {
+  try {
+    const suites = JSON.parse(read(join(root, RECENT_RED_SUITES_PATH), 'utf8'))?.suites;
+    if (!suites || typeof suites !== 'object' || Array.isArray(suites) ||
+        Object.values(suites).some((count) => !positiveInteger(count))) throw new Error('it does not map suites to branch counts');
+    return { suites };
+  } catch (error) {
+    return { suites: {}, reason: error.code === 'ENOENT' ? `${RECENT_RED_SUITES_PATH} is missing`
+      : `${RECENT_RED_SUITES_PATH} is unreadable: ${error.message}` };
+  }
+}
+
 /**
  * The narrow subset of an over-capacity selection that fits, ordered by reach: the changed tests, then the
- * narrow candidate, then (only for an import-graph floor, never a full fallback) the rest cheapest first.
+ * narrow candidate, then the recently red suites, then (only for an import-graph floor, never a full fallback)
+ * the rest cheapest first. W1-T17921: `recentRed` maps a suite to the branches it recently failed on; those
+ * suites run most branches per second of cost first, inside {@link AUTHOR_RECENT_RED_SHARE} of the budget, and
+ * one that does not fit there stays in the rest. `joining` names suites outside the selection that may run in
+ * that share only, so a full fallback's partial set never grows past it.
  */
-export function fittingSubset(suites, manifest, budget, { changed = [], narrow = [], includeRest = true } = {}) {
+export function fittingSubset(suites, manifest, budget, { changed = [], narrow = [], includeRest = true, recentRed = {}, joining = [] } = {}) {
   const changedSet = new Set(changed), narrowSet = new Set(narrow);
   const tier = (suite) => (changedSet.has(suite) ? 0 : narrowSet.has(suite) ? 1 : 2);
-  const cost = (suite) => priceSelection([suite], manifest).costMs;
+  // Each suite is priced once, against one median: priced in every comparison, 5,100 suites took 6 CPU minutes to order.
+  const files = manifestFiles(manifest), median = medianMeasuredDurationMs(files);
+  const costs = new Map([...suites, ...joining].map((suite) => [suite, Math.ceil(rawSuiteCostMs(suite, files, median) * AUTHOR_RUNTIME_SAFETY_FACTOR)]));
+  const cost = (suite) => costs.get(suite);
   const ordered = [...suites].filter((suite) => includeRest || tier(suite) < 2)
     .sort((a, b) => tier(a) - tier(b) || cost(a) - cost(b) || a.localeCompare(b));
-  const ran = [];
+  const reds = [...costs.keys()].filter((suite) => tier(suite) === 2 && recentRed[suite] > 0)
+    .sort((a, b) => recentRed[b] / cost(b) - recentRed[a] / cost(a) || a.localeCompare(b));
+  const kept = new Set();
   let used = 0;
-  for (const suite of ordered) {
-    const next = cost(suite);
-    if (used + next <= budget.budgetMs) { ran.push(suite); used += next; }
-  }
-  const kept = new Set(ran);
+  const take = (candidates, limitMs) => {
+    for (const suite of candidates) {
+      if (!kept.has(suite) && used + cost(suite) <= limitMs) { kept.add(suite); used += cost(suite); }
+    }
+  };
+  take(ordered.filter((suite) => tier(suite) < 2), budget.budgetMs);
+  take(reds, Math.min(budget.budgetMs, used + budget.budgetMs * AUTHOR_RECENT_RED_SHARE));
+  take(ordered, budget.budgetMs);
+  const ran = [...kept];
   return { ran: ran.sort(), skipped: [...suites].filter((suite) => !kept.has(suite)).sort(), costMs: used };
 }
 
@@ -212,6 +252,18 @@ export function fullFallbackPartialSet({ root, changed, suites, fullRun, range, 
     modelled: [...new Set(modelled)].sort() };
   return { setAside, tiers, suites: [...new Set([...tiers.changed, ...tiers.setAsideReaders, ...tiers.modelled])].sort(),
     ...(unavailable.length > 0 ? { unavailable } : {}) };
+}
+
+/** The part of a full fallback's partial set that fits: changed tests, set-aside readers, recently red suites, then
+ *  the modelled rest. Recently red suites from outside the set join it (W1-T17921), unless a run that would meet its
+ *  runtime deadline without them would be refused with them. */
+export function partialFittingSubset(partial, manifest, budget, { recentRed, joining, meetsDeadline = () => true }) {
+  const fitting = (joined) => fittingSubset(partial.suites, manifest, budget, { changed: partial.tiers.changed,
+    narrow: partial.tiers.setAsideReaders, recentRed, joining: joined });
+  const subset = fitting(joining);
+  const joined = new Set(joining);
+  if (!subset.ran.some((suite) => joined.has(suite)) || meetsDeadline(subset.ran)) return subset;
+  return { ...fitting([]), joinRefused: 'the suites outside the partial set do not fit the runtime deadline' };
 }
 
 /** The W1-T9953 sentence a full-fallback run prints, ran or not: what ran locally and what is CI's. */
@@ -265,6 +317,13 @@ export function authorEnvironment(parent) {
     'GIT_CONFIG_COUNT', 'GIT_IMPLICIT_WORK_TREE', 'GIT_GRAFT_FILE', 'GIT_NO_REPLACE_OBJECTS',
     'GIT_REPLACE_REF_BASE', 'GIT_SHALLOW_FILE', 'GIT_INTERNAL_SUPER_PREFIX']) delete env[key];
   return env;
+}
+
+/** W1-T17547 — the static step's head ref, only when one was declared: worker-branch-shape reads $GITHUB_HEAD_REF before
+ *  the current branch, which a detached checkout does not have. Undeclared adds nothing, so an inherited value stands. */
+export function declaredHeadRefEnvironment(publicationIdentity, declaredHeadRef) {
+  const branch = publicationIdentity?.headRef ?? declaredHeadRef?.replace(/^refs\/heads\//, '');
+  return typeof branch === 'string' && branch !== '' ? { GITHUB_HEAD_REF: branch } : {};
 }
 
 export function verifiedSuites(root, suites) {
@@ -589,28 +648,109 @@ export function testSummary(output) {
   return fields.every((field) => summary[field] !== null) ? summary : null;
 }
 
+/** BACKSTOP: what one nightly-artifact fetch may take in all, its GitHub pacing included. Past it the run keeps today's selection. */
+export const NIGHTLY_ARTIFACT_BOUND_MS = 60_000;
+/** The transport stops its own `gh` this long before the read's child is killed, so a slow download leaves no orphan. */
+const NIGHTLY_ARTIFACT_MARGIN_MS = 1000;
+/** One read through the transport, which owns every `gh` spawn and routes through a live broker. It runs in a child
+ *  because the transport may wait its turn synchronously, which no timeout on the `gh` call bounds. */
+const TRANSPORT_READ = `import(process.argv[1]).then(({ ghExec }) => {
+  const { args, opts } = JSON.parse(process.argv[2]);
+  process.stdout.write(ghExec(args, opts));
+}).catch((error) => { process.stderr.write(String(error.stderr || error.message)); process.exitCode = 1; });`;
+
+/** Where one account keeps the nightly artifacts its author runs fetched: its own folder under the tmp dir. */
+const nightlyArtifactCache = () => join(tmpdir(), `rmd-author-nightly-${process.getuid?.() ?? 'user'}`);
+
+/** W1-T12505 — `file` of the newest `artifact` a successful coverage-nightly run on main uploaded, as `{ path }` in
+ *  `cacheDir`, or `{ problem }`: a failure is always named, never thrown. */
+export function fetchNightlyArtifact({ root, artifact, file, spawn = spawnSync, cacheDir = nightlyArtifactCache(),
+  boundMs = NIGHTLY_ARTIFACT_BOUND_MS }) {
+  const deadline = Date.now() + boundMs;
+  const read = (args) => {
+    const left = deadline - Date.now();
+    if (left <= NIGHTLY_ARTIFACT_MARGIN_MS) throw new Error(`its ${boundMs} ms bound passed`);
+    const opts = { cwd: root, encoding: 'utf8', timeout: left - NIGHTLY_ARTIFACT_MARGIN_MS, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] };
+    const child = spawn(process.execPath, ['--import', 'tsx', '-e', TRANSPORT_READ,
+      new URL('../src/lib/github-transport.ts', import.meta.url).href, JSON.stringify({ args, opts })],
+    { cwd: REPO_ROOT, encoding: 'utf8', timeout: left, killSignal: 'SIGKILL' });
+    if (child.status === 0 && !child.error) return child.stdout;
+    throw new Error(String(child.error?.message || child.stderr || `ended ${child.signal ?? child.status}`).trim().slice(-300));
+  };
+  try {
+    const runs = JSON.parse(read(['run', 'list', '--workflow', 'coverage-nightly.yml', '--branch', 'main', '--status', 'success',
+      '--limit', '5', '--json', 'databaseId']));
+    mkdirSync(cacheDir, { recursive: true, mode: 0o700 });
+    const owned = lstatSync(cacheDir);
+    if (!owned.isDirectory() || (process.getuid && owned.uid !== process.getuid())) throw new Error(`${cacheDir} is not this account's folder`);
+    let missed = '';
+    for (const { databaseId } of runs) {
+      const name = `${artifact}-${Number(databaseId)}-${file}`, path = join(cacheDir, name);
+      if (existsSync(path)) return { path };
+      const staging = mkdtempSync(join(cacheDir, 'rmd-download-'));
+      try {
+        read(['run', 'download', String(databaseId), '--name', artifact, '--dir', staging]);
+        renameSync(join(staging, file), path);
+        for (const old of readdirSync(cacheDir)) if (old.startsWith(`${artifact}-`) && old !== name) rmSync(join(cacheDir, old), { force: true });
+        return { path };
+      } catch (error) {
+        missed = ` (run ${databaseId}: ${error.message})`;
+      } finally {
+        rmSync(staging, { recursive: true, force: true });
+      }
+    }
+    throw new Error(`none in the newest ${runs.length} successful run(s)${missed}`);
+  } catch (error) {
+    return { problem: `the nightly ${artifact} artifact could not be fetched: ${error.message}` };
+  }
+}
+
+/** Main's nightly read map as a cached file. A test-runner process never fetches: a suite that wants a map injects one. */
+export function nightlyReadMap({ root, testRunner = Boolean(process.env.NODE_TEST_CONTEXT), fetch = fetchNightlyArtifact }) {
+  if (testRunner) return { problem: 'the nightly read-map fetch is off under the test runner' };
+  return fetch({ root, artifact: 'read-map', file: 'read-map.json' });
+}
+
+/**
+ * W1-T12505 — the read map for `changed`, asked for only when it could narrow one of the paths, and the paths to
+ * select from. Git lists a rename by its new path alone; without a map that path forces every suite, so with one the
+ * old path must be selected from too when it forces a full run, or the suites that read it would be left out.
+ */
+function authorReadMap(root, changed, range, run, fetchReadMap) {
+  if (!changed.some(readMapCanNarrow)) return { paths: changed };
+  const unusable = (mapProblem) => ({ paths: changed, readMap: { mapProblem, drift: { changedSinceMap: [] } } });
+  const sides = run('git', ['diff', '--name-only', '-z', '--no-renames', range]);
+  if (sides.status !== 0) return unusable(`the renamed paths of ${range} could not be read`);
+  const fetched = fetchReadMap({ root });
+  if (fetched.path === undefined) return unusable(fetched.problem);
+  const departed = sides.stdout.split('\0').filter((path) => path && !changed.includes(path) && fullRunTrigger([path]) !== undefined);
+  return { paths: [...changed, ...departed], readMap: readReadMapInput(root, fetched.path, range.split('...')[0], run) };
+}
+
 /** The author selection for `changed` over `range` (`<base>...<head>`): the floor, plus the NARROW
  *  candidate (changed tests, suites naming a changed source symbol or its src/ caller, path readers,
  *  suites naming a changed file) whenever every changed source file names a symbol. A file whose
  *  hunks name none — an import-only edit, a deletion — leaves `narrow` absent, so the floor runs. */
-export function authorSelection(root, changed, range, spawn = spawnSync) {
+export function authorSelection(root, changed, range, spawn = spawnSync, { fetchReadMap = nightlyReadMap } = {}) {
   // W1-T7809: a plan-only diff runs plan lint and the suites that read its shards, not every loadPlan caller.
   if (isPlanOnlyDiff(changed)) return planOnlySelectionOrFull(changed, () => readPlanOnlyListing(root, changed));
-  return affectedSelectionOrFull(changed, () => {
-    const scoped = (file, args, opts = {}) => {
-      const result = spawn(file, args, { cwd: root, encoding: 'utf8', maxBuffer: 100 * 1024 * 1024,
-        env: authorEnvironment(process.env), ...opts });
-      return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '',
-        ...(result.error ? { error: result.error.message } : {}), ...(result.signal ? { signal: result.signal } : {}) };
-    };
+  const scoped = (file, args, opts = {}) => {
+    const result = spawn(file, args, { cwd: root, encoding: 'utf8', maxBuffer: 100 * 1024 * 1024,
+      env: authorEnvironment(process.env), ...opts });
+    return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '',
+      ...(result.error ? { error: result.error.message } : {}), ...(result.signal ? { signal: result.signal } : {}) };
+  };
+  const { paths, readMap } = authorReadMap(root, changed, range, scoped, fetchReadMap);
+  const mapped = readMap === undefined ? {} : { readMap };
+  return affectedSelectionOrFull(paths, () => {
     const diff = scoped('git', ['diff', '-U0', range, '--', 'src', 'scripts', 'bin']);
     if (diff.status !== 0) throw new Error(`git diff -U0 ${range} exited ${diff.status}: ${diff.stderr.trim().slice(0, 200)}`);
     const readFile = (path) => readFileSync(join(root, path), 'utf8');
     const symbolless = symbollessSourceFiles(changed, diff.stdout, readFile);
-    if (symbolless.length > 0) return readAffectedSuitesInput(root, changed);
+    if (symbolless.length > 0) return readAffectedSuitesInput(root, paths, mapped);
     const symbols = changedSymbols(diff.stdout, readFile);
     const symbolSuites = symbols.length === 0 ? [] : callerReachableSuites(symbols, root, scoped).suites;
-    return readAffectedSuitesInput(root, changed, { symbolSuites });
+    return readAffectedSuitesInput(root, paths, { symbolSuites, ...mapped });
   });
 }
 
@@ -917,11 +1057,13 @@ export function npmUnderRunningNode({ execPath = process.execPath, exists = exis
   return { file: execPath, args: [cli], binDir };
 }
 
-export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
-  select = (changed, range) => authorSelection(root, changed, range), host, admitHost = () => undefined,
+export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = nightlyReadMap,
+  select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap }), host, admitHost = () => undefined,
   // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
   macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
-  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {} } = {}) {
+  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {},
+  // W1-T17941: a test names its own reader, so no suite reads the live catalog.
+  readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild } = {}) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1134,6 +1276,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
       receipt.affectedTestsNotRunReason = `commit trailers ${receipt.commitTrailers.state}; no selection, dependency, census, heavy slot, static or test phase was started`;
       throw new Error(receipt.commitTrailers.message);
     }
+    const ownTask = readTaskHold && commitTaskTrailersAtRange({ baseSha: receipt.baseSha, headSha: receipt.headSha, root, git })?.at(0)?.taskId;
+    const holdLine = ownTask && authorTaskHoldLine(ownTask, readTaskHold(ownTask, values['head-ref']));
+    if (holdLine) console.warn(holdLine);
     const selection = select(receipt.changedFiles, `${receipt.baseSha}...${receipt.headSha}`);
     // The narrow selection runs when it was computed and names a suite; else the floor; else all.
     const narrow = selection.fullRun ? undefined : selection.narrow;
@@ -1142,11 +1287,16 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
     receipt.selection = selection.fullRun ? 'full-fallback' : selection.planOnly ? 'plan-only' : narrow?.length ? 'affected-narrow'
       : selection.suites.length > 0 ? 'affected-floor' : 'full-fallback';
     receipt.reasons = selection.reasons;
+    // W1-T12505: which read map chose the readers, or why none did.
+    if (selection.readMapSha !== undefined) receipt.readMapSha = selection.readMapSha;
+    if (selection.readMapFallback !== undefined) receipt.readMapFallback = selection.readMapFallback;
     if (!selection.fullRun && receipt.selection === 'full-fallback') receipt.reasons = [...selection.reasons, 'empty affected floor: refusing a zero-test green'];
     receipt.suites = verifiedSuites(root, receipt.selection === 'full-fallback' ? listTestFiles(root)
       : receipt.selection === 'affected-narrow' ? narrow : selection.suites);
     // A plan-only selection may name no suite: plan lint is then its whole check, and it says so.
     if (receipt.suites.length === 0 && receipt.selection !== 'plan-only') throw new Error('no verified test files in the checkout');
+    if (receipt.readMapSha) console.log(`author read map: ${receipt.readMapSha} chose the suites that read a changed deploy/ or json file`);
+    if (receipt.readMapFallback) console.log(`author read map: not used; ${receipt.readMapFallback}`);
     console.log(`author selection: ${receipt.selection}, ${receipt.suites.length} suite(s) (floor ${receipt.floorSize ?? 'full'}, narrow ${receipt.narrowSize ?? 'none'}); head=${receipt.headSha}, base=${receipt.baseSha}`);
     // W1-T9953: name why, and set aside what forced it; the partial set is all that may run locally.
     let partial;
@@ -1156,6 +1306,12 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
         fullRun: Boolean(selection.fullRun), range: `${receipt.baseSha}...${receipt.headSha}`, select });
       if (partial.unavailable) for (const why of partial.unavailable) console.log(`full-fallback partial set: ${why}`);
     }
+    // W1-T17921: the suites that recently went red in CI, which an over-budget selection runs early.
+    const recentRed = readRecentRedSuites(root);
+    receipt.recentRed = { listed: Object.keys(recentRed.suites).length, ran: 0, ...(recentRed.reason ? { reason: recentRed.reason } : {}) };
+    if (recentRed.reason) console.log(`recently red suites: not used; ${recentRed.reason}`);
+    // A repo-wide count suite imports nothing that names the change, so no reach arm puts it in the partial set.
+    const joining = partial ? receipt.suites.filter((suite) => recentRed.suites[suite] > 0 && !partial.suites.includes(suite)) : [];
     if (!values['dry-run']) {
       let dependencyBefore=authorDependencyProvenance(root);
       // W1-T11468: a checkout's own seed materialization behind its lockfile is re-primed once, then re-checked.
@@ -1336,7 +1492,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                 join(root, 'src/run-task.ts'), 'preflight', '--from', receipt.baseSha,
                 '--summary-file', staticSummaryPath]);
               const censusAnswer = { RMD_AUTHOR_CENSUS_ANSWERED: `${receipt.headSha}:${censusTimeBound ? 'time-bound' : 'ok'}` };
-              const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
+              const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...declaredHeadRefEnvironment(receipt.publicationIdentity, values['head-ref']),
+                ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
               staticOk = staticResult.status === 0 && !staticResult.signal && !staticResult.error;
               report('static-preflight', staticResult, staticOk, { priority: staticCommand.priority,
                 ...(staticResult.status === 1 && !staticResult.signal && !staticResult.error ? staticFailureMetadata(staticSummaryPath) : {}) });
@@ -1363,7 +1520,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
             if (testsReused) cancelSuites('affected-tests reused: every selected suite passed in the last run');
             else {
               // W1-T9951: a selection naming no suite leaves the line; one that names suites waits its turn here.
-              if ((partial ? partial.suites : receipt.suites).length === 0) cancelSuites('the selection names no suite');
+              if ((partial ? [...partial.suites, ...joining] : receipt.suites).length === 0) cancelSuites('the selection names no suite');
               else admitSuites();
               // W1-T7809: price the selection against what this host can carry NOW, before spending it.
               // W1-T11891: only a real acquired grant is execution capacity; its width is the measured bound.
@@ -1390,9 +1547,11 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
               let notRun = false;
               let partialSentenceAfterRun;
               if (partial) {
-                // Changed tests, then set-aside readers, then the modelled rest, each cheapest first, within the budget.
-                const subset = fittingSubset(partial.suites, manifest, budget, { changed: partial.tiers.changed,
-                  narrow: partial.tiers.setAsideReaders, includeRest: true });
+                // Changed tests, then set-aside readers, then recently red suites, then the modelled rest, within the budget.
+                const subset = partialFittingSubset(partial, manifest, budget, { recentRed: recentRed.suites, joining,
+                  ...(runtimeProfile ? { meetsDeadline: (files) => runtimeSelectionFit(files, manifest, runtimeProfile, { workers: executionWorkers,
+                    admittedWorkers: slot.concurrency, deadline, staticReserveMs: 0 }).fits } : {}) });
+                if (subset.joinRefused) receipt.recentRed.reason = subset.joinRefused;
                 receipt.selectedArm = 'full-fallback';
                 receipt.selection = 'over-capacity';
                 const sentence = partialSentence(subset.ran.length, receipt.suites.length, partial.setAside);
@@ -1411,7 +1570,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                 }
               } else if (!verdict.fits) {
                 const subset = fittingSubset(receipt.suites, manifest, budget, { changed: receipt.changedFiles,
-                  narrow: narrow ?? [], includeRest: receipt.selection !== 'full-fallback' });
+                  narrow: narrow ?? [], includeRest: receipt.selection !== 'full-fallback', recentRed: recentRed.suites });
                 receipt.selectedArm = receipt.selection;
                 receipt.selection = 'over-capacity';
                 const inputs = JSON.stringify(verdict.inputs);
@@ -1455,6 +1614,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync,
                 '--import', 'tsx', '--import', './test/setup/tmp-hygiene.ts', ...ranSuites], root, manifest), ranSuites, manifest), judged.args), executionWorkers));
               const tests = runStep(testsName, child.args, child.file, judged.env, AUTHOR_STEP_RUNTIME_MS, slot.heartbeat);
               if (receipt.tiered) receipt.tiered.ran = [...ranSuites];
+              receipt.recentRed.ran = ranSuites.filter((suite) => recentRed.suites[suite] > 0).length;
               if (receipt.partial) {
                 receipt.partial.ran = [...ranSuites];
                 receipt.partial.leftToCi = receipt.suites.length - ranSuites.length;

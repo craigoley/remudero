@@ -33,8 +33,6 @@ import type { Config } from "#src/lib/config-schema.js";
 const CFG = {} as unknown as Config;
 const table = (mut: (m: any) => void = () => {}) => {
   const m = parse(readFileSync(".remudero/mounts.yaml", "utf8")) as any;
-  m.tiers = { ...m.tiers, "gpt-5.6-terra": 3, "gpt-5.6-luna": 2 };
-  m.capabilities.claude = { ...m.capabilities.claude, "gpt-5.6-terra": "frontier", "gpt-5.6-luna": "balanced" };
   mut(m);
   return m;
 };
@@ -43,7 +41,7 @@ test("a squeeze_model nothing selects from is REFUSED at load, not silently igno
   // BOTH ROWS, because both resolvers are unreachable and either would read as configured.
   for (const row of ["architect", "judge"]) {
     assert.throws(
-      () => validateMounts(table((m) => { m[row].squeeze_model = "gpt-5.6-terra"; }), {}),
+      () => validateMounts(table((m) => { m[row].squeeze_model = "gpt-6.1-terra"; }), {}),
       (e: unknown) => {
         assert.ok(e instanceof MountsError, `${row}: must fail as a MountsError`);
         assert.match(String((e as Error).message), /NOTHING READS IT/, `${row}: the refusal must say why`);
@@ -58,7 +56,7 @@ test("the refusal names the paths that DO survive a maxed subscription", () => {
   // A refusal that only says no sends the reader looking for a seat that does not exist. This one
   // has to point at the two mechanisms that actually carry work when the subscription is gone.
   const err = (() => {
-    try { validateMounts(table((m) => { m.architect.squeeze_model = "gpt-5.6-terra"; }), {}); return ""; }
+    try { validateMounts(table((m) => { m.architect.squeeze_model = "gpt-6.1-terra"; }), {}); return ""; }
     catch (e) { return String((e as Error).message); }
   })();
   assert.match(err, /api_key/, "the overflow valve (W1-T3705) is one of the two");
@@ -69,7 +67,8 @@ test("a table declaring NO squeeze seat loads and behaves exactly as before", ()
   // THE REGRESSION GUARD. The refusal must bite ONLY on the dead field — every live mount row, and
   // the real committed table, must be untouched by it.
   const mounts = validateMounts(table(), {});
-  assert.equal(architectModel(CFG, mounts), "claude-opus-5-5");
+  assert.equal(architectModel(CFG, mounts), mounts.architect.model);
+  assert.equal(mounts.capabilities?.claude[mounts.architect.model], "frontier");
   assert.equal(architectModel({} as unknown as Config), "opus", "the config default still answers with no table");
 });
 

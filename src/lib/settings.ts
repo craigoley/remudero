@@ -73,6 +73,7 @@ export const SANDBOX_KEYS = new Set([
   "failIfUnavailable",
   "autoAllowBashIfSandboxed",
   "allowUnsandboxedCommands",
+  "limits",
   "network",
   "filesystem",
   "credentials",
@@ -292,6 +293,13 @@ export function validateWorkerSettings(settings: unknown): void {
     throw new WorkerSettingsError(
       "`sandbox.allowNewRepositories` must not be true (a worker could plant git hooks or git config that later " +
         "run outside the sandbox).",
+    );
+  }
+
+  // SDK 0.3.354 added this key; "network" holds commands only in what reaches the network and leaves files open.
+  if (sandbox.limits !== undefined && sandbox.limits !== "all") {
+    throw new WorkerSettingsError(
+      "`sandbox.limits` must be absent or \"all\" (\"network\" opens the file system to a sandboxed command).",
     );
   }
 

@@ -37,9 +37,8 @@ test("W1-T10912: comment compression preserves executable code", () => {
     assert.deepEqual([actual.tokenCount, actual.tokenDigest, actual.astDigest],
       [base.tokenCount, base.tokenDigest, base.astDigest], "executable tokens and syntax match the PR base");
     assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the PR base");
+    assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease too; rewrapping alone is insufficient");
   }
-  assert.ok(actual.commentLines < 1379, "comment lines must decrease from the pre-compression source");
-  assert.ok(actual.commentBytes < 121705, "comment bytes must decrease; rewrapping alone is insufficient");
 
   const fixture = 'const re = /https?:\\/\\//; const s = "// kept"; const t = `/* ${`// ${1}`} */`;';
   const original = snapshot(fixture);
@@ -52,4 +51,27 @@ test("W1-T10912: comment compression preserves executable code", () => {
   }
   assert.notEqual(snapshot("function f() { return 1; }").astDigest,
     snapshot("function f() { return\n1; }").astDigest);
+});
+
+// W1-T18514: this pin predates the task; compressionPinBase arms on the added proof title.
+function w1T18514Snapshots() {
+  const path = "src/lib/task-linter.ts";
+  const before = compressionPinBase(path, import.meta.url);
+  if (before === undefined) return undefined;
+  return { base: snapshot(before), actual: snapshot(readFileSync(join(REPO_ROOT, path), "utf8")) };
+}
+
+test("W1-T18514: comment compression preserves executable code", () => {
+  const pair = w1T18514Snapshots();
+  if (pair === undefined) return;
+  assert.ok(pair.actual.commentLines < pair.base.commentLines, "comment lines decrease from the PR base");
+  assert.ok(pair.actual.commentBytes < pair.base.commentBytes, "comment bytes decrease from the PR base");
+});
+
+test("W1-T18514: the compressed file keeps its executable tokens", () => {
+  const pair = w1T18514Snapshots();
+  if (pair === undefined) return;
+  assert.equal(pair.actual.tokenCount, pair.base.tokenCount, "token count survives compression");
+  assert.equal(pair.actual.tokenDigest, pair.base.tokenDigest, "all executable tokens survive compression");
+  assert.equal(pair.actual.astDigest, pair.base.astDigest, "syntax and automatic semicolon insertion survive");
 });

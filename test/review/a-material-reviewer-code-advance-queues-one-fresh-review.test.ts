@@ -29,6 +29,7 @@ import { attest } from "#scripts/merge-queue-review-attest.mjs";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const OWNER = "acme";
 const REPO = "scratch";
@@ -66,6 +67,10 @@ function verdict(state: "success" | "failure" = "success"): ReviewVerdict {
   const judged = judgeReview([CRITERION], { diff: DIFF, report: "W1-T11847 the thing works.", headCheckoutDir: "/head", execProof: () => "pass" });
   return { ...judged, state };
 }
+
+// A delivered pass is kept when reviewer code advances, so the requeue these tests measure starts from a failure.
+const FAILED_ROW = { state: "failure", decision_verdict: verdict("failure"), reviewer_outcome: "failure" };
+const FAILED_VIEW = { reviewState: "failure", unmetCriteria: verdict("failure").criteria } satisfies Partial<OpenPrView>;
 
 function shim(t: TestContext, over: { lifecycle?: "open" | "closed"; liveState?: string } = {}) {
   const routes: GhShimRoute[] = [
@@ -105,10 +110,13 @@ function sweepFixture(t: TestContext, mainSha: string, over: Partial<OpenPrView>
     dispatchFix: () => assert.fail("unexpected fix"), escalate: () => assert.fail("unexpected escalation"),
     postReview: (_pr, mode = { kind: "full-review" }) => { reviews.push(mode); onReview(); },
   };
-  const deliver = (row: Record<string, unknown> = {}) => appendLedger(ledgerPath, {
-    run_id: "review-original", task_id: TASK, step: "review.posted", state: "success", pr_url: URL, head_sha: HEAD,
-    review_input_digest: DIGEST, decision_verdict: verdict(), reviewer_code_sha: history.code, reviewer_outcome: "success", ...row,
-  });
+  const deliver = (row: Record<string, unknown> = {}) => {
+    appendLedger(ledgerPath, {
+      run_id: "review-original", task_id: TASK, step: "review.posted", state: "success", pr_url: URL, head_sha: HEAD,
+      review_input_digest: DIGEST, decision_verdict: verdict(), reviewer_code_sha: history.code, reviewer_outcome: "success", ...row,
+    });
+    if (row.state === "failure") appendLedger(ledgerPath, spentRepairTurn({ run_id: "review-original", task_id: TASK, head_sha: HEAD }, pr.prNumber));
+  };
   const run = async (view: OpenPrView = pr) => {
     await withLiveWritesAllowed(() => runSweep([view], deps, DEFAULT_SWEEP_POLICY));
     return readLedgerLines(ledgerPath).findLast((row) => row.step === "sweep.disposed");
@@ -153,9 +161,9 @@ test("W1-T11847: terminal review provenance is full in the ledger and visible st
 });
 
 test("W1-T11847: one reviewer-code advance posts pending and admits one review", async (t) => {
-  const gh = shim(t);
-  const f = sweepFixture(t, HISTORY.material);
-  f.deliver();
+  const gh = shim(t, { liveState: "failure" });
+  const f = sweepFixture(t, HISTORY.material, FAILED_VIEW);
+  f.deliver(FAILED_ROW);
   f.setOnReview(() => {
     assert.equal(gh.posts().filter((call) => call.includes("state=pending")).length, 1, "pending is posted before the review is admitted");
     // The admitted review is still judging: its own pending row is the newest review row for this head.
@@ -173,10 +181,37 @@ test("W1-T11847: one reviewer-code advance posts pending and admits one review",
   assert.equal(requeue?.origin_main_sha, HISTORY.material);
   assert.equal(requeue?.requeue_key, `${URL}|${HEAD}|${HISTORY.code}`);
 
-  for (let pass = 0; pass < 2; pass++) await f.run({ ...f.pr, reviewState: "pending" });
+  for (let pass = 0; pass < 2; pass++) await f.run({ ...f.pr, reviewState: "pending", unmetCriteria: [] });
   assert.equal(f.requeues().length, 1, "repeated sweeps of the same URL, head and code sha add no requeue");
   assert.equal(f.reviews.length, 1, "repeated sweeps enqueue no duplicate review");
   assert.equal(gh.posts().length, 1, "repeated sweeps post no second status");
+});
+
+test("W1-T17884 criterion 1: a passed pull request keeps its pass and is armed when reviewer code advances", async (t) => {
+  const gh = shim(t);
+  const f = sweepFixture(t, HISTORY.material);
+  f.deliver({ capped: false, plan_only: false });
+  assert.equal((await judgeAt(HISTORY.material)(HISTORY.code)).status, "stale", "precondition: main changed the reviewer");
+  const row = await f.run();
+  assert.equal(row?.disposition, "mergeable", JSON.stringify(row));
+  assert.deepEqual(f.armed, [PR]);
+  assert.deepEqual([f.requeues().length, f.reviews.length, gh.posts().length], [0, 0, 0], "no requeue, no review, no status post");
+});
+
+test("W1-T17884 criterion 2: a pass already withdrawn on record that still shows success is armed without another review", async (t) => {
+  const gh = shim(t);
+  const f = sweepFixture(t, HISTORY.material);
+  f.deliver({ capped: false, plan_only: false });
+  appendLedger(f.ledgerPath, { run_id: "sweep-before", task_id: TASK, step: REVIEW_REQUEUED_STEP, reason: REVIEWER_CODE_ADVANCED,
+    pr_number: PR, pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, review_key: `input:${JSON.stringify([TASK, URL, HEAD, DIGEST])}`,
+    requeue_key: `${URL}|${HEAD}|${HISTORY.code}`, judged_reviewer_code_sha: HISTORY.code, delivered_run_id: "review-original", delivered_state: "success" });
+  const row = await f.run();
+  assert.equal(row?.disposition, "mergeable", JSON.stringify(row));
+  assert.deepEqual(f.armed, [PR]);
+  assert.deepEqual([f.requeues().length, f.reviews.length, gh.posts().length], [1, 0, 0], "the old request stands unused");
+  // The same request, once it posted its pending, still gets the review it announced.
+  await f.run({ ...f.pr, reviewState: "pending" });
+  assert.deepEqual(f.reviews.map((mode) => mode.kind), ["full-review"]);
 });
 
 test("W1-T11847: failure becomes pending before the only fresh terminal review", async (t) => {
@@ -202,9 +237,9 @@ test("W1-T11847: failure becomes pending before the only fresh terminal review",
   assert.equal(movedGh.posts().length, 0);
 
   // A closed PR refuses the pending post, so no review is admitted and no status is written.
-  const closedGh = shim(t, { lifecycle: "closed" });
-  const closed = sweepFixture(t, HISTORY.material);
-  closed.deliver();
+  const closedGh = shim(t, { lifecycle: "closed", liveState: "failure" });
+  const closed = sweepFixture(t, HISTORY.material, FAILED_VIEW);
+  closed.deliver(FAILED_ROW);
   const row = await closed.run();
   assert.equal(row?.disposition, "wait", JSON.stringify(row));
   assert.equal(closed.reviews.length, 0);
@@ -421,7 +456,8 @@ test("W1-T14152 criterion 6: the sweep requeues for a verdict-logic advance, nev
   assert.equal(placed.reviews.length, 0);
   assert.equal(gh.posts().length, 0, "no pending status is posted for a placement-only advance");
 
-  const advanced = sweepFixture(t, history.material, {}, { history, ledgerPath: placed.ledgerPath });
+  const advanced = sweepFixture(t, history.material, FAILED_VIEW, { history, ledgerPath: placed.ledgerPath });
+  advanced.deliver(FAILED_ROW);
   advanced.setOnReview(() => appendLedger(advanced.ledgerPath, { run_id: "review-fresh", task_id: TASK, step: "review.posted",
     state: "pending", pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, decision_verdict: { ...verdict(), state: "pending" } }));
   await advanced.run();
@@ -431,7 +467,7 @@ test("W1-T14152 criterion 6: the sweep requeues for a verdict-logic advance, nev
   assert.equal(rows[0]?.origin_main_sha, history.material);
   assert.ok((rows[0]?.changed_paths as string[] | undefined)?.includes("src/lib/review.ts"), JSON.stringify(rows[0]));
   assert.deepEqual(advanced.reviews.map((mode) => mode.kind), ["full-review"]);
-  await advanced.run({ ...advanced.pr, reviewState: "pending" });
+  await advanced.run({ ...advanced.pr, reviewState: "pending", unmetCriteria: [] });
   assert.equal(advanced.requeues().length, 1, "a second pass at the same main writes no second row");
 });
 

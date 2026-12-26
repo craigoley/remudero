@@ -1,10 +1,8 @@
 import { threadName } from "./thread-names.js";
 import { hydrateDependencyMainIdentitiesSteps } from "./dependency-main-identity.js";
-/** W1-T9722/W1-T4075: narrow read-plane entry; run-task.ts re-exports it, never import that CLI
- * transitively. Only read-plane workers install the producer. Graph/worker falsifier:
- * test/the-read-plane-worker-starts-from-a-narrow-entry.test.ts.
- * WORKER_ENTRIES registers it; startWorker selects a current node bundle or tsx .ts entry
- * (W1-T8777/W1-T9370); read_plane.worker_started records entry and isolate footprint. */
+/** W1-T9722/W1-T4075: narrow read-plane entry; run-task.ts re-exports it, never import that CLI transitively. Only
+ * read-plane workers install the producer. Falsifier: test/the-read-plane-worker-starts-from-a-narrow-entry.test.ts.
+ * startWorker picks a current bundle or tsx .ts entry (W1-T8777/W1-T9370); read_plane.worker_started records it. */
 import { relative } from "node:path";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
@@ -27,7 +25,8 @@ import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
 import { createChangedFilesCache } from "./changed-files-cache.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { escalationListingIsRouted, escalationTaskId, issueGatewayRepository, issueUrlRepository, pooledIssueIsCodeRepositorys, ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, type AsyncIssueGateway, type IssueGateway, type OpenIssue, prReferentFromIssueText, escalationHeadSha } from "./escalate.js";
-import { checkRunsRestArgs, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate } from "./open-prs-rest.js";
+import { checkRunsRestArgs, rememberCheckRunPages, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate, headRepositoryRefusal, ownHeadRows, type LeftToPerson, type RestPullRow } from "./open-prs-rest.js";
+import { leftToPersonRecorder } from "./left-to-person.js";
 import { peekChangedHeads, pruneAcknowledgedChangedHeads } from "./github-event-wake.js";
 import { readDrainLock } from "./drain-lock.js";
 import { DEFAULT_GITHUB_EVENT_WAKE_HEAD_RECHECK_MS, loadDefaultPolicy, type Policy } from "./policy.js";
@@ -36,17 +35,18 @@ import { codeqlAlertsReadDue } from "./pr-blocker.js";
 import { planFilesIdentity } from "./thread-plan.js";
 import { isInPlanScope } from "./plan-architect.js";
 import { appendLedger, appendLedgerWhole } from "./ledger.js";
-import { pullRequestOfUrl, readTaskDispatchHold } from "./task-dispatch-hold.js";
+import { isUnreadHoldRefusal, pullRequestOfUrl, readTaskDispatchHold } from "./task-dispatch-hold.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { classifyLogFetchFailure, logFetchRetryAtMs, readCheckRunOutputAsync } from "./ci-incidents.js";
 import { createSizedMemo } from "./ledger-union.js";
+import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { type BoardItem } from "./board-review.js";
 import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type QuarantinedTask, type MergedResolver, type Plan, type Task } from "./plan.js";
-import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewLedgerKeyFor, reviewRowNamesPr, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
+import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewClaimUnseenHere, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewRunThrew, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
 import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIds, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
-import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, pendingAnswerFor, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
+import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, operatorVerdictEvidence, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
 import { loadedReviewerCodeSha } from "./reviewer-health.js";
-import { readCiGateRequiredNames, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
+import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
 import { ghJson } from "./worker.js";
 import { runStepsAsync, runStepsSync, step, type Steps } from "./git-push.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
@@ -56,9 +56,9 @@ import { isFleetAuthoredText } from "./escalation-answers.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { isPlanOnlyFilingPr, PR_PENDING_PLACEHOLDER, resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
+import { unfinishedFileRetention } from "./unfinished-test-file.js";
 
-/** REST rollups preserve check-run order: retain external_id and the exact head/constituent
- * outcome beside each row without changing the shared REST mapper's unrelated callers. */
+/** REST rollups preserve check-run order: keep external_id and exact head/outcome per row; shared mapper unchanged. */
 export function attachPostedGateIds<T extends object>(
   rollup: T[],
   response: unknown,
@@ -81,18 +81,18 @@ export function attachPostedGateIds<T extends object>(
   return rollup;
 }
 
-export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: GhApiFetcher): Steps<OpenPrRest[]> {
+export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): Steps<OpenPrRest[]> {
   const checkRuns = new Map<string, unknown>();
   const combined = new Map<string, unknown>();
   const prs = yield* fetchOpenPrsRestSteps(owner, repo, (args, onRateLimit) => {
     const remember = (response: unknown) => {
-      if (args[1]?.includes("/check-runs?")) checkRuns.set(args[1], response);
+      rememberCheckRunPages(checkRuns, args, response);
       if (args[1]?.endsWith("/status")) combined.set(args[1], response);
       return response;
     };
     const response = fetch(args, onRateLimit);
     return response instanceof Promise ? response.then(remember) : remember(response);
-  });
+  }, left);
   for (const pr of prs) {
     if (pr.statusCheckRollup) {
       attachPostedGateIds(pr.statusCheckRollup, checkRuns.get(checkRunsRestArgs(owner, repo, pr.headRefOid)[1]));
@@ -102,8 +102,8 @@ export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: G
   return prs;
 }
 
-/** W1-T14035: the live `remudero-review` status's own GitHub id, kept beside its rollup entry so an owner proof read off the
- *  head's status history binds to that one post, never to another with the same text. Absent when GitHub gave none. */
+/** W1-T14035: the live `remudero-review` status's GitHub id, so an owner proof off the head's history binds to that
+ *  one post, not another with equal text. Absent when GitHub gave none. */
 export function attachReviewStatusId<T extends object>(rollup: T[], response: unknown): void {
   const statuses = (response as { statuses?: unknown } | undefined)?.statuses;
   const status = Array.isArray(statuses) ? statuses.find((candidate) => candidate?.context === REVIEW_CTX) : undefined;
@@ -120,45 +120,41 @@ function validReviewStatusId(id: unknown): id is number {
   return typeof id === "number" && Number.isSafeInteger(id) && id > 0;
 }
 
-/** Only the failing log's explicit `Run 'npm run <name>' and commit the result.` qualifies;
- * ordinary test/lint/type failures remain outside deterministic repair (rationale (5a)). */
+/** Only the failing log's explicit `Run 'npm run <name>' and commit the result.` qualifies; other failures stay
+ * outside deterministic repair (rationale (5a)). */
 export function remedyGeneratorNamedInLog(logTail: string): string | undefined {
   const m = /Run 'npm run ([\w:@./-]+)' and commit the result\.?/.exec(logTail ?? "");
   return m ? m[1] : undefined;
 }
 
-/** W1-T2733: BACKSTOP on distinct off-tail remedies; deduplication is primary.
- * {@link allCiFailuresAreGeneratorFixable} requires one remedy per failed check. */
+/** W1-T2733: BACKSTOP on distinct off-tail remedies; {@link allCiFailuresAreGeneratorFixable} needs one per check. */
 export const MAX_RETAINED_REMEDY_LINES = 5;
 
-/** W1-T2733 — the marker that says these lines did not come from the tail. Present ONLY when
- *  something was retained, so a log with no recognised remedy is byte-identical to before. */
+/** W1-T2733: marks lines not from the tail; present only when retained, else the log is byte-identical. */
 export const RETAINED_REMEDY_HEADER = "--- generator remedy line(s) retained from earlier in this job (W1-T2733) ---";
 
 /** W1-T3387: the semantic reviewer's hard cap for a PR with no task id (and so no declared `budget_usd`). */
 export const UNTASKED_REVIEW_BUDGET_USD = 15;
 
-/** W1-T3084/#4461: require merge plus positive implementation/build evidence, matching sweep.ts's
- * destructive consumers. Exported for three-value tests; false/unknown cannot credit a filing. */
+/** W1-T3084/#4461: require merge plus positive implementation evidence, like sweep.ts's destructive consumers.
+ * false/unknown cannot credit a filing. */
 export function creditIsReconcilable(c: { merged?: boolean; creditIsImplementation?: boolean; creditHasBuildDiff?: boolean; creditHasOtherBuildMerge?: boolean }): boolean {
   return c.merged === true && (c.creditIsImplementation === true || c.creditHasBuildDiff === true || c.creditHasOtherBuildMerge === true);
 }
 
-/** W1-T2304: pure BoardItem mapping; {@link defaultBoardReviewItems} performs the read.
- * Missing inputs fail OPEN: unknown age/red count = zero, unreadable projection = no escalation,
- * unresolved task/origin = not self-produced (W1-T2465), lest uncertainty hide real findings.
+/** W1-T2304: pure BoardItem mapping; {@link defaultBoardReviewItems} reads. Missing inputs fail OPEN (zero, no
+ * escalation, not self-produced W1-T2465), so uncertainty never hides real findings.
  * Why: docs/forensics/tick-read-worker.md#boarditemescalationinfo */
 export interface BoardItemEscalationInfo {
   title?: string;
   issueUrl?: string;
   unverified?: true;
-  /** W1-T2466: the escalation's own `StatusProjection.escalationOpenedAt` — when it became a
-   *  needs-human item, threaded through unread the same way title/issueUrl/unverified are. */
+  /** W1-T2466: `StatusProjection.escalationOpenedAt`, when it became needs-human; threaded like title/issueUrl. */
   openedAt?: string;
 }
 
-/** W1-T2465: match board-review.ts's `board-review:stale:<ref>` / `board-review:escalation:<ref>`
- *  origins and inbox.ts's deriveLegacyReferent. Duplicate the pattern to avoid an import cycle. */
+/** W1-T2465: matches board-review.ts's stale/escalation origins and inbox.ts's deriveLegacyReferent; duplicated
+ *  to avoid an import cycle. */
 const BOARD_REVIEW_PROPOSAL_ORIGIN_PATTERN = /^board-review:(?:stale|escalation):.+$/;
 
 export function boardItemsFromOpenPrs(
@@ -201,8 +197,7 @@ export interface BoardReviewItemsIo {
 /** The synchronous open-PR read {@link defaultBoardReviewItems} defaults to. */
 export const syncBoardReviewOpenPrs = (o: string, r: string): OpenPrRest[] => fetchOpenPrsRest(o, r, ghJson);
 
-/** W1-T5481: daemon-prefetched board read reuses REST rollups, like {@link buildOpenPrViews}.
- * Never throw: outages yield no items/fire:false, missing a report period rather than a tick. */
+/** W1-T5481: daemon-prefetched board read reusing REST rollups. Never throws: outages yield no items/fire:false. */
 export function defaultBoardReviewItems(config: Config, io: BoardReviewItemsIo = {}): BoardItem[] {
   try {
     const { owner, repo } = (io.resolveOwnerRepo ?? resolveOwnerRepo)();
@@ -238,7 +233,7 @@ export function defaultBoardReviewItems(config: Config, io: BoardReviewItemsIo =
           .filter((entry): entry is [number, string] => BOARD_REVIEW_PROPOSAL_ORIGIN_PATTERN.test(entry[1] ?? "")),
       );
     } catch {
-      // Escalation/origin failures preserve the open-PR list (qualified 2026-08-26).
+      // Escalation/origin failures keep the open-PR list (qualified 2026-08-26).
     }
     return boardItemsFromOpenPrs(prs, io.now?.() ?? systemClock.date(), escalations, originByPrNumber);
   } catch {
@@ -257,8 +252,8 @@ export interface TickReadOptions {
   githubInstallationBudget?: InstallationBudgetThreadInput;
 }
 
-/** W1-T15341: when a tick read began reading its open-PR list: the read's own start plus the stage before the list.
- *  Undefined when either is unknown, so a read that skipped the list is never given the generation's time. */
+/** W1-T15341: when the open-PR list read began: read start plus the preceding stage. Undefined if either is unknown,
+ *  so a skipped list read never gets the generation's time. */
 export function openPrListReadStart(readStartedAtMs: number | undefined, stages: Record<string, number> | undefined): number | undefined {
   const before = stages?.before_open_pr_list;
   return readStartedAtMs === undefined || before === undefined ? undefined : readStartedAtMs + before;
@@ -290,6 +285,13 @@ export function createTickReadProducer(options: TickReadOptions, io: {
   let openFiles = files;
   const filingFiles = loadPlanFilingFileCache(join(config.root, "state"));
   const stageReuse = createOpenPrStageReuse();
+  // W1-T10334: this producer outlives its generations, so each PR writes a row only when its head or source changes.
+  const recordedPlanFilings = new Map<number, string>();
+  const onPlanFilingClassification = ({ prNumber, headSha, source }: PlanFilingClassificationEvent) => {
+    if (recordedPlanFilings.get(prNumber) === `${headSha} ${source}`) return;
+    recordedPlanFilings.set(prNumber, `${headSha} ${source}`);
+    log("sweep.plan_filing_classified", { pr_number: prNumber, head_sha: headSha, classification_source: source });
+  };
   const headReadSweeper = createHeadReadSweeper();
   const headReadGate = headReadSweeper.gate;
   if (filingFiles.unreadable !== undefined) log("plan_filing_files.store_unreadable", { reason: filingFiles.unreadable });
@@ -363,7 +365,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
       await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
       // W1-T15341: the list read starts where this stage ends; openPrListReadStart dates it from here.
       lap("before_open_pr_list");
-      try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate); }
+      try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate, leftToPersonRecorder(ledgerPath, "listing")); }
       catch (error) {
         openPrError = String(error);
         log("read_plane.open_failed", { reason: openPrError });
@@ -421,8 +423,8 @@ export function createTickReadProducer(options: TickReadOptions, io: {
         postFixCiFailuresByPr: new Map<number, CiFailure[] | undefined>(), closedPrs: [], escalationIntake: undefined };
     }
     const openPrViews = openPrRows ? await buildOpenPrViewsAsync(owner, repo, ledgerPath, {
-      ciGateSource, log, ...io.viewsDeps, fetchAsync, pacer, planFilingFileCache: filingFiles, openPrRows, stageReuse,
-      readMainPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,
+      ciGateSource, log, onPlanFilingClassification, ...io.viewsDeps, fetchAsync, pacer, planFilingFileCache: filingFiles, openPrRows, stageReuse,
+      heldPlan: () => plan, isMerged: (task) => projection.get(task.id)?.merged ?? false,
     }) : [];
     if (openPrRows) {
       filingFiles.retain(owner, repo, openPrRows.map((pr) => pr.number));
@@ -481,15 +483,13 @@ export function createTickReadProducer(options: TickReadOptions, io: {
 
 // W1-T2888: LiveInflightRun/liveInflightRuns live in report-commands.ts; imported/re-exported below.
 
-/** W1-T1212/#2477: explicit stale-gate context→workflow map; unmapped names yield no signal.
- * Never guess/broaden scope (design vi). remudero-review is a commit status, excluded by
- * checksStateFromRollup too. */
+/** W1-T1212/#2477: explicit stale-gate context→workflow map; unmapped names yield no signal (design vi: never
+ * broaden). remudero-review is a commit status, excluded by checksStateFromRollup too. */
 const STALE_GATE_WORKFLOW_FILE: Readonly<Record<string, string>> = {
   "ci-gate": ".github/workflows/ci-gate.yml",
 };
 
-/** W1-T1212 (design i): contents-API blob SHA; missing/bad ref/transport error means unknown,
- * never stale-gate evidence or an aborted sweep. */
+/** W1-T1212 (design i): contents-API blob SHA; any failure means unknown, never stale evidence or an abort. */
 function blobShaAtRef(owner: string, repo: string, path: string, ref: string): string | undefined {
   try {
     const out = ghExec(["api", `repos/${owner}/${repo}/contents/${path}`, "-f", `ref=${ref}`, "--jq", ".sha"],
@@ -503,8 +503,8 @@ function blobShaAtRef(owner: string, repo: string, path: string, ref: string): s
   }
 }
 
-/** W1-T1212 (design i): compare failed workflows at pull/<n>/merge (frozen at synchronize)
- * with current main. Unmapped checks or either unreadable ref fail toward not stale. */
+/** W1-T1212 (design i): compare failed workflows at pull/<n>/merge (frozen at synchronize) with main; unmapped
+ * or unreadable fails toward not stale. */
 function staleGateFailureNames(owner: string, repo: string, pr: OpenPrView): string[] {
   const out: string[] = [];
   for (const failure of pr.ciFailures ?? []) {
@@ -517,8 +517,7 @@ function staleGateFailureNames(owner: string, repo: string, pr: OpenPrView): str
   return out;
 }
 
-/** W1-T1212: {@link SweepDeps.staleGateWorkflowsByPr} wiring; only red PRs incur reads,
- * and only those with stale-gate names get entries. */
+/** W1-T1212: {@link SweepDeps.staleGateWorkflowsByPr} wiring; only red PRs with stale-gate names cost reads. */
 export function buildStaleGateWorkflowsByPr(
   owner: string,
   repo: string,
@@ -533,22 +532,19 @@ export function buildStaleGateWorkflowsByPr(
   return out;
 }
 
-/** PRIMARY CONTROL: three serial graph reads per five-minute rotation eventually cover eligible
- * PRs. Ignore mergeable_state: open-prs-rest.ts normalizes behind→clean, and GitHub's clean
- * can contradict compare's measured distance. */
+/** PRIMARY CONTROL: three serial graph reads per five-minute rotation cover eligible PRs. Ignore mergeable_state:
+ * open-prs-rest.ts maps behind→clean, and GitHub's clean can contradict compare's distance. */
 export const DISTANCE_REFRESH_PROBE_LIMIT = 3;
 
 export const DISTANCE_REFRESH_ROTATION_MS = 5 * 60_000;
 
-/** Advance once per producer pass so wall-clock cadence cannot repeatedly select the same slice.
- * Each scheduler starts with the oldest eligible heads and keeps its own bounded rotation. */
+/** Advances once per producer pass so wall-clock cadence cannot repeat a slice; each scheduler starts oldest. */
 export function createDistanceProbeSequence(): () => number {
   let window = 0;
   return () => window++ * DISTANCE_REFRESH_ROTATION_MS;
 }
 
-/** W1-T3277: stable activity order plus rotating offset prevents starvation above the cap.
- * Skip drafts/conflicts: neither can reach update-branch. */
+/** W1-T3277: stable activity order plus rotating offset prevents starvation; drafts/conflicts can't update-branch. */
 export function distanceRefreshProbeTargets(
   openPrs: readonly OpenPrView[],
   nowMs: number = systemClock.now(),
@@ -572,17 +568,17 @@ const BASE_COMPARE_FILES_CAP = 300;
 
 export function buildBehindMainByPr(
   owner: string, repo: string, openPrs: readonly OpenPrView[], fetch: GhApiFetcher = ghJson,
-  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>,
+  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>, mainSha?: string,
 ): Map<number, number> {
-  return runStepsSync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut));
+  return runStepsSync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut, mainSha));
 }
 
 export function buildBehindMainByPrAsync(
   owner: string, repo: string, openPrs: readonly OpenPrView[],
   fetch: GhApiFetcher = (args, budget) => ghJsonAsync(args, undefined, budget),
-  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>,
+  nowMs: number = systemClock.now(), baseChangedFilesOut?: Map<number, BaseChangedFiles>, mainSha?: string,
 ): Promise<Map<number, number>> {
-  return runStepsAsync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut));
+  return runStepsAsync(behindMainByPrSteps(owner, repo, openPrs, fetch, nowMs, baseChangedFilesOut, mainSha));
 }
 
 function* behindMainByPrSteps(
@@ -592,18 +588,20 @@ function* behindMainByPrSteps(
   fetch: GhApiFetcher,
   nowMs: number = systemClock.now(),
   baseChangedFilesOut?: Map<number, BaseChangedFiles>,
+  /** W1-T15803: the main tip the caller's own pass read; absent, each head is compared against the `main` ref. */
+  mainSha?: string,
 ): Steps<Map<number, number>> {
   const out = new Map<number, number>();
+  const against = mainSha ?? "main";
   for (const pr of distanceRefreshProbeTargets(openPrs, nowMs)) {
     try {
-      const compare = (yield* step(() => fetch(["api", `repos/${owner}/${repo}/compare/${pr.headSha}...main`]))) as {
+      const compare = (yield* step(() => fetch(["api", `repos/${owner}/${repo}/compare/${pr.headSha}...${against}`]))) as {
         ahead_by?: unknown;
         files?: unknown;
       };
       if (typeof compare?.ahead_by === "number" && Number.isFinite(compare.ahead_by)) {
         out.set(pr.prNumber, compare.ahead_by);
-        // W1-T5696: the same response's files[] is the base-side change list (GitHub caps it at 300).
-        // A response without a files array records nothing, which the distance arm reads as unknown.
+        // W1-T5696: the same response's files[] is the base-side change list (capped at 300); none recorded reads as unknown.
         if (baseChangedFilesOut !== undefined && Array.isArray(compare.files)) {
           const files = compare.files.flatMap((f) =>
             typeof (f as { filename?: unknown } | null)?.filename === "string" ? [(f as { filename: string }).filename] : [],
@@ -618,8 +616,7 @@ function* behindMainByPrSteps(
   return out;
 }
 
-// W1-T77/P22: real gh/ledger wiring for sweep.ts's injected, idempotent core (test/sweep.test.ts).
-// Supplies arm/dispatch-fix/close/escalate; daemon's buildSweepHook shares runSweep (acceptance 4).
+// W1-T77/P22: real gh/ledger wiring for sweep.ts's idempotent core; daemon's buildSweepHook shares runSweep.
 
 /** One rollup check entry as `gh pr list --json statusCheckRollup` returns it. */
 export interface RollupCheck {
@@ -639,11 +636,9 @@ export interface RollupCheck {
   detailsUrl?: string;
   /** Checks API posts retain `job:<id>` here when GitHub rewrites their details URL. */
   externalId?: string;
-  /** When this attempt started — see {@link RollupCheckEntry.startedAt} (lib/sweep.ts), which this
-   *  type is structurally assignable to. Feeds {@link dedupeRollupByLatestAttempt} (W1-T457). */
+  /** When this attempt started; feeds {@link dedupeRollupByLatestAttempt} (W1-T457, see {@link RollupCheckEntry}). */
   startedAt?: string;
-  /** Terminal completion time from the REST-composed rollup. `fetchCiFailures` preserves it
-   * only for the newest deduped failure; it never guesses from the start time (W1-T3422). */
+  /** Terminal completion time; `fetchCiFailures` keeps it only for the newest deduped failure (W1-T3422). */
   completedAt?: string;
   /** A status context's own description, verbatim from REST (`securityMergePolicyRefusal` reads it). */
   description?: string;
@@ -665,15 +660,14 @@ export interface RawOpenPr {
   rollupUnreadable?: true;
   /** W1-T528: GitHub's `draft`, carried by `mapRestPr` (lib/open-prs-rest.ts). */
   isDraft?: boolean;
-  /** W1-T1201: projected to OpenPrView.createdAt for deriveDisposition's age clamp.
-   * Optional for REST producers lacking created_at; undefined fails toward unclamped. */
+  /** W1-T1201: feeds deriveDisposition's age clamp; undefined (no created_at) fails toward unclamped. */
   createdAt?: string;
 }
 
 export const REVIEW_CTX = "remudero-review";
 
-/** Map the `remudero-review` rollup entry onto the sweep's reviewState. W1-T17032: `error` is no verdict. Its only writers
- *  replace a run's own claim with it (review.ts's replaceOwnPending), so it reads as a head no review has judged. */
+/** `remudero-review` rollup entry to reviewState. W1-T17032: `error` is no verdict (replaceOwnPending writes it
+ *  over a run's claim), so the head reads as not judged. */
 export function reviewStateFromRollup(rollup: RollupCheck[] | undefined): OpenPrView["reviewState"] {
   const r = (rollup ?? []).find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX);
   if (!r) return "none";
@@ -684,16 +678,14 @@ export function reviewStateFromRollup(rollup: RollupCheck[] | undefined): OpenPr
   return "pending";
 }
 
-/** W1-T2299: current review rollup's startedAt (REST commit-status created_at) supplies
- * reviewVerdictPostedAt; missing/undateable evidence fails closed toward not superseded. */
+/** W1-T2299: review startedAt supplies reviewVerdictPostedAt; missing/undateable fails toward not superseded. */
 export function reviewVerdictPostedAtFromRollup(rollup: RollupCheck[] | undefined): string | undefined {
   const r = (rollup ?? []).find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX);
   return r?.startedAt;
 }
 
-/** W1-T14035: the claim shapes postReviewPending posts (a claim, and both takeover wordings), each opening with its own
- *  writer. A hold's text can quote another run's "owned by run <id>)" (a refusal reason, a cut summary), so only a claim
- *  shape names its writer by its wording; every other pending post is tied to a writer through the status history. */
+/** W1-T14035: the claim shapes postReviewPending posts, each opening with its writer. A hold can quote another run's
+ *  "owned by run <id>)", so only a claim shape names its writer; other pending posts need the status history. */
 const REVIEW_CLAIM_SHAPE = /^(?:remudero-review: review in progress|pending) \(owned by run ([^\s)]+)\)/;
 
 /** W1-T14035: the run whose claim the live `remudero-review` status is, read off the claim's opening; absent for a hold. */
@@ -711,8 +703,7 @@ const REVIEW_STATUS_HISTORY_READ_CAP = 20;
 /** W1-T14035: one `remudero-review` entry of the head's status history, newest first, as GitHub lists it. */
 export interface ReviewStatusHistoryEntry { id?: number; state?: string; description?: string }
 
-/** W1-T14035: the head's `remudero-review` statuses, newest first (GitHub's own order, one id per post, so two posts in one
- *  second still have an order); undefined when the read failed or did not parse. */
+/** W1-T14035: the head's `remudero-review` statuses, newest first by GitHub's order; undefined if unreadable. */
 export function reviewStatusHistoryFromRest(rows: unknown): ReviewStatusHistoryEntry[] | undefined {
   if (!Array.isArray(rows) || rows.some((row) => typeof row !== "object" || row === null)) return undefined;
   return (rows as Array<Record<string, unknown>>).filter((row) => row.context === REVIEW_CTX).map((row) => ({
@@ -723,14 +714,12 @@ export function reviewStatusHistoryFromRest(rows: unknown): ReviewStatusHistoryE
 }
 
 /** W1-T14035: the run that published a live pending `remudero-review` status. A claim names its writer by its opening.
- *  A hold may not: one posted before every pending post named its run names none, any hold's text can quote another run,
- *  and the same text can come from any run, a newer one included whose rows are not visible (a run posts its hold even when
- *  its own claim was refused, and writes its row only after GitHub accepts the post). Clocks cannot settle it: GitHub's and
- *  the host's differ, and posts share a second. So a hold's writer is read from GitHub's own order. It is run R only when the
- *  history's newest post is the live status itself (the same GitHub id), the newest claim in that history is R's, every post after it is a pending hold, there are exactly as many of them as R
- *  has `review.posted` pending rows since its claim row, no other run has a claim or hold row on this head after R's, a
- *  trailing "owned by run" marker on the live hold names R, and the rest of its text is R's summary or the ops redaction.
- *  Anything else, an unread history included, is an unknown run, and an unknown run waits. */
+ *  A hold may not (older ones name none, any can quote another run, identical text can come from a newer run), and
+ *  GitHub and host clocks differ, so a hold is run R only when: the history's newest post is the live status (same id),
+ *  its newest claim is R's, every later post is a pending hold matching R's `review.posted` pending row count since
+ *  that claim, no other run has a claim or hold row on this head after R's, a trailing "owned by run" marker names R,
+ *  and the remaining text is R's summary or the ops redaction. Otherwise (unread history included) it is unknown,
+ *  and an unknown run waits. */
 export function reviewPendingStatusRunId(
   rollup: RollupCheck[] | undefined,
   history: ReadonlyArray<ReviewStatusHistoryEntry> | undefined,
@@ -769,10 +758,10 @@ export function reviewPendingStatusRunId(
   return claimed && holds.length === claimAt && wording ? run : undefined;
 }
 
-/** Dedup refusals by task/synthetic key + PR URL + head + body digest; edits reset identity.
- * Ignore transient review.post_failed (must retry) and review.posted (live rollup carries it). */
+/** Dedup refusals by task/synthetic key + PR URL + head + body digest. Ignore transient review.post_failed (must
+ * retry) and review.posted (the live rollup carries it). */
 function reviewPostRefusedFor(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
   prUrl: string,
   headSha: string,
@@ -784,8 +773,7 @@ function reviewPostRefusedFor(
       reviewRowNamesPr(l, taskId, prUrl) &&
       l.head_sha === headSha &&
       l.review_input_digest === inputDigest &&
-      // A thrown post (a transient 401, a timeout) is the sweep's bounded retry clock, not a refusal;
-      // only the diff-ceiling throw is final. Same classification as the sweep's own fold (W1-T2753).
+      // A thrown post (401, timeout) is the bounded retry clock, not a refusal; only the diff-ceiling throw is final (W1-T2753).
       (!isRetryableReviewThrow(l.reason) || isPostReviewDiffCeilingRefusal(l.reason)),
   );
 }
@@ -796,11 +784,13 @@ const REVIEW_METADATA_RECOVERED = "review.task_metadata_recovered";
 interface ReviewSetupRefusalState {
   held: ReviewSetupRefusal | undefined;
   withoutMissingMetadata: ReviewSetupRefusal | undefined;
+  /** W1-T17691: the runs refused at this input because the task record did not read, whatever reviewer code they ran. */
+  missingMetadataRuns: ReadonlySet<unknown>;
   recovery: "untried" | "recorded" | "refused";
 }
 
-/** W1-T13193 — group setup refusals by reason at the current PR, head, body digest and reviewer code.
- * A genuine pending or terminal post starts a new episode. Refusals from a known healed tree count too. */
+/** W1-T13193: group setup refusals by reason at the current PR, head, body digest and reviewer code. A genuine
+ * pending or terminal post starts a new episode. Refusals from a known healed tree count too. */
 function reviewSetupRefusalState(
   ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
@@ -811,6 +801,7 @@ function reviewSetupRefusalState(
 ): ReviewSetupRefusalState {
   const groups = new Map<string, ReviewSetupRefusal>();
   const healedShas = new Set<string>();
+  const missingMetadataRuns = new Set<unknown>();
   const pull = pullRequestOfUrl(prUrl);
   const recoveryRepository = pull === undefined ? undefined : `${pull.owner}/${pull.repo}`.toLowerCase();
   let recovery: ReviewSetupRefusalState["recovery"] = "untried";
@@ -820,6 +811,7 @@ function reviewSetupRefusalState(
   for (const row of ledger) {
     if ((row.step === "review.pending_posted" || row.step === "review.posted") && reviewRowNamesPr(row, taskId, prUrl)) {
       groups.clear();
+      missingMetadataRuns.clear();
       recovery = "untried";
       continue;
     }
@@ -833,9 +825,13 @@ function reviewSetupRefusalState(
       continue;
     }
     if (row.step !== "review.semantic_setup_refused" || row.pr_url !== prUrl || typeof row.reason !== "string") continue;
+    if (row.reason === MISSING_REVIEW_METADATA) {
+      // W1-T17691: before the code check, since a review run from a fresh tree carries a sha this process does not know.
+      missingMetadataRuns.add(row.run_id);
+      if (recovery === "recorded") recovery = "refused";
+    }
     const codeSha = typeof row.reviewer_code_sha === "string" ? row.reviewer_code_sha : null;
     if (codeSha !== runningReviewerCodeSha && (codeSha === null || !healedShas.has(codeSha))) continue;
-    if (row.reason === MISSING_REVIEW_METADATA && recovery === "recorded") recovery = "refused";
     const group = groups.get(row.reason) ?? { reason: row.reason, count: 0, reviewerCodeSha: runningReviewerCodeSha, runningReviewerCodeSha };
     group.count++;
     groups.set(row.reason, group);
@@ -849,7 +845,7 @@ function reviewSetupRefusalState(
       withoutMissingMetadata = group;
     }
   }
-  return { held, withoutMissingMetadata, recovery };
+  return { held, withoutMissingMetadata, missingMetadataRuns, recovery };
 }
 
 export function reviewSetupRefusalsFor(
@@ -861,6 +857,15 @@ export function reviewSetupRefusalsFor(
   runningReviewerCodeSha: string | null,
 ): ReviewSetupRefusal | undefined {
   return reviewSetupRefusalState(ledger, taskId, prUrl, headSha, inputDigest, runningReviewerCodeSha).held;
+}
+
+/** W1-T17691: is the live pending status the hold one of `runs` posted for an unread task record? Wording and writer
+ *  decide, never age. */
+function isUnreadRecordHold(rollup: RollupCheck[] | undefined, runs: ReadonlySet<unknown>): boolean {
+  if (reviewStateFromRollup(rollup) !== "pending") return false;
+  const description = (rollup ?? []).find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX)?.description ?? "";
+  const writer = reviewLiveStatusWriterRun(description);
+  return writer !== undefined && runs.has(writer) && isUnreadHoldRefusal(description);
 }
 
 async function readReviewMetadataRecovery(
@@ -892,16 +897,15 @@ async function readReviewMetadataRecovery(
   }
 }
 
-/** Current-input retry/backoff facts: count only completed review.posted judgments matching
- * task/PR/head/body digest. Refusals and identity-less legacy rows cannot block; edits reset
- * both count and clock. The historical orphan scan below has a different scope. */
+/** Retry/backoff facts: only completed review.posted judgments matching task/PR/head/body digest count; refusals
+ * and identity-less legacy rows cannot block. The orphan scan below has a different scope. */
 export interface ReviewInputAttemptFacts {
   attempts: number;
   lastAttemptAt?: string;
 }
 
 export function reviewAttemptsForInput(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
   prUrl: string,
   headSha: string,
@@ -922,19 +926,17 @@ export function reviewAttemptsForInput(
 }
 
 /**
- * Keep direct step comparisons: test/ledger-rotation.test.ts scans these to enforce
- * DECISION_RELEVANT_LEDGER_STEPS membership and retain historical-head evidence.
- * A typeof guard misled that scanner; it also reads comments, so avoid compared-literal prose.
- * reviewAttemptsForInput separately bounds retries using completed postings for the current input.
+ * Keep direct step comparisons: test/ledger-rotation.test.ts scans these for DECISION_RELEVANT_LEDGER_STEPS
+ * membership. A typeof guard misled it; it also reads comments, so avoid compared-literal prose.
+ * reviewAttemptsForInput separately bounds retries for the current input.
  */
 function isReviewPostedStep(step: unknown): boolean {
   return step === "review.posted" || step === "review.post_refused";
 }
 
-/** W1-T1015 — the old head a successful sweep update superseded. The non-success siblings (W1-T5949:
- * head-moved, up-to-date too) are read here so rotation retains their evidence, but they never add a
- * head to the suppression set: a conflict, error, moved or current head minted no replacement head. */
-function sweepUpdatedHeadsForTask(ledger: Array<Record<string, unknown>>, taskId: string, prUrl?: string): Set<string> {
+/** W1-T1015: the head a successful sweep update superseded. Non-success siblings (W1-T5949) are read so rotation
+ * keeps their evidence but never suppress: they minted no replacement head. */
+function sweepUpdatedHeadsForTask(ledger: ReadonlyArray<Record<string, unknown>>, taskId: string, prUrl?: string): Set<string> {
   const updatedHeads = new Set<string>();
   for (const line of ledger) {
     if (prUrl === undefined ? line.task_id !== taskId : !reviewRowNamesPr(line, taskId, prUrl)) continue;
@@ -958,37 +960,27 @@ interface ReviewOrphanFacts {
   /** True iff this PR was reviewed on a head that is no longer the current one. */
   orphanedByPush: boolean;
   /**
-   * How many distinct reviewable prior heads carry an outcome. Retained as diagnostic history;
-   * it no longer feeds the retry cap. When `diffDigestForHead` is supplied, two prior heads whose
-   * digest matches count as ONE, never two — a base-repair merge that leaves the PR's own diff
-   * unchanged is housekeeping, not a retry, and must not spend the same budget one does.
+   * Distinct reviewable prior heads with an outcome; diagnostic only, not the retry cap. With `diffDigestForHead`,
+   * equal digests count ONCE: a base-repair merge leaving the PR diff unchanged is not a retry.
    */
   priorOrphans: number;
-  /**
-   * The latest ledger timestamp among qualifying historical-head outcomes. Diagnostic only; the
-   * live backoff clock comes from {@link reviewAttemptsForInput} for the exact current input.
-   * `undefined` when no qualifying line carried a parseable `ts` (including the empty-prior-heads
-   * case, where this key is omitted entirely rather than set to `undefined` — see the early return
-   * below).
-   */
+  /** Latest ledger timestamp among qualifying historical-head outcomes; diagnostic only, the live backoff clock is
+   * {@link reviewAttemptsForInput}. `undefined` without a parseable `ts`; omitted with no prior heads. */
   lastAttemptAt?: string;
 }
 
 /**
- * W1-T225: {@link reviewOrphansFor} reads, from the ledger the pass already holds, whether a review was posted
- * at another head; a row with no `head_sha` never counts. Only `orphanedByPush` drives a disposition.
+ * W1-T225: {@link reviewOrphansFor} reads from the held ledger whether a review was posted at another head (never
+ * a row with no `head_sha`). Only `orphanedByPush` drives a disposition.
  * Why: docs/forensics/tick-read-worker.md#revieworphansfor
  */
 /**
- * Capped-arm warning, derived from decideSweepArm's same two reads to prevent drift.
- * Pure/exported so tests can reach it without buildOpenPrViews.
- * true: capped, non-plan-only, no override; terminal until a new head or override.
- * false: uncapped, overridden, or plan-only (W1-T205 permits arming without override).
- * undefined: no recoverable verdict. decideSweepArm arms on absence; a rotated/unreadable ledger
- * must never manufacture an escalation.
+ * Capped-arm warning from decideSweepArm's same two reads, to prevent drift. true: capped, non-plan-only, no
+ * override, terminal until new head/override. false: uncapped, overridden, or plan-only (W1-T205).
+ * undefined: no recoverable verdict; arming treats absence as armable, so a rotated ledger never escalates.
  */
 export function terminalArmRefusal(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   headSha: string | undefined,
   prUrl?: string,
@@ -1000,7 +992,7 @@ export function terminalArmRefusal(
 }
 
 export function reviewOrphansFor(
-  ledger: Array<Record<string, unknown>>,
+  ledger: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   headSha: string,
   diffDigestForHead?: (sha: string) => string | undefined,
@@ -1009,8 +1001,8 @@ export function reviewOrphansFor(
   if (!taskId || !headSha) return { orphanedByPush: false, priorOrphans: 0 };
   const sweepUpdatedHeads = sweepUpdatedHeadsForTask(ledger, taskId, prUrl);
   const priorHeads = new Map<string, number>(); // sha -> latest parseable ts (ms since epoch)
-  // W1-T5713: a sweep-superseded head is an orphan the review-reuse rows must see, but not a foreign push,
-  // so it joins neither `priorHeads` (the count) nor `lastAttemptAt` (the clock).
+  // W1-T5713: a sweep-superseded head is an orphan the reuse rows must see but not a foreign push, so it joins
+  // neither `priorHeads` (count) nor `lastAttemptAt` (clock).
   let sweepSuperseded = false;
   for (const l of ledger) {
     if (!isReviewPostedStep(l.step)) continue;
@@ -1034,8 +1026,7 @@ export function reviewOrphansFor(
     priorOrphans = 0;
     for (const sha of priorHeads.keys()) {
       const digest = diffDigestForHead(sha);
-      // An unreadable digest never merges with anything (fail toward counting, see doc above) —
-      // keyed on the sha itself so it can never accidentally collide with a real digest string.
+      // An unreadable digest never merges (fail toward counting): keyed on the sha so it cannot collide with a real one.
       const key = digest ?? `unreadable:${sha}`;
       if (!seenDigests.has(key)) {
         seenDigests.add(key);
@@ -1056,29 +1047,22 @@ export function reviewOrphansFor(
 }
 
 /**
- * W1-T100: {@link fetchCiFailures} names each failing required check with a tail of its log, the ci-log fix
- * mode's only input. A log it cannot read degrades to an empty tail with a {@link CiLogUnavailableCause}, never
- * a throw. `owner`/`repo` pass as `--repo`, never gh's cwd-inferred repo. It dedupes with
- * {@link dedupeRollupByLatestAttempt} and filters on {@link REQUIRED_CHECK_FAIL}, the same definitions
- * `checksStateFromRollup` reads, so the two agree by construction (W1-T457, #1728).
+ * W1-T100: {@link fetchCiFailures} names each failing required check with a log tail, the ci-log fix mode's only
+ * input. An unreadable log degrades to an empty tail with a {@link CiLogUnavailableCause}, never a throw.
+ * `owner`/`repo` pass as `--repo`, never gh's cwd inference. Dedupe ({@link dedupeRollupByLatestAttempt}) and
+ * filter ({@link REQUIRED_CHECK_FAIL}) match `checksStateFromRollup` by construction (W1-T457, #1728).
  * Why: docs/forensics/tick-read-worker.md#fetchcifailures
  */
 /**
- * Reads a check run's ANNOTATION messages — the fallback source for {@link fetchCiFailures}'s log
- * tail. Deliberately the REST annotations endpoint and not the log blob: measured on this repo's
- * own proxy, `GET /actions/jobs/<id>/logs` and `gh run view --log-failed` both answer 403 while
- * `GET /check-runs/<id>/annotations` answers 200, which is the entire reason this seam exists.
- *
- * INJECTABLE, WITH THE PARAMETER APPENDED LAST at the call site so no positional caller shifts.
- * The default really shells out; a test that supplies its own recorder proves the wiring, and a
- * test that lets this run proves the default is reachable at all.
+ * Check-run ANNOTATION messages, the fallback source for the log tail. Uses the REST annotations endpoint: on this
+ * repo's proxy the job-log reads (`/actions/jobs/<id>/logs`, `gh run view --log-failed`) answer 403 while
+ * annotations answer 200. INJECTABLE, appended LAST so no positional caller shifts; the default really shells out.
  */
 export type CiAnnotationFetch = (owner: string, repo: string, checkRunId: string) => string[];
 
 export type CiJobLogFetch = (owner: string, repo: string, jobId: string) => string;
 
-/** The runner's own exit line, as GitHub really writes it: any code, with a trailing period. It
- *  says only THAT a step failed, so it is never evidence of WHY. */
+/** The runner's own exit line: says only THAT a step failed, never WHY. */
 const BARE_EXIT_CODE_LINE = /^(?:Error: )?Process completed with exit code \d+\.?$/;
 
 export function isBareExitCodeAnnotation(message: string): boolean {
@@ -1109,16 +1093,14 @@ function ciFetchOptions(options: CiAnnotationFetch | CiFailureFetchOptions | und
   };
 }
 
-/** W1-T12713: the reads one pass makes for its failing checks. `readCheckOutput` reads the check run's own output. It
- *  is async only, so the sync path keeps the inline REST output; like `readJobLogRegion`, it is absent when the caller
- *  injects its own log read, so no real read starts beside it. */
+/** W1-T12713: one pass's failing-check reads. `readCheckOutput` is async only (the sync path keeps inline output)
+ *  and, like `readJobLogRegion`, absent when the caller injects its own log read. */
 type CiFailureReads = Required<CiFailureFetchOptionsAsync> & {
   readCheckOutput?: (owner: string, repo: string, checkRunId: string, tailLines: number) => string | Promise<string>;
   readJobLogRegion?: (owner: string, repo: string, jobId: string, tailLines: number) => Promise<string>;
 };
 
-/** W1-T12713: per process, each job log whose read failed on a rate limit or a server error: how many
- *  reads failed in a row, and when the next read is due. A pass before that time does not read the log. */
+/** W1-T12713: per process, job logs that failed on rate limit or server error: consecutive failures and next due. */
 const logReadBackoff = new Map<string, { failures: number; untilMs: number; cause: "rate-limit" | "transient"; detail: string }>();
 /** BACKSTOP: entries kept; the oldest goes first. One entry per failing job, cleared when its log reads. */
 const LOG_READ_BACKOFF_ENTRIES = 512;
@@ -1146,9 +1128,8 @@ function logReadAfterFailure(key: string, err: unknown, detail: string, nowMs: n
   return defer(entry);
 }
 
-/** The check run's own output for a check whose log is absent or that has no Actions job id. A commit status has
- *  none: its description already reaches the fix round as `statusDescription`. The inline REST title and summary
- *  stand in when no read is made, the read fails, or the budget is spent. */
+/** The check run's own output when the log is absent or there is no Actions job id (a commit status has none).
+ *  Inline REST title/summary stand in when no read is made, it fails, or the budget is spent. */
 function* checkOutputTail(owner: string, repo: string, c: RollupCheck, checkRunId: string | undefined, tailLines: number,
   fetch: CiFailureReads, budget: { left: number }): Steps<string> {
   if (c.context) return "";
@@ -1165,9 +1146,8 @@ function* checkOutputTail(owner: string, repo: string, c: RollupCheck, checkRunI
   }
 }
 
-/** The real annotations read: `gh api` against the endpoint that answers, parsed as JSON. Only
- *  FAILURE-level annotations are kept: every ubuntu-latest job also carries a runner-image
- *  `notice`, and that notice was being handed to fix workers as the failure. */
+/** The real annotations read via `gh api`. Only FAILURE-level ones: each ubuntu-latest job also carries a
+ *  runner-image `notice` that was handed to fix workers as the failure. */
 export function defaultCiAnnotationFetch(owner: string, repo: string, checkRunId: string): string[] {
   const out = ghExec(["api", `repos/${owner}/${repo}/check-runs/${checkRunId}/annotations`],
     { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
@@ -1215,16 +1195,14 @@ const CI_TAP_BLOCK_END_LINE = /^\s*\.\.\.\s*$/;
 
 const CI_FLAKE_RETRY_LINE = /FLAKE-RETRY(?:-RECOVERED)?\s*:/;
 
-/** A run whose every test passed but whose coverage report died names the cause only here, far
- *  above the step's `##[error]`; without it the region reads as an unnamed flake (#10400). */
+/** A run whose tests passed but whose coverage report died names the cause only here, far above `##[error]` (#10400). */
 const CI_COVERAGE_REPORT_FAILED_LINE = /Could not report code coverage|COVERAGE-REPORT-FAILED:/;
 
 const CI_FAILING_TESTS_LINE = /(?:✖|✕|✗|x)\s+failing tests:/i;
 
 const CI_TEST_SUMMARY_LINE = /^\s*(?:#|ℹ)\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/;
 
-/** Each failed step's own last output lines, read back from its `##[error]` marker to the step's
- *  header. In a job that runs many gates this is what names WHICH gate failed and why. */
+/** Each failed step's last output lines, from `##[error]` back to the step header: names which gate failed. */
 function stepErrorContext(lines: readonly string[]): number[] {
   const kept: number[] = [];
   for (let index = 0; index < lines.length; index += 1) {
@@ -1240,12 +1218,14 @@ export function extractCiFailureRegion(log: string, tailLines: number): string {
   const pool = poolVerdictRetention();
   const rule = ruleSuitesRetention();
   const summary = testSummaryRetention();
+  const unfinished = unfinishedFileRetention();
   for (const line of log.split("\n")) {
+    unfinished.push(line.replace(ACTIONS_LOG_TIMESTAMP, "").trim());
     pool.push(line);
     rule.push(line);
     summary.push(line);
   }
-  return rule.wrap(pool.wrap(summary.wrap(extractCiFailureRegionBase(log, tailLines))));
+  return unfinished.wrap(rule.wrap(pool.wrap(summary.wrap(extractCiFailureRegionBase(log, tailLines)))));
 }
 
 function extractCiFailureRegionBase(log: string, tailLines: number): string {
@@ -1264,8 +1244,7 @@ function extractCiFailureRegionBase(log: string, tailLines: number): string {
     if (isCoverageReportLine(line)) coverageReport.push(index);
   }
   const stepErrors = stepErrorContext(lines);
-  // One copy of each retry or coverage-report line: a shard repeats the same one dozens of times,
-  // and node prints its coverage warning once per reporter (`ℹ Warning` and `# Warning`).
+  // One copy of each retry/coverage-report line: shards repeat them, and node prints the warning once per reporter.
   const region = (indexes: Iterable<number>) => {
     const repeatSeen = new Set<string>();
     return [...new Set(indexes)]
@@ -1321,9 +1300,8 @@ export const MAX_RETAINED_VERDICT_LINES = 64;
 
 export const RETAINED_VERDICT_HEADER = "--- proof-discrimination verdict line(s) retained from earlier in this job ---";
 
-/** The proof-discrimination gate prints each stale proof's full output AFTER naming it, so the region
- *  ending at `##[error]` kept only that output and the sweep's proof-repair route never saw a stale
- *  proof: #10234 escalated instead of being repaired. The verdict lines ride along like remedies. */
+/** The proof-discrimination gate prints stale proofs' output AFTER naming them, so the region ending at `##[error]`
+ *  lost the names (#10234 escalated, unrepaired). Verdict lines ride along like remedies. */
 export function gateVerdictRetention(): { push(line: string): void; wrap(region: string): string } {
   const kept: string[] = [];
   let open = false;
@@ -1340,8 +1318,8 @@ export function gateVerdictRetention(): { push(line: string): void; wrap(region:
   };
 }
 
-/** W1-T8038: the pure-test-pool verdict lines — pool failed, also fails isolated, passes isolated, POOL DEFECT
- *  with its leaker and victim, and each judged run's complete/FAILED line. Locate-probe chatter is not one. */
+/** W1-T8038: pure-test-pool verdict lines (pool failed, isolation results, POOL DEFECT, complete/FAILED), not
+ *  locate-probe chatter. */
 const CI_POOL_VERDICT_LINE =
   /^pure-test-pool: (?:the pool of \d+ file\(s\) failed|the pooled files also fail|every pooled file passes|POOL DEFECT|[A-Za-z]+ run complete|[A-Za-z]+ RUN )/;
 
@@ -1350,8 +1328,8 @@ export const MAX_RETAINED_POOL_LINES = 24;
 
 export const RETAINED_POOL_HEADER = "--- pure-test-pool verdict line(s) retained from earlier in this job ---";
 
-/** Like {@link gateVerdictRetention}: the pool's verdict lines ride along wherever they sit in the job, because
- *  a shard cancelled at its ceiling prints them far above the runner's own cancel marker. */
+/** Like {@link gateVerdictRetention}: a shard cancelled at its ceiling prints pool verdicts far above the
+ *  cancel marker. */
 export function poolVerdictRetention(): { push(line: string): void; wrap(region: string): string } {
   const kept: string[] = [];
   return {
@@ -1367,8 +1345,7 @@ export function poolVerdictRetention(): { push(line: string): void; wrap(region:
   };
 }
 
-/** W1-T7848: the rule-checks runner's closing line naming every suite it failed. Under node 24's spec reporter
- *  the region is the first `failing tests:` block, far above it, so it rides along like the pool's verdicts. */
+/** W1-T7848: the rule-checks runner's closing failed-suites line, far below node 24's first `failing tests:` block. */
 const CI_RULE_SUITES_FAILED_LINE = /^rule-checks: failed suites: \S/;
 
 export const RETAINED_RULE_SUITES_HEADER = "--- rule-checks failed-suites line retained from this job ---";
@@ -1387,8 +1364,8 @@ export function ruleSuitesRetention(): { push(line: string): void; wrap(region: 
   };
 }
 
-/** W1-T9932: an artifact finalize failure annotates only itself and the self-hosted hint, never the passing
- *  tests before it (#12415), so the job log is read for the region that names them. */
+/** W1-T9932: an artifact finalize failure annotates only itself and the self-hosted hint (#12415), so the job log
+ *  is read for the region naming them. */
 const ARTIFACT_FINALIZE_ANNOTATION_LINE = /^(?:Failed to FinalizeArtifact:|If you are using self-hosted runners, )/;
 
 /** W1-T9932: the runner's closing counts and the tier manifest's "K/M file(s) reported" line. */
@@ -1397,9 +1374,8 @@ const CI_MANIFEST_COMPLETE_LINE = /^test-tier-manifest: .* run complete — (\d+
 
 export const RETAINED_TEST_SUMMARY_HEADER = "--- test-runner summary line(s) retained from earlier in this job ---";
 
-/** W1-T9932: a step error's region starts at that step, so a job whose tests all passed before a later step
- *  failed (#12415) lost the summary saying so. The last counts ride along beside it, plus every failing count
- *  and partial manifest line, so a classifier reading the region fails closed, and the failed step's header. */
+/** W1-T9932: a step-error region starts at that step, losing an earlier passing summary (#12415). The last counts,
+ *  every failing/partial-manifest line and the failed step header ride along, so a classifier fails closed. */
 export function testSummaryRetention(): { push(line: string): void; wrap(region: string): string } {
   const last = new Map<string, string>();
   const failing: string[] = [];
@@ -1446,6 +1422,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
   const pool = poolVerdictRetention();
   const rule = ruleSuitesRetention();
   const summary = testSummaryRetention();
+  const unfinished = unfinishedFileRetention();
   const select = (at: number, line: string): void => {
     let slot = selected.length;
     while (slot > 0 && selected[slot - 1].index >= at) {
@@ -1463,6 +1440,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
       pool.push(line);
       rule.push(line);
       summary.push(line);
+      unfinished.push(line.trim());
       const trimmedRaw = rawLine.trim();
       if (remedies.length < remedyCap && remedyGeneratorNamedInLog(rawLine) !== undefined && !remedies.includes(trimmedRaw)) {
         remedies.push(trimmedRaw);
@@ -1498,7 +1476,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
             : tail.join("\n").trim());
       const seen = new Set(region.split("\n").map((l) => l.trim()).filter((l) => remedyGeneratorNamedInLog(l) !== undefined));
       const retained = remedies.filter((l) => !seen.has(l)).slice(0, MAX_RETAINED_REMEDY_LINES);
-      return verdict.wrap(rule.wrap(pool.wrap(retained.length === 0 ? region : [RETAINED_REMEDY_HEADER, ...retained, "", region].join("\n"))));
+      return unfinished.wrap(verdict.wrap(rule.wrap(pool.wrap(retained.length === 0 ? region : [RETAINED_REMEDY_HEADER, ...retained, "", region].join("\n")))));
     },
   };
 }
@@ -1642,15 +1620,12 @@ function* ciFailuresSteps(
   for (const c of failing) {
     const name = c.name ?? c.context ?? "unknown";
     let logTail = "";
-    // The named outcome for an empty tail. STILL BEST-EFFORT: every path below either assigns a
-    // cause or leaves one assigned, and NONE of them rethrows — a log that cannot be read must
-    // never take down the fix attempt that needs it. What changes is only that the reason now
-    // SURVIVES the read, instead of being swallowed with the error that carried it.
+    // The named outcome for an empty tail. STILL BEST-EFFORT: every path leaves a cause assigned and NONE rethrows,
+    // so an unreadable log never takes down the fix attempt; the reason now SURVIVES the read.
     let logUnavailable: CiLogUnavailableCause | undefined = { kind: "no-job-id" };
     let tailSource: CiTailSource | undefined;
-    // W1-T2298: native Actions jobs have matching job and check-run ids. Posted gates preserve
-    // their posting job in externalId when their detailsUrl is rewritten to /runs/<check-run-id>.
-    // Hoisted out of the `try` so the fallback can reach it after the read has already failed.
+    // W1-T2298: native job and check-run ids match; posted gates keep their job id in externalId. Hoisted out of the
+    // `try` so the fallback can reach it after the read failed.
     const jobId = checkJobId(c);
     let annotationFallback: CiAnnotationFallback | undefined;
     let runnerTimeoutLines: string | undefined;
@@ -1663,8 +1638,7 @@ function* ciFailuresSteps(
         const evidence = messages.filter((m) => !isBareExitCodeAnnotation(m));
         annotations = evidence.map((message) => ({ message, from_passing_test: false }));
         const bareExitOnly = messages.length > 0 && evidence.length === 0;
-        // W1-T8038: a job killed at its ceiling annotates only the runner's own timeout lines, which name no test.
-        // They are kept, and the job log is read beside them below.
+        // W1-T8038: a ceiling-killed job annotates only timeout lines, naming no test; keep them and read the log too.
         if (evidence.length > 0 && evidence.every((m) => RUNNER_TIMEOUT_LINE.test(m))) {
           runnerTimeoutLines = evidence.join("\n").split("\n").slice(-tailLines).join("\n");
           logTail = runnerTimeoutLines;
@@ -1733,8 +1707,7 @@ function* ciFailuresSteps(
         else {
           const out = yield* step(() => fetch.fetchJobLog(owner, repo, jobId));
           const extracted = extractCiFailureRegion(out, tailLines);
-          // W1-T2733: the region, PLUS any declared generator remedy the slice would have discarded.
-          // Identical bytes to the region whenever the log names no recognised remedy.
+          // W1-T2733: the region plus any declared generator remedy the slice would discard; identical without a remedy.
           const verdict = gateVerdictRetention();
           for (const line of out.split("\n")) verdict.push(line.replace(ACTIONS_LOG_TIMESTAMP, ""));
           logTail = verdict.wrap(retainGeneratorRemediesForRegion(out, extracted));
@@ -1745,8 +1718,7 @@ function* ciFailuresSteps(
           logUnavailable = undefined;
           tailSource = logTail === runnerTimeoutLines ? "annotations" : "log";
         } else if (finalizeAnnotation !== undefined) {
-          // The region carries the same `##[error]` line after the test summary it now keeps (W1-T9932), so it
-          // replaces the annotation rather than sitting beside it; an empty log keeps the annotation.
+          // The region repeats the `##[error]` line after the kept summary (W1-T9932), so it replaces the annotation.
           if (logTail.trim() === "") logTail = finalizeAnnotation;
           logUnavailable = undefined;
           tailSource = logTail === finalizeAnnotation ? "annotations" : "log";
@@ -1806,21 +1778,15 @@ function* ciFailuresSteps(
       ...(annotations.length ? { annotations } : {}),
     });
   }
-  // #2918: `ci-gate` is a downstream aggregator — see `withoutDownstreamGateFailure`'s own doc.
-  // Applied HERE, at the single producer, so every consumer (the fix prompt, the escalation body,
-  // `describeCiFailures`) sees the same narrowed list rather than each re-deriving it.
+  // #2918: drop the downstream `ci-gate` aggregator here at the single producer (see withoutDownstreamGateFailure).
   return withoutDownstreamGateFailure(failures);
 }
 
 /**
- * W1-T1223 (design i): produce OpenPrView.cancelledRequiredChecks using sweep.ts's shared
- * cancelledRequiredCheckNames, agreeing with fetchCiFailures/checksStateFromRollup.
- * Resolve jobId from URL or externalId (posted URLs may become /runs/<check-run-id>);
- * unresolved means a named requeueCheck no-op, never a guessed target.
- * Run-scoped posts can supply an attempt only as aliases of a verified producer job.
- * W1-T2283 (#2794/#2841): requiredContexts must be readable but must not narrow cancellations.
- * ci-gate reports FAILURE when a non-required sibling such as coverage-ratchet is CANCELLED;
- * filtering by required context first would hide that cancellation.
+ * W1-T1223 (design i): OpenPrView.cancelledRequiredChecks via sweep.ts's cancelledRequiredCheckNames. jobId comes
+ * from URL or externalId; unresolved is a named requeueCheck no-op, never a guess. Run-scoped posts supply an
+ * attempt only as aliases of a verified producer job. W1-T2283 (#2794/#2841): requiredContexts must be readable
+ * but must not narrow cancellations: ci-gate reports FAILURE when a non-required sibling is CANCELLED.
  */
 export function cancelledRequiredChecks(
   rollup: RollupCheck[] | undefined,
@@ -1859,23 +1825,23 @@ export function cancelledRequiredChecks(
 }
 
 /**
- * Is `prUrl` a plan-only filing PR, per the ONE positive signal `OpenPrView.isPlanFiling`'s
- * own doc (lib/sweep.ts) requires: a `pr.opened{plan_only:true}` ledger line the emitter
- * itself wrote for THIS pr_url — never inferred from an absent trailer (that would also
- * swallow a genuinely mis-trailered IMPLEMENTING PR) and never inferred from the diff
- * touching only `plan/**` (a hand-authored plan PR would misclassify). The retro/triage/
- * `rmd plan` filing flows all write this line right after their own deterministic
- * plan-only-diff guard passes (this file's `log("pr.opened", { pr_url, plan_only: true, ... })`
- * call sites) — a positive record from the ONE place that already verified the diff, not a
- * guess from this function.
+ * Plan-only filing per OpenPrView.isPlanFiling's ONE positive signal: the emitter's own
+ * `pr.opened{plan_only:true}` line for THIS pr_url, never an absent trailer or a plan/**-only diff.
  */
 export { isPlanOnlyFilingPr };
 
-export type PlanFilingClassificationSource = "emitter-ledger" | "github-files" | "unreadable" | "not-plan-only";
+/** The sources that prove a head plan-only. */
+type PlanFilingProofSource = "emitter-ledger" | "github-files";
+type PlanFilingReadSource = PlanFilingProofSource | "unreadable" | "not-plan-only";
+
+/** What a classification row records. `carried-from-*` is an unreadable read that kept the head's earlier proof. */
+export type PlanFilingClassificationSource = PlanFilingReadSource | `carried-from-${PlanFilingProofSource}`;
 
 export interface PlanFilingClassification {
   isPlanFiling: boolean;
-  source: PlanFilingClassificationSource;
+  /** What this pass read; a carried classification stays `unreadable`, so no reader takes it for a proof. */
+  source: PlanFilingReadSource;
+  carriedFrom?: PlanFilingProofSource;
 }
 
 export interface PlanFilingClassificationEvent {
@@ -1884,19 +1850,71 @@ export interface PlanFilingClassificationEvent {
   source: PlanFilingClassificationSource;
 }
 
-export type ClassifiedOpenPrView = OpenPrView & { planFilingSource: PlanFilingClassificationSource };
+export type ClassifiedOpenPrView = OpenPrView & { planFilingSource: PlanFilingReadSource };
 
-/** Titles and branch names may nominate a read, but only the emitter record or material paths grant it. */
+/** Titles and branch names may nominate a read, but only the emitter record or material paths grant it.
+ *  W1-T10334: `proven` is an earlier proof of this same head. An unreadable read keeps it and never adds one. */
 export function classifyPlanFiling(
   emitterLedger: boolean,
   files: PlanFilingFileObservation | undefined,
+  proven?: PlanFilingProofSource,
 ): PlanFilingClassification {
   if (emitterLedger) return { isPlanFiling: true, source: "emitter-ledger" };
-  if (!files || files.state === "unreadable") return { isPlanFiling: false, source: "unreadable" };
+  if (!files || files.state === "unreadable") {
+    return proven ? { isPlanFiling: true, source: "unreadable", carriedFrom: proven } : { isPlanFiling: false, source: "unreadable" };
+  }
   // W1-T14902: the one rule, shared with the task-hold resolver so the hold and the board classify a PR alike.
   return planFilingFromChangedFiles(files.paths)
     ? { isPlanFiling: true, source: "github-files" }
     : { isPlanFiling: false, source: "not-plan-only" };
+}
+
+/** W1-T10334: each head's complete reading, by ledger path, PR and head, so the read paths of one process share it. `paths`
+ *  is the file list that proved a head plan-only: a carried answer without it would lose the plan repairs that read it. */
+const planFilingHeadReadings = new Map<string, { source: PlanFilingProofSource | "not-plan-only"; paths?: readonly string[] }>();
+
+/** Keeps a complete reading of one head. A reading that found code is never replaced, so contradicting proofs carry nothing. */
+function rememberPlanFilingReading(key: string, source: PlanFilingReadSource, files: PlanFilingFileObservation | undefined): void {
+  if (source === "unreadable") return;
+  const kept = planFilingHeadReadings.get(key)?.source === "not-plan-only" ? { source: "not-plan-only" as const }
+    : { source, ...(source === "github-files" && files?.state === "complete" ? { paths: files.paths } : {}) };
+  planFilingHeadReadings.delete(key);
+  planFilingHeadReadings.set(key, kept);
+  if (planFilingHeadReadings.size > PLAN_FILING_FILE_CACHE_MAX_ENTRIES) {
+    planFilingHeadReadings.delete(planFilingHeadReadings.keys().next().value as string);
+  }
+}
+
+/**
+ * W1-T10334: classifies each open PR, and gives an unreadable read the proof another read path has for the same head:
+ * a reading this process kept, else the file lists the read paths keep beside the ledger, which outlive a restart. The
+ * lists are read with no miss budget, so nothing here asks GitHub. A carried head's file list is put back into `files`.
+ */
+function* classifyPlanFilingsSteps(
+  owner: string, repo: string, ledgerPath: string, raw: readonly RawOpenPr[],
+  emitterPlanFilings: ReadonlyMap<number, boolean>, files: Map<number, PlanFilingFileObservation>, fetch: GhApiFetcher,
+): Steps<Map<number, PlanFilingClassification>> {
+  const headKey = (pr: RawOpenPr) => `${ledgerPath}#${pr.number}@${pr.headRefOid}`;
+  const classify = (pr: RawOpenPr) => {
+    const reading = planFilingHeadReadings.get(headKey(pr))?.source;
+    return classifyPlanFiling(emitterPlanFilings.get(pr.number) === true, files.get(pr.number), reading === "not-plan-only" ? undefined : reading);
+  };
+  const unknown = raw.filter((pr) => classify(pr).source === "unreadable" && !planFilingHeadReadings.has(headKey(pr)));
+  if (unknown.length > 0) {
+    const kept = yield* hydratePlanFilingFilesSteps(owner, repo, unknown.map(({ number, headRefOid }) => ({ number, headRefOid })),
+      fetch, loadPlanFilingFileCache(dirname(ledgerPath)), { missCap: 0 });
+    for (const pr of unknown) {
+      const list = kept.get(pr.number);
+      rememberPlanFilingReading(headKey(pr), classifyPlanFiling(false, list).source, list);
+    }
+  }
+  return new Map(raw.map((pr) => {
+    const classification = classify(pr);
+    const paths = classification.carriedFrom && planFilingHeadReadings.get(headKey(pr))?.paths;
+    if (paths) files.set(pr.number, { state: "complete", paths, cache: "hit" });
+    rememberPlanFilingReading(headKey(pr), classification.carriedFrom ?? classification.source, files.get(pr.number));
+    return [pr.number, classification] as const;
+  }));
 }
 
 function introducedTaskIdsFromPlanPaths(paths: readonly string[]): string[] {
@@ -1909,53 +1927,42 @@ function introducedTaskIdsFromPlanPaths(paths: readonly string[]): string[] {
 }
 
 /**
- * Resolve the task identity shared by the direct review path and the open-PR board path.
- * An exact trailer wins; a positively identified plan-only filing is intentionally
- * unattributed; otherwise the fleet's task-bearing run branch is the safe fallback.
+ * Task identity shared by direct review and the board: exact trailer wins; a positive plan-only filing is
+ * unattributed; else the run branch.
  */
 export { resolveReviewTaskId };
 
 export { PR_PENDING_PLACEHOLDER, usesUntaskedReviewMetadata };
 
 /**
- * Resolve a PR's task id (W1-T453): the `Remudero-Task:` trailer first, the `run-<taskId>-*` head ref only as
- * a fallback. The fallback is withheld for a plan-only filing (#1527), judged by the caller's own
- * {@link classifyPlanFiling} verdict (W1-T3505), so a filing never credits the task its run branch names.
+ * W1-T453: a PR's task id from the `Remudero-Task:` trailer, else the `run-<taskId>-*` head ref. No fallback for
+ * a plan-only filing (#1527) per {@link classifyPlanFiling} (W1-T3505).
  * Why: docs/forensics/tick-read-worker.md#resolveopenprtaskid
  */
 function resolveOpenPrTaskId(pr: RawOpenPr, planOnlyFiling: boolean): string | undefined {
   return resolveReviewTaskId(pr.body ?? "", pr.headRefName, planOnlyFiling);
 }
 
+/** W1-T15880: a taskless or `unfiled` PR reads its `PR-<n>` rows, never rows keyed by the shared sentinel. */
+export function pendingAnswerForPr(taskId: string | undefined, prNumber: number, ledger: ReadonlyArray<Record<string, unknown>>,
+  questionLines: ReadonlyArray<Record<string, unknown>>): OpenPrView["pendingAnswer"] {
+  return operatorVerdictEvidence(reviewLedgerKeyFor(taskId, prNumber), ledger, questionLines);
+}
+
 /**
  * MAY THIS ID ESTABLISH DUPLICATE-WORK OWNERSHIP? (W1-T3535)
  *
- * `unfiled` is a BRANCH-SHAPE SENTINEL, not a task. W1-T3388 made `run-unfiled-<epochMs>`
- * ({@link RUN_BRANCH_UNFILED_FORM}) the canonical head ref for an ad-hoc repair with no filed
- * task — `scripts/head-identity-gate.mjs` REFUSES a PR that does not use it — and
- * {@link resolveOpenPrTaskId} then recovers the literal `unfiled` from every such branch, because
- * `taskIdFromRunBranch`'s `namesATask` check (lib/status.ts) only rejects an id with a suffix
- * STAPLED ON and `unfiled` has none.
- *
- * So `buildOpenPrViews`'s supersession arithmetic grouped every ad-hoc PR in the repo under ONE
- * key and marked all but the highest-numbered `supersededBy`, and the sweep's `stale` row closed
- * them. OBSERVED TWICE: #5411 closed by #5412 (2026-09-13, this task's filing evidence) and again
- * on 2026-09-15, when #5632 — a `/v1/status` change sharing NOT ONE changed path — closed #5630
- * and #5631. The two gates contradicted each other: one mandates the name, the other punishes it.
- *
- * SCOPE IS DELIBERATELY ONE PREDICATE AT ONE CONCERN. `unfiled` stays a perfectly good REVIEW and
- * LEDGER attribution fallback — `resolveOpenPrTaskId` is untouched, `reviewLedgerKey` still reads
- * it, `criteriaRecoverable` is unchanged — because attributing a review to a branch is not the
- * same act as asserting two PRs are the same work. Only ownership is narrowed, and a real id from
- * a trailer or a `run-<taskId>-<epochMs>` branch still groups exactly as before.
+ * `unfiled` is a BRANCH-SHAPE SENTINEL (W1-T3388, {@link RUN_BRANCH_UNFILED_FORM}), not a task, yet
+ * {@link resolveOpenPrTaskId} recovers it from every ad-hoc branch. Supersession then grouped all ad-hoc PRs and
+ * the `stale` row closed them (#5411 by #5412, 2026-09-13; #5630/#5631 by #5632, 2026-09-15). Only ownership is
+ * narrowed: `unfiled` stays valid for REVIEW/LEDGER attribution.
  */
 function isSupersessionOwnerTaskId(taskId: string | undefined): taskId is string {
   return taskId !== undefined && taskId !== UNFILED_RUN_SENTINEL;
 }
 
-/** Recover refusal metadata from a review's structured decision verdict. It is deliberately not
- * inferred from `reason`: that field is presentation prose, while this read needs a closed class
- * before the sweep may skip a strike. */
+/** Recover refusal metadata from a review's structured decision verdict, never from the prose `reason`: the sweep
+ * needs a closed class before skipping a strike. */
 function refusalByClaimFromDecisionVerdict(value: unknown): Map<string, CriterionRefusal> {
   const refusals = new Map<string, CriterionRefusal>();
   if (value === null || typeof value !== "object") return refusals;
@@ -1972,12 +1979,10 @@ function refusalByClaimFromDecisionVerdict(value: unknown): Map<string, Criterio
 }
 
 /**
- * Recover the most recent failing review's unmet criteria from review.posted rows.
- * No PR-head checkout needed just to ROUTE the disposition — the fix rung itself
- * re-derives the authoritative verdict when it runs. Proof context comes from
- * that row's decision verdict; legacy missing execution outcomes stay unknown.
+ * The latest failing review's unmet criteria from review.posted rows, to ROUTE the disposition without a checkout
+ * (the fix rung re-derives the authoritative verdict). Legacy rows lacking execution outcomes stay unknown.
  */
-export function unmetFromLedger(lines: Array<Record<string, unknown>>, taskId: string, prUrl?: string): CriterionVerdict[] {
+export function unmetFromLedger(lines: ReadonlyArray<Record<string, unknown>>, taskId: string, prUrl?: string): CriterionVerdict[] {
   let claims: string[] = [];
   let reasons: string[] = [];
   let refusals = new Map<string, CriterionRefusal>();
@@ -2013,12 +2018,9 @@ export function unmetFromLedger(lines: Array<Record<string, unknown>>, taskId: s
 }
 
 /**
- * The failing review's own summary for THIS PR's CURRENT head — the `failure_reason` (`verdict.summary`)
- * the latest exact-head `review.posted` row carries, the text {@link OpenPrView.reviewSummary} promises.
- * Until this producer the field was hard-coded `undefined`, so `namesRule15Refusal`/`namesUnsatisfiableGate`
- * (lib/sweep.ts) could never see the reviewer's real reason. Same scan and PR matcher as
- * {@link unmetFromLedger}, but HEAD-SCOPED: a summary posted for an older head never describes this one.
- * The latest exact-head row wins, so a later success (or a row with no summary) yields `undefined`.
+ * The failing review's summary for the CURRENT head ({@link OpenPrView.reviewSummary}), so
+ * `namesRule15Refusal`/`namesUnsatisfiableGate` see the real reason. Same matcher as {@link unmetFromLedger} but
+ * HEAD-SCOPED; the latest exact-head row wins (success or no summary yields `undefined`).
  */
 export function reviewSummaryFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -2037,12 +2039,11 @@ export function reviewSummaryFromLedger(
 }
 
 /**
- * W1-T923: a failing review's named remedy, read from the ledger's structured `reasons` (never the prose
- * `failure_reason`, never `failure_class`). One reason is copied through verbatim; two or more name a choice and
- * are excluded; none yields `[]`. The single-form decision is {@link actionableGateFailuresFromReasons}.
- * Why: docs/forensics/tick-read-worker.md#actionablegatefailuresfromledger
+ * W1-T923: a failing review's named remedy from the ledger's structured `reasons` (never `failure_reason` or
+ * `failure_class`). Exactly one reason is copied; two or more name a choice, none yields `[]`. See
+ * {@link actionableGateFailuresFromReasons}. Why: docs/forensics/tick-read-worker.md#actionablegatefailuresfromledger
  */
-function actionableGateFailuresFromLedger(lines: Array<Record<string, unknown>>, key: string, prUrl?: string): ActionableGateFailure[] {
+function actionableGateFailuresFromLedger(lines: ReadonlyArray<Record<string, unknown>>, key: string, prUrl?: string): ActionableGateFailure[] {
   let unmetCount = 0;
   let reasons: string[] = [];
   for (const line of lines) {
@@ -2057,7 +2058,7 @@ function actionableGateFailuresFromLedger(lines: Array<Record<string, unknown>>,
 }
 
 function instrumentEntanglementFromLedger(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   key: string,
   prUrl: string,
   headSha: string,
@@ -2092,14 +2093,10 @@ function instrumentEntanglementFromLedger(
   return result;
 }
 
-/** W1-T3309 — the last Rule-25 refusal for THIS PR that reached the prerequisite-worker arm.
- *
- * The row is intentionally NOT scoped to `head_sha`: an author can push a new head that leaves the
- * same instrument/src entanglement intact, and that is still an ineffective repeat. `pr_url`
- * keeps the history from a different PR for the same task out. A malformed newer row clears an
- * older value rather than letting a partial ledger record authorize an escalation. */
+/** W1-T3309: the last Rule-25 refusal for THIS PR that reached the prerequisite-worker arm. Not `head_sha`-scoped
+ * (a new head can keep the same entanglement); keyed on `pr_url`. A malformed newer row clears the value. */
 function previousInstrumentEntanglementFromLedger(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   key: string,
   prUrl: string,
 ): InstrumentEntanglementPaths | undefined {
@@ -2118,31 +2115,15 @@ function previousInstrumentEntanglementFromLedger(
 }
 
 /**
- * Fix strikes already attempted for a PR. W1-T78 fixed the cold-dispatch `log` wrapper (`buildSweepEffects`'s
- * `dispatchFix`) to stamp the REAL `task.id` on every `fix.dispatch`/`fix.review`
- * line it writes — before that fix, a cold dispatch's lines carried the OUTER
- * caller's synthetic id ("SWEEP"/"FIX"/"DAEMON"), so this function used to fall
- * back to counting `sweep.disposed{disposition:"blocked-fixable",acted:true}`
- * lines by `pr_number` as a PROXY (one such line ⇒ one dispatchFix CALL, which
- * internally runs up to `strikeCap` strikes before returning). That proxy is
- * REMOVED now that the root cause is fixed: `fix.dispatch` lines are reliably
- * task-tagged for every caller, so counting BOTH would double-count every real
- * strike (N `fix.dispatch` lines + 1 proxy line per dispatchFix call) and could
- * starve an answered PR of its one legitimate extra strike (W1-T78's
- * `strikeCapForAnswer` ceiling check). W1-T2788 makes that count head-generational through
- * {@link fixLedgerRowsForHead}: a changed PR head re-earns the configured allowance while an
- * unchanged head remains bounded.
+ * Fix strikes already attempted for a PR. W1-T78 made `fix.dispatch`/`fix.review` lines carry the real task id, so
+ * counting the old `sweep.disposed` proxy too would double-count and starve the answered-PR extra strike
+ * (`strikeCapForAnswer`). W1-T2788: counted per head generation via {@link fixLedgerRowsForHead}.
  */
 /**
- * The regime the CURRENT verdict for a task was produced under (W1-T199) — read
- * from the most recent `review.posted` ledger line's `proof_exec`.
- *
- * This is what decides whether keyword-era strikes are amnestied: the amnesty
- * applies only when the verdict the rung would act on NOW is itself evidence.
- * A task still being judged by keyword overlap gets no amnesty, because there is
- * nothing better to spend the next strike against.
+ * The regime of the CURRENT verdict (W1-T199), from the latest `review.posted` `proof_exec`: keyword-era strikes
+ * are amnestied only when the verdict now acted on is itself evidence.
  */
-export function currentStrikeRegimeFor(lines: Array<Record<string, unknown>>, taskId: string | undefined): StrikeRegime {
+export function currentStrikeRegimeFor(lines: ReadonlyArray<Record<string, unknown>>, taskId: string | undefined): StrikeRegime {
   if (!taskId) return "keyword_only";
   let latest: Record<string, unknown> | undefined;
   for (const line of lines) {
@@ -2154,37 +2135,19 @@ export function currentStrikeRegimeFor(lines: Array<Record<string, unknown>>, ta
 }
 
 /**
- * The verdict regime a fix-rung strike was spent against (W1-T199).
- *
- * `"executed"` — the floor RAN at least one proof, so the unmet criteria the
- * strike was dispatched against are EVIDENCE.
- * `"keyword_only"` — no proof executed, so the strike was spent against keyword
- * overlap. Historical `fix.dispatch` lines carry no tag at all and are read as
- * this, because every one of them predates the executor.
+ * The verdict regime a strike was spent against (W1-T199): `"executed"` means a proof RAN; `"keyword_only"` means
+ * none did, including every untagged historical `fix.dispatch` line.
  */
 export type StrikeRegime = "executed" | "keyword_only";
 
 /**
- * Strikes that COUNT toward the cap, for a task, under `currentRegime` (W1-T199).
- *
- * WHY THIS IS NOT A PLAIN COUNT. `fix.dispatch` lines are append-only and
- * monotonic, so a strike spent months ago against a keyword-only verdict gated
- * the rung forever — including after the executor shipped and the SAME rung had
- * demonstrably converged on executed evidence (PR #457: executed_fail → fix
- * worker → executed_pass ×3 → merged, while #449/#452 were refused at 2/2 with
- * executed_fail verdicts of their own).
- *
- * Under the `"executed"` regime, keyword-only strikes are NOT counted: they were
- * spent against noise and say nothing about whether the rung would converge on
- * evidence. Under `"keyword_only"` every strike counts, because there is no
- * better signal to distinguish them and the bound must not silently vanish.
- *
- * THE BOUND STAYS REAL either way — strikes spent under the CURRENT regime always
- * count, so a task genuinely failing against executed evidence still exhausts.
- * This never mutates the ledger: it changes how strikes are READ.
+ * Strikes that COUNT toward the cap under `currentRegime` (W1-T199). `fix.dispatch` is append-only, so keyword-only
+ * strikes would gate the rung forever even after the executor converged (PR #457 merged; #449/#452 refused).
+ * Under `"executed"` keyword-only strikes are not counted; under `"keyword_only"` all count, so the bound never
+ * vanishes. Current-regime strikes always count, and the ledger is never mutated.
  */
 export function priorStrikesFor(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   currentRegime: StrikeRegime = "keyword_only",
   currentHeadSha?: string,
@@ -2193,17 +2156,11 @@ export function priorStrikesFor(
 }
 
 /**
- * W1-T78: what each fix-rung strike TRIED for a task and current PR head, ledger ground truth
- * ONLY (never inferred) — the clarification-question rung's "what the fix
- * worker tried per strike" input. `fix.dispatch` opens a strike (round +
- * unmet count going IN); `fix.review` (only reached once CI is green) records
- * its outcome. A strike with no matching `fix.review` line simply never
- * reached a review (e.g. `fix.ci_not_green` — CI never went green). W1-T2788 selects the same
- * head generation as the cap before pairing rows, so repeated strike numbers from older heads
- * cannot leak into a current clarification.
+ * W1-T78: what each strike TRIED, ledger truth only. `fix.dispatch` opens a strike, `fix.review` (after green CI)
+ * records its outcome; unmatched strikes never reached review. W1-T2788: same head generation as the cap.
  */
 export function deriveStrikeHistory(
-  lines: Array<Record<string, unknown>>,
+  lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string | undefined,
   currentHeadSha?: string,
 ): StrikeAttempt[] {
@@ -2235,11 +2192,8 @@ export function deriveStrikeHistory(
 }
 
 /**
- * `plan/questions.ndjson` (worker.ts's `appendQuestion`/`appendQuestionAnswer`), read fresh for
- * {@link operatorVerdictEvidence}'s answered-clarification half — a LOCAL file, never GitHub
- * (W1-T435: "no GitHub read anywhere"). Best-effort, mirroring `readLedgerLines`' own tolerance
- * of an absent/malformed file: a fresh checkout with no questions yet, or a torn line from a
- * concurrent write, degrades to skipping that line rather than throwing the whole sweep pass.
+ * `plan/questions.ndjson`, read fresh for {@link operatorVerdictEvidence}: a LOCAL file, never GitHub (W1-T435).
+ * Best-effort: absent, malformed or torn lines are skipped, never thrown.
  */
 export function readQuestionsNdjson(root: string): Array<Record<string, unknown>> {
   const path = join(root, "plan", "questions.ndjson");
@@ -2251,8 +2205,7 @@ export function readQuestionsNdjson(root: string): Array<Record<string, unknown>
     try {
       out.push(JSON.parse(line) as Record<string, unknown>);
     } catch {
-      // torn/malformed line — skip it, never take out the whole read (same discipline as
-      // readLedgerLines' own `torn` handling).
+      // torn/malformed line: skip it, never take out the whole read (as readLedgerLines' `torn` handling).
     }
   }
   return out;
@@ -2303,8 +2256,8 @@ interface PrStageContext {
   keyFor: (prNumber: number, input: unknown) => string | undefined;
 }
 
-/** W1-T12530: one stage's per-PR reads. An answer is reused only under the same key and only after
- *  a read that did not fail; `reusable: false` marks a stage whose answer can change under the key. */
+/** W1-T12530: one stage's per-PR reads; reused only under the same key after a successful read. `reusable: false`
+ *  marks an answer that can change under the key. */
 function* perPrStageSteps<C extends { number: number }, V>(
   ctx: PrStageContext,
   stage: string,
@@ -2361,19 +2314,14 @@ export function* openPrViewSteps(
   owner: string,
   repo: string,
   ledgerPath: string,
-  // APPENDED LAST, both defaulted, so none of the three positional call sites shift. Injectable
-  // because the merge-state wiring below is otherwise unreachable in a test — every existing
-  // sweep test builds `OpenPrView` fixtures by hand and so never exercises this function at all.
+  // APPENDED LAST and defaulted so positional callers don't shift; injectable so tests can reach the merge-state wiring.
   deps: {
     openPrRows?: OpenPrRest[];
     fetch?: GhApiFetcher;
     requiredContexts?: (owner: string, repo: string) => string[] | undefined;
     /**
-     * PACES this function's enumeration call against the daemon's OTHER two burst call sites —
-     * lib/status.ts's board-gateway PR list and issue list (W1-T468). OPTIONAL and omitted by
-     * every existing caller/fixture: absent ⇒ the enumeration fires with no gap, exactly the
-     * pre-W1-T468 behavior. `buildSweepHook`'s real (non-test) wiring is the only caller that
-     * threads one through, sharing the SAME instance `buildBatchedGithub` is given there.
+     * PACES this enumeration against the daemon's other burst reads (W1-T468). Absent means no gap;
+     * `buildSweepHook` threads the instance shared with `buildBatchedGithub`.
      */
     pacer?: GhCallPacer;
     /** Injectable seams for the checked-in ci-gate contract and its already-fetched red evidence. */
@@ -2390,18 +2338,16 @@ export function* openPrViewSteps(
     planFilingFileMissCap?: number;
     /** Bounded classification telemetry; production de-duplicates unchanged head/source pairs. */
     onPlanFilingClassification?: (event: PlanFilingClassificationEvent) => void;
-    /** W1-T3283 — the main-plan read that branch-derived trailer repair depends on. Injectable for
-     *  the same reason `readCiGateRequired` above is: `repoRoot` is a MODULE-level import, not a
-     *  parameter, so without a seam no test can reach the unreadable-plan arm below — the checkout
-     *  a test runs in always has a readable plan. Omitted, it is `loadPlan` on the real path. */
+    /** W1-T3283: main-plan read for branch-derived trailer repair; injectable so the unreadable-plan arm is testable.
+     *  Omitted, `loadPlan`. */
     readMainPlan?: (root: string) => Plan;
+    /** W1-T18904: the plan the caller already holds for its target. Read once per call and never kept, so no plan file
+     *  is read or checked; it comes before `readMainPlan`. Throwing reads as an unreadable plan, never as core's. */
+    heldPlan?: () => Plan;
     /** Plan-file location for identity checks and the default loader; omitted uses the checkout. */
     mainPlanPath?: string;
-    /** W1-T3585 — the SAME freshly-derived merged-task set daemon dispatch consults (the daemon's
-     *  own `refreshMerged()` projection, never a second GitHub walk this producer invents), threaded
-     *  through so {@link currentPlanIneligibilityReason} can resolve an unmet dependency exactly as
-     *  drain.ts's `isDispatchEligible` would. Omitted ⇒ `planResequenceIneligible` stays `undefined`
-     *  for every PR — fail closed, exactly today's behavior for every existing caller/fixture. */
+    /** W1-T3585: the daemon's own freshly-derived merged set, so {@link currentPlanIneligibilityReason} resolves unmet
+     *  deps as `isDispatchEligible` would. Omitted: `planResequenceIneligible` stays `undefined` (fail closed). */
     isMerged?: MergedResolver;
     stageReuse?: OpenPrStageReuse;
     /** W1-T12530: each stage's wall time is added here, for `sweep_light.pre_review_timing`. */
@@ -2440,50 +2386,52 @@ export function* openPrViewSteps(
       return JSON.stringify([pr.headRefOid, baseTip, rollup, pr.updatedAt, input]);
     },
   };
-  const ledger = readLedgerLines(ledgerPath);
-  // W1-T435: the SAME evidence pass that quotes an operator's steering note also produces
-  // `pendingAnswer` from an answered clarification — a local file read, never GitHub.
+  const ledger = liveLedgerRowsNow(ledgerPath);
+  // W1-T435: the same pass also derives `pendingAnswer` from answered clarifications, a local file read.
   const questionLines = readQuestionsNdjson(repoRoot);
   lap("ledger_read");
-  // W1-T103: branch protection's OWN required-contexts list, read ONCE per
-  // repo for this whole sweep pass (never per-PR, never hardcoded) — see
-  // checksStateFromRollup's doc for why this must gate checksState instead of
-  // every reported check.
-  // W1-T2399: the CLASSIFIED read, so a failure keeps its reason all the way to the escalation.
-  // `deps.requiredContexts` (the injectable used by every existing fixture) still answers the old
-  // `string[] | undefined` shape and is wrapped back into the classified one, so no fixture moves;
-  // only the real, unwrapped path can produce an `unreadable` cause, which is the only path that
-  // ever had one to lose.
+  // W1-T103: branch protection's required-contexts list, read ONCE per pass (see checksStateFromRollup).
+  // W1-T2399: the CLASSIFIED read keeps a failure's reason; `deps.requiredContexts` answers the old shape and is
+  // wrapped, so only the real path can produce an `unreadable` cause.
   const requiredRead: RequiredContextsRead = deps.requiredContexts
     ? ((r) => (r && r.length > 0 ? ({ kind: "contexts", contexts: r } as const) : ({ kind: "none" } as const)))(
         deps.requiredContexts(owner, repo),
       )
     : yield* step(() => io.requiredContexts(owner, repo));
   const requiredContexts = requiredRead.kind === "contexts" ? requiredRead.contexts : undefined;
-  // W1-T2399: the read failure's own cause, hoisted so the view below can assign the key
-  // unconditionally — see that assignment's own comment for why the conditional-spread form could
-  // not be used. `undefined` for every read that succeeded, which is every existing fixture.
+  // W1-T2399: the read failure's cause, hoisted so the view can assign the key unconditionally.
   const requiredContextsReadFailure =
     requiredRead.kind === "unreadable" ? { branch: requiredRead.branch, reason: requiredRead.reason } : undefined;
   // W1-T2599: one checked-out contract read per board build, never one filesystem or API read per PR.
-  const ciGateRequired = deps.readCiGateRequired
-    ? deps.readCiGateRequired(deps.ciGateSource?.checkoutRoot ?? repoRoot)
-    : readCiGateRequiredNames(deps.ciGateSource ?? boardCiGateSource(owner, repo, ledgerPath),
-      deps.log ?? ((step, fields) => console.error(`${step} ${JSON.stringify(fields)}`)));
+  let ciGateRequired: string[];
+  let postedGates: string[] = [];
+  if (deps.readCiGateRequired) {
+    ciGateRequired = deps.readCiGateRequired(deps.ciGateSource?.checkoutRoot ?? repoRoot);
+  } else {
+    const source = deps.ciGateSource ?? boardCiGateSource(owner, repo, ledgerPath);
+    const contractLog = deps.log ?? ((step: string, fields: Record<string, unknown>) => console.error(`${step} ${JSON.stringify(fields)}`));
+    ciGateRequired = readCiGateRequiredNames(source, contractLog);
+    // W1-T10818: from the same checkout, and only when it names a required check that could be a posted gate.
+    if (ciGateRequired.length > 0) postedGates = readPostedGates(source, contractLog);
+  }
   lap("required_contexts");
   let mainPlan: Plan | undefined;
   const mainPlanPath = deps.mainPlanPath ?? join(repoRoot, "plan", "tasks.yaml");
   const planReader = deps.readMainPlan ?? loadPlan;
   try {
-    const observation = openPrPlanIdentity(mainPlanPath);
-    const identity = observation.kind === "readable" ? observation.identity : undefined;
-    const held = openPrViewPlans.get(planReader);
-    if (identity !== undefined && held?.path === mainPlanPath && held.identity === identity) {
-      mainPlan = held.plan;
+    if (deps.heldPlan) {
+      mainPlan = deps.heldPlan();
     } else {
-      openPrViewPlans.delete(planReader);
-      mainPlan = deps.readMainPlan ? deps.readMainPlan(repoRoot) : loadPlan(mainPlanPath);
-      if (identity !== undefined) openPrViewPlans.set(planReader, { path: mainPlanPath, identity, plan: mainPlan });
+      const observation = openPrPlanIdentity(mainPlanPath);
+      const identity = observation.kind === "readable" ? observation.identity : undefined;
+      const held = openPrViewPlans.get(planReader);
+      if (identity !== undefined && held?.path === mainPlanPath && held.identity === identity) {
+        mainPlan = held.plan;
+      } else {
+        openPrViewPlans.delete(planReader);
+        mainPlan = deps.readMainPlan ? deps.readMainPlan(repoRoot) : loadPlan(mainPlanPath);
+        if (identity !== undefined) openPrViewPlans.set(planReader, { path: mainPlanPath, identity, plan: mainPlan });
+      }
     }
   } catch {
     // An unreadable local plan only disables branch-derived trailer repair for this pass.
@@ -2491,8 +2439,7 @@ export function* openPrViewSteps(
   }
   lap("plan_read");
 
-  // W1-T2864: the local emitter receipt is still the zero-request positive answer. Only PRs
-  // without it enter the bounded REST hydrator; complete reads are cached by exact head.
+  // W1-T2864: the local emitter receipt is the zero-request positive; other PRs use the bounded REST hydrator.
   const emitterPlanFilings = new Map(raw.map((pr) => [pr.number, isPlanOnlyFilingPr(ledger, pr.url)]));
   const planFilingFileCache = deps.planFilingFileCache ?? createPlanFilingFileCache();
   const planFilingFiles = yield* hydratePlanFilingFilesSteps(
@@ -2512,19 +2459,16 @@ export function* openPrViewSteps(
     owner, repo, raw, planFilingFiles, io.dependencyIdentityRead ?? fetch, planFilingFileCache,
   );
   lap("dependency_identities");
-  const planFilingClassifications = new Map<number, PlanFilingClassification>();
+  const planFilingClassifications = yield* classifyPlanFilingsSteps(
+    owner, repo, ledgerPath, raw, emitterPlanFilings, planFilingFiles, fetch,
+  );
   for (const pr of raw) {
-    const classification = classifyPlanFiling(emitterPlanFilings.get(pr.number) === true, planFilingFiles.get(pr.number));
-    planFilingClassifications.set(pr.number, classification);
-    deps.onPlanFilingClassification?.({ prNumber: pr.number, headSha: pr.headRefOid, source: classification.source });
+    const { source, carriedFrom } = planFilingClassifications.get(pr.number)!;
+    deps.onPlanFilingClassification?.({ prNumber: pr.number, headSha: pr.headRefOid, source: carriedFrom ? `carried-from-${carriedFrom}` : source });
   }
 
-  // MERGE STATE: one bounded follow-up fetch per PR, because the LIST endpoint omits
-  // `mergeable_state` (see hydrateMergeStates' doc for the live verification and the incident).
-  // Scoped to the PRs this pass will actually disposition — measured median 1, p95 6, max 23 over
-  // 5,735 sweeps — and hard-capped, so the pathological case cannot run away. Best-effort by
-  // construction: an exhausted budget yields an empty map and every PR keeps the `undefined` it
-  // has carried since the REST migration, i.e. exactly today's behaviour.
+  // MERGE STATE: the LIST endpoint omits `mergeable_state`, so one bounded, hard-capped follow-up fetch per PR (see
+  // hydrateMergeStates; median 1, p95 6, max 23 over 5,735 sweeps). An exhausted budget leaves `undefined`.
   const mergeCandidates = raw.slice(0, MERGE_STATE_HYDRATION_CAP).map((p) => ({ number: p.number }));
   const mergeStateObservations = byCandidate(mergeCandidates, yield* perPrStageSteps(stageCtx, "merge_states", mergeCandidates,
     function* (c, read): Steps<MergeStateObservation | undefined> {
@@ -2539,11 +2483,8 @@ export function* openPrViewSteps(
       .map(([number, observation]) => [number, observation.state!] as const),
   );
 
-  // CONFLICT EVIDENCE (W1-T984 — the `mergeConflict` half of the row directly above's own
-  // "third instance of the single-PR-only field class" header): a SECOND bounded follow-up fetch,
-  // scoped to the PRs the FIRST one just confirmed `mergeState === "dirty"` — never the whole
-  // `raw` list, so a healthy sweep pays nothing extra. "main" is this repo's one merge target,
-  // the same literal `ghPrCreateFillCommand`'s own `--base` argv already hardcodes.
+  // CONFLICT EVIDENCE (W1-T984): a second bounded fetch, only for PRs just confirmed `dirty`; "main" is the one
+  // merge target, as in `ghPrCreateFillCommand`.
   const dirtyPrs = raw.filter((p) => mergeStates.get(p.number) === "dirty").map((p) => ({ number: p.number, headRefOid: p.headRefOid }));
   const mergeConflictGaps = new Map<number, string>();
   for (const p of dirtyPrs.slice(MERGE_STATE_HYDRATION_CAP)) {
@@ -2559,18 +2500,12 @@ export function* openPrViewSteps(
   for (const [n, gap] of byCandidate(conflictCandidates, conflictRuns.map((run) => run.gap))) mergeConflictGaps.set(n, gap);
   lap("merge_conflicts");
 
-    // WORKFLOW RUNS (W1-T2340 — the producer `OpenPrView.workflowRuns` has lacked since it was
-    // declared): a THIRD bounded follow-up fetch, scoped the same way the conflict-evidence one
-    // directly above is. Only heads whose `checksState` reads `pending` are fetched — that is
-    // exactly the population `stalledRunReason` exists for, since a stalled head is one this
-    // sweep would otherwise wait on forever, and a green or red head pays nothing. Within a PR,
-    // `fetchWorkflowRunObservations` fetches jobs only for runs that have ALREADY concluded,
-    // because a run still going cannot satisfy the predicate's first clause — so a pending PR
-    // whose runs are all in flight costs one call, and only a genuinely stalled head costs more.
-    // Nothing here loops or waits: one read per pass, on a population that is usually empty.
+    // WORKFLOW RUNS (W1-T2340, producer of `OpenPrView.workflowRuns`): only `pending` heads, the population of
+    // `stalledRunReason`, and jobs only for concluded runs. W1-T18622: and only those whose jobs the loaded checks
+    // still show unfinished. One read per pass, no loop or wait.
     const pendingPrs = raw
       .filter((p) => checksStateFromRollup(p.statusCheckRollup, requiredContexts) === "pending")
-      .map((p) => ({ number: p.number, headRefOid: p.headRefOid }));
+      .map((p) => ({ number: p.number, headRefOid: p.headRefOid, unfinishedRuns: runsWithUnfinishedJobs(p.statusCheckRollup) }));
     const runCandidates = pendingPrs.slice(0, WORKFLOW_RUN_HYDRATION_CAP);
     const workflowRuns = byCandidate(runCandidates, yield* perPrStageSteps(stageCtx, "workflow_runs", runCandidates,
       function* (c, read) { return (yield* hydrateWorkflowRunsSteps(owner, repo, [c], read)).get(c.number); }, false));
@@ -2579,30 +2514,21 @@ export function* openPrViewSteps(
   // supersededBy: the HIGHEST-numbered other open PR crediting the same task.
   const byTask = new Map<string, number[]>();
   for (const pr of raw) {
-    // W1-T3505: the SAME already-computed classification the returned view stamps as
-    // `isPlanFiling`/`planFilingSource` below — never `isPlanOnlyFilingPr` re-derived narrower,
-    // which only sees the emitter-ledger receipt and misses a `github-files`-sourced filing.
+    // W1-T3505: the same classification the view stamps as `isPlanFiling`, not the narrower emitter-only
+    // `isPlanOnlyFilingPr`, which misses a `github-files` filing.
     const t = resolveOpenPrTaskId(pr, planFilingClassifications.get(pr.number)?.isPlanFiling ?? false);
-    // W1-T3535: the SENTINEL IS NOT AN OWNER — see isSupersessionOwnerTaskId. `!t` alone admitted
-    // the literal `unfiled`, which every ad-hoc PR's conforming branch yields, so all of them
-    // grouped together here and the highest-numbered one superseded the rest.
+    // W1-T3535: the sentinel is not an owner (see isSupersessionOwnerTaskId), else every ad-hoc PR groups together.
     if (!isSupersessionOwnerTaskId(t)) continue;
     (byTask.get(t) ?? byTask.set(t, []).get(t)!).push(pr.number);
   }
 
-  // W1-T2384: the supersession producer's SCOPED SET — only PRs the arithmetic ALREADY flagged.
-  // This mirrors `dirtyPrs` above (which `hydrateMergeConflictEvidence` takes) rather than
-  // fetching per open PR: the population is exactly those with a higher-numbered peer crediting
-  // the same task, measured at FIVE across a 7-day window in fb-repair-stale-2954 and three in its
-  // successor. Two calls per flagged PR over a single-digit set, never N+1 over the board — the
-  // unscoped shape that made W1-T2340's first attempt N+1 per PR.
+  // W1-T2384: SCOPED SET of PRs already flagged by the arithmetic (as `dirtyPrs`), measured single-digit, so
+  // two calls each and never N+1 over the board.
   const supersededPrs: { number: number; supersededBy: number; taskId: string }[] = [];
   for (const pr of raw) {
     // W1-T3505: see the `byTask` loop above — the classified boolean, not the emitter-only one.
     const t = resolveOpenPrTaskId(pr, planFilingClassifications.get(pr.number)?.isPlanFiling ?? false);
-    // W1-T3535: the same exclusion as the `byTask` loop, restated rather than inferred from the
-    // map being empty — an unfiled PR must never reach `hydrateSupersessionVerdicts` either, and
-    // a lookup that happened to miss is not the same statement as an id that cannot own.
+    // W1-T3535: the same exclusion restated: an unfiled PR must never reach `hydrateSupersessionVerdicts`.
     if (!isSupersessionOwnerTaskId(t)) continue;
     const peers = byTask.get(t) ?? [];
     const newest = peers.length ? Math.max(...peers) : pr.number;
@@ -2616,18 +2542,9 @@ export function* openPrViewSteps(
     }, false));
   lap("supersession");
 
-  // W1-T3704 (completed here) — THE CURRENT SIDE OF THE REVIEW-REUSE COMPARISON, hydrated ONCE for a bounded set.
-  //
-  // SCOPED TO ALREADY-ORPHANED PRs, and the scoping is the cost argument, not an optimisation. A
-  // compare per open PR per pass is exactly the fan-out GitHub's SECONDARY limit punishes — it
-  // counts request CADENCE, not volume, so it trips while `rate_limit` still reads full. Only a PR
-  // whose review was orphaned by a push can reach the `review-reused`/`discriminate-only` rows at
-  // all, so only those are asked about. On a healthy board that set is empty and this costs zero
-  // requests; `hydrateReviewReuseFacts` caps it either way.
-  //
-  // The orphan test is `reviewOrphansFor` — the SAME call the per-PR walk below makes for
-  // `reviewOrphanedByPush`, over the SAME ledger already in hand, so this adds no read and cannot
-  // disagree with the field the disposition rows gate on.
+  // W1-T3704: the CURRENT side of the review-reuse comparison, hydrated only for already-orphaned PRs: a compare per
+  // open PR would trip GitHub's secondary (cadence) limit, and only orphans reach the reuse rows. The test is the
+  // same `reviewOrphansFor` call over the same ledger as the per-PR walk, so it cannot disagree.
   const reviewOrphanedPrs = raw
     .filter((pr) => {
       const t = resolveOpenPrTaskId(pr, planFilingClassifications.get(pr.number)?.isPlanFiling ?? false);
@@ -2649,9 +2566,8 @@ export function* openPrViewSteps(
       )).get(c.number);
     }));
   lap("review_reuse");
-  // An ops-filed task is absent from the public plan, and the review recorded its contract from the ops catalog
-  // record (findTaskInCatalogs). Recompute the current contract from that same record, or every refreshed head of
-  // an ops task reads reuse_refused "contract" (#22048, 12-12). Read once per pass, and only when such a PR exists.
+  // An ops-filed task is absent from the public plan, so recompute its contract from the ops catalog record
+  // (findTaskInCatalogs), else refreshed heads read reuse_refused "contract" (#22048). Read once, only when needed.
   const needsOpsContract = io.opsCatalog !== undefined && reviewOrphanedPrs.some((c) => {
     const pr = raw.find((candidate) => candidate.number === c.number)!;
     const t = resolveOpenPrTaskId(pr, planFilingClassifications.get(pr.number)?.isPlanFiling ?? false);
@@ -2662,14 +2578,13 @@ export function* openPrViewSteps(
     try {
       opsContractCatalog = yield* step(() => io.opsCatalog!());
     } catch {
-      // An unread catalog collapses to today's public-plan read: the body contract, a full review, and the
-      // attempt row's reuse_refused "contract" names it. The remedy is the same as a refused snapshot's.
+      // An unread catalog collapses to the public-plan read: a full review, and the attempt row's reuse_refused
+      // "contract" names it.
       opsContractCatalog = undefined;
     }
   }
   const opsContractPlan = opsContractCatalog?.outcome === "ok" ? opsContractCatalog.plan : undefined;
-  // An unarmed plan PR is never armed (W1-T5615), so its human hold is read here or never: the same
-  // facts the view below stamps (`isPlanFiling`, the complete file list) decide it.
+  // An unarmed plan PR is never armed (W1-T5615), so its human hold is read here or never.
   const holdCandidateFacts = (pr: RawOpenPr) => {
     const files = planFilingFiles.get(pr.number);
     return {
@@ -2697,15 +2612,14 @@ export function* openPrViewSteps(
     function* (c, read) { return (yield* hydrateScannerBlockerObservationsSteps(owner, repo, [c], read)).get(c.number); }, false));
   lap("scanner_blockers");
 
-  // W1-T11153: review admission puts a PR a person must clear last, so the review queue's own human
-  // CHANGES_REQUESTED holds are read here; the scanner read above covers only already-reviewed PRs.
+  // W1-T11153: admission puts a PR a person must clear last, so read the review queue's CHANGES_REQUESTED holds.
   const holdCandidates = raw
     .filter((pr) => isReviewQueueHoldCandidate(holdCandidateFacts(pr)) && !isHumanHoldCandidate(holdCandidateFacts(pr)))
     .sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? "") || a.number - b.number)
     .map((pr) => ({ number: pr.number, headSha: pr.headRefOid }))
     .slice(0, REVIEW_QUEUE_HOLD_READ_CAP);
-  // Keep the classified read until reuse is decided. The map-only hydrator drops an unreadable
-  // listing just like a valid empty listing, so caching its undefined result would hide recovery.
+  // Keep the classified read until reuse is decided: the map-only hydrator makes unreadable look empty, and caching
+  // that would hide recovery.
   const holdReads = yield* perPrStageSteps(stageCtx, "review_queue_holds", holdCandidates,
     function* (c, read) {
       try {
@@ -2721,10 +2635,9 @@ export function* openPrViewSteps(
   const reviewQueueHolds = byCandidate(holdCandidates, holdReads.map((result) => result.hold));
   lap("review_queue_holds");
 
-  // W1-T5633: a head whose latest `CodeQL` check failed has its open high alerts read, unless its ledger
-  // already holds a terminal code-scanning ruling for that head (a false positive, or a fix dispatched).
-  // W1-T9731: so does a head whose newest arm the security policy refused on a new high alert.
-  // #14202: and a head whose own security-merge-policy status is blocked, armed or not.
+  // W1-T5633: heads whose latest `CodeQL` check failed have open high alerts read, unless already ruled terminal.
+  // W1-T9731: so do heads whose newest arm was refused on a new high alert.
+  // #14202: and heads whose security-merge-policy status is blocked, armed or not.
   const codeqlCandidates = raw
     .filter((pr) => pr.isDraft !== true &&
       codeqlAlertsReadDue(ledger, pr.number, pr.headRefOid, codeqlCheckFailed(pr.statusCheckRollup) ||
@@ -2750,9 +2663,8 @@ export function* openPrViewSteps(
   const ciFailuresByPr = new Map<number, CiFailure[] | undefined>(redCandidates.map((c, i) => [c.number, ciRuns[i]]));
   lap("ci_failures");
 
-  // W1-T14035: a pending review status that names no run is a hold from a reviewer deployed before every pending post named
-  // its run; only GitHub's own order of the head's statuses can tie it to a run (reviewPendingStatusRunId). Read for a
-  // head whose ledger holds a hold row, and (W1-T14177) for every pending claim, whose writer the history's newest id decides.
+  // W1-T14035: a pending status naming no run is an old hold; only GitHub's status order can tie it to a run
+  // (reviewPendingStatusRunId). Read for heads with a hold row and (W1-T14177) every pending claim.
   const holdHeads = new Set(ledger.filter((l) => l.step === "review.posted" && l.state === "pending").map((l) => l.head_sha));
   const historyCandidates = raw.filter((pr) => {
     const status = (pr.statusCheckRollup ?? []).find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX);
@@ -2763,8 +2675,8 @@ export function* openPrViewSteps(
   const reviewStatusHistories = byCandidate(historyCandidates, yield* perPrStageSteps(stageCtx, "review_status_history",
     historyCandidates, function* (c, read) {
       try {
-        // W1-T14035: a producer whose rollup kept no status id (run-task's single-PR re-read) reads the combined status
-        // again, before the history, so the history's newest post is compared with a post GitHub named current.
+        // W1-T14035: a rollup with no status id re-reads the combined status first, so the history's newest is compared
+        // with a post GitHub named current.
         const rollup = byNumber.get(c.number)?.statusCheckRollup;
         if (rollup !== undefined && rollup.find((r) => r.context === REVIEW_CTX)?.statusId === undefined) {
           attachReviewStatusId(rollup, yield* step(() => read(combinedStatusRestArgs(owner, repo, c.headSha))));
@@ -2794,7 +2706,10 @@ export function* openPrViewSteps(
     const recoveryCandidates = reviewSubjects.flatMap((subject) => {
       const { taskId, pr, refusal } = subject;
       if (taskId === undefined || usesUntaskedReviewMetadata(taskId, pr.headRefName) ||
-          refusal?.held?.reason !== MISSING_REVIEW_METADATA || refusal.recovery === "refused") return [];
+          refusal === undefined || refusal.recovery === "refused") return [];
+      // W1-T17691: the first refusal's own pending status stops a second, so one refusal under that status is enough.
+      if (refusal.held === undefined ? !isUnreadRecordHold(pr.statusCheckRollup, refusal.missingMetadataRuns)
+        : refusal.held.reason !== MISSING_REVIEW_METADATA) return [];
       return [{ ...subject, taskId, reviewerCodeSha, recorded: refusal.recovery === "recorded" }];
     }).slice(0, REVIEW_STATUS_HISTORY_READ_CAP);
     const results = yield* perPrStageSteps(stageCtx, "review_metadata_recovery", recoveryCandidates,
@@ -2811,13 +2726,9 @@ export function* openPrViewSteps(
   const views: ClassifiedOpenPrView[] = reviewSubjects.map((subject) => {
     const { pr, planFiling, taskId, reviewLedgerKey, inputDigest, refusal } = subject;
     const taskRecord = taskId ? mainPlan?.byId.get(taskId) : undefined;
-    // W1-T3585 — fail-closed on EVERY input this needs: an exact trailer-owned `taskId` (above), a
-    // readable current plan that resolves it (`taskRecord`/`mainPlan`), AND a freshly-derived
-    // merged-task set (`deps.isMerged`). Any one absent leaves `planResequenceIneligible`
-    // `undefined` — never inferred from `taskId`/`headRefName` alone. See
-    // `currentPlanIneligibilityReason`'s own doc (lib/sweep.ts) for the reason it can return.
-    // W1-T4633: the unmet ids ride along as data so the pass's fresh-credit re-check
-    // (`projectMergedTaskCandidates`, lib/sweep.ts) can clear a dependency the ledger lags on.
+    // W1-T3585: fail-closed on every input (trailer-owned `taskId`, readable plan task, fresh `deps.isMerged`); any
+    // absent leaves `planResequenceIneligible` `undefined` (see `currentPlanIneligibilityReason`).
+    // W1-T4633: unmet ids ride along so `projectMergedTaskCandidates` can clear a dependency the ledger lags.
     const resequence =
       mainPlan && taskRecord && deps.isMerged
         ? corroboratedIneligibility(mainPlan, taskRecord, deps.isMerged, (ids) =>
@@ -2835,20 +2746,15 @@ export function* openPrViewSteps(
     const newest = peers.length ? Math.max(...peers) : pr.number;
     const supersededBy = newest > pr.number ? newest : undefined;
     const reviewState = reviewStateFromRollup(pr.statusCheckRollup);
-    // W1-T2299: the SAME rollup read `reviewState` above already scanned — no extra request. See
-    // `OpenPrView.reviewVerdictPostedAt`'s own doc for the disposition row this feeds.
+    // W1-T2299: the same rollup `reviewState` scanned; see `OpenPrView.reviewVerdictPostedAt`.
     const reviewVerdictPostedAt = reviewVerdictPostedAtFromRollup(pr.statusCheckRollup);
     const checksState = checksStateFromRollup(pr.statusCheckRollup, requiredContexts);
     const redRequiredChecks = redQualityGateNames(pr.statusCheckRollup, ciGateRequired);
     const ciFailures = ciFailuresByPr.get(pr.number);
-    // Historical heads explain why a status is absent. The separate exact-input scan below owns
-    // retry count/backoff, so prior heads and infrastructure refusals cannot spend its budget.
+    // Historical heads explain an absent status; retry count/backoff belong to the exact-input scan below.
     const reviewOrphans = reviewOrphansFor(ledger, reviewLedgerKey, pr.headRefOid, undefined, pr.url);
-    // W1-T3704 (completed here) — the REVIEWED side of the reuse comparison, off the SAME ledger already in hand.
-    // `priorReviewVerdictFromLedger` takes the LAST `review.posted` row for this task, which for a
-    // PR that IS orphaned is by definition a row at some earlier head — and `reviewedHeadSha`
-    // carries that sha so the disposition's reason names the head the reused verdict judged,
-    // rather than asserting a reuse no reader can audit.
+    // W1-T3704: the REVIEWED side of the comparison. The last `review.posted` row for an orphaned PR is at an earlier
+    // head, and `reviewedHeadSha` carries that sha so the reason names it.
     const priorReviewForReuse = priorReviewVerdictFromLedger(ledger, reviewLedgerKey, pr.url);
     const currentTaskNarrative = reviewTaskNarrative(taskRecord ?? {});
     const contractRecord = taskRecord ?? (taskId ? opsContractPlan?.byId.get(taskId) : undefined);
@@ -2871,18 +2777,19 @@ export function* openPrViewSteps(
             semanticRisk: DEFAULT_RISK, semanticBudgetUsd: UNTASKED_REVIEW_BUDGET_USD,
           });
     const reviewAttempts = reviewAttemptsForInput(ledger, reviewLedgerKey, pr.url, pr.headRefOid, inputDigest);
-    // W1-T456/#3559: taskless reviewCommand/runReview rows use PR-<n>, as do escalation/fix tasks.
-    // Read that key for every PR, not only plan filings, or executed-fail unmet_criteria vanish.
-    // Absent rows still yield []; this creates no plan credit or wider criteriaRecoverable.
+    // W1-T456/#3559: taskless rows use PR-<n>; read it for every PR or executed-fail unmet_criteria vanish.
+    // Absent rows yield []; no plan credit or wider criteriaRecoverable.
     const unmetKey = reviewLedgerKey;
-    // W1-T913: reuse reviewCommand/runReview's PR-<n> fallback. Consult pending rows only when
-    // the live rollup is pending, and date only a row matching the current head_sha.
+    // W1-T913: the same PR-<n> fallback; pending rows only when the live rollup is pending, dated only for this head.
     const pendingRecord = reviewState === "pending" ? lastPendingReviewStatusFromLedger(ledger, unmetKey, pr.url) : undefined;
     const currentPendingRecord = pendingRecord?.headSha === pr.headRefOid ? pendingRecord : undefined;
     const statusHistory = reviewStatusHistories.get(pr.number);
     const statusRunId = reviewState === "pending" ? reviewPendingStatusRunId(pr.statusCheckRollup,
       statusHistory, ledger, unmetKey, pr.url, pr.headRefOid) : undefined;
     const foreignClaim = statusRunId !== undefined && statusRunId !== currentPendingRecord?.runId;
+    // W1-T18701: no row of this ledger names the run, so another machine posted the claim and nothing here shows its life.
+    const reviewPendingUnseenHere = foreignClaim && reviewClaimUnseenHere((pr.statusCheckRollup ?? [])
+      .find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX)?.description, statusRunId, ledger) ? true : undefined;
     const reviewPendingSince = foreignClaim ? reviewVerdictPostedAt : currentPendingRecord?.postedAt;
     const liveReviewStatusId = (pr.statusCheckRollup ?? []).find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX)?.statusId;
     const statusConflict = liveReviewStatusId === null || (statusHistory !== undefined &&
@@ -2892,11 +2799,20 @@ export function* openPrViewSteps(
     const reviewPendingOwnerDead = currentPendingRecord && statusRunId !== undefined && statusRunId === currentPendingRecord.runId &&
       (checksState !== "green" || reviewPendingStatusId !== undefined) &&
       assessPendingOwner(currentPendingRecord) === "dead" ? true : undefined;
-    // W1-T923 (design note ii): the SAME synthetic `PR-<n>` fallback {@link escalationTaskIdFor}
-    // already mints, but WITH NO `isPlanOnlyFilingPr` restriction — that restriction is what
-    // confines `filingUnmetKey` above to plan filings, and #1991 (the motivating case) is a
-    // `DECISIONS.md` PR, not a filing. This widens WHERE a gate failure's remedy can be READ
-    // FROM; it does not touch `unmetKey`/`criteriaRecoverable` or what either means.
+    // W1-T18025: the live status says its review ended, even one run on another machine; a conflicting read proves
+    // nothing and the writer must be the run it names.
+    const reviewEndedRun = reviewState === "pending" && !statusConflict ? reviewStatusEndedRun((pr.statusCheckRollup ?? [])
+      .find((c) => c.context === REVIEW_CTX || c.name === REVIEW_CTX)?.description) : undefined;
+    const reviewEnded = reviewPendingOwnerDead !== true && reviewEndedRun !== undefined && reviewEndedRun === statusRunId;
+    // W1-T15805: the run that posted the live status wrote its own ending row for this head (it threw after claiming), so
+    // nothing owns the claim; another head's or another run's row is not read.
+    const ownerEnded = reviewPendingOwnerDead !== true && !reviewEnded && !statusConflict && reviewState === "pending" &&
+      statusRunId !== undefined && reviewRunThrew(ledger, statusRunId, pr.headRefOid, { prUrl: pr.url });
+    // W1-T17691: the run that posted this hold has exited and the record it could not read now reads.
+    const recordReadable = reviewPendingOwnerDead !== true && !reviewEnded && !ownerEnded && !statusConflict && recoveredMetadata.has(pr.number) &&
+      refusal !== undefined && isUnreadRecordHold(pr.statusCheckRollup, refusal.missingMetadataRuns);
+    // W1-T923 (ii): the synthetic `PR-<n>` fallback WITHOUT the plan-only restriction (#1991 is a DECISIONS.md PR).
+    // Widens only where a gate failure's remedy is read from, not `unmetKey`/`criteriaRecoverable`.
     const gateFailureKey = reviewLedgerKey;
     const instrumentEntanglement = reviewState === "failure"
       ? instrumentEntanglementFromLedger(ledger, reviewLedgerKey, pr.url, pr.headRefOid, inputDigest)
@@ -2910,11 +2826,13 @@ export function* openPrViewSteps(
       taskId,
       reviewState,
       reviewPendingSince,
-      reviewPendingOwnerDead,
-      reviewPendingOwnerGone: reviewPendingOwnerDead === true ? "owner-pid-dead" : undefined,
-      reviewPendingOwnerGoneReason: undefined,
+      reviewPendingOwnerDead: reviewEnded || ownerEnded || recordReadable ? true : reviewPendingOwnerDead,
+      reviewPendingOwnerGone: reviewPendingOwnerDead === true ? "owner-pid-dead" : reviewEnded ? "review-ended"
+        : ownerEnded ? "owner-ended" : recordReadable ? "task-record-readable" : undefined,
+      reviewPendingOwnerGoneReason: reviewEnded ? reviewEndedRun : ownerEnded ? statusRunId : undefined,
       reviewPendingOwnerRunId: currentPendingRecord?.runId ? currentPendingRecord.runId : undefined,
       reviewPendingStatusRunId: statusRunId,
+      reviewPendingUnseenHere,
       reviewPendingStatusId,
       reviewPendingStatusConflict: reviewState === "pending" && statusConflict ? true : undefined,
       reviewVerdictPostedAt,
@@ -2924,36 +2842,22 @@ export function* openPrViewSteps(
       // W1-T4054: the pending check's own start, so a push, comment or label never resets the age.
       checksPendingSince: checksPendingSinceFromRollup(pr.statusCheckRollup, requiredContexts,
         { headSha: pr.headRefOid, workflowRuns: workflowRuns.get(pr.number) }),
+      checksGreenSince: checksGreenSinceFromRollup(pr.statusCheckRollup, requiredContexts),
       // W1-T16911: when the head's CI started, for the refresh admission's uptake reading.
       ciStartedAt: ciStartedAtFromRollup(pr.statusCheckRollup),
       unmetCriteria: reviewState === "failure" ? unmetFromLedger(ledger, unmetKey, pr.url) : [],
-      // W1-T440: whether a `Remudero-Task:` trailer resolved a task id AT ALL — i.e. whether
-      // `unmetCriteria` above is attributable to a plan task. The synthetic key can populate it
-      // for a task-id-less PR too, but that does not make the PR creditable to a plan task; this
-      // stays `false` for that population on purpose.
+      // W1-T440: whether a `Remudero-Task:` trailer resolved a task id; the synthetic key does not make a PR creditable.
       criteriaRecoverable: taskId !== undefined,
-      // W1-T2439 (half one) — THE PRODUCER `isPlanFiling` HAS BEEN WAITING FOR. Its declaration
-      // (lib/sweep.ts) shipped the mechanism end-to-end and said so in its own SCOPE note:
-      // "`run-task.ts`'s `buildOpenPrViews` does not populate it yet. Until that producer wiring
-      // lands, this is always `undefined` in the real gateway". This is that wiring, and the
-      // predicate is NOT re-derived here — `isPlanOnlyFilingPr` (above) already implements the ONE
-      // positive signal that doc requires: a `pr.opened{plan_only:true}` line the emitter itself
-      // wrote for THIS pr_url, never an absent trailer and never a plan/**-only diff.
-      //
-      // ASSIGNED UNCONDITIONALLY, WITH THE CONDITION IN THE VALUE — never `...(cond ? {k} : {})`.
-      // `producerAssignedKeys` (lib/producer-completeness.ts) walks this literal's TOP-LEVEL KEYS
-      // and pushes any SPREAD onto `unresolvableSpreads`; that is deliberate and has its own
-      // passing test, which is exactly what made #3127 read as unwired after a conditional spread.
-      // A plain key whose value is a call is what the census recognises.
+      // W1-T2439 (half one): the producer `isPlanFiling` was waiting for. Predicate is `isPlanOnlyFilingPr`'s positive
+      // signal. ASSIGNED UNCONDITIONALLY, condition in the value: `producerAssignedKeys`
+      // (lib/producer-completeness.ts) reads top-level keys and flags spreads as unresolvable (#3127).
       isPlanFiling: planFiling.isPlanFiling,
       planFilingSource: planFiling.source,
       taskRetirement: taskRecord?.retirement,
       planResequenceIneligible,
       planResequenceUnmetDependencies,
       planResequenceHeld: undefined,
-      // W1-T923: a SIBLING read, off the SAME `review.posted` ledger line `unmetCriteria` above
-      // already scans — see `actionableGateFailuresFromLedger`'s own doc for why it is keyed
-      // differently (no `isPlanOnlyFilingPr` gate) and why it never parses `failure_reason`.
+      // W1-T923: sibling read of the same `review.posted` line; see `actionableGateFailuresFromLedger`.
       actionableGateFailures: reviewState === "failure" ? actionableGateFailuresFromLedger(ledger, gateFailureKey, pr.url) : [],
       instrumentEntangled: instrumentEntanglement === undefined ? undefined : true,
       instrumentEntanglementPaths: instrumentEntanglement,
@@ -2961,38 +2865,22 @@ export function* openPrViewSteps(
       priorStrikes: priorStrikesFor(ledger, fixLedgerKey, currentStrikeRegimeFor(ledger, fixLedgerKey), pr.headRefOid),
       repeatedFixRefusal: fixRoundTally(ledger, fixLedgerKey, pr.headRefOid).repeatedRefusal,
       fixRefusalsAtHead: fixRoundTally(ledger, fixLedgerKey, pr.headRefOid).refusals.length,
-      // W1-T7096: initialized at the canonical OpenPrView producer, then populated only by
-      // runSweep after its progress judge rules on the exact exhausted head.
+      // W1-T7096: initialized here, populated only by runSweep after its progress judge rules on the exhausted head.
       progressEscalation: undefined,
       strikeHistory: deriveStrikeHistory(ledger, fixLedgerKey, pr.headRefOid),
       supersededBy,
-      // W1-T2794 — DECLARED HERE, STAMPED LATER, and the two are not the same thing. The real
-      // writer is `projectMergedTaskCandidates` (lib/sweep.ts), which runs AFTER this producer
-      // because it needs the credit-candidate set this function has no access to; that ordering
-      // IS the fix, so it cannot be collapsed into this literal. The value is `undefined` because
-      // this producer genuinely cannot know it — and per OpenPrView.taskMergedBy's own doc, ABSENT
-      // MEANS UNKNOWN, NEVER "NOT MERGED", so the default is also the safe one.
-      //
-      // Assigned rather than omitted for the reason the comment above `isPlanFiling` already
-      // states: `producerAssignedKeys` (lib/producer-completeness.ts) recognises a producer only by
-      // its TOP-LEVEL KEYS, so a field written solely through a `{ ...pr, k }` transformer reads
-      // UNWIRED — #3127 hit the same wall from the conditional-spread side. This key is what makes
-      // the census's answer match the truth; it is NOT the guard on the projection itself, which
-      // is covered by test/merged-task-open-pr-supersession.test.ts's neutering arm.
+      // W1-T2794: declared here, stamped later by `projectMergedTaskCandidates`, which needs the credit set and runs
+      // after. ABSENT MEANS UNKNOWN, never "not merged". Assigned (not omitted) so `producerAssignedKeys` sees the key
+      // (#3127); guard: test/merged-task-open-pr-supersession.test.ts.
       taskMergedBy: undefined,
       lastActivityAt: pr.updatedAt,
-      // W1-T1201: the age clamp's other half — see `RawOpenPr.createdAt`'s own doc for why this
-      // is `undefined` in the real gateway today (no producer in lib/open-prs-rest.ts yet) and
-      // OpenPrView.createdAt's doc (lib/sweep.ts) for the fail-toward-unclamped default that
-      // makes carrying it through unconditionally here safe either way.
+      // W1-T1201: age clamp's other half; `undefined` in the real gateway today, fail-toward-unclamped.
       createdAt: pr.createdAt,
       headSha: pr.headRefOid,
       autoMergeArmed: pr.autoMergeRequest != null,
-      // W1-T54 routing: Dependabot PRs go to the dep-review lane, never the
-      // fix/clarification rungs — branch prefix is Dependabot's own contract.
+      // W1-T54 routing: Dependabot PRs go to dep-review, never fix/clarification; the branch prefix is its contract.
       isDependabot: (pr.headRefName ?? "").startsWith("dependabot/"),
-      // The ABSENT-check-suite remedy pushes an empty commit to THIS branch. Already fetched
-      // for isDependabot above — carried through rather than re-queried.
+      // The absent-check-suite remedy pushes an empty commit to THIS branch.
       headRefName: pr.headRefName,
       body: pr.body,
       taskExistsOnMain: taskId === undefined ? undefined : taskRecord !== undefined,
@@ -3000,62 +2888,31 @@ export function* openPrViewSteps(
       changedFiles: observedFiles,
       dependencyMainIdentity: dependencyMainIdentities.get(pr.number),
       taskDeclaredFiles: taskRecord?.files,
-      // W1-T528: the operator's hold, straight off the SAME list row the enumeration already
-      // fetched — no extra request, because `draft` rides on GitHub's `pull-request-simple`
-      // schema. This is the producer `test/producer-completeness.test.ts` demands; without it
-      // `selectUpdateBranchTarget`'s draft exclusion would be permanently inert in production.
+      // W1-T528: the operator's hold off the list row; `test/producer-completeness.test.ts` demands this producer,
+      // else `selectUpdateBranchTarget`'s draft exclusion is inert.
       isDraft: pr.isDraft,
       reviewSummary: reviewState === "failure" ? reviewSummaryFromLedger(ledger, reviewLedgerKey, pr.url, pr.headRefOid) : undefined,
-      // W1-T100/W1-T2599: ci-log fix evidence for the ordinary red aggregate, or for a red
-      // REQUIRED child already visible while that aggregate is still pending.
+      // W1-T100/W1-T2599: ci-log evidence for a red aggregate, or a red REQUIRED child while the aggregate is pending.
       ciFailures,
       redRequiredChecks,
       pendingRequiredChecks: pendingQualityGateNames(pr.statusCheckRollup, ciGateRequired), // W1-T10067
+      judgePendingChecks: pendingQualityGateNames(pr.statusCheckRollup, ciGateRequired, postedGates), // W1-T10818
       checkStates: dependabotCheckStates((pr.headRefName ?? "").startsWith("dependabot/"), pr.statusCheckRollup), // W1-T12951
-      // W1-T1223 — the "absence of a verdict" observable, populated alongside `ciFailures`
-      // above off the SAME rollup read (no extra request); see `cancelledRequiredChecks`'s own
-      // doc.
+      // W1-T1223: the "absence of a verdict" observable, off the same rollup read.
       //
-      // W1-T2283 — COMPUTED UNCONDITIONALLY, NEVER GATED ON `checksState === "red"`. While a
-      // cancellation is fresh and the required aggregate (`ci-gate`) has not yet concluded, this
-      // PR's `checksState` reads "pending" for up to ~10.5 measured minutes (#2794, #2841) before
-      // it flips to "red" — gating this field on "red" made the observation `undefined` for that
-      // whole window even though the SAME already-fetched rollup carried it the entire time. This
-      // is a pure read of a rollup already in hand (no extra `gh` call either way, exactly like
-      // `ciFailures` above), so there is no cost to carrying it rather than discarding it; whether
-      // `runSweep` ACTS on a cancellation before the gate concludes red is a separate question
-      // `isBlockedCi` still gates (lib/sweep.ts) — this only stops the data itself from being
-      // thrown away while pending.
+      // W1-T2283: computed unconditionally, never gated on red: after a cancellation `checksState` reads pending for up
+      // to ~10.5 minutes (#2794, #2841). Whether `runSweep` acts on it is `isBlockedCi`'s question.
       cancelledRequiredChecks: cancelledRequiredChecks(pr.statusCheckRollup, requiredContexts, pr.headRefOid),
-      // W1-T176: only meaningful in the zero-runs shape post-review routes on;
-      // cheap to compute unconditionally rather than re-deriving checksState
-      // green/reviewState none here just to gate the ledger scan.
+      // W1-T176: only meaningful in the zero-runs shape; cheap to compute unconditionally.
       reviewPostRefused: reviewPostRefusedFor(ledger, reviewLedgerKey, pr.url, pr.headRefOid, inputDigest),
-      // Historical-head reason plus exact-input retry facts, both from the ledger already held —
-      // no extra request. Assigned inside this literal deliberately: PR #1083's
-      // producer-completeness test anchors on an object literal assigning every required
-      // OpenPrView field, so an assignment made anywhere else would still read as unwired.
+      // Historical-head reason plus exact-input retry facts. Assigned inside this literal: #1083's
+      // producer-completeness test anchors on a literal assigning every required OpenPrView field.
       reviewOrphanedByPush: reviewOrphans.orphanedByPush,
-      // W1-T3704 (completed here) — THE FIVE REVIEW-REUSE INPUTS, ASSIGNED HERE AS TOP-LEVEL KEYS. W1-T3704 shipped
-      // `reviewReuseVerdict` and both disposition rows that call it, and NOTHING EVER PRODUCED ANY
-      // OF THESE — the function's own comment said "Not yet populated by the real gateway", so its
-      // five-way absence guard returned `full-review` on every call and every orphaned review was
-      // re-derived from scratch. That is the "why does it want ANOTHER review?" #5941 hit.
-      //
-      // ASSIGNED DIRECTLY, NOT THROUGH A CONDITIONAL SPREAD, for the reason the `requiredContexts-
-      // ReadFailure` comment below states at length: `producerAssignedKeys`
-      // (lib/producer-completeness.ts) resolves an object literal's keys STATICALLY, so a field
-      // written inside `...(cond ? {f} : {})` reads as having NO PRODUCER — which is the exact
-      // census result these five fields have carried since they were declared.
-      //
-      // The `reviewed*` three come from the ledger line the review itself wrote; the `current*` two
-      // from the bounded compare hydrated above. `undefined` on any of them is a FIRST-CLASS answer
-      // meaning "unreadable", and `reviewReuseVerdict` refuses to reuse on it — absence degrades
-      // toward a full re-review, never toward reusing a verdict on evidence nobody recorded.
-      // CAPPED-ARM-ESCALATION — CAN THE VERDICT LEDGERED FOR THIS EXACT HEAD EVER ARM? Derived
-      // from the SAME two ledger reads `decideSweepArm` makes, over the SAME lines already in hand
-      // — no extra request, and no second opinion that could disagree with the arming path it
-      // warns about. TERMINAL means capped, NOT plan-only, and no override recorded for this head.
+      // W1-T3704: THE FIVE REVIEW-REUSE INPUTS. `reviewReuseVerdict` shipped with no producer, so every orphan re-reviewed
+      // (#5941). Assigned directly, not by conditional spread (`producerAssignedKeys` reads keys statically).
+      // `reviewed*` come from the ledger, `current*` from the compare; `undefined` means unreadable and forces full
+      // re-review. CAPPED-ARM-ESCALATION: can this head's ledgered verdict ever arm? Derived from `decideSweepArm`'s
+      // same two reads; TERMINAL means capped, not plan-only, no override.
       armRefusalIsTerminal: terminalArmRefusal(ledger, taskId && reviewLedgerKey, pr.headRefOid, pr.url),
       reviewedOwnDiffDigest: priorReviewForReuse?.ownDiffDigest,
       reviewedMergeBaseSha: priorReviewForReuse?.mergeBaseSha,
@@ -3071,36 +2928,18 @@ export function* openPrViewSteps(
       // Exact-input elapsed-time-backoff clock; see `reviewInputBackoffElapsed`.
       reviewInputLastAttemptAt: reviewAttempts.lastAttemptAt,
       reviewInputDigest: inputDigest,
-      // W1-T176 (design boundary (ii)): `ghRequiredStatusCheckContexts` fails
-      // SOFT to undefined/empty on an unreadable protection rule — that same
-      // signal must gate the zero-runs discriminator OFF (never assume
-      // permissive on missing information).
-      // W1-T2399: UNCHANGED in what it decides — `none` and `unreadable` both still read true, so
-      // every disposition row gated on this behaves exactly as before. What is new is the sibling
-      // field below, which is populated ONLY for a genuine read failure.
+      // W1-T176 (ii): an unreadable protection rule gates the zero-runs discriminator OFF, never permissive.
+      // W1-T2399: `none` and `unreadable` both read true; the sibling below is only for a genuine read failure.
       requiredContextsUnreadable: !requiredContexts || requiredContexts.length === 0,
-      // ASSIGNED DIRECTLY, NOT THROUGH A CONDITIONAL SPREAD — and that is a wiring requirement, not
-      // a style choice. `producerAssignedKeys` (lib/producer-completeness.ts) resolves an object
-      // literal's keys STATICALLY, and its own test pins that "a spread inside a producer literal is
-      // reported as unresolvable rather than silently ignored" — so `...(cond ? { field } : {})`
-      // hides the assignment and `OpenPrView`'s completeness audit reads the field as having NO
-      // PRODUCER. The key is therefore written unconditionally and the CONDITION moved into the
-      // value (`requiredContextsReadFailure` above). Behaviour is unchanged: every consumer reads it
-      // for truthiness (`sweep.ts`'s `const f = pr.requiredContextsReadFailure`), and `undefined` and
-      // absent are indistinguishable to all of them — nothing does an `in`/`hasOwnProperty` check.
+      // ASSIGNED DIRECTLY, not by conditional spread: `producerAssignedKeys` (lib/producer-completeness.ts) reads keys
+      // statically and a spread reads as NO PRODUCER. The condition is in the value; consumers test truthiness only.
       requiredContextsReadFailure,
-      // Absent from the map ⇒ GitHub had not computed it (or we could not ask) ⇒ undefined, the
-      // pre-existing value. Only a DEFINITE observed "dirty" ever reaches the conflicted rows.
+      // Absent ⇒ GitHub had not computed it (or no ask) ⇒ undefined. Only a definite "dirty" reaches the conflicted rows.
       mergeState: mergeStates.get(pr.number),
-      // W1-T984: the mergeConflict producer — populated ONLY for a PR the line above just read
-      // "dirty" (mergeConflicts was fetched for exactly that subset). Absent from the map ⇒ the
-      // fetch was never attempted (not dirty) or failed best-effort ⇒ undefined, the pre-existing
-      // value every PR has always carried — see lib/sweep.ts's DISPOSITION_RULES for how the
-      // policy-gated `conflicted` row and the `blocked-ambiguous` row beneath it each read this.
+      // W1-T984: populated only for a "dirty" PR; absent ⇒ not attempted or failed. See sweep.ts's DISPOSITION_RULES.
       mergeConflict: mergeConflicts.get(pr.number),
       mergeConflictGap: mergeConflictGaps.get(pr.number),
-      // W1-T3920: the normalized mergeState intentionally maps raw `blocked` to `clean`; retain
-      // both raw fields so the stale-blocked refresh predicate is reachable in the real gateway.
+      // W1-T3920: normalized mergeState maps raw `blocked` to `clean`; keep raw fields for the stale-blocked refresh.
       mergeable: mergeStateObservations.get(pr.number)?.mergeable,
       mergeableState: mergeStateObservations.get(pr.number)?.mergeableState,
       scannerBlocker: scannerBlockers.get(pr.number),
@@ -3108,18 +2947,12 @@ export function* openPrViewSteps(
       codeqlHeadAlerts: codeqlHeadAlerts.get(pr.number),
       securityMergePolicy: securityMergePolicyRefusal(pr.statusCheckRollup),
       workflowRuns: workflowRuns.get(pr.number),
-      // W1-T2384: the supersessionVerdict producer W1-T920 deferred and never filed — populated
-      // ONLY for a PR `supersededBy` above just flagged (the hydration was scoped to exactly that
-      // subset). Absent from the map ⇒ never attempted, or a best-effort read failed ⇒ undefined,
-      // the pre-existing value every PR has always carried. BOTH policy flags that read this stay
-      // OFF by default (`supersessionDisposalEnabled`, `conceptCoexistenceEnabled`), so no
-      // disposition moves — see lib/sweep.ts's DISPOSITION_RULES.
+      // W1-T2384: set only for PRs flagged `supersededBy`; absent ⇒ unattempted or failed. Both policy flags
+      // (`supersessionDisposalEnabled`, `conceptCoexistenceEnabled`) are OFF by default.
       supersessionVerdict: supersessionVerdicts.get(pr.number),
-      // W1-T435: `pendingAnswer`'s long-promised producer (see that field's own "SCOPE" doc,
-      // lib/sweep.ts) — an operator's steering note on a `wrong`/`needs-follow-up` verdict, or an
-      // answered clarification from the console, either re-arms the `blocked-fixable` disposition
-      // row via the SAME strikeCapForAnswer ceiling that row has always checked.
-      pendingAnswer: pendingAnswerFor(taskId, pr.number, ledger, questionLines),
+      // W1-T435: `pendingAnswer`'s producer: a steering note or answered clarification re-arms `blocked-fixable` under
+      // the same strikeCapForAnswer ceiling.
+      pendingAnswer: pendingAnswerForPr(taskId, pr.number, ledger, questionLines),
     };
   });
   lap("views");
@@ -3136,11 +2969,11 @@ type OpenPrCiFailureRead = (owner: string, repo: string, rollup: RollupCheck[] |
 const TICK_OPEN_PRS_QUERY =
   "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){" +
   "pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}){" +
-  "nodes{number url headRefName headRefOid createdAt updatedAt body isDraft autoMergeRequest{enabledAt}}}}}";
+  "nodes{number url headRefName headRefOid createdAt updatedAt body isDraft isCrossRepository autoMergeRequest{enabledAt}}}}}";
 
-async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer, gate: HeadReadGate): Promise<OpenPrRest[]> {
+async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer, gate: HeadReadGate, left: LeftToPerson): Promise<OpenPrRest[]> {
   try {
-    return await fetchOpenPrsWithPostedIdsAsync(owner, repo, read, pacer, gate);
+    return await fetchOpenPrsWithPostedIdsAsync(owner, repo, read, pacer, gate, left);
   } catch (restError) {
     if (!(restError instanceof GhPaceFloorStandDownError) || restError.resource !== "core") throw restError;
     const admission = githubInstallationBudget().admit();
@@ -3155,15 +2988,20 @@ async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher,
         if (answer?.errors !== undefined) throw new Error("GraphQL open PR list returned errors");
         const nodes = answer?.data?.repository?.pullRequests?.nodes;
         if (!Array.isArray(nodes)) throw new Error("GraphQL open PR list carried no nodes");
-        return nodes.map((node) => {
+        return nodes.flatMap((node) => {
           if (!node || !Number.isSafeInteger(node.number) || node.number <= 0 || typeof node.url !== "string" ||
               typeof node.headRefName !== "string" || typeof node.headRefOid !== "string" || !node.headRefOid ||
               typeof node.updatedAt !== "string" || typeof node.createdAt !== "string" || typeof node.body !== "string" ||
               typeof node.isDraft !== "boolean" || node.autoMergeRequest === undefined) {
             throw new Error("GraphQL open PR list returned incomplete PR metadata");
           }
+          const refusal = headRepositoryRefusal(node, owner, repo);
+          if (refusal !== undefined) {
+            left({ number: node.number, url: node.url, headSha: node.headRefOid }, refusal);
+            return [];
+          }
           const { number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest } = node;
-          return { number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest, rollupUnreadable: true };
+          return [{ number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest, rollupUnreadable: true as const }];
         });
       });
     } catch (graphqlError) {
@@ -3178,15 +3016,15 @@ export function fetchOpenPrsWithPostedIdsAsync(
   read: GhApiFetcher,
   pacer: GhCallPacer | undefined,
   gate?: HeadReadGate,
+  left?: LeftToPerson,
 ): Promise<OpenPrRest[]> {
   const gated = gate ? gate.wrap(read) : read;
   return paceGhEntryAsync(pacer, isGhRateLimitError,
-    () => runStepsAsync(openPrsWithPostedIdsSteps(owner, repo, rollupPrefetchRead(owner, repo, gated, pacer, gate))));
+    () => runStepsAsync(openPrsWithPostedIdsSteps(owner, repo, rollupPrefetchRead(owner, repo, gated, pacer, gate), left)));
 }
 
-/** W1-T12530: when the open-PR list arrives, every head's check-run and status reads start at once,
- *  each through the pacer; the list's own walk then takes each answer in its usual order.
- *  W1-T14809: a head read the gate answers from its kept rollup starts no read and waits on no pacer. */
+/** W1-T12530: when the open-PR list arrives, every head's check-run/status reads start at once through the pacer.
+ *  W1-T14809: a head the gate answers from its kept rollup reads nothing and waits on no pacer. */
 function rollupPrefetchRead(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer | undefined, gate?: HeadReadGate): GhApiFetcher {
   type Held = Promise<{ ok: true; value: unknown } | { ok: false; error: unknown }>;
   const early = new Map<string, Held>();
@@ -3207,7 +3045,7 @@ function rollupPrefetchRead(owner: string, repo: string, read: GhApiFetcher, pac
     const answer = read(args, onRateLimit);
     if (key !== list) return answer;
     return Promise.resolve(answer).then((rows) => {
-      for (const row of Array.isArray(rows) ? rows as Array<{ head?: { sha?: unknown } | null }> : []) {
+      for (const row of Array.isArray(rows) ? ownHeadRows(rows as RestPullRow[], owner, repo) : []) {
         const sha = row?.head?.sha;
         if (typeof sha !== "string" || sha === "") continue;
         start(checkRunsRestArgs(owner, repo, sha));
@@ -3218,8 +3056,8 @@ function rollupPrefetchRead(owner: string, repo: string, read: GhApiFetcher, pac
   };
 }
 
-/** W1-T14809: the head-read gate's seams. Absent, `git ls-remote` in the checkout, the system clock and the
- *  committed policy's `githubEventWake.headRecheckMs` answer. */
+/** W1-T14809: head-read gate seams; absent, `git ls-remote`, the system clock and
+ *  `githubEventWake.headRecheckMs`. */
 export interface HeadReadSweepIo {
   lsRemoteHeads?: (checkoutRoot: string) => Promise<ReadonlySet<string>>;
   clock?: Clock;
@@ -3244,8 +3082,7 @@ export function headRecheckMsFromPolicy(load: () => Pick<Policy, "values"> = loa
   }
 }
 
-/** True when this process holds `<root>/state/drain.lock`: the lock file names its holder's pid (drain-lock.ts). A
- *  standby daemon's pre-lock reads, and any read outside a daemon, answer false. */
+/** True when this process holds `<root>/state/drain.lock` (pid match). Standby and non-daemon reads answer false. */
 export function holdsDrainLock(root: string): boolean {
   return readDrainLock(join(root, "state", "drain.lock"))?.pid === process.pid;
 }
@@ -3253,16 +3090,14 @@ export function holdsDrainLock(root: string): boolean {
 /** One consumer of the changed-heads journal: its gate, the entries it already applied, and whether it held the lock. */
 export interface HeadReadSweeper {
   gate: HeadReadGate;
-  /** Starts one sweep: applies each changed head not yet applied, then ONE ls-remote. A failed ls-remote reads every
-   *  head over REST this sweep, and its reason rides the counts onto `sweep.summary`. */
+  /** One sweep: applies unapplied changed heads, then ONE ls-remote; on failure every head reads over REST and the
+   *  reason rides onto `sweep.summary`. */
   begin(root: string, checkoutRoot: string | undefined, io?: HeadReadSweepIo): Promise<void>;
 }
 
 /**
- * W1-T14809 (fleet review of #21033): every consumer PEEKS the journal and applies each entry once, so a standby's
- * pre-lock read, the read plane and a light pass never take an entry from one another. A sweeper that has just taken
- * the drain lock first drops every rollup it kept before the lock, so a promoted standby re-reads each head; only the
- * lock holder prunes entries older than headRecheckMs, which no gate needs.
+ * W1-T14809 (fleet review of #21033): consumers PEEK the journal and apply each entry once, so none takes another's.
+ * A sweeper newly holding the drain lock drops rollups kept before it; only the holder prunes old entries.
  */
 export function createHeadReadSweeper(gate: HeadReadGate = createHeadReadGate()): HeadReadSweeper {
   let locked = false;
@@ -3337,7 +3172,7 @@ export function buildOpenPrViewsAsync(
       await sweeper.begin(dirname(stateDir), deps.ciGateSource?.checkoutRoot, deps.headReads?.io);
       let rows: OpenPrRest[] | undefined;
       try {
-        return (rows = await fetchOpenPrsWithPostedIdsAsync(owner, repo, transport, deps.pacer, sweeper.gate));
+        return (rows = await fetchOpenPrsWithPostedIdsAsync(owner, repo, transport, deps.pacer, sweeper.gate, leftToPersonRecorder(ledgerPath, "listing")));
       } finally {
         recordHeadReadCounts(stateDir, withHeadsInView(sweeper.gate.counts(), rows));
       }
@@ -3353,17 +3188,9 @@ export function buildOpenPrViewsAsync(
 }
 
 /**
- * Build the credit-backfill rung's input (W1-T150, ratifies P30): one
- * {@link CreditCandidate} per task in `plan` whose merge state — derived via
- * the SAME `deriveStatus` ownership rule dispatch and calibration already
- * trust (P29(i)/W1-T149 sibling credit: ANY run of the task owning the merged,
- * trailer-anchored PR counts, not just the run the ledger happens to name) —
- * is currently MERGED on GitHub. Uses the BATCHED gateway (one `gh pr list`
- * for the whole repo, not one per task — the same O(N)-avoidance
- * `buildBatchedGithub`'s own doc motivates for the board) since this walks
- * every task in the plan on every sweep/daemon poll. Best-effort: a
- * plan-unavailable repo (already logged by the caller) simply yields plan.tasks
- * === [] here, never a hard failure of its own.
+ * Credit-backfill input (W1-T150, ratifies P30): one {@link CreditCandidate} per plan task whose `deriveStatus`
+ * (sibling credit P29(i)/W1-T149) is MERGED, via the BATCHED gateway (one `gh pr list`). Best-effort: an
+ * unavailable plan yields no tasks.
  */
 type MergeLogReadOptions = {
   ref?: string;
@@ -3375,12 +3202,9 @@ type MergeLogReadOptions = {
 };
 
 /**
- * W1-T3067: one local git read per pass maps origin/main merge paths by squash subject's (#N).
- * Supplies DeriveDeps.mergedPathsByPr's plan-only diff refusal; absent evidence left #3195's
- * chore(plan) creditable and cost #4461's validated build.
- * Failed/truncated reads return an empty map, preserving the existing shortcut: a transient
- * failure must not uncredit the plan. W1-T3873: undefined root means creditEvidenceRootFor
- * could not prove this owner/repo's checkout; likewise return no evidence, never a refusal.
+ * W1-T3067: one local git read maps origin/main squash (#N) to merge paths for DeriveDeps.mergedPathsByPr's
+ * plan-only refusal (#3195 credit cost #4461's build). Failed/truncated reads return an empty map, so a transient
+ * failure never uncredits. W1-T3873: undefined root (creditEvidenceRootFor) likewise returns no evidence.
  */
 export function readMergedPathsByPr(root: string | undefined, limit = MERGED_PATHS_SCAN_LIMIT, opts: MergeLogReadOptions = {}): Map<number, string[]> {
   const byPr = new Map<number, string[]>();
@@ -3407,8 +3231,7 @@ export function readMergedPathsByPr(root: string | undefined, limit = MERGED_PAT
       const path = raw.trim();
       if (!path || current === undefined) continue;
       const files = byPr.get(current);
-      // FIRST commit wins per PR: `--first-parent` walks newest-first, and a PR number appearing
-      // twice means a re-merge, whose newest paths are the ones credit was derived from.
+      // FIRST commit wins per PR: newest-first walk; a re-merge's newest paths are the ones credited.
       if (files && files.length < MERGED_PATHS_PER_PR_CAP) files.push(path);
     }
     if (opts.cache && !bySha) {
@@ -3422,11 +3245,8 @@ export function readMergedPathsByPr(root: string | undefined, limit = MERGED_PAT
 }
 
 /**
- * W1-T3063: one local read per pass maps origin/main merge subjects by squash PR number (#N).
- * Failed/truncated reads leave subjects unknown; creditSubjectIsImplementation and destructive
- * consumers decline, keeping a PR open another pass rather than closing without evidence.
- * W1-T3873: undefined root means creditEvidenceRootFor proved no owner/repo checkout;
- * return an empty map, as readMergedPathsByPr does.
+ * W1-T3063: one local read maps squash (#N) to merge subjects. Failed reads or no root (W1-T3873) leave subjects
+ * unknown, so destructive consumers decline rather than close without evidence.
  */
 function readMergeSubjectsByPr(root: string | undefined, opts: MergeLogReadOptions = {}): Map<number, string> {
   const byPr = new Map<number, string>();
@@ -3437,8 +3257,7 @@ function readMergeSubjectsByPr(root: string | undefined, opts: MergeLogReadOptio
   }
   const shas = new Map<number, string>();
   try {
-    // W1-T15031: the whole history, not a recent window: a subject line is cheap (MEASURED 0.4 s, 1.9 MB over
-    // 15223 commits at b23b26575), and each PR's sha lets its changed paths be read by sha.
+    // W1-T15031: the whole history (MEASURED 0.4 s, 1.9 MB over 15223 commits); each sha lets paths be read by sha.
     const out = execFileSync("git", ["log", opts.ref ?? "origin/main", "--format=%H%x00%s"], {
       cwd: root,
       encoding: "utf8",
@@ -3465,12 +3284,10 @@ function readMergeSubjectsByPr(root: string | undefined, opts: MergeLogReadOptio
   return byPr;
 }
 
-/** How far back {@link readMergedPathsByPr} scans. A BACKSTOP on cost, not a correctness bound: a
- *  merge outside the window has no entry and takes the pre-existing path. */
+/** How far back {@link readMergedPathsByPr} scans: a cost BACKSTOP; older merges take the pre-existing path. */
 export const MERGED_PATHS_SCAN_LIMIT = 4000;
 
-/** Per-PR path cap. `isPlanOnlyChangeset` only needs to see ONE non-plan path to answer, so a
- *  1,000-file merge does not need 1,000 strings held to decide it. */
+/** Per-PR path cap; `isPlanOnlyChangeset` needs only one non-plan path. */
 const MERGED_PATHS_PER_PR_CAP = 200;
 
 
@@ -3494,30 +3311,22 @@ function resolveMergeLogReadOptions(root: string | undefined): MergeLogReadOptio
 }
 
 /**
- * W1-T3873: root readMergedPathsByPr/readMergeSubjectsByPr in the requested owner/repo.
- * Self uses repoRoot; other targets use join(configRoot, "repos", repo), matching daemonCommand's
- * targetCheckoutRoot and W1-T3779 trailer credit. Never answer a target's PR from engine history.
- * Like buildCommitTrailerIndex, verify remote.origin.url against the requested slug first.
- * Missing/foreign/unreadable checkout or failed loadConfig yields undefined, never an engine
- * fallback or throw. Both readers interpret this as no evidence for any PR: withhold credit,
- * never manufacture it (design iii). Falsifier: test/cross-target-credit-evidence.test.ts.
+ * W1-T3873: root the merge-log readers in the requested owner/repo: self uses repoRoot, others
+ * join(configRoot, "repos", repo) (W1-T3779). Verify remote.origin.url matches the slug first. Missing, foreign,
+ * unreadable or failed loadConfig yields undefined (no evidence, never an engine fallback or throw).
+ * Falsifier: test/cross-target-credit-evidence.test.ts.
  */
 export function creditEvidenceRootFor(
   owner: string,
   repo: string,
   opts: {
-    /** This checkout's own owner/repo, defaulting to {@link resolveOwnerRepo}. Injectable so a
-     *  test can name a self target without a real git repo backing `repoRoot`. */
+    /** This checkout's own owner/repo; injectable so a test can name a self target without a repo. */
     selfOwnerRepo?: { owner: string; repo: string };
-    /** Where a non-self target's checkout lives — `join(configRoot, "repos", repo)`. Defaults to
-     *  `loadConfig().root`. */
+    /** Where a non-self checkout lives; defaults to `loadConfig().root`. */
     configRoot?: string;
-    /** `git -C <cwd> <args>`, returning stdout; throws like `execFileSync`. Injectable so a test
-     *  can prove/disprove a fabricated checkout's origin without shelling out for real. */
+    /** `git -C <cwd> <args>` returning stdout, throwing like `execFileSync`; injectable. */
     exec?: (args: string[], cwd: string) => string;
-    /** Resolves THIS checkout's own owner/repo when `selfOwnerRepo` is not supplied, defaulting
-     *  to {@link resolveOwnerRepo}. Injectable so a test can force the "repoRoot has no readable
-     *  origin" branch below IN-PROCESS, without a real broken git config on this checkout. */
+    /** Resolves this checkout's owner/repo when `selfOwnerRepo` is absent; injectable for the no-origin branch. */
     resolveOwnerRepo?: () => { owner: string; repo: string };
   } = {},
 ): string | undefined {
@@ -3554,11 +3363,8 @@ export function creditEvidenceRootFor(
 }
 
 /**
- * W1-T4078 — identify the measured Rule-25 prerequisite shape without turning PR prose into a
- * general-purpose subject classifier. `undefined` means the body was not readable, so callers
- * must preserve the existing answer rather than infer either implementation or prerequisite.
- * Both markers are required: a body that merely mentions a prerequisite, or merely mentions an
- * instrument, is not enough to withdraw a previously valid commit-trailer credit.
+ * W1-T4078: the measured Rule-25 prerequisite shape. `undefined` means the body was unreadable, so preserve the
+ * existing answer. Both markers are required before withdrawing a commit-trailer credit.
  */
 export function prerequisiteOnlyMergeBody(body: string | undefined, taskId: string): boolean | undefined {
   if (body === undefined) return undefined;
@@ -3583,14 +3389,12 @@ function creditEvidenceFor(
   let creditHasBuildDiff: boolean | undefined;
   if (prerequisiteOnly === true) creditHasBuildDiff = false;
   else if (paths !== undefined && paths.length > 0) creditHasBuildDiff = !isBookkeepingOnlyChangeset(paths) || isPlanTextDeliverable(task, paths);
-  // W1-T4078 — a readable, explicitly prerequisite-only body is negative evidence even when
-  // the squash commit carries the task trailer. Unreadable body evidence stays with the
-  // subject result so this repair can only subtract the measured false credit.
+  // W1-T4078: an explicitly prerequisite-only body is negative evidence even with the task trailer; unreadable
+  // keeps the subject result, so this can only subtract.
   return { creditIsImplementation: prerequisiteOnly === true ? false : subjectCredit, creditHasBuildDiff };
 }
 
-/** Map one whole-plan projection to the credit consumer's narrow candidate shape. Keeping this
- * pure makes the performance refactor unable to change the merged/pr/url ownership filter. */
+/** Map a whole-plan projection to the credit candidate shape; pure so the merged/pr/url filter cannot drift. */
 export function creditCandidatesFromProjection(
   projections: Iterable<StatusProjection>,
   mergeSubjects: ReadonlyMap<number, string>,
@@ -3615,24 +3419,17 @@ export function creditCandidatesFromProjection(
   return candidates;
 }
 
-// W1-T3873: exported (was module-private) so test/cross-target-credit-evidence.test.ts can drive
-// it directly, the same way buildEscalationReconcileCandidates already was — no behaviour change.
+// W1-T3873: exported so test/cross-target-credit-evidence.test.ts can drive it directly.
 export function buildCreditCandidates(
   owner: string,
   repo: string,
   plan: Plan,
   ledgerPath: string,
   log?: (step: string, extra?: Record<string, unknown>) => void,
-  // APPENDED LAST so neither positional call site shifts — the same convention
-  // `buildEscalationReconcileCandidates`' own `injected.github` seam below already follows.
-  // Supplied by {@link buildSweepHook} so the daemon's per-poll rung reuses ONE warm gateway
-  // (see that function's doc for the measurement); omitted by `sweepCommand`, a one-shot CLI
-  // invocation with no second pass to amortise a row cache over.
+  // APPENDED LAST so positional callers don't shift. {@link buildSweepHook} passes its warm gateway; the one-shot
+  // `sweepCommand` omits it.
   github?: GitHub,
-  // W1-T3873 — ALSO APPENDED LAST, same convention: resolves the git-evidence root the two
-  // readers below scan for `owner/repo` (see {@link creditEvidenceRootFor}'s own doc). Every real
-  // caller omits this and gets that function's live git/config resolution; a test injects a fake
-  // to drive a self/target/foreign checkout without a real one on disk.
+  // W1-T3873: also appended last: the git-evidence root for `owner/repo` ({@link creditEvidenceRootFor}).
   evidenceRootFor: (owner: string, repo: string) => string | undefined = creditEvidenceRootFor,
   // Injectable only for the one-read regression; production uses projectPlan's normal reader.
   readLedger: DeriveDeps["readLedger"] = readLedgerLines,
@@ -3640,16 +3437,13 @@ export function buildCreditCandidates(
   // W1-T14302: the plan reconcile reads the same pass's projections for the shards whose standing credit is gone.
   observeProjection?: (projection: ReadonlyMap<string, StatusProjection>) => void,
 ): ReconcileCreditCandidate[] {
-  // W1-T181: wires the same fetch-size/fetch-failure observability the SERVE board gateway gets —
-  // this sweep/daemon-poll gateway shells the identical `gh pr list` this outage's fix targeted.
-  // W1-T3067: the free local evidence the plan-only DIFF refusal needs, built ONCE for the whole
-  // walk below rather than per task — `deriveStatus` runs once per plan task (~1,400 a pass).
-  // W1-T3873: rooted in `owner`/`repo`'s OWN checkout, never unconditionally the engine's.
+  // W1-T181: the same fetch observability as the SERVE board gateway.
+  // W1-T3067: local evidence for the plan-only diff refusal, built once per pass (not per ~1,400 tasks).
+  // W1-T3873: rooted in `owner`/`repo`'s own checkout.
   const evidenceRoot = evidenceRootFor(owner, repo);
   const mergeLog = resolveMergeLogReadOptions(evidenceRoot);
   const baseGithub = github ?? buildBatchedGithub(owner, repo, { log });
-  // This consumer already owns a whole-plan credit pass. Keep the merged batch (the projection's
-  // fail-closed corroboration) but disable the unrelated open-board batch and taskless surface.
+  // Whole-plan credit pass: keep the merged batch (fail-closed corroboration), drop open-board and taskless reads.
   const projectionGithub: GitHub = {
     ...baseGithub,
     listOpenHeadBranches: undefined,
@@ -3663,18 +3457,14 @@ export function buildCreditCandidates(
     skipTasklessEscalations: true,
     skipUncreditedBuildWarning: true,
   };
-  // W1-T3063 — ONE local `git log` for the whole pass, never one per candidate and never a GitHub
-  // call: W1-T2794 promised this rung adds no new read, and that promise is kept. A squash merge
-  // puts `(#N)` in the subject, which is what maps a credit back to what earned it.
+  // W1-T3063: one local `git log` per pass, no GitHub call (W1-T2794's no-new-read promise); `(#N)` maps credit.
   const shaByPr = new Map<number, string>();
   const mergeSubjects = readMergeSubjectsByPr(evidenceRoot, { ...mergeLog, shaByPr });
   const projection = projectPlan(plan, deps);
   observeProjection?.(projection);
   // W1-T15031: a credited merge older than the recent path window is read by its own sha, so no window decides it.
   const mergedPaths = withCreditedMergePaths(evidenceRoot, projection.values(), deps.mergedPathsByPr ?? new Map(), shaByPr);
-  // W1-T4078 — `buildBatchedGithub` already has each merged PR body in the same cache that fed
-  // the projection. Read those bodies by PR number so the measured prerequisite-only split can
-  // be refused without adding a GitHub request or weakening ordinary commit-trailer credit.
+  // W1-T4078: merged PR bodies come from the batched gateway's cache, adding no request.
   const mergeBodies = new Map<number, string>();
   for (const candidate of projection.values()) {
     if (!candidate.merged || candidate.prNumber === undefined || candidate.prUrl === undefined) continue;
@@ -3717,19 +3507,14 @@ export function withCreditedMergePaths(
 }
 
 /**
- * fb-1784756088300-6a481e: one {@link EscalationReconcileCandidate} per OPEN needs-human
- * issue, pairing it with its referenced task's CURRENT state — the SAME #737/#741-corrected
- * `deriveStatus` every other rung trusts. The task id is read from the issue body's
- * `**Task:** <id>` line (W1-T186 — `renderIssueBody` writes it on every escalation). An issue
- * with no named task, or one whose task is not in THIS plan, yields NO candidate — genuinely-
- * human territory, left untouched. Uses the BATCHED gateway (one `gh pr list`) for derivation
- * and one `gh issue list` for the open queue; a FAILED issue-list read yields [] (do nothing
- * this cycle, never a false "zero open"), the same best-effort contract as buildCreditCandidates.
+ * fb-1784756088300-6a481e: one {@link EscalationReconcileCandidate} per OPEN needs-human issue, paired with its
+ * task's current `deriveStatus` (#737/#741). The task id comes from the body's `**Task:** <id>` line (W1-T186);
+ * none, or one outside this plan, yields no candidate (human territory). A failed issue-list read yields [],
+ * never a false "zero open".
  */
 /**
- * Reconciler intake counts disambiguate an empty queue from dropped candidates (#1084).
- * sweep.escalation_reconcile.summary's total is candidates.length after filtering;
- * `issuesSeen: 3, total: 0` exposes issues that were read but produced no candidates.
+ * Intake counts distinguish an empty queue from dropped candidates (#1084): the summary's total is after
+ * filtering, so `issuesSeen: 3, total: 0` exposes issues read that produced none.
  */
 export interface EscalationIntake {
   /** Issues the query returned, taken one statement after the read and before the candidate loop. */
@@ -3740,11 +3525,8 @@ export interface EscalationIntake {
   droppedNoReferent: number;
 }
 
-/** W1-T4043 — the escalation closer is a DESTRUCTIVE consumer of merge credit, so a
- * head-branch-only projection must carry the same implementation-subject evidence as the
- * credit-backfill closer. The ordinary status projection deliberately remains broader: it is
- * read by dispatch and the board, and the subject is not ground truth for implementation. This
- * guard is only for the issue close, where unknown evidence must leave the receipt open. */
+/** W1-T4043: the escalation closer is a DESTRUCTIVE credit consumer, so head-branch-only projections need the same
+ * implementation-subject evidence as credit-backfill; unknown evidence leaves the receipt open. */
 function reconcileImplementationEvidence(
   taskId: string,
   projection: StatusProjection,
@@ -3755,9 +3537,8 @@ function reconcileImplementationEvidence(
   const recorded = mergeSubjects.get(projection.prNumber);
   if (recorded !== undefined) return creditSubjectIsImplementation(recorded);
 
-  // The local subject map is intentionally bounded and may lag one merge behind. The batched
-  // gateway already has the live PR title in its head-branch rows, so consult that in-memory
-  // surface before paying for a direct lookup. A missing title remains UNKNOWN, never a filing.
+  // The bounded local subject map can lag a merge; try the batched gateway's live title before a direct lookup.
+  // A missing title remains UNKNOWN, never a filing.
   try {
     const branchHit = github.findMergedByHeadBranch?.(taskId)?.find((pr) => pr.number === projection.prNumber);
     if (branchHit?.title !== undefined) return creditSubjectIsImplementation(branchHit.title);
@@ -3773,6 +3554,23 @@ function reconcileImplementationEvidence(
   return undefined;
 }
 
+/** W1-T18730: a listing GitHub never answered (socket closed, EPIPE) or answered 5xx. */
+const TRANSIENT_ESCALATION_LIST = /in-process read failed to reach GitHub|HTTP 5\d\d/;
+const ESCALATION_LIST_ATTEMPTS = 3;
+const ESCALATION_LIST_RETRY_MS = 500;
+
+/** Retries an idempotent listing; a failure that persists still throws, so the caller still records it. */
+async function retryTransientListing<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (attempt >= ESCALATION_LIST_ATTEMPTS || !TRANSIENT_ESCALATION_LIST.test(String((error as Error)?.message ?? error))) throw error;
+      await new Promise((resume) => setTimeout(resume, ESCALATION_LIST_RETRY_MS * attempt));
+    }
+  }
+}
+
 /** Await the daemon's issue listings before the synchronous derivation consumes their snapshot. */
 export async function buildEscalationReconcileCandidatesAsync(
   owner: string, repo: string, plan: Plan, ledgerPath: string,
@@ -3785,11 +3583,11 @@ export async function buildEscalationReconcileCandidatesAsync(
   let open: OpenIssue[];
   const source = injected.issues ?? ghIssueGatewayAsync(owner, repo);
   try {
-    open = await listRetirableEscalationIssuesAsync(source)
+    open = await retryTransientListing(() => listRetirableEscalationIssuesAsync(source))
       .catch((error: unknown) => {
         if (injected.issues || !(error instanceof GhPaceFloorStandDownError) || error.resource !== "core") throw error;
         // GraphQL has a separate budget. Re-read both labels so a partial REST list cannot reach the closer.
-        return listRetirableEscalationIssuesAsync(ghIssueGatewayGraphql(owner, repo));
+        return retryTransientListing(() => listRetirableEscalationIssuesAsync(ghIssueGatewayGraphql(owner, repo)));
       });
   } catch (error) {
     log?.("sweep.escalation_reconcile.list_failed", { error: String((error as Error)?.message ?? error) });
@@ -3815,16 +3613,12 @@ export function buildEscalationReconcileCandidates(
   plan: Plan,
   ledgerPath: string,
   log?: (step: string, extra?: Record<string, unknown>) => void,
-  // Injectable seams (mirrors buildCreditCandidates' buildBatchedGithub): real callers omit
-  // both and get the live `gh` gateways; tests supply fakes to drive the parse + derivation
-  // without shelling out.
+  // Injectable seams: real callers omit them and get live `gh` gateways.
   injected: {
     issues?: Pick<IssueGateway, "listOpen"> & Partial<IssueGateway>;
     github?: GitHub;
     onIntake?: (intake: EscalationIntake) => void;
-    // W1-T3873 — the same trailing evidence-root seam buildCreditCandidates takes positionally,
-    // folded into this builder's existing injected-object convention instead of a new positional
-    // parameter. Omitted ⇒ {@link creditEvidenceRootFor}'s live git/config resolution.
+    // W1-T3873: the evidence-root seam; omitted, {@link creditEvidenceRootFor}.
     evidenceRootFor?: (owner: string, repo: string) => string | undefined;
     creditIo?: Pick<DeriveDeps, "readCreditStore" | "writeCreditStore">;
     /** W1-T14998 — the listing is a routed pool other code repositories file in too. Omitted: read off the gateway. */
@@ -3842,18 +3636,11 @@ export function buildEscalationReconcileCandidates(
     log?.("sweep.escalation_reconcile.list_failed", { error: String((e as Error)?.message ?? e) });
     return []; // a failed read is "do nothing this cycle", never a confident "zero open needs-human"
   }
-  // Count gateway issues before candidate filtering: issuesSeen - total measures only those drops.
-  // Raw REST rows include pull_request entries parseLabelledIssuesRest intentionally removes;
-  // counting those would falsely report lost issues on a healthy pass (#1084).
+  // Count before filtering: issuesSeen - total measures only those drops. Raw REST rows include pull_request entries
+  // parseLabelledIssuesRest removes, which would falsely report lost issues (#1084).
   const intake: EscalationIntake = { issuesSeen: open.length, droppedNoTaskTrailer: 0, droppedNoReferent: 0 };
-  // W1-T3067 — THE SECOND DESTRUCTIVE CONSUMER, wired for the same reason as the first. This
-  // builder reads `proj.merged` and feeds the closer that CLOSES a needs-human issue; a credit
-  // earned by a plan-only filing would close an escalation whose task is not done, which is the
-  // supersession incident (#4461) in a different surface. The free local evidence must reach here
-  // too, or the refusal is fixed in one place and open in the other.
-  //
-  // W1-T3873: rooted in `owner`/`repo`'s OWN checkout, never unconditionally the engine's — see
-  // {@link creditEvidenceRootFor}'s own doc, and `buildCreditCandidates`' identical fix above.
+  // W1-T3067: the second destructive consumer: a plan-only filing's credit would close an escalation for unfinished
+  // work (#4461), so it gets the same local evidence, rooted per W1-T3873.
   const evidenceRoot = (injected.evidenceRootFor ?? creditEvidenceRootFor)(owner, repo);
   const mergeLog = resolveMergeLogReadOptions(evidenceRoot);
   const mergeSubjects = readMergeSubjectsByPr(evidenceRoot, mergeLog);
@@ -3868,10 +3655,8 @@ export function buildEscalationReconcileCandidates(
   const routed = injected.routed ?? escalationListingIsRouted(owner, repo, issues);
   const listedFrom = injected.listedFrom ?? issueGatewayRepository(issues);
   for (const issue of open) {
-    // W1-T14998: from a routed listing (an escalation repository other code repositories file in too, this one's own
-    // included), an issue recording another code repository, or recording none outside this code repository, is not
-    // this reconciler's: its task id and PR number are resolved HERE, so another repository's PR-<n> would otherwise be
-    // closed by this one's PR #<n>. An unrouted listing is this repository's own issues, never filtered by body.
+    // W1-T14998: in a routed listing (a shared escalation repo), skip issues belonging to another code repository:
+    // their task ids and PR numbers would resolve here. An unrouted listing is never filtered by body.
     if (routed && !pooledIssueIsCodeRepositorys(issue, codeRepository, listedFrom)) continue; // another repository's: its own reconciler's
     const taskId = escalationTaskId(issue.body);
     if (!taskId) {
@@ -3879,13 +3664,11 @@ export function buildEscalationReconcileCandidates(
       continue; // no named task — leave untouched (human territory)
     }
     const task = plan.byId.get(taskId);
-    // Synthetic PR-<n> referents lack plan entries; dropping them left 53 issues unretirable.
-    // Reuse the batched gateway's prByRef to resolve merged/closed by number, as deriveStatus does.
-    // Unreadable PRs stay indeterminate and keep their issues open; never close on a read failure.
+    // Synthetic PR-<n> referents have no plan entry (dropping them left 53 issues unretirable); resolve them via the
+    // batched gateway's prByRef. Unreadable PRs stay open.
     if (!task) {
       const synthetic = /^PR-(\d+)$/.exec(taskId);
-      // impl-DY (#707/#775): unknown non-PR-<n> ids can still resolve through renderIssueBody's PR URL.
-      // Fall back to the title URL if an edited/truncated body lost it; never strand the receipt.
+      // impl-DY (#707/#775): other unknown ids resolve through the body's PR URL, else the title URL.
       const bodyReferent = synthetic ? undefined : prReferentFromIssueText(issue.body) ?? prReferentFromIssueText(issue.title);
       if (!synthetic && bodyReferent === undefined) {
         intake.droppedNoReferent++;
@@ -3914,14 +3697,14 @@ export function buildEscalationReconcileCandidates(
     const implementationEvidence = reconcileImplementationEvidence(taskId, proj, deps.github, mergeSubjects);
     const implementationGuardedMerged =
       proj.merged && (proj.source !== "head-branch" || implementationEvidence === true);
-    // W1-T162: closed without merging is terminal too (superseded/abandoned), unlike open blockers.
-    // Use deriveStatus's raw prState; fromPrState makes closed and merged mutually exclusive.
+    // W1-T162: closed without merge is terminal too; fromPrState makes closed and merged exclusive.
     const closedWithoutMerge = !proj.merged && proj.prState?.toUpperCase() === "CLOSED";
     candidates.push({
       issueUrl: issue.url,
       issueNumber: issue.number,
       taskId,
       ...escalatedCondition(owner, repo, issue.body),
+      ...taskRetirement(task, proj, issue.title),
       derived: {
         merged: implementationGuardedMerged,
         closed: closedWithoutMerge,
@@ -3936,14 +3719,21 @@ export function buildEscalationReconcileCandidates(
       },
     });
   }
-  // NON-FATAL BY CONSTRUCTION: a throwing observer must never take out the sweep, which runs this
-  // every pass on the live fleet. The reconciler proceeds with whatever it built either way.
+  // NON-FATAL: a throwing observer must never take out the sweep.
   try {
     injected.onIntake?.(intake);
   } catch {
     /* observability only — never fatal */
   }
   return candidates;
+}
+
+/** W1-T18684: the withdrawal or retirement on the task's own record, when the issue asks only about that task. A pull
+ *  request of the task that is still open is a live matter whatever the record says. */
+function taskRetirement(task: Task, projection: StatusProjection, title: string | undefined): Pick<EscalationReconcileCandidate, "retirement"> {
+  if (task.retirement !== "withdrawn" && task.retirement !== "retired") return {};
+  if (projection.prState?.toUpperCase() === "OPEN" || !escalationAsksOnlyAboutTask(title, task.id)) return {};
+  return { retirement: { reason: task.retirement, ...(task.superseded_by === undefined ? {} : { supersededBy: task.superseded_by }) } };
 }
 
 /** W1-T13995: the pull request, Head line and checks an escalation's body names, only when all three read exactly. */
@@ -4010,18 +3800,28 @@ async function personCommented(owner: string, repo: string, issueNumber: number,
   return false;
 }
 
-/** W1-T13995: pair each escalation that names an open pull request with its current head and the named checks' state
- *  there. Comments are read (one page each, at most MAX_ESCALATION_CLOSES_PER_CYCLE a pass) only when the head moved
- *  and the checks are green; an escalation left unread never reads as cleared. */
+/** W1-T13995: pair escalations naming an open PR with its head and named checks' state. Comments are read (capped per
+ *  pass) only when the head moved and checks are green, or the task was withdrawn or retired (W1-T18684); an
+ *  unread escalation never reads as cleared. */
 export async function attachEscalationConditions(
   owner: string, repo: string, candidates: EscalationReconcileCandidate[],
   openPrRows: readonly EscalationConditionPr[] | undefined, read: GhApiFetcher,
 ): Promise<EscalationReconcileCandidate[]> {
-  if (!openPrRows) return candidates;
-  const rows = new Map(openPrRows.map((pr) => [pr.number, pr]));
+  const rows = new Map((openPrRows ?? []).map((pr) => [pr.number, pr]));
   let reads = 0;
+  // W1-T14998: the issue's thread lives where it was filed, named by its own URL (the escalation repository).
+  const replied = (issueUrl: string, issueNumber: number): Promise<boolean> => {
+    reads++;
+    const [issueOwner, issueRepo] = (issueUrlRepository(issueUrl) ?? `${owner}/${repo}`).split("/") as [string, string];
+    return personCommented(issueOwner, issueRepo, issueNumber, read);
+  };
   const out: EscalationReconcileCandidate[] = [];
   for (const c of candidates) {
+    if (c.retirement !== undefined && !c.derived.merged && !c.derived.closed && !c.derived.indeterminate &&
+      c.issueNumber !== undefined && reads < MAX_ESCALATION_CLOSES_PER_CYCLE) {
+      out.push({ ...c, retirement: { ...c.retirement, personReplied: await replied(c.issueUrl, c.issueNumber) } });
+      continue;
+    }
     const pr = c.condition && rows.get(c.condition.prNumber);
     if (!c.condition || !pr || c.issueNumber === undefined) {
       out.push(c);
@@ -4031,10 +3831,7 @@ export async function attachEscalationConditions(
       ...c.condition, prUrl: pr.url, currentHead: pr.headRefOid, checksGreen: checksGreenAtHead(pr, c.condition.checks),
     };
     if (condition.currentHead !== condition.escalatedHead && condition.checksGreen && reads < MAX_ESCALATION_CLOSES_PER_CYCLE) {
-      reads++;
-      // W1-T14998: the issue's thread lives where it was filed, named by its own URL (the escalation repository).
-      const [issueOwner, issueRepo] = (issueUrlRepository(c.issueUrl) ?? `${owner}/${repo}`).split("/") as [string, string];
-      condition.personReplied = await personCommented(issueOwner, issueRepo, c.issueNumber, read);
+      condition.personReplied = await replied(c.issueUrl, c.issueNumber);
     }
     out.push({ ...c, condition });
   }
@@ -4052,9 +3849,8 @@ export function tickReadWorkerUrl(): URL {
 const LOADED_MODULES = "__rmdTickReadLoadedModules";
 
 /**
- * The worker's boot, run as an eval stub: count each module the isolate loads (node's in-thread
- * registerHooks), register tsx first only for a TypeScript entry (tsx's main-thread loader does not install
- * itself in a worker's module loader, W1-T4075), then import the entry. A bundle loads under plain node.
+ * The worker's eval-stub boot: count modules loaded (registerHooks), register tsx first only for a TypeScript entry
+ * (its main-thread loader skips workers, W1-T4075), then import the entry.
  */
 export function tickReadWorkerBoot(entry: string): string {
   const tsx = /\.[cm]?tsx?$/.test(new URL(entry).pathname)
@@ -4069,16 +3865,13 @@ export function tickReadWorkerBoot(entry: string): string {
   ].join("\n");
 }
 
-/**
- * Start the read-plane worker from this module: a current worker bundle under plain node when startWorker
- * vouches for one, the .ts source under tsx otherwise. `start` is a test's seam for startWorker.
- */
+/** Start the read-plane worker: a bundle under plain node when startWorker vouches for one, else .ts under tsx.
+ * `start` is a test seam. */
 export function startTickReadWorker(input: TickReadOptions, opts: { url?: URL; start?: typeof startWorker } = {}): Worker {
   const url = opts.url ?? tickReadWorkerUrl();
   const budget = input.githubInstallationBudget ?? githubInstallationBudget().threadInput();
   const workerData = { kind: READ_PLANE_KIND, input: budget === undefined ? input : { ...input, githubInstallationBudget: budget }, entry: url.href };
-  // SHARE_ENV: the daemon's hourly GH_TOKEN refresh must reach the worker's reads. startWorker decides the entry
-  // and, for a bundle, the execArgv without tsx; the boot imports whichever entry it chose.
+  // SHARE_ENV: the daemon's hourly GH_TOKEN refresh must reach the worker; startWorker picks entry and execArgv.
   return (opts.start ?? startWorker)(url, { name: threadName("tickRead"), workerData, env: SHARE_ENV }, {
     construct: (entry, given: WorkerOptions) => new Worker(tickReadWorkerBoot(String(entry)), {
       eval: true, name: given.name, env: SHARE_ENV, execArgv: given.execArgv, workerData: { ...workerData, entry: String(entry) },
@@ -4090,9 +3883,8 @@ export function startTickReadWorker(input: TickReadOptions, opts: { url?: URL; s
 const TREE_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
 /**
- * What the worker's isolate holds once its entry has loaded: the start row's fields. `entry` is the module the
- * worker was STARTED from (its workerData), tree-relative, so a daemon that hands the worker another entry says
- * so. Unknown is absent, never 0.
+ * The start row's fields. `entry` is the module the worker was STARTED from (workerData), tree-relative, so a
+ * different entry is visible. Unknown is absent, never 0.
  */
 export function tickReadWorkerStartFacts(data: unknown = threadData): Record<string, unknown> {
   const loaded = (globalThis as Record<string, unknown>)[LOADED_MODULES];
@@ -4105,11 +3897,8 @@ export function tickReadWorkerStartFacts(data: unknown = threadData): Record<str
   };
 }
 
-/**
- * A `git fetch`/`git show` step failed. Distinct from a generic Error so callers can tell
- * "the plan sync itself is broken" apart from any other failure and react the fail-closed
- * way (§ named ledger error, no spawn — W1-T60).
- */
+/** A `git fetch`/`git show` step failed: lets callers fail closed on a broken plan sync (named ledger error,
+ * no spawn, W1-T60). */
 export class GitFetchError extends Error {
   constructor(message: string) {
     super(message);
@@ -4124,8 +3913,8 @@ export function originPlanBlobs(relPath: string, blob: string, shards: Array<{ r
   ];
 }
 
-/** BACKSTOP, per git call of the awaited plan sync (fetch, show, ls-tree, cat-file). MEASURED 2026-10-06: the
- *  sync shard read held the daemon loop 3.4 s; a call still running at five minutes is hung, not slow. */
+/** BACKSTOP per git call of the awaited plan sync. MEASURED 2026-10-06: the sync shard read held the daemon loop
+ *  3.4 s; a call still running at five minutes is hung. */
 export const PLAN_SYNC_GIT_TIMEOUT_MS = 300_000;
 
 /** An awaited plan-sync git call killed at its bound. Never read as "no shards": the sync refuses, naming it. */
@@ -4139,8 +3928,8 @@ export class PlanSyncGitTimeoutError extends RmdError {
 /** {@link GitRunner}, awaited. */
 export type GitRunnerAsync = (args: string[], stdin?: string) => Promise<string>;
 
-/** The real {@link GitRunnerAsync}: `git -C <repoDir>` off the loop, `stdin` piped, SIGTERM then SIGKILL past its
- *  bound, which rejects with {@link PlanSyncGitTimeoutError}; any other failure rejects with git's own error. */
+/** The real {@link GitRunnerAsync}: `git -C <repoDir>` off the loop with `stdin`; past its bound, SIGTERM then
+ *  SIGKILL rejects {@link PlanSyncGitTimeoutError}; else git's error. */
 export function planSyncGitRunnerAsync(
   repoDir: string,
   opts: { timeoutMs?: number; graceMs?: number; gitBin?: string; maxBuffer?: number } = {},
@@ -4192,10 +3981,8 @@ export function shardReadFailure(ref: string, shardRelDir: string, repoDir: stri
 }
 
 /**
- * {@link readOriginShardsAtRef} through an awaited runner: the same listing, the same one `cat-file --batch` and
- * framing (`readBlobsAtRefAsync` lists the blob ids and parses the batch). ONE DIFFERENCE, on purpose: a listing
- * killed at its bound throws {@link GitFetchError} naming it, where the sync read's catch would call it no shards
- * and silently drop every shard task from the dispatched plan.
+ * {@link readOriginShardsAtRef} through an awaited runner (same listing, `cat-file --batch` and framing), except a
+ * listing killed at its bound throws {@link GitFetchError} rather than silently dropping every shard task.
  */
 export async function readOriginShardsAtRefAsync(
   repoDir: string,
@@ -4223,8 +4010,8 @@ export async function readOriginShardsAtRefAsync(
   return shardRelPaths.map((relPath, i) => ({ relPath, text: texts[i] }));
 }
 
-/** A read that stops once the merged list is derived: a speculative plan's, which writes nothing durable, or a lane
- *  refill's (W1-T17123), which does. Neither carries the facts a sweep or a review is served. */
+/** Stops once the merged list is derived: a speculative plan's read (nothing durable) or a lane refill's
+ *  (W1-T17123, writes). Neither carries sweep/review facts. */
 export type DispatchReadPurpose = "catalog-reselection" | "lane-refill";
 export type TickReadFacts = Awaited<ReturnType<ReturnType<typeof createTickReadProducer>>>;
 export type TickReadInput = Parameters<ReturnType<typeof createTickReadProducer>>[0];

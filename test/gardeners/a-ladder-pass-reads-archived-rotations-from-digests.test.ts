@@ -32,9 +32,9 @@ const iso = (hoursAgo: number) => fixedClock(now - hoursAgo * 3_600_000).iso();
 const STEPS = ["sweep.disposed"];
 /** The ladder's own rows, an admission-flow row, and a row no ladder reads. */
 const rows = (hoursAgo: number, id: string) => [
-  { ts: iso(hoursAgo), step: "sweep.disposed", pr: id, reason: `blocked ${id}` },
-  { ts: iso(hoursAgo), step: FLOW_LADDER.receiptStep, origin: `flow-blocker:${id}` },
-  { ts: iso(hoursAgo), step: ADMISSION_FLOW_STEP, id },
+  { step: "sweep.disposed", ts: iso(hoursAgo), pr_number: id, reason: `blocked ${id}` },
+  { step: FLOW_LADDER.receiptStep, ts: iso(hoursAgo), pr_url: null, next: { origin: `flow-blocker:${id}`, rung: 1 } },
+  { step: ADMISSION_FLOW_STEP, ts: iso(hoursAgo), id },
   { ts: iso(hoursAgo), step: "worker.activity", detail: "outside every ladder" },
 ];
 // No time window: a year-old archive is still part of the ladder's history.
@@ -50,10 +50,10 @@ test("W1-T15630 criterion 1: a second ladder read decompresses no archive and re
   const { dir } = fixture();
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const full = readLadderRecords(dir, FLOW_LADDER, STEPS, null);
-  assert.ok(full.some((row) => (row as { pr?: string }).pr === "old"), "positive control: the oldest archive is read");
+  assert.ok(full.some((row) => (row as { pr_number?: unknown }).pr_number === "old"), "positive control: the oldest archive is read");
   assert.ok(!full.some((row) => row.step === "worker.activity"), "positive control: the step filter holds");
 
-  const hook = (fs: LedgerGrepFsDeps) => ladderRotationDigests(dir, stepsOf(FLOW_LADDER, STEPS), fs);
+  const hook = (fs: LedgerGrepFsDeps) => ladderRotationDigests(dir, stepsOf(FLOW_LADDER, STEPS), fs, FLOW_LADDER.rowFields);
   const first = countingFs();
   assert.deepEqual(byText(readLadderRecords(dir, FLOW_LADDER, STEPS, hook(first.fs))), byText(full), "digested rows are the full read's rows");
   assert.equal(first.counts.gunzips, 2, "a first read decompresses each gzip archive");
@@ -86,7 +86,7 @@ test("W1-T15630 criterion 2: readLadderRecords' default read writes one digest s
   assert.equal(readdirSync(store(admissionSteps)).length, 3, "and one per archive for the admission ladder");
 
   const next = countingFs();
-  assert.deepEqual(byText(readLadderRecords(dir, FLOW_LADDER, STEPS, ladderRotationDigests(dir, flowSteps, next.fs))), byText(flow));
+  assert.deepEqual(byText(readLadderRecords(dir, FLOW_LADDER, STEPS, ladderRotationDigests(dir, flowSteps, next.fs, FLOW_LADDER.rowFields))), byText(flow));
   assert.equal(next.counts.gunzips, 0, "the default read wrote the digests the next pass reads");
 });
 

@@ -209,7 +209,7 @@ test("W1-T8959: default review CLI retains publisher evidence and refuses unread
     binding: { checks: [{ context: review.REVIEW_CONTEXT, app_id: 42 }] },
     app: { id: 42, slug: "fleet" }, fail: false, allowPost: false,
     pr: { state: "open", merged: false, body: BODY, html_url: PR,
-      head: { ref: "run-unfiled-1", sha: HEAD }, base: { ref: "main" }, number: 8 },
+      head: { ref: "run-unfiled-1", sha: HEAD, repo: { full_name: "acme/portal" } }, base: { ref: "main" }, number: 8 },
   };
   let reviewers = 0;
   const run = async () => {

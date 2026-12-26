@@ -16,6 +16,7 @@
  *      serves or shadows (they rebuild on the next read); below {@link REFRESHABLE_RELIEF_HEADROOM} it
  *      also sheds the single largest refreshable holder (it rebuilds on its own cadence). Each drop
  *      ledgers `serve.memory_relieved` with the holder and its bytes. Nothing refuses a request.
+ * W1-T18982: one sample that leaves under {@link SERVE_MEMORY_DIP_HEADROOM} of the limit files one incident per start.
  * A relief repeated on consecutive samples escalates ONCE through the incident path's own
  * `incident.event` shape ({@link invariantFindingLedgerLine}), re-armed only when headroom recovers.
  *
@@ -39,15 +40,16 @@ import type { ConsoleSnapshotStore } from "./console-snapshot-store.js";
 import { FEEDBACK_VIEW_NAME } from "./feedback-view.js";
 import { INBOX_VIEW_NAME } from "./inbox-view.js";
 import {
-  invariantFindingLedgerLine, LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP,
+  invariantFindingLedgerLine, LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_DIP_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP,
 } from "./incident-invariants.js";
 import type { LedgerLine } from "./ledger.js";
 import { NOW_VIEW_NAME } from "./now-view.js";
 import { cgroupFreeMemory } from "./serve-supervisor.js";
 import type { RouteHandler } from "./service.js";
 import type { EffectiveViewMode } from "./views.js";
+import type { ChildProcessMemory } from "./worker-heaps.js";
 
-export { LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP };
+export { LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_DIP_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP };
 export const SERVE_MEMORY_SAMPLE_FAILED_STEP = "serve.memory_sample_failed";
 export const SERVE_MEMORY_ESCALATION_FAILED_STEP = "serve.memory_escalation_failed";
 /** The `incident.event` name a repeated relief files under. */
@@ -56,6 +58,8 @@ export const SERVE_MEMORY_RELIEF_RULE_ID = "serve-memory-relief";
 export const REFRESHABLE_RELIEF_HEADROOM = 0.1;
 /** Relieved on this many consecutive samples is "repeated", and escalates once. */
 export const SERVE_MEMORY_ESCALATE_AFTER = 2;
+/** W1-T18982: the `incident.event` name of one reading that leaves the container almost no memory. */
+export const SERVE_MEMORY_DIP_RULE_ID = "serve-memory-dip";
 /** Nodes one {@link approxBytes} walk visits before it stops: the estimate is a lower bound past it. */
 export const APPROX_BYTES_NODE_BUDGET = 200_000;
 /** Distinct reads one route cache's size book keeps, above `console-snapshot-cache.ts`'s 16 entries per route. */
@@ -363,6 +367,8 @@ export interface ServeMemorySample {
   holders: HolderReading[];
   /** rss less the main heap, its external memory and every sized worker heap: what no reading names. */
   unattributed_bytes: number;
+  /** W1-T18664: serve's child processes. They share the container's limit but are outside `rss_bytes`, so no holder names them. */
+  child_processes?: ChildProcessMemory[];
 }
 
 /**
@@ -493,6 +499,33 @@ export function relieveServeMemory(
   return reliefs;
 }
 
+/** W1-T18982: the least memory a sample shows the container had left, and the parts it is worked out from. */
+export interface LowestMemory {
+  bytes: number;
+  swapBytes: number;
+  peakGapBytes: number;
+}
+
+/**
+ * W1-T18982: free memory, less what serve's child processes have in swap (they need it back), less how far a child was
+ * above its size in this sample at a peak it reached since the last one. `peaks` holds each child's peak by pid; a peak
+ * already seen is not counted again. Undefined when the container's limit or free memory was not read.
+ * CAN MISS: serve's own peak between two samples, and a child that starts and ends between them.
+ */
+export function lowestMemory(sample: ServeMemorySample, peaks: Map<number, number>): LowestMemory | undefined {
+  let swapBytes = 0;
+  let peakGapBytes = 0;
+  for (const child of sample.child_processes ?? []) {
+    swapBytes += child.swap_bytes ?? 0;
+    const peak = child.peak_rss_bytes;
+    if (peak === undefined || peak <= (peaks.get(child.pid) ?? 0)) continue;
+    peaks.set(child.pid, peak);
+    if (child.rss_bytes !== undefined) peakGapBytes += Math.max(0, peak - child.rss_bytes);
+  }
+  if (sample.free_bytes === null || sample.limit_bytes === null) return undefined;
+  return { bytes: sample.free_bytes - swapBytes - peakGapBytes, swapBytes, peakGapBytes };
+}
+
 /** What {@link startServeMemoryMonitor} needs: the holders, how to sample them, and where rows go. */
 export interface ServeMemoryMonitorOptions {
   holders: () => readonly MemoryHolder[];
@@ -522,6 +555,21 @@ export function startServeMemoryMonitor(opts: ServeMemoryMonitorOptions): () => 
   const clearTimer = opts.clearInterval ?? clearInterval;
   let streak = 0;
   let escalated = false;
+  const peaks = new Map<number, number>();
+  let dipFiled = false;
+
+  // W1-T18982: the invariant over these rows waits for 54 low minutes, so a short dip at a start raised nothing. One per start.
+  const fileDip = (sample: ServeMemorySample): void => {
+    const lowest = lowestMemory(sample, peaks);
+    if (dipFiled || lowest === undefined || lowest.bytes >= (sample.limit_bytes ?? 0) * SERVE_MEMORY_DIP_HEADROOM) return;
+    dipFiled = true;
+    const message = `serve's container was down to ${lowest.bytes} of ${sample.limit_bytes} bytes; sampled free=${sample.free_bytes}, child swap=${lowest.swapBytes}, child peak above sample=${lowest.peakGapBytes}, rss=${sample.rss_bytes}`;
+    try {
+      opts.incident?.(invariantFindingLedgerLine({ ruleId: SERVE_MEMORY_DIP_RULE_ID, message, longMs: intervalMs, shortMs: intervalMs }, clock.now()));
+    } catch (e) {
+      log(SERVE_MEMORY_ESCALATION_FAILED_STEP, { reason: String((e as Error)?.message ?? e) });
+    }
+  };
 
   const escalate = (sample: ServeMemorySample, reliefs: readonly MemoryRelief[]): void => {
     escalated = true;
@@ -550,6 +598,7 @@ export function startServeMemoryMonitor(opts: ServeMemoryMonitorOptions): () => 
 
   const afterSample = (sample: ServeMemorySample, holders: readonly MemoryHolder[]): void => {
     log(SERVE_MEMORY_STEP, { ...sample });
+    fileDip(sample);
     const reliefs = relieveServeMemory(sample, holders, opts.modeOf ?? (() => undefined));
     for (const relief of reliefs) log(SERVE_MEMORY_RELIEVED_STEP, { ...relief });
     if (sample.headroom === null || sample.headroom >= LEGACY_RELIEF_HEADROOM) {

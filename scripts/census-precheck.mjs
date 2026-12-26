@@ -42,7 +42,8 @@ import { basename, delimiter, dirname, join, posix, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+// By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
+import { createScanner, SyntaxKind } from "../node_modules/typescript/dist/ast/index.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 // A static import keeps the codemod an ES module: require()-ing it under tsx compiles it as
@@ -70,6 +71,7 @@ import {
   FIXTURE_COPY_CENSUS_FILENAME,
   FIXTURE_COPY_SIGNATURES,
   countFixtureCopiesInTexts,
+  isIgnoredTestDir,
   listFixtureCopyFiles,
 } from "./fixture-copy-census.mjs";
 
@@ -101,15 +103,17 @@ function parseCensusSnapshot(text) {
   return snapshot;
 }
 
-// Include new census files before the harness stages them; deleted files disappear from the live population.
+// Include new census files before the harness stages them; deleted files disappear from the live population. A test run's
+// ignored leftovers are not among them: git never stages those.
 export function censusSnapshotPaths(snapshot) {
   const paths = new Set(snapshot.headPaths.filter((p) => existsSync(join(snapshot.root, p))));
   function walk(dir) {
     if (!existsSync(join(snapshot.root, dir))) return;
     for (const entry of readdirSync(join(snapshot.root, dir), { withFileTypes: true })) {
       const path = posix.join(dir, entry.name);
-      if (entry.isDirectory()) walk(path);
-      else if (entry.isFile() && (/\.(?:ts|mts|mjs|js|cjs|json|ya?ml|sh|toml|txt)$/.test(path) || !posix.extname(path))) paths.add(path);
+      if (entry.isDirectory()) {
+        if (dir !== "test" || !isIgnoredTestDir(entry.name)) walk(path);
+      } else if (entry.isFile() && (/\.(?:ts|mts|mjs|js|cjs|json|ya?ml|sh|toml|txt)$/.test(path) || !posix.extname(path))) paths.add(path);
     }
   }
   for (const dir of CENSUS_SNAPSHOT_ROOTS) walk(dir);
@@ -1164,7 +1168,7 @@ function readerPlatformGates({ root, file, stdout, skippedCount, platform }) {
  * signal, no `# tests` summary, zero tests, a non-zero exit its TAP does not explain): never `[]` for those.
  */
 export function runCensusSuitesViaChild({ root, files, run = runCensusChild, priority = TEST_PRIORITY, snapshotPath, pathOverride, timeoutMs,
-  readerRuntimePolicy, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
+  readerRuntimePolicy, judgeRuntime = true, now = () => performance.now(), readContext = defaultReaderContext, load1 = () => loadavg()[0],
   platform = process.platform, observe,
   history = { path: censusReaderHistoryPath(), mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" }, suiteHistory }) {
   const args = ["--test", "--test-reporter=tap", "--import", import.meta.resolve("tsx"), "--import", TMP_HYGIENE_URL, ...files];
@@ -1295,6 +1299,20 @@ export function runCensusSuitesViaChild({ root, files, run = runCensusChild, pri
       throw Object.assign(new Error(`platform-gated on ${platform} - ${files[0]}`), { censusPlatformDeferred: true });
     };
     const platformEvidence = ({ gated }) => gated.length === 0 ? {} : { platformGated: { platform, cases: gated } };
+    if (!judgeRuntime) {
+      // W1-T17814: one run under the backstop; the assertions are its verdict and its duration is judged by no one here.
+      const single = once();
+      if (single.failing.length > 0) {
+        finish(single, false, "failed single-run assertions");
+        return single.failing;
+      }
+      if (!single.passed) throw new Error("source-reader result is UNKNOWN: its one run has no complete unskipped pass");
+      if (single.gated.length === single.tests) deferToCi(single, "deferred single run");
+      finish(single, true, "accepted single run");
+      console.log(`census-reader-single-run: ${JSON.stringify({ file: files[0], tests: single.tests - single.gated.length,
+        cases: single.identities, measuredMs: Math.ceil(single.elapsedMs), ...platformEvidence(single) })}`);
+      return single.failing;
+    }
     const context = readContext(root, child, options);
     const historyKey = censusReaderHistoryKey(files[0], history?.runtime);
     const known = history?.path ? readCensusReaderHistory(history.path) : { runs: {}, reason: "history off" };
@@ -1608,6 +1626,9 @@ function childCoverageFindings(text) {
   return [...defects.map((finding) => `delete:${finding.expr}`), ...suspects.map((finding) => `strip:${finding.ident}`)];
 }
 
+/** Where a suite gets a function src/run-task.ts itself defines: the helper re-exports it, and only a suite's own import counts. */
+export const RUN_TASK_TEST_HELPER = "#test/helpers/run-task-test.js";
+
 /** W1-T5692: these slower censuses join the same child when changed source adds a literal. */
 export const PRECHECK_TRIGGERED_SUITES = [
   { testFile: "test/ledger-rotation.test.ts",
@@ -1662,7 +1683,8 @@ export const PRECHECK_TRIGGERED_SUITES = [
       (typeof input.readHead === "function" && typeof input.readBase === "function" &&
         input.changed.some((p) => /^(?:src|scripts|bin|test)\/.+\.(?:ts|mts|mjs|js|cjs)$/.test(p) &&
           input.readHead(p) === null && input.readBase(p) !== null)),
-    remedy: "import the module the suite tests rather than src/run-task.ts; a recorded reach count can only fall, so the ceiling is never the repair" },
+    remedy: `import the module the suite tests rather than src/run-task.ts, or ${RUN_TASK_TEST_HELPER} when src/run-task.ts defines the function; ` +
+      "a recorded reach count can only fall, so the ceiling is never the repair" },
   { testFile: "test/node-24-runtime-compatibility.test.ts",
     gateRegex: NODE24_RUNTIME_RE,
     recognizer: "scripts/census-precheck.mjs", ownFiles: ["test/node-24-runtime-compatibility.test.ts"], script: "census:node24-runtime", trigger: node24RuntimeTrigger,
@@ -1716,6 +1738,15 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
+  { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      ".github/workflows/ci.yml", ".github/workflows/pool-leak-search.yml", "scripts/pool-leak-search.mjs",
+      "scripts/pure-test-pool.mjs", "scripts/test-tier-manifest.mjs",
+      "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
+    ].includes(p)) && readHead?.("test/rules/a-passed-shard-reports-before-its-leak-search.test.ts") != null,
+    remedy: "keep a passed shard's leak search handed off, with the pooled run's own node arguments" },
   // W1-T17161: the locked-minimatch rule suite reads package-lock.json; run it when the lock, the manifest or it changes.
   { testFile: "test/rules/the-open-dependency-alerts-stay-cleared.test.ts", gitFree: true,
     // A fixture tree that never had the suite starts no child.
@@ -1837,10 +1868,23 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts",
     ].includes(p)) && readHead?.("test/rules/a-newer-proof-discrimination-run-cancels-the-older-one.test.ts") != null,
     remedy: "keep proof-discrimination-gate.yml's per-PR concurrency group with cancel-in-progress, its four pull_request trigger types and its 20-minute bound" },
+  // W1-T18572: a suite that follows imports by reading files has to say where it starts. A fixture tree that never had the
+  // suite starts no child.
+  { testFile: "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    trigger: ({ changed, readHead }) => changed.some((p) => [
+      "src/lib/affected-suites.ts", "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts",
+    ].includes(p) || (/^test\/.*\.test\.ts$/.test(p) && /\bruntimeSpecifiers\s*\(|\.[mc]?js\$\//.test(readHead?.(p) ?? "")))
+      && readHead?.("test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts") != null,
+    remedy: "name the files where the suite's import walk starts in a `// @census-closure: src/lib/x.ts` line, or `none` with the reason" },
   { testFile: "test/rules/the-root-scratch-ignore-stays-root-only.test.ts",
     trigger: ({ changed }) => changed.some((p) => [".gitignore", "scripts/census-precheck.mjs",
       "test/rules/the-root-scratch-ignore-stays-root-only.test.ts"].includes(p)),
     remedy: "preserve the operator-approved root-only scratch ignore and existing or tracked contents" },
+  // W1-T18829: only a push that adds or changes a protected name, or the list of them, can make the answer differ.
+  { testFile: "test/rules/no-empty-sandbox-file-is-tracked.test.ts",
+    trigger: ({ changed }) => changed.some((p) => /^(\.[a-z_]+|\.mcp\.json|\.claude\/[^/]+)$/.test(p) || [
+      "src/lib/porcelain-status.ts", "test/rules/no-empty-sandbox-file-is-tracked.test.ts"].includes(p)),
+    remedy: "delete the empty file that an agent's sandbox left at this name" },
   // The trust-root census joins a push that changes the scanner, or a file that instructs an agent whose new text the
   // same scanner refuses. A clean plan or doctrine push starts no child.
   { testFile: "test/rules/trust-root-hidden-text-census.test.ts",
@@ -2179,6 +2223,7 @@ export const PRECHECK_PARITY = {
   "test/authority-ratchet.test.ts": { run: "census:authority" },
   "test/no-shallowing-of-the-canonical-checkout.test.ts": { run: "census:no-shallowing" },
   "test/no-draft-pull-request-ever-sits-on-the-board.test.ts": { run: "census:no-draft-pr" },
+  "test/enforcement-data-carveout.test.ts": { run: "census:enforcement-data-carveout" },
   ...Object.fromEntries(PRECHECK_ADDITIONAL_RUNS.map((m) => [m.testFile, { run: m.script }])),
   ...Object.fromEntries(PRECHECK_TRIGGERED_SUITES.map((m) => [m.testFile, { run: m.script }])),
   ...Object.fromEntries(PRECHECK_PATH_TRIGGERED_SUITES.map((m) => [m.testFile, { modeled: evaluateAdmittedCensusSuites }])),
@@ -2415,16 +2460,17 @@ export function ciScriptRatchetPopulation(ciYamlText, packageJsonText) {
 const WRITE_ONLY_LEDGER_STEP_BASELINE = "scripts/write-only-ledger-step-baseline.json";
 const WRITE_ONLY_LEDGER_STEP_SCRIPT = "scripts/write-only-ledger-step-ratchet.mjs";
 const WRITE_ONLY_LEDGER_STEP_CLI = fileURLToPath(new URL("./write-only-ledger-step-ratchet.mjs", import.meta.url));
+const WRITE_ONLY_LEDGER_SOURCE = /^src\/.+\.(?:ts|mts|mjs)$/;
 // BACKSTOP only: this ends a hung child as not measured. A healthy run took 7.1-7.9 s on a 4-core host at load 0.6
 // (2026-11-22, W1-T14250); 120 s is CENSUS_SUITE_CHILD_TIME_BOUND_MS, the operator's bound for a census child.
 const WRITE_ONLY_LEDGER_STEP_TIME_BOUND_MS = 120_000;
 
 /** W1-T14250: the write-only ledger step ratchet asked before the push, as CI asks it: its own CLI against the merge
  *  base, when the push can move it (a src/ module, its baseline or its script) and the tree carries its baseline.
- *  `runRatchet` is the child (`main` supplies it outside the git-free snapshot); with none, it is not asked here. */
+ *  `runRatchet` measures either the git checkout or the saved snapshot; with none, it is not asked here. */
 export function writeOnlyLedgerStepViolations({ changed, readHead, runRatchet }) {
   if (typeof runRatchet !== "function" || readHead(WRITE_ONLY_LEDGER_STEP_BASELINE) === null) return [];
-  if (!changed.some((p) => /^src\/.+\.(?:ts|mts|mjs)$/.test(p) || p === WRITE_ONLY_LEDGER_STEP_BASELINE || p === WRITE_ONLY_LEDGER_STEP_SCRIPT)) return [];
+  if (!changed.some((p) => WRITE_ONLY_LEDGER_SOURCE.test(p) || p === WRITE_ONLY_LEDGER_STEP_BASELINE || p === WRITE_ONLY_LEDGER_STEP_SCRIPT)) return [];
   const { status, stdout } = runRatchet();
   if (status === 0) return [];
   if (status !== 1) throw new Error(`write-only-ledger-step could not measure (exit ${status}): ${String(stdout).trim().split("\n").pop()}`);
@@ -2438,6 +2484,30 @@ export function runWriteOnlyLedgerStepChild({ root, mergeBase, run = spawnSync }
   const res = run(process.execPath, [WRITE_ONLY_LEDGER_STEP_CLI, "--root", root, "--base", mergeBase],
     { encoding: "utf8", timeout: WRITE_ONLY_LEDGER_STEP_TIME_BOUND_MS });
   return { status: res.status, stdout: `${res.stdout ?? ""}${res.error ? `\n${res.error.message}` : ""}` };
+}
+
+// Loaded on use: the ratchet brings two parsers, which only a snapshot that can move it needs.
+function runSnapshotWriteOnlyLedgerStep(snapshot, headPaths, { readHead, readBase }) {
+  const { GATE, baselineOrderViolations, formatOrderReport, formatReport, parseBaseline, ratchetVerdict, scanLedgerSteps } =
+    require("./write-only-ledger-step-ratchet.mjs");
+  const scanSources = (paths, read) => scanLedgerSteps(paths.filter((path) => WRITE_ONLY_LEDGER_SOURCE.test(path))
+    .map((path) => ({ path, text: read(path) })));
+  const scan = scanSources(headPaths, readHead);
+  if (scan.emitted.size === 0) throw new Error(`${GATE}: the snapshot scan found no emitted ledger step in src/`);
+  const baseline = parseBaseline(readHead(WRITE_ONLY_LEDGER_STEP_BASELINE), WRITE_ONLY_LEDGER_STEP_BASELINE);
+  const disorder = baselineOrderViolations(baseline);
+  if (disorder.length > 0) return { status: 1, stdout: formatOrderReport(disorder, WRITE_ONLY_LEDGER_STEP_BASELINE) };
+  const baseText = readBase(WRITE_ONLY_LEDGER_STEP_BASELINE);
+  const baseBaseline = baseText === null ? null : parseBaseline(baseText, `${snapshot.mergeBase}:${WRITE_ONLY_LEDGER_STEP_BASELINE}`);
+  let verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline });
+  if (baseBaseline === null || (verdict.unrecorded.length + verdict.stale.length > 0 && snapshot.mergeBase !== snapshot.headSha)) {
+    const baseWriteOnly = scanSources(snapshot.basePaths, readBase).writeOnly;
+    verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline, baseWriteOnly });
+  }
+  return {
+    status: verdict.ok ? 0 : 1,
+    stdout: formatReport({ scan, verdict, baselinePath: WRITE_ONLY_LEDGER_STEP_BASELINE, base: baseBaseline === null ? null : snapshot.mergeBase }),
+  };
 }
 
 /** Every ci.yml script gate this script asks before the push: `modeled` names the check, `run` an npm script
@@ -2617,7 +2687,8 @@ function withSnapshotGitFreeBase(snapshot, root, useBase) {
 const GIT_ABSENT_OUTPUT_RE = /\bspawn(?:Sync)?\s+git\s+ENOENT\b|\bgit: (?:command )?not found\b|\bENOENT\b[^\n]*\bgit\b/;
 const GIT_SPAWN_SOURCE_RE = /\b(?:spawnSync|execFileSync|execSync|spawn|execFile|exec)\s*\(\s*(["'`])git\b|helpers\/git-repo\b/;
 
-// Record direct Node spawns even if the reader catches ENOENT and exits green.
+// Record direct Node spawns even if the reader catches ENOENT and exits green. W1-T17814: the first attempt also ends the
+// test file, because whatever it would go on to print, its result is already NOT MEASURED.
 function snapshotReaderPriority(attempt) {
   const preload = `
     import childProcess from "node:child_process";
@@ -2625,7 +2696,9 @@ function snapshotReaderPriority(attempt) {
     import { syncBuiltinESMExports } from "node:module";
     import { basename } from "node:path";
     const record = (file) => {
-      if (typeof file === "string" && ${GIT_NAME_RE}.test(basename(file))) writeFileSync(${JSON.stringify(attempt)}, "");
+      if (typeof file !== "string" || !${GIT_NAME_RE}.test(basename(file))) return;
+      writeFileSync(${JSON.stringify(attempt)}, "");
+      process.exit(1);
     };
     const wrap = (target, name, fileOf) => {
       const spawn = target[name];
@@ -2644,9 +2717,14 @@ function snapshotReaderPriority(attempt) {
   return { wrap: (file, args) => ({ file, args: ["--import", url, ...args] }) };
 }
 
-/** W1-T16147: price each reader on the round's tree and compare a measured failure to the frozen base. */
+/**
+ * W1-T16147: run each reader on the round's tree and compare a measured failure to the frozen base.
+ * W1-T17814: each reader runs once. The runtime verdict of a second run could only ever make a reader NOT MEASURED here,
+ * which stops no fix round. A reader whose source spawns git is not started: its red is never a refusal, so a run of it
+ * cannot change what the round does.
+ */
 export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotPath, snapshot = readCensusSnapshot(snapshotPath),
-  platform = process.platform, history, run = runCensusSuitesViaChild }) {
+  platform = process.platform, run = runCensusSuitesViaChild }) {
   if (!existsSync(join(root, "node_modules"))) throw new Error(`${root} has no node_modules, so ${files.join(", ")} cannot run from it`);
   const noGit = makeGitAbsentBin();
   const failing = [];
@@ -2654,23 +2732,22 @@ export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotP
   try {
     for (const file of files) {
       const unavailable = (reason) => new Error(`git-free snapshot cannot tell its red from git's absence (${reason})`);
+      const refuseGitSource = (dir) => {
+        if (GIT_SPAWN_SOURCE_RE.test(readFileSync(join(dir, file), "utf8"))) throw unavailable("its source spawns git");
+      };
       const measure = (dir, path) => {
         const attempt = join(dirname(noGit.bin), randomUUID());
-        const red = run({ root: dir, files: [file], readerRuntimePolicy, snapshotPath: path, platform, history, pathOverride: noGit.bin,
-          priority: snapshotReaderPriority(attempt),
-          readContext: censusSnapshotReaderContext,
+        return run({ root: dir, files: [file], readerRuntimePolicy, judgeRuntime: false, snapshotPath: path, platform,
+          pathOverride: noGit.bin, priority: snapshotReaderPriority(attempt),
           observe: (res) => {
             if (existsSync(attempt)) throw unavailable("its child attempted to spawn git");
             if (GIT_ABSENT_OUTPUT_RE.test(`${res.stdout ?? ""}\n${res.stderr ?? ""}`)) {
               throw unavailable("its output reports a git spawn that failed");
             }
           } });
-        if (red.length > 0 && GIT_SPAWN_SOURCE_RE.test(readFileSync(join(dir, file), "utf8"))) {
-          throw unavailable("its source spawns git");
-        }
-        return red;
       };
       try {
+        refuseGitSource(root);
         if (measure(root, snapshotPath).length === 0) continue;
         if (!snapshot.basePaths.includes(file)) throw new Error(`merge-base suite ${file} is absent`);
         censusStage("merge-base", [file]);
@@ -2679,7 +2756,9 @@ export function runSnapshotReaders({ files, root, readerRuntimePolicy, snapshotP
           mkdirSync(state);
           const path = join(state, "snapshot.json");
           writeFileSync(path, JSON.stringify({ ...snapshot, root: temporary, headPaths: snapshot.basePaths }), { mode: 0o444 });
-          return measure(temporary, path);
+          const red = measure(temporary, path);
+          if (red.length > 0) refuseGitSource(temporary);
+          return red;
         });
         if (baseRed.length === 0) failing.push(file);
       } catch (e) {
@@ -2900,7 +2979,8 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
     const without = importerCount - gained.length + dropped.length;
     if (!caused(importerCount, ceiling, without, mainBaseline === null ? ceiling : reachCeiling(mainBaseline, "on main"))) return none;
     return { unmeasured: null, violations: [`affected-reach: importerCount ${importerCount} > ceiling ${ceiling}: this branch makes ` +
-      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it; ` +
+      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it, or, when that module is ` +
+      `src/run-task.ts itself, from ${RUN_TASK_TEST_HELPER}; ` +
       "the ceiling can only fall, so raising it is never the repair"] };
   } catch (e) {
     return { violations: [], unmeasured: String(e?.message ?? e) };
@@ -2955,8 +3035,9 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     if (snapshot && resolve(snapshot.root) !== root) throw new Error("census snapshot belongs to another worktree");
     if (snapshot) censusStage("counts");
     const mergeBase = snapshot?.mergeBase ?? gitOut(root, ["merge-base", "HEAD", values.base]).trim();
+    const snapshotPaths = snapshot ? censusSnapshotPaths(snapshot) : null;
     changed = snapshot
-      ? [...new Set([...snapshot.basePaths, ...censusSnapshotPaths(snapshot)])]
+      ? [...new Set([...snapshot.basePaths, ...snapshotPaths])]
         .filter((p) => (existsSync(join(root, p)) ? readFileSync(join(root, p), "utf8") : null) !== (snapshot.baseBlobs[p] ?? null))
       : gitOut(root, ["diff", "--name-only", "--no-renames", mergeBase]).split("\n").filter(Boolean);
     const readers = {
@@ -2972,10 +3053,11 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
       reportHouseLayoutSplit: (line) => console.log(line),
       reportCommentSignal: (finding) => console.log(`comment-load-signal-json: ${JSON.stringify(finding)}`),
       ...readers,
-      measuredFiles: snapshot ? censusSnapshotPaths(snapshot).filter((p) => MEASURED_ROOTS.some((dir) => p.startsWith(`${dir}/`))) : listMeasuredFiles(root),
+      measuredFiles: snapshot ? snapshotPaths.filter((p) => MEASURED_ROOTS.some((dir) => p.startsWith(`${dir}/`))) : listMeasuredFiles(root),
       testFiles: listFixtureCopyFiles(root),
       srcFiles: listHouseLayoutSrcFiles(root),
-      ...(snapshot ? {} : { runWriteOnlyLedgerStep: () => runWriteOnlyLedgerStepChild({ root, mergeBase }) }),
+      runWriteOnlyLedgerStep: snapshot ? () => runSnapshotWriteOnlyLedgerStep(snapshot, snapshotPaths, readers)
+        : () => runWriteOnlyLedgerStepChild({ root, mergeBase }),
     });
     if (!snapshot) {
       violations = [...violations, ...censusParityViolations({ changed, ...readers,
@@ -3047,8 +3129,7 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
         censusStage("suites", files);
         if (options.readerRuntimePolicy !== undefined) {
           const readers = runSnapshotReaders({ files, root, snapshot, readerRuntimePolicy: options.readerRuntimePolicy,
-            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform,
-            history: { path: suiteHistoryPath, mode: process.env[CENSUS_READER_HISTORY_ENV] === "act" ? "act" : "shadow" } });
+            snapshotPath: process.env[CENSUS_SNAPSHOT_ENV], platform });
           snapshotUnmeasured.push(...readers.notMeasured);
           return readers.failing;
         }

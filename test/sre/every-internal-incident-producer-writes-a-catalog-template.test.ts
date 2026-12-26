@@ -29,7 +29,7 @@ import type { LedgerLine } from "#src/lib/ledger.js";
 import { interventionFingerprint, interventionIncidentEvent } from "#src/lib/operator-interventions.js";
 import { PR_BLOCKERS } from "#src/lib/pr-blocker.js";
 import { UNPUBLISHED_VIEW_INCIDENT } from "#src/lib/read-model-worker.js";
-import { SERVE_MEMORY_RELIEF_RULE_ID } from "#src/lib/serve-memory.js";
+import { SERVE_MEMORY_DIP_RULE_ID, SERVE_MEMORY_RELIEF_RULE_ID } from "#src/lib/serve-memory.js";
 import {
   admitTemplatedEvents,
   incidentEventFromLedgerRow,
@@ -140,7 +140,7 @@ const unreadableRow = (reason = "ledger.1.ndjson unreadable") => reconcileUnread
 async function everyProducerRow(stateDir: string): Promise<Array<{ producer: string; row: Record<string, unknown> }>> {
   const ci = ciRows();
   return [
-    ...[...Object.keys(INCIDENT_RULE_INPUTS), SERVE_MEMORY_RELIEF_RULE_ID].map((rule) => ({ producer: `incident-invariants:${rule}`, row: invariantRow(rule) })),
+    ...[...Object.keys(INCIDENT_RULE_INPUTS), SERVE_MEMORY_RELIEF_RULE_ID, SERVE_MEMORY_DIP_RULE_ID].map((rule) => ({ producer: `incident-invariants:${rule}`, row: invariantRow(rule) })),
     { producer: "fleet-flow-detectors", row: await fleetFlowRow(stateDir) },
     { producer: "foreign-pause-detector", row: await foreignPauseRow(stateDir) },
     { producer: "stranded-task-detector", row: await strandedTaskRow(stateDir) },
@@ -307,7 +307,7 @@ test("W1-T14647 criterion 1: every internal producer writes a source-literal tem
   }
   // One entry per producer and rule: every invariant rule and every pr-stage-stall stage has its own template.
   const invariantIds = rows.filter((r) => r.producer.startsWith("incident-invariants:")).map((r) => r.row.template_id);
-  assert.equal(new Set(invariantIds).size, Object.keys(INCIDENT_RULE_INPUTS).length + 1, "one template per invariant rule");
+  assert.equal(new Set(invariantIds).size, Object.keys(INCIDENT_RULE_INPUTS).length + 2, "one template per invariant rule");
   const stallIds = rows.filter((r) => r.producer.startsWith("sweep:pr-stage-stall:")).map((r) => r.row.template_id);
   assert.equal(new Set(stallIds).size, PR_BLOCKERS.length, "one template per pr-stage-stall stage");
   assert.deepEqual(incidentTemplateCatalogProblems(INCIDENT_TEMPLATE_CATALOG), [], "the catalog stays well formed");

@@ -26,7 +26,8 @@
 // them due to flip the next day.
 
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
+import { posix } from "node:path";
 import { parseSync } from "@swc/core";
 import { tsImport } from "tsx/esm/api";
 
@@ -265,10 +266,16 @@ function sweepReadsRefusalWindow(deps) {
 
 const TRANSPARENT_EXPRESSIONS = new Set([
   "ParenthesisExpression", "TsAsExpression", "TsTypeAssertion", "TsSatisfiesExpression", "TsNonNullExpression",
+  "TsConstAssertion",
 ]);
 
 function bindingKey(identifier) {
   return `${identifier.ctxt}:${identifier.value}`;
+}
+
+function unwrapExpression(node) {
+  while (node && TRANSPARENT_EXPRESSIONS.has(node.type)) node = node.expression;
+  return node;
 }
 
 function resolveFixtureExpression(node, initializers) {
@@ -424,6 +431,14 @@ function parseClockBindings(text) {
     }
     return false;
   });
+  // A function above a file-level string constant still reads it when called, so position is no bar.
+  for (const statement of tree.body) {
+    const declaration = statement.type === "ExportDeclaration" ? statement.declaration : statement;
+    if (declaration.type !== "VariableDeclaration" || declaration.kind !== "const") continue;
+    for (const { init } of declaration.declarations) {
+      if (unwrapExpression(init)?.type === "StringLiteral") init.fileLevelString = true;
+    }
+  }
   return { bindings, properties };
 }
 
@@ -472,10 +487,11 @@ function evaluate(node, bindings, hops = 0) {
   if (!node || hops > MAX_ALIAS_HOPS) return undefined;
   if (node.type === "Identifier") {
     const init = bindings.get(bindingKey(node));
-    return init && init.span.end <= node.span.start ? evaluate(init, bindings, hops + 1) : undefined;
+    const readable = init && (init.fileLevelString || init.span.end <= node.span.start);
+    return readable ? evaluate(init, bindings, hops + 1) : undefined;
   }
   if (node.type === "NumericLiteral") return { value: node.value, type: "number", instant: false };
-  if (node.type === "ParenthesisExpression") return evaluate(node.expression, bindings, hops);
+  if (TRANSPARENT_EXPRESSIONS.has(node.type)) return evaluate(node.expression, bindings, hops);
   if (node.type !== "BinaryExpression") return fixedInstant(node, bindings, hops);
   const left = evaluate(node.left, bindings, hops + 1);
   const right = evaluate(node.right, bindings, hops + 1);
@@ -489,7 +505,8 @@ function evaluate(node, bindings, hops = 0) {
   return undefined;
 }
 
-function propertyInstant(node, bindings) {
+function propertyInstant(value, bindings) {
+  const node = unwrapExpression(value);
   if (!node) return undefined;
   if (node.type === "Identifier") return evaluate(node, bindings);
   if (node.type === "TemplateLiteral" && node.expressions.length === 1 && node.quasis.every(q => q.raw === "")) {
@@ -515,6 +532,8 @@ function inheritanceStampKey(stampText) {
 
 /** A literal stamp or a supported expression based on a preceding clock binding. */
 function stampOnLine(line, row, constants, offset) {
+  // Both patterns below hold the field's name as it is written, so a line without it can match neither.
+  if (!line.includes(row.field)) return undefined;
   const literal = stampRe(row.field).exec(line);
   if (literal) return { stampText: literal[1], named: false };
   // The regex bounds the parse work. Only a property at that exact source position can supply a named stamp.
@@ -530,7 +549,14 @@ function stampOnLine(line, row, constants, offset) {
   return undefined;
 }
 
-function* fixtureLines(text) {
+function* fixtureLines(text, json = false) {
+  if (json) {
+    // Keep each JSON property visible even when several rows share one physical line.
+    for (const match of text.matchAll(/"(?:updated_at|updatedAt|lastActivityAt)"\s*:\s*"\d{4}-\d{2}-\d{2}T[^"\n]*"/g)) {
+      yield { index: text.slice(0, match.index).split("\n").length - 1, line: match[0], offset: Buffer.byteLength(text.slice(0, match.index)) };
+    }
+    return;
+  }
   let offset = 0;
   for (const [index, line] of text.split("\n").entries()) {
     yield { index, line, offset };
@@ -764,13 +790,18 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   const alreadyExpired = [];
   const populationByFile = {};
   let population = 0;
+  const testTexts = new Map(files.filter(file => file.endsWith(".test.ts")).map(file => [file, readFile(file)]));
 
   for (const file of files) {
-    const text = readFile(file);
+    const text = testTexts.get(file) ?? readFile(file);
+    const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
+    const readers = json ? [...testTexts].filter(([suite, source]) =>
+      source.includes(file) || source.includes(posix.relative(posix.dirname(suite), file))) : [];
+    const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
-    const rows = AGED_FIELDS.filter((row) => rowAppliesTo(row, text));
-    for (const { index, line, offset } of fixtureLines(text)) {
+    const rows = AGED_FIELDS.filter((row) => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, text));
+    for (const { index, line, offset } of fixtureLines(text, json)) {
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
         // derived from a fixed anchor: `field: new Date(NOW - DAY).toISOString()`.
@@ -790,7 +821,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
 
         // The marker may sit on the line itself or on the comment line directly above it.
         const nearby = `${line}\n${index > 0 ? lines[index - 1] : ""}`;
-        if (nearby.includes(EXEMPT_MARKER)) {
+        if (!json && nearby.includes(EXEMPT_MARKER)) {
           exempt.push(record);
           continue;
         }
@@ -798,6 +829,10 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
         // reported as a total, never as a line item -- see the header note on the 83.
         if (daysLeft <= 0) {
           alreadyExpired.push(record);
+          continue;
+        }
+        if (jsonExempt) {
+          exempt.push(record);
           continue;
         }
         if (daysLeft <= marginDays) reported.push(record);
@@ -816,8 +851,9 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       const baseText = readBaseFile(file);
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
-      const baseRows = AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
-      for (const { line, offset } of fixtureLines(baseText)) {
+      const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
+      const baseRows = AGED_FIELDS.filter(row => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, baseText));
+      for (const { line, offset } of fixtureLines(baseText, json)) {
         for (const row of baseRows) {
           const match = stampOnLine(line, row, baseConstants, offset);
           if (match) inheritedKeys.add(`${file}\u0000${row.field}\u0000${row.threshold}\u0000${inheritanceStampKey(match.stampText)}`);
@@ -913,6 +949,11 @@ export function isBlocked({ reported, populationDrop = [] }) {
   });
 }
 
+/** A shifted-run verdict as one report line prints it. */
+function describeProof(proof) {
+  return `${proof.verdict}${proof.reason ? ` -- ${proof.reason}` : ` -- ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`}`;
+}
+
 /** ISO day for a report line — the DATE IT GOES RED is the whole point of the output. */
 export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
@@ -948,7 +989,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
       out.push(`  - ${r.file}:${r.line}  ${r.field}="${r.stamp}" vs ${r.threshold}  --  goes red ${expiryDay(r.expiresAt)} (${r.daysLeft.toFixed(1)}d)${owner}`);
       const proof = r.verification;
       if (proof) {
-        out.push(`    ${proof.verdict}${proof.reason ? ` -- ${proof.reason}` : ` -- ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`}`);
+        out.push(`    ${describeProof(proof)}`);
         if (proof.verdict === "shifted_passed") {
           out.push(`    ${EXEMPT_MARKER} -- suite remains green across the crossing; ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`);
         }
@@ -964,6 +1005,9 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
       out.push(`  ${n} of these ${n === 1 ? "is" : "are"} ALREADY crossing on the base ref, so this diff did not plant ${n === 1 ? "it" : "them"}.`);
       out.push(`  Every open PR is seeing the same ${n === 1 ? "one" : n}, and each will pay this diagnosis separately until the`);
       out.push(`  base is repaired -- so fix it THERE, in one change, rather than defusing it per branch.`);
+      out.push(`  Repair owner: the gate gardener's defuse lane (src/lib/gate-gardener.ts) judges each inherited crossing`);
+      out.push(`  with a shifted run and files the repair when that run calls for one; a passing shifted run files nothing.`);
+      out.push(`  No per-branch follow-up is needed.`);
     }
   }
   if (populationDrop.length === 0 && reported.length === 0) {
@@ -974,7 +1018,10 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
   }
   if (exempt.length > 0) {
     out.push(`  ${exempt.length} fixture(s) exempted by marker, each with its reason on the line:`);
-    for (const e of exempt) out.push(`    - ${e.file}:${e.line}`);
+    for (const e of exempt) {
+      const measured = e.verification ? `  ${describeProof(e.verification).replace(/\s*\n\s*/g, " ")}` : "";
+      out.push(`    - ${e.file}:${e.line}${measured}`);
+    }
   }
   return out.join("\n");
 }
@@ -1030,19 +1077,36 @@ export function baseArg(argv) {
 
 /** A reader for `<baseRef>:<path>`, or undefined when the ref does not resolve (a shallow clone, a
  *  fresh local repo, a root commit's absent parent) -- the gate then reads strict, as it always has. */
-function baseFileReader(execFile, baseRef) {
+function baseFileReader(execFile, baseRef, { fromMergeBase }) {
+  let base = baseRef;
   try {
     execFile("git", ["rev-parse", "--verify", `${baseRef}^{commit}`], { encoding: "utf8", stdio: "pipe" });
   } catch {
     return undefined;
   }
+  if (fromMergeBase) {
+    try {
+      base = execFile("git", ["merge-base", baseRef, "HEAD"], { encoding: "utf8", stdio: "pipe" }).trim() || baseRef;
+    } catch {
+      base = baseRef; // no shared history in this clone ⇒ read the base's tip
+    }
+  }
   return (path) => {
     try {
-      return execFile("git", ["show", `${baseRef}:${path}`], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: "pipe" });
+      return execFile("git", ["show", `${base}:${path}`], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: "pipe" });
     } catch {
       return undefined; // absent at base ⇒ the file is this diff's own
     }
   };
+}
+
+/** Every JSON file under test/fixtures, as repo-relative posix paths in a stable order. */
+export function listJsonFixtureFiles(root = "test/fixtures") {
+  if (!existsSync(root)) return [];
+  return readdirSync(root, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name.endsWith(".json"))
+    .map(entry => posix.join(entry.parentPath.split("\\").join("/"), entry.name))
+    .sort();
 }
 
 let gateGardener;
@@ -1060,6 +1124,9 @@ function loadGateGardener() {
 
 export async function main({
   execFile = execFileSync,
+  // Read from disk, not `git ls-files`: a gitFree suite runs main with git absent, and every command main runs
+  // goes through `execFile`, whose exact calls W1-T3272 pins.
+  listJsonFixtures = () => listJsonFixtureFiles(),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
   log = (message) => console.log(message),
@@ -1085,7 +1152,8 @@ export async function main({
 } = {}) {
   assertAged();
   assertComplete();
-  const files = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const testFiles = execFile("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  const files = [...new Set([...testFiles, ...listJsonFixtures()])];
   // The threshold comes from the policy the sweep actually loads, never a copy of the number here.
   const policy = JSON.parse(execFile("node", ["--import", "tsx", "-e", "import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));"], { encoding: "utf8" }));
   // Default to origin/main rather than requiring a workflow change to pass it: CI checks out with
@@ -1094,7 +1162,9 @@ export async function main({
   // EXPLICIT base -- ci.yml's `--base HEAD^`, the push's parent -- is read; without one, strict.
   const mainLane = Boolean(env[CENSUS_MAIN_BRANCH_RUN]);
   const baseRef = mainLane ? baseRefOverride : (baseRefOverride ?? "origin/main");
-  const readBaseFile = baseRef ? baseFileReader(execFile, baseRef) : undefined;
+  // The default base is read where this branch LEFT it. Main's tip may have just repaired a stamp the
+  // branch still carries, and the branch did not plant that one (core #23385, #23399, #23400).
+  const readBaseFile = baseRef ? baseFileReader(execFile, baseRef, { fromMergeBase: baseRefOverride === undefined }) : undefined;
   const result = censusExpiringFixtures({
     files,
     readFile,
@@ -1102,10 +1172,16 @@ export async function main({
     thresholdDays: policy.staleDays,
     readBaseFile,
   });
-  if (result.reported.some(crossingIsNear)) {
+  // JSON exemptions belong to every reading suite; a shifted run of the JSON itself proves nothing.
+  // A marker is measured too (W1-T15643), in its own batch: a waived suite that hangs the run must not
+  // cost a reported crossing its verdict. Exempt verdicts are printed only; `isBlocked` never reads them.
+  const batches = [result.reported, result.exempt]
+    .map(rows => rows.filter(row => !row.file.endsWith(".json")))
+    .filter(rows => rows.some(crossingIsNear));
+  if (batches.length > 0) {
     const shared = await loadGateGardener();
     const batched = runSuites ?? (runSuite ? perFileRunSuites(runSuite) : (files, days) => shared.runSuitesShifted(repoRoot, files, days));
-    proveNearCrossings(result.reported, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
+    for (const rows of batches) proveNearCrossings(rows, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
   const report = formatReport({ ...result, populationDrop });

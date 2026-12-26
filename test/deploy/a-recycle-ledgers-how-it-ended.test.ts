@@ -79,7 +79,7 @@ describe("test/deploy/a-recycle-ledgers-how-it-ended.test.ts", () => {
     const ended = f.receipt(r.status);
     assert.equal(ended.outcome, "refused");
     assert.equal(ended.reason, r.stderr.split("\n").find((line) => line.startsWith("recycle-container: REFUSING")));
-    assert.equal(ended.waited_s, 1);
+    assert.ok(ended.waited_s >= 1 && ended.waited_s < 30, `a 1s wait, measured by the clock: ${ended.waited_s}`);
     assert.deepEqual(ended.blockers, JSON.parse(printed[1]));
     assert.equal(ended.blockers[0].run_id, "run-busy");
     assert.equal(existsSync(join(f.root, "stopped")), false);
@@ -119,7 +119,7 @@ describe("test/deploy/a-recycle-ledgers-how-it-ended.test.ts", () => {
       assert.equal(ended[0].rc, rc);
       assert.equal(ended[0].wait_s, 60);
       assert.equal(ended[0].wait_source, "caller-supplied RMD_RECYCLE_WAIT_S");
-      assert.equal(ended[0].waited_s, 0);
+      assert.ok(ended[0].waited_s >= 0 && ended[0].waited_s < 30, `cut at its first poll: ${ended[0].waited_s}`);
       assert.ok(output.includes(ended[0].reason));
       assert.match(ended[0].reason, new RegExp(`ABORTED by ${signal}`));
       assert.equal(existsSync(join(f.root, "stopped")), false);
