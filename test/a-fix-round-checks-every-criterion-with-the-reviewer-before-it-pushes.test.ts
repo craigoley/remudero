@@ -281,7 +281,7 @@ test("W1-T14136: the production host spawns the review lane's read-only reviewer
   const controller = new AbortController();
   const result = await runFixSelfCheckWith(async (args) => { spawned.push(args); return worker(ALL_PASS); }, {
     worktreePath: "/wt", commitSha: "abc", prompt: "judge it", timeoutMs: FIX_SELF_CHECK_TIMEOUT_MS, signal: controller.signal,
-    mount: REVIEWER, settingsFile: "/s.json", config: { root: "/r" } as Config, budgetUsd: 3, runId: "R", taskId: "W1-T9" });
+    mount: REVIEWER, settingsFile: "/s.json", config: { root: "/r" } as Config, budgetUsd: 3, runId: "R", taskId: "W1-T9", work: {} });
   assert.equal(result.transcript, ALL_PASS);
   const args = spawned[0]!;
   assert.equal(args.cwd, "/wt");

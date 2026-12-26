@@ -240,7 +240,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "machine_judge.attempt_spend",
     meaning: "One machine-filing judge attempt's own reported monetary evidence, before parsing. Unknown prices and unstarted calls stay unknown; subscription notional is separate and no figure is an invoice. Assignment and attempt receipts do not produce additional spend.",
-    writer: ["productionMachineFilingJudgePorts"],
+    writer: ["productionFilingRiskJudge"],
     outcomes: ["result", "failed", "not-started"],
   },
   {
@@ -576,7 +576,9 @@ const SEED_ROWS: readonly SeedRow[] = [
       "headroom, and every criterion the two reviews read differently (null when the shadow gave no verdict, with " +
       "its reason). skipped: no shadow ran because the shadow provider's measured headroom did not admit one, its " +
       "capacity could not be read, no live review names a model to pin, or no pairing covers the live provider; " +
-      "the row names that short resource. unread: the pairing could not read the whole ledger union.",
+      "the row names that short resource. unread: the pairing could not read the whole ledger union. " +
+      "On a paired or skipped row, pr_url and head_sha are the join key, and " +
+      "its envelope run_id names the sweep run that wrote the row, not a run branch.",
     writer: ["pairLiveReview", "buildSweepEffects"],
     outcomes: ["paired", "skipped", "unread"],
   },
@@ -588,7 +590,10 @@ const SEED_ROWS: readonly SeedRow[] = [
       "paired head merged and was reverted or follow-up fixed, or when a later head was reviewed with a criterion " +
       "met that a side had failed at the paired head; PASS when the paired head merged and stayed clean. The row " +
       "names the basis, the fixed criterion when there is one, and each side's provider, model, verdict and " +
-      "whether it was right. pairScores folds these rows into per-model false-FAIL and detection rates with counts.",
+      "whether it was right. pairScores folds these rows into per-model false-FAIL and detection rates with counts. " +
+      "The row is keyed by pr_url and head_sha, and no run branch is carried: its envelope run_id names the run " +
+      "that wrote it (a sweep or a measurement-cadence fire). A pair's branch is " +
+      "reached only through pr_url, never through run_id.",
     writer: ["pairLiveReview"],
     outcomes: ["PASS", "FAIL"],
   },
@@ -845,6 +850,17 @@ const SEED_ROWS: readonly SeedRow[] = [
       "`parked_pr_remedy` and `held_task_id`). \"skipped\" means the remedy could not apply; `reason` says why.",
     writer: ["takeStallRemedy"],
     outcomes: ["taken", "skipped"],
+  },
+  {
+    // The one-week trial that lets a repair replace an older test's outdated expected value (fix-pin-request.ts).
+    step: "fix.pin_request",
+    meaning:
+      "A fix round changed expected values of older tests that its pull request broke, and `replaces_pinned` holds each " +
+      "assertion the filing judge was asked about. \"approved\" amends the task record; \"refused\" (the judge said no), " +
+      "\"unavailable\" (it could not answer), \"ineligible\" (the judge was not asked) and \"failed\" leave the refusal of the " +
+      "round's change as it was. `reason` says why.",
+    writer: ["requestReplacedPins"],
+    outcomes: ["approved", "refused", "unavailable", "ineligible", "failed"],
   },
   {
     // W1-T12709: an open pull request is never parked on a needs-human escalation.

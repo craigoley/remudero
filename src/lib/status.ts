@@ -300,6 +300,8 @@ export interface StatusProjection {
   prNumber?: number;
   prUrl?: string;
   prState?: string;
+  /** W1-T16706: the merged rebuild this credit comes from; the PR fields above are that task's. */
+  rebuiltBy?: string;
   /** LEGIBILITY (P16 / W1-T69): trailer hits REJECTED by rung (c), with reasons, so a false trailer is VISIBLE. */
   rejected_candidates?: Array<{ pr: string; reason: string }>;
   /** W1-T155: current phase; fresh `run.start` resets to `recon`, preventing earlier-run leakage. */
@@ -3110,7 +3112,8 @@ function derivePrPrecedence(
     // `queued`. Carry the prior conclusion forward and mark the gap. The stamp is the START of the current
     // unbroken run of failures, so consecutive failures report the same instant.
     const previous = deps.previousProjection?.(task.id);
-    if (previous) {
+    // W1-T16706: a rebuild credit is never carried forward; projectPlan re-derives it while the rebuild reads merged.
+    if (previous && previous.rebuiltBy === undefined) {
       const now = deps.now ?? Date.now;
       return {
         ...priorPrecedence(previous),
@@ -4457,8 +4460,53 @@ export function buildCommitTrailerIndex(opts: {
 export function projectTask(plan: Plan, taskId: string, deps: DeriveDeps): Map<string, StatusProjection> {
   const task = plan.byId.get(taskId);
   if (task === undefined) return new Map();
-  return projectPlan({ tasks: [task], byId: new Map([[taskId, task]]) },
+  // W1-T16706: the named task's rebuilds (and theirs) decide its credit, so they are derived with it.
+  const tasks = [task];
+  const byId = new Map([[taskId, task]]);
+  for (const replaced of tasks) {
+    for (const rebuild of plan.tasks) {
+      if (rebuild.rebuilds !== replaced.id || byId.has(rebuild.id)) continue;
+      byId.set(rebuild.id, rebuild);
+      tasks.push(rebuild);
+    }
+  }
+  const projected = projectPlan({ tasks, byId },
     { ...deps, skipTasklessEscalations: true, revertRestoration: deps.revertRestoration ?? planRevertRestoration(plan) });
+  return new Map([[taskId, projected.get(taskId)!]]);
+}
+
+/** W1-T16706: give a task replaced by a merged rebuild that rebuild's merge credit, on down a chain of rebuilds.
+ *  A task already merged keeps its own credit, and any operator override row for the replaced task refuses it. */
+function creditRebuiltTasks(
+  tasks: readonly Task[],
+  byId: Map<string, StatusProjection>,
+  overrideRows: () => readonly CreditOverrideRow[],
+): void {
+  const replacedBy = new Map<string, string>();
+  for (const task of tasks) if (task.rebuilds !== undefined) replacedBy.set(task.id, task.rebuilds);
+  const rebuildIds = [...replacedBy.keys()];
+  // A task credited here is appended again: it now reads merged, so the task IT replaces is due another look.
+  for (const rebuildId of rebuildIds) {
+    const rebuild = byId.get(rebuildId)!; // every id here is a plan task, and each of those was projected above
+    const taskId = replacedBy.get(rebuildId)!;
+    const replaced = byId.get(taskId); // absent when the replaced task's record is in no projected catalog
+    if (!rebuild.merged || replaced === undefined || replaced.merged) continue;
+    if (overrideRows().some((row) => row.task === taskId)) continue;
+    const { prNumber, prUrl, prState, indeterminate, unavailableReason, githubUnobservableSince } = rebuild;
+    byId.set(taskId, {
+      taskId,
+      source: "trailer",
+      status: "merged",
+      merged: true,
+      rebuiltBy: rebuildId,
+      ...(prNumber !== undefined ? { prNumber } : {}),
+      ...(prUrl !== undefined ? { prUrl } : {}),
+      ...(prState !== undefined ? { prState } : {}),
+      // A dark cycle stays marked: the rebuild's credit is only as fresh as its own read.
+      ...(indeterminate ? { indeterminate, unavailableReason, githubUnobservableSince } : {}),
+    });
+    if (replacedBy.has(taskId)) rebuildIds.push(taskId);
+  }
 }
 
 /** W1-T14302: the restoration check over a whole plan's shards (see {@link revertRestored}). */
@@ -4646,6 +4694,7 @@ export function projectPlan(
       phase.records++;
     }
   }
+  creditRebuiltTasks(plan.tasks, byId, creditOverrideRows);
   if (phaseNow) {
     const round = (ms: number) => Math.max(0, Math.round(ms * 1000) / 1000);
     effectiveDeps.observePhases?.({

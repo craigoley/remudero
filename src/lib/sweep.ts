@@ -136,6 +136,7 @@ import { DEFAULT_ESTIMATE_MIB, defaultGeneration, defaultInstance, defaultMemory
   type ContainerGeneration, type FlowWorkerLaunchCheck, type HostMemoryReading, type LedgerInstance } from "./host-memory-ledger.js";
 import { ESTIMATE_LEARNING, classEstimate, classSurvival, classTypical, ownInstanceClassEstimate, type LearnedEstimate, type PeakStoreOptions, type Survival } from "./host-memory-learning.js";
 import { currentRunChildReservationId } from "./run-child-reservation.js";
+import { parseSpec, RUN_CHILD_SPEC_FILE } from "./run-child-contract.js";
 import {
   loadHostMemoryBudgetPolicy, ownContainerWorkLive, readContainerMemoryHeadroom, residentsOf, type ContainerMemoryHeadroom,
   type HostMemoryBudgetPolicy,
@@ -4654,9 +4655,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           });
           releaseHead = undefined;
           stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
-          // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
+          // W1-T15116: the launched child's pid and start (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
-            runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
+            runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, startTicks: hosted.startTicks, reservationId: hosted.reservationId,
             work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane, recheck: mode.kind === "discriminate-only" },
             admittedAtMs, settled, readPhase: hosted.readPhase, abort: hosted.abort,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
@@ -9041,9 +9042,27 @@ export const ARTIFACT_FINALIZE_INTERMEDIARY_403 = "artifact-finalize-intermediar
 /** W1-T9932: a transport reset while finalizing an artifact, after the job's tests all passed (#12415). */
 export const ARTIFACT_FINALIZE_TRANSPORT_RESET = "artifact-finalize-transport-reset" as const;
 
+/** ci.yml bounds a shard's checkout and retries it once (W1-T13825). When both sat in one silent fetch until their bound
+ *  the job ran no code, so there is nothing to repair: #24189, #24198 and #24261 each got a fix round for it. */
+export const CHECKOUT_STALLED_TWICE = "checkout-stalled-twice" as const;
+
 export type CiInfrastructureFailureSignature =
   | typeof ARTIFACT_FINALIZE_INTERMEDIARY_403
-  | typeof ARTIFACT_FINALIZE_TRANSPORT_RESET;
+  | typeof ARTIFACT_FINALIZE_TRANSPORT_RESET
+  | typeof CHECKOUT_STALLED_TWICE;
+
+/** The runner's own line for the retried checkout, in a job log or an annotation. */
+const CHECKOUT_RETRY_TIMED_OUT = /^(?:##\[error\])?The action 'Retry the checkout once after a stalled fetch[^']*' has timed out after \d+ minutes\.$/;
+/** Every line such a job leaves: git's commands, the two timeouts, and the reset of a checkout that has no commit yet. */
+const STALLED_CHECKOUT_LINE =
+  /^(?:\[command\]\S*\/git |(?:##\[error\])?(?:The action 'Run actions\/checkout@[^']*' has timed out after |(?:fatal: )?ambiguous argument 'HEAD': ))/;
+
+/** True only when the excerpt holds nothing but the two stalled checkouts: any other line may be a real failure. */
+function checkoutStalledTwice(text: string): boolean {
+  const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  return lines.some((line) => CHECKOUT_RETRY_TIMED_OUT.test(line)) &&
+    lines.every((line) => CHECKOUT_RETRY_TIMED_OUT.test(line) || STALLED_CHECKOUT_LINE.test(line));
+}
 
 const FINALIZE_TRANSPORT_RESET_LINE =
   /Failed to FinalizeArtifact: Unable to make request:\s*(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket hang up)\b/;
@@ -9053,7 +9072,8 @@ const ARTIFACT_UPLOADED_LINE = /Finished uploading artifact content to blob stor
 
 /** The classified error line itself, at most 200 chars, for the requeue row. */
 export function ciInfrastructureMatchedError(logTail: string): string | undefined {
-  return logTail.split("\n").find((line) => line.includes("Failed to FinalizeArtifact"))?.trim().slice(0, 200);
+  return logTail.split("\n").map((line) => line.trim())
+    .find((line) => line.includes("Failed to FinalizeArtifact") || CHECKOUT_RETRY_TIMED_OUT.test(line))?.slice(0, 200);
 }
 
 /** The `##[group]Run …` header the region names for the failed step, at most 200 chars. */
@@ -9084,6 +9104,7 @@ export function classifyCiInfrastructureFailure(
   ) {
     return undefined;
   }
+  if (checkoutStalledTwice(text)) return CHECKOUT_STALLED_TWICE;
   const uploadedAt = text.search(ARTIFACT_UPLOADED_LINE);
   const finalizingAt = text.search(/finalizing artifact upload/i);
   const failedAt = text.search(
@@ -18575,7 +18596,7 @@ interface FixAdmissionLock { path: string; owner: FixAdmissionHolder }
 type PrFixAdmission =
   /** `adopted`: the lock is the dispatching sweep's, which frees it at the hosted child's settlement; `release` then frees
    *  only the charge. */
-  | { admitted: true; release?: () => void; releaseCharge?: () => void; handOffCharge?: () => void; flowSlot?: SweepFlowWorkerClaim; lock?: FixAdmissionLock; adopted?: true }
+  | { admitted: true; release?: () => void; releaseCharge?: () => void; handOffCharge?: (childRunId?: string) => void; flowSlot?: SweepFlowWorkerClaim; lock?: FixAdmissionLock; adopted?: true }
   | { admitted: false; reason: string };
 
 function readFixAdmissionHolder(path: string): FixAdmissionHolder | null {
@@ -20396,7 +20417,8 @@ const FLEET_PAUSE_REFUSAL = /PAUSE held on |cannot reach origin|origin.*unreadab
 
 function dispatchFailureCause(row: Record<string, unknown>): string {
   const reason = String(row.owner_recovery_reason ?? row.error ?? row.reason ?? "unreadable dispatch failure");
-  if (FLEET_PAUSE_REFUSAL.test(reason)) return "fleet-held";
+  // W1-T19128: a start dropped before its worker began is a pause or a retired daemon, not a failed round, so it goes once no pause is read.
+  if (FLEET_PAUSE_REFUSAL.test(reason) || row.reason === "admission-abandoned") return "fleet-held";
   // A verified preservation does not prove that a failed index reset has cleared.
   if (isOwnerClaimDecline(row) && reason === "owner_stale_dirty_reset_failed") return `reset:${reason}`;
   // This failure has no separate cause probe: a worktree liveness check cannot establish that the untracked preservation operation will succeed on retry.
@@ -20904,8 +20926,9 @@ export interface SweepDeps {
    *  full sweep and CLI paths byte-for-byte. A refusal spends no strike and re-derives next pass. */
   claimFixAdmission?: (pr: OpenPrView) =>
     /** W1-T15115: `handOff` gives the charge to the host at a hosted spawn: it is held until the child's own entry is
-     *  visible, and a `release` after it (no child launched) frees it. Absent: the hand-off is a `release`. */
-    | { admitted: true; release?: () => void; handOff?: () => void }
+     *  visible, and a `release` after it (no child launched) frees it. Absent: the hand-off is a `release`.
+     *  W1-T15702: `childRunId` is the admission holder's `run_id` the child adopts, which identifies that entry. */
+    | { admitted: true; release?: () => void; handOff?: (childRunId?: string) => void }
     | { admitted: false; reason: string };
   /** Shared by the sweep and its hosted children before either charges a fix admission. */
   fixAdmissionLockDir?: string;
@@ -25251,6 +25274,17 @@ export function restartInterruptibleDetachedActionCount(): number {
   return count;
 }
 
+/** W1-T15712: a lane's noted processes, each with the start its pid had when noted, just after its spawn. */
+class LaneChildPids extends Set<number> {
+  readonly starts = new Map<number, string>();
+  override add(pid: number): this {
+    const seen = probeProcess(pid);
+    if (seen.state === "alive") this.starts.set(pid, seen.start);
+    else this.starts.delete(pid);
+    return super.add(pid);
+  }
+}
+
 /** Reviews in flight in this process. A freshness exit used to wait only for detached actions, so a
  *  review started by a light pass the exit never awaits was killed mid-judgement (PR 6993, 2026-09-24). */
 interface ReviewRegistration {
@@ -25261,7 +25295,7 @@ interface ReviewRegistration {
   // The runner can change cost without changing the lane that owns the review.
   memoryHighKind?: "restore" | "full-review";
   // W1-T18465: the processes this in-process review started and that still run: its reviewer and its proofs.
-  childPids?: ReadonlySet<number>;
+  childPids?: LaneChildPids;
   // W1-T18330: every head this attempt took a hold on. The command reads the PR's head itself, so it can judge a newer one
   // than the head the lane was admitted for.
   heldHeads?: Set<string>;
@@ -25363,7 +25397,7 @@ export function trackInFlightReview(start: Promise<void> | ((registration: Revie
   const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now(), heldHeads: new Set() };
   const stop = new AbortController();
   laneRegistrations.set(stop.signal, registration);
-  const childPids = new Set<number>();
+  const childPids = new LaneChildPids();
   registration.childPids = childPids;
   const work = typeof start === "function"
     ? reviewCancellation.run(stop.signal, () => runWithReviewLaneChildren(childPids, async () => start(registration))) : start;
@@ -25438,24 +25472,28 @@ export async function drainInboxDraftBatches(boundMs: number, onWait: (item: Res
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
  *  per-PR runSweep included), each of which the memory.high admission charges until it settles. */
 export function inFlightFullReviewCount(): number {
-  return inFlightFullReviewPids().length;
+  return inFlightFullReviewRoots().length;
 }
 
 /** W1-T15116: deduplicate by PR/head across the in-process registry and the hosted child registry.
  * After the in-process wrapper settles, the child remains charged until its own settlement. W1-T18465: a review in this
- * process is known by the processes it started itself, a hosted one by its launched child. */
-function inFlightFullReviewPids(): number[][] {
-  const running = new Map<string, number[]>();
+ * process is known by the processes it started itself, a hosted one by its launched child. Each review is its pids, each
+ * with its recorded start (W1-T15712), or `undefined` where none was recorded. */
+function inFlightFullReviewRoots(): Map<number, string | undefined>[] {
+  const running = new Map<string, Map<number, string | undefined>>();
   let anonymous = 0;
-  const add = (prNumber: number | undefined, headSha: string | undefined, pids: Iterable<number> = []): void => {
+  const add = (prNumber: number | undefined, headSha: string | undefined, roots: Iterable<[number, string | undefined]> = []): void => {
     const key = prNumber === undefined || headSha === undefined ? `anonymous-${anonymous++}` : `${prNumber}@${headSha}`;
-    running.set(key, [...new Set([...(running.get(key) ?? []), ...pids])]);
+    running.set(key, new Map([...(running.get(key) ?? []), ...roots]));
   };
   for (const review of inFlightReviewRuns.values()) {
-    if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha, review.childPids);
+    if ((review.memoryHighKind ?? review.kind) !== "full-review") continue;
+    add(review.prNumber, review.headSha, [...(review.childPids ?? [])].map((pid) => [pid, review.childPids?.starts.get(pid)]));
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true && work.recheck !== true) add(work.prNumber, work.headSha, work.pid === undefined ? [] : [work.pid]);
+    if (work.kind === "review" && work.planLane !== true && work.recheck !== true) {
+      add(work.prNumber, work.headSha, work.pid === undefined ? [] : [[work.pid, work.startTicks]]);
+    }
   }
   return [...running.values()];
 }
@@ -25540,6 +25578,8 @@ export async function drainInFlightReviews(opts: {
  *  does not own. A posted review frees admission but retains its mutex key until settlement (W1-T11151). */
 export interface ChildWorkRegistration {
   runId: string; kind: string; taskId: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string;
+  /** W1-T15712: the start `pid` had at launch; absent, the child's RSS is never read. */
+  startTicks?: string;
   reservationId?: string;
   /** Original admission from the sweep or recovered from run_child.spawned on boot. */
   admittedAtMs?: number;
@@ -25721,6 +25761,8 @@ export interface ReviewChildLaunch {
   runId: string;
   /** Process id for child kinds whose lifecycle is observed by the daemon. */
   pid?: number;
+  /** W1-T15712: the start `pid` had at launch. */
+  startTicks?: string;
   reservationId?: string;
   settled: Promise<unknown>;
   readPhase?: () => string | undefined;
@@ -26144,6 +26186,7 @@ export function installedDetachedWorkHost(): DetachedWorkHost | undefined {
 export interface AdoptedWorkChild {
   runId: string; taskId: string;
   pid?: number;
+  startTicks?: string;
   reservationId?: string;
   admittedAtMs?: number;
   memoryShed?: boolean;
@@ -26168,7 +26211,8 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
   const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
-    runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, reservationId: child.reservationId,
+    runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, startTicks: child.startTicks,
+    reservationId: child.reservationId,
     ...(planLane ? { planLane } : {}), ...(recheck ? { recheck: true } : {}), readPhase: child.readPhase, abort: child.abort,
     ...(resumesFixCi ? { resumesFixCi } : {}),
     admittedAtMs: child.admittedAtMs,
@@ -26415,6 +26459,9 @@ export type FixAdmissionResidents = ({ readonly [K in FixAdmissionClass]: readon
   readonly live?: readonly LiveHostedChild[];
   /** W1-T15115: the reading run child's own fix entry, never in `live`; `residentMib` absent when it cannot be read. */
   readonly ownFix?: { readonly residentMib?: number; readonly rssMib?: number };
+  /** W1-T15702: the entry id of the fix child adopting admission `ownerRunId`, read from its run contract. Absent (an
+   *  injected reading, or a root with no state directory): a hand-off pairs by count, as before this field existed. */
+  readonly childEntryOf?: (ownerRunId: string) => string | undefined;
 }) | undefined;
 
 /** W1-T15115: one owned, unreleased fix or review entry of this container, as the fix admission charges it. */
@@ -26534,6 +26581,31 @@ export function productionFixMemoryCalm(
   return memory.someAvg10 <= policy.psiSomeAvg10Max && (memory.fullAvg10 ?? 0) <= policy.psiFullAvg10Max;
 }
 
+/** W1-T15702: the memory entry id named by the run contract of the fix child that adopts admission `ownerRunId`: the
+ *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
+function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
+  const runs = join(stateRoot, "runs");
+  let names: string[];
+  try {
+    names = fs.readdirSync(runs);
+  } catch (error) {
+    void error; // No readable run directory: the child is not identified, so its hand-off stays charged whole.
+    return undefined;
+  }
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8")) as { work?: { inputs?: { envelope?: unknown } } };
+      const spec = parseSpec(raw);
+      if (spec.ok && readFixDispatchEnvelope(raw.work?.inputs?.envelope)?.fixAdmissionOwner?.run_id === ownerRunId) {
+        return spec.value.reservationId || undefined;
+      }
+    } catch (error) {
+      void error; // Not a run directory, or a spec that is missing or torn: it names no child.
+    }
+  }
+  return undefined;
+}
+
 /**
  * W1-T9498: this container's live fix and review worker trees, measured as the shadow budget does (rss+swap, once per process). Only own unreleased reservations count
  * ({@link ownContainerWorkLive}); an unreadable tree is left out, charging its reservation whole; an unreadable store is undefined.
@@ -26598,6 +26670,8 @@ export function productionFixAdmissionResidents(
   Object.defineProperties(out, {
     pendingFix: { value: pendingFix }, readFixMemoryCalm: { value: readFixMemoryCalm }, live: { value: children },
     ownFix: { value: ownFix },
+    childEntryOf: { value: existsSync(join(root, "state"))
+      ? (ownerRunId: string) => fixChildEntryId(join(root, "state"), ownerRunId) : undefined },
   });
   return out;
 }
@@ -26624,9 +26698,9 @@ export interface ReviewMemoryHighReaders {
   read: () => DaemonCgroupMemoryReading;
   estimateMib: () => number;
   /** Live tree RSS of each admitted review child, read from the pid its launch returned (spawnReview), or
-   *  from the pids a review inside the daemon started (W1-T18465); a pid absent
-   *  from the result is not visible yet, so its review keeps its learned peak charged. */
-  residents: (pids: readonly number[]) => readonly { pid: number; mib: number }[] | undefined;
+   *  from the pids a review inside the daemon started (W1-T18465). `starts` holds each pid's recorded start
+   *  (W1-T15712); a pid absent from the result keeps its review's learned peak charged. */
+  residents: (pids: readonly number[], starts: ReadonlyMap<number, string>) => readonly { pid: number; mib: number }[] | undefined;
 }
 
 /** W1-T15116: the production readers, in a live process only (the fix admission readers' rule). A test or CLI caller
@@ -26637,7 +26711,7 @@ export function productionReviewMemoryHighReaders(deps: Pick<SweepDeps, "fixProg
   if (!live) return undefined;
   // W1-T17835: one container's memory.high is judged with that instance's own measured reviews where they are smaller.
   return { read: () => readDaemonCgroupMemory(), estimateMib: () => ownInstanceClassEstimate("review", store).estimateMib,
-    residents: (pids) => readReviewTreeResidents(pids) };
+    residents: (pids, starts) => readReviewTreeResidents(pids.map((pid) => ({ pid, startTicks: starts.get(pid) }))) };
 }
 
 function sweepActiveWorkerCount(deps: Pick<SweepDeps, "ledgerPath" | "readActiveWorkerCount" | "fixProgressJudge">,
@@ -27096,8 +27170,18 @@ function sweepFlowLaunchHold(deps: SweepDeps, policy: SweepPolicy, lane: "review
 
 // A detached or hosted fix keeps its slot across overlapping passes until the claim releases. The
 // shared record also carries the hand-off baseline so a later controller can pair a live child with the reservation even though it did not perform the hand-off itself.
-type FlowFixReservation = { flowMatched?: string; baseline?: ReadonlySet<string> };
+// W1-T15702: a handed-off one records the admission `run_id` its child adopts, and that child's entry id once read.
+type FlowFixReservation = { flowMatched?: string; baseline?: ReadonlySet<string>; handed: boolean; childRunId?: string; childEntry?: string };
 const flowFixReservations = new Map<string, Set<FlowFixReservation>>();
+
+/** W1-T15702: which of the `open` entries a reservation may pair with. Where the reading carries the run contracts, a
+ *  handed-off one takes only its own child's entry: none until that child is identified, and never another by count. */
+function fixPairingCandidates(r: FlowFixReservation, open: readonly string[],
+  childEntryOf: ((ownerRunId: string) => string | undefined) | undefined): string[] {
+  if (!r.handed || childEntryOf === undefined) return open.filter((id) => r.baseline?.has(id) !== true);
+  if (r.childEntry === undefined && r.childRunId !== undefined) r.childEntry = childEntryOf(r.childRunId);
+  return open.filter((id) => id === r.childEntry);
+}
 
 /**
  * W1-T7243: reserve concurrent starts, re-read occupancy and pressure, release completed rounds.
@@ -27167,8 +27251,9 @@ export function createSweepFixAdmissionController(input: {
   // the reservation terms and rungs read, exposed exactly when origin/main read it.
   let reading: FixAdmissionResidents;
   // W1-T15115: each reservation and the live fix entries that cannot be its child's: those there at its claim or
-  // hand-off. Its child is an entry seen since (pair by count), which then carries its charge.
-  type HeldReservation = FlowFixReservation & { handed: boolean; matched?: string };
+  // hand-off. Its child is an entry seen since, which then carries its charge: paired by count until a hand-off, and
+  // after it by identity (W1-T15702, {@link fixPairingCandidates}).
+  type HeldReservation = FlowFixReservation & { matched?: string };
   // Every reservation until its own release, a hand-off its child's entry carries included: a release or abandonment
   // then drops exactly its own reservation, never one another hand-off's entry was standing in for.
   const held: HeldReservation[] = [];
@@ -27192,9 +27277,9 @@ export function createSweepFixAdmissionController(input: {
     if (fixes === undefined || reading?.ownFix !== undefined) return;
     const ids = new Set(fixes.map((child) => child.id));
     const carrying = new Set(fixes.filter((child) => !child.chargeReleased).map((child) => child.id));
-    // The hand-offs are paired afresh on every reading. Which of their children an entry is cannot be read, only how
-    // many are visible, so no pairing outlives the reading it was made on: when a child ends, its entry and its own
-    // reservation go, and the hand-offs still live are re-paired with the entries still live.
+    // The hand-offs are paired afresh on every reading, so no pairing outlives the reading it was made on: when a child
+    // ends, its entry and its own reservation go. A reading without the run contracts sees only how many children are
+    // visible, and re-pairs the hand-offs still live with the entries still live.
     for (const r of held) {
       if (!r.handed || r.matched === undefined) continue;
       paired.delete(r.matched);
@@ -27208,11 +27293,12 @@ export function createSweepFixAdmissionController(input: {
       // An entry already seen while the lost one carried this charge is another worker's.
       r.baseline = new Set([...(r.baseline ?? []), ...seenFixIds].filter((id) => id !== lost));
     }
+    const childEntryOf = reading?.childEntryOf;
     const candidates = (r: HeldReservation): string[] =>
-      [...(r.handed ? ids : carrying)].filter((id) => !r.baseline!.has(id) && !paired.has(id));
+      fixPairingCandidates(r, [...(r.handed ? ids : carrying)].filter((id) => !paired.has(id)), childEntryOf);
     // The fewest candidates first (the latest hand-off, whose baseline holds the earlier children): the most hand-offs
     // carried, so none stays charged whole while an entry that could only be its child's goes unpaired.
-    const handed = held.filter((r) => r.handed && r.baseline !== undefined)
+    const handed = held.filter((r) => r.handed && (childEntryOf !== undefined || r.baseline !== undefined))
       .map((r) => ({ r, n: candidates(r).length })).sort((x, y) => x.n - y.n).map(({ r }) => r);
     for (const r of [...handed, ...held.filter((h) => !h.handed && h.matched === undefined && h.baseline !== undefined)]) {
       const id = candidates(r)[0];
@@ -27340,9 +27426,8 @@ export function createSweepFixAdmissionController(input: {
         if (reservation.flowMatched !== undefined && !liveIds.has(reservation.flowMatched)) reservation.flowMatched = undefined;
       }
       const paired = new Set(claimed.map((reservation) => reservation.flowMatched).filter((id): id is string => id !== undefined));
-      const candidates = (reservation: FlowFixReservation): string[] => live
-        .filter((entry) => reservation.baseline?.has(entry.id) !== true && !paired.has(entry.id))
-        .map((entry) => entry.id);
+      const candidates = (reservation: FlowFixReservation): string[] => fixPairingCandidates(reservation,
+        live.map((entry) => entry.id).filter((id) => !paired.has(id)), reading?.childEntryOf);
       const unmatched = claimed.filter((reservation) => reservation.flowMatched === undefined)
         .map((reservation) => ({ reservation, count: candidates(reservation).length }))
         .sort((a, b) => a.count - b.count);
@@ -27515,9 +27600,10 @@ export function createSweepFixAdmissionController(input: {
         if (carried) return;
         refresh();
         emit();
-      }, handOff: standIn && !flowLimited ? undefined : () => {
+      }, handOff: standIn && !flowLimited ? undefined : (childRunId) => {
         // W1-T15115: the host spawns the child after this; its entry takes the charge over once visible ({@link handOver}).
         if (state !== "held") return;
+        mine.childRunId = childRunId;
         refresh(mine);
         state = held.includes(mine) ? "handed" : "gone";
         emit();
@@ -29336,13 +29422,14 @@ async function runSweepPinned(
   let dispatchFleetHold: string | undefined;
   for (const pr of openPrs) {
     const opts: FixDispatchHoldOptions = { nowMs: now,
-      fleetHold: () => {
+      // W1-T19128: with neither reader wired there is no pause to read, and that is not a clear read.
+      ...(deps.fixDispatchFleetHold || deps.workerAdmissionHold ? { fleetHold: () => {
         if (!dispatchFleetHoldRead) {
           dispatchFleetHold = deps.fixDispatchFleetHold ? deps.fixDispatchFleetHold() : workerAdmissionHoldReason(deps);
           dispatchFleetHoldRead = true;
         }
         return dispatchFleetHold;
-      },
+      } } : {}),
       onProgress: progress => dispatchCauseProgress.set(pr.prNumber, progress), causeProbe: deps.fixDispatchCauseProbe,
       ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}) };
     if (!deps.dryRun) {
@@ -29716,7 +29803,7 @@ async function runSweepPinned(
   }
   const fixCapacityReleases = new Map<string, () => void>();
   // W1-T13991: the per-PR admission lock each held charge carries, handed to a hosted child in place.
-  const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: () => void; flowSlot?: SweepFlowWorkerClaim }>();
+  const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: (childRunId?: string) => void; flowSlot?: SweepFlowWorkerClaim }>();
   const fixCapacityKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const buildCapacityClaim = () => deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log,
     fullReviewCandidates ?? [], fullReviewQueue);
@@ -30891,7 +30978,8 @@ async function runSweepPinned(
         // W1-T15115: a controller that can see the child's entry keeps the charge until that entry carries it.
         fixCapacityReleases.delete(capacityKey);
         fixAdmissionLocks.delete(capacityKey);
-        (heldAdmission.handOffCharge ?? heldAdmission.releaseCharge)?.();
+        // W1-T15702: the child adopts this holder's run_id, so the charge pairs with that child's entry and no other.
+        (heldAdmission.handOffCharge ?? heldAdmission.releaseCharge)?.(heldAdmission.lock.owner.run_id);
         markFixAdmissionChargeReleased(heldAdmission.lock);
       } else if (deps.fixAdmissionLockDir !== undefined) releaseFixCapacity(pr);
       pendingFixLaunches.set(claim.fixKey, deps.now?.() ?? systemClock.now());
@@ -30924,7 +31012,9 @@ async function runSweepPinned(
         // W1-T15115: a launched child that ends before its entry is ever seen (a recheck, hold or admission refusal in the
         // child) leaves no entry to carry its handed-off charge, so the charge goes back at its settlement, with the lock.
         // One its entry already carried releases nothing (the controller's release is a no-op then).
-        else if (hosted !== undefined && !("abandoned" in hosted)) void hosted.settled.finally(() => {
+        // W1-T19102: the child's own failure (a rejected `settled`) is not a failed release. It is the child's to record,
+        // and must not reach the release handler below: only a throw from the release steps is `admission_release_failed`.
+        else if (hosted !== undefined && !("abandoned" in hosted)) void hosted.settled.then(() => undefined, (_childFailure: unknown) => undefined).then(() => {
           try { releaseFixAdmissionLineage(path, owner); }
           finally {
             try { heldAdmission.flowSlot?.release(); }
@@ -36552,9 +36642,12 @@ async function runSweepPinned(
   const reviewMemoryHighHold = (pr: OpenPrView): string | undefined => {
     if (memoryHigh === undefined) return undefined;
     const estimateMib = memoryHigh.estimateMib();
-    const admittedPids = inFlightFullReviewPids();
-    const known = admittedPids.flat();
-    const charge = reviewAdmissionCharge(admittedPids, estimateMib, known.length === 0 ? [] : memoryHigh.residents(known));
+    const admitted = inFlightFullReviewRoots();
+    const starts = new Map(admitted.flatMap((roots) => [...roots].flatMap(([pid, start]) => start === undefined ? [] : [[pid, start] as const])));
+    const known = admitted.flatMap((roots) => [...roots.keys()]);
+    // A pid two reviews hold was reused: only the later launch's start names it, so the earlier review is not credited.
+    const admittedPids = admitted.map((roots) => [...roots].flatMap(([pid, start]) => starts.get(pid) === start ? [pid] : []));
+    const charge = reviewAdmissionCharge(admittedPids, estimateMib, known.length === 0 ? [] : memoryHigh.residents(known, starts));
     const verdict = reviewMemoryHighVerdict(memoryHigh.read(), { admitted: admittedPids.length,
       admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib,
       // Every kind of review counts here, a plan review and one hosted in its own child as well: each ends and frees its room.

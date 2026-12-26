@@ -3,8 +3,9 @@
 # src/lib/preopen-gate-hosted.ts reads this answer back.
 #
 # Beside it, three more parts run the tests this build is most likely to break: its own, those that share the rarest words
-# with its diff, those that lately failed on several branches, and every rule suite (src/lib/nearby-suites.ts). Their reports
-# decide nothing yet. Their recorded times add up to about 1,300 s, which three runners work off in 113 to 148 s, close to the light gate's own time. Two runners would need
+# with its diff, those that lately failed on several branches, and every rule suite (src/lib/nearby-suites.ts). The harness
+# waits for their reports, and hands the older tests this build broke back to its worker. Their recorded times add up to
+# about 1,300 s, which three runners work off in 113 to 148 s, close to the light gate's own time. Two runners would need
 # 170 s for the rule suites alone, and a fourth could not pass the longest suite, 120 s.
 #
 # THE HEAD IS UNREVIEWED CODE, and this event runs on the default branch, whose cache scope it may write. So: a read-only
