@@ -1333,13 +1333,13 @@ export function renderReconPrompt(
       "per line, its own one-line why inline: `research: <what, why>` | `task: <what, why>` |\n" +
       "`action: <what, why>` — for anything discovered that is out of THIS recon's scope.",
     task ? `TASK: ${task.id} — ${task.title}` : "",
-    // W1-T16580: a successful ops lookup marks the task `catalog: "ops"`, so the inline contract is
-    // tested FIRST; the held-record notice is only for an ops task that arrives with no contract.
-    task && contract?.taskCatalog === "ops"
-      ? renderTaskRecordContext({ taskId: task.id, recordPath, contract })
-      : task?.catalog === "ops"
+    // W1-T15251: a task marked `catalog: "ops"` gets the held notice, never a path or body, contract
+    // or not; an untagged task with an ops contract gets it inline (W1-T14812).
+    task?.catalog === "ops"
       ? "YOUR TASK'S RECORD IS HELD IN THE PRIVATE OPS CATALOG, NOT IN THIS WORKTREE — " +
         "there is no file for it here, so a search of plan/ will not find it; say so in COULDN'T-VERIFY."
+      : task && contract?.taskCatalog === "ops"
+      ? renderTaskRecordContext({ taskId: task.id, recordPath, contract })
       : task && recordPath
       ? `YOUR TASK'S OWN RECORD IS AT ${recordPath} — the design, rationale and acceptance ` +
         "criteria for the task above live there, one `Read` away; this recon need not guess them."
