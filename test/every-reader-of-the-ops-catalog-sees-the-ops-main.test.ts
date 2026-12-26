@@ -257,7 +257,8 @@ test("W1-T14617 criterion 4: invariant:public-catalog-reads-are-unchanged with n
 const READ_CALL = /\b(readFileSync|readdirSync|existsSync|readTaskShard|decisionsUnder|feedbackEntryPath)\(/;
 const OPS_CHECKOUT = /\b(named|destination|target)\.checkoutDir\b/;
 const HELPER = "src/lib/ops-checkout-at-main.ts";
-/** Each line the scan finds that is not a catalog read, with its reason. Every row must match a line. */
+const PUBLIC_ONLY = "the public target only; an ops target is read at main (W1-T14617)";
+/** Each line the scan finds that is not a read of the ops catalog, with its reason. Every row must match a line. */
 const ALLOWLIST: ReadonlyArray<{ file: string; text: string; reason: string }> = [
   { file: "src/cli/commands/daemon.ts", text: `existsSync(join(named.checkoutDir, ".git"))`, reason: "the boot clone checks that the checkout exists before it clones" },
   { file: "src/lib/ci-friction-gardener.ts", text: `existsSync(join(named.checkoutDir, ".git"))`, reason: "the ci-friction destination read checks that the checkout is a git checkout before git reads it (W1-T13430)" },
@@ -266,19 +267,56 @@ const ALLOWLIST: ReadonlyArray<{ file: string; text: string; reason: string }> =
   { file: "src/lib/feedback.ts", text: `existsSync(join(destination.checkoutDir, ".git"))`, reason: "the capture write site checks that its checkout is a git checkout before it writes" },
   { file: "src/lib/sweep.ts", text: "isPublic ? readTaskShard(target.checkoutDir, taskId)", reason: "the public target only; an ops target is read at main" },
   { file: "src/run-task.ts", text: "existsSync(destination.checkoutDir)", reason: "the architect filing checks that the checkout exists before it writes there" },
+  { file: "src/lib/sweep.ts", text: `shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))`, reason: PUBLIC_ONLY },
+  { file: "src/lib/sweep.ts", text: 'if (existsSync(monolith) && readFileSync(monolith, "utf8").includes(`id: ${taskId}\\n`)) {', reason: PUBLIC_ONLY },
+  { file: "src/lib/sweep.ts", text: `original = readFileSync(join(repairRepoDir, shardRelPath), "utf8");`, reason: PUBLIC_ONLY },
 ];
+
+/** A declaration or parameter pattern in braces; either may wrap across lines. */
+const DESTRUCTURINGS = [
+  /\b(?:const|let|var)\s*\{([^;]*?)\}\s*(?::(?:[^=;{}]|\{[^{}]*\})*)?(?:=(?![=>])|of\b)/g,
+  /[(,]\s*\{([^{};]*)\}\s*(?::|\)\s*=>)/g,
+];
+
+/** The names that hold a checkoutDir under another spelling: each `checkoutDir: X` a destructuring binds, then each
+ *  `const Y = join(X, …)`, one step only. */
+function checkoutDirAliases(code: string): string[] {
+  const bound = DESTRUCTURINGS.flatMap(pattern => [...code.matchAll(pattern)])
+    .flatMap(found => [...found[1]!.matchAll(/\bcheckoutDir\s*:\s*([A-Za-z_$][\w$]*)/g)].map(m => m[1]!));
+  if (bound.length === 0) return [];
+  const names = bound.map(escapeRegExp).join("|");
+  const joinOfAlias = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*join\\(\\s*(?:${names})\\s*[,)]`, "g");
+  return [...new Set([...bound, ...[...code.matchAll(joinOfAlias)].map(m => m[1]!)])];
+}
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 function opsWorkingTreeReads(sources: ReadonlyArray<{ path: string; text: string }>): Array<{ file: string; line: string }> {
   const found: Array<{ file: string; line: string }> = [];
   for (const { path, text } of sources) {
     if (path === HELPER) continue;
-    for (const line of text.split("\n")) {
-      const code = line.trim();
-      if (code.startsWith("//") || code.startsWith("*") || code.startsWith("/*")) continue;
-      if (READ_CALL.test(code) && OPS_CHECKOUT.test(code)) found.push({ file: path, line: code });
+    const lines = codeLines(text);
+    const aliases = checkoutDirAliases(lines.join("\n"))
+      .map(name => new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`));
+    for (const code of lines) {
+      if (READ_CALL.test(code) && (OPS_CHECKOUT.test(code) || aliases.some(alias => alias.test(code)))) {
+        found.push({ file: path, line: code });
+      }
     }
   }
   return found;
+}
+
+/** The trimmed lines that are not comments. */
+function codeLines(text: string): string[] {
+  return text.split("\n").map(line => line.trim())
+    .filter(code => !code.startsWith("//") && !code.startsWith("*") && !code.startsWith("/*"));
+}
+
+function trackedSources(): Array<{ path: string; text: string }> {
+  return execFileSync("git", ["-C", REPO_ROOT, "ls-" + "files", "-z", "src"], { encoding: "utf8" })
+    .split("\0").filter(p => p.endsWith(".ts"))
+    .map(path => ({ path, text: readFileSync(join(REPO_ROOT, path), "utf8") }));
 }
 
 function unallowed(found: ReadonlyArray<{ file: string; line: string }>): Array<{ file: string; line: string }> {
@@ -286,10 +324,7 @@ function unallowed(found: ReadonlyArray<{ file: string; line: string }>): Array<
 }
 
 test("W1-T14617 criterion 5: a guard fails on any new read of the ops checkout's working tree for catalog content", () => {
-  const sources = execFileSync("git", ["-C", REPO_ROOT, "ls-" + "files", "-z", "src"], { encoding: "utf8" })
-    .split("\0").filter(p => p.endsWith(".ts"))
-    .map(path => ({ path, text: readFileSync(join(REPO_ROOT, path), "utf8") }));
-  const found = opsWorkingTreeReads(sources);
+  const found = opsWorkingTreeReads(trackedSources());
   assert.deepEqual(unallowed(found), [], "a read of the ops checkout's working tree outside the read-at-main module");
   for (const row of ALLOWLIST) {
     assert.ok(found.some(f => f.file === row.file && f.line.includes(row.text)), `allowlist row still matches a line: ${row.file}: ${row.text}`);
@@ -297,6 +332,56 @@ test("W1-T14617 criterion 5: a guard fails on any new read of the ops checkout's
   // The guard goes red on a fixture source line that adds such a read.
   const fixture = [{ path: "src/lib/zz-fixture.ts", text: `const t = readFileSync(join(named.checkoutDir, "plan", "tasks.yaml"), "utf8");\n` }];
   assert.equal(unallowed(opsWorkingTreeReads(fixture)).length, 1);
+});
+
+const flagged = (text: string) => unallowed(opsWorkingTreeReads([{ path: "src/lib/zz-fixture.ts", text }])).map(f => f.line);
+
+test("W1-T16412: the ops-checkout guard flags a read through a destructured checkoutDir alias", () => {
+  const read = `const t = readFileSync(join(opsDir, "plan", "tasks.yaml"), "utf8");`;
+  assert.deepEqual(flagged(`const { checkoutDir: opsDir, owner } = resolved.target;\n${read}\n`), [read]);
+  // A pattern that wraps, one with a type annotation, and a parameter pattern bind an alias too.
+  assert.deepEqual(flagged(`const {\n  owner,\n  checkoutDir: opsDir,\n} = resolved.target;\n${read}\n`), [read]);
+  assert.deepEqual(flagged(`const { checkoutDir: opsDir }: { checkoutDir: string } = target;\n${read}\n`), [read]);
+  assert.deepEqual(flagged(`function load({ checkoutDir: opsDir }: Target) {\n${read}\n}\n`), [read]);
+  // An object literal hands a value to a property; it binds no alias.
+  assert.deepEqual(checkoutDirAliases(`const target = { checkoutDir: repoRoot };\nrun({ checkoutDir: repoRoot });`), []);
+});
+
+test("W1-T16412: the ops-checkout guard flags a read of a path joined from a checkoutDir alias", () => {
+  const bind = `const { checkoutDir: opsDir } = resolved.target;\nconst monolith = join(opsDir, "plan", "tasks.yaml");\n`;
+  const read = `const t = readFileSync(monolith, "utf8");`;
+  assert.deepEqual(flagged(`${bind}${read}\n`), [read]);
+});
+
+test("W1-T16412: the ops-checkout guard does not flag a git call or path join that takes a checkoutDir alias", () => {
+  const text = [
+    `const { checkoutDir: opsDir } = resolved.target;`,
+    `const monolith = join(opsDir, "plan", "tasks.yaml");`,
+    `execFileSync("git", ["-C", opsDir, "fetch", "origin"]);`,
+    `worktreeAdd(opsDir, worktreePath, branch, "origin/main");`,
+    `const shard = await readTaskShardAtMain(opsDir, taskId, runGit);`,
+  ].join("\n");
+  assert.deepEqual(checkoutDirAliases(text), ["opsDir", "monolith"], "the lines below the bindings do take aliases");
+  assert.deepEqual(flagged(text), []);
+});
+
+test("W1-T16412: the widened ops-checkout guard finds no unallowed read on the real src tree", () => {
+  const found = opsWorkingTreeReads(trackedSources());
+  assert.ok(found.some(f => f.file === "src/lib/sweep.ts" && f.line.includes("readFileSync(monolith")), "the aliased reads are seen");
+  assert.deepEqual(unallowed(found), []);
+});
+
+test("W1-T16412: the widened ops-checkout guard still allows every existing allowlisted read", () => {
+  const sources = trackedSources();
+  const found = opsWorkingTreeReads(sources);
+  // The reads that name the checkout directly: the set the guard saw before it followed aliases.
+  const direct = sources.filter(s => s.path !== HELPER).flatMap(s => codeLines(s.text)
+    .filter(code => READ_CALL.test(code) && OPS_CHECKOUT.test(code)).map(line => ({ file: s.path, line })));
+  assert.ok(direct.length > 0);
+  assert.deepEqual(unallowed(direct), []);
+  for (const row of ALLOWLIST) {
+    assert.ok(found.some(f => f.file === row.file && f.line.includes(row.text)), `allowlist row still matches a line: ${row.file}: ${row.text}`);
+  }
 });
 
 test("W1-T14617: both arms of the read-at-main helper apply the one rule, from loose objects and from packs", async t => {
