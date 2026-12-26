@@ -22,6 +22,8 @@
 # types and classes reconcile at 40 runs / $58.391. G-17 still prices triage at $0.05 where calibration prints $0.000.
 # R144: the union's 31 ships price $47.007 over 652 turns against the window's $44.678 and 730 turns (R143 fit, R142 overran);
 # the 11 pre-marker ships carry $25.247. G-17 prints 3 triage rows ($0.14) against 2 calibration triage runs at $0.000.
+# R147: closure prints 23 src merges of 19 attempts, a merge rate of 1.211; G-17 prices retro at $1.86 (1 row) and triage
+# at $0.14 (3 rows) where calibration prints 2 retro and 4 triage runs at $0.000. Types and classes reconcile at 27 runs.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

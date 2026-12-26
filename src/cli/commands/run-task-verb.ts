@@ -514,6 +514,8 @@ export interface RunTaskCommandHost {
     
     commitGeneratorOutput?: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean } | Promise<{ sha: string; changed: boolean }>;
     
+    carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string>;
+    
     packageScripts?: Readonly<Record<string, string>>;
     
     branchClaim?: FixRoundBranchClaim;
@@ -7874,7 +7876,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...terminalVerdictFields(impl) });
         return { taskId, runId, prUrl, merged: false, costUsd, verdict: "blocked" };
       }
-      let generatorCarried: Map<string, string> | undefined;
       const rung = await runFixRung({
         guardRoundHead: true,
         // A run on the real worker spawn is a production run: it always asks the LLM judge.
@@ -7970,19 +7971,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           // real `git` read against this rung's own checkout, never a remote call.
           readRoundCommits: readFixRoundCommitsViaGit,
           // W1-T2551: the generator-fix short-circuit's local wirings (`npm run`, `git add -A && git commit`, package.json scripts),
-          // each best-effort and fail-closed. W1-T15824: dirty paths left before an attempt's first generator are snapshotted here and
-          // never staged. A failed script ends the attempt, so a retry re-snapshots.
-          runGeneratorScript: async (script, cwd) => {
-            generatorCarried ??= carriedSourceEditDigests(cwd);
-            const result = runNpmScriptViaSpawn(script, cwd);
-            if (result.status !== 0) generatorCarried = undefined;
-            return result;
-          },
-          commitGeneratorOutput: (o) => {
-            const carried = generatorCarried;
-            generatorCarried = undefined;
-            return commitGeneratorOutputViaGit(carried ? { ...o, carried } : o);
-          },
+          // each best-effort and fail-closed. W1-T15825: the generator round snapshots dirty paths (W1-T15824) before its first script and
+          // hands the map to the commit, which never stages them and refuses one the generator rewrote.
+          runGeneratorScript: async (script, cwd) => runNpmScriptViaSpawn(script, cwd),
+          carriedSourceEditDigests: (cwd) => carriedSourceEditDigests(cwd),
+          commitGeneratorOutput: (o) => commitGeneratorOutputViaGit(o),
           packageScripts: readPackageScriptsFor(worktreePath),
         },
       }).finally(() => branchClaim.release());

@@ -142,7 +142,7 @@ import {
   type JudgeLabelStore,
   type JudgeVerdictFold,
 } from "./judge-calibration.js";
-import { isCashSpendProducer, spendAmountUsd, spendRoleOf } from "./spend-rows.js";
+import { isCashSpendProducer, notionalSpendUsd, spendAmountUsd, spendRoleOf } from "./spend-rows.js";
 import {
   ROUTING_POOL_VERSION,
   buildRoutingPoolProjection,
@@ -194,6 +194,8 @@ export interface RoutingTelemetryBucket {
   totalDurationMs: number;
   totalCostUsd: number;
   unpricedCostRows?: number;
+  notionalCostUsd?: number;
+  unpricedNotionalRows?: number;
   fallbackReasons: Array<{ reason: string; count: number }>;
 }
 
@@ -204,6 +206,8 @@ export interface RoutingTelemetryDay {
   totalTokens: number;
   totalCostUsd: number;
   unpricedCostRows?: number;
+  notionalCostUsd?: number;
+  unpricedNotionalRows?: number;
 }
 
 /**
@@ -869,6 +873,7 @@ type RoutingTerminalReceipt = {
   tokensMeasured: boolean;
   durationMs?: number;
   costUsd?: number;
+  notionalCostUsd?: number;
   billingMode?: "api" | "subscription";
   servedModel?: string;
   capabilityFallback: boolean;
@@ -1282,6 +1287,8 @@ function routingBucketFor(
     totalDurationMs: 0,
     totalCostUsd: 0,
     unpricedCostRows: 0,
+    notionalCostUsd: 0,
+    unpricedNotionalRows: 0,
     fallbackReasons: new Map(),
   };
   acc.bucketsByKey.set(key, created);
@@ -1415,6 +1422,8 @@ function routingTerminalReceipt(line: Record<string, unknown>): RoutingTerminalR
   const tokensMeasured = inputTokens !== undefined && inputTokens >= 0 && outputTokens !== undefined && outputTokens >= 0;
   const durationMs = num(line.worker_duration_ms);
   const costUsd = num(line.total_cost_usd);
+  // Without provider attribution, a billed zero could be an unpriced subscription call.
+  const notionalCostUsd = str(line.provider) === undefined ? undefined : notionalSpendUsd(line);
   const billingMode = line.billing_mode === "api" || line.billing_mode === "subscription" ? line.billing_mode : undefined;
   return {
     ...(typeof line.success === "boolean" ? { success: line.success } : {}),
@@ -1422,6 +1431,7 @@ function routingTerminalReceipt(line: Record<string, unknown>): RoutingTerminalR
     tokensMeasured,
     ...(durationMs !== undefined && durationMs >= 0 ? { durationMs } : {}),
     ...(costUsd !== undefined && costUsd >= 0 ? { costUsd } : {}),
+    ...(notionalCostUsd !== undefined && notionalCostUsd >= 0 ? { notionalCostUsd } : {}),
     ...(billingMode ? { billingMode } : {}),
     ...(str(line.served_model) ? { servedModel: str(line.served_model) } : {}),
     capabilityFallback: Boolean(line.codex_capability_fallback && typeof line.codex_capability_fallback === "object"),
@@ -1438,6 +1448,22 @@ function terminalFallbackReasons(assignment: RoutingAssignment, terminal: Routin
   return reasons;
 }
 
+function addRoutingNotional(
+  aggregate: Pick<RoutingTelemetryDay, "notionalCostUsd" | "unpricedNotionalRows">,
+  terminal: RoutingTerminalReceipt,
+): void {
+  if (terminal.notionalCostUsd === undefined) aggregate.unpricedNotionalRows = (aggregate.unpricedNotionalRows ?? 0) + 1;
+  else aggregate.notionalCostUsd = (aggregate.notionalCostUsd ?? 0) + terminal.notionalCostUsd;
+}
+
+function restoreRoutingNotional(
+  aggregate: Pick<RoutingTelemetryDay, "terminalResults" | "notionalCostUsd" | "unpricedNotionalRows">,
+): void {
+  // Older checkpoints predate price attribution. The billed sum cannot fill this gap.
+  aggregate.notionalCostUsd ??= 0;
+  aggregate.unpricedNotionalRows ??= aggregate.terminalResults;
+}
+
 function applyRoutingTerminal(
   acc: RoutingTelemetryAccumulator,
   assignment: RoutingAssignment,
@@ -1451,15 +1477,20 @@ function applyRoutingTerminal(
   bucket.totalDurationMs += terminal.durationMs ?? 0;
   if (terminal.costUsd === undefined) bucket.unpricedCostRows = (bucket.unpricedCostRows ?? 0) + 1;
   else bucket.totalCostUsd += terminal.costUsd;
+  addRoutingNotional(bucket, terminal);
   for (const reason of terminalFallbackReasons(assignment, terminal)) {
     bucket.fallbackReasons.set(reason, (bucket.fallbackReasons.get(reason) ?? 0) + 1);
   }
   if (terminal.day) {
-    const current = acc.daysByDay.get(terminal.day) ?? { day: terminal.day, terminalResults: 0, totalTokens: 0, totalCostUsd: 0, unpricedCostRows: 0 };
+    const current: RoutingTelemetryDay = acc.daysByDay.get(terminal.day) ?? {
+      day: terminal.day, terminalResults: 0, totalTokens: 0, totalCostUsd: 0, unpricedCostRows: 0,
+      notionalCostUsd: 0, unpricedNotionalRows: 0,
+    };
     current.terminalResults += 1;
     current.totalTokens += terminal.tokens;
     if (terminal.costUsd === undefined) current.unpricedCostRows = (current.unpricedCostRows ?? 0) + 1;
     else current.totalCostUsd += terminal.costUsd;
+    addRoutingNotional(current, terminal);
     acc.daysByDay.set(terminal.day, current);
   }
 }
@@ -2169,12 +2200,18 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   acc.routingTelemetry.terminalsByAssignmentId = new Map(state.routingTelemetry.terminalsByAssignmentId.map(([key, value]) => [key, { ...value }]));
   acc.routingTelemetry.pendingTerminalsByAssignmentId = new Map(state.routingTelemetry.pendingTerminalsByAssignmentId.map(([key, value]) => [key, { ...value }]));
   for (const bucket of state.routingTelemetry.buckets) {
+    const restored = { ...bucket, fallbackReasons: new Map(bucket.fallbackReasons) };
+    restoreRoutingNotional(restored);
     acc.routingTelemetry.bucketsByKey.set(
       [bucket.provider, bucket.assignedModel, bucket.taskType, bucket.routingRule].join("\0"),
-      { ...bucket, fallbackReasons: new Map(bucket.fallbackReasons) },
+      restored,
     );
   }
-  acc.routingTelemetry.daysByDay = new Map(state.routingTelemetry.days.map((day) => [day.day, { ...day }]));
+  for (const day of state.routingTelemetry.days) {
+    const restored = { ...day };
+    restoreRoutingNotional(restored);
+    acc.routingTelemetry.daysByDay.set(day.day, restored);
+  }
   for (const row of state.routingTelemetry.stepUps ?? []) {
     acc.routingTelemetry.stepUpsByKey.set(`${row.step}\0${row.model}`, { ...row });
   }
@@ -2250,6 +2287,8 @@ export function readAnalyticsCheckpoint(stateDir: string): AnalyticsCheckpoint |
   const carried = parsed as AnalyticsCheckpoint & { snapshotHidden?: HiddenSnapshotFields };
   restoreHiddenFields(carried.snapshot, carried.snapshotHidden?.top);
   restoreHiddenFields(carried.snapshot.routingTelemetry, carried.snapshotHidden?.routingTelemetry);
+  for (const bucket of carried.snapshot.routingTelemetry?.buckets ?? []) restoreRoutingNotional(bucket);
+  for (const day of carried.snapshot.routingTelemetry?.daily ?? []) restoreRoutingNotional(day);
   delete carried.snapshotHidden;
   return carried;
 }
