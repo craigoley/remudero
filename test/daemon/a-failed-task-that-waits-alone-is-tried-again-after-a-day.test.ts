@@ -3,10 +3,13 @@
 // row) has passed. These cases drive the real `deriveStatus` over ledger rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { setImmediate as drainMicrotasks } from "node:timers/promises";
 import { EXTERNAL_DATA_VERDICT } from "#src/lib/block-reason.js";
+import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { preDispatchContractRevision } from "#src/lib/dispatch-repair.js";
-import type { Task } from "#src/lib/plan.js";
+import { loadPlanFromYaml, type Task } from "#src/lib/plan.js";
 import { deriveStatus, INDEPENDENT_BLOCK_QUIET_WAIT_MS, type GitHub, type StatusProjection } from "#src/lib/status.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 type Row = Record<string, unknown>;
 
@@ -27,10 +30,10 @@ const NO_GITHUB: GitHub = {
 };
 
 /** One run of the task that ends in `verdict`, with the block row the daemon writes for it; its block lands at `ms + 2000`. */
-function failedRun(ms: number, run: string, verdict = "failed"): Row[] {
+function failedRun(ms: number, run: string, verdict = "failed", revision = REVISION): Row[] {
   return [
     { ts: at(ms), task_id: TASK_ID, run_id: run, step: "run.start" },
-    { ts: at(ms + 1000), task_id: TASK_ID, run_id: run, step: "verdict", verdict, stage: "implement", pre_dispatch_contract_revision: REVISION },
+    { ts: at(ms + 1000), task_id: TASK_ID, run_id: run, step: "verdict", verdict, stage: "implement", pre_dispatch_contract_revision: revision },
     { ts: at(ms + 2000), task_id: "DAEMON", task: TASK_ID, run_id: run, step: "dispatch.blocked_independent", verdict },
   ];
 }
@@ -68,6 +71,37 @@ test("quiet-hold criterion 1: a failed task with no later merge is offered again
     });
   }
   assert.equal(INDEPENDENT_BLOCK_QUIET_WAIT_MS, DAY);
+});
+
+test("quiet-hold criterion 1: a daemon that stays up starts the task again after the day, once per block", async () => {
+  const ledger: Row[] = [];
+  const starts: number[] = [];
+  let hours = 0;
+  const plan = loadPlanFromYaml(JSON.stringify([{
+    id: TASK_ID, title: "a fixture task", repo: "remudero", type: "implement", verify: "auto", origin: "architect", status: "queued",
+    files: ["docs/note.md"], acceptance: [{ claim: "Says it", proof: "grep: new in docs/note.md" }],
+  }]), "quiet-hold fixture");
+  const read = () => project(ledger, hours * HOUR, plan.tasks[0]!);
+  await runDaemon(plan, {
+    ...hostIndependentDaemonDeps(),
+    refreshMerged: () => () => false,
+    now: () => new Date(T0 + hours * HOUR),
+    isIndependentFailureBlocked: () => read().independentFailureBlocked === true,
+    independentBlockReleases: () => {
+      const release = read().independentBlockRelease;
+      return new Map(release ? [[TASK_ID, release]] : []);
+    },
+    log: (step: string, extra?: Row) => void ledger.push({ ts: at(hours * HOUR), step, ...extra }),
+    runOne: async () => {
+      starts.push(hours);
+      const runId = `${TASK_ID}-${1798143156403 + starts.length}`;
+      ledger.push(...failedRun(hours * HOUR - 2000, runId, "failed", preDispatchContractRevision(plan.tasks[0]!)).slice(0, 2));
+      return { taskId: TASK_ID, runId, merged: false, verdict: "failed", costUsd: 0 };
+    },
+    checkStop: () => (hours >= 80 ? "test done" : undefined),
+    sleep: async () => { hours += 1; await drainMicrotasks(); },
+  } as unknown as DaemonDeps, { laneCount: 1, max: 200 });
+  assert.deepEqual(starts, [0, 24, 72], "after one day, then after two");
 });
 
 test("quiet-hold criterion 2: a quiet hold names the time it ends", () => {
