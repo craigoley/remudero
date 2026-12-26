@@ -5,7 +5,7 @@
  * and compares it with a count made in place.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
@@ -76,13 +76,46 @@ async function judgeIn(workerUrl: URL | undefined, landed: Files): Promise<{ jud
 }
 const held = (j: MergedRatchetJudgement) => j.rows.map((r) => [r.gate, r.field, r.merged]);
 
-test("W1-T19059 criterion 1: a judgement reads only the files whose text no judgement just before it read", { timeout: 240_000 }, async () => {
-  const added = { "test/new.test.ts": use("../src/a.js") };
-  // Each test file is read twice, once for its imports and once for its copied fixtures.
-  assert.equal((await judge(added)).found, 6, "the first judgement reads two modules and two suites");
+/** The bundle with each of the two searches writing down the very text it is about to search, so a test sees the work itself. */
+function recordingBundle(): { url: URL; searched: () => { imports: string[]; copies: string[] } } {
+  const log = join(dir, "searched.ndjson"), file = join(dir, "recording.mjs");
+  const note = (kind: string, text: string) => `process.getBuiltinModule("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify([${JSON.stringify(kind)}, ${text}]) + "\\n");`;
+  let code = readFileSync(bundle, "utf8");
+  for (const [start, kind, text] of [["graphFileParses += 1;", "imports", "files.get(file)"], ["function fixtureCopyFacts(text) {", "copies", "text"]] as const) {
+    assert.equal(code.split(start).length, 2, `control: one place in the bundle starts the search for ${kind}`);
+    code = code.replace(start, () => `${start} ${note(kind, text)}`);
+  }
+  writeFileSync(file, code);
+  return {
+    url: pathToFileURL(file),
+    searched: () => {
+      const rows = (existsSync(log) ? readFileSync(log, "utf8") : "").split("\n").filter(Boolean).map((line) => JSON.parse(line) as [string, string]);
+      rmSync(log, { force: true });
+      const of = (kind: string) => rows.filter((row) => row[0] === kind).map((row) => row[1]).sort();
+      return { imports: of("imports"), copies: of("copies") };
+    },
+  };
+}
+
+test("W1-T19059 criterion 1: a judgement searches only the texts that the judgement before it had not read", { timeout: 240_000 }, async () => {
+  const { url, searched } = recordingBundle();
+  const run = async (landed: Files) => {
+    const { judgement, found } = await judgeIn(url, landed);
+    assert.deepEqual(judgement, judgeMergedRatchets(merge(landed)), "the judgement made in place");
+    const texts = searched();
+    assert.equal(found, texts.imports.length + texts.copies.length, "the count it reports is the searches it made");
+    return texts;
+  };
+  const all = (...texts: Array<string | undefined>) => texts.map((text) => text!).sort();
+  const old = MAIN["test/old.test.ts"], first = use("../src/a.js"), second = `${first}export {};\n`;
+
+  // Each module is searched for imports, and each suite for imports and for copied fixtures.
+  assert.deepEqual(await run({ "test/new.test.ts": first }), { imports: all(MAIN[`${RUN_TASK}.ts`], MAIN["src/a.ts"], old, first), copies: all(old, first) });
   assert.ok(mergedRatchetFactsKept().bytes > 0);
-  assert.equal((await judge(added)).found, 0, "the same merge again reads none");
-  assert.equal((await judge({ "test/new.test.ts": `${use("../src/a.js")}export {};\n` })).found, 2, "a changed suite is read again, alone");
+  assert.deepEqual(await run({ "test/new.test.ts": first }), { imports: [], copies: [] }, "the same merge again searches nothing");
+  assert.deepEqual(await run({ "test/renamed.test.ts": first }), { imports: [], copies: [] }, "a known text under another name is not searched again");
+  assert.deepEqual(await run({ "test/new.test.ts": second }), { imports: [second], copies: [second] }, "a changed suite is searched, alone");
+  assert.deepEqual(await run({ "test/new.test.ts": second, "src/b.ts": "export const b = 2;\n" }), { imports: ["export const b = 2;\n"], copies: [] }, "a new module is searched, alone");
 });
 
 test("W1-T19059 criterion 2: with every other file already known, a planted import, a planted copy and a moved text are still counted", { timeout: 240_000 }, async () => {
