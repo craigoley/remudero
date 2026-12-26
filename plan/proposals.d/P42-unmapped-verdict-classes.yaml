@@ -25,6 +25,8 @@
 # R145: the join excludes 14 `handed_off` runs and leaves `handed_off`x12, `failed`x3 and `incomplete`x8 unnamed. All 14
 # unexcluded ships are on runs begun before the 11:41:56Z marker, yet two pre-marker runs (W1-T16646 -45s, W1-T16306 -15s)
 # are excluded while W1-T16683, W1-T16634 and W1-T19112 (-44s/-45s) are not, so run start does not define the join either.
+# R146: verdicts read `handed_off`x32, `failed`x5, `no_pr`x2 and `incomplete`x1; the join excludes 19 merged runs (one `failed`)
+# and still leaves `handed_off`x14, `failed`x4 and `incomplete`x1 unnamed, beside a single mapped `verification` pair.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

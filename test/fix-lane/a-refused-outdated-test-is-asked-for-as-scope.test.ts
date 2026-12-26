@@ -140,7 +140,9 @@ test("W1-T19002 criterion 2: a test no refusal named is never asked for as scope
   assert.equal(ask(outdated, { refusedTests: [outdated] }), "created");
   assert.equal(ask(outdated, {}), "test-path");
   assert.equal(ask(outdated, { refusedTests: [other] }), "test-path");
-  assert.equal(ask(outdated, { refusedTests: [outdated], kind: "build", prNumber: 0 }), "test-path", "a build may not add one");
+  // W1-T19217: the operator let a build ask too, on 2026-12-26; it names each test it broke, and no other is added.
+  assert.equal(ask(outdated, { refusedTests: [outdated], kind: "build", prNumber: 0 }), "created");
+  assert.equal(ask(outdated, { kind: "build", prNumber: 0 }), "test-path", "a build adds no test it did not name as broken");
   assert.equal(ask("plan/tasks.yaml", { refusedTests: ["plan/tasks.yaml"] }), "plan-path");
   assert.equal(ask("scripts/comment-load-baseline.json", { refusedTests: ["scripts/comment-load-baseline.json"] }), "instrument-path");
 });

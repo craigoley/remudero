@@ -75,6 +75,7 @@ import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
+import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
 import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, TASK_RECORD_ABSENT_STEP } from "../../lib/ledger.js";
@@ -104,7 +105,8 @@ import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-rea
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
 import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
-import { recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
+import { captureSettledRiskInput, recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
+import { pullRequestHeadFiles } from "../../lib/pull-request-head-files.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_WITHHOLDING_SHARE, skillsInjectedEvent, skillWithheldUnderRetirement, stagedSkillRetirements, type ObservedSkillSelection } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
@@ -1067,6 +1069,8 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   implementScopeAmendment?: (request: ScopeAmendmentRequest) => ScopeAmendmentOutcome;
   implementScopeAmendmentPortsIo?: Parameters<RunTaskCommandHost["buildProofAmendmentWritePorts"]>[1];
   implementScopeAmendmentState?: (url: string) => Promise<"open" | "merged" | "closed">;
+  /** W1-T19217 test seam: the time the trial of a build's older-test ask is read at. */
+  buildTestScopeClock?: Pick<Clock, "now">;
   /** W1-T18795: test seam for the landing of an ops record's amendment; production lands through the ops plan landing. */
   implementOpsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">;
   spawnWallClockBoundMs?: number;
@@ -4046,22 +4050,26 @@ async function askScopeForLeftOutImports(input: {
   git: (args: string[], options?: Pick<HostWorktreeGitOptions, "maxBuffer">) => string;
   amend: (request: ScopeAmendmentRequest) => ScopeAmendmentOutcome | Promise<ScopeAmendmentOutcome>;
   log: (step: string, extra?: Record<string, unknown>) => void;
+  /** W1-T19217: the broken older tests to ask for in place of the left-out imports (build-test-scope.ts). */
+  olderTests?: readonly string[];
 }): Promise<{ companions: RequiredCompanion[]; amendment: ScopeAmendmentOutcome } | undefined> {
   if (!input.commit) return undefined;
   const { sha, undeclared } = input.commit;
-  const companions = requiredCompanions(sha, undeclared, input.git);
+  const companions = input.olderTests?.map((path) => ({ path, importers: [] })) ?? requiredCompanions(sha, undeclared, input.git);
   if (companions.length === 0) return undefined;
   const paths = companions.map((c) => c.path);
   const importers = Object.fromEntries(companions.map((c) => [c.path, c.importers]));
-  input.log("implement.scope_needed", { task_id: input.taskId, paths, importers, head_sha: sha });
+  input.log("implement.scope_needed", { task_id: input.taskId, paths, importers, head_sha: sha, ...(input.olderTests ? { older_tests: true } : {}) });
   let amendment: ScopeAmendmentOutcome;
   try {
     amendment = await input.amend({ taskId: input.taskId, kind: "build", importers: [...new Set(companions.flatMap((c) => c.importers))], prNumber: 0, prUrl: "", headSha: sha, headRef: input.branch,
-      paths, changedPaths: [...undeclared, ...companions.flatMap((c) => c.importers)] });
+      paths, changedPaths: [...undeclared, ...companions.flatMap((c) => c.importers), ...input.olderTests ?? []],
+      ...(input.olderTests ? { refusedTests: input.olderTests } : {}) });
   } catch (error) {
     amendment = { kind: "refused", reason: "scope-amendment-error", detail: String(error) };
   }
-  input.log("implement.scope_amendment", { ...amendment, outcome: amendment.kind, task_id: input.taskId, paths, head_sha: sha });
+  input.log("implement.scope_amendment", { ...amendment, outcome: amendment.kind, task_id: input.taskId, paths, head_sha: sha,
+    ...(input.olderTests ? { older_tests: true } : {}) });
   return { companions, amendment };
 }
 
@@ -4442,6 +4450,7 @@ export async function runTask(
     implementScopeAmendment?: RunTaskBodyOptions["implementScopeAmendment"];
     implementScopeAmendmentPortsIo?: RunTaskBodyOptions["implementScopeAmendmentPortsIo"];
     implementScopeAmendmentState?: RunTaskBodyOptions["implementScopeAmendmentState"];
+    buildTestScopeClock?: RunTaskBodyOptions["buildTestScopeClock"];
     implementOpsScopeAmendment?: RunTaskBodyOptions["implementOpsScopeAmendment"];
     instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
     selectedModeFileIO?: RegistryFileIO;
@@ -7096,6 +7105,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       await commitShellLessBuild();
     }
     const gateRan = gateDue && !harnessCommitRefusedNow();
+    // W1-T19217: the older tests this build broke, which it may edit and ask for while the trial runs.
+    let brokenTests: string[] = [];
+    const mayAskForTests = buildMayAskForTests({ files: task.files, author_class: task.author_class, harnessOwnsGit, askedBefore: scopeRecovery !== undefined },
+      (opts.buildTestScopeClock ?? systemClock).now());
     if (preopenGate !== undefined && gateRan) {
       const gated = await gateOrYield(preopenGate);
       if ("yielded" in gated) return gated.yielded;
@@ -7107,6 +7120,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         ...(gate.kind === "unmeasured" || gate.kind === "skipped" ? { reason: gate.reason } : {}), ...gateFields });
       updatePreopenGateAlert({ ...gateHistory, log });
       if (gate.kind === "fail") {
+        brokenTests = brokenOlderTests(gate.failedSteps);
         const preopenYield = await yieldAtWorkerBoundary("preopen_gate", "implementing");
         if (preopenYield) return preopenYield;
         noteRestartPhase("implementing");
@@ -7128,7 +7142,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             ...(ruleLookup === undefined ? {} : { ruleLookup }),
             ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
             ...cashTrialSpawn,
-            prompt: renderPreopenGatePrompt(gate.failedSteps, harnessOwnsGit, gate.failedDetail, leftOut.paths),
+            prompt: renderPreopenGatePrompt(gate.failedSteps, harnessOwnsGit, gate.failedDetail, leftOut.paths, mayAskForTests),
           }),
         );
         log("implement.preopen_continued", { session_id: impl.sessionId, cost_usd: impl.costUsd, num_turns: impl.numTurns, subtype: impl.subtype, ...workerLedgerFields(impl) });
@@ -7234,33 +7248,48 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const harnessCommitRefusalReason = harnessCommitRefusalState.reason;
     const harnessCommitRefused = harnessCommitRefusalReason !== undefined && commitCount === 0;
 
+    const amendBuildScope: Parameters<typeof askScopeForLeftOutImports>[0]["amend"] = opts.implementScopeAmendment ?? (async (request) => {
+      const ops = task.catalog === "ops";
+      const ports = buildProofAmendmentWritePorts({
+        taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [],
+        log: ops ? (step, fields) => log(step, { ...fields, catalog: "ops" }) : log,
+        gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
+      }, opts.implementScopeAmendmentPortsIo);
+      if (!ops) return requestScopeAmendment(request, ports);
+      // W1-T18795: the record of an ops task is not in the public plan. It is amended where a fix round amends it.
+      const undeclared = (request.importers ?? []).filter((path) => !pathIsUnderDeclaredSurface(path, task.files ?? []));
+      return requestOpsScopeAmendment({ ...request,
+        // A test the harness admitted by its proof title needs no entry in files.
+        importers: undeclared.filter((path) => !path.startsWith("test/")),
+        buildSource: { repo: task.repo, dir: worktreePath, sha: await buildScopeSourceCommit(worktreePath, request.headSha, request.paths) },
+      }, task.sourcePath, {
+        ...host.buildOpsScopeAmendmentIo(config, { owner, repo: task.repo }, log, opts.implementOpsScopeAmendment),
+        lookupIdentity: ports.lookupIdentity, recordIdentity: ports.recordIdentity,
+      });
+    });
+    const askScope = (commit: { sha: string; undeclared: readonly string[] }, olderTests?: readonly string[]) => askScopeForLeftOutImports({
+      taskId, branch, commit, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options), amend: amendBuildScope, olderTests,
+    });
     // W1-T10026: a commit whose own files import a path it left out never opens bare; it asks for that scope.
     // W1-T9741: each harness commit is asked, newest first, with what the newest left out; the first that needs scope asks.
     let scopeNeeded: Awaited<ReturnType<typeof askScopeForLeftOutImports>>;
     for (const { sha, undeclared } of [...harnessCommitRecords].reverse()) {
-      scopeNeeded = await askScopeForLeftOutImports({
-        taskId, branch, commit: { sha, undeclared }, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options),
-        amend: opts.implementScopeAmendment ?? (async (request) => {
-          const ops = task.catalog === "ops";
-          const ports = buildProofAmendmentWritePorts({
-            taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [],
-            log: ops ? (step, fields) => log(step, { ...fields, catalog: "ops" }) : log,
-            gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
-          }, opts.implementScopeAmendmentPortsIo);
-          if (!ops) return requestScopeAmendment(request, ports);
-          // W1-T18795: the record of an ops task is not in the public plan. It is amended where a fix round amends it.
-          const undeclared = (request.importers ?? []).filter((path) => !pathIsUnderDeclaredSurface(path, task.files ?? []));
-          return requestOpsScopeAmendment({ ...request,
-            // A test the harness admitted by its proof title needs no entry in files.
-            importers: undeclared.filter((path) => !path.startsWith("test/")),
-            buildSource: { repo: task.repo, dir: worktreePath, sha: await buildScopeSourceCommit(worktreePath, request.headSha, request.paths) },
-          }, task.sourcePath, {
-            ...host.buildOpsScopeAmendmentIo(config, { owner, repo: task.repo }, log, opts.implementOpsScopeAmendment),
-            lookupIdentity: ports.lookupIdentity, recordIdentity: ports.recordIdentity,
-          });
-        }),
-      });
+      scopeNeeded = await askScope({ sha, undeclared });
       if (scopeNeeded) break;
+    }
+    // W1-T19217: else it may ask for the older tests it broke and edited. Without a yes its pull request opens as before.
+    let olderTestsAsked = false;
+    if (!scopeNeeded && mayAskForTests && harnessCommitted) {
+      const ask = await buildTestsToAskFor({ worktreePath, headSha: harnessCommitted.sha, broken: brokenTests, replaced: task.replaces_pinned,
+        undeclared: (paths) => paths.filter((path) => !pathIsUnderDeclaredSurface(path, task.files ?? [])) });
+      if (ask?.refused !== undefined) {
+        log("implement.scope_amendment", { outcome: "not_asked", reason: ask.refused.slice(0, 500), task_id: taskId, paths: ask.paths,
+          head_sha: harnessCommitted.sha, older_tests: true });
+      } else if (ask) {
+        const asked = await askScope(harnessCommitted, ask.paths);
+        olderTestsAsked = asked !== undefined && asked.amendment.kind !== "refused";
+        if (olderTestsAsked) scopeNeeded = asked;
+      }
     }
     if (scopeNeeded) {
       harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
@@ -7283,7 +7312,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         cost_usd: costUsd,
         ...terminalVerdictFields(impl),
       });
-      say(`verdict: no_pr — committed files import left-out ${scopeNeeded.companions.map((c) => c.path).join(", ")}; ` +
+      say(`verdict: no_pr — ${olderTestsAsked ? "the change outdates the older tests" : "committed files import left-out"} ${scopeNeeded.companions.map((c) => c.path).join(", ")}; ` +
         `scope amendment ${amendment.kind}${amendment.kind === "refused" ? ` (${amendment.reason})` : ""}`);
       return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
     }
@@ -8085,6 +8114,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const riskJudgeSpend = riskJudgeSpendCollector();
     let primaryRiskServedModel: string | null = null;
     let judgedRiskInput = riskJudgeInput;
+    let ruledOnRiskPrompt: string | undefined;
     // W1-T7724: the view is read ONCE; the diff tier (a second judgment of an uncertain `low`) reuses its patches.
     let readChangeViewOnce: RiskJudgeChangeView | undefined;
     const judgeWithChangeView = async (input: RiskJudgeInput): Promise<RiskJudgeVerdict> => {
@@ -8095,6 +8125,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       };
       return realRiskJudge({
         mount: riskJudgeMount, cwd: worktreePath, settingsFile, spend: riskJudgeSpend, shadowLog: log,
+        onRuled: (prompt) => { ruledOnRiskPrompt = prompt; },
         spawn: async (options) => {
           const result = await spawn(options);
           // W1-T12187: the cash shadow rides this spawn too; its served model is not the primary's.
@@ -8110,6 +8141,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         read: () => readChangeViewOnce ?? changeView(prUrl),
         inputBudgetChars: riskJudgeDiffInputBudget(riskJudgeMount),
       },
+      // W1-T19178: an objection names a fault of this head, or is shown the code it lacks; the prompt it ruled on is kept.
+      headFiles: pullRequestHeadFiles(prUrl, review.headSha),
+      captureInput: () => (ruledOnRiskPrompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOnRiskPrompt)),
       escalate: async (verdict, action) => {
         // W1-T125/W1-T975: withdraw an arm sweep may have raced in after the review posted.
         // W1-T1215/W1-T1056: record the actual withdrawal outcome. #2506 was already merged when GitHub refused.

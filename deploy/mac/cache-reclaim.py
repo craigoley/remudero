@@ -32,6 +32,11 @@ import uuid
 
 AGE_SECONDS = 6 * 3600
 MAX_SECONDS = 45
+# W1-T19174: a Node cache scan stops here and the pass removes what it saw. The process checks and the removal need the rest.
+NODE_BATCH_SECONDS = 20
+# A scan that took longer than this is not repeated before the removal, which would leave the removal no time.
+NODE_VERIFY_SECONDS = 5
+NODE_OPEN_FILES_SECONDS = 15
 MAX_ENTRIES = 500_000
 MAX_READ_BYTES = 2 * 1024**3
 MAX_PROGRESS_BYTES = 16 * 1024**2
@@ -518,10 +523,10 @@ def cache_owner(home):
             lock.rmdir()
 
 
-def command(argv, cwd=None):
+def command(argv, cwd=None, timeout=5):
     try:
-        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
-                              timeout=5, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0",
+        return subprocess.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace",
+                              timeout=timeout, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0",
                               GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0"))
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Hold("probe-unavailable") from error
@@ -695,8 +700,34 @@ def lsof_stderr_unexplained(stderr, path):
     return False
 
 
-def inactive(workspace, known_file=None):
-    processes = command(["ps", "-axww", "-o", "pid=,command="])
+def no_open_file_inside(listing, root, known_file):
+    """Hold unless a listing of every open file shows this process's known file and nothing else inside `root`."""
+    if listing.returncode or lsof_stderr_unexplained(listing.stderr, root):
+        raise Hold("active-or-unknown-open-file")
+    pid, positive = None, False
+    for line in listing.stdout.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n"):
+            name = line[1:]
+            if pid == os.getpid() and name == str(known_file):
+                positive = True
+            elif name == str(root) or name.startswith(str(root) + "/"):
+                raise Hold("active-or-unknown-open-file")
+    if not positive:
+        raise Hold("open-positive-control-missing")
+
+
+def inactive(workspace, known_file=None, deadline=None):
+    def probe(argv, seconds=5):
+        if deadline is None:
+            return command(argv)
+        timeout = min(seconds, deadline - time.monotonic())
+        if timeout <= 0:
+            raise Hold("inspection-budget")
+        return command(argv, timeout=timeout)
+
+    processes = probe(["ps", "-axww", "-o", "pid=,command="])
     if processes.returncode:
         raise Hold("process-query-unavailable")
     commands = {}
@@ -708,7 +739,7 @@ def inactive(workspace, known_file=None):
         raise Hold("process-positive-control-missing")
     if any(str(workspace) in row for pid, row in commands.items() if pid != os.getpid()):
         raise Hold("active-command")
-    cwds = command(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"])
+    cwds = probe(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"])
     if cwds.returncode or lsof_stderr_unexplained(cwds.stderr, workspace):
         raise Hold("cwd-query-unavailable")
     pid, positive = None, False
@@ -722,7 +753,7 @@ def inactive(workspace, known_file=None):
                 # ps and lsof are different snapshots. Resolve this specific
                 # parent owner; a positively observed exited PID has no child
                 # consumer, while an unreadable live owner still holds data.
-                current = command(["ps", "-p", str(pid), "-ww", "-o", "command="])
+                current = probe(["ps", "-p", str(pid), "-ww", "-o", "command="])
                 if current.returncode == 1 and not current.stdout.strip() and not current.stderr.strip():
                     continue
                 if current.returncode or not current.stdout.strip():
@@ -734,10 +765,15 @@ def inactive(workspace, known_file=None):
         raise Hold("cwd-positive-control-missing")
     known_file = known_file or workspace / "package.json"
     with known_file.open("rb"):
-        known = command(["lsof", "-nP", "-p", str(os.getpid()), "-Fn"])
+        if deadline is not None:
+            # W1-T19174: `lsof +D` stats every file below the folder, so 200,000 files outlast its limit and hold them all.
+            # The list of all open files costs the same whatever the size of the folder.
+            no_open_file_inside(probe(["lsof", "-nP", "-Fn"], NODE_OPEN_FILES_SECONDS), workspace, known_file)
+            return
+        known = probe(["lsof", "-nP", "-p", str(os.getpid()), "-Fn"])
         if known.returncode or "n" + str(known_file) not in known.stdout.splitlines():
             raise Hold("open-positive-control-missing")
-    opened = command(["lsof", "-nP", "+D", str(workspace)])
+    opened = probe(["lsof", "-nP", "+D", str(workspace)])
     if opened.returncode != 1 or opened.stdout.strip() or lsof_stderr_unexplained(opened.stderr, workspace):
         raise Hold("active-or-unknown-open-file")
 
@@ -1295,14 +1331,30 @@ def remove_target(workspace, target, kind, metadata, budget, anchor=None):
         raise RemovedUnverified("post-removal-verification-unavailable") from error
 
 
-def node_compile_files(root, budget):
+def node_compile_files(root, budget, deadline):
+    """The recognized entries of a Node compile cache, the old files among them, and whether that is the whole cache.
+
+    A cache too large for one pass, or one a running test adds to meanwhile, yields the part inspected so far.
+    """
     if root.name != "node-compile-cache" or root.resolve() != root:
         raise Hold("node-cache-provenance-unavailable")
     for parent in [root, *root.parents]:
         if (parent / ".git").exists() or parent.name in {"node_modules", ".ssh", ".claude", "state"} or any((parent / name).exists() for name in KEEP):
             raise Hold("node-cache-protected-parent")
     entries, selected = {}, {}
-    for p, s in walk(root, budget):
+    until = min(deadline - 1, time.monotonic() + NODE_BATCH_SECONDS)
+    found = walk(root, budget)
+    while True:
+        try:
+            p, s = next(found)
+        except StopIteration:
+            return entries, selected, True
+        except NamespaceChanged:
+            return entries, selected, False
+        # One more step of the walk charges at most four entries; stop before the entry limit would hold the whole cache.
+        if time.monotonic() >= until or budget.entries + 4 > MAX_ENTRIES:
+            found.close()
+            return entries, selected, False
         rel = p.relative_to(root)
         if s.st_uid != os.getuid() or getattr(s, "st_flags", 0):
             raise Hold("node-cache-foreign-or-flagged")
@@ -1326,23 +1378,32 @@ def node_compile_files(root, budget):
         else:
             raise Hold("node-cache-unrecognized-or-special-entry")
         entries[p] = identity(s)
-    return entries, selected
 
 
 def reclaim_node_compile(root, budget, apply):
     row = {"path": str(root), "kind": "node-compile", "action": "keep"}
+    deadline = budget.started + MAX_SECONDS - 1
     try:
-        entries, selected = node_compile_files(root, budget)
+        began = time.monotonic()
+        entries, selected, whole = node_compile_files(root, budget, deadline)
+        verify = whole and time.monotonic() - began <= NODE_VERIFY_SECONDS
+        if not whole:
+            row["partial"] = True
         if not selected:
             raise Hold("node-cache-no-old-files")
-        inactive(root, next(iter(selected)))
+        inactive(root, next(iter(selected)), deadline)
         if apply:
-            current, eligible = node_compile_files(root, budget)
-            if current != entries or eligible != selected:
-                raise Hold("node-cache-namespace-or-metadata-changed")
-            inactive(root, next(iter(selected)))
+            if verify:
+                current, eligible, complete = node_compile_files(root, budget, deadline)
+                if complete and (current != entries or eligible != selected):
+                    raise Hold("node-cache-namespace-or-metadata-changed")
+                inactive(root, next(iter(selected)), deadline)
+            # Without that second scan, each file below is still bound to the identity it was inspected with.
             removed = 0
             for path, expected in selected.items():
+                if time.monotonic() >= deadline:
+                    row["partial"] = True
+                    break
                 # Bind each unlink to its original physical parent. Renaming
                 # first makes replacement races visible before deletion.
                 fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1378,7 +1439,10 @@ def reclaim_node_compile(root, budget, apply):
             row.update(action="would-remove", selectedFiles=len(selected))
     except (Hold, OSError) as error:
         if apply and locals().get("removed", 0):
-            row.update(action="removed-unverified", removedFiles=removed, reason=str(error))
+            if str(error) == "inspection-budget":
+                row.update(action="removed", partial=True, removedFiles=removed)
+            else:
+                row.update(action="removed-unverified", removedFiles=removed, reason=str(error))
         else:
             row["reason"] = str(error)
     return row

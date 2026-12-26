@@ -182,7 +182,10 @@ async function withDependencyCreditFixture(
     await run({
       root, env, base, configFile, cacheFile, overrideFile, ledgerFile: join(stateRoot, "state/ledger.ndjson"),
       child: depends => child(depends), offline,
-      store: value => saveCreditStore(cacheFile, value),
+      store: value => {
+        mkdirSync(dirname(cacheFile), { recursive: true });
+        saveCreditStore(cacheFile, value);
+      },
       config: value => value === undefined ? rmSync(configFile) : writeFileSync(configFile, value),
       overrides: value => { mkdirSync(dirname(overrideFile), { recursive: true }); writeFileSync(overrideFile, value); },
     });

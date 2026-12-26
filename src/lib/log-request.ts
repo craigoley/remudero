@@ -170,7 +170,7 @@ function selection(value: Row, name: string, fixedSteps?: readonly string[]): Lo
 }
 
 const KEYS_BY_FORM: Record<LogRequestForm, readonly string[]> = {
-  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [], run_child_cpu: [],
+  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [], run_child_cpu: ["where"],
 };
 /** The forms that always read the same steps, so a request names none. */
 const FIXED_STEPS: Partial<Record<LogRequestForm, readonly string[]>> = {
@@ -571,7 +571,7 @@ function frameName(value: unknown): string {
  * The public file a profiled frame ran in: a file of this repository, a package or a Node builtin; undefined for anything else.
  * The row's line number is left out, because it counts lines of the compiled file, not of the source.
  */
-function framePlace(frame: Row): string | undefined {
+export function framePlace(frame: Row): string | undefined {
   const full = typeof frame.url === "string" ? frame.url.split(/[?#]/, 1)[0]! : "";
   const url = full.startsWith(OWN_ROOT) ? full.slice(OWN_ROOT.length) : full;
   const file = typeof frame.module === "string" ? frame.module : url;
@@ -902,7 +902,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | loop_blockers | how long the event loops of the daemon and of serve were blocked, and which functions held them longest (its steps are fixed, so it takes no \`steps\`; ask for one loop with \`"where": {"step": "${DAEMON_LOOP_STALL_STEPS.profile}"}\`) | none |
 | main_thread_cpu | what the daemon's main thread spends its CPU on, and which functions make the garbage it collects (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | container_cpu | which work and which programs use the CPU of the daemon's container, from the daemon itself to its reviews, tests and git (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
-| run_child_cpu | what the processes that run builds, fixes and reviews spend their CPU on, by kind and by function; one in eight reports (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
+| run_child_cpu | what the processes that run builds, fixes, reviews, garden passes and measurements spend their CPU on, by kind and by function; one run in eight reports, and one garden pass or measurement in three (its steps are fixed, so it takes no \`steps\`; ask for one kind with \`"where": {"kind": "measurement"}\`) | none |
 
 Example:
 
