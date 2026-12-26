@@ -164,6 +164,23 @@ test("a runner of our own is free whatever its label, a larger GitHub runner is 
   assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.used, 30);
 });
 
+test("a job that comes back from our own machine is not growth, unless it also takes more minutes", async (t) => {
+  const own = (runs: FakeRun[]) => runs.map((run) => ({ ...run, jobs: run.jobs.map((j) => ({ ...j, label: "own-box", group: "Default" })) }));
+  const merges = mergedDaily(1, 10, 10);
+  const back = world(t, [...own(daily(1, 9, 20, 30)), ...daily(10, 10, 20, 30)], { merges });
+  await back.pass(nov(10, 1));
+  assert.deepEqual(back.fields(ACTIONS_MINUTES_REPORT_STEP)[0]!.jobs, [], "a job that costs nothing is no spend");
+  await back.pass(nov(11, 1));
+  assert.equal(back.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.last_24h, 600);
+  assert.deepEqual(back.incidents, []);
+
+  // The control: it comes back and takes three times the minutes.
+  const grew = world(t, [...own(daily(1, 9, 20, 30)), ...daily(10, 10, 60, 30)], { merges });
+  await grew.pass(nov(11, 1));
+  assert.equal(grew.incidents.length, 1);
+  assert.match(grew.incidents[0]!.raw, /1800 standard minutes in 24 hours; 600 is usual/);
+});
+
 test("a repository whose commits have no workflow files is counted, not unread", async (t) => {
   const h = world(t, [{ ...ci("acme/app", nov(10, 1), [{ name: "analyze", minutes: 4 }]), path: "dynamic/github-code-scanning/codeql", tree: null }]);
   await h.pass(nov(11, 1));
@@ -270,7 +287,7 @@ test("W1-T18358 criterion 3: a job that grew hands over one incident for its rep
   assert.match(incident!.origin, /^incident#[0-9a-f]{64}$/, "the only shape the feedback store accepts");
   assert.match(incident!.raw, /Repository: acme\/app\./);
   assert.match(incident!.raw, /build in \.github\/workflows\/ci\.yml \(pull_request\): 240 standard minutes in 24 hours; 60 is usual/);
-  assert.match(incident!.raw, /Runs 80 \(usual 20\), billed minutes 240 \(usual 60\)/);
+  assert.match(incident!.raw, /Runs 80 \(usual 20\), minutes on any runner 240 \(usual 60\)/);
   assert.match(incident!.raw, /scan in \.github\/workflows\/scan\.yml \(push\): 120 standard minutes in 24 hours; 0 is usual/);
   assert.match(incident!.raw, /The workflow file changed: abcdef012 scan every push\./);
 
