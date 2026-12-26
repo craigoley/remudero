@@ -302,7 +302,7 @@ export const SLO_CLIMBING_BLOCKERS: readonly PrBlocker[] = [
 
 /** W1-T12840 — the blockers that deliberately have no `stageBackstops` bound in sweep.ts, each with what reports it instead.
  *  A blocker outside both lists can hold a pull request for ever with nobody told. */
-export const BLOCKERS_WITHOUT_STUCK_BOUND: Partial<Record<PrBlocker, string>> = {
+export const BLOCKERS_REPORTED_ELSEWHERE: Partial<Record<PrBlocker, string>> = {
   "awaiting-ci": "the SLO ladder climbs it at its class's own measured deadline",
   "strikes-exhausted": "the strike ladder and the SLO ladder climb it",
   "plan-proof-unrunnable": "the SLO ladder climbs it, and with no repair lane its disposition asks the operator",
