@@ -142,6 +142,7 @@ export interface SweepCommandHost {
   runOneShotSweep(run: (pool: import("../../lib/sweep.js").HandedOffHeadJudgmentPool) =>
     Promise<import("../../lib/sweep.js").SweepSummary>): Promise<import("../../lib/sweep.js").SweepSummary>;
   readonly handedOffHeadRiskJudge: HostFn;
+  readonly standingRiskStopSettler: HostFn;
   readonly checkMergedRiskStops: HostFn;
   readonly codeScanningJudgeDeps: HostFn;
   readonly sweepEscalationReconcile: HostFn;
@@ -954,7 +955,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
     USAGE, buildEscalationTriageRuntime, commandViews: buildOpenPrViews, buildSweepEffects,
     createPlanFilingClassificationTelemetry, sweepPostFixReverification,
     updatedForWorkflowFromLedger, runOneShotSweep,
-    handedOffHeadRiskJudge, codeScanningJudgeDeps,
+    handedOffHeadRiskJudge, standingRiskStopSettler, codeScanningJudgeDeps,
     sweepEscalationReconcile, sweepEscalationTriage, runAutomaticBranchReapRung,
     renderEscalationReconcileSummary, buildRereadPrAtAct,
   } = host;
@@ -1065,6 +1066,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
         views: { planFilingFileCache, onPlanFilingClassification, ciGateSource, log },
       }),
       judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, plan, ledgerPath, runId, log),
+      settleStandingStop: standingRiskStopSettler(config, plan, ledgerPath, runId, log),
       planContextDigestFor: riskJudgePlanContextDigestFor(plan),
       handedOffHeadJudgments,
       ...codeScanningJudgeDeps(owner, repo, config, plan, runId, log),
@@ -1247,7 +1249,7 @@ export function buildSweepHook(
     buildEscalationTriageRuntime, refreshEscalationTriageEvidence,
     sweepPostFixReverification, tickReadReverificationDeps, gitCredentialFixSpawn,
     updatedForWorkflowFromLedger,
-    buildRereadPrAtAct, handedOffHeadRiskJudge, checkMergedRiskStops, codeScanningJudgeDeps,
+    buildRereadPrAtAct, handedOffHeadRiskJudge, standingRiskStopSettler, checkMergedRiskStops, codeScanningJudgeDeps,
     sweepEscalationReconcile, sweepEscalationTriage, sweepPrTerminalRung, runAutomaticBranchReapRung,
     runTmpSweepRung, runWorkerTailSweepRung, runInflightLockSweepRung, runWorkerStallDetectorRung,
     DEFAULT_WORKER_STALL_MS, runMountRecommenderRung,
@@ -1507,6 +1509,7 @@ export function buildSweepHook(
           baseChangedFilesByPr,
           reviewerCodeRecovery,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
+          settleStandingStop: standingRiskStopSettler(config, judgePlan, ledgerPath, runId, log),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, publicPlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),

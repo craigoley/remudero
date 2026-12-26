@@ -189,9 +189,10 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_OUTCOME_STEP,
+  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
   riskStopFindings,
 } from "./ledger-carry.js";
+import type { SecondOpinionPorts, StandingRiskStop } from "./risk-stop-second-opinion.js";
 import type { MergedRiskStop } from "./risk-stop-check.js";
 import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
@@ -8198,6 +8199,52 @@ export function riskHoldAtHead(lines: ReadonlyArray<Record<string, unknown>>,
   const issue = typeof latest.row.issue_url === "string" && latest.row.issue_url !== "" ? ` in ${latest.row.issue_url}` : "";
   return `held by the risk judge${escalatedAt === undefined ? "" : ` since ${escalatedAt}`}${issue}, ` +
     `not armed until an operator arms it or a re-judgment proceeds: ${said}`;
+}
+
+/** W1-T19179 — the stop a second company's model may settle, or undefined: none stands, its reasons are unreadable, or it is a
+ *  STOP verdict, which is a person's to answer. `escalated` rows older than the newest one belong to a settled stop. */
+function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): StandingRiskStop | undefined {
+  const latest = latestEscalation(lines, pr);
+  const decision = latest?.decidedSince === undefined && latest !== undefined ? escalatingDecision(lines, pr, latest.row) : undefined;
+  const findings = decision === undefined ? undefined : riskStopFindings(decision);
+  const key = prUrlKey(pr.prUrl);
+  if (decision === undefined || findings === undefined || key === undefined || decision.gate_consequence === "STOP") return undefined;
+  const since = String(latest!.row.ts);
+  const said = lines.findLast((line) => line.step === RISK_STOP_CHECKED_STEP && line.decided_by === "second_opinion" &&
+    line.pr_number === pr.prNumber && line.head_sha === pr.headSha && String(line.ts) >= since);
+  const owned = pr.taskId !== undefined && fixHeadAcceptable(pr.headRefName, pr.taskId, false);
+  return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
+    ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
+    ...(owned ? { taskId: pr.taskId } : {}), stoppedBy: typeof decision.model === "string" ? decision.model : "claude",
+    ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
+    dropAsked: owned && lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === pr.taskId) };
+}
+
+/** W1-T19179 — how long a stop may hold a pull request before the daily summary names it as a fault of the flow. */
+export const RISK_STOP_OVERDUE_MS = 2 * 60 * 60 * 1000;
+
+/** W1-T19179 — start the settlement of this head's standing stop beside the pass, and name a stop that has held too long. */
+function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, now: number,
+  appendLine: NonNullable<SweepDeps["appendLine"]>): string {
+  const since = Date.parse(String(latestEscalation(lines, pr)?.row.ts));
+  if (now - since >= RISK_STOP_OVERDUE_MS && rowsAtHead(lines, RISK_STOP_OVERDUE_STEP, pr).length === 0) {
+    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: RISK_STOP_OVERDUE_STEP, pr_number: pr.prNumber,
+      pr_url: pr.prUrl, head_sha: pr.headSha, held_ms: now - since });
+  }
+  const stop = deps.settleStandingStop === undefined ? undefined : standingRiskStop(lines, pr);
+  if (stop === undefined) return "";
+  const { strikeLadder: notes, withRebuildCloseFence: fence } = deps;
+  deps.settleStandingStop!(stop, {
+    readNotes: (taskId) => {
+      if (notes === undefined) throw new Error("the task notes are not wired");
+      return notes.readNotes(taskId);
+    },
+    appendNote: (entry) => notes?.appendNote(entry) ?? false,
+    close: async (why, before) => fence === undefined ? { closed: false, reason: "the close fence is not wired" }
+      : fence(pr, pr.headSha, before, async () => { await deps.close(pr, why); }),
+  });
+  return stop.opinion?.label === "confirmed" ? "; a second company's model confirms the fault, so the task is built again or dropped"
+    : "; a second company's model is asked whether the fault is real";
 }
 
 /** The share of a risk-judge reason the stall report repeats; the full text stays on its decision row. */
@@ -20779,6 +20826,8 @@ export interface SweepDeps {
   /** W1-T5403 — risk-judge a head whose run ended `handed_off`, once, before the `mergeable` arm.
    *  Production wires {@link riskJudgeHandedOffHead}; omitted, such a head is held, never armed. */
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal, asked?: JudgmentAsked) => Promise<HandedOffHeadJudgment>;
+  /** W1-T19179 — settle a stop that holds this head after its fix round, beside the pass. Omitted, the stop stands. */
+  settleStandingStop?: (stop: StandingRiskStop, hands: Pick<SecondOpinionPorts, "readNotes" | "appendNote" | "close">) => void;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
    *  the judge about. Omitted, only the PRs a run handed off are asked about. */
   outsideRunMode?: (pr: Pick<OpenPrView, "prUrl" | "authorLogin">) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
@@ -22248,7 +22297,7 @@ export interface HandedOffHeadJudgmentPlan {
 }
 
 /** W1-T19157 — why a head is judged, kept on its rows, and whether the ruling is only recorded: then no gate reads it. */
-export interface JudgmentAsked { handoff: string; record?: true }
+export interface JudgmentAsked { handoff: string; record?: true; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
 
 /** W1-T5403 — wrap the REAL {@link runRiskJudge} as the sweep's {@link SweepDeps.judgeHandedOffHead}.
  *  Every row it writes carries `pr_number`/`head_sha`, so the `risk_judge.decision` row is what
@@ -22282,6 +22331,7 @@ export function riskJudgeHandedOffHead(
         signal: cancel.signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
         log: (step, extra) => {
           const row: Record<string, unknown> = { ...extra, pr_number: pr.prNumber, head_sha: pr.headSha, ...(asked === undefined ? {} : { handoff: asked.handoff, pr_url: pr.prUrl }) };
+          if (step === "risk_judge.decision" && asked?.waitedMs !== undefined && row.availability !== "unavailable") row.judge_waited_ms = asked.waitedMs;
           if (asked?.record !== true) log(step, row);
           else if (step === "risk_judge.decision" && row.availability !== "unavailable") log(RISK_RECORDED_STEP, row);
         },
@@ -22351,6 +22401,8 @@ export interface HandedOffHeadJudgmentPool {
   readonly schedule: (ms: number, fire: () => void) => () => void;
   readonly flights: Map<string, HandedOffHeadJudgmentFlight>;
   readonly settled: Map<string, Exclude<HandedOffHeadJudgment, { action: "unavailable" }>>;
+  /** W1-T19179 — when a head's judge first could not be asked, in this process; kept until it answers or the head is gone. */
+  readonly unaskedSince: Map<string, number>;
   openHeads?: ReadonlySet<string>;
   /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
    *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
@@ -22371,6 +22423,7 @@ export function handedOffHeadJudgmentPool(
     ...over,
     flights: new Map(),
     settled: new Map(),
+    unaskedSince: new Map(),
   };
 }
 
@@ -22400,7 +22453,7 @@ const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool
 function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
   let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
-    pool = { ...sharedHandedOffHeadJudgments, settled: new Map() };
+    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), unaskedSince: new Map() };
     handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
@@ -22460,6 +22513,8 @@ function startHandedOffHeadJudgment(
     if (flight.settled !== undefined) return;
     flight.settled = judgment;
     pool.flights.delete(key);
+    if (judgment.action !== "unavailable") pool.unaskedSince.delete(key);
+    else if (!pool.unaskedSince.has(key)) pool.unaskedSince.set(key, systemClock.now());
     cancelBound();
     const open = pool.openHeads === undefined || pool.openHeads.has(key);
     if (judgment.action !== "unavailable" && open && record !== true) {
@@ -22482,7 +22537,8 @@ function startHandedOffHeadJudgment(
   };
   cancelBound = pool.schedule(pool.timeoutMs, flight.expire);
   try {
-    judge(pr, controller.signal, { handoff, ...(record === true ? { record } : {}) }).then(settle, threw);
+    const since = pool.unaskedSince.get(key);
+    judge(pr, controller.signal, { handoff, ...(record === true ? { record } : {}), ...(since === undefined ? {} : { waitedMs: systemClock.now() - since }) }).then(settle, threw);
   } catch (error) {
     threw(error); // a synchronous throw is ledgered unavailable exactly as a rejection is
   }
@@ -29012,6 +29068,7 @@ async function runSweepPinned(
     const openHeads = new Set(openPrs.map(mergeBaseKey));
     judgmentPool.openHeads = openHeads;
     for (const key of judgmentPool.settled.keys()) if (!openHeads.has(key)) judgmentPool.settled.delete(key);
+    for (const key of judgmentPool.unaskedSince.keys()) if (!openHeads.has(key)) judgmentPool.unaskedSince.delete(key);
     for (const key of mergeBases.keys()) if (!openHeads.has(key)) mergeBases.delete(key);
     if (mergeBases.size === 0) strikeLadderMergeBases.delete(deps.ledgerPath);
   }
@@ -33593,6 +33650,10 @@ async function runSweepPinned(
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
         riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined;
+        // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
+        const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
+          deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
+          (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr, now, appendLine) : "";
         if (refused && !armedByGitHub) {
           // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
           // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.
@@ -33601,7 +33662,7 @@ async function runSweepPinned(
             ? `risk judge escalated this head, no operator override recorded — see ${issueUrl}`
             : "risk judge escalated this head, no operator override recorded") +
             (handArmStands === undefined ? "" : `; no hand arm taken: ${handArmStands}`) +
-            (riskStopFixRefused === undefined ? "" : `; no fix round: ${riskStopFixRefused}`));
+            (riskStopFixRefused === undefined ? "" : `; no fix round: ${riskStopFixRefused}`) + settling);
         }
         if (riskStopFixDue) alreadyDone = false;
         const idleEligible = armedByGitHub && !refused && hold === undefined && stackParentWithdrawal === undefined;

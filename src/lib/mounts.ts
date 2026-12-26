@@ -288,6 +288,8 @@ export interface Mounts {
   /** OPTIONAL — same shape and reason as {@link Mounts.escalation_judge}, for the verify-human judge and (below) the machine-filing judge. */
   verify_human_judge?: JudgeMount;
   machine_filing_judge?: Mount;
+  /** OPTIONAL (W1-T19179) — the second opinion on a standing safety stop; its provider is chosen by the first judge's company. */
+  risk_second_opinion?: Mount;
   /** OPTIONAL (W1-T11075) — the ci judge's and the fix-progress judge's own rows. Each may name a `provider`
    *  and a cash `shadow` arm; absent = the risk judge's provider-less cell. */
   ci_judge?: JudgeMount;
@@ -919,7 +921,7 @@ export interface MountsOptions {
 /** Every key {@link validateMounts} reads at the top level. It types that function's `raw`, as {@link CAPABILITY_KEYS} does. */
 const TABLE_KEYS = [
   "tiers", "efforts", "capabilities", "architect", "judge", "escalation_judge", "decision_models", "verify_human_judge", "machine_filing_judge", "ci_judge",
-  "fix_progress_judge", "risk_judge", "feedback_summary", "step_up", "judge_shadows", "synthesis", "routes",
+  "fix_progress_judge", "risk_judge", "risk_second_opinion", "feedback_summary", "step_up", "judge_shadows", "synthesis", "routes",
 ] as const;
 
 /**
@@ -947,6 +949,8 @@ export function validateMounts(table: unknown, opts: MountsOptions = {}): Mounts
   const fixProgressJudge =
     raw.fix_progress_judge === undefined ? undefined : parseJudgeMount(raw.fix_progress_judge, "fix_progress_judge", tiers, efforts, decisionModels);
   const riskJudge = raw.risk_judge === undefined ? undefined : parseJudgeMount(raw.risk_judge, "risk_judge", tiers, efforts, decisionModels);
+  const riskSecondOpinion =
+    raw.risk_second_opinion === undefined ? undefined : parseMount(raw.risk_second_opinion, "risk_second_opinion", tiers, efforts);
   const feedbackSummary =
     raw.feedback_summary === undefined ? undefined : parseJudgeMount(raw.feedback_summary, "feedback_summary", tiers, efforts, decisionModels);
   const stepUp = raw.step_up === undefined ? undefined : parseMount(raw.step_up, "step_up", tiers, efforts);
@@ -977,7 +981,7 @@ export function validateMounts(table: unknown, opts: MountsOptions = {}): Mounts
     }
   }
 
-  const mounts: Mounts = { tiers, efforts, ...(capabilities ? { capabilities } : {}), architect, judge, ...(escalationJudge ? { escalation_judge: escalationJudge } : {}), ...(verifyHumanJudge ? { verify_human_judge: verifyHumanJudge } : {}), ...(machineFilingJudge ? { machine_filing_judge: machineFilingJudge } : {}), ...(ciJudge ? { ci_judge: ciJudge } : {}), ...(fixProgressJudge ? { fix_progress_judge: fixProgressJudge } : {}), ...(riskJudge ? { risk_judge: riskJudge } : {}), ...(feedbackSummary ? { feedback_summary: feedbackSummary } : {}), ...(stepUp ? { step_up: stepUp } : {}), synthesis, routes, ...(decisionModels ? { decision_models: decisionModels } : {}), ...(judgeShadows ? { judge_shadows: judgeShadows } : {}), ...(judgePrimaries ? { judge_primaries: judgePrimaries } : {}) };
+  const mounts: Mounts = { tiers, efforts, ...(capabilities ? { capabilities } : {}), architect, judge, ...(escalationJudge ? { escalation_judge: escalationJudge } : {}), ...(verifyHumanJudge ? { verify_human_judge: verifyHumanJudge } : {}), ...(machineFilingJudge ? { machine_filing_judge: machineFilingJudge } : {}), ...(ciJudge ? { ci_judge: ciJudge } : {}), ...(fixProgressJudge ? { fix_progress_judge: fixProgressJudge } : {}), ...(riskJudge ? { risk_judge: riskJudge } : {}), ...(riskSecondOpinion ? { risk_second_opinion: riskSecondOpinion } : {}), ...(feedbackSummary ? { feedback_summary: feedbackSummary } : {}), ...(stepUp ? { step_up: stepUp } : {}), synthesis, routes, ...(decisionModels ? { decision_models: decisionModels } : {}), ...(judgeShadows ? { judge_shadows: judgeShadows } : {}), ...(judgePrimaries ? { judge_primaries: judgePrimaries } : {}) };
   // G-17 FIRST: checking the step-up ahead of it MASKED the Tier Invariant's own message, so a
   // table violating G-17 reported the step-up's refusal instead. Both fire; only the order moved.
   enforceTierInvariant(mounts, opts.thinkingDefault);
@@ -1011,6 +1015,7 @@ function enforceSubscriptionOnly(m: Mounts): void {
     ["ci_judge", m.ci_judge],
     ["fix_progress_judge", m.fix_progress_judge],
     ["risk_judge", m.risk_judge],
+    ["risk_second_opinion", m.risk_second_opinion],
     ["feedback_summary", m.feedback_summary],
     ["step_up", m.step_up],
     ...Object.entries(m.synthesis).map(([role, mount]): [string, Mount] => [`synthesis.${role}`, mount]),

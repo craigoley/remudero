@@ -543,6 +543,11 @@ machine_filing_judge:
 risk_judge: { model: haiku, effort: low, max_turns: 400, context_budget: 60000, shadow: systemone-1-1-eastus2 }
 feedback_summary: { model: haiku, effort: low, max_turns: 400, context_budget: 60000 }
 
+# W1-T19179 (operator ruling 2026-12-26): a stop that still holds a pull request after its one fix round is settled by a
+# model of another company than the one that stopped it. The code picks the provider for that, so this row names none; the
+# tier is high because "no real fault" lets the pull request merge. About five stops a day reach it.
+risk_second_opinion: { model: opus, effort: high, max_turns: 400, context_budget: 120000 }
+
 # ── Decision models (W1-T12416, operator decision 2026-11-12) ──────────────────
 # A decision model answers many fixed-option questions about ONE input in one paid cash request,
 # with a probability for each option and no output text. Shadow only: `rmd decisions probe` is the

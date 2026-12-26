@@ -13,6 +13,7 @@ import { renderAlertsSummary, type AlertsPollSummary } from "./ops.js";
 import { renderIssuesSummary, type IssuesPollSummary } from "./issues-intake.js";
 import { renderInboxPollSummary, type InboxPollSummary } from "./inbox.js";
 import type { RundownLine } from "./drain.js";
+import { RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OVERDUE_STEP, RISK_STOP_REBUILT_STEP } from "./ledger-carry.js";
 import { renderGateFireRates, summarizeGateFireRates, type GateFireRateSummary } from "./gate-fire-rate.js";
 import { flagAnomalousLedgerWriters, topLedgerWriters, type LedgerWriterFlag } from "./ledger.js";
 import type { LastSeenStore } from "./last-seen.js";
@@ -440,6 +441,8 @@ export interface DigestSummary {
   /** Every `sweep.repeat_escalated` trip — a PR whose verdict hasn't moved for
    *  `repeatDispositionBound` consecutive derivations on an unchanged head. */
   repeatEscalations?: RepeatEscalationDigestEntry[];
+  /** W1-T19179 — what became of each safety stop that a second model settled, and each one that held for two hours. */
+  safetyStops?: string[];
   /** Every `sweep.repair_filing_suppressed` trip (W1-T2416). */
   repairFilingsSuppressed?: RepairFilingSuppressedDigestEntry[];
   /** Count of `review.downgrade_suppressed` lines (W1-T178): a semantic-lane downgrade
@@ -782,6 +785,8 @@ export function summarize(lines: LedgerLine[], sinceIso: string): DigestSummary 
         });
       }
     }
+    const stop = safetyStopLine(l);
+    if (stop !== undefined && !summary.safetyStops?.includes(stop)) (summary.safetyStops ??= []).push(stop);
     // W1-T2416's suppression row, read the same shape as `sweep.repeat_escalated` above.
     if (l.step === "sweep.repair_filing_suppressed") {
       const id = typeof l.id === "string" ? l.id : undefined;
@@ -869,6 +874,7 @@ export function renderDigest(s: DigestSummary, consoleBaseUrl?: string): string 
     ...(s.boardReview ? [`board review: ${renderBoardReviewSnapshot(s.boardReview)}`] : []),
     // Soft-composed like `board review` above; see the `repeatEscalations` field's doc.
     ...(s.repeatEscalations?.length ? [`stuck (repeat bound): ${renderRepeatEscalations(s.repeatEscalations)}`] : []),
+    ...(s.safetyStops?.length ? [`safety stops: ${s.safetyStops.join("; ")}`] : []),
     // Soft-composed like `stuck (repeat bound)` above; see the `repairFilingsSuppressed` field's doc.
     ...(s.repairFilingsSuppressed?.length
       ? [`repair filings suppressed (prior rejection): ${renderRepairFilingsSuppressed(s.repairFilingsSuppressed)}`]
@@ -887,6 +893,24 @@ export function renderDigest(s: DigestSummary, consoleBaseUrl?: string): string 
     renderPromptParts(s.promptParts),
   ];
   return lines.join("\n");
+}
+
+/** W1-T19179 — one safety-stop row in words; undefined for any other row. A dropped task names its fault here, since nobody was asked. */
+function safetyStopLine(row: LedgerLine): string | undefined {
+  const pr = typeof row.pr_url === "string" ? row.pr_url : `#${String(row.pr_number)}`;
+  const fault = Array.isArray(row.faults) && row.faults.length > 0 ? `: ${String(row.faults[0]).replace(/\s+/g, " ").slice(0, 200)}` : "";
+  switch (row.step) {
+    case RISK_STOP_CHECKED_STEP:
+      return row.decided_by === "second_opinion" && row.label === "false_alarm" ? `${pr} lifted, no real fault` : undefined;
+    case RISK_STOP_REBUILT_STEP:
+      return `${String(row.task_id)} built again after ${pr}${fault}`;
+    case RISK_STOP_DROP_STEP:
+      return `${String(row.task_id)} dropped after ${String(row.rebuilds)} rebuilds${typeof row.successor_origin === "string" ? ", a smaller task replaces it" : ""} (${pr})${fault}`;
+    case RISK_STOP_OVERDUE_STEP:
+      return `${pr} still held after two hours`;
+    default:
+      return undefined;
+  }
 }
 
 /** One line for {@link DigestSummary.repeatEscalations}, naming the verdict that would not move
