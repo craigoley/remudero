@@ -65,8 +65,9 @@ import {
 } from "./flake-incident-gardener.js";
 import {
   isMechanicalDecision, mechanicalEscalation, mechanicalReleaseProvenance, mechanicalRetirementReason, mechanicalRuleName, mechanicalRuling, mechanicalRulingRow,
-  corpusCoversWindow, queuedStoppedCauseRuling, RULE_3_LOW_PRIVILEGE, TASK_ACTIVITY_STEPS, taskActivity, type MechanicalDecision, type MechanicalReleaseProvenance, type SymptomReading,
+  corpusCoversWindow, queuedStoppedCauseRuling, RULE_3_LOW_PRIVILEGE, taskActivity, type MechanicalDecision, type MechanicalReleaseProvenance, type SymptomReading,
 } from "./mechanical-rulings.js";
+import { readTaskActivityRows } from "./scout-ledger-rows.js";
 import { lintTask, promoteIntroducedPlanOnlyDiagnostics, rulingVerifyViolation, taskRulingPin, type LintViolation } from "./task-linter.js";
 
 /** The operator's escalation rule, handed to the judge verbatim in its gates state. */
@@ -824,7 +825,7 @@ export function unionTaskActivity(reader: typeof readLedgerUnionRecordsSync, sta
   let rows: readonly Record<string, unknown>[] | undefined;
   return (task) => {
     if (rows === undefined) {
-      const read = reader(stateDir, { step: [...TASK_ACTIVITY_STEPS], refuseIncomplete: true, where: (row) => typeof row.task_id === "string" && ids.has(row.task_id) });
+      const read = readTaskActivityRows(reader, stateDir, ids);
       if (!read.ok) throw new Error(`incomplete ledger union: ${read.unread.join(", ")}`);
       rows = read.rows;
     }
