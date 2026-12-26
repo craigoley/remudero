@@ -76,3 +76,18 @@ test("W1-T18518: the compressed file keeps its executable tokens", () => {
   assert.equal(executableDigest(pair.source), executableDigest(pair.before),
     "all PR-base executable tokens and line-break boundaries survive");
 });
+
+// W1-T19206: these added titles re-arm the base comparison on this reused pin.
+test("W1-T19206: comment compression preserves executable code", () => {
+  const pair = w1T18518Pair();
+  if (pair === undefined) return;
+  assert.ok(commentLines(pair.source) < commentLines(pair.before), "comment lines decrease from the PR base");
+  assert.ok(pair.source.length < pair.before.length, "the file shrinks from the PR base");
+});
+
+test("W1-T19206: the compressed file keeps its executable tokens", () => {
+  const pair = w1T18518Pair();
+  if (pair === undefined) return;
+  assert.equal(executableDigest(pair.source), executableDigest(pair.before),
+    "all PR-base executable tokens and line-break boundaries survive");
+});

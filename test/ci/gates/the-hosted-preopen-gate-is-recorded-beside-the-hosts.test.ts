@@ -31,7 +31,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 function gateDeps(host: GateRun, extra: PreopenGateOptions = {}): PreopenGateOptions {
   return {
     clock: fixedClock(NOW), runGate: async () => host, scanProcfsWrites: () => [],
-    runPushGate: async () => ({ kind: "pass", reused: true, key: KEY }), ...extra,
+    runPushGate: async (_cwd, onScanned) => { onScanned?.(KEY); return { kind: "pass", reused: true, key: KEY }; }, ...extra,
   };
 }
 
@@ -86,15 +86,15 @@ test("W1-T17962 criterion 1: the row keeps what the pre-push checks cost, althou
     let judged = known;
     const extra: PreopenGateOptions = {
       clock: clockFromMillisFn(() => at),
-      runPushGate: async () => { const reused = judged; judged = true; at += reused ? 5 : 40_000; return { kind: "pass", reused, key: KEY }; },
+      runPushGate: async (_cwd, onScanned) => { onScanned?.(KEY); const reused = judged; judged = true; at += reused ? 5 : 40_000; return { kind: "pass", reused, key: KEY }; },
     };
     const row = hosted ? (await gateBeside({}, HOST_PASS, extra)).row : preopenGateLedgerFields(await runPreopenGate("/nowhere", gateDeps(HOST_PASS, extra)));
     return [row.push_gate, row.push_gate_reused, row.push_gate_ms];
   };
   assert.deepEqual(await measured(false, false), ["pass", false, 40_000], "without a hosted run");
-  assert.deepEqual(await measured(true, false), ["pass", false, 40_005], "the first ask and the reuse of it");
+  assert.deepEqual(await measured(true, false), ["pass", false, 40_000], "they are asked once");
   assert.deepEqual(await measured(false, true), ["pass", true, 5]);
-  assert.deepEqual(await measured(true, true), ["pass", true, 10]);
+  assert.deepEqual(await measured(true, true), ["pass", true, 5]);
 });
 
 const refuse = (message: string) => async () => { throw new Error(message); };
@@ -208,20 +208,26 @@ test("W1-T17962 criterion 2: a ref list or a deletion that fails never hides thi
   assert.equal(absent.row.hosted_ref, "absent");
 });
 
-test("W1-T17962 criterion 3: nothing is pushed until the host's own pre-push checks passed on that head", async () => {
-  let asked = 0;
+test("W1-T17962 criterion 3: nothing is pushed until the host's own secret scan passed on that head", async () => {
   const world = hostedWorld();
   const result = await runPreopenGate("/nowhere", gateDeps(HOST_PASS, {
     hosted: async () => world.run, runGate: async () => { await settled(); world.events.push("host gate ended"); return HOST_PASS; },
-    runPushGate: async () => { asked += 1; await settled(); world.events.push("pre-push passed"); return { kind: "pass", reused: asked > 1, key: KEY }; },
+    runPushGate: async (_cwd, onScanned) => {
+      await settled();
+      world.events.push("secret scan passed");
+      onScanned?.(KEY);
+      await settled();
+      world.events.push("pre-push passed");
+      return { kind: "pass", reused: false, key: KEY };
+    },
   }));
   assert.equal(result.kind, "pass");
-  assert.deepEqual(world.events.slice(0, 4), ["pre-push passed", `push ${HEAD}`, `event ${HEAD} ${TARGET.branch}`, "host gate ended"]);
+  assert.deepEqual(world.events.slice(0, 5), ["secret scan passed", `push ${HEAD}`, `event ${HEAD} ${TARGET.branch}`, "pre-push passed", "host gate ended"]);
 
   const outcomes = [
     { asked: { kind: "refused" as const, detail: "pre-push: a private name", key: KEY }, reason: "the pre-push checks did not pass: refused", calls: 1, result: "fail" },
     { asked: { kind: "skipped" as const, reason: "the worktree is dirty" }, reason: "the pre-push checks did not pass: the worktree is dirty", calls: 2, result: "pass" },
-    { asked: { kind: "pass" as const, reused: false }, reason: "the pre-push checks did not pass: pass", calls: 2, result: "pass" },
+    { asked: { kind: "pass" as const, reused: false }, reason: "the pre-push checks did not pass: pass", calls: 1, result: "pass" },
   ];
   for (const { asked: answer, reason, calls, result: kind } of outcomes) {
     let count = 0;
@@ -229,7 +235,7 @@ test("W1-T17962 criterion 3: nothing is pushed until the host's own pre-push che
     const beside = await gateBeside({}, HOST_PASS, { runPushGate });
     assert.deepEqual(beside.events, ["host gate ended"], `${reason}: no push, no event, no read`);
     assert.deepEqual([beside.row.hosted_outcome, beside.row.hosted_reason, beside.result.kind], ["not_pushed", reason, kind]);
-    assert.equal(count, calls, "a refusal already in hand is not asked for twice");
+    assert.equal(count, calls, "a verdict already in hand is not asked for twice");
     assert.deepEqual(hostOnly(beside.result), await runPreopenGate("/nowhere", gateDeps(HOST_PASS, { runPushGate })));
   }
 });
@@ -454,14 +460,14 @@ test("W1-T17962 criterion 7: invariant:host-decides: every check the host runs t
       const recorded = (): PreopenGateOptions => ({
         runGate: async () => { await settled(); calls.push("gate"); return host; },
         scanProcfsWrites: () => { calls.push("procfs"); return []; },
-        runPushGate: async () => { calls.push("push gate"); return { kind: "pass", reused: true, key: KEY }; },
+        runPushGate: async (_cwd, onScanned) => { calls.push("push gate"); onScanned?.(KEY); return { kind: "pass", reused: true, key: KEY }; },
         auditProducers: async () => { calls.push("producers"); return { files: 0, flagged: [] } as never; },
       });
       const alone = await runPreopenGate("/nowhere", gateDeps(host, recorded()));
       const today = calls.splice(0);
       assert.deepEqual([...today].sort(), ["gate", "procfs", "producers", "push gate"], "positive control: the checks were seen");
       const beside = await gateBeside({ zip: (id) => zipOf(zip(id)) }, host, recorded());
-      assert.deepEqual(calls, ["push gate", ...today], "the same checks in the same order, after the pre-push checks the hosted push waits for");
+      assert.deepEqual(calls, ["push gate", ...today.filter((call) => call !== "push gate")], "the same checks, the pre-push checks first and once");
       assert.equal(beside.row.hosted_outcome, "answered");
       assert.deepEqual(hostOnly(beside.result), alone);
     }

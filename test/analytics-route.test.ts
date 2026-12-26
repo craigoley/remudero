@@ -387,10 +387,12 @@ test("W1-T3762 criterion 1: routing telemetry joins the immutable assignment to 
       totalDurationMs: 1500,
       totalCostUsd: 0,
       unpricedCostRows: 0,
+      notionalCostUsd: 0,
+      unpricedNotionalRows: 1,
       fallbackReasons: [],
     },
   ]);
-  assert.deepEqual(snap.routingTelemetry.daily, [{ day: "2026-09-18", terminalResults: 1, totalTokens: 125, totalCostUsd: 0, unpricedCostRows: 0 }]);
+  assert.deepEqual(snap.routingTelemetry.daily, [{ day: "2026-09-18", terminalResults: 1, totalTokens: 125, totalCostUsd: 0, unpricedCostRows: 0, notionalCostUsd: 0, unpricedNotionalRows: 1 }]);
 });
 
 test("W1-T3762 criterion 2: routing telemetry names incomplete joins instead of inventing a success, a cost, or a provider receipt", () => {
