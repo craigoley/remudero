@@ -43,6 +43,8 @@ export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {
 export interface TaskRecordContextInput {
   taskId: string;
   recordPath: string | undefined;
+  /** Raw lookup result, before the path is checked against the worker's tree. */
+  recordAbsent?: boolean;
   criteria?: ReadonlyArray<AcceptanceCriterion>;
   contract?: TaskRecordContract;
 }
@@ -52,8 +54,15 @@ export function taskRecordDelivery(contract: TaskRecordContract | undefined): "p
   return contract?.taskCatalog === "ops" || contract?.absentInWorktree ? "inline" : "pointer";
 }
 
-export function renderTaskRecordContext({ taskId, recordPath, criteria, contract }: TaskRecordContextInput): string {
+export function renderTaskRecordContext({ taskId, recordPath, recordAbsent, criteria, contract }: TaskRecordContextInput): string {
   if (contract !== undefined && taskRecordDelivery(contract) === "inline") return inlineContract(taskId, contract);
+  if (recordPath === undefined && recordAbsent === false) return "";
+  if (recordPath === undefined && recordAbsent === true) {
+    return `- TASK ${taskId}'S OWN RECORD COULD NOT BE LOCATED AT DISPATCH. ` +
+      "This prompt carries no design or acceptance criteria from the record. " +
+      "Public records live under plan/tasks.d in this worktree. Ops records live in the private ops catalog outside this worktree. " +
+      `Do not invent criteria. Report the absence. ${citation(`plan#${taskId}`)}`;
+  }
   if (!recordPath) return criteria === undefined ? renderAbsentTaskRecordContext(taskId) : unlocatedRecord(taskId, criteria);
   return (
     `- YOUR TASK'S OWN RECORD IS AT ${recordPath} — READ IT FIRST. It carries the design, ` +
