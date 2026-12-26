@@ -137,11 +137,18 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
   return out;
 }
 
-/** The reviews no `review_reasons.mirrored` row covers yet. */
-export function pendingReviews(rows: readonly Row[]): MirroredReview[] {
-  const mirrored = new Set(rows.filter((r) => r.step === REVIEW_REASONS_MIRRORED_STEP && typeof r.review_key === "string").map((r) => String(r.review_key)));
-  return mirroredReviewsOf(rows).filter((r) => !mirrored.has(r.key));
+/** The reviews no `review_reasons.mirrored` row covers yet, and every review of the pull requests they are on. A round is
+ *  counted within its pull request, so no other pull request's history is sorted or rendered. */
+export function reviewsToMirror(rows: readonly Row[]): { pending: MirroredReview[]; ofTheirPrs: MirroredReview[] } {
+  const mirrored = new Set<unknown>();
+  for (const row of rows) if (row.step === REVIEW_REASONS_MIRRORED_STEP) mirrored.add(row.review_key);
+  const waiting = new Set<unknown>();
+  for (const row of rows) if (row.step === "review.posted" && !mirrored.has(reviewKeyOf(row))) waiting.add(row.pr_url);
+  const ofTheirPrs = waiting.size === 0 ? [] : mirroredReviewsOf(rows.filter((row) => waiting.has(row.pr_url)));
+  return { ofTheirPrs, pending: ofTheirPrs.filter((r) => !mirrored.has(r.key)) };
 }
+
+export const pendingReviews = (rows: readonly Row[]): MirroredReview[] => reviewsToMirror(rows).pending;
 
 /** A verbatim reason, fenced so no markdown in it can end the block. */
 function fenced(text: string): string {
@@ -264,18 +271,20 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
     // deliberate: an unread history is a failed pass, recorded as one mirror_failed row naming why; nothing is pushed.
     return failure(ports, [], [], `the ledger could not be read in full: ${errorText(e)}`);
   }
-  const pending = pendingReviews(rows);
+  const { pending, ofTheirPrs } = reviewsToMirror(rows);
   if (pending.length === 0) return { state: "idle" };
   const destination = ports.destination();
   if ("off" in destination) return { state: "off", reason: destination.off };
   const pendingPaths = new Set(pending.map(pathOf));
-  let reviews = mirroredReviewsOf(rows);
+  let reviews = ofTheirPrs;
   // A digest written before W1-T18044 widened the projection holds a failed review without its reason or its findings.
   const short = [...new Set(reviews.filter((r) => pendingPaths.has(pathOf(r)) && r.state === "failure" && r.failure === undefined).map((r) => r.prNumber))];
   if (short.length > 0) {
     try {
       const whole = new Map((await ports.readWholeReviews(short)).map((row) => [reviewKeyOf(row), row]));
-      reviews = mirroredReviewsOf(rows.map((row) => (row.step === "review.posted" ? whole.get(reviewKeyOf(row)) : undefined) ?? row));
+      const theirPrs = new Set<unknown>(ofTheirPrs.map((r) => r.prUrl));
+      reviews = mirroredReviewsOf(rows.filter((row) => row.step === "review.posted" && theirPrs.has(row.pr_url))
+        .map((row) => whole.get(reviewKeyOf(row)) ?? row));
     } catch (e) {
       // deliberate: a record without its reason is what this read prevents, so nothing is pushed and the reviews stay pending.
       return failure(ports, rows, pending, `the failed reviews could not be read in full: ${errorText(e)}`);
