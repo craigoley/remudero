@@ -52,13 +52,22 @@ export function policyModeOf(path: string): OutsideRunMode | undefined {
   return policyRead.mode;
 }
 
+const ownRepositories = new Map<string, { owner: string; repo: string }>();
+
+/** {@link codeRepository}, read once: it starts git, the sweep asks per pull request, and a running checkout's origin does not move. */
+function ownRepository(owner: string): { owner: string; repo: string } {
+  const known = ownRepositories.get(owner) ?? codeRepository(owner);
+  ownRepositories.set(owner, known);
+  return known;
+}
+
 /** W1-T19157 — what a ruling does to a pull request no run handed off, or undefined where the judge is not asked. It is asked
  *  in the repository this code comes from, about any author but the fleet App, as policy `risk.pullRequestsOutsideRuns` says.
  *  An origin or a policy that can't be read answers undefined: only a policy that says `block` makes such a merge wait. */
 export function outsideRunMode(
   prUrl: string,
   authorLogin: string | undefined,
-  self: (owner: string) => { owner: string; repo: string } = codeRepository,
+  self: (owner: string) => { owner: string; repo: string } = ownRepository,
   policy: () => OutsideRunMode | undefined = () => policyModeOf(installPolicyPath()),
 ): OutsideRunMode | undefined {
   const target = prUrlKey(prUrl);

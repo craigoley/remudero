@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { armAutoMergeDetailed, readOutsideRunModeAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { armAutoMergeDetailed, readOutsideRunModeAsync, readPrAuthorAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { type Config } from "#src/lib/config.js";
 import { MAX_RETAINED_LINES_PER_STEP, rotateLedger } from "#src/lib/ledger.js";
@@ -65,11 +65,12 @@ function fleet(t: TestContext, mode: OutsideRunMode | undefined, verdict: () => 
       orchestrator: { judge: async () => { asked += 1; return answer(); }, escalate: () => ISSUE, log },
     })),
   } as unknown as SweepDeps;
-  const record = async (closed: ClosedPrFact[]) => {
+  const record = async (closed: ClosedPrFact[], authorOf = async (_prUrl: string): Promise<string | undefined> => { throw new Error("no read is needed"); }) => {
     const ledgerPath = join(ownedFixtureDir(t, "outside-run-record").dir, "ledger.ndjson");
     writeFileSync(ledgerPath, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
     const pool = handedOffHeadJudgmentPool({ limit: 1 });
-    recordMergedRulings(closed, deps.judgeHandedOffHead!, { ledgerPath, log, clock: fixedClock(NOW), modeOf: () => mode }, pool);
+    await recordMergedRulings(closed, deps.judgeHandedOffHead!, { ledgerPath, log, clock: fixedClock(NOW), authorOf,
+      modeOf: (_prUrl, login) => login === "remudero-fleet[bot]" ? undefined : mode }, pool);
     await awaitHandedOffHeadJudgments(pool);
   };
   return { rows, merged, record, asked: () => asked, now: (next: () => Promise<RiskJudgeVerdict>) => { answer = next; }, arm,
@@ -174,6 +175,14 @@ test("W1-T19157 criterion 5: in record mode the ruling is logged and holds nothi
   unanswered.now(LOW);
   await unanswered.record(closed);
   assert.equal(unanswered.steps().includes("risk_judge.recorded"), true, "a judge that could not be asked is asked again");
+  // A closed row cached before it carried the author has it read once; a read that fails is made again at the next pass.
+  const cached = fleet(t, "record", HIGH);
+  const unnamed = (n: number): ClosedPrFact => ({ prNumber: n, prUrl: `https://github.com/craigoley/remudero/pull/${n}`, state: "merged", at: new Date(NOW).toISOString(), headSha: HEAD });
+  await cached.record([unnamed(11)], async () => undefined);
+  assert.equal(cached.asked(), 0);
+  await cached.record([unnamed(11), unnamed(12)], async (prUrl) => prUrl.endsWith("/11") ? "remudero-fleet[bot]" : "a-person");
+  await cached.record([unnamed(11), unnamed(12)]);
+  assert.deepEqual(cached.rows.filter((row) => row.step === "risk_judge.recorded").map((row) => row.pr_number), [12]);
   const blocking = fleet(t, "block", HIGH);
   await blocking.record(closed);
   assert.equal(blocking.asked(), 0, "in block mode the merge already waited for its ruling");
@@ -237,6 +246,8 @@ test("W1-T19157: a plan or feedback pull request the fleet App opened merges as 
   assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("no read is needed"); }, () => "record"), "record");
   t.mock.method(console, "error", () => {});
   assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("HTTP 502"); }, blocks), "block");
+  assert.equal(await readPrAuthorAsync(URL, async () => ({ user: { login: "a-person" }, head: { sha: HEAD } })), "a-person");
+  assert.equal(await readPrAuthorAsync(URL, async () => { throw new Error("HTTP 502"); }), undefined);
   assert.deepEqual(closedPrFacts([{ number: N, url: URL, state: "MERGED", headRefOid: HEAD, authorLogin: "a-person", headRefName: "run-W1-T19157-1", body: "" }], new Map(), new Set()),
     [{ prUrl: URL, prNumber: N, state: "merged", headSha: HEAD, authorLogin: "a-person", taskId: "W1-T19157" }]);
 });

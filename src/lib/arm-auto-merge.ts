@@ -521,6 +521,16 @@ function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof o
   }
 }
 
+/** W1-T19157 — who opened `prUrl`, off its REST row; undefined, and said so, when the row cannot be read. */
+export async function readPrAuthorAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args)): Promise<string | undefined> {
+  try {
+    return mapRestPr((await fetch(headShaRestArgs(prUrl))) as RestPullRow).authorLogin;
+  } catch (error) {
+    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its ruling waits for the next pass`);
+    return undefined;
+  }
+}
+
 export function readOutsideRunModeAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
   modeOf: typeof outsideRunMode = outsideRunMode): Promise<OutsideRunMode | undefined> {
   return runStepsAsync(outsideRunModeSteps(prUrl, fetch, modeOf));

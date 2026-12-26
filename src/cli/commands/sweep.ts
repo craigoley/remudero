@@ -1535,7 +1535,7 @@ export function buildSweepHook(
       // daemon's own poll cadence — never a second, separately-scheduled loop.
       await timed("credit_backfill", () => runCreditBackfill(creditCandidates, { ledgerPath, runId, log }));
       await timed("pr_terminal", async () => sweepPrTerminalRung(boardGithub, ledgerPath, runId, tickRead)); // W1-T5318: every closed PR, task or not
-      if (tickRead?.closedPrs) recordMergedRulings(tickRead.closedPrs, handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log), { ledgerPath, log });
+      if (tickRead?.closedPrs) await recordMergedRulings(tickRead.closedPrs, handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log), { ledgerPath, log });
       // W1-T175 — the worktree reaper rung, on the daemon's own poll cadence: the hole
       // this closes is specifically an IDLE fleet (no run dispatched, so pruneStaleRuns'
       // run-start trigger never fires) leaving crashed-run debris to grow unbounded. Own

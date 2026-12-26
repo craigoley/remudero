@@ -158,7 +158,7 @@ import { ghExec, ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBloc
 import { readReviewEvidenceRecord } from "./review-evidence-record.js";
 import { withdrawStaleConflictedJudgePr } from "./machine-filing-judge.js";
 import type { AdmissionObserver, AdmissionSettings, AdmissionRead } from "./contributor-admission.js";
-import { isOwnerMergeOnlyHead, observeContributorAdmission, readOutsideRunModeAsync, type BeforeReviewRefresh } from "./arm-auto-merge.js";
+import { isOwnerMergeOnlyHead, observeContributorAdmission, readOutsideRunModeAsync, readPrAuthorAsync, type BeforeReviewRefresh } from "./arm-auto-merge.js";
 // @ts-expect-error — pure ESM policy constant shared with the dependency-free producer; tsconfig includes TS only.
 import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs";
 // @ts-expect-error — pure ESM read-only adapter, the read path security-merge-admission.ts already uses.
@@ -42471,25 +42471,31 @@ function logRiskStopOutcomes(cursor: PrTerminalLiveCursor, lookup: (prUrl: strin
 }
 
 /** W1-T19157 — in `record` mode, rule on every pull request no run handed off once it has merged, whichever lane or person merged
- *  it. Nothing waits for these rulings, so they run one at a time in a pool of their own and never take a slot from a held merge. */
-export function recordMergedRulings(closed: Iterable<ClosedPrFact>, judge: NonNullable<SweepDeps["judgeHandedOffHead"]>,
-  deps: Pick<SweepDeps, "ledgerPath"> & { modeOf?: typeof outsideRunMode; log: (step: string, extra?: Record<string, unknown>) => void; clock?: Clock },
-  pool: HandedOffHeadJudgmentPool = recordedRulingPool): void {
+ *  it. Nothing waits for these rulings, so they run one at a time in a pool of their own and never take a slot from a held merge.
+ *  A closed row cached before it carried the author has it read here, for the one pull request that is next. */
+export async function recordMergedRulings(closed: Iterable<ClosedPrFact>, judge: NonNullable<SweepDeps["judgeHandedOffHead"]>,
+  deps: Pick<SweepDeps, "ledgerPath"> & { modeOf?: typeof outsideRunMode; authorOf?: (prUrl: string) => Promise<string | undefined>; log: (step: string, extra?: Record<string, unknown>) => void; clock?: Clock },
+  pool: HandedOffHeadJudgmentPool = recordedRulingPool): Promise<void> {
   const since = (deps.clock ?? systemClock).now() - RISK_RECORD_WINDOW_MS;
   const modeOf = deps.modeOf ?? outsideRunMode;
   let ruled: ReadonlySet<string> | undefined;
   for (const { prNumber, prUrl, headSha, authorLogin, state, at, taskId } of closed) {
     if (pool.flights.size >= pool.limit) return;
     if (state !== "merged" || headSha === undefined || !(Date.parse(at ?? "") >= since)) continue;
-    if (authorLogin === undefined || modeOf(prUrl, authorLogin) !== "record") continue;
+    if (modeOf(prUrl, authorLogin) !== "record") continue;
     ruled ??= readPrTerminalLiveCursor(deps.ledgerPath).riskRuled;
     if (ruled.has(`${prUrlKey(prUrl)}@${headSha}`)) continue;
-    startHandedOffHeadJudgment({ prNumber, prUrl, headSha, taskId, authorLogin, reviewState: "success", checksState: "green" } as OpenPrView,
+    const author = authorLogin ?? authorsRead.get(prUrl) ?? await (deps.authorOf ?? readPrAuthorAsync)(prUrl);
+    if (author === undefined) return;
+    if (authorLogin === undefined) authorsRead.set(prUrl, author);
+    if (modeOf(prUrl, author) !== "record") continue;
+    startHandedOffHeadJudgment({ prNumber, prUrl, headSha, taskId, authorLogin: author, reviewState: "success", checksState: "green" } as OpenPrView,
       OPENED_OUTSIDE_A_RUN, judge, deps.log, pool, true);
   }
 }
 
 const recordedRulingPool = handedOffHeadJudgmentPool({ limit: 1 });
+const authorsRead = new Map<string, string>();
 
 /**
  * THE TERMINAL-ROW RUNG: each PR the live file names that `lookup` reports closed and with no `pr.terminal` row gets exactly one. Dedup reads the live file then
