@@ -14,7 +14,7 @@
 //      gateway's REST shape — the same disciplines W1-T4471 already proved for comments.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -301,4 +301,138 @@ test("W1-T4676: ghEscalationAnswerGateway refuses a reactions page that is not a
   await withShim([{ when: "issues/32/reactions", stdout: JSON.stringify({ message: "Not Found" }) }], async () => {
     await assert.rejects(async () => ghEscalationAnswerGateway("o", "r").listReactions!(32), /expected a JSON array page/);
   });
+});
+
+// ── W1-T16077: a post-answer +1 may be the fleet's own acknowledgement, under a human login ────
+
+const ANSWERED_AT = "2026-09-29T11:00:00.000Z";
+const BEFORE_ANSWER = "2026-09-29T10:00:00Z";
+const AFTER_ANSWER = "2026-09-29T11:30:00Z";
+const ADMIN_LOGIN = "cao825";
+const UNATTRIBUTED = "fleet-acknowledgement-unattributed";
+
+function humanReaction(id: number, authorLogin: string, content: string, createdAt: string): EscalationIssueReaction {
+  return { id, content, authorLogin, authorType: "User", createdAt };
+}
+
+/** A store already holding one reaction answer from before the eyes acknowledgement: the anchor. */
+function anchoredFixture(issueNumber: number, reactions: EscalationIssueReaction[]) {
+  const root = tmpRoot();
+  const ledgerPath = join(root, "state", "ledger.ndjson");
+  const e = escalation();
+  const issue: OpenIssue = { number: issueNumber, url: `u${issueNumber}`, body: renderIssueBody(e) };
+  mkdirSync(join(root, "plan"), { recursive: true });
+  writeFileSync(questionsStorePath(root), `${JSON.stringify({
+    ts: ANSWERED_AT, task: e.taskId, answer: "retry", origin: `issue#${issueNumber}:reaction:1`,
+  })}\n`);
+  const permissionReads: string[] = [];
+  const gateway: EscalationAnswerGateway = {
+    ...fakeGateway(issue, reactions),
+    isRepoAdmin: (login) => {
+      permissionReads.push(login);
+      return Promise.resolve(login === ADMIN_LOGIN);
+    },
+  };
+  return {
+    gateway, permissionReads, ledgerPath, issue,
+    pass: () => readEscalationAnswers(root, "RUN", gateway, { ledgerPath }, fixedClock(CLOCK_MS)),
+    landed: () => readQuestionsStore(root).slice(1),
+    rows: (step: string) => readLedgerLines(ledgerPath).filter((row) => row.step === step),
+  };
+}
+
+test("W1-T16077 criterion 1: a post-answer owner +1 is refused as an unattributed fleet acknowledgement and ledgered once", async () => {
+  const f = anchoredFixture(1101, [humanReaction(11, OWNER_LOGIN, "+1", AFTER_ANSWER)]);
+
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+
+  assert.deepEqual(f.landed(), []);
+  assert.deepEqual(
+    f.rows("escalation_answer.ignored").map((r) => [r.origin, r.reason, r.author_login]),
+    [["issue#1101:reaction:11", UNATTRIBUTED, OWNER_LOGIN]],
+  );
+});
+
+test("W1-T16077 criterion 2: a post-answer admin +1 lands no answer on either path", async () => {
+  const f = anchoredFixture(1102, [
+    humanReaction(21, ADMIN_LOGIN, "+1", AFTER_ANSWER),
+    // The anchor's own second, as the old writer's acknowledgement could be stamped.
+    humanReaction(22, OWNER_LOGIN, "+1", "2026-09-29T11:00:00Z"),
+  ]);
+
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+
+  assert.deepEqual(f.landed(), []);
+  assert.deepEqual(f.rows("panel.question_answered"), []);
+  assert.deepEqual(f.permissionReads, [], "no permission read can grant the admin vote authority");
+  assert.deepEqual(f.rows("escalation_answer.ignored").map((r) => r.origin), ["issue#1102:reaction:22"]);
+});
+
+test("W1-T16077 criterion 3: a post-answer owner -1 still lands as a decline", async () => {
+  const f = anchoredFixture(1103, [
+    humanReaction(31, OWNER_LOGIN, "+1", AFTER_ANSWER),
+    humanReaction(32, OWNER_LOGIN, "-1", AFTER_ANSWER),
+  ]);
+
+  assert.deepEqual(await f.pass(), { accepted: 1, ignored: 1, unreadable: 0 });
+
+  assert.deepEqual(f.landed().map((r) => [r.origin, r.answer]), [["issue#1103:reaction:32", 'no — declining "retry"']]);
+  assert.deepEqual(f.rows("panel.question_answered").map((r) => r.authority), ["repository-owner"]);
+});
+
+test("W1-T16077 criterion 4: an excluded fleet acknowledgement raises no refusal alarm", async () => {
+  // Three distinct origins is the alarm threshold for a refusal the fold counts.
+  const f = anchoredFixture(1104, [41, 42, 43].map((id) => humanReaction(id, OWNER_LOGIN, "+1", AFTER_ANSWER)));
+  const raised: string[] = [];
+  Object.assign(f.gateway, { refusalIssues: {
+    listOpen: () => [],
+    create: (title: string) => {
+      raised.push(title);
+      return "https://github.com/craigoley/remudero/issues/9999";
+    },
+  } });
+
+  await f.pass();
+  await f.pass();
+
+  assert.deepEqual(f.rows("escalation_answer.ignored").map((r) => r.reason), [UNATTRIBUTED, UNATTRIBUTED, UNATTRIBUTED]);
+  assert.deepEqual(f.rows("escalation_answer.refusal_alarm"), []);
+  assert.deepEqual(raised, []);
+});
+
+test("W1-T16077 criterion 5: a pre-anchor owner +1 and admin +1 land exactly as before the rule", async () => {
+  const f = anchoredFixture(1105, [
+    humanReaction(51, OWNER_LOGIN, "+1", BEFORE_ANSWER),
+    humanReaction(52, ADMIN_LOGIN, "+1", BEFORE_ANSWER),
+    humanReaction(53, ADMIN_LOGIN, "-1", AFTER_ANSWER),
+    humanReaction(54, OWNER_LOGIN, "+1", AFTER_ANSWER),
+  ]);
+
+  assert.deepEqual(await f.pass(), { accepted: 3, ignored: 1, unreadable: 0 });
+
+  assert.deepEqual(f.landed().map((r) => [r.origin, r.answer, r.reaction_acknowledgement]), [
+    ["issue#1105:reaction:51", "retry", "eyes"],
+    ["issue#1105:reaction:52", "retry", "eyes"],
+    ["issue#1105:reaction:53", 'no — declining "retry"', "eyes"],
+  ]);
+  assert.deepEqual(f.rows("panel.question_answered").map((r) => r.authority), [
+    "repository-owner", "repository-admin", "repository-admin",
+  ]);
+});
+
+test("W1-T16077 criterion 6: a comment answer keeps its origin, authority and ledger row under the reaction rule", async () => {
+  const f = anchoredFixture(1106, [humanReaction(61, OWNER_LOGIN, "+1", AFTER_ANSWER)]);
+  const acknowledged: number[] = [];
+  f.gateway.listComments = () => [{ id: 62, body: "abandon", authorLogin: OWNER_LOGIN, authorAssociation: "OWNER", authorType: "User" }];
+  f.gateway.reactPlusOne = (commentId) => { acknowledged.push(commentId); };
+
+  assert.deepEqual(await f.pass(), { accepted: 1, ignored: 1, unreadable: 0 });
+
+  assert.deepEqual(f.landed().map((r) => [r.origin, r.answer]), [["issue#1106:comment:62", "abandon"]]);
+  assert.deepEqual(
+    f.rows("panel.question_answered").map((r) => [r.origin, r.authority, r.author_login, r.bare_option]),
+    [["issue#1106:comment:62", "repository-owner", OWNER_LOGIN, true]],
+  );
+  assert.deepEqual(acknowledged, [62], "the comment is still acknowledged with +1");
 });
