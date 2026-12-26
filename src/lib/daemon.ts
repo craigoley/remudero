@@ -6482,7 +6482,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // no judge/proposal failure can change eligibility or hold a healthy sibling lane.
   const lifetimePressureTasks = new Map<string, Task>();
   const lifetimePressureObserved = new Set<string>();
-  /** W1-T14788: the tasks a decided restart left unjudged; its daemon.freshness_exit row names them. */
+  /** W1-T14788: the tasks a decided restart leaves unjudged, recorded separately at exit. */
   const lifetimePressureLeftToSuccessor = new Set<string>();
   /** W1-T15435: a detached judging's refused failure report, kept for the next settle and the summary to name. */
   const detachedReportingFaults: SettlementReporting["faults"] = [];
@@ -8628,8 +8628,11 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`
       : `origin/main advanced ${freshness.oldSha.slice(0, 7)}..${freshness.newSha.slice(0, 7)} ` +
         `past this process's boot sha`;
+    if (deps.onLifetimePressure !== undefined) {
+      const tasks = new Set([...lifetimePressureLeftToSuccessor, ...lifetimePressureTasks.keys(), ...lifetimePressure.judging]);
+      if (tasks.size > 0) log("dispatch.lifetime_pressure.left_to_successor", { tasks: [...tasks] });
+    }
     log("daemon.freshness_exit", { children_left_running: [...children.values()].map((child) => child.runId),
-      ...(lifetimePressureLeftToSuccessor.size === 0 ? {} : { lifetime_pressure_left_to_successor: [...lifetimePressureLeftToSuccessor] }),
       phases_ms: { ...freshnessPhases, ...(freshnessDecidedAtMs === undefined ? {} : {
         total: Math.max(0, daemonClock.now() - freshnessDecidedAtMs),
       }) },
