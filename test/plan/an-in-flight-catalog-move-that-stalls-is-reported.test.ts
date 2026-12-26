@@ -360,3 +360,63 @@ test("W1-T16038 criterion 2: the production janitor observes in its own move-tas
   await assert.rejects(ports.observeStalls!(pin), { message: "observation_unparsable" });
   assert.equal(invocations.length, 4);
 });
+
+test("W1-T16085 criterion 1: runPlanTaskMoveTick observes a janitor-opened removal that remains open past the finished moves' p90 and records one stall row", async t => {
+  const w = moveWorld(t, {});
+  const { observed, rows, tick, startMove, openRemoval } = daemonJanitor(w);
+  // Five moves the janitor finishes, each removal landing 2 to 6 minutes after it opened: their p90 is 6 minutes.
+  for (const [index, duration] of [3, 6, 2, 5, 4].entries()) {
+    const ids = [`W1-T${index + 1}`];
+    const at = start + index * 10 * minute;
+    await startMove(ids, at);
+    landAt(w, await openRemoval(ids, at + duration * minute), at + duration * minute);
+  }
+  assert.deepEqual(await stalled(w), [], "finished moves write no stall row");
+
+  const at = start + 60 * minute, bound = 6 * minute;
+  const ids = ["W1-T7"];
+  const move = await startMove(ids, at);
+  const removal = await openRemoval(ids, at + bound);
+  const stepRows = rows.length;
+
+  // Every tick below stands down on the open removal the janitor remembers; only the one past the bound records a row.
+  for (const offset of [bound, bound + 1, bound + minute, bound + 2 * minute]) {
+    assert.deepEqual(await tick(at + offset), { outcome: "stand_down", reason: "mover_pull_request_open" });
+  }
+  assert.ok(observed.length >= 2 && observed.every(seen => seen >= at + bound), "the open removal was observed on the janitor's own ticks");
+  assert.deepEqual(await stalled(w), [{ move_id: `${OPS}@${move}`, age_ms: bound + 1, bound_ms: bound, held_ids: ids, samples: 5 }],
+    "one row for the move, however many ticks the removal stays open");
+  assert.equal(removal.state, "OPEN");
+  assert.equal(w.pulls.length, 12, "observation opened no further step");
+  assert.deepEqual(rows.slice(stepRows).map(row => row.step), ["plan.move.stand_down"], "the stand-down row is written once per reason");
+});
+
+test("W1-T16085 criterion 2: invariant:open-mover-step-remains-held — while a remembered step holds the gate, observation runs before stand-down and the mover is not called", async () => {
+  const pin = { ops: { repository: OPS, checkoutDir: "/ops" }, publicRepository: PUBLIC,
+    publicCommit: "a".repeat(40), opsCommit: "b".repeat(40), key: "pinned" };
+  const on = { outcome: "on" as const, repository: OPS, checkoutDir: "/ops" };
+  for (const observation of ["answers", "fails"] as const) {
+    const order: string[] = [];
+    const janitor = createPlanTaskMover({
+      readSwitch: () => ({ move: on, dispatch: on }), readOpsCatalog: () => "ok", readHeads: async () => pin,
+      move: async (_pin, apply) => { order.push(apply ? "apply" : "preview"); return { status: 0, out: { step: "copy", id: "W1-T1" } }; },
+      observeStalls: async () => {
+        order.push("observe");
+        if (observation === "fails") throw new Error("observation_failed");
+        return { dueAtMs: undefined };
+      },
+      readPull: async () => ({ state: "OPEN" }), onMain: async () => true,
+      readLedgerLines: () => [JSON.stringify({ step: "plan.move.janitor_step", applied: true, side: "public", pull_request: 7 })],
+    });
+    for (let tick = 0; tick < 3; tick++) {
+      const outcome = await runPlanTaskMoveTick({ opsDispatchHold: undefined, startedAtMs: tick,
+        log: step => { order.push(step); } }, janitor);
+      assert.deepEqual(outcome, { outcome: "stand_down", reason: "mover_pull_request_open" }, observation);
+    }
+    assert.deepEqual(janitor.memory.lastStep, { side: "public", number: 7 }, "the remembered step still holds the gate");
+    assert.ok(!order.includes("preview") && !order.includes("apply"), `${observation}: the mover is never called: ${order.join(",")}`);
+    // Observed before the stand-down row; a failed observation is retried on the next tick, an answered one covers it.
+    assert.deepEqual(order, observation === "fails" ? ["observe", "plan.move.stand_down", "observe", "observe"]
+      : ["observe", "plan.move.stand_down"], observation);
+  }
+});
