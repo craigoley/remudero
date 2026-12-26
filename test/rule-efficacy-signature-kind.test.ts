@@ -8,10 +8,9 @@ import {
   promoteRecurringRules,
   ruleEfficacyProposalId,
   ruleEfficacyReport,
-  RULE_EFFICACY_ESCALATION_THRESHOLD,
   RULE_SIGNATURES,
   type MeasurableRuleSignature,
-} from "../src/lib/rule-efficacy.js";
+} from "#src/lib/rule-efficacy.js";
 import { parseProposalRegistry } from "../src/lib/inbox.js";
 
 const fixtureRule = (signatureKind: "ACTIVITY" | "VIOLATION"): MeasurableRuleSignature => ({
@@ -59,12 +58,12 @@ test("W1-T4271: an ACTIVITY-shaped signature reports UNPROVEN with its match cou
 });
 
 test("W1-T4271: a VIOLATION-shaped signature still reaches REPEATING and drafts exactly one idempotent proposal", () => {
-  withStepRows(Array(RULE_EFFICACY_ESCALATION_THRESHOLD).fill("fixture.fire"), (dir, registryPath) => {
+  withStepRows(["fixture.fire", "fixture.fire"], (dir, registryPath) => {
     const report = ruleEfficacyReport(dir, [fixtureRule("VIOLATION")]);
     const rule = report.rules[0];
     assert.equal(rule.status, "REPEATING");
     assert.equal(rule.signatureKind, "VIOLATION");
-    assert.equal(rule.recurrences.length, RULE_EFFICACY_ESCALATION_THRESHOLD);
+    assert.equal(rule.recurrences.length, 2);
     assert.equal(report.measurableCount, 1);
     assert.equal(report.repeatingCount, 1);
     assert.equal(report.repeatIncidentRate, 1);
@@ -75,6 +74,27 @@ test("W1-T4271: a VIOLATION-shaped signature still reaches REPEATING and drafts 
     assert.equal(escalateRepeatingRules(report, registryPath), null);
     assert.equal(parseProposalRegistry(readFileSync(registryPath, "utf8")).length, 1);
   });
+});
+
+test("rule efficacy escalation starts at two recurrences", () => {
+  for (const count of [1, 2]) {
+    withStepRows(Array(count).fill("fixture.fire"), (dir, registryPath) => {
+      const report = ruleEfficacyReport(dir, [fixtureRule("VIOLATION")]);
+      assert.equal(report.rules[0].status, "REPEATING");
+      assert.equal(report.rules[0].recurrences.length, count);
+      const drafted = escalateRepeatingRules(report, registryPath);
+      if (count === 1) {
+        assert.equal(drafted, null);
+        assert.equal(existsSync(registryPath), false);
+      } else {
+        assert.ok(drafted);
+        assert.equal(drafted.length, 1);
+        const proposals = parseProposalRegistry(readFileSync(registryPath, "utf8"));
+        assert.equal(proposals.length, 1);
+        assert.equal(proposals[0].id, ruleEfficacyProposalId(report.rules[0].ruleId));
+      }
+    });
+  }
 });
 
 test("W1-T4271: the shipped bound-fires-on-healthy entry is ACTIVITY-shaped and its 31 post-date rows draft no proposal", () => {

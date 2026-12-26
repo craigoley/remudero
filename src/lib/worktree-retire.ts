@@ -20,7 +20,8 @@
  *   - `git status --porcelain` is empty;
  *   - its HEAD holds no commit absent from origin, OR its task is credited by a `Remudero-Task: <id>`
  *     trailer on origin/main that landed after its HEAD commit. The trailer is the credit because a
- *     squash merge leaves the branch reading "not merged" to `git branch -r --merged` forever.
+ *     squash merge leaves the branch reading "not merged" to `git branch -r --merged` forever;
+ *   - a fully pushed HEAD carries no `plan/` record that never reached origin/main (W1-T16562).
  *
  * SHADOW ONLY. This module has no removal port: it runs no `git worktree remove`, no branch delete
  * and no prune, and a registration whose path is missing is only reported. The first live pass needs
@@ -62,7 +63,9 @@ export type WorktreeKeepReason =
   | "pr-state-unreadable"
   | "dirty"
   | "unpushed-commits"
-  /** A per-tree read (age, status, unpushed count, head time) could not be answered. */
+  /** Pushed to some origin branch, but a `plan/` record it carries never reached origin/main. */
+  | "unlanded-plan-record"
+  /** A per-tree read (age, status, unpushed count, head time, plan records) could not be answered. */
   | "unreadable";
 
 export type WorktreeRetireReason = "fully-pushed" | "credited-by-trailer";
@@ -106,6 +109,8 @@ export interface WorktreeRetirePorts {
   countDirtyFiles: (path: string) => Promise<number | undefined>;
   unpushedCommits: (path: string) => Promise<number | undefined>;
   headCommittedAtMs: (path: string) => Promise<number | undefined>;
+  /** See {@link countUnlandedPlanRecords}. Optional for injected port sets; the defaults always supply it. */
+  unlandedPlanRecords?: (path: string) => Promise<number | undefined>;
   /** Task ids holding a `refs/rmd-dispatch/<id>` ref on origin. */
   dispatchClaims: () => Promise<ReadonlySet<string> | undefined>;
   /** Head branch names of every open PR. */
@@ -219,7 +224,13 @@ async function classifyOne(
 
   const unpushed = await ports.unpushedCommits(reg.path);
   if (unpushed === undefined) return keep("unreadable", { what: "unpushed-commits" });
-  if (unpushed === 0) return { ...base, verdict: "would-retire", reason: "fully-pushed", detail: { age_ms: ageMs } };
+  if (unpushed === 0) {
+    // Pushed is not landed: a commit on any origin branch counts above, merged or not.
+    const unlanded = ports.unlandedPlanRecords === undefined ? 0 : await ports.unlandedPlanRecords(reg.path);
+    if (unlanded === undefined) return keep("unreadable", { what: "plan-records" });
+    if (unlanded > 0) return keep("unlanded-plan-record", { unlanded_plan_records: unlanded });
+    return { ...base, verdict: "would-retire", reason: "fully-pushed", detail: { age_ms: ageMs } };
+  }
 
   const credit = taskId === undefined ? undefined : ctx.credits?.get(taskId);
   if (credit !== undefined) {
@@ -298,6 +309,28 @@ async function treeGit(path: string, args: string[], log: Log, what: string, max
   }
 }
 
+/**
+ * The `plan/` paths HEAD added or changed since it forked from origin/main whose HEAD content no
+ * origin/main commit ever held there. A record that landed and was later edited on main has reached it.
+ * Undefined when git cannot answer.
+ */
+async function countUnlandedPlanRecords(path: string, log: Log): Promise<number | undefined> {
+  const diff = await treeGit(path,
+    ["diff", "--raw", "--no-abbrev", "--no-renames", "--diff-filter=d", "-z", "origin/main...HEAD", "--", "plan/"], log, "plan-records");
+  if (diff === undefined) return undefined;
+  // `-z --raw` alternates `:<modes> <old blob> <new blob> <status>` and the path.
+  const fields = diff.split("\0");
+  let unlanded = 0;
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const blob = fields[i]!.split(" ")[3]!;
+    const held = await treeGit(path,
+      ["log", "-1", "--format=%H", `--find-object=${blob}`, "origin/main", "--", `:(literal)${fields[i + 1]!}`], log, "plan-records");
+    if (held === undefined) return undefined;
+    if (held.trim() === "") unlanded++;
+  }
+  return unlanded;
+}
+
 /** Head branch names of every open PR on `repoSlug`; undefined when the read fails or is malformed. */
 export async function defaultOpenPrHeads(
   repoSlug: string | undefined, log: Log = () => {}, read: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
@@ -345,6 +378,7 @@ export function defaultWorktreeRetirePorts(opts: WorktreeRetireOptions, log: Log
       const s = toInt(await treeGit(path, ["log", "-1", "--format=%ct", "HEAD"], log, "head-commit-time"));
       return s === undefined ? undefined : s * 1000;
     },
+    unlandedPlanRecords: (path) => countUnlandedPlanRecords(path, log),
     dispatchClaims: async () => {
       const out = await treeGit(checkout, ["ls-remote", "origin", "refs/rmd-dispatch/*"], log, "dispatch-claims");
       if (out === undefined) return undefined;
@@ -415,7 +449,7 @@ export async function reportRetirableWorktrees(opts: WorktreeRetireOptions, log:
 
 function definedPorts(opts: WorktreeRetireOptions): Partial<WorktreeRetirePorts> {
   const keys: ReadonlyArray<keyof WorktreeRetirePorts> = ["listWorktrees", "pathExists", "lastActivityMs", "countDirtyFiles",
-    "unpushedCommits", "headCommittedAtMs", "dispatchClaims", "openPrHeads", "credits"];
+    "unpushedCommits", "headCommittedAtMs", "unlandedPlanRecords", "dispatchClaims", "openPrHeads", "credits"];
   const out: Record<string, unknown> = {};
   for (const k of keys) if (opts[k] !== undefined) out[k] = opts[k];
   return out as Partial<WorktreeRetirePorts>;
