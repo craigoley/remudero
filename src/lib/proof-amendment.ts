@@ -652,7 +652,8 @@ export interface ScopeAmendmentRequest {
   /** W1-T15484: "judged-on-request" skips ONLY the changed-path check, for a fix round whose diff touches none of the
    *  requested paths yet. Every other check and the reviewed amendment PR are unchanged; a build-kind ask ignores it. */
   readonly mode?: "judged-on-request";
-  /** W1-T19002: the only test files this ask may name, each one refused as undeclared on this pull request. */
+  /** W1-T19002: the only test files this ask may name, each one refused as undeclared on this pull request. W1-T19217: or, for a
+   *  build, each one an older test its change broke (build-test-scope.ts). */
   readonly refusedTests?: readonly string[];
   /** The older assertions the filing judge let a repair replace (fix-pin-request.ts); the amendment adds them to `replaces_pinned`. */
   readonly replacesPinned?: readonly ReplacedPin[];
@@ -832,7 +833,7 @@ function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAme
     }
     if (path.startsWith("plan/")) return refuse("plan-path", path);
     if (isUngrantableInstrumentPath(path)) return refuse("instrument-path", path);
-    if (path.startsWith("test/") && (build || request.refusedTests?.includes(path) !== true)) return refuse("test-path", path);
+    if (path.startsWith("test/") && request.refusedTests?.includes(path) !== true) return refuse("test-path", path);
     if (!(request.mode === "judged-on-request" && !build) && !request.changedPaths.includes(path)) return refuse("path-not-changed", path);
   }
   const pins = request.replacesPinned ?? [];
@@ -1332,6 +1333,8 @@ export async function saveBuildScopeRecovery(input: {
     if (data === null) throw new Error(`companion is missing: ${path}`);
     return { path, bytes: data, mode: mode & 0o111 ? 0o755 : 0o644 };
   });
+  // W1-T19217: every commit the build made is its work, not the last one alone.
+  const base = git(["merge-base", "refs/remotes/origin/main", headSha]).trim();
   const directory = join(input.root, "state", "recovery", "build-scope", taskId);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const capture = join(directory, `.patch-${randomUUID()}`);
@@ -1340,13 +1343,13 @@ export async function saveBuildScopeRecovery(input: {
   try {
     writeFileSync(capture, "", { flag: "wx", mode: 0o600 });
     created = true;
-    git(["diff", "--binary", `${headSha}^`, headSha, `--output=${capture}`]);
+    git(["diff", "--binary", base, headSha, `--output=${capture}`]);
     patch = readFileSync(capture, "utf8");
   } finally {
     if (created) rmSync(capture, { force: true });
   }
   const data: BuildScopeRecovery = { version: 1, taskId, branch, amendmentUrl, headSha, companions, patch,
-    committedPaths: git(["diff", "--name-only", "-z", `${headSha}^`, headSha]).split("\0").filter(Boolean) };
+    committedPaths: git(["diff", "--name-only", "-z", base, headSha]).split("\0").filter(Boolean) };
   const digest = recoveryDigest(data);
   const path = join(directory, `${digest}.json`);
   writeFileSync(path, JSON.stringify({ data, digest }), { mode: 0o600 });
@@ -1361,25 +1364,45 @@ export async function saveBuildScopeRecovery(input: {
   return path;
 }
 
-/** Writes and cleans up companions through {@link scopeWorkFiles}, the same confined path the read took. */
+/** Writes and cleans up companions through {@link scopeWorkFiles}, the same confined path the read took.
+ *  W1-T19216: most builds ask for a file that main already holds. Its saved edit is measured against the saved commit's copy and
+ *  merged onto main's, as the committed files are, so a build is never thrown away because the file it asked for exists. A
+ *  companion the build itself created is still refused when main has gained that path since. */
 export async function restoreBuildScopeRecovery(
   saved: BuildScopeRecovery, worktreePath: string, git: (args: string[]) => string, io: ScopeWorkIo = scopeWorkIo,
 ): Promise<void> {
   const entries = saved.companions.map((c) => ({ path: c.path, data: c.bytes, mode: c.mode }));
-  const absent = entries.map(({ path }) => ({ path, data: null, mode: 0 }));
-  const existing = (await scopeWorkFiles(worktreePath, absent, false, io)).find((entry) => entry.data !== null);
-  if (existing) throw new Error(`recovery companion already exists: ${existing.path}`);
+  const before = await scopeWorkFiles(worktreePath, entries.map(({ path }) => ({ path, data: null, mode: 0 })), false, io);
+  const onMain = new Set(before.filter((entry) => entry.data !== null).map((entry) => entry.path));
+  const edited = entries.filter(({ path }) => onMain.has(path));
+  const created = entries.filter(({ path }) => !onMain.has(path));
+  for (const { path } of edited) {
+    if (git(["--literal-pathspecs", "ls-tree", "--name-only", saved.headSha, "--", path]).trim() === "") {
+      throw new Error(`recovery companion already exists: ${path}`);
+    }
+  }
+  const absent = created.map(({ path }) => ({ path, data: null, mode: 0 }));
   const patchPath = join(worktreePath, ".rmd-build-scope.patch");
-  try {
-    writeFileSync(patchPath, saved.patch);
+  const apply = () => {
     git(["apply", "--check", "--3way", patchPath]);
     git(["apply", "--3way", patchPath]);
-    await scopeWorkFiles(worktreePath, entries, true, io);
+  };
+  try {
+    if (edited.length > 0) {
+      const paths = edited.map(({ path }) => path);
+      await scopeWorkFiles(worktreePath, edited, true, io);
+      git(["--literal-pathspecs", "diff", "--binary", `--output=${patchPath}`, saved.headSha, "--", ...paths]);
+      git(["--literal-pathspecs", "checkout", "HEAD", "--", ...paths]);
+      apply();
+    }
+    writeFileSync(patchPath, saved.patch);
+    apply();
+    if (created.length > 0) await scopeWorkFiles(worktreePath, created, true, io);
     git(["reset", "--mixed", "HEAD"]);
   } catch (error) {
     git(["reset", "--hard", "HEAD"]);
     try {
-      await scopeWorkFiles(worktreePath, absent, true, io);
+      if (absent.length > 0) await scopeWorkFiles(worktreePath, absent, true, io);
     } catch (cleanup) {
       throw new AggregateError([error, cleanup], `scope recovery restore failed and its companion cleanup did not finish: ${String(cleanup)}`);
     }

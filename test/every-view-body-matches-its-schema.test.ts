@@ -39,6 +39,7 @@ import { CODE_HEALTH_VIEW_NAME, createCodeHealthView, type CodeHealthViewData } 
 import { codeHealthRepositoryStateDir, publishCodeHealthSnapshot } from "#src/lib/code-health-store.js";
 import type { CodeHealthProjectionInput } from "#src/lib/code-health-projection.js";
 import { createActionsView, type ActionsData } from "#src/lib/actions-view.js";
+import { changesDayKey, createChangesView, type ChangesDay, type ChangesOverview } from "#src/lib/changes-view.js";
 import { createTaskView, taskViewKey, type TaskViewData } from "#src/lib/task-view.js";
 import { createDemandBook, TASK_VIEW_NAME } from "#src/lib/view-demand.js";
 import { createInboxThreadView, INBOX_THREAD_VIEW_NAME, inboxThreadViewKey } from "#src/lib/inbox-thread-view.js";
@@ -187,6 +188,8 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
     rateLimit: async () => 4321, diskFree: () => 10_000, selfMeasurement: async () => ({ status: "ok", rows: [{ ts: iso(0), result: { autonomyRate: { status: "measured", zeroTouchRate: 0.5 } } }] }) });
   const workstreams = createWorkstreamsView({ instances: [{ name: "core", ledgerDir: stateDir, repo: "craigoley/remudero", planPath: deps.panelGraph.planPath }], ledgerSource });
   const actions = createActionsView({ instances: [{ name: "core", ledgerDir: stateDir }], ledgerSource });
+  // W1-T19199: what merged, from the closed rows saved above; served with no switch entry.
+  const changes = createChangesView({ instances: [{ name: "core", boardRoot: root, repo: "craigoley/remudero" }, { name: "site", boardRoot: root, repo: "craigoley/site" }] });
   const agent = createAgentView({ instances: [{ name: "core", ledgerDir: stateDir, repo: "craigoley/remudero" }], ledgerSource });
   // W1-T5054: one incident record in core's lifecycle store, so the incidents view's store items are validated.
   writeIncidentLifecycleStore(stateDir, { fp1: { fingerprint: "fp1", title: "t", source: "daemon", kind: "invariant", status: "filed", firstSeenMs: NOW - 60_000, lastSeenMs: NOW, count24h: 2, feedbackId: null, pr: null } });
@@ -207,7 +210,7 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
   const inboxThread = createInboxThreadView({ inboxRoot: root, demand, clock });
   // W1-T13456: the inbox-threads list over the same persisted classification, built once the slow lane below has run.
   const inboxThreads = createInboxThreadsView({ inboxRoot: root });
-  const ticker = createReadModelTicker({ stateDir, instances: [{ name: "core", ledgerDir: stateDir }], views: [...READ_MODEL_VIEWS, now, instances, workstreams, actions, host, agent, incidents, task, codeHealth, inboxThread, inboxThreads], demand, clock, holder: "schema-test", post: () => {} });
+  const ticker = createReadModelTicker({ stateDir, instances: [{ name: "core", ledgerDir: stateDir }], views: [...READ_MODEL_VIEWS, now, instances, workstreams, actions, changes, host, agent, incidents, task, codeHealth, inboxThread, inboxThreads], demand, clock, holder: "schema-test", post: () => {} });
   ticker.tick();
   // W1-T5055: core's analytics refresh, committed as the slow lane hands it over, so the analytics body carries an instance's metrics.
   const analytics = deriveAnalyticsSnapshot([], clock.iso());
@@ -258,7 +261,7 @@ function codeHealthInput(): CodeHealthProjectionInput {
 }
 
 /** The query each routed view is read with; a view missing here fails the corpus check below. */
-const QUERY: Record<string, string> = { [INBOX_THREADS_VIEW_NAME]: "", [INBOX_THREAD_VIEW_NAME]: `?${inboxThreadViewKey(inboxThreadId("ruling:schema"))}`, "nav-badge": "", "read-model": "", repositories: "", now: "?instance=core", instances: "", inbox: "?section=needsYou", feedback: "", "needs-you": "", analytics: "", "daily-progress": "?date=today", [CODE_HEALTH_VIEW_NAME]: CODE_HEALTH_QUERY, workstreams: "", actions: "", host: "", agent: "?instance=core&part=history", incidents: "", task: `?${taskViewKey("core", "W1-T1")}` };
+const QUERY: Record<string, string> = { [INBOX_THREADS_VIEW_NAME]: "", [INBOX_THREAD_VIEW_NAME]: `?${inboxThreadViewKey(inboxThreadId("ruling:schema"))}`, "nav-badge": "", "read-model": "", repositories: "", now: "?instance=core", instances: "", inbox: "?section=needsYou", feedback: "", "needs-you": "", analytics: "", "daily-progress": "?date=today", [CODE_HEALTH_VIEW_NAME]: CODE_HEALTH_QUERY, workstreams: "", actions: "", changes: "", host: "", agent: "?instance=core&part=history", incidents: "", task: `?${taskViewKey("core", "W1-T1")}` };
 
 test("every registered view body validates against its declared schema", async (t) => {
   t.mock.method(systemClock, "now", clock.now);
@@ -295,6 +298,15 @@ test("every registered view body validates against its declared schema", async (
   assert.deepEqual(threads.state === "ok" ? threads.threads.map((row) => row.proposalId) : [], ["ruling:schema"]);
   // W1-T13456: the view takes only a cursor.
   assert.equal((await fetch(`${url}/v1/views/${INBOX_THREADS_VIEW_NAME}?limit=100`, { headers: READ })).status, 400);
+
+  // W1-T19199: the overview and one repository's day, both with no switch entry; a query the view does not take is refused.
+  const changes = bodies.get("changes")!.data as ChangesOverview;
+  assert.deepEqual(changes.repositories.map((r) => [r.instance, r.state]), [["core", "ok"], ["site", "unavailable"]]);
+  const day = await (await fetch(`${url}/v1/views/changes?${changesDayKey("core", "2026-09-30")}`, { headers: READ })).json() as { data: ChangesDay };
+  assert.deepEqual(day.data.changes.map((change) => [change.number, change.taskId]), [[1, "W1-T1"]]);
+  assert.deepEqual(violations(day, declaredBody("/v1/views/changes", "GET", 200)), []);
+  assert.equal((await fetch(`${url}/v1/views/changes?${changesDayKey("core", "2026-09-29")}`, { headers: READ })).status, 404);
+  assert.equal((await fetch(`${url}/v1/views/changes?limit=5`, { headers: READ })).status, 400);
 
   // CONTROL: the bodies are populated, so optional fields were really validated, not skipped.
   assert.equal(((bodies.get("read-model")!.data as { shadow?: unknown[] }).shadow ?? []).length, 1, "the status body carries shadow readiness");

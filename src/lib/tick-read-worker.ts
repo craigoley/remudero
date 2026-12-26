@@ -298,7 +298,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
   let reads = new Map<string, unknown>();
   let generationClock = 0;
   const closedAt = new Map<number, string>();
-  let closedRows: ReadonlyArray<{ number: number; url: string; state: string }> = [];
+  let closedRows: ReadonlyArray<{ number: number; url: string; state: string; headRefOid?: string; authorLogin?: string; headRefName?: string; body?: string }> = [];
   const readKey = (args: string[]) => {
     const endpoint = args.find((arg) => arg.startsWith(`repos/${owner}/${repo}/`));
     let key = args.join("\0");
@@ -662,6 +662,7 @@ export interface RawOpenPr {
   isDraft?: boolean;
   /** W1-T1201: feeds deriveDisposition's age clamp; undefined (no created_at) fails toward unclamped. */
   createdAt?: string;
+  authorLogin?: string;
 }
 
 export const REVIEW_CTX = "remudero-review";
@@ -2878,6 +2879,7 @@ export function* openPrViewSteps(
       createdAt: pr.createdAt,
       headSha: pr.headRefOid,
       autoMergeArmed: pr.autoMergeRequest != null,
+      authorLogin: pr.authorLogin,
       // W1-T54 routing: Dependabot PRs go to dep-review, never fix/clarification; the branch prefix is its contract.
       isDependabot: (pr.headRefName ?? "").startsWith("dependabot/"),
       // The absent-check-suite remedy pushes an empty commit to THIS branch.

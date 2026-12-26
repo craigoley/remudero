@@ -640,6 +640,68 @@ export function clonesTheRepository(content, testDir, root) {
   return false;
 }
 
+// ── W1-T19131: A SUITE WHOSE SOURCE WALK LIVES IN A test/helpers/ MODULE ──────────────────────
+// The sync-spawn censuses call test/helpers/daemon-loop-walk.ts, which lists tracked src and spells
+// the verb `"ls" + "-files"`. The suite names no walk and the one-hop arm above follows no helper, so
+// a src diff reached coverage-shard with the census unrun (#24329, #24087, #24233).
+
+const TOP_LEVEL_FUNCTION = /^(?:export\s+)?(?:(?:async\s+)?function\b\s*\*?\s*|const\s+)([A-Za-z_$][\w$]*)/gm;
+
+/** The top-level functions of a helper's comment-free `code` that list tracked files under one of
+ *  `areas`, directly or by calling one that does. */
+function trackedFileWalkers(code, areas) {
+  const joined = code.replace(/(["'])[ \t]*\+[ \t]*\1/g, "");
+  const found = [...joined.matchAll(TOP_LEVEL_FUNCTION)];
+  const bodies = found.map((m, i) => [m[1], joined.slice(m.index + m[0].length, found[i + 1]?.index)]);
+  const namesArea = (body) => [...areas].some((area) => new RegExp(`["'\`]${area}`).test(body));
+  const walkers = new Set(bodies.filter(([, body]) => namesArea(body) && lsFilesWalksRepo(body)).map(([name]) => name));
+  for (let grew = walkers.size > 0; grew;) {
+    grew = false;
+    for (const [name, body] of bodies) {
+      if (walkers.has(name) || ![...walkers].some((w) => calls(body, w))) continue;
+      walkers.add(name);
+      grew = true;
+    }
+  }
+  return walkers;
+}
+
+function calls(code, name) {
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w$.])${escapedName}\\s*\\(`).test(code);
+}
+
+/**
+ * Whether the suite `content` (in `testDir`) calls a function it imports from a `test/helpers/`
+ * module that lists tracked files under one of `areas`. A suite borrowing only that helper's text
+ * functions is not selected.
+ */
+export function callsHelperWalker(content, testDir, root, areas) {
+  const { stripComments } = runOrReadScanner();
+  for (const m of content.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*["']([.#][^"']+)["']/g)) {
+    const abs = repoImportPath(m[2], testDir, root);
+    if (abs === undefined || !relative(root, abs).split(sep).join("/").startsWith("test/helpers/")) continue;
+    let helper;
+    for (const candidate of [abs.replace(/\.js$/, ".ts"), abs]) {
+      try {
+        helper = fs.readFileSync(candidate, "utf8");
+        break;
+      } catch (err) {
+        if ((err && /** @type {{code?: string}} */ (err).code) !== "ENOENT") throw err;
+      }
+    }
+    if (helper === undefined) continue;
+    const walkers = trackedFileWalkers(stripComments(helper), areas);
+    if (walkers.size === 0) continue;
+    const code = stripComments(content);
+    for (const specifier of m[1].split(",")) {
+      const [imported, local = imported] = specifier.trim().split(/\s+as\s+/);
+      if (walkers.has(imported) && calls(code, local)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * The suites a diff joins that name none of its symbols — enumerated from the tree at run time,
  * never a registry. Listed when relevant to the changed areas: enumerates a population and names
@@ -688,7 +750,8 @@ export function censusSuiteFiles(changedFiles, root = REPO_ROOT) {
     // `["plan", "docs"].map((d) => join(REPO_ROOT, d))` went unselected for #12389 and turned main red.
     const walksAnArea =
       (enumeratesPopulation(content) && namesAreaLoosely(content, areas)) ||
-      importedWalkerWalksArea(content, dirname(abs), root, areas);
+      importedWalkerWalksArea(content, dirname(abs), root, areas) ||
+      callsHelperWalker(content, dirname(abs), root, areas);
     // W1-T13788: a test path read only inside a comment is named, not read.
     const namesATest = content.includes(".test.ts");
     const code = namesATest ? stripComments(content) : content;

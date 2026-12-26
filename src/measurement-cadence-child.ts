@@ -10,7 +10,16 @@ import { ledgerPathFor } from "./lib/ledger-path.js";
 import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measurementCadenceChildMain, measurementCadenceChildRun, namedMeasurementCadenceChildConfig, withFixLineageCadence, type FixLineageCadencePorts } from "./lib/measurement-cadence.js";
 import { loadConfig, type Config } from "./lib/config.js";
 import { refreshReviewPublisherToken } from "./lib/review.js";
+import { sampleChildCpu } from "./lib/run-child-cpu.js";
 import { buildMeasurementCadenceDaemonHooks, HANDLERS } from "./run-task.js";
+
+const ledgerNamedIn = (env: NodeJS.ProcessEnv) => (row: LedgerLine): void =>
+  appendLedger(ledgerPathFor(namedMeasurementCadenceChildConfig(env) ?? loadConfig()), row);
+
+/** The measurement itself, in the ledger the daemon named: some runs say there what they spent their CPU on. */
+export function sampledMeasurement(runId: string, work: () => Promise<number>, env: NodeJS.ProcessEnv = process.env): Promise<number> {
+  return sampleChildCpu({ run_id: runId, task_id: "DAEMON", kind: "measurement" }, work, ledgerNamedIn(env));
+}
 
 export async function withMeasurementCadenceChildToken(opts: {
   runId: string;
@@ -24,7 +33,7 @@ export async function withMeasurementCadenceChildToken(opts: {
   clock?: Clock;
 }): Promise<number> {
   const env = opts.env ?? process.env;
-  const ledger = opts.ledger ?? ((row: LedgerLine) => appendLedger(ledgerPathFor(namedMeasurementCadenceChildConfig(env) ?? loadConfig()), row));
+  const ledger = opts.ledger ?? ledgerNamedIn(env);
   const token = (opts.startRefresh ?? startInstallationTokenRefresh)({
     env,
     refresh: opts.refresh ?? refreshReviewPublisherToken,
@@ -68,5 +77,5 @@ if (flag === MEASUREMENT_CADENCE_CHILD_FLAG && statePath && runId) {
       buildMeasurementCadenceDaemonHooks({ ...(config ? { config } : {}), recordFire }), () => fixLineageCadencePorts(config)),
     measurementCadenceChildAttempt(statePath, runId),
   );
-  void withMeasurementCadenceChildToken({ runId, run: () => measurementCadenceChildMain(statePath, runId, run) }).then((code) => process.exit(code));
+  void withMeasurementCadenceChildToken({ runId, run: () => sampledMeasurement(runId, () => measurementCadenceChildMain(statePath, runId, run)) }).then((code) => process.exit(code));
 }

@@ -3198,10 +3198,13 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
     ...(digests ? { ...readsThroughDigests(opts, digests.ledgerUnion), stepsSeen: opts.stepsSeen ?? await ledgerStepsSeen(opts.stateDir) } : {}),
     shipDateFor: (c, file, needle) => resolved.get(keyOf(file, needle)) ?? fallback(c, file, needle),
   });
-  if (opts.escalate) result.refusalClusters = await clusterRefusalReasons({
-    cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
-    windowMs: DAY_MS, ports: opts.refusalClusters,
-  });
+  if (opts.escalate) {
+    noteMeasurementCadencePhase("refusal_clusters");
+    result.refusalClusters = await clusterRefusalReasons({
+      cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
+      windowMs: DAY_MS, ports: opts.refusalClusters,
+    });
+  }
   shipDates?.finish();
   noteMeasurementCadencePhase("spend_per_merged");
   await writeSpendPerMergedDays(opts, opts.now ?? systemClock.date());
@@ -4573,7 +4576,12 @@ export interface MeasurementCadencePhase {
   at: string;
   /** W1-T19056: the largest committed heap (MB) while each earlier step ran. */
   stepPeaksMb?: Record<string, number>;
+  /** W1-T19228: when each step began, this one included. */
+  stepStartedAt?: Record<string, string>;
 }
+
+/** W1-T19228: one row as each step of a measurement run ends. `kind` names the step. */
+export const MEASUREMENT_CADENCE_STEP_ENDED = "measurement_cadence.step_ended";
 
 let cadencePhaseSink: ((verb: string) => void) | undefined;
 
@@ -4665,10 +4673,12 @@ function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletio
 
 function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
-  if (state.status !== "done" || (state.phase?.verb !== "spend_per_merged" && state.phase?.verb !== FIX_LINEAGE_PHASE)
-    || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
-  // The report reaches spend_per_merged after writing its knowledge result.
-  return parseMeasurementCompletion({ ...state, reportedAt: state.phase.at });
+  // The report reaches spend_per_merged after writing its knowledge result; steps follow the report (W1-T19056).
+  // The cadence wrapper adds fix_lineage_replay after the report; preserve the report's own start time.
+  const reportedAt = state.phase?.verb === "spend_per_merged" ? state.phase.at
+    : state.phase?.stepStartedAt?.spend_per_merged ?? (state.phase?.verb === FIX_LINEAGE_PHASE ? state.phase.at : undefined);
+  if (state.status !== "done" || reportedAt === undefined || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
+  return parseMeasurementCompletion({ ...state, reportedAt });
 }
 
 function previousMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
@@ -4837,6 +4847,21 @@ export async function measurementCadenceChildMain(
   let peakHeapCommittedMb = 0;
   let step: string | undefined;
   const stepPeaksMb: Record<string, number> = {};
+  const stepStartedAt: Record<string, string> = {};
+  // W1-T19228: written as the step ends, so a run that dies later still says how long each step before it took.
+  const recordStepEnd = (outcome: "ended" | "failed") => {
+    if (step === undefined) return;
+    try {
+      appendLedger(join(dirname(statePath), LEDGER_FILENAME), {
+        run_id: runId, task_id: "measurement-cadence", lane: "measurement-cadence", step: MEASUREMENT_CADENCE_STEP_ENDED,
+        kind: step, outcome, attempt: recordedChildState(statePath, runId).attempt,
+        duration_ms: systemClock.now() - Date.parse(stepStartedAt[step]!), heap_peak_mb: stepPeaksMb[step],
+      });
+    } catch (e) {
+      process.stderr.write(`measurement cadence step row not written: ${String(e)}\n`); // costs the row, never the run
+    }
+    step = undefined;
+  };
   const sampleCommitted = () => {
     const committedMb = mb(committedBytes());
     peakHeapCommittedMb = Math.max(peakHeapCommittedMb, committedMb);
@@ -4846,14 +4871,23 @@ export async function measurementCadenceChildMain(
   sampler.unref?.();
   cadencePhaseSink = (verb) => {
     sampleCommitted(); // the end of the step before this one, whose synchronous work no timer could sample
+    recordStepEnd("ended");
     step = verb;
+    stepStartedAt[verb] = systemClock.iso();
     const stats = getHeapStatistics();
-    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: systemClock.iso(), stepPeaksMb } });
+    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: stepStartedAt[verb]!, stepPeaksMb, stepStartedAt } });
   };
   const measured = async (): Promise<MeasurementCadenceRunResult> => {
-    const result = await run();
-    sampleCommitted();
-    return { ...result, stepHeapPeakMb: stepPeaksMb };
+    try {
+      const result = await run();
+      sampleCommitted();
+      recordStepEnd("ended");
+      return { ...result, stepHeapPeakMb: stepPeaksMb };
+    } catch (e) {
+      sampleCommitted();
+      recordStepEnd("failed");
+      throw e;
+    }
   };
   try {
     return await cadenceChildMain(statePath, runId, measured, () => {

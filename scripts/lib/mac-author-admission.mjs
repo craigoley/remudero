@@ -20,7 +20,10 @@ export function macPressureState(text) {
 
 // W1-T10765: what macOS itself needs free while an author run is in flight. Swap grows in 1 GiB files on the
 // same APFS container (6 GiB, 83% used, on the 16 GiB Mac mini on 2026-10-26), so this leaves room for it to double.
+// W1-T19173: that room is the swap the Mac has now, read at each admission. The fixed 10 GiB stands when it is unread.
 export const MAC_AUTHOR_OS_FLOOR_BYTES = 10 * 1024 ** 3;
+/** One macOS swap file: the least a Mac with little or no swap may still allocate. */
+export const MAC_SWAP_FILE_BYTES = 1024 ** 3;
 export const MAC_AUTHOR_PEAK_SAFETY_FACTOR = 2;
 // Measured, not estimated: the full author preflight's own disk growth (its TMPDIR, coverage/ and the tree
 // outside node_modules, .git included), sampled every 5 s on 2026-10-26. Whole-run peaks: a plan-only run
@@ -53,17 +56,33 @@ function measuredReserveRow({stage, selection, workers, overCapacitySubset}) {
   return undefined;
 }
 
+/** What macOS needs free: as much again as the swap it has, never less than one swap file; 10 GiB when unread. */
+function macOsFloorBytes(swapTotalBytes) {
+  return Number.isSafeInteger(swapTotalBytes) && swapTotalBytes >= 0
+    ? Math.max(swapTotalBytes, MAC_SWAP_FILE_BYTES) : MAC_AUTHOR_OS_FLOOR_BYTES;
+}
+
+/** The swap this Mac has allocated, or null when it cannot be read or parsed (W1-T19173). */
+export function readMacSwapTotalBytes({spawn = spawnSync} = {}) {
+  try {
+    return parseMacSwapUsage(boundedMacRead(spawn, '/usr/sbin/sysctl', ['-n', 'vm.swapusage'])).swapTotalBytes;
+  } catch {
+    return null; // deliberate: an unread swap size keeps the 10 GiB floor, and the refusal says it was not read.
+  }
+}
+
 /** The disk reserve one author phase needs: the OS floor plus a safety factor over that phase's measured peak,
  * never above the 20 GiB full-run reserve. An unknown selection, an unmeasured phase or a full fallback's test
  * stage that runs whole keeps the full reserve, so the bound only ever relaxes where a measurement backs it.
- * `row` and `measuredPeakBytes` name the measurement behind the reserve (null when none applied). */
-export function macAuthorReserveBytes(workload = {}) {
+ * `row` and `measuredPeakBytes` name the measurement behind the reserve (null when none applied).
+ * `swapTotalBytes` is the swap read for this admission; without one the floor is 10 GiB. */
+export function macAuthorReserveBytes({swapTotalBytes, ...workload} = {}) {
   const full = {bytes: MAC_AUTHOR_FREE_RESERVE_BYTES, basis: 'existing-20GiB', row: null, measuredPeakBytes: null};
   const found = measuredReserveRow(workload);
   if (!found) return full;
   const [row, times] = found, measured = MAC_AUTHOR_MEASURED_PEAK_BYTES[row] * times;
   if (!Number.isSafeInteger(measured) || measured <= 0) return full;
-  const bytes = MAC_AUTHOR_OS_FLOOR_BYTES + MAC_AUTHOR_PEAK_SAFETY_FACTOR * measured;
+  const bytes = macOsFloorBytes(swapTotalBytes) + MAC_AUTHOR_PEAK_SAFETY_FACTOR * measured;
   return bytes >= full.bytes ? full : {bytes, basis: `measured-${workload.stage}`, row, measuredPeakBytes: measured};
 }
 
@@ -117,8 +136,9 @@ export function macAuthorTestSizing({selection, platform = process.platform, sam
 }
 
 /** What a refusal says about the reserve it applied: the basis, the measured row and peak behind it. */
-function reserveRecord(reserve) {
-  return {basis: reserve.basis, row: reserve.row, measuredPeakBytes: reserve.measuredPeakBytes};
+function reserveRecord(reserve, swapTotalBytes) {
+  return {basis: reserve.basis, row: reserve.row, measuredPeakBytes: reserve.measuredPeakBytes,
+    ...(swapTotalBytes === undefined ? {} : {swapTotalBytes, swapRead: swapTotalBytes !== null})};
 }
 
 /** `allocations` ([{key, path, minimumFreeBytes}]) replaces the workspace/scratch pair with one check per
@@ -270,26 +290,28 @@ export class MacAuthorCapacityRefusal extends Error {
  * when it genuinely applies to `context` (and `bound`); otherwise it keeps that existing reserve and says why.
  * W1-T10926: `memory` ({sample, wait, now, pastWaits}) makes a measured stage wait out memory pressure
  * (awaitMacAuthorMemory). It defaults on only with the native reader: a faked host reading is never paired with this
- * host's real memory, and `null` keeps the single-read rule. */
+ * host's real memory, and `null` keeps the single-read rule. Its `swapTotal` reads the swap the disk reserve follows
+ * once per admission (W1-T19173); without it the reserve keeps the 10 GiB floor. */
 export function requireMacAuthorCapacity(root, stage, readAdmission = readMacAuthorAdmission, workload = undefined,
   memory = readAdmission === readMacAuthorAdmission ? macAuthorMemorySeams() : null) {
   const {boundedProfile, context, bound, ...sizing} = workload ?? {};
   const bounded = workload && Object.hasOwn(workload, 'boundedProfile')
     ? boundedAuthorRequirement(boundedProfile, {context, bound}) : undefined;
-  let read, reserve;
+  let read, reserve, swapTotalBytes;
   if (bounded?.state === 'bounded') {
     reserve = {basis: 'bounded-profile', row: null, measuredPeakBytes: null};
     read = () => readAdmission(root, {reserveBasis: 'bounded-profile',
       minimumFreeBytes: Math.max(...bounded.filesystems.map(row => row.minimumFreeBytes)),
       allocations: bounded.filesystems.map(({key, path, minimumFreeBytes}) => ({key, path, minimumFreeBytes}))});
   } else {
-    reserve = macAuthorReserveBytes({stage, ...sizing});
+    swapTotalBytes = memory?.swapTotal?.();
+    reserve = macAuthorReserveBytes({stage, ...sizing, swapTotalBytes});
     read = () => readAdmission(root, {minimumFreeBytes: reserve.bytes, reserveBasis: reserve.basis});
   }
   const readOnce = () => bounded ? {...read(), boundedProfile: bounded} : read();
   const admission = settleMacAuthorMemory(stage, readOnce(), readOnce, memory, macAuthorMemoryNeed({stage, ...sizing}));
   if (admission.state !== 'admitted' && admission.state !== 'not-applicable')
-    throw new MacAuthorCapacityRefusal(stage, {...admission, reserve: reserveRecord(reserve)});
+    throw new MacAuthorCapacityRefusal(stage, {...admission, reserve: reserveRecord(reserve, swapTotalBytes)});
   return {stage, ...admission};
 }
 
@@ -302,13 +324,14 @@ export function guardedAuthorEntry(argv, {root, readAdmission = readMacAuthorAdm
   runAuthor, reportRefusal = reportMacAuthorRefusal,
   memory = readAdmission === readMacAuthorAdmission ? macAuthorMemorySeams() : null, recordEntry = () => {}} = {}) {
   if (argv.some(arg => ['--help', '-h', '--dry-run'].includes(arg))) return runAuthor(argv);
-  const entry = macAuthorReserveBytes({stage: 'entry'});
+  const swapTotalBytes = memory?.swapTotal?.();
+  const entry = macAuthorReserveBytes({stage: 'entry', swapTotalBytes});
   const read = () => readAdmission(root, {minimumFreeBytes: entry.bytes, reserveBasis: entry.basis});
   const admission = settleMacAuthorMemory('entry', read(), read, memory, macAuthorMemoryNeed({stage: 'entry'}));
   recordEntry(admission);
   if (admission.state === 'admitted' || admission.state === 'not-applicable')
     return runAuthor(argv, {admitHost: (stage, workload) => requireMacAuthorCapacity(root, stage, readAdmission, workload, memory)});
-  reportRefusal(root, {...admission, reserve: reserveRecord(entry)});
+  reportRefusal(root, {...admission, reserve: reserveRecord(entry, swapTotalBytes)});
   return 3;
 }
 
@@ -351,6 +374,7 @@ export function macAuthorRefusalReport(stage, admission) {
   const required = capacityChecks.map(row => row.requiredFreeBytes).filter(Number.isSafeInteger);
   const reserve = {basis: admission?.reserve?.basis ?? admission?.reserveBasis ?? null, row: admission?.reserve?.row ?? null,
     measuredPeakBytes: admission?.reserve?.measuredPeakBytes ?? null,
+    ...(admission?.reserve?.swapRead === undefined ? {} : {swapTotalBytes: admission.reserve.swapTotalBytes, swapRead: admission.reserve.swapRead}),
     admittingFreeBytes: required.length ? Math.max(...required) : admission?.minimumFreeBytes ?? null};
   const summary = {stage, authorWorkStarted: stage !== 'entry', capacityChecks, reserve, ...(diskShort ? {recoveryGuidance:
     {action: 'measure-free-space-again', dryRunCommand: MAC_AUTHOR_JANITOR_DRY_RUN, documentation: 'deploy/mac/JANITOR.md'}} : {})};
@@ -359,7 +383,8 @@ export function macAuthorRefusalReport(stage, admission) {
     `observed ${bytes(row.observedFreeBytes)}; shortfall ${bytes(row.shortfallBytes)}.`);
   lines.push(`Reserve applied: ${reserve.basis ?? 'unknown'}; ` + (reserve.row === null
     ? 'no recorded measurement prices this stage'
-    : `measured row ${reserve.row}, peak ${reserve.measuredPeakBytes} bytes`) +
+    : `measured row ${reserve.row}, peak ${reserve.measuredPeakBytes} bytes` + (reserve.swapRead === undefined ? ''
+      : reserve.swapRead ? `, on ${reserve.swapTotalBytes} bytes of swap` : ', swap not read so 10 GiB is kept for it')) +
     `; the run is admitted with ${bytes(reserve.admittingFreeBytes)} free on each filesystem checked.`);
   const waited = admission?.pressureWait;
   if (waited) lines.push(`Memory wait: ${waited.waitedMs} ms of a ${waited.limitMs} ms limit (${waited.limitBasis}, ` +
@@ -551,7 +576,8 @@ export function macPressureWaitLimit(pastWaits) {
 /** The native seams of the W1-T10926 wait. `pastWaits(stage)` is the stage's own earlier waits (none by default). */
 export function macAuthorMemorySeams({spawn = spawnSync, now = () => Date.now(), pastWaits = () => [], statfs = statfsSync,
   wait = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)} = {}) {
-  return {sample: swapGrowthBytes => readMacMemorySample({spawn, now, statfs, swapGrowthBytes}), now, wait, pastWaits};
+  return {sample: swapGrowthBytes => readMacMemorySample({spawn, now, statfs, swapGrowthBytes}), now, wait, pastWaits,
+    swapTotal: () => readMacSwapTotalBytes({spawn})};
 }
 
 /**
