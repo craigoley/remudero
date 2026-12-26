@@ -13,13 +13,13 @@
  * SMALL AT ITS PEAK. The saved board file is passed over in chunks and only the rows of the kept days are parsed
  * ({@link readRecentMergedRows}); of those the view keeps the fields below, never a whole text.
  *
+ * IMPORTS NO VIEW MODULE: serve reads this file, so a type taken from views.ts would add it to serve's import cycle.
+ *
  * INVARIANT inputs-not-clock: a body is rebuilt when a repository's saved rows change or the UTC day turns. The time the
  * rows were last seen is each source's `asOf`, judged by serve per request, so an old or missing file shows as such.
  */
 import { readRecentMergedRows, recentMergedRowsIdentity, recentMergedRowsObservedAt, type RecentMergedRows } from "./board-snapshot-cache.js";
 import { fixedClock } from "./clock.js";
-import { describeSource } from "./view-freshness.js";
-import { viewKey, type ViewBodySource, type ViewRequestFailure, type ViewSource } from "./views.js";
 
 export const CHANGES_VIEW_NAME = "changes";
 export const CHANGES_VIEW_VERSION = 1;
@@ -126,9 +126,14 @@ const NOT_CHECKED = /\bnot (?:yet |been )?(?:checked|tested|measured|verified|tr
 /** Sections after the author's account of the change: proofs, decisions and trailers. */
 const AFTER_ACCOUNT = /^(?:#+\s*)?(?:Acceptance|Decisions|Checklist)\b.*$/im;
 
+/** The text without its HTML comments. One that is never closed hides the rest, as it does on GitHub. */
+function withoutComments(text: string): string {
+  return text.split("<!--").map((part, at) => (at === 0 ? part : part.includes("-->") ? part.slice(part.indexOf("-->") + 3) : "")).join("");
+}
+
 /** What a pull request's own text says: a short summary, and what its author wrote was not checked. */
 export function changeText(body: string): Pick<ChangeRow, "summary" | "unchecked" | "taskId"> {
-  const text = body.replace(/\r/g, "").replace(/<!--[\s\S]*?-->/g, "");
+  const text = withoutComments(body.replace(/\r/g, ""));
   const taskId = /^Remudero-Task:\s*(\S+)\s*$/m.exec(text)?.[1];
   const prose = (part: string): string[] => part.split(/\n\s*\n/).map((block) => block.split("\n")
     .filter((line) => !/^\s*(?:#|\||```|_Requested by|Remudero-|https?:|🤖)/.test(line)).join("\n").trim()).filter((block) => block !== "");
@@ -146,7 +151,7 @@ export function changeText(body: string): Pick<ChangeRow, "summary" | "unchecked
 export function repairedChange(row: Pick<SavedRow, "number" | "title" | "body">, repository: string): number | undefined {
   const back = /^revert\b/i.test(row.title);
   if (!back && !/^fix\b/i.test(row.title)) return undefined;
-  const account = row.body.replace(/<!--[\s\S]*?-->/g, "").split(AFTER_ACCOUNT)[0].replaceAll(`https://github.com/${repository}/pull/`, "#").replaceAll(`${repository}#`, "#");
+  const account = withoutComments(row.body).split(AFTER_ACCOUNT)[0].replaceAll(`https://github.com/${repository}/pull/`, "#").replaceAll(`${repository}#`, "#");
   const named = Number((back ? /\breverts?\b[^.\n]{0,60}?(?<![\w/])#(\d+)/i : /\bsince\b[^.\n]{0,60}?(?<![\w/])#(\d+)/i).exec(account)?.[1]);
   return named > 0 && named < row.number ? named : undefined;
 }
@@ -193,10 +198,12 @@ function plainOf(changes: readonly ChangeRow[]): PlainChange[] {
 }
 
 export interface ChangesInstance { name: string; boardRoot?: string; repo?: string }
-type Bodies = Array<{ key: string; data: ChangesViewData; sources: ViewSource[] }>;
+/** A source as this view posts it; serve adds the kind, the instance and the bound when it judges it per request. */
+export interface ChangesSource { name: string; asOf: string | null; state: "fresh" | "unavailable"; reason?: string }
+type Bodies = Array<{ key: string; data: ChangesViewData; sources: ChangesSource[] }>;
 interface Held { identity: string; content?: Extract<RecentMergedRows, { ok: true }>["content"]; savedAt?: string; entry: RepositoryChanges; days: ChangesDay[] }
 
-export const changesDayKey = (instance: string, day: string): string => viewKey(new URLSearchParams({ day, instance }));
+export const changesDayKey = (instance: string, day: string): string => `day=${encodeURIComponent(day)}&instance=${encodeURIComponent(instance)}`;
 
 export function createChangesView(opts: { instances: readonly ChangesInstance[] }): {
   name: string;
@@ -249,8 +256,8 @@ export function createChangesView(opts: { instances: readonly ChangesInstance[] 
           moved = true;
         }
         const asOf = slot.content ? recentMergedRowsObservedAt(target.root, target.owner, target.short, slot.content) ?? slot.savedAt ?? null : null;
-        const source = describeSource({ name: `github:${target.instance}`, asOf,
-          ...(slot.entry.state === "ok" ? { state: "fresh" as const } : { state: "unavailable" as const, reason: slot.entry.reason }) });
+        const source: ChangesSource = { name: `github:${target.instance}`, asOf,
+          ...(slot.entry.state === "ok" ? { state: "fresh" as const } : { state: "unavailable" as const, reason: slot.entry.reason }) };
         return { slot, source };
       });
       if (moved || !overview) overview = { from, repositories: slots.map(({ slot }) => slot.entry) };
@@ -263,13 +270,13 @@ export function createChangesView(opts: { instances: readonly ChangesInstance[] 
 }
 
 /** Serve's request check for `GET /v1/views/changes`: no parameter for the overview, or `day` with `instance`. A day without a merge has no body. */
-export function validateChangesRequest(params: URLSearchParams, source?: Pick<ViewBodySource, "body">): ViewRequestFailure | undefined {
+export function validateChangesRequest(params: URLSearchParams, source?: { body(view: string, key?: string): unknown }): { status: number; error: string; detail: string } | undefined {
   const names = [...params.keys()].sort().join(",");
   if (names === "") return undefined;
   if (names !== "day,instance" || !/^\d{4}-\d{2}-\d{2}$/.test(params.get("day")!)) {
     return { status: 400, error: "invalid_request", detail: "the changes view takes no parameter, or ?day=YYYY-MM-DD&instance=<name>" };
   }
-  if (source?.body(CHANGES_VIEW_NAME, "") && !source.body(CHANGES_VIEW_NAME, viewKey(params))) {
+  if (source?.body(CHANGES_VIEW_NAME, "") && !source.body(CHANGES_VIEW_NAME, changesDayKey(params.get("instance")!, params.get("day")!))) {
     return { status: 404, error: "no_changes", detail: "no merge is kept for that repository and day" };
   }
   return undefined;

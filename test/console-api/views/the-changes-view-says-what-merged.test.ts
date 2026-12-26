@@ -115,6 +115,7 @@ test("W1-T19199 criterion 2: a summary quotes the opening sentences, or else the
   const promise = changeText("Remudero-Task: PR-9\n\nAcceptance:\n- invariant:line — still names it | unit test: a\n  kind: guard\n- The wheel turns | unit test: b\n");
   assert.deepEqual(promise, { summary: { from: "promise", text: "The wheel turns" } }, "a guard is no promise, and PR-9 is no task");
   assert.deepEqual(changeText("Acceptance:\n- claim: \"Quoted claim\"\n  proof: \"unit test: b\"\n").summary, { from: "promise", text: "Quoted claim" });
+  assert.deepEqual(changeText("Seen. <!-- hidden --> Also seen. <!-- never closed"), { summary: { from: "text", text: "Seen. Also seen." } });
   assert.deepEqual(changeText(""), {});
 });
 
