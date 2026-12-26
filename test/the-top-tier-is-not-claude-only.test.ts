@@ -4,40 +4,40 @@ import { test } from "node:test";
 import { parse } from "yaml";
 import { validateMounts } from "#src/lib/mounts.js";
 
-// this change. An Architect that exists only while the Claude subscription has headroom is a single
-// point of failure, not a fleet. Ranking the two Azure deployments the fleet already trusts makes
-// a top-tier seat HOLDABLE under squeeze -- and the Tier Invariant must keep meaning exactly what
-// it meant, which is what these tests pin.
+// The rankable Azure successors retain the old capability bands for the Tier Invariant.
 
 const live = () => parse(readFileSync(".remudero/mounts.yaml", "utf8")) as Record<string, any>;
 
 test("the live table still validates — ranking a model does not move any seat", () => {
-  assert.doesNotThrow(() => validateMounts(live(), {}));
+  const mounts = validateMounts(live(), {});
+  assert.equal(mounts.tiers["gpt-6.1-terra"], mounts.tiers.opus);
+  assert.equal(mounts.tiers["gpt-6-luna"], mounts.tiers.sonnet);
+  assert.equal(mounts.capabilities?.claude["gpt-6.1-terra"], "frontier");
+  assert.equal(mounts.capabilities?.claude["gpt-6-luna"], "balanced");
 });
 
-test("terra may hold the Architect seat, and the Judge seat, under squeeze", () => {
+test("Terra 6.1 has sufficient rank for the Architect and Judge seats", () => {
   for (const seat of ["architect", "judge"]) {
     const m = live();
-    m[seat] = { ...m[seat], model: "gpt-5.6-terra" };
+    m[seat] = { ...m[seat], model: "gpt-6.1-terra" };
     assert.doesNotThrow(
       () => validateMounts(m, {}),
-      `${seat} must be holdable by terra — otherwise a maxed Claude subscription has no ${seat} at all`,
+      `${seat} must accept the frontier Terra rank`,
     );
   }
 });
 
-test("luna may NOT hold the Architect seat — the invariant still bites", () => {
-  // luna ranks with sonnet (2). A worker riding sonnet is therefore NOT strictly below it, so the
-  // seat is refused. This is the property that makes the new ranks safe rather than decorative:
-  // adding models did not lower the bar, it only made a model that clears the bar expressible.
+test("GPT-6 Luna ranks too low for the Architect seat", () => {
+  // Luna and Sonnet rank equally, so the Architect would fail strict dominance over workers.
   const m = live();
-  m.architect = { ...m.architect, model: "gpt-5.6-luna" };
+  m.architect = { ...m.architect, model: "gpt-6-luna" };
   assert.throws(() => validateMounts(m, {}), /Tier Invariant \(G-17\) violated/);
 });
 
 test("sol is deliberately unranked, so it cannot be selected by accident", () => {
   const m = live();
-  assert.equal(m.tiers["gpt-5.6-sol"], undefined, "sol is 2.5x terra for the same band — unranked on purpose");
+  assert.equal(m.tiers["gpt-6.2-sol"], undefined);
+  assert.equal(m.tiers["gpt-5.6-sol"], undefined);
   m.architect = { ...m.architect, model: "gpt-5.6-sol" };
   assert.throws(() => validateMounts(m, {}), /must be one of/);
 });

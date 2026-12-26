@@ -65,7 +65,7 @@ import { PR_TERMINAL_STEP, prUrlKey } from "../../lib/ledger-carry.js";
 import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
-import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult } from "../../lib/fix-self-check.js";
+import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, recordSelfCheckProofs, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckProofFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeFeedbackInputs, type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
@@ -192,6 +192,8 @@ export interface FixCommandHost {
   readonly workerCreatedCurrentHead: RunTaskCommandHost["workerCreatedCurrentHead"];
   readonly worktreeHasUncommittedChanges: RunTaskCommandHost["worktreeHasUncommittedChanges"];
   readonly runFixSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
+  /** W1-T18907: the self-check's proof runner; absent (as in production), each proof runs in an awaited check-proof child. */
+  readonly runSelfCheckProof?: SelfCheckProofRunner;
   /** W1-T15064: a failing check's complete job log; absent (as in production), GitHub's job-log endpoint is read. */
   readonly readCiJobLog?: (owner: string, repo: string, jobId: string) => Promise<string>;
 }
@@ -2390,7 +2392,7 @@ async function routeFix(
         : pr.unmetCriteria.filter((c) => !c.met).map((c) => `review:${c.claim}`),
       ledger: persisted, formerCeiling: policy.strikeCap,
       parkedReason: "fix-strike: another operator-requested repair after prior rounds" }, deps.readHostedProofResults,
-      ledgerPath === undefined ? undefined : () => readSweepRepairHistory(ledgerPath));
+      ledgerPath === undefined ? undefined : () => readSweepRepairHistory(ledgerPath, [pr]));
     const notYet = progressNotYet(input);
     if (notYet !== undefined) {
       log("fix.progress_deferred", { pr_number: pr.prNumber, head_sha: pr.headSha, live_head_sha: liveHeadSha, site: "fix-strike", ...notYet });
@@ -3806,6 +3808,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   }
   // W1-T1278 (condition B): this rung's PR number; unparsed skips the pre-strike merge-conflict check.
   const prNumber = host.prNumberFromRef(opts.prUrl);
+  const historySubject = { taskId: opts.taskId, prNumber };
   const handOffCi = (handoff: FixCiWaitHandoff): FixRungOutcome => {
     const reason = "sweep will continue the fix round when CI settles";
     const fields = { task_id: opts.taskId, pr_number: prNumber, pr_url: opts.prUrl, head_sha: handoff.headSha,
@@ -4276,7 +4279,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
     return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
   };
-  const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath);
+  const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath, [historySubject]);
   const consultAtSite = async (parkedReason: string, forJudge = true): Promise<FixProgressResult> => {
     const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     if (currentMergeConflict !== undefined && !judgeIsStandIn) return conflictRoundDecision(persisted, "rung.parked");
@@ -4362,7 +4365,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (handoff.workerRound) {
       const { runId, attempt, round } = handoff.workerRound;
       const history = state === "green"
-        ? deps.ledgerLines?.() ?? fixRoundArchiveRows(await readSweepRepairHistory(deps.ledgerPath))
+        ? deps.ledgerLines?.() ?? fixRoundArchiveRows(await readSweepRepairHistory(deps.ledgerPath, [historySubject]))
         : undefined;
       deps.log("fix.learnings_outcome", { run_id: runId, task_id: opts.taskId, pr_number: prNumber, pr_url: opts.prUrl,
         round_id: handoff.roundId, attempt, round, head_sha: null, outcome: state, pushed_head_sha: handoff.headSha,
@@ -4449,7 +4452,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // the current PR head, and compare the carried head to that same head when selecting its cause.
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
-    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath);
+    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath, [historySubject]);
     const holdHeadSha = prNumber === undefined || repairHistory === undefined ? currentPrHeadSha : conflictRoundHeldHead(
       { taskId: opts.taskId, prNumber, prUrl: opts.prUrl, headSha: currentPrHeadSha },
       holdLedgerRows,
@@ -7461,13 +7464,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let previousUncleared = Number.POSITIVE_INFINITY;
       for (let check = 1; ; check++) {
         const commitSha: string = expectedHeadShaForPush;
+        const proofs = await recordSelfCheckProofs({ criteria: acceptance, worktreePath: opts.worktreePath, headSha: commitSha,
+          target: { owner: opts.reviewBase.owner, repo: opts.reviewBase.repo }, runProof: host.runSelfCheckProof });
         const startedMs = systemClock.now();
         const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, head_sha: commitSha, attempt: check,
-          ...selfCheckBoundFields(checkBound) };
+          ...selfCheckBoundFields(checkBound), ...selfCheckProofFields(proofs) };
         let decision: FixSelfCheckDecision;
         try {
           const checkPrompt = buildFixSelfCheckPrompt({ task: opts.task, prUrl: opts.prUrl, owner: opts.reviewBase.owner,
-            repo: opts.reviewBase.repo, commitSha, priorReasons });
+            repo: opts.reviewBase.repo, commitSha, priorReasons, proofEvidencePath: proofs.state === "recorded" ? proofs.path : undefined });
           const bound = new AbortController();
           const result = await runBoundedFixSelfCheck(host.runFixSelfCheck({ worktreePath: opts.worktreePath, commitSha,
             prompt: checkPrompt, timeoutMs, signal: bound.signal, mount: opts.reviewBase.reviewerMount,

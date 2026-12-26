@@ -135,22 +135,22 @@ test("W1-T12422 criterion 3: a member above the rejected share or the cost ceili
   const over = { ...passing(), rejected: 3 };
   const costly = { ...passing(), medianCaseUsd: 0.0123 };
   assert.ok(over.rejected / over.sent > JUDGE_SHADOW_POOL_BAR.maxRejectedShare);
-  const pool = judgeShadowPool("verify-human", { decisionModels: {}, cashDeployments: ["gpt-oss-120b", "Kimi-K2.6", "gpt-5.6-terra"],
-    record: { replays: { "verify-human": { "cash:gpt-oss-120b": passing(), "cash:Kimi-K2.6": over, "cash:gpt-5.6-terra": costly } } } });
+  const pool = judgeShadowPool("verify-human", { decisionModels: {}, cashDeployments: ["gpt-oss-120b", "Kimi-K2.6", "gpt-6.1-terra"],
+    record: { replays: { "verify-human": { "cash:gpt-oss-120b": passing(), "cash:Kimi-K2.6": over, "cash:gpt-6.1-terra": costly } } } });
   assert.deepEqual(pool.members.map((m) => m.key), ["cash:gpt-oss-120b"]);
   assert.match(pool.excluded.find((e) => e.key === "cash:Kimi-K2.6")!.reason, /rejected 15\.8% of 19 cases, above 10%/);
-  assert.match(pool.excluded.find((e) => e.key === "cash:gpt-5.6-terra")!.reason, /median settled cost per case is \$0\.0123, above \$0\.003/);
+  assert.match(pool.excluded.find((e) => e.key === "cash:gpt-6.1-terra")!.reason, /median settled cost per case is \$0\.0123, above \$0\.003/);
 
   writeFileSync(join(dir, "bakeoff-trialed.json"), JSON.stringify({ trialed: [] }));
-  const deployed: DeployedModel[] = [{ model: "gpt-5.6-terra", billing: "cash", efforts: [], readinessDigest: "a" },
+  const deployed: DeployedModel[] = [{ model: "gpt-6.1-terra", billing: "cash", efforts: [], readinessDigest: "a" },
     { model: "decisions-eastus", billing: "decisions", efforts: [], readinessDigest: "b" }];
   const [proposal] = await runDeploymentBakeoff({ stateDir: dir, deployed, incumbent,
     judgeReplay: async (model) => [{ roles: ["verify-human"], row: model.billing === "cash" ? finished({ median_case_settled_usd: 0.0123 }) : finished() }] });
-  assert.match(proposal!.summary, /\| cash:gpt-5\.6-terra \| verify-human \| all \| 19 \| 0\.0% \| \$0\.0123 \| stays out: its median settled cost per case is \$0\.0123, above \$0\.003 \|/);
+  assert.match(proposal!.summary, /\| cash:gpt-6\.1-terra \| verify-human \| all \| 19 \| 0\.0% \| \$0\.0123 \| stays out: its median settled cost per case is \$0\.0123, above \$0\.003 \|/);
   assert.match(proposal!.summary, /\| decisions:decisions-eastus \| verify-human \| all \| 19 \| 0\.0% \| \$0\.0004 \| joins the pool \|/);
   assert.ok(loadProposalRegistry(join(dir, "inbox-proposals.json")).some((p) => p.id === proposal!.id));
   const stored = readJudgeShadowPoolRecord(dir);
-  assert.deepEqual(judgeShadowPool("verify-human", { decisionModels: DECISIONS, cashDeployments: ["gpt-5.6-terra"], record: stored }).members.map((m) => m.key),
+  assert.deepEqual(judgeShadowPool("verify-human", { decisionModels: DECISIONS, cashDeployments: ["gpt-6.1-terra"], record: stored }).members.map((m) => m.key),
     ["decisions:decisions-eastus"]);
 });
 

@@ -87,16 +87,16 @@ test("the Architect and retro ride the model the opus alias leads with", () => {
   assert.equal(table.synthesis.retro.model, lead);
 });
 
-test("GPT-6 Luna leads economy, Sol leads balanced and frontier, and Terra is in no Codex row", () => {
+test("GPT-6 Luna serves economy, Sol leads balanced and frontier, and Codex omits the retired models", () => {
   const codex = ladder().codex;
   for (const [capability, byEffort] of Object.entries(codex)) {
     for (const [effort, row] of Object.entries(byEffort)) {
-      assert.equal(row.includes("gpt-5.6-terra"), false, `${capability}.${effort} still routes Terra`);
-      const old = row.indexOf("gpt-5.6-luna");
-      if (old >= 0) assert.ok(row.indexOf("gpt-6-luna") >= 0 && row.indexOf("gpt-6-luna") < old, `${capability}.${effort}`);
+      assert.equal(row.includes("gpt-5.6-terra"), false, `${capability}.${effort} still routes Terra 5.6`);
+      assert.equal(row.includes("gpt-5.6-luna"), false, `${capability}.${effort} still routes Luna 5.6`);
     }
   }
   for (const effort of ["low", "medium", "high"]) {
+    assert.ok(codex.economy[effort].includes("gpt-6-luna"));
     assert.equal(codex.balanced[effort][0], "gpt-6.2-sol");
     assert.equal(codex.balanced[effort].some((model) => model.includes("luna")), false, `no Luna in balanced/${effort}`);
   }

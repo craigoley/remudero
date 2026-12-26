@@ -31,7 +31,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { RETRO_ACCEPTANCE_BLOCK_GRAMMAR, retroPrompt } from "../src/run-task.js";
+import { RETRO_ACCEPTANCE_BLOCK_GRAMMAR, retroPrompt } from "#src/lib/retro-prompt.js";
 import {
   acceptanceAuthorTimeCheck,
   isDialectPrefixed,

@@ -9,6 +9,8 @@
 # Merged-since-marker rows and 24 of 25 union pairs repeat R129 or R130, so one ship (W1-T18545, #23612) is new.
 # R138: 47 of 59 union pairs repeat R136 or R137, and all 47 carry a ledger-credit row stamped 2026-12-25T12:07:47.24-.26Z;
 # the four Merged-since-marker rows (W1-T15807, W1-T15808, W1-T15821, W1-T18906) are among them, already logged by R137.
+# R141: 12 of 24 union pairs repeat R140, all gate-side merges from 21:43Z to 22:58Z; the 21:31Z marker precedes R140's run
+# (23:40Z) by 2.1 hours and its sync (#24163, 00:22Z) by 2.9, so the overlap is the marker, not a credit batch.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open
