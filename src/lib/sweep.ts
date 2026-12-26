@@ -8416,7 +8416,7 @@ function deadClaimReviewable(pr: SweepPrView): boolean {
  *  minute ago and is under the ceiling, no exact-input attempt, no refusal and readable contexts. */
 function alongsideCiReviewDue(pr: OpenPrView, policy: SweepPolicy, now: number): boolean {
   const age = pendingAgeMinutes(pr, now);
-  return pr.checksState === "pending" &&
+  return pr.checksState === "pending" && (pr as SweepPrView).reviewCappedPassHeld !== true &&
     pr.requiredContextsUnreadable !== true && pr.reviewPostRefused !== true &&
     (pr.priorReviewAttemptsForInput ?? 0) === 0 &&
     age !== undefined && age >= 1 && age < policy.pendingCeilingMinutes;
@@ -21921,9 +21921,11 @@ function promiseHarvestRetryView(
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
 }
 
-/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input. */
+/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input.
+ *  W1-T15997: a list read before that pending post shows no review; while checks run, the hold still binds. */
 function cappedPassHeldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  if (pr.reviewState !== "pending" || pr.reviewInputDigest === undefined) return false;
+  const unseen = pr.reviewState === "none" && pr.checksState === "pending";
+  if ((pr.reviewState !== "pending" && !unseen) || pr.reviewInputDigest === undefined) return false;
   const key = reviewOutcomeTaskIdFor(pr);
   if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return false;
   const newest = lines.findLast(row => (row.step === "review.posted" || row.step === "review.pending_posted") &&
