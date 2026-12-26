@@ -575,6 +575,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       io.stat(boardClosedCollectionPath(root, owner, repo));
       return false;
     } catch (receiptError) {
+      // deliberate: only an absent receipt proves nothing was ever collected; the caller logs every other case as a refusal.
       return (receiptError as NodeJS.ErrnoException)?.code === "ENOENT";
     }
   };

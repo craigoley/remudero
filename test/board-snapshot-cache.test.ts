@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import {
+  boardClosedCollectionPath,
   boardObservationPath,
   boardOpenSnapshotPath,
   boardSnapshotPath,
@@ -193,6 +194,11 @@ test("missing, malformed, partial, oversized, wrong-repository, and future snaps
         const path = boardSnapshotPath(dir, "o", "r");
         mkdirSync(dirname(path), { recursive: true });
         writeFileSync(path, fixture.content);
+      } else {
+        // W1-T19113: the collection receipt outlived its data file, so a snapshot was lost.
+        const receipt = boardClosedCollectionPath(dir, "o", "r");
+        mkdirSync(dirname(receipt), { recursive: true });
+        writeFileSync(receipt, "{}\n");
       }
       const telemetry: Array<{ event: string; extra?: Record<string, unknown> }> = [];
       const cache = createBoardSnapshotCache(dir, "o", "r", {
