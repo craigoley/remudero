@@ -15,6 +15,7 @@ import { test } from "node:test";
 import { buildFixProgressInput as buildBase, failureEvidenceOf, resolveFixProgress } from "#src/lib/fix-progress-judge.js";
 import { buildFixProgressInput, productionFixProgressJudge, redCheckNames, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const TAIL = [
   "2026-10-13T19:04:01.000Z # Subtest: coverage floor",
@@ -164,7 +165,7 @@ test("the extracted fix rung gives its judge the current CI or semantic evidence
     let captured: FixProgressInput | undefined;
     const outcome = await runFixRung({ taskId: "W1-T9297", runId: `evidence-${mode}`,
       task: { id: "W1-T9297", title: "current evidence", files: ["src/lib/classify.ts"] },
-      prUrl: "https://github.com/o/r/pull/9297", branch: "run-W1-T9297-1", worktreePath: process.cwd(),
+      prUrl: "https://github.com/o/r/pull/9297", branch: "run-W1-T9297-1", worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
       initialSessionId: "controlled-session", mount, settingsFile: "/unused/settings", config: {} as Config,
       budgetUsd: 1, strikeCap: 1, initialReview: review,
       ...(mode === "ci" ? { ciFailures: [{ name: "ci", logTail: TAIL }] } : {}),

@@ -11,6 +11,7 @@ import type { IssueGateway, OpenIssue } from "../src/lib/escalate.js";
 import type { Mount } from "../src/lib/mounts.js";
 import type { Config } from "../src/lib/config.js";
 import type { SpawnWorkerArgs, WorkerResult } from "../src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 
@@ -83,7 +84,7 @@ function baseOpts(log: (step: string, extra?: Record<string, unknown>) => void, 
     task: { id: "W1-T3868X", title: "refused fix", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/3868",
     branch: "run-W1-T3868X-1",
-    worktreePath: process.cwd(),
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "initial-session",
     mount: MOUNT,
     settingsFile: join(root, "settings.json"),

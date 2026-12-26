@@ -8,7 +8,7 @@
  * the standard worker fields on `fix.done` — and a broken receipt sink never blocks the fix.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -21,10 +21,11 @@ import type { IssueGateway, OpenIssue } from "../src/lib/escalate.js";
 import type { Mount } from "../src/lib/mounts.js";
 import type { Config } from "../src/lib/config.js";
 import type { SpawnWorkerArgs, WorkerResult, WorkerSelectionAssignment } from "../src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MOUNT: Mount = { model: "sonnet", effort: "high", maxTurns: 20, contextBudget: 120000 };
 
-// The strike's commit preflight typechecks `worktreePath` (this checkout) after waiting up to 45 minutes for a host
+// The strike’s commit preflight typechecks `worktreePath` after waiting up to 45 minutes for a host
 // test slot, far past the per-test timeout. A typecheck port that did not run makes the preflight record `skipped` at once.
 const NO_HOST_TYPECHECK = {
   typecheck: async () => ({ status: null, output: "typecheck NOT_RUN (no host slot in this fixture)", timedOut: false }),
@@ -79,6 +80,16 @@ function issues(): IssueGateway {
 
 type Row = { step: string } & Record<string, unknown>;
 
+/** A fixture checkout the preflight can typecheck: without both of these it records `skipped` before the port is asked. */
+function typecheckableCheckout(): string {
+  const repo = gitRepo({ kind: "fix-worktree" });
+  writeFileSync(join(repo.dir, "tsconfig.json"), "{}\n");
+  mkdirSync(join(repo.dir, "node_modules"));
+  repo.git("add", "tsconfig.json");
+  repo.git("commit", "--quiet", "-m", "chore: tsconfig");
+  return repo.dir;
+}
+
 /** One fix rung under the daemon's run id, every seam recorded. `raw` is the worker the rung spawns. */
 function fixRung(opts: {
   raw: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
@@ -99,7 +110,7 @@ function fixRung(opts: {
     task: { id: "W1-T4613X", title: "the fix lands", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/4613",
     branch: "run-W1-T4613X-1",
-    worktreePath: process.cwd(),
+    worktreePath: typecheckableCheckout(),
     initialSessionId: "initial-session",
     mount: MOUNT,
     settingsFile: join(root, "settings.json"),

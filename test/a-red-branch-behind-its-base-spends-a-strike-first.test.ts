@@ -23,10 +23,11 @@ import {
   redBaseRefreshFactsFromRest,
   runFixRung,
 } from "./helpers/run-task-test.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
-// The strike's commit preflight typechecks `worktreePath` (this checkout) after waiting up to 45 minutes for a host
+// The strike’s commit preflight typechecks `worktreePath` after waiting up to 45 minutes for a host
 // test slot, far past the per-test timeout. Refusing the slot makes the preflight record `skipped` at once.
 const NO_HOST_TYPECHECK = { testSlot: { privateParentPolicy: "require-entry-protection" as const } };
 
@@ -78,7 +79,7 @@ function baseOpts() {
     task: { id: "W1-T2671", title: "refresh stale red branches" },
     prUrl: "https://github.com/acme/remudero/pull/2671",
     branch: "run-W1-T2671-1788451800000",
-    worktreePath: REPO_ROOT,
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "implement-session",
     mount: MOUNT,
     settingsFile: "/tmp/w1-t2671-settings.json",
