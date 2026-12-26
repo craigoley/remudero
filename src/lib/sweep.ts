@@ -50,7 +50,7 @@ import { runWithReviewLaneChildren } from "./review-lane-children.js";
 import { fixSwapMib, memoryWaitScope, readReviewTreeResidents, reviewAdmissionCharge } from "./host-memory-admission.js";
 import fs, { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, webcrypto } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { daemonInstanceRegistryPath, deployFailedAlertPath, deployLastFailedPath, deployMarkerPath, IMAGE_BUILD_SHA_PATH, readDeployFactsAsync, realDeploySensorsAsync, type AsyncDeploySensors, type DeployFacts } from "./deployer.js";
 import { resolveInstallRoot } from "./install-root.js";
@@ -1194,7 +1194,7 @@ const TERMINAL_UNCREDITABLE_HISTORY_SLICE: EscalationTriageSlice = {
     step, pr_number, head_sha, head, repair_task_id, cause, reason, terminal,
   }),
 };
-let terminalUncreditableHistoryReader: EscalationTriageHistoryReader | undefined;
+let terminalUncreditableHistoryReader: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
 
 /**
  * W1-T3168: is a foreign-head PR actually STUCK, or merely not fleet-owned? The fix rung rightly refuses a branch it does not own (W1-T296), but declining to act does
@@ -1232,10 +1232,12 @@ function terminalUncreditableHeadKey(prNumber: number, headSha: string): string 
   return `${prNumber}:${headSha}`;
 }
 
+const terminalUncreditableHistory = (): ReturnType<typeof createEscalationTriageHistoryReader> =>
+  terminalUncreditableHistoryReader ??= createEscalationTriageHistoryReader({ slice: TERMINAL_UNCREDITABLE_HISTORY_SLICE });
+
 function readTerminalUncreditableHistory(ledgerPath: string): LedgerUnionRecordRead | undefined {
   const stateDir = dirname(ledgerPath);
-  const reader = terminalUncreditableHistoryReader ??= createEscalationTriageHistoryReader({ slice: TERMINAL_UNCREDITABLE_HISTORY_SLICE });
-  const history = reader.current(stateDir, { publishSnapshot: true });
+  const history = terminalUncreditableHistory().current(stateDir, { publishSnapshot: true });
   if (!history.ok) return undefined;
   try {
     if (history.liveFileRead) fs.accessSync(ledgerLivePath(stateDir), fs.constants.R_OK);
@@ -2566,6 +2568,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readLiveState",
   "readCommitParents", // W1-T15162
   "terminalFixStandDown",
+  "readyTerminalFixHistory",
   "readRedBaseRefreshFacts",
   "depReview",
   "retireDepReviewRefusedAsk", // W1-T12955
@@ -3343,6 +3346,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readLiveState"
   | "readCommitParents"
   | "terminalFixStandDown"
+  | "readyTerminalFixHistory"
   | "readRedBaseRefreshFacts"
   | "depReview"
   | "retireDepReviewRefusedAsk"
@@ -6779,6 +6783,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
 
     // W1-T2752 — the outer, synchronous admission seam `runSweep` consults before EITHER
     // dispatch surface invokes `dispatchFix`. Both share the history hold and the same head index.
+    readyTerminalFixHistory: () => terminalUncreditableHistory().hashAhead(dirname(ledgerPath)),
     terminalFixStandDown: (pr) => {
       const historyHold = terminalHistoryHold(true);
       if (historyHold) return historyHold;
@@ -21096,6 +21101,9 @@ export interface SweepDeps {
    * escalated; an undelivered escalation still reaches `dispatchFix` to retry. Omitted, dispatch is unchanged.
    */
   terminalFixStandDown?: (pr: OpenPrView) => string | undefined;
+  /** Awaited before a pass reads {@link terminalFixStandDown}. That read is synchronous and checks every ledger archive's bytes
+   *  the first time: OBSERVED 2026-12-26 on core, seven minutes after a boot, 17.5 s in one stall. Omitted, nothing is prepared. */
+  readyTerminalFixHistory?: () => Promise<void>;
   /** W1-T2789 — fresh reversed-compare evidence for a checks-red PR that the strike table would
    *  otherwise make terminal. Optional or unreadable preserves the ordinary disposition. The
    *  decision itself is {@link decideRedBaseRefresh}, shared verbatim with the fix rung. */
@@ -28906,6 +28914,7 @@ async function runSweepPinned(
       }
     },
   };
+  await sweepDeps.readyTerminalFixHistory?.();
   sweepDeps.markPrelude?.("sweep_entry");
   if (endsForRestart("sweep_entry")) return endedEarly();
   // Alias-bound call site (W1-T2393): the bare `readLedgerLines` regex cannot match a name-bound
@@ -43223,6 +43232,9 @@ export function createEscalationTriageHistoryReader(
    *  `ok` is false when a listed file has no kept rows; `held` counts the files that needed no load. */
   rotations(stateDir: string): Promise<{ ok: boolean; unread: string[]; held: number;
     rotations: Array<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> }>;
+  /** For a slice with `verifyCurrentRotationContents`: before the first `current`, reads and hashes off the loop each rotation
+   *  the shared snapshot names, so that `current` reads only what this could not vouch for. Never throws. */
+  hashAhead(stateDir: string): Promise<void>;
 } {
   const fsDeps = io.fs ?? realLedgerFs;
   const stat = fsDeps.statSync ?? realLedgerFs.statSync;
@@ -43247,6 +43259,7 @@ export function createEscalationTriageHistoryReader(
       loaded = new Map();
       kept.clear();
       snapshotKeys.clear();
+      hashedAhead.clear();
       const spent = loadMs;
       loadMs = 0;
       return spent;
@@ -43263,6 +43276,8 @@ export function createEscalationTriageHistoryReader(
   let loadMs = 0;
   const kept = new Map<string, TriageSliceRotationRead>();
   const snapshotKeys = new Map<string, ReadonlyMap<string, string>>();
+  /** Once per state directory: `current` remembers what it checked, so only a forgotten history is hashed ahead again. */
+  const hashedAhead = new Map<string, Promise<void>>();
   const snapshotPath = (stateDir: string): string => join(stateDir, "cache", "rotation-slices",
     `${encodeURIComponent(identity.holder).replaceAll(".", "%2E")}.json`);
   const seedSnapshot = (stateDir: string): void => {
@@ -43436,12 +43451,31 @@ export function createEscalationTriageHistoryReader(
     for (const path of kept.keys()) if (!stats.has(path)) kept.delete(path);
     return { entries, stats, fresh: fresh.length };
   };
+  const hashSnapshot = async (stateDir: string): Promise<void> => {
+    seedSnapshot(stateDir);
+    for (const [path, { key, read }] of [...kept]) {
+      try {
+        if (statKey(path) !== key) continue;
+        const digest = Buffer.from(await webcrypto.subtle.digest("SHA-256", await fs.promises.readFile(path))).toString("hex");
+        // Bytes that changed or do not match are left to `current`, which reads them itself and decides.
+        if (digest === read.archiveFingerprint && statKey(path) === key) union.hashed(path, key, digest);
+      } catch {
+        // deliberate: `current` reads an unreadable rotation itself, and holds when it cannot.
+      }
+    }
+  };
   return Object.assign(async (stateDir: string, onlyKeys?: ReadonlySet<string>): Promise<LedgerUnionRecordRead> => {
     const { stats } = await load(stateDir);
     const read = current(stateDir, { onlyKeys });
     if (read.ok) await writeSnapshot(stateDir, stats);
     return read;
-  }, { current, lastPass: union.lastPass, lastLoad: (): EscalationTriageHistoryLoad => ({ ...lastLoad }),
+  }, { current, 
+    hashAhead: (stateDir: string): Promise<void> => {
+      const hashing = hashedAhead.get(stateDir) ?? hashSnapshot(stateDir);
+      hashedAhead.set(stateDir, hashing);
+      return hashing;
+    },
+    lastPass: union.lastPass, lastLoad: (): EscalationTriageHistoryLoad => ({ ...lastLoad }),
     rotations: async (stateDir: string) => {
       const { entries, stats, fresh } = await load(stateDir);
       const rotations: Array<{ path: string; rows: ReadonlyArray<Record<string, unknown>> }> = [];
