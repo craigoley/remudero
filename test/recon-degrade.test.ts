@@ -962,7 +962,7 @@ test("a resolvable task record renders byte-identically to the pointer line it r
 // ── W1-T16535: an unresolvable task record is ledgered as a named, non-refusing row ──
 
 /** Dispatch a plan whose record file never reaches the worker's checkout: recon, then implement, both run. */
-async function dispatchWithRecordOutsideWorktree(t: import("node:test").TestContext) {
+async function dispatchWithRecordNotInTree(t: import("node:test").TestContext) {
   const prompts: string[] = [];
   const spawn: typeof spawnWorker = async ({ prompt }) => {
     prompts.push(String(prompt));
@@ -974,7 +974,7 @@ async function dispatchWithRecordOutsideWorktree(t: import("node:test").TestCont
 }
 
 test("an absent task record is ledgered once as task_record.unresolved with its reason", async (t) => {
-  const { ledger } = await dispatchWithRecordOutsideWorktree(t);
+  const { ledger } = await dispatchWithRecordNotInTree(t);
   const rows = ledger.filter((row) => row.step === "task_record.unresolved");
   assert.equal(rows.length, 1, "exactly one task_record.unresolved row per dispatch");
   assert.equal(rows[0]!.task, "T-RECON-DEGRADE", "the row names the task id");
@@ -996,7 +996,7 @@ test("an absent task record is ledgered once as task_record.unresolved with its 
 });
 
 test("an unresolved task record still dispatches and never refuses the run", async (t) => {
-  const { ledger, prompts, res } = await dispatchWithRecordOutsideWorktree(t);
+  const { ledger, prompts, res } = await dispatchWithRecordNotInTree(t);
   assert.ok(ledger.some((row) => row.step === "task_record.unresolved"), "CONTROL: the row was written");
   assert.equal(prompts.length, 2, "recon and implement both dispatched");
   assert.equal(ledger.some((row) => row.step === "run.refused" || row.step === "dispatch.refused"), false);
