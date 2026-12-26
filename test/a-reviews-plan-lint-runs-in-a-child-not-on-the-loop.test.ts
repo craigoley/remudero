@@ -264,3 +264,36 @@ test("review lint reports a real child start error", async (t) => {
     assert.match(result.ran ? "" : result.reason, /lint-plan could not start:.*ENOENT/);
   } finally { childProcess.spawn = realSpawn; syncBuiltinESMExports(); }
 });
+
+test("extracted review lint launches its real offline child and returns the changed-task outcome", async (t) => {
+  const { repo, base } = fixture(t);
+  const extracted = await import("#src/lib/plan-lint-review.js");
+  const rows: string[] = [];
+  const result = await extracted.lintPlanForReview(repo.dir, () => base, undefined, { log: (step) => rows.push(step) });
+  assert.equal(result.ran, true, JSON.stringify(result));
+  if (!result.ran) return;
+  assert.equal(result.checked, 1);
+  assert.equal(result.label, `lint-plan changed-task pass (offline) vs merge base ${base.slice(0, 12)}`);
+  assert.ok(rows.includes("child_entry.spawned"));
+});
+
+test("extracted review lint preserves outcomes and production caller behavior", async (t) => {
+  const { repo, base } = fixture(t);
+  const extracted = await import("#src/lib/plan-lint-review.js");
+  assert.equal(lintPlanForReview, extracted.lintPlanForReview);
+  assert.equal(planLintOutcomeFromOutput, extracted.planLintOutcomeFromOutput);
+  assert.deepEqual(await extracted.lintPlanForReview(undefined), { ran: false, reason: "no PR-head checkout" });
+  const monolith = ["rmd lint-plan: 1 task(s) checked", "✗ T1: 1 violation(s)", "    [monolith-filing] filed in the monolith"];
+  assert.deepEqual(extracted.planLintOutcomeFromOutput(1, monolith, base, false), {
+    ran: true, label: `lint-plan changed-task pass (offline) vs merge base ${base.slice(0, 12)}`, checked: 1,
+    violations: [], skipped: "1 monolith-filing skipped, no plan/tasks.d" });
+  // The production caller: the plan and triage lanes pass the code root through the seam, or run the real helper.
+  const { runReviewPlanLint } = await import("#src/run-task.js");
+  const seen: unknown[][] = [];
+  const fake = (async (...args: unknown[]) => { seen.push(args); return { ran: false, reason: "seam" }; }) as typeof lintPlanForReview;
+  assert.deepEqual(await runReviewPlanLint(fake, repo.dir, { worktreePath: "/code" }), { ran: false, reason: "seam" });
+  await runReviewPlanLint(fake, repo.dir, undefined);
+  assert.deepEqual(seen, [[repo.dir, undefined, undefined, { codeRoot: "/code" }], [repo.dir, undefined, undefined, {}]]);
+  const real = await runReviewPlanLint(undefined, repo.dir, undefined);
+  assert.equal(real.ran, true, JSON.stringify(real));
+});
