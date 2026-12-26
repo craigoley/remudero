@@ -110,6 +110,7 @@ export function createGithubHookServer(opts: GithubHookServerOptions): { server:
       writeMarker: opts.writeMarker ?? writeSweepWakeMarkerAtomicAsync,
       clock: systemClock,
       log,
+      surface: "listener",
       count: (kind, event, action) => countWake(counters, kind, event, action),
     };
   };
