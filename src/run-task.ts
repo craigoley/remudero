@@ -24585,7 +24585,7 @@ export function breakerGateFor(
       // Unavailable history keeps the live-only sensor. Pressure still never refuses dispatch.
       const tally = auditedLifetimeHistory?.tallyFor(taskId, snap);
       pressure = tally === undefined
-        ? hasRepeatedTaskAttributableLifetimeDispatches(snap.lines, taskId)
+        ? hasRepeatedTaskAttributableLifetimeDispatches(snap.lines, taskId, snap.index)
         : effectiveLifetimeDispatches(tally) > 1;
       pressures.set(taskId, pressure);
     }
