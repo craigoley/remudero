@@ -9,13 +9,13 @@
 import { rm, writeFile } from "node:fs/promises";
 
 import { withReceiptWork, type BenchmarkTaskWork } from "./benchmark-run.js";
-import { CHECK_PROOF_EXIT } from "./check-proof.js";
+import { CHECK_PROOF_EXIT, COMMENT_ONLY_DISCRIMINATION_LINE } from "./check-proof.js";
 import { systemClock, type Clock } from "./clock.js";
 import type { Config, WorkerProviderId } from "./config.js";
 import { createIncrementalLedgerUnion } from "./ledger-union.js";
 import type { Mount } from "./mounts.js";
 import { visibleCriteria, type AcceptanceCriterion } from "./plan.js";
-import { defaultProofRunnerAsync, type OpenPullRequestProofResult } from "./pr-open.js";
+import { COLLECTED_NOTHING_CAUSE, defaultProofRunnerAsync, isTestOnlyDiff, type OpenPullRequestProofResult } from "./pr-open.js";
 import {
   buildReviewPrompt, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, parseWhitelistedProof,
   proofFailureTail, reviewerVerdictContract,
@@ -102,16 +102,19 @@ export const SELF_CHECK_PROOFS_FILE = "rmd-self-check-proofs.json";
 /** BACKSTOP: all of one check's proof runs together. check-proof already ends each run at the policy's proof limit. */
 export const SELF_CHECK_PROOFS_TIMEOUT_MS = 15 * 60_000;
 
-/** One head-side run of a proof in `worktreePath`, awaited in a child process. */
+/** One run of a proof in `worktreePath`, awaited in a child process; with `mergeBase`, also run there, as the opener does. */
 export type SelfCheckProofRunner = (
-  proof: string, worktreePath: string, target: SuiteRegistryTarget, timeoutMs: number,
+  proof: string, worktreePath: string, target: SuiteRegistryTarget, timeoutMs: number, mergeBase?: string,
 ) => Promise<OpenPullRequestProofResult>;
 
-const runProofAtHead: SelfCheckProofRunner = (proof, worktreePath, target, timeoutMs) =>
-  defaultProofRunnerAsync(proof, undefined, worktreePath, target, { timeoutMs });
+const runProofInWorktree: SelfCheckProofRunner = (proof, worktreePath, target, timeoutMs, mergeBase) =>
+  defaultProofRunnerAsync(proof, mergeBase, worktreePath, target, { timeoutMs });
+
+/** W1-T19172: a filed proof whose recorded result makes the pull request's opener refuse the build. */
+export interface SelfCheckRefusal { criterionIndex: number; claim: string; clause: string }
 
 export type SelfCheckProofEvidence =
-  | { state: "recorded"; path: string; durationMs: number }
+  | { state: "recorded"; path: string; durationMs: number; refusals: SelfCheckRefusal[] }
   | { state: "unavailable"; reason: string; durationMs: number };
 
 const NOT_A_CHECK = { proof_exec: "not_executable", reason: "the proof names no check the harness can run" } as const;
@@ -131,6 +134,35 @@ export function selfCheckProofOutcome(run: OpenPullRequestProofResult): { proof_
 }
 
 /**
+ * W1-T19172: the merge base a build's proofs also run at, or undefined to run them at the head only. A build that changes
+ * only tests gets none: a proof that passes on main there means main already does the work, and the opener retires the task
+ * on that, so its builder is never asked to make the test fail on main. An unreadable base leaves the check as it was.
+ */
+export async function selfCheckProofBase(worktreePath: string, baseRef = "origin/main"): Promise<string | undefined> {
+  try {
+    const mergeBase = (await hostWorktreeGitAsync(worktreePath, ["merge-base", baseRef, "HEAD"])).trim();
+    const listed = await Promise.all([["diff", "--name-only", mergeBase], ["ls-files", "--others", "--exclude-standard"]]
+      .map((args) => hostWorktreeGitAsync(worktreePath, args)));
+    return isTestOnlyDiff(listed.join("\n").split("\n").filter(Boolean)) ? undefined : mergeBase;
+  } catch (error) { /* the check then runs at the head only, and the opener still judges the base */ return undefined; }
+}
+
+/** Why the opener would refuse this run, in words the builder can act on; undefined when it would not, or when no verdict was reached. */
+function refusalClause(proof: string, run: OpenPullRequestProofResult, mergeBase: string | undefined): string | undefined {
+  const { proof_exec } = selfCheckProofOutcome(run);
+  const said = `The pull request cannot open: its filed proof \`${proof}\``;
+  if (proof_exec === "executed_fail") return `${said} ran and failed.\n${proofFailureTail(run.stdout ?? "", run.stderr)}`;
+  if (run.status === CHECK_PROOF_EXIT.noMatch && !run.error && !run.signal && !COLLECTED_NOTHING_CAUSE.test(run.stdout ?? "")) {
+    return `${said} names a test title that no test file holds. Write that title in one test, character for character, with no escaped character.`;
+  }
+  // Without a base this is a test-only build, or one whose base could not be read: the opener decides it.
+  if (proof_exec !== "executed_stale" || mergeBase === undefined) return undefined;
+  if ((run.stdout ?? "").includes(COMMENT_ONLY_DISCRIMINATION_LINE)) return `${said} matches only comments. The code your change adds must hold that text.`;
+  return `${said} also passes on main without your change, so it does not show what the change does. Make the proof exercise ` +
+    "the behaviour this criterion adds. If main already does what the criterion asks, change nothing and say so in your report.";
+}
+
+/**
  * W1-T18907: run each visible criterion's proof once in the worktree, as the pull request's opener will, and write what
  * was observed for the reviewer. The file names the exact tree the runs read. A holdout is never run or written here,
  * because the worker can read this file. Any failure returns `unavailable`, and the check then uses the older prompt.
@@ -143,9 +175,11 @@ export async function recordSelfCheckProofs(input: {
   runProof?: SelfCheckProofRunner;
   timeoutMs?: number;
   clock?: Clock;
+  /** W1-T19172: from {@link selfCheckProofBase}; every criterion but a guard's then also runs here. */
+  mergeBase?: string;
 }): Promise<SelfCheckProofEvidence> {
   const clock = input.clock ?? systemClock;
-  const runProof = input.runProof ?? runProofAtHead;
+  const runProof = input.runProof ?? runProofInWorktree;
   const startedMs = clock.now();
   const deadlineMs = startedMs + (input.timeoutMs ?? SELF_CHECK_PROOFS_TIMEOUT_MS);
   const git = (...args: string[]) => hostWorktreeGitAsync(input.worktreePath, args);
@@ -156,35 +190,44 @@ export async function recordSelfCheckProofs(input: {
     await rm(path, { force: true });
     const tree = await readTree();
     if (tree.head !== input.headSha) throw new Error(`the worktree is at ${tree.head}, not at ${input.headSha}`);
-    type Run = ReturnType<typeof selfCheckProofOutcome> & { resolution?: string; output?: string };
+    type Run = ReturnType<typeof selfCheckProofOutcome> & { base?: string; resolution?: string; output?: string };
     const runs = new Map<string, Run>();
     const criteria: Record<string, unknown>[] = [];
-    for (const [i, { proof: cited, holdout, satisfied_by }] of input.criteria.entries()) {
+    const clauses = new Map<string, string>();
+    const refusals: SelfCheckRefusal[] = [];
+    for (const [i, criterion] of input.criteria.entries()) {
+      const { claim, proof: cited, holdout, satisfied_by } = criterion;
       if (holdout) continue;
       const proof = cited.trim();
+      const base = (criterion as { kind?: unknown }).kind === "guard" ? undefined : input.mergeBase;
+      const key = `${base ?? ""}\0${proof}`;
       let run: Run | undefined = satisfied_by ? { proof_exec: "not_executable", reason: "credited to an earlier pull request, so not run" }
-        : runs.get(proof) ?? (parseWhitelistedProof(proof, input.target) === null ? NOT_A_CHECK : undefined);
+        : runs.get(key) ?? (parseWhitelistedProof(proof, input.target) === null ? NOT_A_CHECK : undefined);
       if (run === undefined) {
         const leftMs = deadlineMs - clock.now();
-        const result = leftMs > 0 ? await runProof(proof, input.worktreePath, input.target, leftMs)
+        const result = leftMs > 0 ? await runProof(proof, input.worktreePath, input.target, leftMs, base)
           : { status: null, error: "not run: the time for this check's proofs was spent" };
         const resolution = /^resolved:\s+(.+)$/m.exec(result.stdout ?? "")?.[1];
-        run = { ...selfCheckProofOutcome(result), ...(resolution ? { resolution } : {}),
+        run = { ...selfCheckProofOutcome(result), ...(base ? { base } : {}), ...(resolution ? { resolution } : {}),
           output: proofFailureTail(result.stdout ?? "", result.stderr) };
-        runs.set(proof, run);
+        runs.set(key, run);
+        const clause = refusalClause(proof, result, base);
+        if (clause !== undefined) clauses.set(key, clause);
       }
+      const clause = satisfied_by ? undefined : clauses.get(key);
+      if (clause !== undefined) refusals.push({ criterionIndex: i + 1, claim, clause });
       criteria.push({ index: i + 1, proof, ...run });
     }
     const after = await readTree();
     if (after.head !== tree.head || after.changes.join("\n") !== tree.changes.join("\n")) {
       throw new Error("the worktree changed while its proofs ran");
     }
-    if (!criteria.some((c) => String(c.proof_exec).startsWith("executed_"))) throw new Error("no proof run reached a result");
-    await writeFile(path, JSON.stringify({ headSha: tree.head, phase: "self-check", mergeVerdict: false, baseProvided: false,
+    if (refusals.length === 0 && !criteria.some((c) => String(c.proof_exec).startsWith("executed_"))) throw new Error("no proof run reached a result");
+    await writeFile(path, JSON.stringify({ headSha: tree.head, phase: "self-check", mergeVerdict: false, baseProvided: input.mergeBase !== undefined,
       tree: tree.changes.length === 0 ? "the commit headSha, with nothing uncommitted"
         : "the commit headSha plus the uncommitted changes listed here, which no commit holds",
       uncommittedCount: tree.changes.length, uncommitted: tree.changes.slice(0, 100), criteria }), { flag: "wx", mode: 0o600 });
-    return { state: "recorded", path, durationMs: clock.now() - startedMs };
+    return { state: "recorded", path, durationMs: clock.now() - startedMs, refusals };
   } catch (error) {
     return { state: "unavailable", reason: String((error as Error)?.message ?? error).slice(0, 500), durationMs: clock.now() - startedMs };
   }
@@ -193,6 +236,7 @@ export async function recordSelfCheckProofs(input: {
 /** The evidence fields a `*.self_check` row carries. */
 export function selfCheckProofFields(evidence: SelfCheckProofEvidence): Record<string, unknown> {
   return { proof_evidence: evidence.state, proof_evidence_ms: evidence.durationMs,
+    ...(evidence.state === "recorded" && evidence.refusals.length > 0 ? { proof_refused_indices: evidence.refusals.map((r) => r.criterionIndex) } : {}),
     ...(evidence.state === "unavailable" ? { proof_evidence_reason: evidence.reason } : {}) };
 }
 
@@ -203,8 +247,9 @@ function selfCheckProofLines(path: string | undefined): string[] {
     "",
     "THE PROOF EXECUTION JSON OF STEP 4 is in this worktree's git directory, which your file tools may refuse to open.",
     `Read it with your shell: cat ${JSON.stringify(path)}`,
-    "The orchestrator wrote it just now. It holds one run per listed criterion on the tree its `tree` field names, with",
-    "no base run. Judge executed_pass, executed_fail and executed_stale as recorded. A `resolution` line names the moved",
+    "The orchestrator wrote it just now. It holds one run per listed criterion on the tree its `tree` field names. Only a",
+    "criterion with a `base` field also ran at that commit of main; there executed_stale means it passes without the change.",
+    "Judge executed_pass, executed_fail and executed_stale as recorded. A `resolution` line names the moved",
     "file that ran in place of the cited path, so the cited path being absent is not a defect.",
     "Any other proof_exec is no result: neither a pass nor a failure. For it, and for a criterion the file does not",
     "list, look at the proof's code and run that one check here yourself if you can.",
@@ -275,6 +320,23 @@ export function decideFixSelfCheck(transcript: string, criteria: readonly Accept
   });
   return { state: unclearedIndices.length === 0 ? "clear" : "uncleared", criteriaTotal: count,
     clearedCount: count - unclearedIndices.length, unclearedIndices, workerItems };
+}
+
+/**
+ * W1-T19172: a proof the opener refuses is uncleared whatever the reviewer said of it. On 2026-12-24 to 26 this check read
+ * "clear" on builds the open then refused, and nobody could repair them by then. A criterion the reviewer also failed keeps
+ * its clause beside the proof's.
+ */
+export function withRefusedProofs(decision: FixSelfCheckDecision, refusals: readonly SelfCheckRefusal[]): FixSelfCheckDecision {
+  if (refusals.length === 0) return decision;
+  const unclearedIndices = [...new Set([...decision.unclearedIndices, ...refusals.map((r) => r.criterionIndex)])].sort((a, b) => a - b);
+  const items = new Map(decision.workerItems.map((item) => [item.criterionIndex, item]));
+  for (const refusal of refusals) {
+    const judged = items.get(refusal.criterionIndex);
+    items.set(refusal.criterionIndex, { ...refusal, clause: judged ? `${judged.clause}\n  ${refusal.clause}` : refusal.clause });
+  }
+  return { ...decision, state: "uncleared", unclearedIndices, clearedCount: decision.criteriaTotal - unclearedIndices.length,
+    workerItems: [...items.values()].sort((a, b) => a.criterionIndex - b.criterionIndex) };
 }
 
 /** The block appended to the extra worker turn's prompt. */
@@ -414,7 +476,8 @@ export async function runImplementSelfCheck(input: {
     const row = { attempt, head_sha: headSha, criteria_total: input.criteria.length, ...(proofs ? selfCheckProofFields(proofs) : {}) };
     let decision: FixSelfCheckDecision;
     try {
-      decision = decideFixSelfCheck(await input.check(attempt, headSha, proofs?.state === "recorded" ? proofs.path : undefined), input.criteria);
+      const recorded = proofs?.state === "recorded" ? proofs : undefined;
+      decision = withRefusedProofs(decideFixSelfCheck(await input.check(attempt, headSha, recorded?.path), input.criteria), recorded?.refusals ?? []);
     } catch (error) {
       input.log("implement.self_check", { ...row, ...input.reviewerFields?.(), state: "unavailable",
         reason: String((error as Error)?.message ?? error).slice(0, 500), duration_ms: now() - startedMs });
