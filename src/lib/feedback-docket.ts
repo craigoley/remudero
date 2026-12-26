@@ -115,7 +115,7 @@ const TRAILING_TAG_RE = /\[([^[\]]+)]\s*$/;
 /** Extract a deterministic REFERENT from a human feedback string: a trailing bracket tag if
  *  present, else `fallback` (the surface's own natural identifier — a proposal id, task id, or
  *  entry id). Never inferred by an LLM — this is the "no LLM" half of design (i)'s pure gather. */
-export function extractReferent(verbatim: string, fallback: string): string {
+function extractReferent(verbatim: string, fallback: string): string {
   const m = TRAILING_TAG_RE.exec(verbatim.trim());
   const tag = m?.[1]?.trim();
   return tag && tag.length > 0 ? tag : fallback;

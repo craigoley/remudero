@@ -5,7 +5,6 @@ import { join } from "node:path";
 import test from "node:test";
 import {
   buildFeedbackDocket,
-  extractReferent,
   feedbackDocketDue,
   feedbackDocketLookbackWindow,
   readFeedbackDocketMarker,
@@ -46,17 +45,30 @@ function emptyInputs(window: FeedbackDocketWindow = WINDOW): RawFeedbackDocketIn
   return { ledgerLines: [], rejectedFeedback: [], questionLines: [], operatorNotes: [], window };
 }
 
-// ── extractReferent — deterministic, never an LLM ──────────────────────────────────────────
+// ── Referent extraction, observed through the docket ───────────────────────────────────────
 
-test("extractReferent: a trailing bracket tag is read as the referent", () => {
-  assert.equal(extractReferent("the retry banner overlaps the pill. [CLAUDE.md#7]", "fallback"), "CLAUDE.md#7");
-  assert.equal(extractReferent("re-probe host state. [learnings#standing-rule-7]", "fallback"), "learnings#standing-rule-7");
+function reframeReferents(feedbacks: string[], taskId: string): string[] {
+  const ledgerLines = feedbacks.map((feedback, i) => ({ ts: `2026-08-0${i + 2}T00:00:00.000Z`, task_id: taskId, step: "ratify.reframed", feedback }));
+  return buildFeedbackDocket({ ...emptyInputs(), ledgerLines }).items.map((i) => i.referent);
+}
+
+test("a trailing bracket tag stays the docket referent and an untagged item keeps its surface id: tagged", () => {
+  assert.deepEqual(
+    reframeReferents(["the retry banner overlaps the pill. [CLAUDE.md#7]", "re-probe host state. [learnings#standing-rule-7]"], "fallback"),
+    ["CLAUDE.md#7", "learnings#standing-rule-7"],
+  );
 });
 
-test("extractReferent: no tag falls back to the surface's own identifier", () => {
-  assert.equal(extractReferent("the retry banner overlaps the pill", "P25"), "P25");
-  assert.equal(extractReferent("", "P25"), "P25");
-  assert.equal(extractReferent("trailing brackets but empty [ ]", "P25"), "P25");
+test("a trailing bracket tag stays the docket referent and an untagged item keeps its surface id: untagged", () => {
+  assert.deepEqual(
+    reframeReferents(["the retry banner overlaps the pill", "", "trailing brackets but empty [ ]"], "P25"),
+    ["P25", "P25", "P25"],
+  );
+});
+
+test("the referent helper is module-private and no longer a named export of the feedback docket", async () => {
+  const mod = await import("#src/lib/feedback-docket.js");
+  assert.equal("extractReferent" in mod, false);
 });
 
 // ── buildFeedbackDocket — the pure gather ───────────────────────────────────────────────────
