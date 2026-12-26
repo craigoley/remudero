@@ -136,6 +136,24 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["off", "unavailable"],
   },
   {
+    step: "cpu_waste.day",
+    meaning: "One ended day's CPU per run, pass or hour of each kind of work, by source file or program, and how many run children started.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "cpu_waste.found",
+    meaning: "What the CPU loop would file for the newest ended day: a part that got dearer, work that runs more often, or the costliest part; what is under way already, what rose and is no finding, and whose earlier days no longer compare.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "cpu_waste.declined",
+    meaning: "The CPU pass could not read the whole ledger or a history, or another pass was running.",
+    writer: ["pass", "runCpuWaste"],
+    outcomes: ["unavailable"],
+  },
+  {
     step: "inbox.draft_cache_missing",
     meaning: "The daemon skipped a proposal because its current input already has a lint-clean draft receipt, and the cache has no draft for that input. Recorded once per proposal and input.",
     writer: ["buildInboxDraftHook"],

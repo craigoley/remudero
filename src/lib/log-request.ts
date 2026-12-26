@@ -571,7 +571,7 @@ function frameName(value: unknown): string {
  * The public file a profiled frame ran in: a file of this repository, a package or a Node builtin; undefined for anything else.
  * The row's line number is left out, because it counts lines of the compiled file, not of the source.
  */
-function framePlace(frame: Row): string | undefined {
+export function framePlace(frame: Row): string | undefined {
   const full = typeof frame.url === "string" ? frame.url.split(/[?#]/, 1)[0]! : "";
   const url = full.startsWith(OWN_ROOT) ? full.slice(OWN_ROOT.length) : full;
   const file = typeof frame.module === "string" ? frame.module : url;
