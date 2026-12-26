@@ -152,6 +152,28 @@ Consequently, a replay of today's filter alone cannot recover answers that an ea
 reader accepted. Historical acceptances and deployment times remain UNKNOWN without host
 records. This document neither removes that filter nor extends it.
 
+## Update 2026-12-26: the sole-vote harm count is 0
+
+The runtime stores that the census could not reach were read on the fleet host at 15:54Z, read-only.
+This section answers the UNKNOWN cells above; the rest of the census stands as written on its own date.
+
+- **Core's store** (`plan/questions.ndjson` in the daemon's own checkout) holds 2,614 valid rows from
+  2026-10-16T15:10:29Z to 2026-12-26T10:14:04Z. Exactly one has a reaction origin:
+  `issue#13236:reaction:663129112`, task `MEMORY-BUDGET`, `ts` 2026-11-17T14:57:46.633Z, no
+  `reaction_acknowledgement`. It is therefore the only legacy anchor.
+- **That anchor is the admin vote itself.** The vote was created at 14:41:37Z, 16 minutes before the
+  anchor, so it is a pre-anchor `+1` and the exclusion does not reach it.
+- **The bot's `+1`** (663180665, 14:57:47Z) is after the anchor. A bot login is refused already, so it
+  was never an accepted answer.
+- **The other eight instance stores** (askthebot, console, oleyarcade, ops, site, wildtrails, wordisles,
+  wreckterra) hold no row with a reaction origin.
+
+**The sole-vote harm count is 0.** No recorded answer came from a `+1` created at or after an anchor, so
+refusing such a reaction would have discarded no answer. The admin row's anchor exists; its post-anchor
+count is 0. The `escalate` recommendation below asked for these stores and is answered by them.
+
+Limit: core's store begins on 2026-10-16. An answer recorded before that date is not covered.
+
 ## Per-class recommendation
 
 | Author class / content | Recommendation | Evidence and limit |

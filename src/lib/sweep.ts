@@ -38552,9 +38552,9 @@ const lightPassHeadKey = (pr: OpenPrView): string => `${pr.prNumber}@${pr.headSh
 // W1-T11340: each reserved head's release (its pass's `releases` entry), and the in-process reviews a pass aborted.
 const lightPassHeadReleases = new Map<string, () => void>();
 const reclaimedInProcessReviews = new Map<string, ReclaimedInProcessReview>();
-/** An aborted review, the view it was aborted on, and what only it holds: its mutex key and its own head's release. */
+/** An aborted review, the view it was aborted on, and what only it holds: its own head, its mutex key and its own head's release. */
 interface ReclaimedInProcessReview {
-  settled: Promise<void>; pr: OpenPrView; reviewKey?: string; releaseHead?: () => void;
+  settled: Promise<void>; pr: OpenPrView; headSha?: string; reviewKey?: string; releaseHead?: () => void;
 }
 export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 
@@ -38565,9 +38565,11 @@ export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: readonly OpenPrView[], deps: SweepDeps,
   policy: SweepPolicy, now: number): Promise<void> {
   const ceilingMs = policy.pendingCeilingMinutes * 60_000;
-  const record = (pr: OpenPrView, fields: Record<string, unknown>): void => {
+  // W1-T18990: a row names the ABORTED review's own head, since a reader ends that head's claims on it. The listed head stands
+  // in only for a review that names none.
+  const record = (pr: OpenPrView, reviewHeadSha: string | undefined, fields: Record<string, unknown>): void => {
     if (!deps.dryRun) (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
-      step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
+      step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: pr.prNumber, head_sha: reviewHeadSha ?? pr.headSha,
       ceiling_minutes: policy.pendingCeilingMinutes, ...fields });
   };
   const freeHead = (key: string): void => {
@@ -38585,7 +38587,7 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     abandonInProcessReview(aborted.settled);
     if (aborted.reviewKey !== undefined && !childWorkHoldsReviewKey(aborted.reviewKey)) inFlightReviewKeys.delete(aborted.reviewKey);
     aborted.releaseHead?.();
-    record(aborted.pr, { outcome: "released-unsettled" });
+    record(aborted.pr, aborted.headSha, { outcome: "released-unsettled" });
   }
   for (const pr of openPrs) {
     const key = lightPassHeadKey(pr);
@@ -38597,7 +38599,7 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
       // W1-T513's review-key mutex releases only when an attempt settles; this one never did.
       inFlightReviewKeys.delete(reviewOutcomeKeyForPr(pr));
       freeHead(key);
-      record(pr, { outcome: "released-unsettled" });
+      record(pr, aborted.headSha, { outcome: "released-unsettled" });
       continue;
     }
     if (pr.reviewState !== "pending" || !reviewPendingIsStale(pr, policy, now)) continue;
@@ -38605,9 +38607,9 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     if (stuck === undefined) continue;
     // The abort finds its review by PR number, so the review may be an older head's: keep what that review itself holds.
     const review = inFlightReviewRuns.get(stuck.settled);
-    reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, reviewKey: review?.reviewKey,
+    reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, headSha: review?.headSha, reviewKey: review?.reviewKey,
       releaseHead: lightPassHeadReleases.get(`${pr.prNumber}@${review?.headSha}`) });
-    record(pr, { outcome: "aborted", run_age_ms: stuck.ageMs });
+    record(pr, review?.headSha, { outcome: "aborted", run_age_ms: stuck.ageMs });
     // The head frees when the REVIEW settles, not when its admitting pass finishes disposing of it.
     void stuck.settled.then(() => { if (reclaimedInProcessReviews.get(key)?.settled === stuck.settled) freeHead(key); });
     // One loop turn for an abort that settles at once, so this pass admits the freed head itself.

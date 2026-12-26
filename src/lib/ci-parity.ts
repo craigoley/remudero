@@ -3689,6 +3689,8 @@ export interface PreflightFastDeps {
   steps?: readonly FastGateStep[];
   /** Diagnostic monotonic clock only; never the census-pricing or re-measure clock. */
   timingNow?: () => number;
+  /** W1-T15966: the explicit `owner/repo` of the checkout. One a {@link FAST_PROFILES} row names runs that profile instead of {@link FAST_GATE_STEPS}. */
+  repository?: string;
 }
 
 export interface PreflightFastResult {
@@ -3786,6 +3788,68 @@ function censusPrecheckLeaf(repoRoot: string, spawn: PreflightSpawn, stepLog?: P
   return shellOut(() => res, label, process.execPath, args, { cwd: repoRoot });
 }
 
+/**
+ * W1-T15966 — the registered fast-preflight profile of the sandbox repository. The sandbox holds no `package.json`, no npm
+ * script and none of core's runners, so {@link FAST_GATE_STEPS} cannot run there: its first read, the "scripts" key set, throws.
+ * A profile is chosen by the EXPLICIT `owner/repo` identity the caller resolved from the checkout's origin, never by a
+ * guess from the tree's shape; an identity no profile names keeps the harness and consumer selections unchanged.
+ */
+export const SANDBOX_REPOSITORY = "craigoley/remudero-sandbox";
+
+export interface SandboxFastStep {
+  job: string;
+  reason: string;
+  run(repoRoot: string, spawn: PreflightSpawn): CiParityLeafResult;
+}
+
+export interface FastProfile {
+  repository: string;
+  steps: readonly SandboxFastStep[];
+}
+
+/** Every tracked-shape `.mjs` below `scripts/`, repo-relative and sorted; symlinks are never followed. */
+function sandboxScriptFiles(repoRoot: string, dir = "scripts"): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(join(repoRoot, dir), { withFileTypes: true })) {
+    const rel = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) out.push(...sandboxScriptFiles(repoRoot, rel));
+    else if (entry.isFile() && entry.name.endsWith(".mjs")) out.push(rel);
+  }
+  return out.sort();
+}
+
+const SANDBOX_FAST_STEPS: readonly SandboxFastStep[] = [
+  {
+    job: "sandbox-scripts-syntax",
+    reason: "the sandbox's only code is its scripts/*.mjs gate runners, and node alone can parse them; no npm, tsc or core runner is needed",
+    run(repoRoot, spawn) {
+      if (!existsSync(join(repoRoot, "scripts"))) return { ok: true, detail: "SKIPPED — no scripts/ directory in this checkout; nothing to parse here" };
+      const files = sandboxScriptFiles(repoRoot);
+      const failed: string[] = [];
+      for (const file of files) {
+        const leaf = shellOut(spawn, `node --check ${file}`, process.execPath, ["--check", file], { cwd: repoRoot });
+        if (!leaf.ok) failed.push(leaf.detail);
+      }
+      return failed.length > 0
+        ? { ok: false, detail: `FAIL — ${failed.length} of ${files.length} scripts failed node --check\n${failed.join("\n")}` }
+        : { ok: true, detail: `PASS — node --check over ${files.length} scripts/*.mjs file(s)` };
+    },
+  },
+];
+
+/** The registered fast profiles, keyed by explicit `owner/repo`. The harness and consumers are deliberately absent. */
+export const FAST_PROFILES: readonly FastProfile[] = [{ repository: SANDBOX_REPOSITORY, steps: SANDBOX_FAST_STEPS }];
+
+/** The profile registered for exactly this `owner/repo`, or undefined: the caller then keeps its existing selection. */
+export function fastProfileFor(repository: string | undefined): FastProfile | undefined {
+  return repository === undefined ? undefined : FAST_PROFILES.find((profile) => profile.repository === repository);
+}
+
+function runProfileFast(repoRoot: string, profile: FastProfile, spawn: PreflightSpawn): PreflightFastResult {
+  const steps = profile.steps.map((step) => runStep(step.job, () => step.run(repoRoot, spawn)));
+  return { steps, ok: steps.every((s) => s.ok) };
+}
+
 /** `rmd preflight --fast`'s engine. One step per {@link FAST_GATE_STEPS} entry, run and reported
  *  independently, the same discipline as {@link runCiParity}. A script absent from
  *  `package.json`'s "scripts" reports `SCRIPT MISSING`, distinct from `FAIL` (the script ran and
@@ -3793,6 +3857,8 @@ function censusPrecheckLeaf(repoRoot: string, spawn: PreflightSpawn, stepLog?: P
  *  spawn timed inside {@link withoutNodeTestContext}; one without runs as it always has. */
 export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {}): PreflightFastResult {
   const spawn = deps.spawn ?? defaultPreflightSpawn;
+  const profile = deps.steps === undefined ? fastProfileFor(deps.repository) : undefined;
+  if (profile !== undefined) return runProfileFast(repoRoot, profile, spawn);
   const scriptNames = fastGateScriptNames(repoRoot, deps.packageJsonText);
   const now = deps.now ?? Date.now;
   // W1-T12511: the author's static stage (marked by its census answer for this head) runs only the steps no CI job runs.
