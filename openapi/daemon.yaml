@@ -9780,7 +9780,7 @@ components:
             $ref: "#/components/schemas/ProviderRoutingWindowStatus"
         reason:
           type: string
-          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve]
+          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve, divergence-incident]
 
     CodexModelDecisionStatus:
       type: object
@@ -9807,7 +9807,7 @@ components:
           type: string
         preferenceBypass:
           type: string
-          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve, not-visible]
+          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve, not-visible, divergence-incident]
 
     ProviderRoutingProviderStatus:
       type: object
