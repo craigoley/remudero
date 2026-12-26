@@ -12,9 +12,8 @@ function generation(publishedAtMs: number, openPrError?: string) {
 }
 
 test("W1-T19103: auto_triage.repair_snapshot_unavailable no longer recurs", async () => {
-  const daemonModule = "#src/cli/commands/" + "daemon.js";
   const [{ autoTriageRepairReadGeneration }, { fixedClock }] = await Promise.all([
-    import(daemonModule), import("#src/lib/clock.js"),
+    import("#src/cli/commands/daemon.js"), import("#src/lib/clock.js"),
   ]);
   const good = generation(NOW - 2_000);
   const failed = generation(NOW - 1_000, "rate limited");
@@ -27,8 +26,7 @@ test("W1-T19103: auto_triage.repair_snapshot_unavailable no longer recurs", asyn
 });
 
 test("W1-T19103: the symptom is still recorded when its failure occurs", async () => {
-  const taskModule = "#src/run-task" + ".js";
-  const { daemonCommand } = await import(taskModule);
+  const { daemonCommand } = await import("#test/helpers/run-task-daemon.js");
   const home = mkdtempSync(join(tmpdir(), "rmd-t19103-"));
   const root = join(home, "Remudero");
   mkdirSync(join(home, ".config", "remudero"), { recursive: true });
