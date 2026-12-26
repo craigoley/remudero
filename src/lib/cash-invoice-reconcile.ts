@@ -42,6 +42,11 @@ const METERS: readonly CashInvoiceMeter[] = ["input", "cached input", "output"];
 const INVOICE_METER_STEMS: Readonly<Record<string, string | readonly string[]>> = {
   // GPT-6 meters read "6-luna LongCo ...", without "gpt" (W1-T14517); the deployment id still matches.
   "gpt-6-luna": ["gpt-6-luna", "6-luna"],
+  // The sol and terra stems are inferred from the luna meters, not read from Azure (W1-T16418).
+  "gpt-6.2-sol": ["gpt-6.2-sol", "6.2-sol"],
+  "gpt-6.1-sol": ["gpt-6.1-sol", "6.1-sol"],
+  "gpt-6-sol": ["gpt-6-sol", "6-sol"],
+  "gpt-6.1-terra": ["gpt-6.1-terra", "6.1-terra"],
   "DeepSeek-V4-Flash": "V4 Flash",
   "DeepSeek-V4.1-Flash": "V4.1 Flash",
   "Kimi-K2.6": "K2.6",
