@@ -17,6 +17,8 @@ const DIFF = "diff --git a/src/a.ts b/src/a.ts\n+++ b/src/a.ts\n+changed\n";
 function sandboxGit(shown: string[]) {
   return async (argv: string[]): Promise<string> => {
     if (argv[0] === "rev-parse") return argv.length === 3 ? `${HEAD}\n${BASE}\n` : `${HEAD}\n`;
+    // W1-T15688: the shard is listed at the base (so it is not "absent"), yet its `show` still fails below.
+    if (argv[0] === "ls-tree" && argv[1] === "--name-only") return `${argv[argv.length - 1]}\n`;
     if (argv[0] === "show") {
       shown.push(argv[1]!);
       throw new Error(`fatal: path '${argv[1]}' does not exist in '${BASE}'`);

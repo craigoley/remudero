@@ -8,9 +8,10 @@ const coldStartMs = 15 * 60_000;
 // PRIMARY CONTROL: a non-pass streak must have at most this probability under the last passing window.
 const unhealthyProbability = 0.01;
 
-const readHistory = createIncrementalLedgerUnion({ holder: "preopen-gate-health", reducerVersion: "1",
-  project: row => Object.fromEntries(["ts", "step", "run_id", "result", "reason", "duration_ms", "backstop_ms", "backstop_basis",
-    "failed", "failed_detail", "action", "streak_first_ts", "health_state"].filter(key => row[key] !== undefined).map(key => [key, row[key]])) });
+const readHistory = createIncrementalLedgerUnion({ holder: "preopen-gate-health", reducerVersion: "3",
+  project: row => Object.fromEntries(["ts", "step", "run_id", "result", "reason", "duration_ms", "light_duration_ms", "backstop_ms", "backstop_basis",
+    "failed", "failed_detail", "action", "streak_first_ts", "health_state",
+    "decided_by", "hosted_outcome", "hosted_agrees", "hosted_queue_ms", "hosted_run_ms"].filter(key => row[key] !== undefined).map(key => [key, row[key]])) });
 
 /** Read the same fleet history for gate admission and alert deduplication; never trust a partial corpus. */
 export function readPreopenGateRows(stateDir: string): readonly Row[] {
@@ -39,20 +40,51 @@ function timestamp(row: Row): number {
 function measured(row: Row): boolean {
   return row.result === "pass" || row.result === "fail";
 }
-function quantile(sorted: number[], fraction: number): number {
-  return sorted[Math.max(0, Math.ceil(sorted.length * fraction) - 1)];
+
+/** One recent run: how long it took, or (not `complete`) a time it is known to have needed at least. */
+interface RunTime { ms: number; complete: boolean }
+
+/**
+ * W1-T17893: an unmeasured run counts for the time its finished steps took. That is less than it ran, so a run stuck
+ * in one step barely counts and a run that finished none does not: neither can raise the bound that will end it.
+ * W1-T18964: a failed run counts for nothing. Its time says how soon it failed, not how long the gate takes.
+ */
+function runTime(row: Row): RunTime | undefined {
+  // W1-T18857: the time a hosted answer took says nothing about how long the host's own gate needs.
+  if (row.decided_by === "hosted") return undefined;
+  if (row.result === "pass") return positive(row.duration_ms) ? { ms: row.duration_ms, complete: true } : undefined;
+  if (row.result !== "unmeasured" || !positive(row.light_duration_ms) || !positive(row.duration_ms)) return undefined;
+  return { ms: Math.min(row.light_duration_ms, row.duration_ms), complete: false };
 }
 
-/** P95 plus the interquartile spread, floored by every recent pass; rows persist the chosen bound. */
+/** The time `fraction` of the runs finish within (Kaplan-Meier), or undefined when too few finished to say. */
+function quantile(sorted: readonly RunTime[], fraction: number): number | undefined {
+  let unfinished = 1;
+  for (const [i, run] of sorted.entries()) {
+    if (run.complete) unfinished *= 1 - 1 / (sorted.length - i);
+    if (run.complete && unfinished <= 1 - fraction + 1e-9) return run.ms;
+  }
+  return undefined;
+}
+
+/**
+ * P95 plus the interquartile spread, floored by every recent pass; rows persist the chosen bound. While too few runs
+ * finish to read a P95, the longest time seen stands in for it.
+ * TRAP: never under the cold-start bound (W1-T18964). Products learned bounds of 2 to 28 s from runs that failed in
+ * their first seconds, and every later run was cut off before its tests ended. Few or old passes can mislead the same way.
+ */
 export function preopenGateHealth(rows: readonly Row[], now: number): PreopenGateHealth {
   const gates = rows.filter(row => row.step === step && timestamp(row) <= now);
-  const recent = gates.filter(row => measured(row) && timestamp(row) >= now - windowMs && positive(row.duration_ms));
-  const durations = recent.map(row => row.duration_ms as number).sort((a, b) => a - b);
+  const recent = gates.filter(row => timestamp(row) >= now - windowMs);
+  const times = recent.map(runTime).filter(run => run !== undefined).sort((a, b) => a.ms - b.ms || Number(b.complete) - Number(a.complete));
+  const learned = times.some(run => run.complete);
   const persisted = gates.findLast(row => positive(row.backstop_ms));
-  const backstopMs = durations.length > 0
-    ? Math.ceil(Math.max(quantile(durations, 0.95) + quantile(durations, 0.75) - quantile(durations, 0.25),
-      ...recent.filter(row => row.result === "pass").map(row => row.duration_ms as number)))
-    : persisted ? persisted.backstop_ms as number : coldStartMs;
+  const longest = times.at(-1)?.ms ?? 0;
+  const [p25 = longest, p75 = longest, p95] = [0.25, 0.75, 0.95].map(fraction => quantile(times, fraction));
+  const backstopMs = learned
+    ? Math.ceil(Math.max((p95 ?? longest) + p75 - p25, coldStartMs,
+      ...recent.filter(row => row.result === "pass" && row.decided_by !== "hosted" && positive(row.duration_ms)).map(row => row.duration_ms as number)))
+    : persisted ? Math.max(persisted.backstop_ms as number, coldStartMs) : coldStartMs;
   const lastPassIndex = gates.findLastIndex(row => row.result === "pass");
   const lastPassRow = gates[lastPassIndex];
   const trailing = gates.slice(lastPassIndex + 1);
@@ -74,9 +106,52 @@ export function preopenGateHealth(rows: readonly Row[], now: number): PreopenGat
     }
   }
   return {
-    backstopMs, backstopBasis: durations.length ? "measured-p95-plus-iqr" : persisted ? "persisted" : "cold-start",
+    backstopMs, backstopBasis: learned ? "measured-p95-plus-iqr" : persisted ? "persisted" : "cold-start",
     state: streakProbability === undefined ? "unknown" : streakProbability <= unhealthyProbability ? "unhealthy" : "healthy",
     nonPassStreak, lastPass: lastPassRow?.ts as string | undefined, passRate, streakProbability,
     failedSteps: [...failed.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
   };
+}
+
+/** W1-T18857: whether the hosted gate's answer may decide a build now. */
+export interface HostedGateStanding {
+  decides: boolean;
+  /** Why the host's own gate decides, when it does. */
+  reason?: string;
+  /** How long an answer is worth waiting for: the longest any run in the window took from its event to its end. */
+  waitMs: number;
+}
+
+/** PRIMARY CONTROL: the share of comparisons in which the two gates may differ, set when the hosted gate was planned (W1-T17962). */
+const acceptedDisagreement = 1 / 50;
+
+/** The chance of `count` or more disagreements in `pairs` comparisons when each has `share` chance of one. */
+function chanceOfAtLeast(count: number, pairs: number, share: number): number {
+  let exactly = Math.pow(1 - share, pairs);
+  let fewer = 0;
+  for (let k = 0; k < count; k++) {
+    fewer += exactly;
+    exactly *= ((pairs - k) / (k + 1)) * (share / (1 - share));
+  }
+  return 1 - fewer;
+}
+
+/**
+ * The hosted answer decides while the last seven days hold a comparison with the host's own gate, their disagreements are no more
+ * than the accepted share explains, and the newest run that was sent was answered. Otherwise both gates run and the host's
+ * decides, which is also what brings new comparisons and shows that answers come again.
+ */
+export function hostedGateStanding(rows: readonly Row[], now: number): HostedGateStanding {
+  const sent = rows.filter(row => row.step === step && timestamp(row) <= now && timestamp(row) >= now - windowMs
+    && typeof row.hosted_outcome === "string" && row.hosted_outcome !== "not_pushed");
+  const waitMs = Math.max(0, ...sent.map(row => positive(row.hosted_run_ms) ? row.hosted_run_ms + (positive(row.hosted_queue_ms) ? row.hosted_queue_ms : 0) : 0));
+  const pairs = sent.filter(row => typeof row.hosted_agrees === "boolean");
+  const disagreed = pairs.filter(row => row.hosted_agrees === false).length;
+  if (pairs.length === 0) return { decides: false, reason: "no comparison in seven days", waitMs };
+  const newest = sent.at(-1)!;
+  if (newest.hosted_outcome !== "answered") return { decides: false, reason: `the newest hosted run was ${String(newest.hosted_outcome)}`, waitMs };
+  if (chanceOfAtLeast(disagreed, pairs.length, acceptedDisagreement) <= unhealthyProbability) {
+    return { decides: false, reason: `the two gates disagreed on ${disagreed} of ${pairs.length} heads`, waitMs };
+  }
+  return { decides: true, waitMs };
 }

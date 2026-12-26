@@ -21,7 +21,7 @@ import { HOST_LOCK_SILENT_STEP, hostLockSilence, isHostWrittenLock, readInflight
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import type { Config } from "./config.js";
 import { workerClassOfLane } from "./host-memory-learning.js";
-import { spawnWorker, workerLedgerFields, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment } from "./worker.js";
+import { spawnWorker, workerEvidenceFields, workerLedgerFields, type SpawnWorkerArgs, type WorkerResult, type WorkerSelectionAssignment } from "./worker.js";
 import { OPENWEIGHT_TEMPERATURE, observeServedModelsPerCall, observedServedModelOf, returnedServedModelOf, thrownInCallServedModelOf, unscopedObservedServedModelOf } from "./worker-provider.js";
 import type { ExperimentIntentionToTreat } from "./routing-experiments.js";
 
@@ -604,8 +604,9 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult) {
     })) : undefined;
   const servedModelSource = (result as { servedModelSource?: unknown }).servedModelSource;
   return {
-    // The private ledger row owns attempt identity; the public-safe benchmark envelope below does not.
-    ...(fields.execution_evidence === undefined ? {} : { execution_evidence: fields.execution_evidence }),
+    // The private ledger row owns attempt identity and the call's one full copy of its evidence (W1-T18003); the
+    // public-safe benchmark envelope below holds neither.
+    ...workerEvidenceFields(result),
     served_model: fields.served_model,
     // W1-T12151: the source the Codex command wrote that named the served model.
     ...(fields.served_model !== null && result.provider === "codex" && typeof servedModelSource === "string"
@@ -895,6 +896,33 @@ export function attemptAssignmentJoin(assignmentId: string | undefined, threw: b
   return { selection_assignment_unavailable_reason: threw ? "spawn-threw-before-assignment" : "assignment-not-observed" };
 }
 
+/** The dispatch lane's model-fallback observer: one `worker.attempt` row per failed attempt. */
+export function dispatchFallbackObserver(
+  log: (step: string, fields: Record<string, unknown>) => void,
+  caller?: SpawnWorkerArgs["onModelFallbackAttempt"],
+): NonNullable<SpawnWorkerArgs["onModelFallbackAttempt"]> {
+  return (attempt) => {
+    let resources: Record<string, unknown> = {
+      served_model_reason: "worker-result-not-reported",
+      terminal_evidence: { state: "unavailable", reason: "worker-result-not-reported" },
+    };
+    try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
+    catch (error) {
+      const reason = "worker-result-fields-unavailable";
+      resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
+      console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_resource_unavailable", reason,
+        error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
+    }
+    try { log("worker.attempt", { ...attemptAssignmentJoin(attempt.selectionAssignmentId, false),
+      attempted_model: attempt.model, success: false, worker_failure: attempt.reason, ...resources }); }
+    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_attempt_unavailable",
+      reason: "ledger-write-failed" })); }
+    try { caller?.(attempt); }
+    catch { console.error(JSON.stringify({ event: "benchmark.dispatch_fallback_hook_unavailable",
+      reason: "caller-hook-failed" })); }
+  };
+}
+
 /** Terminal status and reported reservation facts survive independently of fallible usage reads.
  * These are neither a transport counter nor a second accounting authority. In particular, a
  * budget refusal or missing price cannot establish whether the provider was invoked. */
@@ -932,7 +960,7 @@ export function benchmarkNonDispatchSpawn(
     : laneOrReader.readTask;
   return async (requested) => {
     // The host memory budget reserves (and learns) by class, and the lane names it: a caller's own class still wins.
-    const args: SpawnWorkerArgs = { ...requested, workerClass: requested.workerClass ?? workerClassOfLane(lane) };
+    const args: SpawnWorkerArgs = { ...requested, workerClass: requested.workerClass ?? workerClassOfLane(lane), memoryLane: lane };
     // W1-T4613: the caller already receipts this worker; a second pair would count it twice.
     if (callerOwnsBenchmarkReceipt(args)) return raw(args);
     let observedAssignmentId: string | undefined;

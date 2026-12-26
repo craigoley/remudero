@@ -59,7 +59,7 @@ export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDra
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
 import { resolveHeadroomLimitPct, type HeadroomPolicy, type SdkUsageCase, type UsageSnapshot, type WeeklyWindow } from "./headroom.js";
 import type { Config, WorkerProviderId } from "./config.js";
-import { loadMounts, mountsPath, type CapabilityLadder } from "./mounts.js";
+import { claudeAliasLeadOf, claudeCandidatesFrom, loadMountsForConfigRoot, mountsPath, type CapabilityLadder } from "./mounts.js";
 import { ALLOWED_NETWORK_DOMAINS, validateWorkerSettingsFile } from "./settings.js";
 import { makeTempDir, withTempDir } from "./tmp.js";
 import { assertInstanceRegistryRuntimeCurrent, assertInstanceRegistryWorkerEnvironment, runtimeInstanceRegistryPrivateFile, InstanceRegistryRuntimeError } from "./instance-registry-selection.js";
@@ -70,7 +70,7 @@ import { cashDeploymentEndpoint, cashDeploymentTarget } from "./config-schema.js
 import {
   hasUsableTypecheckBuildInfo, installedTypescriptVersion, learnedTypecheckWarmPeakBytes, lowMemoryTypecheckArgs, measuredTypecheckArgs,
   recordTypecheckPeak, seedFromCanonical, takeTypecheckObservation, TYPECHECK_BUILDINFO_NAME,
-  typecheckEnv, typecheckPeakBytes, type TypecheckObservation, type TypecheckPeakRow,
+  typecheckEnv, typecheckPeakBytes, watchTypecheckReuse, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
 import { acquireTestSlotAsync, admitStaticWorkAsync, defaultTestSlots, readHostLoad, readMemoryHeadroom, testRunConcurrency, TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
 import { selectFromRoutingPool, type RoutingPoolDecision, type RoutingPoolRequest, type RoutingPoolSnapshot } from "./model-pool.js";
@@ -85,7 +85,9 @@ import {
   type StderrFailure,
   type StderrSink,
 } from "./worker-containment.js";
+import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { readBoundedFileTail, type FileTail } from "./bounded-file-tail.js";
+import { addAllArgs, sandboxPlaceholderPaths } from "./porcelain-status.js";
 import {
   CASH_WEB_SEARCH_KEY_ENV,
   CASH_WEB_SEARCH_MAX_RETRIEVED_TOKENS,
@@ -119,6 +121,8 @@ interface CodexSpawnArgs {
   tools?: string[];
   /** The shell-less surface a caller declares only when its harness owns git (run-task.ts's coherence rule). */
   cashTools?: readonly string[];
+  /** The task's own `files:`. A commit made here never takes one of them for a file the sandbox left (W1-T18810). */
+  declaredFiles?: readonly string[];
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   runId?: string;
@@ -431,7 +435,6 @@ export interface CodexModelDecision {
    * {@link capabilityFallbackReason} to the lane that downgraded. */
   requestedModel?: string;
   /** W1-T3097: present ONLY for an unreadable capability table; see {@link resolveCodexCapability}.
-   * A loaded table with no model row uses the documented "balanced" default without a reason.
    * Keep read failure distinct from policy when attributing `served_model`. */
   capabilityFallbackReason?: CodexCapabilityFallbackReason;
   /** W1-T3958: the routing-pool-v1 receipt, present only when the read was given a pool. */
@@ -697,6 +700,16 @@ export function providerEligibility(capacity: ProviderCapacity, reservePercent: 
     return { eligible: true, lane: "codex-credits", headroomPercent };
   }
   return { eligible: false, reason: "below-reserve", headroomPercent };
+}
+
+/** The reserve at which a model comparison (a sealed build pair, a second review) stops: 5 points before ordinary work does (W1-T18697). */
+export const comparisonReservePercent = (reservePercent: number): number => reservePercent + 5;
+
+/** Whether a subscription has room for a comparison. Its curve is one rung whatever the reset: the reserve that ordinary work may spend in a
+ *  window's last day is never a comparison's. A caller also refuses a verdict that names a lane, which is credits and not headroom. */
+export function comparisonEligibility(capacity: ProviderCapacity, reservePercent: number): ProviderEligibility {
+  const reserve = comparisonReservePercent(reservePercent);
+  return providerEligibility(capacity, reserve, { nowMs: 0, policy: [{ maxHoursToReset: Infinity, limitPct: 100 - reserve }] });
 }
 
 /** W1-T4617: record selection probability for outcome weighting. One uniform draw uses FNV-1a
@@ -1033,7 +1046,7 @@ interface CodexModelListResult {
 /** W1-T2573: last-resort candidates ONLY when mounts' capabilities are unavailable/omitted.
  * Real routing uses {@link CapabilityLadder.codex}; missing data preserves fail-soft dispatch. */
 const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
-  economy: ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
+  economy: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
   balanced: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"],
   frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"],
 };
@@ -1206,6 +1219,7 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   // Terra metadata (2026-10-27): 922K input, conservatively leaving room for output as above.
   // https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61
   "gpt-6.1-terra": { totalTokens: 922_000, readAt: "2026-10-27" },
+  "muse-ember-1.1": { totalTokens: 1_048_576, readAt: "2026-12-25" },
 };
 
 /** Fit-only bytes/token estimate, NEVER pricing. Nano's $0.05/1M input, 5,000 output ceiling,
@@ -1955,17 +1969,16 @@ export interface CodexCapacityDeps {
 }
 
 /**
- * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's. A missing or malformed table
- * degrades to `undefined`, the documented fallback, rather than blocking a capacity read.
+ * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's, `config.root` before the core
+ * install (W1-T17864). A malformed table degrades to `undefined`, the documented fallback.
  */
 function resolveCapabilityLadder(config: Config, deps: CodexCapacityDeps): CapabilityLadder | undefined {
   if (deps.capabilities) return deps.capabilities;
-  const path = mountsPath(config.root);
   try {
-    return loadMounts(path).capabilities;
+    return loadMountsForConfigRoot(config.root).capabilities;
   } catch (error) {
     // Compatibility fallback to the pre-capability path; W1-T14880 logs the path and error.
-    console.error(JSON.stringify({ event: "worker.provider.capability_table_unloadable", path,
+    console.error(JSON.stringify({ event: "worker.provider.capability_table_unloadable", path: mountsPath(config.root),
       reason: String((error as Error)?.message ?? error) }));
     return undefined;
   }
@@ -2096,8 +2109,6 @@ export async function readCodexRuntime(
     const cancelDeadline = loopAvailableDeadline(systemClock, timeoutMs, () => {
       const malformed = malformedStdoutLines > 0 ? `; malformed app-server stdout: ${malformedStdoutLines} line(s)` : "";
       // THE DEADLINE OVERRAN => WE STALLED, NOT THE APP-SERVER. See CODEX_DEADLINE_OVERRUN_MS.
-      // The child's reply may be sitting unread in the poll queue right now; this exchange
-      // observed nothing about Codex and must not be reported as evidence against it.
       const elapsedMs = monotonicNow() - deadlineSetAt;
       if (malformedStdoutLines === 0 && elapsedMs >= timeoutMs + CODEX_DEADLINE_OVERRUN_MS) {
         // Timers run before the poll phase that delivers child stdout. Give a reply already
@@ -2867,6 +2878,7 @@ interface CodexJsonEvent {
   error?: { message?: string };
   item?: {
     type?: string; text?: string; command?: string; aggregated_output?: string;
+    exit_code?: unknown;
     /** An `error` item's text; a model reroute is reported this way (see {@link CODEX_REROUTE_RE}). */
     message?: string;
     /** A `file_change` item's changed paths; `kind` is "add", "update" or "delete". */
@@ -3343,7 +3355,8 @@ export class CodexJsonlAccumulator {
 
   constructor(private nowMs: number, private readonly pendingFile?: string, private readonly observeToolLineage?: (raw: unknown) => void,
     private readonly observeMessage?: (text: string, tsMs: number) => void,
-    private readonly observeToolCall?: (toolName: "Bash" | "Edit" | "Write", toolInput: Record<string, string>, tsMs: number) => void) {}
+    private readonly observeToolCall?: (toolName: "Bash" | "Edit" | "Write", toolInput: Record<string, string>, tsMs: number,
+      toolOutcome?: "success" | "error") => void) {}
 
   push(chunk: string, nowMs = this.nowMs): void {
     this.nowMs = nowMs;
@@ -3712,7 +3725,9 @@ export class CodexJsonlAccumulator {
   private observeToolCalls(item: CodexJsonEvent["item"]): void {
     if (!this.observeToolCall) return;
     if (item?.type === "command_execution" && typeof item.command === "string") {
-      this.observeToolCall("Bash", { command: codexCommandScript(item.command) }, this.nowMs);
+      // Reported when it ends.
+      const outcome = typeof item.exit_code !== "number" ? undefined : item.exit_code === 0 ? "success" : "error";
+      this.observeToolCall("Bash", { command: codexCommandScript(item.command) }, this.nowMs, outcome);
     }
     if (item?.type === "file_change" && Array.isArray(item.changes)) {
       for (const change of item.changes) {
@@ -3796,18 +3811,6 @@ function codexSpawnEnv(config: Config, args: CodexSpawnEnvArgs, nativeCacheRoot?
     if (!/^ANTHROPIC_|^OPENAI_API_KEY$|^RMD_INSTANCE_REGISTRY$/.test(key)) env[key] = value;
   }
   // W1-T2800 — ASSIGNED AFTER `args.env` IS COPIED, AND FROM THE THREADED HOME ONLY.
-  //
-  // MEASURED against pinned codex-cli 0.152.0, with a sentinel exported only from `$HOME/.bashrc`
-  // and this function's own filter plus `shell_environment_policy.exclude` both in force:
-  // `/proc/self/environ` in the child carried ZERO ANTHROPIC keys and a bare `env` (no shell)
-  // carried zero — BOTH EXCLUSIONS HELD — while the worker's SHELL-VISIBLE value was the
-  // sentinel. Plain `bash -c` under the same HOME without Codex read empty, which is the
-  // discriminating control. The exclusions act at the PROCESS BOUNDARY and cannot stop a shell
-  // that re-reads the value FROM DISK afterwards; only a redirected HOME whose rc files are blank
-  // can. Removing `.bashrc` closed the leak and restoring it re-opened it.
-  //
-  // So neither exclusion above is wrong and neither is edited here — this is the missing THIRD
-  // boundary, not a replacement for the two that already work.
   env.HOME = args.workerHome;
   if (nativeCacheRoot !== undefined) env.SWC_NATIVE_BINDING_CACHE = nativeCacheRoot;
   if (args.zdotdir !== undefined) env.ZDOTDIR = args.zdotdir;
@@ -4035,14 +4038,15 @@ export type CodexHarnessCommit =
 
 /** Commit what a codex writer left in `cwd`, through the leaf (pinned gitdir, vetted config, harness hooks).
  *  Only in a tree `worktreeAdd` cut and recorded: a checkout the harness did not cut is never committed in. */
-export function commitCodexWriterEdits(cwd: string, text: string): CodexHarnessCommit {
+export function commitCodexWriterEdits(cwd: string, text: string, declaredFiles: readonly string[] = []): CodexHarnessCommit {
   if (recordedWorktreeGitDir(cwd) === null) return { outcome: "not-a-harness-worktree" };
   try {
     const status = hostWorktreeGit(cwd, ["status", "--porcelain", "-z", "--untracked-files=all"]);
-    if (status.trim() === "") return { outcome: "nothing-to-commit" };
-    const changed = status.split("\0").filter((entry) => entry.length > 3).map((entry) => entry.slice(3));
+    const placeholders = sandboxPlaceholderPaths(cwd, status, declaredFiles);
+    const changed = status.split("\0").filter((entry) => entry.length > 3).map((entry) => entry.slice(3)).filter((path) => !placeholders.has(path));
+    if (changed.length === 0) return { outcome: "nothing-to-commit" };
     const aliasRewrite = rewriteAddedTestImports(cwd, status, changed, (args) => hostWorktreeGit(cwd, args));
-    hostWorktreeGit(cwd, ["add", "-A"]);
+    hostWorktreeGit(cwd, addAllArgs(placeholders));
     hostWorktreeGit(cwd, ["commit", "-q", "-m", codexCommitSubject(text)]);
     const sha = hostWorktreeGit(cwd, ["rev-parse", "HEAD"]).trim();
     return Object.keys(aliasRewriteFields(aliasRewrite)).length > 0 ? { outcome: "committed", sha, aliasRewrite } : { outcome: "committed", sha };
@@ -4093,7 +4097,7 @@ export function codexNetworkDomains(domains: readonly string[] = ALLOWED_NETWORK
  * while its egress goes through Codex's allowlist proxy instead of `network_access=true`. The host test
  * slot and the native cache keep their `--add-dir` and are also granted here, so a profile never narrows them.
  */
-function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
+export function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
   const slot = env[TEST_SLOT_DIR_ENV] && !env.NODE_TEST_CONTEXT ? env[TEST_SLOT_DIR_ENV] : undefined;
   const writable = [slot, nativeCacheRoot].filter((dir): dir is string => typeof dir === "string" && dir !== "");
   return [
@@ -4147,15 +4151,9 @@ function codexExecArgs(args: CodexSpawnArgs, config: Config, selection?: Pick<Pr
     "-c", 'shell_environment_policy.exclude=["CODEX_HOME","OPENAI_API_KEY","ANTHROPIC_API_KEY"]',
     ...(nativeCacheRoot === undefined ? [] : ["-c", `shell_environment_policy.set.SWC_NATIVE_BINDING_CACHE=${JSON.stringify(nativeCacheRoot)}`]),
     // W1-T3135/W1-T3267 — THE CODEX LANE'S PROJECT-DOC ROUTE, AND BOTH FLAGS OR NEITHER.
-    // The generated AGENTS.md is the preferred, compact index; CLAUDE.md stays in the same list as
-    // the maintained fallback for a checkout that lacks the generated file. The cap is unchanged:
-    // without it, a fallback to CLAUDE.md can still truncate at Codex's smaller default. Falsifiers
-    // for the cap and fallback live in test/the-codex-lane-auto-loads-no-doctrine.test.ts and
-    // test/a-dispatched-codex-worker-loads-the-whole-file.test.ts.
     "-c", 'project_doc_fallback_filenames=["AGENTS.md","CLAUDE.md"]',
     "-c", `project_doc_max_bytes=${CODEX_PROJECT_DOC_MAX_BYTES}`,
     // W1-T15260: with no .git at or above cwd, disable the walk; Codex still reads cwd's instructions.
-    // A checkout subfolder (no .git in cwd itself) keeps the walk, exactly as before.
     ...(hasGitMarkerAtOrAbove(args.cwd) ? [] : ["-c", "project_root_markers=[]"]),
   ];
   // W1-T2748 narrows W1-T2754's trust bypass to the two call-site properties that make it safe:
@@ -4260,10 +4258,6 @@ async function withPrivateRegistryCodexProfile<T>(
       }
     }
     // A positive public read scope must never include the selected source or its invocation artifact.
-    // The file-backed profile alone was insufficient in a real exec tool call; the same public-only
-    // policy is therefore also supplied through supported CLI overrides. Neither surface names private paths.
-    // --add-dir also expands :workspace_roots. Its verified cache grant must remain disjoint
-    // from both private inputs, even though the public-only profile never names those inputs.
     const executableReads = codexPrivateProfileExecutableReads(resolveCodexBin(config), realpathSync(codexHome(config)));
     const grantRoots = nativeCacheRoot === undefined ? [...roots, ...executableReads]
       : [...roots, ...executableReads, directory(nativeCacheRoot)];
@@ -4762,6 +4756,12 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
       cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 2.5, reservationInputUsdPerMillion: 2.5 },
     readAt: "2026-10-27",
   },
+  // One tier. Its Azure meter names are not known yet, so the invoice check reads "no export rows" for it.
+  // Azure retires this version on 2027-03-18.
+  "muse-ember-1.1": {
+    inputUsdPerMillion: 0.07, outputUsdPerMillion: 0.35, cachedInputUsdPerMillion: 0.002,
+    reservationInputUsdPerMillion: 0.07, readAt: "2026-12-25",
+  },
 };
 
 /** Codex analytics only; these rows never admit a cash deployment (W1-T5664). */
@@ -4779,26 +4779,37 @@ export const FOUNDRY_OPUS_PRICE: OpenWeightPrice = {
   reservationInputUsdPerMillion: 8, readAt: "2026-09-24",
 };
 
-/**
- * Foundry Sonnet 5.5, through the SAME /anthropic adapter as Opus (W1-T4785). List price
- * $2 input / $10 output per million, read 2026-09-29. A cache write is reserved at 2x input, the
- * same discipline as the Opus row, so a later cache_control cannot undercount.
- */
+/** Foundry Sonnet, through the SAME /anthropic adapter as Opus (W1-T4785). List price read 2026-09-29. A cache write is
+ *  reserved at 2x input, as in the Opus row, so a later cache_control cannot undercount. */
 export const FOUNDRY_SONNET_PRICE: OpenWeightPrice = {
   inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.1,
   reservationInputUsdPerMillion: 4, readAt: "2026-10-07",
 };
 
-/** The deployment -> price table the Foundry Claude adapter serves. A deployment absent from it is
- *  not a Foundry Claude deployment, and the adapter refuses it. */
+/** Deployment -> price for the Foundry Claude adapter, which refuses a deployment absent from it. */
 export const FOUNDRY_CLAUDE_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
   "claude-haiku-5-5": FOUNDRY_HAIKU_PRICE,
+  "claude-opus-5-6": FOUNDRY_OPUS_PRICE,
   "claude-opus-5-5": FOUNDRY_OPUS_PRICE,
+  "claude-sonnet-5-6": FOUNDRY_SONNET_PRICE,
   "claude-sonnet-5-5": FOUNDRY_SONNET_PRICE,
 };
 
 export function isFoundryClaudeDeployment(deployment: string): boolean {
   return Object.hasOwn(FOUNDRY_CLAUDE_PRICES, deployment);
+}
+
+/** Deployments a squeezed request tries, best first; one lately 404 waits while another can serve. */
+export function foundryClaudeLadder(
+  requested: string | undefined, capability: "balanced" | "frontier", capabilities: CapabilityLadder | undefined,
+): string[] {
+  const from = (model: string | undefined): string[] =>
+    model ? claudeCandidatesFrom(model, capabilities).filter(isFoundryClaudeDeployment) : [];
+  const asked = requested && capabilities?.claude[requested] === capability ? from(requested) : [];
+  const ladder = asked.length > 0 ? asked : from(claudeAliasLeadOf(capabilities, capability));
+  if (ladder.length === 0) return [capability === "frontier" ? "claude-opus-5-5" : "claude-sonnet-5-5"];
+  const present = ladder.filter((model) => !openWeightDeploymentKnownAbsent(model));
+  return present.length > 0 ? present : ladder;
 }
 
 /** PRIMARY CONTROL: the UTC-day FOUNDRY CLAUDE limit inside the shared cash allowance. ONE cap over
@@ -4835,6 +4846,7 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
   // Clean json_object measured on the adapter's Azure route; Kimi remains undeclared.
   "DeepSeek-V4-Flash": ["json_object"],
   "gpt-6.1-sol": ["json_object"],
+  "muse-ember-1.1": ["json_object"],
 };
 
 /** Exact deployment ids only. Azure DeepSeek thinking is off when effort is omitted;
@@ -4842,8 +4854,10 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
 export const OPENWEIGHT_REASONING_EFFORTS: Readonly<Record<string, readonly string[]>> = {
   "DeepSeek-V4-Flash": ["low", "medium", "high"],
   "Kimi-K2.6": [],
-  // Measured 2026-12-01: the Responses route refuses every reasoning.effort, as for K2.6.
-  "Kimi-K3.1-Pro": [],
+  // Measured 2026-12-02 on the chat route the cash adapter uses (api-version 2024-10-21, top-level
+  // reasoning_effort): low, medium, high and max each returned 200 and finish "stop". Thinking is always on,
+  // so an omitted effort means max.
+  "Kimi-K3.1-Pro": ["low", "medium", "high", "max"],
 };
 
 /** Raised INSTEAD of sending a structured-output request a deployment cannot honour. Thrown before
@@ -4897,6 +4911,7 @@ export const OPENWEIGHT_TEMPERATURE: Readonly<Record<string, number | null>> = {
   // GA request shape, read 2026-10-27; omit temperature for Terra reasoning requests.
   // https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-1-terra-now-generally-available-in-microsoft-foundry-build-agents-that-see/4567769
   "gpt-6.1-terra": null,
+  "muse-ember-1.1": null,
 };
 
 /** Raised INSTEAD of guessing a request shape. Thrown before the transport, like its pricing
@@ -4929,12 +4944,12 @@ export function openWeightTemperatureField(deployment: string): { temperature?: 
   return value === null ? {} : { temperature: value };
 }
 
-/** The endpoint answered 404: no deployment by this name exists (yet). Distinct from every other
+/** The endpoint answered 404 (no deployment by this name, yet) or 410 (retired). Distinct from every other
  *  failure because the NEXT rung can succeed and a retry of this one cannot (W1-T4079). */
 export class OpenWeightDeploymentNotFoundError extends RmdError {
   readonly deployment: string;
-  constructor(deployment: string) {
-    super("usage", 1, `openweight deployment ${JSON.stringify(deployment)} does not exist on the endpoint (HTTP 404)`, { deployment });
+  constructor(deployment: string, readonly status: 404 | 410) {
+    super("usage", 1, `openweight deployment ${JSON.stringify(deployment)} does not exist on the endpoint (HTTP ${status})`, { deployment, status });
     this.name = "OpenWeightDeploymentNotFoundError";
     this.deployment = deployment;
   }
@@ -5144,7 +5159,7 @@ async function cashRequestJson<T>(input: {
           // Unreadable headers teach nothing; a failing response reports them itself in `cashHttpFailure`.
           console.error(JSON.stringify({ event: "cash.capacity.headers_unreadable", reason: error instanceof Error ? error.name : "unknown" }));
         }
-        if (response.status === 404) throw new OpenWeightDeploymentNotFoundError(input.deployment);
+        if (response.status === 404 || response.status === 410) throw new OpenWeightDeploymentNotFoundError(input.deployment, response.status);
         if (!response.ok) {
           try {
             const failure = await cashHttpFailure(response, input.source, controller.signal);
@@ -5190,7 +5205,7 @@ async function cashRequestJson<T>(input: {
   }
 }
 
-/** How long a 404 keeps a deployment out of selection before one request asks again. */
+/** How long a 404 or 410 keeps a deployment out of selection before one request asks again. */
 export const OPENWEIGHT_ABSENT_TTL_MS = 30 * 60_000;
 
 /**
@@ -5202,7 +5217,7 @@ export const OPENWEIGHT_ABSENT_TTL_MS = 30 * 60_000;
 export type ModelSurface = "text" | "decisions";
 export const MODEL_SURFACES: readonly ModelSurface[] = ["text", "decisions"];
 
-/** Where a 404 is recorded: a surface and, for a caller with its own endpoint, that endpoint and path. */
+/** Where a 404 or 410 is recorded: a surface and, for a caller with its own endpoint, that endpoint and path. */
 export interface OpenWeightAbsenceScope { surface?: ModelSurface; route?: string }
 
 /**
@@ -5217,7 +5232,7 @@ export function openWeightAbsenceKey(deployment: string, surface: ModelSurface, 
 
 const openWeightAbsentUntil = new Map<string, number>();
 
-/** Record a definitive 404. Only a 404 changes the reading; a timeout or any other failure leaves it.
+/** Record a definitive 404 or 410. Nothing else changes the reading; a timeout or any other failure leaves it.
  *  A caller that names no surface marks the text surface. */
 export function markOpenWeightDeploymentAbsent(deployment: string, nowMs = systemClock.now(), scope: OpenWeightAbsenceScope = {}): void {
   openWeightAbsentUntil.set(openWeightAbsenceKey(deployment, scope.surface ?? "text", scope.route), nowMs + OPENWEIGHT_ABSENT_TTL_MS);
@@ -5245,7 +5260,7 @@ export type CashRequestOutcome =
 /**
  * W1-T12413: ONE paid cash request for a caller that is not a worker. The same core as a worker
  * turn: reserve before transport (normal cap only), deadline and abort, 429 retry inside the
- * deadline, 404 absent mark, instance-registry check, late-receipt settlement. A refusal or a
+ * deadline, 404/410 absent mark, instance-registry check, late-receipt settlement. A refusal or a
  * failure is a result, never a throw.
  */
 export async function sendCashRequest(config: Config, input: CashTransportOptions & {
@@ -5268,7 +5283,7 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
   if (isFoundryClaudeDeployment(input.deployment)) return failed("not-ready", "a Foundry Claude deployment has its own adapter");
   const absence: OpenWeightAbsenceScope = { surface: input.surface ?? "text",
     ...(input.target ? { route: `${input.target.endpoint} ${input.path}` } : {}) };
-  if (openWeightDeploymentKnownAbsent(input.deployment, clock.now(), absence)) return failed("deployment-absent", `${input.deployment} answered 404 inside ${OPENWEIGHT_ABSENT_TTL_MS}ms`);
+  if (openWeightDeploymentKnownAbsent(input.deployment, clock.now(), absence)) return failed("deployment-absent", `${input.deployment} answered 404 or 410 inside ${OPENWEIGHT_ABSENT_TTL_MS}ms`);
   const target = input.target ? { ok: true as const, ...input.target } : cashDeploymentTarget(config, input.deployment, input.env ?? process.env);
   if (!target.ok) return failed("not-ready", target.reason === "no-endpoint" ? "no cash endpoint" : `${target.keyEnv} is not set`);
   const base = URL.parse(target.endpoint.endsWith("/") ? target.endpoint : `${target.endpoint}/`);
@@ -5341,13 +5356,13 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
     return { ok: true, envelope, servedModel: cashResponseModel((envelope as { model?: unknown } | null)?.model),
       latencyMs: clock.now() - startedAt, reservedUsd, settledUsd, heldUsd };
   } catch (error) {
-    const absent = error instanceof OpenWeightDeploymentNotFoundError;
+    const absent = error instanceof OpenWeightDeploymentNotFoundError ? error : undefined;
     if (absent) markOpenWeightDeploymentAbsent(input.deployment, clock.now(), absence);
     const detail = error instanceof Error ? error.message : String(error);
     if (pending) settle(pending, { ...(unbilledCashRefusal(error, azureOpenAi429Unbilled) ? { actualUsd: 0, unbilled: true } : {}), reason: detail });
     if (error instanceof OpenWeightUnpricedDeploymentError) return failed("not-ready", detail);
     if (error instanceof OpenWeightAllowanceExhaustedError) return failed("budget-refused", detail);
-    if (absent) return failed("deployment-absent", detail, 404);
+    if (absent) return failed("deployment-absent", detail, absent.status);
     if (error instanceof OpenWeightRequestTimeoutError) return failed("timeout", detail);
     if (input.signal?.aborted) return failed("aborted", detail);
     if (error instanceof CashHttpFailure) return failed("http", detail, error.status);
@@ -5449,8 +5464,6 @@ export function openWeightUtcDay(atIso: string): string {
 }
 
 /** One day's committed allowance. Unknown requests count at their full reservation.
- * Identity binds new receipts to their request, attempt, provider endpoint and deployment.
- * Rated usage and known unbilled refusals remain separate from invoice cash (W1-T10954).
  */
 export interface OpenWeightAllowanceState {
   utcDay: string;
@@ -6384,10 +6397,6 @@ export class OpenWeightUnlistedCheckError extends RmdError {
 }
 
 /** Fixed argv only: the model selects a NAME and supplies no arguments, including paths.
- * Containment via {@link openWeightContainedPath} did not satisfy CodeQL's command provenance
- * check; keep arguments internally derived (.github/codeql/codeql-config.yml excludes only tests).
- * W1-T6091: {@link openWeightUnitTestPlan} must append an explicit harness-selected suite list
- * from {@link selectOpenWeightUnitTestSuites}; consumer trees use changed tests/basename matches.
  * This is only the prefix: the model cannot scope unit_test itself. */
 export function openWeightCheckArgv(check: unknown, paths: unknown, cwd?: string): string[] {
   if (typeof check !== "string" || !Object.prototype.hasOwnProperty.call(OPENWEIGHT_CHECKS, check)) {
@@ -6785,6 +6794,7 @@ async function executeOpenWeightTool(
       }
       if (args.check === "typecheck") argv = [...argv, ...lowMemoryTypecheckArgs(readMemoryHeadroom(), peak)];
       let observation: TypecheckObservation | undefined;
+      const reuse = watchTypecheckReuse(warm ? join(workerHome, TYPECHECK_BUILDINFO_NAME) : undefined);
       let compilerOutput = "";
       let compilerStderr = "";
       try {
@@ -6795,7 +6805,7 @@ async function executeOpenWeightTool(
           env: args.check === "typecheck" ? typecheckEnv(checkEnv) : checkEnv,
           ...(args.check === "typecheck" ? {
             observeTypecheck: (sample: TypecheckObservation | undefined, stderr: string) => {
-              observation = sample;
+              observation = { ...sample, reuse: reuse() };
               compilerStderr = stderr;
             },
           } : {}),
@@ -7049,6 +7059,7 @@ function foundryClaudeEndpoint(env: NodeJS.ProcessEnv, label: string): string {
 
 /** Published cache-read USD per million for legacy flat-rate Foundry Claude deployments. */
 const FOUNDRY_CLAUDE_CACHE_READ_USD_PER_MILLION: Readonly<Record<string, number>> = {
+  "claude-opus-5-6": 0.2,
   "claude-opus-5-5": 0.2,
   "claude-sonnet-5-5": 0.1,
 };
@@ -7120,7 +7131,7 @@ export async function spawnFoundryClaudeWorker(
   selection: Pick<OpenWeightModelSelection, "model" | "effort">,
 ): Promise<OpenWeightWorkerResult> {
   if (runtimeInstanceRegistryPrivateFile() !== undefined) ({ args, config, selection } = await privateRegistryCashInvocation(args, config, selection));
-  const label = selection.model === "claude-haiku-5-5" ? "Haiku" : selection.model === "claude-sonnet-5-5" ? "Sonnet" : "Opus";
+  const label = selection.model.startsWith("claude-haiku-") ? "Haiku" : selection.model.startsWith("claude-sonnet-") ? "Sonnet" : "Opus";
   const toolLineage = createWorkerToolLineage({ provider: "cash-claude", root: config.root, runId: args.runId, taskId: args.taskId });
   let lineageEnd: "stream-ended" | "interrupted" = "interrupted";
   const clock = args.clock ?? systemClock;
@@ -7299,7 +7310,7 @@ export async function spawnFoundryClaudeWorker(
         actualUsd: 0, unbilled: true, atIso: pending.atIso, reason: error.message });
       throw error;
     }
-    // An unknown transport outcome remains charged. Only a definite 404 is known to cost zero.
+    // An unknown transport outcome remains charged. Only a definite 404 or 410 is known to cost zero.
     if (pending) {
       const unbilled = error instanceof OpenWeightDeploymentNotFoundError;
       const recorded = pending.receipt ?? settleOpenWeightBudget(config, { requestId: pending.requestId, identity: pending.identity,
@@ -7775,7 +7786,7 @@ function codexWorkerExit(code: number | null, signal: NodeJS.Signals | null | un
 /** Only the typed observation crosses from completed command output into the host ledger. */
 export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
   const rows: TypecheckPeakRow[] = [];
-  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,180}\})\r?$/gm)) {
+  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,280}\})\r?$/gm)) {
     let row: Partial<TypecheckPeakRow> | null;
     try {
       row = JSON.parse(match[1]!);
@@ -7792,6 +7803,10 @@ export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
       ...(typeof row.rechecked_files === "number" && row.rechecked_files >= 0 && Number.isSafeInteger(row.rechecked_files)
         ? { rechecked_files: row.rechecked_files } : {}),
       ...(typeof row.waited_ms === "number" && row.waited_ms >= 0 && Number.isSafeInteger(row.waited_ms) ? { waited_ms: row.waited_ms } : {}),
+      ...(typeof row.changed_files === "number" && row.changed_files >= 0 && Number.isSafeInteger(row.changed_files)
+        ? { changed_files: row.changed_files } : {}),
+      ...(typeof row.reuse_lost === "string" && /^(?:settings|globals|packages):[\w@./-]{1,40}$/.test(row.reuse_lost)
+        ? { reuse_lost: row.reuse_lost } : {}),
     });
   }
   return rows;
@@ -7821,12 +7836,14 @@ async function spawnCodexWorkerInPrivateTemp(
       }), row.entry, row.warm, {
         peak: typeof row.peak_rss_bytes === "number" ? row.peak_rss_bytes : undefined,
         rechecked: row.rechecked_files,
+        ...(row.changed_files === undefined ? {} : { reuse: { changed: row.changed_files, lost: row.reuse_lost } }),
       }, "", row.waited_ms);
     }
   },
     (text, tsMs) => args.streamObserver?.({ kind: "message", tsMs, text }),
-    (toolName, toolInput, tsMs) =>
-      args.streamObserver?.({ kind: "tool-executing", tsMs, text: `[tool_use: ${toolName}]`, toolName, toolInput, cwd: args.cwd }));
+    (toolName, toolInput, tsMs, toolOutcome) =>
+      args.streamObserver?.({ kind: "tool-executing", tsMs, text: `[tool_use: ${toolName}]`, toolName, toolInput, cwd: args.cwd,
+        ...(toolOutcome ? { toolOutcome } : {}) }));
   const stdoutDecoder = new StringDecoder("utf8");
   const stdoutValidator = new TextDecoder("utf-8", { fatal: true });
   let stdoutFailure: Omit<FileTail, "text"> | undefined;
@@ -7868,6 +7885,7 @@ async function spawnCodexWorkerInPrivateTemp(
     args.onSpawnError,
   );
   pidRef.pid = contained.pid;
+  void contained.outputAbandoned?.then((output) => recordAbandonedOutput(config, args, "codex", output));
   if (outputLimit) teardownOnce(contained.pid);
   const process = contained.process as unknown as ContainedProcess["process"] & NodeJS.EventEmitter & {
     stdin: NodeJS.WritableStream;
@@ -7976,7 +7994,7 @@ async function spawnCodexWorkerInPrivateTemp(
         billingProvenance: notionalCostUsd === undefined ? "unknown" : "supported",
       } : undefined,
     });
-    const harnessCommit = harnessCommits && !isError ? commitCodexWriterEdits(args.cwd, parsed.text) : undefined;
+    const harnessCommit = harnessCommits && !isError ? commitCodexWriterEdits(args.cwd, parsed.text, args.declaredFiles) : undefined;
     const reviewerCommandKinds = toolLineage.commandKinds();
     if (harnessCommit && args.runId) appendLedger(ledgerPathFor(config), {
       run_id: args.runId,

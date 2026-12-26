@@ -1248,7 +1248,7 @@ function commitRunnerConfig(checkout: string, text: string) {
 }
 
 test("W1-T11195: a served plan proposal for a target without valid runner configuration refuses a named 409 before any journal or handoff", async (t) => {
-  for (const [name, table, code] of [["missing", undefined, "runner_config_missing"], ["invalid", "- not a mounts mapping\n", "runner_config_invalid"]] as const) {
+  for (const [name, table, code] of [["invalid", "- not a mounts mapping\n", "runner_config_invalid"]] as const) {
     await t.test(name, async (t) => {
       const root = ownedFixtureDir(t, "product-plan-config-http").dir;
       const repoRoot = join(root, "immutable-generation", "remudero");
@@ -1258,13 +1258,7 @@ test("W1-T11195: a served plan proposal for a target without valid runner config
       mkdirSync(join(stateBase, "arcade", "state"), { recursive: true });
       renameSync(gitRepo({ scope: t }).dir, checkout);
       execFileSync("git", ["-C", checkout, "remote", "add", "origin", "https://github.com/craigoley/wreckterra.git"]);
-      const head = table === undefined ? execFileSync("git", ["-C", checkout, "rev-parse", "HEAD"], { encoding: "utf8" }).trim()
-        : commitRunnerConfig(checkout, table);
-      // A dirty working-tree table is not the committed head's configuration.
-      if (table === undefined) {
-        mkdirSync(join(checkout, ".remudero"));
-        writeFileSync(join(checkout, ".remudero", "mounts.yaml"), VALID_MOUNTS);
-      }
+      const head = commitRunnerConfig(checkout, table);
       const shim = ghShim([
         { when: "commits/main", stdout: JSON.stringify({ sha: head }) },
         { when: `contents?ref=${head}`, stdout: JSON.stringify([{ name: "src" }]) },

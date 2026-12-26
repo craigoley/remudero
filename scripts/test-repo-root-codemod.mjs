@@ -13,10 +13,12 @@ export const SHAPES = ["join/resolve(dirname(fileURLToPath(import.meta.url)), pa
   "join/resolve(__dirname, parents)", "join/resolve(import.meta.dirname, parents)",
   "fileURLToPath(new URL(parents, import.meta.url))"];
 
-export function testFiles(root) {
-  const walk = (directory) => readdirSync(directory, { withFileTypes: true }).flatMap((entry) => {
+// A `mutants-*` directory is test/helpers/mutant-module.ts's shadow checkout: it holds copies, not suites, and a
+// concurrently-run suite removes it mid-walk (ENOENT on #23088, 2026-12-22), so the walk never enters one.
+export function testFiles(root, readDirectory = readdirSync) {
+  const walk = (directory) => readDirectory(directory, { withFileTypes: true }).flatMap((entry) => {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) return walk(path);
+    if (entry.isDirectory()) return entry.name.startsWith("mutants-") ? [] : walk(path);
     return entry.isFile() && entry.name.endsWith(".test.ts") ? [relative(root, path).split("\\").join("/")] : [];
   });
   return walk(join(root, "test")).filter((p) => !/^test\/(helpers|setup|lib|fixtures)\//.test(p)).sort();
@@ -32,6 +34,11 @@ let parses = 0;
 export function parseCount() {
   return parses;
 }
+
+/** What each shape above needs in the text: `import.meta` or a `__dirname` name, or an escape that could spell one. Most test
+ *  files hold none, and parsing them anyway took 180 s in CI (run 51899140859). */
+const OWN_LOCATION = /\bmeta\b|__dirname|\\u/;
+const NOTHING = Object.freeze({ computations: Object.freeze([]), unsupported: Object.freeze([]), edits: Object.freeze([]) });
 
 /** Parse executable expressions so comments and fixture strings cannot become edits. */
 export function analyzeSource(source, file) {
@@ -155,6 +162,7 @@ const kept = new Map();
  */
 export function analyzeSources(entries) {
   return entries.map(([file, source]) => {
+    if (!OWN_LOCATION.test(source)) return NOTHING;
     const key = `${file}\0${createHash("sha256").update(source).digest("hex")}`;
     let result = kept.get(key);
     if (!result) {

@@ -4,7 +4,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
-import { createReadModelTicker, createReadModelWorker, READ_MODEL_SWITCH_RECHECK_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
+import type { Clock } from "#src/lib/clock.js";
+import { createReadModelTicker, createReadModelWorker, READ_MODEL_COMPARE_EVERY_MS, READ_MODEL_HEAVY_IDLE_MS, READ_MODEL_SWITCH_RECHECK_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
 import { shadowReadiness, viewShadowPath, withViewShadow } from "#src/lib/view-shadow.js";
 import { readShadowCounters, saveShadowCounter, shadowCounterPath } from "#src/lib/view-shadow-store.js";
 import { trackWorkerThreads } from "#src/lib/worker-heaps.js";
@@ -28,6 +29,11 @@ parentPort.on("message", (msg) => {
     parentPort.postMessage({ type: "shadow_prepared", request: { ...msg.request, paired: { body, legacy: { data: { lane }, asOfMs: Date.now() } } } });
   }
   if (msg.type === "lane") parentPort.postMessage({ type: "log", step: "fixture.ready", extra: { lane, view: msg.view, instance: msg.instance, heavy: msg.heavy } });
+  if (msg.type === "stop") return parentPort.close();
+  // A paint: this lane built the key, so its body is fresh. It comes with the state, which is no read.
+  if (msg.type === "state" && lane === "heavy") for (const { view, key } of msg.instances) {
+    parentPort.postMessage({ type: "body", entry: { view, key, version: 1, generation: 1, etag: "e", body: { view, version: 1, generatedAt: new Date().toISOString(), asOf: null, stale: false, sources: [], data: { lane } } } });
+  }
   if (msg.type !== "want") return;
   if (msg.view === "move" && lane === "fast") {
     parentPort.postMessage({ type: "view_lane", view: "agent", heavy: true, dueAt: 0, costMs: 2000 });
@@ -40,7 +46,11 @@ parentPort.on("message", (msg) => {
   const book = trackWorkerThreads();
   const events: ReadModelWorkerMessage[] = [];
   const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
+  let ms = Date.parse("2026-12-24T09:00:00.000Z");
+  const clock: Clock = { now: () => ms, date: () => new Date(ms), iso: () => new Date(ms).toISOString() };
+  let watch: (() => void) | undefined;
   const lanes = threadViews({
+    clock, every: (run) => { watch = run; return () => void (watch = undefined); },
     data: { stateDir: dir, instances: [], tickMs: 50, holder: "fixture" },
     workerUrl: pathToFileURL(worker), relay: (message) => void events.push(message),
     log: (step, extra) => void logs.push({ step, extra: extra ?? {} }),
@@ -51,13 +61,31 @@ parentPort.on("message", (msg) => {
   });
   const rows = (step: string) => events.flatMap((message) => message.type === "log" && message.step === step ? [message.extra] : []);
   const ready = () => rows("fixture.ready").filter((row) => row.lane === "heavy" && row.heavy === true).length === 2;
-  return { lanes, logs, rows, ready };
+  /** The heavy lane builds one key, and the lane manager has seen its body. */
+  const paint = async (view: string, key: string) => {
+    const painted = () => events.filter((message) => message.type === "body" && message.entry.view === view && message.entry.key === key).length;
+    const before = painted();
+    lanes.state([{ view, key }] as never);
+    await until(() => painted() > before);
+  };
+  const watchAfter = (by: number) => {
+    ms += by;
+    assert.ok(watch, "the lane watch is scheduled");
+    watch();
+  };
+  /** Ten minutes with no read: the watch ends the heavy lane. */
+  const sleepLane = () => {
+    watchAfter(READ_MODEL_HEAVY_IDLE_MS);
+    assert.equal(logs.at(-1)?.step, "read_model.view_lane_idle_ended", "control: the heavy lane ended");
+  };
+  return { lanes, logs, rows, ready, paint, sleepLane, watchAfter };
 }
 
 test("shadow owner: heavy legacy inputs return to one fast comparator", async (t) => {
   const f = fixture(t);
   f.lanes.want("move", "");
   await until(f.ready);
+  await f.paint("agent", "instance=core&part=proposals");
   const requests = [
     { view: "agent", key: "instance=core&part=history", requests: 1 },
     { view: "agent", key: "instance=console&part=proposals", requests: 2 },
@@ -95,6 +123,74 @@ test("shadow owner: hand-back and worker death keep single comparator", async (t
   f.lanes.shadow(reclaimed);
   await until(() => f.rows("fixture.shadow").length === 3);
   assert.deepEqual(f.rows("fixture.shadow")[2], { lane: "fast", ...reclaimed, preparedBy: undefined, legacyOrigin: undefined });
+});
+
+const HOST = { view: "agent", key: "instance=core&part=host" };
+const served = (requests: number) => ({ ...HOST, requests, legacy: { data: { origin: "server" }, asOfMs: Date.now() } });
+/** A sample of a view the fast lane builds, sent last: once it is compared, every earlier sample was handled. */
+const FAST = { view: "nav-badge", key: "", requests: 0 };
+
+test("W1-T18641 criterion 1: a sample with its own legacy side is compared by neither lane while the heavy lane sleeps", async (t) => {
+  const f = fixture(t);
+  f.lanes.want("move", "");
+  await until(f.ready);
+  await f.paint(HOST.view, HOST.key);
+  f.lanes.shadow(served(1));
+  await until(() => f.rows("fixture.shadow").length === 1);
+  assert.equal(f.rows("fixture.shadow")[0]!.legacyOrigin, "server", "control: with a fresh body the sample is compared");
+
+  f.sleepLane();
+  for (const requests of [2, 3]) f.lanes.shadow(served(requests));
+  f.lanes.shadow(FAST);
+  await until(() => f.rows("fixture.shadow").some((row) => row.view === FAST.view));
+  assert.deepEqual(f.rows("fixture.shadow").map((row) => row.view), [HOST.view, FAST.view], "the old body is neither a match nor a difference");
+});
+
+test("W1-T18641 criterion 2: the next sample after the lane rebuilt the view is compared, and brings the requests of those that were not", async (t) => {
+  const f = fixture(t);
+  f.lanes.want("move", "");
+  await until(f.ready);
+  await f.paint(HOST.view, HOST.key);
+  f.sleepLane();
+  f.lanes.shadow(served(2));
+  f.lanes.want("wake", "");
+  f.lanes.shadow(served(3));
+  f.lanes.shadow(FAST);
+  await until(() => f.rows("fixture.shadow").some((row) => row.view === FAST.view));
+  assert.deepEqual(f.rows("fixture.shadow").map((row) => row.view), [FAST.view], "a restarted lane that has not built the view yet still has only the old body");
+
+  await f.paint(HOST.view, HOST.key);
+  f.lanes.shadow(served(4));
+  f.lanes.shadow(served(1));
+  await until(() => f.rows("fixture.shadow").length === 3);
+  assert.deepEqual(f.rows("fixture.shadow").slice(1), [9, 1].map((requests) => ({ lane: "fast", ...HOST, requests, preparedBy: undefined, legacyOrigin: "server" })), "2 and 3 come with the next sample, once");
+});
+
+test("W1-T18641 criterion 2: in a comparison wake, the sample is compared once the view is built, and then the lane sleeps again", async (t) => {
+  const f = fixture(t);
+  f.lanes.want("move", "");
+  await until(f.ready);
+  f.sleepLane();
+  f.lanes.state([], { [HOST.view]: "auto" });
+  f.watchAfter(READ_MODEL_COMPARE_EVERY_MS);
+  f.lanes.shadow(served(1));
+  await f.paint(HOST.view, HOST.key);
+  f.lanes.shadow(served(1));
+  await until(() => f.rows("fixture.shadow").length === 1);
+  assert.deepEqual(f.rows("fixture.shadow"), [{ lane: "fast", ...HOST, requests: 2, preparedBy: undefined, legacyOrigin: "server" }]);
+  f.watchAfter(READ_MODEL_SWITCH_RECHECK_MS);
+  await until(() => f.logs.filter((row) => row.step === "read_model.view_lane_idle_ended").length === 2);
+  assert.equal(f.logs.at(-1)?.extra.reason, "compared", "the sample that was compared ends the wake, not the one that was not");
+});
+
+test("W1-T18641 criterion 3: a view the fast lane builds is still compared while the heavy lane sleeps", async (t) => {
+  const f = fixture(t);
+  f.lanes.want("move", "");
+  await until(f.ready);
+  f.sleepLane();
+  f.lanes.shadow({ ...FAST, requests: 7, legacy: { data: { origin: "server" }, asOfMs: Date.now() } });
+  await until(() => f.rows("fixture.shadow").length === 1);
+  assert.deepEqual(f.rows("fixture.shadow"), [{ lane: "fast", view: FAST.view, key: "", requests: 7, preparedBy: undefined, legacyOrigin: "server" }]);
 });
 
 test("shadow owner: captured inputs stay paired and failed preparation grants no readiness", (t) => {
@@ -187,6 +283,7 @@ export default [{ name: "paired-worker", version: 1, materialize: () => {
     worker.stop(); await book.stop();
   });
   worker.start();
+  worker.noteViewRead?.("/v1/views/paired-worker"); // W1-T18973: a start waits for a reader before it runs the heavy lane.
   const state = () => readShadowCounters(viewShadowPath(dir), true)?.states["paired-worker"];
   // Native threads load the application under the flake screen's CPU contention before building.
   await until(() => logs.some((row) => row.step === "read_model.view_lane_moved" && row.extra.view === "paired-worker" && row.extra.to === "heavy"), 60_000);

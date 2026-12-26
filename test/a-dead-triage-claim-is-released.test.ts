@@ -342,3 +342,40 @@ test("W1-T4769 WIRING: autoTriageCheck skips a held head and releases a dead hol
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// ── W1-T17580: a would-be fire reads each feedback root's fetched main ─────────────────────────────────────────────
+
+test("W1-T17580 criterion 1: autoTriageCheck fires on the next entry when the oldest one's outcome merged on origin after the last fetch", async () => {
+  const { autoTriageCheck } = await import("../src/run-task.js");
+  const { loadPolicy, policyPath } = await import("../src/lib/policy.js");
+  const { gitRepo } = await import("#test/helpers/git-repo.js");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const origin = gitRepo({ bare: true, branch: "main" });
+  const seed = gitRepo({ cloneFrom: origin.dir });
+  const land = (id: string, ts: string, status: string): void => {
+    mkdirSync(join(seed.dir, "plan", "feedback"), { recursive: true });
+    writeFileSync(join(seed.dir, "plan", "feedback", `${id}.yaml`), `id: ${id}\nts: ${ts}\nstatus: ${status}\n`);
+    seed.git("add", "-A");
+    seed.git("commit", "-q", "-m", `${id} ${status}`);
+    seed.git("push", "-q", "origin", "HEAD:main");
+  };
+  land("fb-landed", "2026-12-01T00:00:00.000Z", "new");
+  land("fb-next", "2026-12-02T00:00:00.000Z", "new");
+  const boot = gitRepo({ cloneFrom: origin.dir });
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1-t17580-"));
+  mkdirSync(join(root, "state"), { recursive: true });
+  try {
+    land("fb-landed", "2026-12-01T00:00:00.000Z", "proposed");
+    const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
+    const shipped = loadPolicy(policyPath(repo));
+    const policy = { ...shipped, values: { ...shipped.values, autoTriage: { enabled: true, minIntervalMinutes: 1, maxPerDay: 50 } } };
+    const config = { root, claudeBin: "/bin/true" } as unknown as import("../src/lib/config.js").Config;
+    const claimReserver = { mintAnchor: () => "a", attempt: () => "created", claimedIds: () => new Map() } as never;
+    const d = await autoTriageCheck({ config, feedbackRoot: boot.dir, policy, now: new Date("2026-12-20T21:00:00.000Z"),
+      deferralPending: true, dispatchCount: 1, laneBudget: 1, claimReserver, readRefusalRows: () => [] });
+    assert.equal(d.fire && d.feedbackId, "fb-next", d.reason);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    boot.cleanup(); seed.cleanup(); origin.cleanup();
+  }
+});

@@ -21,7 +21,7 @@ import * as wrapper from "#scripts/test-with-retry.mjs";
 type Manifest = { thresholdMs: number; files: Record<string, number> };
 const boundArgs = tier.coverageShardHangBoundArgs as (files: string[], manifest: Manifest, root?: string) => string[];
 const derived = tier.derivedNodeTestTimeoutMs as (files: string[], manifest: Manifest, root?: string) => number;
-const withBound = tier.withCoverageHangBound as (args: string[], manifestPath: string, root?: string) => string[];
+const withBound = tier.withCoverageHangBound as (args: string[], manifestPath: string, root?: string, log?: (line: string) => void) => string[];
 const MANIFEST_ENV = tier.COVERAGE_HANG_MANIFEST_ENV as string;
 const CAP_MS = tier.COVERAGE_SHARD_TEST_TIMEOUT_CAP_MS as number;
 const CEILING_MS = tier.COVERAGE_SHARD_JOB_CEILING_MS as number;
@@ -71,6 +71,41 @@ test("W1-T12415 criterion 1: the coverage shard's test command carries a per-tes
   // the longest healthy top-level test under coverage took 305 s.
   assert.ok(CAP_MS >= 1.9 * 305_000, "the cap is about twice the longest healthy instrumented test");
   assert.ok(9 * MIN + 30 * MIN + CAP_MS <= CEILING_MS, "a hang in the first 30 minutes of the test step fails inside the ceiling");
+});
+
+test("W1-T18745 criterion 1: a long file that the instrumented manifest never recorded is bounded by its ordinary duration, not by the shortest bound", (t) => {
+  const dir = ownedFixtureDir(t, "unrecorded-coverage-duration").dir;
+  mkdirSync(join(dir, "scripts"));
+  const write = (name: string, files: Record<string, number>) =>
+    writeFileSync(join(dir, "scripts", name), JSON.stringify({ thresholdMs: 5000, files }));
+  for (const file of ["long", "quick", "both", "unknown"]) writeFileSync(join(dir, `${file}.test.mjs`), "");
+  write("instrumented.json", { "both.test.mjs": 6000 });
+  const bound = (file: string) =>
+    timeoutOf(withBound(["--test", `${file}.test.mjs`], "scripts/instrumented.json", dir, () => {}));
+  assert.equal(bound("long"), 120_000, "control: with no ordinary manifest the file has the shortest bound");
+  write("test-tier-manifest.json", { "long.test.mjs": 195_000, "quick.test.mjs": 40, "both.test.mjs": 9000 });
+  assert.equal(bound("long"), CAP_MS, "a recorded 195 s file has the cap");
+  assert.equal(bound("quick"), 120_000, "a quick file keeps the shortest bound");
+  assert.equal(bound("both"), 24 * 6000, "the instrumented duration wins where there is one");
+  assert.equal(bound("unknown"), 120_000, "a file that neither manifest records keeps the shortest bound");
+});
+
+test("W1-T18745 criterion 2: a shard at the shortest bound names the files whose duration nobody recorded, and no other shard does", (t) => {
+  const dir = ownedFixtureDir(t, "unrecorded-duration-is-named").dir;
+  mkdirSync(join(dir, "scripts"));
+  for (const file of ["long", "quick", "unknown"]) writeFileSync(join(dir, `${file}.test.mjs`), "");
+  writeFileSync(join(dir, "scripts", "instrumented.json"), JSON.stringify({ thresholdMs: 5000, files: {} }));
+  writeFileSync(join(dir, "scripts", "test-tier-manifest.json"),
+    JSON.stringify({ thresholdMs: 5000, files: { "long.test.mjs": 195_000, "quick.test.mjs": 40 } }));
+  const lines = (...files: string[]) => {
+    const logged: string[] = [];
+    withBound(["--test", ...files.map((file) => `${file}.test.mjs`)], "scripts/instrumented.json", dir, (line) => logged.push(line));
+    return logged;
+  };
+  assert.deepEqual(lines("quick", "unknown"),
+    ["test-tier-manifest: shortest per-test bound, with no recorded duration for 1 file(s): unknown.test.mjs"]);
+  assert.deepEqual(lines("quick"), [], "every file is recorded");
+  assert.deepEqual(lines("long", "unknown"), [], "the long file already gives the shard a longer bound");
 });
 
 test("W1-T12415 criterion 2: a planted test that never settles, run under the coverage flags with that bound, fails by its name and the run still writes its lcov file", (t) => {

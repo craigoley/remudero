@@ -1,6 +1,7 @@
 import type { EventLoopLag } from "./daemon-health.js";
 import { incidentTemplateFingerprint, resolveIncidentTemplate } from "./incident-templates.js";
 import { queueDispatchRunStarts, type LedgerLine } from "./ledger.js";
+import { SERVE_THREAD_PROFILE_STEP } from "./serve-thread-profile.js";
 import type { PrBlocker } from "./pr-blocker.js";
 
 /**
@@ -125,6 +126,16 @@ export const SERVE_MEMORY_RELIEVED_STEP = "serve.memory_relieved";
 export const SERVE_MEMORY_SAMPLE_MS = 3 * 60_000;
 /** Fractions of the container's own limit, so the same line holds at 2 GiB or 8 GiB. */
 export const LEGACY_RELIEF_HEADROOM = 0.25;
+/**
+ * PRIMARY CONTROL (W1-T18982): a reading below this fraction of the container's limit is an incident at once. REPLAYED on
+ * 277 samples of 14 starts, 2026-12-24 19:20Z to 12-25 18:44Z (limit 7.77 GiB, so the line is 0.97 GiB): four starts fall
+ * below it (0.28 to 0.91 GiB), all before the memory cuts; both starts with the cuts stay above it (2.24 and 2.66 GiB).
+ */
+export const SERVE_MEMORY_DIP_HEADROOM = 1 / 8;
+/** W1-T19037: the rule id of a handoff whose two servers together left the container almost no memory. */
+export const SERVE_HANDOFF_MEMORY_DIP_RULE_ID = "serve-handoff-memory-dip";
+/** The supervisor's rows that end a handoff; each carries the lowest free memory it read while two servers ran. */
+const SERVE_HANDOFF_END_STEPS = ["serve.handoff_done", "serve.handoff_aborted"];
 
 /** The `dispatch.settled_set` step (dispatch-overlap.ts's `settledSetPayload`) already reports a
  *  `fulfilled` count per pass; this rule sums it across the window rather than re-deriving it. */
@@ -315,6 +326,28 @@ const RULES: readonly InvariantRule[] = [
     },
   },
   {
+    id: SERVE_HANDOFF_MEMORY_DIP_RULE_ID,
+    // W1-T19037: a handoff's low point lasts under a minute, between two serve.memory rows, and the supervisor alone reads it
+    // then. One handoff is one row, so the short window (5 min) holds it with the newest limit from a three-minute row.
+    // The free bytes are below memory.high, where the kernel starts to throttle; the line is a fraction of memory.max.
+    longMs: 60 * 60_000,
+    inputs: [...SERVE_HANDOFF_END_STEPS, SERVE_MEMORY_STEP],
+    bad: (window) => {
+      const limit = window.filter((row) => row.step === SERVE_MEMORY_STEP && typeof row.limit_bytes === "number").at(-1)?.limit_bytes as number | undefined;
+      let lowest: IncidentInvariantRow | undefined;
+      for (const row of window) {
+        if (typeof row.overlapLowestFreeBytes !== "number") continue;
+        if (!lowest || row.overlapLowestFreeBytes < numberField(lowest, "overlapLowestFreeBytes")) lowest = row;
+      }
+      if (limit === undefined || lowest === undefined) return { bad: false, message: "no measured handoff in window" };
+      const free = numberField(lowest, "overlapLowestFreeBytes");
+      return {
+        bad: free < limit * SERVE_MEMORY_DIP_HEADROOM,
+        message: `serve's container was down to ${free} free bytes, limit ${limit}, while two servers ran; ended with ${lowest.step} for ${stringField(lowest, "toSha") ?? stringField(lowest, "sha") ?? "unknown"}`,
+      };
+    },
+  },
+  {
     id: DAEMON_LOOP_SILENT_RULE_ID,
     // W1-T5651: the daemon's own stall signals are timers on the loop that stalled, so this rule reads
     // them from OUTSIDE it, in serve's process. Fifteen minutes clears every ordinary gap (the longest
@@ -339,7 +372,7 @@ const RULES: readonly InvariantRule[] = [
     // Twelve rows long, so the short window (1/12th, 65 min) still holds the newest hourly row. Each row carries the
     // row before it (prev_steady_cores), so "two consecutive rows over budget" is one row's own test.
     longMs: 12 * (SERVE_CPU_BUDGET_CADENCE_MS + 5 * 60_000),
-    inputs: [SERVE_CPU_BUDGET_STEP],
+    inputs: [SERVE_CPU_BUDGET_STEP, SERVE_THREAD_PROFILE_STEP],
     bad: (window) => {
       const last = window.filter((row) => row.step === SERVE_CPU_BUDGET_STEP).at(-1);
       if (last === undefined) return { bad: false, message: "no serve.cpu_budget row in window" };
@@ -352,11 +385,32 @@ const RULES: readonly InvariantRule[] = [
       }) : [];
       return {
         bad: steady !== undefined && prev !== undefined && steady > SERVE_STEADY_CPU_BUDGET_CORES && prev > SERVE_STEADY_CPU_BUDGET_CORES,
-        message: `steady ${steady ?? "unread"} cores (previous hour ${prev ?? "unread"}), budget ${SERVE_STEADY_CPU_BUDGET_CORES}; top: ${top.join(", ") || "unread"}`,
+        message: `steady ${steady ?? "unread"} cores (previous hour ${prev ?? "unread"}), budget ${SERVE_STEADY_CPU_BUDGET_CORES}; top: ${top.join(", ") || "unread"}${threadProfileText(window)}`,
       };
     },
   },
 ];
+
+/**
+ * W1-T17589: the newest serve.thread_profile row of each process, as the busiest threads and their heaviest self frames,
+ * so the incident (and the triage that reads it) names the code that spent the hour, not only the thread.
+ */
+function threadProfileText(window: readonly IncidentInvariantRow[]): string {
+  const newest = new Map<string, IncidentInvariantRow>();
+  for (const row of window) if (row.step === SERVE_THREAD_PROFILE_STEP) newest.set(String(row.process ?? "?"), row);
+  const parts: string[] = [];
+  for (const [processName, row] of newest) {
+    const threads = Array.isArray(row.threads) ? (row.threads as Array<Record<string, unknown>>) : [];
+    const shown = threads.filter((t) => typeof t.busyMs === "number" && typeof t.sampledMs === "number" && (t.sampledMs as number) > 0).slice(0, 3)
+      .map((t) => {
+        const frames = (Array.isArray(t.self) ? (t.self as Array<Record<string, unknown>>) : []).slice(0, 3)
+          .map((f) => `${String(f.function)} ${String(f.module)}:${String(f.line)} ${String(f.ms)}ms`);
+        return `${String(t.thread)} ${Math.round(((t.busyMs as number) / (t.sampledMs as number)) * 100)}% busy [${frames.join("; ")}]`;
+      });
+    if (shown.length > 0) parts.push(`${processName} @${String(row.ts)}: ${shown.join(", ")}`);
+  }
+  return parts.length === 0 ? "" : `; profile: ${parts.join(" | ")}`;
+}
 
 /** W1-T8233: every rule id and the ledger steps its `bad` reads (a trailing `*` is a step prefix, a leading
  *  `*` a suffix), for the census that asserts each has a writer. */
@@ -458,7 +512,8 @@ export const INVARIANT_INCIDENT_KIND = "invariant";
 export const INVARIANT_INCIDENT_SOURCE = "gateway";
 
 /** W1-T14647: each rule id's catalog template (incident-templates.ts), a literal per rule. serve-memory.ts's relief
- *  escalation writes through {@link invariantFindingLedgerLine} too, so its rule is here beside the evaluator's own. */
+ *  escalation and the daily model trial check (model-trial-health.ts) write through {@link invariantFindingLedgerLine}
+ *  too, so their rules are here beside the evaluator's own. */
 export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "dispatch-stall": "invariant.dispatch-stall",
   "repeated-refusal": "invariant.repeated-refusal",
@@ -468,6 +523,9 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "daemon-loop-silent": "invariant.daemon-loop-silent",
   "serve-cpu-budget": "invariant.serve-cpu-budget",
   "serve-memory-relief": "invariant.serve-memory-relief",
+  "serve-memory-dip": "invariant.serve-memory-dip",
+  "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
+  "model-trial-fault": "invariant.model-trial-fault",
 };
 
 /** One {@link InvariantFinding} as the `incident.event` ledger row `serve.ts`'s timer appends. W1-T14647: it names its

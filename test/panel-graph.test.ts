@@ -1532,13 +1532,13 @@ test("POST /v1/inbox/approve: a NOT-READY proposal is REFUSED with 409 naming wh
   const root = gitTmpRoot();
   const planPath = emptyPlanPath(root);
   mkdirSync(join(root, "state"), { recursive: true });
-  // no cached draft at all -> classifies not_ready ("no drafted candidate available yet").
-  writeFileSync(join(root, "state", "inbox-proposals.json"), JSON.stringify({ proposals: [{ id: "P902", summary: "no draft yet", evidenceAnchors: [] }] }));
+  // A fleet-owned proposal cannot use operator approval to request its missing draft.
+  writeFileSync(join(root, "state", "inbox-proposals.json"), JSON.stringify({ proposals: [{ id: "followup:P902", summary: "no draft yet", evidenceAnchors: [] }] }));
   commitAll(root);
   const ratify = fakeRatifyGateway();
 
   await withService({ ...depsFor(root, planPath), ratify }, async (base) => {
-    const res = await post(base, "/v1/inbox/approve", WRITE_TOKEN, { proposalId: "P902" });
+    const res = await post(base, "/v1/inbox/approve", WRITE_TOKEN, { proposalId: "followup:P902" });
     assert.equal(res.status, 409);
     const body = (await res.json()) as { error: string; detail: string };
     assert.equal(body.error, "not_ready");

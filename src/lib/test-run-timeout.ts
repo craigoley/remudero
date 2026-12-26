@@ -9,6 +9,7 @@ interface NativeTimeoutPolicy {
   loadManifest(path: string): TestTierManifest;
   derivedNodeTestTimeoutMs(files: readonly string[], manifest?: TestTierManifest | null, root?: string): number;
   boundedNodeTestArgs(args: readonly string[], root?: string, manifest?: TestTierManifest, files?: readonly string[]): string[];
+  NODE_EXIT_DEADLOCK_WORKAROUND_ARGS: readonly string[];
 }
 
 // Like review.ts's proof judge, load only when a Node proof runs. A src-only sandbox can import us.
@@ -33,7 +34,10 @@ function afterReporter(args: readonly string[], testAt: number): number {
   return args[at]?.startsWith("--test-reporter=") ? at + 1 : at;
 }
 
-/** Bound real targets once, retain explicit positive policy, and let finished summaries drain and exit. */
+/** Bound real targets once, retain explicit positive policy, and let finished summaries drain and exit.
+ *  The exit runs without concurrent compilation, as CI's coverage runs do: `--test-force-exit` can
+ *  otherwise deadlock in Node's own exit (nodejs/node#64274). The flags go on the command line, because
+ *  NODE_OPTIONS refuses them, and the runner passes them to each test file's child. */
 export function boundedNodeTestArgs(args: readonly string[], files: readonly string[],
   manifest: TestTierManifest | null | undefined, root = "."): string[] {
   const testAt = args.indexOf("--test");
@@ -43,6 +47,7 @@ export function boundedNodeTestArgs(args: readonly string[], files: readonly str
   const additions = [
     ...(!timed.includes("--test-force-exit") ? ["--test-force-exit"] : []),
     ...(!timed.includes(stdoutDrainImport) ? [stdoutDrainImport] : []),
+    ...policy.NODE_EXIT_DEADLOCK_WORKAROUND_ARGS.filter((flag) => !timed.includes(flag)),
   ];
   const insertion = afterReporter(timed, timed.indexOf("--test"));
   return [...timed.slice(0, insertion), ...additions, ...timed.slice(insertion)];

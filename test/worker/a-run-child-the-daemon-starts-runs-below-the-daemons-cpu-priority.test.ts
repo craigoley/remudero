@@ -18,7 +18,7 @@ import { childGardenPassSpawn, GARDEN_CHILD_NICENESS } from "#src/lib/garden-reg
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "#src/lib/installation-budget-start.js";
 import * as runChild from "#src/lib/run-child.js";
-import { RUN_CHILD_STDERR_FILE } from "#src/lib/run-child.js";
+import { RUN_CHILD_NICENESS, RUN_CHILD_STDERR_FILE } from "#src/lib/run-child.js";
 import { runDir } from "#src/lib/run-child-contract.js";
 import { lowPriorityCommand, TEST_RUN_NICENESS } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -74,6 +74,12 @@ function spawnFixture(label: string, makeChild: () => ChildProcess = () => new F
   const base = {
     mainSha: async () => SHA, engine: { isCurrent: () => true }, watch: false, pollMs: 60_000, reserve: async () => handle, env,
     workerAdmissionHold: () => undefined,
+    // This suite uses a synthetic child pid. Keep the OOM writer synthetic too, so the
+    // priority assertion measures only the injected niceness and IO-class seams.
+    outOfMemory: {
+      platform: "linux" as const, noted: new Set<string>(),
+      read: () => "0", write: () => {},
+    },
     launch: () => ({ argv: [...LAUNCH_ARGV], cwd: engine, engineRoot: engine, kind: "bundle", reason: "test" }) as never,
     spawn: (command: string, args: readonly string[], options: SpawnCall["options"]) => { calls.push({ command, args, options }); return makeChild(); },
   };
@@ -114,13 +120,13 @@ async function settleIonice(): Promise<void> {
   for (let i = 0; i < 20; i++) await flush();
 }
 
-test("W1-T13968 criterion 1: spawnRunChild sets the garden child's niceness on the run child's pid and the test child's IO class", async () => {
+test("W1-T13968 criterion 1: spawnRunChild sets RUN_CHILD_NICENESS on the run child's pid and the test child's IO class", async () => {
   const fx = spawnFixture("nice");
   const seams = prioritySeams();
   const launch = await launched(fx, { priority: seams.ports });
   assert.equal(launch.pid, FAKE_PID);
-  assert.deepEqual(seams.niced, [[FAKE_PID, GARDEN_CHILD_NICENESS]], "the run child's own pid gets the garden child's niceness, once");
-  assert.ok(GARDEN_CHILD_NICENESS > 0, "a positive niceness lowers the CPU priority");
+  assert.deepEqual(seams.niced, [[FAKE_PID, RUN_CHILD_NICENESS]], "the run child's own pid is lowered, once");
+  assert.ok(RUN_CHILD_NICENESS > 0, "a positive niceness lowers the CPU priority");
   await settleIonice();
   assert.deepEqual(seams.ioniced, [["/usr/bin/ionice", ["-c", "2", "-n", "7", "-p", String(FAKE_PID)]]],
     "best-effort lowest, the class a test child runs in (never the idle class a garden takes)");
@@ -143,8 +149,8 @@ test("W1-T13968 criterion 1: the ionice binary is the first of the paths test ch
 
 test("W1-T13968 criterion 1: a real run child reads back the garden child's niceness, and the real ionice seam is called with its pid", async (t) => {
   const own = getPriority();
-  if (own >= GARDEN_CHILD_NICENESS) {
-    t.skip(`this test process already runs at niceness ${own}, at or below the run child's ${GARDEN_CHILD_NICENESS}`);
+  if (own >= RUN_CHILD_NICENESS) {
+    t.skip(`this test process already runs at niceness ${own}, at or below the run child's ${RUN_CHILD_NICENESS}`);
     return;
   }
   const dir = tmp("real");
@@ -158,7 +164,7 @@ test("W1-T13968 criterion 1: a real run child reads back the garden child's nice
     return child;
   });
   const launch = await launched(fx, { priority: { ionice, noted: new Set<string>() } });
-  assert.equal(getPriority(launch.pid), GARDEN_CHILD_NICENESS, `the run child runs at the garden niceness, not the daemon's ${own}`);
+  assert.equal(getPriority(launch.pid), RUN_CHILD_NICENESS, `the run child runs at its own niceness, not the daemon's ${own}`);
   assert.equal(getPriority(), own, "the daemon's own niceness is unchanged");
   for (let waited = 0; waited < 10_000; waited += 25) {
     try {
@@ -188,7 +194,7 @@ test("W1-T13968 criterion 2: a host that refuses either change writes one row pe
   two.settled.catch(() => {});
   two.detach?.();
   await settleIonice();
-  assert.deepEqual(seams.niced.map(([, n]) => n), [GARDEN_CHILD_NICENESS, GARDEN_CHILD_NICENESS], "both spawns asked");
+  assert.deepEqual(seams.niced.map(([, n]) => n), [RUN_CHILD_NICENESS, RUN_CHILD_NICENESS], "both spawns asked");
   const notes = [...first.rows, ...second.rows].filter((r) => r.step === DEGRADED);
   assert.deepEqual(notes.map((r) => r.how).sort(), ["ionice", "nice"], "one row per refusal kind, not one per spawn");
   assert.match(String(notes.find((r) => r.how === "nice")?.error), /EPERM/);
@@ -403,7 +409,7 @@ test("W1-T13968 criterion 3: a test child keeps its relative nice -n of TEST_RUN
   assert.deepEqual(wrapped.args, ["-c", "2", "-n", "7", "/usr/bin/nice", "-n", String(TEST_RUN_NICENESS), "node", "--test", "x.test.ts"],
     "nice -n is relative to its parent, so a test under a run child runs at or below the run child's priority");
   assert.equal(TEST_RUN_NICENESS, 10);
-  assert.equal(GARDEN_CHILD_NICENESS, 10);
+  assert.equal(GARDEN_CHILD_NICENESS, 19);
 
   const dir = tmp("garden");
   t.after(() => rmSync(dir, { recursive: true, force: true }));

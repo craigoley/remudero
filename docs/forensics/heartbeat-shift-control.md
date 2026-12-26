@@ -1,8 +1,124 @@
-# Shifted heartbeat control: failure not reproduced
+# Shifted heartbeat control and publish failure
 
-The heartbeat suite passes at every requested shift on the inspected HEAD; no failing assertion or defect class can be established from these runs.
+The heartbeat interval passed at every measured shift. The historical failure occurred at the shell exit assertion in the separate publish subtest.
 
-## Revision and premise checks
+## Focused rerun on 2026-12-20
+
+FOCUSED-RERUN-DISPOSITION: At `229201b1db0f364b4fae12a4b2908de794fb1dee`, both named subtests passed at 0, +0.001, +2 and +8 days in the unmodified fixture.
+
+The checkout and its local `origin/main` were at that SHA (0 commits ahead and 0 behind).
+The historical revisions `22128687a34d0a33da4eb40d878bfd50e75f8980` and
+`ad9f5904d575bb6f0240114dd3beffa5685a7c7f` have identical heartbeat suite, Bash script,
+clock and isolation preloads, gardener control and adapter. At the rerun revision the
+shell's publish pipelines and the suite itself are still identical to those two revisions.
+
+Node v24.24.0, tsx 4.23.15 and Bash 5.2.15 ran on Debian 12 with Linux 7.0.0-1017-azure.
+Each invocation ran sequentially with a fresh private `TMPDIR` and with
+`GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set to `/dev/null`. With `private_tmp` set to
+that fresh directory and `shift` set in turn to `0`, `0.001`, `2` and `8`:
+
+```sh
+interval="^the beat publishes high-event and file-refault deltas over the beat, and the tuner's last word$"
+publish='^a published beat keeps the raw counters so the next beat can take a delta$'
+TMPDIR="$private_tmp" FK_SHIFT_DAYS="$shift" GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+  node --test --test-reporter=tap --import tsx --import ./test/setup/tmp-hygiene.ts \
+  --import ./scripts/clock-shift.mjs --test-name-pattern "$interval|$publish" \
+  test/the-beat-publishes-each-daemons-memory-high.test.ts
+```
+
+| Shift (days) | Exit | TAP tests / pass / fail | Interval | Publish |
+| --- | --- | --- | --- | --- |
+| 0 | 0 | 2 / 2 / 0 | Pass | Pass |
+| +0.001 | 0 | 2 / 2 / 0 | Pass | Pass |
+| +2 | 0 | 2 / 2 / 0 | Pass | Pass |
+| +8 | 0 | 2 / 2 / 0 | Pass | Pass |
+
+All four runs reported zero cancelled, skipped and todo tests. The interval test passed
+``assert.ok(dt >= 300 && dt <= 305, `interval ${beat.mem_interval_s}`)`` (suite line 153).
+The publish test passed the Bash exit assertion (suite line 125) and reached its snapshot
+assertions (lines 182–186), including the retained raw counters and the unchanged dry-run
+sample. The historical `1 !== 0` at line 125 would stop that subtest before those assertions.
+
+The existing gardener test “the heartbeat fixture keeps its interval assertions under the
+census control and future shift” also passed on this revision (exit 0, `# tests 1`,
+`# pass 1`, `# fail 0`). Its real adapter ran the full heartbeat file at +0.001 and +8 days
+and required a nonzero test count with every reported test passing at each shift.
+
+### Clock control
+
+CLOCK-BOUNDARY: The preload shifted Node's current-time and numeric filesystem-stat reads. The Bash fixture used epoch 1800000000 and previous sample 1799999700, giving 300 seconds.
+
+A separate Node process per shift used the same three preloads and a fresh private `TMPDIR`.
+It bracketed `Date.now()` and `+new Date()` with `/bin/date +%s%3N` readings and asserted that
+both Node readings, minus the requested offset, fell inside the real-time bracket. On a
+new file, it also asserted that numeric `statSync().mtimeMs` minus the bigint stat's
+`mtimeNs / 1e6` equalled the offset to within 0.01 ms.
+
+| Shift (days) | `Date.now()` minus first shell reading (ms) | Shell bracket width (ms) | Numeric minus bigint mtime (ms) |
+| --- | --- | --- | --- |
+| 0 | 2 | 25 | 0 |
+| +0.001 | 86401 | 6 | 86400 |
+| +2 | 172800001 | 5 | 172800000 |
+| +8 | 691200025 | 48 | 691200000 |
+
+The clock preload takes its offset from `FK_SHIFT_DAYS` (`scripts/clock-shift.mjs:25–26`).
+Explicit `new Date(1800000000 * 1000)` yielded `2027-01-15T08:00:00.000Z` at every shift.
+That explicit value supplies the fixture's ISO stamp, and the same fixed epoch supplies
+the prior sample via `fixtureNow - 300` (suite lines 25–26 and 73–79). The fixture launches
+Bash with its stub directory first on `PATH` (lines 104–111). The stub returns the fixed
+epoch for `+%s` and `-u +%s`, and the fixed ISO stamp for `-u +%Y-%m-%dT%H:%M:%SZ`.
+Other forms delegate to `/bin/date`, including parsing and formatting explicitly supplied
+timestamps (lines 87–91). In the copied shell, `NOW_EPOCH` comes from the stub, while
+`MEM_PREV_EPOCH` is read from the fixture's snapshot. The shell subtracts those two
+values at `scripts/fleet-heartbeat.sh:1236–1242`. The inherited `FK_SHIFT_DAYS`
+changes the Node preload's inputs. The Bash operands come from the stub and snapshot.
+
+### Publish pipeline diagnosis
+
+For a second pass, a temporary Node preload instrumented the shell text as the test copied
+it into the fixture. It logged the interval operands after the subtraction and captured
+`stages=("${PIPESTATUS[@]}")` immediately after each publish pipeline, inside the command
+substitution. It then returned failure if either stage failed, preserving the
+`pipefail` decision. At all four shifts both named subtests passed again (exit 0,
+`# tests 2`, `# pass 2`, `# fail 0`). Each trace recorded
+`now=1800000000 prev=1799999700 dt=300 iso=2027-01-15T08:00:00Z` and stage pairs
+`blob=0,0` and `tree=0,0`.
+
+The publish pipelines at `scripts/fleet-heartbeat.sh:2375–2380` send the payload and the
+tree entry from Bash `printf` to `git hash-object -w --stdin` and `git mktree`, respectively.
+The fixture's `git` stub (suite line 84) prints `fixture-sha` and exits without consuming
+stdin. A writer can finish while the pipe still has a reader. If the stub closes the read
+end first, the writer receives SIGPIPE and `pipefail` makes the assignment fail.
+
+To force that ordering, the diagnostic selected only the publish subtest at shift 0
+and added `sleep 0.2` before the selected pipeline's `printf`. Each paired run kept
+the same delay and had the fixture stub drain stdin with `cat >/dev/null` for
+`hash-object` and `mktree` before printing its usual SHA. All runs used separate
+private temporary roots. Stage pairs list writer status first and stub status second.
+
+| Delayed writer | Stub drains stdin | Blob stages | Tree stages | Exit | TAP tests / pass / fail |
+| --- | --- | --- | --- | --- | --- |
+| Blob | No | 141, 0 | unreached | 1 | 1 / 0 / 1 |
+| Blob | Yes | 0, 0 | 0, 0 | 0 | 1 / 1 / 0 |
+| Tree | No | 0, 0 | 141, 0 | 1 | 1 / 0 / 1 |
+| Tree | Yes | 0, 0 | 0, 0 | 0 | 1 / 1 / 0 |
+
+Both failing runs reached `assert.equal(result.status, 0, ...)` at suite line 125 and
+reported `1 !== 0`. The delayed blob writer produced “could not write the payload blob,”
+matching the historical +8-day run. The delayed tree writer produced “could not build the
+payload tree,” matching the historical +2-day run. Status 141 is Bash's 128 + SIGPIPE
+(signal 13). The temporary instrumentation and stub controls were discarded after the runs.
+
+The fixture's pipe timing can account for the earlier passing study, the two different publish
+errors, and the consistently passing interval. The diagnostic reproduced both failure
+signatures with zero clock shift and cleared them by keeping the reader open. The historical
+transcripts lack individual pipeline statuses, so their precise stage exits remain unmeasured.
+
+## Original passing study
+
+The heartbeat suite passed at every requested shift on the December 16 revision.
+
+### Revision and premise checks
 
 Measured on 2026-12-16 at `22128687a34d0a33da4eb40d878bfd50e75f8980`, with Node
 `v24.24.0`, Debian 12 and Linux `7.0.0-1017-azure`. The checkout HEAD and locally stored
@@ -19,7 +135,7 @@ Lines 19–21 require named tests, `passed === true`, and `pass === tests`.
 The third test, at line 25, concerns review summaries instead. The heartbeat subject still
 exists, but the claimed failure must be re-established rather than inferred from its ordinal.
 
-## Isolated reproduction and bracket
+### Isolated reproduction and bracket
 
 Read `CLAUDE.md`, `AGENTS.md`,
 `doctrine/investigation-discipline/clock-shift-enoent.md`, and the isolation command in
@@ -115,7 +231,7 @@ The call was `runSuiteShiftedMeasured(process.cwd(),
 and passes `FK_SHIFT_DAYS` to the child at line 544. The adapter at line 657 reaches the same
 measured runner. These runtime results satisfy the existing control's three assertions at both shifts.
 
-## Clock producers and deciding evidence
+### Clock producers and deciding evidence
 
 The clock data path in the installed source is:
 
@@ -155,7 +271,7 @@ comparison: both interval operands remain pinned. H3 (independent defect) would 
 actual failure on a path without a clock read; there is no such failure here. Assigning any
 of the three classes would invent evidence.
 
-## Ownership and verdict
+### Ownership and verdict
 
 VERDICT(no-fix-at-this-head): the control is owned by test/gardeners/the-memory-tuner-fixture-shares-a-clock-with-its-shell.test.ts:16–21 and its interval fixture by beatOnce at test/the-beat-publishes-each-daemons-memory-high.test.ts:23–91; no defect or justified fix location is established in the suite, test/helpers/fleet-heartbeat-harness.ts, or src/lib/tmp.ts.
 

@@ -243,9 +243,9 @@ test("coverage entry refuses a shard whose file process exited 0 before its own 
   }
 });
 
-test("coverage shard scheduling is CPU-bounded while the shard count stays CI's sixteen (W1-T13270, W1-T14558)", () => {
-  assert.equal(CI_COVERAGE_SHARD_COUNT, 16);
-  assert.equal(coverageShardConcurrency(32), 16);
+test("coverage shard scheduling is CPU-bounded while the shard count stays CI's twenty-four (W1-T13270, W1-T17887)", () => {
+  assert.equal(CI_COVERAGE_SHARD_COUNT, 24);
+  assert.equal(coverageShardConcurrency(32), 24);
   assert.equal(coverageShardConcurrency(16), 16);
   assert.equal(coverageShardConcurrency(12), 12);
   assert.equal(coverageShardConcurrency(8), 8);

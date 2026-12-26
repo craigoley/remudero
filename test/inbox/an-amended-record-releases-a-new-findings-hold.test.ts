@@ -19,6 +19,8 @@ const PR = 22474;
 const URL = `https://github.com/o/remudero/pull/${PR}`;
 const ROUND_HEAD = "44b66907".padEnd(40, "0");
 const HEAD = "045bfee3".padEnd(40, "0");
+/** W1-T17639: the hold needs two new-finding rounds, so the history starts one round earlier, at FIRST_HEAD. */
+const FIRST_HEAD = "1f2a3b4c".padEnd(40, "0");
 const NOW = Date.now();
 const MIN = 60_000;
 const CLAIM = "the report groups the rows by reason and counts each group";
@@ -43,7 +45,7 @@ const AMENDMENTS: Array<[string, RecordEdit]> = [
 
 const changeApproach: FixProgressJudge = async () =>
   ({ verdict: "change-approach", approach: "have the rows staged first", reason: "the round drew a finding no earlier round had" });
-const holdReason = `${NEW_FINDINGS_REDESIGN_REASON} — 1 round(s) each raised a review finding no earlier round had; the judge's approach: x (y)`;
+const holdReason = `${NEW_FINDINGS_REDESIGN_REASON} — 2 round(s) each raised a review finding no earlier round had; the judge's approach: x (y)`;
 
 const view = (over: Partial<OpenPrView> = {}): OpenPrView => ({
   prNumber: PR, prUrl: URL, taskId: TASK, headSha: HEAD, checksState: "green", reviewState: "failure",
@@ -51,14 +53,20 @@ const view = (over: Partial<OpenPrView> = {}): OpenPrView => ({
   priorStrikes: 1, autoMergeArmed: false, lastActivityAt: new Date(NOW).toISOString(), ...over,
 });
 
-/** One fix round ROUND_HEAD -> HEAD and the review of each head; the second review raises a finding the first did not. */
-function round(pr = PR, url = URL, revisions = true): Row[] {
+/** Two fix rounds FIRST_HEAD -> ROUND_HEAD -> HEAD and the review of each head; each later review raises a finding no
+ *  earlier one did (W1-T17639: one such round no longer holds). */
+function round(pr = PR, url = URL, revisions = true, rounds: 1 | 2 = 2): Row[] {
   const held = record();
   const contract = taskContractRevision(held);
   const finding = (head: string, key: string): Row => ({ step: "review.finding", task_id: TASK, pr_url: url, head_sha: head,
     finding_id: `${key}@${head}`, lineage_key: key, category: "proof", severity: "high" });
   const common = { task_id: TASK, lane: "sweep-fix", pr_number: pr, head_sha: ROUND_HEAD, read_head_sha: ROUND_HEAD };
+  const first = { task_id: TASK, lane: "sweep-fix", pr_number: pr, head_sha: FIRST_HEAD, read_head_sha: FIRST_HEAD };
   return [
+    ...(rounds === 2 ? [finding(FIRST_HEAD, "missing-report"),
+      { ...first, step: "fix.dispatch", round_id: "round-first", repair_pr_url: url, unmet_claims: [CLAIM] },
+      { ...first, step: "fix.done", round_id: "round-first", repair_pr_url: url, pushed_head_sha: ROUND_HEAD, fix_outcome: "FIXED",
+        subtype: "success" }] : []),
     finding(ROUND_HEAD, "empty-table"),
     { task_id: TASK, step: "fix.progress_judged", pr_number: pr, head_sha: ROUND_HEAD, site: "fix-strike", verdict: "continue",
       reason: "first round", ...(revisions ? { contract_revision: contract } : {}) },
@@ -343,4 +351,12 @@ describe("a pull request held on new findings each round is released when its ta
       assertStillHeld(held, outcome);
     }
   });
+});
+
+test("W1-T17639 criterion 1: a sweep whose only new-finding round is one dispatches the judge's approach, not the redesign hold", async () => {
+  const f = fixture(round(PR, URL, true, 1));
+  await f.pass();
+  assert.notEqual(f.disposed().disposition, "refused-escalate", String(f.disposed().reason));
+  assert.ok(!String(f.disposed().reason).startsWith(NEW_FINDINGS_REDESIGN_REASON), String(f.disposed().reason));
+  assert.equal(f.state.dispatched, 1, "the change-approach round is dispatched");
 });

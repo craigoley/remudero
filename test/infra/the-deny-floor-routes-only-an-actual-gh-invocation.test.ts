@@ -133,3 +133,24 @@ test("W1-T14048: the polling-loop rule reads executed text only, so a note about
     assert.equal(fire(recorded, c).status, 2, "W1-T1066's recorded poll, a substitution inside quotes, is still refused");
   });
 });
+
+test("W1-T15419 criterion 1: a Write whose file text names a gh read is not routed by the gh floor", () => {
+  const fireWrite = (content: string, cacheHome: string): Fired => {
+    const input = JSON.stringify({ tool_name: "Write", tool_input: { file_path: "notes.md", content } });
+    const r = spawnSync("bash", [HOOK_PATH], {
+      input,
+      encoding: "utf8",
+      env: { ...process.env, RMD_GH_CACHE_HOME: cacheHome, XDG_CACHE_HOME: cacheHome, RMD_GH_COOLDOWN_S: "" },
+    });
+    return { status: r.status, stderr: r.stderr };
+  };
+  const text = `run gh pr view 1 later${NL}for i in 1 2 3; do gh pr view 1; sleep 20; done`;
+  withBroker((c) => {
+    const r = fireWrite(text, c);
+    assert.equal(r.status, 0, `file text only NAMES gh and must not be routed\n${r.stderr}`);
+  });
+  withHotFloor((c) => {
+    const r = fireWrite(text, c);
+    assert.equal(r.status, 0, `file text only NAMES gh and must not be paced\n${r.stderr}`);
+  });
+});

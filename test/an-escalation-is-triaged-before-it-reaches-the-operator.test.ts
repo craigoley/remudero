@@ -31,6 +31,7 @@ import { runStaleEscalationRejudge } from "../src/lib/sweep.js";
 import type { OpenPrView } from "../src/lib/sweep.js";
 import { buildEscalationTriageRuntime, sweepEscalationTriage } from "../src/run-task.js";
 import type { GhAsyncExecutor } from "../src/lib/github-transport.js";
+import type { RefusalAmendmentResult } from "#src/lib/refusal-amendment.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { pendingKicks } from "../src/lib/fleet-control.js";
 import type { Config } from "../src/lib/config.js";
@@ -583,6 +584,34 @@ test("W1-T8868: plan_amendment_pr over the real sweep effects holds the task and
   await assert.rejects(Promise.resolve().then(() => settings.execute!.plan_amendment_pr!({ ...staleProof(), taskId: "W1-TD" })), /amendment not opened: task_closed/);
 });
 
+test("W1-T17657: plan_amendment_pr drafts the verified proposal its evidence step read, with no ledger read of its own", async () => {
+  const root = runtimeRoot();
+  const e = { ...staleProof(), taskId: "W1-TK", headSha: "h1" };
+  const proposal = { step: "pr.open_stale_proof_amendment", task_id: "W1-TK", head_sha: "h1", branch: "run-W1-TK-1",
+    proof: "unit test: old", proposed_proof: "unit test: new" };
+  const draftedFrom = async (history: Record<string, unknown>[]) => {
+    const drafted: unknown[] = [];
+    let reads = 0;
+    const settings = buildEscalationTriageRuntime({ root, config: { root } as Config, owner: "o", repo: "r" }, {
+      readPolicy: ACT_POLICY, readRows: () => (reads++, history), seenAt: () => undefined, windowMs: () => 1,
+      draftAmendments: async (candidates) => {
+        drafted.push(...candidates.map((c) => c.proofReplacement));
+        return candidates.map((c) => ({ taskId: c.taskId, sourceRunId: c.runId, outcome: "drafted" as const,
+          prUrl: "https://example.invalid/pull/3", classes: [], proofReplaced: c.proofReplacement !== undefined }));
+      },
+    })({ issues: gateway(), ledgerPath: ledger(), runId: "r" });
+    settings.evidence!(e);
+    // W1-T17753: without a verified proposal the amendment leaves the proof as it is, and there is no receipt.
+    if (history[0]!.head_sha === e.headSha) assert.match(await settings.execute!.plan_amendment_pr!(e), /pull\/3 proposes the proof amendment/);
+    else await assert.rejects(async () => settings.execute!.plan_amendment_pr!(e), /the refused proof is unchanged/);
+    assert.equal(reads, 1, "only the evidence step reads the ledger");
+    return drafted;
+  };
+  assert.deepEqual(await draftedFrom([proposal]),
+    [{ oldProof: "unit test: old", newProof: "unit test: new", branch: "run-W1-TK-1", headSha: "h1" }]);
+  assert.deepEqual(await draftedFrom([{ ...proposal, head_sha: "h0" }]), [undefined], "another head's proposal is not used");
+});
+
 // ── the daemon-loop rejudge sweep ────────────────────────────────────────────────────────────
 
 function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
@@ -596,6 +625,9 @@ function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
   policy?: () => unknown;
   body?: () => string;
   history?: (birth: Record<string, unknown>) => Record<string, unknown>[];
+  /** W1-T17753: drives the production amendment action over this drafter, with these rows as its evidence. */
+  draftAmendments?: NonNullable<Parameters<typeof buildEscalationTriageRuntime>[1]>["draftAmendments"];
+  evidenceRows?: Record<string, unknown>[];
 } = {}) {
   const root = runtimeRoot();
   const lp = ledger();
@@ -614,8 +646,8 @@ function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
   };
   const context = { root, config: { root } as Config, owner: "o", repo: "r", ledgerPath: lp, runId: "SWEEP-T8868" };
   const runtime = buildEscalationTriageRuntime(context, {
-    readPolicy: options.policy ?? ACT_POLICY, readRows: () => [], seenAt: () => undefined, windowMs: () => 1,
-    judge: options.judge, amend,
+    readPolicy: options.policy ?? ACT_POLICY, readRows: () => options.evidenceRows ?? [], seenAt: () => undefined, windowMs: () => 1,
+    judge: options.judge, ...(options.draftAmendments ? { draftAmendments: options.draftAmendments } : { amend }),
   });
   const run = () => sweepEscalationTriage(context, options.openPrs ?? [], (step, extra) => { logged.push({ step, extra }); }, {
     rows: options.history?.(birth) ?? [birth], issues, runtime,
@@ -625,8 +657,88 @@ function sweepFixture(amend: (e: Escalation) => Promise<string>, options: {
     } }),
     ...(options.execAsync ? { execAsync: options.execAsync } : {}),
   });
-  return { run, url, lp, comments, relabels, logged, issues, runtime };
+  return { run, root, url, lp, comments, relabels, logged, issues, runtime };
 }
+
+// ── W1-T17753: a page leaves the operator's queue only when its proof was replaced ───────────
+
+const AMENDMENT_PR = "https://github.com/o/r/pull/1";
+const OLD_PROOF = "unit test: the refused proof";
+const NEW_PROOF = "unit test: the new proof";
+/** The row the opener writes once it verified a new proof for the page's own head. */
+const verifiedProposal = { step: "pr.open_stale_proof_amendment", task_id: "W1-TS", head_sha: "h1", branch: "run-W1-TS-1",
+  proof: OLD_PROOF, proposed_proof: NEW_PROOF };
+type DraftResult = Pick<RefusalAmendmentResult, "outcome" | "prUrl">;
+
+/** One pass over a stale-proof page. The drafted result carries `proofReplaced` exactly when the candidate had a new proof. */
+async function amendedPage(result: DraftResult, opts: { proposal?: boolean; openRecord?: string; policy?: () => unknown } = {}) {
+  const f = sweepFixture(async () => assert.fail("the amend seam is not used here"), {
+    subject: { ...staleProof(), headSha: "h1" }, evidenceRows: opts.proposal === false ? [] : [verifiedProposal], policy: opts.policy,
+    draftAmendments: async (candidates) => candidates.map((c) => ({ taskId: c.taskId, sourceRunId: c.runId, classes: [], ...result,
+      ...(result.outcome !== "deduped" && c.proofReplacement ? { proofReplaced: true } : {}) })),
+  });
+  if (opts.openRecord !== undefined) {
+    const at = join(f.root, "state", "task-files-landing-pending", "plan", "tasks.d", "W1-TS-fixture.yaml");
+    mkdirSync(join(at, ".."), { recursive: true });
+    writeFileSync(at, opts.openRecord);
+    writeFileSync(`${at}.meta.json`, JSON.stringify({ baseBlob: null, claim: "c", proof: "p", prUrl: AMENDMENT_PR }));
+  }
+  await f.run();
+  const ledgered = existsSync(f.lp) ? rows(f.lp) : [];
+  return { ...f, declined: ledgered.filter((r) => r.step === "escalation.auto_resolve_declined").map((r) => String(r.reason)),
+    started: ledgered.filter((r) => r.step === "escalation.auto_resolve_started").length };
+}
+const recordWith = (proof: string) => `- id: W1-TS\n  title: t\n  acceptance:\n    - claim: c\n      proof: ${JSON.stringify(proof)}\n`;
+
+test("W1-T17753 criterion 1: a pointer-only amendment leaves the page on needs-human", async () => {
+  const opened = await amendedPage({ outcome: "drafted", prUrl: AMENDMENT_PR }, { proposal: false });
+  assert.ok(!opened.relabels.some(([, label]) => label === FLEET_NOTICE_LABEL), JSON.stringify(opened.relabels));
+  assert.equal(opened.started, 0);
+  assert.equal(opened.declined.length, 1);
+  assert.match(opened.declined[0]!, /the refused proof is unchanged: https:\/\/github\.com\/o\/r\/pull\/1 does not replace it/);
+
+  const waiting = await amendedPage({ outcome: "waiting" }, { proposal: false });
+  assert.ok(!waiting.relabels.some(([, label]) => label === FLEET_NOTICE_LABEL));
+  assert.match(waiting.declined[0]!, /the refused proof is unchanged: the amendment for W1-TS that waits for the next landing pull request/);
+});
+
+test("W1-T17753 criterion 2: a dedupe onto an unreplaced proof leaves the page on needs-human", async () => {
+  const twoRecords = "- id: W1-TS\n  title: t\n";
+  for (const openRecord of [recordWith(OLD_PROOF), undefined, "- id: [", twoRecords, recordWith(NEW_PROOF).replace("W1-TS", "W1-TZ")]) {
+    const f = await amendedPage({ outcome: "deduped", prUrl: AMENDMENT_PR }, { openRecord });
+    assert.ok(!f.relabels.some(([, label]) => label === FLEET_NOTICE_LABEL), String(openRecord));
+    assert.equal(f.started, 0);
+    assert.match(f.declined[0] ?? "", /the refused proof is unchanged: https:\/\/github\.com\/o\/r\/pull\/1/, String(openRecord));
+  }
+  const unknown = await amendedPage({ outcome: "deduped", prUrl: AMENDMENT_PR }, { proposal: false, openRecord: recordWith(NEW_PROOF) });
+  assert.equal(unknown.started, 0, "with no known refused proof, nothing shows that the open amendment replaced it");
+  const replaced = await amendedPage({ outcome: "deduped", prUrl: AMENDMENT_PR }, { openRecord: recordWith(NEW_PROOF) });
+  assert.deepEqual(replaced.relabels, [[replaced.url, FLEET_NOTICE_LABEL]], "an open amendment that did replace the proof still resolves the page");
+});
+
+test("W1-T17753 criterion 3: a replaced proof still turns the page into a notice", async () => {
+  for (const [result, receipt] of [
+    [{ outcome: "drafted", prUrl: AMENDMENT_PR }, /pull\/1 proposes the proof amendment; decline the PR to undo/],
+    [{ outcome: "waiting" }, /the proof amendment for W1-TS waits for the next landing pull request/],
+  ] as const) {
+    const f = await amendedPage(result);
+    assert.deepEqual(f.relabels, [[f.url, FLEET_NOTICE_LABEL]]);
+    assert.deepEqual([f.started, f.declined], [1, []]);
+    assert.match(f.comments[0]!, receipt);
+  }
+});
+
+test("W1-T17753 criterion 4: other auto-resolve actions and shadow mode route as today", async () => {
+  const shadow = await amendedPage({ outcome: "drafted", prUrl: AMENDMENT_PR }, {
+    proposal: false, policy: () => ({ escalationTriage: { mode: "shadow", maxAutoResolvesPerPass: 5 } }) });
+  assert.deepEqual([shadow.started, shadow.declined, shadow.relabels.filter(([, label]) => label === FLEET_NOTICE_LABEL)], [0, [], []]);
+  const issues = gateway();
+  const lp = ledger();
+  escalate(esc(), { issues, ledgerPath: lp, runId: "r", triage: { mode: "act", pass: newTriagePass(),
+    evidence: () => ({ rekick: { newFailureSinceLastStrike: true, priorRekicks: 0 } }), execute: { rekick_once: () => "one dispatch requested" } } });
+  assert.deepEqual(issues.calls.map((c) => c.labels.includes(FLEET_NOTICE_LABEL)), [true]);
+  assert.ok(rows(lp).some((r) => r.step === "escalation.auto_resolve_started" && r.triage_action === "rekick_once"));
+});
 
 test("W1-T8868: the rejudge sweep auto-resolves an old issue and relabels it fleet-notice", async () => {
   const f = sweepFixture(async () => "https://github.com/o/r/pull/1 proposes the proof amendment; decline the PR to undo");

@@ -120,7 +120,9 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // producer (test/fix-lane/a-fix-round-closes-the-class-of-its-finding.test.ts pins the footer text).
   // W1-T16035 re-baselined fix: the worker-owned footer says commit and do NOT push, and that the harness pushes after
   // its own pre-push checks (test/fix-lane/a-fix-round-typechecks-and-runs-its-affected-suites-before-push.test.ts pins the text).
-  assert.equal(sha256(fix), "8742c0c9cf86f4c059a57ab28ac280c7e550370566de5a6a245f60660ab572ea");
+  // W1-T17143 re-baselined fix: the reviewer-unmet round carries FINDING_DISPOSITION_LINES and nothing else changed: without that
+  // block the prompt still hashes to 8742c0c9 (test/fix-lane/a-fix-round-records-how-it-answered-each-unmet-review-finding.test.ts pins the text).
+  assert.equal(sha256(fix), "c8dd2a45a5f0bd4d9ea20ff71b7717d02745bf883024a2f0a142752554d1b46b");
   assert.equal(sha256(prerequisite), "802d1ed90dfcdf9bafe73c210c63c61a2856e36228cd268235bc412543518b2b");
   // W1-T3656 DELIBERATELY diverged this ONE template. renderReconPrompt no longer names shell
   // binaries ("git remote -v, git log --oneline -5, ls"), because a worker holding the allowlisted
@@ -147,8 +149,10 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // W1-T8834 adds admitted_outside_files; its proof titles and artifact generators are exercised
   // by the-build-prompt-names-what-the-harness-admits-outside-files.test.ts.
   // W1-T15530 adds the reviewer_rubric part; test/worker/the-implement-prompt-names-what-the-reviewer-checks.test.ts pins it.
+  // W1-T18885 re-baselined implement: BUILD_TEST_SCOPE_LINES in place of ONE_TEST_SUITE_AT_A_TIME_LINE;
+  // test/worker/a-build-agent-tests-its-own-change-not-the-whole-suite.test.ts pins the text.
   assert.doesNotMatch(implement, /PAPERCUT:/);
-  assert.equal(sha256(implement), "b46e34911e2b4b5758b2fd957e37eeef1cb3595ea3ae5934984bad714c462e93");
+  assert.equal(sha256(implement), "6b828ec4ba7d44755187adcc0aac88687ce471f2bab025030b89a48ed11f6890");
 });
 
 test("prompt renderers: run-task keeps compatibility re-exports of the lib templates", () => {
@@ -253,6 +257,9 @@ function compileTypes(args: string[]) {
   });
 }
 
+// The exit code for a type error under --noEmit. TypeScript 7.0 exited 1; 7.1 exits 2.
+const TYPE_ERROR_EXIT = 2;
+
 // Check the real exported signatures, without making unrelated implementation diagnostics fail
 // this contract. The repository's separate typecheck still checks those implementation bodies.
 async function checkPrerequisiteTypes(root: string, entry: string) {
@@ -297,7 +304,7 @@ test("W1-T7410 pins the cause of the intermittent failure", async () => {
       'const view: { readPaced: true } | (() => void) = () => {};\nview.readPaced;\n');
     const poisoned = compileTypes(["--noEmit", entry]);
     assert.ifError(poisoned.error);
-    assert.equal(poisoned.status, 1, poisoned.stdout + poisoned.stderr);
+    assert.equal(poisoned.status, TYPE_ERROR_EXIT, poisoned.stdout + poisoned.stderr);
     assert.match(poisoned.stdout + poisoned.stderr, /TS2339.*readPaced/);
 
     const isolated = await checkPrerequisiteTypes(dir, entry);
@@ -308,7 +315,7 @@ test("W1-T7410 pins the cause of the intermittent failure", async () => {
       writeFileSync(entry, source.replace(`${required}:`, `${required}?:`));
       const relaxed = await checkPrerequisiteTypes(dir, entry);
       assert.ifError(relaxed.error);
-      assert.equal(relaxed.status, 1, relaxed.stdout + relaxed.stderr);
+      assert.equal(relaxed.status, TYPE_ERROR_EXIT, relaxed.stdout + relaxed.stderr);
       assert.match(relaxed.stdout + relaxed.stderr, /TS2578.*Unused '@ts-expect-error'/);
     }
   });

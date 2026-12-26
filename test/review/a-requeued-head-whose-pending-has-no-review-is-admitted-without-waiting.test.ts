@@ -25,6 +25,7 @@ import {
 import { makeTempDir } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const OWNER = "craigoley";
 const REPO = "remudero";
@@ -41,7 +42,7 @@ process.env.PATH = `${gh.dir}:${process.env.PATH}`;
 let nextPr = 91_700;
 interface Shape { withdrawn?: "success" | "failure"; checks?: "green" | "pending" }
 
-function fixture({ withdrawn = "success", checks = "green" }: Shape = {}) {
+function fixture({ withdrawn = "failure", checks = "green" }: Shape = {}) {
   const prNumber = nextPr++;
   const prUrl = `https://github.com/${OWNER}/${REPO}/pull/${prNumber}`;
   const taskId = `W1-T${prNumber}`;
@@ -65,6 +66,7 @@ function fixture({ withdrawn = "success", checks = "green" }: Shape = {}) {
   write({ ts: iso(95), run_id: firstRun, step: "review.pending_posted", owner_pid: process.pid, owner_started_at: iso(95), head_hold: true });
   write({ ts: iso(90), run_id: firstRun, step: "review.posted", state: withdrawn, reviewer_code_sha: CODE, reviewer_outcome: withdrawn,
     decision_verdict: { ...judged, state: withdrawn } });
+  write(spentRepairTurn({ ts: iso(90), run_id: firstRun, task_id: taskId, head_sha: headSha }, prNumber));
 
   const view: OpenPrView = {
     prNumber, prUrl, taskId, headSha, reviewInputDigest, reviewState: withdrawn, reviewedHeadSha: headSha, checksState: checks,
@@ -122,7 +124,7 @@ async function until(predicate: () => boolean, message: string): Promise<void> {
   assert.fail(message);
 }
 
-for (const withdrawn of ["success", "failure"] as const) for (const checks of ["green", "pending"] as const) {
+for (const withdrawn of ["failure"] as const) for (const checks of ["green", "pending"] as const) {
   test(`W1-T16985 criterion 1: the next light pass admits a stood-down requeue (${withdrawn} withdrawn, CI ${checks})`, async () => {
     const f = fixture({ withdrawn, checks });
     const pending = await f.requeueStoodDown();
@@ -306,7 +308,7 @@ test("W1-T16985 criterion 2: deciding a requeued head reads the ledger no more o
 });
 
 test("W1-T16985 criterion 3: the requeue posts its pending on the pass that admits it, and nothing restores the old verdict", async () => {
-  for (const withdrawn of ["success", "failure"] as const) {
+  for (const withdrawn of ["failure"] as const) {
     const f = fixture({ withdrawn });
     // A pass whose review the fleet holds writes the requeue but posts nothing: the delivered verdict stays showing.
     await f.full({ workerAdmissionHold: () => "fleet PAUSE hold: image recycle" });

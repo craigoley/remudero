@@ -25,6 +25,35 @@ const MAX_PROMPT = 20_000;
 const MAX_TRANSCRIPTS = 2_000;
 const MAX_CANDIDATES = 16;
 
+const FIX_REFUSAL_LESSONS = [
+  { id: "declared-files", reason: /^(?:edits outside the declared files|changes outside declared scope):/,
+    guidance: "Before committing, inspect the changed paths and keep only edits covered by the current round's declared scope." },
+  { id: "test-deletion", reason: /^fix-round-test-deletion:/,
+    guidance: "Keep existing test files unless the finding being answered names that deletion. Repair the behavior and extend the existing tests." },
+  { id: "assertion-removed", reason: /^(?:assertion-removed$|fix-round-assertion-drop:)/,
+    guidance: "Preserve the assertions in acceptance-proof tests. Add assertions alongside them to cover the repair." },
+  { id: "proof-anchor", reason: /^fix-round-proof-anchor-lost:/,
+    guidance: "Keep each acceptance grep proof matching its declared file and verify the match before reporting the fix." },
+  { id: "invariant-drop", reason: /^fix-round-invariant-drop:/,
+    guidance: "Keep the existing invariant and its enforcement when repairing the finding. Exercise it alongside the new proof." },
+] as const;
+
+export function fixRefusalLesson(reason: string | undefined) {
+  return FIX_REFUSAL_LESSONS.find(lesson => reason !== undefined && (lesson.id === reason || lesson.reason.test(reason)));
+}
+
+export function fixPromptCandidateLesson(candidate: PromptCandidate | undefined) {
+  if (candidate === undefined || candidate.parentIds.length === 0) return undefined;
+  return FIX_REFUSAL_LESSONS.find(({ guidance }) => candidate.promptText.endsWith(guidance));
+}
+
+/** Replay coverage of an observed refusal by an explicit pre-commit instruction. The live canary
+ * measures whether the instruction actually changes outcomes. Raw ledger excerpts never enter it. */
+export function scoreFixRefusalLesson(candidate: PromptCandidate, transcript: FixTranscript): FixRungOutcome {
+  const lesson = fixRefusalLesson(transcript.commitRefusedReason);
+  return lesson && fixPromptCandidateLesson(candidate)?.id === lesson.id ? "pass" : "fail";
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

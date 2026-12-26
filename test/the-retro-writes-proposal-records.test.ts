@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { retroPrompt } from "#src/run-task.js";
+import { retroPrompt } from "#src/lib/retro-prompt.js";
 
 // W1-T4048: the retro prompt used to say "PROPOSALS ONLY … Do NOT edit plan/tasks.yaml", which
 // contradicted standing rule 27 (automatic filing is permitted). These pin the corrected text.

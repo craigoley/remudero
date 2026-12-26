@@ -114,6 +114,7 @@ test("drain.ts: tallyDispatchFilters gives 'run-branch-already-pushed' its OWN b
     "continued-this-pass",
     "credit-indeterminate",
     "foreign-repo",
+    "held",
     "held-pre-dispatch-refusal",
     "operator-build",
     "retired",

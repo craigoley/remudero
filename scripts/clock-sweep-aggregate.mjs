@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { isMainModule } from "./lib/argv.mjs";
 import {
   CLOCK_ARTIFACTS, DRIFT_BASELINE, DRIFT_CEILING,
-  browserSuites, classifySweep, deriveCandidates, headerLines, parseShard, renderReport, runnableCandidates, shardSlice,
+  browserSuites, classifySweep, deriveCandidates, headerLines, parseShard, renderReport, runnableCandidates, shardSlice, withoutProbeArtifacts,
 } from "./clock-sweep.mjs";
 
 /** A shard this close to the job's 30-minute `timeout-minutes` is warned about, never failed. */
@@ -112,17 +112,20 @@ export function main({
     else missing.push({ slot, reason: r.reason, suites: shardSlice(population, slot, n) });
   }
   const problems = shardDisagreements({ shards, missing, n, candidates: candidates.length, population });
+  const incomplete = shards.filter((s) => s.complete === false);
+  const finished = shards.filter((s) => s.complete !== false);
 
   // Rebuilt in NAME order, so the merged report does not depend on which shard finished first.
   const byName = new Map();
-  for (const s of shards) for (const r of s.results ?? []) byName.set(r.suite, { failed: r.failed === true, output: "" });
+  for (const s of finished) for (const r of s.results ?? []) byName.set(r.suite, { failed: r.failed === true, output: "" });
   const results = new Map(population.filter((s) => byName.has(s)).map((s) => [s, byName.get(s)]));
-  const rows = new Map(shards.flatMap((s) => (s.drift ?? []).map((d) => [d.suite, d])));
-  const { drifted, newDrift, staleExclusions, ok: classified } = classifySweep(results, CLOCK_ARTIFACTS, ceiling, recorded);
-  const drift = drifted.map((d) => rows.get(d.suite) ?? { suite: d.suite, fuse: null, titles: [], detail: "" });
+  const rows = new Map(finished.flatMap((s) => (s.drift ?? []).map((d) => [d.suite, d])));
+  const classes = classifySweep(results, CLOCK_ARTIFACTS, ceiling, recorded);
+  const { staleExclusions } = classes;
+  const { drift, probe, newDrift, ok: classified } = withoutProbeArtifacts(classes, classes.drifted.map((d) => rows.get(d.suite) ?? { suite: d.suite, fuse: null, titles: [], detail: "" }));
   const unreached = shards.flatMap((s) => s.unreached ?? []);
   const browsers = browserSuites(population, readSuite); // undefined selects the real reader
-  const ok = classified && unreached.length === 0 && missing.length === 0 && problems.length === 0 && browsers.length === 0;
+  const ok = classified && unreached.length === 0 && missing.length === 0 && incomplete.length === 0 && problems.length === 0 && browsers.length === 0;
 
   for (const line of headerLines(candidates, population)) log(line);
   log(`  shards             : ${shards.length}/${n} present`);
@@ -130,11 +133,14 @@ export function main({
   for (const m of missing) {
     log(`\nMISSING SHARD ${m.slot}/${n} — ${m.reason}; its ${m.suites.length} suite(s) were never reported: ${firstTen(m.suites)}`);
   }
+  for (const s of incomplete) {
+    log(`\nINCOMPLETE SHARD ${s.slot}/${n} — results were checkpointed before the shard finished; unreached suites: ${(s.unreached ?? []).join(", ") || "none"}`);
+  }
   if (problems.length) {
     log(`\nSHARDS DISAGREE — the slices do not partition this checkout's population, so no verdict is trusted:`);
     for (const p of problems) log(`  ${p}`);
   }
-  for (const line of renderReport({ drift, newDrift, staleExclusions, unreached, browsers, ceiling, ok, runnable: population })) log(line);
+  for (const line of renderReport({ drift, probe, newDrift, staleExclusions, unreached, browsers, ceiling, ok, runnable: population })) log(line);
   return ok ? 0 : 1;
 }
 

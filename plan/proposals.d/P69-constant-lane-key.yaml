@@ -4,6 +4,23 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: RETRO-1796846393296 refused on #18670; R122's plan-sync #20644 is in neither ship list; TRIAGE-evidence-
 # coverage-inbox-draft-served-model refused on #10932 24 times.
+# R129: R128's plan-sync #22829 merged under `chore(plan): regenerate docs/ORIENTATION.md` and is in neither ship
+# list, the eleventh in a row. Eight RETRO runs are refused against #18670 (branch run-RETRO-1794737755052), and
+# retro closure reads 0 of 8 attempts.
+# R130: R129's plan-sync #23583 merged 2026-12-24T00:28Z under `chore(plan): regenerate docs/ORIENTATION.md`, the
+# twelfth in a row, and is in neither ship list; eight RETRO runs, R129's among them, are refused against #18670.
+# The marker (2026-12-23T02:56Z) therefore precedes R129's merged sync, and the window re-reads R129's (see P70).
+# R131: R130's plan-sync #23605 merged 2026-12-24T02:59Z under the orientation subject, the thirteenth in a row, and is
+# in neither ship list; five RETRO runs, R130's among them, are refused against #18670.
+# R132: R131's plan-sync #23626 merged 2026-12-24T04:16Z under the orientation subject, the fourteenth in a row, and is
+# in neither ship list; R130's and R131's RETRO runs are both refused against #18670.
+# R133: R132's plan-sync #23668 merged 2026-12-24T08:48Z under the orientation subject, the fifteenth in a row, and is
+# in neither ship list; R132's RETRO run is refused against #18670.
+# R134: R133's plan-sync #23722 merged 12-24T13:05Z under `chore(plan): regenerate docs/ORIENTATION.md`, the sixteenth
+# in a row, in neither ship list; R133's RETRO run is refused against #18670.
+# R138: the marker (2026-12-25T10:24Z) precedes R137's plan-sync (#23997, 12:54Z, the twentieth under
+# `chore(plan): regenerate docs/ORIENTATION.md`) by 2.5 hours; R137's RETRO run is refused against #18670, and
+# TRIAGE-evidence-coverage-review-cost is refused against #11574 (branch run-TRIAGE-evidence-coverage-review-cost-1791951528040).
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open

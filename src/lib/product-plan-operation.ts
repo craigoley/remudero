@@ -5,7 +5,7 @@ import {
   readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
@@ -92,6 +92,7 @@ export const productCasePlanText = (brief: ProductBrief) => `Approved product br
 const layout = resolveRepoLayout(sep, () => undefined);
 const shardDirectory = relative(layout.root, join(layout.planDir, "tasks.d")).split(sep).join("/");
 const masterPlanFile = relative(layout.root, layout.masterPlan).split(sep).join("/");
+const planMonolithFile = relative(layout.root, layout.planMonolith).split(sep).join("/");
 const digest = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : JSON.stringify(value)).digest("hex");
 const sha = /^[a-f0-9]{40}$/;
 const revision = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -595,8 +596,8 @@ export async function ensureProductPlanCheckout(root: string, working: string, r
 }
 
 const runnerConfigRefusal = {
-  absent: "runner_config_missing", invalid: "runner_config_invalid", unreadable: "target_unreadable",
-} as const satisfies Record<Exclude<TargetRunnerConfig["state"], "present">, ProductPlanOperationCode>;
+  invalid: "runner_config_invalid", unreadable: "target_unreadable",
+} as const satisfies Record<Exclude<TargetRunnerConfig["state"], "present" | "absent">, ProductPlanOperationCode>;
 const errno = (error: unknown, code: string) => (error as NodeJS.ErrnoException | undefined)?.code === code;
 const processAlive = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch (error) {
@@ -721,10 +722,11 @@ export class ProductPlanOperationService {
         if (Object.keys(journal.operations).length >= PRODUCT_PLAN_OPERATION_LIMITS.operations) throw new Fault("capacity");
         const checkout = await this.options.checkout(subject, head);
         if (checkout === undefined || !isAbsolute(checkout)) throw new Fault("target_unreadable");
-        // A target with no valid runner configuration can only fail its native plan: refuse before anything is frozen.
+        // A target whose own runner configuration is broken can only fail its native plan: refuse before anything is frozen.
+        // A target that commits none plans on this install's table (loadMountsWithFallback), so absence is not a refusal.
         const config = this.options.runnerConfig === undefined ? await readTargetRunnerConfig(checkout, head)
           : await this.options.runnerConfig(checkout, head);
-        if (config.state !== "present") throw new Fault(runnerConfigRefusal[config.state]);
+        if (config.state !== "present" && config.state !== "absent") throw new Fault(runnerConfigRefusal[config.state]);
         const mode = nextTasks !== undefined ? "create" : productPlanModeFor(product, await this.planMode(subject, head) === "clarify");
         const planEvidenceId = `pplan-${operationId.slice(0, 24)}`;
         const brief = this.briefArgument(product, planEvidenceId, operationId, head, nextTasks);
@@ -1222,11 +1224,15 @@ export class ProductPlanOperationService {
 
 /** PRIMARY CONTROL: the least time between two drained-queue plans of one instance; a new steer note skips it. */
 export const DRAINED_QUEUE_IDLE_WINDOW_MS = 60 * 60 * 1000;
+/** PRIMARY CONTROL: the wait before a plan run that failed again is tried once more; the first failure waits the window. */
+export const DRAINED_QUEUE_FAILED_RETRY_MS = 24 * DRAINED_QUEUE_IDLE_WINDOW_MS;
 /** PRIMARY CONTROL: how much of the target's own text one drained-queue brief carries. */
 export const DRAINED_QUEUE_BRIEF_LIMITS = { mergedTitles: 20, excerptBytes: 16 * 1024 } as const;
 
 export interface DrainedQueue {
   merged: ReadonlyArray<{ id: string; title: string }>;
+  /** Work already in progress. A function is called only when a plan is about to start. */
+  openPrTitles?: OpenPullRequests;
   /** Asked only right before a start: why no worker may start now, or `undefined`. */
   admissionHold: () => string | undefined;
 }
@@ -1238,24 +1244,171 @@ export interface DrainedQueueReport {
   reason: string;
   /** The process must stay up: a run is live, or one comes due without any new event to wake it. */
   hold: boolean;
+  /** Set when only the clock holds the next run: a parked daemon that wakes then loses nothing. */
+  dueAtMs?: number;
   /** The ledger's last row for this instance already says this, so a restarted daemon writes none. */
   repeat?: true;
 }
 
+/** Where a product keeps its direction, first match wins. A README describes what exists, so it is only the fallback. */
+const ROADMAP_PATHS = ["ROADMAP.md", "docs/ROADMAP.md", "plan/roadmap.md"] as const;
+
+/** What leads a plan: the file, the git id of its whole content, and the start of its text. */
+export interface PlanDirection { path: string; id: string; excerpt: string }
+
+/**
+ * The repository's direction on `origin/main` as last fetched, which the daemon does each tick. The working tree is not
+ * read: a dedicated daemon resets it only when `plan/` moves, so a merge of a roadmap elsewhere would stay unseen. Only a
+ * regular file counts, since a linked one could carry a host file into a pull request.
+ */
+export async function readPlanDirection(checkout: string): Promise<PlanDirection | undefined> {
+  const read = (args: string[]) => hostWorktreeGitAsync(checkout, args, { timeout: 20_000, maxBuffer: 8 * 1024 * 1024 });
+  const paths = [...ROADMAP_PATHS, "README.md"];
+  const files = new Map((await read(["ls-tree", "origin/main", "--", ...paths])).split("\n")
+    .flatMap((line) => { const file = /^100\d{3} blob ([a-f0-9]+)\t(.+)$/.exec(line); return file ? [[file[2]!, file[1]!] as const] : []; }));
+  const path = paths.find((name) => files.has(name));
+  if (path === undefined) return undefined;
+  const id = files.get(path)!;
+  const text = Buffer.from(await read(["cat-file", "blob", id]), "utf8");
+  return { path, id, excerpt: text.subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes).toString("utf8").replaceAll("\0", "") };
+}
+
+// ── the tasks that open pull requests add to the plan (W1-T18974) ───────────────────────────────────────────
+
+/** PRIMARY CONTROL: how many new heads one plan reads, how many at once, and how much of a brief their tasks may fill. */
+export const OPEN_PLAN_TASK_LIMITS = { reads: 20, parallel: 5, listBytes: 8 * 1024, titleChars: 256 } as const;
+/** GitHub lists at most this many files of one pull request, and does not say when it left some out. */
+const PULL_FILES_LISTED = 3000;
+
+export interface OpenPlanTask { id: string; title: string }
+/** What a pull request adds to the plan. `unread` means that this is not known in full, which is not the same as nothing. */
+export type OpenPlanTasks = readonly OpenPlanTask[] | "unread";
+/** `title` reads `#<number> <title>`. A plain string is such a title alone. */
+export type OpenPullRequest = string | { title: string; tasks: OpenPlanTasks };
+export type OpenPullRequests = readonly OpenPullRequest[] | (() => readonly OpenPullRequest[] | Promise<readonly OpenPullRequest[]>);
+export interface OpenPullRequestRow { number: number; title?: string; headRefOid?: string }
+
+export const readOpenPullRequests = async (source: OpenPullRequests = []): Promise<readonly OpenPullRequest[]> => typeof source === "function" ? source() : source;
+
+const pullFilesSchema = z.array(z.object({ filename: z.string(), status: z.string(), additions: z.number(), previous_filename: z.string().optional() }));
+const addedRecordsSchema = z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/), title: z.string() })).nullable();
+const isPlanTaskFile = (path: string) => path === planMonolithFile || (posix.dirname(path) === shardDirectory && /\.ya?ml$/.test(path));
+/** A pull request's text is untrusted: on one line and cut to length, it cannot pass for a heading or another item. */
+const oneLine = (text: string) => {
+  const chars = [...text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim()];
+  return chars.length > OPEN_PLAN_TASK_LIMITS.titleChars ? `${chars.slice(0, OPEN_PLAN_TASK_LIMITS.titleChars - 1).join("")}…` : chars.join("");
+};
+
+/**
+ * The tasks a pull request adds, from the pages of `pulls/{n}/files` and the lines each file adds. A new file holds whole
+ * records. In a changed file the patch shows only parts of them, so an `id:` line it adds makes the answer `unread`.
+ */
+export function openPlanTasks(pages: unknown, added: Readonly<Record<string, readonly string[]>>): OpenPlanTasks {
+  const files = pullFilesSchema.parse((pages as unknown[]).flat());
+  if (files.length >= PULL_FILES_LISTED) return "unread";
+  const tasks: OpenPlanTask[] = [];
+  for (const file of files) {
+    if (file.status === "removed" || !isPlanTaskFile(file.filename)) continue;
+    const lines = added[file.filename] ?? [];
+    // GitHub sends no patch for a large file.
+    if (lines.length !== file.additions) return "unread";
+    if (file.status !== "added") {
+      const movedIn = file.previous_filename !== undefined && !isPlanTaskFile(file.previous_filename);
+      if (movedIn || lines.some((line) => /^[\s-]*(\{(.*[\s,])?)?["']?id["']?\s*:/.test(line))) return "unread";
+      continue;
+    }
+    let records: ReturnType<typeof addedRecordsSchema.safeParse>;
+    try { records = addedRecordsSchema.safeParse(parseYaml(lines.join("\n"), { logLevel: "error" })); }
+    catch (error) { void error; return "unread"; /* text that is no YAML may still hold a task */ }
+    if (!records.success) return "unread";
+    tasks.push(...(records.data ?? []).map(({ id, title }) => ({ id, title: oneLine(title) })));
+  }
+  return tasks;
+}
+
+/**
+ * Lists the open pull requests with the tasks each adds. An open row does not say which files its pull request changes, so
+ * each one is read, once for each head. A failed read is not kept: the next plan tries it again.
+ */
+export function openPullRequestReader(options: {
+  repository: { owner: string; name: string };
+  rows: () => readonly OpenPullRequestRow[] | undefined;
+  addedLines: (pages: unknown) => Record<string, string[]>;
+  text?: (args: string[], opts: { maxBuffer: number; timeout: number }) => Promise<string>;
+}): () => Promise<Array<{ title: string; tasks: OpenPlanTasks }>> {
+  const { owner, name } = options.repository;
+  const text = options.text ?? ghTextAsync;
+  const kept = new Map<number, { head: string; tasks: Promise<OpenPlanTasks> }>();
+  const read = async (number: number): Promise<OpenPlanTasks> => {
+    const pages: unknown = JSON.parse(await text(["api", "--paginate", "--slurp", `repos/${owner}/${name}/pulls/${number}/files?per_page=100`],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 20_000 }));
+    return openPlanTasks(pages, options.addedLines(pages));
+  };
+  return async () => {
+    const rows = options.rows() ?? [];
+    for (const number of kept.keys()) if (!rows.some((row) => row.number === number)) kept.delete(number);
+    let reads = 0;
+    const tasksOf = ({ number, headRefOid: head }: OpenPullRequestRow): Promise<OpenPlanTasks> | "unread" => {
+      const held = kept.get(number);
+      if (held !== undefined && held.head === head) return held.tasks;
+      if (head === undefined || reads >= OPEN_PLAN_TASK_LIMITS.reads) return "unread";
+      reads++;
+      const tasks: Promise<OpenPlanTasks> = read(number).catch((error: unknown) => {
+        void error;
+        if (kept.get(number)?.tasks === tasks) kept.delete(number);
+        return "unread"; // The brief says so, and the planner opens the pull request itself.
+      });
+      kept.set(number, { head, tasks });
+      return tasks;
+    };
+    const answers = new Map<number, OpenPlanTasks>();
+    const queue = [...rows];
+    await Promise.all(Array.from({ length: OPEN_PLAN_TASK_LIMITS.parallel }, async () => {
+      for (let row = queue.shift(); row !== undefined; row = queue.shift()) answers.set(row.number, await tasksOf(row));
+    }));
+    return rows.map(({ number, title }) => ({ title: `#${number} ${title ?? "(title unread)"}`, tasks: answers.get(number)! }));
+  };
+}
+
+/** One line for each open pull request and, below it, one for each task it adds. Tasks past the byte limit read as unread. */
+export function openPullRequestList(open: readonly OpenPullRequest[]): string {
+  let room: number = OPEN_PLAN_TASK_LIMITS.listBytes;
+  return open.flatMap((pull) => {
+    const { title, tasks } = typeof pull === "string" ? { title: pull, tasks: [] } : pull;
+    const lines = tasks === "unread" ? [] : tasks.map((task) => `  - adds ${task.id}: ${task.title}`);
+    const bytes = Buffer.byteLength(lines.join("\n"));
+    const shown = tasks !== "unread" && bytes <= room;
+    if (shown) room -= bytes;
+    return [`- ${title.replaceAll("\n", " ")}`, ...(shown ? lines : ["  - The tasks it adds are unread: open this pull request before you plan."])];
+  }).join("\n");
+}
+
+/** W1-T17980: led by a README, a third of the site and console builds of 2026-12-15..22 changed only docs or removed code. */
+const WHAT_TO_PLAN = [
+  "How to choose the tasks:",
+  "- Take the earliest roadmap goal that still has work left, and name that goal in each task's rationale. Goals marked",
+  "  proposed come after every decided one. With no roadmap, choose what a user of the product would miss most.",
+  "- Each task changes something a user can see, do or rely on. Say in its rationale what the user notices.",
+  "- Put a README, docs or cleanup edit inside the task that makes it necessary, never in a task of its own. The one",
+  "  exception is text that misleads a user today.",
+  "- Prefer tasks that edit different files, so that they can be built at the same time.",
+  "- If nothing left is worth building, answer CLEAR and say what you checked. No task is better than a filler task.",
+].join("\n");
+
 /** The brief both routes share. The target's text is indented, so none of it reads as a harness heading. */
-export function drainedQueueBrief(repository: { owner: string; name: string }, checkout: string, merged: DrainedQueue["merged"]): string {
+export function drainedQueueBrief(repository: { owner: string; name: string }, direction: PlanDirection | undefined, merged: DrainedQueue["merged"],
+  openPrs: readonly OpenPullRequest[] = []): string {
   const base = `https://github.com/${repository.owner}/${repository.name}`;
-  // Only a regular file is read: a linked one could carry a host file into a pull request.
-  const path = ["ROADMAP.md", "docs/ROADMAP.md", "README.md"]
-    .find((name) => lstatSync(join(checkout, name), { throwIfNoEntry: false })?.isFile());
-  const excerpt = path === undefined ? "" : readFileSync(join(checkout, path)).subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes)
-    .toString("utf8").replaceAll("\0", "");
+  const { path, excerpt = "" } = direction ?? {};
   const titles = merged.slice(-DRAINED_QUEUE_BRIEF_LIMITS.mergedTitles).map((task) => `- ${task.id}: ${task.title.replaceAll("\n", " ")}`);
   return [
     `Plan the next tasks for ${repository.owner}/${repository.name}. Its queue has no dispatchable task left: add the work that comes after`,
     "what is already merged. Do not repeat merged work, and never delete a task.",
+    WHAT_TO_PLAN,
     `Research source, to cite in every new task: ${path === undefined ? base : `${base}/blob/HEAD/${path}`}`,
     `Last merged tasks:\n${titles.join("\n") || "- none yet"}`,
+    ...(openPrs.length > 0 ? ["Open pull requests, already in progress. Do not repeat this work, and do not depend on it being merged:\n" +
+      openPullRequestList(openPrs)] : []),
     path === undefined ? "The repository has no roadmap or README." : `${path}:\n  ${excerpt.replaceAll("\n", "\n  ")}`,
   ].join("\n\n");
 }
@@ -1302,6 +1455,10 @@ export function planExpandSpawn(base: typeof spawn = spawn): typeof spawn {
 const drainedMarkerSchema = z.object({
   operationId: z.string().regex(/^[a-f0-9]{64}$/), since: z.string().datetime(), startedAt: z.string().datetime(),
   merged: z.array(z.string()), steerAt: z.string().optional(),
+  /** Runs before this one, in a row, that ended without an answer. */
+  failures: z.number().int().nonnegative().optional(),
+  /** Git id of the roadmap that run was given. */
+  roadmap: z.string().optional(),
 }).strict();
 type DrainedMarker = z.infer<typeof drainedMarkerSchema>;
 
@@ -1317,22 +1474,60 @@ export interface DrainedQueuePlannerOptions {
   gateway: PlanHandoffPort;
   /** The unregistered route's hand-off: its `productPlan` child must run `--mode=expand` ({@link planExpandSpawn}). */
   expand: PlanHandoffPort;
+  /** W1-T18324: true while a run for the operator's notes is recorded; this planner then waits its turn. */
+  notesRunRecorded?: () => boolean;
   clock?: Clock;
   isAlive?: (pid: number) => boolean;
 }
 
 /**
+ * What a handed-off plan run is doing. Its own `ratify.cli_*` rows answer, also across a restart of this process. A nonzero
+ * exit after its plan pull request opened is still `ended` (W1-T18380): the gate did not pass, but there is a plan.
+ */
+export async function planRunState(source: { ledgerPath: string; ports: readonly PlanHandoffPort[]; isAlive?: (pid: number) => boolean },
+  run: { operationId: string; since: string }): Promise<"live" | "ended" | "failed" | "unread"> {
+  const taskId = productPlanLedgerTaskId(run.operationId);
+  if (source.ports.some((port) => port.inFlight?.(taskId))) return "live";
+  const read = await readLedgerUnionRawLinesAsync(dirname(source.ledgerPath),
+    { sinceTs: run.since, refuseIncomplete: true, keep: (line) => line.includes(taskId) || line.includes("pr.opened") });
+  if (read.unread.length > 0) return "unread";
+  const all = parseEvidenceLines(read.rawLines);
+  const rows = all.filter((row) => row.task_id === taskId);
+  const exit = rows.find((row) => row.step === "ratify.cli_exited" || row.step === "ratify.handoff_failed");
+  if (exit !== undefined) {
+    if (exit.step !== "ratify.cli_exited") return "failed";
+    if (exit.code === 0) return "ended";
+    // `rmd plan` writes `pr.opened` under its own run id, so it is matched by lane and time, not by operation id.
+    const at = (row: Record<string, unknown>) => Date.parse(String(row.ts));
+    const opened = all.some((row) => row.step === "pr.opened" && row.lane === "plan" && row.plan_only === true &&
+      at(row) >= Date.parse(run.since) && at(row) <= at(exit));
+    return opened ? "ended" : "failed";
+  }
+  const pid = rows.find((row) => row.step === "ratify.cli_started")?.pid;
+  return typeof pid === "number" && (source.isAlive ?? processAlive)(pid) ? "live" : "failed";
+}
+
+const drainedMarkerPath = (stateDir: string, { owner, name }: { owner: string; name: string }) => join(stateDir, `drained-queue-plan.${owner}.${name}.json`);
+
+/** The drained queue's last recorded run, for another planner of the same repository. An unreadable record starts none itself. */
+export function drainedQueueRun(stateDir: string, repository: { owner: string; name: string }): { operationId: string; since: string } | undefined {
+  try { return drainedMarkerSchema.parse(JSON.parse(readFileSync(drainedMarkerPath(stateDir, repository), "utf8"))); }
+  catch (error) { void error; return undefined; /* that planner's own row names an unreadable record */ }
+}
+
+/**
  * One plan run per drained instance, by either route. The marker is the single-flight record; a finished run re-arms
- * only after a newly merged task or a newer steer note, so a plan closed unmerged is not simply asked for again.
+ * only after a newly merged task, a newer steer note or a changed roadmap (W1-T17980), so a plan closed unmerged is not simply asked for again. A run
+ * that FAILED gave no plan to close, so it is tried again after the window and from then on once a day (W1-T17979).
  */
 export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue: DrainedQueue) => Promise<DrainedQueueReport> {
   const { owner, name } = options.repository;
   const instance = `${owner}/${name}`;
   const clock = options.clock ?? systemClock;
-  const markerPath = join(options.stateDir, `drained-queue-plan.${owner}.${name}.json`);
+  const markerPath = drainedMarkerPath(options.stateDir, options.repository);
   let refused: { key: string; reason: string; at: number } | undefined;
   // A run read as ended is not read from the ledger again by this process.
-  let ended: string | undefined;
+  let ended: { operationId: string; failed: boolean } | undefined;
 
   const readMarker = (): { marker?: DrainedMarker; reason?: never } | { marker?: never; reason: string } => {
     try { return { marker: drainedMarkerSchema.parse(JSON.parse(readFileSync(markerPath, "utf8"))) }; }
@@ -1344,18 +1539,8 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     renameSync(`${markerPath}.pending`, markerPath);
     ended = undefined;
   };
-  // The hand-off's own `ratify.cli_*` rows say whether the child still runs, across a restart of this process.
-  const runState = async (marker: DrainedMarker): Promise<"live" | "ended" | "unread"> => {
-    const taskId = productPlanLedgerTaskId(marker.operationId);
-    if (options.gateway.inFlight?.(taskId) || options.expand.inFlight?.(taskId)) return "live";
-    const read = await readLedgerUnionRawLinesAsync(dirname(options.ledgerPath),
-      { sinceTs: marker.since, refuseIncomplete: true, keep: (line) => line.includes(taskId) });
-    if (read.unread.length > 0) return "unread";
-    const rows = parseEvidenceLines(read.rawLines).filter((row) => row.task_id === taskId);
-    if (rows.some((row) => row.step === "ratify.cli_exited" || row.step === "ratify.handoff_failed")) return "ended";
-    const pid = rows.find((row) => row.step === "ratify.cli_started")?.pid;
-    return typeof pid === "number" && (options.isAlive ?? processAlive)(pid) ? "live" : "ended";
-  };
+  const runState = (marker: DrainedMarker) => planRunState(
+    { ledgerPath: options.ledgerPath, ports: [options.gateway, options.expand], isAlive: options.isAlive }, marker);
 
   const alreadyLedgered = async (report: DrainedQueueReport): Promise<boolean> => {
     const read = await readLedgerUnionRawLinesAsync(dirname(options.ledgerPath), {
@@ -1375,29 +1560,42 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     if (found.state === "unreadable") return report("refused", `product_registry_unreadable: ${found.reason}`);
     const { marker, reason: unreadable } = readMarker();
     if (unreadable !== undefined) return report("refused", unreadable);
-    if (marker && marker.operationId !== ended) {
+    if (marker && marker.operationId !== ended?.operationId) {
       const state = await runState(marker);
-      if (state !== "ended") return report("in_flight", state === "live" ? "plan_run_live" : "ledger_unreadable", true);
-      ended = marker.operationId;
+      if (state === "live" || state === "unread") return report("in_flight", state === "live" ? "plan_run_live" : "ledger_unreadable", true);
+      ended = { operationId: marker.operationId, failed: state === "failed" };
     }
+    const failures = marker && ended?.failed ? (marker.failures ?? 0) + 1 : 0;
     const product = found.state === "registered" ? found.product : undefined;
     const steerAt = product && unansweredSteerNotes(product).map((note) => note.at).sort((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
     const steered = steerAt !== undefined && (marker?.steerAt === undefined || Date.parse(steerAt) > Date.parse(marker.steerAt));
     const merged = queue.merged.map((task) => task.id);
-    if (marker && !steered && merged.every((id) => marker.merged.includes(id))) return report("refused", "awaits_merged_task_or_steer");
+    const direction = await readPlanDirection(options.checkout);
+    const roadmap = direction?.path === "README.md" ? undefined : direction?.id;
+    const redirected = roadmap !== undefined && roadmap !== marker?.roadmap;
+    const fresh = !marker || steered || redirected || merged.some((id) => !marker.merged.includes(id));
+    if (!fresh && failures === 0) return report("refused", "awaits_merged_task_or_steer");
     const produced = (product?.stageEvidence ?? []).filter((entry) => entry.stage === "plan" && PRODUCED_PLAN_OUTCOMES.has(entry.outcome))
       .map((entry) => Date.parse(entry.observedAt) || 0);
     const lastPlanAt = Math.max(0, marker ? Date.parse(marker.startedAt) : 0, ...produced);
-    if (!steered && clock.now() - lastPlanAt < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", "idle_window", true);
-    const key = digest([merged, steerAt ?? null, product?.revision ?? null]);
+    if (!steered && clock.now() - lastPlanAt < DRAINED_QUEUE_IDLE_WINDOW_MS) return { ...report("refused", "idle_window", true), dueAtMs: lastPlanAt + DRAINED_QUEUE_IDLE_WINDOW_MS };
+    // The daily retry never keeps an idle daemon up: a parked one wakes once a day for upkeep and asks then.
+    if (!fresh && failures > 1 && clock.now() - lastPlanAt < DRAINED_QUEUE_FAILED_RETRY_MS) return report("refused", "plan_run_failed_again");
+    const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : []), ...(roadmap !== undefined ? [roadmap] : [])]);
     if (refused?.key === key && clock.now() - refused.at < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", refused.reason);
-    const held = queue.admissionHold();
+    const holdNow = () => options.notesRunRecorded?.() ? "notes_plan_run_live" : queue.admissionHold();
+    let held = holdNow();
+    if (held !== undefined) return report("refused", held, true);
+    // Read once nothing else stops the plan. The read takes time, so the holds are asked again.
+    const openPrs = await readOpenPullRequests(queue.openPrTitles);
+    held = holdNow();
     if (held !== undefined) return report("refused", held, true);
     const refuse = (reason: string) => { refused = { key, reason, at: clock.now() }; return report("refused", reason); };
 
     const startedAt = clock.iso();
-    const brief = drainedQueueBrief(options.repository, options.checkout, queue.merged);
-    const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}) };
+    const brief = drainedQueueBrief(options.repository, direction, queue.merged, openPrs);
+    const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}), ...(failures > 0 ? { failures } : {}),
+      ...(roadmap !== undefined ? { roadmap } : {}) };
     if (found.state === "registered") {
       const result = await options.proposeProduct(found.actor, { requestId: `drained_${key.slice(0, 48)}`, productId: found.product.id,
         expectedRevision: found.product.revision, expectedObjectiveRevision: found.product.objectiveRevision }, brief);

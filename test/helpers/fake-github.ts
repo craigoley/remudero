@@ -25,6 +25,7 @@
  * onto `.calls` before returning, so overriding a method never silently opts it out of being
  * recorded.
  */
+import { createHash } from "node:crypto";
 import type { GitHub } from "../../src/lib/status.js";
 
 /** One recorded invocation: the method name and the exact arguments it was called with. */
@@ -180,6 +181,8 @@ export interface FakeGitDataOptions {
   private?: boolean;
   visibility?: string;
   failOn?: RegExp;
+  /** The time a new commit gets; without it the history is listed as empty (W1-T18596). */
+  nowMs?: () => number;
 }
 
 /** A `gh api` call as an argv plus an optional JSON body, the way a transport seam passes it. */
@@ -192,8 +195,9 @@ export type FakeGhApi = (args: string[], body?: unknown) => Promise<unknown>;
  */
 export function fakeGitDataGitHub(o: FakeGitDataOptions) {
   const calls: Array<{ args: string[]; body?: unknown }> = [];
+  const blobs = new Map<string, string>();
   const refs = new Map<string, string>();
-  const commits = new Map<string, { tree: string; parents: string[] }>();
+  const commits = new Map<string, { tree: string; parents: string[]; ms?: number }>();
   const trees = new Map<string, Map<string, string>>();
   let n = 0;
   const failOn = { pattern: o.failOn };
@@ -206,17 +210,38 @@ export function fakeGitDataGitHub(o: FakeGitDataOptions) {
     if (method === "GET" && rest === "") return { private: o.private ?? true, ...(o.visibility === undefined ? { visibility: "private" } : { visibility: o.visibility }) };
     const ref = /^\/git\/ref\/heads\/(.+)$/.exec(rest);
     if (method === "GET" && ref) { const sha = refs.get(ref[1]!); if (!sha) throw new Error("HTTP 404: Not Found"); return { object: { sha } }; }
+    const history = /^\/commits\?sha=([^&]+)&until=([^&]+)&per_page=1$/.exec(rest);
+    if (method === "GET" && history) {
+      let sha = refs.get(history[1]!);
+      while (sha !== undefined && !((commits.get(sha)!.ms ?? Infinity) <= Date.parse(history[2]!))) sha = commits.get(sha)!.parents[0];
+      return sha === undefined ? [] : [{ sha }];
+    }
     const commit = /^\/git\/commits\/(.+)$/.exec(rest);
     if (method === "GET" && commit) return { sha: commit[1], tree: { sha: commits.get(commit[1]!)!.tree } };
+    // W1-T18063: a whole tree with each file's blob sha and size, and one blob's content, as GitHub returns them.
+    const listed = /^\/git\/trees\/([^?]+)\?recursive=1$/.exec(rest);
+    if (method === "GET" && listed) {
+      const tree = [...trees.get(listed[1]!)!].map(([file, content]) => {
+        const sha = createHash("sha1").update(`blob ${Buffer.byteLength(content)}\0${content}`).digest("hex");
+        blobs.set(sha, content);
+        return { path: file, type: "blob", sha, size: Buffer.byteLength(content) };
+      });
+      return { tree, truncated: false };
+    }
+    const blob = /^\/git\/blobs\/(.+)$/.exec(rest);
+    if (method === "GET" && blob) return { encoding: "base64", content: Buffer.from(blobs.get(blob[1]!)!).toString("base64") };
     if (method === "POST" && rest === "/git/trees") {
-      const b = body as { base_tree?: string; tree: Array<{ path: string; content: string }> };
+      const b = body as { base_tree?: string; tree: Array<{ path: string; content?: string; sha?: null }> };
       const files = new Map(b.base_tree ? trees.get(b.base_tree) : []);
-      for (const e of b.tree) files.set(e.path, e.content);
+      for (const e of b.tree) {
+        if (e.sha !== null) files.set(e.path, e.content!);
+        else if (!files.delete(e.path)) throw new Error("HTTP 422: GitRPC::BadObjectState");
+      }
       const sha = `tree${++n}`; trees.set(sha, files); return { sha };
     }
     if (method === "POST" && rest === "/git/commits") {
       const b = body as { tree: string; parents: string[] };
-      const sha = `commit${++n}`; commits.set(sha, { tree: b.tree, parents: b.parents }); return { sha };
+      const sha = `commit${++n}`; commits.set(sha, { tree: b.tree, parents: b.parents, ...(o.nowMs === undefined ? {} : { ms: o.nowMs() }) }); return { sha };
     }
     const field = (name: string) => args[args.indexOf(args.find((a) => a.startsWith(`${name}=`))!)]!.slice(name.length + 1);
     if (method === "POST" && rest === "/git/refs") {
@@ -272,4 +297,27 @@ export function fakePullRequestList(o: { startMs: number; branch: (number: numbe
       .slice((page - 1) * size, page * size).map((pull) => structuredClone(pull));
   };
   return { pulls, put, answers, fetch, asked: () => asked.splice(0) };
+}
+
+/**
+ * W1-T19024: the REST answers for one pull request (24088 of `o/r`) and the check runs on its head, a hundred runs a page as
+ * GitHub serves them. `total_count` is always the number of `runs`; `pageOf` may serve other pages, such as a listing that
+ * moved between two reads. `paths` lists every read in order.
+ */
+export function fakeHeadChecks<Run>(head: string, runs: readonly Run[],
+  pageOf: (page: number) => readonly Run[] = (page) => runs.slice((page - 1) * 100, page * 100)) {
+  const paths: string[] = [];
+  const read = (args: string[]): unknown => {
+    const path = args[1]!;
+    paths.push(path);
+    if (path.endsWith("/status")) return { statuses: [] };
+    if (path.includes("/check-runs?")) return { total_count: runs.length, check_runs: pageOf(Number(/&page=(\d+)/.exec(path)?.[1] ?? 1)) };
+    if (path.includes("/pulls?")) {
+      return [{ number: 24088, html_url: "https://github.com/o/r/pull/24088", updated_at: "2026-12-25T20:30:59Z", state: "open",
+        head: { ref: "run-W1-T1-1", sha: head, repo: { full_name: "o/r" } }, base: { repo: { full_name: "o/r" } } }];
+    }
+    if (path.includes("/pulls/")) return { number: 24088, head: { ref: "run-W1-T1-1", sha: head } };
+    return { workflow_runs: [] };
+  };
+  return { read, paths, checkReads: () => paths.filter((path) => path.includes("/check-runs?")).length };
 }

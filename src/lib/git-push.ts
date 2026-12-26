@@ -8,7 +8,7 @@ import { loadConfig, type Config } from "./config.js";
 import { auditThisReuse, dropPushGatePass, gateVerdictsDir, harnessRecipe, pushGateKeyDigest, recordPushGatePass, reusablePushGatePass, type PushGateKey } from "./gate-verdict-record.js";
 import { refreshInstallationToken } from "./github-app.js";
 import { PUSH_AUTH_REFUSAL_RE } from "./non-worker-verdict.js";
-import { appendLedger } from "./ledger.js";
+import { appendLedger, deriveLedgerActor } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { daemonOwnedProcess, openLearnedReservation } from "./host-memory-learning.js";
 import { recordValidationShadow } from "./validation-memory-shadow.js";
@@ -19,6 +19,7 @@ import { RMD_TMP_PREFIX } from "./tmp.js";
 import { probeProofSandbox, proofChildEnv, proofSandboxArgv, ProofSandboxUnavailableError } from "./review.js";
 import {
   HOST_GIT_CONFIG,
+  HOST_HOOKS_DIR,
   harnessHooksDir,
   hostWorktreeGit,
   hostWorktreeGitAsync,
@@ -666,6 +667,11 @@ function pushFailure(err: unknown): PushFailedError {
   return new PushFailedError(`${String((err as Error)?.message ?? err)}\n${text}`.trimEnd(), text, err);
 }
 
+/** W1-T18479: the push was refused by hooks/host/pre-push, so nothing was published and the commits are on this host only. */
+export function pushRefusedForSecret(err: unknown): boolean {
+  return /^pre-push: secret-scan REFUSED this push/m.test(String((err as Error | null)?.message ?? err));
+}
+
 export const PUSH_AUTH_REFUSED_STEP = "push.auth_refused";
 export const CREDENTIAL_CONSUMER_ENV = "RMD_CREDENTIAL_CONSUMER";
 export const CREDENTIAL_RECEIPT_ENV = "RMD_CREDENTIAL_RECEIPT";
@@ -738,8 +744,9 @@ export interface PushGateVerdicts {
   clock?: Clock;
 }
 
+/** W1-T18531: a build in a run child of its own has dropped the daemon marker (markRunChildProcessActor) and is the fleet's too. */
 export function defaultPushGateVerdicts(
-  { daemon = daemonOwnedProcess(), config: readConfig = loadConfig }: { daemon?: boolean; config?: () => Pick<Config, "root"> } = {},
+  { daemon = daemonOwnedProcess() || deriveLedgerActor() === "run_child", config: readConfig = loadConfig }: { daemon?: boolean; config?: () => Pick<Config, "root"> } = {},
 ): PushGateVerdicts | undefined {
   if (!daemon) return undefined;
   try {
@@ -769,7 +776,9 @@ function* pushGateKeySteps(gate: PrePushGate, read: (args: string[]) => string |
   const [localRef = "", localSha = "", remoteRef = "", remoteSha = ""] = gate.input.trim().split(" ");
   try {
     if (String(yield* step(() => read(["status", "--porcelain", "--untracked-files=all"]))).trim() !== "") return { unkeyed: "the worktree is dirty" };
-    const [tree = "", head = "", base = ""] = String(yield* step(() => read(["rev-parse", "HEAD^{tree}", "HEAD", "origin/main"]))).trim().split("\n");
+    const [tree = "", head = ""] = String(yield* step(() => read(["rev-parse", "HEAD^{tree}", "HEAD"]))).trim().split("\n");
+    // W1-T18858: every check compares with the merge base, never with main's tip, so main moving on alone voids no pass.
+    const base = String(yield* step(() => read(["merge-base", "origin/main", "HEAD"]))).trim();
     return { key: { tree, head, base, localRef, localSha, remoteRef, remoteSha, recipe } };
   } catch (error) {
     return { unkeyed: `the key is unreadable: ${String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 120)}` };
@@ -936,6 +945,9 @@ export type PushGateOutcome =
   | { kind: "refused"; detail: string; key?: PushGateKeyFields }
   | { kind: "skipped"; reason: string; key?: PushGateKeyFields };
 
+const refusalDetail = (err: unknown): string =>
+  `${gateFailureDetail(err)}: ${String((err as { stderr?: unknown } | null)?.stderr ?? "").trim().split("\n").slice(-20).join("\n")}`.slice(0, 4000);
+
 export async function runPushGate(worktreePath: string, { verdicts = defaultPushGateVerdicts() }: { verdicts?: PushGateVerdicts } = {}): Promise<PushGateOutcome> {
   if (verdicts === undefined) return { kind: "skipped", reason: "no verdict store outside the daemon" };
   const read = (a: string[]) => hostWorktreeGitAsync(worktreePath, a);
@@ -945,11 +957,13 @@ export async function runPushGate(worktreePath: string, { verdicts = defaultPush
     const keyed = await runStepsAsync(pushGateKeySteps(gate, read, verdicts.recipe()));
     if ("unkeyed" in keyed) return { kind: "skipped", reason: keyed.unkeyed };
     const key = { tree: keyed.key.tree, head: keyed.key.head, base: keyed.key.base, recipe: keyed.key.recipe };
+    // W1-T18479: the scan git runs on the push itself, asked here so that its refusal goes back to the builder.
+    const scan = await runHookAsync(worktreePath, { ...gate, hook: join(HOST_HOOKS_DIR, "pre-push") });
+    if (scan.refused) return { kind: "refused", detail: refusalDetail(scan.err), key };
     const outcome = await runStepsAsync(pushGateSteps(worktreePath, gate, read, () => runHookAsync(worktreePath, gate), verdicts, "runPushGate"));
     if (outcome === undefined) return { kind: "pass", reused: true, key };
     if (!outcome.refused) return { kind: "pass", reused: false, key };
-    const err = outcome.err as { stderr?: unknown } | null;
-    return { kind: "refused", detail: `${gateFailureDetail(outcome.err)}: ${String(err?.stderr ?? "").trim().split("\n").slice(-20).join("\n")}`.slice(0, 4000), key };
+    return { kind: "refused", detail: refusalDetail(outcome.err), key };
   } catch (error) { // an unpinnable worktree or unreadable config: skipped here, and the push still runs its own gate
     return { kind: "skipped", reason: `the push gate could not be asked: ${String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 160)}` };
   }

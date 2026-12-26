@@ -50,6 +50,7 @@ import {
 import { planPrPreflightAllows, planPrPreflightAtCommitAsync, ratifyPrCreateRestArgs, type PlanPrPreflightResult } from "./plan-pr-emitter.js";
 import { ghJsonAsync } from "./github-transport.js";
 import type { OpsCatalogBoundsIo } from "./ops-catalog-source.js";
+import { scannedPushArgs } from "./worktree-git.js";
 import { isInFlightCatalogMove, taskIdFromRunBranch } from "./status.js";
 
 export const MOVE_STEP = "plan.move.step";
@@ -481,7 +482,7 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       const selection = await selectPlanTaskMigration(o, reader, ports.bounds, fits, ports.opsGateNamed);
       if (selection.candidate === undefined) return report(completed.length > 0 ? "complete" : "none", { completed, refused: selection.refused.length,
         // W1-T14870: every record selection refused and why, so a stand-down names what stays on core.
-        refusals: selection.refused });
+        refusals: selection.refused, ...(selection.restsOn ? { restsOn: selection.restsOn } : {}) });
       // Selection admits its first dependency group whole; both its COPY and future REMOVE must fit too.
       if (!fits(selection.batch.map(m => ({ id: String(m.id), path: String(m.sourcePath), blob: String(m.sourceBlob) })))) return unknown("github_pull_request_body_limit");
       const members: Planned[] = [];
@@ -569,7 +570,7 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       let pr: { number: number; url: string };
       let outcome = "push_failed";
       try {
-        await git(root, ["push", "--quiet", `https://github.com/${repository}.git`, `${commit}:refs/heads/${branch}`]);
+        await git(root, scannedPushArgs(["push", "--quiet", `https://github.com/${repository}.git`, `${commit}:refs/heads/${branch}`]));
         outcome = "pull_request_failed";
         pr = await (ports.createPull ?? defaultCreatePull)(repository, { title: planned.title, body, head: branch, base });
       } catch (error) {

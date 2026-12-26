@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { PassThrough } from "node:stream";
 import test, { type TestContext } from "node:test";
 import { canonicalWorkerProviderId, type Config, type WorkerProviderId } from "#src/lib/config.js";
 import { withInstanceRegistryRuntime } from "#src/lib/instance-registry-selection.js";
-import { OpenWeightRequestTooLargeError, openWeightAllowancePath, openWeightReservationUsd } from "#src/lib/worker-provider.js";
+import { OpenWeightRequestTooLargeError, openWeightAllowancePath, openWeightReservationUsd,
+  spawnCodexWorker } from "#src/lib/worker-provider.js";
 import * as workerApi from "#src/lib/worker.js";
 import { createClaudeExecutableCache, spawnWorker,
   workerLedgerFields, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
@@ -60,7 +63,7 @@ function fixture(t: TestContext, provider: WorkerProviderId | undefined, selecte
   return { root, now, config, args, captured };
 }
 
-test("a continuation never resumes another provider session", async t => {
+test("a continuation never resumes another provider session, and a same-provider Claude continuation still resumes its session and reports same-provider", async t => {
   for (const source of ["codex", "cash", "openweight", undefined] as const) {
     const f = fixture(t, source);
     const result = await spawnWorker(f.args);
@@ -77,7 +80,7 @@ test("a continuation never resumes another provider session", async t => {
   assert.equal(own.captured[0].resume, "original-session");
   assert.ok(own.captured[0].prompt.startsWith(action));
   assert.equal(own.captured[0].prompt.includes(task), false, "a real resume does not duplicate original context");
-  assert.equal(result.continuation?.mode, "resumed");
+  assert.deepEqual(result.continuation, { mode: "resumed", reason: "same-provider", from: "claude", to: "claude" });
 });
 
 test("a routed fresh continuation carries its task and pending action", async t => {
@@ -95,18 +98,51 @@ test("a routed fresh continuation carries its task and pending action", async t 
   assert.equal(missing.captured.length, 0, "missing provenance and context cannot spend a call");
 });
 
-test("same-provider Codex writers get fresh context but read-only continuations still resume", async t => {
+test("a Codex writer spawn reaches the adapter without a resume id and with the handoff leading its prompt", async t => {
   const writer = fixture(t, "codex", "codex");
+  const handoff = workerApi.workerContinuation(prior("codex"), task, writer.root);
+  writer.args.continuation = handoff;
   const result = await spawnWorker(writer.args);
+  assert.equal(writer.captured.length, 1);
   assert.equal(writer.captured[0].resume, undefined);
-  assert.ok(writer.captured[0].prompt.includes(task));
-  assert.equal(result.continuation?.reason, "provider-fresh-only");
+  assert.ok(writer.captured[0].prompt.startsWith(`${handoff.contextPrompt}\n\nPending action:\n${action}`));
+  assert.deepEqual(result.continuation, { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" });
+});
+
+test("a read-only Codex continuation keeps its CLI resume form and reports same-provider", async t => {
   const reader = fixture(t, "codex", "codex");
   reader.args.tools = ["Read", "Grep", "Glob", "Bash"];
-  await spawnWorker(reader.args);
-  assert.equal(reader.captured[0].resume, "original-session");
-  assert.ok(reader.captured[0].prompt.startsWith(action));
-  assert.equal(reader.captured[0].prompt.includes(task), false);
+  Object.assign(reader.config.workerProviders!, {
+    codexBin: "/bin/sh", codexHome: join(reader.root, "codex-home"), codexModel: "gpt-6-luna",
+  });
+  reader.args.providerRouting!.spawnCodex = spawnCodexWorker;
+  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
+  let argv: readonly string[] = [];
+  let prompt = "";
+  proc.stdin.on("data", chunk => { prompt += chunk.toString(); });
+  reader.args.containment = { spawn: ({ args }) => {
+    argv = args;
+    setImmediate(() => {
+      proc.stdout.write(`${JSON.stringify({ type: "thread.started", thread_id: "original-session" })}\n`);
+      proc.stdout.write(`${JSON.stringify({ type: "turn.started" })}\n`);
+      proc.stdout.write(`${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "done" } })}\n`);
+      proc.stdout.write(`${JSON.stringify({ type: "turn.completed", usage: {} })}\n`);
+      proc.stdout.end();
+      proc.emit("exit", 0);
+    });
+    return { process: proc as never, pid: 1 };
+  }, teardown: () => {} };
+
+  const result = await spawnWorker(reader.args);
+  assert.deepEqual(argv.slice(0, 2), ["exec", "resume"]);
+  assert.deepEqual(argv.slice(-2), ["original-session", "-"]);
+  assert.ok(prompt.includes(action));
+  assert.equal(prompt.includes(task), false);
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.continuation, { mode: "resumed", reason: "same-provider", from: "codex", to: "codex" });
+});
+
+test("foreign and disposable Codex continuations keep their fresh handoffs", async t => {
   const foreign = fixture(t, "claude", "codex");
   await spawnWorker(foreign.args);
   assert.equal(foreign.captured[0].resume, undefined);
@@ -160,7 +196,7 @@ test("ordinary spawns and bounded prior-report handoffs keep their own contracts
     continuation: { provider: "codex", contextPrompt: " " } }, "claude"), /must not be blank/);
 });
 
-test("W1-T11596 criterion 1: a selected private registry gives a read-only Codex continuation its fresh handoff", async t => {
+test("W1-T11596 criterion 1: a selected private registry gives a read-only Codex continuation its fresh handoff (a private-registry Codex continuation stays fresh-only with its existing reason)", async t => {
   const reader = fixture(t, "codex", "codex");
   reader.args.tools = ["Read", "Grep", "Glob", "Bash"];
   const handoff = reader.args.continuation!.contextPrompt;
@@ -185,10 +221,8 @@ test("W1-T11596 criterion 1: a selected private registry gives a read-only Codex
   const claude = fixture(t, "claude", "claude");
   const claudeArgs = { ...claude.args, tools: ["Read", "Grep", "Glob", "Bash"] };
   const claudeSelected = await selected(() => workerApi.workerExecutionForProvider(claudeArgs, "claude"));
-  assert.deepEqual(claudeSelected, workerApi.workerExecutionForProvider(claudeArgs, "claude"), "a Claude resume is unchanged");
-  assert.equal(claudeSelected.resumeSessionId, "original-session");
-  await assert.rejects(selected(() => spawnWorker(claudeArgs)), /worker_resume_not_qualified/);
-  assert.equal(claude.captured.length, 0, "a selected-registry Claude resume is still refused before any call");
+  assert.equal(claudeSelected.resumeSessionId, undefined, "W1-T18741: a selected registry starts Claude fresh too");
+  assert.equal(workerApi.workerExecutionForProvider(claudeArgs, "claude").resumeSessionId, "original-session", "with no selected registry Claude resumes");
   const bare = fixture(t, "codex", "codex");
   bare.args.tools = ["Read", "Grep", "Glob", "Bash"];
   delete bare.args.continuation;

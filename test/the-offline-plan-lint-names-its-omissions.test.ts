@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import { CI_DEPENDENCY_EVIDENCE_SCHEMA } from "#scripts/lib/ci-dependency-evidence.mjs";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 // Operator resource contract for each offline CLI invocation.
@@ -49,8 +50,10 @@ function warmTransformCache(coverage: boolean): string {
   ], {
     cwd: root,
     env: { HOME: root, TMPDIR: root, PATH: process.env.PATH ?? "", LANG: "C", TZ: "UTC",
-      ...(coverage ? { NODE_V8_COVERAGE: join(root, "coverage") } : {}) },
-    timeout: 60_000,
+      // Node forwards its coverage directory if the child environment omits the key.
+      NODE_V8_COVERAGE: coverage ? join(root, "coverage") : "" },
+    // Preparation, not the timed child: a loaded host took 61 seconds here on 2026-12-26, and 60 failed the whole file.
+    timeout: 240_000,
   });
   const cache = tsxCachePath(root);
   assert.ok(readdirSync(cache).length > 0, "the shared transform cache holds the compiled program");
@@ -123,8 +126,8 @@ async function withDependencyCreditFixture(
       LANG: "C", TZ: "UTC", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
       GIT_AUTHOR_NAME: FIXTURE_IDENTITY.name, GIT_AUTHOR_EMAIL: FIXTURE_IDENTITY.email,
       GIT_COMMITTER_NAME: FIXTURE_IDENTITY.name, GIT_COMMITTER_EMAIL: FIXTURE_IDENTITY.email,
-      // Preserve only native coverage output routing, not credentials or admission-bypass variables.
-      ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
+      // Keep shard coverage writes out of the timed child. Coverage tests set a private path.
+      NODE_V8_COVERAGE: "",
     };
     checkout.addRemote("origin", "https://github.com/fixture-owner/remudero.git");
     writeFileSync(join(root, "src/value.ts"), "export const fixtureValue = 1;\n");
@@ -306,6 +309,14 @@ test("CI dependency receipt: actual offline CLI accepts only same-run evidence w
     const accepted = f.offline(); assert.equal(accepted.code, 0, accepted.output);
     assert.equal(existsSync(f.cacheFile), false, "no durable native credit created");
     assert.equal(existsSync(f.configFile), false, "no native runtime config created");
+    // W1-T18369: the test shards read the short job's observation, and name that job.
+    const shardBytes = Buffer.from(JSON.stringify({ ...payload, producerJob: "squash-trailer-gate" }));
+    rmSync(path, { force: true }); writeFileSync(path, shardBytes, { mode: 0o400 });
+    f.env.RMD_CI_DEPENDENCY_DIGEST = createHash("sha256").update(shardBytes).digest("hex");
+    const otherProducer = f.offline(); assert.equal(otherProducer.code, 1, otherProducer.output);
+    assert.match(otherProducer.output, /UNKNOWN/);
+    f.env.RMD_CI_DEPENDENCY_PRODUCER_JOB = "squash-trailer-gate";
+    const shardAccepted = f.offline(); assert.equal(shardAccepted.code, 0, shardAccepted.output);
     f.env.GITHUB_RUN_ATTEMPT = "2";
     const wrongRun = f.offline(); assert.equal(wrongRun.code, 1, wrongRun.output);
     assert.match(wrongRun.output, /UNKNOWN/);
@@ -323,6 +334,18 @@ for (const source of ["trailer", "head-branch"] as const) {
     });
   });
 }
+
+test("W1-T17572 pins the cause of the intermittent failure", async t => {
+  await withTempDir("offline-lint-shard-coverage", async shardCoverage => {
+    setProcessEnv(t, { NODE_V8_COVERAGE: shardCoverage });
+    await withDependencyCreditFixture(t, f => {
+      f.store(nativeFixtureCredit("head-branch"));
+      const result = f.offline();
+      assert.equal(result.code, 0, result.output);
+      assert.deepEqual(readdirSync(shardCoverage), [], "the timed child must not write shard coverage reports");
+    });
+  });
+});
 
 const closedCreditCases: Array<{
   name: string; seed: (f: DependencyCreditFixture) => void; reason: RegExp;

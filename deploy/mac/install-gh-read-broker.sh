@@ -37,6 +37,30 @@
 # Success is the broker LAUNCHD started: its job holds one pid through the wait, a heartbeat was written since
 # the start, and that copy's `gh-broker status` is answered. A broker somebody started by hand beats on the same
 # file, so it is asked to stop before the start.
+#
+# W1-T17303: THE BROKER REFRESHES ITSELF. A copy is one commit, so once the checkout moved past a change to a broker
+# source path, `rmd gh` said the installed copy differed and a person had to run this installer again. Now the
+# install also loads a second Background agent, com.remudero.gh-read-broker-refresh, into user/<uid> beside the
+# broker's (so the root job that loads this account's Background agents at boot loads it too). At load and every
+# --refresh-interval seconds (default 900) it runs THIS installer from the checkout `--rmd` named, with --if-drifted.
+# --if-drifted compares what `rmd gh` compares: the serving commit in `current` against the checkout's HEAD, over
+# the serving copy's source-paths manifest united with the list at HEAD. No path differs and the install is whole
+# (its copy, its agent file on that copy, its service listed): one line, exit 0, nothing touched. Otherwise it
+# installs exactly as a run by hand does, two phases and all. A refresh that cannot install (dirty tracked files,
+# no node_modules, a service launchd holds disabled, another install running) writes ONE line to the refresh log,
+# ~/Library/Logs/remudero-gh-read-broker-refresh.log, and exits non-zero before anything is touched; with the
+# checkout gone, bash's own line says the installer is missing. Either way the serving copy and agent are as they
+# were. A drift-mode run never stops the refresh agent, since it may be running inside it: a changed agent file is
+# written and takes effect at its next load. One install runs at a time: the lock is a link named for its pid.
+#
+# W1-T18434: A NEW COPY IS NOT A NEW BACKGROUND ITEM. The agent file used to name the copy, so every refresh rewrote it
+# and loaded it again, and macOS announced "rmd can run in the background" each time. Now the agent runs a LAUNCHER,
+#   ~/Library/Application Support/remudero/gh-read-broker-agent/remudero-gh-read-broker
+# a real file (a link would resolve to another program at each switch) whose text never changes with the commit. `starts`
+# beside it names the copy it runs. Over an agent already on the launcher, an install builds the copy, switches
+# `starts` in one rename and has launchd restart the job it already holds: no stop, no load, and neither the agent file
+# nor the launcher is written. A broker that does not serve then has `starts` switched back. Anything else (a first
+# install, an agent file from an earlier install, a job that is not running) is loaded as before, and announced once.
 set -euo pipefail
 umask 077
 label=com.remudero.gh-read-broker
@@ -49,6 +73,25 @@ login="${REMUDERO_GH_LOGIN:-}"
 uid="$(id -u)"
 # The root job that loads this account's Background agents at boot, as the operator Mac names it.
 boot_loader="com.craigoley.agents-$uid"
+refresh_label="$label-refresh"
+# How often the refresh agent looks for drift. A look is one `git diff` over the broker source paths.
+refresh_interval=900
+if_drifted=0
+# Why a drift-mode run installs; empty when it has nothing to do.
+drift=""
+# A refusal is one line. An unattended refresh writes it to its log with the time and why it was installing.
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+refuse() {
+  local code="$1" by_hand="$2" reason="$3"
+  if [ "$if_drifted" -eq 0 ]; then
+    printf '%s%s\n' "$by_hand" "$reason" >&2
+  elif [ -n "$drift" ]; then
+    printf '%s refusing to refresh the broker (%s): %s\n' "$(stamp)" "$drift" "$reason" >&2
+  else
+    printf '%s refusing to refresh the broker: %s\n' "$(stamp)" "$reason" >&2
+  fi
+  exit "$code"
+}
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry_run=1; shift ;;
@@ -59,20 +102,44 @@ while [ "$#" -gt 0 ]; do
       case "$2" in ''|*[!0-9]*) printf 'the heartbeat wait needs a number of seconds\n' >&2; exit 2 ;; esac
       heartbeat_wait="$2"; shift 2 ;;
     --boot-loader) [ "$#" -ge 2 ] && [ -n "$2" ] || { printf 'the boot loader label is required\n' >&2; exit 2; }; boot_loader="$2"; shift 2 ;;
-    *) printf 'usage: %s [--rmd /abs/path/to/<checkout>/bin/rmd] [--login <github login>] [--heartbeat-wait <seconds>] [--boot-loader <launchd label>] [--dry-run]\n' "$0" >&2; exit 2 ;;
+    --if-drifted) if_drifted=1; shift ;;
+    --refresh-interval)
+      [ "$#" -ge 2 ] || { printf 'the refresh interval needs a positive number of seconds\n' >&2; exit 2; }
+      case "$2" in ''|*[!0-9]*) printf 'the refresh interval needs a positive number of seconds\n' >&2; exit 2 ;; esac
+      [ "$(( 10#$2 ))" -gt 0 ] || { printf 'the refresh interval needs a positive number of seconds\n' >&2; exit 2; }
+      refresh_interval="$(( 10#$2 ))"; shift 2 ;;
+    *) printf 'usage: %s [--rmd /abs/path/to/<checkout>/bin/rmd] [--login <github login>] [--heartbeat-wait <seconds>] [--boot-loader <launchd label>] [--refresh-interval <seconds>] [--if-drifted] [--dry-run]\n' "$0" >&2; exit 2 ;;
   esac
 done
 case "$rmd" in /*) ;; *) printf 'the rmd path must be absolute (it names the checkout the broker is copied from)\n' >&2; exit 2 ;; esac
-[ -x "$rmd" ] || { printf 'not executable: %s\n' "$rmd" >&2; exit 2; }
+[ -x "$rmd" ] || refuse 2 "" "not executable: $rmd"
 agents="$HOME/Library/LaunchAgents"
 plist="$agents/$label.plist"
 logs="$HOME/Library/Logs"
 err_log="$logs/remudero-gh-read-broker.err.log"
 copies="$HOME/Library/Application Support/remudero/gh-read-broker"
+# What the agent runs: one path and one text for good. macOS shows the file's name in its background-item list.
+agent_dir="${copies%/*}/gh-read-broker-agent"
+launcher="$agent_dir/remudero-gh-read-broker"
+# The commit of the copy the launcher runs, switched by rename. `current` is written later, once that copy has served.
+starts="$agent_dir/starts"
+launcher_body='#!/bin/bash
+# Runs the installed copy of the GitHub read broker that `starts`, beside this file, names.
+# Written by deploy/mac/install-gh-read-broker.sh. macOS announces this file again when it changes, so it does not.
+set -euo pipefail
+here="$(cd "$(dirname "$0")" && pwd -P)"
+commit="$(sed -n 1p "$here/starts")"
+case "$commit" in ""|*[!0-9a-f]*) echo "no installed copy is named in $here/starts" >&2; exit 1 ;; esac
+exec "${here%/*}/gh-read-broker/$commit/bin/rmd" "$@"'
 # The agent's environment is HOME and PATH alone, so its broker writes its heartbeat under HOME's cache.
 heartbeat="$HOME/.cache/remudero/gh-broker/heartbeat"
 domain="user/$uid"
 service="$domain/$label"
+refresh_plist="$agents/$refresh_label.plist"
+refresh_log="$logs/remudero-gh-read-broker-refresh.log"
+refresh_service="$domain/$refresh_label"
+# One install at a time: a symbolic link whose target is the holder's pid, made in one step by `ln`.
+lock="${copies%/*}/gh-read-broker.install-lock"
 # Where an install from before W1-T13841 loaded its agent.
 gui_domain="gui/$uid"
 operator_start="sudo launchctl bootstrap $domain $plist"
@@ -110,6 +177,19 @@ else
   fi
 fi
 new="$copies/${sha:-<source sha>}"
+# What the refresh agent runs: the installer of the checkout the copy comes from, so a later commit's installer.
+refresh_installer="$src/deploy/mac/install-gh-read-broker.sh"
+# Read the chosen commit's exported list as data. Older commits use the installer's checkout list.
+broker_source_paths() {
+  sed -n '/^export const GH_READ_BROKER_SOURCE_PATHS = `$/,/^`;$/ { /^export /d; /^`;$/d; p; }'
+}
+source_paths=""
+if [ -n "$sha" ]; then
+  source_paths="$(src_git show "$sha:src/lib/gh-read-broker.ts" 2>/dev/null | broker_source_paths)" || source_paths=""
+fi
+if [ -z "$source_paths" ] && [ -f "$here/../../src/lib/gh-read-broker.ts" ]; then
+  source_paths="$(broker_source_paths < "$here/../../src/lib/gh-read-broker.ts")"
+fi
 
 # The first ProgramArguments string of an agent file this installer wrote: the program the agent runs.
 plist_program() {
@@ -119,16 +199,26 @@ plist_program() {
 prev_body=""
 prev_prog=""
 prev_copy=""
+prev_starts="$(sed -n '1p' "$starts" 2>/dev/null || true)"
+printf '%s' "$prev_starts" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || prev_starts=""
 if [ -f "$plist" ]; then
   prev_body="$(cat "$plist")"
   prev_prog="$(plist_program "$plist" || true)"
 fi
+agent_program="$prev_prog"
 # A previous COPY is a directory directly under $copies whose bin/rmd the agent ran; any other program path is
 # an in-place install from before this task, which has no copy to keep or remove.
 case "$prev_prog" in
   "$copies"/*/bin/rmd)
     prev_copy="${prev_prog%/bin/rmd}"
     [ "${prev_copy%/*}" = "$copies" ] || prev_copy="" ;;
+  "$launcher")
+    # The launcher runs the copy `starts` names. With none named it runs nothing, so there is nothing to go back to.
+    prev_prog=""
+    if [ -n "$prev_starts" ]; then
+      prev_copy="$copies/$prev_starts"
+      prev_prog="$prev_copy/bin/rmd"
+    fi ;;
 esac
 
 # Whether an agent file's text declares the Background session, alone or in an array. plutil and PlistBuddy write a
@@ -144,6 +234,49 @@ declares_background() {
 prev_domain="$domain"
 if [ -n "$prev_body" ] && ! declares_background "$prev_body"; then prev_domain="$gui_domain"; fi
 
+# --if-drifted: is there anything to install? The comparison is installedBrokerWarning's in src/lib/gh-read-broker.ts,
+# and an install that is not all there counts as drift, so a refresh also puts back a copy, a file or a service.
+if [ "$if_drifted" -eq 1 ]; then
+  installed="$(sed -n '1p' "$copies/current" 2>/dev/null || true)"
+  if ! printf '%s' "$installed" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$'; then
+    drift="no serving copy is recorded in $copies/current"
+  elif [ ! -x "$copies/$installed/bin/rmd" ]; then
+    drift="the serving copy $copies/$installed is not there"
+  elif [ ! -f "$plist" ]; then
+    drift="the agent file $plist is missing"
+  elif [ "$agent_program" != "$launcher" ]; then
+    drift="the agent file $plist runs $agent_program, not the launcher $launcher"
+  elif [ ! -x "$launcher" ] || [ "$(cat "$launcher")" != "$launcher_body" ]; then
+    drift="the launcher $launcher is missing or is not the one this installer writes"
+  elif [ "$prev_starts" != "$installed" ]; then
+    drift="the launcher runs ${prev_starts:-no copy}, not the serving copy $installed"
+  elif ! launchctl print "$service" >/dev/null 2>&1; then
+    drift="launchd does not list $service"
+  elif [ -z "$sha" ]; then
+    drift="$src has no commit at HEAD to compare with the serving copy"
+  elif [ "$installed" != "$sha" ]; then
+    compared=()
+    while IFS= read -r entry; do
+      [ -z "$entry" ] || compared[${#compared[@]}]="$entry"
+    done < <(printf '%s\n%s\n' "$source_paths" "$(cat "$copies/$installed/source-paths" 2>/dev/null || true)" | sort -u)
+    if [ "${#compared[@]}" -eq 0 ]; then
+      drift="the broker source path list could not be read"
+    else
+      diff_status=0
+      changed="$(src_git --literal-pathspecs diff --exit-code --name-only --no-ext-diff --no-textconv "$installed" "$sha" -- "${compared[@]}" 2>/dev/null)" || diff_status=$?
+      case "$diff_status" in
+        0) ;;
+        1) drift="broker source changed from $installed to $sha: $(printf '%s\n' "$changed" | sed -n '1,5p' | tr '\n' ' ' | sed -e 's/ *$//')" ;;
+        *) drift="$src cannot compare the serving commit $installed with $sha" ;;
+      esac
+    fi
+  fi
+  if [ -z "$drift" ]; then
+    printf '%s no broker source path differs between the serving copy %s and %s at %s: nothing to do\n' "$(stamp)" "$installed" "$src" "$sha"
+    exit 0
+  fi
+fi
+
 body="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
 <plist version=\"1.0\">
@@ -151,7 +284,7 @@ body="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
   <key>Label</key><string>$label</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$(xml_escape "$new/bin/rmd")</string>
+    <string>$(xml_escape "$launcher")</string>
     <string>gh-broker</string>
     <string>serve</string>
   </array>
@@ -169,7 +302,49 @@ body="<?xml version=\"1.0\" encoding=\"UTF-8\"?>
   <key>StandardErrorPath</key><string>$(xml_escape "$err_log")</string>
 </dict>
 </plist>"
+# Whether this install can leave the agent loaded: launchd holds it, on this very agent file and launcher, with a broker
+# running from another copy. (The same commit again has to move the serving copy aside, which needs a stopped broker.)
+in_place=0
+if [ "$prev_body" = "$body" ] && [ -n "$prev_copy" ] && [ "$prev_copy" != "$new" ] && [ -x "$prev_prog" ] &&
+  [ -x "$launcher" ] && [ "$(cat "$launcher")" = "$launcher_body" ]; then in_place=1; fi
+# The refresh agent's file. No KeepAlive: launchd starts it at load and every StartInterval seconds.
+refresh_body() {
+  printf '%s\n' "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key><string>$refresh_label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$(xml_escape "$refresh_installer")</string>
+    <string>--if-drifted</string>
+    <string>--rmd</string>
+    <string>$(xml_escape "$src/bin/rmd")</string>
+    <string>--login</string>
+    <string>$(xml_escape "$1")</string>
+    <string>--heartbeat-wait</string>
+    <string>$heartbeat_wait</string>
+    <string>--boot-loader</string>
+    <string>$(xml_escape "$boot_loader")</string>
+    <string>--refresh-interval</string>
+    <string>$refresh_interval</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$path_env</string>
+    <key>HOME</key><string>$(xml_escape "$HOME")</string>
+  </dict>
+  <key>LimitLoadToSessionType</key><string>Background</string>
+  <key>RunAtLoad</key><true/>
+  <key>StartInterval</key><integer>$refresh_interval</integer>
+  <key>StandardOutPath</key><string>$(xml_escape "$refresh_log")</string>
+  <key>StandardErrorPath</key><string>$(xml_escape "$refresh_log")</string>
+</dict>
+</plist>"
+}
 if [ "$dry_run" -eq 1 ]; then
+  if [ -n "$drift" ]; then printf 'would refresh the broker: %s\n' "$drift"; fi
   printf '%s\n' "$body"
   if [ -n "$refusal" ]; then printf 'would refuse: %s\n' "$refusal"; fi
   printf 'would copy %s at %s (its committed tree less test/, plus node_modules) to %s\n' "$src" "${sha:-<source sha>}" "$new"
@@ -180,7 +355,12 @@ if [ "$dry_run" -eq 1 ]; then
   else
     printf 'no previous agent: nothing to keep or remove\n'
   fi
-  printf 'would write %s\n' "$plist"
+  printf 'would have the launcher %s run %s, by naming its commit in %s\n' "$launcher" "$new/bin/rmd" "$starts"
+  if [ "$in_place" -eq 1 ]; then
+    printf 'the agent file and the launcher are unchanged: with the broker running, would only run: launchctl kill SIGTERM %s, then launchctl kickstart %s; otherwise:\n' "$service" "$service"
+  else
+    printf 'would write %s\n' "$plist"
+  fi
   printf 'the agent loads into %s as a Background agent: no GUI login is needed\n' "$domain"
   printf 'would run: launchctl bootout %s (ignored if absent)\n' "$service"
   if [ -n "$prev_body" ]; then
@@ -193,6 +373,14 @@ if [ "$dry_run" -eq 1 ]; then
   printf 'would wait up to %ss for the broker launchd started to serve (one pid, a fresh heartbeat at %s, an answer to gh-broker status), then record %s in %s\n' "$heartbeat_wait" "$heartbeat" "${sha:-<source sha>}" "$copies/current"
   printf 'would run: launchctl print system/%s, and say whether that root job loads the agent at boot; if it is not listed, the command after a reboot with no GUI login is: %s\n' "$boot_loader" "$operator_start"
   printf 'would record the broker source paths in %s\n' "$new/source-paths"
+  if [ -f "$refresh_installer" ]; then
+    refresh_body "${login:-<detected at install>}"
+    printf 'would write %s: a Background agent in %s that runs %s --if-drifted from %s at load and every %ss, logging to %s\n' "$refresh_plist" "$domain" "$refresh_installer" "$src" "$refresh_interval" "$refresh_log"
+    printf 'would run: launchctl bootout %s (ignored if absent), and wait for it the same way; a drift-mode run leaves a loaded refresh agent running\n' "$refresh_service"
+    printf 'would run: launchctl bootstrap %s %s\n' "$domain" "$refresh_plist"
+  else
+    printf 'no refresh agent: %s has no deploy/mac/install-gh-read-broker.sh to run\n' "$src"
+  fi
   if [ -n "$login" ]; then
     valid_login "$login" || { printf 'not a GitHub login: %s\n' "$login" >&2; exit 2; }
     if [ -d "$pace_root/$login" ]; then
@@ -208,25 +396,36 @@ if [ "$dry_run" -eq 1 ]; then
 fi
 
 # Everything that can refuse does so here, before a directory, a copy or the running agent is touched.
-[ -z "$refusal" ] || { printf 'refusing to install: %s\n' "$refusal" >&2; exit 2; }
-command -v launchctl >/dev/null 2>&1 || { printf 'launchctl not found: this installs a macOS launchd agent and runs on a Mac only\n' >&2; exit 2; }
-# Read the chosen commit's exported list as data. Older commits use the installer's checkout list.
-broker_source_paths() {
-  sed -n '/^export const GH_READ_BROKER_SOURCE_PATHS = `$/,/^`;$/ { /^export /d; /^`;$/d; p; }'
-}
-source_paths="$(src_git show "$sha:src/lib/gh-read-broker.ts" 2>/dev/null | broker_source_paths)" || source_paths=""
-if [ -z "$source_paths" ]; then
-  source_paths="$(broker_source_paths < "$here/../../src/lib/gh-read-broker.ts")"
-fi
-[ -n "$source_paths" ] || { printf 'could not read the broker source path list\n' >&2; exit 1; }
+[ -z "$refusal" ] || refuse 2 "refusing to install: " "$refusal"
+command -v launchctl >/dev/null 2>&1 || refuse 2 "" "launchctl not found: this installs a macOS launchd agent and runs on a Mac only"
+[ -n "$source_paths" ] || refuse 1 "" "could not read the broker source path list"
 enable_hint="launchctl enable $service"
 # A service launchd holds DISABLED cannot be bootstrapped, and launchctl says only "5: Input/output error"
 # (2026-11-15: every com.remudero agent on the operator Mac was disabled). Name the state and its one command.
 if launchctl print-disabled "$domain" 2>/dev/null | grep -F "\"$label\"" | grep -Eq '=> *(disabled|true)'; then
+  if [ "$if_drifted" -eq 1 ]; then refuse 1 "" "launchd has $label DISABLED for this account, so it cannot be started and nothing was changed. Enable it: $enable_hint"; fi
   printf 'launchd has %s DISABLED for this account, so it cannot be started and nothing was changed.\n' "$label" >&2
   printf 'Enable it, then run this installer again: %s\n' "$enable_hint" >&2
   exit 1
 fi
+
+# The lock. A holder whose pid is gone ended without letting go, so it holds nothing.
+mkdir -p "${lock%/*}"
+lock_holder=""
+take_lock() {
+  if ln -sn "$$" "$lock" 2>/dev/null; then return 0; fi
+  lock_holder="$(readlink "$lock" 2>/dev/null || true)"
+  case "$lock_holder" in ''|*[!0-9]*) lock_holder="" ;; esac
+  if [ -n "$lock_holder" ] && kill -0 "$lock_holder" 2>/dev/null; then return 1; fi
+  rm -f "$lock"
+  ln -sn "$$" "$lock" 2>/dev/null
+}
+release_lock() {
+  if [ "$(readlink "$lock" 2>/dev/null || true)" = "$$" ]; then rm -f "$lock"; fi
+}
+take_lock || refuse 1 "" "another install of this broker is running (pid ${lock_holder:-unknown}, lock $lock), so nothing was changed"
+trap release_lock EXIT
+if [ "$if_drifted" -eq 1 ]; then printf '%s refreshing the broker: %s\n' "$(stamp)" "$drift"; fi
 
 if [ -z "$login" ]; then login="$(gh api user --jq .login 2>/dev/null || true)"; fi
 valid_login "$login" || { printf 'could not determine the GitHub login this account reads as; pass --login <login>\n' >&2; exit 2; }
@@ -293,9 +492,25 @@ heartbeat_identity() {
   printf '%s' "$s"
 }
 
+write_file() {
+  printf '%s\n' "$2" > "$1.tmp.$$"
+  mv -f "$1.tmp.$$" "$1"
+}
+# The agent file and the launcher are written only when their text changes: macOS watches both and announces a change.
 write_plist() {
-  printf '%s\n' "$1" > "$plist.tmp.$$"
-  mv -f "$plist.tmp.$$" "$plist"
+  if [ -f "$plist" ] && [ "$(cat "$plist")" = "$1" ]; then return 0; fi
+  write_file "$plist" "$1"
+}
+write_launcher() {
+  mkdir -p "$agent_dir"
+  if [ -x "$launcher" ] && [ "$(cat "$launcher")" = "$launcher_body" ]; then return 0; fi
+  printf '%s\n' "$launcher_body" > "$launcher.tmp.$$"
+  chmod 700 "$launcher.tmp.$$"
+  mv -f "$launcher.tmp.$$" "$launcher"
+}
+# Names the copy the launcher runs from its next start on; with no commit, none.
+switch_copy() {
+  if [ -n "$1" ]; then write_file "$starts" "$1"; else rm -f "$starts"; fi
 }
 
 # Stops one service, then waits until launchd no longer lists the service: `launchctl bootout` returns before
@@ -335,10 +550,59 @@ ask_broker() {
   wait "$asked" 2>/dev/null
 }
 
+# Writes and loads the refresh agent once the broker serves. 0 when it is loaded or will be at its next load.
+install_refresh_agent() {
+  local text loaded=0 said
+  if [ ! -f "$refresh_installer" ]; then
+    printf 'refresh agent: none, as %s has no deploy/mac/install-gh-read-broker.sh to run; only this installer run again refreshes the broker\n' "$src"
+    return 0
+  fi
+  text="$(refresh_body "$login")"
+  if launchctl print "$refresh_service" >/dev/null 2>&1; then loaded=1; fi
+  if [ "$loaded" -eq 1 ] && [ -f "$refresh_plist" ] && [ "$(cat "$refresh_plist")" = "$text" ]; then
+    printf 'refresh agent: %s is loaded and unchanged\n' "$refresh_label"
+    return 0
+  fi
+  if [ "$loaded" -eq 1 ] && [ "$if_drifted" -eq 1 ]; then
+    # This run may be the refresh agent's own, and a stop would end it part-way. launchd reads the file at its next load.
+    write_file "$refresh_plist" "$text"
+    printf 'refresh agent: wrote %s, which takes effect at its next load (the next boot, or this installer run by hand)\n' "$refresh_plist"
+    return 0
+  fi
+  if [ "$loaded" -eq 1 ] && ! stop_service "$refresh_service"; then
+    printf 'refresh agent: launchd still lists %s %ss after it was told to stop it, so its file was not replaced. The broker serves; run this installer again once `launchctl print %s` fails\n' "$refresh_service" "$heartbeat_wait" "$refresh_service" >&2
+    return 1
+  fi
+  write_file "$refresh_plist" "$text"
+  if ! said="$(launchctl bootstrap "$domain" "$refresh_plist" 2>&1)"; then
+    printf 'refresh agent: launchctl bootstrap failed: %s. The broker serves, but nothing refreshes it until this installer runs again. If `launchctl print-disabled %s` lists %s as disabled: launchctl enable %s\n' "$(printf '%s' "$said" | tr '\n' ' ')" "$domain" "$refresh_label" "$refresh_service" >&2
+    return 1
+  fi
+  printf 'refresh agent: loaded %s into %s; it runs %s --if-drifted from %s at load and every %ss, logging to %s\n' "$refresh_label" "$domain" "$refresh_installer" "$src" "$refresh_interval" "$refresh_log"
+}
+
 # The pid of the job launchd lists as running, or nothing. Only the service's own lines count: `launchctl print`
 # indents them by one tab, and nests others of the same name deeper.
 service_pid() {
   launchctl print "$service" 2>/dev/null | awk '/^\tstate = /{ state = $0 } /^\tpid = [0-9]+$/{ pid = $3 } END { if (state == "\tstate = running") print pid }' || true
+}
+
+# Has launchd restart the job it already holds, without unloading it. SIGTERM, not `kickstart -k`: rmd is a parent
+# and a child, the parent passes a SIGTERM on, and a killed parent would leave the child on the socket. KeepAlive starts
+# the job again; the kickstart does so at once where launchd is holding it back, and is refused harmlessly when it runs.
+# 0 once a job with another pid than $1 runs; 1 if none does within the --heartbeat-wait seconds.
+restart_service() {
+  local old="$1" looked=0 limit pid
+  limit=$(( 10#$heartbeat_wait * looks_per_second ))
+  if [ -n "$old" ]; then launchctl kill SIGTERM "$service" 2>/dev/null || true; fi
+  while :; do
+    pid="$(service_pid)"
+    if [ -n "$pid" ] && [ "$pid" != "$old" ]; then return 0; fi
+    if [ -z "$pid" ]; then launchctl kickstart "$service" >/dev/null 2>&1 || true; fi
+    [ "$looked" -lt "$limit" ] || return 1
+    sleep 0.25
+    looked=$(( looked + 1 ))
+  done
 }
 
 mkdir -p "$agents" "$logs" "$copies"
@@ -351,53 +615,77 @@ if ! build_copy "$stage"; then
   exit 1
 fi
 
-# PHASE ONE: stop the agent, wait until launchd has let go of it, put the new copy in place, start the agent on
-# it. The previous copy stays. Nothing is moved or written until the old agent is gone from both domains.
-still_listed=""
-if [ -z "$prev_body" ]; then
-  # No agent file: no previous agent to wait for. A stray service is told to stop, as before, and that is all.
-  launchctl bootout "$service" 2>/dev/null || true
-elif ! stop_service "$service"; then
-  still_listed="$service"
+# PHASE ONE, over a serving agent on the launcher: put the new copy beside the serving one, switch the launcher to it and
+# have launchd restart its job. The broker is down only for that restart. The job has to be running and answering at
+# one pid, and loaded nowhere else, or the agent is loaded again below.
+old_pid=""
+if [ "$in_place" -eq 1 ]; then
+  old_pid="$(service_pid)"
+  if [ -z "$old_pid" ] || launchctl print "$gui_domain/$label" >/dev/null 2>&1 || ! ask_broker "$prev_prog" status || [ "$(service_pid)" != "$old_pid" ]; then in_place=0; old_pid=""; fi
 fi
-if [ -z "$still_listed" ] && ! stop_service "$gui_domain/$label"; then still_listed="$gui_domain/$label"; fi
-if [ -n "$still_listed" ]; then
-  remove_copy "$stage" || true
-  printf 'launchd still lists %s %ss after it was told to stop it: the old agent is still loaded, so nothing was replaced.\n' "$still_listed" "$heartbeat_wait" >&2
-  printf 'The agent file %s and the program it runs, %s, are as they were, but that agent was told to stop and may not be serving.\n' "$plist" "$prev_prog" >&2
-  printf 'Once `launchctl print %s` fails, run this installer again, or start the old agent with: launchctl bootstrap %s %s\n' "$still_listed" "$prev_domain" "$plist" >&2
-  exit 1
-fi
-# Nothing launchd runs is left, so a broker that still answers was started some other way. launchd's broker would
-# refuse the socket it holds and restart for ever, so it is asked to stop.
-if ask_broker "$stage/bin/rmd" status; then
-  ask_broker "$stage/bin/rmd" stop || true
-  if ask_broker "$stage/bin/rmd" status; then
+if [ "$in_place" -eq 1 ]; then
+  kept="$prev_copy"
+  [ ! -e "$new" ] || remove_copy "$new"
+  mv "$stage" "$new"
+  before="$(heartbeat_identity)"
+  switch_copy "$sha"
+  bootstrapped=1
+  boot_error=""
+  if ! restart_service "$old_pid"; then
+    bootstrapped=0
+    boot_error="launchd did not restart $service within ${heartbeat_wait}s"
+  fi
+else
+  # PHASE ONE, otherwise: stop the agent, wait until launchd has let go of it, put the new copy in place, start the
+  # agent on it. The previous copy stays. Nothing is moved or written until the old agent is gone from both domains.
+  still_listed=""
+  if [ -z "$prev_body" ]; then
+    # No agent file: no previous agent to wait for. A stray service is told to stop, as before, and that is all.
+    launchctl bootout "$service" 2>/dev/null || true
+  elif ! stop_service "$service"; then
+    still_listed="$service"
+  fi
+  if [ -z "$still_listed" ] && ! stop_service "$gui_domain/$label"; then still_listed="$gui_domain/$label"; fi
+  if [ -n "$still_listed" ]; then
     remove_copy "$stage" || true
-    printf 'a broker launchd did not start is serving this account and did not stop when asked, so nothing was replaced.\n' >&2
-    printf 'Stop it, then run this installer again. Until then it goes on serving, and launchd runs no broker for this account.\n' >&2
+    printf 'launchd still lists %s %ss after it was told to stop it: the old agent is still loaded, so nothing was replaced.\n' "$still_listed" "$heartbeat_wait" >&2
+    printf 'The agent file %s and the program it runs, %s, are as they were, but that agent was told to stop and may not be serving.\n' "$plist" "$prev_prog" >&2
+    printf 'Once `launchctl print %s` fails, run this installer again, or start the old agent with: launchctl bootstrap %s %s\n' "$still_listed" "$prev_domain" "$plist" >&2
     exit 1
   fi
-  printf 'stopped a broker launchd did not start: it was serving this account\n'
-fi
-kept=""
-if [ -n "$prev_copy" ] && [ -d "$prev_copy" ]; then
-  if [ "$prev_copy" = "$new" ]; then
-    # The same commit again: the serving copy steps aside under another name, so it can still come back.
-    kept="$copies/.previous.$$.$sha"
-    mv "$new" "$kept"
-  else
-    kept="$prev_copy"
+  # Nothing launchd runs is left, so a broker that still answers was started some other way. launchd's broker would
+  # refuse the socket it holds and restart for ever, so it is asked to stop.
+  if ask_broker "$stage/bin/rmd" status; then
+    ask_broker "$stage/bin/rmd" stop || true
+    if ask_broker "$stage/bin/rmd" status; then
+      remove_copy "$stage" || true
+      printf 'a broker launchd did not start is serving this account and did not stop when asked, so nothing was replaced.\n' >&2
+      printf 'Stop it, then run this installer again. Until then it goes on serving, and launchd runs no broker for this account.\n' >&2
+      exit 1
+    fi
+    printf 'stopped a broker launchd did not start: it was serving this account\n'
   fi
+  kept=""
+  if [ -n "$prev_copy" ] && [ -d "$prev_copy" ]; then
+    if [ "$prev_copy" = "$new" ]; then
+      # The same commit again: the serving copy steps aside under another name, so it can still come back.
+      kept="$copies/.previous.$$.$sha"
+      mv "$new" "$kept"
+    else
+      kept="$prev_copy"
+    fi
+  fi
+  # What is left under the new name now is a copy no agent runs: an install that stopped part-way.
+  [ ! -e "$new" ] || remove_copy "$new"
+  mv "$stage" "$new"
+  write_launcher
+  switch_copy "$sha"
+  write_plist "$body"
+  # The stopped agent's last beat, read once it is gone: a heartbeat that differs from it was written since.
+  before="$(heartbeat_identity)"
+  bootstrapped=1
+  boot_error="$(launchctl bootstrap "$domain" "$plist" 2>&1)" || bootstrapped=0
 fi
-# What is left under the new name now is a copy no agent runs: an install that stopped part-way.
-[ ! -e "$new" ] || remove_copy "$new"
-mv "$stage" "$new"
-write_plist "$body"
-# The stopped agent's last beat, read once it is gone: a heartbeat that differs from it was written since.
-before="$(heartbeat_identity)"
-bootstrapped=1
-boot_error="$(launchctl bootstrap "$domain" "$plist" 2>&1)" || bootstrapped=0
 
 # PHASE TWO: only the broker launchd started proves the new copy serves. A heartbeat alone does not: a broker
 # started by hand writes the same file. So launchd's job has to hold the pid it was first seen with, at a
@@ -410,7 +698,7 @@ began=$SECONDS
 if [ "$bootstrapped" -eq 1 ]; then
   while :; do
     job_pid="$(service_pid)"
-    [ -n "$first_pid" ] || first_pid="$job_pid"
+    if [ -z "$first_pid" ] && [ "$job_pid" != "$old_pid" ]; then first_pid="$job_pid"; fi
     now_beat="$(heartbeat_identity)"
     if [ -n "$now_beat" ] && [ "$now_beat" != "$before" ]; then
       fresh=1
@@ -433,11 +721,12 @@ if [ "$served" -eq 1 ]; then
     printf 'after a reboot: no root job %s is listed, so with no GUI login the broker starts only with: %s\n' "$boot_loader" "$operator_start"
   fi
   printf 'login: %s; pace directory %s %s; accounts sharing this pacer: %s; codex-cli: %s\n' "$login" "$pace_dir" "$pace_action" "${sharing:-$account}" "$codex_version"
+  install_refresh_agent || exit 1
   exit 0
 fi
 
 if [ "$bootstrapped" -eq 0 ]; then
-  printf 'launchctl bootstrap failed: %s\n' "$boot_error" >&2
+  if [ "$in_place" -eq 1 ]; then printf '%s\n' "$boot_error" >&2; else printf 'launchctl bootstrap failed: %s\n' "$boot_error" >&2; fi
   if printf '%s' "$boot_error" | grep -Eiq 'operation not permitted|not privileged'; then
     # The copy and the agent file are right and only the start was refused, so they stay for the operator's command.
     printf 'This account may not load an agent into %s. The copy %s and the agent file are in place; an operator starts the broker with: %s\n' "$domain" "$new" "$operator_start" >&2
@@ -453,12 +742,25 @@ fi
 printf 'the agent log says why: %s\n' "$err_log" >&2
 # Go back only to something that can run: a kept copy, or an in-place program that is still there.
 if [ -n "$prev_body" ] && { [ -n "$kept" ] || { [ -n "$prev_prog" ] && [ -z "$prev_copy" ] && [ -x "$prev_prog" ]; }; }; then
+  if [ "$in_place" -eq 1 ]; then
+    # The agent file and the launcher never changed: the previous copy is one switch and one restart away.
+    switch_copy "$prev_starts"
+    if restart_service "$(service_pid)"; then
+      printf 'the previous agent is back, running %s\n' "$prev_prog" >&2
+    else
+      printf 'the launcher runs the previous copy again (%s) but launchd did not restart %s within %ss, so the previous agent may NOT be running\n' "$prev_prog" "$service" "$heartbeat_wait" >&2
+      printf 'Start it with: launchctl kickstart -k %s\n' "$service" >&2
+    fi
+    remove_copy "$new" || true
+    exit 1
+  fi
   # The service stopped here is the new agent, or the old one still on its way out: the previous agent can
   # be started only once launchd has let go of it, exactly as in phase one.
   gone=1
   stop_service "$service" || gone=0
   remove_copy "$new" || true
   if [ -n "$kept" ] && [ "$kept" != "$prev_copy" ]; then mv "$kept" "$prev_copy"; fi
+  switch_copy "$prev_starts"
   write_plist "$prev_body"
   # While user/ still lists the new agent, a start in gui/ would succeed and leave the label in both domains.
   if { [ "$gone" -eq 1 ] || [ "$prev_domain" = "$domain" ]; } && launchctl bootstrap "$prev_domain" "$plist" 2>/dev/null; then

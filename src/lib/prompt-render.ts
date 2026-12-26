@@ -20,6 +20,7 @@ import { isInPlanScope, outOfPlanScopeFiles } from "./plan-architect.js";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { taskSemanticRevision } from "./escalate.js";
 import { citation } from "./provenance.js";
+import { renderTaskRecordContext, type TaskRecordContract } from "./task-record-context.js";
 import {
   COUNTEREXAMPLE_PRODUCER_RULE, REFUSAL_REASON_CLASSES, REVIEW_PRESERVATION_LINES, REVIEW_PRODUCER_TRACE_LINES,
   workerProofTitles, type CriterionVerdict,
@@ -47,6 +48,16 @@ export const ONE_TEST_SUITE_AT_A_TIME_LINE =
   "Run ONE full test suite at a time: never background or parallelize `node --test` runs (the deny " +
   "floor refuses it); a single file or --test-name-pattern is fine, and `rmd preflight --coverage` " +
   "runs the coverage shards one after another.";
+
+/** W1-T18885: what a first build agent tests itself. "Run ONE full test suite at a time" read as leave to run them all: in
+ *  three days builds waited 629 minutes on test runs that named no file, and 206 commands were cut off at ten minutes. */
+export const BUILD_TEST_SCOPE_LINES: readonly string[] = [
+  "Run the test files that cover your change, by name. Do not run the whole test suite or",
+  "`rmd preflight --fast`: the harness runs the fast checks before the pull request opens, and CI runs the",
+  "tests your change can reach. Your shell tool may stop a command after 10 minutes, so split a long list of",
+  "files over several commands, one after another: never background or parallelize `node --test` runs (the",
+  "deny floor refuses it). `rmd preflight --coverage` runs the coverage shards one after another.",
+];
 
 /**
  * W1-T142: `git reset --soft origin/main` forged a merge-base and silently reverted unrelated
@@ -401,6 +412,28 @@ export const FIX_CLASS_NOT_PROBE_LINES: readonly string[] = [
   "Never reverse a requirement an earlier round of this PR satisfied without naming that requirement in your REPORT.",
 ];
 
+/** W1-T14113: a fix worker cannot reach the host ledger a build measured, so it must not stand down for want of it.
+ *  Many STOP clauses limit the edit itself ("never raise the ceiling"), so the line keeps those in force. */
+export const BUILD_MEASUREMENT_ANSWERED_LINE =
+  "This design's MEASURE FIRST step and any STOP and report clause were the build round's: it ran them before writing source, and its result is in the PR body. " +
+  "This round answers the review findings and CI reds of this head. " +
+  "A host ledger, history window or measurement you cannot reach is not a NEEDS_DESIGN blocker. " +
+  "If a finding or red truly needs a new measurement, or shows that a STOP condition is met, NEEDS_DESIGN may name that finding or red. " +
+  "A limit the design sets on an edit still binds yours.";
+
+/** A record's block text wraps, so either phrase may span a line break. */
+export const BUILD_MEASUREMENT_RE = /\bMEASURE\s+FIRST\b|\bSTOP\s+and\s+report\b/i;
+
+/** W1-T17143: a reviewer-unmet round records how it answered each finding (parsed by `anchoredFindingDispositions`,
+ *  lib/fix-outcome.ts). Rendered ahead of the findings, because the check comes before the first edit. */
+export const FINDING_DISPOSITION_LINES: readonly string[] = [
+  "ANSWER EACH FINDING (W1-T17143): before you edit, check each unmet criterion's finding below against the code at this head.",
+  "Fix every finding you do not dispute. Above the FIX_OUTCOME line, report exactly one line per unmet criterion, using its number below:",
+  "FINDING_DISPOSITION: criterion=<index> | FIXED|DISPUTED|INTENDED | evidence=<repo-relative path:line, or a command you ran>",
+  "DISPUTED: the finding is wrong for this code and the evidence shows why. INTENDED: the task record or an earlier ruling requires the behaviour.",
+  "These lines are a record only: they change no verdict and never replace the fix or the FIX_OUTCOME line.",
+];
+
 /**
  * Render the fix worker's prompt. The prompt NAMES its derived MODE and
  * carries ONLY that mode's inputs — never a mix, never the other modes'
@@ -496,17 +529,25 @@ export function renderFixPrompt(opts: {
     ...priorPartialWorkLines(opts.evidence.priorPartialWork),
     ...(taskSemanticRevision(opts.task) === undefined ? [] : [
       ...(opts.task.design ? ["", "AUTHORITATIVE TASK DESIGN:", opts.task.design] : []),
+      ...(BUILD_MEASUREMENT_RE.test(opts.task.design ?? "") ? [BUILD_MEASUREMENT_ANSWERED_LINE] : []),
       ...(opts.task.amendment ? ["", "AUTHORITATIVE TASK AMENDMENT:", opts.task.amendment] : []),
     ])];
   if (mode === "plan-gate") {
+    // W1-T10047: only the header rules. The contract's trailer rule would credit the task a filing introduces.
+    const contract = commitMessageContractLines();
+    const headerRules = contract.slice(contract.findIndex((line) => line.includes("* Conventional Commits:")),
+      contract.findIndex((line) => line.includes("* Wrap every BODY")));
     return [header, ...constraintBlock,
       `STAGEABLE PLAN PATHS: ${(opts.task.files ?? []).join(", ")}. Edit only these exact paths.`,
       "The parent owns the commit, REST metadata write and push. You have no shell; save your edits.",
       "Never edit src/, test/, another plan path, or an existing task's untouched criterion.",
       "W1-T3231 self-credit rule: a filing cannot carry a Remudero-Task trailer for a task it introduces.",
       "Every proof must discriminate this head from its merge base; passing at both is a stale proof.",
-      "Return COMMIT_MESSAGE: type(plan): subject. Metadata proposals are optional:",
-      "PR_TITLE: type(plan): subject",
+      "Return your commit subject on its own line, starting at column one, at most 100 characters, with no markdown:",
+      "COMMIT_MESSAGE: chore(plan): <lower-case subject>",
+      ...headerRules,
+      "Metadata proposals are optional:",
+      "PR_TITLE: chore(plan): <lower-case subject>",
       "PR_ACCEPTANCE: followed by a complete ## Acceptance block, ending with END_PR_ACCEPTANCE.",
       "The parent applies proposals only after the same preflight passes on the new commit and metadata.",
       CI_LOG_FENCE_OPEN,
@@ -651,7 +692,7 @@ export function renderFixPrompt(opts: {
     ONE_TEST_SUITE_AT_A_TIME_LINE,
     ...(censusSnapshotEnv ? [
       "When your check tool accepts command arguments, check the edited tree with the harness's read-only census snapshot:",
-      `${censusSnapshotEnv} node scripts/census-precheck.mjs`,
+      `${censusSnapshotEnv} node scripts/census-precheck.mjs --counts-only`,
       `${censusSnapshotEnv} node --test --test-reporter=tap --import tsx --import ./test/setup/tmp-hygiene.ts test/the-affected-suite-reach-ratchet.test.ts`,
       "If your tool only offers run_check(unit_test/typecheck), save your edits and report that limit; the harness runs these census checks before committing.",
       "Repair any census refusal before finishing. NOT MEASURED is not a passing verdict; hosted CI remains required.",
@@ -850,8 +891,15 @@ export function renderFixPrompt(opts: {
               // end. The cause text is authored HERE, never by CI, but it is still neutralized
               // and kept inside the fence — the check name beside it is attacker-influenceable,
               // and a reader must not have to know which half of a fenced block to trust.
+              // W1-T15239: a verdict written into logTail beside a cause (a CodeQL policy status has
+              // no Actions job, so its cause stays no-job-id) is rendered, neutralized, BEFORE the
+              // cause sentence; an empty tail renders exactly as before.
+              const writtenVerdict = f.logUnavailable && f.logTail.trim() !== ""
+                ? `   log tail:\n${neutralizeFenceMarkers(f.logTail)}\n`
+                : "";
               const body = f.logUnavailable
-                ? `   ${neutralizeFenceMarkers(describeCiLogUnavailable(f.logUnavailable))}\n` +
+                ? writtenVerdict +
+                  `   ${neutralizeFenceMarkers(describeCiLogUnavailable(f.logUnavailable))}\n` +
                   (f.statusDescription ? `   The status description below is available; the Actions log remains unavailable.\n`
                     : `   TREAT THIS AS "I CANNOT SEE WHY THIS FAILED", NOT AS A CLEAN CHECK.\n`)
                 : `   log tail:\n${neutralizeFenceMarkers(f.logTail)}\n`;
@@ -990,6 +1038,27 @@ export function renderFixPrompt(opts: {
       ? renderUnmetCriteria(opts.evidence.review!)
       : `(no single criterion is unmet — the review floor's overall verdict is: ${summary})`;
 
+  if (mode === "body-coverage" && opts.harnessCommits) {
+    // W1-T15944: a shell-less worker cannot edit the PR body, and the harness repairs it automatically
+    // before dispatch; the shell-bearing wording below stays intact.
+    return [
+      header,
+      ...constraintBlock,
+      ...scopeBlock,
+      ...skillsBlock,
+      `The review gate is FAILING on ${n} unmet acceptance criteri${n === 1 ? "on" : "a"} whose reviewer`,
+      `reason is a PROOF-KEYWORD COVERAGE gap — the report text never mentions the proof, this is`,
+      `NOT an executed failure. The harness owns the PR body and repairs its Acceptance block`,
+      `automatically before this round is dispatched; do NOT edit the PR body. Change code ONLY if the`,
+      `body's claim would actually be FALSE — never patch code just to satisfy keywords (the #157/#143`,
+      `lesson). Flag any remaining body wording concern with an \`action:\` line under '## Follow-ups'.`,
+      `Review summary: ${summary}`,
+      "",
+      list,
+      ...footer,
+    ].join("\n");
+  }
+
   if (mode === "body-coverage") {
     return [
       header,
@@ -1018,7 +1087,8 @@ export function renderFixPrompt(opts: {
     ...skillsBlock,
     `The review gate is FAILING (${n} UNMET acceptance criterion${n === 1 ? "" : "a"}). Resolve ALL`,
     `of them together in this ONE pass — never fix one and leave another; patching one criterion`,
-    `at a time is exactly what causes an infinite ping-pong across review rounds. Review summary:`,
+    `at a time is exactly what causes an infinite ping-pong across review rounds. ` +
+      (n > 0 ? `${FINDING_DISPOSITION_LINES.join("\n")}\n` : "") + `Review summary:`,
     `${summary}`,
     "",
     list,
@@ -1230,17 +1300,19 @@ export function withPrerequisiteOutcomes(reconPrompt: string, prerequisiteOutcom
 
 /**
  * Render the RECON worker's prompt (W1-T37, W1-T2632): fixed read-only instructions, optional
- * task identity, optional task-record pointer, the generated PLAN INDEX, and operator notes.
+ * task identity, optional task-record context, the generated PLAN INDEX, and operator notes.
  *
  * The plan body is not shipped to workers; `planIndexBlock` names retrievable headings. `task` and
  * `recordPath` default to absent so older callers stay byte-identical, and an unresolvable record
- * path omits only the pointer.
+ * path omits only the pointer. An ops-catalog task gets a held-record notice instead of a path
+ * or inline record body.
  */
 export function renderReconPrompt(
   planIndexBlock: string,
   operatorNotesBlock = "",
-  task?: Pick<Task, "id" | "title">,
+  task?: Pick<Task, "id" | "title"> & { catalog?: "public" | "ops" },
   recordPath?: string,
+  contract?: TaskRecordContract,
 ): string {
   return [
     // W1-T3656: NAME WHAT TO OBSERVE, NEVER WHICH BINARY TO RUN. This used to say "git remote
@@ -1261,7 +1333,12 @@ export function renderReconPrompt(
       "per line, its own one-line why inline: `research: <what, why>` | `task: <what, why>` |\n" +
       "`action: <what, why>` — for anything discovered that is out of THIS recon's scope.",
     task ? `TASK: ${task.id} — ${task.title}` : "",
-    task && recordPath
+    task?.catalog === "ops"
+      ? "YOUR TASK'S RECORD IS HELD IN THE PRIVATE OPS CATALOG, NOT IN THIS WORKTREE — " +
+        "there is no file for it here, so a search of plan/ will not find it; say so in COULDN'T-VERIFY."
+      : task && contract?.taskCatalog === "ops"
+      ? renderTaskRecordContext({ taskId: task.id, recordPath, contract })
+      : task && recordPath
       ? `YOUR TASK'S OWN RECORD IS AT ${recordPath} — the design, rationale and acceptance ` +
         "criteria for the task above live there, one `Read` away; this recon need not guess them."
       : "",
@@ -1503,6 +1580,8 @@ export function renderImplementPromptWithParts(
   capabilityContextPart = "",
   prerequisiteOutcomePart = "",
   ledgerEvidencePart = "",
+  // W1-T18822: `taskRecordDelivery`'s answer, for the OUTPUT CONTRACT's record sentence.
+  recordDelivery: "pointer" | "inline" = "pointer",
 ): { prompt: string; parts: Array<{ name: string; value: string }> } {
   const parts = implementPromptParts(
     task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart, harnessCommits,
@@ -1541,14 +1620,14 @@ export function renderImplementPromptWithParts(
     "# TASK",
     partValue("task_body"),
     "",
-    ONE_TEST_SUITE_AT_A_TIME_LINE,
+    ...BUILD_TEST_SCOPE_LINES,
     ...(speaksOfFetching([task.title, task.design, task.amendment, ...(task.acceptance ?? []).map((c) => c.claim)].join("\n"))
       ? NO_INVENTED_INPUTS_LINES : []),
     // Shared verbatim with the post-compaction ANCHOR (compaction.ts,
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
     // worker was told at turn 0, never a re-derived/paraphrased copy.
-    ...outputContractLines(task.id, harnessCommits),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
   return { prompt, parts };
 }

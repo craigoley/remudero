@@ -41,6 +41,72 @@ and cash economy row stay unchanged. A catalog-listed Terra with the readiness r
 ready by the successor watcher even when the checkout already routes Terra 6.1. These trial entries
 do not promote an inbox-draft winner.
 
+**A Claude release is noticed at the source.** The measurement cadence's model watch also reads
+Anthropic's [pricing](https://platform.claude.com/docs/en/about-claude/pricing.md) and
+[lifecycle](https://platform.claude.com/docs/en/about-claude/model-deprecations.md) pages
+(`src/lib/claude-release-watch.ts`). It compares the newest active model of each routed Claude family
+with that family's lead. A successor that costs no more in every price tier is recorded as cleared for
+a trial; a dearer one raises one operator ask with both prices; one with no price row waits. It also
+names each routed candidate Anthropic has retired. The rows are `model.successor.read`, `.refused` and
+`.alerted` with source `claude-docs`, and the last reading is `state/claude-release-watch.json`. When
+either page has no row for a routed lead, the whole reading is refused: a moved table never reads as
+"nothing new". A model marked Legacy is read like any other. A row with a state word the watch does not know is recorded
+with `state: "unknown"` and starts nothing, and a page where no row has a known word is refused. Astra and Fable stay human-gated and are never reported as a release to trial.
+
+**A model a task waits for is noticed when it arrives.** Some Azure models are open to approved accounts only. The same
+daily read of the account's catalog compares it with `plan/wanted-models.yaml` in the private plan repository, where each
+entry names the waiting task, the model and a control model the account is known to list. A listed model raises one ask
+that names only the task. While the control is missing or an account is unreadable, the answer is `unknown`, never "not
+listed". The rows are `model.successor.*` with source `wanted-models`; none carries a model name.
+
+The watch's read of the Codex catalog waits up to 60 seconds and starts a second try after 6. Its rows carry
+`codex_read_ms` and `codex_second_try`. A pass still refuses the whole comparison when Codex does not answer.
+
+**A same-price Claude release is adopted by the fleet itself.** The `model-adoption` garden
+(`src/lib/model-adoption-gardener.ts`) reconciles `.remudero/mounts.yaml` and
+`.remudero/model-trials.json` with settled evidence, one reviewed PR at a time:
+
+| Step | When | Change |
+| --- | --- | --- |
+| `start-trial` | the watch cleared the model, and one short call answered under its own name | its ladder rows and a trial record that copies the capability's latest rules and length, placed first in the file because the router takes the first match; the alias lead stays on the incumbent, so no traffic moves |
+| `adopt` | its trial makes it the default arm, which can come while a holdout of tasks still runs the incumbent | `claude_alias_lead` and every exact pin of the incumbent move to it |
+| `roll-back` | the trial returns the default to the incumbent | the same rows move back |
+| `prune` | Anthropic retired the model, or its trial ended against it | its ladder rows leave, and its trial record stays with `closed: true` so a release that lost is not tried again; never while a pin (with or without its date), an alias, another capability or a running trial names it. A test that names a release reads `fixedClaudeTable()`, so a removal passes its own checks |
+
+The balanced capability also carries the reviews, so it adopts only on a trial record with
+`reviews: true`. A release the installed CLI does not know yet simply waits: the call is tried again
+in each six-hour read bucket, and the trial starts once the CLI update lands. A dearer release never
+reaches this garden. To stop one step, create `state/MODEL-ADOPTION_OFF-<step>`; to decline one change,
+close its PR.
+
+**A same-price Codex release takes the same steps.** The successor watch records the Codex account's
+catalog in `state/codex-release-watch.json`. A release is a newer generation of a family that leads a
+`capabilities.codex` row (the row's first entry, the incumbent). When an untried one is listed, the
+garden reads the standard-tier table of OpenAI's [pricing](https://developers.openai.com/api/docs/pricing.md)
+page. No tier of input, cached input or output may cost more than the incumbent's. Each listed release
+is compared on its own, so a dearer or unpriced one does not hold back an older one that qualifies.
+The newest that qualifies is tried first, one trial at a time against an incumbent. A page that cannot
+be read, or prices no model in the rows, starts nothing. Changes that are already settled still land,
+and the scorecard names the refusal as `codexPricesUnread`. With no such change left the pass fails
+(`model-adoption.gardener_failed`), so the gardener overseer notices it. A release or incumbent with
+no price row waits.
+
+| Step | Change |
+| --- | --- |
+| `start-trial` | the release goes second in every row its family leads, and one record under `codex_trials` in `.remudero/model-trials.json` keeps both prices |
+| `adopt` | the release moves to the head of those rows, and older models trail |
+| `roll-back` | the incumbent returns to the head |
+| `prune` | a release that lost its trial leaves the rows, and its record stays with `closed: true` |
+
+The trial is registered under the first capability the family leads that prefers Codex. It covers
+every row that lists both models and is led by one of them: the router sets the task's arm ahead of the
+row on each Codex build and fix, which also stands the Sol and Terra trials aside for that call. An
+operator's console preference or `workerProviders.codexModel(s)` outranks it. The arm's notional cost
+uses the registered price, because a new release has no price row in the code. Claude-side readers
+(sealed builds, review pairs, the public trial page) read `trials` only. A withheld model and a
+human-gated family are never a release. A model only Azure lists is not one either, and no cash row
+changes: deploying on Azure is still an operator step.
+
 **2026-10-07 Haiku 5.5 switch.** Claude subscription economy aliases resolve to
 `claude-haiku-5-5`, with Haiku 4.5 retained as the same-capability health fallback. Cash economy
 retains OSS 120B, nano and both Luna generations ahead of Haiku; balanced and frontier ordering
@@ -98,7 +164,7 @@ supports low/medium/high/xhigh/max API reasoning. The adapter preserves encrypte
 function-call items, executes the same bounded tools, and reports failed or incomplete responses.
 A failed local tool ends the Sol chain. Missing usage or the Responses `cache_write_tokens`
 counter leaves the conservative reservation charged ([cache accounting](https://developers.openai.com/api/docs/guides/prompt-caching));
-an unknown transport outcome does too, while a definite 404 settles to zero. Actual served identity
+an unknown transport outcome does too, while a definite 404 or 410 settles to zero. Actual served identity
 comes from the response, never from the deployment name. Per-turn cache reads/writes, output,
 duration, cost estimate and assignment identity feed the existing worker-attempt/Field Trials path.
 
@@ -140,6 +206,19 @@ also favors strict schemas and validation over trusting prompt-only JSON formatt
 worker route uses model-selected tool calls rather than an API JSON-schema response, so a parser
 retry alone cannot prove a multi-step task completed correctly.
 
+**2026-12-21 Claude 5.6.** Opus 5.6 and Sonnet 5.6 lead `capabilities.claude_candidates`, and
+`capabilities.claude_alias_lead` decides what `opus` and `sonnet` mean:
+
+- A request for `claude-opus-5-6` or `claude-sonnet-5-6` runs that model. An incident on it, or a CLI
+  answer that it is unavailable, moves the turn to the 5.5 model below it. The row keeps
+  `routed_model` (asked for) beside `served_model` (answered), so a fallback is never read as a 5.6 result.
+- An alias starts at its capability's lead line and moves only down from there. The lines name 5.5
+  until the trial has a verdict. To promote or roll back a release, change its one line.
+- An exact id starts at itself, so a 5.5 pin never moves up. The Architect and `synthesis.retro` are
+  exact pins and change with the lead line.
+- [List prices](https://platform.claude.com/docs/en/about-claude/pricing) equal 5.5: Opus $4 input and
+  $20 output, Sonnet $2 and $10 per million tokens.
+
 **2026-09-22 model change.** Opus 5.5 replaced Opus 5, GPT-6 Luna replaced GPT-5.6 Luna in
 economy rows, and Terra was phased out:
 
@@ -148,20 +227,21 @@ economy rows, and Terra was phased out:
   reserve or unreadable (`capabilities.provider_preference` in `.remudero/mounts.yaml`). Before
   this, the auction split frontier work by headroom alone, and 84 of 127 Opus-requested runs went
   to `gpt-5.6-sol`.
-- Codex economy work leads with `gpt-6-luna` when Spark is unavailable; `gpt-5.6-luna` trails as
-  a fallback. Terra is in no Codex row. The original balanced Luna policy was superseded above.
+- Codex economy rows put Spark first at low and high effort, with `gpt-6-luna` next. The
+  medium-effort row puts Luna first. The original balanced Luna policy was superseded above.
 - Every assignment an automatic auction decided under that preference records
   `routing.capabilityPreference`; a Sol fallback also records `routing.preferenceBypass`.
-- The cash (Azure) ladder is unchanged: GPT-6 models reach the Codex subscription before Azure.
+- GPT-6 models reach the Codex subscription before the pay-per-token cash (Azure) ladder.
 - `gpt-6-astra` is visible on the account (and is its default) but is not routed.
 
-The earlier decision follows. Codex balanced work preferred `gpt-5.6-luna`, then `gpt-5.6-terra`.
-Frontier work still preferred Sol. The cash provider keeps its own ordered deployments because that ordering is based on
-measured task shapes, context limits, and per-request receipts rather than subscription capacity.
+**W1-T4081 follow-up: retired models are historical evidence only.** The shipped mount ranks,
+capabilities, Codex rows and default fallbacks, and cash request tables exclude `gpt-5.6-luna`
+and `gpt-5.6-terra`. The Azure rank entries use `gpt-6-luna` and `gpt-6.1-terra`.
 
-The earlier Luna-first balanced policy was a subscription-capacity experiment. Its task mix and
-terminal receipts remain useful when comparing the new balanced ladder. Neither a subscription
-assignment nor an API list price is an invoice for this fleet.
+The earlier Luna-first balanced experiment preferred `gpt-5.6-luna`, then `gpt-5.6-terra`.
+Historical assignments, ledger entries, telemetry and experiment receipts keep their original
+model IDs so results can still be compared with the current ladder. Cash deployment ordering
+continues to use measured task shapes, context limits, and per-request receipts.
 
 ## What is measured
 
@@ -384,6 +464,21 @@ chat-completions and Responses reply, success or failure, carries `x-ratelimit-l
 Raising a deployment's quota is the operator's portal step; the next response reports the new limit
 and the ceiling follows it.
 
+## Muse Ember 1.1
+
+`muse-ember-1.1` is a cash deployment on the Responses route (`/openai/v1/responses`).
+
+- **Efforts.** It takes `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. `none` is refused
+  before any request is sent. The API reads an omitted effort as `max`, so the adapter always sends
+  one, and the default effort is `medium`, as for each Responses deployment.
+- **Price.** $0.07 input, $0.002 cached input and $0.35 output per million tokens, with no
+  long-context tier (readAt 2026-12-25). The context window is 1,048,576 tokens. The names of its
+  Azure meters are not known yet, so the invoice check reads `no export rows` for it.
+- **It leads no row.** No cash row in `.remudero/mounts.yaml` and no code fallback names it. It is
+  priced, shaped and ready, so the measurement cadence's bake-off tries it, and `shadow: auto` can
+  draw it once its judge replay passes the pool bar.
+- **Retirement.** Azure retires this version on 2027-03-18, so no row may lead with it.
+
 ## Model surfaces
 
 One model id can have two surfaces. The **text** surface is a Responses or chat reply with output
@@ -393,7 +488,9 @@ that gives a probability for each declared option and no output text, at its own
 both surfaces, for example `gpt-6-luna`.
 
 - **State is keyed by model id and surface.** `openWeightAbsenceKey` in
-  `src/lib/worker-provider.ts` is the one key of the 404 absence mark. A 404 on the decisions
+  `src/lib/worker-provider.ts` is the one key of the 404 absence mark. A 410 Gone, which a
+  retired deployment answers, counts the same as a 404: it costs nothing and sets the same mark, and
+  any other failure stays charged and leaves the deployment ready. A 404 on the decisions
   surface never takes the worker deployment of the same name out of selection, and a worker 404
   never stops decision requests. A caller that names no surface uses the text surface, so each
   worker path marks, reads and clears absence as before. The per-minute token limit stays keyed by
@@ -585,3 +682,8 @@ rule, and provider. Revert through the normal reviewed PR path if the routing ag
 material quality, terminal-success, capacity, or latency regression. Do not restart or recycle a
 daemon merely to change a mount policy; deployment remains governed by the established graceful
 lifecycle scripts.
+
+A new kind of rule is different: it takes effect at the daemon restart that brings its code. When the
+table holds a key the running code does not know, the daemon keeps the last table it understood and
+prints one `mounts.newer_than_code` row that names the key. The first table a process reads has
+nothing to fall back to: it loads without the unknown rule, and the row says `kept: false`.

@@ -229,7 +229,7 @@ export function resolveReservedIds(remote, cwd, opts = {}) {
     ids.add(m[1]);
     if (!opts.readHoldersFor?.has(m[1])) continue;
     // W1-T6025: `holders` keeps the rightful holder's old shape; `records` adds its fields and any takeover.
-    const record = adjudicateReservationHolder(readReservationHolderRecord(remote, cwd, ref));
+    const record = adjudicateReservationHolder(readReservationHolderRecord(remote, cwd, ref, git, FETCH_PAUSES_MS));
     holders.set(m[1], record.holder);
     records.set(m[1], record);
   }
@@ -240,9 +240,17 @@ export function readReservationHolder(remote, cwd, ref, runGit = git) {
   return readReservationHolderRecord(remote, cwd, ref, runGit).holder;
 }
 
+const FETCH_PAUSES_MS = [1000, 3000];
+
 // Read one bounded, head-first chain; an unweighable chain keeps the head.
-export function readReservationHolderRecord(remote, cwd, ref, runGit = git) {
-  const fetched = runGit(["fetch", remote, ref], { cwd });
+// W1-T18889: a ref the remote has just listed can miss from the next fetch, so the fetch is tried again after each pause.
+export function readReservationHolderRecord(remote, cwd, ref, runGit = git, pauseMs = []) {
+  let fetched = runGit(["fetch", remote, ref], { cwd });
+  for (const ms of pauseMs) {
+    if (!fetched.error && fetched.status === 0) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    fetched = runGit(["fetch", remote, ref], { cwd });
+  }
   if (fetched.error || fetched.status !== 0) return { holder: { status: "unreadable", reason: `could not fetch ${ref}` } };
   const body = runGit(["log", "--first-parent", "-n", "16", "--format=%B%x00", "FETCH_HEAD"], { cwd });
   if (body.error || body.status !== 0) return { holder: { status: "unreadable", reason: `could not read ${ref}` } };
@@ -557,25 +565,23 @@ export function scanDeclaredPlanIdOccurrences(cwd, opts = {}) {
  *  sides is a carried-along shard, different a re-issue. `readable: false` is the read FAILING,
  *  never "declares nothing" (W1-T2316). docs/forensics/task-id-existence-check.md#resolvebasedeclaredids. */
 export function resolveBaseDeclaredIds(baseRef, cwd) {
+  // W1-T17829: the matching lines come from one search. One `git show` for each matching file was 3,394 spawns on the
+  // private plan. `-z` ends the file name with a NUL, so no name is quoted and no line is mistaken for one.
   const result = git(
-    ["grep", "-lE", "^[[:space:]]*-[[:space:]]*id:[[:space:]]*W[0-9]+-T[0-9]+", baseRef, "--", "plan/tasks.yaml", "plan/tasks.d/"],
-    { cwd },
+    ["grep", "-z", "-a", "--no-color", "--no-line-number", "--no-column", "-E", "^[[:space:]]*-[[:space:]]*id:[[:space:]]*W[0-9]+-T[0-9]+",
+      baseRef, "--", "plan/tasks.yaml", "plan/tasks.d/"],
+    { cwd, maxBuffer: 64 * 1024 * 1024 },
   );
   // git grep exits 1 for "ref resolved, no matches" — a real answer. 128 (bad revision) is not.
   if (result.error || (result.status !== 0 && result.status !== 1)) return { readable: false, byId: new Map() };
   const byId = new Map();
-  for (const raw of result.stdout.split("\n")) {
-    const line = raw.trim();
-    if (!line) continue;
-    const file = line.startsWith(`${baseRef}:`) ? line.slice(baseRef.length + 1) : line;
-    const show = git(["show", `${baseRef}:${file}`], { cwd });
-    if (show.error || show.status !== 0) return { readable: false, byId: new Map() };
-    for (const l of show.stdout.split("\n")) {
-      const m = DECLARED_ID_LINE_RE.exec(l);
-      if (!m) continue;
-      if (!byId.has(m[1])) byId.set(m[1], new Set());
-      byId.get(m[1]).add(file);
-    }
+  for (const row of result.stdout.split("\n")) {
+    const nul = row.indexOf("\0");
+    if (nul < 0) continue;
+    const m = DECLARED_ID_LINE_RE.exec(row.slice(nul + 1));
+    if (!m) continue;
+    if (!byId.has(m[1])) byId.set(m[1], new Set());
+    byId.get(m[1]).add(row.slice(baseRef.length + 1, nul));
   }
   return { readable: true, byId };
 }

@@ -246,6 +246,9 @@ export function mergedRatchetReaders(blobs: MergedRatchetBlobs): Pick<TreeInputs
   return { readMerged: reader(blobs.merged), readMain: reader(blobs.main) };
 }
 
+/** The fixture-copy census's facts by text, as countFixtureCopiesInTexts asks for them. */
+export interface FixtureCopyFacts { get(text: string): unknown; set(text: string, facts: unknown): unknown }
+
 /** What the merge-tree read hands the judge: the two trees as readers, or why it could not. */
 export type MergedRatchetInputs =
   | {
@@ -267,6 +270,8 @@ export type MergedRatchetInputs =
       reachUnread?: string;
       /** W1-T13326: the blobs behind the two readers, as plain data a worker thread can be sent. */
       blobs?: MergedRatchetBlobs;
+      /** W1-T19059: what earlier judgements found in each test file's text. Absent: this judgement keeps its own. */
+      copyFacts?: FixtureCopyFacts;
     }
   | { upToDate: true; mainSha: string; headSha: string }
   | { error: string; mainSha?: string; headSha?: string };
@@ -418,7 +423,9 @@ function fixtureCopyRows(input: TreeInputs): GateResult {
   if (!landing.some(isFixtureCopyPath) && !landing.includes(FIXTURE_COPY_BASELINE)) return [];
   const texts = populationTexts(input, "test", isFixtureCopyPath);
   if ("reason" in texts) return texts;
-  const count = (m: Map<string, string>) => countFixtureCopiesInTexts([...m].map(([p, t]) => [p.slice("test/".length), t])) as Record<string, number>;
+  // W1-T18525: one map for both trees, which hold the same text for every file the merge leaves alone.
+  const known = (input.copyFacts ?? new Map()) as Map<unknown, never>;
+  const count = (m: Map<string, string>) => countFixtureCopiesInTexts([...m].map(([p, t]) => [p.slice("test/".length), t]), known) as Record<string, number>;
   const fields = (FIXTURE_COPY_SIGNATURES as string[]).map((s): [string, string] => [s, s]);
   return recordedFieldRows("fixture-copy", FIXTURE_COPY_BASELINE, input, fields, count(texts.merged), count(texts.main));
 }
@@ -595,6 +602,13 @@ export function mergedRatchetReadSet(changed: readonly string[], baselines: Read
   return [...paths].sort();
 }
 
+/** W1-T17828 — one batch that asks for each listed file by its blob id. Asked as `<rev>:<path>`, git walks the file's
+ *  directory tree again for every line, which took 15 s for the src and test population and 1 s by id. `%(rest)` carries
+ *  `<rev>:<path>` beside the id, so the request still names the file. */
+const BLOB_ID_BATCH = "--batch=%(objectname) %(objecttype) %(objectsize) %(rest)";
+const blobIdRequest = (rev: string, paths: readonly string[], ids: ReadonlyMap<string, string>): string =>
+  paths.map((p) => `${ids.get(p) ?? `${rev}:${p}`} ${rev}:${p}\n`).join("");
+
 /** `git cat-file --batch` framing, where `<input> missing` is a path absent from that tree. */
 export function parseBlobBatchAllowingMissing(raw: string, paths: readonly string[]): Map<string, string | null> {
   const buf = Buffer.from(raw, "utf8");
@@ -650,22 +664,24 @@ export function* mainChangedPathsSteps(run: PlanSafetyGit, fromSha: string, toSh
   return diff.status === 0 ? diff.stdout.split("\0").filter((p) => p !== "") : undefined;
 }
 
-/** `git ls-tree -r -l -z` rows in one scope: regular blobs only, as the census walks see them, with each one's size. */
-function parsePopulationListing(raw: string, inScope: (path: string) => boolean): { paths: string[]; bytes: number; sizes: Map<string, number> } | { error: string } {
+/** `git ls-tree -r -l -z` rows in one scope: regular blobs only, as the census walks see them, with each one's size and id. */
+function parsePopulationListing(raw: string, inScope: (path: string) => boolean): { paths: string[]; bytes: number; sizes: Map<string, number>; ids: Map<string, string> } | { error: string } {
   const paths: string[] = [];
   const sizes = new Map<string, number>();
+  const ids = new Map<string, string>();
   let bytes = 0;
   for (const record of raw.split("\0")) {
     if (record === "") continue;
-    const m = /^(\d+) (\w+) [0-9a-f]+ +(\d+|-)\t(.+)$/s.exec(record);
+    const m = /^(\d+) (\w+) ([0-9a-f]+) +(\d+|-)\t(.+)$/s.exec(record);
     if (!m) return { error: `git ls-tree -l printed a row it could not parse: ${record.slice(0, 120)}` };
-    const [, mode, type, size, path] = m as unknown as [string, string, string, string, string];
+    const [, mode, type, id, size, path] = m as unknown as [string, string, string, string, string, string];
     if (type !== "blob" || mode === "120000" || !inScope(path)) continue;
     paths.push(path);
     sizes.set(path, Number(size));
+    ids.set(path, id);
     bytes += Number(size);
   }
-  return { paths, bytes, sizes };
+  return { paths, bytes, sizes, ids };
 }
 
 /** W1-T12792 — `paths` in listing order, cut into parts whose listed sizes add up to at most the bound of one call.
@@ -740,11 +756,12 @@ export function* readMergedRatchetInputsSteps(
       if (res.status !== 0) throw new Error(failed("git cat-file --batch", res));
       return parseBlobBatchAllowingMissing(res.stdout, paths);
     };
+    // The ids are the merged tree's: a path outside the read set is unchanged by the merge, so main holds the same blob.
     // W1-T12792: one call per part into `into`; a failed part is the reason, and `into` then holds no path of the scope.
-    const readParts = function* (rev: string, parts: readonly string[][], into: Map<string, string | null>, read: Set<string>): Steps<string | undefined> {
+    const readParts = function* (rev: string, parts: readonly string[][], ids: ReadonlyMap<string, string>, into: Map<string, string | null>, read: Set<string>): Steps<string | undefined> {
       const got = new Map<string, string | null>();
       for (const [i, part] of parts.entries()) {
-        const res = yield* git(run, ["cat-file", "--batch"], part.map((p) => `${rev}:${p}`).join("\n") + "\n");
+        const res = yield* git(run, ["cat-file", BLOB_ID_BATCH], blobIdRequest(rev, part, ids));
         if (res.status !== 0) return `part ${i + 1} of ${parts.length}: ${failed("git cat-file --batch", res)}`;
         for (const [p, text] of parseBlobBatchAllowingMissing(res.stdout, part)) got.set(p, text);
       }
@@ -759,6 +776,7 @@ export function* readMergedRatchetInputsSteps(
     // unchanged file is the same blob on both trees, so it is read once, at main.
     let population: { populationFiles: string[] } | { populationUnread: string } | Record<string, never> = {};
     let mainOnly: string[][] = [];
+    let populationIds: ReadonlyMap<string, string> = new Map();
     const roots = populationRoots([...landing]);
     const scope = `the ${roots.join(" and ")} population`;
     if (roots.length > 0) {
@@ -769,6 +787,7 @@ export function* readMergedRatchetInputsSteps(
       else if (!Array.isArray(parts)) population = { populationUnread: `${scope} file ${parts!.oversized}` };
       else {
         population = { populationFiles: parsed.paths };
+        populationIds = parsed.ids;
         const readSet = new Set(paths);
         mainOnly = parts.map((part) => part.filter((p) => !readSet.has(p))).filter((part) => part.length > 0);
       }
@@ -776,7 +795,7 @@ export function* readMergedRatchetInputsSteps(
     const mergedBlobs = yield* readBatch(tree, paths);
     const mainBlobs = yield* readBatch(mainSha, paths);
     const sameOnBoth = new Set<string>();
-    const partFailed = yield* readParts(mainSha, mainOnly, mainBlobs, sameOnBoth);
+    const partFailed = yield* readParts(mainSha, mainOnly, populationIds, mainBlobs, sameOnBoth);
     if (partFailed !== undefined) population = { populationUnread: `${scope}, ${partFailed}` };
     const blobs: MergedRatchetBlobs = { merged: mergedBlobs, main: mainBlobs, sameOnBoth };
     const { readMerged, readMain } = mergedRatchetReaders(blobs);
@@ -790,7 +809,7 @@ export function* readMergedRatchetInputsSteps(
       else if (!Array.isArray(parts)) reach = { reachUnread: `the code tree file ${parts!.oversized}` };
       else {
         const extra = parts.map((part) => part.filter((p) => !mainBlobs.has(p))).filter((part) => part.length > 0);
-        const extraFailed = yield* readParts(mainSha, extra, mainBlobs, sameOnBoth);
+        const extraFailed = yield* readParts(mainSha, extra, parsed.ids, mainBlobs, sameOnBoth);
         reach = extraFailed === undefined ? { reachFiles: parsed.paths } : { reachUnread: `the code tree, ${extraFailed}` };
       }
     }
@@ -812,6 +831,9 @@ export interface WriteOnlyBaselineJudgement {
   refusedSteps?: Record<string, string[]>;
   reason?: string;
   elapsedMs?: number;
+  /** W1-T17751: cannot-run only because main moved during the gate, twice. It says nothing against the merge, so the caller
+   *  asks again on a later pass instead of updating the branch. */
+  mainOutran?: true;
 }
 
 /** What the gate reads, as plain data for a worker thread: the merged tree's src/, its baseline and main's. */
@@ -845,11 +867,11 @@ export async function judgeWriteOnlyBaseline(input: WriteOnlyBaselineInputs): Pr
   return { verdict: "refused", ...shas, refusedSteps };
 }
 
-type OriginTips = { mainSha: string; headSha: string } | { error: string };
+export type OriginTips = { mainSha: string; headSha: string } | { error: string };
 
 /** The base branch's tip and the PR's head as origin holds them now, each read by name: FETCH_HEAD is shared by every
  *  fetch in the clone. */
-function* originTipsSteps(run: PlanSafetyGit, baseRef: string, prNumber: number): Steps<OriginTips> {
+export function* originTipsSteps(run: PlanSafetyGit, baseRef: string, prNumber: number): Steps<OriginTips> {
   const refs = [`refs/heads/${baseRef}`, `refs/pull/${prNumber}/head`] as const;
   const listed = yield* git(run, ["ls-remote", "origin", ...refs]);
   if (listed.status !== 0) return { error: failed("git ls-remote", listed) };
@@ -888,8 +910,8 @@ function* readWriteOnlyBaselineInputsSteps(run: PlanSafetyGit, tips: { mainSha: 
   if ("error" in parsed) return parsed;
   const parts = populationParts(parsed.paths, parsed.sizes);
   if (!Array.isArray(parts)) return { error: parts.oversized };
-  const read = function* (rev: string, paths: readonly string[]): Steps<string[]> {
-    const res = yield* git(run, ["cat-file", "--batch"], paths.map((p) => `${rev}:${p}`).join("\n") + "\n");
+  const read = function* (rev: string, paths: readonly string[], ids: ReadonlyMap<string, string> = new Map()): Steps<string[]> {
+    const res = yield* git(run, ["cat-file", BLOB_ID_BATCH], blobIdRequest(rev, paths, ids));
     if (res.status !== 0) throw new Error(failed("git cat-file --batch", res));
     return [...parseBlobBatchAllowingMissing(res.stdout, paths)].map(([path, text]) => {
       if (text === null) throw new Error(`${rev} has no ${path}`);
@@ -897,7 +919,7 @@ function* readWriteOnlyBaselineInputsSteps(run: PlanSafetyGit, tips: { mainSha: 
     });
   };
   const sources: WriteOnlyBaselineInputs["sources"] = [];
-  for (const part of parts) for (const [i, text] of (yield* read(tree, part)).entries()) sources.push({ path: part[i]!, text });
+  for (const part of parts) for (const [i, text] of (yield* read(tree, part, parsed.ids)).entries()) sources.push({ path: part[i]!, text });
   const [gateScript, mergedBaseline] = yield* read(tree, [WRITE_ONLY_LEDGER_GATE_SCRIPT, WRITE_ONLY_LEDGER_BASELINE]);
   const [mainBaseline] = yield* read(mainSha, [WRITE_ONLY_LEDGER_BASELINE]);
   return { mainSha, headSha, sources, gateScript: gateScript!, mergedBaseline: mergedBaseline!, mainBaseline: mainBaseline! };
@@ -907,6 +929,8 @@ function* readWriteOnlyBaselineInputsSteps(run: PlanSafetyGit, tips: { mainSha: 
  * W1-T15505 — the gate on the merge of `headSha` with main's tip, read and judged by `judge` in the managed clone. The
  * answer holds for those two commits only: origin is asked for both before the read and again after a pass, and a head or
  * a main that moved is `cannot-run`. `last`, an earlier answer, is returned when both commits are still the same.
+ * W1-T17751: a main that moved during a passing gate is judged once more, at its new tip. On 2026-12-21 one merge during
+ * #23093's 37 s gate read as cannot-run, and the update that followed threw away a review that had just passed.
  */
 export function* writeOnlyBaselineOnMergeSteps(
   target: { owner: string; repo: string; prNumber: number },
@@ -922,20 +946,29 @@ export function* writeOnlyBaselineOnMergeSteps(
     const pr = (yield* step(() => rest(singlePrRestArgs(target.owner, target.repo, target.prNumber)))) as { base?: { ref?: unknown } } | undefined;
     const baseRef = pr?.base?.ref;
     if (typeof baseRef !== "string") return cannotRun("the pull read named no base ref");
-    const tips = yield* originTipsSteps(run, baseRef, target.prNumber);
+    let tips = yield* originTipsSteps(run, baseRef, target.prNumber);
     if ("error" in tips) return cannotRun(tips.error);
     mainSha = tips.mainSha;
     if (tips.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${tips.headSha}`);
-    if (last?.mainSha === mainSha && last.headSha === headSha) return last;
-    const input = yield* readWriteOnlyBaselineInputsSteps(run, tips, baseRef, target.prNumber);
-    if ("error" in input) return cannotRun(input.error);
-    const judged = yield* step(() => judge(input));
-    if (judged.verdict !== "pass") return judged;
-    const after = yield* originTipsSteps(run, baseRef, target.prNumber);
-    if ("error" in after) return cannotRun(after.error);
-    if (after.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${after.headSha} during the gate`);
-    if (after.mainSha !== mainSha) return cannotRun(`main moved from ${mainSha} to ${after.mainSha} during the gate`);
-    return judged;
+    for (let retried = false; ; retried = true) {
+      mainSha = tips.mainSha;
+      if (last?.mainSha === mainSha && last.headSha === headSha) return last;
+      const input = yield* readWriteOnlyBaselineInputsSteps(run, tips, baseRef, target.prNumber);
+      if ("error" in input) return cannotRun(input.error);
+      const judged = yield* step(() => judge(input));
+      if (judged.verdict !== "pass") return judged;
+      const after: OriginTips = yield* originTipsSteps(run, baseRef, target.prNumber);
+      if ("error" in after) return cannotRun(after.error);
+      if (after.headSha !== headSha) return cannotRun(`the head moved from ${headSha} to ${after.headSha} during the gate`);
+      if (after.mainSha === mainSha) return judged;
+      if (retried) {
+        // A later pass is only for a main that moved with no other refresh cause; another cause still updates the branch.
+        const newer = yield* readWriteOnlyBaselineInputsSteps(run, after, baseRef, target.prNumber);
+        if ("error" in newer) return cannotRun(newer.error);
+        return { ...cannotRun(`main moved from ${mainSha} to ${after.mainSha} during the gate, and once before that`), mainOutran: true };
+      }
+      tips = after;
+    }
   } catch (e) {
     // Reason: a failed read is no answer, and the caller updates the branch on it.
     return cannotRun(String((e as Error)?.message ?? e));

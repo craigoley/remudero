@@ -39,8 +39,10 @@ function corpusRows() {
     halted(at(3, 30), "run.start", "h-3"), halted(at(3, 40), "verdict", "h-3", { verdict: "blocked_containment" }),
     line(at(3), { task_id: "DEPLOY", run_id: "d-0", step: "deploy.ok" }),
     line(at(1), { task_id: BLOCKED_PLAN_TASK, run_id: "p-1", step: "run.start" }),
-    line(at(1, 10), { task_id: BLOCKED_PLAN_TASK, run_id: "p-1", step: "verdict", verdict: "no_pr" }),
-    line(at(1, 15), { task_id: BLOCKED_PLAN_TASK, run_id: "p-1", step: "dispatch.blocked_independent", verdict: "no_pr" }),
+    // W1-T18880: a `no_pr` hold is offered again by the clock alone (the fixture's dates are long past), so the plan task is held
+    // for data a build cannot fetch, which only a merge or a changed record releases.
+    line(at(1, 10), { task_id: BLOCKED_PLAN_TASK, run_id: "p-1", step: "verdict", verdict: "blocked_external_data" }),
+    line(at(1, 15), { task_id: BLOCKED_PLAN_TASK, run_id: "p-1", step: "dispatch.blocked_independent", verdict: "blocked_external_data" }),
   ];
   // The orphan's start is only stale against the window's newest row, an unrelated one: "now" must come from it.
   const newer = [

@@ -32,7 +32,7 @@ function state(t: TestContext): string {
 
 test("W1-T10921: the backstop is learned from the gate s own measured runs", () => {
   const rows = [gate("pass", -500, { duration_ms: 4_000_000 }),
-    ...Array.from({ length: 98 }, (_, i) => gate("fail", -400 + i, { duration_ms: 400_000 + i * 10_000 })),
+    ...Array.from({ length: 98 }, (_, i) => gate("pass", -400 + i, { duration_ms: 400_000 + i * 10_000 })),
     gate("unmeasured", -1, { duration_ms: 9_000_000 }),
     gate("pass", -8 * day, { duration_ms: 20_000_000 }),
     { step: "other", result: "pass", ts: new Date(now).toISOString(), duration_ms: 99_000_000 }];
@@ -184,7 +184,9 @@ test("gate health reads passes and alert identity across a real ledger rotation"
 test("the real deadline runner accepts the learned backstop", async t => {
   const cwd = state(t);
   const backstopMs = preopenGateHealth([gate("pass", -1, { duration_ms: 5000 })], now).backstopMs;
-  const result = await defaultRunGate(cwd, process.execPath, undefined, { backstopMs }, {
+  // The runner is a child on the real clock, so its deadline comes from the real clock even under a clock-sweep shift.
+  const clock = fixedClock(Math.round(performance.timeOrigin + performance.now()));
+  const result = await defaultRunGate(cwd, process.execPath, undefined, { backstopMs, clock }, {
     contain: () => ({ mode: "sandboxed", file: process.execPath, argv: ["-e", "process.exit(0)", "--"] }),
   });
   assert.equal(result.exitCode, 0, "the deadline runner really spawned the contained child");

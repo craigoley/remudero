@@ -5,9 +5,10 @@ import {
 } from "./operator-message.js";
 import {
   hasUsableTypecheckBuildInfo, installedTypescriptVersion, lowMemoryTypecheckArgs, measuredTypecheckInvocation,
-  measuredTypecheckResult, recordTypecheckPeak, typecheckEnv, type TypecheckObservation,
+  measuredTypecheckResult, recordTypecheckPeak, typecheckEnv, watchTypecheckReuse, type TypecheckObservation,
 } from "./typecheck-buildinfo.js";
-import { dirIsWritable, prepareTypecheckRun, typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
+import { combinedObservation, newDiagnostics } from "./typecheck-parts.js";
+import { dirIsWritable, prepareTypecheckPasses, typecheckAdmissionPeak, typecheckPeakWriter, type PreparedTypecheckPasses } from "./typecheck-run.js";
 import { admitStaticWork, readMemoryHeadroom, type StaticAdmission, type TestSlotOptions } from "./test-slot.js";
 import { observeSynchronousPreflightPhase, type PreflightPhaseReporter } from "./preflight-phase-progress.js";
 
@@ -584,38 +585,51 @@ export function typecheckStep(
   spawn: PreflightSpawn = defaultPreflightSpawn,
   testSlot: TestSlotOptions = {},
   canWrite: (dir: string) => boolean = dirIsWritable,
+  partBytes?: number,
 ): PreflightStepResult {
-  let slot: StaticAdmission | undefined;
+  let slot: StaticAdmission | undefined, prepared: PreparedTypecheckPasses | undefined;
   try {
     const tsc = join(repoRoot, "node_modules", ".bin", "tsc");
-    const prepared = prepareTypecheckRun(repoRoot, canWrite);
-    const warm = hasUsableTypecheckBuildInfo(prepared.buildInfo, installedTypescriptVersion(repoRoot));
+    prepared = prepareTypecheckPasses(repoRoot, canWrite, partBytes);
+    const { passes, warm } = prepared;
     const peak = typecheckAdmissionPeak(repoRoot, warm);
     // W1-T9951: a tsc is a memory cost, admitted by headroom alone — never behind a suite ticket or slot. W1-T14145: a
     // warm one names the warm peak learned from the ledger.
     slot = admitStaticWork("typecheck:preflight", { memoryBytes: peak, ...testSlot });
     if (!slot.executionAllowed) return { name: "typecheck", ok: false, detail: `typecheck: NOT_RUN (${slot.note})` };
     const tight = lowMemoryTypecheckArgs((testSlot.memoryHeadroom ?? readMemoryHeadroom)(), peak);
-    let res: ReturnType<PreflightSpawn> | undefined;
+    const runs: Array<ReturnType<PreflightSpawn>> = [], seen = new Set<string>();
+    let output = "", spawnFailed: string | undefined;
     try {
-      res = spawn(tsc, [...prepared.args, ...tight], { cwd: repoRoot, env: typecheckEnv(process.env), measureTypecheck: true });
+      for (const pass of passes) {
+        const reuse = watchTypecheckReuse(pass.buildInfo);
+        const run = spawn(tsc, [...pass.args, ...tight], { cwd: repoRoot, env: typecheckEnv(process.env), measureTypecheck: true });
+        runs.push({ ...run, observation: { ...run.observation, reuse: reuse() } });
+        output += (passes.length > 1 ? newDiagnostics(seen, run.stdout) : run.stdout) + run.stderr;
+        spawnFailed = spawnFailureDetail("typecheck", run);
+        if (spawnFailed) break;
+      }
     } finally {
-      recordTypecheckPeak(typecheckPeakWriter(repoRoot), "preflight", warm, res?.observation, res ? `${res.stdout}\n${res.stderr}` : "", slot.waitedMs);
+      const observations = passes.map((_, i) => runs[i]?.observation);
+      recordTypecheckPeak(typecheckPeakWriter(repoRoot), "preflight", warm, passes.length > 1 ? combinedObservation(observations) : observations[0],
+        passes.length > 1 ? "" : output, slot.waitedMs, passes.length);
     }
-    const spawnFailed = spawnFailureDetail("typecheck", res);
     if (spawnFailed) return { name: "typecheck", ok: false, detail: spawnFailed };
+    // One red part is a red check.
+    const res = runs.find((run) => run.status !== 0) ?? runs[0]!;
     const ok = res.status === 0;
     return {
       name: "typecheck",
       ok,
       detail: ok
         ? "typecheck: PASS — tsc -p tsconfig.json --noEmit"
-        : `typecheck: FAIL — tsc -p tsconfig.json --noEmit\n${(res.stdout + res.stderr).trim()}`,
+        : `typecheck: FAIL — tsc -p tsconfig.json --noEmit\n${output.trim()}`,
     };
   } catch (e) {
     return { name: "typecheck", ok: false, detail: `typecheck: FAIL — ${String((e as Error)?.message ?? e)}` };
   } finally {
     slot?.release();
+    prepared?.release();
   }
 }
 
@@ -707,6 +721,8 @@ export interface PreflightDeps {
   range?: PreflightRange;
   spawn?: PreflightSpawn;
   onPhase?: PreflightPhaseReporter;
+  /** Receives the typecheck's test-slot log lines in place of stderr. */
+  slotLog?: (line: string) => void;
 }
 
 /**
@@ -720,7 +736,7 @@ export function runPreflight(repoRoot: string, deps: PreflightDeps = {}): Prefli
   const spawn = deps.spawn ?? defaultPreflightSpawn;
   const steps: PreflightStepResult[] = [
     observeSynchronousPreflightPhase("commitlint", () => commitlintStep(repoRoot, range, spawn), deps.onPhase),
-    observeSynchronousPreflightPhase("typecheck", () => typecheckStep(repoRoot, spawn), deps.onPhase),
+    observeSynchronousPreflightPhase("typecheck", () => typecheckStep(repoRoot, spawn, deps.slotLog ? { log: deps.slotLog } : {}), deps.onPhase),
     observeSynchronousPreflightPhase("emitter-checks", () => emitterChecksStep(repoRoot, range, spawn), deps.onPhase),
   ];
   return { steps, ok: steps.every((s) => s.ok) };

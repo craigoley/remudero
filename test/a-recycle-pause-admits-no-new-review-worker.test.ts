@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
-import { runDaemon, type LightPassScope } from "#src/lib/daemon.js";
+import { lightPassArmAdmitted, runDaemon, type LightPassScope } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -22,7 +22,7 @@ function fixturePlan(t: TestContext) {
 
 async function dispatchPhase(t: TestContext, detail: string, clear = false) {
   const rows: Row[] = [];
-  const calls: Array<{ pause: string | undefined; reviewOnly: boolean; tick: number }> = [];
+  const calls: Array<{ pause: string | undefined; reviewOnly: boolean; tick: number; admitsReview: boolean; arms: boolean }> = [];
   let sleeps = 0;
   let pause: string | undefined;
   let release!: () => void;
@@ -38,7 +38,8 @@ async function dispatchPhase(t: TestContext, detail: string, clear = false) {
     checkPause: () => pause,
     checkStop: () => undefined,
     sweepLight: async (scope?: LightPassScope) => {
-      calls.push({ pause, reviewOnly: scope?.reviewOnly === true, tick: sleeps });
+      calls.push({ pause, reviewOnly: scope?.reviewOnly === true, tick: sleeps, arms: lightPassArmAdmitted(scope),
+        admitsReview: (["review", "plan-review", "fix-dispatch"] as const).some((kind) => scope?.admit?.(kind) !== false) });
     },
     sleep: async () => {
       sleeps++;
@@ -103,13 +104,16 @@ async function pauseClock(t: TestContext, initialPause: string, clear = false, e
 }
 
 describe("test/a-recycle-pause-admits-no-new-review-worker.test.ts", () => {
-  test("W1-T8136: a recycle pause runs no review-only light pass", async (t) => {
+  test("W1-T18718 criterion 2: beside a running build, a recycle pause's light pass merges what passed and starts no worker", async (t) => {
     for (const detail of [RECYCLE, `${RECYCLE}; actor: operator@fleet`]) {
       const { calls, rows } = await dispatchPhase(t, detail);
-      assert.deepEqual(calls.filter((c) => c.pause !== undefined), [], "no new pass during recycle");
-      assert.ok(rows.some((r) => r.step === "daemon.sweep_light.held"
-        && r.extra.phase === "dispatch" && r.extra.reason === "recycle_pause" && r.extra.detail === detail),
-      "the dispatch ticker names the recycle hold while the lane is in flight");
+      const paused = calls.filter((c) => c.pause !== undefined);
+      assert.ok(paused.length > 0, "a pass runs while the recycle waits for the build");
+      assert.ok(paused.every((c) => c.reviewOnly && c.arms), "and it may merge a passed pull request");
+      assert.ok(paused.every((c) => !c.admitsReview), "it starts no review and no fix");
+      assert.ok(rows.some((r) => r.step === "daemon.sweep_light.review_only"
+        && r.extra.phase === "dispatch" && r.extra.merge_only === true && r.extra.detail === detail),
+      "the dispatch ticker names the pass as a merge-only one");
     }
   });
 
@@ -129,6 +133,7 @@ describe("test/a-recycle-pause-admits-no-new-review-worker.test.ts", () => {
       const paused = dispatch.calls.filter((c) => c.pause === detail);
       assert.ok(paused.length > 0, "operator pause admits reviews beside an in-flight lane");
       assert.ok(paused.every((c) => c.reviewOnly), "the fix rung stays closed");
+      assert.ok(paused.every((c) => !c.arms), "an operator's pause merges nothing");
       const clock = await pauseClock(t, detail);
       assert.ok(clock.calls.length > 0, "operator pause clock still admits reviews");
       assert.ok(clock.calls.every((c) => c.reviewOnly), "pause clock runs only review passes");
@@ -137,10 +142,8 @@ describe("test/a-recycle-pause-admits-no-new-review-worker.test.ts", () => {
 
   test("W1-T8136: reviews resume once the recycle pause clears", async (t) => {
     const dispatch = await dispatchPhase(t, RECYCLE, true);
-    assert.deepEqual(dispatch.calls.filter((c) => c.pause === RECYCLE), []);
-    const heldAt = dispatch.rows.findIndex((r) => r.step === "daemon.sweep_light.held"
-      && r.extra.reason === "recycle_pause");
-    assert.ok(heldAt >= 0, "the recycle pause was observed before clearing");
+    assert.ok(dispatch.calls.some((c) => c.pause === RECYCLE), "the recycle pause was observed before clearing");
+    assert.ok(dispatch.calls.every((c) => c.pause !== RECYCLE || !c.admitsReview), "no review is admitted during the recycle");
     assert.ok(dispatch.calls.some((c) => c.tick >= 6 && c.pause === undefined),
       "the dispatch ticker resumes light passes after the recycle hold clears");
     const clock = await pauseClock(t, RECYCLE, true);

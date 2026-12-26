@@ -134,8 +134,10 @@ test("W1-T9870: a sharded sweep records a failing nested suite as drift and skip
     write: () => {},
   });
   assert.equal(code, 0);
-  assert.equal(written.length, 1);
-  const drift = written[0].drift as { suite: string }[];
+  // One write after each suite, so a shard cut off keeps its timings, then the finished file.
+  assert.deepEqual(written.map((w) => w.complete), [false, false, true]);
+  const finished = written[2];
+  const drift = finished.drift as { suite: string }[];
   assert.deepEqual(drift.map((d) => d.suite), ["learning/drifter"]);
-  assert.deepEqual((written[0].results as { suite: string }[]).map((r) => r.suite).sort(), ["learning/drifter", "sre/moved-artifact"]);
+  assert.deepEqual((finished.results as { suite: string }[]).map((r) => r.suite).sort(), ["learning/drifter", "sre/moved-artifact"]);
 });

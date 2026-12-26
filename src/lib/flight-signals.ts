@@ -29,6 +29,7 @@
  */
 
 import { createHash } from "node:crypto";
+import type { LedgerLine } from "./ledger.js";
 
 /** One tool call as observed in a turn's stream-json (an assistant `tool_use` block). */
 export interface TurnToolCall {
@@ -98,6 +99,43 @@ export type PredicateName =
   | "error_signature_loop"
   | "scope_drift"
   | "stall_timeout";
+
+// worker.ts imports this module; the writer constant is pinned to this literal by a test.
+export const FLIGHT_SIGNAL_TRIPPED_READ_STEP = "worker.flight_signal.tripped";
+
+export type FlightSignalRunOutcome = "merged" | "not-merged";
+export type FlightSignalTripCounts = Record<FlightSignalRunOutcome | "unknown", number>;
+
+/** Measurement only: count distinct runs per predicate using supplied outcomes, never inferred verdicts. */
+export function summarizeFlightSignalTrips(
+  rows: readonly Readonly<LedgerLine>[],
+  outcomes: ReadonlyMap<string, FlightSignalRunOutcome>,
+): Record<PredicateName, FlightSignalTripCounts> {
+  const empty = (): FlightSignalTripCounts => ({ merged: 0, "not-merged": 0, unknown: 0 });
+  const counts: Record<PredicateName, FlightSignalTripCounts> = {
+    burn_rate: empty(),
+    diff_growth: empty(),
+    repeated_tool_call: empty(),
+    error_signature_loop: empty(),
+    scope_drift: empty(),
+    stall_timeout: empty(),
+  };
+  const seen = new Map<PredicateName, Set<string>>();
+  for (const row of rows) {
+    if (row.step !== FLIGHT_SIGNAL_TRIPPED_READ_STEP) continue;
+    if (typeof row.predicate !== "string" || !Object.hasOwn(counts, row.predicate)) continue;
+    const predicate = row.predicate as PredicateName;
+    let runs = seen.get(predicate);
+    if (!runs) {
+      runs = new Set<string>();
+      seen.set(predicate, runs);
+    }
+    if (runs.has(row.run_id)) continue;
+    runs.add(row.run_id);
+    counts[predicate][outcomes.get(row.run_id) ?? "unknown"] += 1;
+  }
+  return counts;
+}
 
 export interface PredicateVerdict {
   predicate: PredicateName;

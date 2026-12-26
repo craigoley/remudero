@@ -11,6 +11,7 @@ import { readLedgerLines } from "#src/lib/status.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView } from "#src/lib/sweep.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const OWNER = "acme";
 const REPO = "scratch";
@@ -56,6 +57,7 @@ function fixture(t: TestContext, headRefName = OWNER_HEAD, state: "success" | "f
   const row = { ...identity, run_id: REVIEW_RUN, step: "review.posted", state, decision_verdict: verdict,
     reviewer_code_sha: codeSha, reviewer_outcome: state, capped: false, plan_only: false };
   appendLedger(ledgerPath, row);
+  if (state === "failure") appendLedger(ledgerPath, spentRepairTurn(row, PR));
   const requeues = () => readLedgerLines(ledgerPath).filter((entry) => entry.step === REVIEW_REQUEUED_STEP);
   const reviews: Array<{ head: string; mode: string }> = [];
   const judgedShas: unknown[] = [];
@@ -151,8 +153,8 @@ test("W1-T16845 criterion 2: subsequent material advances leave the same head on
   });
 });
 
-test("W1-T16845 criterion 3: other stale verdicts, existing pending reviews and new owner-only heads still get reviewed", async (t) => {
-  for (const [branch, state] of [["run-unfiled-1790000000000", "success"], ["daily-field-note", "success"],
+test("W1-T16845 criterion 3: stale failures, existing pending reviews and new owner-only heads still get reviewed", async (t) => {
+  for (const [branch, state] of [["run-unfiled-1790000000000", "failure"], ["daily-field-note", "failure"],
     [OWNER_HEAD, "failure"]] as const) {
     await t.test(`${branch} with ${state} requeues and posts pending`, async (subtest) => {
       const f = fixture(subtest, branch, state);

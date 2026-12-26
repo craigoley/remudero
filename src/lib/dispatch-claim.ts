@@ -787,6 +787,88 @@ export async function releaseDispatchClaimAsync(
   return { ...decision, dropped: await reserver.drop(taskId, expect !== undefined ? { expect } : {}) };
 }
 
+/** W1-T18747: how long a run waits before each further try to free its claim. A checkout that another lane's git is
+ *  changing recovers within seconds, and a claim that outlives every try is left to {@link leftBehindClaims}. */
+export const HELD_CLAIM_RELEASE_WAITS_MS: readonly number[] = [1_000, 5_000, 15_000];
+
+/** W1-T18747: task id to the claim sha a finished run of THIS process could not free. Memory is enough: once the
+ *  process is gone too, {@link claimantGoneReason} reads the claim's own pid. */
+const leftBehindClaims = new Map<string, string>();
+
+type HeldClaimStanding =
+  | { readonly state: "mine"; readonly sha: string }
+  | { readonly state: "absent" | "another-claim" | "unreadable" | "unlisted" };
+
+/** What stands at the ref after a drop that did not report success. A renewal whose push landed but was reported as
+ *  failed leaves a newer sha of the same mint, which is still this run's claim. */
+async function heldClaimStanding(taskId: string, reserver: DispatchClaimReserverAsync, held: string): Promise<HeldClaimStanding> {
+  if (!reserver.listHeld) return { state: "unlisted" };
+  const listing = await reserver.listHeld();
+  if (!listing.ok) return { state: "unreadable" };
+  const sha = listing.claims.find((claim) => claim.taskId === taskId)?.holder;
+  if (sha === undefined) return { state: "absent" };
+  if (sha === held) return { state: "mine", sha };
+  const own = parseClaimAnchorMessage(await reserver.anchorMessage?.(taskId, held));
+  const now = parseClaimAnchorMessage(await reserver.anchorMessage?.(taskId, sha));
+  if (own === undefined || now === undefined) return { state: "unreadable" };
+  const sameMint = own.pid === now.pid && own.host === now.host && own.mintedAtMs === now.mintedAtMs;
+  return sameMint ? { state: "mine", sha } : { state: "another-claim" };
+}
+
+/**
+ * W1-T18747: a run frees the claim it holds, whatever way it ends. A drop that did not take is tried again while the
+ * claim still stands, always pinned to this run's own sha, and one row records the end. A claim that outlives every try
+ * is remembered, and {@link reclaimSilentDispatchClaim} frees it on the next sweep. Never throws: the run's own verdict
+ * or error is what its caller reports.
+ */
+export async function releaseHeldDispatchClaim(
+  taskId: string,
+  reserver: DispatchClaimReserverAsync,
+  anchor: string,
+  log: (step: string, fields: Record<string, unknown>) => void,
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<void> {
+  let held = anchor;
+  leftBehindClaims.set(taskId, held);
+  try {
+    for (let tries = 1; ; tries++) {
+      const { arm, release, dropped, reason } = await releaseDispatchClaimAsync(taskId, reserver, { anchor: held });
+      const standing: HeldClaimStanding = dropped ? { state: "absent" } : await heldClaimStanding(taskId, reserver, held);
+      if (standing.state === "mine") leftBehindClaims.set(taskId, (held = standing.sha));
+      const over = standing.state === "absent" || standing.state === "another-claim";
+      const waitMs = over || standing.state === "unlisted" ? undefined : HELD_CLAIM_RELEASE_WAITS_MS[tries - 1];
+      if (waitMs === undefined) {
+        if (over) leftBehindClaims.delete(taskId);
+        log("dispatch.claim_released", { ref: dispatchClaimRef(taskId), arm, release, dropped, reason, tries, ...(dropped ? {} : { claim_after: standing.state }) });
+        return;
+      }
+      await sleep(waitMs);
+    }
+  } catch (error) {
+    // The claim stays in leftBehindClaims, so the next sweep frees it.
+    log("dispatch.claim_release_error", { error: String((error as Error)?.message ?? error) });
+  }
+}
+
+/**
+ * W1-T18747: why the claim at `sha` provably has no claimant left, or `undefined` on any doubt. Either a finished run
+ * of this process could not free it, or a fleet lane of this instance minted it on this host and neither that process
+ * nor the last one to renew it exists. A reused pid reads as present, which keeps the claim.
+ */
+function claimantGoneReason(i: {
+  taskId: string; sha: string; anchor: ClaimAnchorIdentity; message: string | undefined; mine: boolean;
+  host: Pick<NonNullable<BootSweepInputs["hostProbe"]>, "hostname" | "pidPresent"> | undefined;
+}): string | undefined {
+  const said = `${dispatchClaimRef(i.taskId)} is held by ${i.anchor.pid}@${i.anchor.host}, minted ${i.anchor.mintedAtIso}`;
+  if (leftBehindClaims.get(i.taskId) === i.sha) return `${said}; this process's own run took it, has ended and could not free it — releasing`;
+  if (!i.mine || i.host === undefined) return undefined;
+  const localHost = i.host.hostname();
+  const renewer = /^(\d+)@(\S+)$/.exec(parseClaimRenewal(i.message)?.by ?? `${i.anchor.pid}@${i.anchor.host}`);
+  if (!renewer || !sameHost(i.anchor.host, localHost) || !sameHost(renewer[2]!, localHost)) return undefined;
+  if (i.host.pidPresent(i.anchor.pid) || i.host.pidPresent(Number(renewer[1]))) return undefined;
+  return `${said} by a fleet lane of this instance, and pid ${i.anchor.pid} no longer exists on this host — releasing`;
+}
+
 const MINT_ROW_ARCHIVE_READS = 3;
 
 function claimLedgerFiles(stateDir: string, anchor: ClaimAnchorIdentity, fs: LedgerGrepFsDeps): Array<{ path: string; gzip: boolean; name: string }> {
@@ -1258,14 +1340,15 @@ export function claimLastSignOfLife(anchor: ClaimAnchorIdentity, message: string
   return newest;
 }
 
-export type RunBranchActivity = { ok: true; newest?: RunBranchCommit } | { ok: false; stderr: string };
+export type RunBranchActivity = { ok: true; newest?: RunBranchCommit; branches: readonly RunBranchCommit[] } | { ok: false; stderr: string };
 
-/** The newest commit time on any origin `run-<taskId>-<epochMs>` branch. Any failed read is `ok: false`. */
+/** The newest commit time on each origin `run-<taskId>-<epochMs>` branch, and the newest of them. Any failed read is `ok: false`. */
 export async function readRunBranchActivity(taskId: string, run: ClaimGitDepsAsync["run"]): Promise<RunBranchActivity> {
   const failed = (res: GitAnswer): RunBranchActivity => ({ ok: false, stderr: res.stderr.replace(/\s+/g, " ").trim().slice(0, 300) || `git exited ${res.status}` });
   const listed = await run(["ls-remote", "origin", `refs/heads/run-${taskId}-*`]);
   if (listed.status !== 0) return failed(listed);
   let newest: RunBranchCommit | undefined;
+  const branches: RunBranchCommit[] = [];
   for (const line of listed.stdout.split("\n")) {
     const m = /^([0-9a-f]{7,64})\s+(refs\/heads\/run-(\S+)-\d+)$/.exec(line.trim());
     if (!m || m[3] !== taskId) continue;
@@ -1274,9 +1357,11 @@ export async function readRunBranchActivity(taskId: string, run: ClaimGitDepsAsy
     const shown = await run(["log", "-1", "--format=%ct", m[1]!]);
     const atMs = Number(shown.stdout.trim()) * 1000;
     if (shown.status !== 0 || !Number.isFinite(atMs) || atMs <= 0) return failed(shown);
-    if (newest === undefined || atMs > newest.atMs) newest = { atMs, atIso: fixedClock(atMs).iso(), ref: m[2]! };
+    const tip = { atMs, atIso: fixedClock(atMs).iso(), ref: m[2]! };
+    branches.push(tip);
+    if (newest === undefined || atMs > newest.atMs) newest = tip;
   }
-  return newest === undefined ? { ok: true } : { ok: true, newest };
+  return newest === undefined ? { ok: true, branches } : { ok: true, newest, branches };
 }
 
 export type ClaimSilenceVerdict = "alive" | "unrenewed" | "reclaim" | "no-verdict";
@@ -1333,6 +1418,8 @@ export interface ClaimSilenceJudgeInputs {
   mintedByThisInstance?: (anchor: ClaimAnchorIdentity) => boolean;
   /** This instance's host, which a fleet lane's mint row names; absent ⇒ `os.hostname()`. */
   localHost?: string;
+  /** W1-T18747: reads whether a claim's own process still exists here. Absent ⇒ no claim is judged by its pid. */
+  hostProbe?: Pick<NonNullable<BootSweepInputs["hostProbe"]>, "hostname" | "pidPresent">;
   /** W1-T14874: the tick sweep drops a silent claim but never takes the task, so it retries no create. Absent ⇒ a lane. */
   surface?: "tick-sweep";
 }
@@ -1357,12 +1444,19 @@ export async function reclaimSilentDispatchClaim(
   const readRows = deps.readRows ?? ((since: string) => readLedgerUnionRecords(deps.stateDir, { since, step: CLAIM_SILENCE_LEDGER_STEPS }));
   const rows = await readRows(fixedClock(nowMs - DISPATCH_VALUE_WINDOW_MS).iso());
   const window = claimSilenceWindow(rows);
-  const judged = window.samples > 0 ? await reserver.holder(taskId) : undefined;
+  const readable = window.samples > 0 || deps.hostProbe !== undefined || leftBehindClaims.has(taskId);
+  const judged = readable ? await reserver.holder(taskId) : undefined;
   const message = judged ? await reserver.anchorMessage?.(taskId) : undefined;
   const anchor = parseClaimAnchorMessage(message);
   const fleetMinted = (a: ClaimAnchorIdentity) => mintedByThisInstancesFleet(findClaimMintRow(deps.stateDir, taskId, a), deps.localHost ?? hostname());
   const mine = anchor !== undefined && (deps.mintedByThisInstance ?? fleetMinted)(anchor);
-  const branches = anchor !== undefined && !mine ? await readRunBranchActivity(taskId, deps.run) : undefined;
+  const gone = judged !== undefined && anchor !== undefined
+    ? claimantGoneReason({ taskId, sha: judged, anchor, message, mine, host: deps.hostProbe }) : undefined;
+  if (gone !== undefined) {
+    const fields = { ref: dispatchClaimRef(taskId), sha: judged, holder: `${anchor!.pid}@${anchor!.host}`, minted: anchor!.mintedAtIso, cause: "claimant-gone", reason: gone };
+    return dropJudgedClaim(taskId, reserver, deps, judged!, { verdict: "reclaim", reason: gone }, fields);
+  }
+  const branches = anchor !== undefined && !mine && window.samples > 0 ? await readRunBranchActivity(taskId, deps.run) : undefined;
   const lastSignOfLife = anchor !== undefined && branches?.ok ? claimLastSignOfLife(anchor, message, branches.newest) : undefined;
   const decision = decideClaimSilence({ taskId, anchor, lastSignOfLife, mintedByThisInstance: mine, window, nowMs });
   if (decision.verdict === "no-verdict" || decision.verdict === "alive") return decision;
@@ -1376,10 +1470,23 @@ export async function reclaimSilentDispatchClaim(
     if (!rows.some((r) => r.step === "dispatch.claim_unrenewed" && r.sha === judged)) deps.log("dispatch.claim_unrenewed", fields);
     return decision;
   }
-  const dropped = await reserver.drop(taskId, { expect: judged! });
+  return dropJudgedClaim(taskId, reserver, deps, judged!, decision, fields);
+}
+
+/** Drops the claim pinned to the sha judged; a lane then takes the task itself, the tick sweep never does. */
+async function dropJudgedClaim(
+  taskId: string,
+  reserver: DispatchClaimReserverAsync,
+  deps: ClaimSilenceJudgeInputs,
+  judged: string,
+  decision: ClaimSilenceDecision,
+  fields: Record<string, unknown>,
+): Promise<ClaimSilenceJudgement> {
+  const dropped = await reserver.drop(taskId, { expect: judged });
+  if (dropped && leftBehindClaims.get(taskId) === judged) leftBehindClaims.delete(taskId);
   deps.log("dispatch.claim_reclaimed", { ...fields, ...(deps.surface ? { surface: deps.surface } : {}), dropped });
   if (!dropped || deps.surface === "tick-sweep") return { ...decision, dropped };
-  deps.say?.(`RECLAIMED a silent claim — ${decision.reason}`);
+  deps.say?.(`RECLAIMED a ${decision.silenceMs === undefined ? "leftover" : "silent"} claim — ${decision.reason}`);
   const fresh = await reserver.mintAnchor();
   const retried = await reserver.attempt(taskId, fresh);
   if (retried !== "created") return { ...decision, dropped };
@@ -1410,6 +1517,113 @@ export async function sweepSilentDispatchClaims(
     judged.push({ taskId: claim.taskId, ...(await reclaimSilentDispatchClaim(claim.taskId, reserver, { ...deps, readRows: once, surface: "tick-sweep" })) });
   }
   return judged;
+}
+
+// ── A FRESH HAND-BUILD BRANCH HOLDS THE DISPATCH (W1-T17752) ────────────────────────────────
+
+/** The steps that name a run of this instance: any one of them with the branch's run id makes the branch its own. */
+const OWN_RUN_LEDGER_STEPS: readonly string[] = ["run.start", "dispatch.claim", "verdict"];
+
+export interface HandBuildHoldInputs {
+  run: ClaimGitDepsAsync["run"];
+  stateDir: string;
+  clock?: Clock;
+}
+
+/** `hold` carries the `dispatch.claim` row's fields; `clear` says why nothing holds, with no `reason` when no branch exists. */
+export type HandBuildHold =
+  | { readonly kind: "hold"; readonly reason: string; readonly fields: Record<string, unknown> }
+  | { readonly kind: "clear"; readonly reason?: string };
+
+interface HandBuildCandidate { readonly runId: string; readonly ref: string; readonly epochMs: number; readonly lastMs: number }
+
+/** The newer of the branch's newest commit and the epoch in its name. A time later than `nowMs` is no sign of life. */
+function handBuildCandidate(tip: RunBranchCommit, nowMs: number): HandBuildCandidate | undefined {
+  const m = /^refs\/heads\/run-(\S+-(\d{13}))$/.exec(tip.ref);
+  if (!m) return undefined;
+  const epochMs = Number(m[2]);
+  const lastMs = Math.max(...[tip.atMs, epochMs].filter((at) => at <= nowMs));
+  return Number.isFinite(lastMs) ? { runId: m[1]!, ref: tip.ref, epochMs: Math.min(epochMs, nowMs), lastMs } : undefined;
+}
+
+/** The run ids among `runIds` that this instance's ledger names since `sinceMs`. Throws when any part of that span is unread. */
+async function ownRunIdsSince(stateDir: string, runIds: ReadonlySet<string>, sinceMs: number): Promise<Set<string>> {
+  const unread: string[] = [];
+  const rows = await readLedgerUnionRecords(stateDir, {
+    since: fixedClock(sinceMs).iso(), step: OWN_RUN_LEDGER_STEPS,
+    where: (row) => typeof row.run_id === "string" && runIds.has(row.run_id),
+    onUnreadArchive: (path) => void unread.push(path),
+    onUnreadLive: (path) => void unread.push(path),
+    onUnreadDirectory: (path) => void unread.push(path),
+    onColdExcluded: () => void unread.push("archives moved to cold storage"),
+  });
+  if (unread.length > 0) throw new Error(`could not read ${unread.join(", ")}`);
+  return new Set(rows.map((row) => String(row.run_id)));
+}
+
+/**
+ * Does a fresh run branch that no run of this instance made hold `taskId`? Fresh is under 2W of silence, the age at
+ * which {@link decideClaimSilence} reclaims a claim, so an abandoned branch stops holding by itself. A refused or
+ * stopped fleet build leaves its own branch behind, so every input it cannot read clears the dispatch, and so does a
+ * ledger that starts after the branch was made: it cannot say whose the branch is.
+ */
+export async function freshHandBuildHold(taskId: string, deps: HandBuildHoldInputs): Promise<HandBuildHold> {
+  const nowMs = (deps.clock ?? systemClock).now();
+  const listed = await readRunBranchActivity(taskId, deps.run);
+  if (!listed.ok) return { kind: "clear", reason: `run branches unreadable: ${listed.stderr}` };
+  if (listed.branches.length === 0) return { kind: "clear" };
+  // W pairs two rows inside the value window, so 2W is never longer than twice that window: older branches need no ledger read.
+  const recent = listed.branches.flatMap((tip) => handBuildCandidate(tip, nowMs) ?? [])
+    .filter((c) => nowMs - c.lastMs < 2 * DISPATCH_VALUE_WINDOW_MS);
+  if (recent.length === 0) return { kind: "clear", reason: "no run branch was active recently" };
+  try {
+    const own = await ownRunIdsSince(deps.stateDir, new Set(recent.map((c) => c.runId)), Math.min(...recent.map((c) => c.epochMs)));
+    const foreign = recent.filter((c) => !own.has(c.runId)).sort((a, b) => b.lastMs - a.lastMs);
+    if (foreign.length === 0) return { kind: "clear", reason: "every recent run branch is this instance's own" };
+    const windowStartMs = nowMs - DISPATCH_VALUE_WINDOW_MS;
+    const rows = await readLedgerUnionRecords(deps.stateDir, {
+      since: fixedClock(Math.min(...foreign.map((c) => c.epochMs)) - DISPATCH_VALUE_WINDOW_MS).iso(), step: OWN_RUN_LEDGER_STEPS,
+    });
+    const at = (row: Record<string, unknown>): number => Date.parse(String(row.ts));
+    const window = claimSilenceWindow(rows.filter((row) => at(row) >= windowStartMs));
+    if (window.windowMs === undefined || !(window.windowMs > 0)) return { kind: "clear", reason: "no measured claim-to-verdict window" };
+    const known = foreign.filter((c) => rows.some((row) => at(row) <= c.epochMs));
+    if (known.length === 0) return { kind: "clear", reason: "the ledger starts after the run branch was made" };
+    const branch = known[0]!;
+    const windowMs = Math.max(window.windowMs, CLAIM_SILENCE_FLOOR_MS);
+    const ageMs = nowMs - branch.lastMs;
+    const name = branch.ref.slice("refs/heads/".length);
+    if (ageMs >= 2 * windowMs) return { kind: "clear", reason: `${name} has been silent for ${ageMs}ms, 2W or more` };
+    const lastIso = fixedClock(branch.lastMs).iso();
+    const endsIso = fixedClock(branch.lastMs + 2 * windowMs).iso();
+    return {
+      kind: "hold",
+      reason: `${name} is on origin and no run of this instance made it; its last sign of life was ${lastIso}, ${ageMs}ms ago — ` +
+        `deferring ${taskId} until ${endsIso} unless it moves again (2W, W=${windowMs}ms from ${window.samples} measured builds)`,
+      fields: { branch: name, last_sign_of_life: lastIso, age_ms: ageMs, hold_ends_at: endsIso, window_ms: windowMs, samples: window.samples },
+    };
+  } catch (error) {
+    return { kind: "clear", reason: `ledger unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` };
+  }
+}
+
+/**
+ * runTask's step between taking the claim and any spend. On a hold it logs `dispatch.claim` as `hand_build_branch`, ends
+ * the run through `end` and then drops the claim it took: the verdict lands first, so a throwing drop cannot lose it
+ * (W1-T4708). With no hold, `note` is why, for the run's own `created` row.
+ */
+export async function yieldToFreshHandBuild<T>(
+  taskId: string,
+  reserver: DispatchClaimReserverAsync,
+  anchor: string,
+  deps: HandBuildHoldInputs & { log: (step: string, fields: Record<string, unknown>) => void; end: (reason: string) => T },
+): Promise<{ ended?: T; note?: string }> {
+  const hold = await freshHandBuildHold(taskId, deps);
+  if (hold.kind === "clear") return { note: hold.reason };
+  deps.log("dispatch.claim", { ref: dispatchClaimRef(taskId), outcome: "hand_build_branch", proceed: false, reason: hold.reason, ...hold.fields });
+  const ended = deps.end(hold.reason);
+  await releaseHeldDispatchClaim(taskId, reserver, anchor, deps.log);
+  return { ended };
 }
 
 /** A run's own claim, renewed on {@link DISPATCH_CLAIM_RENEW_INTERVAL_MS} until `stop()` hands back the sha to release. */

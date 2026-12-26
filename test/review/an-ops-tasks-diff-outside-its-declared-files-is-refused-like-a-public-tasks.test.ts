@@ -442,8 +442,9 @@ test("W1-T14974 criterion 2: an ops record the review lane cannot read keeps the
 });
 
 test("W1-T14974 criterion 1: the review lane judges the ops record at the merge base, not a later amendment", async t => {
-  // The ops record at the PR merge base declares [src/a.ts]; an amendment since then widened ops main to both paths.
-  const amended = reviewedRecord.replace("files: [src/a.ts]", "files: [src/a.ts, src/b.ts]");
+  // The ops record at the PR merge base declares [src/a.ts]; an amendment since then widened ops main, but not to src/b.ts.
+  // One that declares every changed path is used at once instead (W1-T18401).
+  const amended = reviewedRecord.replace("files: [src/a.ts]", "files: [src/a.ts, src/c.ts]");
   const run = await reviewOpsHead(t, ["src/a.ts", "src/b.ts"], amended, reviewedRecord);
   assert.equal(run.code, 1, run.lines.join("\n"));
   assert.equal(run.record?.state, "failure", run.lines.join("\n"));

@@ -226,6 +226,9 @@ test("W1-T5532: the resumed writer can authorize a derived fix or report another
 test("W1-T5532: test admission includes additions and deletions without staging non-test scope", async () => {
   for (const change of ["add", "delete", "mixed"] as const) {
     const f = fixture(`REPORT\nFIX_OUTCOME: NEEDS_SCOPE test/existing.test.ts${change === "mixed" ? ",src/other.ts" : ""}\nCOMMIT_MESSAGE: fix(tests): repair scope`);
+    // W1-T15091: a round may delete a test only when the unmet criterion it answers names that test.
+    if (change === "delete") f.run.initialReview = { ...f.run.initialReview, criteria: f.run.initialReview.criteria
+      .map((c) => ({ ...c, reason: "retire test/existing.test.ts with its feature" })) };
     f.setEdit(() => {
       if (change === "delete") rmSync(join(f.repo.dir, "test/existing.test.ts"));
       else writeFileSync(join(f.repo.dir, change === "add" ? "test/new.test.ts" : "test/existing.test.ts"), "edit\n");

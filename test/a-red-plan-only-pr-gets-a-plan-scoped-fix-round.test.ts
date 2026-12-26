@@ -256,8 +256,9 @@ test("the plan round carries read, spawn, metadata and push errors as refusals",
   assert.match((await runner.runPlanScopedFixRound(moved.input)).reason!, /head moved/);
   assert.equal(moved.spawned(), 0);
   const missing = roundFixture({ report: "no commit subject" });
-  assert.match((await runner.runPlanScopedFixRound(missing.input)).reason!, /COMMIT_MESSAGE/);
-  assert.deepEqual(missing.pushed, []);
+  assert.equal((await runner.runPlanScopedFixRound(missing.input)).outcome, "pushed");
+  assert.deepEqual(missing.pushed, [NEXT]);
+  assert.match(missing.calls.find((c) => c[0] === "commit")![2]!, /^chore\(plan\): repair lint-plan on #9000\n/);
 });
 
 test("the plan round's default git seam commits in a detached tree", async () => {
@@ -309,6 +310,34 @@ test("the plan round's default git seam commits in a detached tree", async () =>
     fixtureRepo.cleanup();
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("W1-T18382 criterion 5: a retro pull request that hosted CI fails gets a repair round that may edit MASTER-PLAN.md", async () => {
+  const ciFailures = [{ name: "ci", logTail: "not ok 7 - MASTER-PLAN.md names rule 28 twice", conclusion: "FAILURE" }];
+  const retro = { ...pr, headRefName: "run-RETRO-1798022424557", taskId: "RETRO-1798022424557", ciFailures } as OpenPrView;
+  const paths = ["MASTER-PLAN.md", "docs/ORIENTATION.md", "plan/proposals.d/P93-proof-injects-its-producer.yaml"];
+  const ledger: Record<string, unknown>[] = [];
+  let escalations = 0;
+  const round = roundFixture({ existing: true, paths: ["MASTER-PLAN.md"], report: "COMMIT_MESSAGE: fix(plan): name rule 28 once" });
+  const deps = {
+    runId: "retro-round-test", ledgerPath: "/dev/null/ledger", readLedger: () => ledger,
+    appendLine: (_: string, line: Record<string, unknown>) => ledger.push(line),
+    arm() {}, close() {}, postReview: async () => {},
+    dispatchFix() { assert.fail("a retro's plan pull request must never enter the code rung"); },
+    escalate() { escalations++; },
+    readPlanRepairFacts: () => ({ authorLogin: "remudero-fleet[bot]", title: "chore(plan): sync the retro" }),
+    repairPlanPr() { assert.fail("no mechanical cure matches a failed test"); },
+    dispatchPlanGateRound: async (filing: OpenPrView) => await runner.runPlanScopedFixRound({ ...round.input, pr: filing,
+      task: { ...round.input.task, files: paths }, title: "chore(plan): sync the retro" }),
+  } as unknown as SweepDeps;
+  const peer = { ...pr, prNumber: 9001, checksState: "green", reviewState: "success", isPlanFiling: false, ciFailures: undefined } as OpenPrView;
+  await runSweep([retro, peer], deps, DEFAULT_SWEEP_POLICY);
+  assert.equal(escalations, 0);
+  assert.equal(round.spawned(), 1);
+  assert.match(round.findings[0]!, /names rule 28 twice/, "the worker is given what hosted CI printed");
+  assert.deepEqual(round.pushed, [NEXT]);
+  const row = ledger.find((l) => l.step === "sweep.plan_round.pushed")!;
+  assert.equal(row.lane_head, retro.headRefName);
 });
 
 test("the sweep adapter feeds CI tails and writes validated metadata through REST", async () => {

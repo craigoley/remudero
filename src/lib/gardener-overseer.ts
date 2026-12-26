@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-import { bodyCreditedMergeTimes, ciFrictionRoundsFromLedger, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
+import { bodyCreditedMergeTimes, ciFrictionRoundRow, ciFrictionRoundsFromLedger, cutLedgerRows, readCiFrictionLedgerRecords, readCiFrictionPlanTasks, remedyRoundsOf, withCiFrictionDestinationPlan, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { ciFrictionRemedyEffect, isDocOnlyRemedy, parseCiFrictionOrigin, type CiFrictionRemedyTask, type RemedyRound } from "./ci-friction-remedy.js";
 import { relative } from "node:path";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -10,10 +10,12 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghIssueGateway, type Escalation } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { GardenEffectsUnreadableError, GardenStateUnreadableError, gardenEffectsPath, gardenStatePath, readGardenEffects, readGardenState, writeGardenEffects, type GardenEffect, type PrState } from "./gardener.js";
+import { briefCause } from "./flow-remedy-gardener.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.js";
 import { planDestinationRepository } from "./plan-destination.js";
+import { loadRetroAttemptRecord, type RetroAttemptRecord } from "./retro.js";
 
 /**
  * lib/gardener-overseer.ts (W1-T4802) — the gardener that watches every gardener.
@@ -32,7 +34,7 @@ import { planDestinationRepository } from "./plan-destination.js";
  * EFFECT and CHURN never touch another gardener's state file — that races its pass. They are written
  * to `state/<name>-gardener-effects.json`, which `runGarden` folds into its Beta record.
  * W1-T10728: the retro is watched on the same ladder through its own outcome rows, failures only
- * ({@link FAILURE_ONLY_LOOPS}).
+ * ({@link FAILURE_ONLY_LOOPS}). W1-T17949: and through its saved attempt streak ({@link retroStreakEvent}).
  * OFF SWITCH: `state/GARDENER_OVERSEER_OFF`.
  */
 
@@ -55,8 +57,59 @@ export const OVERSEER_LEDGER_WINDOW_MS = 14 * DAY_MS;
 export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
 
 /** The ledger lines the overseer reads — a raw-line prefilter, so the union is not parsed whole.
- *  W1-T10728: the retro's four outcome steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
-export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(synthesized|no_op|error)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+ *  W1-T10728: the retro's steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
+export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(marker\.advanced|no_op|error|preflight_failed|publication\.escalated)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+
+/** W1-T18785: every field a pass reads of a row, beside the two price lists. The rows of 14 days were 367 MB of text on
+ *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
+const OVERSEER_ROW_FIELDS = ["step", "ts", "name", "exit", "error", "reason", "heap_exhausted", "streak_failures", "delivered", "issue_url", "gardener",
+  "filing_failed", "landing_refused", "pr_url", "acting", "actions", "awaiting", "causes", "total_pr_hours", "class", "hours", "failures",
+  "gardener_origin", "lane", "exit_class", "untracked", "executionMs"] as const;
+const PRICE_LINE_FIELDS = ["cause", "key", "state", "minutes", "hours"] as const;
+/** A cause is its name, or an object that names its kind too. */
+const CAUSE_FIELDS = ["kind", "name"] as const;
+const NAMING_FIELDS: ReadonlySet<string> = new Set(["class", "cause", "key", "kind", "name"]);
+
+/** W1-T18951: the line of a failed pass's stderr that names its error: the `GardenPassError` line its child writes
+ *  (W1-T15726), else the last line that names one, else the last line. */
+function passErrorLine(stderr: unknown): string | undefined {
+  if (typeof stderr !== "string") return undefined;
+  const lines = stderr.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  const line = lines.findLast((l) => l.startsWith("GardenPassError: ")) ?? lines.findLast((l) => /^\w*Error\b.*: /.test(l)) ?? lines.at(-1);
+  return line?.slice(0, 500);
+}
+
+/** W1-T18785: cuts a row to those fields. A cause's name can be a whole refusal text and returns in every pass's rows, so
+ *  each name is held once for all the rows of one read. */
+export function overseerRowCut(): (row: Row) => Row {
+  const names = new Map<string, string>();
+  const once = (value: unknown): unknown => {
+    if (typeof value !== "string") return value;
+    const held = names.get(value);
+    if (held !== undefined) return held;
+    names.set(value, value);
+    return value;
+  };
+  const cut = (row: Row, fields: readonly string[]): Row => {
+    const kept: Row = {};
+    for (const field of fields) {
+      const value = row[field];
+      if (value === undefined) continue;
+      kept[field] = !NAMING_FIELDS.has(field) ? value : isRecord(value) ? cut(value, CAUSE_FIELDS) : once(value);
+    }
+    return kept;
+  };
+  return (row) => {
+    const kept = cut(row, OVERSEER_ROW_FIELDS);
+    const said = passErrorLine(row.stderr);
+    if (said !== undefined) kept.stderr = said;
+    for (const list of ["ladder", "priced"]) {
+      if (Array.isArray(row[list])) kept[list] = row[list].map((line: unknown) => isRecord(line) ? cut(line, PRICE_LINE_FIELDS) : line);
+      else if (row[list] !== undefined) kept[list] = row[list];
+    }
+    return kept;
+  };
+}
 
 /**
  * W1-T10728: loops the overseer judges by their failures alone, each with the ledger rows that are its evidence.
@@ -66,8 +119,11 @@ export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_faile
  * switch, so ESCALATE offers none.
  */
 const FAILURE_ONLY_LOOPS: ReadonlyMap<string, { failed: string; passed: string }> = new Map([
-  ["retro", { failed: "`retro.error` and `retro_aborted_integrity`", passed: "`retro.synthesized` and `retro.no_op`" }],
+  ["retro", { failed: "`retro.error`, `retro.preflight_failed` and `retro_aborted_integrity`", passed: "`retro.marker.advanced` and `retro.no_op`" }],
 ]);
+
+/** The attempt record the retro trigger saves right before every automated spawn (run-task.ts's `retroAttemptPath`). */
+const RETRO_ATTEMPT_FILE = "last-retro-attempt.json";
 
 type EventKind = "pass" | "failed" | "filing_failed" | "filing_escalated" | "judged";
 const KIND_BY_SUFFIX: Record<string, EventKind> = {
@@ -85,6 +141,8 @@ const KIND_BY_SUFFIX: Record<string, EventKind> = {
  *  one exited 0, so the registry counted it as a success and the overseer never noticed. */
 const FAILURE_STEPS: ReadonlyMap<string, { name: string; kind: EventKind }> = new Map([
   ["flow.filing_failed", { name: "flow", kind: "filing_failed" }],
+  ["actions_minutes.failed", { name: "flow", kind: "failed" }],
+  ["fleet_standard.failed", { name: "flow", kind: "failed" }],
   ["flake_incident.filing_failed", { name: "flake_incident", kind: "filing_failed" }],
   ["evidence_coverage.filing_failed", { name: "evidence_coverage", kind: "filing_failed" }],
   ["host_resource.file_failed", { name: "host_resource", kind: "filing_failed" }],
@@ -114,9 +172,12 @@ export function classifyGardenerStep(step: unknown): { name: string; kind: Event
   if (step === "flow.report") return { name: "flow", kind: "pass" };
   if (step === "machine_judge.failed") return { name: "machine_judge", kind: "failed" };
   if (step === "host_resource.failed") return { name: "host_resource", kind: "failed" };
-  // W1-T10728: the retro's outcome rows. A skip (`retro.skipped_open_pr`, `retro.skipped_in_flight`) is neither,
-  // and `retro.preflight_failed` keeps its own strike cap (`retro.publication.escalated`), so neither is read.
-  if (step === "retro.synthesized" || step === "retro.no_op") return { name: "retro", kind: "pass" };
+  // W1-T10728: the retro's outcome rows. A skip (`retro.skipped_open_pr`, `retro.skipped_in_flight`) is neither.
+  // W1-T17949: `retro.synthesized` is a finished draft, not a pass: 9 of 12 failed runs wrote one. Only the marker
+  // advance follows an opened PR. A failed preflight is evidence; its attempt is counted by the saved streak.
+  if (step === "retro.marker.advanced" || step === "retro.no_op") return { name: "retro", kind: "pass" };
+  if (step === "retro.preflight_failed") return { name: "retro", kind: "judged" };
+  if (step === "retro.publication.escalated") return { name: "retro", kind: "filing_escalated" };
   if (step === "retro.error" || step === "retro_aborted_integrity") return { name: "retro", kind: "failed" };
   const failure = FAILURE_STEPS.get(step);
   if (failure !== undefined) return { ...failure };
@@ -189,6 +250,8 @@ export interface GardenerOverseerPorts {
   prInfo?: (prUrl: string) => GardenerPrInfo | undefined;
   /** What a merged PR did to the cost it targeted; `undefined` when it cannot yet be measured. */
   effectReading?: (pr: TrackedGardenerPr & { mergedAt: string }, rows: readonly Row[]) => EffectReading | undefined;
+  /** W1-T17949: the retro's saved attempt record; `undefined` when none is readable. */
+  retroAttempt?: () => Pick<RetroAttemptRecord, "retroAttemptAt" | "streak"> | undefined;
   /** When the gardener's own state file last changed (ms); an idle pass still touches it. */
   stateMtime?: (name: string) => number | undefined;
   /** W1-T8866: closes an issue with a citing comment (escalate.ts's gateway); absent, a recovery closes nothing. */
@@ -384,6 +447,32 @@ function groupEvents(rows: readonly Row[], registered: readonly string[] | undef
   return byName;
 }
 
+/**
+ * W1-T17949 — the retro attempts that published nothing, as one failure event. OBSERVED 2026-12-19..22: 12 attempts in a
+ * row failed and nobody was told. Four were killed and wrote no outcome row, so no ledger row can count them; the record
+ * is saved BEFORE each spawn, so its streak does. The newest attempt may still be running, so it is never counted, and a
+ * publication after it ({@link judgeHealth}'s last pass) clears it. The event is derived, never a ledger row: it has no step.
+ */
+function retroStreakEvent(attempt: Pick<RetroAttemptRecord, "retroAttemptAt" | "streak"> | undefined, list: readonly GardenerEvent[], nowMs: number): GardenerEvent | undefined {
+  if (attempt === undefined || !Number.isSafeInteger(attempt.streak) || attempt.streak < 2) return undefined;
+  const at = Date.parse(attempt.retroAttemptAt);
+  // An attempt older than the ledger window cannot be placed against a publication, so it is not judged.
+  if (Number.isNaN(at) || at > nowMs || at < nowMs - OVERSEER_LEDGER_WINDOW_MS) return undefined;
+  const failures = attempt.streak - 1;
+  const check = list.filter((e) => e.row.step === "retro.preflight_failed").at(-1)?.row.exit_class;
+  return { at, kind: "failed", row: { streak_failures: failures,
+    error: `${failures} automated retro attempt(s) in a row published nothing, by state/${RETRO_ATTEMPT_FILE}; ` +
+      (typeof check === "string" ? `the newest failed pre-publish check ended \`${check}\`` : "no pre-publish check recorded a failure") } };
+}
+
+/** W1-T18951: how many passes failed. A failed pass writes its garden's own failure rows and then one `garden.pass` row, so
+ *  the rows written while that pass ran are the same failure. A row with no such pass around it counts on its own. */
+function failedPassCount(failures: readonly GardenerEvent[]): number {
+  const passes = failures.filter((e) => e.row.step === "garden.pass");
+  const within = (e: GardenerEvent) => passes.some((p) => typeof p.row.executionMs === "number" && e.at <= p.at && e.at >= p.at - p.row.executionMs);
+  return passes.length + failures.filter((e) => e.row.step !== "garden.pass" && !within(e)).length;
+}
+
 function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: number | undefined, failureOnly: boolean): { health?: Health; cadence?: number } {
   const cadence = gardenerCadenceMs(events.map((e) => e.at));
   const registryPasses = events.filter(e => e.row.step === "garden.pass");
@@ -395,9 +484,12 @@ function judgeHealth(events: readonly GardenerEvent[], nowMs: number, mtimeMs: n
   if (failed.length + filing.length > 0) {
     const last = [...failed, ...filing].sort((a, b) => a.at - b.at).at(-1)!;
     const lastError = String(last.row.error ?? last.row.reason ?? (last.row.heap_exhausted === true ? "heap_exhausted" :
-      last.row.step === "garden.pass" ? `garden.pass exited ${String(last.row.exit)}` : ""));
-    const owned = failed.length === 0 && since.some((e) => e.kind === "filing_escalated");
-    return { cadence, health: { kind: "failure", failures: failed.length + filing.length, lastError, owned } };
+      last.row.step === "garden.pass" ? passErrorLine(last.row.stderr) ?? `garden.pass exited ${String(last.row.exit)}` : ""));
+    // The retro's own publication notice owns the streak it already raised, unless that notice was never delivered.
+    const owned = failed.every((e) => e.row.streak_failures !== undefined) &&
+      since.some((e) => e.kind === "filing_escalated" && e.row.delivered !== false);
+    const streak = failed.find((e) => e.row.streak_failures !== undefined)?.row.streak_failures;
+    return { cadence, health: { kind: "failure", failures: Math.max(failedPassCount([...failed, ...filing]), typeof streak === "number" ? streak : 0), lastError, owned } };
   }
   if (cadence !== undefined && !failureOnly) {
     const lastActivity = Math.max(events.at(-1)?.at ?? Number.NEGATIVE_INFINITY, mtimeMs ?? Number.NEGATIVE_INFINITY);
@@ -461,6 +553,41 @@ function nearIdentical(a: GardenerPrInfo, b: GardenerPrInfo): boolean {
   const shared = b.paths.filter((p) => pa.has(p)).length;
   const smaller = Math.min(pa.size, new Set(b.paths).size);
   return smaller > 0 && shared / smaller >= 0.5;
+}
+
+type MergedPr = TrackedGardenerPr & { info: GardenerPrInfo & { mergedAt: string } };
+
+function mergedPrs(state: OverseerState): MergedPr[] {
+  return Object.values(state.prs).filter((p): p is MergedPr => p.info?.state === "merged" && typeof p.info.mergedAt === "string" && p.actionClass !== "");
+}
+
+/** Every repeat, as the near-identical merges of one gardener and class up to and including it, oldest first. */
+function churnRuns(state: OverseerState, cadences: ReadonlyMap<string, number | undefined>): MergedPr[][] {
+  const groups = new Map<string, MergedPr[]>();
+  for (const pr of mergedPrs(state)) {
+    const key = `${pr.gardener}\u0000${pr.actionClass}`;
+    groups.set(key, [...(groups.get(key) ?? []), pr]);
+  }
+  const runs: MergedPr[][] = [];
+  for (const group of groups.values()) {
+    group.sort((a, b) => Date.parse(a.info.mergedAt) - Date.parse(b.info.mergedAt));
+    const windowMs = CHURN_CADENCES * Math.max(cadences.get(group[0]!.gardener) ?? 0, HOUR_MS);
+    let run: MergedPr[] = [];
+    for (const pr of group) {
+      const prev = run.at(-1);
+      run = prev && nearIdentical(prev.info, pr.info) && Date.parse(pr.info.mergedAt) - Date.parse(prev.info.mergedAt) < windowMs ? [...run, pr] : [pr];
+      if (run.length >= 2) runs.push(run);
+    }
+  }
+  return runs;
+}
+
+/** W1-T18890: one report stands for a whole series, so its mark is put on every change of it. True when `run` was reported. */
+function carryChurnMark(state: OverseerState, run: readonly MergedPr[]): boolean {
+  const reportedAt = run.map((p) => state.churnEscalated[p.url]).find((at) => at !== undefined);
+  if (reportedAt === undefined) return false;
+  for (const p of run) state.churnEscalated[p.url] ??= reportedAt;
+  return true;
 }
 
 function churnEscalation(name: string, actionClass: string, run: readonly TrackedGardenerPr[]): Escalation {
@@ -560,7 +687,7 @@ interface LadderReading {
 function ladderReading(row: Row): LadderReading | undefined {
   if (!Array.isArray(row.ladder)) return undefined;
   const ladder = row.ladder.filter(isRecord);
-  const settledStates = new Set(["resolved", "retired", "delegated", "in_progress", "measuring", "escalated"]);
+  const settledStates = new Set(["resolved", "retired", "delegated", "in_progress", "measuring", "escalated", "below_cost"]);
   const settled = ladder.filter(line => settledStates.has(String(line.state))).map(line => String(line.cause));
   const above: string[] = [];
   const prices = Array.isArray(row.priced) ? row.priced.filter(isRecord) : ladder;
@@ -573,11 +700,17 @@ function ladderReading(row: Row): LadderReading | undefined {
     const line = ladder.find(item => item.cause === cause);
     const minutes = price.minutes ?? line?.minutes;
     const hours = price.hours ?? line?.hours ?? (row.causes === 1 ? row.total_pr_hours : undefined);
-    if (isCount(minutes)) return { cause, cost: minutes, unit: "minutes", settled: above };
-    if (isCount(hours)) return { cause, cost: hours, unit: "hours", settled: above };
+    if (isCount(minutes)) return { cause: briefCause(cause), cost: minutes, unit: "minutes", settled: above.map(briefCause) };
+    if (isCount(hours)) return { cause: briefCause(cause), cost: hours, unit: "hours", settled: above.map(briefCause) };
     return undefined;
   }
   return undefined;
+}
+
+/** An escalated stall's `[gardener, cause]` key with the cause as {@link briefCause} names it. */
+function briefStalledKey(key: string): string {
+  const [name, cause] = JSON.parse(key) as [string, string];
+  return JSON.stringify([name, briefCause(cause)]);
 }
 
 function stalledCause(events: readonly GardenerEvent[], rows: readonly Row[], name: string): { reading: LadderReading; costs: number[] } | undefined {
@@ -614,6 +747,7 @@ function observationEscalation(name: string, condition: "unobserved" | "stalled_
 /** W1-T12834: a filing class is judged over the trailing day, and is one when its check refuses this many gardens. */
 const FILING_CLASS_WINDOW_MS = DAY_MS;
 const FILING_CLASS_MIN_GARDENS = 3;
+const FILING_CLASS_GAP_MS = FILING_CLASS_WINDOW_MS / 4;
 const LINT_TAG = /^\[([a-z0-9][a-z0-9-]*)\]/;
 
 /** W1-T12834: the checks a `plan_pr.preflight_refused` row names — each lint tag in brackets on a failure's lines,
@@ -652,6 +786,14 @@ function refusalsByCheck(rows: readonly Row[], nowMs: number): Map<string, { gar
     }
   }
   return byCheck;
+}
+
+/** W1-T18887: whether the ledger shows the gardens at work through the whole trailing day. A fleet that stood still wrote
+ *  no refusal either, and that day says nothing about the check. A longer gap only delays the close. */
+function observedThroughout(rows: readonly Row[], nowMs: number): boolean {
+  const start = nowMs - FILING_CLASS_WINDOW_MS;
+  const seen = rows.map(tsOf).filter((at) => at > start && at <= nowMs).sort((a, b) => a - b);
+  return [...seen, nowMs].every((at, i) => at - (seen[i - 1] ?? start) <= FILING_CLASS_GAP_MS);
 }
 
 function filingClassEscalation(check: string, gardens: readonly string[], refusals: number, since: string): Escalation {
@@ -714,6 +856,8 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   const registered = deps.registeredGardenNames?.();
   const rows = deps.readRows().filter(row => tsOf(row) >= nowMs - OVERSEER_LEDGER_WINDOW_MS && tsOf(row) <= nowMs);
   const events = groupEvents(rows, registered);
+  const streak = retroStreakEvent(deps.retroAttempt?.(), events.get("retro") ?? [], nowMs);
+  if (streak) events.set("retro", [...(events.get("retro") ?? []), streak].sort((a, b) => a.at - b.at));
   for (const [name, list] of events) {
     if (!receipts.has(name) && list.some((e) => e.kind === "pass" && typeof e.row.pr_url === "string" &&
       Array.isArray(e.row.acting) && typeof e.row.acting[0] === "string")) readReceipt(name);
@@ -757,7 +901,8 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     }
     const { reading, costs } = stalled;
     const key = JSON.stringify([name, reading.cause]);
-    if (state.stalledEscalated[key] !== undefined) continue;
+    // W1-T18793: a cause escalated under its whole text stays escalated under its brief name.
+    if (Object.keys(state.stalledEscalated).some((held) => held === key || briefStalledKey(held) === key)) continue;
     const detail = `Cause ${reading.cause} grew across three successive scorecards (${costs.join(" -> ")} ${reading.unit}) while nothing was drafted or filed. Settled causes above it: ${reading.settled.join(", ") || "none"}.`;
     const escalation = observationEscalation(name, "stalled_cause", detail);
     escalation.taskId += `:${reading.cause}`;
@@ -772,8 +917,20 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   // check, so the dedup is the check and not the garden; a day with no refusal naming it clears it.
   state.filingClasses ??= {};
   const refusing = refusalsByCheck(rows, nowMs);
+  let closedThisPass = false;
   for (const [check, episode] of Object.entries(state.filingClasses)) {
     if (refusing.has(check)) continue;
+    if (episode.issueUrl !== null && deps.closeIssue) {
+      // W1-T18887: the class closes the issue it opened, one close per pass. Until it can, the episode is kept.
+      if (closedThisPass || !observedThroughout(rows, nowMs)) continue;
+      closedThisPass = true;
+      try {
+        deps.closeIssue(episode.issueUrl, `No filing was refused by \`${check}\` in the last 24 hours. Closing automatically; a relapse opens its own issue.`);
+      } catch (error) {
+        deps.log(`${OVERSEER_NAME}.clear_failed`, { check, issue_url: episode.issueUrl, error: String((error as Error)?.message ?? error) });
+        continue;
+      }
+    }
     delete state.filingClasses[check];
     recordTelemetry(`${OVERSEER_NAME}.filing_class_cleared`, { check, since: episode.since, gardens: episode.gardens,
       issue_url: episode.issueUrl, quiet_ms: FILING_CLASS_WINDOW_MS });
@@ -788,7 +945,6 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   }
 
   // LIVENESS — notice, then heal, then escalate once per episode.
-  let closedThisPass = false;
   for (const name of names) {
     const list = events.get(legacyName(name)) ?? [];
     const { health, cadence } = judgeHealth(list, nowMs, mtimeOf(legacyName(name)), FAILURE_ONLY_LOOPS.has(legacyName(name)));
@@ -870,9 +1026,12 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
       state.prs[url] = { gardener: name, actionClass: typeof acting === "string" ? acting : "", url, openedAt: fixedClock(e.at).iso() };
     }
   }
+  // Before a change is forgotten its mark goes to the rest of its series, or the rest would be reported as a new one.
+  for (const run of churnRuns(state, cadences)) carryChurnMark(state, run);
   for (const [url, pr] of Object.entries(state.prs)) {
     if (nowMs - Date.parse(pr.openedAt) > KEEP_MS) {
       delete state.prs[url];
+      delete state.churnEscalated[url];
       continue;
     }
     if (pr.info && pr.info.state !== "open" && pr.info.state !== "unknown") continue;
@@ -894,7 +1053,7 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   const hasVerdict = (id: string): IssuedVerdict | undefined => state.verdicts.find((v) => v.id === id);
 
   // EFFECT — a merged change whose targeted cost fell beyond one standard error credits its class; a rise debits it.
-  const merged = Object.values(state.prs).filter((p): p is TrackedGardenerPr & { info: GardenerPrInfo & { mergedAt: string } } => p.info?.state === "merged" && typeof p.info.mergedAt === "string" && p.actionClass !== "");
+  const merged = mergedPrs(state);
   for (const pr of merged) {
     // ci-friction's effect is judged by the remedy's share of fix rounds (ci-friction-remedy.ts) from
     // 2026-10-02; the old decayed-minutes verdicts stand under their own id and these are new ones.
@@ -913,36 +1072,24 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
 
   // CHURN — near-identical merges from one gardener and class, landing faster than its metric could move.
   const churnEpisodes = new Map<string, number>();
-  const groups = new Map<string, typeof merged>();
-  for (const pr of merged) {
-    const key = `${pr.gardener}\u0000${pr.actionClass}`;
-    groups.set(key, [...(groups.get(key) ?? []), pr]);
-  }
-  for (const group of groups.values()) {
-    group.sort((a, b) => Date.parse(a.info.mergedAt) - Date.parse(b.info.mergedAt));
-    const windowMs = CHURN_CADENCES * Math.max(cadences.get(group[0]!.gardener) ?? 0, HOUR_MS);
-    let run: typeof group = [];
-    for (const pr of group) {
-      const prev = run.at(-1);
-      run = prev && nearIdentical(prev.info, pr.info) && Date.parse(pr.info.mergedAt) - Date.parse(prev.info.mergedAt) < windowMs ? [...run, pr] : [pr];
-      if (run.length < 2) continue;
-      const id = `churn:${pr.url}`;
-      if (!hasVerdict(id)) {
-        issue({ id, gardener: pr.gardener, actionClass: pr.actionClass, verdict: "debit", kind: "churn" });
-        if (run.length === 2) churnEpisodes.set(pr.gardener, (churnEpisodes.get(pr.gardener) ?? 0) + 1);
-        recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
-      }
-      // The debits were already in effect when this repeat merged, and it landed anyway.
-      const head = run[0]!.url;
-      const slowed = run.slice(1, -1).some((p) => {
-        const v = hasVerdict(`churn:${p.url}`);
-        return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
-      });
-      if (slowed && !state.churnEscalated[head] && deps.escalate) {
-        const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
-        state.churnEscalated[head] = clock.iso();
-        recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
-      }
+  for (const run of churnRuns(state, cadences)) {
+    const pr = run.at(-1)!;
+    const id = `churn:${pr.url}`;
+    if (!hasVerdict(id)) {
+      issue({ id, gardener: pr.gardener, actionClass: pr.actionClass, verdict: "debit", kind: "churn" });
+      if (run.length === 2) churnEpisodes.set(pr.gardener, (churnEpisodes.get(pr.gardener) ?? 0) + 1);
+      recordTelemetry(`${OVERSEER_NAME}.churn`, { gardener: pr.gardener, class: pr.actionClass, pr_url: pr.url, run: run.length, title: pr.info.title });
+    }
+    if (carryChurnMark(state, run)) continue;
+    // The debits were already in effect when this repeat merged, and it landed anyway.
+    const slowed = run.slice(1, -1).some((p) => {
+      const v = hasVerdict(`churn:${p.url}`);
+      return v !== undefined && Date.parse(v.at) < Date.parse(pr.info.mergedAt);
+    });
+    if (slowed && deps.escalate) {
+      const issueUrl = deps.escalate(churnEscalation(pr.gardener, pr.actionClass, run));
+      for (const p of run) state.churnEscalated[p.url] = clock.iso();
+      recordTelemetry(`${OVERSEER_NAME}.churn_escalated`, { gardener: pr.gardener, class: pr.actionClass, run: run.length, issue_url: issueUrl });
     }
   }
   if (state.lastScorecardAt === undefined || nowMs - Date.parse(state.lastScorecardAt) >= WEEK_MS) {
@@ -1097,7 +1244,7 @@ export function productionGardenerOverseerPorts(opts: {
   const roundsOnce = (): RemedyRound[] => {
     if (!rounds) {
       try {
-        rounds = remedyRoundsOf(ciFrictionRoundsFromLedger(readCiFrictionLedgerRecords(opts.stateDir)));
+        rounds = remedyRoundsOf(ciFrictionRoundsFromLedger(readCiFrictionLedgerRecords(opts.stateDir, undefined, undefined, ciFrictionRoundRow)));
       } catch (error) {
         opts.log(`${OVERSEER_NAME}.remedy_rounds_unreadable`, { error: String((error as Error)?.message ?? error) });
         rounds = [];
@@ -1128,11 +1275,13 @@ export function productionGardenerOverseerPorts(opts: {
     }),
     readRows: () => {
       const since = fixedClock(clock.now() - OVERSEER_LEDGER_WINDOW_MS).iso();
-      const read = readLedgerUnionRecordsSync(opts.stateDir, { since, pattern: OVERSEER_STEP_PATTERN,
+      const held = cutLedgerRows(overseerRowCut());
+      const read = readLedgerUnionRecordsSync(opts.stateDir, { ...held.options, since, pattern: OVERSEER_STEP_PATTERN,
         rotationWindowMs: OVERSEER_LEDGER_WINDOW_MS, minRotations: 2, refuseIncomplete: true });
       if (!read.ok) throw new Error(`overseer ledger union incomplete: ${read.unread.length} file(s) unread`);
-      return read.rows;
+      return held.rows;
     },
+    retroAttempt: () => loadRetroAttemptRecord(join(opts.stateDir, RETRO_ATTEMPT_FILE)),
     prInfo: (url) => {
       const named = GITHUB_PR_URL.exec(url);
       if (!named) return undefined;

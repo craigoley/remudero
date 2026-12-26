@@ -97,6 +97,8 @@
   plan_refs: ["§4", "§5D", "P48", "W1-T298", "W1-T345", "W1-T367"]
   files: [src/lib/drain.ts, src/lib/daemon.ts, test/blocked-bucket-populations.test.ts]
   status: blocked
+  retirement: closed  # operator 2026-12-23: W1-T2474 (#3314) added the `retirement` ruling field and split retired tasks from recoverable blockers
+  superseded_by: W1-T2474
   attempts: 0
   note: "verify:human AND status:blocked, BOTH DELIBERATE AND BOTH LOAD-BEARING. verify:human is
     what stops `isDispatchEligible` handing this to a worker — it refuses a non-auto task before the

@@ -285,9 +285,9 @@ test("W1-T4701: the deferral verdicts leave status.ts's environmental re-offer l
       block("c", at(20));
       deferred("d", at(30), stage, withVerdict);
       block("e", at(40));
-      return latestIndependentFailureBlock(rows, TASK_ID, undefined, baseMs + 86_400_000);
+      return latestIndependentFailureBlock(rows, TASK_ID, undefined, baseMs + 8 * 3_600_000); // past the plain cooldown, inside the doubled one (W1-T17771)
     };
-    assert.equal(latch(false), true, `${stage}: three environmental blocks stay durable on the pre-W1-T4701 ledger`);
+    assert.equal(latch(false), true, `${stage}: three environmental blocks wait longer on the pre-W1-T4701 ledger`);
     assert.equal(latch(true), latch(false), `${stage}: the new verdict rows must not reset that streak`);
   }
 });

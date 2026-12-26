@@ -9,19 +9,13 @@
 // `rollupFromRest`, keeps the latest attempt per name with `dedupeRollupByLatestAttempt`, and
 // classifies against the sweep's own sets rather than restating them.
 import {
-  checkRunsRestArgs,
-  combinedStatusRestArgs,
-  needsWorkflowIdentity,
-  rollupFromRest,
-  runsForHeadRestArgs,
+  rollupFor,
   singlePrRestArgs,
   type GhApiFetcher,
   type RestPullRow,
   type RestRollupEntry,
 } from "./open-prs-rest.js";
 import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt } from "./sweep.js";
-
-type RollupArgs = Parameters<typeof rollupFromRest>;
 
 export type PrCheckVerdict = "ok" | "red" | "pending";
 
@@ -63,13 +57,7 @@ export function summarizePrChecks(rollup: readonly RestRollupEntry[]): PrChecksR
 
 /** Read both REST halves of a head's rollup and union them with `rollupFromRest`. Throws when a read fails. */
 export function fetchHeadRollup(owner: string, repo: string, sha: string, fetch: GhApiFetcher): RestRollupEntry[] {
-  const runs = fetch(checkRunsRestArgs(owner, repo, sha)) as { check_runs?: RollupArgs[0] };
-  const combined = fetch(combinedStatusRestArgs(owner, repo, sha)) as { statuses?: RollupArgs[1] };
-  const checks = runs?.check_runs ?? [];
-  const listing = needsWorkflowIdentity(checks)
-    ? (fetch(runsForHeadRestArgs(owner, repo, sha)) as { workflow_runs?: NonNullable<RollupArgs[2]> })
-    : undefined;
-  return rollupFromRest(checks, combined?.statuses ?? [], listing === undefined ? undefined : listing?.workflow_runs ?? []);
+  return rollupFor(owner, repo, sha, fetch);
 }
 
 /** Read a pull request's head sha, then its rollup. Throws when a read fails or the head is unnamed. */

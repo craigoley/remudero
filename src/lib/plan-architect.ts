@@ -5,7 +5,7 @@ import { Document, isMap, isSeq, parseDocument, type Node, type YAMLMap } from "
 import { runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { checkCommitMessage, shapeCommitMessage } from "./commit-message.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
+import { ACCEPTANCE_PROOF_GRAMMAR, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { TASK_TYPES } from "./plan.js";
 import type { Escalation, EscalationOption } from "./escalate.js";
 import { grillChoiceError, parseGrillFalsifier, parseGrillOptions, parseGrillRecommendation } from "./grill-choices.js";
@@ -264,7 +264,9 @@ export const PLAN_FILING_RULES: readonly string[] = [
   "DESIGN INVARIANTS: every `type: implement` task's `design:` holds one line `INVARIANT <slug>: <statement>` (slug: a-z, 0-9, -)",
   "per prior behavior it keeps, or else the single line `NO-INVARIANTS: <reason>`. Each invariant claim needs its own distinct",
   "executable proof: map each slug with exactly ONE acceptance claim containing `invariant:<slug>`, and never share one proof",
-  "between two invariants.",
+  "between two invariants. A `unit test:` criterion for behaviour main ALREADY has carries `kind: guard`; behaviour the task",
+  "creates is never a guard, and a task that changes source needs at least one criterion that is not one.",
+  ...GUARD_CRITERION_RULES,
   "PROOF DIALECT BY REPOSITORY: in remudero (core), whose suite root is `test/` (node), the whole-file form",
   "`unit test: test/<folder>/<name>.test.ts` works. In ANY OTHER repository (the product repos, whose suites live under",
   "`tests/` and run on Vitest) a `unit test:` proof is a test TITLE, never a file path: write `unit test: <the exact title",
@@ -327,7 +329,7 @@ export function planArchitectPrompt(
     // is how this repo ends up with two implementations of one rule.
     "NEW TASK PLACEMENT — a NEW task MUST be created as its OWN SHARD at",
     "plan/tasks.d/<id>-<kebab-slug>.yaml — one task per file, a single-element YAML list.",
-    "plan/tasks.d/W1-T278-task-id-from-plan-history.yaml is the model for that STRUCTURE (file shape",
+    "Any shard already in plan/tasks.d/ is the model for that STRUCTURE (file shape",
     "and fields) only; for `proof:` values follow the ACCEPTANCE PROOFS rules above, which are what",
     "CI actually enforces.",
     "NEVER append a new task to plan/tasks.yaml: 69 filings appending to one 12.5k-line file all",
@@ -423,7 +425,7 @@ export function diffCitesResearchSource(diff: string): boolean {
  * Task ids the worker's diff ADDS which the harness did not reserve for this run (impl-DV).
  *
  * This is the output-validation half of the mint-and-reserve contract: reserving ids is worthless if
- * nobody checks the worker used them. It reads ADDED `- id: W1-T<n>` lines out of the unified diff
+ * nobody checks the worker used them. It reads ADDED `- id: <PREFIX>-T<n>` lines out of the unified diff
  * and returns those outside `reservedIds`, order-preserving and de-duplicated.
  *
  * REPORT-ONLY BY CONSTRUCTION. It is deliberately NOT wired into {@link decidePlanArchitect}: an
@@ -436,7 +438,7 @@ export function unreservedFiledIds(diff: string, reservedIds: string[]): string[
   const reserved = new Set(reservedIds);
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const m of diff.matchAll(/^\+\s*-\s*id:\s*(W\d+-T\S+)/gm)) {
+  for (const m of diff.matchAll(/^\+\s*-\s*id:\s*([A-Z][A-Z0-9]*-T\d\S*)/gm)) {
     const id = m[1];
     if (reserved.has(id) || seen.has(id)) continue;
     seen.add(id);

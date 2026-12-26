@@ -40,7 +40,7 @@ function fixture(t: TestContext, { useSnapshot = false, initiallyDeclined = fals
   if (initiallyDeclined) recordDecline();
   const registry = (state = observedState) => fs.writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ proposals: [
     { id: proposalId, summary: `Judge provenance observed_state=${state}.`, evidenceAnchors: [] },
-    { id: "P2", summary: "another proposal", evidenceAnchors: [] },
+    { id: "P2", summary: "another proposal", evidenceAnchors: [], trigger: { description: "wait for an operator signal", fired: false } },
   ] }));
   registry();
 

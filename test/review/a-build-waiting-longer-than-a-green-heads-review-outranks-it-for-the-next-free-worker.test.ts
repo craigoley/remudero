@@ -27,7 +27,7 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "#src/lib/poll-interval.js";
 import {
-  PRECEDENCE_WIDTH_REASON, recordBuildDemandSince, reviewPrecedence, reviewPrecedenceHold, yieldingFixClaim,
+  PRECEDENCE_WIDTH_REASON, recordBuildDemandSince, reviewPrecedence, reviewPrecedenceHold, yieldingFixClaim, resetPrecedenceReadings,
 } from "#src/lib/review-precedence.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import {
@@ -77,6 +77,7 @@ function fixRound(prNumber: number, sinceMs: number, nowMs: number, width: strin
 
 /** Ends any held spell and recorded build demand this process carries from an earlier test. */
 function reset(): void {
+  resetPrecedenceReadings();
   recordBuildDemandSince(undefined);
   yieldingFixClaim("light", () => ({ admitted: true }), [], NOW, undefined, [])({ prNumber: 1 });
   reviewPrecedenceHold("dispatch", NOW, CADENCE);
@@ -677,8 +678,8 @@ test("W1-T15291 criterion 5: invariant:order-by-wait-only — only who starts ne
   const held = reviewPrecedenceHold("dispatch", NOW, CADENCE, undefined, undefined);
   assert.equal(held?.control, "REVIEW", "with no build demand the heads hold the build as before");
 
-  // A width reason outside the precedence set (host-worker-budget, cpu-pressure): nothing yields, whatever the build has waited.
-  for (const width of ["backlog-not-sustained", "memory-reserve", "healthy-window", null]) {
+  // A width reason that is no shortage of host workers, CPU or memory: nothing yields, whatever the build has waited.
+  for (const width of ["backlog-not-sustained", "provider-headroom", "healthy-window", null]) {
     reset();
     recordBuildDemandSince(BUILD_SINCE);
     for (const answer of [{ admitted: true as const }, { admitted: false as const, reason: "live host capacity exhausted" }]) {
@@ -1096,7 +1097,7 @@ test("W1-T15456 criterion 2: fix rounds and builds still take turns by wait, and
   const heads = HEADS.map((prNumber) => ({ prNumber, sinceMs: NOW - CADENCE / 2 }));
   assert.equal(reviewPrecedence({ waitingGreenHeads: heads, cadenceMs: CADENCE, nowMs: NOW, widthReason: PRECEDENCE_WIDTH_REASON,
     buildWaitingSinceMs: BUILD_SINCE }), "proceed", "a head inside one cadence holds no build");
-  for (const width of ["backlog-not-sustained", "cpu-pressure-not-review", null]) {
+  for (const width of ["backlog-not-sustained", "provider-headroom", null]) {
     recordReading(NOW, HEADS_SINCE, width);
     assert.equal(reviewPrecedenceHold("dispatch", NOW, CADENCE, undefined, BUILD_SINCE), undefined, String(width));
   }

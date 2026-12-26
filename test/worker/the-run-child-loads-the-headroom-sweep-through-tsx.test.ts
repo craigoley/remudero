@@ -95,7 +95,7 @@ test("W1-T13791 criterion 2: a sweep that cannot be read is ledgered as mount.ex
   const config = { root: empty, workerProviders: { enabled: ["claude", "codex"] } } as unknown as Config;
   const input = {
     taskType: "implement", risk: "medium", taskClass: "src", currentMount, config,
-    runId: "W1-T1-1", taskId: "W1-T1", enabledProviders: ["claude" as const, "codex" as const],
+    runId: "W1-T1-19", taskId: "W1-T1", enabledProviders: ["claude" as const, "codex" as const],
   };
   for (const loadCells of [
     () => loadMountHeadroomCells(REPO_ROOT, empty),

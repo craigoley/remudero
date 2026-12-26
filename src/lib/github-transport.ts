@@ -501,11 +501,33 @@ export class GhJsonUnreadableResponseError extends RmdError {
 }
 
 function parseGhJsonBody(args: string[], body: string): unknown {
+  let answer: unknown;
   try {
-    return JSON.parse(body);
+    answer = JSON.parse(body);
   } catch (cause) {
     throw new GhJsonUnreadableResponseError(args[0] === "api" ? "api" : "command", cause);
   }
+  return withHeadRepositoriesStated(args, answer);
+}
+
+/** W1-T18901: every pull request GitHub answers leaves here saying where its head is. A place GitHub left out, or gave in a
+ *  form that names no repository, becomes null, which {@link headRepositoryRefusal} reads as unreadable. */
+export function withHeadRepositoriesStated(args: readonly string[], answer: unknown): unknown {
+  if (args[0] === "api" && args.some((arg) => /^\/?repos\/[^/]+\/[^/]+\/pulls(?:\/\d+)?(?:\?|$)/.test(arg)) && !args.includes("--jq")) {
+    const rows = (Array.isArray(answer) ? answer.flat() : [answer]) as Array<{ number?: unknown; head?: { repo?: { full_name?: unknown } | null } | null } | null>;
+    for (const row of rows) {
+      if (row === null || typeof row !== "object" || (row.head === undefined && row.number === undefined)) continue;
+      const name = row.head?.repo?.full_name;
+      if (typeof name !== "string" || name === "") row.head = { ...row.head, repo: null };
+    }
+  } else if (args.some((arg) => arg.includes("isCrossRepository"))) {
+    const graph = answer as { data?: { repository?: { pullRequests?: { nodes?: unknown } } } } | null;
+    const nodes = graph?.data?.repository?.pullRequests?.nodes;
+    for (const pr of (Array.isArray(nodes) ? nodes : [answer]) as Array<{ isCrossRepository?: unknown } | null>) {
+      if (pr !== null && typeof pr === "object" && typeof pr.isCrossRepository !== "boolean") pr.isCrossRepository = null;
+    }
+  }
+  return answer;
 }
 
 /** An explicit revalidation request; omitted preserves normal broker caching. */
@@ -982,12 +1004,15 @@ function ghCallSiteOutsideTransport(frames = Infinity): string {
 /** W1-T14807: the first repository frame outside the transport; node:, node_modules and outside-root frames skipped. */
 export function ghCallSiteFromStack(stack: string, transportFile: string, repoRoot: string): string {
   for (const line of stack.split("\n")) {
+    const functionName = /\bat\s+(?:async\s+)?([^ (]+)\s+\(/.exec(line)?.[1];
     const frame = /(?:^|[\s(])((?:file:\/\/)?\/[^\s()]+):(\d+):\d+\)?$/.exec(line);
     if (!frame) continue;
     const file = frame[1].startsWith("file://") ? fileURLToPath(frame[1]) : frame[1];
     if (file === transportFile) continue;
     const fromRoot = relative(repoRoot, file);
     if (fromRoot.startsWith("..") || isAbsolute(fromRoot) || fromRoot.split(sep).includes("node_modules")) continue;
+    if (fromRoot === "src/lib/git-push.ts" && functionName !== undefined &&
+        /^(?:runStepsAsync|runStepsSync|driveSteps|driveStepsAsync|driveIterator|driveIteratorAsync)$/.test(functionName)) continue;
     return `${fromRoot}:${frame[2]}`;
   }
   return "unknown";

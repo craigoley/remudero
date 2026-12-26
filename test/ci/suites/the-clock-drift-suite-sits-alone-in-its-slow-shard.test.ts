@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 // @ts-expect-error The manifest runner is plain .mjs and has no declaration file.
@@ -6,6 +7,8 @@ import * as tiers from "#scripts/test-tier-manifest.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const CLOCK_DRIFT = "test/infra/the-fifteen-clock-drift-suites-pass-a-seven-day-shift.test.ts";
+/** W1-T18704 moved the longest whole-suite runs of that file here; they need a shard of their own as much. */
+const CLOCK_DRIFT_WHOLE = "test/infra/the-longest-clock-drift-suites-pass-whole-at-the-sweep-shift.test.ts";
 
 test("W1-T16917 criterion 1: the clock-drift suite is packed alone in its slow shard", () => {
   const manifest = tiers.loadManifest(join(REPO_ROOT, "scripts/test-tier-manifest.json"));
@@ -14,8 +17,18 @@ test("W1-T16917 criterion 1: the clock-drift suite is packed alone in its slow s
   const shards: string[][] = tiers.balanceSlowFilesByDuration(slow, manifest, count);
   assert.deepEqual(shards.find(files => files.includes(CLOCK_DRIFT)), [CLOCK_DRIFT]);
   assert.deepEqual(shards.flat().sort(), slow.sort());
-  assert.deepEqual(tiers.mergeDurations(manifest, { [CLOCK_DRIFT]: 0 }).isolatedSlowFiles, [CLOCK_DRIFT]);
-  assert.deepEqual(tiers.foldDurationsEwma(manifest, {}).isolatedSlowFiles, [CLOCK_DRIFT]);
+  assert.deepEqual(tiers.mergeDurations(manifest, { [CLOCK_DRIFT]: 0 }).isolatedSlowFiles, [CLOCK_DRIFT, CLOCK_DRIFT_WHOLE]);
+  assert.deepEqual(tiers.foldDurationsEwma(manifest, {}).isolatedSlowFiles, [CLOCK_DRIFT, CLOCK_DRIFT_WHOLE]);
+});
+
+test("W1-T18704 criterion 3: each half of the clock-drift suite is packed alone in a slow shard", () => {
+  const manifest = tiers.loadManifest(join(REPO_ROOT, "scripts/test-tier-manifest.json"));
+  const { slow } = tiers.tierFiles(Object.keys(manifest.files), manifest);
+  const shards: string[][] = tiers.balanceSlowFilesByDuration(slow, manifest, tiers.slowTierShardPlan(manifest).count);
+  for (const file of [CLOCK_DRIFT, CLOCK_DRIFT_WHOLE]) {
+    assert.ok(existsSync(join(REPO_ROOT, file)), `${file} exists`);
+    assert.deepEqual(shards.find(files => files.includes(file)), [file]);
+  }
 });
 
 test("W1-T16917 criterion 2: the other slow files are packed by duration as before", () => {
