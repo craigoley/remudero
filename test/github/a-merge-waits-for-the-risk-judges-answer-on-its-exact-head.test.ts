@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { withdrawArmIfVerdictRefusesAsync } from "#src/cli/commands/review.js";
 import { armAutoMergeDetailed, armOutcomeReason, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { MAX_RETAINED_LINES_PER_STEP, rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import { handedOffHeadAwaitingJudgment, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -38,17 +40,39 @@ function arm(rows: Row[], head: string) {
   return { outcome: result.outcome, error: result.error ?? "", merged, said: said.join("\n") };
 }
 
-test("W1-T19072 criterion 1: a head the risk judge stopped does not merge when its review passes", () => {
+/** What the live ledger still holds of `rows` after a real rotation, with every step of theirs past its newest-200 cap. */
+function rotated(t: TestContext, rows: Row[], sweptPrs: readonly number[] = [N], ceilingBytes = 400_000): Row[] {
+  const at = (ms: number) => new Date(Date.parse("2026-12-26T03:00:00Z") + ms).toISOString();
+  const others = ["risk_judge.decision", "risk_judge.escalated", "verdict"].flatMap((step) =>
+    Array.from({ length: MAX_RETAINED_LINES_PER_STEP + 20 }, (_, i): Row => ({ step, pr_number: 90_000 + i,
+      pr_url: `https://github.com/craigoley/remudero/pull/${90_000 + i}`, head_sha: "c3".repeat(20), action: "proceed", verdict: "handed_off" })));
+  const swept = sweptPrs.map((prNumber): Row => ({ step: "sweep.disposed", task_id: TASK, pr_number: prNumber, pr_url: URL, head_sha: STOPPED }));
+  const noise = Array.from({ length: 2_000 }, (): Row => ({ step: "ci.polling", detail: "x".repeat(200) }));
+  const path = join(ownedFixtureDir(t, "risk-gate-rotation").dir, "ledger.ndjson");
+  writeFileSync(path, [...rows, ...others, ...swept, ...noise].map((row, i) => `${JSON.stringify({ ts: at(i), run_id: `R${i}`, ...row })}\n`).join(""));
+  assert.equal(rotateLedger(path, { ceilingBytes, now: () => new Date(at(60_000)) }).rotated, true);
+  return (readLedgerLines(path) as Row[]).filter((row) => row.step !== "sweep.disposed");
+}
+
+test("W1-T19072 criterion 1: a head the risk judge stopped does not merge when its review passes", (t: TestContext) => {
   const held = arm([handedOff, ...stopped(STOPPED), passed(STOPPED)], STOPPED);
   assert.deepEqual(held.merged, []);
+  // The stop outlives a rotation that carries only each step's newest rows, for as long as the pull request is open.
+  for (const ceilingBytes of [400_000, 60_000]) {
+    const late = arm([...rotated(t, [handedOff, ...stopped(STOPPED)], [N], ceilingBytes), passed(STOPPED)], STOPPED);
+    assert.deepEqual([late.merged, late.outcome], [[], "risk-refused"]);
+    assert.ok(late.error.includes(ISSUE));
+  }
+  assert.equal(rotated(t, stopped(STOPPED), []).some((row) => row.pr_number === N), false, "a pull request that left the queue keeps the cap");
   assert.equal(held.outcome, "risk-refused");
   assert.ok(held.error.includes(ISSUE), "the refusal links the judge's issue");
   assert.match(held.said, /automerge\.risk_refused/);
   assert.match(armOutcomeReason("risk-refused", "passed"), /risk judge stopped this head/);
 });
 
-test("W1-T19072 criterion 2: a new head that only took main in after a stop waits for its own judgment", () => {
-  for (const rows of [[handedOff, ...stopped(STOPPED), passed(NEXT)], [...stopped(STOPPED), passed(NEXT)]]) {
+test("W1-T19072 criterion 2: a new head that only took main in after a stop waits for its own judgment", (t: TestContext) => {
+  for (const rows of [[handedOff, ...stopped(STOPPED), passed(NEXT)], [...stopped(STOPPED), passed(NEXT)],
+    [...rotated(t, stopped(STOPPED)), passed(NEXT)]]) {
     const held = arm(rows, NEXT);
     assert.deepEqual(held.merged, []);
     assert.equal(held.outcome, "risk-refused");
@@ -57,7 +81,8 @@ test("W1-T19072 criterion 2: a new head that only took main in after a stop wait
   }
 });
 
-test("W1-T19072 criterion 3: a review that passes before the risk judge answers does not merge its head", () => {
+test("W1-T19072 criterion 3: a review that passes before the risk judge answers does not merge its head", (t: TestContext) => {
+  assert.deepEqual(arm([...rotated(t, [handedOff]), passed(NEXT)], NEXT).merged, [], "the hand-off outlives a rotation too");
   for (const unanswered of [[], [ruled(NEXT, "proceed", { availability: "unavailable" })]]) {
     const held = arm([handedOff, passed(NEXT), ...unanswered], NEXT);
     assert.deepEqual(held.merged, []);
@@ -84,7 +109,9 @@ test("W1-T19072 criterion 5: an arm GitHub kept from an earlier head is withdraw
   assert.deepEqual(await withdraw([handedOff, ruled(STOPPED, "proceed"), armed]), [URL]);
   assert.deepEqual(await withdraw(new Error("ledger unreadable")), [URL], "a ledger that cannot be read withdraws");
   assert.deepEqual(await withdraw([handedOff, armed, ruled(NEXT, "proceed")]), [], "a judged head keeps its arm");
-  assert.deepEqual(await withdraw([handedOff]), [], "no earlier arm, so no call to GitHub");
+  // The run's own arm row names no pull request, so no row is asked for: GitHub answers "not armed" where none stands.
+  assert.deepEqual(await withdraw([handedOff, { step: "automerge.armed", at: "verdict", outcome: "armed", task_id: TASK, head_sha: STOPPED }]), [URL]);
+  assert.deepEqual(await withdraw([]), [], "a pull request the judge does not cover keeps its arm");
 
   // The production read, over a ledger file that holds other pull requests' rows too.
   const ledgerPath = join(ownedFixtureDir(t, "risk-gate-withdraw").dir, "ledger.ndjson");
@@ -102,7 +129,7 @@ test("W1-T19072 criterion 5: an arm GitHub kept from an earlier head is withdraw
 
 test("W1-T19072 criterion 6: the sweep judges a new head after a stop and merges it once the judge lets it go", async (t: TestContext) => {
   const root = ownedFixtureDir(t, "risk-gate-sweep").dir;
-  const rows: Row[] = [...stopped(STOPPED), passed(NEXT)];
+  const rows: Row[] = [...rotated(t, stopped(STOPPED)), passed(NEXT)];
   const pr = { prNumber: N, prUrl: URL, taskId: TASK, reviewState: "success", checksState: "green", unmetCriteria: [], priorStrikes: 0,
     lastActivityAt: "2026-12-26T04:12:00Z", headSha: NEXT, autoMergeArmed: false } as unknown as OpenPrView;
   const merged: string[] = [];

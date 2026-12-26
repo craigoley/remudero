@@ -587,26 +587,25 @@ function armWithdrawalReason(verdict: Pick<ReviewVerdict, "state" | "capped" | "
   return decision.arm ? undefined : decision.reason;
 }
 
-const STANDING_ARM_STEPS = ["automerge.armed", "verdict", "risk_judge.decision", "risk_judge.escalated", "automerge.risk_override_observed",
+const RISK_HOLD_STEPS = ["verdict", "risk_judge.decision", "risk_judge.escalated", "automerge.risk_override_observed",
   "automerge.capped_override_granted"];
 
 /** W1-T19072: GitHub keeps an auto-merge through a push, so an arm taken at an earlier head merges a new head the moment
- *  this pass is posted. Why that arm must go first, or undefined: no earlier arm, or the risk judge let this head go.
- *  A ledger that cannot be read answers neither question, so it withdraws; the sweep arms the head again. */
-async function standingArmRiskHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
+ *  this pass is posted. Why any such arm must go first, or undefined once the risk judge let this head go. It asks no
+ *  ledger row whether an arm stands: the run's own arm row names no pull request, and GitHub answers a needless
+ *  withdrawal with "not armed". A ledger that cannot be read withdraws too; the sweep arms the head again. */
+async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
   injected?: () => ReadonlyArray<Record<string, unknown>>): Promise<string | undefined> {
   const prNumber = mergeTargetFromPrUrl(ctx.prUrl)?.prNumber;
   if (verdict.state !== "success" || prNumber === undefined) return undefined;
   let lines: ReadonlyArray<Record<string, unknown>>;
   try {
-    lines = injected?.() ?? await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false, step: STANDING_ARM_STEPS,
+    lines = injected?.() ?? await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false, step: RISK_HOLD_STEPS,
       where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha });
   } catch (error) {
-    const reason = `the ledger could not be read for an earlier arm: ${String((error as Error)?.message ?? error)}`;
+    const reason = `the ledger could not be read for the risk judge's ruling: ${String((error as Error)?.message ?? error)}`;
     return reason;
   }
-  if (!lines.some((row) => row.step === "automerge.armed" && row.outcome === "armed" && row.pr_url === ctx.prUrl &&
-      row.head_sha !== ctx.headSha)) return undefined;
   return riskJudgmentHold(lines, { prNumber, prUrl: ctx.prUrl, headSha: ctx.headSha },
     cappedOverrideFromLedger([...lines], ctx.taskId, ctx.headSha, ctx.prUrl) !== undefined);
 }
@@ -630,11 +629,11 @@ export async function withdrawArmIfVerdictRefusesAsync(
     disarm?: (prUrl: string) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
   } = {},
 ): Promise<{ withdrawn: boolean; outcome?: DisarmOutcome | void }> {
-  // Only a capped verdict reads its operator override here; a pass reads its earlier arm below. Both reads are awaited.
+  // Only a capped verdict reads its operator override here; a pass reads the risk judge's ruling below. Both reads are awaited.
   const rows = !verdict.capped ? [] : deps.ledgerLines?.() ??
     await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false,
       step: ["automerge.capped_override_granted"], where: (row) => row.head_sha === ctx.headSha });
-  const refusal = armWithdrawalReason(verdict, ctx, () => rows) ?? await standingArmRiskHold(verdict, ctx, deps.ledgerLines);
+  const refusal = armWithdrawalReason(verdict, ctx, () => rows) ?? await unjudgedPassHold(verdict, ctx, deps.ledgerLines);
   if (refusal === undefined) return { withdrawn: false };
   const renewToken = deps.renewToken ?? (() => renewReviewPublisherToken({ force: true }));
   const outcome = await (deps.disarm ?? ((prUrl: string) => disarmAutoMergeAsync(prUrl, realArmDepsAsync(), { renewToken })))(ctx.prUrl);
