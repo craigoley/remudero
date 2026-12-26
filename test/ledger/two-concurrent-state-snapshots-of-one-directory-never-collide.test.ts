@@ -225,7 +225,7 @@ test("snapshot publication retries a rename race and propagates unrelated filesy
     const f = fixture(t);
     const rename = fs.renameSync;
     let raced = false;
-    const mock = t.mock.method(fs, "renameSync", (from, to) => {
+    const mock = t.mock.method(fs, "renameSync", (from: Parameters<typeof renameSync>[0], to: Parameters<typeof renameSync>[1]) => {
       if (!raced && to === join(f.backups, NAME)) {
         raced = true;
         if (code !== "EACCES") {
