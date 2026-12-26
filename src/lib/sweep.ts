@@ -32325,10 +32325,14 @@ async function runSweepPinned(
         from_head: pr.headRefName, head_sha: pr.headSha };
       const otherReds = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
         .filter(name => name !== "head-identity-gate" && name !== "ci-gate");
-      // W1-T19149: a standing hold is recorded once per PR, head and reason, not once per sweep pass.
+      // W1-T19149: a hold is recorded when its kind starts or changes on this head, not once per sweep pass.
+      // The kind drops the detail after the colon (judge scores, pending check names), which differs between passes.
+      const holdKind = (reason: string): string =>
+        reason.split(":", reason.startsWith("quietness not established:") ? 2 : 1).join(":");
       const recordHold = (reason: string): void => {
-        if (!readLedger(deps.ledgerPath).some(r => r.step === "pr.identity_trailer.refused" && r.from_pr === pr.prNumber &&
-          r.head_sha === pr.headSha && r.reason === reason)) {
+        const last = readLedger(deps.ledgerPath).findLast(r => r.step === "pr.identity_trailer.refused" &&
+          r.from_pr === pr.prNumber && r.head_sha === pr.headSha);
+        if (holdKind(String(last?.reason)) !== holdKind(reason)) {
           appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason });
         }
       };

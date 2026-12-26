@@ -65,16 +65,32 @@ test("W1-T19149: pr.identity_trailer.refused no longer recurs", async () => {
 test("W1-T19149: pr.identity_trailer.refused no longer recurs for a refused trailer plan either", async () => {
   const h = harness();
   try {
+    let pass = 0;
+    let pendingChecks: string[] = [];
+    let judged = () => `activity judge chose wait: {"wait":0.${60 + pass},"trailer":0.${40 - pass}}`;
     h.deps.headRehome = {
       observe: async original => ({ ...original, state: "open", title: "fix: x", body: "", changedFiles: ["a.ts"],
-        commitMessages: ["fix: x"], activity: [] }),
-      judgeQuiet: async () => ({ quiet: false, reason: "author session is still working" }),
+        commitMessages: ["fix: x"], activity: [], pendingChecks }),
+      judgeQuiet: async () => ({ quiet: false, reason: judged() }),
       readHead: async () => SHA,
       appendIdentityCommit: async () => NEW_HEAD,
     };
-    for (let pass = 0; pass < 3; pass++) await h.sweep(pr(identityOnly));
+    // The production judge puts its scores in the reason, and they differ from pass to pass.
+    for (; pass < 3; pass++) await h.sweep(pr(identityOnly));
     assert.equal(h.refusals().length, 1);
-    assert.match(String(h.refusals()[0].reason), /author session is still working/);
+    assert.match(String(h.refusals()[0].reason), /chose wait: \{"wait":0\.60/);
+
+    // A judge that stops answering is a different hold, recorded once whatever detail it gives.
+    judged = () => `quietness judge unavailable: attempt ${pass}`;
+    for (; pass < 6; pass++) await h.sweep(pr(identityOnly));
+    assert.equal(h.refusals().length, 2);
+
+    // So is waiting on checks, while the list of pending names shrinks.
+    for (const names of [["ci", "lint"], ["lint"]]) {
+      pendingChecks = names;
+      await h.sweep(pr(identityOnly));
+    }
+    assert.deepEqual(h.refusals().slice(2).map(row => row.reason), ["checks unfinished: ci, lint"]);
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }
@@ -94,6 +110,10 @@ test("W1-T19149: the symptom is still recorded when its failure occurs", async (
     // A thrown attempt is a new failure each time it happens, so each one is recorded.
     await h.sweep(pr(identityOnly));
     assert.equal(h.refusals().length, 5);
+    // An earlier hold that returns after a different refusal on the same head is a new occurrence.
+    await h.sweep();
+    assert.equal(h.refusals().length, 6);
+    assert.equal(h.refusals()[5].reason, "other reds present");
   } finally {
     rmSync(h.dir, { recursive: true, force: true });
   }
