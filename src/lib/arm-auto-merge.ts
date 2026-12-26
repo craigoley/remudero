@@ -314,6 +314,9 @@ interface ArmMergeFacts {
   mergeableState?: string;
 }
 
+/** W1-T16320: the head named by the pull row that answered a facts read. Held beside the facts, whose published shape stays as it was. */
+const factsHeads = new WeakMap<ArmMergeFacts, string>();
+
 /** Private mirror of run-task.ts's `mergeFactsFromRest`. */
 function mergeFactsFromRest(pr: unknown, compare: unknown): ArmMergeFacts {
   const p = (pr ?? {}) as { mergeable?: unknown; mergeable_state?: unknown };
@@ -352,7 +355,9 @@ function* mergeFactsSteps(owner: string, repo: string, prNumber: number, fetch: 
     const base = pr?.base?.ref;
     const head = pr?.head?.sha;
     const compare = base && head ? yield* step(() => fetch(["api", `repos/${owner}/${repo}/compare/${base}...${head}`])) : undefined;
-    return mergeFactsFromRest(pr, compare);
+    const facts = mergeFactsFromRest(pr, compare);
+    if (head) factsHeads.set(facts, head);
+    return facts;
   } catch {
     // fails soft: readMergeFacts is optional on ArmDeps, and an unreadable read must degrade to
     // "no facts" (directMergePreflight then refuses on the missing MERGEABLE reading) rather than
@@ -1548,11 +1553,31 @@ function* armDetailedSteps(
  * armAutoMergeAtOpen} share the EXACT same completion logic rather than duplicating it.
  */
 type DirectMergePreflightDeps = Pick<ArmDeps<true>, "say"> &
-  Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "isMerged" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync">>;
+  Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "isMerged" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync">> & {
+    /** W1-T16320: our own green read admits this merge, so GitHub is asked for the live head first. */
+    confirmHead?: true;
+  };
 
 type DirectMergePreflightDecision =
   | { proceed: true; evidence?: DirectMergePreflightEvidence; checked?: CheckedMerge }
   | { proceed: false; result: ArmAttemptResult };
+
+/** W1-T16320 — every check and fact judged so far names `judgedHead`; a moved head is left for the next pass to judge. */
+function headMovedRefusal(
+  prUrl: string,
+  deps: Pick<ArmDeps<true>, "say">,
+  judgedHead: string,
+  liveHead: string,
+  before: "re-read" | "merge" | "arm",
+  context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
+): { proceed: false; result: ArmAttemptResult } {
+  const moved = `head moved from ${judgedHead} to ${liveHead} before the ${before}`;
+  deps.say(`automerge.direct_merge_preflight_refused (W1-T12059): ${moved} — left unmerged for a later pass: ${prUrl}`);
+  return {
+    proceed: false,
+    result: { outcome: "direct-merge-preflight-refused", ...context, directMergePreflight: { priorHeadSha: judgedHead, remedy: "retry-later", error: moved } },
+  };
+}
 
 /**
  * W1-T2855 — the one gate every direct REST merge in {@link attemptArm} crosses immediately
@@ -1572,9 +1597,9 @@ function* directMergePreflightSteps(
   const ask = rereads > 0 ? ASK_GITHUB : undefined;
 
   let observedHead = priorHeadSha ?? reused?.head;
-  if ((observedHead === undefined || rereads > 0) && deps.headSha) {
+  if ((observedHead === undefined || rereads > 0 || deps.confirmHead) && deps.headSha) {
     try {
-      observedHead = yield* step(() => deps.headSha!(prUrl, ask));
+      observedHead = yield* step(() => deps.headSha!(prUrl, deps.confirmHead ? ASK_GITHUB : ask));
     } catch (e) {
       const headRead = { error: String((e as Error)?.message ?? e) };
       deps.say(
@@ -1591,12 +1616,7 @@ function* directMergePreflightSteps(
       };
     }
     if (priorHeadSha !== undefined && observedHead !== priorHeadSha) {
-      const moved = `head moved from ${priorHeadSha} to ${String(observedHead)} before the re-read`;
-      deps.say(`automerge.direct_merge_preflight_refused (W1-T12059): ${moved} — left unmerged for a later pass: ${prUrl}`);
-      return {
-        proceed: false,
-        result: { outcome: "direct-merge-preflight-refused", ...context, directMergePreflight: { priorHeadSha, remedy: "retry-later", error: moved } },
-      };
+      return headMovedRefusal(prUrl, deps, priorHeadSha, observedHead, rereads > 0 ? "re-read" : "merge", context);
     }
   }
   let facts: ArmMergeFacts;
@@ -1607,6 +1627,10 @@ function* directMergePreflightSteps(
     const failedRead = { error: String((e as Error)?.message ?? e) };
     facts = {};
     readError = failedRead.error;
+  }
+  const factsHead = factsHeads.get(facts);
+  if (observedHead !== undefined && factsHead !== undefined && factsHead !== observedHead) {
+    return headMovedRefusal(prUrl, deps, observedHead, factsHead, "merge", context);
   }
   const baseEvidence = {
     ...(observedHead !== undefined ? { priorHeadSha: observedHead } : {}),
@@ -1975,6 +1999,10 @@ function* ownFilesBeforeArmSteps(
     deps.say(`automerge.direct_merge_preflight_refused (W1-T16152): ${failedRead.error} — arm withheld for a later pass: ${prUrl}`);
     return { proceed: false, result: { outcome: "direct-merge-preflight-refused",
       directMergePreflight: { ...headEvidence, remedy: "retry-later", error: failedRead.error } } };
+  }
+  const factsHead = factsHeads.get(facts);
+  if (head !== undefined && factsHead !== undefined && factsHead !== head) {
+    return headMovedRefusal(prUrl, deps, head, factsHead, "arm");
   }
   const baseEvidence = { ...headEvidence,
     ...(facts.behindBy !== undefined ? { behindBy: facts.behindBy } : {}),
@@ -2562,7 +2590,7 @@ function* attemptArmSteps(
         yield* step(() => deps.contributorAdmission?.(prUrl, priorHeadSha));
         const heldBeforeWrite = yield* holdsBeforeWriteSteps(prUrl, deps);
         if (heldBeforeWrite) return heldBeforeWrite;
-        yield* step(() => deps.mergeDirect(prUrl));
+        yield* step(() => deps.mergeDirect(prUrl, preflight.evidence?.priorHeadSha));
         deps.say(`automerge.rate_limited_rest_merge (W1-T1255; arm refused on quota, PR already green): ${prUrl}`);
         return { outcome: "direct-merged", error: msg, rateLimit: quota, directMergePreflight: preflight.evidence };
       } catch (e3) {
@@ -2598,7 +2626,7 @@ function* attemptArmSteps(
                 yield* step(() => deps.contributorAdmission?.(prUrl, priorHeadSha));
                 const heldBeforeWrite = yield* holdsBeforeWriteSteps(prUrl, deps);
                 if (heldBeforeWrite) return heldBeforeWrite;
-                yield* step(() => deps.mergeDirect(prUrl));
+                yield* step(() => deps.mergeDirect(prUrl, retryPreflight.evidence?.priorHeadSha));
                 deps.say(
                   `automerge.rate_limited_rest_merge (W1-T1255; settled mergeable on retry ${read}): ${prUrl}`,
                 );
@@ -2829,7 +2857,7 @@ function* mergeDirectAfterPreflightSteps(
         return late.proceed ? { outcome: "direct-merge-preflight-refused" } : late.result;
       }
     }
-    yield* step(() => checked ? deps.mergeDirect(prUrl, checked.judged.headSha) : deps.mergeDirect(prUrl));
+    yield* step(() => deps.mergeDirect(prUrl, checked?.judged.headSha ?? evidence?.priorHeadSha));
     deps.say(`automerge.clean_status_direct_merge (already green — merged now): ${prUrl}`);
     return { outcome: "direct-merged", directMergePreflight: evidence };
   } catch (e2) {
@@ -2866,7 +2894,7 @@ function* mergeDirectAfterPreflightSteps(
             yield* step(() => deps.contributorAdmission?.(prUrl, evidence?.priorHeadSha));
             const heldBeforeRetry = yield* holdsBeforeWriteSteps(prUrl, deps);
             if (heldBeforeRetry) return heldBeforeRetry;
-            yield* step(() => deps.mergeDirect(prUrl));
+            yield* step(() => deps.mergeDirect(prUrl, finalEvidence?.priorHeadSha));
             deps.say(`automerge.clean_status_direct_merge (W1-T11259; merged on retry ${read}): ${prUrl}`);
             return { outcome: "direct-merged", directMergePreflight: finalEvidence };
           } catch (e4) {
@@ -3034,7 +3062,8 @@ function* attemptPlanPrMergeSteps(
     return yield* admittedDirectMergeSteps(prUrl, priorHeadSha, deps, function* () {
       const preflight = yield* directMergePreflightSteps(
         prUrl,
-        { ...deps, readMergeFacts: () => fresh, readPlanTouch: () => planTouch },
+        // W1-T16320: `blocked` merges on our own read of priorHeadSha, which says nothing about a head pushed since.
+        { ...deps, readMergeFacts: () => fresh, readPlanTouch: () => planTouch, ...(greenBlocked ? { confirmHead: true as const } : {}) },
         priorHeadSha,
       );
       if (!preflight.proceed) return preflight.result;
