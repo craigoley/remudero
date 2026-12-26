@@ -37316,7 +37316,8 @@ async function runSweepPinned(
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
       const seed = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
         contractRevision: pr.taskId ? deps.readTaskContractRevision?.(pr.taskId) : undefined,
-        bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body) });
+        bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body),
+        checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [] });
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
         ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),
