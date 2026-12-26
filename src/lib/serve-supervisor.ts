@@ -1369,23 +1369,26 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
    * exited, read with the same reader the handoff is judged with. Overlap is the largest fall from the pre-fork
    * reading, or from a higher one after it, to a later reading: the cgroup counts the threads shed just before the
    * fork as gone only about a second later. With no pre-fork reading or none in the window there is none, never a zero.
+   * W1-T19037: the lowest reading of the window goes on the row too, for the `serve-handoff-memory-dip` incident rule.
    */
-  const overlapWindow = (): { sample: () => void; result: () => { overlapPeakBytes?: number; overlapSamples: number } } => {
+  const overlapWindow = (): { sample: () => void; result: () => { overlapPeakBytes?: number; overlapLowestFreeBytes?: number; overlapSamples: number } } => {
     const usable = (bytes: number | undefined): bytes is number => bytes !== undefined && Number.isFinite(bytes);
     const before = freeMemory();
     let highest = before;
     let fall: number | undefined;
+    let lowest: number | undefined;
     let samples = 0;
     return {
       sample: () => {
         const free = freeMemory();
         if (!usable(free)) return;
         samples += 1;
+        lowest = Math.min(lowest ?? free, free);
         if (!usable(highest)) return;
         fall = Math.max(fall ?? highest - free, highest - free);
         highest = Math.max(highest, free);
       },
-      result: () => ({ overlapPeakBytes: fall, overlapSamples: samples }),
+      result: () => ({ overlapPeakBytes: fall, overlapLowestFreeBytes: lowest, overlapSamples: samples }),
     };
   };
 
@@ -1681,7 +1684,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     const up = await bringUp(slot, overlap.sample);
     if (!up.generation) {
       failed.add(slot.sha);
-      opts.log("serve.handoff_aborted", { sha: slot.sha, fromSha: from.slot.sha, criterion: up.criterion, detail: up.detail, readyMs: up.readyMs });
+      opts.log("serve.handoff_aborted", { sha: slot.sha, fromSha: from.slot.sha, criterion: up.criterion, detail: up.detail, readyMs: up.readyMs, overlapLowestFreeBytes: overlap.result().overlapLowestFreeBytes });
       return;
     }
     previous = from.slot;
@@ -1700,7 +1703,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     pressure = { value: decayedPressure(pressure, lastDoneAt, spacingHalfLifeMs) + 1, at: lastDoneAt };
     opts.log("serve.handoff_done", {
       fromSha: from.slot.sha, toSha: slot.sha, deps: slot.deps, prepMs, readyMs: up.readyMs, drainMs, peakBytes: largestRss || undefined, pressure: Number(pressure.value.toFixed(3)),
-      overlapPeakBytes: measured.overlapPeakBytes, overlapSamples: measured.overlapSamples,
+      overlapPeakBytes: measured.overlapPeakBytes, overlapLowestFreeBytes: measured.overlapLowestFreeBytes, overlapSamples: measured.overlapSamples,
       ...(from.workersShedAt === undefined ? {} : { workersShedMs: lastDoneAt - from.workersShedAt }),
     });
     askSwapProbe(up.generation, "handoff", from.slot.sha);

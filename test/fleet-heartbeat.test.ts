@@ -34,7 +34,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { runBeat, REAL_SCRIPT, REPO_ROOT, type Beat, type Call } from "#test/helpers/fleet-heartbeat-harness.js";
+import { runBeat, REAL_SCRIPT, REPO_ROOT, type Beat, type BeatOpts, type Call } from "#test/helpers/fleet-heartbeat-harness.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 
@@ -418,6 +418,79 @@ const FRESH_ROWS: readonly RelativeRow[] = [
   [9_000_000, { step: "daemon.boot", head_sha: "0123456789abcdef0123456789abcdef01234567" }],
   [45_000, { step: "daemon.alive", tick: 3, poll_interval_ms: 60_000 }],
 ];
+
+function beatWithProcessListing(
+  table: string,
+  { engine = "Engine", status = 0, ...beatOpts }: Pick<BeatOpts, "env" | "ledger"> & { engine?: string; status?: number } = {},
+): Beat {
+  const dockerStub = `case "$1" in
+  version) printf '%s\\n' '${engine}' ;;
+  top)
+    if [ '${engine}' = 'Podman Engine' ] && [ "$3" != hpid,args ]; then
+      printf '%s\\n' 'PID COMMAND' '37 rmd daemon active remudero DAEMON-1 slot-a'
+      exit 0
+    fi
+    cat <<'PROCESS_TABLE'
+${table}
+PROCESS_TABLE
+    exit ${status}
+    ;;
+  inspect)
+    case "$*" in *'.State.Pid'*) printf '80123\\n' ;; esac
+    ;;
+  exec)
+    case "$*" in *' ps'*) printf '%s\\n' 'PID COMMAND' '37 rmd daemon active remudero DAEMON-1 slot-a' ;; esac
+    ;;
+esac
+`;
+  return runBeat({ ...beatOpts, dockerStub, stateFiles: { "heartbeat-count.txt": "1\n" } });
+}
+
+test("fleet heartbeat publishes the host pid for exactly one promoted daemon process", () => {
+  for (const [engine, header, format] of [
+    ["Engine", "PID", ["-ww", "-eo", "pid,args"]],
+    ["Podman Engine", "HPID", ["hpid,args"]],
+  ] as const) {
+    const beat = beatWithProcessListing([
+      `   ${header}    COMMAND`,
+      "  80123    /usr/bin/tini -- /entrypoint.sh",
+      "  80124    node bin/rmd daemon --standby",
+      "  80125    rmd daemon active remudero DAEMON-1 slot-a",
+      "  80126    node worker.js rmd daemon active remudero",
+    ].join("\n"), { engine, env: { RMD_HEARTBEAT_CONTAINER: "daemon-blue" } });
+    assert.equal(beat.status, 0, beat.stderr);
+    assert.equal(field(beat.published, "daemon_host_pid"), "80125", engine);
+    assert.deepEqual(beat.dockerCalls.filter(([cmd]) => cmd === "top"), [["top", "daemon-blue", ...format]]);
+  }
+});
+
+test("fleet heartbeat leaves the host pid unknown when process observation is not unique", () => {
+  const title = "rmd daemon active remudero DAEMON-1 slot-a";
+  const cases = [
+    ["absent", "PID COMMAND\n80123 /usr/bin/tini", 0],
+    ["ambiguous", `PID COMMAND\n80125 ${title}\n80126 rmd daemon active remudero DAEMON-2 slot-b`, 0],
+    ["unreadable pid", `PID COMMAND\n- ${title}`, 0],
+    ["failed read with partial output", `PID COMMAND\n80125 ${title}`, 1],
+  ] as const;
+  for (const [label, table, status] of cases) {
+    const iso = fixtureClock();
+    const beat = beatWithProcessListing(table, { status, ledger: timestampRows(FRESH_ROWS, iso) });
+    assert.equal(beat.status, 0, beat.stderr);
+    assert.equal(field(beat.published, "daemon_host_pid"), "null", label);
+    assert.equal(field(beat.published, "daemon_last_step"), "daemon.alive", label);
+    assert.equal(field(beat.published, "daemon_last_ts"), iso(45_000), label);
+    assert.equal(field(beat.published, "daemon_verdict"), "live", label);
+  }
+});
+
+test("fleet heartbeat never substitutes the container init or namespace pid for the host pid", () => {
+  const beat = beatWithProcessListing("HPID COMMAND\n80123 /usr/bin/tini\n80125 node bin/rmd daemon --standby", {
+    engine: "Podman Engine",
+    ledger: timestampRows([[0, { step: "daemon.standby_promoted", pid: 37, host_pid: null }]]),
+  });
+  assert.equal(beat.status, 0, beat.stderr);
+  assert.equal(field(beat.published, "daemon_host_pid"), "null");
+});
 
 test("the beat carries the container restart budget ALONGSIDE daemon liveness — both, or the field is worthless", () => {
   const beat = runBeat({ ledger: timestampRows(FRESH_ROWS), dockerStub: runtimeStub("1 5 on-failure") });

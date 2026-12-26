@@ -21,6 +21,8 @@
 # on base aa95c193db, which contains #24054, still ask for their record ~32 minutes later (W1-T15457, W1-T15678, W1-T15679,
 # W1-T15825, W1-T15859), as do W1-T15757, W1-T15806, W1-T15852, W1-T18212, W1-T18694, W1-T18896 and W1-T18971. The brief's
 # wording changed; the record's absence did not. No discharge is claimed (DR-18(i)); the falsifier does not match.
+# R140: seventeen harvest items ask for the task record from the ops catalog (W1-T18867, W1-T18997, W1-T18950, W1-T15828,
+# W1-T18733, W1-T15925 and W1-T15944 among them, all seven of which shipped). No discharge is claimed; the falsifier does not match.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
