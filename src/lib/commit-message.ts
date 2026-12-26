@@ -603,6 +603,7 @@ export function typecheckStep(
     try {
       for (const pass of passes) {
         const reuse = watchTypecheckReuse(pass.buildInfo);
+        pass.start();
         const run = spawn(tsc, [...pass.args, ...tight], { cwd: repoRoot, env: typecheckEnv(process.env), measureTypecheck: true });
         runs.push({ ...run, observation: { ...run.observation, reuse: reuse() } });
         output += (passes.length > 1 ? newDiagnostics(seen, run.stdout) : run.stdout) + run.stderr;

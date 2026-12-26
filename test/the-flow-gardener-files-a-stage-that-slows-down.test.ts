@@ -315,7 +315,7 @@ test("unreadable inputs are named: the ledger stops the pass, a CI read, the pla
   assert.equal(flowPassDue(h.deps.stateDir, h.deps.clock), true, "an unread ledger leaves the day due");
 
   h.sources.readLedger = () => ({ ok: true, rows: corpus(), unread: [] });
-  h.sources.readCi = async (sha) => { if (sha === "9103head0") throw new Error("HTTP 502"); return undefined; };
+  h.sources.readCi = async (sha) => { if (sha === "9103head0") throw new Error("HTTP 502"); return { minutes: 20, doneMs: NOW - 30 * DAY }; };
   h.sources.planTasks = () => { throw new Error("plan/tasks.d: duplicate key"); };
   await writeFile(join(h.deps.stateDir, "flow-gardener.json"), "{not json");
   assert.equal(flowPassDue(h.deps.stateDir, h.deps.clock), true, "a corrupt state is due, so the pass can name it");

@@ -370,7 +370,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
         openPrError = String(error);
         log("read_plane.open_failed", { reason: openPrError });
       }
-      recordHeadReadCounts(dirname(ledgerPath), withHeadsInView(headReadGate.counts(), openPrRows));
+      recordHeadReadCounts(dirname(ledgerPath), withHeadsInView(headReadGate.takeCounts(), openPrRows));
     }
     lap("open_pr_reads");
     let prior = request.previousProjection;
@@ -3174,7 +3174,7 @@ export function buildOpenPrViewsAsync(
       try {
         return (rows = await fetchOpenPrsWithPostedIdsAsync(owner, repo, transport, deps.pacer, sweeper.gate, leftToPersonRecorder(ledgerPath, "listing")));
       } finally {
-        recordHeadReadCounts(stateDir, withHeadsInView(sweeper.gate.counts(), rows));
+        recordHeadReadCounts(stateDir, withHeadsInView(sweeper.gate.takeCounts(), rows));
       }
     },
     ciFailures: (o, r, rollup) => paceGhEntryAsync(deps.pacer, isGhRateLimitError, async () => ciFailures(o, r, rollup)),
