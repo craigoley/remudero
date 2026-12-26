@@ -249,7 +249,7 @@ test("W1-T4243: the measurement cadence ledgers ONE knowledge.measured row, and 
   const s = summarize([row] as never[], daysAgo(1));
   assert.ok(s.knowledgeMeasured, "the digest picks up the latest knowledge.measured row in its window");
   const line = renderKnowledgeMeasured(s.knowledgeMeasured!);
-  assert.match(line, /^knowledge \(30d, 3 run\(s\)/);
+  assert.match(line, /^knowledge \(measured \d{4}-\d{2}-\d{2}, 30d, 3 run\(s\)/);
   assert.match(line, /blind: none/);
   assert.match(line, /unmeasurable 1/);
   assert.equal(summarize([], daysAgo(1)).knowledgeMeasured, undefined);

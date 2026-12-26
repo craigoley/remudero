@@ -135,6 +135,8 @@ async function strike(opts: {
     testTheater: false, summary: state === "failure" ? "unmet: the parser rejects a torn row" : "met", floorDegraded: false,
     capped: false, keywordOnly: false, planOnly: false, headSha: base, reviewerOutcome: state });
   const host: FixCommandHost = { ...fixCommandHost(), ...(opts.wired === false ? { runFixSelfCheck: undefined } : {
+    // W1-T18907 records proofs before the check; its own suite covers that, so no proof child starts here.
+    runSelfCheckProof: async () => { throw new Error("not run in this suite"); },
     runFixSelfCheck: async (args: FixSelfCheckRunArgs): Promise<FixSelfCheckRunResult> => {
       rig.events.push(`self-check ${args.commitSha}`);
       rig.checks.push(args);
@@ -279,7 +281,7 @@ test("W1-T14136: the production host spawns the review lane's read-only reviewer
   const controller = new AbortController();
   const result = await runFixSelfCheckWith(async (args) => { spawned.push(args); return worker(ALL_PASS); }, {
     worktreePath: "/wt", commitSha: "abc", prompt: "judge it", timeoutMs: FIX_SELF_CHECK_TIMEOUT_MS, signal: controller.signal,
-    mount: REVIEWER, settingsFile: "/s.json", config: { root: "/r" } as Config, budgetUsd: 3, runId: "R", taskId: "W1-T9" });
+    mount: REVIEWER, settingsFile: "/s.json", config: { root: "/r" } as Config, budgetUsd: 3, runId: "R", taskId: "W1-T9", work: {} });
   assert.equal(result.transcript, ALL_PASS);
   const args = spawned[0]!;
   assert.equal(args.cwd, "/wt");

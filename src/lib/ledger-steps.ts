@@ -136,6 +136,24 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["off", "unavailable"],
   },
   {
+    step: "cpu_waste.day",
+    meaning: "One ended day's CPU per run, pass or hour of each kind of work, by source file or program, and how many run children started.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "cpu_waste.found",
+    meaning: "What the CPU loop would file for the newest ended day: a part that got dearer, work that runs more often, or the costliest part; what is under way already, what rose and is no finding, and whose earlier days no longer compare.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "cpu_waste.declined",
+    meaning: "The CPU pass could not read the whole ledger or a history, or another pass was running.",
+    writer: ["pass", "runCpuWaste"],
+    outcomes: ["unavailable"],
+  },
+  {
     step: "inbox.draft_cache_missing",
     meaning: "The daemon skipped a proposal because its current input already has a lint-clean draft receipt, and the cache has no draft for that input. Recorded once per proposal and input.",
     writer: ["buildInboxDraftHook"],
@@ -240,7 +258,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "machine_judge.attempt_spend",
     meaning: "One machine-filing judge attempt's own reported monetary evidence, before parsing. Unknown prices and unstarted calls stay unknown; subscription notional is separate and no figure is an invoice. Assignment and attempt receipts do not produce additional spend.",
-    writer: ["productionMachineFilingJudgePorts"],
+    writer: ["productionFilingRiskJudge"],
     outcomes: ["result", "failed", "not-started"],
   },
   {
@@ -280,6 +298,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "arm-error-ignored",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
       "no-merge-boundary-refused",
     ],
   },
@@ -302,6 +321,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "direct-merge-preflight-refused",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
       "plan-pr-held",
       "skipped",
     ],
@@ -338,6 +358,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "arm-error-ignored",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
     ],
   },
   {
@@ -573,7 +594,9 @@ const SEED_ROWS: readonly SeedRow[] = [
       "headroom, and every criterion the two reviews read differently (null when the shadow gave no verdict, with " +
       "its reason). skipped: no shadow ran because the shadow provider's measured headroom did not admit one, its " +
       "capacity could not be read, no live review names a model to pin, or no pairing covers the live provider; " +
-      "the row names that short resource. unread: the pairing could not read the whole ledger union.",
+      "the row names that short resource. unread: the pairing could not read the whole ledger union. " +
+      "On a paired or skipped row, pr_url and head_sha are the join key, and " +
+      "its envelope run_id names the sweep run that wrote the row, not a run branch.",
     writer: ["pairLiveReview", "buildSweepEffects"],
     outcomes: ["paired", "skipped", "unread"],
   },
@@ -585,9 +608,23 @@ const SEED_ROWS: readonly SeedRow[] = [
       "paired head merged and was reverted or follow-up fixed, or when a later head was reviewed with a criterion " +
       "met that a side had failed at the paired head; PASS when the paired head merged and stayed clean. The row " +
       "names the basis, the fixed criterion when there is one, and each side's provider, model, verdict and " +
-      "whether it was right. pairScores folds these rows into per-model false-FAIL and detection rates with counts.",
+      "whether it was right. pairScores folds these rows into per-model false-FAIL and detection rates with counts. " +
+      "The row is keyed by pr_url and head_sha, and no run branch is carried: its envelope run_id names the run " +
+      "that wrote it (a sweep or a measurement-cadence fire). A pair's branch is " +
+      "reached only through pr_url, never through run_id.",
     writer: ["pairLiveReview"],
     outcomes: ["PASS", "FAIL"],
+  },
+  {
+    // W1-T15449: the reviewer a risk level's measured accuracy names; the router reads each level's newest row.
+    step: "review.reviewer.learned_preference",
+    meaning:
+      "The reviewer provider learned for one risk level changed. from and to are the provider before and after " +
+      "(null: the reviewer preference the mounts table declares). The row gives each provider's false-FAIL rate on " +
+      "controls and detection rate on escaped defects over the cases both judged, with their counts, and the " +
+      "sequential test's p-value per metric and for the decision. The router reads each level's newest row.",
+    writer: ["refreshLearnedReviewers"],
+    outcomes: ["claude", "codex", "null"],
   },
   {
     // W1-T12546: a fix dispatch whose head moved before the checkout claim.
@@ -831,6 +868,17 @@ const SEED_ROWS: readonly SeedRow[] = [
       "`parked_pr_remedy` and `held_task_id`). \"skipped\" means the remedy could not apply; `reason` says why.",
     writer: ["takeStallRemedy"],
     outcomes: ["taken", "skipped"],
+  },
+  {
+    // The one-week trial that lets a repair replace an older test's outdated expected value (fix-pin-request.ts).
+    step: "fix.pin_request",
+    meaning:
+      "A fix round changed expected values of older tests that its pull request broke, and `replaces_pinned` holds each " +
+      "assertion the filing judge was asked about. \"approved\" amends the task record; \"refused\" (the judge said no), " +
+      "\"unavailable\" (it could not answer), \"ineligible\" (the judge was not asked) and \"failed\" leave the refusal of the " +
+      "round's change as it was. `reason` says why.",
+    writer: ["requestReplacedPins"],
+    outcomes: ["approved", "refused", "unavailable", "ineligible", "failed"],
   },
   {
     // W1-T12709: an open pull request is never parked on a needs-human escalation.
@@ -1132,6 +1180,27 @@ const SEED_ROWS: readonly SeedRow[] = [
       "person's own command, so stopping it is the operator's call.",
     writer: ["untrackedMemoryNamer"],
     outcomes: ["named"],
+  },
+  {
+    step: "daemon.container_cpu",
+    meaning:
+      "What the processes of the daemon's container used the CPU for during the last `window_ms`. Each of `lines` names the " +
+      "`work` a process belongs to, the `program` and `cpu_ms`; `omitted_ms` is what the row leaves out. `container_ms` is the " +
+      "kernel's total for the container, and `unattributed_ms` the part no process was seen to use. A program with " +
+      "\"(ended children)\" is the time of children too short to be listed. Read it with the log request form `container_cpu`.",
+    writer: ["createContainerCpuCensus"],
+    outcomes: ["counted"],
+  },
+  {
+    step: "run_child.main_thread_cpu",
+    meaning:
+      "What one run child of `kind` spent its CPU on from start to end; one child in eight writes it, and one garden pass or " +
+      "measurement child in three. `cpu_ms` is its own CPU, " +
+      "`children_cpu_ms` that of the programs it waited for, and `wall_ms` how long it ran. The rankings are those of " +
+      "`daemon.main_thread_cpu`. `profile_failed` says why a row has none, or why it names no modules. Read it with the log " +
+      "request form `run_child_cpu`.",
+    writer: ["runChildMain", "sampleChildCpu"],
+    outcomes: ["counted"],
   },
 ];
 

@@ -23,6 +23,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 import { RmdError } from "./errors.js";
 import { execFileLoopBounded } from "./loop-bounded-child.js";
@@ -33,7 +34,7 @@ import { runStepsAsync, runStepsSync, step, type Steps } from "./git-push.js";
 import { execWhitelistedProof, INSTRUMENT_SURFACE, matchedLinesAreAllComments, parseWhitelistedProof, type WhitelistedProof } from "./review.js";
 import { quotedProofValue, shardProofLineCarries, type ProofDiscriminationEvidence } from "./sweep.js";
 import { escapeGrepLiteral, parseDiffLines, renderAcceptanceBlock } from "./plan-pr-emitter.js";
-import { loadPlanForLayout, parseTasksFromYaml, readBlobsAtRefAsync, type AcceptanceCriterion, type MachineFilingAdmissionContext, type Task } from "./plan.js";
+import { loadPlanForLayout, parseTasksFromYaml, readBlobsAtRefAsync, readReplacedPins, type AcceptanceCriterion, type MachineFilingAdmissionContext, type ReplacedPin, type Task } from "./plan.js";
 import { machineFamily } from "./machine-filing-judge.js";
 import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { ghJsonAsync } from "./github-transport.js";
@@ -651,8 +652,11 @@ export interface ScopeAmendmentRequest {
   /** W1-T15484: "judged-on-request" skips ONLY the changed-path check, for a fix round whose diff touches none of the
    *  requested paths yet. Every other check and the reviewed amendment PR are unchanged; a build-kind ask ignores it. */
   readonly mode?: "judged-on-request";
-  /** W1-T19002: the only test files this ask may name, each one refused as undeclared on this pull request. */
+  /** W1-T19002: the only test files this ask may name, each one refused as undeclared on this pull request. W1-T19217: or, for a
+   *  build, each one an older test its change broke (build-test-scope.ts). */
   readonly refusedTests?: readonly string[];
+  /** The older assertions the filing judge let a repair replace (fix-pin-request.ts); the amendment adds them to `replaces_pinned`. */
+  readonly replacesPinned?: readonly ReplacedPin[];
   /** W1-T18795: a build has no pull request to read, so it names its own work: the repository, a checkout of it, and a
    *  commit that holds the requested files too ({@link buildScopeSourceCommit}). */
   readonly buildSource?: { readonly repo: string; readonly dir: string; readonly sha: string };
@@ -829,10 +833,11 @@ function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAme
     }
     if (path.startsWith("plan/")) return refuse("plan-path", path);
     if (isUngrantableInstrumentPath(path)) return refuse("instrument-path", path);
-    if (path.startsWith("test/") && (build || request.refusedTests?.includes(path) !== true)) return refuse("test-path", path);
+    if (path.startsWith("test/") && request.refusedTests?.includes(path) !== true) return refuse("test-path", path);
     if (!(request.mode === "judged-on-request" && !build) && !request.changedPaths.includes(path)) return refuse("path-not-changed", path);
   }
-  const digest = createHash("sha256").update(paths.join("\0")).digest("hex").slice(0, 20);
+  const pins = request.replacesPinned ?? [];
+  const digest = createHash("sha256").update([...paths, ...(pins.length > 0 ? ["", JSON.stringify(pins)] : [])].join("\0")).digest("hex").slice(0, 20);
   const key = build ? `scope:${request.taskId}:build:${request.headRef}:${digest}` : `scope:${request.taskId}:${request.prNumber}:${digest}`;
   const existing = deps.lookupIdentity(key);
   if (existing?.merged && !build) {
@@ -856,6 +861,32 @@ function preparePublicScopeRequest(request: ScopeAmendmentRequest, deps: ProofAm
   return { ...prepared, branch };
 }
 
+/** `text` with `pins` added to the task's `replaces_pinned`, one entry after another below its `files:`, and every other byte
+ *  kept. Undefined when the record would then read differently in any other way. */
+function addReplacedPins(text: string, taskId: string, pins: readonly ReplacedPin[]): string | undefined {
+  const taskOf = (source: string) => {
+    const doc = parseDocument(source);
+    const task = isSeq(doc.contents) ? doc.contents.items.find((item) => isMap(item) && String(item.get("id")) === taskId) : undefined;
+    return doc.errors.length === 0 && isMap(task) ? { doc, task } : undefined;
+  };
+  const before = taskOf(text);
+  const held = before?.task.get("replaces_pinned", true);
+  const after = isSeq(held) ? held : before?.task.get("files", true);
+  if (!before || !isSeq(after) || !after.range || (isSeq(held) && (held.flow || held.items.length === 0))) return undefined;
+  const lineStart = text.lastIndexOf("\n", after.range[0]) + 1;
+  // A block list starts on its first entry's line; a flow list starts on its key's line.
+  const key = before.task.items.find((pair) => isScalar(pair.key) && pair.key.value === (isSeq(held) ? "replaces_pinned" : "files"))!.key as { range: [number, number, number] };
+  const keyIndent = " ".repeat(key.range[0] - (text.lastIndexOf("\n", key.range[0]) + 1));
+  const itemIndent = isSeq(held) ? text.slice(lineStart, after.range[0]).match(/^ */)![0] : `${keyIndent}  `;
+  const newline = text.indexOf("\n", after.flow ? after.range[1] : after.range[1] - 1);
+  const at = newline < 0 ? text.length : newline + 1;
+  const entries = pins.map(({ path, value }) => `${itemIndent}- path: ${JSON.stringify(path)}\n${itemIndent}  value: ${JSON.stringify(value)}\n`).join("");
+  const amended = `${text.slice(0, at)}${newline < 0 ? "\n" : ""}${isSeq(held) ? "" : `${keyIndent}replaces_pinned:\n`}${entries}${text.slice(at)}`;
+  const wanted = (before.doc.toJSON() as Record<string, unknown>[]).map((record) => String(record.id) !== taskId ? record
+    : { ...record, replaces_pinned: [...(isSeq(held) ? held.toJSON() as unknown[] : []), ...pins] });
+  return isDeepStrictEqual(taskOf(amended)?.doc.toJSON(), wanted) ? amended : undefined;
+}
+
 function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, paths: readonly string[], soleRecord = false,
   source?: ScopeSource) {
   const refuse = refuseScope;
@@ -876,7 +907,10 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
     return refuse(soleRecord ? "ops-record-unreadable" : "shard-drifted", "the task must have one readable files sequence");
   }
   const additions = paths.filter((path) => !files.toJSON().includes(path));
-  if (additions.length === 0) return refuse("already-declared", "all requested paths are already in files");
+  const heldPins = isMap(task) ? task.get("replaces_pinned", true) : undefined;
+  const pinned = isSeq(heldPins) ? readReplacedPins(heldPins.toJSON()) ?? [] : [];
+  const pins = (request.replacesPinned ?? []).filter((pin) => !pinned.some((held) => held.path === pin.path && held.value === pin.value));
+  if (additions.length === 0 && pins.length === 0) return refuse("already-declared", "all requested paths are already in files");
   // #15766: an operator-origin record is the operator's, not a machine filer's (machineFamily, the judge's own
   // reading of origin). Reparking it to verify: human drops the operator's ruling and fails lint-plan's machine-filing
   // admission; widening it at verify: auto stales that ruling's pin. Either way only the operator re-rules it, so
@@ -906,7 +940,12 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
     const indent = shard.text.slice(lineStart, start).match(/^ */)![0];
     extra = `${shard.text[insert - 1] === "\n" ? "" : "\n"}${additions.map((path) => `${indent}- ${JSON.stringify(path)}\n`).join("")}`;
   }
-  let text = shard.text.slice(0, insert) + extra + shard.text.slice(insert);
+  let text = additions.length === 0 ? shard.text : shard.text.slice(0, insert) + extra + shard.text.slice(insert);
+  if (pins.length > 0) {
+    const withPins = addReplacedPins(text, request.taskId, pins);
+    if (withPins === undefined) return refuse("shard-drifted", "the record's replaces_pinned cannot take another entry");
+    text = withPins;
+  }
   const amended = parseDocument(text);
   if (amended.errors.length > 0) return refuse("shard-drifted", "appending paths would invalidate the files sequence");
   const newModules = source ? additions.filter((path) => isScopeModule(path) && !source.tree.moduleExists(path)) : [];
@@ -963,6 +1002,10 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
   }
   const fileCriteria = additions.map((path) => ({ claim: `files includes ${path}`,
     proof: `grep: ${addedFilesEntryPattern(path, files.flow === true, !shard.text.slice(start, end).includes("\n"))} in ${shard.path}` }));
+  for (const { path, value } of pins) {
+    fileCriteria.push({ claim: `replaces_pinned names a replaced value of ${path}`,
+      proof: `grep: ${escapeGrepLiteral(`value: ${JSON.stringify(value)}`)} in ${shard.path}` });
+  }
   return { text, riskRaise, reparked, newlyReparked, fileCriteria, callSites: addedCallSites };
 }
 
@@ -1290,6 +1333,8 @@ export async function saveBuildScopeRecovery(input: {
     if (data === null) throw new Error(`companion is missing: ${path}`);
     return { path, bytes: data, mode: mode & 0o111 ? 0o755 : 0o644 };
   });
+  // W1-T19217: every commit the build made is its work, not the last one alone.
+  const base = git(["merge-base", "refs/remotes/origin/main", headSha]).trim();
   const directory = join(input.root, "state", "recovery", "build-scope", taskId);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const capture = join(directory, `.patch-${randomUUID()}`);
@@ -1298,13 +1343,13 @@ export async function saveBuildScopeRecovery(input: {
   try {
     writeFileSync(capture, "", { flag: "wx", mode: 0o600 });
     created = true;
-    git(["diff", "--binary", `${headSha}^`, headSha, `--output=${capture}`]);
+    git(["diff", "--binary", base, headSha, `--output=${capture}`]);
     patch = readFileSync(capture, "utf8");
   } finally {
     if (created) rmSync(capture, { force: true });
   }
   const data: BuildScopeRecovery = { version: 1, taskId, branch, amendmentUrl, headSha, companions, patch,
-    committedPaths: git(["diff", "--name-only", "-z", `${headSha}^`, headSha]).split("\0").filter(Boolean) };
+    committedPaths: git(["diff", "--name-only", "-z", base, headSha]).split("\0").filter(Boolean) };
   const digest = recoveryDigest(data);
   const path = join(directory, `${digest}.json`);
   writeFileSync(path, JSON.stringify({ data, digest }), { mode: 0o600 });
@@ -1319,25 +1364,45 @@ export async function saveBuildScopeRecovery(input: {
   return path;
 }
 
-/** Writes and cleans up companions through {@link scopeWorkFiles}, the same confined path the read took. */
+/** Writes and cleans up companions through {@link scopeWorkFiles}, the same confined path the read took.
+ *  W1-T19216: most builds ask for a file that main already holds. Its saved edit is measured against the saved commit's copy and
+ *  merged onto main's, as the committed files are, so a build is never thrown away because the file it asked for exists. A
+ *  companion the build itself created is still refused when main has gained that path since. */
 export async function restoreBuildScopeRecovery(
   saved: BuildScopeRecovery, worktreePath: string, git: (args: string[]) => string, io: ScopeWorkIo = scopeWorkIo,
 ): Promise<void> {
   const entries = saved.companions.map((c) => ({ path: c.path, data: c.bytes, mode: c.mode }));
-  const absent = entries.map(({ path }) => ({ path, data: null, mode: 0 }));
-  const existing = (await scopeWorkFiles(worktreePath, absent, false, io)).find((entry) => entry.data !== null);
-  if (existing) throw new Error(`recovery companion already exists: ${existing.path}`);
+  const before = await scopeWorkFiles(worktreePath, entries.map(({ path }) => ({ path, data: null, mode: 0 })), false, io);
+  const onMain = new Set(before.filter((entry) => entry.data !== null).map((entry) => entry.path));
+  const edited = entries.filter(({ path }) => onMain.has(path));
+  const created = entries.filter(({ path }) => !onMain.has(path));
+  for (const { path } of edited) {
+    if (git(["--literal-pathspecs", "ls-tree", "--name-only", saved.headSha, "--", path]).trim() === "") {
+      throw new Error(`recovery companion already exists: ${path}`);
+    }
+  }
+  const absent = created.map(({ path }) => ({ path, data: null, mode: 0 }));
   const patchPath = join(worktreePath, ".rmd-build-scope.patch");
-  try {
-    writeFileSync(patchPath, saved.patch);
+  const apply = () => {
     git(["apply", "--check", "--3way", patchPath]);
     git(["apply", "--3way", patchPath]);
-    await scopeWorkFiles(worktreePath, entries, true, io);
+  };
+  try {
+    if (edited.length > 0) {
+      const paths = edited.map(({ path }) => path);
+      await scopeWorkFiles(worktreePath, edited, true, io);
+      git(["--literal-pathspecs", "diff", "--binary", `--output=${patchPath}`, saved.headSha, "--", ...paths]);
+      git(["--literal-pathspecs", "checkout", "HEAD", "--", ...paths]);
+      apply();
+    }
+    writeFileSync(patchPath, saved.patch);
+    apply();
+    if (created.length > 0) await scopeWorkFiles(worktreePath, created, true, io);
     git(["reset", "--mixed", "HEAD"]);
   } catch (error) {
     git(["reset", "--hard", "HEAD"]);
     try {
-      await scopeWorkFiles(worktreePath, absent, true, io);
+      if (absent.length > 0) await scopeWorkFiles(worktreePath, absent, true, io);
     } catch (cleanup) {
       throw new AggregateError([error, cleanup], `scope recovery restore failed and its companion cleanup did not finish: ${String(cleanup)}`);
     }

@@ -147,8 +147,10 @@ test("W1-T18283 criterion 3: the-gate-stays, the escalated head is never armed o
   await scanned.pass();
   await scanned.pass();
   assert.deepEqual(scanned.armed, []);
-  // The round's new head has no stop of its own, so it arms as any reviewed head does.
-  await scanned.pass(view({ headSha: NEXT }));
+  // W1-T19072: the round's new head is no stopped head, but it arms only once the judge has ruled on it.
+  await scanned.pass(view({ headSha: NEXT }), { judgeHandedOffHead: async () => ({ action: "unavailable", reason: "no judge answered" }) });
+  assert.deepEqual(scanned.armed, []);
+  await scanned.pass(view({ headSha: NEXT }), { judgeHandedOffHead: async () => ({ action: "proceed", reason: "the reasons are answered" }) });
   assert.deepEqual(scanned.armed, [NEXT]);
 });
 

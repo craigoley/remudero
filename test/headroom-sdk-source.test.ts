@@ -29,9 +29,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { clearClaudeCapacityCache, openUsageProbeSession, readClaudeProviderCapacity } from "../src/lib/worker.js";
 import { materializeWorkerHome, workerClaudeStoreEnv, WorkerKeychainError } from "../src/lib/worker-home.js";
+import * as headroom from "#src/lib/headroom.js";
 import {
   usageSnapshotFromSdk,
-  WEEKLY_ALL_MODELS_LABEL,
   headroomExhausted,
   HEADROOM_LIMIT_PCT,
   type SdkUsageReading,
@@ -97,13 +97,17 @@ test("the mapper reads five_hour into the session window and model_scoped labels
   assert.equal(snap.weekly.find((w) => w.label === "Fable")?.percentUsed, 31);
 });
 
-test("seven_day carries no server label, so the synthesized one is used and is NAMED", () => {
+test("the SDK source test keeps the weekly label module-private", () => {
+  assert.equal(Object.hasOwn(headroom, "WEEKLY_ALL_MODELS_LABEL"), false);
+});
+
+test("the SDK maps seven_day to the all-models weekly window", () => {
   const snap = usageSnapshotFromSdk(READING)!;
-  const allModels = snap.weekly.find((w) => w.label === WEEKLY_ALL_MODELS_LABEL);
-  assert.ok(allModels, "the all-models weekly window is present");
-  assert.equal(allModels.percentUsed, 14);
-  // The gap, stated: this label is ours, not the server's, and greppable because of that.
-  assert.equal(WEEKLY_ALL_MODELS_LABEL, "all models");
+  assert.deepEqual(snap.weekly[0], {
+    label: "all models",
+    percentUsed: 14,
+    resetsAt: "2026-08-18T00:00:00Z",
+  });
 });
 
 test("an API-key session (subscription_type null) reads billingMode api, not unknown", () => {

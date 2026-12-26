@@ -68,10 +68,12 @@ const RECOVERED_SHARE = 0.9;
 export const GATHER_LONGER_MS = 2 * HOUR_MS;
 const VERDICT_MAX_AGE_MS = DAY_MS;
 
-/** One job's spend in a slice: thousandths of a dollar, whole minutes, and job executions. */
-type JobSpend = [cost: number, minutes: number, runs: number];
-/** `estimated`: the minutes priced from the runs around them, not from their own run. */
-interface Slice { repo: string; startMs: number; hours: number; cost: number; merged: number; estimated?: number; jobs?: Record<string, JobSpend> }
+/** One job's spend in a slice: thousandths of a dollar, billed minutes, and job executions on any runner. `free`: its
+ *  minutes on a runner that costs nothing. */
+type JobSpend = [cost: number, minutes: number, runs: number, free: number];
+/** `estimated`: the minutes priced from the runs around them, not from their own run. `allRunners`: `jobs` holds the
+ *  minutes that ran free too, which a slice from an earlier version left out. */
+interface Slice { repo: string; startMs: number; hours: number; cost: number; merged: number; estimated?: number; jobs?: Record<string, JobSpend>; allRunners?: true }
 /** A job's rate at the times of the runs that were asked for it, oldest first, and when the last of them was asked. */
 interface SeenRates { seen: Array<[runMs: number, rate: number]>; readMs: number }
 interface MinutesState {
@@ -128,8 +130,10 @@ const errorText = (e: unknown): string => String((e as Error)?.message ?? e);
 function readState(stateDir: string): MinutesState {
   const raw = readFileIfExists(join(stateDir, ACTIONS_MINUTES_STATE_FILE));
   const read = raw === undefined ? {} : JSON.parse(raw) as Partial<MinutesState>;
-  // A count from before runners were observed priced our own machine as GitHub's, so it starts over.
-  return { ...read, slices: read.runners === undefined ? [] : read.slices ?? [], runners: read.runners ?? {}, handedOff: read.handedOff ?? {} };
+  // A count from before runners were observed priced our own machine as GitHub's, so it starts over. Job detail without
+  // the free minutes would make a job that comes back from our own machine look new, so those days are read once more.
+  const slices = read.runners === undefined ? [] : (read.slices ?? []).filter((s) => s.jobs === undefined || s.allRunners === true);
+  return { ...read, slices, runners: read.runners ?? {}, handedOff: read.handedOff ?? {} };
 }
 
 /** Whether a slice settled since the last pass, or an hour passed with days still unread. */
@@ -341,20 +345,19 @@ class MinutesReader {
       for (const [run, minutes] of checks) {
         const rate = rates.get(run)!;
         if (!this.#asked.has(run)) estimated += minutes;
-        if (rate === 0) continue;
         // One matrix is one job: "test (3, 16)" and "test (4, 16)" grow together.
         const key = [workflowPath(run), String(run.event), name.replace(/ \([^()]*\)$/, "")].join("\t");
-        const job = jobs[key] ??= [0, 0, 0];
-        job[0] += minutes * rate;
-        job[1] += minutes;
+        const job = jobs[key] ??= [0, 0, 0, 0];
         job[2]++;
+        job[rate === 0 ? 3 : 1]! += minutes;
+        job[0] += minutes * rate;
         cost += minutes * rate;
       }
     }
     const merged = object(object((await this.read(["api", "graphql", "-f",
       `query=query{search(type:ISSUE,first:1,query:"repo:${repo} is:pr is:merged merged:${isoOf(startMs)}..${isoOf(toMs - 1000)}"){issueCount}}`])).data).search);
     if (typeof merged.issueCount !== "number") throw new Error("actions-minutes: GitHub returned no merge count");
-    return { repo, startMs, hours, cost, merged: merged.issueCount, estimated, jobs };
+    return { repo, startMs, hours, cost, merged: merged.issueCount, estimated, jobs, allRunners: true };
   }
 
   /** The newest commits to a workflow file since `sinceMs`, or why they are not known. */
@@ -402,7 +405,7 @@ function volumeOf(slices: readonly Slice[]): Volume {
   for (const slice of slices) {
     out.merged += slice.merged;
     for (const [key, spend] of Object.entries(slice.jobs ?? {})) {
-      const job = out.jobs[key] ??= [0, 0, 0];
+      const job = out.jobs[key] ??= [0, 0, 0, 0];
       spend.forEach((n, i) => { job[i]! += n; });
     }
   }
@@ -434,14 +437,15 @@ export function jobGrowth(slices: readonly Slice[], repo: string, endMs: number)
   if (days.length < BASELINE_MIN_DAYS) return "unread";
   const now = volumeOf(current);
   const found: JobGrowth[] = [];
-  for (const [key, [cost, minutes, runs]] of Object.entries(now.jobs)) {
+  for (const [key, [cost, minutes, runs, free]] of Object.entries(now.jobs)) {
     const [workflow, event, job] = key.split("\t") as [string, string, string];
     const share = (d: Volume) => event === "schedule" ? 1 : Math.max(1, d.merged);
-    const usual = (i: 0 | 1 | 2) => median(days.map((d) => (d.jobs[key]?.[i] ?? 0) / share(d)));
-    const expected = usual(0) * share(now);
+    // Minutes that ran free are priced as today's: a job that comes back from our own machine costs again, but it did not grow.
+    const rate = minutes === 0 ? 0 : cost / minutes;
+    const expected = median(days.map((d) => ((d.jobs[key]?.[0] ?? 0) + (d.jobs[key]?.[3] ?? 0) * rate) / share(d))) * share(now);
     if (cost < expected * GROWTH_FACTOR || cost - expected < GROWTH_MIN) continue;
-    found.push({ repo, workflow, event, job, cost, expected, minutes, runs, merged: now.merged,
-      usualMinutes: median(days.map((d) => d.jobs[key]?.[1] ?? 0)), usualRuns: median(days.map((d) => d.jobs[key]?.[2] ?? 0)),
+    found.push({ repo, workflow, event, job, cost, expected, minutes: minutes + free, runs, merged: now.merged,
+      usualMinutes: median(days.map((d) => (d.jobs[key]?.[1] ?? 0) + (d.jobs[key]?.[3] ?? 0))), usualRuns: median(days.map((d) => d.jobs[key]?.[2] ?? 0)),
       usualMerged: median(days.map((d) => d.merged)), baselineDays: days.length });
   }
   return found.sort((a, b) => (b.cost - b.expected) - (a.cost - a.expected));
@@ -500,7 +504,7 @@ async function handOffGrowth(ports: ActionsMinutesPorts, reader: MinutesReader, 
     const change = changes.get(g.workflow) ?? await reader.workflowCommits(repo, g.workflow, endMs - 2 * DAY_MS);
     changes.set(g.workflow, change);
     lines.push(`- ${jobLabel(g)}: ${standard(g.cost)} standard minutes in 24 hours; ${standard(g.expected)} is usual for ${g.merged} merged pull requests. ` +
-      `Runs ${g.runs} (usual ${g.usualRuns}), billed minutes ${g.minutes} (usual ${g.usualMinutes}), merged pull requests ${g.merged} (usual ${g.usualMerged}). ${change}`);
+      `Runs ${g.runs} (usual ${g.usualRuns}), minutes on any runner ${g.minutes} (usual ${g.usualMinutes}), merged pull requests ${g.merged} (usual ${g.usualMerged}). ${change}`);
   }
   ports.handoff({ origin, id: `actions-minutes-${fingerprint.slice(0, 12)}-${dayOf(nowMs).replaceAll("-", "")}`, raw: [
     `actions-minutes: ${repo} spends more GitHub Actions minutes than usual`, "",
@@ -540,13 +544,13 @@ function spendNotice(p: MonthProjection, repos: ReadonlyArray<{ repo: string; co
 
 async function settleNotice(ports: ActionsMinutesPorts, state: MinutesState, p: MonthProjection, counting: boolean, notice: () => ActionsMinutesNotice): Promise<void> {
   const open = state.notice;
-  if (open !== undefined && (open.month !== p.month || p.recovered)) {
+  // Days still to be counted would move the total and the run-out day, so the notice neither opens nor closes on them.
+  if (open !== undefined && (open.month !== p.month || (p.recovered && !counting))) {
     await ports.closeIssue(open.url, open.month !== p.month ? "A new billing month started."
       : `The projected month is ${minutesText(p.projected)} standard minutes, back under the included ${minutesText(INCLUDED)}.`);
     delete state.notice;
     ports.log(ACTIONS_MINUTES_NOTICE_STEP, { outcome: "closed", month: open.month, issue_url: open.url });
   }
-  // Days still to be counted would move the run-out day, so the notice waits for them.
   if (state.notice !== undefined || !p.confirmed || counting) return;
   const url = ports.escalate(notice());
   state.notice = { month: p.month, url };
@@ -618,7 +622,7 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
 
   const day = repos.map((repo) => ({ repo, slices: within(state.slices, repo, endMs - DAY_MS, endMs) }));
   const byRepo = day.map(({ repo, slices }) => ({ repo, cost: costOf(slices) })).sort((a, b) => b.cost - a.cost);
-  const byJob = day.flatMap(({ repo, slices }) => Object.entries(volumeOf(slices).jobs).map(([key, [cost]]) => ({ repo, key, cost }))).sort((a, b) => b.cost - a.cost);
+  const byJob = day.flatMap(({ repo, slices }) => Object.entries(volumeOf(slices).jobs).map(([key, [cost]]) => ({ repo, key, cost }))).filter((j) => j.cost > 0).sort((a, b) => b.cost - a.cost);
   ports.log(ACTIONS_MINUTES_REPORT_STEP, {
     outcome: projection.over ? "over" : counting ? "counting" : "within", to: isoOf(endMs), month: projection.month, included: INCLUDED_STANDARD_MINUTES,
     

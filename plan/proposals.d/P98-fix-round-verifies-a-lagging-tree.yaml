@@ -1,0 +1,20 @@
+# P98 — minted by R144 (RETRO-1798290516789). Highest prior id was P97 across the records and the MASTER-PLAN index.
+# A fix round verifies its candidate on the PR branch as it stands (fixRoundOwnPaths in src/cli/commands/fix.ts runs the
+# PR's own suites "against the old main only"), while hosted CI judges the branch merged with current origin/main. When
+# the branch lags main, a check that must be exact over main's tree (a census declaring every reader, a membership list)
+# can pass locally and fail in CI, or the reverse, and no edit inside the declared scope satisfies both. Each round
+# spends a strike, and a later reader can mistake the lag for a design defect.
+# R144 evidence: W1-T16506's fix rounds on #24291 report four times that run-W1-T16506-1798273316141 lags origin/main,
+# that its census declarations depend on code only main holds, and that the fix rung's affected-suite check should run
+# on the merged tree CI checks or update the branch first; one round finds the operator's W1-T78 redesign request rests
+# on that lag. main-repair-c76efd624ec7 (#24293) and PR-24313 each ask for a rerun after the harness stages a conflict
+# resolution, because the local run could not verify the final tree.
+# Distinct from P79 (a check fed by a shared counter is red for every PR) and P46 (a premise rots between filing and
+# dispatch): here the round's verifier and CI read different trees of the same PR.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading).
+# Its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P98
+title: 'A fix round verifies on a branch that lags main while CI judges the merged tree, so a census exact over main cannot be fixed in scope'
+status: open
+falsifier: 'grep: affectedSuitesOnMergedTree in src/cli/commands/fix.ts'
+source: 'R144 mint; DEBT (28)'

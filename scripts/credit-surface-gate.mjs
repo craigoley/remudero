@@ -15,7 +15,7 @@
 
 import { parseArgs } from "node:util";
 import { isMainModule } from "./lib/argv.mjs";
-import { LINT_FILING_SUBJECT_RE, isDispatchedRunBranch } from "../src/run-task.ts";
+import { LINT_FILING_SUBJECT_RE, isDispatchedRunBranch } from "../src/lib/head-shapes.ts";
 import { git } from "./lib/git.mjs";
 
 // Re-exported so a caller/test can name this shape without a second import of src/run-task.ts.

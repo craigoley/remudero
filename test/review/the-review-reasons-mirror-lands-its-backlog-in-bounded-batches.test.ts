@@ -25,7 +25,7 @@ function backlog(rows: Row[], refuseTree?: number) {
   const logged: Row[] = [];
   const trees: string[][] = [];
   const ports: ReviewReasonsMirrorPorts = {
-    readRows: () => [...rows, ...logged], destination: () => ({ owner: "acme", repo: "remudero-ops" }), clock: fixedClock(Date.parse("2026-12-05T10:00:00Z")),
+    readRows: () => [...rows, ...logged], readWholeReviews: async () => rows, destination: () => ({ owner: "acme", repo: "remudero-ops" }), clock: fixedClock(Date.parse("2026-12-05T10:00:00Z")),
     log: (row) => logged.push({ ...row, ts: String(row.at) }),
     api: async (args, body) => {
       if (args.some((a) => a.endsWith("/git/trees"))) {

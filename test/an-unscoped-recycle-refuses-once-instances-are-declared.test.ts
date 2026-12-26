@@ -14,12 +14,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const REPO_ROOT = join(import.meta.dirname, "..");
-const SCRIPT = join(REPO_ROOT, "deploy", "recycle-container.sh");
 const REGISTRY = join(REPO_ROOT, ".remudero", "daemon-instances.yaml");
 
 // W1-T2776 (test/host-parity-azure-pole.test.ts's census): this script uses bash-4-only
@@ -40,15 +39,15 @@ const REQUIRED_FIELDS = [
   "container_config_dir",
 ] as const;
 
-function run(args: string[], env: Record<string, string> = {}) {
+function run(args: string[], env: Record<string, string> = {}, checkout: string = REPO_ROOT) {
   const root = mkdtempSync(join(tmpdir(), "rmd-unscoped-recycle-fixture-"));
   const bin = join(root, "bin");
   mkdirSync(bin);
   writeFileSync(join(bin, "docker"), "#!/bin/sh\necho 'fixture Docker refuses live access' >&2\nexit 97\n");
   chmodSync(join(bin, "docker"), 0o755);
-  return spawnSync(BASH_BIN, [SCRIPT, ...args], {
+  return spawnSync(BASH_BIN, [join(checkout, "deploy", "recycle-container.sh"), ...args], {
     encoding: "utf8",
-    cwd: REPO_ROOT,
+    cwd: checkout,
     env: {
       ...process.env,
       PATH: `${bin}:${process.env.PATH ?? ""}`,
@@ -98,12 +97,23 @@ test("W1-T3596: an absent registry leaves the legacy unscoped path intact", () =
 
 test("W1-T3596: a declared instance resolves its own container and state dir", () => {
   // The capability that did not exist before this task: site and console are addressable at all.
-  const site = `${run(["--instance", "site"]).stdout ?? ""}${run(["--instance", "site"]).stderr ?? ""}`;
+  // W1-T16420: a recycle needs its claude_dir to exist, and the declared ones exist only on the fleet's host. The
+  // checkout copied here declares the same instances with a claude_dir that is present.
+  const checkout = mkdtempSync(join(tmpdir(), "rmd-declared-instances-"));
+  cpSync(join(REPO_ROOT, "deploy"), join(checkout, "deploy"), { recursive: true });
+  mkdirSync(join(checkout, ".remudero"));
+  const present = readFileSync(REGISTRY, "utf8").replace(/^( {4}claude_dir:).*$/gm, `$1 ${checkout}`);
+  writeFileSync(join(checkout, ".remudero", "daemon-instances.yaml"), present);
+  const output = (name: string): string => {
+    const r = run(["--instance", name], {}, checkout);
+    return `${r.stdout ?? ""}${r.stderr ?? ""}`;
+  };
+  const site = output("site");
   assert.match(site, /remudero-site-daemon/, "site must resolve its own container");
   assert.match(site, /rmd-site-state/, "site must resolve its own state dir, never core's");
   assert.doesNotMatch(site, /container remudero-daemon\b/, "site must never resolve the core container");
 
-  const consoleOut = `${run(["--instance", "console"]).stdout ?? ""}${run(["--instance", "console"]).stderr ?? ""}`;
+  const consoleOut = output("console");
   assert.match(consoleOut, /remudero-console-daemon/, "console must resolve its own container");
   assert.match(consoleOut, /remudero-console-state/, "console must resolve its own state dir");
 });

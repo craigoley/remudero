@@ -301,7 +301,7 @@ test("W1-T13672 criterion 4: a deployment whose attempts today each settled seve
   const { cashAdmission } = await billing();
   const f = fixture(t, measuredDay());
   // Only gpt-6-luna is left to this spawn, and its FIRST request is cheap: the reservation alone would fit the share.
-  const avoid = ["gpt-oss-120b", "gpt-5-nano", "gpt-5.6-luna", "claude-haiku-5-5"];
+  const avoid = ["gpt-oss-120b", "gpt-5-nano", "claude-haiku-5-5"];
   const prompt = "y".repeat(40_000);
   const reading = readOpenWeightAllowance(f.config, { deployments: ["gpt-6-luna"], atIso: ISO });
   assert.equal(reading.settledToday["gpt-6-luna"]?.attempts, 1, "three paid turns are one attempt");

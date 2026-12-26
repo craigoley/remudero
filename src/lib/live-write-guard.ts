@@ -32,7 +32,8 @@
  * future node release that renames `child-v8` cannot silently disarm it.
  *
  * WHAT IT DOES NOT DO. Worker subprocesses do not inherit this variable (`buildWorkerEnv`'s closed
- * allowlist); the guard refuses the outward call in the test process itself.
+ * allowlist); the guard refuses the outward call in the test process itself. One boundary is refused in a
+ * worker's own processes too, by the worker marker they do inherit: see {@link refusedInWorker}.
  *
  * ── CORRECTION (2026-07-30): SOME TESTS DO NEED AN EXEMPTION ────────────────────
  * An earlier revision of this file asserted "today NO test needs it — no test in this
@@ -68,6 +69,9 @@ export const LIVE_WRITE_OVERRIDE_ENV = "RMD_ALLOW_LIVE_WRITES";
  * by name instead of by the CLI's own 401, which reads like an outage.
  */
 export const LIVE_WRITE_SENTINEL_TOKEN = "rmd-test-runner-sentinel-W1-T4805-no-live-github";
+
+/** The marker every process of a worker inherits. It is defined here because this module loads nothing outside Node. */
+export const WORKER_SCOPE_ENV = "REMUDERO_WORKER_SCOPE";
 
 export const LIVE_LEDGER_DENY_ROOT_ENV = "RMD_TEST_LIVE_DENY_ROOT";
 
@@ -195,6 +199,9 @@ export class LiveWriteBlockedError extends Error {
       boundary === "ledger-append"
         ? `live-write-guard: REFUSED ledger-append under test containment — ${detail}. ` +
           `Use a scratch HOME/config root for this test; withLiveWritesAllowed does not exempt a live ledger path.`
+        : boundary === "gh-issue-create" && !isTestRunner()
+        ? `live-write-guard: REFUSED ${boundary} in a worker's process — ${detail}. A build or review session never ` +
+          `files an issue: the harness escalates for it. To run this code, inject a fake gh or issue gateway.`
         : `live-write-guard: REFUSED ${boundary} under the node test runner — ${detail}. ` +
         `A test must never push, open a PR, merge, or file an issue against the live repo ` +
         `(recon-AQ: 6 branches, 5 PRs, 3 issues, one auto-merge armed). ` +
@@ -288,12 +295,22 @@ export function withLiveWritesAllowed<T>(fn: () => T): T {
   return result;
 }
 
+/**
+ * A build or review session runs repository code from plain scripts, outside the test runner and with a real token.
+ * OBSERVED 2026-12-26: while a review of the liveness watch ran, a page said that a healthy instance was down, and it
+ * named core's container. No worker files an issue, so its processes may not. A test's child holds the sentinel token
+ * and cannot reach GitHub, so it is left alone.
+ */
+function refusedInWorker(boundary: LiveWriteBoundary, env: NodeJS.ProcessEnv): boolean {
+  return boundary === "gh-issue-create" && !!env[WORKER_SCOPE_ENV] && env.GH_TOKEN !== LIVE_WRITE_SENTINEL_TOKEN;
+}
+
 export function assertLiveWriteAllowed(
   boundary: LiveWriteBoundary,
   detail: string,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
-  if (!isTestRunner(env)) return;
+  if (!isTestRunner(env) && !refusedInWorker(boundary, env)) return;
   if (env[LIVE_WRITE_OVERRIDE_ENV] === "1") return;
   if (liveWriteExemptDepth > 0) return; // inside withLiveWritesAllowed
   throw new LiveWriteBlockedError(boundary, detail);

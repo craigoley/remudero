@@ -3,8 +3,10 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { gzipSync } from "node:zlib";
 
 import { fixedClock } from "#src/lib/clock.js";
+import { installLedgerRotationReadSink } from "#src/lib/ledger-union.js";
 import { machineShardHeaderLines } from "#src/lib/machine-filing.js";
 import {
   runMachineFilingJudge, type MachineJudgePorts, type MechanicalPort,
@@ -409,4 +411,31 @@ test("the judge counts a filed step the way the scout does", (t: TestContext) =>
   };
   assert.equal(count(["retry-later", "retry-later"]), 0);
   assert.equal(count(["retry-later", "operator", "operator"]), 2);
+});
+
+test("W1-T19087: the judge's own port reads each log archive once and refuses one it cannot read", (t: TestContext) => {
+  const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}judge-archives-`));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const now = Date.parse("2026-11-15T00:00:00Z");
+  const row = (hoursAgo: number, fields: Record<string, unknown>): string => `${JSON.stringify({ ts: fixedClock(now - hoursAgo * 3_600_000).iso(), ...fields })}\n`;
+  const archive = (day: string, body: Buffer): void => writeFileSync(join(stateDir, `ledger.${day}T00-00-00-000Z.ndjson.gz`), body);
+  archive("2026-10-20", gzipSync(row(700, { step: "run.start", run_id: "r1", task_id: "W1-T9001" })));
+  archive("2026-11-14", gzipSync(row(30, { step: "garden.filing_failed", pr_number: 1 }) + row(29, { step: "sweep.disposed", pr_number: 2 })));
+  writeFileSync(join(stateDir, "ledger.ndjson"), row(1, { step: "garden.filing_failed", pr_number: 3 }));
+  const tasks = [{ id: "W1-T9001", origin: "scout:garden.filing_failed" }, { id: "W1-T9002", origin: "scout:sweep.disposed" }] as unknown as Task[];
+  const answers: unknown[] = [];
+  const pass = (): number => {
+    let ticks = 0, opened = 0;
+    const restore = installLedgerRotationReadSink((reads) => { opened += reads.sites.reduce((sum, site) => sum + site.inflates, 0); }, () => (ticks += 3_600_000));
+    try {
+      const port = productionMechanicalPort({ repoRoot: stateDir, stateDir, clock: fixedClock(now) }).read(tasks);
+      answers.push(tasks.map((task) => [port.symptom(task)?.count, port.activity!(task)]));
+    } finally { restore(); }
+    return opened;
+  };
+  assert.ok(pass() > 0, "the first pass reads the archives");
+  assert.equal(pass(), 0);
+  assert.deepEqual(answers, [[[2, "a run is in flight (r1)"], [1, undefined]], [[2, "a run is in flight (r1)"], [1, undefined]]]);
+  archive("2026-11-13", Buffer.from("damaged"));
+  assert.throws(pass, /incomplete ledger union/);
 });

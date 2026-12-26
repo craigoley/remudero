@@ -414,3 +414,26 @@ test("status reconciliation distinguishes a valid ops-to-public dependency from 
     }
   });
 });
+
+/** Every git command this process starts while the test runs, one line each: a `git` ahead on PATH notes its arguments and runs the real one. */
+function gitCalls(t: TestContext, dir: string): () => string[] {
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const bin = join(dir, "git-first"), log = join(dir, "git-calls.txt"), before = process.env.PATH;
+  mkdirSync(bin); writeFileSync(log, "");
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${before ?? ""}`;
+  t.after(() => { process.env.PATH = before; });
+  return () => readFileSync(log, "utf8").split("\n").filter(Boolean);
+}
+
+test("W1-T19227 criterion 3: the status reconcile reads every ops record in one git batch and lands their own bytes", async t => {
+  const f = fixture(t), calls = gitCalls(t, f.root);
+  const input = await buildPlanReconcileProductionInput(f.options); assert.ok(input);
+  assert.equal(input.catalogOutcome, "ok");
+  planReconcileCadence(input); await input.settled();
+  const landed = f.calls.find(call => call.root === f.opsRoot); assert.ok(landed);
+  assert.deepEqual([...landed.contents].sort(), opsIds.map(id => shard(id).replace("status: queued", "status: merged")));
+  const ops = calls().filter(line => line.startsWith(`-C ${f.opsRoot} `));
+  assert.equal(ops.filter(line => / cat-file --batch$/.test(line)).length, 1);
+  assert.deepEqual(ops.filter(line => / show .*:plan\//.test(line)), []);
+});

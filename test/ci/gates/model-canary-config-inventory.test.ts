@@ -292,18 +292,18 @@ test("configuration census retains pins outside native owner bounds as unknown",
 
 test("configuration census counts concrete provider candidates instead of ranked model aliases", () => {
   const localMounts = mounts();
-  localMounts.tiers = { "gpt-5.6-terra": 3, sonnet: 2 };
+  localMounts.tiers = { "gpt-6.1-terra": 3, sonnet: 2 };
   localMounts.routes.implement.high.src.model = "sonnet";
-  localMounts.capabilities!.claude = { sonnet: "balanced", "gpt-5.6-terra": "balanced" };
+  localMounts.capabilities!.claude = { sonnet: "balanced", "gpt-6.1-terra": "balanced" };
   localMounts.capabilities!.claudeCandidates = { balanced: ["claude-sonnet-5-5", "claude-sonnet-5"] };
   localMounts.capabilities!.codex = { balanced: { high: ["gpt-6.1-sol", "gpt-6-sol"] } };
-  localMounts.capabilities!.cash = { balanced: { high: ["gpt-5.6-terra", "gpt-5.6-luna"] } };
+  localMounts.capabilities!.cash = { balanced: { high: ["gpt-6.1-terra", "gpt-6-luna"] } };
   const configs: ModelCanaryConfiguration[] = [
     ...["claude-sonnet-5-5", "claude-sonnet-5"].map(model => configuration({ provider: "claude",
       requestedModel: "sonnet", model, deployment: "native-default", effort: "high", billing: "subscription" })),
     ...["gpt-6.1-sol", "gpt-6-sol"].map(model => configuration({ provider: "codex",
       requestedModel: "sonnet", model, deployment: "native-default", effort: "high", billing: "subscription" })),
-    ...["gpt-5.6-terra", "gpt-5.6-luna"].map(model => configuration({ provider: "cash",
+    ...["gpt-6.1-terra", "gpt-6-luna"].map(model => configuration({ provider: "cash",
       requestedModel: "sonnet", model, deployment: model, effort: "high", billing: "api" })),
   ];
   const ids = configs.map(modelCanaryConfigId);
@@ -322,11 +322,11 @@ test("configuration census counts concrete provider candidates instead of ranked
   assert.equal(result.tableCoverage.declared, 6);
   assert.equal(result.tableCoverage.projected, 6);
   assert.deepEqual(result.declarations.filter(row => row.scope === "mounted-route").map(row => row.model).sort(),
-    ["claude-sonnet-5", "claude-sonnet-5-5", "gpt-5.6-luna", "gpt-5.6-terra", "gpt-6-sol", "gpt-6.1-sol"].sort());
+    ["claude-sonnet-5", "claude-sonnet-5-5", "gpt-6-luna", "gpt-6.1-terra", "gpt-6-sol", "gpt-6.1-sol"].sort());
   assert.equal(result.declarations.some(row => row.scope === "mounted-route"
-    && row.provider === "claude" && ["sonnet", "gpt-5.6-terra"].includes(row.model ?? "")), false);
+    && row.provider === "claude" && ["sonnet", "gpt-6.1-terra"].includes(row.model ?? "")), false);
   assert.equal(result.declarations.some(row => row.scope === "capability-table"
-    && row.provider === "claude" && ["sonnet", "gpt-5.6-terra"].includes(row.model ?? "")), false);
+    && row.provider === "claude" && ["sonnet", "gpt-6.1-terra"].includes(row.model ?? "")), false);
 });
 
 test("configuration census respects Claude concrete pin fallback bounds and marks legacy routes unknown", () => {

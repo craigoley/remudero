@@ -91,7 +91,7 @@ test("W1-T8925: a core push still runs the coverage precheck", async () => {
       };
       const result = await coveragePrecheck(tree.dir, ports);
       assert.equal(result.outcome, "uncovered");
-      assert.deepEqual(calls, ["select", "manifest", "run"]);
+      assert.deepEqual(calls, ["manifest", "select", "run"]);
       assert.ok(coveragePushRefusal(result, () => {}, "rung.fix_push")?.text.includes("src/feature.ts:1"));
       assert.equal((await coveragePrecheck(tree.dir, { repo })).outcome, "unavailable", "a missing core selector is not a consumer skip");
       assert.deepEqual(await coveragePrecheck(tree.dir, { repo, changedFiles: () => ["README.md"] }), {

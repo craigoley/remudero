@@ -949,7 +949,7 @@ export const STALE_UNSHIPPED_HOLD_MS = 14 * 24 * 3_600_000;
 /** Where a stale branch's tip is archived before its branch is deleted: `<prefix><branch>/<sha>`. */
 export const STALE_HOLD_ARCHIVE_PREFIX = "refs/rmd-recovery/reaped/";
 
-export type StaleHoldReason = "credited_sibling_stale" | "orphan_unshipped_stale";
+export type StaleHoldReason = "credited_sibling_stale" | "orphan_unshipped_stale" | "wipe_test_measured";
 
 /** Structural subset of status.ts BranchFacts: importing it, even type-only, creates a cycle. */
 export interface StaleHoldFacts {
@@ -1085,4 +1085,51 @@ export function* archiveStaleHoldsSteps(
     }
   }
   return { archived, failed, capped: Math.max(0, candidates.length - cap) };
+}
+
+/** BACKSTOP: leave further measured attempts for the next pass, including when a selected attempt refuses. */
+export const WIPE_TEST_ATTEMPT_DISPOSITION_CAP = 2;
+
+/** Candidates come only from planMeasuredWipeTestAttemptDisposition. Each PR is read directly from GitHub
+ * immediately before closing; the archive push then leases the same planned branch tip. */
+export function* disposeMeasuredWipeTestAttemptsSteps(
+  candidates: readonly (StaleHoldCandidate & { prState: string; closeReason: string })[],
+  owner: string, repo: string, exec: BranchReapExec,
+): Steps<StaleHoldArchiveOutcome & { closed: number[] }> {
+  const archived: StaleHoldArchived[] = [], failed: StaleHoldArchiveOutcome["failed"] = [], closed: number[] = [];
+  const measured = candidates.filter((c) => c.reason === "wipe_test_measured");
+  for (const c of measured.slice(0, WIPE_TEST_ATTEMPT_DISPOSITION_CAP)) {
+    try {
+      const pages = JSON.parse(yield* step(() => exec("gh", ["api",
+        `repos/${owner}/${repo}/pulls?state=all&head=${owner}:${encodeURIComponent(c.name)}&per_page=100`,
+        "--paginate", "--slurp", "--header", "Cache-Control: no-cache"])));
+      if (!Array.isArray(pages) || !pages.every(Array.isArray)) throw new Error("unreadable attempt PR listing");
+      const pulls = pages.flat() as { number?: number }[];
+      if (pulls.length > 1 || (pulls.length === 0 && c.prState !== "none")) throw new Error("attempt PR state changed");
+      let pr: { number?: number; state?: string; merged?: boolean; head?: { ref?: string; sha?: string; repo?: { full_name?: string } } } | undefined;
+      if (pulls.length === 1) {
+        const number = pulls[0]?.number;
+        if (!Number.isSafeInteger(number) || number! <= 0) throw new Error("unreadable attempt PR number");
+        pr = JSON.parse(yield* step(() => exec("gh", ["api", `repos/${owner}/${repo}/pulls/${number}`,
+          "--header", "Cache-Control: no-cache"])));
+        if (pr?.state !== c.prState || (pr.state !== "open" && pr.state !== "closed") || pr.merged !== false ||
+          pr.number !== number || pr.head?.ref !== c.name || pr.head.sha !== c.sha ||
+          pr.head.repo?.full_name !== `${owner}/${repo}`) throw new Error("attempt PR state or head changed");
+      }
+      const live = yield* lsRemoteOriginSteps(exec, [], [`refs/heads/${c.name}`]);
+      if (live.trim() !== `${c.sha}\trefs/heads/${c.name}`) throw new Error("attempt branch head changed");
+      if (pr?.state === "open") {
+        // Same reversible close call as the sweep: deletion belongs exclusively to the leased archive push below.
+        yield* step(() => exec("gh", ["pr", "close", `https://github.com/${owner}/${repo}/pull/${pr.number}`,
+          "--comment", `Closed by rmd sweep: ${c.closeReason}`]));
+        closed.push(pr.number!);
+      }
+      const outcome = yield* archiveStaleHoldsSteps([c], exec);
+      archived.push(...outcome.archived);
+      failed.push(...outcome.failed);
+    } catch (err) {
+      failed.push({ name: c.name, error: String((err as Error)?.message ?? err) });
+    }
+  }
+  return { archived, failed, closed, capped: Math.max(0, measured.length - WIPE_TEST_ATTEMPT_DISPOSITION_CAP) };
 }

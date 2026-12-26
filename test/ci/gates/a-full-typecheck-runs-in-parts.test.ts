@@ -90,7 +90,8 @@ test("W1-T17963 criterion 1: the parts of this repository hold every file of the
   const repeated = [...held].filter(([, count]) => count > 1);
   assert.ok(repeated.every(([file, count]) => count === parts.length && (/\.d\.ts$|\.cts$/.test(file) || /declare\s+(global|module)/.test(readFileSync(file, "utf8")))),
     `only a file with global declarations is in more than one part, and then in all of them: ${JSON.stringify(repeated)}`);
-  for (const part of parts) {
+  assert.equal(parts[0]!.shared, true);
+  for (const part of parts.slice(1)) {
     const bytes = configFiles(part).reduce((sum, file) => sum + statSync(file).size, 0);
     assert.ok(bytes < TYPECHECK_PART_BYTES * 1.5, `part ${part.index} holds ${bytes} bytes`);
   }

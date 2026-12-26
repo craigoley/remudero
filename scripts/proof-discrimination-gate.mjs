@@ -16,6 +16,7 @@ import { REPO_ROOT } from "./lib/repo-root.mjs";
 import { bodyWithRecoveredIdentity, readEventPayload, resolveTaskIdentity } from "./acceptance-author-gate.mjs";
 import { PROOF_SANDBOX_REQUIRED_ENV, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, resolvePlanCriteriaAtHead } from "../src/lib/review.ts";
 import { buildAffectedSuitesGraph } from "../src/lib/affected-suites.ts";
+import { certainStaleProofs, isDialectGrepProof } from "../src/lib/proof-base-stale.ts";
 
 function defaultGit(args, root) {
   return spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
@@ -122,9 +123,20 @@ function proofCounts(stdout) {
   return { head: head ?? "not reported", base: base ?? "not reported" };
 }
 
-/** The criteria this gate runs, in criterion order, and the ones it counts without running. */
-function planProofDiscrimination(criteria) {
-  const plan = { proofs: [], credited: 0, guarded: 0 };
+/**
+ * W1-T15936: the shared stale-proof rule, bound to one checkout. `certainStaleProofs` is the rule the pre-push precheck and
+ * `rmd preflight --proofs` already apply to a dialect `grep:` proof (one base blob, no worktree); this is the same function,
+ * so the gate and the precheck cannot disagree about which grep proofs are stale. `root` must hold the PR head.
+ */
+export function sharedStaleGreps(root, deps = {}) {
+  return (criteria, mergeBase) => certainStaleProofs(criteria, root, mergeBase, deps);
+}
+
+/** The criteria this gate runs, in criterion order, and the ones it counts without running.
+ *  With `classifyGreps` (the shared rule), each visible dialect `grep:` proof's staleness is that rule's verdict. */
+function planProofDiscrimination(criteria, mergeBase, classifyGreps) {
+  const plan = { proofs: [], credited: 0, guarded: 0, sharedStale: undefined, sharedUnavailable: undefined };
+  const greps = [];
   for (const criterion of criteria) {
     // W1-T3729 — A CRITERION THE PLAN CREDITS TO AN EARLIER MERGE IS STALE BY CONSTRUCTION.
     //
@@ -166,6 +178,17 @@ function planProofDiscrimination(criteria) {
     const proof = criterion.proof?.trim() ?? "";
     if (!proof || parseWhitelistedProof(proof) === null) continue;
     plan.proofs.push(proof);
+    // A holdout criterion is hidden from the shared rule (it judges visible criteria), so it keeps check-proof's exit.
+    if (classifyGreps && !criterion.holdout && isDialectGrepProof(proof)) greps.push(criterion);
+  }
+  if (greps.length > 0) {
+    try {
+      plan.sharedStale = new Set(classifyGreps(greps, mergeBase).map((row) => row.proof));
+      plan.sharedGreps = new Set(greps.map((criterion) => criterion.proof.trim()));
+    } catch (error) {
+      // The shared rule could not run (no temp dir, no head checkout): the grep proofs keep check-proof's own verdict, and the log says so.
+      plan.sharedUnavailable = String(error?.message ?? error).slice(0, 200);
+    }
   }
   return plan;
 }
@@ -186,7 +209,9 @@ function judgeProofDiscrimination(plan, results) {
       continue;
     }
     executed += 1;
-    if (result.status === CHECK_PROOF_EXIT.executedStale) {
+    // A dialect grep proof is stale when the shared rule says so; every other proof, when check-proof exits executed_stale.
+    const shared = plan.sharedGreps?.has(proof.trim()) === true;
+    if (shared ? plan.sharedStale.has(proof.trim()) : result.status === CHECK_PROOF_EXIT.executedStale) {
       // W1-T5418 — PREVENTED, NOT RETRIED: a `grep:` proof that matches MORE lines at head than at the
       // merge base was made true in more places by this PR, so it discriminates by count. Refusing it
       // only spent a fix round to rewrite a proof that already names what the diff added.
@@ -200,13 +225,14 @@ function judgeProofDiscrimination(plan, results) {
       stale.push({ proof, ...proofCounts(result.stdout), output: result.stdout.trim() });
     }
   }
-  return { stale, unreadable, executed, credited: plan.credited, guarded: plan.guarded, countDiscriminated, judged };
+  return { stale, unreadable, executed, credited: plan.credited, guarded: plan.guarded, countDiscriminated, judged,
+    sharedUnavailable: plan.sharedUnavailable };
 }
 
 /** Evaluate every executable criterion.  Exit 5 is `check-proof`'s stable, reviewer-owned name
  * for head/base parity.  Other reviewer outcomes are deliberately outside this task's scope. */
-export function evaluateProofDiscrimination(criteria, mergeBase, runProof) {
-  const plan = planProofDiscrimination(criteria);
+export function evaluateProofDiscrimination(criteria, mergeBase, runProof, { classifyGreps } = {}) {
+  const plan = planProofDiscrimination(criteria, mergeBase, classifyGreps);
   return judgeProofDiscrimination(plan, plan.proofs.map((proof) => runProof(proof, mergeBase)));
 }
 
@@ -227,8 +253,9 @@ export function proofPoolSize(proofCount, readParallelism = availableParallelism
  *  Each proof still runs at head and at the merge base; results are kept by index, so the verdict is the same. */
 export async function evaluateProofDiscriminationConcurrently(criteria, mergeBase, runProof, {
   poolSize = proofPoolSize,
+  classifyGreps,
 } = {}) {
-  const plan = planProofDiscrimination(criteria);
+  const plan = planProofDiscrimination(criteria, mergeBase, classifyGreps);
   const results = new Array(plan.proofs.length);
   let next = 0;
   const worker = async () => {
@@ -461,6 +488,7 @@ function prepareProofDiscrimination(argv, {
   executorDigests = executorDigestsAt,
   writeResult = (path, text) => writeFileSync(path, text),
   env = process.env,
+  classifyGreps,
 } = {}) {
   const { values } = parseArgs({ args: argv, options: { "event-path": { type: "string" }, "result-path": { type: "string" } } });
   const eventPath = values["event-path"] ?? process.env.GITHUB_EVENT_PATH;
@@ -484,7 +512,7 @@ function prepareProofDiscrimination(argv, {
   const taskId = identity.taskId;
   return { criteria: honouredGuards(criteria, source, taskId), mergeBase: base.mergeBase, runProof, payload, source,
     taskId, identity, root, baseline, log, executorDigests, writeResult, resultPath: values["result-path"], separateTrees: env[SEPARATE_TREES_ENV] === "1",
-    mainCopy: env[CHECK_COPY_ENV] === "main" };
+    mainCopy: env[CHECK_COPY_ENV] === "main", classifyGreps };
 }
 
 /** W1-T15183: the verdict and its log for one evaluated head, the same for both entry points. */
@@ -496,6 +524,9 @@ function reportProofDiscrimination({ mergeBase, payload, source, taskId, identit
     resultPath, writeResult, sandbox, checkSha });
   // W1-T3729 design (ii): SKIPPED IS REPORTED, NEVER SILENT — on every verdict path below, so a
   // reader of a pass and a reader of a refusal both learn the same thing.
+  if (result.sharedUnavailable) {
+    log.log(`proof-discrimination: the shared stale-proof rule could not run (${result.sharedUnavailable}); grep proofs keep check-proof's verdict.`);
+  }
   if (result.credited > 0) {
     log.log(
       `proof-discrimination: ${result.credited} criterion(s) credited to a prior merge by \`satisfied_by\` and not executed ` +
@@ -550,7 +581,8 @@ function reportProofDiscrimination({ mergeBase, payload, source, taskId, identit
 export function main(argv, deps = {}) {
   const run = prepareProofDiscrimination(argv, deps);
   if (run.exit !== undefined) return run.exit;
-  return reportProofDiscrimination(run, evaluateProofDiscrimination(run.criteria, run.mergeBase, run.runProof));
+  return reportProofDiscrimination(run, evaluateProofDiscrimination(run.criteria, run.mergeBase, run.runProof,
+    { classifyGreps: run.classifyGreps }));
 }
 
 /** `1` in the workflow: each proof then runs apart from the check ({@link separateProofTrees}). A run by hand leaves it unset. */
@@ -613,7 +645,10 @@ export function separateProofTrees(root, headSha, count, { git = defaultGit, pro
     remove();
     throw error;
   }
+  let headTree;
   return {
+    // The shared stale rule greps the head, so it reads a checkout of the head too, never the check's own (main's) copy.
+    classifyGreps: (criteria, base) => certainStaleProofs(criteria, headTree ??= cut(), base),
     sandbox: sandboxed ? RECORD_SANDBOXED : `none: ${status.reason}`,
     runProof: (proof, base) => runInTree(proof, base, { root: ready.shift() ?? cut(), env: sandboxed ? { [PROOF_SANDBOX_REQUIRED_ENV]: "1" } : {} }),
     remove,
@@ -626,9 +661,11 @@ export async function mainConcurrent(argv, deps = {}) {
   const root = deps.root ?? REPO_ROOT;
   const run = prepareProofDiscrimination(argv, { runProof: (proof, base) => runCheckProofAsync(proof, base, { root }), ...deps });
   if (run.exit !== undefined) return run.exit;
+  // W1-T15936: `sharedStaleRule` is the command-line entry's switch for the shared rule; a caller may instead inject `classifyGreps`.
+  const sharedRule = deps.sharedStaleRule === true;
   if (!run.separateTrees) {
     return reportProofDiscrimination(run, await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, run.runProof,
-      { poolSize: deps.poolSize }));
+      { poolSize: deps.poolSize, classifyGreps: run.classifyGreps ?? (sharedRule ? sharedStaleGreps(root) : undefined) }));
   }
   const copy = run.mainCopy ? mainCopyOf(root, run.payload.headSha, run.mergeBase, deps.git) : undefined;
   if (copy?.setup.length > 0) {
@@ -637,7 +674,8 @@ export async function mainConcurrent(argv, deps = {}) {
   }
   const separate = separateProofTrees(root, run.payload.headSha, discriminationProofs(run.criteria).length, deps);
   try {
-    const result = await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, separate.runProof, { poolSize: deps.poolSize });
+    const result = await evaluateProofDiscriminationConcurrently(run.criteria, run.mergeBase, separate.runProof,
+      { poolSize: deps.poolSize, classifyGreps: run.classifyGreps ?? (sharedRule ? separate.classifyGreps : undefined) });
     const code = reportProofDiscrimination({ ...run, sandbox: separate.sandbox, checkSha: copy?.sha }, result);
     if (code === 0 || copy === undefined || !copy.changesCheck()) return code;
     run.log.log("proof-discrimination: main's copy refuses a head that changes the check itself; the head's own copy judges.");
@@ -663,7 +701,7 @@ function publishResult({ payload, mergeBase, source, judged, root, executorDiges
 }
 
 if (isMainModule(import.meta.url)) {
-  mainConcurrent(process.argv.slice(2)).then((code) => {
+  mainConcurrent(process.argv.slice(2), { sharedStaleRule: true }).then((code) => {
     process.exitCode = code;
   });
 }

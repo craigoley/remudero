@@ -280,6 +280,19 @@ resource_policy_tuned_high() {
 # budget, so any one container at its limit beside the rest at their peaks fits the host. The four limits
 # are NOT disjoint shares and are not meant to sum to the host.
 
+# The full id of running container $1. W1-T19065: the tuner reads the policy several times a tick, so it lists the running
+# containers once and leaves that list here ("<name> <id>" lines). A name the list does not hold is asked for on its own.
+RP_RUNNING_IDS=""
+resource_policy_container_id() {
+  local name id extra
+  while read -r name id extra; do
+    [ "${name}" = "$1" ] && [ "${#id}" -eq 64 ] && [[ "${id}" != *[!0-9a-f]* ]] && [ -z "${extra}" ] || continue
+    printf '%s' "${id}"
+    return 0
+  done <<< "${RP_RUNNING_IDS}"
+  docker inspect --format '{{.Id}}' "$1" 2>/dev/null
+}
+
 # Where container $1's recorded cgroup memory.peak lives: beside memory-high-tuned-<container>.json
 # (in directory $2 when given).
 resource_policy_peak_file() {
@@ -305,7 +318,7 @@ resource_policy_record_peak() {
   if dir="$(resource_policy_instance_state_dir "${container}")" && [ -w "${dir}" ]; then : ; else dir=""; fi
   file="$(resource_policy_peak_file "${container}" "${dir}")" || return 0
   [ -d "${file%/*}" ] || return 0
-  id="$(docker inspect --format '{{.Id}}' "${container}" 2>/dev/null)" || return 0
+  id="$(resource_policy_container_id "${container}")" || return 0
   case "${id}" in '' | *[!0-9a-f]*) return 0 ;; esac
   for cg in "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-${id}.scope" "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/docker/${id}"; do
     [ -r "${cg}/memory.peak" ] && break
@@ -374,7 +387,7 @@ resource_policy_running_max() {
   local container="$1" id cg raw
   RP_RUNNING_MAX=""
   command -v docker >/dev/null 2>&1 || return 1
-  id="$(docker inspect --format '{{.Id}}' "${container}" 2>/dev/null)" || return 1
+  id="$(resource_policy_container_id "${container}")" || return 1
   case "${id}" in '' | *[!0-9a-f]*) return 1 ;; esac
   for cg in "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/system.slice/docker-${id}.scope" "${RMD_CGROUP_ROOT:-/sys/fs/cgroup}/docker/${id}"; do
     [ -d "${cg}" ] && break

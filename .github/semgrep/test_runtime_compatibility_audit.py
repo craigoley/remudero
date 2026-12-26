@@ -15,10 +15,7 @@ are separate cases. Historical failed receipts remain immutable.
 from __future__ import annotations
 
 import argparse
-import base64
-import csv
 import hashlib
-import io
 import json
 import os
 import pathlib
@@ -29,7 +26,6 @@ import sys
 import time
 import types
 import unittest
-import zipfile
 from datetime import datetime, timezone
 
 METADATA_TESTS_SHA256 = "9abceb4ec758698bc2e0255b97ad35d0685ee014030fd3f5d4c9cf2ce29eca0d"

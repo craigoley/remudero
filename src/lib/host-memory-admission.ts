@@ -31,6 +31,9 @@
  * A RESTART SEED (the caller's dueSinceMs) joins the streak only at this process's first observed deferral: it keeps a
  * restart from resetting the wait, but alone it never admits a first ask, and the aged row reports the queueing wait
  * this process observed (waited_ms) apart from the age the seed carried in (seeded_ms).
+ * PAST THE LINE (W1-T19233): a garden this process already deferred, whose streak is at least its own cadence old, is not
+ * refused on rank unread. It takes the same evaluation and is admitted on "fits" alone, one such garden at a time until
+ * its child ends. Every other answer is the rank refusal it had before.
  * OWN-TAIL RUNG (W1-T10069): a shortfall whose one tail allowance is the start's own, with every other claim decayed and
  * no earlier own-tail start still inside its time-to-peak, is admitted on "own-tail" when its typical peak clears the
  * reserve. psi, swap-in, memory-available and a sighted container ceiling still refuse. A wait is ledgered at its first
@@ -138,15 +141,24 @@ export interface ReviewTreeResidentPorts {
   readFile: (path: string) => string;
 }
 
+/** W1-T15712: a review's process as recorded at launch. A pid alone never identifies it (ADR 0007 section 4). */
+export interface ReviewTreeRoot {
+  pid: number;
+  startTicks?: string;
+}
+
 /**
  * W1-T15116: each launched review child's live tree RSS, read from the pid its launch returned (run-child.ts
- * spawnReview): the child and every descendant in the /proc listing, VmRSS summed. A pid not yet in the listing is
- * absent from the result, so its review keeps its learned peak charged. A member that cannot be read adds nothing,
- * which can only understate RSS and so overstate the charge. `undefined` only when /proc could not be listed at all.
+ * spawnReview): the child and every descendant in the /proc listing, VmRSS summed. A root is read only while the
+ * listing's start for its pid equals the recorded one (W1-T15712). A pid not yet in the listing, a reused one, or one
+ * with no recorded start is absent from the result, so its review keeps its learned peak charged. A member that cannot
+ * be read adds nothing, which can only understate RSS and so overstate the charge. `undefined` only when /proc could
+ * not be listed at all.
  */
-export function readReviewTreeResidents(pids: readonly number[], overrides: Partial<ReviewTreeResidentPorts> = {}):
+export function readReviewTreeResidents(roots: readonly ReviewTreeRoot[], overrides: Partial<ReviewTreeResidentPorts> = {}):
   { pid: number; mib: number }[] | undefined {
-  if (pids.length === 0) return [];
+  const recorded = new Map(roots.flatMap(({ pid, startTicks }) => startTicks === undefined ? [] : [[pid, startTicks] as const]));
+  if (recorded.size === 0) return [];
   const listProcesses = overrides.listProcesses ?? (() => defaultListProcesses(DEFAULT_WALK_LIMITS));
   const readFile = overrides.readFile ?? ((path: string) => readFileSync(path, "utf8"));
   let listing: ProcessListing;
@@ -158,11 +170,10 @@ export function readReviewTreeResidents(pids: readonly number[], overrides: Part
   }
   const rows = new Map(listing.rows.map((row) => [row.pid, row]));
   const out: { pid: number; mib: number }[] = [];
-  for (const pid of new Set(pids)) {
-    const root = rows.get(pid);
-    if (root === undefined) continue;
+  for (const [pid, start] of recorded) {
+    if (rows.get(pid)?.start !== start) continue;
     let kb = 0;
-    for (const member of treeMembers([{ pid, start: root.start }], listing)) {
+    for (const member of treeMembers([{ pid, start }], listing)) {
       try {
         kb += Number(/^VmRSS:\s+(\d+)/m.exec(readFile(`/proc/${member}/status`))?.[1] ?? 0);
       } catch (error) {
@@ -295,7 +306,7 @@ export type AdmissionOutcome =
   | { kind: "not-enforced"; why: string }
   | { kind: "deferred"; reasons: ShadowVerdict["reasons"]; basis?: "rank" }
   | { kind: "admitted"; tier: AdmissionTier | "nothing-to-wait-for" | "aged" | "own-tail" | "starvation"; waitedMs: number; attempts: number; reservation?: LearnedReservation;
-    /** Only on the aged tier: call when the admitted child ends, so the next aged start may run. */
+    /** On the aged tier and past the line: call when the admitted child ends, so the next such start may run. */
     endAged?: () => void }
   | { kind: "error"; reason: string; reservation?: LearnedReservation; reservationAttempted?: true };
 
@@ -436,6 +447,8 @@ interface Streak extends Waiter {
 const streaks = new Map<string, Streak>();
 /** The key of the one aged start of this process still running, if any. */
 let agedRunning: string | undefined;
+/** W1-T19233: the key of the one garden of this process that started past the line and still runs, if any. */
+let pastLineRunning: string | undefined;
 /** Per state root, the reservation of this process's latest own-tail start, until it is past its time-to-peak. */
 const ownTailRunning = new Map<string, string>();
 /** Per (state root, class), the reservation of this process's latest starvation start, while it runs. */
@@ -453,6 +466,7 @@ export function resetMemoryAdmissionStateForTests(): void {
   waiting.length = 0;
   streaks.clear();
   agedRunning = undefined;
+  pastLineRunning = undefined;
   ownTailRunning.clear();
   starvationRunning.clear();
   starvationAlerted.clear();
@@ -468,6 +482,12 @@ export function openDeferralStreaks(): ReadonlyArray<Readonly<Streak>> {
 /** A caller that no longer asks (its pass is not due) ends its streak, in every instance. */
 export function endDeferralStreak(runId: string): void {
   for (const [key, streak] of streaks) if (streak.runId === runId) streaks.delete(key);
+}
+
+/** W1-T19233: whether an outranked garden may be evaluated past the line. `open` is the streak held when it asked, so a
+ *  restart seed alone, which joins a streak only at its first deferral, never is. */
+function overdueInLine(open: Streak | undefined, deferral: AdmissionRequest["deferral"], now: number): boolean {
+  return open !== undefined && deferral !== undefined && now - open.waitingSinceMs >= deferral.cadenceMs;
 }
 
 /** Whether the aged rung admits this deferred start, or why not. Pure but for the streaks it ranks against. */
@@ -882,9 +902,25 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
     let ledgeredKey: string | undefined;
     let lastKey = "queued";
     const waitedByReason: Record<string, number> = {};
+    // The caller owns its retry cadence: an outranked request must not occupy its pass pool.
+    // This is an observed rank refusal, not a measured memory shortfall or an admission.
+    const refuseOnRank = (ahead: Waiter | undefined, at: number, pastLineBlocked?: string): AdmissionOutcome => {
+      const streak = streaks.get(key) ?? { instance: root, workerClass: request.workerClass,
+        waitingSinceMs: seededSince ?? since, askedSinceMs: askedSince, runId, deferrals: 0 };
+      streak.deferrals += 1;
+      streaks.set(key, streak);
+      write({ step: ENFORCE_DEFER_STEP, worker_class: request.workerClass, basis: "rank",
+        ahead_worker_class: ahead?.workerClass ?? null, attempts: attempt, waited_ms: at - startedAt!,
+        deferred_since: fixedClock(streak.waitingSinceMs).iso(), seeded_ms: streak.askedSinceMs - streak.waitingSinceMs,
+        deferrals: streak.deferrals, cadence_ms: request.deferral?.cadenceMs ?? null,
+        ...(pastLineBlocked === undefined ? {} : { past_line_blocked: pastLineBlocked }) });
+      return { kind: "deferred", reasons: [], basis: "rank" };
+    };
     for (;;) {
       if (request.signal?.aborted) return abandoned();
       let lockBusy = false;
+      /** The start at the head of the line, when this garden is evaluated without being it. */
+      let passed: Waiter | undefined;
       const now = clock.now();
       lastAt = now;
       const ranked = rankDemand(waiting, ports.priorityPolicy(), now);
@@ -894,22 +930,14 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
         lastKey = "queued";
         observeQueue("queued-behind-rank", ranked.indexOf(waiter) + 1, ranked.length, head?.workerClass ?? null);
         if (defers && request.workerClass === "garden") {
-          // The caller owns its retry cadence: an outranked request must not occupy its pass pool.
-          // This is an observed rank refusal, not a measured memory shortfall or an admission.
-          const streak = streaks.get(key) ?? { instance: root, workerClass: request.workerClass,
-            waitingSinceMs: seededSince ?? since, askedSinceMs: askedSince, runId, deferrals: 0 };
-          streak.deferrals += 1;
-          streaks.set(key, streak);
-          write({ step: ENFORCE_DEFER_STEP, worker_class: request.workerClass, basis: "rank",
-            ahead_worker_class: head?.workerClass ?? null, attempts: attempt, waited_ms: now - startedAt,
-            deferred_since: fixedClock(streak.waitingSinceMs).iso(), seeded_ms: streak.askedSinceMs - streak.waitingSinceMs,
-            deferrals: streak.deferrals, cadence_ms: request.deferral?.cadenceMs ?? null });
-          return { kind: "deferred", reasons: [], basis: "rank" };
+          const overdue = head !== undefined && overdueInLine(open, request.deferral, now);
+          if (!overdue || pastLineRunning !== undefined) return refuseOnRank(head, now, overdue ? "past-line-child-running" : undefined);
+          passed = head;
         }
       } else if (observationId !== undefined) observeQueue("evaluating-head", 1, ranked.length, null);
       // Diagnostic sinks may synchronously cancel this strict invocation before evaluation.
       if (validation && request.signal?.aborted) return abandoned();
-      if (head === waiter) {
+      if (head === waiter || passed !== undefined) {
         try {
           const { verdict, tier, admitAs, agedBlock, ownTail, validationFailure, validationBasis, starvation, clearAlertStatus, starved } = ports.withLock<AdmissionEvaluation>(() => {
             const strict = validation ? validationSnapshot(request, root, ports, validation, policy) : undefined;
@@ -926,7 +954,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
               if (issues.length > 0) validationFailure = { reason: "budget-unavailable", details: [...new Set(issues)] };
               else if (tier !== "fits" && !reservedWorkRunning(inputs)) validationFailure = { reason: "unsafe-without-live-work", details: verdict.reasons };
             }
-            const agedBlock = defers && tier === "shortfall"
+            const agedBlock = defers && tier === "shortfall" && passed === undefined
               ? agedRungBlock(key, waiter!, request.deferral, verdict, ports.priorityPolicy(), now, seededSince) : undefined;
             const held = readHeld(ports, root);
             const record = held.store[request.workerClass];
@@ -936,6 +964,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             const admitAs: AdmissionTier | "nothing-to-wait-for" | "aged" | "own-tail" | "starvation" | undefined = validation
               ? validationFailure === undefined && tier === "fits" ? "fits" : undefined
               : tier === "fits" ? "fits"
+              : passed !== undefined ? undefined
               : tier === "uncertain" && backoffs > 0 ? "uncertain"
                 : tier === "shortfall" && !reservedWorkRunning(inputs) && observedMemoryShortfall(verdict) === undefined
                   ? "nothing-to-wait-for"
@@ -1006,7 +1035,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             if (ended && !validation) holdCarried.set(classKey, false);
             const starved = passedOver !== undefined && now - passedOver.waitingSinceMs >= MEMORY_ADMISSION_STARVATION_MS ? passedOver : undefined;
             const raisedSince = starvationAlerted.get(classKey) ?? (record?.alerted ? record.since : undefined);
-            const updateHeldClocks = tier === "shortfall" || (ended && record?.since !== undefined);
+            const updateHeldClocks = (tier === "shortfall" && passed === undefined) || (ended && record?.since !== undefined);
             let clearAlertStatus: string | undefined;
             if (!validation && (updateHeldClocks || (ended && (keepStarted || record?.pendingClear !== undefined || raisedSince !== undefined)))) {
               const store = { ...held.store };
@@ -1082,6 +1111,17 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
               const endAged = (): void => { if (agedRunning === key) agedRunning = undefined; };
               return { kind: "admitted", tier: admitAs, waitedMs, attempts: attempt, ...(reservation ? { reservation } : {}), endAged };
             }
+            if (passed !== undefined) {
+              const waitedMs = now - askedSince;
+              pastLineRunning = key;
+              write({ step: ENFORCE_ADMIT_STEP, worker_class: request.workerClass, tier: "fits", path: "overdue-past-rank",
+                passed_worker_class: passed.workerClass, passed_run_id: passed.runId ?? null, passed_waited_ms: now - passed.waitingSinceMs,
+                waited_ms: waitedMs, seeded_ms: askedSince - since, deferred_since: fixedClock(since).iso(), deferrals: streak?.deferrals ?? 0,
+                cadence_ms: request.deferral!.cadenceMs, attempts: attempt, reasons: verdict.reasons, waited_ms_by_reason: waitedByReason, ...alert,
+                ...swapInRowFields(verdict.numbers), numbers: verdict.numbers });
+              const endAged = (): void => { if (pastLineRunning === key) pastLineRunning = undefined; };
+              return { kind: "admitted", tier: "fits", waitedMs, attempts: attempt, ...(reservation ? { reservation } : {}), endAged };
+            }
             const waitedMs = now - startedAt;
             if (admitAs === "starvation") {
               const oldest = oldestHeld(root, request.workerClass, key, waiter!);
@@ -1101,6 +1141,7 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
             }
             return { kind: "admitted", tier: admitAs, waitedMs, attempts: attempt, ...(reservation ? { reservation } : {}) };
           }
+          if (passed !== undefined) return refuseOnRank(passed, now, verdict.reasons.join("+") || tier);
           if (tier === "shortfall" && defers) {
             const streak = streaks.get(key) ?? { instance: root, workerClass: request.workerClass, waitingSinceMs: seededSince ?? since,
               askedSinceMs: askedSince, runId, deferrals: 0 };
@@ -1127,6 +1168,12 @@ async function admissionLoop(request: AdmissionRequest, ports: AdmissionPorts, v
               ...(ownTail ? { own_tail_blocked: ownTail.block, own_tail: ownTailRow(ownTail) } : {}), ...starvationFields(starvation, now) });
           }
         } catch (error) {
+          if (passed !== undefined) {
+            // An outranked garden has a safe answer an error can fall back on: the refusal it had before it was evaluated.
+            reservation?.releaseOccupancy();
+            reservation = undefined;
+            return refuseOnRank(passed, now, `error: ${reasonOf(error)}`);
+          }
           if ((error as NodeJS.ErrnoException)?.code !== MEMORY_ADMISSION_LOCK_BUSY) throw error;
           if (validation) return refuse({ reason: "budget-unavailable", details: ["admission-lock-held"] });
           lastKey = "admission-lock-held";

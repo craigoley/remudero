@@ -92,6 +92,7 @@ function swapRig(refuseProbe = false) {
         if (refuseProbe && message.type === GENERATION_MESSAGES.swapProbe) throw new Error("channel closed");
         messages.push(message);
         if (message.type === GENERATION_MESSAGES.promote) queueMicrotask(() => onMessage.forEach((l) => l({ type: GENERATION_MESSAGES.promoted })));
+        if (message.type === "rmd.shed_workers") queueMicrotask(() => onMessage.forEach((l) => l({ type: "rmd.shed_workers_done", workers: 0 })));
         if (message.type === GENERATION_MESSAGES.drain) queueMicrotask(() => onExit.forEach((l) => l(0, null)));
       },
       onMessage: (l) => void onMessage.push(l),

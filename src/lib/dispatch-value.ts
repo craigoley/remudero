@@ -576,40 +576,47 @@ function dependentValue(
   return { byTaskId, cycle: [...cycle].sort() };
 }
 
+type AgeTally = readonly [number, { readonly valid: number; readonly total: number }];
+
 /** Pool ceil(sqrt(dated runs)) nearest runs, including every equal-distance group.
  * Grouped evidence retains its whole tally; no input order or fixed age bucket decides a tie. */
-export function validityShareNearAge(
-  samples: ReadonlyArray<readonly [number, { readonly valid: number; readonly total: number }]>, age: number,
-): { valid: number; total: number } {
-  if (!Number.isFinite(age) || samples.some(([at, tally]) => !Number.isFinite(at) ||
+export function validityShareNearAge(samples: readonly AgeTally[], age: number): { valid: number; total: number } {
+  return validitySharesNear(samples)(age);
+}
+
+/** {@link validityShareNearAge} for many ages over one evidence: it is checked, summed and ordered once, not once per age. */
+export function validitySharesNear(samples: readonly AgeTally[]): (age: number) => { valid: number; total: number } {
+  if (samples.some(([at, tally]) => !Number.isFinite(at) ||
     !Number.isSafeInteger(tally.total) || tally.total <= 0 || !Number.isSafeInteger(tally.valid) ||
     tally.valid < 0 || tally.valid > tally.total)) throw new RangeError("Invalid age-validity evidence");
   const datedRuns = samples.reduce((sum, [, tally]) => sum + tally.total, 0);
   if (!Number.isSafeInteger(datedRuns)) throw new RangeError("Invalid dated-run count");
-  if (datedRuns === 0) return { valid: 0, total: 0 };
   const ordered = samples.every(([at], i) => i === 0 || samples[i - 1][0] <= at)
     ? samples : [...samples].sort(([a], [b]) => a - b);
-  let lo = 0, hi = ordered.length;
-  while (lo < hi) {
-    const mid = Math.floor((lo + hi) / 2);
-    if (ordered[mid][0] < age) lo = mid + 1;
-    else hi = mid;
-  }
   const wanted = Math.ceil(Math.sqrt(datedRuns));
-  let left = lo - 1, right = lo, valid = 0, total = 0;
-  while (total < wanted && (left >= 0 || right < ordered.length)) {
-    const distance = Math.min(left >= 0 ? Math.abs(ordered[left][0] - age) : Infinity,
-      right < ordered.length ? Math.abs(ordered[right][0] - age) : Infinity);
-    while (left >= 0 && Math.abs(ordered[left][0] - age) === distance) {
-      valid += ordered[left][1].valid;
-      total += ordered[left--][1].total;
+  return (age) => {
+    if (!Number.isFinite(age)) throw new RangeError("Invalid age-validity evidence");
+    let lo = 0, hi = ordered.length;
+    while (lo < hi) {
+      const mid = Math.floor((lo + hi) / 2);
+      if (ordered[mid][0] < age) lo = mid + 1;
+      else hi = mid;
     }
-    while (right < ordered.length && Math.abs(ordered[right][0] - age) === distance) {
-      valid += ordered[right][1].valid;
-      total += ordered[right++][1].total;
+    let left = lo - 1, right = lo, valid = 0, total = 0;
+    while (total < wanted && (left >= 0 || right < ordered.length)) {
+      const distance = Math.min(left >= 0 ? Math.abs(ordered[left][0] - age) : Infinity,
+        right < ordered.length ? Math.abs(ordered[right][0] - age) : Infinity);
+      while (left >= 0 && Math.abs(ordered[left][0] - age) === distance) {
+        valid += ordered[left][1].valid;
+        total += ordered[left--][1].total;
+      }
+      while (right < ordered.length && Math.abs(ordered[right][0] - age) === distance) {
+        valid += ordered[right][1].valid;
+        total += ordered[right++][1].total;
+      }
     }
-  }
-  return { valid, total };
+    return { valid, total };
+  };
 }
 
 export interface TierPass { readonly id: string; readonly tier: number; readonly blocked: boolean; readonly pass0: number; readonly passF: number }
@@ -813,6 +820,7 @@ function costOfDelayContext(
   const valid = samples.reduce((sum, [, tally]) => sum + tally.valid, 0);
   const total = samples.reduce((sum, [, tally]) => sum + tally.total, 0);
   const prior = (valid + 1) / (total + 2);
+  const shareNear = validitySharesNear(samples);
   const costOfDelayByTaskId = new Map<string, number>();
   const passes: TierPass[] = [];
   const costOfDelayInputsByTaskId = new Map<string, DispatchScoreInputs>();
@@ -829,7 +837,7 @@ function costOfDelayContext(
     const estimate = estimates.get(deriveTaskClass(task));
     if (!estimate || estimate.costPerAttempt <= 0) return { kind: "refused", reasons: [`${task.id}:unmeasured-cost`] };
     const age = ageById.get(task.id)!;
-    const share = validityShareNearAge(samples, age);
+    const share = shareNear(age);
     const probability = share.total === 0 ? prior
       : (share.valid + DISPATCH_VALUE_PRIOR_WEIGHT * prior) / (share.total + DISPATCH_VALUE_PRIOR_WEIGHT);
     const classScore = context.scoreByClass.get(deriveTaskClass(task));

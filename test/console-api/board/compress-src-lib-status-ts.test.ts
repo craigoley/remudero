@@ -90,6 +90,20 @@ test("W1-T18274: the compressed file keeps its executable tokens", () => {
   assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
 });
 
+test("W1-T19074: comment compression preserves executable code", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const before = compressionPinBase("src/lib/status.ts", import.meta.url);
+  if (before === undefined) return; // Main holds this compression already, so there is no earlier copy to compare with.
+  assert.ok(commentLines(source) < commentLines(before), "comment lines decrease from the PR base");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
+
+test("W1-T19074: the compressed file keeps its executable tokens", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const before = compressionPinBase("src/lib/status.ts", import.meta.url) ?? source;
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
+
 test("W1-T18274: one changed statement in a temp copy of status.ts fails the token comparison", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-status-pin-"));
   t.after(() => { rmSync(dir, { recursive: true, force: true }); });

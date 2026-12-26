@@ -133,6 +133,15 @@ test("W1-T15815: a worker blocked before it can commit keeps papercut details ou
   assert.doesNotMatch(JSON.stringify(rows), /private-(?:trial|target|outcome|remedy)/);
 });
 
+test("W1-T19086: a run records each different problem with one tool, and a repeated one once", async () => {
+  const text = ["REPORT: implementation blocked", ...["crashed", "too-slow", "crashed"].map(symptom => `PAPERCUT: tool=git | symptom=${symptom} | tried=private-trial`),
+    "The checkout could not be updated."].join("\n");
+  const { rows } = await blockedImplement(workerResult({ provider: "codex", text }));
+  const findings = rows.filter(row => row.step === "worker.papercut");
+  assert.deepEqual(findings.map(row => [row.tool, row.symptom]), [["git", "crashed"], ["git", "too-slow"]]);
+  assert.doesNotMatch(JSON.stringify(rows), /private-trial/);
+});
+
 test("W1-T15815: a tool quota in a papercut does not shut the worker usage window", async (t: TestContext) => {
   // The doesNotMatch checks below forbid "03:17" anywhere in the ledger rows, and every row carries a wall-clock
   // `ts`. A CI run on 2026-12-05 wrote its rows at 03:17:30Z, so the papercut never leaked; the timestamps
@@ -304,7 +313,8 @@ test("W1-T15815: an exhausted cash attempt keeps papercut details out of its ret
     stderr?: string,
     installRoot?: string,
   ) {
-    const fx = selfCheckBuildRun("grep: NEVER_WRITTEN_MARK in README.md", installRoot);
+    const fx = selfCheckBuildRun("grep: worker's change in README.md", installRoot);
+    // W1-T19172: the self-check runs this proof for real, so the worker's commit satisfies it; only the open's run is faked to fail.
     const worker = selfCheckSpawnRecording(papercut, stderr);
     const order: string[] = [];
     let proofCalls = 0;
@@ -373,6 +383,18 @@ test("W1-T15815: an exhausted cash attempt keeps papercut details out of its ret
     assert.deepEqual(out.rows.filter((r) => r.step === "implement.self_check").map((r) => r.state), ["uncleared", "clear"]);
     assert.equal(out.rows.filter((r) => r.step === "implement.preopen_continued" && r.continued_by === "self_check").length, 1,
       "the continuation is priced as the pre-open continuation it is");
+  });
+
+  test("runTask's self-check avoids the lab of the worker that really built the change, until a worker of the other lab continues it", async () => {
+    const excluded: unknown[] = [];
+    // The build turn reports codex and the continuation claude; no mount names either.
+    const out = await selfCheckDrive(async (args) => {
+      excluded.push(args.excludeProviders);
+      return { transcript: excluded.length === 1 ? "REVIEW_VERDICT 1: FAIL (a) the mark is missing" : "REVIEW_VERDICT 1: PASS" };
+    }, "");
+    assert.deepEqual(excluded, [["codex"], []]);
+    assert.deepEqual(out.rows.filter((r) => r.step === "implement.self_check").map((r) => [r.author_labs, r.exclude_providers, r.reviewer_provider]),
+      [[["openai"], ["codex"], null], [["anthropic", "openai"], [], null]]);
   });
 
   const privatePapercut = "PAPERCUT: tool=rmd preflight | tried=private-dir/token | happened=secret marker | suggested-fix=private fix";

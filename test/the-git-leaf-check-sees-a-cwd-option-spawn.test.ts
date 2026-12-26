@@ -9,6 +9,8 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+// @ts-ignore the executable .mjs module has no declaration file.
+import { gitSpawnShapeMatches } from "#scripts/lib/git-spawn-shapes.mjs";
 
 // Read as a namespace, not named imports: a base without the widened census still LOADS this file,
 // so each case below fails as a real subtest rather than as a module-load error.
@@ -65,6 +67,46 @@ test("W1-T6123: comments, strings, primitives in the daemon's cwd and W1-T6106's
     'class GitError extends Error { constructor() { super("git", 1, "x"); } }',
   ].join("\n");
   assert.deepEqual(kinds(source), []);
+});
+
+test("the widened host git census counts object-form routed git calls", () => {
+  const descriptors = [
+    'runRouted({ file: "git", args: ["status"], cwd: tree });',
+    "ports.run({ file: 'git', args: ['status'], cwd });",
+    'const command = { file: "git", args: ["rev-parse", "--git-common-dir"] };\ncapture(command.file, command.args, env);',
+    'runRouted({ args: ["status"], env: { PATH: path }, cwd: tree, file: `git` });',
+  ];
+  for (const descriptor of descriptors) {
+    const source = `export function routed() {\n  ${descriptor}\n}\n`;
+    assert.deepEqual(kinds(source), ["routed descriptor@routed"], descriptor);
+    assert.equal(gitSpawnShapeMatches(source).length, 1, "the local precheck shares descriptor recognition");
+    assert.deepEqual(widenedLeafSiteViolations(new Map([["src/lib/a-new-file.ts", source]])), [
+      "src/lib/a-new-file.ts: 1 raw git -C/cwd site(s) > 0 — route each through hostWorktreeGit (src/lib/worktree-git.ts) or reason it in WIDENED_SITE_EXCEPTIONS",
+    ]);
+  }
+  const text = readAll!().get("src/lib/measurement-cadence.ts")!;
+  assert.deepEqual(widenedGitSites(text).filter((site) => site.fn === "adoptionRepositoryIdentity").map((site) => site.kind),
+    ["routed descriptor"], "the production common-dir lookup must be visible without changing its runner");
+  assert.deepEqual(widenedLeafSiteViolations(new Map([["src/lib/measurement-cadence.ts", text]])), []);
+});
+
+test("routed git descriptors ignore prose and share the positional -C count", () => {
+  const quiet = [
+    '// runRouted({ file: "git", args: ["status"], cwd });',
+    '/* const command = { file: "git", args: [] }; */',
+    'const prose = \'runRouted({ file: "git", args: [], cwd })\';',
+    'const template = `descriptor { file: "git", args: [] }`;',
+    'const pattern = /{ file: "git", args: [] }/;',
+    'runRouted({ file: "node", args: ["git"], cwd });',
+    'runRouted({ profile: "git", args: [], cwd });',
+  ].join("\n");
+  assert.deepEqual(kinds(quiet), []);
+  for (const source of [
+    'runRouted({ file: "git", args: ["-C", elsewhere, "status"], cwd });',
+    'runRouted({ args: ["-C", elsewhere, "status"], file: "git", cwd });',
+  ]) assert.deepEqual(kinds(source), ["-C argv@-"], source);
+  assert.deepEqual(kinds('runRouted({ file: "git", args: ["-C", worktreePath, "status"] });'), [],
+    "the named worktree count already owns this site");
 });
 
 /** Known worktree-addressed sites W1-T6106's named count missed: the shard's three, plus the sweep's

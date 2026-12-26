@@ -582,8 +582,8 @@ test("Codex capacity never turns an absent percentage into zero", () => {
 
 const visibleCodexModels = [
   { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
-  { id: "gpt-5.6-terra", displayName: "GPT-5.6-Terra", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
-  { id: "gpt-5.6-luna", displayName: "GPT-5.6-Luna", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }] },
+  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
+  { id: "gpt-6-luna", displayName: "GPT-6-Luna", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }] },
   { id: "gpt-5.3-codex-spark", displayName: "GPT-5.3-Codex-Spark", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
 ];
 
@@ -595,22 +595,20 @@ const splitCodexLimits = {
   },
 };
 
-// A capability ladder fixture (W1-T2573) equivalent, per (capability, effort), to the retired
-// hardcoded DEFAULT_CODEX_MODELS table — so tests exercise the new TABLE LOOKUP mechanism while
-// keeping the old tier-resolution expectations intact for models these fixture rows cover.
+// Distinct leads exercise capability lookup. The effort-dependent test varies the balanced row.
 const CAPABILITY_FIXTURE: CapabilityLadder = {
   ladder: { economy: 1, balanced: 2, frontier: 3 },
   claude: { haiku: "economy", sonnet: "balanced", opus: "frontier", "claude-opus-5": "frontier" },
   codex: {
     economy: {
-      low: ["gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
-      medium: ["gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
-      high: ["gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
+      low: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
+      medium: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
+      high: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
     },
     balanced: {
-      low: ["gpt-5.6-terra", "gpt-5.5", "gpt-5.4"],
-      medium: ["gpt-5.6-terra", "gpt-5.5", "gpt-5.4"],
-      high: ["gpt-5.6-terra", "gpt-5.5", "gpt-5.4"],
+      low: ["gpt-6.2-sol", "gpt-5.5", "gpt-5.4"],
+      medium: ["gpt-6.2-sol", "gpt-5.5", "gpt-5.4"],
+      high: ["gpt-6.2-sol", "gpt-5.5", "gpt-5.4"],
     },
     frontier: {
       low: ["gpt-5.6-sol", "gpt-5.5"],
@@ -678,7 +676,7 @@ test("Codex model selector falls back to model-local allocation headroom when th
 
 test("Codex model selector preserves balanced and frontier quality tiers", () => {
   const config = { claudeBin: "/unused", root: "/tmp", workerProviders: { enabled: ["codex"] as Array<"codex"> } };
-  assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "high", CAPABILITY_FIXTURE).model, "gpt-5.6-terra");
+  assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "high", CAPABILITY_FIXTURE).model, "gpt-6.2-sol");
   assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "claude-opus-5", "high", CAPABILITY_FIXTURE).model, "gpt-5.6-sol");
 });
 
@@ -687,7 +685,7 @@ test("Codex model selector resolves a model whose name carries neither 'haiku' n
   // "sonnet" contains neither "haiku" nor "opus" — the retired substring function silently fell
   // through to "balanced" for it by ACCIDENT (the same fallback every unmatched name got). Here
   // it resolves through the SAME declared capability row, on purpose, via the table.
-  assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "medium", CAPABILITY_FIXTURE).model, "gpt-5.6-terra");
+  assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "medium", CAPABILITY_FIXTURE).model, "gpt-6.2-sol");
 });
 
 test("Codex model selector: effort changes the resolved candidates when the table declares different rows (W1-T2573)", () => {
@@ -696,12 +694,12 @@ test("Codex model selector: effort changes the resolved candidates when the tabl
     ...CAPABILITY_FIXTURE,
     codex: {
       ...CAPABILITY_FIXTURE.codex,
-      balanced: { low: ["gpt-5.6-terra"], medium: ["gpt-5.6-terra"], high: ["gpt-5.6-sol"] },
+      balanced: { low: ["gpt-6.2-sol"], medium: ["gpt-6.2-sol"], high: ["gpt-5.6-sol"] },
     },
   };
   const mediumSelection = selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "medium", effortAwareFixture);
   const highSelection = selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "high", effortAwareFixture);
-  assert.equal(mediumSelection.model, "gpt-5.6-terra");
+  assert.equal(mediumSelection.model, "gpt-6.2-sol");
   assert.equal(highSelection.model, "gpt-5.6-sol");
   assert.notEqual(mediumSelection.model, highSelection.model, "a sonnet/high mount must not resolve the same Codex request as sonnet/medium");
 });
@@ -758,12 +756,12 @@ test("Codex capacity RPC discovers models and selects the matching independent b
       requestedModel: "haiku",
       requestedEffort: "low",
       forceRefresh: true,
-      selectedModel: "gpt-5.6-terra",
+      selectedModel: "gpt-6.2-sol",
       spawn: () => refreshedProc as never,
       capabilities: CAPABILITY_FIXTURE,
     },
   );
-  assert.equal(refreshed.model, "gpt-5.6-terra", "an attribution boundary must pin the model selected before the worker ran");
+  assert.equal(refreshed.model, "gpt-6.2-sol", "an attribution boundary must pin the model selected before the worker ran");
 
   const disappearedProc = fakeAppServer((request, { stdout }) => {
     if (request.id === 1) stdout.write(`${JSON.stringify({ id: 1, result: {} })}\n`);
@@ -1292,7 +1290,7 @@ test("spawnWorker routes an opted-in call to Codex, preserves containment, and p
               { name: "codex 7d", usedPercent, resetsAt: 123 },
             ],
             accountLabel: "codex-account",
-            model: "gpt-5.6-terra",
+            model: "gpt-6.2-sol",
             effort: "high",
           };
         },
@@ -1318,8 +1316,8 @@ test("spawnWorker routes an opted-in call to Codex, preserves containment, and p
   assert.equal(result.provider, "codex");
   assert.equal(result.accountLabel, "codex-account");
   assert.equal(result.sessionId, "codex-thread");
-  assert.equal(result.model, "gpt-5.6-terra");
-  assert.deepEqual(spawnedArgs.slice(spawnedArgs.indexOf("--model"), spawnedArgs.indexOf("--model") + 2), ["--model", "gpt-5.6-terra"]);
+  assert.equal(result.model, "gpt-6.2-sol");
+  assert.deepEqual(spawnedArgs.slice(spawnedArgs.indexOf("--model"), spawnedArgs.indexOf("--model") + 2), ["--model", "gpt-6.2-sol"]);
   assert.ok(spawnedArgs.includes('model_reasoning_effort="high"'));
   assert.ok(spawnedArgs.includes("--dangerously-bypass-hook-trust"));
   assert.ok(spawnedArgs.some((arg) => arg.startsWith("hooks.PreToolUse=") && arg.includes("deny-floor.sh")));
@@ -1332,7 +1330,7 @@ test("spawnWorker routes an opted-in call to Codex, preserves containment, and p
   assert.equal(assignments[0]?.phase, "pre-execution");
   assert.deepEqual(assignments[0]?.selected, {
     provider: "codex",
-    model: "gpt-5.6-terra",
+    model: "gpt-6.2-sol",
     effort: "high",
     accountLabel: "codex-account",
   });
@@ -1341,8 +1339,8 @@ test("spawnWorker routes an opted-in call to Codex, preserves containment, and p
   assert.deepEqual(codexCapacityRequests, [
     { requestedModel: undefined, requestedEffort: undefined, reservePercent: 5,
       headroomTiming: { nowMs: routeNowMs, policy: buildDefaultHeadroomPolicy() } },
-    { requestedModel: undefined, requestedEffort: undefined, forceRefresh: true, selectedModel: "gpt-5.6-terra" },
-    { requestedModel: undefined, requestedEffort: undefined, forceRefresh: true, selectedModel: "gpt-5.6-terra" },
+    { requestedModel: undefined, requestedEffort: undefined, forceRefresh: true, selectedModel: "gpt-6.2-sol" },
+    { requestedModel: undefined, requestedEffort: undefined, forceRefresh: true, selectedModel: "gpt-6.2-sol" },
   ]);
   assert.deepEqual(workerLedgerFields(result).window_consumption, {
     provider: "codex",

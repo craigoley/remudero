@@ -3,17 +3,19 @@
  * head must merge with main's tip without a conflict, and the merged tree must type-check. No suite runs here (W1-T18362, the
  * operator's decision): the 40-suite run never passed one, and main's own CI runs them all right after the merge.
  * Only a pass spares the branch update and the CI round behind it.
+ * W1-T19116: the merged tree compiles against an install of its own package files, and the suites of each limits file main changed run on it.
  * W1-T18270: when main changed the write-only ledger step baseline as well, its gate runs on the merged tree too.
  */
-import { rmSync } from "node:fs";
+import { existsSync, rmSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { systemClock } from "./clock.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { acquireDrainLock, DrainLockError, type DrainLockHandle } from "./drain-lock.js";
 import { RmdError } from "./errors.js";
 import { runStepsAsync, type Steps } from "./git-push.js";
 import { originTipsSteps, type OriginTips } from "./merged-ratchet-verdict.js";
-import { distanceRefreshCause, onlyOwnFilesRefresh, planSafetyGitAsync, WRITE_ONLY_LEDGER_GATE_SCRIPT, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
-import { proofChildEnv, proofSandboxArgv, proofSandboxStatus, type ProofSandboxStatus } from "./review.js";
+import { distanceRefreshCause, limitsSuitesFor, onlyOwnFilesRefresh, planSafetyGitAsync, WRITE_ONLY_LEDGER_GATE_SCRIPT, type PlanSafetyGit } from "./plan-pr-merge-safety.js";
+import { ensureDepsAsync, proofChildEnv, proofSandboxArgv, proofSandboxStatus, registerReviewerCheckout, type ProofSandboxStatus } from "./review.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { StaticPlace } from "./test-slot.js";
 import { makeTempDir } from "./tmp.js";
@@ -26,6 +28,8 @@ export interface MergedHeadJudgement {
   mainSha?: string;
   /** The write-only ledger step gate's answer, when main changed its baseline too. */
   ledgerGate?: "pass" | "refused";
+  /** The suites run on the merged tree because main changed the limits files they enforce. */
+  limitsSuites?: string[];
   reason?: string;
   elapsedMs?: number;
   /** W1-T18348: the pull request merged or closed before its check answered, so there is no branch left to update. */
@@ -48,6 +52,8 @@ export function registerMergedTreeTypecheck(typecheck: MergedTreeTypecheck): voi
 
 export interface MergedHeadPorts {
   sandbox?: () => ProofSandboxStatus;
+  /** Gives a worktree the install its own package files name; false when there is none. */
+  install?: (wt: string) => Promise<boolean>;
   /** W1-T18348: whether the pull request has merged or closed, read from GitHub. Asked when a check's turn comes after a wait, and before any answer but a pass. */
   pullRequestEnded?: () => Promise<boolean>;
   /** The memory place the checks in this line share. */
@@ -121,23 +127,57 @@ export async function mergedHeadMoved(clone: string, target: MergedHeadTarget, m
   }
 }
 
-/** The write-only ledger step gate as CI runs it, in the proof sandbox on the merged tree, against main's own baseline. What it
- *  printed when it refuses, undefined when it passes. */
-async function runLedgerGate(wt: string, mainSha: string, ports: MergedHeadPorts): Promise<string | undefined> {
+const INSTALL_INPUTS = ["package.json", "package-lock.json"];
+
+/** The install reviews give a checkout: the stored one for its lockfile, else a new one with no package script run. */
+async function lockfileInstall(wt: string): Promise<boolean> {
+  registerReviewerCheckout(wt);
+  return await ensureDepsAsync(wt, undefined, { proofTree: true }) && existsSync(join(wt, "node_modules"));
+}
+
+/** Gives `wt` the install of the merged tree's package files. The clone's own install lags main's: after main took #24230 on
+ *  2026-12-26, every check for over two hours had no answer because of it. */
+async function installMergedPackages(clone: string, wt: string, headSha: string, tree: string, ports: MergedHeadPorts): Promise<void> {
+  const git = planSafetyGitAsync(wt);
+  const changed = (await read(git, ["diff", "--name-only", "--no-renames", "--diff-filter=M", headSha, tree, "--", ...INSTALL_INPUTS])).split("\n").filter(Boolean);
+  if (changed.length > 0) await read(git, ["checkout", "--quiet", tree, "--", ...changed]);
+  const linked = linkWorktreeNodeModules(clone, wt, { warn: () => {} });
+  if (linked === "linked") return;
+  const why = `the clone's node_modules is not this head's install: ${linked}`;
+  if (linked !== "linked-lockfile-mismatch") throw new NoAnswer(why);
+  unlinkSync(join(wt, "node_modules"));
+  if (!await (ports.install ?? lockfileInstall)(wt)) throw new NoAnswer(`${why}, and no matching install could be made`);
+}
+
+/** Runs one of the merged tree's own checks in the proof sandbox. What it printed when it refuses, undefined when it passes. */
+async function runOnMergedTree(wt: string, name: string, args: readonly string[], ports: MergedHeadPorts, ran: (stdout: string) => boolean = () => true): Promise<string | undefined> {
   const sandbox = (ports.sandbox ?? proofSandboxStatus)();
-  if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run ${WRITE_ONLY_LEDGER_GATE_SCRIPT} in: ${sandbox.reason}`);
+  if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run ${name} in: ${sandbox.reason}`);
   const home = makeTempDir("proof-home");
   try {
-    await execFileRouted(sandbox.binary, [...proofSandboxArgv({ cwd: wt, home }), process.execPath, WRITE_ONLY_LEDGER_GATE_SCRIPT, "--base", mainSha],
+    const out = await execFileRouted(sandbox.binary, [...proofSandboxArgv({ cwd: wt, home }), process.execPath, ...args],
       { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, timeout: LEDGER_GATE_TIMEOUT_MS, env: { ...proofChildEnv(home), TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
+    if (!ran(out.stdout)) throw new NoAnswer(`${name} ran no test`);
     return undefined;
   } catch (error) {
+    if (error instanceof NoAnswer) throw error;
     const { code, stdout } = error as { code?: unknown; stdout?: unknown };
     if (code === 1) return String(stdout ?? "").trim();
-    throw new NoAnswer(`${WRITE_ONLY_LEDGER_GATE_SCRIPT} gave no answer (exit ${String(code)}): ${String(stdout ?? "").trim() || String((error as Error)?.message)}`);
+    throw new NoAnswer(`${name} gave no answer (exit ${String(code)}): ${String(stdout ?? "").trim() || String((error as Error)?.message)}`);
   } finally {
     rmSync(home, { recursive: true, force: true });
   }
+}
+
+/** The write-only ledger step gate as CI runs it, against main's own baseline. */
+const runLedgerGate = (wt: string, mainSha: string, ports: MergedHeadPorts): Promise<string | undefined> =>
+  runOnMergedTree(wt, WRITE_ONLY_LEDGER_GATE_SCRIPT, [WRITE_ONLY_LEDGER_GATE_SCRIPT, "--base", mainSha], ports);
+
+/** One limits file's suite as CI runs it. Its failed tests by name when it refuses. */
+async function runLimitsSuite(wt: string, suite: string, ports: MergedHeadPorts): Promise<string | undefined> {
+  const said = await runOnMergedTree(wt, suite, ["--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test", "--test-reporter=tap", suite], ports,
+    (stdout) => /^# pass [1-9]/m.test(stdout));
+  return said === undefined ? undefined : said.split("\n").filter((line) => /^\s*not ok /.test(line)).join("; ") || said;
 }
 
 /** W1-T18348: true only when the pull request was read and has merged or closed. */
@@ -169,26 +209,33 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`, `refs/pull/${target.prNumber}/head`]);
     const base = (await read(git, ["merge-base", mainSha, headSha])).trim();
     const [prFiles, mainFiles] = [await changedFiles(git, base, headSha), await changedFiles(git, base, mainSha)];
-    if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) throw new NoAnswer(`main ${mainSha} changed more than the PR's own files and the CI workflows`);
+    if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) throw new NoAnswer(`main ${mainSha} changed more than the PR's own files, the CI workflows, the packages and the limits files it can judge`);
     const merged = await git(["merge-tree", "--write-tree", "--no-messages", mainSha, headSha]);
     if (merged.status === 1) return answer("refused", { reason: "the merge with main conflicts" });
     const tree = merged.stdout.split("\n")[0]!.trim();
     if (merged.status !== 0 || !/^[0-9a-f]{40,64}$/.test(tree)) throw new NoAnswer(`git merge-tree exited ${merged.status} without a tree`);
     wt = makeTempDir(WORKTREE_KIND);
     await read(git, ["worktree", "add", "--quiet", "--force", "--detach", wt, headSha]);
-    const linked = linkWorktreeNodeModules(clone, wt, { warn: () => {} });
-    if (linked !== "linked") throw new NoAnswer(`the clone's node_modules is not this head's install: ${linked}`);
+    await installMergedPackages(clone, wt, headSha, tree, ports);
     if (typecheckMergedTree === undefined) throw new NoAnswer("no type check: none is registered in this process");
     const types = await typecheckMergedTree(wt, { mainRef: mainSha, ...(ports.place ? { place: ports.place } : {}) });
     if (types.outcome === "merged_fails") return answer("refused", { reason: `the merge with main does not type-check: ${types.text}`.slice(0, REASON_CAP) });
     if (types.outcome !== "passes") throw new NoAnswer(`no type check: ${types.outcome === "skipped" ? types.reason : types.outcome}`);
-    if (!mainFiles.includes(WRITE_ONLY_LEDGER_BASELINE)) return answer("pass");
+    const limitsSuites = limitsSuitesFor(mainFiles);
+    const gated = mainFiles.includes(WRITE_ONLY_LEDGER_BASELINE);
+    if (!gated && limitsSuites.length === 0) return answer("pass");
     // An unreferenced commit of the merged tree, so the worktree's git answers for the tree under test.
     const commit = (await read(git, ["-c", "user.name=rmd", "-c", "user.email=rmd@localhost", "commit-tree", tree, "-p", mainSha, "-p", headSha, "-m", "merged head check"])).trim();
     await read(planSafetyGitAsync(wt), ["checkout", "--quiet", "--detach", commit]);
+    const ranSuites = limitsSuites.length > 0 ? { limitsSuites } : {};
+    for (const suite of limitsSuites) {
+      const said = await runLimitsSuite(wt, suite, ports);
+      if (said !== undefined) return answer("refused", { ...ranSuites, reason: `the merge with main fails ${suite}: ${said}`.slice(0, REASON_CAP) });
+    }
+    if (!gated) return answer("pass", ranSuites);
     const refused = await runLedgerGate(wt, mainSha, ports);
-    return refused === undefined ? answer("pass", { ledgerGate: "pass" })
-      : answer("refused", { ledgerGate: "refused", reason: `the merge with main fails ${WRITE_ONLY_LEDGER_GATE_SCRIPT}: ${refused}`.slice(0, REASON_CAP) });
+    return refused === undefined ? answer("pass", { ...ranSuites, ledgerGate: "pass" })
+      : answer("refused", { ...ranSuites, ledgerGate: "refused", reason: `the merge with main fails ${WRITE_ONLY_LEDGER_GATE_SCRIPT}: ${refused}`.slice(0, REASON_CAP) });
   } catch (error) {
     // Reason: whatever stopped the check, it gave no answer, and the caller updates the branch as before.
     return answer("cannot-run", { reason: String((error as Error)?.message ?? error).slice(0, REASON_CAP) });
@@ -294,6 +341,6 @@ export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMo
 /** What one judgement adds to the arm's own ledger row. */
 export function mergedHeadLedgerFields(j: MergedHeadJudgement): Record<string, unknown> {
   return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}),
-    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}), ...(j.reason ? { reason: j.reason } : {}),
+    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}), ...(j.limitsSuites ? { limits_suites: j.limitsSuites } : {}), ...(j.reason ? { reason: j.reason } : {}),
     ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}) };
 }

@@ -382,7 +382,7 @@ export function ruleEfficacyReport(
 
 /** A rule at this many (or more) post-rule recurrences has demonstrably failed to prevent
  *  twice — the design's own escalation threshold. */
-export const RULE_EFFICACY_ESCALATION_THRESHOLD = 2;
+const RULE_EFFICACY_ESCALATION_THRESHOLD = 2;
 
 /** The ACTIVE-proposal id a rule's escalation is filed under — deterministic from `ruleId`,
  *  which is what makes a rerun idempotent: {@link escalateRepeatingRules} checks THIS id

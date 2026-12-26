@@ -29,6 +29,7 @@
  */
 
 import { createHash } from "node:crypto";
+import type { LedgerLine } from "./ledger.js";
 
 /** One tool call as observed in a turn's stream-json (an assistant `tool_use` block). */
 export interface TurnToolCall {
@@ -99,6 +100,43 @@ export type PredicateName =
   | "scope_drift"
   | "stall_timeout";
 
+// worker.ts imports this module; the writer constant is pinned to this literal by a test.
+export const FLIGHT_SIGNAL_TRIPPED_READ_STEP = "worker.flight_signal.tripped";
+
+export type FlightSignalRunOutcome = "merged" | "not-merged";
+export type FlightSignalTripCounts = Record<FlightSignalRunOutcome | "unknown", number>;
+
+/** Measurement only: count distinct runs per predicate using supplied outcomes, never inferred verdicts. */
+export function summarizeFlightSignalTrips(
+  rows: readonly Readonly<LedgerLine>[],
+  outcomes: ReadonlyMap<string, FlightSignalRunOutcome>,
+): Record<PredicateName, FlightSignalTripCounts> {
+  const empty = (): FlightSignalTripCounts => ({ merged: 0, "not-merged": 0, unknown: 0 });
+  const counts: Record<PredicateName, FlightSignalTripCounts> = {
+    burn_rate: empty(),
+    diff_growth: empty(),
+    repeated_tool_call: empty(),
+    error_signature_loop: empty(),
+    scope_drift: empty(),
+    stall_timeout: empty(),
+  };
+  const seen = new Map<PredicateName, Set<string>>();
+  for (const row of rows) {
+    if (row.step !== FLIGHT_SIGNAL_TRIPPED_READ_STEP) continue;
+    if (typeof row.predicate !== "string" || !Object.hasOwn(counts, row.predicate)) continue;
+    const predicate = row.predicate as PredicateName;
+    let runs = seen.get(predicate);
+    if (!runs) {
+      runs = new Set<string>();
+      seen.set(predicate, runs);
+    }
+    if (runs.has(row.run_id)) continue;
+    runs.add(row.run_id);
+    counts[predicate][outcomes.get(row.run_id) ?? "unknown"] += 1;
+  }
+  return counts;
+}
+
 export interface PredicateVerdict {
   predicate: PredicateName;
   tripped: boolean;
@@ -126,7 +164,11 @@ function stableStringify(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
 }
 
-/** A tool call's identity for repetition detection: name + stable-stringified input. */
+/** A tool call's identity for repetition detection: name + stable-stringified input.
+ *
+ * LEDGER CONTRACT: the digest is lowercase-hex sha256 of `name`, one NUL byte, then the key-sorted JSON of `input`.
+ * worker.ts's `toolCallFingerprint` HMACs that digest (of the canonicalised input) under a per-process key and ledgers
+ * 16 hex characters of the result. test/nul-escape-equivalence.test.ts pins the digests; do not re-derive them. */
 export function hashToolCall(call: TurnToolCall): string {
   return createHash("sha256").update(`${call.name}\0${stableStringify(call.input)}`).digest("hex");
 }

@@ -70,6 +70,8 @@ test("classifier: plan-amendment filing subjects are NOT evidence — a filing c
   assert.deepEqual(without, ["W1-T310"]);
   for (const s of ["chore(plan): x", "fix(plan): x", "chore(triage): x", "chore(feedback): x", "docs(plan): x"])
     assert.ok(LINT_FILING_SUBJECT_RE.test(s), `${s} must classify as a filing subject`);
+  assert.equal(LINT_FILING_SUBJECT_RE.test("chore(plan): file W1-T901"), true);
+  assert.equal(LINT_FILING_SUBJECT_RE.test("feat(plan): build W1-T901"), false);
   assert.ok(!LINT_FILING_SUBJECT_RE.test("fix(plan-adjacent): x"), "an implementing subject must not");
   assert.ok(!LINT_FILING_SUBJECT_RE.test("fix(triage): repair the triage worker"), "only the observed fix(plan) amendment form is excluded");
 });

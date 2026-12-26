@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse } from "@babel/parser";
-import { compressionPinBase } from "#test/helpers/compression-pin.js";
+import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function snapshot(source: string) {
@@ -74,4 +74,34 @@ test("W1-T18514: the compressed file keeps its executable tokens", () => {
   assert.equal(pair.actual.tokenCount, pair.base.tokenCount, "token count survives compression");
   assert.equal(pair.actual.tokenDigest, pair.base.tokenDigest, "all executable tokens survive compression");
   assert.equal(pair.actual.astDigest, pair.base.astDigest, "syntax and automatic semicolon insertion survive");
+});
+
+// W1-T19129: a further compression of the same module; the title below arms compressionPinBase.
+function w1T19129Pair() {
+  const path = "src/lib/task-linter.ts";
+  const before = compressionPinBase(path, import.meta.url);
+  if (before === undefined) return undefined;
+  return { before, after: readFileSync(join(REPO_ROOT, path), "utf8") };
+}
+
+function executableTokens(source: string) {
+  return parse(source, { sourceType: "module", plugins: ["typescript"], tokens: true, attachComment: false })
+    .tokens!.filter((token) => typeof token.type !== "string")
+    .map((token) => [token.type.label, source.slice(token.start, token.end)]);
+}
+
+test("W1-T19129: comment compression preserves executable code", () => {
+  const pair = w1T19129Pair();
+  if (pair === undefined) return;
+  assertSameTokens(executableTokens(pair.after), executableTokens(pair.before), "executable tokens match the PR base");
+  const base = snapshot(pair.before), actual = snapshot(pair.after);
+  assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease from the PR base");
+});
+
+test("W1-T19129: the compressed file keeps its executable tokens", () => {
+  const pair = w1T19129Pair();
+  if (pair === undefined) return;
+  assertSameTokens(executableTokens(pair.after), executableTokens(pair.before), "a changed statement fails this pin");
+  assert.equal(snapshot(pair.after).astDigest, snapshot(pair.before).astDigest, "syntax and semicolon insertion survive");
 });

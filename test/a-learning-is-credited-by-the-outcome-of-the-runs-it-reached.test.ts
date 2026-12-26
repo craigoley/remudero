@@ -214,8 +214,8 @@ function deepFreeze<T>(value: T): T {
 /** The producer path of an implement dispatch (run-task-verb.ts's runTaskBody), over a real corpus on
  *  disk: the layered load, the real selector wrapped by `recordingSelectLearnings`, the production
  *  budget, draw count and run seed, then the producer's own `learningsInjectedRow`, appended with
- *  `appendLedger` and read back through the ledger union. Thirty equal-strength ~430-char entries
- *  overflow the current production budget, so the seeded draw decides which fit.
+ *  `appendLedger` and read back through the ledger union. The equal-strength ~430-char entries hold about
+ *  1.6 times the production budget at any cap, so the seeded draw decides which fit.
  *  `userLayerCopyOf` also writes a user-overall layer holding a second, different copy of that id,
  *  whose glob the task never matches, as a real cross-layer corpus can. `userLayerIds` writes
  *  user-overall entries that DO match, as equal-strength rivals. An id that is also a project id is a
@@ -223,7 +223,7 @@ function deepFreeze<T>(value: T): T {
  *  every re-selection. `userLayerPinnedCopyOf` writes a matching user-overall copy of a project id
  *  whose symbol the task text also names: it outranks every project entry, so it is selected in
  *  every re-selection while the project copy stays contested. `oversized` adds a project entry of
- *  ~7,700 chars: it fits only when the draw ranks it first, so its propensity is a few 64ths.
+ *  the budget less 500 chars: it fits only when the draw ranks it first, so its propensity is a few 64ths.
  *  The usage store is written and read with the producer's own reader. It holds a no-history count,
  *  the same prior an absent id gets, for every fixture id. An absent `__proto__` or `constructor`
  *  would read an inherited member in knowledge-value.ts's `learningValue`, outside this task. */
@@ -237,7 +237,7 @@ async function producerRun(
   try {
     const line = (id: string, fact: string, glob: string) =>
       [`- id: ${JSON.stringify(id)}`, `  fact: "${fact}"`, '  src: "lcr-fixture"', `  files: ["${glob}"]`].join("\n");
-    const project = Array.from({ length: 30 }, (_, i) => `lcr-${String(i).padStart(2, "0")}`);
+    const project = Array.from({ length: Math.ceil((DEFAULT_KNOWLEDGE_BUDGET_CHARS * 1.6) / 430) }, (_, i) => `lcr-${String(i).padStart(2, "0")}`);
     const projectLines = project.map((id) => line(id, `${RAW_FACT_SENTINEL}-${id} ${"x".repeat(380)}`, PRODUCER_TASK_FILE));
     if (opts.oversized !== undefined) {
       project.push(opts.oversized);

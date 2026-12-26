@@ -69,6 +69,7 @@ function fakeFleet(behaviour: (slot: PreparedSlot) => { readyAfter?: number; nev
         // W1-T13832: the swap probe request is judged by its own test; these rigs judge promote, shed and drain.
         if (message.type !== "rmd.swap_probe") gen.sent.push(message);
         if (message.type === "rmd.promote" && !behaviour(slot).noPromote) queueMicrotask(() => gen.emit({ type: "rmd.promoted" }));
+        if (message.type === "rmd.shed_workers") queueMicrotask(() => gen.emit({ type: "rmd.shed_workers_done", workers: 0 }));
         if (message.type === "rmd.drain") queueMicrotask(() => gen.die(0));
       },
       onMessage: (l) => void messageListeners.push(l),
@@ -139,7 +140,7 @@ test("supervisor promotes the standby only after readiness passes", async () => 
   await supervisor.requestHandoff();
   const standby = fleet.generations[1];
   assert.deepEqual(standby.sent.map((m) => m.type), ["rmd.promote"], "promoted once, after three not-ready polls");
-  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.drain"], "the old generation is drained only after the new one is promoted");
+  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.shed_workers", "rmd.drain"], "the old generation is drained only after the new one is promoted");
   assert.equal(supervisor.activeSha(), "sha-2");
   const done = logs.find((l) => l.step === "serve.handoff_done");
   assert.equal(done?.extra?.fromSha, "sha-1");
@@ -159,7 +160,7 @@ test("a standby failing readiness is killed and the active generation keeps serv
   await supervisor.requestHandoff();
   assert.equal(logs.filter((l) => l.step === "serve.handoff_aborted")[1]?.extra?.criterion, "smoke /v1/version", "a build reporting the wrong sha never serves");
   assert.equal(supervisor.activeSha(), "sha-1");
-  assert.deepEqual(fleet.generations[0].sent.map((m) => m.type), ["rmd.promote"], "the active generation was never drained");
+  assert.deepEqual(fleet.generations[0].sent.map((m) => m.type), ["rmd.promote", "rmd.shed_workers", "rmd.restore_workers", "rmd.shed_workers", "rmd.restore_workers"], "the active generation was never drained, and has its workers back after each abort");
 });
 
 test("handoff off turns a handoff request into exit 0", async () => {
@@ -222,7 +223,7 @@ test("a memory-short handoff asks the active generation to shed before it defers
     if (message.type === "rmd.shed") queueMicrotask(() => cold.emit({ type: "rmd.shed_done", beforeBytes: 5_000, afterBytes: 3_000, heapBeforeBytes: 4_000, heapAfterBytes: 1_000, gc: true }));
   };
   await supervisor.requestHandoff();
-  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.shed", "rmd.drain"], "tier 1 runs before the standby is forked");
+  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.shed", "rmd.shed_workers", "rmd.drain"], "tier 1 runs before the standby is forked");
   const shed = logs.find((l) => l.step === "serve.handoff_shed")?.extra;
   assert.deepEqual(
     { answered: shed?.answered, beforeBytes: shed?.beforeBytes, afterBytes: shed?.afterBytes, freeBefore: shed?.freeBefore, freeAfter: shed?.freeAfter, needBytes: shed?.needBytes },
@@ -280,7 +281,7 @@ test("a shed generation left serving by an abandoned handoff is asked to restore
   answerSheds(cold);
   await supervisor.requestHandoff();
   assert.equal(logs.find((l) => l.step === "serve.handoff_aborted")?.extra?.criterion, "ready_bound", "positive control: the standby the shed made room for never became ready");
-  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.shed", "rmd.restore"], "the shed generation still serves, so it re-warms now rather than on its refresh schedule");
+  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.shed", "rmd.shed_workers", "rmd.restore_workers", "rmd.restore"], "the shed generation still serves, so it re-warms now rather than on its refresh schedule");
   assert.deepEqual(logs.find((l) => l.step === "serve.shed_restore")?.extra, { generation: 1, freeBytes: 9_000, needBytes: 5_000 });
   await supervisor.requestHandoff();
   assert.equal(cold.sent.filter((m) => m.type === "rmd.restore").length, 1, "a handoff that sheds nothing restores nothing");
@@ -294,6 +295,8 @@ test("a shed generation waiting on a memory retry stays cold until the handoff e
     rss: () => 5_000,
     peakRss: () => undefined,
     deferMs: 50,
+    // The fake answers the worker shed at once, so its settle reads must not take the slot of the retry released below.
+    shedSettleIntervalMs: 1,
     sleep: (ms) => (ms >= 50 ? new Promise<void>((resolve) => (releaseRetry = resolve)) : Promise.resolve()),
   });
   await supervisor.start();
@@ -437,7 +440,7 @@ test("a handoff whose standby smoke read answers 503 is still aborted and the ol
   assert.equal(logs.find((l) => l.step === "serve.handoff_aborted")?.extra?.criterion, "smoke /v1/status");
   assert.deepEqual(fleet.generations[1].killed, ["SIGKILL"], "the standby never served");
   assert.equal(supervisor.activeSha(), "sha-1");
-  assert.deepEqual(fleet.generations[0].sent.map((m) => m.type), ["rmd.promote"], "the serving generation was never drained");
+  assert.deepEqual(fleet.generations[0].sent.map((m) => m.type), ["rmd.promote", "rmd.shed_workers", "rmd.restore_workers"], "the serving generation was never drained, and has its workers back");
 });
 
 test("a recovering smoke read rechecks readiness and every route before promotion", async () => {
@@ -694,7 +697,7 @@ test("a memory-deferred serve upgrade keeps the healthy console answering", asyn
   assert.equal(admitted?.sha, "sha-7");
   assert.equal(admitted?.deferrals, 5);
   assert.deepEqual(fleet.generations[1].sent.map((m) => m.type), ["rmd.promote"], "promoted after its readiness polls");
-  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.drain"], "the old generation drained only after the promote");
+  assert.deepEqual(cold.sent.map((m) => m.type), ["rmd.promote", "rmd.shed_workers", "rmd.drain"], "the old generation drained only after the promote");
   assert.equal(logs.find((l) => l.step === "serve.handoff_done")?.extra?.toSha, "sha-7");
   assert.equal(supervisor.activeSha(), "sha-7");
 

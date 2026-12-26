@@ -374,6 +374,10 @@ export interface AnalyticsSnapshot {
   /** Question 3's explicit no-terminal bucket — a `run.start` with no matching `verdict` line
    *  (a gate-side merge, a run that never reached a terminal) is COUNTED here, never dropped. */
   noTerminalTaskCount: number;
+  /** W1-T16743: runs whose verdict ended them before any worker was assigned. They are left out of
+   *  {@link taskDurationsMs} and the console's runs-completed figure and counted here instead. Absent
+   *  when none were seen (the cold snapshot, or a corpus with no such run). */
+  endedBeforeWorkerAssignmentCount?: number;
   /** Question 4: worker-call duration, grouped by lane. */
   workerDurationsByLane: WorkerDurationLaneBucket[];
   /** Present iff no line anywhere carries `worker_duration_ms` — see
@@ -644,7 +648,7 @@ interface AnalyticsAccumulator {
   producedSpendUsd: number;
   unpricedSpendRows?: number;
   startsByRun: Map<string, { ts: number; taskId: string }>;
-  verdictsByRun: Map<string, number>;
+  verdictsByRun: Map<string, { ts: number; endedBeforeWorker: boolean }>;
   workerDurationsByLane: Map<string, { count: number; totalMs: number }>;
   workerDurationsMeasured: boolean;
   /** W1-T3623: token totals off every worker/brain-plane line's `tokens` envelope
@@ -742,7 +746,8 @@ type AnalyticsCheckpointState = {
   producedSpendUsd: number;
   unpricedSpendRows?: number;
   startsByRun: Array<[string, { ts: number; taskId: string }]>;
-  verdictsByRun: Array<[string, number]>;
+  /** A bare number is a legacy entry (or an unflagged verdict): it reads as not ended before a worker. */
+  verdictsByRun: Array<[string, number | { ts: number; endedBeforeWorker: boolean }]>;
   workerDurationsByLane: Array<[string, { count: number; totalMs: number }]>;
   workerDurationsMeasured: boolean;
   tokensTotal: CacheHitTokens & { output: number };
@@ -1703,7 +1708,10 @@ function accumulateAnalyticsLine(acc: AnalyticsAccumulator, line: Record<string,
         if (!existing || ts < existing.ts) acc.startsByRun.set(runId, { ts, taskId: str(line.task_id) ?? "" });
       } else {
         const existing = acc.verdictsByRun.get(runId);
-        if (existing === undefined || ts > existing) acc.verdictsByRun.set(runId, ts);
+        if (existing === undefined || ts > existing.ts) {
+          const assigned = acc.checkpointHistory.assigned.has(runId) ? true : acc.checkpointHistory.assignedFromStart ? false : undefined;
+          acc.verdictsByRun.set(runId, { ts, endedBeforeWorker: endedBeforeWorkerAssignment(line, assigned) });
+        }
       }
     }
   }
@@ -1736,13 +1744,18 @@ function snapshotFromAccumulator(
 ): AnalyticsSnapshot {
   const taskDurationsMs: TaskDurationEntry[] = [];
   let noTerminalTaskCount = 0;
+  let endedBeforeWorkerAssignmentCount = 0;
   for (const [runId, start] of acc.startsByRun) {
-    const verdictTs = acc.verdictsByRun.get(runId);
-    if (verdictTs === undefined) {
+    const verdict = acc.verdictsByRun.get(runId);
+    if (verdict === undefined) {
       noTerminalTaskCount += 1;
       continue;
     }
-    taskDurationsMs.push({ runId, taskId: start.taskId, durationMs: Math.max(0, verdictTs - start.ts) });
+    if (verdict.endedBeforeWorker) {
+      endedBeforeWorkerAssignmentCount += 1;
+      continue;
+    }
+    taskDurationsMs.push({ runId, taskId: start.taskId, durationMs: Math.max(0, verdict.ts - start.ts) });
   }
 
   const workersByLaneModel = [...acc.workersByKey.values()];
@@ -1759,6 +1772,7 @@ function snapshotFromAccumulator(
     costAccounting: { pricedUsd: costModeledUsd, unpricedRows: acc.unpricedSpendRows ?? 0, state: (acc.unpricedSpendRows ?? 0) > 0 ? "uncertain" : "complete" },
     taskDurationsMs,
     noTerminalTaskCount,
+    ...(endedBeforeWorkerAssignmentCount > 0 ? { endedBeforeWorkerAssignmentCount } : {}),
     workerDurationsByLane: [...acc.workerDurationsByLane.entries()].map(([lane, value]) => ({
       lane,
       count: value.count,
@@ -2083,7 +2097,9 @@ function serializeCheckpointState(acc: AnalyticsAccumulator): AnalyticsCheckpoin
     producedSpendUsd: acc.producedSpendUsd,
     unpricedSpendRows: acc.unpricedSpendRows,
     startsByRun: [...acc.startsByRun.entries()].map(([key, value]) => [key, { ...value }]),
-    verdictsByRun: [...acc.verdictsByRun.entries()],
+    // An unflagged verdict stays a bare timestamp, exactly the legacy shape.
+    verdictsByRun: [...acc.verdictsByRun.entries()].map(([key, value]): [string, number | { ts: number; endedBeforeWorker: boolean }] =>
+      [key, value.endedBeforeWorker ? { ...value } : value.ts]),
     workerDurationsByLane: [...acc.workerDurationsByLane.entries()].map(([key, value]) => [key, { ...value }]),
     workerDurationsMeasured: acc.workerDurationsMeasured,
     tokensTotal: { ...acc.tokensTotal },
@@ -2137,7 +2153,9 @@ function hydrateCheckpointState(state: AnalyticsCheckpointState): AnalyticsAccum
   acc.producedSpendUsd = state.producedSpendUsd;
   acc.unpricedSpendRows = state.unpricedSpendRows;
   for (const [key, value] of state.startsByRun) acc.startsByRun.set(key, { ...value });
-  for (const [key, value] of state.verdictsByRun) acc.verdictsByRun.set(key, value);
+  for (const [key, value] of state.verdictsByRun) {
+    acc.verdictsByRun.set(key, typeof value === "number" ? { ts: value, endedBeforeWorker: false } : { ts: value.ts, endedBeforeWorker: value.endedBeforeWorker });
+  }
   for (const [key, value] of state.workerDurationsByLane) acc.workerDurationsByLane.set(key, { ...value });
   acc.workerDurationsMeasured = state.workerDurationsMeasured;
   acc.tokensTotal = { ...state.tokensTotal };

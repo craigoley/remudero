@@ -55,6 +55,7 @@ function harness(extra: Partial<ServeSupervisorOptions> & { free?: (alive: numbe
       send(message) {
         gen.sent.push(message);
         if (message.type === "rmd.promote") queueMicrotask(() => messages.forEach((l) => l({ type: "rmd.promoted" })));
+        if (message.type === "rmd.shed_workers") queueMicrotask(() => messages.forEach((l) => l({ type: "rmd.shed_workers_done", workers: 0 })));
         if (message.type === "rmd.drain") queueMicrotask(() => die(0));
       },
       onMessage: (l) => void messages.push(l),

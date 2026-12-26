@@ -17,6 +17,7 @@ import { readFile, readlink } from "node:fs/promises";
 import { execFileRouted } from "./spawn-helper.js";
 import { readReviewHostObservation } from "./review-capacity.js";
 import { hostname } from "node:os";
+import { stripVTControlCharacters } from "node:util";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import {
   crashLoopStatusSpoolKey, deliveredEscalationUrl, spoolIssueAction, withdrawSpooledEscalation, withdrawSpooledIssueAction,
@@ -1475,7 +1476,38 @@ type StarvationCtx = { owner: string; repo: string; ledgerPath: string; runId: s
 /** W1-T18950: what a shadow trial's page says, so its waiting pull requests do not read as a fault. */
 const SHADOW_STARVATION_NOTE = "This instance is a shadow trial: the fleet merges nothing here, so pull requests waiting for a merge are expected.";
 
-function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: number, mode?: "shadow" | "live"): Escalation {
+/** W1-T19232: the longest quoted verdict reason; a refused opening's names its proof well inside this. */
+const BLOCKED_REASON_MAX = 300;
+
+/** A verdict's reason as one quoted line. A page is matched and settled by the pull request its text names, so a reason
+ *  that names one is reworded: it must not tie this page to that pull request. */
+function quotedReason(reason: string): string {
+  const line = stripVTControlCharacters(reason).replace(/`/g, "'").replace(/\s+/g, " ").trim()
+    .replace(/\/pull\/(?=\d)/g, "/pull-").replace(/\bPR(?:\s*#|\s+)(?=\d)/gi, "PR-");
+  return `\`${line.length > BLOCKED_REASON_MAX ? `${line.slice(0, BLOCKED_REASON_MAX)}…` : line}\``;
+}
+
+/** W1-T19232: one line per blocked task with its latest verdict's reason, stage and branch, or that none was found.
+ *  `rows` is undefined when the ledger could not be read. */
+export function blockedTaskReasons(ids: readonly string[], rows: ReadonlyArray<Record<string, unknown>> | undefined): string {
+  if (ids.length === 0) return "";
+  const text = (value: unknown): string | undefined => typeof value === "string" && value.trim() !== "" ? value : undefined;
+  const why = (id: string): string => {
+    if (rows === undefined) return "the ledger could not be read, so its reason is unknown";
+    const verdict = rows.findLast((row) => row.step === "verdict" && row.task_id === id);
+    if (verdict === undefined) return "no verdict row was found, so its reason is unknown";
+    const kept = rows.findLast((row) => row.run_id === verdict.run_id && row.task_id === id &&
+      (row.step === "implement.refused_head_kept" || row.step === "implement.checkpoint_kept"));
+    const stage = text(verdict.stage);
+    const branch = text(kept?.source_branch) ?? text(verdict.branch);
+    const reason = text(verdict.reason);
+    const where = [`verdict ${String(verdict.verdict)}`, ...(stage ? [`stage ${stage}`] : []), ...(branch ? [`branch ${branch}`] : [])];
+    return `${reason ? quotedReason(reason) : "its latest verdict gives no reason"} (${where.join(", ")})`;
+  };
+  return `\n\nWhy each blocked task stopped:\n${ids.map((id) => `- ${id}: ${why(id)}`).join("\n")}`;
+}
+
+function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: number, mode?: "shadow" | "live", why = ""): Escalation {
   const shadow = mode === "shadow";
   const name = (label: string, bucket: { count: number; ids: readonly string[]; truncated: number }): string | null =>
     bucket.count === 0
@@ -1497,7 +1529,7 @@ function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: 
       `holding it back: ${parts.join("; ")}. The fleet has headroom to spend and is sitting idle ` +
       `instead; the only prior symptom was a bare \`daemon.idle\` line every poll.` +
       (heldMs === undefined ? "" : ` The queue has been starved for ${minutes(heldMs)} min, longer than most past episodes took to clear.`)
-      + (shadow ? ` ${SHADOW_STARVATION_NOTE}` : ""),
+      + (shadow ? ` ${SHADOW_STARVATION_NOTE}` : "") + why,
     options: [
       {
         label: "resolve the blockers",
@@ -1515,9 +1547,9 @@ function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: 
   };
 }
 
-function starvationReopenComment(mode?: "shadow" | "live"): string {
+function starvationReopenComment(mode?: "shadow" | "live", why = ""): string {
   return "oper#queue-starvation-2026-08-03: the queue is starved again by the tasks this page already named, so it is reopened." +
-    (mode === "shadow" ? ` ${SHADOW_STARVATION_NOTE}` : "");
+    (mode === "shadow" ? ` ${SHADOW_STARVATION_NOTE}` : "") + why;
 }
 
 /** W1-T18950: the page the fleet closed last, when every task of this census was already named by it. A truncated id list,
@@ -1574,7 +1606,9 @@ interface StarvationSettling {
   attempt?: HeldAttempt;
   open?: { census: StarvationCensus; sinceMs: number; noticed: boolean; mode?: "shadow" | "live";
     /** W1-T18950: the closed page that already named every task of `census`; it is reopened instead of a new one. */
-    named?: string };
+    named?: string;
+    /** {@link blockedTaskReasons} for `census`, read when the queue was found starved: a build that starts later ends the episode. */
+    why: string };
   close?: { info: StarvationClearedInfo; sinceMs: number };
   /** Whether an earlier process left an episode open that this one has not judged yet. */
   inherited: "unread" | "open" | "none";
@@ -1611,6 +1645,7 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
     // Fail open: with no readable history this pages now, and the open-issue lookup still stops a second issue.
     console.error(`starvation history unreadable, so paging now: ${String(error)}`);
   }
+  const why = blockedTaskReasons(census.blocked.ids, lines);
   const history = lines && withPastEpisodes(starvationEpisodes(lines), settling?.past);
   if (settling && history) {
     settling.inherited = "none";
@@ -1627,7 +1662,7 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
     const sinceMs = waiting ? history.openedAtMs! : now;
     if (waiting || (history.openedAtMs === undefined &&
       !confirmEscalation("dispatch-starvation", { edge: "open", sinceMs, nowMs: now, history }).confirmed)) {
-      settling.open = { census, sinceMs, noticed: typeof history.noticeUrl === "string", mode: ctx.mode, named: pageNamingEveryTask(census, lines!) };
+      settling.open = { census, sinceMs, noticed: typeof history.noticeUrl === "string", mode: ctx.mode, named: pageNamingEveryTask(census, lines!), why };
       return settling.settle();
     }
   }
@@ -1645,7 +1680,7 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
   const named = lines && issues.reopenWithComment ? pageNamingEveryTask(census, lines) : undefined;
   if (named !== undefined) {
     try {
-      issues.reopenWithComment!(named, starvationReopenComment(ctx.mode));
+      issues.reopenWithComment!(named, starvationReopenComment(ctx.mode, why));
       appendLedger(ctx.ledgerPath, starvationRow(census, ctx.runId, named, { reopened: true }));
       return;
     } catch (error) {
@@ -1653,7 +1688,7 @@ export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx)
       console.error(`starvation page ${named} could not be reopened, so opening a new one: ${String((error as Error)?.message ?? error)}`);
     }
   }
-  const issueUrl = tryEscalate(starvationEscalation(census, ctx.runId, undefined, ctx.mode), {
+  const issueUrl = tryEscalate(starvationEscalation(census, ctx.runId, undefined, ctx.mode, why), {
     issues,
     ledgerPath: ctx.ledgerPath,
     runId: ctx.runId,
@@ -1772,7 +1807,7 @@ export function starvationSettler(ctx: {
   const reopened = async (open: NonNullable<StarvationSettling["open"]>): Promise<boolean> => {
     if (open.named === undefined || !ctx.issues.reopenWithComment) return false;
     try {
-      await ctx.issues.reopenWithComment(open.named, starvationReopenComment(open.mode));
+      await ctx.issues.reopenWithComment(open.named, starvationReopenComment(open.mode, open.why));
       return true;
     } catch (error) {
       ctx.log("daemon.escalation.failed", { reason: "starvation page not reopened", issue_url: open.named, error: String(error) });
@@ -1782,7 +1817,7 @@ export function starvationSettler(ctx: {
   const page = async (open: NonNullable<StarvationSettling["open"]>, now: number, noticeUrl: string | null | undefined): Promise<void> => {
     const again = await reopened(open);
     // No judge or executor: a worker can wait minutes for host memory while a starvation hook waits for this call.
-    const issueUrl = again ? open.named! : await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, now - open.sinceMs, open.mode), { ...deps, triage: { judge: undefined, execute: {} } });
+    const issueUrl = again ? open.named! : await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, now - open.sinceMs, open.mode, open.why), { ...deps, triage: { judge: undefined, execute: {} } });
     // An undelivered page stays owed, and the next call files it. A host with nowhere to file it has recorded that instead.
     if (issueUrl === null && issueGatewayUnfiled(ctx.issues) === undefined) return;
     entry.open = undefined;
@@ -1843,7 +1878,7 @@ export function starvationSettler(ctx: {
     const verdict = confirmEscalation("dispatch-starvation", { edge: "open", sinceMs: open.sinceMs, nowMs: now, history });
     if (verdict.confirmed) return page(open, now, history.noticeUrl);
     if (!open.noticed) {
-      const noticeUrl = await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, undefined, open.mode), { ...deps, heldNotice: heldNoticeReason(verdict) });
+      const noticeUrl = await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, undefined, open.mode, open.why), { ...deps, heldNotice: heldNoticeReason(verdict) });
       appendLedger(ctx.ledgerPath, starvationRow(open.census, ctx.runId, noticeUrl, { stage: "notice", started_at_ms: open.sinceMs, at_ms: now }));
       open.noticed = true;
     }
@@ -2486,6 +2521,19 @@ export async function escalateClaimStallCleared(
 const NO_START_ESCALATED_STEP = "dispatch.no_start.escalated";
 const NO_START_CLEARED_STEP = "dispatch.no_start.cleared";
 
+/** W1-T16768: the newest start in `starts` (the shared `queueDispatchRunStarts` rows) strictly after `afterMs`, by `ts`: the
+ *  issue garden's `newestQueueDispatchStartAfter` test, so the two modules answer one question one way. */
+function newestStartAfter(starts: ReadonlySet<Record<string, unknown>>, afterMs: number): Record<string, unknown> | undefined {
+  if (!Number.isFinite(afterMs)) return undefined;
+  let newest: Record<string, unknown> | undefined;
+  let newestAt = afterMs;
+  for (const row of starts) {
+    const at = typeof row.run_id === "string" && typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
+    if (Number.isFinite(at) && at > newestAt) { newest = row; newestAt = at; }
+  }
+  return newest;
+}
+
 /**
  * W1-T14608: the page for a fleet that started no task past its measured pick gap while a lane was free and a task was
  * dispatchable. DEDUP IS ON THE NEWEST STARTED RUN (W1-T13249's rule), never on the `run.start` of a refused run: if the
@@ -2501,7 +2549,15 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
     if (row.step === NO_START_ESCALATED_STEP) lastEscalatedIdx = i;
     else if (starts.has(row)) lastStartIdx = i;
   });
-  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastStartIdx) return;
+  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastStartIdx) {
+    // W1-T16768: a queue dispatch can start AFTER the start the page names yet BEFORE the page's own row (an operator
+    // `run-task` during the stall). The issue garden resolves such a page by timestamp, so the catalogue closes it by the
+    // same test; the episode is then over, so no new page opens on this call.
+    const later = newestStartAfter(starts, Date.parse(String(rows[lastEscalatedIdx]!.last_start_at)));
+    if (later === undefined) return;
+    closeNoStartPages(openNoStartPages(rows), typeof later.task_id === "string" ? later.task_id : "daemon", undefined, ctx);
+    return;
+  }
 
   // W1-T16313: a start followed an open page this process never saw (a restart, or a start the daemon's in-memory
   // clock missed), so close it before the new episode opens its own: at most one no-start page is open.

@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { execFileRouted } from "./spawn-helper.js";
 import { secretScanArgs } from "./worktree-git.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
@@ -51,6 +52,7 @@ import { evidenceRevisionOf, validateEvidenceRevision } from "./feedback-evidenc
 import { feedbackPublicationSteps, type FeedbackPublicationContext } from "./contributor-admission.js";
 import {
   PlanPrPreflightRefusedError,
+  PlanPrPreflightTimedOutError,
   planPrPreflightAtCommit,
   planPrPreflightAllows,
   planPrPreflightAtCommitAsync,
@@ -406,11 +408,22 @@ function defaultGh(): GhExec {
 
 const execFileAsync = promisify(execFile);
 
-/** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
-function defaultGitAsync(root: string): GitExecAsync {
+/** The code of a git whose answer was lost with the spawn helper that started it: whether it had its effect is unknown. */
+const ANSWER_LOST = "helper_died_in_flight";
+const answerLost = (e: unknown): boolean => (e as { code?: unknown })?.code === ANSWER_LOST;
+
+/** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here.
+ *  W1-T19139: the daemon's spawn helper starts it, so the loop pays a pipe write and not a copy of its own page tables.
+ *  INVARIANT a-lost-push-is-never-repeated: a push whose answer was lost fails, and the next pass reads the remote
+ *  first. Any other landing command can run twice, so it is asked again. */
+function defaultGitAsync(root: string, exec: typeof execFileRouted = execFileRouted): GitExecAsync {
   return async (args, opts) => {
-    const run = async (argv: string[]) =>
-      (await execFileAsync("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const start = async (argv: string[]) =>
+      (await exec("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const run = (argv: string[]) => start(argv).catch((e: unknown) => {
+      if (!answerLost(e) || argv === args && args[0] === "push") throw e;
+      return start(argv);
+    });
     const scan = secretScanArgs(args);
     if (scan) await run(scan);
     return run(args);
@@ -602,11 +615,35 @@ export function discriminatingLandingProof(path: string, content: LandingContent
     .filter((l) => l.trim() !== "" && l === l.trimEnd() && l.length <= LANDING_PROOF_LINE_MAX && !unportable.test(l) && !baseLines.has(l));
   const line = candidates.find((l) => lifecycleLine.test(l)) ?? candidates[0];
   if (line === undefined) return undefined;
-  return `grep: ^${line.replace(/[.*$+?(){}|]/g, (c) => `[${c}]`)}$ in ${path}`;
+  return `grep: ^${grepLiteral(line)}$ in ${path}`;
+}
+
+const grepLiteral = (text: string): string => text.replace(/[.*$+?(){}|]/g, (c) => `[${c}]`);
+
+/**
+ * The proof for a change whose new lines are all too long, or hold a character no pattern may: a piece of one of them
+ * that main's copy holds nowhere. Without it the template stands, main passes that too, and the landing is refused.
+ */
+export function landingFragmentProof(path: string, content: LandingContent): string | undefined {
+  const base = content.base(path);
+  const head = content.head(path);
+  if (base === undefined || head === undefined) return undefined;
+  const baseLines = new Set(base.split("\n"));
+  for (const line of head.split("\n")) {
+    if (baseLines.has(line)) continue;
+    for (const run of line.split(/[\\^[\]\t\x00-\x08\x0b-\x1f\x7f]/)) {
+      const step = LANDING_PROOF_LINE_MAX / 2; // half-overlapping pieces: a short change on a seam is still whole in one
+      for (let at = 0; at === 0 || at + step < run.length; at += step) {
+        const piece = run.slice(at, at + LANDING_PROOF_LINE_MAX).trim();
+        if (piece !== "" && !base.includes(piece)) return `grep: ${grepLiteral(piece)} in ${path}`;
+      }
+    }
+  }
+  return undefined;
 }
 
 function landingProof(path: string, template: string, content: LandingContent | undefined): string {
-  return (content && discriminatingLandingProof(path, content)) ?? template;
+  return (content && (discriminatingLandingProof(path, content) ?? landingFragmentProof(path, content))) ?? template;
 }
 
 function feedbackCommitMessage(unlanded: string[]): string {
@@ -849,6 +886,24 @@ function* refreshLandingRef(net: LandingNet, branch: string): Generator<LandingA
     }
   }
   return false;
+}
+
+/**
+ * The landing's own files that a proof-discrimination refusal names, or none when any part of the refusal is about
+ * something else. Only a strict subset is worth setting aside: a refusal of every file leaves nothing to land.
+ */
+export function filesRefusedByName(failures: PlanPrPreflightResult["failures"], files: readonly string[]): string[] {
+  const named = new Set<string>();
+  for (const failure of failures) {
+    if (failure.check !== PROOF_DISCRIMINATION_RULE) return [];
+    for (const line of [failure.firstLine, ...(failure.lines ?? [])]) {
+      const proof = provedOfLine(line);
+      const file = proof === undefined ? undefined : files.find((f) => proof.endsWith(` in ${f}`));
+      if (file === undefined) return [];
+      named.add(file);
+    }
+  }
+  return named.size < files.length ? [...named] : [];
 }
 
 /**
@@ -1243,6 +1298,7 @@ function* finishLanding(
   rebuild: () => Generator<LandingAsk, LandingTreeBuild, AskReply>,
   env: NodeJS.ProcessEnv,
   opts: LandFeedbackOpts,
+  buildWithout?: (refused: readonly string[], reason: string) => Generator<LandingAsk, LandingTreeBuild, AskReply>,
 ): LandingSteps {
   const requestReview = opts.requestReview;
   // W1-T3561: fold a build's refusals onto a result — never onto the tree/files it names, so a
@@ -1358,7 +1414,13 @@ function* finishLanding(
   try {
     yield* pushOnce(build);
   } catch (firstErr) {
-    if (firstErr instanceof PlanPrPreflightRefusedError) return withRefused({ landed: false, files: [], error: firstErr.message }, build);
+    if (firstErr instanceof PlanPrPreflightRefusedError) {
+      const named = firstErr instanceof PlanPrPreflightTimedOutError ? [] : filesRefusedByName(firstErr.failures, build.unlanded);
+      if (buildWithout === undefined || named.length === 0) return withRefused({ landed: false, files: [], error: firstErr.message }, build);
+      // Each turn sets at least one file aside, so this ends. The files stay queued and are tried again on the next pass.
+      const rest = yield* buildWithout(named, firstErr.message);
+      return yield* finishLanding(kind, net, rest, rebuild, env, opts, buildWithout);
+    }
     if (!lostLease(firstErr)) return withRefused({ landed: false, files: [], error: pushFailure(kind.branch, firstErr) }, build);
     // W1-T3560: rebuild ONCE against the new tip on lease loss; other push failures report themselves.
     let retried: LandingTreeBuild;
@@ -1421,6 +1483,7 @@ export function pushFailure(branch: string, e: unknown): string {
     seen.add(link);
     parts.push(String((link as Error)?.message ?? link));
   }
+  if (answerLost(e)) return `the answer to the push of ${branch} was lost, so the next pass reads the branch before it pushes: ${parts.join(": caused by ")}`;
   return `${branch} was not pushed, and no lease was lost, so nothing was re-derived: ${parts.join(": caused by ")}`;
 }
 
@@ -1530,6 +1593,8 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
   let checkoutFollow: CheckoutFollow | undefined;
   let waitingForCompany: LandFeedbackResult["waitingForCompany"];
   const setAside: FeedbackRefusal[] = [];
+  /** Files this pass's preflight refused by name, and why: they stay pending while the rest land. */
+  const refusedByPreflight = new Map<string, string>();
   const withAcknowledgement = (result: LandFeedbackResult): LandFeedbackResult => ({
     ...result,
     ...(setAside.length === 0 ? {} : { refused: [...setAside, ...(result.refused ?? [])] }),
@@ -1585,6 +1650,8 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
         ...queuedFeedbackSources(queueRoot, opts.queueScope),
       ];
       for (const [rel, abs] of candidates) {
+        const refusal = refusedByPreflight.get(rel);
+        if (refusal !== undefined) { refused.push({ path: rel, reason: refusal }); continue; }
         const gateRefusal = destinationGateRefusal(opts, rel, readFileSync(abs, "utf8"));
         if (gateRefusal) { refused.push(gateRefusal); continue; }
         const localSha = (yield* net.git(["hash-object", abs])).trim();
@@ -1668,7 +1735,12 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
       return yield* buildTree((yield* net.git(["rev-parse", "origin/main"])).trim());
     };
 
-    return withAcknowledgement(yield* finishLanding(kind, net, initialBuild, rebuild, env, opts));
+    const buildWithout = function* (named: readonly string[], reason: string): Generator<LandingAsk, LandingTreeBuild, AskReply> {
+      for (const rel of named) refusedByPreflight.set(rel, reason);
+      return yield* rebuild();
+    };
+
+    return withAcknowledgement(yield* finishLanding(kind, net, initialBuild, rebuild, env, opts, buildWithout));
   } catch (e) {
     return withAcknowledgement({ landed: false, files: [], error: String((e as Error)?.message ?? e) });
   } finally {
@@ -2894,6 +2966,8 @@ export interface LandCiLearningShardsOptions extends LandFeedbackOpts {
   mintTaskId: (filingBranch: string) => string;
   /** Every `origin:` the plan ALREADY holds. */
   planOrigins: readonly string[];
+  /** Ops-catalog origins, held too; default none. */
+  opsOrigins?: readonly string[];
   /** Inject measurement-cadence.ts's `ciLearningShardYaml` via run-task.ts to avoid the cycle
    *  documented on {@link CiLearningShardDraft}; both scheduled and tested paths use it. */
   renderShard: (draft: CiLearningShardDraft, taskId: string) => string;
@@ -2948,7 +3022,7 @@ function* ciLearningLandingSteps(
   const net = landingNet(gitExec, deps.gh ?? defaultGh(), deps);
   const kind = yield* ciLearningLandingKindSteps(checkoutRoot, deps, net);
   const shardRelDir = ciLearningShardRelDir(checkoutRoot);
-  const held = new Set([...deps.planOrigins, ...ciLearningPendingOrigins(deps.stateRoot, checkoutRoot)]);
+  const held = new Set([...deps.planOrigins, ...(deps.opsOrigins ?? []), ...ciLearningPendingOrigins(deps.stateRoot, checkoutRoot)]);
   const skipped: string[] = [];
   const refused: { findingId: string; reason: string }[] = [];
 
@@ -3694,13 +3768,15 @@ async function releaseSetAsideTaskIdAsync(
 export async function landTaskFilesAsync(root: string, inputs: readonly TaskFileInput[], opts: LandTaskFilesOpts): Promise<TaskFilesLandingResult> {
   const { planPrPreflight, ...landOpts } = opts;
   const preflight = planPrPreflight ?? ((sha, pr) => planPrPreflightAtCommitAsync(root, sha, pr, { log: opts.log }));
-  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts) }), preflight);
+  // W1-T19139: all git that gives an id back keeps its direct start; only the landing's git goes through the helper.
+  const releaseGitAsync = landOpts.gitAsync ?? (landOpts.git ? undefined : defaultGitAsync(root, execFileAsync));
+  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts), releaseGitAsync }), preflight);
 }
 
 function* taskFilesLandingSteps(
   root: string,
   inputs: readonly TaskFileInput[],
-  opts: Omit<LandTaskFilesOpts, "planPrPreflight">,
+  opts: Omit<LandTaskFilesOpts, "planPrPreflight"> & { releaseGitAsync?: GitExecAsync },
 ): PreflightSteps<TaskFilesLandingResult> {
   const result: TaskFilesLandingResult = { landed: [], waiting: [], refused: [], setAside: [], pushed: false };
   const { stateRoot } = opts;
@@ -3728,7 +3804,8 @@ function* taskFilesLandingSteps(
       f.repository === undefined ? !isPlanDestination : f.repository === repository);
     // W1-T13169: the reservations are in the public repository. A landing into the plan destination reads them
     // only through the git its caller gives for that repository; its own git would ask the destination.
-    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : opts.gitAsync!);
+    const releaseGit = opts.releaseGitAsync ?? opts.gitAsync!;
+    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : releaseGit);
     scratchDir = mkdtempSync(join(tmpdir(), `rmd-${kind.branch}-`));
     const scratch = scratchDir;
     const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
@@ -3798,7 +3875,7 @@ function* taskFilesLandingSteps(
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };
       }
       const target = {
-        git: opts.gitAsync!, planDir: relative(root, resolveRepoLayout(root).planDir),
+        git: releaseGit, planDir: relative(root, resolveRepoLayout(root).planDir),
         // W1-T17987: a landing into the public repository asks the plan destination too.
         elsewhere: () => (isPlanDestination ? [] : planDestinationPlacesAsync(join(stateRoot, "state"))),
         // The refused file has left the queue by now, so an id found here is another file's.

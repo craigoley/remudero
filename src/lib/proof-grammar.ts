@@ -48,14 +48,30 @@ export const ACCEPTANCE_PROOF_GRAMMAR: readonly string[] = [
 /**
  * W1-T18627 — when a criterion is a guard, worded ONCE for every prompt that files a task (`rmd plan`, `rmd triage`, the
  * inbox drafter). PORTAL-T145 and WORDISLES-T22 marked each `invariant:` claim and missed a plain "still" claim, so two
- * finished builds got no pull request. Those two claims are the examples.
+ * finished builds got no pull request. Those two claims are the examples. WORDISLES-T41 and CONSOLE-T347 then missed
+ * a claim that their new thing stays absent in some case, which the old code also passes.
  */
 export const GUARD_CRITERION_RULES: readonly string[] = [
   "A criterion that says something main ALREADY does still holds after the change MUST carry `kind: guard`: every such `invariant:` claim, and any",
   "other claim of that sort (\"still refuses X\", \"never writes Y\", \"parses as before\"). Behaviour the task creates is never a guard, whatever its label,",
   "and at least one criterion of a task that changes source must not be a guard.",
   "Example of a guard with no `invariant:` label: \"a score from the current hour's puzzle is still sent\", when main sends it today.",
+  "A claim that the new thing stays ABSENT in some case is a guard too, because main shows nothing there already: \"a word through no marked",
+  "island shows no mark\", \"a row with no repository adds no link\". The claim that it appears where it should is the one that proves the work.",
   "Never join new and kept behaviour in one claim (\"records the new revision and still copies nine files\"): write two criteria, the kept one a guard.",
+];
+
+/**
+ * Which existing tests belong in `files:`, worded ONCE for every prompt that files a task. A build may change only the
+ * paths its task lists. WRECK-T72 recompiled two cities with railways and had to keep a test passing that compiled the
+ * same cities without them. That test was not listed, so no build could finish.
+ */
+export const EXISTING_TEST_SCOPE_RULES: readonly string[] = [
+  "EXISTING TESTS IN `files:`: a build may change only the paths in `files:`, so a test it has to update must be listed there.",
+  "Before you file, search the repository's tests for each function, data file and visible text that the task changes.",
+  "List each existing test whose input or expected value the change makes different. That includes a test that a `proof:` names.",
+  "Leave out a test that only imports the module and still passes unchanged.",
+  "Example: a task recompiled city data with railways, and a test it had to keep passing compiled the same city without them.",
 ];
 
 /**

@@ -1042,7 +1042,7 @@ test("retroCommand accepts the validated Codex fresh-writer handoff only after t
     assert.match(repairs[0].continuation?.contextPrompt ?? "", /Fresh-session handoff.*[\s\S]*Workspace:/);
     const rows = readFileSync(join(fx.root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     const repaired = rows.find(row => row.step === "retro.preflight_repair");
-    assert.deepEqual(repaired.continuation, { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" });
+    assert.deepEqual(repaired.continuation, { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" });
     assert.equal(repaired.session_id, "fresh-retro-fixture");
     assert.deepEqual(rows.filter(row => /retro\.preflight_(failed|passed)$/.test(row.step)).map(row => [row.step, row.attempt]),
       [["retro.preflight_failed", 1], ["retro.preflight_passed", 2]]);
@@ -1067,7 +1067,7 @@ test("retroCommand keeps a failed second gate terminal even after a validated Co
 });
 
 test("retroCommand refuses absent inconsistent and foreign continuation receipts before rerunning gates", async (t) => {
-  const fresh = { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" } as const;
+  const fresh = { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" } as const;
   const variants: Array<{ name: string; provider: "claude" | "codex"; result: Partial<WorkerResult> }> = [
     { name: "missing fresh receipt", provider: "codex", result: { continuation: undefined } },
     { name: "foreign origin", provider: "codex", result: { continuation: { ...fresh, from: "claude" } } },

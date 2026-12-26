@@ -75,10 +75,10 @@ export function runRuleSuites(repoRoot = root, run = spawnSync, now, suites = ru
 }
 
 /** Run one suite with its output captured, so concurrent suites never interleave their lines. */
-export function spawnSuiteCaptured(suite, repoRoot, env = process.env) {
+export function spawnSuiteCaptured(suite, repoRoot, env = process.env, command = suiteCommand) {
   return new Promise((resolve) => {
     const chunks = [];
-    const { file, args } = suiteCommand(suite, repoRoot);
+    const { file, args } = command(suite, repoRoot);
     const child = spawn(file, args, { cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"] });
     const output = () => Buffer.concat(chunks).toString();
     child.stdout.on("data", (chunk) => chunks.push(chunk));

@@ -245,7 +245,7 @@ export interface SdkUsageReading {
  * than the server's, and a reader comparing a CLI-sourced snapshot with an SDK-sourced one can
  * see at a glance which label was invented.
  */
-export const WEEKLY_ALL_MODELS_LABEL = "all models";
+const WEEKLY_ALL_MODELS_LABEL = "all models";
 
 /** One window's percent, or `undefined` when the SDK carried no usable number. NEVER 0. */
 function sdkPercent(w: { utilization?: number | null } | null | undefined): number | undefined {

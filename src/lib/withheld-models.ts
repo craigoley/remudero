@@ -20,6 +20,7 @@ import { createHash } from "node:crypto";
 /** SHA-256 digests of withheld model names. */
 export const WITHHELD_MODEL_DIGESTS: readonly string[] = [
   "786cc342bde7f1127cd1aaa587b4478695db36a3fe4308ba389ee08cccaaba97",
+  "7a0e100d36e1e40681a8e02bff270a74e51d032db0792b41723d573c950c770e",
 ];
 
 /** BACKSTOP on compare cost: the most letter or digit runs one withheld name may have. withheldModelDigest refuses a longer name, so no listed name is missed. */

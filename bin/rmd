@@ -150,4 +150,9 @@ catch (e) { process.stderr.write(String(e && e.message || e).split("\n")[0] + "\
   echo "rmd: cannot resolve the tsx loader from $DIR/node_modules/tsx (reason above); run npm ci in $DIR" >&2
   exit 1
 }
+# W1-T15784: the loader writes its compile cache under os.tmpdir(), so an unusable TMPDIR stops it before run-task loads.
+# census-membership is the report a worker asks for before a push: it compiles without the cache and writes nothing there.
+if [ "${1:-}" = "census-membership" ]; then
+  export TSX_DISABLE_CACHE=1
+fi
 exec node --import "$RMD_TSX_LOADER" "$DIR/src/run-task.ts" "$@"

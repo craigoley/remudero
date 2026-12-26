@@ -186,7 +186,7 @@ export function shingle(tokens: readonly string[], k: number = DEFAULT_SHINGLE_K
 /** Jaccard similarity of two shingle sets: |intersection| / |union|. Two empty sets (both
  *  texts reduced to nothing but stopwords/numbers) score 0 — there is no signal to call a
  *  match, not a vacuous 1. */
-export function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+function jaccardSimilarity(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
   if (a.size === 0 || b.size === 0) return 0;
   let intersection = 0;
   for (const x of a) if (b.has(x)) intersection++;

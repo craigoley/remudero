@@ -26,8 +26,8 @@ const SPARK: CodexModelInfo = {
   ],
 };
 const LUNA: CodexModelInfo = {
-  id: "gpt-5.6-luna",
-  displayName: "GPT-5.6-Luna",
+  id: "gpt-6-luna",
+  displayName: "GPT-6-Luna",
   defaultReasoningEffort: "low",
   supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }],
 };
@@ -42,7 +42,7 @@ function limits(sparkUsed: number, lunaUsed: number): unknown {
       },
       luna: {
         limitId: "luna",
-        limitName: "GPT-5.6-Luna",
+        limitName: "GPT-6-Luna",
         primary: { usedPercent: lunaUsed, windowDurationMins: 300 },
       },
     },
@@ -57,7 +57,6 @@ test("the real economy/low policy offers Spark first and Luna as its same-capabi
   assert.deepEqual(CAPABILITIES.codex.economy.low, [
     "gpt-5.3-codex-spark",
     "gpt-6-luna",
-    "gpt-5.6-luna",
     "gpt-5.4-mini",
   ]);
 });
@@ -71,14 +70,14 @@ test("an account-visible Spark with independent headroom serves an economy/low r
 });
 
 test("an absent, unsupported, or below-reserve Spark is bypassed for eligible Luna", () => {
-  assert.equal(select([LUNA], limits(10, 35)).model, "gpt-5.6-luna", "absent Spark");
+  assert.equal(select([LUNA], limits(10, 35)).model, "gpt-6-luna", "absent Spark");
 
   const unsupportedSpark = {
     ...SPARK,
     supportedReasoningEfforts: [{ reasoningEffort: "medium" }],
   };
-  assert.equal(select([unsupportedSpark, LUNA], limits(10, 35)).model, "gpt-5.6-luna", "unsupported effort");
-  assert.equal(select([SPARK, LUNA], limits(96, 35)).model, "gpt-5.6-luna", "below reserve");
+  assert.equal(select([unsupportedSpark, LUNA], limits(10, 35)).model, "gpt-6-luna", "unsupported effort");
+  assert.equal(select([SPARK, LUNA], limits(96, 35)).model, "gpt-6-luna", "below reserve");
 });
 
 test("Spark and Luna stay in economy while balanced and frontier rows remain Sol-first", () => {

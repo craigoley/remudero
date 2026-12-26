@@ -1580,6 +1580,8 @@ export function renderImplementPromptWithParts(
   capabilityContextPart = "",
   prerequisiteOutcomePart = "",
   ledgerEvidencePart = "",
+  // W1-T18822: `taskRecordDelivery`'s answer, for the OUTPUT CONTRACT's record sentence.
+  recordDelivery: "pointer" | "inline" = "pointer",
 ): { prompt: string; parts: Array<{ name: string; value: string }> } {
   const parts = implementPromptParts(
     task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart, harnessCommits,
@@ -1625,7 +1627,7 @@ export function renderImplementPromptWithParts(
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
     // worker was told at turn 0, never a re-derived/paraphrased copy.
-    ...outputContractLines(task.id, harnessCommits),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
   return { prompt, parts };
 }

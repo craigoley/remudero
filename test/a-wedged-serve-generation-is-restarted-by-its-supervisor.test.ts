@@ -65,6 +65,7 @@ function rig(extra: Partial<ServeSupervisorOptions> = {}, probe: (socketPath: st
       send(m) {
         gen.sent.push(m);
         if (m.type === "rmd.promote") queueMicrotask(() => messages.forEach((l) => l({ type: "rmd.promoted" })));
+        if (m.type === "rmd.shed_workers") queueMicrotask(() => messages.forEach((l) => l({ type: "rmd.shed_workers_done", workers: 0 })));
         if (m.type === "rmd.drain") queueMicrotask(() => die(0, null));
       },
       onMessage: (l) => void messages.push(l),

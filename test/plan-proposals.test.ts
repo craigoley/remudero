@@ -12,7 +12,7 @@ const REPO_ROOT = join(__dirname, "..");
 // GROUND TRUTH (2026-07-16, resolved by #128): RETRO-1784213948025/#125 minted a proposal
 // numbered P21 while #118's P21 already sat on main — two active proposals shared one id for
 // ~2 hours, and NET STATE cross-references pointed at an ambiguous target. Root cause: the
-// retro's synthesis assigned an id without deriving next-unused. run-task.ts's `retroPrompt`
+// retro's synthesis assigned an id without deriving next-unused. retro-prompt.ts's `retroPrompt`
 // (this task's PREVENTION half) now instructs the Architect to grep-and-derive next-unused
 // itself — prompt discipline, the WEAK half (Standing rule 2: instructions shape, gates
 // guarantee). This file is the STRONG half: a deterministic gate that runs in `npm test`,
@@ -130,10 +130,10 @@ test("duplicateProposalIds: the REAL committed MASTER-PLAN.md's Retro-proposals 
   assert.deepEqual(duplicateProposalIds(masterPlanMd), [], "the live proposals section must never regress to the #125/#118 P21 collision shape");
 });
 
-test("run-task.ts's retro synthesis prompt carries the next-unused-id derivation instruction (the PREVENTION half)", () => {
-  const runTaskSrc = readFileSync(join(REPO_ROOT, "src", "run-task.ts"), "utf8");
+test("retro-prompt.ts's retro synthesis prompt carries the next-unused-id derivation instruction (the PREVENTION half)", () => {
+  const retroPromptSrc = readFileSync(join(REPO_ROOT, "src", "lib", "retro-prompt.ts"), "utf8");
   assert.match(
-    runTaskSrc,
+    retroPromptSrc,
     /next-unused/,
     "retroPrompt should instruct the Architect to derive the next-unused P-number before minting one (W1-T74 design (i))",
   );

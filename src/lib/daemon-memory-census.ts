@@ -27,7 +27,7 @@ import { readFileSync } from "node:fs";
 import { constants as perfConstants, performance, PerformanceObserver } from "node:perf_hooks";
 import { GCProfiler, getHeapCodeStatistics, getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
 import { systemClock, type Clock } from "./clock.js";
-import { keptReadOf, type keptLedgerReads, type KeptRead } from "./kept-reads.js";
+import { contentsOf, distinctItems, keptReadOf, taskItems, type keptLedgerReads, type KeptContents, type KeptRead } from "./kept-reads.js";
 import type { LedgerMemoHolderReading } from "./ledger-union.js";
 import type { HolderReading } from "./serve-memory.js";
 import { installSourceMapCount, sourceMapsParsed, type SourceMapsParsedReading } from "./source-map-count.js";
@@ -227,8 +227,9 @@ type PlanLike = { tasks?: readonly unknown[] };
  * holder counts DISTINCT plan objects (the refs it is given now, plus every plan it was shown that is still alive) and
  * sizes DISTINCT task objects among them: a shared task is counted once, a structured clone's tasks are not shared.
  * W1-T18932: with `reads`, a plan any reader in this process loaded and that is still alive counts too. Its tasks are
- * not at hand, so a plan known only that way counts whole, even where it shares tasks. A part `read_by:<caller>` is the
- * tasks of the plans that function asked for: a lead to who keeps them, not proof.
+ * not at hand, but W1-T19033 its entry says which read each came in with, so a task several plans share counts once
+ * there too, and so does a relabelled copy of it. A part `read_by:<caller>` is the tasks of the plans that function
+ * asked for, shared or not: a lead to who keeps them, not proof.
  */
 export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads?: () => readonly KeptRead[]; table?: Readonly<Record<string, CensusCalibration>> }): {
   observe(plan: unknown): void;
@@ -246,10 +247,16 @@ export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads
     });
     return { plans: [...plans], pinned };
   };
-  const distinctTasks = (plans: readonly object[]): Set<unknown> => {
-    const tasks = new Set<unknown>();
-    for (const plan of plans) for (const task of (plan as PlanLike).tasks ?? []) tasks.add(task);
-    return tasks;
+  const distinctTasks = (plans: readonly object[], read: readonly KeptContents[]): number => {
+    const contents = [...read];
+    const unread = new Set<unknown>();
+    for (const plan of plans) {
+      const tasks = taskItems(((plan as PlanLike).tasks ?? []) as readonly object[]);
+      const known = contentsOf(tasks);
+      contents.push(known);
+      if (distinctItems([known]) < tasks.length) for (const task of tasks) if (contentsOf([task]).size === 0) unread.add(task);
+    }
+    return distinctItems(contents) + unread.size;
   };
   return {
     observe: (plan) => {
@@ -264,14 +271,17 @@ export function createPlanCopyBook(opts: { refs: () => readonly unknown[]; reads
         const { plans, pinned } = alive();
         const known = new Set(plans.map(keptReadOf));
         const callers: Record<string, number> = {};
+        const contents: KeptContents[] = [];
         let entries = plans.length;
-        let tasks = distinctTasks(plans).size;
+        let uncounted = 0;
         for (const read of opts.reads?.() ?? []) {
           callers[`read_by:${read.caller}`] = (callers[`read_by:${read.caller}`] ?? 0) + read.entries;
           if (known.has(read)) continue;
           entries++;
-          tasks += read.entries;
+          if (read.contents) contents.push(read.contents);
+          else uncounted += read.entries;
         }
+        const tasks = distinctTasks(plans, contents) + uncounted;
         const estimate = censusEstimate("plan.task", tasks, opts.table);
         return estimate && { ...estimate, entries, parts: { pinned, tracked: entries - pinned, distinct_tasks: tasks, ...callers } };
       },

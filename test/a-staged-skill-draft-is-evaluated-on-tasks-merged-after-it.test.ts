@@ -438,7 +438,7 @@ test("skillEvalStack pins both arms to one provider, model and effort and names 
   assert.deepEqual({ ...claude.pin, stackHash: typeof claude.pin.stackHash }, { provider: "claude", model: "sonnet", effort: "high",
     billing: "subscription", stackHash: "string" });
   assert.deepEqual(claude.stackEvidence, { harnessRevision: undefined, ...pins.revisions });
-  const cash = skillEvalStack(pins, { model: "gpt-5.6-terra", effort: "high", provider: "cash" });
+  const cash = skillEvalStack(pins, { model: "gpt-6.1-terra", effort: "high", provider: "cash" });
   assert.equal(cash.pin.billing, "api");
   assert.notEqual(cash.pin.stackHash, claude.pin.stackHash);
 });

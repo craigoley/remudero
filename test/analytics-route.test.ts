@@ -21,9 +21,12 @@ import {
 import { fiveLedgerBackedHistoricalSeries, generateFiveLedgerBackedHistoricalSeries } from "#src/lib/analytics-timeseries.js";
 import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
 import { clockFromIsoFn, fixedClock } from "#src/lib/clock.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+import { selectCodexModel } from "#src/lib/worker-provider.js";
 import { terminalVerdictFields } from "#src/run-task.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { setProcessEnv } from "#test/helpers/process-env.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function tmpStateDir(prefix: string): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -40,6 +43,35 @@ function writePlainArchive(stateDir: string, name: string, lines: string[]): voi
 function writeLive(stateDir: string, lines: string[]): void {
   writeFileSync(join(stateDir, "ledger.ndjson"), lines.join("\n") + "\n");
 }
+
+test("W1-T4081 follow-up historical evidence remains distinct from active candidates", () => {
+  const models = ["gpt-5.6-luna", "gpt-5.6-terra"];
+  const ts = "2026-09-18T12:00:00.000Z";
+  const snapshot = deriveAnalyticsSnapshot(models.flatMap((model, index) => {
+    const id = `assignment-${index}`;
+    return [
+      { step: "worker.assignment", ts, run_id: id,
+        worker_assignment: { version: 1, id, selected: { provider: "codex", model, effort: "low" } } },
+      { step: "verdict", ts, run_id: id, selection_assignment_id: id, served_model: model, success: true },
+    ];
+  }), "2026-09-18T12:05:00.000Z");
+  assert.deepEqual(snapshot.routingTelemetry.buckets.map((bucket) => [
+    bucket.assignedModel, bucket.assignments, bucket.terminalResults, bucket.successes,
+  ]).sort(), models.map((model) => [model, 1, 1, 1]));
+
+  const { capabilities } = loadMounts(mountsPath(REPO_ROOT));
+  assert.ok(capabilities);
+  const visible = models.map(id => ({ id, supportedReasoningEfforts: [{ reasoningEffort: "low" }] }));
+  const limits = { rateLimitsByLimitId: { codex: { limitId: "codex", primary: { usedPercent: 20, windowDurationMins: 300 } } } };
+  const config = { root: REPO_ROOT, claudeBin: "/unused" };
+  for (const requested of ["haiku", "sonnet", "opus"]) {
+    const selected = selectCodexModel(visible, limits, config, requested, "low", capabilities);
+    assert.equal(selected.model, undefined, requested);
+    assert.equal(selected.readable, false, requested);
+    assert.deepEqual(selected.modelDecision?.options.map((option) => [option.id, option.reason]).sort(),
+      models.map((model) => [model, "unmapped"]), requested);
+  }
+});
 
 test("historical analytics: five ledger-backed top-level series preserve explicit gap points", () => {
   const series = fiveLedgerBackedHistoricalSeries();

@@ -35,6 +35,11 @@ export function parseCount() {
   return parses;
 }
 
+/** What each shape above needs in the text: `import.meta` or a `__dirname` name, or an escape that could spell one. Most test
+ *  files hold none, and parsing them anyway took 180 s in CI (run 51899140859). */
+const OWN_LOCATION = /\bmeta\b|__dirname|\\u/;
+const NOTHING = Object.freeze({ computations: Object.freeze([]), unsupported: Object.freeze([]), edits: Object.freeze([]) });
+
 /** Parse executable expressions so comments and fixture strings cannot become edits. */
 export function analyzeSource(source, file) {
   const { parseSync } = require("@swc/core");
@@ -157,6 +162,7 @@ const kept = new Map();
  */
 export function analyzeSources(entries) {
   return entries.map(([file, source]) => {
+    if (!OWN_LOCATION.test(source)) return NOTHING;
     const key = `${file}\0${createHash("sha256").update(source).digest("hex")}`;
     let result = kept.get(key);
     if (!result) {

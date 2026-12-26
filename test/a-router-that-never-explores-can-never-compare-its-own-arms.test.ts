@@ -32,8 +32,8 @@ function mounts(): Mounts {
         frontier: ["opus"],
       },
       codex: {
-        economy: { low: ["gpt-5.3-codex-spark"], medium: ["gpt-5.6-luna"], high: ["gpt-5.3-codex-spark"] },
-        balanced: { low: ["gpt-5.4"], medium: ["gpt-5.6-terra"], high: ["gpt-5.5"] },
+        economy: { low: ["gpt-5.3-codex-spark"], medium: ["gpt-6-luna"], high: ["gpt-5.3-codex-spark"] },
+        balanced: { low: ["gpt-5.4"], medium: ["gpt-6.2-sol"], high: ["gpt-5.5"] },
         frontier: { low: ["gpt-5.5"], medium: ["gpt-5.6-sol"], high: ["gpt-5.6-sol"] },
       },
     },

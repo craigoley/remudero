@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { stringify } from "yaml";
 
 import type { ActionsMinutesNotice } from "#src/lib/actions-minutes.js";
 import { fixedClock } from "#src/lib/clock.js";
@@ -125,6 +126,7 @@ test("W1-T18666 criterion 1: a repository that meets every point has no gap, and
     "dependency-updates": (r) => { r.files[".github/dependabot.yml"] = "updates: [{package-ecosystem: npm}]"; },
     "pinned-actions": (r) => { r.workflows["ci.yml"] = "on: push\njobs: {ci: {timeout-minutes: 5, steps: [{uses: actions/checkout@v7}, {uses: ./local}]}}"; },
     "time-limits": (r) => { r.workflows["ci.yml"] = "on: push\njobs: {ci: {steps: [{run: npm test}]}}"; },
+    "fork-check": (r) => { r.workflows["review.yml"] = stringify(forkWorkflow()); },
     "live-check": (r) => { delete r.workflows["live-check.yml"]; },
     "build-skip": (r) => { delete r.files[SKIP_BUILD_FILE]; },
     "agent-rules": (r) => { delete r.files["CLAUDE.md"]; },
@@ -141,6 +143,87 @@ test("W1-T18666 criterion 1: a repository that meets every point has no gap, and
   await unlisted.pass();
   assert.deepEqual(unlisted.gaps(), [["test-folders"]], "core has no row for it");
   assert.deepEqual(FLEET_STANDARD_POINTS.map((p) => p.id).filter((id) => breaks[id] === undefined), ["test-folders"], "every point has a case here");
+});
+
+const forkJob = () => ({
+  "timeout-minutes": 5,
+  if: "github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository",
+  permissions: { contents: "write" },
+  steps: [{ uses: `actions/checkout@${SHA}`, with: { ref: "${{ inputs.pr }}" } }],
+});
+const forkWorkflow = () => ({ on: {
+  workflow_dispatch: { inputs: { pr: { type: "string", required: true } } },
+  workflow_run: { workflows: ["ci"], types: ["completed"] },
+}, jobs: { review: forkJob() } });
+
+test("fork-check criterion 1: a job that can run code from a fork is a gap until a step refuses forks", async (t) => {
+  const h = world(t, { [SITE]: good() });
+  const doc = forkWorkflow();
+  const jobs: Record<string, unknown> = {
+    review: doc.jobs.review,
+    build: { ...forkJob(), permissions: undefined, env: { TOKEN: "${{ secrets.REVIEW_TOKEN }}" },
+      if: "github.event_name == 'workflow_run' || github.event.pull_request.head.repo.full_name == github.repository",
+      steps: [{ uses: `actions/checkout@${SHA}`, with: { ref: "${{ github.event.workflow_run.head_sha }}" } }] },
+    deploy: { ...forkJob(), permissions: "write-all", env: { PR: "${{ inputs.pr }}" }, steps: [{ run: "gh pr checkout \"$PR\"" }] },
+  };
+  const text = () => stringify({ ...doc, jobs });
+  assert.deepEqual(workflowFacts("review.yml", text()).forkUnsafeJobs, ["review", "build", "deploy"]);
+  h.repos[SITE]!.workflows["review.yml"] = text();
+  await h.pass();
+  assert.deepEqual(h.gaps(), [["fork-check"]]);
+  assert.match(h.notices[0]!.detail, /fork-check: .*review in review.yml.*build in review.yml.*deploy in review.yml/);
+  assert.equal(h.reads.length, 4, "the existing workflow-text read supplies every input");
+
+  for (const marker of ["head.repo.full_name", "isCrossRepository", "headRepository"]) {
+    for (const job of Object.values(jobs)) {
+      const steps = (job as { steps: unknown[] }).steps;
+      steps.unshift({ run: `echo '\${{ github.event.pull_request.${marker} }}'` });
+    }
+    assert.deepEqual(workflowFacts("review.yml", text()).forkUnsafeJobs, [], marker);
+    for (const job of Object.values(jobs)) (job as { steps: unknown[] }).steps.shift();
+  }
+  jobs.review = { ...forkJob(), steps: [{ if: "!github.event.pull_request.isCrossRepository", run: "gh pr checkout 1" }] };
+  assert.deepEqual(workflowFacts("review.yml", text()).forkUnsafeJobs, ["build", "deploy"], "a step check protects only its own job");
+  jobs.build = { ...forkJob(), steps: [{ run: "echo '${{ github.event.pull_request.head.repo.full_name }}'" }] };
+  jobs.deploy = { ...forkJob(), steps: [{ run: "echo '${{ github.event.pull_request.headRepository }}'" }] };
+  h.repos[SITE]!.workflows["review.yml"] = text();
+  await h.pass(START + 24 * HOUR);
+  assert.deepEqual(h.gaps(), [[]]);
+  assert.equal(h.closed.length, 1);
+
+  for (const on of ["workflow_dispatch", ["pull_request", "repository_dispatch"], { workflow_run: {} }, { schedule: [{ cron: "1 2 * * *" }] }, { pull_request_target: {} }]) {
+    for (const access of [{ permissions: "write-all" }, { env: { TOKEN: "${{ secrets['REVIEW_TOKEN'] }}" } },
+      { env: { TOKEN: '${{ secrets["REVIEW_TOKEN"] }}' } }]) {
+      const job = { ...forkJob(), permissions: undefined, ...access };
+      assert.deepEqual(workflowFacts("a.yml", stringify({ on, permissions: { contents: "read" }, jobs: { review: job } })).forkUnsafeJobs, ["review"]);
+    }
+    const job = { ...forkJob(), permissions: undefined };
+    assert.deepEqual(workflowFacts("a.yml", stringify({ on, permissions: { contents: "write" }, jobs: { review: job } })).forkUnsafeJobs, ["review"]);
+  }
+});
+
+test("fork-check criterion 2: invariant:no-false-gap, a job that lacks one part of the risk is never a gap", async (t) => {
+  const h = world(t, { [SITE]: good() });
+  const safe: Array<[string, unknown]> = [
+    ...["pull_request", ["pull_request"], { pull_request: {} }, "push", { issue_comment: {} }].map((on): [string, unknown] => [stringify(on), { ...forkWorkflow(), on }]),
+    ...[undefined, {}, "read-all", { contents: "read" }].map((permissions): [string, unknown] => [String(permissions),
+      { ...forkWorkflow(), jobs: { review: { ...forkJob(), permissions, env: { TOKEN: "${{ secrets.GITHUB_TOKEN }}" } } } }]),
+    ["job overrides workflow write", { ...forkWorkflow(), permissions: "write-all", jobs: { review: { ...forkJob(), permissions: {} } } }],
+    ["bracket token is not another secret", { ...forkWorkflow(), jobs: { review: { ...forkJob(), permissions: "read-all", env: { TOKEN: "${{ secrets['GITHUB_TOKEN'] }}" } } } }],
+    ...[undefined, "main", "${{ github.sha }}", "${{ github.ref }}", "${{ github.event.pull_request.base.sha }}", "${{ github.base_ref }}"]
+      .map((ref): [string, unknown] => [String(ref), { ...forkWorkflow(), jobs: { review: { ...forkJob(), steps: [{ uses: `actions/checkout@${SHA}`, with: { ref } }] } } }]),
+    ["another action's ref", { ...forkWorkflow(), jobs: { review: { ...forkJob(), steps: [{ uses: `acme/action@${SHA}`, with: { ref: "${{ inputs.pr }}" } }] } } }],
+    ["ordinary command", { ...forkWorkflow(), jobs: { review: { ...forkJob(), steps: [{ run: "npm test" }] } } }],
+    ["risk parts in different jobs", { ...forkWorkflow(), jobs: { reader: { ...forkJob(), permissions: "read-all" }, writer: { ...forkJob(), steps: [] } } }],
+  ];
+  for (const [label, doc] of safe) {
+    const text = stringify(doc);
+    assert.deepEqual(workflowFacts("review.yml", text).forkUnsafeJobs, [], label);
+    h.repos[SITE]!.workflows["review.yml"] = text;
+    await h.pass();
+    assert.deepEqual(h.gaps(), [[]], label);
+  }
+  assert.deepEqual(h.notices, []);
 });
 
 test("W1-T18999 criterion 1: a repository with a live site needs core's skip script and a vercel.json that runs it", async (t) => {

@@ -1703,6 +1703,7 @@ src/lib/host-identity.ts
 src/lib/ledger-carry.ts
 src/lib/ledger-cold-index.ts
 src/lib/ledger-key-manifest.ts
+src/lib/ledger-line-search.ts
 src/lib/ledger-path.ts
 src/lib/ledger-union.ts
 src/lib/ledger.ts
@@ -1714,6 +1715,7 @@ src/lib/producer-identity.ts
 src/lib/short-path-root.ts
 src/lib/spawn-helper.ts
 src/lib/state-backup-engine-links.ts
+src/lib/thread-names.ts
 src/lib/worker-containment.ts
 src/lib/worktree-git.ts
 `;

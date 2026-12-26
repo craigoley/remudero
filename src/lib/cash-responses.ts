@@ -5,6 +5,8 @@ export const CASH_RESPONSES_DEPLOYMENTS: Readonly<Partial<Record<string, readonl
   "gpt-6.2-sol": ["low", "medium", "high"],
   "gpt-6.1-sol": ["low", "medium", "high", "xhigh", "max"],
   "gpt-6.1-terra": ["none", "low", "medium", "high", "xhigh", "max"],
+  // Probed efforts; "none" is not one. The API reads an omitted effort as max, so the adapter always sends one.
+  "muse-ember-1.1": ["minimal", "low", "medium", "high", "xhigh", "max"],
 };
 
 /** Azure Responses transport. Retain reasoning and call items between tool turns. */

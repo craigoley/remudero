@@ -13,8 +13,8 @@ import { runtimeSpecifiers } from "#src/lib/source-text-readers.js";
 import { tickReadWorkerUrl } from "#src/lib/tick-read-worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-// @census-closure: src/check-proof-main.ts src/lib/tick-read-worker.ts
-// @census-reads: src/ — every file those two entries reach through runtime imports.
+// @census-closure: src/check-proof-main.ts src/lib/tick-read-worker.ts scripts/head-identity-gate.mjs scripts/credit-surface-gate.mjs
+// @census-reads: src/ — every file those entries reach through runtime imports.
 /** The repo-relative src files reachable from `entry` through runtime imports. */
 function importGraph(entry: string): Set<string> {
   const seen = new Set([entry]);
@@ -45,3 +45,16 @@ test("W1-T9722: the read-plane worker entry never imports run-task", () => {
   assert.ok(graph.has("src/lib/status.ts"), "positive control: the walk reaches the producer's deep imports");
   assert.equal(graph.has("src/run-task.ts"), false, "the narrow entry never loads the CLI");
 });
+
+/** Every push runs the head-identity gate, and an existing branch's push runs it twice: loading the CLI took it about 3 s. */
+function assertReadsShapesAlone(gate: string): void {
+  const graph = importGraph(gate);
+  assert.ok(graph.has("src/lib/head-shapes.ts"), "positive control: the walk reaches the shapes");
+  for (const heavy of ["src/run-task.ts", "src/lib/sweep.ts", "src/lib/review.ts", "src/lib/dep-review.ts"]) {
+    assert.equal(graph.has(heavy), false, `${gate} must not load ${heavy}`);
+  }
+}
+
+test("the head-identity-gate reads its branch shapes without loading the CLI", () => assertReadsShapesAlone("scripts/head-identity-gate.mjs"));
+
+test("the credit-surface-gate reads its branch shapes without loading the CLI", () => assertReadsShapesAlone("scripts/credit-surface-gate.mjs"));

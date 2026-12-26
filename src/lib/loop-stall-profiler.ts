@@ -13,7 +13,11 @@
  * a HELD profile, and the sampler then STAYS ON between stalls: every later start finds it open and skips the walk.
  * The held profile is replaced every {@link LOOP_STALL_HELD_PROFILE_MS}, the new one opened before the old one closes,
  * so its samples stay bounded and no walk returns. That goes on inside a stall, which can outlast the period: only a
- * single native call that holds the main thread delays it, as it delays every inspector command. Nothing reads it.
+ * single native call that holds the main thread delays it, as it delays every inspector command.
+ *
+ * WHERE THE MAIN THREAD'S CPU GOES (W1-T19097): V8 hands each closed held profile to this session, stalls and all. A loop
+ * whose steps name a `cpu` row adds them up ({@link foldThreadUse}) and writes one row every {@link THREAD_USE_ROW_MS}.
+ * A stall comes first: while one is open a closed profile waits, and only the newest waits (`unread_ms` counts the rest).
  *
  * A STUCK SAMPLER IS LET GO (W1-T17892): V8's sampler thread can find a sample ordered after a code event it never got.
  * It then spins on that sample, a whole core, and every later profile is empty. It ends only when no profile is open,
@@ -153,7 +157,7 @@ export interface StallCaller extends StallFrameRef {
 
 /** The parts of a V8 `Profiler.Profile` this reads. */
 export interface CpuProfile {
-  nodes: { id: number; callFrame: { functionName: string; url: string; lineNumber: number }; children?: number[] }[];
+  nodes: { id: number; callFrame: { functionName: string; url: string; lineNumber: number; columnNumber?: number }; children?: number[] }[];
   startTime: number;
   endTime: number;
   samples?: number[];
@@ -195,7 +199,34 @@ export function bundleSourceModules(text: string): BundleSourceModules {
     start = end + 1;
     line++;
   }
-  return index;
+  // A piece cut from the text keeps all of it alive: 49 MB for the daemon's bundle, measured. The copy keeps only the pieces.
+  return structuredClone(index);
+}
+
+/**
+ * The names of a bundle's functions that V8 calls anonymous, by `<1-based line>:<0-based column>` of the function's start. esbuild's
+ * keepNames wraps each `const finish = (…) => …` as `finish = __name((…) => …, "finish")`, and V8 names a function only when it is
+ * assigned directly. OBSERVED 2026-12-26: 11,063 lines of the daemon's bundle hold one, so its costliest rows read "(anonymous)".
+ * TRAP: the watchdog worker runs THIS function from its source text, like {@link foldStallChunk}: it may reference
+ * nothing outside itself and declares no named inner function.
+ */
+export function bundleFunctionNames(text: string): Map<string, string> {
+  const names = new Map<string, string>();
+  const keepNameCall = "__name(";
+  let line = 1;
+  let lineStart = 0;
+  for (let hit = text.indexOf(keepNameCall); hit >= 0; hit = text.indexOf(keepNameCall, hit + keepNameCall.length)) {
+    for (let end = text.indexOf("\n", lineStart); end >= 0 && end < hit; end = text.indexOf("\n", lineStart)) {
+      line++;
+      lineStart = end + 1;
+    }
+    const before = /(?:([\w$]+)|"([^"\\]+)")\s*[:=]\s*(?:\/\* @__PURE__ \*\/ )?$/.exec(text.slice(Math.max(lineStart, hit - 200), hit));
+    if (before === null) continue;
+    // V8 places a function expression at its parameters, and an arrow at its first character.
+    const keyword = /^(?:async )?function\*?/.exec(text.slice(hit + keepNameCall.length, hit + keepNameCall.length + 20));
+    names.set(`${line}:${hit + keepNameCall.length + (keyword?.[0].length ?? 0) - lineStart}`, (before[1] ?? before[2])!);
+  }
+  return structuredClone(names);
 }
 
 /** The module a bundle's 1-based `line` falls in: the last marker at or above it; undefined above the first. */
@@ -253,14 +284,17 @@ export interface StallFold {
  * ((root), (idle), (program)) are not code the loop was running. The caller of a frame is found by walking the
  * chunk's node tree (each node's `children`) towards the root: `node:` builtins and url-less natives are passed
  * (the outermost builtin is the `via`), and so are frames matching `forwarding`. `sourceOf` names a bundled frame's
- * source module ({@link bundleModuleAt}); a frame it names is matched against `forwarding` by that module.
+ * source module ({@link bundleModuleAt}); a frame it names is matched against `forwarding` by that module. `bundledNameAt` names a
+ * function V8 calls anonymous ({@link bundleFunctionNames}). One it cannot name, such as an inline callback, is placed under the
+ * nearest named function below it on the stack.
  *
  * TRAP: the watchdog worker runs THIS function from its source text (`${foldStallChunk}` in
  * {@link LOOP_STALL_WATCHDOG_SOURCE}), so it may reference nothing outside itself, and it declares no named inner
  * function: the tsx and bundle transforms keep names with a module-level `__name` helper the worker lacks.
  */
 export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
-  forwarding: readonly RegExp[], sourceOf?: (url: string, line: number) => string | undefined): StallFold {
+  forwarding: readonly RegExp[], sourceOf?: (url: string, line: number) => string | undefined,
+  bundledNameAt?: (url: string, line: number, column: number) => string | undefined): StallFold {
   const into: StallFold = fold ?? { chunks: 0, profiledUs: 0, self: new Map(), inclusive: new Map(),
     callers: new Map(), syncSpawn: new Map(), syncSpawnUs: 0 };
   const bookkeeping = ["(root)", "(idle)", "(program)"];
@@ -291,8 +325,9 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
       let via: string | undefined;
       let syncChild = false;
       const scripts: Ref[] = [];
+      const unnamed: StallFrameRef[] = [];
       for (let id: number | undefined = node.id, depth = 0; id !== undefined; id = parentOf.get(id), depth++) {
-        const { functionName, url, lineNumber } = byId.get(id)!.callFrame;
+        const { functionName, url, lineNumber, columnNumber } = byId.get(id)!.callFrame;
         if (bookkeeping.includes(functionName)) continue;
         if (url.startsWith("node:")) {
           if (caller === undefined && depth > 0) {
@@ -303,20 +338,26 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
         }
         const line = lineNumber < 0 ? 0 : lineNumber + 1;
         const source = url === "" || sourceOf === undefined ? undefined : sourceOf(url, line);
-        const frame: StallFrameRef = { function: functionName || "(anonymous)", url, line };
+        const named = functionName || bundledNameAt?.(url, line, columnNumber ?? -1);
+        const frame: StallFrameRef = { function: named || "(anonymous)", url, line };
         if (source !== undefined) frame.module = source;
         // A bundled frame is matched by its source module, so a forwarding entry works in the built daemon too.
         if (url === "" || forwarding.some((pattern) => pattern.test(`at ${frame.function} (${source ?? url}:${line})`))) continue;
-        const ref = { key: `${functionName}\u0000${url}\u0000${lineNumber}`, frame };
+        const ref = { key: `${functionName || `:${columnNumber ?? ""}`}\u0000${url}\u0000${lineNumber}`, frame };
         innermost ??= ref;
         if (depth > 0) caller ??= ref;
+        if (named) {
+          for (const inner of unnamed) inner.function += ` under ${named}`;
+          unnamed.length = 0;
+        } else unnamed.push(frame);
         if (!scripts.some((script) => script.key === ref.key)) scripts.push(ref);
       }
-      const { functionName, url, lineNumber } = node.callFrame;
-      const leaf: StallFrameRef = { function: functionName || "(anonymous)", url, line: lineNumber < 0 ? 0 : lineNumber + 1 };
+      const { functionName, url, lineNumber, columnNumber } = node.callFrame;
+      const own = innermost !== undefined && innermost !== caller ? innermost.frame.function : functionName;
+      const leaf: StallFrameRef = { function: own || "(anonymous)", url, line: lineNumber < 0 ? 0 : lineNumber + 1 };
       const leafModule = url === "" || url.startsWith("node:") || sourceOf === undefined ? undefined : sourceOf(url, leaf.line);
       if (leafModule !== undefined) leaf.module = leafModule;
-      seen = { selfKey: `${functionName}\u0000${url}\u0000${lineNumber}\u0001${via ?? ""}\u0001${caller?.key ?? ""}`,
+      seen = { selfKey: `${functionName || `:${columnNumber ?? ""}`}\u0000${url}\u0000${lineNumber}\u0001${via ?? ""}\u0001${caller?.key ?? ""}`,
         leaf, caller: caller?.frame, via, innermost, scripts, syncChild };
       attributed.set(node.id, seen);
     }
@@ -351,6 +392,57 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
   into.chunks++;
   into.profiledUs += Math.max(0, profile.endTime - profile.startTime);
   return into;
+}
+
+/** W1-T19097: how often a loop's CPU row is written. Core often restarts within the hour, and an unwritten sum is lost. */
+export const THREAD_USE_ROW_MS = 1_800_000;
+/** W1-T19097: how many frames each ranking of a CPU row names. */
+export const THREAD_USE_FRAMES = 25;
+
+/** W1-T19097: held profiles added up. */
+export interface ThreadUse {
+  /** Everything the thread ran, attributed as a stall is. */
+  ran: StallFold;
+  /** Garbage collection only, each sample at the code that ran just before it: V8 takes no stack while it collects. */
+  collected: StallFold;
+  /** V8's (program): native code with no JavaScript frame above it. */
+  nativeUs: number;
+  /** Time in profiles dropped because a stall held the watchdog. */
+  unreadUs: number;
+}
+
+/**
+ * W1-T19097: add one held profile to `use`. The watchdog worker runs this from its source text, as it does
+ * {@link foldStallChunk}, so the same trap holds: nothing from outside, no named inner function.
+ */
+export function foldThreadUse(use: ThreadUse | undefined, profile: CpuProfile, forwarding: readonly RegExp[],
+  fold: typeof foldStallChunk, sourceOf?: (url: string, line: number) => string | undefined,
+  bundledNameAt?: (url: string, line: number, column: number) => string | undefined): ThreadUse {
+  const named = new Map<number, string>();
+  let root = 0;
+  for (const node of profile.nodes) {
+    named.set(node.id, node.callFrame.functionName);
+    if (node.callFrame.functionName === "(root)") root = node.id;
+  }
+  const samples = profile.samples ?? [];
+  const deltas = profile.timeDeltas ?? [];
+  const collecting: number[] = [];
+  let nativeUs = 0;
+  let last = root;
+  for (let i = 0; i < samples.length; i++) {
+    const name = named.get(samples[i]!);
+    // A sample lasts until the next one, as in foldStallChunk; the last one's rest is under one interval.
+    const us = Math.max(0, deltas[i + 1] ?? 0);
+    if (name === "(program)") nativeUs += us;
+    collecting.push(name === "(garbage collector)" ? last : root);
+    if (name !== "(garbage collector)") last = samples[i]!;
+  }
+  return {
+    ran: fold(use?.ran, profile, forwarding, sourceOf, bundledNameAt),
+    collected: fold(use?.collected, { ...profile, samples: collecting }, forwarding, sourceOf, bundledNameAt),
+    nativeUs: (use?.nativeUs ?? 0) + nativeUs,
+    unreadUs: use?.unreadUs ?? 0,
+  };
 }
 
 /** W1-T9361: what a `daemon.loop_stall_profile` row names from a stall's fold. */
@@ -388,6 +480,34 @@ export function summarizeStallFold(fold: StallFold, n = LOOP_STALL_TOP_FRAMES): 
   };
 }
 
+/** W1-T19097: a loop thread's CPU row. Function and file names and times only. */
+export interface ThreadUseSummary {
+  profiled_ms: number;
+  profiles: number;
+  /** The samples that ran something. A profile without samples adds nothing here, so a stuck sampler never reads as busy. */
+  busy_ms: number;
+  native_ms: number;
+  gc_ms: number;
+  unread_ms: number;
+  top_frames: StallFrame[];
+  top_inclusive: StallInclusiveFrame[];
+  top_callers: StallCaller[];
+  /** The code that ran just before each collection: over many samples, the code that makes the garbage. */
+  gc_callers: StallCaller[];
+}
+
+export function summarizeThreadUse({ ran, collected, nativeUs, unreadUs }: ThreadUse, n = THREAD_USE_FRAMES): ThreadUseSummary {
+  const { profiled_ms, chunks, top_frames, top_inclusive, top_callers } = summarizeStallFold(ran, n);
+  let ranUs = 0;
+  let gcUs = 0;
+  for (const { frame, us } of ran.self.values()) {
+    ranUs += us;
+    if (frame.function === "(garbage collector)") gcUs += us;
+  }
+  return { profiled_ms, profiles: chunks, busy_ms: toMs(ranUs + nativeUs), native_ms: toMs(nativeUs), gc_ms: toMs(gcUs),
+    unread_ms: toMs(unreadUs), top_frames, top_inclusive, top_callers, gc_callers: summarizeStallFold(collected, n).top_callers };
+}
+
 /** The top self-time frames over a stall's profile chunks, each with its caller: {@link foldStallChunk} over every
  *  chunk, read by {@link summarizeStallFold}. */
 export function topSelfFrames(profiles: readonly CpuProfile[], n = LOOP_STALL_TOP_FRAMES): StallFrame[] {
@@ -410,6 +530,7 @@ const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads
 const inspector = process.getBuiltinModule("node:inspector");
 const shared = new Int32Array(workerData.shared);
 const heldMs = workerData.heldMs;
+const cpuMs = workerData.cpuMs;
 let session;
 let timer;
 let attached = false;
@@ -419,20 +540,27 @@ let stall;
 let held = 0;
 let holding = false;
 let heldAt = 0;
+let use;
+let useAt = performance.now();
+let unread;
+let unreadUs = 0;
 let lastBeat = Atomics.load(shared, ${BEAT});
 let lastChangeAt = performance.now();
 const forwarding = [${LOOP_STALL_FORWARDING_FRAMES.join(", ")}];
 ${foldStallChunk}
+${foldThreadUse}
 ${bundleSourceModules}
 ${bundleModuleAt}
+${bundleFunctionNames}
 const bundles = new Map();
 let bundleUnreadable;
-const sourceOf = (url, line) => {
+const bundleOf = (url) => {
   if (!url.startsWith("file:") || !url.includes("/dist/") || !(url.endsWith(".mjs") || url.endsWith(".js"))) return undefined;
   let index = bundles.get(url);
   if (index === undefined) {
     try {
-      index = bundleSourceModules(process.getBuiltinModule("node:fs").readFileSync(new URL(url), "utf8"));
+      const text = process.getBuiltinModule("node:fs").readFileSync(new URL(url), "utf8");
+      index = { modules: bundleSourceModules(text), names: bundleFunctionNames(text) };
     } catch (error) {
       // An unreadable bundle names no modules: its frames keep their bundle url, as before this index, and every
       // profile row says why (bundle_unreadable), so a row without modules is never mistaken for one without markers.
@@ -444,8 +572,13 @@ const sourceOf = (url, line) => {
     bundleUnreadable = index.unreadable;
     return undefined;
   }
-  return bundleModuleAt(index, line);
+  return index;
 };
+const sourceOf = (url, line) => {
+  const index = bundleOf(url);
+  return index && bundleModuleAt(index.modules, line);
+};
+const bundledNameAt = (url, line, column) => bundleOf(url)?.names.get(line + ":" + column);
 const fail = (error) => {
   clearTimeout(timer);
   timer = undefined;
@@ -466,6 +599,17 @@ const hold = async () => {
   await evaluate("console.profile(" + title(held) + ");" + close);
   holding = true;
   heldAt = performance.now();
+};
+// W1-T19097: runs between stalls only, so a stall's own profile never waits behind it.
+const readHeld = () => {
+  const profile = unread;
+  unread = undefined;
+  use = foldThreadUse(use, profile, forwarding, foldStallChunk, sourceOf, bundledNameAt);
+  if (performance.now() - useAt < cpuMs) return;
+  parentPort.postMessage({ kind: "use", use: { ...use, unreadUs } });
+  use = undefined;
+  useAt = performance.now();
+  unreadUs = 0;
 };
 // W1-T17892: called with no stall profile open, so this closes the last one and V8 ends its sampler thread.
 const letGo = async () => {
@@ -489,7 +633,7 @@ const rotate = async () => {
   // waits while the main thread is inside a native call) and leave the whole child wait unprofiled.
   const [{ profile }] = await Promise.all([post("Profiler.stop"), post("Profiler.start")]);
   stall.chunkAt = performance.now();
-  stall.fold = foldStallChunk(stall.fold, profile, forwarding, sourceOf);
+  stall.fold = foldStallChunk(stall.fold, profile, forwarding, sourceOf, bundledNameAt);
 };
 const finish = async (recoveredAt) => {
   const { profile } = await post("Profiler.stop");
@@ -499,7 +643,7 @@ const finish = async (recoveredAt) => {
   const stuck = (profile.samples || []).length === 0 && profile.endTime - profile.startTime >= ${SAMPLING_INTERVAL_US};
   parentPort.postMessage({ kind: "profile", beat: done.beat, recoveredAtMs: Math.round(performance.timeOrigin + recoveredAt),
     silent_ms: Math.round(recoveredAt - done.startedAt),
-    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf),
+    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf, bundledNameAt),
     bundle_unreadable: bundleUnreadable, ...(stuck ? { sampler_reset: true } : {}) });
   if (stuck) await letGo();
 };
@@ -513,6 +657,7 @@ const tick = () => {
     lastChangeAt = now;
     if (stall) run(() => finish(now));
     else if (holding && now - heldAt >= heldMs) run(hold);
+    else if (unread) readHeld();
     return;
   }
   const bound = Atomics.load(shared, ${BOUND});
@@ -525,6 +670,10 @@ tick();
 try {
   session = new inspector.Session();
   session.connectToMainThread();
+  if (cpuMs) session.on("Profiler.consoleProfileFinished", ({ params: { profile } }) => {
+    if (unread) unreadUs += unread.endTime - unread.startTime;
+    unread = profile;
+  });
   attached = true;
   parentPort.postMessage({ kind: "ready" });
 } catch (error) {
@@ -533,16 +682,19 @@ try {
 }
 `;
 
-/** The two rows a profiler writes: the stall's profile, and the failure that disabled it for the boot. */
+/** The rows a profiler writes: the stall's profile, the failure that disabled it for the boot, and the thread's CPU. */
 export interface LoopStallSteps {
   profile: string;
   failed: string;
+  /** W1-T19097: the row that says what the loop's thread spends its CPU on; absent, no such row is written. */
+  cpu?: string;
 }
 
 /** The daemon's rows, the default. */
 export const DAEMON_LOOP_STALL_STEPS: LoopStallSteps = {
   profile: "daemon.loop_stall_profile",
   failed: "daemon.loop_stall_profile_failed",
+  cpu: "daemon.main_thread_cpu",
 };
 
 export interface LoopStallProfilerOptions {
@@ -553,7 +705,7 @@ export interface LoopStallProfilerOptions {
   /** Numeric-only fallback when takeSyncSpawn is absent: one heartbeat's share of W1-T7745's window. */
   takeSyncSpawnMs?: () => number;
   /** Seam: start the watchdog from its source. Defaults to an eval worker that does not hold the process open. */
-  spawn?: (source: string, workerData: { shared: SharedArrayBuffer; heldMs: number }) => Worker;
+  spawn?: (source: string, workerData: { shared: SharedArrayBuffer; heldMs: number; cpuMs?: number }) => Worker;
 }
 
 export interface LoopStallProfiler {
@@ -578,7 +730,7 @@ interface ProfileMessage {
   /** W1-T17892: the sampler returned no sample for a whole chunk, so every profile was closed to end its thread. */
   sampler_reset?: true;
 }
-type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | ProfileMessage;
+type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | { kind: "use"; use: ThreadUse } | ProfileMessage;
 
 export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): LoopStallProfiler {
   const steps = options.steps ?? DAEMON_LOOP_STALL_STEPS;
@@ -657,7 +809,8 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
     lastBeatAtMs = performance.now();
     heartbeat = setTimeout(beat, period());
     heartbeat.unref();
-    const workerData = { shared: shared.buffer as SharedArrayBuffer, heldMs: LOOP_STALL_HELD_PROFILE_MS };
+    const workerData = { shared: shared.buffer as SharedArrayBuffer, heldMs: LOOP_STALL_HELD_PROFILE_MS,
+      ...(steps.cpu === undefined ? {} : { cpuMs: THREAD_USE_ROW_MS }) };
     const held = options.spawn?.(LOOP_STALL_WATCHDOG_SOURCE, workerData)
       ?? new Worker(LOOP_STALL_WATCHDOG_SOURCE,
         { eval: true, name: threadName("loopStallWatchdog"), execArgv: [], workerData, env: SHARE_ENV });
@@ -667,6 +820,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       try {
         if (message.kind === "ready") resolveReady(true);
         else if (message.kind === "failed") disable(message.reason);
+        else if (message.kind === "use") sink?.(steps.cpu!, { ...summarizeThreadUse(message.use) });
         else record(message);
       } catch (error) {
         // Reason: a row that cannot be written ends profiling for the boot; disable() records why.

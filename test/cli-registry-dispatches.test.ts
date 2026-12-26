@@ -170,7 +170,8 @@ test("real HANDLERS preserve the old required-positional fallthrough for arg-gat
   for (const name of requiresArg) {
     const { code, printed } = await captureHandler(name, []);
     assert.equal(code, 2, `${name} with no positional arg must return the usage exit code`);
-    assert.deepEqual(printed, [[REAL_USAGE]], `${name} must print the same top-level usage fallback`);
+    assert.equal(printed.length, 1, name);
+    assert.match(String(printed[0]![0]), new RegExp(`^usage:\\n  rmd ${name} [^\\n]*\\n\\nSee \`rmd ${name} --help\``), `${name} must print its own usage`);
   }
 });
 

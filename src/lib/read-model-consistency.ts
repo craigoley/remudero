@@ -8,7 +8,8 @@
  *   reports agreement.
  * - Drift the projector owns (a missing identity, a missing or corrupted fact) is rechecked, then
  *   healed by rebuilding the window's rows from the ledger, then escalated if it survives the
- *   rebuild or recurs after an earlier one.
+ *   rebuild or recurs after an earlier one. Older rows of a step that has just joined the fact set are
+ *   filled in the same way, but never count as a recurrence.
  * - A row the projector holds but the ledger lost is never "fixed": it is the first evidence of a
  *   real ledger loss (the rotation rename sliver, or a power loss), so it escalates (risk 4).
  */
@@ -20,7 +21,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { LEDGER_ROW_PROJECTIONS, isFactRow, isFactStep, ledgerLineIdentity, type LedgerRowProjection } from "./ledger-projector.js";
+import { LEDGER_ROW_PROJECTIONS, addedFactSteps, isFactRow, isFactStep, ledgerLineIdentity, type LedgerRowProjection } from "./ledger-projector.js";
 import { ledgerRotationEntries, readLedgerUnionRecordsSync, realLedgerFs, rotationStampIso, type LedgerGrepFsDeps } from "./ledger-union.js";
 import { openScratchReadModel, withWriteTransaction, type ReadModelDb, type ReadModelLease } from "./read-model-db.js";
 
@@ -174,6 +175,14 @@ export function recordIngestMark(db: ReadModelDb, lease: ReadModelLease, now: nu
   withWriteTransaction(db, lease, () => db.prepare("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(INGEST_MARKS_KEY, JSON.stringify(kept)));
   return now;
 }
+
+/**
+ * The window's facts, step by step through `fact_step(step, ts_ms)`: no index starts with the time, so a plain range on it
+ * read the whole table for each window. `step` is never null, so every fact of the window is in exactly one step's range.
+ */
+const FACTS_IN_WINDOW = `WITH RECURSIVE steps(step) AS (SELECT min(step) FROM fact
+    UNION ALL SELECT (SELECT min(step) FROM fact WHERE step > steps.step) FROM steps WHERE steps.step IS NOT NULL)
+  SELECT f.seq, f.ts, f.step, f.task_id, f.run_id, f.body FROM steps CROSS JOIN fact f ON f.step = steps.step AND f.ts_ms BETWEEN ? AND ?`;
 
 /**
  * How many leading bytes of a file's (decompressed) text the mark covers. A checkpoint under the
@@ -360,7 +369,7 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
   }
   const matched = new Set<string>();
   const factCorrupt: number[] = [];
-  const facts = db.prepare("SELECT seq, ts, step, task_id, run_id, body FROM fact WHERE ts_ms BETWEEN ? AND ?").iterate(window.t0, window.t1);
+  const facts = db.prepare(FACTS_IN_WINDOW).iterate(window.t0, window.t1);
   for (const row of facts) {
     const body = String(row.body);
     const id = ledgerLineIdentity(body);
@@ -371,6 +380,7 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
     if (exact) matched.add(key);
     else if (!lost.has(key) && !unsettled.has(key)) factCorrupt.push(Number(row.seq));
   }
+  factCorrupt.sort((a, b) => a - b);
   const factMissing = [...wantFacts.keys()].filter((key) => !matched.has(key));
   const settled = [...lines].filter(([key]) => !quarantined.has(key) && !unsettled.has(key));
   const projected = compareProjections(db, window, settled, new Set([...lost, ...unsettled]), opts.projections ?? LEDGER_ROW_PROJECTIONS);
@@ -391,11 +401,16 @@ function canonicalRow(row: Record<string, unknown>): string {
   return JSON.stringify(Object.keys(row).sort().map((k) => [k, typeof row[k] === "bigint" ? String(row[k]) : row[k]]));
 }
 
-function applyProjections(db: ReadModelDb, projections: readonly LedgerRowProjection[], lines: ReadonlyArray<readonly [string, string]>): void {
+function applyProjections(db: ReadModelDb, projections: readonly LedgerRowProjection[], lines: ReadonlyArray<readonly [string, string]>,
+  before: (p: LedgerRowProjection, row: Record<string, unknown> | undefined) => void = () => {}): void {
   for (const [, line] of lines) {
     let parsed: { row?: Record<string, unknown> } | undefined;
     const parse = (): Record<string, unknown> | undefined => (parsed ??= { row: parseLine(line) }).row;
-    for (const p of projections) if (p.markers.some((marker) => line.includes(marker))) p.apply(db, line, ledgerLineIdentity(line), parse);
+    for (const p of projections) {
+      if (!p.markers.some((marker) => line.includes(marker))) continue;
+      before(p, p.rowKeys && parse());
+      p.apply(db, line, ledgerLineIdentity(line), parse);
+    }
   }
   for (const p of projections) p.settle?.(db);
 }
@@ -410,11 +425,15 @@ function parseLine(line: string): Record<string, unknown> | undefined {
   }
 }
 
+/** Every other cell of the row that holds a named table's greatest `seq`; no task or run has this name. */
+const SEQ_STAND_IN = "(the greatest seq)";
+
 /**
  * Recomputes each row projection over the window's lines in a scratch database, with the projector's
  * own `apply`, and compares it with the store. A table keyed on `(ts_ms, h)` is compared row for row
  * inside the window; any other table (an aggregate such as a heartbeat, or one its projection settles) is seeded with the stored rows
- * first, so drift means the window's lines would still move it.
+ * first, so drift means the window's lines would still move it. Of a table in the projection's `rowKeys` only the rows
+ * those lines name are copied, just before the replay reaches them: it can move no other, so no other could differ.
  */
 function compareProjections(
   db: ReadModelDb,
@@ -431,6 +450,7 @@ function compareProjections(
   const scratch = openScratchReadModel();
   try {
     const windowed = new Map<string, boolean>();
+    const namedRows = new Map<LedgerRowProjection, Array<(row: Record<string, unknown>) => void>>();
     for (const p of built) {
       scratch.exec(p.ddl);
       for (const table of p.tables) {
@@ -444,14 +464,35 @@ function compareProjections(
         const values = `VALUES(${columns.map(() => "?").join(", ")})`;
         const insert = scratch.prepare(`INSERT OR REPLACE INTO ${table}(${list}) ${values}`);
         const keep = scratch.prepare(`INSERT INTO ${ORACLE_STORED_PREFIX}${table}(${list}) ${values}`);
-        for (const row of db.prepare(`SELECT ${list} FROM ${table}`, { bigInts: true }).iterate()) {
-          const cells = columns.map((c) => row[c]!);
-          insert.run(...cells);
-          keep.run(...cells);
+        const copier = (where: string): ((...args: Array<string | number>) => void) => {
+          const read = db.prepare(`SELECT ${list} FROM ${table}${where}`, { bigInts: true });
+          return (...args) => {
+            for (const row of read.iterate(...args)) {
+              const cells = columns.map((c) => row[c]!);
+              insert.run(...cells);
+              keep.run(...cells);
+            }
+          };
+        };
+        const keys = p.rowKeys?.[table];
+        if (keys === undefined) {
+          copier("")();
+          continue;
         }
+        // The replay numbers a row that it moves after the greatest `seq`, so both sides get a stand-in that holds that number.
+        const greatest = columns.includes("seq") ? db.prepare(`SELECT max(seq) AS seq FROM ${table}`, { bigInts: true }).get()?.seq : null;
+        if (greatest != null) for (const side of [insert, keep]) side.run(...columns.map((c) => c === "seq" ? greatest : SEQ_STAND_IN));
+        const copy = copier(` WHERE ${keys.map((key) => `${key} = ?`).join(" AND ")}`), copied = new Set<string>();
+        namedRows.set(p, [...(namedRows.get(p) ?? []), (row) => {
+          const key = keys.map((name) => row[name]).filter((value) => typeof value === "string" || typeof value === "number");
+          const id = JSON.stringify(key);
+          if (key.length < keys.length || copied.has(id)) return;
+          copied.add(id);
+          copy(...key);
+        }]);
       }
     }
-    applyProjections(scratch, built, lines);
+    applyProjections(scratch, built, lines, (p, row) => { if (row) for (const copyNamed of namedRows.get(p) ?? []) copyNamed(row); });
     for (const [table, keyed] of windowed) {
       if (!keyed) {
         const list = tableColumns(scratch, table).join(", ");
@@ -784,6 +825,9 @@ function runOnce(opts: ConsistencyCheckOptions): ConsistencyRun {
     outcome = clean(c) ? "transient" : "drift";
   }
   const past = history(opts.db);
+  const added = addedFactSteps(opts.db);
+  /** Facts the store never kept, because their step joined the fact set after their row was read: filled in, not drift. */
+  const filledIn = c.factMissing.filter((key) => c.ids.get(key)!.tsMs < (added.get(factColumns(c.lines.get(key)!, factStep)!.step) ?? 0)).length;
   const lostFp = c.ledgerLost.length > 0 ? lostFingerprint(c.ledgerLost) : null;
   if (outcome === "drift" && lostFp !== null) {
     if (past.some((row) => row.lostFp === lostFp)) outcome = "ledger_lost_known";
@@ -794,7 +838,7 @@ function runOnce(opts: ConsistencyCheckOptions): ConsistencyRun {
     outcome = "healed";
     const after = compare();
     if (projectionDrift(after) > 0) reasons.push(`${projectionDrift(after)} projection mismatch(es) survived a rebuild of the window`);
-    else if (healRecurs(past, window, started)) reasons.push("the projection drifted again within 24 h of an earlier self-heal");
+    else if (projectionDrift(c) > filledIn && healRecurs(past, window, started)) reasons.push("the projection drifted again within 24 h of an earlier self-heal");
   }
   if (reasons.length > 0) outcome = "escalated";
   const sample = [...c.missing, ...c.ledgerLost, ...c.factMissing].slice(0, SAMPLE_LIMIT).map((key) => c.lines.get(key) ?? `seen ${key}`)
@@ -820,7 +864,7 @@ function runOnce(opts: ConsistencyCheckOptions): ConsistencyRun {
       for (const name of spans.keys()) if (!listed.has(name)) drop.run(name);
       opts.db.prepare(`INSERT INTO consistency_run(at_ms, t0, t1, outcome, ledger_rows, missing, ledger_lost, fact_missing, fact_corrupt, healed, lost_fp)
         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(started, window.t0, window.t1, outcome, c.ledgerRows, c.missing.length,
-        c.ledgerLost.length, c.factMissing.length, c.factCorrupt.length, healedRows, escalatedFp);
+        c.ledgerLost.length, c.factMissing.length, c.factCorrupt.length, Math.max(0, healedRows - filledIn), escalatedFp);
     });
   }
   run.elapsedMs = clock.now() - started;

@@ -266,9 +266,31 @@ export interface WasteClassTotals {
   patterns: Partial<Record<WastePattern, WastePatternTotals>>;
 }
 
+/** The transcript byte budget: what one report read against its cap, and what the cap left out. */
+export interface TranscriptBudget {
+  maxBytes: number;
+  /** Transcript bytes of the runs that fit the budget (read, whether or not they carried usage). */
+  bytesRead: number;
+  /** Transcript bytes of the runs left unmeasured for the byte cap. */
+  bytesPastCap: number;
+  runsPastCap: number;
+}
+
 export interface TokenWasteReport {
   classes: WasteClassTotals[];
   runs: RunWaste[];
+  budget: TranscriptBudget;
+  /** Present when the caller supplied the ledger's session ids. `unattributed` counts those whose
+   *  transcript sits in no directory matched to a listed run: spend unknown, never zero. */
+  sessions?: { ledgered: number; unattributed: number };
+}
+
+/** Add the worker sessions a ledger row names. A `FLEET` row's `session_id` is a pause's owner, not a worker. */
+export function noteLedgeredSessions(row: Record<string, unknown>, into: Set<string>): void {
+  if (row.task_id === "FLEET") return;
+  for (const id of [row.session_id, ...(Array.isArray(row.session_ids) ? row.session_ids : [])]) {
+    if (typeof id === "string" && id !== "") into.add(id);
+  }
 }
 
 export interface TokenWasteRun {
@@ -319,13 +341,16 @@ function reviewSnapshotTranscripts(transcriptsDir: string, projects: readonly st
   return paths;
 }
 
-/** Measure `runs` (give them newest first: the byte cap drops the tail) and fold them by class. */
+/** Measure `runs` (give them newest first) and fold them by class. `bytesLeft` falls only for a run that
+ *  fits, so a run past the remaining budget is skipped and a later, smaller run that fits is still measured. */
 export function reportTokenWaste(
   runs: readonly TokenWasteRun[],
-  opts: { transcriptsDir?: string; maxBytes?: number } = {},
+  opts: { transcriptsDir?: string; maxBytes?: number; ledgeredSessionIds?: ReadonlySet<string> } = {},
 ): TokenWasteReport {
   const transcriptsDir = opts.transcriptsDir ?? workerTranscriptsDir();
-  let bytesLeft = opts.maxBytes ?? TOKEN_WASTE_MAX_BYTES;
+  const maxBytes = opts.maxBytes ?? TOKEN_WASTE_MAX_BYTES;
+  let bytesLeft = maxBytes;
+  const budget: TranscriptBudget = { maxBytes, bytesRead: 0, bytesPastCap: 0, runsPastCap: 0 };
   let projects: string[] = [];
   let storeError: string | undefined;
   try {
@@ -334,6 +359,7 @@ export function reportTokenWaste(
     storeError = `transcript store unreadable: ${(error as Error).message}`;
   }
   const classes = new Map<string, WasteClassTotals>();
+  const attributed = new Set<string>(); // transcript file names are session ids
   let snapshots: Map<string, string | null> | undefined;
   // A fix round run inside one of its build run's own directories is already measured by that run.
   const runDirs = new Set(runs.filter((r) => r.worktreeDir === undefined).map((r) => `run-${r.runId}`));
@@ -350,12 +376,18 @@ export function reportTokenWaste(
           if (path) paths.push(path);
         }
       }
+      // Noted before reading: a matched run past the cap or unreadable is unmeasured, not unattributed.
+      for (const path of paths) attributed.add(basename(path, ".jsonl"));
       const bytes = paths.reduce((sum, path) => sum + statSync(path).size, 0);
       if (input.worktreeDir === null) run = { runId, state: "unmeasured", reason: "no recorded worktree directory" };
       else if (storeError) run = { runId, state: "unmeasured", reason: storeError };
-      else if (bytes > bytesLeft) run = { runId, state: "unmeasured", reason: "past the transcript byte cap" };
-      else {
+      else if (bytes > bytesLeft) {
+        budget.bytesPastCap += bytes;
+        budget.runsPastCap++;
+        run = { runId, state: "unmeasured", reason: "past the transcript byte cap" };
+      } else {
         bytesLeft -= bytes;
+        budget.bytesRead += bytes;
         run = measureRunWaste(runId, paths.map((path) => readFileSync(path, "utf8")));
       }
     } catch (error) {
@@ -380,7 +412,13 @@ export function reportTokenWaste(
     }
     return run;
   });
-  return { classes: [...classes.values()].sort((a, b) => a.taskClass.localeCompare(b.taskClass)), runs: measured };
+  const ledgered = opts.ledgeredSessionIds && [...opts.ledgeredSessionIds];
+  return {
+    classes: [...classes.values()].sort((a, b) => a.taskClass.localeCompare(b.taskClass)),
+    runs: measured,
+    budget,
+    ...(ledgered ? { sessions: { ledgered: ledgered.length, unattributed: ledgered.filter((id) => !attributed.has(id)).length } } : {}),
+  };
 }
 
 function renderPattern(name: WastePattern, p: WastePatternTotals | undefined): string {
@@ -390,12 +428,25 @@ function renderPattern(name: WastePattern, p: WastePatternTotals | undefined): s
   return `${name} ${p.tags}x ~${p.tokens} tok ${[priced, unpriced].filter(Boolean).join(" + ")}`;
 }
 
-/** One line per task class. A class with no measured run says `unmeasured`, never a zero. */
+const mib = (bytes: number): string => `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+const capMib = (bytes: number): string => (Number.isInteger(bytes / (1024 * 1024)) ? `${bytes / (1024 * 1024)} MiB` : mib(bytes));
+
+/** One line: the transcript bytes read against the cap, and what lay past it. Separate from the class lines. */
+export function renderTranscriptBudgetLine({ budget }: TokenWasteReport): string {
+  const past = budget.runsPastCap > 0 ? `${budget.runsPastCap} run(s) (${mib(budget.bytesPastCap)}) past it, unmeasured.` : "no run past it.";
+  return `transcript bytes read ${mib(budget.bytesRead)} of the ${capMib(budget.maxBytes)} cap; ${past}`;
+}
+
+/** One line per task class, then the unattributed-session count. A class with no measured run says
+ *  `unmeasured`, never a zero. */
 export function renderTokenWasteReport(report: TokenWasteReport): string[] {
-  return report.classes.map((c) => {
+  const lines = report.classes.map((c) => {
     const unmeasured = c.unmeasuredRuns > 0 ? ` (${c.unmeasuredReasons.join(", ")})` : "";
     if (c.measuredRuns === 0) return `  ${c.taskClass}: unmeasured, ${c.unmeasuredRuns} run(s)${unmeasured}`;
     const patterns = WASTE_PATTERNS.map((name) => renderPattern(name, c.patterns[name])).join("; ");
     return `  ${c.taskClass}: ${c.measuredRuns} run(s) measured, ${c.unmeasuredRuns} unmeasured${unmeasured} — ${patterns}`;
   });
+  const s = report.sessions;
+  if (s) lines.push(`  unattributed: ${s.unattributed} of ${s.ledgered} ledgered session(s) matched no transcript directory (spend unknown, not zero)`);
+  return lines;
 }

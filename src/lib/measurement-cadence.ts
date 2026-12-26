@@ -1,6 +1,7 @@
+import { deathLine, measurementRunHistory, withUnfinishedRun, type MeasurementRunHistory, type UnfinishedRun } from "./measurement-run-health.js";
 import { clusterRefusalReasons, type RefusalClusterPorts, type RefusalClusterResult } from "./refusal-clusters.js";
 import { inboxMechanicalProposalDigest, inboxSemanticDigest, mechanicalAskPurpose, stampMechanicalAsk } from "./inbox-retirement.js";
-import { composeRecordStatuses, reconcilePlanByFile, requeueRevertedShard, type RevertedRequeue } from "./plan-reconcile.js";
+import { PLAN_MOVE_HOLD_RULE, composeRecordStatuses, readPlanMoveActive, reconcilePlanByFile, reconcileRecordStatus, requeueRevertedShard, type PlanMoveHold, type RevertedRequeue } from "./plan-reconcile.js";
 import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./plan-reconcile-batch.js";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { setPriority as osSetPriority } from "node:os";
@@ -1640,23 +1641,35 @@ export interface PlanReconcileCadenceOpts {
   land?: (writes: ReadonlyArray<PlanReconcileWrite>) => void | { held: PlanReconcileHeld[]; landed: number };
   /** W1-T14302: merged-to-queued writes from {@link requeueRevertedShard}. Any one lands below the threshold. */
   requeue?: ReadonlyArray<{ taskId: string; text: string }>;
+  /** W1-T15569: the tasks a plan move carries right now. Their public status flips (and re-queues) are held and named,
+   *  never written, and every other flip goes on as before; a later pass applies a held flip once the move settles. */
+  moving?: PlanMoveHold;
 }
 
 /** Schedule `reconcilePlan` unchanged: report every cycle; land only at or above the threshold. */
 export function planReconcileCadence(opts: PlanReconcileCadenceOpts): PlanReconcileCadenceResult {
-  const { writes } = reconcilePlanByFile(opts.shards, opts.isCreditedMerged);
+  const moving = opts.moving;
+  // W1-T15569: a task whose move is in flight reads as an unanswerable credit, so its record is skipped and no other is.
+  const credit = moving === undefined ? opts.isCreditedMerged : (id: string) => moving.has(id) ? undefined : opts.isCreditedMerged(id);
+  const moveHeld: PlanReconcileHeld[] = moving === undefined ? [] : [
+    ...opts.shards.filter((s) => moving.has(s.taskId) && reconcileRecordStatus(s.text, s.taskId, opts.isCreditedMerged).text !== undefined)
+      .map((s) => ({ taskId: s.taskId, rule: PLAN_MOVE_HOLD_RULE })),
+    ...(opts.requeue ?? []).filter((r) => moving.has(r.taskId)).map((r) => ({ taskId: r.taskId, rule: PLAN_MOVE_HOLD_RULE })),
+  ];
+  const { writes } = reconcilePlanByFile(opts.shards, credit);
   const taskIds = writes.flatMap((w) => w.taskIds);
-  const requeue = (opts.requeue ?? []).filter((r) => !taskIds.includes(r.taskId));
+  const requeue = (opts.requeue ?? []).filter((r) => !taskIds.includes(r.taskId) && !(moving?.has(r.taskId) ?? false));
   const requeued = requeue.length > 0 ? { requeued: requeue.map((r) => r.taskId) } : {};
   if (taskIds.length === 0 && requeue.length === 0) {
+    if (moveHeld.length > 0) return { drift: 0, taskIds, status: "reported", threshold: opts.threshold, held: moveHeld };
     return { drift: 0, taskIds, status: "clear", threshold: opts.threshold };
   }
   // Below threshold or without `land`, report-only by construction. A re-queue is never held for the threshold.
   if ((taskIds.length < opts.threshold && requeue.length === 0) || opts.land === undefined) {
-    return { drift: taskIds.length, taskIds, status: "reported", threshold: opts.threshold, ...requeued };
+    return { drift: taskIds.length, taskIds, status: "reported", threshold: opts.threshold, ...(moveHeld.length > 0 ? { held: moveHeld } : {}), ...requeued };
   }
   const outcome = opts.land([...writes, ...requeue]);
-  const held = outcome?.held ?? [];
+  const held = [...(outcome?.held ?? []), ...moveHeld];
   const status = outcome !== undefined && outcome.landed === 0 ? "reported" : "landed";
   return { drift: taskIds.length, taskIds, status, threshold: opts.threshold, ...(held.length > 0 ? { held } : {}), ...requeued };
 }
@@ -1851,7 +1864,7 @@ export interface VerifyHumanCadenceResult {
    *  releases nor stages an ask for; the machine-filing judge's landing owns the write. Absent reads as none. */
   deferredToRules?: string[];
   /** W1-T4083: the release judge's running audit; absent when the audit did not run. */
-  releaseAudit?: { releases: number; escalations: number; merged: number; failed: number; alerts: string[] };
+  releaseAudit?: { releases: number; escalations: number; merged: number; failed: number; alerts: string[]; unreadArchives: number };
   /** W1-T14641: why this pass judged no ops catalog record although a destination is named; absent when it read one. */
   opsRefusal?: string;
   status: "clear" | "judged" | "refused";
@@ -2038,6 +2051,8 @@ export interface MeasurementCadenceRunResult {
   /** W1-T4243's knowledge measurement, set when `opts.knowledge` is supplied — see
    *  {@link runKnowledgeMeasurement}. Its own row family: `knowledge.measured`. */
   knowledge?: KnowledgeMeasurementResult;
+  /** W1-T19056: the child's largest committed heap (MB) while each step ran, so the step that grows is on the row. */
+  stepHeapPeakMb?: Record<string, number>;
 }
 
 /** The verdict-calibration/autonomy-rate git join's only I/O — same shallow-clone refusal as
@@ -2977,7 +2992,9 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
   // `planReconcileCadence` performs no I/O of its own — its only outward effect is the caller's
   // `land` seam — so this cannot turn a cadence tick into a failure however large the drift is.
   noteMeasurementCadencePhase("plan_reconcile");
-  const planReconcile = opts.planReconcile ? planReconcileCadence(opts.planReconcile) : undefined;
+  // W1-T15569: the tasks the daemon says a plan move carries are read from the state directory it writes them to.
+  const planReconcile = opts.planReconcile
+    ? planReconcileCadence({ ...opts.planReconcile, moving: opts.planReconcile.moving ?? readPlanMoveActive(opts.stateDir) }) : undefined;
 
   // ── W1-T4243: the knowledge rung, opt-in; its product is its own `knowledge.measured` row ─────
   noteMeasurementCadencePhase("knowledge");
@@ -3069,10 +3086,13 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
     ...(digests ? { ...readsThroughDigests(opts, digests.ledgerUnion), stepsSeen: opts.stepsSeen ?? await ledgerStepsSeen(opts.stateDir) } : {}),
     shipDateFor: (c, file, needle) => resolved.get(keyOf(file, needle)) ?? fallback(c, file, needle),
   });
-  if (opts.escalate) result.refusalClusters = await clusterRefusalReasons({
-    cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
-    windowMs: DAY_MS, ports: opts.refusalClusters,
-  });
+  if (opts.escalate) {
+    noteMeasurementCadencePhase("refusal_clusters");
+    result.refusalClusters = await clusterRefusalReasons({
+      cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
+      windowMs: DAY_MS, ports: opts.refusalClusters,
+    });
+  }
   shipDates?.finish();
   noteMeasurementCadencePhase("spend_per_merged");
   await writeSpendPerMergedDays(opts, opts.now ?? systemClock.date());
@@ -4427,7 +4447,13 @@ interface CadenceChildState<Result, Input = undefined> {
   previousMeasurementCompletion?: MeasurementCadenceCompletion;
   /** W1-T14713: the largest committed heap (heapTotal, MB) the child sampled, read into the heap history after the run. */
   peakHeapCommittedMb?: number;
+  /** W1-T19132: when the run recorded its result; what the runs before this one did; how this run's first attempt died. */
+  finishedAt?: string;
+  history?: MeasurementRunHistory;
+  firstDeath?: CadenceChildDeath;
 }
+
+interface CadenceChildDeath { cause: "recycled" | "unexplained"; detail: string }
 
 export type MeasurementCadenceChildState = CadenceChildState<MeasurementCadenceRunResult>;
 
@@ -4436,11 +4462,19 @@ export interface MeasurementCadencePhase {
   heapUsedMb: number;
   heapLimitMb: number;
   at: string;
+  /** W1-T19056: the largest committed heap (MB) while each earlier step ran. */
+  stepPeaksMb?: Record<string, number>;
+  /** W1-T19228: when each step began, this one included. */
+  stepStartedAt?: Record<string, string>;
 }
+
+/** W1-T19228: one row as each step of a measurement run ends. `kind` names the step. */
+export const MEASUREMENT_CADENCE_STEP_ENDED = "measurement_cadence.step_ended";
 
 let cadencePhaseSink: ((verb: string) => void) | undefined;
 
-/** W1-T11178: names the verb the cadence is entering; a child records it, since a heap abort leaves no JS stack. */
+/** W1-T11178: names the step the cadence is entering; a child records it, since a heap abort leaves no JS stack.
+ *  W1-T19056: the steps before and after the report too, not only its verbs. */
 export function noteMeasurementCadencePhase(verb: string): void {
   cadencePhaseSink?.(verb);
 }
@@ -4449,6 +4483,11 @@ function phaseAccount(phase: MeasurementCadencePhase | undefined): string {
   return phase === undefined
     ? "it died before the report's first verb"
     : `last verb ${phase.verb}, heap ${phase.heapUsedMb} of ${phase.heapLimitMb} MB at ${phase.at}`;
+}
+
+/** W1-T19132: a death in one line: the container change, or what stderr names and how far the run got. */
+function accountOf(state: CadenceChildState<unknown, unknown>, cause: CadenceChildDeath["cause"], detail: string): string {
+  return cause === "recycled" ? detail.split(";")[0]! : `${deathLine(detail)}; ${phaseAccount(state.phase)}`;
 }
 
 type CadenceChildSpawn<Input = undefined> = (runId: string, statePath: string, input: Input | undefined, attempt: number) => number;
@@ -4522,10 +4561,10 @@ function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletio
 
 function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
-  if (state.status !== "done" || state.phase?.verb !== "spend_per_merged"
-    || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
-  // The report reaches spend_per_merged after writing its knowledge result.
-  return parseMeasurementCompletion({ ...state, reportedAt: state.phase.at });
+  // The report reaches spend_per_merged after writing its knowledge result; steps follow the report (W1-T19056).
+  const reportedAt = state.phase?.verb === "spend_per_merged" ? state.phase.at : state.phase?.stepStartedAt?.spend_per_merged;
+  if (state.status !== "done" || reportedAt === undefined || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
+  return parseMeasurementCompletion({ ...state, reportedAt });
 }
 
 function previousMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
@@ -4547,11 +4586,17 @@ export async function readMeasurementCadenceCompletions(stateDir: string): Promi
   return [];
 }
 
+/** W1-T19132: a run whose attempts all died. It crashed if any attempt did, and that attempt names the death. */
+function deadRun(state: CadenceChildState<unknown, unknown>, death: CadenceChildDeath): UnfinishedRun {
+  const named = [death, state.firstDeath].find((d) => d?.cause === "unexplained") ?? death;
+  return { runId: state.runId, startedAt: state.startedAt, cause: named.cause === "recycled" ? "container_change" : "crash", detail: named.detail };
+}
+
 function writeChildState<Result, Input>(path: string, state: CadenceChildState<Result, Input>): void {
   writeAtomic(path, `${JSON.stringify(state)}\n`);
 }
 
-function childDeathCause(statePath: string, state: Pick<MeasurementCadenceChildState, "runId" | "pid">): { cause: "recycled" | "unexplained"; detail: string } {
+function childDeathCause(statePath: string, state: Pick<MeasurementCadenceChildState, "runId" | "pid">): CadenceChildDeath {
   const path = `${statePath.replace(/\.json$/, "")}.recycled.json`;
   let marker: { runId?: unknown; pid?: unknown; container?: unknown; at?: unknown } | undefined;
   try {
@@ -4620,17 +4665,17 @@ function cadenceChildRunner<Result, Input = undefined>(
       look();
     });
 
-  const launch = (runId: string, attempt: number, input: Input | undefined, previousCompletion?: MeasurementCadenceCompletion): { pid: number; settled: Promise<Result> } => {
+  type Carried = Pick<CadenceChildState<Result, Input>, "previousMeasurementCompletion" | "history" | "firstDeath">;
+  const launch = (runId: string, attempt: number, input: Input | undefined, carried: Carried): { pid: number; settled: Promise<Result> } => {
     const pid = opts.spawn(runId, opts.statePath, input, attempt);
-    writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running", input,
-      previousMeasurementCompletion: previousCompletion });
+    writeChildState(opts.statePath, { runId, pid, attempt, startedAt: clock.iso(), status: "running", input, ...carried });
     return { pid, settled: settle(runId, pid) };
   };
 
   const startFresh = (input: Input | undefined, previous?: NonNullable<Extract<CadenceChildOutcome<Result>, { runId: string }>["previous"]>,
-    previousCompletion?: MeasurementCadenceCompletion): CadenceChildOutcome<Result> => {
+    carried: Carried = {}): CadenceChildOutcome<Result> => {
     const runId = newRunId();
-    const { pid, settled } = launch(runId, 1, input, previousCompletion);
+    const { pid, settled } = launch(runId, 1, input, carried);
     return { kind: "started", runId, pid, attempt: 1, previous, settled };
   };
 
@@ -4648,7 +4693,8 @@ function cadenceChildRunner<Result, Input = undefined>(
       const state = read.kind === "ok" && read.state.status === "running" ? read.state : undefined;
       if (!state) {
         const completed = label === "measurement cadence" && read.kind === "ok" ? doneMeasurementCompletion(read.state) : undefined;
-        return fire ? startFresh(input, undefined, completed) : { kind: "none" };
+        const history = read.kind === "ok" ? measurementRunHistory(read.state) : undefined;
+        return fire ? startFresh(input, undefined, { previousMeasurementCompletion: completed, history }) : { kind: "none" };
       }
       if (isAlive(state.pid)) {
         return { kind: "adopted", runId: state.runId, pid: state.pid, attempt: state.attempt, settled: settle(state.runId, state.pid) };
@@ -4656,12 +4702,16 @@ function cadenceChildRunner<Result, Input = undefined>(
       const { cause, detail } = childDeathCause(opts.statePath, state);
       if (state.attempt < MEASUREMENT_CADENCE_CHILD_MAX_ATTEMPTS) {
         const attempt = state.attempt + 1;
-        const { pid, settled } = launch(state.runId, attempt, state.input, previousMeasurementCompletion(state));
+        const { pid, settled } = launch(state.runId, attempt, state.input, {
+          previousMeasurementCompletion: previousMeasurementCompletion(state), history: state.history,
+          firstDeath: { cause, detail: accountOf(state, cause, detail) },
+        });
         return { kind: "restarted", runId: state.runId, pid, attempt, settled, previous: { runId: state.runId, pid: state.pid, rule: "restart_once", cause, detail } };
       }
-      writeChildState(opts.statePath, { ...state, status: "discarded", error: `child ${state.pid} died on attempt ${state.attempt}: ${detail}` });
+      const history = withUnfinishedRun(state.history ?? {}, deadRun(state, { cause, detail: accountOf(state, cause, detail) }));
+      writeChildState(opts.statePath, { ...state, status: "discarded", history, error: `child ${state.pid} died on attempt ${state.attempt}: ${detail}` });
       const previous = { runId: state.runId, pid: state.pid, rule: "discard" as const, cause, detail };
-      return fire ? startFresh(input, previous) : { kind: "discarded", runId: state.runId, pid: state.pid, attempt: state.attempt, previous };
+      return fire ? startFresh(input, previous, { history }) : { kind: "discarded", runId: state.runId, pid: state.pid, attempt: state.attempt, previous };
     },
   };
 }
@@ -4681,18 +4731,52 @@ export async function measurementCadenceChildMain(
   // less, so the derived limit descends run by run instead of aborting.
   const committedBytes = heap.committedBytes ?? (() => process.memoryUsage().heapTotal);
   let peakHeapCommittedMb = 0;
+  let step: string | undefined;
+  const stepPeaksMb: Record<string, number> = {};
+  const stepStartedAt: Record<string, string> = {};
+  // W1-T19228: written as the step ends, so a run that dies later still says how long each step before it took.
+  const recordStepEnd = (outcome: "ended" | "failed") => {
+    if (step === undefined) return;
+    try {
+      appendLedger(join(dirname(statePath), LEDGER_FILENAME), {
+        run_id: runId, task_id: "measurement-cadence", lane: "measurement-cadence", step: MEASUREMENT_CADENCE_STEP_ENDED,
+        kind: step, outcome, attempt: recordedChildState(statePath, runId).attempt,
+        duration_ms: systemClock.now() - Date.parse(stepStartedAt[step]!), heap_peak_mb: stepPeaksMb[step],
+      });
+    } catch (e) {
+      process.stderr.write(`measurement cadence step row not written: ${String(e)}\n`); // costs the row, never the run
+    }
+    step = undefined;
+  };
   const sampleCommitted = () => {
-    peakHeapCommittedMb = Math.max(peakHeapCommittedMb, mb(committedBytes()));
+    const committedMb = mb(committedBytes());
+    peakHeapCommittedMb = Math.max(peakHeapCommittedMb, committedMb);
+    if (step !== undefined) stepPeaksMb[step] = Math.max(stepPeaksMb[step] ?? 0, committedMb);
   };
   const sampler = setInterval(sampleCommitted, heap.everyMs ?? MEASUREMENT_CADENCE_CHILD_POLL_MS);
   sampler.unref?.();
   cadencePhaseSink = (verb) => {
-    sampleCommitted();
+    sampleCommitted(); // the end of the step before this one, whose synchronous work no timer could sample
+    recordStepEnd("ended");
+    step = verb;
+    stepStartedAt[verb] = systemClock.iso();
     const stats = getHeapStatistics();
-    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: systemClock.iso() } });
+    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: stepStartedAt[verb]!, stepPeaksMb, stepStartedAt } });
+  };
+  const measured = async (): Promise<MeasurementCadenceRunResult> => {
+    try {
+      const result = await run();
+      sampleCommitted();
+      recordStepEnd("ended");
+      return { ...result, stepHeapPeakMb: stepPeaksMb };
+    } catch (e) {
+      sampleCommitted();
+      recordStepEnd("failed");
+      throw e;
+    }
   };
   try {
-    return await cadenceChildMain(statePath, runId, run, () => {
+    return await cadenceChildMain(statePath, runId, measured, () => {
       sampleCommitted();
       return { peakHeapCommittedMb };
     });
@@ -4719,7 +4803,7 @@ export async function cadenceChildMain<Result>(
 ): Promise<number> {
   try {
     const result = await run();
-    writeChildState(statePath, { ...recordedChildState<Result>(statePath, runId), status: "done", result, ...settledFields?.() });
+    writeChildState(statePath, { ...recordedChildState<Result>(statePath, runId), status: "done", result, finishedAt: systemClock.iso(), ...settledFields?.() });
     return 0;
   } catch (e) {
     writeChildState(statePath, { ...recordedChildState<Result>(statePath, runId), status: "failed", error: String((e as Error)?.message ?? e) });

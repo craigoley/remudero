@@ -5,7 +5,7 @@ import {
   readdirSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { lstat, mkdir, open, rename, rm } from "node:fs/promises";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
@@ -92,6 +92,7 @@ export const productCasePlanText = (brief: ProductBrief) => `Approved product br
 const layout = resolveRepoLayout(sep, () => undefined);
 const shardDirectory = relative(layout.root, join(layout.planDir, "tasks.d")).split(sep).join("/");
 const masterPlanFile = relative(layout.root, layout.masterPlan).split(sep).join("/");
+const planMonolithFile = relative(layout.root, layout.planMonolith).split(sep).join("/");
 const digest = (value: unknown) => createHash("sha256").update(typeof value === "string" ? value : JSON.stringify(value)).digest("hex");
 const sha = /^[a-f0-9]{40}$/;
 const revision = z.number().int().min(1).max(Number.MAX_SAFE_INTEGER);
@@ -105,8 +106,8 @@ export interface ProductPlanAssociation { taskId: string; origin: string; pullRe
 export interface ProductPlanReceipt { head: string; reviewedHead: string; merge: string; url: string; review: "native-status" | "github-approval" }
 export type ProductPlanRefusal = "plan_not_approved" | "task_stale" | "budget_exceeded" | "provider_unreadable";
 export type ProductPlanVerdict =
-  | { ok: true; value: { receipt?: ProductPlanReceipt; association?: ProductPlanAssociation }; code?: never }
-  | { ok: false; code: ProductPlanRefusal; value?: never };
+  | { ok: true; value: { receipt?: ProductPlanReceipt; association?: ProductPlanAssociation }; code?: never; reason?: never }
+  | { ok: false; code: ProductPlanRefusal; value?: never; reason?: string };
 
 export interface ProductPlanVerification {
   product: Pick<StoredProduct, "id" | "brief" | "repository" | "stageEvidence">;
@@ -149,11 +150,31 @@ const associationRecorded = (product: ProductPlanVerification["product"], planEv
     (want.merge === undefined || has(`Association merge ${want.merge}`, `${base}/commit/${want.merge}`));
 };
 
+const planFilesSchema = z.array(z.object({ filename: z.string(), status: z.string().optional() }));
+const sliceTasksSchema = z.array(z.object({ id: z.string(), depends_on: z.array(z.string()).optional(), design: z.string().optional() }));
+const CORE_SLICE_LINE = /^[ \t]*Core slice:[ \t]*\S/m;
+
+/**
+ * W1-T14599: why the tasks a plan pull request adds are refused, or `undefined`. Its first free task (the lowest id that
+ * waits on no other added task) must name a core slice. A plan that only rewrites tasks adds none and is not judged.
+ */
+async function coreSliceRefusal(files: z.infer<typeof planFilesSchema>, read: (path: string) => Promise<string>): Promise<string | undefined> {
+  const added: z.infer<typeof sliceTasksSchema> = [];
+  for (const file of files) {
+    if (file.status === "added" && isPlanTaskFile(file.filename)) added.push(...sliceTasksSchema.parse(parseYaml(await read(file.filename))));
+  }
+  const ids = new Set(added.map((task) => task.id));
+  const [first] = added.filter((task) => (task.depends_on ?? []).every((id) => !ids.has(id))).sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+  return first === undefined || CORE_SLICE_LINE.test(first.design ?? "") ? undefined
+    : `first free task ${first.id} names no core slice; add a "Core slice:" line to its design`;
+}
+
 /**
  * The ONE plan rule both {@link ProductCaseService} and `ProductBuildService.start` apply. With a pull request it reads
  * GitHub through the bounded default transport and requires: the PR merged into the verified repository's default branch;
  * the native contract (a trusted `remudero-review` success at the exact head, resolved through its poster, on a plan-only PR); no standing CHANGES_REQUESTED review or human hold; one task content at the reviewed
- * head, the merge and the current target head; the complete approved brief in its design. Always: the task's origin is this
+ * head, the merge and the current target head; the complete approved brief in its design; when first recorded, a core slice
+ * in the first free task the pull request adds ({@link coreSliceRefusal}). Always: the task's origin is this
  * plan's, or an explicit recorded association; its budget fits the product's resource envelope. Nothing is waived: foreign,
  * stale, missing or ambiguous receipts refuse, and an unreadable source is never read as "approved".
  */
@@ -180,7 +201,7 @@ export async function verifyProductPlanEvidence(input: ProductPlanVerification):
       for (const review of reviews) if (review.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state)) latest.set(review.user.login, review);
       if (reviews.length >= 100 || pull.number !== input.pullRequest || !pull.merged_at || !pull.merge_commit_sha || pull.base.repo.id !== repo.id ||
         pull.base.ref !== repo.defaultBranch || [...latest.values()].some((review) => review.state === "CHANGES_REQUESTED")) return refuse("plan_not_approved");
-      const files = z.array(z.object({ filename: z.string() })).parse(JSON.parse(await api(`${slug}/pulls/${input.pullRequest}/files?per_page=100`)));
+      const files = planFilesSchema.parse(JSON.parse(await api(`${slug}/pulls/${input.pullRequest}/files?per_page=100`)));
       // Manual approval can withdraw a human hold; it never substitutes for the filed native plan protocol.
       const { readReviewStatusEntry, resolveReviewProvenance, REVIEWER_IDENTITY_ENV } = await import("./review.js");
       const trusted = productPlanTrustedReviewer(input.trustedReviewer, process.env[REVIEWER_IDENTITY_ENV]);
@@ -201,6 +222,10 @@ export async function verifyProductPlanEvidence(input: ProductPlanVerification):
       const [now, reviewed, merged] = [await read(input.targetHead), await read(pull.head.sha), await read(pull.merge_commit_sha)];
       if (!now || !reviewed || !merged || digest(now) !== digest(reviewed) || digest(now) !== digest(merged) ||
         !now.design.includes(productCasePlanText(input.product.brief))) return refuse("plan_not_approved");
+      // Judged once, at the first record: an admission never re-judges a plan that is already recorded.
+      const reason = input.purpose === "record"
+        ? await coreSliceRefusal(files, (path) => api(`${slug}/contents/${path}?ref=${pull.head.sha}`, true)) : undefined;
+      if (reason !== undefined) return { ok: false, code: "plan_not_approved", reason };
       current = now;
       receipt = { head: input.targetHead, reviewedHead: pull.head.sha, merge: pull.merge_commit_sha, url: `https://github.com/${repo.owner}/${repo.name}/pull/${input.pullRequest}`, review };
     }
@@ -754,8 +779,11 @@ export class ProductPlanOperationService {
     const seen = selectedEvidence ?? await this.readEvidence(paths, record);
     // The evidence read yields (up to its bound): an objective edit may commit meanwhile, so settle against the revision read AFTER it.
     product = this.readProduct(actor, input.productId);
+    const sliceNote = await this.proposalSliceNote(product, this.observeWith(record, product, head, seen));
+    // That review yields too, so the product is read again before it is settled.
+    product = this.readProduct(actor, input.productId);
     const observation = this.observeWith(record, product, head, seen);
-    product = this.settle(actor, product, observation);
+    product = this.settle(actor, product, observation, sliceNote);
     // Observation only: whatever the report does, the operation, its state and its journal are already decided above.
     return { observation: { ...observation, requirementCoverage: await this.coverage(record, product, observation) }, replayed };
   }
@@ -857,6 +885,28 @@ export class ProductPlanOperationService {
     return { mapping: { state: "available", head, snapshotDigest: digest([...proofs.entries()]), reportDigest: digest(body) }, entries };
   }
 
+  /**
+   * W1-T14599: the same core-slice review, read once when the open proposal is first settled, so its reason is on the
+   * product while the plan can still be redrafted. An unreadable proposal says so; the record step asks again.
+   */
+  private async proposalSliceNote(product: StoredProduct, observation: ProductPlanObservation): Promise<string | undefined> {
+    const number = /\/pull\/(\d+)$/.exec(observation.proposal ?? "")?.[1];
+    const settled = `pplan-op:${observation.operationId.slice(0, 32)}:proposed`;
+    if (observation.state !== "proposed" || number === undefined || product.stageEvidence.some((item) => item.id === settled)) return undefined;
+    const text = this.options.text ?? ghTextAsync;
+    const slug = `repos/${observation.repository.owner}/${observation.repository.name}`;
+    const api = (path: string, raw = false) => text(["api", path, ...(raw ? ["-H", "Accept: application/vnd.github.raw+json"] : [])], { maxBuffer: 1024 * 1024, timeout: 20_000 });
+    try {
+      const pull = z.object({ head: z.object({ sha: z.string().regex(sha) }) }).parse(JSON.parse(await api(`${slug}/pulls/${number}`)));
+      const files = planFilesSchema.parse(JSON.parse(await api(`${slug}/pulls/${number}/files?per_page=100`)));
+      const reason = await coreSliceRefusal(files, (path) => api(`${slug}/contents/${path}?ref=${pull.head.sha}`, true));
+      return reason === undefined ? undefined : `Plan refused: ${reason}`;
+    } catch (error) {
+      // Not "the plan passed": the product says the review did not run.
+      void error; return "Core slice not checked: the plan proposal was unreadable";
+    }
+  }
+
   private bind(paths: Paths, journal: Journal, requestKey: string, entry: { operationId: string; payloadDigest: string }): Journal {
     const next = { ...journal, requests: { ...journal.requests, [requestKey]: entry } };
     this.commit(paths, next);
@@ -874,6 +924,10 @@ export class ProductPlanOperationService {
       "rewrite existing tasks it changes, and name in your PROPOSED summary any task it makes obsolete (never delete one):",
       ...steer.map((note) => listItem(`${note.value} (${note.at})`))].join("\n");
     const parts = [direction, productCasePlanText(product.brief), constraints ? `Constraints:\n${constraints}` : "",
+      "Core experience first: make the first dependency-free task a playable vertical slice of the approved brief's core " +
+      "experience (for a game: one match that can be won or lost), and give it the lowest task id. In every task's design, " +
+      "write one line that starts `Core slice:` and states which part of that experience the task adds. A plan whose first " +
+      "dependency-free new task has no such line is refused.",
       `Resource envelope: budgetUsd=${envelope.budgetUsd} maxConcurrentBuilds=${envelope.maxConcurrentBuilds} existingSetupOnly=${envelope.existingSetupOnly}`,
       `Task origin: ${productPlanOrigin(product.id, planEvidenceId)}`, `Operation: ${operationId}`].filter(Boolean);
     const items = productPlanCoverageInventory(product.brief);
@@ -1121,22 +1175,23 @@ export class ProductPlanOperationService {
   }
 
   /** Terminal fates become the product's own supported stage evidence, once each. */
-  private settle(actor: string, product: StoredProduct, observation: ProductPlanObservation): StoredProduct {
+  private settle(actor: string, product: StoredProduct, observation: ProductPlanObservation, note?: string): StoredProduct {
     if (product.objectiveRevision !== observation.objectiveRevision || digest(productCasePlanText(product.brief)) !== observation.briefDigest) return product;
     const base = `pplan-op:${observation.operationId.slice(0, 32)}`;
     const terminal = observation.state === "proposed" ? { id: `${base}:proposed`, outcome: "proposed" as const, url: observation.proposal! }
       : observation.state === "refused" ? { id: `${base}:refused`, outcome: "failed" as const, url: undefined } : undefined;
     if (!terminal || product.stageEvidence.some((item) => item.id === terminal.id)) return product;
-    return this.append(actor, product, { id: terminal.id, outcome: terminal.outcome, repository: observation.repository, url: terminal.url });
+    return this.append(actor, product, { id: terminal.id, outcome: terminal.outcome, repository: observation.repository, url: terminal.url, note });
   }
 
-  private append(actor: string, product: StoredProduct, item: { id: string; outcome: "queued" | "proposed" | "failed"; repository: { owner: string; name: string }; url?: string }): StoredProduct {
+  private append(actor: string, product: StoredProduct, item: { id: string; outcome: "queued" | "proposed" | "failed"; repository: { owner: string; name: string }; url?: string; note?: string }): StoredProduct {
     if (product.stageEvidence.some((known) => known.id === item.id)) return product;
     const saved = this.store.transition(actor, {
       version: "product-intent-v1", requestId: `pplan_${digest(`${product.id}:${item.id}`).slice(0, 48)}`, id: product.id,
       expectedRevision: product.revision, expectedObjectiveRevision: product.objectiveRevision,
       stageEvidence: [{ id: item.id, stage: "plan", outcome: item.outcome, objectiveRevision: product.objectiveRevision, observedAt: this.clock.iso(),
-        references: [{ label: item.url === undefined ? "Target repository" : "Plan proposal", url: item.url ?? `https://github.com/${item.repository.owner}/${item.repository.name}` }] }],
+        references: [{ label: item.url === undefined ? "Target repository" : "Plan proposal", url: item.url ?? `https://github.com/${item.repository.owner}/${item.repository.name}` },
+          ...(item.note === undefined || item.url === undefined ? [] : [{ label: item.note.slice(0, 120), url: item.url }])] }],
     });
     if (!saved.ok) throw new Fault(saved.code);
     return this.readProduct(actor, product.id);
@@ -1230,8 +1285,8 @@ export const DRAINED_QUEUE_BRIEF_LIMITS = { mergedTitles: 20, excerptBytes: 16 *
 
 export interface DrainedQueue {
   merged: ReadonlyArray<{ id: string; title: string }>;
-  /** Work already in progress: `#<number> <title>` of each open pull request. */
-  openPrTitles?: readonly string[];
+  /** Work already in progress. A function is called only when a plan is about to start. */
+  openPrTitles?: OpenPullRequests;
   /** Asked only right before a start: why no worker may start now, or `undefined`. */
   admissionHold: () => string | undefined;
 }
@@ -1272,6 +1327,116 @@ export async function readPlanDirection(checkout: string): Promise<PlanDirection
   return { path, id, excerpt: text.subarray(0, DRAINED_QUEUE_BRIEF_LIMITS.excerptBytes).toString("utf8").replaceAll("\0", "") };
 }
 
+// ── the tasks that open pull requests add to the plan (W1-T18974) ───────────────────────────────────────────
+
+/** PRIMARY CONTROL: how many new heads one plan reads, how many at once, and how much of a brief their tasks may fill. */
+export const OPEN_PLAN_TASK_LIMITS = { reads: 20, parallel: 5, listBytes: 8 * 1024, titleChars: 256 } as const;
+/** GitHub lists at most this many files of one pull request, and does not say when it left some out. */
+const PULL_FILES_LISTED = 3000;
+
+export interface OpenPlanTask { id: string; title: string }
+/** What a pull request adds to the plan. `unread` means that this is not known in full, which is not the same as nothing. */
+export type OpenPlanTasks = readonly OpenPlanTask[] | "unread";
+/** `title` reads `#<number> <title>`. A plain string is such a title alone. */
+export type OpenPullRequest = string | { title: string; tasks: OpenPlanTasks };
+export type OpenPullRequests = readonly OpenPullRequest[] | (() => readonly OpenPullRequest[] | Promise<readonly OpenPullRequest[]>);
+export interface OpenPullRequestRow { number: number; title?: string; headRefOid?: string }
+
+export const readOpenPullRequests = async (source: OpenPullRequests = []): Promise<readonly OpenPullRequest[]> => typeof source === "function" ? source() : source;
+
+const pullFilesSchema = z.array(z.object({ filename: z.string(), status: z.string(), additions: z.number(), previous_filename: z.string().optional() }));
+const addedRecordsSchema = z.array(z.object({ id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/), title: z.string() })).nullable();
+const isPlanTaskFile = (path: string) => path === planMonolithFile || (posix.dirname(path) === shardDirectory && /\.ya?ml$/.test(path));
+/** A pull request's text is untrusted: on one line and cut to length, it cannot pass for a heading or another item. */
+const oneLine = (text: string) => {
+  const chars = [...text.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim()];
+  return chars.length > OPEN_PLAN_TASK_LIMITS.titleChars ? `${chars.slice(0, OPEN_PLAN_TASK_LIMITS.titleChars - 1).join("")}…` : chars.join("");
+};
+
+/**
+ * The tasks a pull request adds, from the pages of `pulls/{n}/files` and the lines each file adds. A new file holds whole
+ * records. In a changed file the patch shows only parts of them, so an `id:` line it adds makes the answer `unread`.
+ */
+export function openPlanTasks(pages: unknown, added: Readonly<Record<string, readonly string[]>>): OpenPlanTasks {
+  const files = pullFilesSchema.parse((pages as unknown[]).flat());
+  if (files.length >= PULL_FILES_LISTED) return "unread";
+  const tasks: OpenPlanTask[] = [];
+  for (const file of files) {
+    if (file.status === "removed" || !isPlanTaskFile(file.filename)) continue;
+    const lines = added[file.filename] ?? [];
+    // GitHub sends no patch for a large file.
+    if (lines.length !== file.additions) return "unread";
+    if (file.status !== "added") {
+      const movedIn = file.previous_filename !== undefined && !isPlanTaskFile(file.previous_filename);
+      if (movedIn || lines.some((line) => /^[\s-]*(\{(.*[\s,])?)?["']?id["']?\s*:/.test(line))) return "unread";
+      continue;
+    }
+    let records: ReturnType<typeof addedRecordsSchema.safeParse>;
+    try { records = addedRecordsSchema.safeParse(parseYaml(lines.join("\n"), { logLevel: "error" })); }
+    catch (error) { void error; return "unread"; /* text that is no YAML may still hold a task */ }
+    if (!records.success) return "unread";
+    tasks.push(...(records.data ?? []).map(({ id, title }) => ({ id, title: oneLine(title) })));
+  }
+  return tasks;
+}
+
+/**
+ * Lists the open pull requests with the tasks each adds. An open row does not say which files its pull request changes, so
+ * each one is read, once for each head. A failed read is not kept: the next plan tries it again.
+ */
+export function openPullRequestReader(options: {
+  repository: { owner: string; name: string };
+  rows: () => readonly OpenPullRequestRow[] | undefined;
+  addedLines: (pages: unknown) => Record<string, string[]>;
+  text?: (args: string[], opts: { maxBuffer: number; timeout: number }) => Promise<string>;
+}): () => Promise<Array<{ title: string; tasks: OpenPlanTasks }>> {
+  const { owner, name } = options.repository;
+  const text = options.text ?? ghTextAsync;
+  const kept = new Map<number, { head: string; tasks: Promise<OpenPlanTasks> }>();
+  const read = async (number: number): Promise<OpenPlanTasks> => {
+    const pages: unknown = JSON.parse(await text(["api", "--paginate", "--slurp", `repos/${owner}/${name}/pulls/${number}/files?per_page=100`],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 20_000 }));
+    return openPlanTasks(pages, options.addedLines(pages));
+  };
+  return async () => {
+    const rows = options.rows() ?? [];
+    for (const number of kept.keys()) if (!rows.some((row) => row.number === number)) kept.delete(number);
+    let reads = 0;
+    const tasksOf = ({ number, headRefOid: head }: OpenPullRequestRow): Promise<OpenPlanTasks> | "unread" => {
+      const held = kept.get(number);
+      if (held !== undefined && held.head === head) return held.tasks;
+      if (head === undefined || reads >= OPEN_PLAN_TASK_LIMITS.reads) return "unread";
+      reads++;
+      const tasks: Promise<OpenPlanTasks> = read(number).catch((error: unknown) => {
+        void error;
+        if (kept.get(number)?.tasks === tasks) kept.delete(number);
+        return "unread"; // The brief says so, and the planner opens the pull request itself.
+      });
+      kept.set(number, { head, tasks });
+      return tasks;
+    };
+    const answers = new Map<number, OpenPlanTasks>();
+    const queue = [...rows];
+    await Promise.all(Array.from({ length: OPEN_PLAN_TASK_LIMITS.parallel }, async () => {
+      for (let row = queue.shift(); row !== undefined; row = queue.shift()) answers.set(row.number, await tasksOf(row));
+    }));
+    return rows.map(({ number, title }) => ({ title: `#${number} ${title ?? "(title unread)"}`, tasks: answers.get(number)! }));
+  };
+}
+
+/** One line for each open pull request and, below it, one for each task it adds. Tasks past the byte limit read as unread. */
+export function openPullRequestList(open: readonly OpenPullRequest[]): string {
+  let room: number = OPEN_PLAN_TASK_LIMITS.listBytes;
+  return open.flatMap((pull) => {
+    const { title, tasks } = typeof pull === "string" ? { title: pull, tasks: [] } : pull;
+    const lines = tasks === "unread" ? [] : tasks.map((task) => `  - adds ${task.id}: ${task.title}`);
+    const bytes = Buffer.byteLength(lines.join("\n"));
+    const shown = tasks !== "unread" && bytes <= room;
+    if (shown) room -= bytes;
+    return [`- ${title.replaceAll("\n", " ")}`, ...(shown ? lines : ["  - The tasks it adds are unread: open this pull request before you plan."])];
+  }).join("\n");
+}
+
 /** W1-T17980: led by a README, a third of the site and console builds of 2026-12-15..22 changed only docs or removed code. */
 const WHAT_TO_PLAN = [
   "How to choose the tasks:",
@@ -1286,7 +1451,7 @@ const WHAT_TO_PLAN = [
 
 /** The brief both routes share. The target's text is indented, so none of it reads as a harness heading. */
 export function drainedQueueBrief(repository: { owner: string; name: string }, direction: PlanDirection | undefined, merged: DrainedQueue["merged"],
-  openPrTitles: readonly string[] = []): string {
+  openPrs: readonly OpenPullRequest[] = []): string {
   const base = `https://github.com/${repository.owner}/${repository.name}`;
   const { path, excerpt = "" } = direction ?? {};
   const titles = merged.slice(-DRAINED_QUEUE_BRIEF_LIMITS.mergedTitles).map((task) => `- ${task.id}: ${task.title.replaceAll("\n", " ")}`);
@@ -1296,8 +1461,8 @@ export function drainedQueueBrief(repository: { owner: string; name: string }, d
     WHAT_TO_PLAN,
     `Research source, to cite in every new task: ${path === undefined ? base : `${base}/blob/HEAD/${path}`}`,
     `Last merged tasks:\n${titles.join("\n") || "- none yet"}`,
-    ...(openPrTitles.length > 0 ? ["Open pull requests, already in progress. Do not repeat this work, and do not depend on it being merged:\n" +
-      openPrTitles.map((title) => `- ${title.replaceAll("\n", " ")}`).join("\n")] : []),
+    ...(openPrs.length > 0 ? ["Open pull requests, already in progress. Do not repeat this work, and do not depend on it being merged:\n" +
+      openPullRequestList(openPrs)] : []),
     path === undefined ? "The repository has no roadmap or README." : `${path}:\n  ${excerpt.replaceAll("\n", "\n  ")}`,
   ].join("\n\n");
 }
@@ -1472,12 +1637,17 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     if (!fresh && failures > 1 && clock.now() - lastPlanAt < DRAINED_QUEUE_FAILED_RETRY_MS) return report("refused", "plan_run_failed_again");
     const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : []), ...(roadmap !== undefined ? [roadmap] : [])]);
     if (refused?.key === key && clock.now() - refused.at < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", refused.reason);
-    const held = options.notesRunRecorded?.() ? "notes_plan_run_live" : queue.admissionHold();
+    const holdNow = () => options.notesRunRecorded?.() ? "notes_plan_run_live" : queue.admissionHold();
+    let held = holdNow();
+    if (held !== undefined) return report("refused", held, true);
+    // Read once nothing else stops the plan. The read takes time, so the holds are asked again.
+    const openPrs = await readOpenPullRequests(queue.openPrTitles);
+    held = holdNow();
     if (held !== undefined) return report("refused", held, true);
     const refuse = (reason: string) => { refused = { key, reason, at: clock.now() }; return report("refused", reason); };
 
     const startedAt = clock.iso();
-    const brief = drainedQueueBrief(options.repository, direction, queue.merged, queue.openPrTitles);
+    const brief = drainedQueueBrief(options.repository, direction, queue.merged, openPrs);
     const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}), ...(failures > 0 ? { failures } : {}),
       ...(roadmap !== undefined ? { roadmap } : {}) };
     if (found.state === "registered") {

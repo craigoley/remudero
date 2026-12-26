@@ -83,7 +83,7 @@ function planRepo(tasks: ShardSpec[], opts: { git?: boolean } = {}): string {
   repo?.git("add", "-A");
   repo?.git("commit", "-q", "-m", "file the tasks");
   writeFileSync(join(root, "learnings", "ci-gate-lessons.yaml"), "seed: yes\nshipped-lesson: yes\n");
-  repo?.git("commit", "-q", "-am", "ship the lesson");
+  repo?.git("commit", "-q", "-am", "ship the lesson (W1-T2, W1-T3)");
   return root;
 }
 

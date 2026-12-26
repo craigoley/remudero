@@ -1,0 +1,19 @@
+# The short daily summary of what merged in each repository, written by a small model (src/lib/changes-summary.ts).
+# Each daemon reads this file again before it writes, so a merged edit needs no source change.
+#
+# state: `off` writes nothing. `trial` writes and stores a summary for each finished UTC day, and no page shows it.
+state: trial
+model: claude-haiku-5-5
+provider: claude
+effort: medium
+# The hard limit for all repositories of one day together, in dollars at list price. Each repository's own daemon writes its
+# summary and cannot see what the others spend, so each has a fixed share: its own below, or an equal part of what is left
+# for the other repositories. With more repositories than `repositories` says, the total could pass the limit.
+dailyCostLimitUsd: 0.5
+repositories: 12
+costShareUsd:
+  remudero: 0.2
+# The most text one repository may send, in kilobytes. Descriptions are shortened first, then the oldest changes are left out and counted.
+inputKb:
+  default: 40
+  remudero: 90

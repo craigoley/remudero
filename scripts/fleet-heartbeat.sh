@@ -1667,6 +1667,33 @@ else
   fi
 fi
 
+# The promotion sets the argv title in logPromoted (src/lib/daemon-standby.ts).
+# Docker Engine lists PIDs from the host. Podman's ps flags list namespace PIDs, so
+# require its explicit HPID column when the server is not identified as Docker Engine.
+DAEMON_HOST_PID=""
+if [ "$RESTART_CONTAINER" != "none" ] && command -v "$RESTART_RUNTIME" >/dev/null 2>&1; then
+  PID_TIMEOUT=()
+  ! command -v timeout >/dev/null 2>&1 || PID_TIMEOUT=(timeout 5)
+  DAEMON_HOST_PID="$(
+    if engine="$("${PID_TIMEOUT[@]+"${PID_TIMEOUT[@]}"}" "$RESTART_RUNTIME" version \
+        --format '{{range .Server.Components}}{{if eq .Name "Engine"}}{{.Name}}{{end}}{{end}}' 2>/dev/null)" \
+      && [ "$engine" = "Engine" ]; then
+      pid_header=PID
+      top_format=(-ww -eo pid,args)
+    else
+      pid_header=HPID
+      top_format=(hpid,args)
+    fi
+    "${PID_TIMEOUT[@]+"${PID_TIMEOUT[@]}"}" "$RESTART_RUNTIME" top "$RESTART_CONTAINER" "${top_format[@]}" 2>/dev/null |
+      LC_ALL=C awk -v pid_header="$pid_header" '
+        NR == 1 { if (NF != 2 || $1 != pid_header || $2 != "COMMAND") exit 1; next }
+        NF < 2 || $1 !~ /^[1-9][0-9]*$/ { exit 1 }
+        $2 == "rmd" && $3 == "daemon" && $4 == "active" { count++; pid = $1 }
+        END { if (count == 1) print pid }
+      '
+  )" || DAEMON_HOST_PID=""
+fi
+
 # Image build SHA (W1-T496). The boot and install SHAs describe the mounted checkout (W1-T494).
 # Read /etc/rmd-build-sha from the same container as the restart probe to identify shipped
 # Dockerfile or entrypoint code. Accept only Git-hex SHAs, omitting the field for failed reads
@@ -2232,6 +2259,7 @@ daemon_last_age_s=${DAEMON_AGE_S:-unknown}
 daemon_boot_ts=${DAEMON_BOOT_TS:-none}
 daemon_boot_age_s=${BOOT_AGE_S:-unknown}
 daemon_boot_head_sha=${DAEMON_BOOT_SHA:-none}
+daemon_host_pid=${DAEMON_HOST_PID:-null}
 stale_pin_verdict=${STALE_PIN_VERDICT}
 stale_pin_sha=${STALE_PIN_SHA:-none}
 stale_pin_new_sha=${STALE_PIN_NEW_SHA:-none}

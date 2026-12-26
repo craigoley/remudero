@@ -38,6 +38,7 @@ export const THREAD_NAMES = {
   secretSocket: "rmd-secret-sock",
   statusChannels: "rmd-status-chan",
   tickRead: "rmd-tick-read",
+  tokenExchange: "rmd-token-xchg",
 } as const satisfies Record<string, string>;
 
 export type ThreadName = (typeof THREAD_NAMES)[keyof typeof THREAD_NAMES];

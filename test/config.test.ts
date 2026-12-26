@@ -112,7 +112,7 @@ test("worker provider config rejects empty, duplicate, unknown, and invalid rese
     ConfigValidationError,
   );
   assert.throws(
-    () => validateConfig(config({ workerProviders: { codexModels: { balanced: ["gpt-5.6-terra", "gpt-5.6-terra"] } } })),
+    () => validateConfig(config({ workerProviders: { codexModels: { balanced: ["gpt-6.2-sol", "gpt-6.2-sol"] } } })),
     ConfigValidationError,
   );
 });

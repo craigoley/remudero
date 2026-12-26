@@ -28,7 +28,7 @@ import {
 } from "./measurement-cadence.js";
 import type { WipeTestPair } from "./wipe-test.js";
 import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
-import { CHARS_PER_TOKEN, renderTokenWasteReport, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
+import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
 
 /**
@@ -660,7 +660,8 @@ export function summarizeKnowledgeMeasured(lines: readonly LedgerLine[]): Knowle
 }
 
 export function renderKnowledgeMeasured(s: KnowledgeMeasuredSummary): string {
-  const head = `knowledge (${s.windowDays}d`;
+  // W1-T19132: a measurement run that stops finishing leaves its last result here, so the line names the result's day.
+  const head = `knowledge (measured ${s.ts.slice(0, 10)}, ${s.windowDays}d`;
   if (s.status !== "measured" || !s.gaps) return `${head}): refused: ${s.refusedReason ?? `status ${s.status}`}`;
   const g = s.gaps;
   const count = (v: string) => g.areas.filter((a) => a.verdict === v).length;
@@ -1346,18 +1347,30 @@ export function inboxNotifyChannel(root: string): NotifyChannel {
 const TOKEN_WASTE_INTERVAL_MINUTES = 7 * 24 * 60;
 
 /** The week's runs, newest first, measured from their transcripts and rendered per task class.
- *  Empty when the weekly interval has not passed or the window has no starts, review settles or
- *  fix rounds. Fix rounds sharing a directory are one entry, so no transcript is read twice. */
-function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date): string[] {
+ *  Empty when the weekly interval has not passed or the window has no starts, review settles,
+ *  fix rounds or ledgered sessions. Fix rounds sharing a directory are one entry, so no transcript is read twice. */
+function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date): { lines: string[]; measured: boolean } {
+  const resolution = readMeasurementCadenceMarker(markerPath);
+  // A corrupt marker is named, never silently omitted; the notice is no measurement, so it records no fire.
+  if (resolution.kind === "corrupt") {
+    return {
+      lines: [`token waste: WITHHELD — weekly marker ${basename(markerPath)} is corrupt; the section stays off until it is repaired or removed (not zero waste)`],
+      measured: false,
+    };
+  }
   const due = decideMeasurementCadence({
     policy: { enabled: true, minIntervalMinutes: TOKEN_WASTE_INTERVAL_MINUTES, maxPerDay: 1, escalate: false },
-    marker: readMeasurementCadenceMarker(markerPath),
+    marker: resolution,
     now,
   });
-  if (!due.fire) return [];
+  if (!due.fire) return { lines: [], measured: false };
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
+  const sessionIds = new Set<string>();
   const read = readDigestWindow(ledgerPath, sinceIso, {
-    keep: (row) => row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP,
+    keep: (row) => {
+      noteLedgeredSessions(row, sessionIds); // from every row, retaining only the id
+      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP;
+    },
   });
   const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
@@ -1375,14 +1388,17 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       runs.set(runId, { runId, taskClass: typeof row.task_class === "string" ? row.task_class : "unknown" });
     }
   }
-  if (runs.size === 0) return [];
-  const report = reportTokenWaste([...runs.values()]);
+  if (runs.size === 0 && sessionIds.size === 0) return { lines: [], measured: false };
+  const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds });
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
-  return [
-    `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
-    ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
-    ...renderTokenWasteReport(report),
-  ];
+  return {
+    lines: [
+      `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
+      ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
+      renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
+    ],
+    measured: true,
+  };
 }
 
 // ── The producer: Law 5, unconditionally — the digest files nothing, mints nothing, and spawns
@@ -1419,11 +1435,11 @@ export function runDigestCadenceReport(opts: {
   const retroLines = retros.map((r) => `retro cited: ${r.taskId}${r.prUrl ? ` — ${r.prUrl}` : ""}`);
   const wasteMarkerPath = join(dirname(opts.ledgerPath), "last-token-waste-report.json");
   const now = systemClock.date();
-  const wasteLines = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now);
-  const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...wasteLines].join("\n");
+  const waste = weeklyTokenWasteLines(opts.ledgerPath, wasteMarkerPath, now);
+  const text = [renderDigest(summary, opts.consoleBaseUrl), ...retroLines, ...itemLines, ...waste.lines].join("\n");
   const unavailable = opts.deps.channel.unavailable?.();
   notify(text, opts.deps);
-  if (wasteLines.length > 0 && unavailable === undefined) {
+  if (waste.measured && unavailable === undefined) {
     recordMeasurementCadenceFire(wasteMarkerPath, now, TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000);
   }
   return { text, channelName: opts.deps.channelName ?? "imessage", delivered: unavailable === undefined };

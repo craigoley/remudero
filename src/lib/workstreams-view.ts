@@ -23,8 +23,8 @@
  * insert alone re-derived all ~3,400 tasks, ~85% of a warm rebuild. `workstreams.built` counts what it reused.
  * Sources: `ledger:<i>`, `plan:<i>` and `github:<i>` per instance.
  */
-import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { createLedgerRotationMemo, type LedgerRotationMemo, type LedgerRotationHook } from "./ledger-union.js";
@@ -112,6 +112,13 @@ function readRingWithOffset(db: ReadModelDb): { ring: Row[]; applied?: LiveAppli
   }
 }
 
+/** W1-T19031: whether `livePath` is another file than the one the body was built from, or is gone: a rotation replaced it. */
+function liveReplaced(livePath: string, applied: LiveApplied | undefined): boolean {
+  if (applied === undefined) return false;
+  const st = statSync(livePath, { bigint: true, throwIfNoEntry: false });
+  return st === undefined || String(st.ino) !== applied.ino;
+}
+
 /**
  * Reads the live ledger only up to the bytes the projector had applied, while it is still the same file; a
  * rotation since (another inode) reads it whole, bounded by the ring's newest `ts` alone as before.
@@ -186,11 +193,12 @@ export function readActivityRing(db: ReadModelDb): Row[] {
   return db.prepare("SELECT body FROM activity_ring ORDER BY ts_ms, seq").all().map((r) => JSON.parse(String(r.body)) as Row);
 }
 
-/** Moves on any insert into the ring or trim of it. */
+/** Moves on any insert into the ring or trim of it, and (W1-T19031) when the projector has moved to another live file: a
+ *  rotation may write no row, and without a build after it an idle project would skip every later comparison. */
 function ringFingerprint(db: ReadModelDb): string {
   if (!ringBuilt(db)) return "none";
   const r = db.prepare("SELECT count(*) AS n, max(ts_ms) AS t, total(h) AS s FROM activity_ring").get();
-  return `${String(r?.n)}:${String(r?.t)}:${String(r?.s)}`;
+  return `${String(r?.n)}:${String(r?.t)}:${String(r?.s)}:${readLiveApplied(db)?.ino ?? "-"}`;
 }
 
 function withMeta(rows: Row[], present: boolean): LedgerLines {
@@ -512,11 +520,16 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
      * The shadow side: what GET /v1/operator-activity answers over the same build's plan half, with its
      * activity read the route's way (the memoized ledger union) up to the ring's newest row, and of the live
      * file only the bytes the projector had applied when the ring was read.
+     *
+     * W1-T19031: `unready` when a rotation came between the body and this read, or when an archive could not be read.
+     * OBSERVED 2026-12-25 22:30:15Z: seven seconds after a rotation this read lacked the new archive's rows, and the 335
+     * differences reset a correct view's count. {@link ringFingerprint} builds the next body from the new files.
      */
     legacy: (_key, _now, data) => {
       const view = data as WorkstreamsData;
       const built = shown.get(view);
       if (!built) return undefined;
+      const unready: string[] = [];
       const instances = view.instances.map(({ instance, activity }) => {
         const b = built.entries.get(instance);
         if (!b) return { instance, activity };
@@ -543,9 +556,13 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
             : ordinary;
         };
         const livePath = join(b.instance.ledgerDir, LEDGER_FILENAME);
-        const union = readLedgerUnionBounded(livePath, { rotationRecords, ...(b.liveApplied ? { ledgerFs: appliedLedgerFs(livePath, b.liveApplied) } : {}) });
+        const unread: string[] = [];
+        const replacedBefore = liveReplaced(livePath, b.liveApplied);
+        const union = readLedgerUnionBounded(livePath, { rotationRecords, onUnreadArchive: (path) => void unread.push(basename(path)), ...(b.liveApplied ? { ledgerFs: appliedLedgerFs(livePath, b.liveApplied) } : {}) });
         pass.complete();
         cutoffPass.complete();
+        if (replacedBefore || liveReplaced(livePath, b.liveApplied)) unready.push(`the ${instance} ledger was rotated after this body`);
+        if (unread.length > 0) unready.push(`the ${instance} ledger archive ${unread.join(", ")} could not be read`);
         holds.known(`workstreams:legacy-rows@${instance}`, memo.retention().rows, memo.approxBytes());
         holds.known(`workstreams:legacy-cutoff-rows@${instance}`, qualified.retention().rows, qualified.approxBytes());
         const rows = operatorActivityCandidates(union.filter((row) => !(Date.parse(String(row.ts)) > b.ringNewestMs)));
@@ -554,7 +571,7 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
           githubReadFailed: b.githubReadFailed, ...(b.githubFailureReason ? { githubFailureReason: b.githubFailureReason } : {}), now: () => built.builtMs,
         }) };
       });
-      return { data: { instances }, asOfMs: built.builtMs };
+      return { data: { instances }, asOfMs: built.builtMs, ...(unready.length === 0 ? {} : { unready: unready.join("; ") }) };
     },
   };
 }

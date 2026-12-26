@@ -2,6 +2,7 @@
 // handed-off-head risk judge escalated its head at high / 0.60 on the description alone, and the sweep held the
 // arm. The stage-stall report at 08:53Z read "awaiting-arm ... DIAGNOSIS: unknown signature", so the issue an
 // operator got never named the hold that was the whole cause. The report now names it, with its reason and issue.
+// W1-T17135: the head's blocker is `escalated`, and the judge's own issue already asks a person, so no second one opens.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readLedgerLines } from "#src/lib/status.js";
@@ -37,18 +38,17 @@ function fixture(extra: Record<string, unknown>[]) {
   return { deps, escalations, rows };
 }
 
-test("PR-16213: a stalled awaiting-arm PR held by the risk judge names that hold, not an unknown signature", async () => {
+test("PR-16213: a stalled PR held by the risk judge names that hold, not an unknown signature, and opens no second issue", async () => {
   const f = fixture([decision, escalated]);
   await runSweep([pr], f.deps);
   const stuck = f.rows("pr.stuck");
   assert.equal(stuck.length, 1);
-  assert.equal(stuck[0].blocker, "awaiting-arm");
+  assert.equal(stuck[0].blocker, "escalated");
   assert.match(String(stuck[0].diagnosis), /^held by the risk judge since /);
   assert.match(String(stuck[0].diagnosis), new RegExp(`in ${ISSUE}`));
   assert.match(String(stuck[0].diagnosis), /high-risk verdict at confidence 0\.60/);
-  assert.equal(f.escalations.length, 1);
-  assert.doesNotMatch(f.escalations[0], /unknown signature/);
-  assert.match(f.escalations[0], /DIAGNOSIS: held by the risk judge/);
+  assert.doesNotMatch(String(stuck[0].diagnosis), /unknown signature|the fix lane's own hold/);
+  assert.deepEqual(f.escalations, [], "the judge's issue is the one question a person is asked");
 });
 
 test("PR-16213: a re-judgment that proceeds, or no escalation at this head, names no risk hold", () => {

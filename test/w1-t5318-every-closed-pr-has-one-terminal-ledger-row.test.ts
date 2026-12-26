@@ -199,8 +199,8 @@ test("W1-T5318: the tick read carries the closed PRs its gateway already read, w
   const options = { owner: "o", repo: "r", config: { root, claudeBin: process.execPath }, ledgerPath, checkoutRoot: root };
   const plan = loadPlan(planPath);
   const expected = [
-    { prUrl: url(2), prNumber: 2, state: "merged", at: mergedAt },
-    { prUrl: url(3), prNumber: 3, state: "closed", at: mergedAt },
+    { prUrl: url(2), prNumber: 2, state: "merged", at: mergedAt, headSha: "sha2" },
+    { prUrl: url(3), prNumber: 3, state: "closed", at: mergedAt, headSha: "sha3" },
   ];
   const facts = await createTickReadProducer(options, io)({ plan });
   assert.deepEqual(facts.closedPrs, expected);

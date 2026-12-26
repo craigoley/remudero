@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import * as knowledgeDedup from "#src/lib/knowledge-dedup.js";
 import {
   bestNearDuplicate,
   DEFAULT_DUPLICATE_CUTOFF,
-  jaccardSimilarity,
   normalizeTokens,
   shingle,
   type DuplicateCorpusEntry,
@@ -92,8 +92,19 @@ test("shingle: an empty token list yields the empty set", () => {
   assert.equal(shingle([], 3).size, 0);
 });
 
-test("jaccardSimilarity: two empty sets score 0, not a vacuous 1", () => {
-  assert.equal(jaccardSimilarity(new Set(), new Set()), 0);
+test("knowledge-dedup exports no jaccardSimilarity — only bestNearDuplicate reaches it", () => {
+  assert.equal(Object.hasOwn(knowledgeDedup, "jaccardSimilarity"), false);
+  assert.deepEqual(
+    knowledgeDedup.bestNearDuplicate({ id: "a", text: "alpha beta gamma" }, [{ id: "b", text: "alpha beta gamma" }]),
+    { id: "b", score: 1 },
+  );
+});
+
+test("bestNearDuplicate scores two stopword-only texts 0, not a vacuous 1", () => {
+  assert.deepEqual(
+    bestNearDuplicate({ id: "a", text: "the and of" }, [{ id: "b", text: "to in with" }]),
+    { id: "b", score: 0 },
+  );
 });
 
 // ── ACCEPTANCE (design falsifier): a fixture pair that is the SAME LESSON REWORDED scores

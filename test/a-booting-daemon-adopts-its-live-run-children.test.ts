@@ -671,3 +671,17 @@ test("W1-T9924: daemonCommand wires the refill child decision from the run-child
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("an adopted live run child keeps the start time its status identity recorded", async () => {
+  const f = fixture();
+  try {
+    const identity = childIdentity(process.pid)!;
+    const live = f.add("live");
+    f.add("lost", { identity: { ...identity, startTicks: "reused" } });
+    const adopted = new Map(f.adopt().map((child) => [child.runId, child]));
+    assert.equal(adopted.get("live")!.startTicks, identity.startTicks);
+    assert.equal("startTicks" in adopted.get("lost")!, false, "a child whose identity no longer matches carries no start");
+    writeStatus(live.dir, { ...live.status, state: "done", result: result("live") });
+    await Promise.allSettled([...adopted.values()].map((child) => child.settled));
+  } finally { f.cleanup(); }
+});

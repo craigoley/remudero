@@ -4,6 +4,12 @@ local/
 *.pat
 FINDINGS-local*
 
+# .gitmodules is deliberately NOT ignored: Git reads it as submodule configuration;
+# ignoring it would silently swallow a future submodule declaration on git add.
+# .mcp.json is deliberately NOT ignored: it is the project MCP config read by
+# test/project-mcp-config.test.ts, and the worker no-MCP-config rule depends on
+# it staying visible to review.
+
 # build output
 dist/
 *.tsbuildinfo

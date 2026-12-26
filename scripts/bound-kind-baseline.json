@@ -41,7 +41,6 @@
     "src/lib/retro.ts:DEFAULT_RETRO_MERGES_THRESHOLD",
     "src/lib/review.ts:POST_REVIEW_STATUS_MAX_ATTEMPTS",
     "src/lib/risk-judge.ts:RISK_JUDGE_CHANGE_VIEW_FILE_CAP",
-    "src/lib/rule-efficacy.ts:RULE_EFFICACY_ESCALATION_THRESHOLD",
     "src/lib/serve.ts:DEFAULT_PHASE_ELAPSED_THRESHOLDS_MS",
     "src/lib/status.ts:DEFAULT_MAX_TASK_LIFETIME_DISPATCHES",
     "src/lib/status.ts:GH_CALL_TIMEOUT_MS",

@@ -244,9 +244,8 @@ export function architectModel(
 
 // W1-T3711: THE SQUEEZE-SEAT RESOLVERS ARE GONE, `judgeModel` INCLUDED — deleted rather than wired
 // because they were REDUNDANT, not merely unreachable. `selectOpenWeightModel` already maps a
-// requested Claude model onto a cash capability: MEASURED, `claude-opus-5` and `opus` both resolve
-// `frontier`, whose candidates are `[gpt-5.6-luna, gpt-5.6-terra]` at every effort — the same choice
-// a squeeze seat would make, decided once for every seat instead of per row. `judgeModel` had no
+// requested Claude model onto a cash capability and reads the ordered cash candidates from the
+// ladder. Both `claude-opus-5` and `opus` resolve to `frontier`. `judgeModel` had no
 // seat at all: `resolveRiskJudgeMount` reads `mounts.routes`, never `mounts.judge` (the Tier
 // Invariant's ceiling). The paths that DO carry work when the subscription is gone are
 // `cashFallbackWhenBlocked` (W1-T3692) and `config.overflow: "api_key"` (W1-T3705); `parseMount`

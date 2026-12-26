@@ -383,3 +383,26 @@ test("W1-T15660 criterion 1: the fix-lane hold suites give every sweep a fixture
   }
   assert.ok(ABSENT_LEDGER.startsWith(LEDGER_HOME), "the ledger path sits in this suite's own temp root");
 });
+
+// Core #24301, 2026-12-26: a container restart's PAUSE dropped the repair's start at 10:03:12Z. The replacement was up at 10:09:27Z and
+// held the pull request until 11:15:26Z, because earlier dropped starts had waited 58, 72 and 124 minutes under the same rule.
+const RESTART_PAUSE = "PAUSE requested: container recycle (deploy/recycle-container.sh)";
+const dropped = (ms: number) => ({ ...failure(ms, "fix child admission abandoned; no worker spawned"), reason: "admission-abandoned", admission_waited_ms: 0 });
+const HOUR = 3_600_000;
+const slowHistory = [dropped(NOW - 9 * HOUR), dispatch(NOW - 7 * HOUR), dropped(NOW - 5 * HOUR), dispatch(NOW - 4 * HOUR)];
+
+test("W1-T19128 criterion 1: a repair whose start a restart's pause dropped goes on the first pass that reads no pause", () => {
+  const rows = [...slowHistory, dropped(NOW - 60_000)];
+  assert.equal(hold(rows, { fleetHold: () => undefined }), undefined);
+  assert.equal(hold([...rows, dropped(NOW - 1)], { fleetHold: () => undefined }), undefined, "a second dropped start doubles no wait");
+});
+
+test("W1-T19128 criterion 2: invariant:a-pause-still-holds — while the pause is read, the dropped repair stays held", () => {
+  assert.ok(hold([...slowHistory, dropped(NOW - 60_000)], { fleetHold: () => RESTART_PAUSE }));
+});
+
+test("W1-T19128 criterion 3: invariant:other-failures-keep-their-delay — a round that failed after it started waits as before", () => {
+  const held = hold([failure(NOW - 1)], { fleetHold: () => undefined });
+  assert.equal(held?.fields.probe_result, "unprobed");
+  assert.equal(held?.fields.next_retry_at, at(NOW + 99));
+});

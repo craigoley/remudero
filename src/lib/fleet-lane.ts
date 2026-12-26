@@ -13,7 +13,7 @@ import { observeWhyMeFeedback, validWhyMeFeedback, type WhyMeFeedback } from "./
 import { validInboxDismissalAudit, type InboxDismissalAudit } from "./inbox-dismissal-audit.js";
 
 import { declinedWithReceipts } from "./inbox-verdict-receipts.js";
-import { approveStoppedBeforeDraft, draftRefusalReason, isRatifiedInLedger, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
+import { approveStoppedBeforeDraft, draftRefusalReason, ledgerProposalVerdicts, PROPOSAL_VERDICT_STEPS, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
   type DraftCache, type FilingRefusal, type InboxClassification, type Proposal } from "./inbox.js";
 import { parseTasksFromYaml } from "./plan.js";
 import { fleetExecutionEligible, inboxKind, inboxOwner } from "./inbox-owner.js";
@@ -27,6 +27,8 @@ import { appendPanelLedger } from "./panel-actions.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { ledgerLineDigests, readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { stripMintedFollowupAffix } from "./followup-dedup-census.js";
+import { workerSpawnRetiredBy, WorkerSpawnRetiredError } from "./worker-provider.js";
+import { WorkerNotStartedError } from "./worker.js";
 
 /**
  * lib/fleet-lane.ts (W1-T4089) — the fleet triages its own findings.
@@ -81,6 +83,7 @@ export interface FleetLaneDeps<R extends number | Promise<number> = number> {
   /** W1-T9103: whether the later follow-up's text restates the earlier's (both with the minted affix stripped). Absent,
    *  only the shared-path rule merges follow-ups. An unavailable answer delays the next attempt for that pair. */
   sameFinding?: (earlier: string, later: string) => Sameness | Promise<Sameness>;
+  retiredBy?: () => string | undefined;
 }
 
 /** W1-T9103: the judge's answer for a pair of follow-ups; "unavailable" is a third value, never read as "distinct". */
@@ -332,11 +335,13 @@ function readJson(path: string): string | undefined {
   return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 }
 
-function readLedger(path: string): Array<Record<string, unknown>> {
+/** The live ledger's rows that decide a proposal ({@link ledgerProposalVerdicts}). No other line is parsed: the file holds
+ *  tens of thousands of them, and this runs on the daemon's loop. */
+function readProposalVerdictRows(path: string): Array<Record<string, unknown>> {
   if (!existsSync(path)) return [];
   const rows: Array<Record<string, unknown>> = [];
   for (const line of readFileSync(path, "utf8").split("\n")) {
-    if (!line.trim()) continue;
+    if (!PROPOSAL_VERDICT_STEPS.some((step) => line.includes(step))) continue;
     try {
       rows.push(JSON.parse(line) as Record<string, unknown>);
     } catch {
@@ -414,6 +419,11 @@ const samenessRetries = new WeakMap<FleetLaneDeps<number | Promise<number>>, Map
 function readRawStore(stateDir: string): Record<string, unknown> {
   const raw = readJson(fleetLaneStorePath(stateDir));
   return raw === undefined ? {} : (JSON.parse(raw) as Record<string, unknown>);
+}
+
+function refuseIfRetired(deps: FleetLaneDeps<number | Promise<number>>): void {
+  const reason = (deps.retiredBy ?? workerSpawnRetiredBy)();
+  if (reason !== undefined) throw new WorkerSpawnRetiredError(reason);
 }
 
 function decide(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionStore, proposalId: string, decision: FleetLaneDecision, extra: Record<string, unknown> = {},
@@ -737,11 +747,12 @@ function* mergeFollowupRestatements(deps: FleetLaneDeps<number | Promise<number>
             return await ask(earlier.text, later.text);
           } catch (e) {
             // W1-T14916: a judge a retired daemon withheld ends the pass, storing no verdict and filing nothing.
-            if ((e as { name?: unknown } | undefined)?.name === "WorkerNotStartedError") throw e;
+            if (e instanceof WorkerNotStartedError || e instanceof WorkerSpawnRetiredError) throw e;
             // deliberate: a judge that threw answered nothing; "unavailable" is its own value, written as a row below.
             return "unavailable";
           }
         });
+        refuseIfRetired(deps);
         if (verdict === "unavailable") {
           const delayMs = retry ? Math.min(retry.delayMs * 2, MAX_SAMENESS_RETRY_MS) : FIRST_SAMENESS_RETRY_MS;
           pendingRetries.set(pair, { at: clock.now() + delayMs, delayMs });
@@ -753,6 +764,7 @@ function* mergeFollowupRestatements(deps: FleetLaneDeps<number | Promise<number>
         }
       }
       if (verdict !== "same") continue;
+      refuseIfRetired(deps);
       decide(deps, store, earlier.proposal.id, "merge", { into: later.proposal.id });
       appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", earlier.proposal.id, ORIGIN, { reason: `${PLAIN_REASON.merge} (${later.proposal.id})` });
       merged.push(earlier.proposal.id);
@@ -786,8 +798,9 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const { states } = snapshot;
   const generatedMs = snapshot.generatedAt === null ? Number.NaN : Date.parse(snapshot.generatedAt);
   const age = Number.isFinite(generatedMs) ? { classificationAgeMs: now - generatedMs } : {};
-  const ledger = readLedger(deps.ledgerPath);
-  const isDeclined = declinedWithReceipts(ledger as never, deps.stateDir);
+  const verdictRows = readProposalVerdictRows(deps.ledgerPath);
+  const isDeclined = declinedWithReceipts(verdictRows, deps.stateDir);
+  const { isRatified } = ledgerProposalVerdicts(verdictRows);
   const store = readRawStore(deps.stateDir) as DecisionStore;
   const proposals = parseProposalRegistry(readJson(`${deps.stateDir}/inbox-proposals.json`));
   const drafts = parseDraftCache(readJson(`${deps.stateDir}/inbox-drafts.json`));
@@ -825,7 +838,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
       fleetExecutionEligible(p) &&
       OPEN_STATES.has(states[p.id] ?? "") &&
       !existsSync(fleetLaneOffPath(deps.stateDir, inboxKind(p.id))) &&
-      !isRatifiedInLedger(ledger as never, p.id) &&
+      !isRatified(p.id) &&
       isDeclined(p.id) === undefined &&
       !decidedIds.has(p.id),
   );
@@ -840,6 +853,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
     const subject = findingSubject(p.id);
     const keeper = subject ? keeperBySubject.get(subject) : undefined;
     if (subject && keeper) {
+      refuseIfRetired(deps);
       decide(deps, store, p.id, "merge", { into: keeper });
       appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", p.id, ORIGIN, { reason: `${PLAIN_REASON.merge} (${keeper})` });
       merged.push(p.id);
@@ -871,6 +885,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const work = drafted.filter((p) => {
     const question = wasRestoredFromNote(store[p.id]) ? undefined : noteOnlyQuestion(p, drafts[p.id]!.fragmentYaml);
     if (question === undefined) return true;
+    refuseIfRetired(deps);
     appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", p.id, ORIGIN, { reason: `${PLAIN_REASON.note} Question: ${question}` });
     decide(deps, store, p.id, "note", { question });
     notes.push(p.id);
@@ -882,10 +897,14 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const waiting = approveEach !== undefined && handedLately ? Math.min(room, work.length) : 0;
   for (const p of waiting > 0 ? [] : work.slice(0, Math.min(room, approveEach ? FILING_RUN_SIZE : 1))) {
     const refusedBefore = store[p.id]?.refused?.count;
+    refuseIfRetired(deps);
     decide(deps, store, p.id, "file", refusedBefore ? { refused_before: refusedBefore } : {}, fingerprintOf);
     filed.push(p.id);
   }
-  if (filed.length > 0) approveEach ? approveEach(filed) : deps.approve(filed[0]!);
+  if (filed.length > 0) {
+    refuseIfRetired(deps);
+    approveEach ? approveEach(filed) : deps.approve(filed[0]!);
+  }
   return { filed, merged, ...(notes.length > 0 ? { notes } : {}), room: room - filed.length, ...(waiting > 0 ? { waitingForCompany: waiting } : {}), ...age, ...(whyMeObservation ? { whyMeObservation } : {}),
     ...(heldForRefusal.size > 0 ? { heldRefused: heldForRefusal.size } : {}) };
 }

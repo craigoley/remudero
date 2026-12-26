@@ -24,7 +24,9 @@
 import { readFileSync } from "node:fs";
 import { statSync } from "node:fs";
 import { sign as cryptoSign } from "node:crypto";
+import { MessageChannel, receiveMessageOnPort, SHARE_ENV, Worker } from "node:worker_threads";
 import { clockFromMillisFn, fixedClock, loopAvailableDeadline, type Clock } from "./clock.js";
+import { threadName } from "./thread-names.js";
 
 /** Env var names, not values — mirrors `GH_TOKEN`'s own shape. `GH_APP_PRIVATE_KEY_PATH_ENV`
  *  names a path to the mounted key file, never the key material itself. */
@@ -84,7 +86,7 @@ export interface RefreshOptions {
   env?: NodeJS.ProcessEnv;
   /** Injectable clock — defaults to `Date.now`. */
   now?: () => number;
-  /** Injectable fetch — defaults to the global `fetch`. */
+  /** Injectable fetch — defaults to the off-loop transport; a replaced global fetch is preserved. */
   fetchImpl?: typeof fetch;
   /** Injectable private-key reader — defaults to `readFileSync(path, "utf8")`. */
   readKey?: (path: string) => string;
@@ -210,6 +212,70 @@ function exchangeDeadline(controller: AbortController, clock: Clock, reason: str
   return loopAvailableDeadline(clock, EXCHANGE_TIMEOUT_MS, () => controller.abort(new Error(reason)));
 }
 
+/** One request on a worker thread's own event loop; its outcome is posted once. Loaded as a `data:` module,
+ *  which runs the process's `--import` preloads; an `eval` worker does not. */
+const EXCHANGE_WORKER_SOURCE = `
+const { url, method, headers, port } = process.getBuiltinModule("node:worker_threads").workerData;
+const describe = (e) => ({ name: e?.name, message: e?.message, code: e?.code, causeCode: e?.cause?.code });
+fetch(url, { method, headers }).then(async (res) => {
+  if (!res.ok) return port.postMessage({ status: res.status });
+  try { port.postMessage({ status: res.status, body: await res.text() }); }
+  catch (e) { port.postMessage({ status: res.status, bodyError: describe(e) }); }
+}).catch((e) => port.postMessage({ error: describe(e) }));
+`;
+
+interface ExchangeError { name?: string; message?: string; code?: unknown; causeCode?: unknown }
+interface ExchangeReply { status?: number; body?: string; bodyError?: ExchangeError; error?: ExchangeError }
+
+/** Keeps the identity {@link fetchFailureIdentifier} reads across the thread boundary. */
+function rebuiltError(from: ExchangeError): Error {
+  const error = new Error(from.message, { cause: { code: from.causeCode } });
+  if (from.name) error.name = from.name;
+  return from.code === undefined ? error : Object.assign(error, { code: from.code });
+}
+
+/**
+ * The token exchange, off the caller's event loop (W1-T18307). On 2026-12-24 a queue-judge pass gave its
+ * loop a turn only between long synchronous stretches; an in-loop `fetch` needs several turns, so every
+ * renewal for 17 minutes timed out or was reset while other processes minted. Here the caller needs one
+ * turn, to read the answer, and an abort reads an already delivered answer before it gives up.
+ */
+export const offLoopFetch = ((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+  new Promise<Response>((resolve, reject) => {
+    const signal = init?.signal;
+    signal?.throwIfAborted();
+    const { port1, port2 } = new MessageChannel();
+    const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(EXCHANGE_WORKER_SOURCE)}`), {
+      workerData: { url: String(input), method: init?.method, headers: init?.headers, port: port2 },
+      transferList: [port2],
+      env: SHARE_ENV,
+      name: threadName("tokenExchange"),
+    });
+    let done = false;
+    const finish = (reply: ExchangeReply | undefined, gaveUp?: unknown): void => {
+      if (done) return;
+      done = true;
+      signal?.removeEventListener("abort", onAbort);
+      port1.close();
+      void worker.terminate();
+      if (reply === undefined) return reject(gaveUp);
+      if (reply.error) return reject(rebuiltError(reply.error));
+      const status = reply.status!;
+      const { bodyError } = reply;
+      if (bodyError) return resolve({ ok: true, status, json: () => Promise.reject(rebuiltError(bodyError)) } as Response);
+      resolve(new Response(reply.body ?? null, { status }));
+    };
+    const giveUp = (reason: unknown): void => finish(receiveMessageOnPort(port1)?.message as ExchangeReply | undefined, reason);
+    const onAbort = (): void => giveUp(signal!.reason);
+    signal?.addEventListener("abort", onAbort);
+    port1.on("message", (reply: ExchangeReply) => finish(reply));
+    worker.on("error", giveUp);
+    worker.on("exit", () => giveUp(new Error("token exchange worker exited without an answer")));
+  })) as typeof fetch;
+
+/** The `fetch` this module loaded with. A caller that has since replaced the global keeps its replacement. */
+const RUNTIME_FETCH = globalThis.fetch;
+
 /**
  * Mints a fresh installation token and, on success, writes it to `opts.env.GH_TOKEN` (see the
  * file header). On any failure — missing config, an unreadable key, a signing failure, a network
@@ -251,7 +317,7 @@ export async function mintInstallationToken(
 ): Promise<InstallationTokenResult> {
   const now = opts.now ?? Date.now;
   const log = opts.log ?? (() => {});
-  const fetchFn = opts.fetchImpl ?? fetch;
+  const fetchFn = opts.fetchImpl ?? (globalThis.fetch === RUNTIME_FETCH ? offLoopFetch : globalThis.fetch);
   const readKey = opts.readKey ?? ((p: string) => readFileSync(p, "utf8"));
 
   const { appId, installationId, privateKeyPath: keyPath } = config;

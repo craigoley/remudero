@@ -105,6 +105,8 @@ export interface ObjectReapDeps {
   run?: typeof runMaintenanceGit;
   /** W1-T10750: the earliest start of any instance that could own a leftover in the store; THROWS when unreadable. */
   bootMs?: (gitDir: string) => number;
+  /** W1-T19022: what `objects/maintenance.lock` must predate instead, when the caller is the daemon; THROWS when unreadable. */
+  lockBoundMs?: (gitDir: string) => number;
   /** W1-T10750: the instants of every live consumer of the store, for the gc prune window. THROWS when unreadable. */
   pruneInputs?: PruneInputsFn;
   /** W1-T10750: where an escalated store tells the operator, and where recovery closes it. */
@@ -279,6 +281,7 @@ export const STALE_MAINTENANCE_LOCK_AGE_MS = 60 * 60_000;
  *  of PR #9555's `GIT_MAINTENANCE_LEFTOVERS` (unmerged when this landed): ref and index locks are
  *  not maintenance and are never touched here. A gc.log is evidence, not a leftover lock. */
 export const MAINTENANCE_LEFTOVERS = ["objects/maintenance.lock", "gc.pid", "gc.log.lock"] as const;
+const MAINTENANCE_LOCK: string = MAINTENANCE_LEFTOVERS[0];
 
 /** A git process that may own a maintenance lock. Matched against a whole `ps` args line. */
 const MAINTENANCE_PROCESS = /(^|[\s/])git\s(.*\s)?(gc|maintenance|repack|prune|pack-refs)(\s|$)/;
@@ -357,6 +360,21 @@ const LEFTOVER_OWNER_PROCESS = /(^|[\s/])git\s(.*\s)?(gc|maintenance|repack|prun
 /** Where each mounting instance advertises its start beside a shared store (git ignores the directory). */
 export const BOOT_RECEIPT_DIR = "rmd-boot-receipts";
 
+/** W1-T19161: the ids of this instance's removed containers, one per line, beside its maintenance state. deploy/recycle-container.sh adds a
+ *  line only after `docker rm` succeeded, so a listed container has no process left. */
+export const REMOVED_CONTAINERS_FILE = "removed-containers";
+
+/** Whether the receipt named `host` is from a container listed as removed. A list that cannot be read proves no container gone. */
+export function removedContainerCheck(stateDir: string): (host: string) => boolean {
+  let ids: string[] = [];
+  try {
+    ids = (readFileIfExists(join(stateDir, REMOVED_CONTAINERS_FILE)) ?? "").split("\n").filter((id) => /^[0-9a-f]{64}$/.test(id));
+  } catch (error) {
+    void error; // Every fresh receipt then keeps counting, and the kept reason names the start that held the file.
+  }
+  return (host) => /^[0-9a-f]{12,64}$/.test(host) && ids.some((id) => id.startsWith(host));
+}
+
 /** One leftover the owner-gone reclaim left in place. `owner: "live"` is PROVEN (a live gc.pid, or a live git
  *  process naming this store), so the lock is a deferral; `"unproven"` is only "could not prove it gone". */
 export interface KeptLeftover {
@@ -418,6 +436,8 @@ async function leftoverCandidates(gitDir: string): Promise<string[]> {
  * removed only when no git process that could own it is alive in this PID namespace, `gc.pid` (when present)
  * names a dead pid here or another host, and its mtime predates {@link ObjectReapDeps.bootMs} (the earliest
  * start of any instance that mounts the store). Anything unreadable KEEPS the leftover and says what.
+ * W1-T19022: `objects/maintenance.lock` alone takes {@link ObjectReapDeps.lockBoundMs}, because only a maintenance process,
+ * which the process list shows, can own it. A worker's git that outlived the daemon can own any of the others.
  * Failure evidence in `gc.log` is kept here. A reclaim failure is carried in the result.
  */
 export async function reclaimOwnerGoneLeftovers(repo: string, deps: ObjectReapDeps = {}): Promise<LeftoverReclaim> {
@@ -460,12 +480,24 @@ export async function reclaimOwnerGoneLeftovers(repo: string, deps: ObjectReapDe
     // an unprovable start keeps every leftover; the kept reason names what could not be read
     return keepAll(`boot evidence unreadable, so a leftover cannot be shown to predate every instance: ${String((err as Error)?.message ?? err)}`, "unproven");
   }
+  let lock = { bound: boot, name: "boot" };
+  if (deps.lockBoundMs !== undefined && candidates.includes(MAINTENANCE_LOCK)) {
+    try {
+      lock = { bound: deps.lockBoundMs(gitDir), name: "daemon start" };
+    } catch (err) {
+      // an unprovable daemon start keeps the lock alone; the kept reason names what could not be read
+      candidates = candidates.filter((rel) => rel !== MAINTENANCE_LOCK);
+      result.kept.push({ path: MAINTENANCE_LOCK, owner: "unproven",
+        reason: `daemon start evidence unreadable, so the lock cannot be shown to predate this daemon: ${String((err as Error)?.message ?? err)}` });
+    }
+  }
   for (const rel of candidates) {
     try {
+      const { bound, name } = rel === MAINTENANCE_LOCK ? lock : { bound: boot, name: "boot" };
       const { mtimeMs } = await stat(join(gitDir, rel));
-      if (!(mtimeMs < boot)) {
+      if (!(mtimeMs < bound)) {
         result.kept.push({ path: rel, owner: "unproven",
-          reason: `mtime ${isoOf(mtimeMs)} does not predate boot ${isoOf(boot)}` });
+          reason: `mtime ${isoOf(mtimeMs)} does not predate ${name} ${isoOf(bound)}` });
         continue;
       }
       await rm(join(gitDir, rel), { force: true });
@@ -495,8 +527,10 @@ export function writeBootReceipt(gitDir: string, host: string, now: number, read
   writeFileSync(join(dir, host), JSON.stringify({ boot: ownBootMs(now, readStart) }) + "\n");
 }
 
-/** The earliest start among this instance and every OTHER instance whose receipt was refreshed within `freshMs`. THROWS when unreadable. */
-export function bootEvidenceFor(gitDir: string, opts: { now: number; host: string; freshMs: number; readStart?: () => number | undefined }): number {
+/** The earliest start among this instance and every OTHER instance whose receipt was refreshed within `freshMs`. THROWS when unreadable.
+ *  W1-T19161: the receipt of a container `removed` proves gone does not count, however fresh it is. */
+export function bootEvidenceFor(gitDir: string, opts: { now: number; host: string; freshMs: number; readStart?: () => number | undefined;
+  removed?: (host: string) => boolean }): number {
   let earliest = ownBootMs(opts.now, opts.readStart);
   const dir = join(gitDir, BOOT_RECEIPT_DIR);
   let names: string[] = [];
@@ -506,7 +540,7 @@ export function bootEvidenceFor(gitDir: string, opts: { now: number; host: strin
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   for (const name of names) {
-    if (name === opts.host) continue;
+    if (name === opts.host || opts.removed?.(name) === true) continue;
     // one open handle: the freshness and the content come from the same file, never a path tested and then reused
     const fd = openSync(join(dir, name), "r");
     let text: string;
@@ -523,6 +557,25 @@ export function bootEvidenceFor(gitDir: string, opts: { now: number; host: strin
     earliest = Math.min(earliest, boot);
   }
   return earliest;
+}
+
+/** A lock this close to the daemon's start is kept: a file time can be a whole second early, plus a clock tick. */
+export const DAEMON_START_MARGIN_MS = 2_000;
+
+/** When this process started: the shared reader, given this process's stat line in place of PID 1's. `undefined` without
+ *  `/proc`; macOS gets the kernel's start, which is earlier and so keeps more. */
+export function readProcessStartMs(deps: Parameters<typeof readNamespaceBootMs>[0] = {}): number | undefined {
+  const read = deps.readFile ?? ((path: string) => readFileSync(path, "utf8"));
+  return readNamespaceBootMs({ ...deps, readFile: (path) => read(path.replace("/proc/1/", "/proc/self/")) });
+}
+
+let processStartCache: number | undefined;
+
+/** W1-T19022: {@link bootEvidenceFor} with this daemon process's start, less the margin, as this instance's own. THROWS when unreadable. */
+function maintenanceLockBound(gitDir: string, opts: Parameters<typeof bootEvidenceFor>[1], readDaemonStart?: () => number | undefined): number {
+  const start = (readDaemonStart ?? (() => (processStartCache ??= readProcessStartMs())))();
+  if (start === undefined) throw new Error("the start of this process is unreadable");
+  return bootEvidenceFor(gitDir, { ...opts, readStart: () => start - DAEMON_START_MARGIN_MS });
 }
 
 /** One live consumer of a store and when it started. */
@@ -1106,11 +1159,23 @@ function clearUnchangedGcLog({ path, stat: original }: GcLogFile): boolean {
 }
 
 const maintenanceInFlight = new Set<string>();
+/** W1-T19167: git older than 2.41 leaves unreachable objects below the prune age loose, so `gc --auto` stays due and every new
+ *  worktree, which has no gc.log of its own yet, repeats the whole gc for nothing. `gc.cruftPacks` keeps them in one pack with
+ *  their ages, as newer git does by itself. A value that is already there wins; prune age, refs and automatic runs stay git's. */
+async function ensureCruftPacks(repo: string, timeoutMs: number): Promise<string> {
+  const present = await runMaintenanceGit(repo, ["config", "--default", "absent", "--get", "gc.cruftPacks"], timeoutMs);
+  if (!present.ok) return `unreadable: ${present.error}`;
+  if (present.stdout.trim() !== "absent") return present.stdout.trim();
+  // A peer may hold the config lock: the row says so, and the next pass tries again.
+  const written = await runMaintenanceGit(repo, ["config", "--local", "gc.cruftPacks", "true"], timeoutMs);
+  return written.ok ? "enabled" : `not written: ${written.error}`;
+}
 
 export async function runRepositoryMaintenance(
   repo: string, statePath: string, policy: MaintenancePolicy,
   log: (step: string, fields: Record<string, unknown>) => void,
-  deps: Pick<ObjectReapDeps, "clock" | "random" | "survey" | "run" | "listProcesses" | "hostname" | "bootMs" | "pruneInputs" | "operator"> & { readStart?: () => number | undefined } &
+  deps: Pick<ObjectReapDeps, "clock" | "random" | "survey" | "run" | "listProcesses" | "hostname" | "bootMs" | "pruneInputs" | "operator"> &
+    { readStart?: () => number | undefined; readDaemonStart?: () => number | undefined } &
     Required<Pick<ObjectReapDeps, "context">>,
 ): Promise<void> {
   if (maintenanceInFlight.has(repo)) return;
@@ -1125,6 +1190,7 @@ export async function runRepositoryMaintenance(
   let closedIssue: string | undefined;
   let operatorError: string | undefined;
   let receiptError: string | undefined;
+  let cruftPacks: string | undefined;
   const started = clock.now();
   const emit = (outcome: string, reason: string) => log(`repository_maintenance.${outcome}`, {
     repo, kind: kind ?? "survey", outcome, reason, duration_ms: Math.max(0, clock.now() - started),
@@ -1139,6 +1205,7 @@ export async function runRepositoryMaintenance(
     leftovers_kept: leftovers.kept.map((k) => `${k.path}: ${k.reason}`),
     prune_expire: prune?.expire ?? (prune === undefined ? undefined : "git-default"), prune_inputs: prune?.inputs,
     operator_issue: state?.operatorIssue, operator_issue_closed: closedIssue, operator_error: operatorError, boot_receipt_error: receiptError,
+    cruft_packs: cruftPacks,
   });
   const jittered = (backoff: number) =>
     Math.min(policy.maxBackoffMs, Math.round(backoff * (1 + (deps.random ?? Math.random)() * 0.2)));
@@ -1173,6 +1240,7 @@ export async function runRepositoryMaintenance(
     state = readMaintenanceState(statePath);
     // W1-T10750: escalation is the "operator has been told" tier, never a stop; the retry window alone gates a pass.
     if (started < Math.max(state.nextEligibleAt, state.nextSurveyAt)) return;
+    cruftPacks = await ensureCruftPacks(repo, Math.min(policy.timeoutMs, 30000));
     if (state.lastOutcome === "running") {
       const wasEscalated = state.escalated;
       state.lastOutcome = "fail";
@@ -1197,8 +1265,10 @@ export async function runRepositoryMaintenance(
       try { writeBootReceipt(gitDir, host, started, deps.readStart); }
       catch (error) { receiptError = String((error as Error)?.message ?? error); /* carried on every row as boot_receipt_error */ }
     }
+    const evidence = { now: started, host, freshMs: 2 * policy.intervalMs, removed: removedContainerCheck(dirname(statePath)) };
     leftovers = await reclaimOwnerGoneLeftovers(repo, { clock, listProcesses: deps.listProcesses, hostname: () => host,
-      bootMs: deps.bootMs ?? ((dir) => bootEvidenceFor(dir, { now: started, host, freshMs: 2 * policy.intervalMs, readStart: deps.readStart })) });
+      bootMs: deps.bootMs ?? ((dir) => bootEvidenceFor(dir, { ...evidence, readStart: deps.readStart })),
+      lockBoundMs: deps.bootMs ? undefined : (dir) => maintenanceLockBound(dir, evidence, deps.readDaemonStart) });
     const survey = deps.survey ?? surveyRepositoryMaintenance;
     before = { ...await survey(repo, context.activeLanes, context.disk, Math.min(policy.timeoutMs, 30000)),
       queueBusy: context.queueBusy };

@@ -154,6 +154,22 @@ test("W1-T17061 criterion 2: the refusal names only the suites this branch made 
   assert.ok(!remedy.includes("baseline"), remedy);
 });
 
+test("the importer refusal names the shared helper for a function the task runner itself defines, and that repair passes", (t) => {
+  const helper = census.RUN_TASK_TEST_HELPER as string;
+  const helperPath = helper.replace(/^#/, "").replace(/\.js$/, ".ts");
+  assert.match(readFileSync(join(REPO_ROOT, helperPath), "utf8"), new RegExp(`^export \\* from "[./]+src/${RUNNER}\\.js";$`, "m"),
+    "the helper must hand out everything the runner exports, or the advice is a dead end");
+  assert.ok(row(counts(t, branch(t, { [NEW]: importer() }).dir)).includes(`src/${RUNNER}.ts itself, from ${helper};`));
+  const { remedy } = (census.PRECHECK_TRIGGERED_SUITES as { testFile: string; remedy: string }[]).find((m) => m.testFile === RATCHET)!;
+  assert.ok(remedy.includes(helper), remedy);
+
+  // Following it passes at the ceiling that refused the direct import.
+  const seed = { [helperPath]: `export * from "#src/${RUNNER}.js";\n` };
+  assert.equal(counts(t, branch(t, { [NEW]: importer() }, { seed }).dir).status, 1);
+  const repaired = counts(t, branch(t, { [NEW]: importer(helper) }, { seed }).dir);
+  assert.equal(repaired.status, 0, repaired.stderr);
+});
+
 test("W1-T17061 criterion 3: a branch that makes no suite a new importer does not read the tree for this count", (t) => {
   // A code path main tracks that cannot be read as a file: a count that reads the tree fails on it, so a read shows.
   const seeded = (change: Tree) => branch(t, change, { link: "bin/unreadable.mjs" }).dir;

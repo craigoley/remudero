@@ -105,7 +105,7 @@ async function rung(facts: () => Promise<Record<string, unknown>>, ciFailures: R
 test("W1-T7445: a diff-coverage red on lines the PR added goes to a strike, not a base refresh", async () => {
   // The REST read: pulls/{n}/files is paginated, and each patch's hunk headers give head-side lines.
   const calls: string[][] = [];
-  const facts = redBaseRefreshFactsFromRest("acme", "remudero", 10250, (args) => {
+  const facts = await redBaseRefreshFactsFromRest("acme", "remudero", 10250, (args) => {
     calls.push(args);
     if (calls.length === 1) return { base: { ref: "main" }, head: { sha: "pr-head" } };
     if (calls.length === 2) return { ahead_by: 3, files: [{ filename: HOT }] };
@@ -167,7 +167,7 @@ test("W1-T7445: an uncovered line outside the PR diff still refreshes, and unrea
 
   // A failed PR-files read leaves prAddedLines absent but keeps the compare facts.
   let n = 0;
-  const failedRead = redBaseRefreshFactsFromRest("acme", "remudero", 10441, () => {
+  const failedRead = await redBaseRefreshFactsFromRest("acme", "remudero", 10441, () => {
     n++;
     if (n === 1) return { base: { ref: "main" }, head: { sha: "pr-head" } };
     if (n === 2) return { ahead_by: 3, files: [{ filename: HOT }] };

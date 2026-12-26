@@ -21,6 +21,8 @@ type Workflow = { jobs: Record<string, { steps?: Step[] }> };
 
 const CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
 const LANES = ["ci", "coverage-ratchet"] as const;
+/** Every lane that carries the bounded pair. test-slow-shard needs no guard admission: its required verdict is test-slow. */
+const BOUNDED_LANES = [...LANES, "test-slow-shard"] as const;
 const LOW_SPEED = { GIT_HTTP_LOW_SPEED_LIMIT: "1000", GIT_HTTP_LOW_SPEED_TIME: "120" };
 
 const checkouts = (job: string) => {
@@ -34,7 +36,7 @@ const checkouts = (job: string) => {
 };
 
 test("W1-T13825 criterion 1: each shard lane's first checkout is bounded at 3 minutes and may fail without failing the job", () => {
-  for (const job of LANES) {
+  for (const job of BOUNDED_LANES) {
     const { first } = checkouts(job);
     assert.equal(first["timeout-minutes"], 3, `${job}: a healthy checkout takes about 20 s (p99 28 s)`);
     assert.equal(first["continue-on-error"], true, `${job}: a timed-out first try must hand over to the retry`);
@@ -43,7 +45,7 @@ test("W1-T13825 criterion 1: each shard lane's first checkout is bounded at 3 mi
 });
 
 test("W1-T13825 criterion 2: the retry checkout runs right after it, only on its failure, and a second failure fails the job", () => {
-  for (const job of LANES) {
+  for (const job of BOUNDED_LANES) {
     const { first, retry } = checkouts(job);
     assert.equal(retry.uses, first.uses, `${job}: the retry is the same pinned action, immediately after`);
     assert.equal(retry.if, "steps.checkout.outcome == 'failure'", `${job}: it runs only when the first try failed or timed out`);
@@ -54,7 +56,7 @@ test("W1-T13825 criterion 2: the retry checkout runs right after it, only on its
 });
 
 test("W1-T13825 criterion 3: invariant fetch-unchanged, every checkout keeps the full fetch, the pinned action and the low-speed env", () => {
-  for (const job of LANES) {
+  for (const job of BOUNDED_LANES) {
     for (const step of checkouts(job).all) {
       assert.equal(step.uses, CHECKOUT, `${job} keeps the pinned actions/checkout sha`);
       assert.equal(step.with?.["fetch-depth"], 0, `${job} keeps fetch-depth 0`);

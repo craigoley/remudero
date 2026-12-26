@@ -9,6 +9,7 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSy
 import { dirname, join } from "node:path";
 import { enabledWorkerProviders, isWorkerProviderId, WORKER_PROVIDER_IDS, type Config, type WorkerProviderId } from "./config.js";
 import { buildDefaultHeadroomPolicy, headroomPolicyFromCurve, type HeadroomPolicy } from "./headroom.js";
+import type { TaskRisk } from "./plan.js";
 import { loadPolicy, policyPath } from "./policy.js";
 import {
   ProviderCapacityBlockedError,
@@ -487,17 +488,50 @@ function inFinalRungWithBudget(capacity: ProviderCapacity, reservePercent: numbe
   return capacity.windows.every((window) => windowReserveCeiling(window, reservePercent, timing) > 100 - reservePercent);
 }
 
+/** W1-T15449: one change of the learned reviewer at a risk level (lib/reviewer-accuracy-preference.ts writes it). */
+export const LEARNED_REVIEWER_STEP = "review.reviewer.learned_preference" as const;
+
+export type LearnedReviewers = Readonly<Partial<Record<TaskRisk, WorkerProviderId>>>;
+
+/** What `rmd review` hands the router for one head: its task's risk and the learned reviewers. */
+export interface ReviewerRiskPreference {
+  risk: TaskRisk;
+  learned: LearnedReviewers;
+}
+
+/** The learned reviewer per risk level, as that level's newest change row names it; a `to: null` row withdraws it. */
+export function learnedReviewersFromRows(rows: ReadonlyArray<Record<string, unknown>>): LearnedReviewers {
+  const learned: Partial<Record<TaskRisk, WorkerProviderId>> = {};
+  const newestAt = new Map<TaskRisk, string>();
+  for (const row of rows) {
+    if (row.step !== LEARNED_REVIEWER_STEP || typeof row.risk !== "string") continue;
+    const risk = row.risk as TaskRisk;
+    const at = String(row.ts ?? row.at);
+    if (at < (newestAt.get(risk) ?? "")) continue;
+    newestAt.set(risk, at);
+    if (isWorkerProviderId(row.to)) learned[risk] = row.to;
+    else delete learned[risk];
+  }
+  return learned;
+}
+
 /**
  * An operator's explicit preference wins; only an `automatic` policy takes a declared one. W1-T12172: the worker
  * role's preference is applied before the capability's, so one role can prefer a provider while the other roles
  * that share its capability stay in the headroom auction. W1-T14298: a CAPABILITY preference stands aside, leaving
  * the policy automatic, while another routable, unexcluded provider is in its final rung with budget left.
+ * W1-T15449: a reviewer given its task's risk and that level's learned provider takes it in place of the declared one.
  */
 export function policyForCapability(
   policy: EffectiveProviderRoutingPolicy,
   capability: string | undefined,
   preferences: Record<string, WorkerProviderId> | undefined,
-  role?: { role: string | undefined; preferences: Readonly<Record<string, WorkerProviderId | undefined>> | undefined },
+  role?: {
+    role: string | undefined;
+    preferences: Readonly<Record<string, WorkerProviderId | undefined>> | undefined;
+    learned?: LearnedReviewers;
+    risk?: TaskRisk;
+  },
   budget?: ExpiringBudgetInput,
 ): {
   policy: EffectiveProviderRoutingPolicy;
@@ -506,8 +540,10 @@ export function policyForCapability(
 } {
   if (policy.preference !== "automatic") return { policy };
   const roleName = role?.role;
-  const roleProvider = roleName !== undefined && role?.preferences && Object.hasOwn(role.preferences, roleName)
+  const declared = roleName !== undefined && role?.preferences && Object.hasOwn(role.preferences, roleName)
     ? role.preferences[roleName] : undefined;
+  const learned = roleName === "reviewer" && role?.risk !== undefined ? role.learned?.[role.risk] : undefined;
+  const roleProvider = learned !== undefined && policy.routableProviders.includes(learned) ? learned : declared;
   if (roleName !== undefined && roleProvider !== undefined && policy.routableProviders.includes(roleProvider)) {
     return { policy: { ...policy, preference: roleProvider }, rolePreference: { role: roleName, provider: roleProvider } };
   }

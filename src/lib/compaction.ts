@@ -251,11 +251,15 @@ function harnessCheckLines(): string[] {
  * name a commit subject; the harness commits, pushes and opens the PR. Reporting, follow-ups,
  * learnings and ALREADY_SATISFIED remain required; forge authority stays with the harness.
  */
-export function outputContractLines(taskId: string, harnessCommits = false): string[] {
+export function outputContractLines(taskId: string, harnessCommits = false, recordDelivery: "pointer" | "inline" = "pointer"): string[] {
   return [
     "# OUTPUT CONTRACT",
     // Check scope before editing, including in the shell-less variant (IMPLEMENT_CASH_TOOLS).
-    "- BEFORE EDITING, open your task record and, using Read and Grep at this HEAD: (a) re-verify",
+    // W1-T18822: an inline contract has no record file in the worktree to open.
+    ...(recordDelivery === "inline"
+      ? ["- BEFORE EDITING, read the task contract given inline in CONTEXT: it is your task record, and there",
+        "  is no record file to look for. Then, using Read and Grep at this HEAD: (a) re-verify"]
+      : ["- BEFORE EDITING, open your task record and, using Read and Grep at this HEAD: (a) re-verify"]),
     "  every file:line it cites — cited lines drift, and a record that names a symbol that no longer",
     "  exists is premise-rotted (REFUSED, class `premise-rotted`); (b) check whether each acceptance",
     "  proof already passes on origin/main — if every one does, the exit is ALREADY_SATISFIED (below).",
@@ -360,12 +364,21 @@ export function outputContractLines(taskId: string, harnessCommits = false): str
 }
 
 /** The run-task implementation lane's optional report field. */
+/** W1-T19086: the only words a papercut may add to the ledger about what went wrong. A word from a fixed list carries no
+ *  text of the worker's own, so the four descriptive fields still never leave the report. */
+export const PAPERCUT_SYMPTOMS = ["refused-valid-use", "wrong-answer", "crashed", "timed-out", "too-slow", "too-much-output",
+  "unclear-message", "missing"] as const;
+/** What a row says when the report gave no word, or one outside the list. */
+export const UNLISTED_SYMPTOM = "unlisted";
+export type PapercutSymptom = (typeof PAPERCUT_SYMPTOMS)[number] | typeof UNLISTED_SYMPTOM;
+
 export const PAPERCUT_REPORT_CONTRACT = [
   "- Start the final report with `REPORT:` on its own line.",
   "- Optional: report each tool problem on its own line within the REPORT:",
-  "  `PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
+  "  `PAPERCUT: tool=<tool name> | symptom=<word> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
   "  Use the exact worker tool name (for example, run_check), a known command (for example, rmd preflight),",
   "  or a tracked repository-relative file under scripts/ or .github/workflows/.",
+  `  The symptom is exactly one of: ${PAPERCUT_SYMPTOMS.join(", ")}.`,
   "  Do not include secrets. Omit the line if you did not hit a tool problem.",
 ].join("\n");
 
@@ -382,6 +395,7 @@ export function renderAnchorBlock(
   ruleHeadlinesPart = "",
   // W1-T3696: match turn 0 or compaction tells a shell-less worker to commit again.
   harnessCommits = false,
+  recordDelivery: "pointer" | "inline" = "pointer",
 ): string {
   const goal = (task.prompt ?? task.title).split("${RUN_ID}").join(runId).split("${TASK_ID}").join(task.id);
   const criteria = visibleCriteria(task.acceptance ?? [])
@@ -400,7 +414,7 @@ export function renderAnchorBlock(
     "## ACCEPTANCE CRITERIA",
     criteria || "(none declared)",
     "",
-    ...outputContractLines(task.id, harnessCommits),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
 }
 

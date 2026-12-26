@@ -695,6 +695,7 @@ host_update_cleanup_tmp() {
   [ -n "${PULL_LOG}" ] && rm -f "${PULL_LOG}"
   [ -n "${OFFHOST_TAR}" ] && rm -f "${OFFHOST_TAR}"
   [ -n "${HOST_RECYCLE_LOCK_TAKEN:-}" ] && rmd_release_host_recycle_lock "${HOST_RECYCLE_LOCK_TAKEN}"
+  [ -n "${HOST_RECLAIM_LOCK_TAKEN:-}" ] && rmd_release_host_recycle_lock "${HOST_RECLAIM_LOCK_TAKEN}"
   return 0
 }
 trap host_update_cleanup_tmp EXIT
@@ -884,6 +885,17 @@ snapshot_container_config() (
 )
 STATE_SNAPSHOT_ARCHIVES=()
 if [ "${RECLAIM_ONLY}" -eq 1 ]; then
+  if [ "${DRY_RUN}" -eq 0 ]; then
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/host-recycle-lock.sh"
+    HOST_RECLAIM_LOCK="$(rmd_host_recycle_lock_path).reclaim"
+    if rmd_take_host_recycle_lock "${HOST_RECLAIM_LOCK}" "host-update --reclaim-only" \
+        "${RMD_RECLAIM_LOCK_WAIT_S:-600}" "${RMD_RECYCLE_LOCK_POLL_S:-5}" >/dev/null; then
+      HOST_RECLAIM_LOCK_TAKEN="${HOST_RECLAIM_LOCK}"
+    else
+      echo "host-update: SKIPPING state snapshot and off-host copy — ${RMD_HOST_RECYCLE_LOCK_HOLDER} holds the host reclaim lock (${HOST_RECLAIM_LOCK}); a later run snapshots."
+      exit 0
+    fi
+  fi
   echo
   STATE_SNAPSHOT_IMAGE="${RMD_STATE_SNAPSHOT_IMAGE:-${REF}}"
   # Operator ruling 2026-10-06: keep the newest 2 (was 7), on the state disk, never /mnt/scratch.
@@ -899,10 +911,7 @@ const s = snapshotState('${SNAP_IN_STATE}', '${SNAP_IN_BACKUPS}');
 console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.length, s.linked.length, s.vanished.length, s.ledgerTrimmedBytes);"
   # Only snapshotState's own names (`state-backup.<ISO stamp, : and . as ->`) are listed or expired.
   is_snapshot_name() {
-    case "$1" in
-      state-backup.[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]-[0-9][0-9]-[0-9][0-9]-[0-9][0-9][0-9]Z) return 0 ;;
-    esac
-    return 1
+    [[ "$1" =~ ^state-backup\.[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}-[0-9]{3}Z(-[0-9]+-[0-9]+)?$ ]]
   }
   # Every snapshot under <backup dir>, oldest first (the ISO stamp sorts chronologically).
   list_snapshots() {
@@ -1092,10 +1101,10 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     if [ "${snap_excess}" -gt 0 ]; then
       snap_seen=0
       while IFS= read -r old_snap; do
-        snap_seen=$((snap_seen + 1))
-        [ "${snap_seen}" -le "${snap_excess}" ] || break
+        [ "${snap_seen}" -lt "${snap_excess}" ] || break
         [ -n "${old_snap}" ] && [ "${old_snap}" != "${snap_name}" ] || continue
         rm -rf -- "${snap_backups:?}/${old_snap}"
+        snap_seen=$((snap_seen + 1))
         echo "  expired ${old_snap} (keeping the newest ${STATE_BACKUP_KEEP})"
       done <<<"${snap_all}"
     fi
@@ -1126,12 +1135,15 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
     local old
     while IFS= read -r old; do
       case "${old}" in
-        "$1"-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) printf '%s\n' "${old}" ;;
+        "$1"-*)
+          if [[ "${old#"$1"-}" =~ ^[0-9]{8}T[0-9]{6}Z(-[0-9]+-1)?$ ]]; then
+            printf '%s\n' "${old}"
+          fi ;;
       esac
     done
   }
   offhost_disk_snapshot() { # <resource group> <disk>
-    local rg="$1" disk="$2" out rc disk_id disk_loc name got want all count excess old seen=0
+    local rg="$1" disk="$2" out rc disk_id disk_loc name got want all count excess old seen=0 attempt duplicate=0
     if ! out="$(sync 2>&1)"; then
       offhost_fail "sync failed, so a disk snapshot could miss tonight's archives:" "${out}"
       return
@@ -1143,12 +1155,27 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
       return
     fi
     name="${disk}-$(date -u +%Y%m%dT%H%M%SZ)"
-    out="$("${OFFHOST_AZ}" snapshot create -g "${rg}" -n "${name}" --source "${disk_id}" -l "${disk_loc}" \
-      --incremental true --tags purpose=fleet-state-backup created-by=host-update -o none 2>&1)" && rc=0 || rc=$?
-    if [ "${rc}" -ne 0 ]; then
+    want="Succeeded|fleet-state-backup|host-update|${disk_id}"
+    for attempt in 0 1; do
+      out="$("${OFFHOST_AZ}" snapshot create -g "${rg}" -n "${name}" --source "${disk_id}" -l "${disk_loc}" \
+        --incremental true --tags purpose=fleet-state-backup created-by=host-update -o none 2>&1)" && rc=0 || rc=$?
+      [ "${rc}" -ne 0 ] || break
+      case "${out}" in
+        *OperationNotAllowed*|*AlreadyExists*|*already\ exists*|*Conflict*)
+          got="$("${OFFHOST_AZ}" snapshot show -g "${rg}" -n "${name}" \
+            --query "join('|', [provisioningState, tags.purpose, tags.\"created-by\", creationData.sourceResourceId])" -o tsv 2>&1)" || got=""
+          if [ "$(printf '%s' "${got}" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "${want}" | tr '[:upper:]' '[:lower:]')" ]; then
+            duplicate=1
+            break
+          fi
+          if [ "${attempt}" -eq 0 ]; then
+            name="${name}-$$-1"
+            continue
+          fi ;;
+      esac
       offhost_fail "az snapshot create -g ${rg} -n ${name} exited ${rc}:" "${out}"
       return
-    fi
+    done
     got="$("${OFFHOST_AZ}" snapshot show -g "${rg}" -n "${name}" \
       --query "join('|', [provisioningState, tags.purpose, tags.\"created-by\", creationData.sourceResourceId])" -o tsv 2>&1)" && rc=0 || rc=$?
     want="Succeeded|fleet-state-backup|host-update|${disk_id}"
@@ -1158,6 +1185,9 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
       return
     fi
     echo "host-update: state snapshot off-host copy — azure disk snapshot ${rg}/${name} verified (incremental, of ${disk})"
+    if [ "${duplicate}" -eq 1 ]; then
+      echo "host-update: state snapshot off-host copy — ${rg}/${name} duplicate verified copy of ${disk}"
+    fi
     # Retention after a verified snapshot, of this rung's own only, oldest first by creation time.
     all="$("${OFFHOST_AZ}" snapshot list -g "${rg}" \
       --query "sort_by([?tags.purpose=='fleet-state-backup' && tags.\"created-by\"=='host-update'], &timeCreated)[].name" -o tsv 2>&1)" && rc=0 || rc=$?
@@ -1250,6 +1280,10 @@ console.log('RMD_STATE_SNAPSHOT', s.archiveDir.split('/').pop(), s.entries.lengt
   else
     state_snapshot_offhost=ok
     offhost_blob "${offhost_a}" "${offhost_b}"
+  fi
+  if [ -n "${HOST_RECLAIM_LOCK_TAKEN:-}" ]; then
+    rmd_release_host_recycle_lock "${HOST_RECLAIM_LOCK_TAKEN}"
+    HOST_RECLAIM_LOCK_TAKEN=""
   fi
 fi
 

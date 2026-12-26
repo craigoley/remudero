@@ -40,12 +40,14 @@ import {
   projectPlan,
   readLedgerLines,
   readMergeCreditedTaskIds,
+  readMergeCreditedTaskIdsAsync,
   SERVE_KEEPS_CREDITS_IN_MEMORY,
   taskIdFromRunBranch,
   isDispatchBreakerTripped,
   dispatchesWithoutNewOwnedPr,
   DEFAULT_MAX_TASK_DISPATCHES,
-  readLedgerUnionMemoized,
+  STATUS_BOARD_MIN_ROTATIONS,
+  STATUS_BOARD_WINDOW_MS,
   type GhFailureReason,
   type GitHub,
   type LedgerLines,
@@ -105,7 +107,7 @@ import {
   type Policy,
 } from "./policy.js";
 import { buildActionResultsRoute } from "./action-results.js";
-import { createLedgerRotationMemo, incrementalLedgerDigestVersion, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
+import { createLedgerRotationMemo, incrementalLedgerDigestVersion, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { inboxFirstSeenPath, readInboxFirstSeen, withSkillDraftVerdictLock } from "./skill-workshop.js";
 import { InflightLockError, withInflightLock } from "./inflight-lock.js";
@@ -1259,7 +1261,8 @@ function activityRows(
  * One rotation's rows reduced to those that could reach {@link activityRows}' bound: its newest
  * {@link OPERATOR_ACTIVITY_MAX_ITEMS} activities by {@link rankedActivityRows}' rank, kept in file order. The
  * union's newest items are the newest of these, and every row of an item's duplicate key ranked before it
- * is kept too, so each id's duplicate count is unchanged.
+ * is kept too, so each id's duplicate count is unchanged. A change here must bump
+ * {@link OPERATOR_ACTIVITY_ROTATION_DIGEST}'s version: rows kept by the old rule would be served as the new rule's.
  */
 export function operatorActivityCandidates(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   return rankedActivityRows(rows)
@@ -1267,6 +1270,49 @@ export function operatorActivityCandidates(rows: Array<Record<string, unknown>>)
     .map((r) => r.index)
     .sort((a, b) => a - b)
     .map((index) => rows[index]);
+}
+
+/** Where {@link operatorActivityCandidates}' rows of an archive are kept, so every reader of them saves work for the others. */
+export const OPERATOR_ACTIVITY_ROTATION_DIGEST = { holder: "operator-activity", durableDigest: { reducerVersion: "1" } };
+
+/**
+ * The rows {@link activityRows} would show of the live file and the board window's archives together. It goes back one
+ * archive at a time and skips each one stamped before the oldest row it would show: an archive's rows were written
+ * before its stamp. The live file alone usually holds enough, so most reads open no archive.
+ */
+async function newestActivityRows(
+  ledgerPath: string,
+  live: ReadonlyArray<Record<string, unknown>>,
+  rotations: LedgerRotationMemo,
+): Promise<Array<Record<string, unknown>>> {
+  let newest: Array<Record<string, unknown>> = [];
+  let ranked = true;
+  let pass: LedgerRotationMemoPass | undefined;
+  const rankNewest = (): Array<Record<string, unknown>> => {
+    if (!ranked) newest = operatorActivityCandidates(newest);
+    ranked = true;
+    return newest;
+  };
+  const oldestShownMs = (): number => rankNewest().length < OPERATOR_ACTIVITY_MAX_ITEMS ? Number.NEGATIVE_INFINITY
+    : newest.reduce((oldest, row) => Math.min(oldest, Date.parse(String(row.ts))), Number.POSITIVE_INFINITY);
+  await readLedgerUnionRecordsMemoized(dirname(ledgerPath), {
+    ...rotations,
+    pass: (opts) => {
+      newest = [];
+      return (pass = rotations.pass(opts));
+    },
+  }, {
+    liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS, minRotations: STATUS_BOARD_MIN_ROTATIONS,
+    readLiveRecords: () => live,
+    onRecord: (row) => {
+      newest.push(row);
+      ranked = false;
+    },
+    // An archive still to be loaded read as empty here, so whether an older one is needed is asked again after the load.
+    selectRotation: (entry) => pass!.missing().length === 0 &&
+      !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < oldestShownMs()),
+  });
+  return rankNewest();
 }
 
 function workstreamRows(
@@ -1412,14 +1458,15 @@ export function buildOperatorActivityProjection(input: OperatorActivityProjectio
  * empty workstream.
  */
 export function buildOperatorActivityRoute(deps: PanelGraphDeps, readPlanSnapshot?: () => Plan): Route {
-  const rotations = createLedgerRotationMemo(operatorActivityCandidates);
+  const rotations = createLedgerRotationMemo(operatorActivityCandidates, OPERATOR_ACTIVITY_ROTATION_DIGEST);
   return {
     method: "GET",
     path: "/v1/operator-activity",
     scope: "read",
     handler: async (_req, res) => {
-      const candidates = await readLedgerUnionMemoized(deps.ledgerPath, rotations);
-      if (!candidates.present) {
+      // ledger-read-intent: live — the frontier and projection read what /v1/plan/view reads; the activities add the archives.
+      const liveLedger = readLedgerLines(deps.ledgerPath);
+      if (!liveLedger.present) {
         sendJson(res, 200, {
           version: OPERATOR_ACTIVITY_CONTRACT_VERSION,
           state: "unavailable",
@@ -1432,9 +1479,7 @@ export function buildOperatorActivityRoute(deps: PanelGraphDeps, readPlanSnapsho
       }
       try {
         const plan = readPanelPlan(deps, readPlanSnapshot);
-        // Activities come from the memoized union, so no refresh re-parses every rotation on serve's loop.
-        // ledger-read-intent: live — the frontier and projection read what /v1/plan/view reads.
-        const liveLedger = readLedgerLines(deps.ledgerPath);
+        const activities = await newestActivityRows(deps.ledgerPath, liveLedger, rotations);
         const projection = projectPlan(plan, {
           ledgerPath: deps.ledgerPath,
           github: deps.statusGithub,
@@ -1444,7 +1489,7 @@ export function buildOperatorActivityRoute(deps: PanelGraphDeps, readPlanSnapsho
         sendJson(res, 200, buildOperatorActivityProjection({
           plan,
           projection,
-          ledgerLines: candidates,
+          ledgerLines: activities,
           frontierLedgerLines: liveLedger,
           githubReadFailed: deps.statusGithub.readFailed?.() === true,
           githubFailureReason: deps.statusGithub.readFailureReason?.(),
@@ -2241,25 +2286,29 @@ export function projectInboxPlan(deps: Pick<PanelGraphDeps, "ledgerPath" | "stat
   return { projection, boardReferents, ...asks, lapseReferentPlan: combined ?? undefined };
 }
 
-/** Only declined ops asks need the judge's archive-aware dependency flags, never the write verbs. */
-function opsDeclineLapseFlags(ledgerPath: string, plan: Plan, combined: Plan | undefined, proposals: readonly Proposal[],
-  ledgerLines: LedgerLines, receipts: readonly VerdictReceipt[]): Map<string, boolean> {
-  const flags = new Map<string, boolean>();
-  if (!combined) return flags;
+/** The declined ops asks whose dependencies the combined plan holds: the only ones that need merge credit. */
+function opsDeclineLapseTasks(plan: Plan, combined: Plan | undefined, proposals: readonly Proposal[],
+  ledgerLines: LedgerLines, receipts: readonly VerdictReceipt[]): Plan["tasks"] {
+  if (!combined) return [];
   const verdicts = proposalVerdictsWithReceipts(ledgerLines, receipts);
-  const tasks = proposals.flatMap(proposal => {
+  return proposals.flatMap(proposal => {
     const id = /^verify-human:([A-Za-z0-9-]+)$/.exec(proposal.id)?.[1];
     const task = id && !plan.byId.has(id) && !verdicts.isRatified(proposal.id) && verdicts.isDeclined(proposal.id)
       ? combined.byId.get(id) : undefined;
     return task && (task.depends_on ?? []).every(dep => combined.byId.has(dep)) ? [task] : [];
   });
-  if (tasks.length === 0) return flags;
-  const candidates = new Set(tasks.flatMap(task => task.depends_on ?? []));
-  const credited = candidates.size === 0 ? new Set<string>()
-    : readMergeCreditedTaskIds(ledgerPath, { candidates, readLive: () => ledgerLines }).credited;
+}
+
+/** Only declined ops asks need the judge's archive-aware dependency flags, never the write verbs. */
+function opsDeclineLapseFlags(combined: Plan | undefined, tasks: Plan["tasks"], credited: ReadonlySet<string>): Map<string, boolean> {
+  const flags = new Map<string, boolean>();
+  if (!combined) return flags;
   for (const task of tasks) flags.set(task.id, (task.depends_on ?? []).every(dep => planTaskLanded(combined.byId.get(dep), credited)));
   return flags;
 }
+
+/** The ids the unmerged dependencies of those tasks are asked about. */
+const opsDeclineCreditCandidates = (tasks: Plan["tasks"]): Set<string> => new Set(tasks.flatMap(task => task.depends_on ?? []));
 
 /** Add only named ops tasks to the ask plan; retain the public projection. */
 function opsAskTasks(deps: Pick<PanelGraphDeps, "inboxReferentPlan">, plan: Plan, projection: Map<string, StatusProjection>,
@@ -2446,14 +2495,22 @@ function inboxWriteKey({ stamps, sha, ledgerStamp, receiptsStamp }: ReturnType<t
   return sha === undefined ? undefined : JSON.stringify([stamps, sha, ledgerStamp, receiptsStamp]);
 }
 
+/** Everything a fingerprint reads before merge credit, with the one read left to the caller. */
+interface InboxFingerprintStage {
+  /** The dependency ids of the declined ops asks, whose merge credit the flags need. */
+  creditCandidates: ReadonlySet<string>;
+  ledgerLines: LedgerLines;
+  finish: (credited: ReadonlySet<string>) => InboxFingerprint;
+}
+
 /**
  * Stamp everything a classification reads — BEFORE reading it, so a write racing the pass invalidates the next one.
  * The ledger enters through what classification reads off it (its ratify/decline verdicts, and the projection's
  * merged facts), never its raw stamp: the daemon appends to it continuously, and a stamp would recompute on every
  * unrelated row.
  */
-function inboxFingerprint(deps: PanelGraphDeps, state: InboxClassifyState, readPlanSnapshot?: () => Plan, archiveReleases?: ReadonlyMap<string, string>, inputs = stampInboxInputs(deps),
-  verdictReceipts: readonly VerdictReceipt[] = readVerdictReceipts(join(deps.inboxRoot, "state"))): InboxFingerprint {
+function inboxFingerprintStage(deps: PanelGraphDeps, state: InboxClassifyState, readPlanSnapshot?: () => Plan, archiveReleases?: ReadonlyMap<string, string>, inputs = stampInboxInputs(deps),
+  verdictReceipts: readonly VerdictReceipt[] = readVerdictReceipts(join(deps.inboxRoot, "state"))): InboxFingerprintStage {
   const { stamps, sha, ledgerStamp } = inputs;
   const receiptsKey = createHash("sha256").update(JSON.stringify(verdictReceipts)).digest("hex");
   if (state.ledger === undefined || state.ledger.stamp !== ledgerStamp || state.ledger.receiptsKey !== receiptsKey) {
@@ -2474,12 +2531,32 @@ function inboxFingerprint(deps: PanelGraphDeps, state: InboxClassifyState, readP
   }
   const readProposals = inboxProposalReader(deps);
   const { projection, boardReferents, askPlan, askProjection, lapseReferentPlan } = projectInboxPlan(deps, plan, ledgerLines, readProposals);
-  const opsDeclineFlags = opsDeclineLapseFlags(deps.ledgerPath, plan, lapseReferentPlan, readProposals(), ledgerLines, verdictReceipts);
-  const archiveKey = archiveReleases?.size ? [...archiveReleases].sort(([a], [b]) => a.localeCompare(b)) : null;
-  const key = JSON.stringify([stamps, sha ?? null, verdictDigest, projectionDigest(askProjection, boardReferents), archiveKey,
-    ...askTasksKey(plan, askPlan), [...opsDeclineFlags]]);
-  return { key, writeKey: inboxWriteKey(inputs), sha, plan, planKey, readPlanSnapshot, readProposals, projection, askPlan, askProjection,
-    boardReferents, ledgerLines, archiveReleases, verdictReceipts, opsDeclineFlags };
+  const declineTasks = opsDeclineLapseTasks(plan, lapseReferentPlan, readProposals(), ledgerLines, verdictReceipts);
+  const finish = (credited: ReadonlySet<string>): InboxFingerprint => {
+    const opsDeclineFlags = opsDeclineLapseFlags(lapseReferentPlan, declineTasks, credited);
+    const archiveKey = archiveReleases?.size ? [...archiveReleases].sort(([a], [b]) => a.localeCompare(b)) : null;
+    const key = JSON.stringify([stamps, sha ?? null, verdictDigest, projectionDigest(askProjection, boardReferents), archiveKey,
+      ...askTasksKey(plan, askPlan), [...opsDeclineFlags]]);
+    return { key, writeKey: inboxWriteKey(inputs), sha, plan, planKey, readPlanSnapshot, readProposals, projection, askPlan, askProjection,
+      boardReferents, ledgerLines, archiveReleases, verdictReceipts, opsDeclineFlags };
+  };
+  return { creditCandidates: opsDeclineCreditCandidates(declineTasks), ledgerLines, finish };
+}
+
+/** The synchronous fingerprint: merge credit through the whole-archive reader, for callers off the serve path. */
+function inboxFingerprint(...args: Parameters<typeof inboxFingerprintStage>): InboxFingerprint {
+  const stage = inboxFingerprintStage(...args);
+  const deps = args[0];
+  return stage.finish(stage.creditCandidates.size === 0 ? new Set<string>()
+    : readMergeCreditedTaskIds(deps.ledgerPath, { candidates: stage.creditCandidates, readLive: () => stage.ledgerLines }).credited);
+}
+
+/** The serve-path fingerprint: the same credit, read through the sliced async reader so no archive walk holds the loop. */
+async function inboxFingerprintSliced(...args: Parameters<typeof inboxFingerprintStage>): Promise<InboxFingerprint> {
+  const stage = inboxFingerprintStage(...args);
+  const deps = args[0];
+  return stage.finish(stage.creditCandidates.size === 0 ? new Set<string>()
+    : (await readMergeCreditedTaskIdsAsync(deps.ledgerPath, { candidates: stage.creditCandidates, readLive: () => stage.ledgerLines })).credited);
 }
 
 /**
@@ -2578,7 +2655,7 @@ export async function classifyAllProposalsSliced(
   const retained = await readRetainedHumanReleases(deps);
   const inputs = stampInboxInputs(deps);
   const stored = readVerdictReceipts(join(deps.inboxRoot, "state"));
-  const fp = inboxFingerprint(deps, state, readPlanSnapshot, retained.receipts, inputs,
+  const fp = await inboxFingerprintSliced(deps, state, readPlanSnapshot, retained.receipts, inputs,
     retained.verdictReceiptsRead ? mergeVerdictReceipts(stored, retained.verdictReceipts) : stored);
   const attentionEvidence = attentionEvidenceFor(retained, fp.ledgerLines, fp.plan, fp.projection);
   // Only a complete archive read may replace the store; a partial one keeps what the store already holds.

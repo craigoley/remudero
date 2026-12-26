@@ -8,7 +8,7 @@
 // status, and SIGTERM aborts the run through the AbortController the worker spawns chain (ADR 0007 A.7).
 import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import type { Duplex, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
@@ -17,6 +17,7 @@ import { collectAtAgentWait, installAgentStartHook, observeAgentWait, type Agent
 import { runsBundled } from "./lib/child-entry-argv.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { startRunChildInstallationBudget } from "./lib/installation-budget-start.js";
+import { keepPlanParses } from "./lib/kept-plan-parses.js";
 import { markRunChildProcessActor } from "./lib/ledger.js";
 import { appendLedger } from "./lib/ledger.js";
 import { loadConfig } from "./lib/config.js";
@@ -28,6 +29,7 @@ import type { Plan, Task } from "./lib/plan.js";
 import { createProbeVerdictCache, PROBE_VERDICTS_FD, readSharedProbeVerdicts, type ProbeVerdictCache } from "./lib/probe-verdicts.js";
 import { DETACHED_WORK_CAPABILITY, HOSTED_DETACHED_WORK_KINDS, readWorkSpec, type DetachedWorkKind, type DetachedWorkSpec } from "./lib/run-child.js";
 import { forgetRunChildAllocator } from "./lib/run-child-allocator.js";
+import { profilesRunChild, RUN_CHILD_CPU_STEP, withRunChildCpu } from "./lib/run-child-cpu.js";
 import { withRunChildReservation } from "./lib/run-child-reservation.js";
 import type { RunResult } from "./lib/run-result.js";
 import {
@@ -236,6 +238,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
   const onTerm = (): void => abort.abort();
   if (!probeMode) signals.on("SIGTERM", onTerm);
   let restoreActor: (() => void) | undefined;
+  let stopKeepingParses: (() => void) | undefined;
   const cleanup = async (): Promise<void> => {
     try {
       try { refresh?.stop?.(); }
@@ -284,6 +287,12 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
         return 1;
       }
       planSnapshot = handOver.planSnapshot;
+    }
+    try {
+      stopKeepingParses = keepPlanParses(dirname(ledgerPathFor(loadConfig())), value.engine.sourceHash);
+    } catch (error) {
+      // Carried, not erased: stderr names it. Without the store the run parses its plan itself, as before.
+      stderr(`run-child: the kept plan parses are not used: ${String(error)}\n`);
     }
     status("starting", "load", {});
     const loaded = await (deps.loadRunPath ?? defaultLoadRunPath)() as { runTask?: RunChildRunTask; runDetachedWork?: RunChildDetachedWork } | undefined;
@@ -414,7 +423,12 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
       status("failed", "credentials", {}, { class: "spawn_infra_blocked", reasonClass: "spawn_infra_blocked", message: `credential startup failed: ${String(error)}` });
       return 1;
     }
-    if (!probeMode) return await runTaskInChild(spec.value);
+    if (!probeMode) {
+      if (!profilesRunChild(runId)) return await runTaskInChild(spec.value);
+      const work = readWorkSpec(dir);
+      return await withRunChildCpu(() => runTaskInChild(spec.value), (fields) => appendLedger(ledgerPathFor(loadConfig()),
+        { run_id: runId, task_id: spec.value.taskId, step: RUN_CHILD_CPU_STEP, kind: typeof work === "object" ? work.kind : "build", ...fields }));
+    }
     status("starting", "load", {});
     const loadStart = clock();
     const loaded = await (deps.loadRunPath ?? defaultLoadRunPath)() as { runDetachedWork?: RunChildDetachedWork } | undefined;
@@ -457,6 +471,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
     if (!probeMode) {
       signals.off("SIGTERM", onTerm);
       restoreActor?.();
+      stopKeepingParses?.();
     }
     if (credentialsEntered) {
       if (previousDir === undefined) delete process.env[RUN_CHILD_DIR_ENV];

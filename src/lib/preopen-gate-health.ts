@@ -8,10 +8,10 @@ const coldStartMs = 15 * 60_000;
 // PRIMARY CONTROL: a non-pass streak must have at most this probability under the last passing window.
 const unhealthyProbability = 0.01;
 
-const readHistory = createIncrementalLedgerUnion({ holder: "preopen-gate-health", reducerVersion: "3",
+const readHistory = createIncrementalLedgerUnion({ holder: "preopen-gate-health", reducerVersion: "4",
   project: row => Object.fromEntries(["ts", "step", "run_id", "result", "reason", "duration_ms", "light_duration_ms", "backstop_ms", "backstop_basis",
     "failed", "failed_detail", "action", "streak_first_ts", "health_state",
-    "decided_by", "hosted_outcome", "hosted_agrees", "hosted_queue_ms", "hosted_run_ms"].filter(key => row[key] !== undefined).map(key => [key, row[key]])) });
+    "decided_by", "hosted_outcome", "hosted_agrees", "hosted_queue_ms", "hosted_run_ms", "suites_ms"].filter(key => row[key] !== undefined).map(key => [key, row[key]])) });
 
 /** Read the same fleet history for gate admission and alert deduplication; never trust a partial corpus. */
 export function readPreopenGateRows(stateDir: string): readonly Row[] {
@@ -39,6 +39,20 @@ function timestamp(row: Row): number {
 }
 function measured(row: Row): boolean {
   return row.result === "pass" || row.result === "fail";
+}
+
+/** What a step's name starts with when it is an older test that the hosted run saw this build break. The test's path follows. */
+export const BROKEN_SUITE_STEP = "older-test: ";
+
+/**
+ * The row of the fast gate alone. A test the build broke is no step of the host's gate, and says nothing about its sandbox:
+ * a gate that failed for such tests only did pass.
+ */
+export function hostGateRow(row: Row): Row {
+  if (row.result !== "fail" || !Array.isArray(row.failed)) return row;
+  const failed = row.failed.filter(name => !String(name).startsWith(BROKEN_SUITE_STEP));
+  if (failed.length === row.failed.length) return row;
+  return { ...row, failed, ...(failed.length === 0 ? { result: "pass" } : {}) };
 }
 
 /** One recent run: how long it took, or (not `complete`) a time it is known to have needed at least. */
@@ -74,7 +88,7 @@ function quantile(sorted: readonly RunTime[], fraction: number): number | undefi
  * their first seconds, and every later run was cut off before its tests ended. Few or old passes can mislead the same way.
  */
 export function preopenGateHealth(rows: readonly Row[], now: number): PreopenGateHealth {
-  const gates = rows.filter(row => row.step === step && timestamp(row) <= now);
+  const gates = rows.filter(row => row.step === step && timestamp(row) <= now).map(hostGateRow);
   const recent = gates.filter(row => timestamp(row) >= now - windowMs);
   const times = recent.map(runTime).filter(run => run !== undefined).sort((a, b) => a.ms - b.ms || Number(b.complete) - Number(a.complete));
   const learned = times.some(run => run.complete);
@@ -154,4 +168,14 @@ export function hostedGateStanding(rows: readonly Row[], now: number): HostedGat
     return { decides: false, reason: `the two gates disagreed on ${disagreed} of ${pairs.length} heads`, waitMs };
   }
   return { decides: true, waitMs };
+}
+
+/**
+ * How long after its event a hosted run's suite reports are worth waiting for: the longest its parts took in the last seven
+ * days, queue included, as {@link hostedGateStanding} counts it. Undefined without one. A wait that ends too soon does not stay
+ * so: a build that the host's own gate decides takes longer than the suites, and records their time.
+ */
+export function hostedSuitesWaitMs(rows: readonly Row[], now: number): number | undefined {
+  const times = rows.filter(row => row.step === step && timestamp(row) <= now && timestamp(row) >= now - windowMs).map(row => row.suites_ms).filter(positive);
+  return times.length === 0 ? undefined : Math.max(...times);
 }
