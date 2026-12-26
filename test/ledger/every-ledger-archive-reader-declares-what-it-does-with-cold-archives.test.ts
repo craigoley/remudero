@@ -1,3 +1,4 @@
+// @census-reads: src/ scripts/ — the census walks both trees inside an imported function, so its reads cannot be derived.
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
