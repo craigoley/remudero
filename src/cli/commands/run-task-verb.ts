@@ -5825,7 +5825,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (ended) return ended;
   }
 
-  // ── Reclaim debris from crashed runs (WS-1: a max-turns death left its worktree and branch) BEFORE adding ours, so
+  // ── Reclaim debris from crashed prior runs (WS-1: a max-turns death left its worktree and branch) BEFORE adding ours, so
   // leftovers cannot block them. Best-effort and ledgered.
   const pruned = pruneStaleRuns(repoDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
   if (pruned.worktrees.length || pruned.branches.length || pruned.skipped.length) {
