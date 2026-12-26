@@ -12,7 +12,7 @@
  * {@link PLAN_PR_REFRESH_BOUND} times, then escalate to the operator.
  */
 import { spawnSync } from "node:child_process";
-import { closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { isOwnFileRefreshRow } from "./ledger-carry.js";
@@ -313,6 +313,9 @@ export interface PlanSafetyGitResult {
   signal?: string | null;
   /** W1-T9670: the tail of what git wrote to stderr ({@link STDERR_TAIL_CHARS}). */
   stderr?: string;
+  /** What git printed, undecoded, for a call that asked for `"bytes"`; `stdout` is then empty. A runner may ignore the
+   *  ask and answer with `stdout`. The memory is shared, so a worker thread is handed it without a copy. */
+  bytes?: Uint8Array<SharedArrayBuffer>;
 }
 
 /** W1-T9670: how much of git's stderr a reading keeps — its last lines name the failure. */
@@ -323,7 +326,7 @@ function stderrTail(text: string | undefined): string {
   return t.length > STDERR_TAIL_CHARS ? `...${t.slice(-STDERR_TAIL_CHARS)}` : t;
 }
 /** One git call in the repo clone; never throws for a non-zero exit. */
-export type PlanSafetyGit = (args: readonly string[], stdin?: string) => PlanSafetyGitResult | Promise<PlanSafetyGitResult>;
+export type PlanSafetyGit = (args: readonly string[], stdin?: string, as?: "bytes") => PlanSafetyGitResult | Promise<PlanSafetyGitResult>;
 
 export function planSafetyGitSync(cwd: string): PlanSafetyGit {
   return (args, stdin) => {
@@ -336,12 +339,17 @@ export function planSafetyGitSync(cwd: string): PlanSafetyGit {
 const STDOUT_CAP_BYTES = 1 << 26;
 
 /** The whole of `path`, or a throw when it holds more than `cap` bytes. One descriptor, so the size is the read file's own. */
-function readWithin(path: string, cap: number): string {
+function readWithin(path: string, cap: number, as?: "bytes"): Pick<PlanSafetyGitResult, "stdout" | "bytes"> {
   const fd = openSync(path, "r");
   try {
+    const { size } = fstatSync(fd);
     // Node's reason, kept beside git's own words, as execFile's maxBuffer reported it.
-    if (fstatSync(fd).size > cap) throw new Error("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
-    return readFileSync(fd, "utf8");
+    if (size > cap) throw new Error("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+    if (as === undefined) return { stdout: readFileSync(fd, "utf8") };
+    const bytes = new Uint8Array(new SharedArrayBuffer(size));
+    let end = 0;
+    for (let got = -1; end < size && got !== 0; end += got) got = readSync(fd, bytes, end, size - end, end);
+    return { stdout: "", bytes: bytes.subarray(0, end) };
   } finally {
     closeSync(fd);
   }
@@ -357,7 +365,7 @@ function readWithin(path: string, cap: number): string {
  * helper starts git, so the fork copies the helper's memory map and not the daemon's.
  */
 export function planSafetyGitAsync(cwd: string): PlanSafetyGit {
-  return async (args, stdin) => {
+  return async (args, stdin, as) => {
     let dir: string | undefined;
     let said = "";
     try {
@@ -368,10 +376,10 @@ export function planSafetyGitAsync(cwd: string): PlanSafetyGit {
       const ended = await runRouted({ file: "git", args, cwd, files: { in: input, out }, timeoutMs: GIT_CALL_MS });
       said = ended.stderr;
       if (ended.error !== undefined) throw new Error(`spawn git ${ended.error}`);
-      const stdout = readWithin(out, STDOUT_CAP_BYTES);
+      const printed = readWithin(out, STDOUT_CAP_BYTES, as);
       // a child killed at its bound is a kill, even when it trapped the signal and exited 0.
-      if (ended.timedOut) return { status: null, stdout, signal: ended.signal ?? "SIGTERM", stderr: stderrTail(said) };
-      return { status: ended.exitCode, stdout, signal: ended.signal, stderr: stderrTail(said) };
+      if (ended.timedOut) return { status: null, ...printed, signal: ended.signal ?? "SIGTERM", stderr: stderrTail(said) };
+      return { status: ended.exitCode, ...printed, signal: ended.signal, stderr: stderrTail(said) };
     } catch (e) {
       return { status: null, stdout: "", signal: null, stderr: stderrTail(`${said}\n${String((e as Error)?.message ?? e)}`) };
     } finally {
