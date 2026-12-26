@@ -901,7 +901,8 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
-import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, ratchetEmittedSteps, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
+import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
+import { ratchetEmittedSteps } from "./lib/merged-ratchet-worker.js";
 import {
   COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
   SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,

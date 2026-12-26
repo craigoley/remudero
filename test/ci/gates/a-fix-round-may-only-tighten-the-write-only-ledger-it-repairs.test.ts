@@ -16,13 +16,14 @@ import {
   SELF_SERVE_BASELINES,
   WRITE_ONLY_LEDGER_BASELINE,
   WRITE_ONLY_LEDGER_GATE,
-  judgeSelfServeRound,
+  judgeSelfServeRound as judgeRound,
   judgeWriteOnlyBaselineEdit,
   selfServeBaselinePromptLine,
   selfServeBaselinesForFailures,
   type StepPresence,
 } from "#src/lib/baseline-self-serve.js";
 import type { Config } from "#src/lib/config.js";
+import { ratchetEmittedSteps } from "#src/lib/merged-ratchet-worker.js";
 import { renderFixPrompt } from "#src/lib/prompt-render.js";
 import type { CiFailure } from "#src/lib/sweep.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -30,6 +31,10 @@ import type { WorkerResult } from "#src/lib/worker.js";
 import { BASELINE_PATH, GATE } from "#scripts/write-only-ledger-step-ratchet.mjs";
 import { prBranchRepo } from "#test/helpers/pr-branch-repo.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
+
+/** The judge as the fix rung calls it: with the scan that runs on a worker thread. */
+const judgeSelfServeRound = (git: Parameters<typeof judgeRound>[0], input: Omit<Parameters<typeof judgeRound>[1], "scan">) =>
+  judgeRound(git, { ...input, scan: ratchetEmittedSteps });
 
 const ledger = (writeOnly: string[], recordOnly: Record<string, string>, comment = "debt only shrinks") =>
   `${JSON.stringify({ _comment: comment, writeOnly, recordOnly }, null, 2)}\n`;
