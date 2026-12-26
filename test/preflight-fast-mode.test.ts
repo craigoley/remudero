@@ -5,6 +5,7 @@ import { test, type TestContext } from "node:test";
 
 import type { PreflightSpawn } from "#src/lib/commit-message.js";
 import { FAST_GATE_STEPS, FAST_PROFILES, SANDBOX_REPOSITORY, fastProfileFor, runPreflightFast } from "#src/lib/ci-parity.js";
+import type { PreflightPhaseEvent, PreflightPhaseReporter } from "#src/lib/preflight-phase-progress.js";
 import { preflightCommand } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { finishJudgedRun } from "#test/helpers/judged-pool-run.js";
@@ -345,4 +346,104 @@ test("W1-T15966 criterion 3: registering the sandbox quality profile preserves e
   assert.deepEqual(named.steps.map((s) => s.name), without.steps.map((s) => s.name));
   assert.deepEqual(harness.calls.map((c) => [c.file, ...c.args]), bare.calls.map((c) => [c.file, ...c.args]));
   assert.ok(without.steps.length >= FAST_GATE_STEPS.length - 1);
+});
+
+// ── W1-T16609: a silent fast gate names the step it is in ──
+
+const PROGRESS_STEPS = ["census:a", "census:b", "census:c"].map((script) => ({
+  job: script, script, reason: "same-class", boundMs: 60_000,
+}));
+const PROGRESS_PACKAGE_JSON = JSON.stringify({ scripts: Object.fromEntries(PROGRESS_STEPS.map(({ script }) => [script, "echo stub"])) });
+
+/** Runs three census steps on a fake clock and records observer and spawn calls in order. `slow` costs enough to be re-measured
+ *  once, `throws` never returns, `fails` exits 1. */
+function observedFastRun(opts: { slow?: string; throws?: string; fails?: string; onPhase?: PreflightPhaseReporter | "record" } = {}) {
+  const order: string[] = [];
+  const events: PreflightPhaseEvent[] = [];
+  let clock = 0;
+  const seen = new Set<string>();
+  const spawn: PreflightSpawn = (_file, args) => {
+    const script = args.at(-1)!;
+    order.push(`spawn:${script}`);
+    clock += script === opts.slow && !seen.has(script) ? 50_000 : 1_000;
+    seen.add(script);
+    if (script === opts.throws) throw new Error("spawn refused");
+    return { status: script === opts.fails ? 1 : 0, stdout: "", stderr: script === opts.fails ? "gate said no" : "" };
+  };
+  const record: PreflightPhaseReporter = (event) => { events.push(event); order.push(`${event.event}:${event.phase}`); };
+  const onPhase = opts.onPhase === "record" ? record : opts.onPhase;
+  const result = runPreflightFast(REPO_ROOT, {
+    spawn, packageJsonText: PROGRESS_PACKAGE_JSON, steps: PROGRESS_STEPS, now: () => clock, ...(onPhase ? { onPhase } : {}),
+  });
+  return { result: { ok: result.ok, steps: result.steps.map(({ name, ok, detail }) => ({ name, ok, detail })) }, order, events };
+}
+
+test("preflight fast announces each step before that step spawns a process", () => {
+  assert.deepEqual(observedFastRun({ onPhase: "record" }).order, PROGRESS_STEPS.flatMap(({ job }) => [
+    `started:${job}`, `spawn:${job}`, `returned:${job}`,
+  ]));
+});
+
+test("preflight fast closes each announced step with a returned or threw event", () => {
+  const { events, result } = observedFastRun({ onPhase: "record", throws: "census:b" });
+  assert.deepEqual(events.map(({ phase, event }) => [phase, event]), [
+    ["census:a", "started"], ["census:a", "returned"],
+    ["census:b", "started"], ["census:b", "threw"],
+    ["census:c", "started"], ["census:c", "returned"],
+  ]);
+  for (let i = 0; i < events.length; i += 2) assert.equal(events[i]!.phaseId, events[i + 1]!.phaseId);
+  assert.equal(result.steps[1]!.ok, false, "a step that throws still fails");
+});
+
+test("a remeasured fast census step is announced again on the observer", () => {
+  const { events, result } = observedFastRun({ onPhase: "record", slow: "census:c" });
+  assert.match(result.steps[2]!.detail, /RE-MEASURED/);
+  const slow = events.filter(({ phase }) => phase === "census:c");
+  assert.deepEqual(slow.map(({ event }) => event), ["started", "returned", "started", "returned"]);
+  assert.notEqual(slow[0]!.phaseId, slow[2]!.phaseId, "the re-measure is a phase of its own");
+});
+
+test("preflight fast verdicts are identical with and without a progress observer", () => {
+  for (const opts of [{}, { fails: "census:a" }, { throws: "census:b" }, { slow: "census:c" }]) {
+    assert.deepEqual(observedFastRun({ ...opts, onPhase: "record" }).result, observedFastRun(opts).result);
+  }
+});
+
+test("a throwing preflight fast observer cannot change a step verdict", () => {
+  const expected = observedFastRun({ fails: "census:a" });
+  const throwing = observedFastRun({ fails: "census:a", onPhase: () => { throw new Error("observer broke"); } });
+  const rejecting = observedFastRun({ fails: "census:a", onPhase: () => Promise.reject(new Error("observer broke later")) });
+  for (const run of [throwing, rejecting]) {
+    assert.deepEqual(run.result, expected.result);
+    assert.deepEqual(run.order, expected.order, "no step is skipped");
+  }
+});
+
+async function commandRun(onPhase: PreflightPhaseReporter) {
+  const spawn: PreflightSpawn = (_file, args, opts) => ({ ...finishJudgedRun(args, opts), stdout: "\0feat(x): fine\n", stderr: "" });
+  const originalLog = console.log;
+  const lines: string[] = [];
+  console.log = (...args: unknown[]) => { lines.push(args.join(" ")); };
+  try {
+    return { code: await preflightCommand([], { spawn, onPhase, loadavg: () => [0, 0, 0], cpuCount: 1 }), lines };
+  } finally {
+    console.log = originalLog;
+  }
+}
+
+test("preflightCommand routes fast step progress to the injected observer", async () => {
+  const events: PreflightPhaseEvent[] = [];
+  await commandRun((event) => { events.push(event); });
+  for (const { job } of FAST_GATE_STEPS) {
+    const own = events.filter(({ phase }) => phase === job).map(({ event }) => event);
+    assert.deepEqual(own.slice(0, 2), ["started", "returned"], job);
+  }
+});
+
+test("preflight fast progress never writes to stdout", async () => {
+  const { lines } = await commandRun(() => undefined);
+  assert.equal(lines.some((line) => line.includes("preflight.phase")), false);
+  const jobs = FAST_GATE_STEPS.map(({ job }) => job);
+  const printed = lines.map((line) => jobs.find((job) => line.startsWith(`${job}: PASS`))).filter((job) => job !== undefined);
+  assert.deepEqual(printed, jobs, "each step still prints its own line, in the gate's order");
 });

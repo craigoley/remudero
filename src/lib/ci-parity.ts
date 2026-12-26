@@ -15,6 +15,7 @@ import { maskLiterals, stripComments } from "./test-impact-map.js";
 import { ciControlPlaneParity } from "./ci-control-plane.js";
 import { clockFromMillisFn, systemClock } from "./clock.js";
 import { resolveHostPole, type HostPole } from "./host-parity.js";
+import { observeSynchronousPreflightPhase, type PreflightPhaseReporter } from "./preflight-phase-progress.js";
 import { createStaticCheckTiming, type StaticCheckTiming } from "./preflight-step-timing.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale, reclaimStaleLock } from "./fs-race-safe.js";
@@ -3753,6 +3754,7 @@ export interface PreflightFastDeps {
   timingNow?: () => number;
   /** W1-T15966: the explicit `owner/repo` of the checkout. One a {@link FAST_PROFILES} row names runs that profile instead of {@link FAST_GATE_STEPS}. */
   repository?: string;
+  onPhase?: PreflightPhaseReporter;
 }
 
 export interface PreflightFastResult {
@@ -3960,7 +3962,7 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
     const { job, script, runner, boundMs, retainSuccessOutput, skipWhenAbsent } = gateSteps[i];
     const spawn = timings[i].wrap("initial");
     if (!lightSkips(job)) deps.stepLog?.running(job, true);
-    steps[i] = logged(i, runStep(job, () => {
+    steps[i] = logged(i, runStep(job, () => observeSynchronousPreflightPhase(job, () => {
       if (skipWhenAbsent !== undefined && !existsSync(join(repoRoot, skipWhenAbsent))) {
         return { ok: true, detail: `SKIPPED — no ${skipWhenAbsent}/ directory in this checkout; nothing for ${job} to check here` };
       }
@@ -4000,7 +4002,7 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
         return { ok: true, detail: `${result.detail} — COST ${elapsedMs}ms, over the ${boundMs}ms soft bound (reported, not refused)` };
       }
       return result;
-    }));
+    }, deps.onPhase)));
   }
 
   // PASS TWO (W1-T3408): compare successful entries against this run's median, insulating the
@@ -4017,11 +4019,11 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
       if (firstMs <= threshold || !steps[i].ok) continue;
       const { job, script } = gateSteps[i];
       let againMs = 0;
-      const again = runStep(job, () => {
+      const again = runStep(job, () => observeSynchronousPreflightPhase(job, () => {
         const r = timedCensus(script, timings[i].wrap("remeasure"));
         againMs = r.elapsedMs;
         return r.result;
-      });
+      }, deps.onPhase));
       if (!again.ok) {
         steps[i] = logged(i, { ...again, detail: `${again.detail} (on the re-measure after ${firstMs}ms crossed ${threshold}ms)` });
         continue;
