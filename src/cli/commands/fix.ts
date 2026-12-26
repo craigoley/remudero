@@ -4925,7 +4925,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       try {
         const body = await (deps.fetchPrBody ?? host.fetchPrBodyViaGh)(opts.prUrl);
         const fresh = await deps.runReview({
-          ...opts.reviewBase, prUrl: opts.prUrl, headRefName: opts.branch, task: opts.task, report: body,
+          ...opts.reviewBase, prUrl: opts.prUrl, headRefName: opts.branch, task: withoutOpsCatalogSource(opts.task), report: body,
           reportIsSubstitute: false, reviewInputBody: body, settingsFile: opts.settingsFile,
           config: opts.config, budgetUsd: opts.budgetUsd, log: deps.log, say: deps.say,
           account: deps.account, reviewerClockBoundMs: opts.reviewerClockBoundMs,
@@ -5979,7 +5979,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               ...opts.reviewBase,
               prUrl: opts.prUrl,
               headRefName: opts.branch,
-              task: repairTask,
+              task: withoutOpsCatalogSource(repairTask),
               report: repairedBody,
               reportIsSubstitute: false,
               reviewInputBody: repairedBody,
@@ -8242,6 +8242,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       let amendment: ScopeAmendmentOutcome;
       let scopeAsks = 0;
+      // The paths the writer's latest answer covers. A dropped path was never put to it, so no answer speaks for it.
+      let answeredPaths = scopeAction.paths;
       const readWorkerChanged = (): string[] => {
         const changed = host.workerChangedPaths(hostWorktreeGit(opts.worktreePath, ["status", "--porcelain", "-z", host.GIT_UNTRACKED_FILES_ALL]));
         if (roundStartSha) changed.push(...hostWorktreeGit(opts.worktreePath, ["diff", "--name-only", "-z", roundStartSha, "HEAD"]).split("\0").filter(Boolean));
@@ -8273,6 +8275,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             // so drop those first. W1-T15484: with nothing touched, judge the ask itself and open one reviewed amendment.
             const touched = scopeAction.paths.filter((path) => changed.includes(path));
             const dropped = scopeAction.paths.filter((path) => !changed.includes(path));
+            answeredPaths = touched.length === 0 ? scopeAction.paths : touched;
             if (touched.length === 0) return await amendScope(scopeAction.paths, changed, priorHeadSha, true, { ...extra, judged_on_request: true });
             if (dropped.length === 0) return await amendScope(scopeAction.paths, changed, priorHeadSha, true, extra);
             return await amendScope(touched, changed, priorHeadSha, true, { ...extra, dropped_paths: dropped });
@@ -8319,8 +8322,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (repairedHead !== undefined && scopeMainOwned.length === 0) {
         // A path-not-changed refusal asks for an edit never made: carry it to the repaired head once so the edit is
         // retried; the second time at the same paths, ask a person.
-        const sameAsk = (row: Record<string, unknown>) => Array.isArray(row.paths) &&
-          [...new Set(row.paths.map(String))].sort().join("\0") === paths.join("\0");
+        const sameAsk = (row: Record<string, unknown>, asked: readonly string[] = paths) => Array.isArray(row.paths) &&
+          [...new Set(row.paths.map(String))].sort().join("\0") === [...asked].sort().join("\0");
         const carriedBefore = roundLedger.some((row) => row.step === "fix.scope_amendment" && row.head_sha === priorHeadSha &&
           row.outcome === "refused" && row.reason === "path-not-changed" && typeof row.carried_from === "string" && sameAsk(row));
         if (amendment.reason === "path-not-changed" && !carriedBefore) {
@@ -8330,6 +8333,25 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             contract_revision: currentContractRevision });
           finishScopeRound();
           return finish({ outcome: "stood_down", review, strikes, retriggers, reason });
+        }
+        // W1-T16600: the record already declares these paths, so the first such answer corrects the worker on the
+        // repaired head; a repeat for the same paths, at this head or a later one, asks a person.
+        const correctedBefore = roundLedger.some((row) => row.step === "fix.scope_amendment" && row.task_id === opts.taskId &&
+          row.pr_number === prNumber && row.outcome === "already-declared" && typeof row.carried_from === "string" &&
+          sameAsk(row, answeredPaths));
+        if (amendment.reason === "already-declared" && !correctedBefore) {
+          if (scopeCorrection === undefined) lastGateSnapshot = undefined;
+          scopeCorrection = { paths: answeredPaths, note: `${answeredPaths.join(", ")} are declared in ${opts.taskId}'s ` +
+            "files: the scope amendment writer refused the ask as already-declared. These paths are in scope. " +
+            "Edit them, do not report NEEDS_SCOPE for them." };
+          deps.log("fix.scope_amendment", { outcome: "already-declared", paths: answeredPaths,
+            dropped_paths: scopeAction.paths.filter((path) => !answeredPaths.includes(path)), head_sha: repairedHead,
+            pr_number: prNumber, round_id: roundId, carried_from: priorHeadSha, contract_revision: currentContractRevision });
+          logFixDone(repairedHead, "scope_already_declared", landing);
+          // The next round starts from the repair this rung pushed, so that head is its own and not a foreign advance.
+          currentPinnedSha = currentPrHeadSha = rungOwnHeadSha = repairedHead;
+          review = { ...review, headSha: repairedHead };
+          continue;
         }
         const { issueUrl } = await escalateScope("refused", repairedHead, refusal);
         finishScopeRound();

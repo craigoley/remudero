@@ -8,6 +8,10 @@
  * digest naming every per-repo shard, with whether the repo has a row in `contracts/target-profiles.json` — and files
  * nothing. This module has no filing path at all; promotion to real filing is a separate, later task after one shadow
  * week. It loosens no gate and adds no cap.
+ *
+ * W1-T16637 — PROMOTION: {@link campaignPromote} writes the one `campaign.promoted` row, and only for a campaign whose
+ * ledger rows already hold a shadow pass. {@link appendCampaignShardEvent} refuses every event until that row exists.
+ * The one-shadow-week wait is NOT encoded here; it stays an operator ruling.
  */
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -29,6 +33,23 @@ const selector = z.strictObject({
   repos: z.array(repoName).optional(),
 });
 
+const delta = <M extends string, D extends string>(metric: M, direction: D) =>
+  z.strictObject({ metric: z.literal(metric), direction: z.literal(direction) });
+
+/** The §3A measurable delta: a closed set of metrics, each accepted only with its own direction. */
+const formula = z
+  .array(
+    z.discriminatedUnion("metric", [
+      delta("coverage", "up"),
+      delta("mutation-score", "up"),
+      delta("cyclomatic-complexity", "down"),
+      delta("duplication", "down"),
+      delta("new-cves", "zero"),
+      delta("fitness-violations", "zero"),
+    ]),
+  )
+  .min(1);
+
 const campaignRecord = z.strictObject({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "campaign id: lower-case letters, digits and hyphens"),
   spec: text,
@@ -37,6 +58,7 @@ const campaignRecord = z.strictObject({
   selector,
   /** `owner/repo` entries that never receive a shard, however the selector reads. */
   optOut: z.array(repoName).default([]),
+  formula: formula.optional(),
 });
 
 export type CampaignSelector = z.infer<typeof selector>;
@@ -171,9 +193,55 @@ export interface CampaignShardEventInput {
   reason?: string;
 }
 
+type LedgerRow = Record<string, unknown>;
+
+/** Whether `rows` hold a `campaign.shadow_pass` row for the campaign. */
+const hasShadowPass = (rows: readonly LedgerRow[], campaignId: string): boolean =>
+  rows.some((r) => r.campaign_id === campaignId && r.step === "campaign.shadow_pass");
+
+/** The writer's own gate. The exported pure reader is {@link campaignPromoted} in campaign-progress.ts, which cannot be
+ *  imported here: it imports this module at load, and a cycle is a ratcheted defect. */
+const isPromoted = (rows: readonly LedgerRow[], campaignId: string): boolean =>
+  rows.some((r) => r.campaign_id === campaignId && r.step === "campaign.promoted");
+
+export interface CampaignPromotePorts {
+  /** The state root whose live ledger under `state/` takes the row. */
+  root: string;
+  /** The campaign's ledger rows, oldest first. The caller reads them, archives included: rotation moves the shadow pass
+   *  and the promotion out of the live ledger, and a row this port leaves out reads as never written. */
+  rows: () => readonly LedgerRow[];
+  append?: (path: string, line: LedgerLine) => void;
+  clock?: Clock;
+}
+
+/**
+ * Write the one `campaign.promoted` row. It throws, writing nothing, unless the campaign's ledger rows already hold a
+ * `campaign.shadow_pass` row: promotion follows a shadow pass.
+ */
+export function campaignPromote(campaign: CampaignRecord, deps: CampaignPromotePorts): LedgerLine {
+  const rows = deps.rows();
+  if (!hasShadowPass(rows, campaign.id)) {
+    throw new Error(`campaign ${campaign.id}: cannot be promoted before a shadow pass`);
+  }
+  const append = deps.append ?? ((path: string, line: LedgerLine) => appendLedger(path, line));
+  const at = (deps.clock ?? systemClock).now();
+  const row: LedgerLine = {
+    run_id: `campaign-${campaign.id}-${at}`,
+    task_id: `campaign:${campaign.id}`,
+    step: "campaign.promoted",
+    campaign_id: campaign.id,
+    mode: "filing",
+  };
+  append(join(deps.root, "state", LEDGER_FILENAME), row);
+  return row;
+}
+
 export interface CampaignShardEventPorts {
   /** The state root whose live ledger under `state/` takes the row. */
   root: string;
+  /** The campaign's ledger rows, oldest first. The caller reads them, archives included: rotation moves the shadow pass
+   *  and the promotion out of the live ledger, and a row this port leaves out reads as never written. */
+  rows: () => readonly LedgerRow[];
   managed?: readonly ManagedRepo[];
   append?: (path: string, line: LedgerLine) => void;
   clock?: Clock;
@@ -182,7 +250,8 @@ export interface CampaignShardEventPorts {
 /**
  * The one writer of a `campaign.shard` row: the row {@link campaignProgress} reads back as that repo's state. It throws
  * BEFORE any append when the event is outside the closed vocabulary, when the campaign does not select the repo (or the
- * repo is opted out), or when a `refused` event carries no non-empty reason. It never writes a shadow-pass row.
+ * repo is opted out), when a `refused` event carries no non-empty reason, or when the campaign has no `campaign.promoted`
+ * row (every event, `filed` included). It never writes a shadow-pass row.
  */
 export function appendCampaignShardEvent(
   campaign: CampaignRecord,
@@ -199,6 +268,9 @@ export function appendCampaignShardEvent(
   }
   if (event === "refused" && (typeof reason !== "string" || reason.trim() === "")) {
     throw new Error(`campaign ${campaign.id}: a refused shard event for ${repo} needs a non-empty reason`);
+  }
+  if (!isPromoted(deps.rows(), campaign.id)) {
+    throw new Error(`campaign ${campaign.id}: shard event "${event}" for ${repo} is refused until the campaign is promoted`);
   }
   const append = deps.append ?? ((path: string, line: LedgerLine) => appendLedger(path, line));
   const at = (deps.clock ?? systemClock).now();

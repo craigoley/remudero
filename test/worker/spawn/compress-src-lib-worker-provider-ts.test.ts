@@ -81,8 +81,8 @@ test("W1-T12298: comment compression preserves executable code", () => {
   assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
 });
 
-// W1-T18352 retires once its own title reaches the merge base. A git failure throws.
-function w1T18352Snapshots() {
+// A pin retires once its own title reaches the merge base. A git failure throws.
+function retiringSnapshots(task: string) {
   const sourcePath = "src/lib/worker-provider.ts";
   const git = (args: string[]) => {
     const result = spawnSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
@@ -91,7 +91,7 @@ function w1T18352Snapshots() {
   };
   const base = git(["merge-base", "origin/main", "HEAD"]).trim();
   if (git(["show", `${base}:test/worker/spawn/compress-src-lib-worker-provider-ts.test.ts`])
-    .includes('test("W1-T18352: the compressed file keeps its executable tokens"')) return undefined;
+    .includes(`test("${task}: the compressed file keeps its executable tokens"`)) return undefined;
   return {
     previous: snapshot(git(["show", `${base}:${sourcePath}`])),
     actual: snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8")),
@@ -99,14 +99,31 @@ function w1T18352Snapshots() {
 }
 
 test("W1-T18352: the compressed file keeps its executable tokens", () => {
-  const pair = w1T18352Snapshots();
+  const pair = retiringSnapshots("W1-T18352");
   if (pair === undefined) return;
   assertSameTokens(pair.actual.tokens, pair.previous.tokens, "all executable tokens survive compression");
   assert.equal(pair.actual.astDigest, pair.previous.astDigest, "syntax and automatic semicolon insertion survive");
 });
 
 test("W1-T18352: comment compression preserves executable code", () => {
-  const pair = w1T18352Snapshots();
+  const pair = retiringSnapshots("W1-T18352");
+  if (pair === undefined) return;
+  const { previous, actual } = pair;
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
+});
+
+test("W1-T19088: the compressed file keeps its executable tokens", () => {
+  const pair = retiringSnapshots("W1-T19088");
+  if (pair === undefined) return;
+  assertSameTokens(pair.actual.tokens, pair.previous.tokens, "all executable tokens survive compression");
+  assert.equal(pair.actual.astDigest, pair.previous.astDigest, "syntax and automatic semicolon insertion survive");
+});
+
+test("W1-T19088: comment compression preserves executable code", () => {
+  const pair = retiringSnapshots("W1-T19088");
   if (pair === undefined) return;
   const { previous, actual } = pair;
   assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");

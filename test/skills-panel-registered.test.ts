@@ -7,10 +7,9 @@ import type { AddressInfo } from "node:net";
 import { buildServeRoutes, buildServeServer, type ServeDeps } from "../src/lib/serve.js";
 import { skillsDir } from "../src/lib/skill.js";
 import type { Plan } from "../src/lib/plan.js";
-import type { GitHub } from "../src/lib/status.js";
-import type { TraceGithub } from "../src/lib/trace.js";
 import type { IssueCloser } from "../src/lib/panel-actions.js";
 import type { RatifyCliGateway } from "../src/lib/panel-graph.js";
+import { fakeGitHub, fakeTraceGitHub } from "#test/helpers/fake-github.js";
 
 // ── W1-T284: the skills panel is dead code — panel-skills.ts was built (W3-T8) but never
 // wired into `rmd serve`'s real route table, so GET /v1/skills 404'd on every running console
@@ -71,19 +70,6 @@ function writePlan(root: string): string {
   return planPath;
 }
 
-function fakeGitHub(): GitHub {
-  return {
-    prByRef: () => null,
-    findMergedByTrailer: () => null,
-    headRefName: () => undefined,
-    prBody: () => undefined,
-  };
-}
-
-function fakeTraceGithub(): TraceGithub {
-  return { prView: () => null };
-}
-
 function fakeIssueCloser(): IssueCloser {
   return { close: () => {} };
 }
@@ -101,7 +87,7 @@ function depsFor(root: string): ServeDeps {
   const planPath = writePlan(root);
   return {
     board: { plan: planOf(), ledgerPath, github: fakeGitHub() },
-    panelGraph: { root, planPath, ledgerPath, github: fakeTraceGithub(), statusGithub: fakeGitHub(), ratify: fakeRatifyGateway() },
+    panelGraph: { root, planPath, ledgerPath, github: fakeTraceGitHub(), statusGithub: fakeGitHub(), ratify: fakeRatifyGateway() },
     ledgerPath,
     issues: fakeIssueCloser(),
     fleetControlRoot: root,

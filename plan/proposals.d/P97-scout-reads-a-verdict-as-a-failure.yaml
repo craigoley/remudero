@@ -1,0 +1,23 @@
+# P97 — minted by R143 (RETRO-1798282244061). Highest prior id was P96 across the records and the MASTER-PLAN index.
+# The scout gardener (src/lib/scout-gardener.ts) judges a ledger step a failure from its NAME alone: FAILURE_SHAPE is the
+# substring regex /failed|refused|unavailable|escalated|unhealthy/. A step that records a correct verdict or a refusal
+# handled as designed therefore lands in the inventory, and once every citing task merged more than
+# SCOUT_MERGED_COVERAGE_MS (7 days) ago, nothing covers it and the scout files an "uncovered recurring symptom".
+# The only carve-out is one name at a time (EXPECTED_RECOVERY_STEP = "inbox.draft_escalated").
+# R143 evidence: four scout-filed tasks ran recon only, and three of the recons question the scout's premise.
+# W1-T19105: `implement.refused_head_kept` matches only because its name contains "refused", while `pr.open_refused`
+# already records the failure. W1-T19106: `risk_judge.escalated` is cited by fourteen merged shards (W1-T970, W1-T7724
+# among them) and may be legitimate high-risk verdicts. W1-T19103: `auto_triage.repair_snapshot_unavailable` has a
+# merged citing task (W1-T13107) outside the window. W1-T19108 (`daemon.sweep.failed`) is not questioned.
+# Distinct from P52 (a non-execution filed as a remedy target) and P59 (deletion of a class's only count):
+# here the classifier itself cannot tell a verdict from a fault.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading):
+# a declared set of verdict steps the scout never files. Its identifier is a proposed name, so a remedy shipped
+# under another name must update this record.
+# R144: W1-T19109 asks how the scout should treat a symptom made of guard refusals, filed at least three times; W1-T19103's
+# recon asks why merged W1-T13107 went unseen; W1-T19112 asks whether W1-T9937 and W1-T5177 already cover its symptom.
+id: P97
+title: 'The scout reads a failure from a step name substring, so a step recording a correct verdict is filed as an uncovered symptom'
+status: open
+falsifier: 'grep: SCOUT_VERDICT_STEPS in src/lib/scout-gardener.ts'
+source: 'R143 mint; DEBT (27)'

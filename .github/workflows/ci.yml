@@ -1038,7 +1038,26 @@ jobs:
     # work. 35m is the derived heavy FLOOR, and it stays strictly below ci-gate.yml's
     # WAIT_CAP_SECONDS (4500s = 75m) so ci-gate never times out first and misattributes the hang.
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        # W1-T13825's bounded checkout, as in the ci and coverage shards, which say why. MEASURED 2026-12-26
+        # 02:19Z..10:43Z: 8 of about 2,060 checkouts here sat 635-699 s in one fetch, and two of those shards then
+        # reached their own deadline with no test failed. A healthy one takes about 20-40 s.
+        timeout-minutes: 3
+        continue-on-error: true
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
+        with:
+          fetch-depth: 0
+      - name: Retry the checkout once after a stalled fetch (W1-T13825)
+        # No continue-on-error here, so a real checkout failure still fails the job on its second try.
+        if: steps.checkout.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: "1000"
+          GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           fetch-depth: 0
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -1682,10 +1701,18 @@ jobs:
           # W1-T3720: the NAME stays the required context; a failing check is TITLED by the gate(s)
           # that refused (scripts/bundled-gate-report.mjs, `<step-id>=<outcome>` args).
           SETUP_FAILED=""
+          # A setup that the runner cancelled judged nothing, so its gates post `cancelled`: still not a pass, but
+          # not a defect either. Any setup step that failed, or whose outcome is unknown, still fails every gate.
+          SETUP_CANCELLED=""
           SETUP_OBSERVED=false
           for setup in ${SETUP_OUTCOMES:-}; do
             SETUP_OBSERVED=true
             case "${setup##*=}" in success) ;; *) SETUP_FAILED="${SETUP_FAILED:+$SETUP_FAILED }${setup}" ;; esac
+            case "${setup##*=}" in
+              success|skipped) ;;
+              cancelled) SETUP_CANCELLED="${SETUP_CANCELLED:-true}" ;;
+              *) SETUP_CANCELLED=false ;;
+            esac
           done
           [ "$SETUP_OBSERVED" = true ] || SETUP_FAILED="setup-outcomes=unavailable"
           report() {
@@ -1694,6 +1721,7 @@ jobs:
             local conclusion="success" title constituent outcome step_id
             local cancelled_steps=""
             local attempt=1 error
+            [ "$SETUP_CANCELLED" != true ] || set -- cancelled
             for constituent in "$@"; do
               outcome="${constituent##*=}"
               case "$outcome" in
@@ -1709,7 +1737,9 @@ jobs:
                 *) conclusion="failure" ;;
               esac
             done
-            if [ -n "$SETUP_FAILED" ]; then
+            if [ "$SETUP_CANCELLED" = true ]; then
+              title="Cancelled: setup (${SETUP_FAILED}), so no gate ran"
+            elif [ -n "$SETUP_FAILED" ]; then
               conclusion="failure"
               title="${check_name}: setup did not succeed (${SETUP_FAILED}), so no gate ran"
             elif [ "$conclusion" = "cancelled" ]; then

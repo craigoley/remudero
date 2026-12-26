@@ -23,6 +23,7 @@ if (!process.argv.includes("--inbox-preimport-probe")) {
     const preload = `
       import cp from 'node:child_process';
       import { syncBuiltinESMExports } from 'node:module';
+      import { promisify } from 'node:util';
       for (const name of ['execFileSync', 'execSync', 'spawnSync', 'execFile']) {
         const real = cp[name];
         cp[name] = function (...args) {
@@ -40,6 +41,11 @@ if (!process.argv.includes("--inbox-preimport-probe")) {
             return answer;
           }
           return real.apply(this, args);
+        };
+        // promisify(execFile) calls Node's own promise form, which a bare wrapper drops together with its \`child\`.
+        if (real[promisify.custom]) cp[name][promisify.custom] = (...args) => {
+          globalThis.inboxSpawnRecord?.asyncCalls.push(name + ':' + String(args[0]) + ' ' + JSON.stringify(args[1]));
+          return real[promisify.custom](...args);
         };
       }
       syncBuiltinESMExports();

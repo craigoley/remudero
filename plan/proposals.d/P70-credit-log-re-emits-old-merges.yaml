@@ -13,6 +13,9 @@
 # (23:40Z) by 2.1 hours and its sync (#24163, 00:22Z) by 2.9, so the overlap is the marker, not a credit batch.
 # R142: with the marker (12-26T00:45Z) seven minutes before R141's run, the union repeats none of R141's entry after twelve
 # repeats last cycle. A covered window, not a repaired writer (DR-18(i)); the falsifier does not match.
+# R143: with the marker (12-26T03:55Z) nine minutes before R142's run, the union repeats none of R142's 26 ships a second
+# cycle; W1-T15758 #24180, which R142 found in neither list, is credited here. A covered window, not a repaired writer.
+# R144: 14 of 31 union ships repeat R143's entry, because the 08:07Z marker precedes R143's 10:50Z run by 2h43m.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

@@ -1,6 +1,8 @@
 /** `rmd retro`: deterministic ledger/LEARNINGS gather for an Architect plan-only PR; publication stays human-owned. */
 
 import { fixDispatchCountsAttributed } from "./workflow-mining.js";
+import { filingDatesFromPlanHistory } from "./dispatch-value.js";
+import { quietOpenState } from "./plan-gardener.js";
 import { acquireDrainLock, DrainLockError, type DrainLockInfo } from "./drain-lock.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { ghExec, ghTextAsync, type GhAsyncExecutor } from "./github-transport.js";
@@ -2036,20 +2038,123 @@ export interface CorrectiveTaskProposal {
 export interface PlanHealthReport {
   flags: PlanHealthFlag[];
   correctiveTasks: CorrectiveTaskProposal[];
+  /** The quiet-open class (W1-T16306): counted, never re-linted, proposed, retired or dispatched. */
+  quietOpen: QuietOpenCensus;
 }
 
-/** Re-lint open tasks into Architect proposals; no I/O (Standing rule 20). `isMerged` decides shipped state,
- * yamlMergedFallback is test-only; unresolved reads stay advisory, retired tasks are excluded (W1-T3076(a)). */
+/** `undated` counts possibly-quiet drafts that history could not date; they are linted as before. */
+export type QuietOpenCensus =
+  | { kind: "counted"; count: number; oldestAgeDays: number | null; undated: number }
+  | { kind: "unreadable"; reason: string };
+
+/** A queued draft must be older than this many days before it can be quiet-open. */
+export const PLAN_HEALTH_QUIET_AGE_DAYS = 30;
+
+/** What quietOpenState needs beyond merge credit, which the sweep's own `isMerged` decides. */
+export type QuietFacts = Omit<Parameters<typeof quietOpenState>[1], "merged">;
+
+export type QuietFactsRead =
+  | { kind: "read"; facts: ReadonlyMap<string, QuietFacts> }
+  | { kind: "unreadable"; reason: string };
+
+/** The filed contract a later edit of `files:` or `acceptance:` rescopes. */
+function contractOf(task: Task): string {
+  return JSON.stringify([task.files ?? [], task.acceptance ?? []]);
+}
+
+/** Lower-cased names of the recorded recon reports; a finding for a task is a report named after its id. */
+function reconReportNames(root: string): string[] {
+  return ["plan/recon", "docs/recon"]
+    .map((dir) => join(root, dir))
+    .filter((dir) => fsMarker.existsSync(dir))
+    .flatMap((dir) => fsMarker.readdirSync(dir))
+    .map((name) => name.toLowerCase());
+}
+
+/**
+ * Age and filed contract from first-parent plan history, findings from the recon report directories.
+ * A task with no `sourcePath` or no filing commit gets no facts; history that cannot be read is `unreadable`.
+ */
+export function readQuietFactsFromPlanHistory(tasks: readonly Task[], nowMs: number = systemClock.now()): QuietFactsRead {
+  const located = tasks.flatMap((task) => (task.sourcePath ? [{ task, path: task.sourcePath }] : []));
+  const facts = new Map<string, QuietFacts>();
+  if (located.length === 0) return { kind: "read", facts };
+  // Records live at `<root>/plan/tasks.yaml` or `<root>/plan/tasks.d/<shard>.yaml`.
+  const parent = dirname(located[0]!.path);
+  const planDir = parent.endsWith("tasks.d") ? dirname(parent) : parent;
+  const root = dirname(planDir);
+  try {
+    if (hostWorktreeGit(root, ["rev-parse", "--is-shallow-repository"], { stdio: "pipe" }).trim() !== "false") {
+      return { kind: "unreadable", reason: "the checkout is shallow, so it holds no filing dates" };
+    }
+    // The monolith is read too: a record moved into a shard was filed there.
+    const paths = new Set([join(planDir, "tasks.yaml"), ...located.map((l) => l.path)].map((p) => relative(root, p)));
+    const history = hostWorktreeGit(
+      root,
+      ["log", "--first-parent", "--reverse", "--format=filing:%ct%ncommit %H", "--no-renames", "-p", "--unified=0", "HEAD", "--", ...paths],
+      { maxBuffer: 1 << 27, stdio: "pipe" },
+    );
+    const wanted = new Set(located.map((l) => l.task.id));
+    const filings = new Map<string, { at: number; commit: string; path: string }>();
+    for (const block of history.split(/^(?=filing:\d+$)/m)) {
+      const [header = "", ...sections] = block.split(/^diff --git /m);
+      const commit = /^commit ([0-9a-f]+)$/m.exec(header)?.[1];
+      for (const section of sections) {
+        const path = /^\+\+\+ b\/(.+)$/m.exec(section)?.[1];
+        if (commit === undefined || path === undefined) continue;
+        for (const [id, at] of filingDatesFromPlanHistory(`${header}\n${section}`)) {
+          if (wanted.has(id) && !filings.has(id)) filings.set(id, { at, commit, path });
+        }
+      }
+    }
+    const reports = reconReportNames(root);
+    for (const { task } of located) {
+      const filing = filings.get(task.id);
+      if (!filing) continue;
+      const text = hostWorktreeGit(root, ["show", `${filing.commit}:${filing.path}`], { maxBuffer: 1 << 27, stdio: "pipe" });
+      const filed = parseTasksFromYaml(text, filing.path).find((t) => t.id === task.id);
+      if (!filed) continue;
+      const id = task.id.toLowerCase();
+      facts.set(task.id, {
+        ageDays: Math.floor((nowMs - filing.at) / 86_400_000),
+        rescoped: contractOf(filed) !== contractOf(task),
+        findingRecorded: reports.some((name) => name === `${id}.md` || name.startsWith(`${id}-`)),
+      });
+    }
+  } catch (error) {
+    return { kind: "unreadable", reason: `plan history could not be read: ${String((error as Error)?.message ?? error).split("\n")[0]}` };
+  }
+  return { kind: "read", facts };
+}
+
+/** Re-lint open tasks into Architect proposals (Standing rule 20). `isMerged` decides shipped state,
+ * yamlMergedFallback is test-only; unresolved reads stay advisory, retired tasks are excluded (W1-T3076(a)).
+ * A quiet-open draft is counted instead of linted; only `readQuietFacts` does I/O. */
 export function planHealthSweep(
   tasks: Task[],
   optsFor: (task: Task) => LintOpts = () => ({}),
   isMerged: (task: Task) => boolean = yamlMergedFallback,
+  readQuietFacts: (candidates: readonly Task[]) => QuietFactsRead = readQuietFactsFromPlanHistory,
 ): PlanHealthReport {
   const flags: PlanHealthFlag[] = [];
   const correctiveTasks: CorrectiveTaskProposal[] = [];
-  for (const task of tasks) {
-    if (isMerged(task)) continue; // out of scope — already shipped (derived; see doc above)
-    if (task.retirement !== undefined) continue; // out of scope — an operator's closed ruling
+  const open = tasks.filter(
+    (task) => !isMerged(task) && task.retirement === undefined, // shipped, or an operator's closed ruling
+  );
+  // The classifier, granted every fact it could want: history is read only for a task that could be quiet.
+  const candidates = open.filter(
+    (task) =>
+      quietOpenState(task, { ageDays: Infinity, merged: false, rescoped: false, findingRecorded: false }, PLAN_HEALTH_QUIET_AGE_DAYS) ===
+      "quiet-open",
+  );
+  const read = readQuietFacts(candidates);
+  const quietAges: number[] = [];
+  for (const task of open) {
+    const facts = read.kind === "read" ? read.facts.get(task.id) : undefined;
+    if (facts && quietOpenState(task, { ...facts, merged: false }, PLAN_HEALTH_QUIET_AGE_DAYS) === "quiet-open") {
+      quietAges.push(facts.ageDays);
+      continue;
+    }
     const { violations } = lintTask(task, optsFor(task));
     const blocking = violations.filter((v) => v.severity === "block");
     if (blocking.length === 0) continue; // clean, or WARN-only — nothing to file
@@ -2061,12 +2166,30 @@ export function planHealthSweep(
       violations: blocking,
     });
   }
-  return { flags, correctiveTasks };
+  const quietOpen: QuietOpenCensus =
+    read.kind === "unreadable"
+      ? read
+      : {
+          kind: "counted",
+          count: quietAges.length,
+          oldestAgeDays: quietAges.length === 0 ? null : Math.max(...quietAges),
+          undated: candidates.filter((task) => !read.facts.has(task.id)).length,
+        };
+  return { flags, correctiveTasks, quietOpen };
+}
+
+function quietOpenLine(census: QuietOpenCensus): string {
+  if (census.kind === "unreadable") return `Quiet-open: not counted — ${census.reason}.`;
+  const oldest = census.oldestAgeDays === null ? "none" : `${census.oldestAgeDays} days`;
+  const undated = census.undated === 0 ? "" : `; ${census.undated} more could not be dated`;
+  return `Quiet-open: ${census.count} (oldest: ${oldest})${undated}. Counted, not closed.`;
 }
 
 /** Render the plan-health report (markdown) — printed by `--dry-run` and fed to the Architect. */
 export function renderPlanHealth(report: PlanHealthReport): string {
-  if (report.flags.length === 0) return "## Plan-health sweep\n\nNo violations across the open queue.";
+  if (report.flags.length === 0) {
+    return `## Plan-health sweep\n\nNo violations across the open queue.\n\n${quietOpenLine(report.quietOpen)}`;
+  }
   return [
     "## Plan-health sweep — OPEN queue re-graded against every standing rule",
     "",
@@ -2076,6 +2199,8 @@ export function renderPlanHealth(report: PlanHealthReport): string {
     "",
     "### Corrective tasks proposed (for the Architect's plan-only PR)",
     ...report.correctiveTasks.map((c) => `- ${c.title} (origin: ${c.origin})`),
+    "",
+    quietOpenLine(report.quietOpen),
   ].join("\n");
 }
 
