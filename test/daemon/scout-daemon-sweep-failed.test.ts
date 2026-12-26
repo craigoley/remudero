@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { loadPlan } from "#src/lib/plan.js";
 import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { MergedSet } from "#src/lib/drain.js";
 
 const NONE_MERGED: MergedSet = () => false;
@@ -16,7 +17,7 @@ const REAL_SLEEP = (ms: number): Promise<void> => new Promise((resolve) => setTi
  * is closed the way the CLI closes it: right after runDaemon returns (`closeAfterExit`), or by someone else mid-pass (`closeMidPass`).
  */
 async function run(mode: "closeAfterExit" | "closeMidPass"): Promise<string[]> {
-  const root = mkdtempSync(join(tmpdir(), "sweep-failed-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}sweep-failed-`));
   writeFileSync(join(root, "tasks.yaml"), "[]\n");
   const steps: string[] = [];
   let planeStopped = false;
