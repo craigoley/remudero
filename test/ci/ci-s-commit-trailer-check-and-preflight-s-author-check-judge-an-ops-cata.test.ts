@@ -16,6 +16,10 @@ const gate = await import("#scripts/acceptance-author-gate.mjs") as {
   evaluateCommitTrailerGate: (input: unknown) => Verdict;
   commitTaskTrailersAtRange: (input: Range) => { sha: string; subject: string; taskId: string }[] | undefined;
   changedPathsAtRange: (input: Range) => string[] | undefined;
+  readCommitTrailerOpsScopes: (input: {
+    trailerCommits: unknown; taskFilesForId: () => undefined; baseSha: string; headSha: string; root: string;
+    readOpsScope: (...args: string[]) => Promise<Scope>;
+  }) => Promise<Map<string, Scope>>;
   main: (args: string[], options: { root: string; readOpsScope: () => Promise<Scope> }) => void | Promise<void>;
 };
 // @ts-expect-error The preflight script is outside the TypeScript project.
@@ -55,14 +59,21 @@ function fixture(t: TestContext) {
   return { repo, range: { root: repo.dir, headSha, baseSha }, event };
 }
 
-async function ci(t: TestContext, f: ReturnType<typeof fixture>, scope: Scope | "throw") {
+async function ci(t: TestContext, f: ReturnType<typeof fixture>, scope: Scope | "throw" | "production-reader") {
   const messages: string[] = [];
   const log = t.mock.method(console, "log", (message: string) => { messages.push(message); });
   const error = t.mock.method(console, "error", (message: string) => { messages.push(message); });
   const priorExit = process.exitCode;
   try {
-    await gate.main(["--event-path", f.event, "--commit-trailer-only"], { root: f.range.root,
-      readOpsScope: async () => { if (scope === "throw") throw new Error("ops catalog down"); return scope; } });
+    // "production-reader": main's own default reader, on a host with no config and so no plan destination, as on a CI runner.
+    const home = process.env.HOME;
+    if (scope === "production-reader") process.env.HOME = mkdtempSync(join(tmpdir(), "rmd-trailer-ci-home-"));
+    try {
+      await gate.main(["--event-path", f.event, "--commit-trailer-only"], scope === "production-reader" ? { root: f.range.root } as never
+        : { root: f.range.root, readOpsScope: async () => { if (scope === "throw") throw new Error("ops catalog down"); return scope; } });
+    } finally {
+      process.env.HOME = home;
+    }
     return { code: process.exitCode, text: messages.join("\n") };
   } finally {
     log.mock.restore();
@@ -81,6 +92,13 @@ test("W1-T16438 criterion 1: the commit-trailer-only run refuses an ops-catalog 
   const result = await ci(t, f, nonPlan);
   assert.equal(result.code, 1);
   assert.match(result.text, /REFUSED \(follow-up-implementation-trailer\).*src\/feature\.ts/);
+  // The refusal's scope is the one the SHARED resolver reads: the same call preflight's child makes.
+  const shared = await gate.readCommitTrailerOpsScopes({ trailerCommits: gate.commitTaskTrailersAtRange(f.range),
+    taskFilesForId: () => undefined, ...f.range, readOpsScope: async (id, mergeBase, root) => {
+      assert.deepEqual([id, mergeBase, root], [taskId, f.range.baseSha, f.range.root]);
+      return nonPlan;
+    } });
+  assert.deepEqual([...shared], [[taskId, nonPlan]]);
 });
 
 test("W1-T16438 criterion 2: preflight and the CI trailer check reach the same verdict on an ops-catalog trailer", async (t) => {
@@ -94,6 +112,15 @@ test("W1-T16438 criterion 2: preflight and the CI trailer check reach the same v
     assert.equal(words(hosted.text), local.defect === undefined ? local.message : local.message.slice(local.defect.length + 2), JSON.stringify(scope));
   }
   assert.equal(preflightVerdict(f, nonPlan).defect, "follow-up-implementation-trailer");
+  // Both callers' PRODUCTION readers, on a host with no plan destination (a CI runner): the same unenforced verdict.
+  const hosted = await ci(t, f, "production-reader");
+  const home = mkdtempSync(join(tmpdir(), "rmd-trailer-pf-home-"));
+  const local = preflight.authorCommitTrailers(f.range, (args) => f.repo.git(...args), { readOpsScopes: (input) =>
+    preflight.readTrailerOpsScopesInChild(input, { env: { ...process.env, HOME: home, NODE_V8_COVERAGE: "" } }) });
+  assert.equal(hosted.code, 0);
+  assert.equal(local.state, "passed");
+  assert.match(hosted.text, new RegExp(`${taskId} scope unenforced: ops record unreadable`));
+  assert.equal(local.message, hosted.text.slice(hosted.text.indexOf(" — ") + 3));
 });
 
 test("W1-T16438 criterion 3: the CI trailer check names an unreadable ops catalog as unenforced", async (t) => {
