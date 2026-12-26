@@ -5282,6 +5282,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
       else if (claim !== undefined) claimHeld = claim.passKept ? claim.reason : pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
     } catch (e) {
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        log(REVIEW_LANE_ABORTED_STEP, {
+          pr_number: view.number, pr_url: view.url, head_sha: view.headRefOid,
+          phase: "pending-post", reason: String((reason as Error)?.message ?? reason),
+        });
+      }
       signal?.throwIfAborted();
       log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
     }
