@@ -11673,6 +11673,14 @@ export async function requeueCheckJobs(
     const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
     const everyFailedJob = failed !== undefined && [...names].every((n) => failed.has(n)) &&
       [...failed].every((n) => names.has(n) || failsBecauseOf(n, names));
+    // GitHub refuses a re-run of a job, or of a run's failed jobs, while that run is active. Wait for the run to settle
+    // instead of sending a request that is bound to fail; deferredRequeueGate already waits after a refusal (W1-T19148).
+    if (runId !== undefined && rollup?.some((entry) => rollupRunId(entry) === runId && (entry.status ?? "COMPLETED") !== "COMPLETED")) {
+      for (const { index, check } of group) {
+        results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, still in flight` };
+      }
+      continue;
+    }
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
       for (const { check, fields } of group) {
         append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
@@ -22409,6 +22417,8 @@ export interface HandedOffHeadJudgmentPool {
   /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
    *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
   onProceed?: (key: string) => void;
+  /** W1-T19205: told the head sha at the same moment, so the daemon's one-pull-request lane merges it beside a running pass. */
+  readonly goAheadListeners: Set<(headSha: string) => void>;
 }
 
 export function handedOffHeadJudgmentPool(
@@ -22426,6 +22436,7 @@ export function handedOffHeadJudgmentPool(
     flights: new Map(),
     settled: new Map(),
     unaskedSince: new Map(),
+    goAheadListeners: new Set(),
   };
 }
 
@@ -22455,7 +22466,7 @@ const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool
 function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
   let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
-    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), unaskedSince: new Map() };
+    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), unaskedSince: new Map(), goAheadListeners: new Set() };
     handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
@@ -22474,6 +22485,14 @@ export function wakeOnProceedingHandedOffHeadJudgment(ledgerPath: string, wake: 
   return () => {
     if (pool.onProceed === wake) pool.onProceed = undefined;
   };
+}
+
+/** W1-T19205 — calls `onPass` with each open head the risk judge lets go in the pool the sweep keeps for `ledgerPath`. The
+ *  wake above only ends a sleep; a pass already running left the go-ahead unread a median 4.3 minutes (63 heads, 2026-12-26). */
+export function watchRiskGoAheads(ledgerPath: string, onPass: (headSha: string) => void): () => void {
+  const { goAheadListeners } = judgmentPoolForLedger(ledgerPath);
+  goAheadListeners.add(onPass);
+  return () => { goAheadListeners.delete(onPass); };
 }
 
 function logRiskJudgeUnavailable(
@@ -22524,7 +22543,10 @@ function startHandedOffHeadJudgment(
     }
     finished();
     // W1-T17475: a proceeding open head is armed by the next pass, so wake it rather than wait out the interval.
-    if (judgment.action === "proceed" && open && record !== true) pool.onProceed?.(key);
+    if (judgment.action === "proceed" && open && record !== true) {
+      pool.onProceed?.(key);
+      for (const listener of pool.goAheadListeners) listener(pr.headSha);
+    }
     if (judgment.action !== "unavailable" || unattempted) return;
     logRiskJudgeUnavailable(pr, handoff, judgment.reason, log);
   };
@@ -26679,6 +26701,7 @@ export function productionFixMemoryCalm(
  *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
 function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
   const runs = join(stateRoot, "runs");
+  const holder = JSON.stringify(ownerRunId);
   let names: string[];
   try {
     names = fs.readdirSync(runs);
@@ -26688,7 +26711,10 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
   }
   for (const name of names) {
     try {
-      const raw = JSON.parse(readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8")) as { work?: { inputs?: { envelope?: unknown } } };
+      const text = readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8");
+      // Every kept run has a contract, and one names this holder. Parsing them all held core's loop 4.3 s in 30 min on 2026-12-26.
+      if (!text.includes(holder)) continue;
+      const raw = JSON.parse(text) as { work?: { inputs?: { envelope?: unknown } } };
       const spec = parseSpec(raw);
       if (spec.ok && readFixDispatchEnvelope(raw.work?.inputs?.envelope)?.fixAdmissionOwner?.run_id === ownerRunId) {
         return spec.value.reservationId || undefined;
@@ -38617,9 +38643,9 @@ const lightPassHeadKey = (pr: OpenPrView): string => `${pr.prNumber}@${pr.headSh
 // W1-T11340: each reserved head's release (its pass's `releases` entry), and the in-process reviews a pass aborted.
 const lightPassHeadReleases = new Map<string, () => void>();
 const reclaimedInProcessReviews = new Map<string, ReclaimedInProcessReview>();
-/** An aborted review, the view it was aborted on, and what only it holds: its mutex key and its own head's release. */
+/** An aborted review, the view it was aborted on, and what only it holds: its own head, its mutex key and its own head's release. */
 interface ReclaimedInProcessReview {
-  settled: Promise<void>; pr: OpenPrView; reviewKey?: string; releaseHead?: () => void;
+  settled: Promise<void>; pr: OpenPrView; headSha?: string; reviewKey?: string; releaseHead?: () => void;
 }
 export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 
@@ -38630,9 +38656,11 @@ export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: readonly OpenPrView[], deps: SweepDeps,
   policy: SweepPolicy, now: number): Promise<void> {
   const ceilingMs = policy.pendingCeilingMinutes * 60_000;
-  const record = (pr: OpenPrView, fields: Record<string, unknown>): void => {
+  // W1-T18990: a row names the ABORTED review's own head, since a reader ends that head's claims on it. The listed head stands
+  // in only for a review that names none.
+  const record = (pr: OpenPrView, reviewHeadSha: string | undefined, fields: Record<string, unknown>): void => {
     if (!deps.dryRun) (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
-      step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
+      step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: pr.prNumber, head_sha: reviewHeadSha ?? pr.headSha,
       ceiling_minutes: policy.pendingCeilingMinutes, ...fields });
   };
   const freeHead = (key: string): void => {
@@ -38650,7 +38678,7 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     abandonInProcessReview(aborted.settled);
     if (aborted.reviewKey !== undefined && !childWorkHoldsReviewKey(aborted.reviewKey)) inFlightReviewKeys.delete(aborted.reviewKey);
     aborted.releaseHead?.();
-    record(aborted.pr, { outcome: "released-unsettled" });
+    record(aborted.pr, aborted.headSha, { outcome: "released-unsettled" });
   }
   for (const pr of openPrs) {
     const key = lightPassHeadKey(pr);
@@ -38662,7 +38690,7 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
       // W1-T513's review-key mutex releases only when an attempt settles; this one never did.
       inFlightReviewKeys.delete(reviewOutcomeKeyForPr(pr));
       freeHead(key);
-      record(pr, { outcome: "released-unsettled" });
+      record(pr, aborted.headSha, { outcome: "released-unsettled" });
       continue;
     }
     if (pr.reviewState !== "pending" || !reviewPendingIsStale(pr, policy, now)) continue;
@@ -38670,9 +38698,9 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     if (stuck === undefined) continue;
     // The abort finds its review by PR number, so the review may be an older head's: keep what that review itself holds.
     const review = inFlightReviewRuns.get(stuck.settled);
-    reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, reviewKey: review?.reviewKey,
+    reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, headSha: review?.headSha, reviewKey: review?.reviewKey,
       releaseHead: lightPassHeadReleases.get(`${pr.prNumber}@${review?.headSha}`) });
-    record(pr, { outcome: "aborted", run_age_ms: stuck.ageMs });
+    record(pr, review?.headSha, { outcome: "aborted", run_age_ms: stuck.ageMs });
     // The head frees when the REVIEW settles, not when its admitting pass finishes disposing of it.
     void stuck.settled.then(() => { if (reclaimedInProcessReviews.get(key)?.settled === stuck.settled) freeHead(key); });
     // One loop turn for an abort that settles at once, so this pass admits the freed head itself.
