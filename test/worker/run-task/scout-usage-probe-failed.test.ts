@@ -41,21 +41,21 @@ async function readRows(
 }
 
 test("W1-T19098: usage.probe_failed no longer recurs", async () => {
-  const viaSdk = await readRows(() => ({ viaSdk: async (sink) => sdkProbeSnapshot(WEEKLY_ONLY_SDK, sink) }));
-  const viaCli = await readRows((config) => ({
-    viaSdk: async () => undefined,
-    viaCli: (sink) => readUsageSnapshotAsync(config, async () => WEEKLY_ONLY_CLI, sink, 5_000),
-  }));
-
-  for (const { snap, rows } of [viaSdk, viaCli]) {
-    assert.ok(snap, "the weekly windows are read");
+  const absent = { ...WEEKLY_ONLY_SDK, rate_limits: { seven_day: WEEKLY_ONLY_SDK.rate_limits.seven_day } };
+  const noPercent = { ...WEEKLY_ONLY_SDK, rate_limits: { ...WEEKLY_ONLY_SDK.rate_limits, five_hour: { utilization: null } } };
+  for (const answer of [WEEKLY_ONLY_SDK, absent, noPercent]) {
+    const { snap, rows } = await readRows(() => ({
+      viaSdk: async (sink) => sdkProbeSnapshot(answer, sink),
+      viaCli: () => assert.fail("a read SDK answer needs no CLI fallback"),
+    }));
+    assert.deepEqual(snap?.weekly.map((w) => w.percentUsed), [40], "the weekly window is read");
     assert.deepEqual(rows.filter((row) => row.step === "usage.probe_failed"), [], "a handled reading is not a failed probe");
     const weekly = rows.filter((row) => row.step === "usage.weekly_only");
     assert.equal(weekly.length, 1, "the reading is still on the ledger");
     assert.equal(weekly[0]!.stage, "weekly-only");
+    assert.equal(weekly[0]!.reason, SDK_WEEKLY_ONLY_REASON);
     assert.ok(weekly[0]!.shape, "with the shape that shows which window was missing");
   }
-  assert.equal(viaSdk.rows.find((row) => row.step === "usage.weekly_only")?.reason, SDK_WEEKLY_ONLY_REASON);
   assert.equal(isFailureShapedStep("usage.weekly_only"), false, "the scout does not count the new step as a failure");
 });
 
@@ -73,9 +73,17 @@ test("W1-T19098: the symptom is still recorded when its failure occurs", async (
     }, sink, 5_000),
   }));
 
+  // The SDK read failed here. The CLI's weekly-only answer keeps the row W1-T12153 gave it.
+  const degraded = await readRows((config) => ({
+    viaSdk: async (sink) => sdkProbeSnapshot({ ...WEEKLY_ONLY_SDK, rate_limits: null }, sink),
+    viaCli: (sink) => readUsageSnapshotAsync(config, async () => WEEKLY_ONLY_CLI, sink, 5_000),
+  }));
+
   const failedStages = (rows: Row[]) => rows.filter((row) => row.step === "usage.probe_failed").map((row) => row.stage);
   assert.equal(unreadable.snap, undefined);
   assert.deepEqual(failedStages(unreadable.rows), ["sdk", "parse"]);
   assert.equal(unspawnable.snap, undefined);
   assert.deepEqual(failedStages(unspawnable.rows), ["sdk", "spawn"]);
+  assert.ok(degraded.snap, "the CLI's weekly windows are read");
+  assert.deepEqual(failedStages(degraded.rows), ["sdk", "weekly-only"]);
 });
