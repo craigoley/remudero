@@ -375,6 +375,18 @@ test("W1-T15815: an exhausted cash attempt keeps papercut details out of its ret
       "the continuation is priced as the pre-open continuation it is");
   });
 
+  test("runTask's self-check avoids the lab of the worker that really built the change, until a worker of the other lab continues it", async () => {
+    const excluded: unknown[] = [];
+    // The build turn reports codex and the continuation claude; no mount names either.
+    const out = await selfCheckDrive(async (args) => {
+      excluded.push(args.excludeProviders);
+      return { transcript: excluded.length === 1 ? "REVIEW_VERDICT 1: FAIL (a) the mark is missing" : "REVIEW_VERDICT 1: PASS" };
+    }, "");
+    assert.deepEqual(excluded, [["codex"], []]);
+    assert.deepEqual(out.rows.filter((r) => r.step === "implement.self_check").map((r) => [r.author_labs, r.exclude_providers, r.reviewer_provider]),
+      [[["openai"], ["codex"], null], [["anthropic", "openai"], [], null]]);
+  });
+
   const privatePapercut = "PAPERCUT: tool=rmd preflight | tried=private-dir/token | happened=secret marker | suggested-fix=private fix";
 
   test("W1-T15815: an implement report survives a silent self-check continuation", async t => {
