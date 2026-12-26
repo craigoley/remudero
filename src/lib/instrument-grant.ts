@@ -22,6 +22,7 @@ import { join } from "node:path";
 
 import { writeAtomic } from "./fs-race-safe.js";
 import { RATCHET_SOURCE_RE, readSrcAt, WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } from "./baseline-self-serve.js";
+import { scanLedgerStepsInWorker } from "./merged-ratchet-worker.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const INSTRUMENT_GRANT_SHADOW_STEP = "instrument_grant.shadow";
@@ -86,7 +87,7 @@ export async function judgeStaleWriteOnlyRemoval(round: InstrumentRound): Promis
     const after = round.headSha === undefined ? readFileSync(join(round.worktreePath, path), "utf8") :
       await git(["show", `${round.headSha}:${path}`]);
     // @ts-ignore the ratchet's executable module has no declaration file.
-    const { parseBaseline, baselineOrderViolations, scanLedgerSteps, ratchetVerdict } = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
+    const { parseBaseline, baselineOrderViolations, ratchetVerdict } = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
     const baseline = parseBaseline(before, path) as { writeOnly: string[]; recordOnly: Record<string, string> };
     const next = parseBaseline(after, path) as typeof baseline;
     if (baselineOrderViolations(baseline).length > 0 || baselineOrderViolations(next).length > 0) return refuse("the baseline is unsorted");
@@ -102,14 +103,14 @@ export async function judgeStaleWriteOnlyRemoval(round: InstrumentRound): Promis
         .split("\0").filter((p) => RATCHET_SOURCE_RE.test(p) && existsSync(join(round.worktreePath, p)));
       sources = [...new Set(paths)].map((p) => ({ path: p, text: readFileSync(join(round.worktreePath, p), "utf8") }));
     }
-    const scan = scanLedgerSteps(sources);
-    if (scan.emitted.size === 0) return refuse("the ratchet found no emitted ledger steps");
+    const scan = await scanLedgerStepsInWorker(sources);
+    if (scan.emitted.length === 0) return refuse("the ratchet found no emitted ledger steps");
     const base = (await git(["merge-base", "refs/remotes/origin/main", round.headSha ?? "HEAD"])).trim();
     const baseBaseline = parseBaseline(await git(["show", `${base}:${path}`]), `${base}:${path}`);
     let verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline });
     const head = round.headSha ?? (await git(["rev-parse", "HEAD"])).trim();
     if (base !== head && verdict.unrecorded.length + verdict.stale.length > 0) {
-      const baseWriteOnly = scanLedgerSteps(await readSrcAt(git, base)).writeOnly;
+      const baseWriteOnly = (await scanLedgerStepsInWorker(await readSrcAt(git, base))).writeOnly;
       verdict = ratchetVerdict({ writeOnly: scan.writeOnly, baseline, baseBaseline, baseWriteOnly });
     }
     if (removed.length !== verdict.stale.length || !removed.every((step) => verdict.stale.includes(step))) {

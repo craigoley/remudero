@@ -54,7 +54,8 @@ function branchBehindMain() {
   return { repo, mainSha };
 }
 
-function harness(repo: ReturnType<typeof gitRepo>, update: () => { ok: boolean; error?: string } = () => ({ ok: true }),
+function harness(repo: ReturnType<typeof gitRepo>,
+  update: (rows: readonly Record<string, unknown>[]) => { ok: boolean; error?: string } = () => ({ ok: true }),
   declaredEdit?: string) {
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
   const amendment = amendmentPorts();
@@ -88,7 +89,7 @@ function harness(repo: ReturnType<typeof gitRepo>, update: () => { ok: boolean; 
           } satisfies WorkerResult;
         },
         scopeAmendmentWritePorts: amendment.deps,
-        updateBranch: (n) => { updates.push(n); return update(); },
+        updateBranch: (n) => { updates.push(n); return update(rows); },
         fetchPrDiffFiles: async () => ["src/declared.ts"],
         waitForCiGreen: async () => "green",
         runReview: async () => review,
@@ -177,4 +178,39 @@ test("W1-T9807: a refresh GitHub refuses is ledgered as failed, never as refresh
     assert.equal(h.rows.some((r) => r.step === "fix.base_refreshed"), false);
     assert.match(String(h.rows.find((r) => r.step === "fix.base_refresh_failed")?.error), /head moved|gh unavailable/);
   }
+});
+
+const mainOwnedDiagnostic = "src/shared.ts(1,14): error TS2339: Property 'readPaced' does not exist";
+
+test("W1-T9807: a main-owned refresh writes its decision row before it presses GitHub", async () => {
+  const { repo } = branchBehindMain();
+  const expectedHead = repo.git("rev-parse", "HEAD");
+  const h = harness(repo, rows => {
+    const decisions = rows.filter(row => row.step === "sweep.refresh.decided");
+    assert.deepEqual(decisions.map(row => [row.pr_number, row.head_sha]), [[prNumber, expectedHead]]);
+    return { ok: true };
+  });
+  const result = await h.round(mainOwnedDiagnostic);
+  assert.equal(result.reason, "scope_amendment_after_refresh");
+  assert.equal(h.rows.filter(row => row.step === "sweep.refresh.decided").length, 1);
+});
+
+test("W1-T9807: the main-owned decision row is forced by its own trigger and names the refused head", async () => {
+  const { repo } = branchBehindMain();
+  const expectedHead = repo.git("rev-parse", "HEAD");
+  const h = harness(repo, () => ({ ok: false, error: "head moved" }));
+  await h.round(mainOwnedDiagnostic);
+  const decision = h.rows.find(row => row.step === "sweep.refresh.decided");
+  assert.equal(decision?.forced_by, "fix-scope-main-owned");
+  assert.equal(decision?.head_sha, expectedHead);
+  assert.ok(h.rows.findIndex(row => row === decision) < h.rows.findIndex(row => row.step === "fix.base_refresh_failed"));
+});
+
+test("W1-T9807: a main-owned refresh still presses GitHub exactly once after its row is written", async () => {
+  const { repo } = branchBehindMain();
+  const h = harness(repo);
+  const result = await h.round(mainOwnedDiagnostic);
+  assert.deepEqual(h.updates, [prNumber]);
+  assert.equal(result.outcome, "stood_down");
+  assert.equal(h.rows.find(row => row.step === "fix.base_refreshed")?.reason, "scope-main-owned");
 });

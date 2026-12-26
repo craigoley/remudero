@@ -1738,6 +1738,12 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // A changed test file with an await can put it below its first test; ask the rule suite before the push.
+  { testFile: "test/rules/no-top-level-await-follows-a-registered-test.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => p.endsWith(".test.ts") && readHead?.(p)?.includes("await"))
+      && readHead?.("test/rules/no-top-level-await-follows-a-registered-test.test.ts") != null,
+    remedy: "move the await above the file's first test" },
   // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
   { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     // A fixture tree that never had the suite starts no child.
@@ -2219,6 +2225,7 @@ export const PRECHECK_PARITY = {
   "test/bound-kind-declared.test.ts": { run: "census:bound-kind" },
   "test/ledger-literal-census.test.ts": { run: "census:ledger-literal" },
   "test/catch-erasure-ratchet.test.ts": { run: "census:catch-erasure" },
+  // negative-reachability-ratchet.test.ts uses an untracked-included census population.
   "test/negative-reachability-ratchet.test.ts": { run: "census:negative-reachability" },
   "test/authority-ratchet.test.ts": { run: "census:authority" },
   "test/no-shallowing-of-the-canonical-checkout.test.ts": { run: "census:no-shallowing" },
