@@ -30369,6 +30369,29 @@ async function runSweepPinned(
     }
     return { repaired: false, reason: `; plan repair (${decision.signature}) did not take: ${result.outcome}${result.reason ? ` — ${result.reason}` : ""}` };
   };
+  // A plan PR whose every red is a failing test main also fails gets no round: its worker can only find nothing to change.
+  // Main's recorded health names checks, and lags its tip, so the tests themselves run at the tip, as before a code round.
+  // The wait is the one `decidePlanRepair` records and ends, with a refresh once main is green. A green main is not probed.
+  const planRoundHeldByMainRed = async (pr: OpenPrView): Promise<string | undefined> => {
+    const head = `${pr.prNumber}@${pr.headSha}`;
+    if (mainLatestRun?.state === "green" || planRepairHistory.has(`${head}@base-red`) ||
+        isMainRepairPrIn(pr, baseRedHistory.mainRepairPrUrls)) return undefined;
+    const failures = withoutDownstreamGateFailure(pr.ciFailures ?? []);
+    const check = failures.map((failure) => failure.name).join(", ");
+    if (planRepairHistory.has(`${head}@base-red-wait`)) return `${check} failed on main too, and main is not green yet`;
+    const files = baseReproductionFiles(failures);
+    if (mainTipSha === undefined || !deps.reproduceFailingTestsOnMain || files.length === 0 ||
+        !failures.every((failure) => baseReproductionFiles([failure]).length > 0)) return undefined;
+    const probe = await probeMain(pr, files, mainTipSha, deps.reproduceFailingTestsOnMain);
+    if (probe === undefined) return `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${files.join(", ")}`;
+    const overruled = ciContradictedProbeFiles([...ledgerLines, { ...probe, step: "sweep.base_reproduction" }]);
+    if (probe.verdict !== "reproduced" || files.every((file) => overruled.has(file))) return undefined;
+    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl,
+      head_sha: pr.headSha, step: PLAN_REPAIR_STEP, signature: "base-red", action: "wait", check_name: check, cause: "main-red",
+      main_sha: mainTipSha });
+    planRepairHistory.add(`${head}@base-red-wait`);
+    return `${files.join(", ")} fail at main ${mainTipSha}`;
+  };
   // W1-T13347, W1-T13559: a plan filing red only on title/body checks, commitlint or acceptance-author-gate among them, gets the
   // title/body repair the metadata arm gives every other PR, once per head. It edits no plan file; the check re-judges the edit.
   const tryPlanMetadataRepair = async (pr: OpenPrView, prior: { repaired: boolean; reason: string }) => {
@@ -32885,8 +32908,13 @@ async function runSweepPinned(
               undefined, undefined, false, undefined, priorRoundHoldFields(hold));
             continue;
           }
-          const claimed = claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) });
-          if (!claimed.ok) {
+          const mainRed = planConflictRound ? undefined : await planRoundHeldByMainRed(pr);
+          const claimed = mainRed === undefined ? claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) }) : undefined;
+          if (claimed === undefined) {
+            baseRedStandDownPrs.add(pr.prNumber);
+            repair.reason = `plan-scoped round waits on base red: ${mainRed}`;
+          }
+          else if (!claimed.ok) {
             refusedFixHolder = claimed.holder;
             repair.reason = claimed.reason;
             if (claimed.reason.includes("refused twice")) {
