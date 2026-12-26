@@ -1240,7 +1240,7 @@
     {
       "path": "docs/forensics/sweep-quiet-poll-drain.md",
       "title": "Does the sweep quiet poll still guard late gh calls at zero gap?",
-      "summary": "Yes, within its observation window. All five fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
+      "summary": "Yes, within its observation window. All six fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
       "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap?"
     },
     {
@@ -1530,6 +1530,12 @@
       "title": "W1-T17175 recovery reference",
       "summary": "Read-only research. Follow-up run: W1-T17175-1797752913856 (checked head 3d03cdcb339c68b1c48d15e91cb8f43276928866).",
       "grepHint": "W1-T17175 recovery reference"
+    },
+    {
+      "path": "docs/forensics/w1-t7755-owner-comment-forwarding-on-this-host.md",
+      "title": "W1-T7755 owner-comment forwarding test on this host",
+      "summary": "Task W1-T19096. Cause: fixture defect. The test does not keep its `gh` read pacing to itself. Its",
+      "grepHint": "W1-T7755 owner-comment forwarding test on this host"
     },
     {
       "path": "docs/forensics/w1-t9930-blocked-inflight-attribution.md",
@@ -1932,6 +1938,12 @@
       "title": "Cash-cap source-text census finding",
       "summary": "Close the finding as stale. The flagged test is absent from `origin/main`, and the source-text census passes.",
       "grepHint": "Cash-cap source-text census finding"
+    },
+    {
+      "path": "docs/recon/state-telemetry-day-files.md",
+      "title": "Who writes and who reads `state/telemetry/` day files (W1-T19123)",
+      "summary": "Read against `origin/main` at `451bd484c005e63c254f0d79c42b0dc8194836e0` on 2026-12-26.",
+      "grepHint": "Who writes and who reads `state/telemetry/` day files (W1-T19123)"
     },
     {
       "path": "docs/recon/the-polled-404.md",

@@ -72,7 +72,7 @@ import {
   createAnchorGrepCache,
   gitGrepAnchorTrue,
   gitGrepAnchorTrueAsync,
-  isRatifiedInLedger,
+  ledgerProposalVerdicts,
   parseDraftCache,
   parseProposalRegistry,
   refusalReason,
@@ -2028,7 +2028,7 @@ function deriveInbox(
     depsUnobservable,
     grepAnchorTrue,
     openProposalIds: new Set(proposals.map((p) => p.id)),
-    isRatified: (id) => isRatifiedInLedger(lines, id),
+    isRatified: ledgerProposalVerdicts(lines).isRatified,
     isReleasedHumanTask: releasedHumanTaskPredicate(askPlan, lines),
   };
   const classifications: InboxClassification[] = proposals.map((p) => classifyProposal(p, drafts[p.id], ctx));

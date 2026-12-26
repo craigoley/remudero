@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { runDigestCadenceReport } from "#src/lib/digest.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { measureRunWaste, renderTokenWasteReport, reportTokenWaste, type RunWaste, type WasteTag } from "#src/lib/token-waste.js";
+import { measureRunWaste, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type RunWaste, type WasteTag } from "#src/lib/token-waste.js";
 import { runRound } from "#test/helpers/fix-preflight-round.js";
 import { buildSweepEffects, DEFAULT_SWEEP_POLICY, type OpenPrView } from "#test/helpers/sweep-test.js";
 
@@ -379,4 +379,155 @@ test("a plain run directory still measures exactly as before", (t) => {
   const projects = { "-srv-worktrees-run-W1-T1-1797498194591": 10, "-srv-worktrees-run-W1-T2-1797498194591": 20 };
   assert.deepEqual(preloads(t, projects, ["W1-T1-1797498194591", "W1-T2-1797498194591", "W1-T3-1797498194591"]),
     [[10], [20], undefined]);
+});
+
+const unattributedLine = (unattributed: number, ledgered: number) =>
+  `  unattributed: ${unattributed} of ${ledgered} ledgered session(s) matched no transcript directory (spend unknown, not zero)`;
+
+test("an unattributed session is counted in the weekly digest", (t) => {
+  const text = weeklyText(t, { "-srv-worktrees-run-W1-T1-100": 10 }, [
+    { step: "run.start", run_id: "W1-T1-100", task_id: "W1-T1", task_class: "src" },
+    { step: "implement.done", run_id: "W1-T1-100", session_id: "session" }, // its transcript is session.jsonl
+    { step: "triage.synthesized", run_id: "TRIAGE-1", session_id: "lost" }, // a lane with no run.start
+    { step: "triage.filed", run_id: "TRIAGE-1", session_id: "lost" }, // one session, counted once
+    { step: "recon.done", run_id: "W1-T1-100", session_id: "" }, // no session was opened
+    { step: "fleet.pause", run_id: "FLEET-1", task_id: "FLEET", session_id: "host-42" }, // a pause owner, not a worker
+  ]);
+  assert.match(text, / {2}src: 1 run\(s\) measured, 0 unmeasured /);
+  assert.ok(text.split("\n").includes(unattributedLine(1, 2)), text);
+});
+
+test("an unattributed session is never omitted from the report", (t) => {
+  // No run of the week is listed at all: the section still renders, with the count.
+  const text = weeklyText(t, {}, [
+    { step: "triage.synthesized", session_id: "no-run-id" },
+    { step: "review.reviewer", run_id: "review-PR1-1", session_ids: ["listed-only", null] },
+  ]);
+  assert.match(text, /token waste by task class, week since /);
+  assert.ok(text.split("\n").includes(unattributedLine(2, 2)), text);
+
+  const store = tmp(t);
+  writeTranscript(store, "-tmp-rmd-review-aBc123-checkout", "twice", 10);
+  writeTranscript(store, "-tmp-rmd-review-dEf456-checkout", "twice", 10);
+  writeTranscript(store, "-srv-worktrees-run-R-1", "capped", 10);
+  const runs = [
+    { runId: "review-PR1-2", taskClass: "review", reviewSessionIds: ["twice"] }, // ambiguous snapshot
+    { runId: "R-1", taskClass: "src" },
+  ];
+  const ledgeredSessionIds = new Set(["twice", "capped"]);
+  const capped = reportTokenWaste(runs, { transcriptsDir: store, maxBytes: 1, ledgeredSessionIds });
+  assert.deepEqual(capped.sessions, { ledgered: 2, unattributed: 1 }, "a matched run past the cap is unmeasured only");
+  const absent = reportTokenWaste(runs, { transcriptsDir: join(store, "absent"), ledgeredSessionIds });
+  assert.deepEqual(absent.sessions, { ledgered: 2, unattributed: 2 });
+});
+
+test("each existing unmeasured reason still renders verbatim", (t) => {
+  const store = tmp(t);
+  mkdirSync(join(store, "-w-run-R-1"));
+  writeFileSync(join(store, "-w-run-R-1", "empty.jsonl"), jsonl([result("r1", "text")]));
+  mkdirSync(join(store, "-w-run-R-2", "dir.jsonl"), { recursive: true }); // reading it fails
+  writeTranscript(store, "-w-run-R-4", "big", 10);
+  const ledgeredSessionIds = new Set(["lost"]);
+  const render = (runs: Parameters<typeof reportTokenWaste>[0], opts: { transcriptsDir?: string; maxBytes?: number } = {}) =>
+    renderTokenWasteReport(reportTokenWaste(runs, { transcriptsDir: store, ledgeredSessionIds, ...opts }));
+  const src = (runId: string) => ({ runId, taskClass: "src" });
+  const line = (reason: string) => [`  src: unmeasured, 1 run(s) (${reason})`, unattributedLine(1, 1)];
+
+  assert.deepEqual(render([src("R-1")]), line("transcript carries no per-turn usage"));
+  assert.deepEqual(render([src("R-2")]), line("transcript unreadable"));
+  assert.deepEqual(render([src("R-3")]), line("no transcript"));
+  assert.deepEqual(render([src("R-4")], { maxBytes: 1 }), line("past the transcript byte cap"));
+  assert.deepEqual(render([src("R-1")], { transcriptsDir: join(store, "absent") }), line("transcript store unreadable"));
+  assert.deepEqual(render([{ ...src("R-5"), worktreeDir: null }]), line("no recorded worktree directory"));
+});
+
+// W1-T16518: the transcript byte budget. Each transcript is one jsonl of a known size.
+function budgetStore(t: TestContext, sizes: Record<string, number>): { store: string; bytes: Record<string, number> } {
+  const store = tmp(t);
+  const bytes: Record<string, number> = {};
+  for (const [runId, input] of Object.entries(sizes)) {
+    writeTranscript(store, `-w-run-${runId}`, "s", input);
+    bytes[runId] = readFileSync(join(store, `-w-run-${runId}`, "s.jsonl")).length;
+  }
+  return { store, bytes };
+}
+
+test("W1-T16518 criterion 1: the weekly token-waste text states the transcript bytes read against the cap", (t) => {
+  const { store, bytes } = budgetStore(t, { "R-1": 1, "R-2": 2 });
+  const runs = [{ runId: "R-1", taskClass: "src" }, { runId: "R-2", taskClass: "src" }];
+  const mib = 1024 * 1024;
+  const report = reportTokenWaste(runs, { transcriptsDir: store });
+  assert.deepEqual(report.budget, { maxBytes: 256 * mib, bytesRead: bytes["R-1"] + bytes["R-2"], bytesPastCap: 0, runsPastCap: 0 });
+  assert.equal(renderTranscriptBudgetLine(report), "transcript bytes read 0.0 MiB of the 256 MiB cap; no run past it.");
+
+  const past = reportTokenWaste(runs, { transcriptsDir: store, maxBytes: bytes["R-1"] });
+  assert.deepEqual(past.budget, { maxBytes: bytes["R-1"], bytesRead: bytes["R-1"], bytesPastCap: bytes["R-2"], runsPastCap: 1 });
+  assert.match(renderTranscriptBudgetLine(past), /^transcript bytes read 0\.0 MiB of the 0\.0 MiB cap; 1 run\(s\) \(0\.0 MiB\) past it, unmeasured\.$/);
+
+  const big = { maxBytes: 256 * mib, bytesRead: Math.round(37.2 * mib), bytesPastCap: Math.round(9.1 * mib), runsPastCap: 2 };
+  assert.equal(
+    renderTranscriptBudgetLine({ ...past, budget: big }),
+    "transcript bytes read 37.2 MiB of the 256 MiB cap; 2 run(s) (9.1 MiB) past it, unmeasured.",
+  );
+
+  // The weekly digest carries the line after INCOMPLETE and before the class lines.
+  const home = tmp(t);
+  const priorHome = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => {
+    process.env.HOME = priorHome;
+  });
+  writeTranscript(join(home, ".claude", "projects"), "-srv-worktrees-run-W1-T1-100", "session", 5);
+  const state = join(tmp(t), "state");
+  mkdirSync(state);
+  const ledgerPath = join(state, "ledger.ndjson");
+  const ts = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  writeFileSync(ledgerPath, jsonl([{ ts, step: "run.start", run_id: "W1-T1-100", task_id: "W1-T1-100", task_class: "src" }]));
+  const { text } = runDigestCadenceReport({
+    ledgerPath,
+    sinceIso: ts,
+    deps: { channel: { send: () => undefined }, ledgerPath, runId: "DIGEST-1", taskId: "DIGEST" },
+  });
+  const lines = text.split("\n");
+  const budgetAt = lines.findIndex((l) => /^transcript bytes read 0\.0 MiB of the 256 MiB cap; no run past it\.$/.test(l));
+  assert.ok(budgetAt > 0, text);
+  assert.match(lines[budgetAt - 1], /^token waste by task class/);
+  assert.match(lines[budgetAt + 1], /^ {2}src: 1 run\(s\) measured/);
+});
+
+test("W1-T16518 criterion 2: a run past the remaining transcript budget is unmeasured while a later run that fits is measured", (t) => {
+  const { store, bytes } = budgetStore(t, { "R-1": 1, "R-2": 100, "R-3": 2 });
+  assert.ok(bytes["R-1"] + bytes["R-2"] > bytes["R-1"] + bytes["R-3"]);
+  const maxBytes = bytes["R-1"] + bytes["R-3"];
+  const report = reportTokenWaste(
+    [{ runId: "R-1", taskClass: "src" }, { runId: "R-2", taskClass: "src" }, { runId: "R-3", taskClass: "src" }],
+    { transcriptsDir: store, maxBytes },
+  );
+  assert.deepEqual(report.runs.map((r) => r.state), ["measured", "unmeasured", "measured"]);
+  assert.deepEqual(report.budget, { maxBytes, bytesRead: maxBytes, bytesPastCap: bytes["R-2"], runsPastCap: 1 });
+});
+
+test("W1-T16518 criterion 3: the transcript byte cap partitions runs exactly as before", (t) => {
+  const { store, bytes } = budgetStore(t, { "R-1": 1, "R-2": 100, "R-3": 2 });
+  const runs = [{ runId: "R-1", taskClass: "src" }, { runId: "R-2", taskClass: "docs" }, { runId: "R-3", taskClass: "src" }, { runId: "R-4", taskClass: "docs" }];
+  const report = reportTokenWaste(runs, { transcriptsDir: store, maxBytes: bytes["R-1"] + bytes["R-3"] });
+  assert.deepEqual(report.runs.map((r) => [r.runId, r.state]), [["R-1", "measured"], ["R-2", "unmeasured"], ["R-3", "measured"], ["R-4", "unmeasured"]]);
+  assert.deepEqual(report.classes.map((c) => [c.taskClass, c.measuredRuns, c.unmeasuredRuns, c.unmeasuredReasons]), [
+    ["docs", 0, 2, ["past the transcript byte cap", "no transcript"]],
+    ["src", 2, 0, []],
+  ]);
+  assert.equal(report.budget.runsPastCap, 1, "a run with no transcript adds nothing to the budget");
+  const absent = reportTokenWaste(runs, { transcriptsDir: join(store, "absent") });
+  assert.deepEqual(absent.budget, { maxBytes: 256 * 1024 * 1024, bytesRead: 0, bytesPastCap: 0, runsPastCap: 0 });
+});
+
+test("W1-T16518 criterion 4: the per-class waste lines are byte-identical to the pre-budget render", (t) => {
+  const { store } = budgetStore(t, { "R-1": 1 });
+  const report = reportTokenWaste([{ runId: "R-1", taskClass: "src" }, { runId: "R-2", taskClass: "docs" }], { transcriptsDir: store });
+  const { budget: _budget, ...preBudget } = report;
+  assert.deepEqual(renderTokenWasteReport(report), renderTokenWasteReport(preBudget as typeof report));
+  assert.deepEqual(renderTokenWasteReport(report), [
+    "  docs: unmeasured, 1 run(s) (no transcript)",
+    "  src: 1 run(s) measured, 0 unmeasured — large-tool-result none found; cache-rewrite-after-gap none found; preload 1x ~1 tok $0.0000; repeat-file-read none found",
+  ]);
 });

@@ -30,6 +30,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { parseSync } from "@swc/core";
 import { tsImport } from "tsx/esm/api";
+import { createScanner, SyntaxKind as K } from "../node_modules/typescript/dist/ast/index.js";
 
 /** Days of warning before a fixture actually expires. One CI-week: long enough that the failure
  *  lands as a named warning someone can act on, short enough not to flag half the corpus. */
@@ -531,10 +532,10 @@ function inheritanceStampKey(stampText) {
 }
 
 /** A literal stamp or a supported expression based on a preceding clock binding. */
-function stampOnLine(line, row, constants, offset) {
+function stampOnLine(line, row, constants, offset, literalLine = line) {
   // Both patterns below hold the field's name as it is written, so a line without it can match neither.
   if (!line.includes(row.field)) return undefined;
-  const literal = stampRe(row.field).exec(line);
+  const literal = stampRe(row.field).exec(literalLine);
   if (literal) return { stampText: literal[1], named: false };
   // The regex bounds the parse work. Only a property at that exact source position can supply a named stamp.
   const candidate = new RegExp(String.raw`(?:^|[^\w$])(["']?${row.field}["']?)\s*:\s*(?:[A-Za-z_$]|\x60)`, "dg");
@@ -549,74 +550,464 @@ function stampOnLine(line, row, constants, offset) {
   return undefined;
 }
 
+const EXPRESSION_ENDS = new Set([
+  K.Identifier, K.PrivateIdentifier, K.NumericLiteral, K.BigIntLiteral, K.StringLiteral, K.RegularExpressionLiteral,
+  K.NoSubstitutionTemplateLiteral, K.TemplateTail, K.CloseParenToken, K.CloseBracketToken, K.CloseBraceToken,
+  K.PlusPlusToken, K.MinusMinusToken, K.ThisKeyword, K.SuperKeyword, K.TrueKeyword, K.FalseKeyword, K.NullKeyword,
+]);
+
+/** Mask comments for literal matching, preserving strings, template text and source offsets. */
+function literalFixtureText(text) {
+  const chars = text.split("");
+  const scanner = createScanner(false, undefined, text);
+  const braces = [];
+  let previous = K.Unknown;
+  for (let kind = scanner.scan(); kind !== K.EndOfFile; kind = scanner.scan()) {
+    if (kind === K.SingleLineCommentTrivia || kind === K.MultiLineCommentTrivia) {
+      for (let i = scanner.getTokenStart(); i < scanner.getTokenEnd(); i++) {
+        if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
+      }
+      continue;
+    }
+    if (kind === K.WhitespaceTrivia || kind === K.NewLineTrivia) continue;
+    if ((kind === K.SlashToken || kind === K.SlashEqualsToken) && !EXPRESSION_ENDS.has(previous)) kind = scanner.reScanSlashToken();
+    else if (kind === K.CloseBraceToken && braces.at(-1) === "template") {
+      braces.pop();
+      kind = scanner.reScanTemplateToken(false);
+    } else if (kind === K.OpenBraceToken) braces.push("brace");
+    else if (kind === K.CloseBraceToken) braces.pop();
+    if (kind === K.TemplateHead || kind === K.TemplateMiddle) braces.push("template");
+    if (scanner.getTokenEnd() <= scanner.getTokenStart()) scanner.resetTokenState(scanner.getTokenStart() + 1);
+    previous = kind;
+  }
+  return chars.join("");
+}
+
 function* fixtureLines(text, json = false) {
   if (json) {
     // Keep each JSON property visible even when several rows share one physical line.
-    for (const match of text.matchAll(/"(?:updated_at|updatedAt|lastActivityAt)"\s*:\s*"\d{4}-\d{2}-\d{2}T[^"\n]*"/g)) {
+    const names = [...new Set(AGED_FIELDS.map((row) => row.field))].join("|");
+    for (const match of text.matchAll(new RegExp(`"(?:${names})"\\s*:\\s*"\\d{4}-\\d{2}-\\d{2}T[^"\\n]*"`, "g"))) {
       yield { index: text.slice(0, match.index).split("\n").length - 1, line: match[0], offset: Buffer.byteLength(text.slice(0, match.index)) };
     }
     return;
   }
+  const literalLines = literalFixtureText(text).split("\n");
   let offset = 0;
   for (const [index, line] of text.split("\n").entries()) {
-    yield { index, line, offset };
+    yield { index, line, literalLine: literalLines[index], offset };
     offset += Buffer.byteLength(line) + 1;
   }
 }
 
-/** The population ratchet: each file's measured fixture count as captured on W1-T3334.
+/** The population ratchet, reconciled across the full test tree with comment-only ISO stamps excluded.
  *
  * This is intentionally a per-file ledger, not a parser for helper indirection. If a literal moves
  * behind a helper, the scanner's measured count drops and this ledger names the file that left.
  * If a fixture is genuinely deleted, lower this one reviewed line for that file in the same change.
  */
 export const RECORDED_POPULATION_BY_FILE = Object.freeze({
-  "test/a-capped-verdict-stalls-a-pr-with-no-actor.test.ts": 1,
+  "test/a-batched-pr-carries-its-merge-time.test.ts": 1,
+  "test/a-build-head-missing-its-own-task-record-is-refreshed-not-escalated.test.ts": 1,
+  "test/a-bundled-checks-remedy-follows-the-gate-that-refused.test.ts": 1,
+  "test/a-cancelled-check-escalation-names-the-reason-it-was-raised.test.ts": 1,
+  "test/a-capped-pr-advances-to-a-corrected-task-contract.test.ts": 1,
+  "test/a-capped-pr-exhausts-repair-before-it-reaches-a-human.test.ts": 1,
+  "test/a-capped-pr-with-repairable-proofs-is-repaired-not-escalated.test.ts": 1,
+  "test/a-capped-repair-waits-for-an-available-progress-judge.test.ts": 1,
+  "test/a-capped-verdict-stalls-a-pr-with-no-actor.test.ts": 2,
+  "test/a-ceiling-is-rejudged-against-current-main-before-a-merge.test.ts": 2,
+  "test/a-ci-gate-timed-out-on-a-never-started-check-gets-a-new-head.test.ts": 1,
+  "test/a-ci-gate-timeout-names-a-required-check-that-never-registered.test.ts": 1,
+  "test/a-cleared-refresh-is-pressed-before-the-pass-finishes.test.ts": 1,
+  "test/a-cohort-prs-later-push-never-holds-the-refresh-admission.test.ts": 1,
+  "test/a-commit-status-is-not-a-check-run.test.ts": 1,
+  "test/a-conflict-escalation-whose-cause-has-cleared-does-not-hold-the-repair.test.ts": 1,
+  "test/a-conflicted-pr-is-never-escalated-as-checkless.test.ts": 3,
+  "test/a-declined-fix-claim-is-not-a-dispatched-fix.test.ts": 1,
+  "test/a-deferred-requeue-survives-a-no-commit-rerun.test.ts": 1,
+  "test/a-delivered-verdict-ends-the-supersedes-re-review-demand.test.ts": 1,
+  "test/a-delivered-verdict-settles-a-pending-status-by-reposting-its-state.test.ts": 1,
+  "test/a-dep-review-engine-fix-rearms-a-terminal-outcome.test.ts": 1,
+  "test/a-dependabot-refusal-names-its-own-security-verdict.test.ts": 1,
+  "test/a-deterministic-shard-timeout-is-not-re-queued.test.ts": 1,
+  "test/a-dirty-pr-is-repaired-before-its-review-or-ci-red.test.ts": 1,
+  "test/a-dismissed-escalation-records-why.test.ts": 1,
   "test/a-disposition-is-logged-on-change-not-on-every-poll.test.ts": 1,
-  "test/a-permanent-diff-refusal-is-not-retried-forever.test.ts": 0,
-  "test/a-push-does-not-re-ask-a-head-independent-question.test.ts": 0,
-  // W1-T3837: 0, not 1 — its one stamp is now DERIVED from the clock (RECENT_ACTIVITY_ISO),
-  // because `routeFix` ages that fixture against the REAL clock and a fixed date made the
-  // suite fail on 2026-09-25 with no diff involved. The literal is gone on purpose, so the
-  // population it was counted in drops with it.
-  "test/a-refusal-is-a-verdict-not-a-strike.test.ts": 0,
-  "test/a-remedy-that-changed-nothing-is-dispatched-again.test.ts": 1,
-  "test/a-retro-that-cannot-publish-backs-off.test.ts": 1,
-  "test/a-stale-fleet-branch-is-rebased-before-it-is-escalated.test.ts": 0,
-  "test/an-open-pr-does-not-rot-while-it-waits.test.ts": 2,
+  "test/a-finished-plan-merge-frees-the-next-light-pass.test.ts": 1,
+  "test/a-fired-ci-learning-must-not-hold-queue-reconciliation.test.ts": 10,
+  "test/a-fix-dispatch-whose-daemon-run-ended-is-settled.test.ts": 1,
+  "test/a-fix-round-refused-for-changing-nothing-reruns-the-failed-checks.test.ts": 1,
+  "test/a-fix-round-that-changes-nothing-reruns-the-failed-checks.test.ts": 1,
+  "test/a-fix-round-with-a-codeql-red-carries-its-alerts.test.ts": 1,
+  "test/a-fixed-main-re-runs-what-it-was-blocking.test.ts": 2,
+  "test/a-flapping-stalled-stage-escalates-once-per-head.test.ts": 1,
+  "test/a-freshness-restart-lets-a-running-review-finish.test.ts": 1,
+  "test/a-garden-pass-spawns-only-when-its-inputs-changed.test.ts": 1,
+  "test/a-github-actions-incident-pauses-the-lanes-that-spend-ci.test.ts": 1,
+  "test/a-handed-off-head-judgment-is-cancelled-at-its-bound.test.ts": 1,
+  "test/a-held-dependabot-pr-is-refreshed-by-dependabot.test.ts": 1,
+  "test/a-held-fix-dispatch-never-claims-it-is-dispatching.test.ts": 1,
+  "test/a-held-plan-pr-merges-when-its-checks-turn-green.test.ts": 1,
+  "test/a-human-changes-requested-hold-is-escalated-not-waited-on.test.ts": 2,
+  "test/a-job-requeue-refused-while-its-run-is-running-is-retried-not-dropped.test.ts": 1,
+  "test/a-judged-fix-lane-names-its-round-and-verdict-not-a-strike.test.ts": 1,
+  "test/a-light-pass-names-a-review-already-in-flight.test.ts": 1,
+  "test/a-main-caused-red-refusal-amendment-is-retried-once-main-moves.test.ts": 1,
+  "test/a-main-repair-pr-is-never-held-for-the-red-it-repairs.test.ts": 1,
+  "test/a-merge-hold-records-who-really-set-it.test.ts": 1,
+  "test/a-merge-queue-ejection-during-an-actions-incident-spends-no-re-arm.test.ts": 1,
+  "test/a-metadata-only-body-red-gets-its-proof-repaired-not-a-question.test.ts": 1,
+  "test/a-missing-trailer-is-repairable-from-the-branch.test.ts": 1,
+  "test/a-new-codeql-alert-is-judged-and-never-holds-the-pr.test.ts": 1,
+  "test/a-no-commit-fix-on-a-moved-main-refreshes-instead-of-replaying-the-old-merge.test.ts": 1,
+  "test/a-passed-pr-merges-after-a-few-own-file-refreshes.test.ts": 1,
+  "test/a-pending-garden-pr-is-due-only-when-it-could-have-moved.test.ts": 1,
+  "test/a-plan-only-pr-red-only-on-a-ci-infrastructure-step-is-re-run.test.ts": 1,
+  "test/a-plan-only-pr-requeues-its-cancelled-check.test.ts": 1,
+  "test/a-plan-pr-red-only-from-main-takes-main-not-a-plan-repair.test.ts": 1,
+  "test/a-posted-gate-check-stays-rerunnable.test.ts": 2,
+  "test/a-pr-held-only-by-a-superseded-failed-run-gets-a-branch-refresh.test.ts": 2,
+  "test/a-prerequisite-is-not-a-supersession.test.ts": 1,
+  "test/a-proof-amendment-identity-row-is-not-a-fix-strike.test.ts": 1,
+  "test/a-queued-branch-is-not-refreshed-for-staleness.test.ts": 1,
+  "test/a-ready-plan-pr-merges-on-the-next-pass.test.ts": 1,
+  "test/a-ready-pr-is-armed-and-its-review-admitted-on-the-next-light-pass.test.ts": 1,
+  "test/a-real-conflict-always-names-its-files.test.ts": 1,
+  "test/a-rebase-that-could-not-start-is-not-a-conflict.test.ts": 1,
+  "test/a-recycle-pause-holds-dispatch-not-merges.test.ts": 1,
+  "test/a-red-decided-below-mains-head-is-re-judged-at-the-head.test.ts": 1,
+  "test/a-red-held-by-a-fleet-pause-does-not-trip-the-stage-backstop.test.ts": 1,
+  "test/a-red-main-stands-down-every-fix-it-could-have-caused.test.ts": 1,
+  "test/a-red-pr-with-nothing-left-to-merge-is-closed-as-superseded.test.ts": 1,
+  "test/a-red-proof-discrimination-check-reaches-proof-amendment.test.ts": 1,
+  "test/a-red-quality-gate-is-visible-to-the-sweep.test.ts": 1,
+  "test/a-red-shared-across-prs-is-repaired-on-main-once.test.ts": 1,
+  "test/a-redundant-refix-is-not-an-ambiguous-conflict.test.ts": 1,
+  "test/a-refreshed-head-reuses-its-review-when-main-cannot-reach-the-pr.test.ts": 1,
+  "test/a-refused-dependabot-path-becomes-a-fleet-build.test.ts": 1,
+  "test/a-remedy-that-changed-nothing-is-dispatched-again.test.ts": 2,
+  "test/a-repaired-body-is-a-new-review-input.test.ts": 1,
+  "test/a-requeue-never-cancels-a-sibling-run.test.ts": 1,
+  "test/a-resequence-close-needs-a-corroborated-unmet-dependency.test.ts": 1,
+  "test/a-resequence-close-reads-fresh-merge-credit.test.ts": 1,
+  "test/a-retro-that-cannot-publish-backs-off.test.ts": 4,
+  "test/a-review-demand-cannot-re-admit-the-same-input-without-bound.test.ts": 1,
+  "test/a-review-outranks-a-build-only-when-it-could-run.test.ts": 1,
+  "test/a-reviewer-only-proof-failure-reaches-the-fix-worker.test.ts": 1,
+  "test/a-security-alert-hold-dispatches-a-fix-round-for-its-alert.test.ts": 1,
+  "test/a-security-policy-block-reaches-a-red-prs-fix-round.test.ts": 2,
+  "test/a-stale-fleet-branch-is-rebased-before-it-is-escalated.test.ts": 1,
+  "test/a-stale-proof-red-flags-the-plan-not-a-worker.test.ts": 1,
+  "test/a-stalled-stage-re-escalation-appends-to-its-open-issue.test.ts": 1,
+  "test/a-stuck-in-process-review-is-aborted-and-readmitted.test.ts": 1,
+  "test/a-supersession-close-rechecks-the-winner.test.ts": 1,
+  "test/a-sweep-pass-caps-its-stale-proof-supersession-closes.test.ts": 1,
+  "test/a-sweep-updated-reviewed-head-still-reaches-review-reuse.test.ts": 1,
+  "test/a-task-with-an-open-pull-request-never-gets-a-second-one.test.ts": 1,
+  "test/a-verdict-is-reused-when-nothing-it-judged-changed.test.ts": 1,
+  "test/action-time-pr-admission.test.ts": 1,
+  "test/an-aggregator-red-is-attributed-to-its-failing-shard.test.ts": 1,
+  "test/an-armed-dependabot-head-blocked-by-a-stale-event-is-recreated.test.ts": 1,
+  "test/an-armed-pr-body-edited-after-its-arm-is-guarded-again.test.ts": 1,
+  "test/an-empty-diff-is-superseded-whatever-its-blocker.test.ts": 1,
+  "test/an-escalated-terminal-head-stands-down-before-redispatch.test.ts": 1,
+  "test/an-inbox-retirement-is-audited-with-its-denominator.test.ts": 1,
+  "test/an-open-pr-does-not-rot-while-it-waits.test.ts": 10,
+  "test/an-operator-plan-pr-red-only-because-main-is-red-waits-for-main.test.ts": 1,
+  "test/an-own-red-dependency-bump-becomes-a-fleet-build.test.ts": 1,
+  "test/an-uncertain-risk-judgment-is-re-judged-with-the-diff.test.ts": 1,
+  "test/an-update-branch-422-is-not-always-a-conflict.test.ts": 3,
+  "test/analytics-route.test.ts": 1,
   "test/arm-failure-classification.test.ts": 1,
+  "test/auto-merge-blocked-codeql-review-thread.test.ts": 3,
+  "test/automerge-hold.test.ts": 1,
+  "test/base-caused-release.test.ts": 4,
+  "test/board-cap-covers-the-closed-history.test.ts": 1,
+  "test/board-gateway-truncation.test.ts": 2,
+  "test/board-github-off-loop.test.ts": 2,
+  "test/board-pr-head-identity.test.ts": 1,
+  "test/board-prewarm-does-not-block.test.ts": 3,
+  "test/board-prewarm-refreshes-ahead.test.ts": 1,
+  "test/board-prs-rest.test.ts": 5,
+  "test/board-refresh-rollup.test.ts": 3,
+  "test/board-snapshot-cache.test.ts": 2,
+  "test/board-terminal-review-state.test.ts": 3,
   "test/board.test.ts": 4,
-  "test/cancelled-check-arm-can-see-it.test.ts": 1,
+  "test/build-sweep-effects-takes-one-deps-object.test.ts": 1,
+  "test/cancelled-check-arm-can-see-it.test.ts": 2,
+  "test/cancelled-required-check-requeue.test.ts": 2,
+  "test/ci-gate-reaggregate.test.ts": 1,
   "test/ci-log-unavailable-is-named.test.ts": 1,
+  "test/ci-refresh-prevention.test.ts": 4,
+  "test/ci/a-ci-log-that-cannot-be-fetched-is-retried-or-read-from-the-check-output.test.ts": 1,
+  "test/ci/a-head-proven-clean-against-an-older-main-does-not-inherit-clean.test.ts": 3,
+  "test/ci/a-truncated-compare-leaves-the-conflict-to-the-local-probe.test.ts": 1,
+  "test/ci/coverage/code-health-opportunities.test.ts": 22,
+  "test/ci/coverage/the-live-coverage-flip-requires-a-fresh-nightly-floor.test.ts": 4,
+  "test/ci/gates/an-activity-stamp-held-in-a-named-constant-is-measured-by-the-census.test.ts": 1,
+  "test/ci/gates/the-expiring-fixture-census-ages-a-refusal-verdict-row-against-the-sweeps-three-day-window.test.ts": 3,
+  "test/close-and-escalate-external-prs.test.ts": 5,
+  "test/console-api/board/a-status-regressed-to-pending-on-a-delivered-head-is-restored.test.ts": 2,
+  "test/console-api/read-model/a-dead-writers-board-stage-files-are-removed.test.ts": 1,
+  "test/console-api/read-model/board-snapshot-commits-write-off-the-loop.test.ts": 2,
+  "test/console-api/read-model/daily-progress-projection.test.ts": 3,
+  "test/console-api/views/code-health-projection.test.ts": 4,
+  "test/console-api/views/daily-progress-contract.test.ts": 1,
+  "test/console-api/views/daily-progress-worker.test.ts": 2,
+  "test/console-review-three-state.test.ts": 1,
   "test/cost-anomaly.test.ts": 1,
-  "test/daemon-freshness.test.ts": 0,
+  "test/cost-governor.test.ts": 1,
+  "test/daemon-freshness.test.ts": 1,
+  "test/daemon-gateway-injection.test.ts": 2,
   "test/daemon.test.ts": 2,
-  "test/entanglement-split-sweep-reachability.test.ts": 1,
+  "test/daemon/a-head-whose-hold-was-still-being-read-asks-the-recycle-wait.test.ts": 1,
+  "test/daemon/a-proceeding-risk-judgment-wakes-the-sweep-to-arm-its-pr.test.ts": 1,
+  "test/daemon/a-retired-daemon-starts-no-new-sweep-after-its-drain-release.test.ts": 4,
+  "test/daemon/review-admission-is-ordered-by-measured-cost-and-value-in-shadow.test.ts": 2,
+  "test/dedup-stand-downs-name-themselves.test.ts": 5,
+  "test/dep-review.test.ts": 1,
+  "test/deploy/every-product-files-its-alerts-in-the-private-repository.test.ts": 1,
+  "test/dispatch/a-queued-machine-task-is-retired-when-its-symptom-has-stopped.test.ts": 2,
+  "test/dispatch/a-tick-read-names-where-its-read-time-goes.test.ts": 1,
+  "test/dispatch/lane-less-background-runs-yield-to-a-container-recycle-pause.test.ts": 1,
+  "test/dispatch/review-and-build-lanes-share-one-memory-reading.test.ts": 1,
+  "test/draft-pr-merge-hold.test.ts": 1,
+  "test/draft-pull-request-ready.test.ts": 1,
+  "test/entanglement-split-sweep-reachability.test.ts": 2,
+  "test/every-production-fix-entrypoint-asks-the-progress-judge.test.ts": 1,
+  "test/expiring-fixture-census.test.ts": 1,
+  "test/failed-arm-fresh-evidence.test.ts": 1,
   "test/failed-ci-infrastructure-requeue.test.ts": 1,
-  "test/filing-forward-reference.test.ts": 1,
+  "test/feedback-origin-admission.test.ts": 5,
+  "test/filing-forward-reference.test.ts": 2,
+  "test/fix-lane/a-fix-child-refused-for-memory-is-retried-when-memory-frees.test.ts": 1,
+  "test/fix-lane/a-held-fix-dispatch-lifts-when-its-recorded-cause-clears.test.ts": 1,
+  "test/fix-lane/a-new-path-scope-refusal-becomes-a-plan-amendment.test.ts": 1,
+  "test/fix-lane/a-red-that-is-red-at-its-blamed-merges-parent-opens-no-revert.test.ts": 4,
+  "test/fix-lane/fix-rounds-with-no-progress-on-one-criterion-get-a-different-remedy.test.ts": 1,
+  "test/fix-lane/manual-fix-collects-independent-red-evidence.test.ts": 1,
+  "test/fix-lane/the-main-repair-history-read-opens-each-archive-once.test.ts": 1,
   "test/fix-mode-gate-failures.test.ts": 1,
-  "test/open-prs-rest.test.ts": 1,
+  "test/fix-rung-no-progress-stop.test.ts": 1,
+  "test/fixtures/rest-pulls-list/pulls-state-closed.json": 6,
+  "test/flow-awaiting-review-own-diff-unchanged-since-head-sha-but-the-merge-base-moved.test.ts": 1,
+  "test/follow-up-policy-stale.test.ts": 2,
+  "test/follow-up-policy-stops.test.ts": 1,
+  "test/full-sweep-fix-head-of-line.test.ts": 1,
+  "test/gardeners/a-right-censored-open-queue-flow-report-recommends-producer-slowdown-in-shadow.test.ts": 2,
+  "test/gardeners/a-trailerless-pr-the-architect-grills-reaches-the-held-escalation-ladder.test.ts": 1,
+  "test/gardeners/an-agents-signed-comment-does-not-hold-an-issue-open.test.ts": 1,
+  "test/gardeners/an-efficiency-gardener-files-a-waste-source-once-when-it-stays-above-its-own-history.test.ts": 3,
+  "test/gardeners/scout-board-snapshot-observation-refused.test.ts": 1,
+  "test/gardeners/scout-read-plane-open-failed.test.ts": 1,
+  "test/gardeners/with-no-operator-list-an-admin-is-the-operator-and-fleet-text-is-not.test.ts": 1,
+  "test/gh-call-timeout.test.ts": 1,
+  "test/github-event-wake-enforcement-contract.test.ts": 6,
+  "test/github/a-configuration-not-found-wait-whose-fresh-read-cleared-re-runs-the-producer.test.ts": 1,
+  "test/github/a-kept-verdict-merges-its-pr-at-once.test.ts": 1,
+  "test/github/a-pull-request-the-risk-judge-stopped-gets-one-fix-round.test.ts": 1,
+  "test/github/a-security-api-unavailable-head-waits-and-re-runs-the-producer.test.ts": 1,
+  "test/github/an-arm-never-carries-to-an-unreviewed-head.test.ts": 1,
+  "test/github/an-unarmed-plan-pr-held-by-changes-requested-is-escalated.test.ts": 2,
+  "test/github/every-ready-pr-has-its-distance-read-each-light-pass.test.ts": 1,
+  "test/github/two-stale-gates-of-one-head-are-both-re-run.test.ts": 1,
+  "test/green-pr-awaiting-merge.test.ts": 1,
+  "test/handfiled-arm-handoff.test.ts": 1,
+  "test/human-gate-feedback.test.ts": 13,
+  "test/human-handoff-ownership.test.ts": 1,
+  "test/inbox/a-fleet-escalation-files-into-the-private-ops-repo.test.ts": 4,
+  "test/inbox/escalation-conversation-index.test.ts": 1,
+  "test/inbox/escalation-conversation-serving.test.ts": 1,
+  "test/inbox/escalation-conversation.test.ts": 1,
+  "test/inbox/escalation-correspondence-serving.test.ts": 1,
+  "test/inbox/escalation-correspondence.test.ts": 2,
+  "test/infra/a-main-red-fixed-on-a-later-green-main-is-resolved.test.ts": 1,
+  "test/infra/the-plan-reconcile-reads-credited-merges-by-sha.test.ts": 1,
+  "test/learning/a-retro-keeps-its-finished-draft-through-a-restart.test.ts": 1,
+  "test/learning/a-retro-that-keeps-failing-to-publish-raises-one-finding.test.ts": 3,
+  "test/learning/retro-backoff-same-unit-count.test.ts": 4,
+  "test/ledger/a-merged-pr-is-never-admitted-to-review.test.ts": 1,
+  "test/ledger/an-old-head-handoff-cannot-own-a-new-head-fix-seed.test.ts": 1,
+  "test/ledger/light-pass-merge-budget-uses-measured-interval.test.ts": 1,
+  "test/ledger/the-arm-history-keeps-only-what-its-decision-reads.test.ts": 1,
+  "test/ledger/the-security-producer-lock-never-makes-history-unreadable.test.ts": 1,
+  "test/light-pass-requeue-admission.test.ts": 1,
+  "test/light-pass-tick-is-not-bounded-by-ci.test.ts": 2,
+  "test/live-write-guard-command-sites.test.ts": 1,
+  "test/main-health-walks-back-to-the-newest-genuine-evidence.test.ts": 1,
+  "test/now-view-parses-the-board-snapshot-once.test.ts": 2,
+  "test/now-view-rederives-only-dirtied-tasks.test.ts": 1,
+  "test/now-view.test.ts": 2,
+  "test/open-pr-views-read-github-and-git-off-the-loop.test.ts": 1,
+  "test/open-prs-rest.test.ts": 8,
+  "test/openpr-taskid-resolver.test.ts": 1,
+  "test/operator-agent.test.ts": 1,
   "test/operator-verdict-steering.test.ts": 1,
-  "test/plan-filing-admission-bound.test.ts": 4,
+  "test/plan-filing-admission-bound.test.ts": 5,
+  "test/plan-reconcile-names-the-shards-its-scan-window-cannot-judge.test.ts": 1,
+  "test/plan-resequence-pr-invalidation-wiring.test.ts": 1,
+  "test/plan-resequence-pr-invalidation.test.ts": 2,
+  "test/plan/a-daemon-judges-pull-requests-by-the-plan-it-holds.test.ts": 1,
   "test/post-review-refusal-rearm.test.ts": 1,
+  "test/protection-read-failure-is-named.test.ts": 1,
   "test/push-ci-on-main.test.ts": 1,
+  "test/queue-governor.test.ts": 1,
+  "test/red-quality-gate-producer.test.ts": 1,
+  "test/report-commands-case-file.test.ts": 1,
+  "test/report-commands.test.ts": 2,
+  "test/requeue-count-reads-the-surface.test.ts": 1,
+  "test/retired-task-open-pr-disposition.test.ts": 2,
   "test/review-admission-key-is-not-self-defeating.test.ts": 14,
-  "test/review-body-edit-reoffer.test.ts": 2,
+  "test/review-body-edit-reoffer.test.ts": 9,
   "test/review-claim-timing.test.ts": 1,
-  "test/review-engine-revision-rearm.test.ts": 0,
+  "test/review-command-closed-pr-preflight.test.ts": 1,
+  "test/review-engine-revision-rearm.test.ts": 1,
   "test/review-lane-budget.test.ts": 1,
-  "test/review-orphan-wiring.test.ts": 4,
+  "test/review-orphan-wiring.test.ts": 5,
+  "test/review-rest-transport.test.ts": 1,
+  "test/review-reuse-discrimination-outcome.test.ts": 3,
+  "test/review-status-pending.test.ts": 1,
+  "test/review/a-capped-code-review-does-not-post-success.test.ts": 1,
+  "test/review/a-code-pass-needs-a-semantic-judgement-that-ran.test.ts": 1,
+  "test/review/a-dependabot-arm-withheld-by-an-unreadable-read-is-retried-at-the-same-head.test.ts": 1,
+  "test/review/a-held-dependabot-pr-whose-failing-test-file-main-changed-is-refreshed-once.test.ts": 1,
+  "test/review/a-landing-review-reads-only-archives-since-its-pr-opened.test.ts": 1,
+  "test/review/a-live-review-is-paired-with-a-shadow-review-on-the-other-provider.test.ts": 2,
+  "test/review/a-material-reviewer-code-advance-queues-one-fresh-review.test.ts": 1,
+  "test/review/a-parked-plan-filing-whose-only-failure-is-a-no-summary-lint-gets-its-lint-retried.test.ts": 1,
+  "test/review/a-pending-claim-post-does-not-dedup-a-review-whose-reviewer-failed-to-start.test.ts": 3,
+  "test/review/a-pull-request-keeps-the-reviewer-provider-that-judged-its-earlier-heads.test.ts": 1,
+  "test/review/a-review-never-waits-for-memory-that-nothing-will-free.test.ts": 1,
+  "test/review/a-review-run-renews-its-github-credential-before-it-posts.test.ts": 1,
+  "test/review/a-review-that-fails-to-start-is-retried-and-does-not-stay-pending.test.ts": 1,
+  "test/review/a-review-that-withholds-its-verdict-again-is-re-run-on-a-different-evaluator.test.ts": 1,
+  "test/review/a-review-with-a-lane-keeps-its-place-until-it-starts.test.ts": 1,
+  "test/review/reviewer-health-judges-fail-rates-per-evaluator-model.test.ts": 7,
+  "test/review/the-daemon-admits-no-new-child-while-its-own-cgroup-throttles-at-memory-high.test.ts": 1,
+  "test/review/the-review-replay-refresh-opens-a-pr-only-when-the-recorded-rows-change.test.ts": 1,
+  "test/review/the-risk-judge-is-shown-link-and-dependency-facts.test.ts": 1,
+  "test/reviews-and-detached-actions-run-as-run-children.test.ts": 1,
+  "test/routing/the-case-file-build-links-prs-from-one-listing.test.ts": 2,
+  "test/routing/the-daily-case-file-snapshot-covers-every-task-with-a-call.test.ts": 1,
+  "test/run-task.test.ts": 4,
+  "test/scout-sweep-repeat-escalated.test.ts": 1,
+  "test/serve-keeps-github-facts-warm.test.ts": 1,
+  "test/sre/an-escalation-assigns-the-configured-operator-never-the-org.test.ts": 1,
+  "test/stacked-child-fix-hold.test.ts": 1,
   "test/stale-base-release-before-exhaustion.test.ts": 3,
   "test/stale-gate-discriminator-wiring.test.ts": 1,
-  "test/sweep-conflicted-disposition.test.ts": 1,
+  "test/status-answers-within-budget-under-a-hung-gh.test.ts": 1,
+  "test/status-json-deadline.test.ts": 1,
+  "test/status.test.ts": 1,
+  "test/strike-cap-cumulative.test.ts": 1,
+  "test/sweep-absent-repush.test.ts": 1,
+  "test/sweep-arm-parity.test.ts": 1,
+  "test/sweep-blocked-routing.test.ts": 2,
+  "test/sweep-conflicted-disposition.test.ts": 2,
+  "test/sweep-escalations-carry-the-task-contract.test.ts": 1,
   "test/sweep-review-admission.test.ts": 9,
-  "test/sweep.test.ts": 8,
+  "test/sweep-stale-body.test.ts": 1,
+  "test/sweep.test.ts": 11,
+  "test/sweep/a-cancelled-coverage-ledger-is-re-run-before-coverage-is-judged.test.ts": 1,
+  "test/sweep/a-carried-over-review-is-not-held-behind-the-review-slots.test.ts": 1,
+  "test/sweep/a-cheap-review-never-waits-behind-the-cpu-review-bound.test.ts": 1,
+  "test/sweep/a-corrected-record-refresh-that-found-nothing-to-merge-is-tried-again-once-main-moves.test.ts": 1,
+  "test/sweep/a-corrected-record-refresh-waits-until-main-can-show-the-correction.test.ts": 1,
+  "test/sweep/a-design-hold-splits-or-rebuilds-what-it-covers.test.ts": 1,
+  "test/sweep/a-failed-check-run-that-a-later-run-superseded-is-not-read-as-red.test.ts": 1,
+  "test/sweep/a-fix-child-is-admitted-on-the-first-red.test.ts": 1,
+  "test/sweep/a-fix-child-keeps-its-merge-conflict-evidence-across-head-moves.test.ts": 1,
+  "test/sweep/a-fix-round-re-reads-live-ci-at-act-time.test.ts": 1,
+  "test/sweep/a-fix-rungs-conflict-read-hands-the-pr-to-the-conflict-round.test.ts": 1,
+  "test/sweep/a-full-pass-never-waits-for-a-review-it-started-to-finish.test.ts": 1,
+  "test/sweep/a-head-main-must-refresh-is-updated-when-it-turns-review-eligible.test.ts": 1,
+  "test/sweep/a-late-codeql-result-re-runs-the-security-producer-once.test.ts": 1,
+  "test/sweep/a-light-pass-admits-reviews-without-waiting-for-slow-diff-reads.test.ts": 1,
+  "test/sweep/a-live-review-holds-the-distance-refresh.test.ts": 1,
+  "test/sweep/a-parked-close-never-acts-on-a-head-the-sweep-already-moved.test.ts": 1,
+  "test/sweep/a-parked-pr-remedy-that-changes-nothing-is-not-taken-again-at-the-same-head.test.ts": 1,
+  "test/sweep/a-parked-pr-whose-verdict-was-delivered-is-not-handed-back-to-review.test.ts": 1,
+  "test/sweep/a-passed-head-refreshed-from-main-keeps-its-review-queue-place.test.ts": 1,
+  "test/sweep/a-passed-review-carries-over-a-clean-merge-of-main.test.ts": 2,
+  "test/sweep/a-pending-plan-filing-review-is-not-charged-a-full-review.test.ts": 1,
+  "test/sweep/a-per-pr-fix-hold-stops-fix-dispatch.test.ts": 1,
+  "test/sweep/a-plan-lane-bound-row-names-its-reclassified-in-process-reviews.test.ts": 1,
+  "test/sweep/a-plan-only-red-names-its-violation-and-a-light-pass-spends-no-repair.test.ts": 1,
+  "test/sweep/a-posted-gate-that-reads-cancelled-is-folded-into-its-producers-one-retry.test.ts": 1,
+  "test/sweep/a-pr-closed-for-an-unmerged-dependency-is-reopened-when-the-dependency-merges.test.ts": 3,
+  "test/sweep/a-pr-whose-only-red-main-fixed-takes-main-before-a-rebuild.test.ts": 1,
+  "test/sweep/a-proof-inconclusive-twice-at-one-input-holds-instead-of-re-running.test.ts": 1,
+  "test/sweep/a-pull-request-next-in-line-takes-main-in-before-its-review.test.ts": 1,
+  "test/sweep/a-pull-request-that-needs-operator-input-is-never-parked.test.ts": 2,
+  "test/sweep/a-recovered-flake-does-not-explain-a-later-shard-hang.test.ts": 1,
+  "test/sweep/a-red-plan-filing-waits-for-its-author-before-a-person-is-asked.test.ts": 1,
+  "test/sweep/a-refreshed-head-whose-ci-is-running-has-started.test.ts": 1,
+  "test/sweep/a-refused-review-post-on-a-github-success-escalates-once-instead-of-re-arming.test.ts": 1,
+  "test/sweep/a-resequence-close-holds-a-pr-whose-dependency-has-an-open-pr.test.ts": 1,
+  "test/sweep/a-review-scope-refusal-the-ops-record-already-declares-brings-main-into-its-pull-request.test.ts": 1,
+  "test/sweep/a-review-the-ledger-holds-counts-when-the-pr-list-is-older.test.ts": 1,
+  "test/sweep/a-review-width-earns-the-host-budget.test.ts": 1,
+  "test/sweep/a-security-policy-status-left-pending-after-codeql-completed-re-runs-the-producer.test.ts": 3,
+  "test/sweep/a-split-or-rebuild-refused-on-the-same-input-is-not-tried-again.test.ts": 1,
+  "test/sweep/a-stood-down-repair-is-not-re-dispatched-on-the-same-head.test.ts": 1,
+  "test/sweep/a-sweep-skips-check-reads-for-a-head-no-webhook-named.test.ts": 1,
+  "test/sweep/an-empty-main-repair-pr-is-closed-as-superseded.test.ts": 1,
+  "test/sweep/an-exhausted-plan-round-is-closed-and-rebuilt.test.ts": 1,
+  "test/sweep/an-exhausted-stall-whose-parked-remedy-is-fix-on-pr-asks-a-person-once.test.ts": 1,
+  "test/sweep/an-operator-ask-counts-the-parked-pr-remedies-already-tried.test.ts": 1,
+  "test/sweep/an-unreadable-verdict-history-never-arms.test.ts": 1,
+  "test/sweep/cancelled-coverage-shards-re-run-before-any-fix-round.test.ts": 1,
+  "test/sweep/check-ci-log-security-merge-policy-security-merge-policy-failed-at-this.test.ts": 1,
+  "test/sweep/commit-status-description-is-named-in-the-no-job-id-escalation.test.ts": 1,
+  "test/sweep/finished-workflow-runs-with-no-unfinished-job-are-not-read.test.ts": 1,
+  "test/sweep/flow-awaiting-review-parked-pr-remedy-fix-on-pr-task-nothing-is-unmet-and-nothing-is-.test.ts": 1,
+  "test/sweep/flow-other-not-positively-mergeable.test.ts": 1,
+  "test/sweep/flow-plan-proof-unrunnable-parked-pr-remedy-fix-on-pr-w1-t12709-a-plan-scoped-round-a.test.ts": 1,
+  "test/sweep/flow-review-failed-empty-diff-supersession.test.ts": 1,
+  "test/sweep/flow-review-failed-parked-pr-remedy-fix-on-pr-task-the-criteria-that-need-operator-in.test.ts": 1,
+  "test/sweep/one-stalled-pr-keeps-one-needs-human-question.test.ts": 1,
+  "test/sweep/one-stalled-pr-keeps-one-stall-question-across-heads-and-blockers.test.ts": 2,
+  "test/sweep/sweep-summary-counts-the-heads-in-view.test.ts": 1,
+  "test/sweep/the-early-review-batch-splits-in-eligibility-order.test.ts": 1,
+  "test/sweep/the-queue-governor-counts-an-operator-hand-build-as-foreign.test.ts": 1,
+  "test/sweep/the-reconciler-closes-an-escalation-whose-condition-cleared.test.ts": 1,
+  "test/sweep/the-sweep-does-not-update-a-branch-a-live-fix-round-holds.test.ts": 1,
+  "test/terminal-run-pinned-job-requeue.test.ts": 1,
   "test/terminal-run-pins-a-job-non-terminal.test.ts": 1,
+  "test/the-beat-publishes-each-daemons-memory-high.test.ts": 2,
+  "test/the-ci-fix-arm-acts-on-its-fresh-rollup-not-the-pass-snapshot.test.ts": 1,
+  "test/the-ci-gate-timeout-names-the-checks-that-never-started.test.ts": 1,
+  "test/the-code-time-to-merge-flow-stage-recovers.test.ts": 1,
+  "test/the-codeql-blocker-repair-records-a-detached-dispatch-that-fails.test.ts": 1,
   "test/the-conflict-rung-cannot-admit-a-regenerable-artifact.test.ts": 1,
+  "test/the-daemon-loop-lag-stays-bounded-through-a-cadence-phase.test.ts": 1,
+  "test/the-defuse-lane-sees-a-wire-name-stamp.test.ts": 10,
+  "test/the-fix-progress-judge-sees-the-red-it-rules-on.test.ts": 2,
   "test/the-fix-rung-strike-cap-does-not-bind.test.ts": 1,
+  "test/the-flow-gardener-files-a-stage-that-slows-down.test.ts": 2,
+  "test/the-full-pass-admits-reviews-under-the-same-width-the-light-pass-respects.test.ts": 1,
+  "test/the-handed-off-head-risk-judge-never-holds-the-full-sweep.test.ts": 1,
+  "test/the-inbox-slow-lane-is-not-a-second-github-fetcher.test.ts": 1,
+  "test/the-light-pass-admits-the-cheap-review-modes.test.ts": 2,
+  "test/the-now-view-snapshot-indexes-the-ledger-once-per-generation.test.ts": 2,
+  "test/the-plan-queue-tends-itself.test.ts": 1,
+  "test/the-pr-diff-reads-run-off-the-daemon-loop.test.ts": 1,
   "test/the-ratchet-repair-flag-is-reachable-from-policy.test.ts": 1,
-  "test/the-sweep-fan-out-respects-the-host-budget.test.ts": 0,
-  "test/update-branch-stale-gate.test.ts": 4,
+  "test/the-read-plane-worker-starts-from-a-narrow-entry.test.ts": 1,
+  "test/the-retro-shipped-since-read-runs-off-the-loop.test.ts": 1,
+  "test/the-risk-judge-reads-the-shard-it-judges.test.ts": 1,
+  "test/the-strike-ladder-reads-a-heads-merge-base-once.test.ts": 1,
+  "test/the-sweep-never-sends-a-fix-worker-at-a-red-it-cannot-fix.test.ts": 1,
+  "test/the-sweep-repairs-a-machine-plan-prs-mechanical-reds.test.ts": 1,
+  "test/the-sweep-runs-the-risk-judge-on-a-handed-off-head.test.ts": 1,
+  "test/the-sweeps-own-plan-prs-run-the-filer-preflight.test.ts": 3,
+  "test/the-sweeps-plan-pr-preflight-runs-off-the-daemon-loop.test.ts": 1,
+  "test/two-readers-cannot-disagree-about-one-sha.test.ts": 1,
+  "test/unfiled-prs-do-not-supersede-each-other.test.ts": 1,
+  "test/update-branch-stale-gate.test.ts": 5,
+  "test/worker/sandbox/a-review-inside-the-daemon-is-charged-only-what-it-has-not-used-yet.test.ts": 1,
+  "test/worker/spawn/a-review-re-admitted-after-an-unable-reviewer-avoids-that-provider.test.ts": 1,
 });
 
 /** Refuse to run if a table row no longer describes the source. A census that has quietly stopped
@@ -790,9 +1181,10 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   const alreadyExpired = [];
   const populationByFile = {};
   let population = 0;
+  const jsonRowsByFile = new Map();
   const testTexts = new Map(files.filter(file => file.endsWith(".test.ts")).map(file => [file, readFile(file)]));
 
-  for (const file of files) {
+  for (const file of new Set(files)) {
     const text = testTexts.get(file) ?? readFile(file);
     const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
     const readers = json ? [...testTexts].filter(([suite, source]) =>
@@ -800,12 +1192,17 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
-    const rows = AGED_FIELDS.filter((row) => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, text));
-    for (const { index, line, offset } of fixtureLines(text, json)) {
+    // A JSON fixture is measured against the same rows as a .ts one; a row scoped by `consumers`
+    // applies when a suite that loads the fixture names one of them. The 14-day row needs no such suite.
+    const rows = AGED_FIELDS.filter((row) => json
+      ? row.offsetDays === STALE_DAYS_OFFSET || readers.some(([, source]) => rowAppliesTo(row, source))
+      : rowAppliesTo(row, text));
+    if (json) jsonRowsByFile.set(file, rows);
+    for (const { index, line, literalLine, offset } of fixtureLines(text, json)) {
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
         // derived from a fixed anchor: `field: new Date(NOW - DAY).toISOString()`.
-        const match = stampOnLine(line, row, constants, offset);
+        const match = stampOnLine(line, row, constants, offset, literalLine);
         if (!match) continue;
         const { stampText, named } = match;
         population += 1;
@@ -852,10 +1249,10 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
       const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
-      const baseRows = AGED_FIELDS.filter(row => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, baseText));
-      for (const { line, offset } of fixtureLines(baseText, json)) {
+      const baseRows = json ? (jsonRowsByFile.get(file) ?? []) : AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
+      for (const { line, literalLine, offset } of fixtureLines(baseText, json)) {
         for (const row of baseRows) {
-          const match = stampOnLine(line, row, baseConstants, offset);
+          const match = stampOnLine(line, row, baseConstants, offset, literalLine);
           if (match) inheritedKeys.add(`${file}\u0000${row.field}\u0000${row.threshold}\u0000${inheritanceStampKey(match.stampText)}`);
         }
       }
@@ -941,9 +1338,13 @@ function crossingIsNear(row) {
   return row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS;
 }
 
+/** W1-T15653: the branch of a main-repair run, `run-<task id>-<ms>`, as the sweep reads it (src/lib/sweep.ts). */
+const MAIN_REPAIR_HEAD_REF = /^run-main-repair-(?:(?:revert|ratchet)-)?[0-9a-f]{12}-\d+$/;
+
 /** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
-export function isBlocked({ reported, populationDrop = [] }) {
+export function isBlocked({ reported, populationDrop = [], mainRepairLane = false }) {
   return populationDrop.length > 0 || reported.some((row) => {
+    if (mainRepairLane && row.inherited === true && crossingIsNear(row) && row.verification?.verdict === "confirmed") return false;
     if (row.namedSweep && crossingIsNear(row)) return row.verification?.verdict === "confirmed";
     return row.verification ? row.verification.verdict !== "shifted_passed" : row.inherited !== true;
   });
@@ -959,7 +1360,7 @@ export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
 }
 
-export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [] }, marginDays = MARGIN_DAYS) {
+export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
   const out = [];
   if (populationDrop.length > 0) {
     out.push(`expiring-fixture-census: BLOCKED -- ${populationDrop.length} file(s) dropped below the recorded fixture population:`);
@@ -974,7 +1375,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
     const introduced = reported.filter((r) => r.inherited !== true);
     const inherited = reported.filter((r) => r.inherited === true);
     // W1-T3839: the headline states the same decision as the exit code.
-    if (isBlocked({ reported, populationDrop })) {
+    if (isBlocked({ reported, populationDrop, mainRepairLane })) {
       out.push(`expiring-fixture-census: BLOCKED -- ${reported.length} fixture(s) CROSS their threshold within ${marginDays} day(s):`);
     } else if (reported.every((r) => r.inherited === true && !r.verification)) {
       out.push(
@@ -1184,10 +1585,11 @@ export async function main({
     for (const rows of batches) proveNearCrossings(rows, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
-  const report = formatReport({ ...result, populationDrop });
+  const mainRepairLane = MAIN_REPAIR_HEAD_REF.test(env.GITHUB_HEAD_REF ?? "");
+  const report = formatReport({ ...result, populationDrop, mainRepairLane });
   log(report);
   // W1-T7812: near verdicts decide the block; W1-T5826 warnings remain for further inherited crossings.
-  const blocked = isBlocked({ reported: result.reported, populationDrop });
+  const blocked = isBlocked({ reported: result.reported, populationDrop, mainRepairLane });
   const warnings = mainLane ? result.reported.filter((r) => r.inherited === true && !r.verification) : [];
   emitCiReport("expiring-fixture-census", report, { blocked, warnings, env, log, append });
   return blocked ? 1 : 0;
