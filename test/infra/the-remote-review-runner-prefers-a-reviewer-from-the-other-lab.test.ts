@@ -15,6 +15,7 @@ import { reviewCommand, type ReviewCommandHost } from "#src/cli/commands/review.
 import { recordHeadProviderAfterPush } from "#src/lib/review-provider-provenance.js";
 import type { ProviderCapacity } from "#src/lib/worker-provider.js";
 import { spawnWorker } from "#src/lib/worker.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const SHA = "a".repeat(40);
 const CLAUDE = "fix: a thing\n\nCo-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>";
@@ -101,7 +102,7 @@ test("W1-T16029 criterion 3: an unavailable preferred lane falls back and record
 });
 
 test("W1-T16029 this host's ledger names a writer too, and an unreadable ledger is named on the row", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "w1-t16029-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t16029-`));
   try {
     const ledger = join(dir, "ledger.ndjson");
     writeFileSync(ledger, `${pushRow("codex")}\n`);
@@ -166,7 +167,7 @@ async function reviewCommandRow(root: string, args: readonly string[]): Promise<
 }
 
 test("W1-T16029 a codex lane with only credits still gets the Codex reviewer, through the review command", async () => {
-  const root = mkdtempSync(join(tmpdir(), "w1-t16029-credits-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t16029-credits-`));
   try {
     const credits = async (): Promise<ReviewerLane> => ({ available: true, creditsOnly: true });
     const ledger = join(root, "state", "ledger.ndjson");
@@ -183,17 +184,21 @@ test("W1-T16029 a codex lane with only credits still gets the Codex reviewer, th
 });
 
 test("W1-T16029 a credits-only lane falls back when the review cannot be shown the writer", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "w1-t16029-unshared-"));
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t16029-unshared-`));
   try {
     const credits = async (): Promise<ReviewerLane> => ({ available: true, creditsOnly: true });
-    // No ledger named, and a directory where the ledger should be.
-    for (const [ledger, why] of [[undefined, /this host's ledger is not named$/], [dir, /EISDIR/]] as const) {
-      const { review, row } = await reviewOne(["plain"], credits, ok(pushRow("claude")), ledger);
-      assert.equal(excluded(review), "codex");
-      assert.equal(row.reviewer, "claude");
-      assert.match(String(row.fallback_reason), /^codex has only prepaid credits and the writer rows could not be shared: /);
-      assert.match(String(row.fallback_reason), why);
-    }
+    // No ledger named.
+    const unnamed = await reviewOne(["plain"], credits, ok(pushRow("claude")), undefined);
+    assert.equal(excluded(unnamed.review), "codex");
+    assert.equal(unnamed.row.reviewer, "claude");
+    assert.match(String(unnamed.row.fallback_reason), /^codex has only prepaid credits and the writer rows could not be shared: /);
+    assert.match(String(unnamed.row.fallback_reason), /this host's ledger is not named$/);
+    // A directory where the ledger should be.
+    const unwritable = await reviewOne(["plain"], credits, ok(pushRow("claude")), dir);
+    assert.equal(excluded(unwritable.review), "codex");
+    assert.equal(unwritable.row.reviewer, "claude");
+    assert.match(String(unwritable.row.fallback_reason), /^codex has only prepaid credits and the writer rows could not be shared: /);
+    assert.match(String(unwritable.row.fallback_reason), /EISDIR/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
