@@ -9786,6 +9786,10 @@ export const COMMAND_REGISTRY = Object.freeze({ path: "src/run-task.ts", literal
 export const VERB_REGISTRATION_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
   .filter((row) => "prVerbsOnly" in row).map((row) => row.path);
 
+/** The lists of old exceptions a pull request may take rows out of, and never add to or edit ({@link isAdditiveRegistrationChange}). */
+export const SHRINKING_LIST_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
+  .filter((row) => "shrinkOnly" in row).map((row) => row.path);
+
 /** `prAddedVerbs` is set only by {@link withPrAddedVerbs} from git, never from a worker's report. */
 export type RegistrationChange = { path: string; before?: string; after?: string; error?: string; prAddedVerbs?: readonly string[] };
 
