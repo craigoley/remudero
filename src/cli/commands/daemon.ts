@@ -1734,9 +1734,14 @@ export function autoTriageRepairReadGeneration<T>(
   log?: (step: string, extra?: Record<string, unknown>) => void,
   clock?: Clock,
 ): ReadGeneration<T> | undefined {
-  return freshReadGeneration(current ?? lastPublished, {
-    consumer: "auto_triage_repair", log, clock, maxAgeMs: DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS,
-  });
+  const bound = { consumer: "auto_triage_repair", log, clock, maxAgeMs: DEPENDABOT_REPAIR_SNAPSHOT_MAX_AGE_MS };
+  // W1-T19103: a current read whose open-PR list failed carries no PR views; the last good publish still does.
+  const fresh = freshReadGeneration(current ?? lastPublished, bound);
+  const openPrFailed = (g: ReadGeneration<T> | undefined) => (g?.facts as { openPrError?: unknown } | undefined)?.openPrError;
+  if (fresh && openPrFailed(fresh) && lastPublished && lastPublished !== fresh && !openPrFailed(lastPublished)) {
+    return freshReadGeneration(lastPublished, bound) ?? fresh;
+  }
+  return fresh;
 }
 
 
@@ -3054,7 +3059,8 @@ export async function daemonCommand(
         // No dispatch-only projection replaces the generation served to review and repair.
         if (purpose === undefined) {
           tickReadGeneration = snapshot;
-          lastRepairSnapshotGeneration = snapshot;
+          // W1-T19103: a failed open-PR read must not displace the last good snapshot repair falls back to.
+          if (snapshot.facts.openPrError === undefined || lastRepairSnapshotGeneration === undefined) lastRepairSnapshotGeneration = snapshot;
           refillReader?.observeRead(snapshot.settledAtMs ?? tickReadClock.now());
         }
         pendingTickReadStages = snapshot.facts.readStageMs;
