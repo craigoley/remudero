@@ -29,8 +29,9 @@ import {
   rotateLedger,
 } from "#src/lib/ledger.js";
 import { readLedgerUnionRecordsSync } from "#src/lib/ledger-union.js";
+import { dispatchClaimRef, reclaimSilentDispatchClaim, type DispatchClaimReserverAsync } from "#src/lib/dispatch-claim.js";
+import { fixedClock, type Clock } from "#src/lib/clock.js";
 import { settleRunChildBacklog } from "#src/lib/run-child.js";
-import type { Clock } from "#src/lib/clock.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { buildQueueJudgeSources, queueJudgeInventory } from "#src/lib/queue-judge-gardener.js";
@@ -78,6 +79,89 @@ function noiseLine(n: number): string {
   // padded so a handful of these alone can cross a small test ceiling.
   return JSON.stringify({ step: "ci.polling", run_id: `noise-${n}`, task_id: "W1-NOISE", detail: "x".repeat(64) });
 }
+
+test("rotation keeps the newest dispatch.claim_unrenewed row for a held sha", (t) => {
+  const dir = ownedFixtureDir(t, "claim-unrenewed-retained").dir;
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const ref = dispatchClaimRef("W1-HELD");
+  const rows = ["older", "newest"].map((reason, i) => ({
+    run_id: `judge-${i}`, task_id: "W1-HELD", step: "dispatch.claim_unrenewed", ref, sha: "held-sha",
+    ts: new Date(Date.now() - (2 - i) * 60_000).toISOString(), reason,
+  }));
+  writeFileSync(ledgerPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n" + noiseBlock(300));
+
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 4_000 }).rotated, true);
+  assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has("dispatch.claim_unrenewed"));
+  const live = readLedgerLines(ledgerPath);
+  assert.equal(live.findLast((row) => row.step === "dispatch.claim_unrenewed" && row.ref === ref && row.sha === "held-sha")?.reason, "newest");
+  assert.ok(!live.some((row) => row.step === "ci.polling"), "positive control: ordinary rows were archived");
+});
+
+test("a silent claim is ledgered unrenewed once per sha across a rotation", async (t) => {
+  const dir = ownedFixtureDir(t, "claim-unrenewed-dedup").dir;
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const taskId = "W1-SILENT";
+  const now = Date.now();
+  const hour = 60 * 60_000;
+  writeFileSync(ledgerPath, [
+    { run_id: "measured", task_id: "W1-MEASURED", step: "dispatch.claim", outcome: "created", ts: new Date(now - 3 * hour).toISOString() },
+    { run_id: "measured", task_id: "W1-MEASURED", step: "verdict", verdict: "merged", ts: new Date(now - 2 * hour).toISOString() },
+  ].map((row) => JSON.stringify(row)).join("\n") + "\n");
+  let sha = "a".repeat(40);
+  const reserver: DispatchClaimReserverAsync = {
+    holder: () => sha,
+    anchorMessage: () => `rmd-dispatch claim 4242@foreign-holder ${new Date(now - 1.5 * hour).toISOString()}`,
+    mintAnchor: () => assert.fail("an unrenewed claim is kept"),
+    attempt: () => assert.fail("an unrenewed claim is kept"),
+    drop: () => assert.fail("an unrenewed claim is kept"),
+  };
+  const reports: Record<string, unknown>[] = [];
+  const deps = {
+    stateDir: dir, clock: fixedClock(now), localHost: "judging-host",
+    run: async (args: string[]) => {
+      assert.deepEqual(args, ["ls-remote", "origin", `refs/heads/run-${taskId}-*`]);
+      return { status: 0, stdout: "", stderr: "" };
+    },
+    log: (step: string, fields: Record<string, unknown>) => {
+      reports.push({ step, ...fields });
+      appendLedger(ledgerPath, { run_id: "judge", task_id: taskId, step, ...fields });
+    },
+  };
+  assert.equal((await reclaimSilentDispatchClaim(taskId, reserver, deps)).verdict, "unrenewed");
+  assert.equal(reports.length, 1, "positive control: the producer logged the silent claim");
+  assert.equal(reports[0]?.step, "dispatch.claim_unrenewed");
+  assert.equal(reports[0]?.sha, sha);
+  writeFileSync(ledgerPath, noiseBlock(300), { flag: "a" });
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 4_000 }).rotated, true);
+  assert.equal(readLedgerLines(ledgerPath).filter((row) => row.step === "dispatch.claim_unrenewed" && row.sha === sha).length, 1,
+    "the producer's dedup receipt survives in the live core");
+
+  assert.equal((await reclaimSilentDispatchClaim(taskId, reserver, deps)).verdict, "unrenewed");
+  assert.equal(reports.length, 1, "the default union reader suppresses a second report for the same sha");
+  sha = "b".repeat(40);
+  assert.equal((await reclaimSilentDispatchClaim(taskId, reserver, deps)).verdict, "unrenewed");
+  assert.equal(reports.length, 2, "a different holder sha still gets its own report");
+  assert.equal(reports[1]?.sha, sha);
+});
+
+test("dispatch.claim_unrenewed retention is capped at the newest MAX_RETAINED_LINES_PER_STEP rows", (t) => {
+  const dir = ownedFixtureDir(t, "claim-unrenewed-cap").dir;
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const rows = Array.from({ length: MAX_RETAINED_LINES_PER_STEP + 50 }, (_, i) => ({
+    run_id: `judge-${i}`, task_id: `W1-HELD-${i}`, step: "dispatch.claim_unrenewed",
+    ref: dispatchClaimRef(`W1-HELD-${i}`), sha: i.toString(16).padStart(40, "0"),
+    ts: new Date(Date.UTC(2020, 0, 1) + i * 60_000).toISOString(),
+  }));
+  const core = rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
+  const ceilingBytes = Buffer.byteLength(core) + 1;
+  writeFileSync(ledgerPath, core + noiseBlock(1_000));
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes }).rotated, true);
+
+  const retained = readLedgerLines(ledgerPath).filter((row) => row.step === "dispatch.claim_unrenewed");
+  assert.equal(retained.length, MAX_RETAINED_LINES_PER_STEP);
+  assert.deepEqual(retained.map((row) => row.sha), rows.slice(-MAX_RETAINED_LINES_PER_STEP).map((row) => row.sha),
+    "only the oldest excess rows are dropped, with no age window on the retained rows");
+});
 
 // ── "DERIVED FROM ITS CONSUMERS RATHER THAN HARDCODED TO A STALE LIST" (this task's own
 // acceptance claim, plan/tasks.yaml). A hand-maintained comment asserting "this is every

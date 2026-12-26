@@ -30,7 +30,25 @@ elif [ -d "$modules" ] && [ -z "$own" ]; then
   echo "post-merge: Remedy: mv $modules $modules.before-prime (other checkouts may borrow it), then $tool prime $top" >&2
 else
   echo "post-merge: package-lock.json changed; re-priming $modules from the account seed store" >&2
-  outcome=$("$tool" prime "$top" 2>&1) || :
-  printf '%s\n' "${outcome%%$'\n'*}" >&2
+  rc=0
+  outcome=$("$tool" prime "$top" 2>&1) || rc=$?
+  summary=$(printf '%s\n' "$outcome" | node -e '
+    let input=""; process.stdin.on("data", b => input+=b).on("end", () => {
+      const lines=input.trim().split("\n");
+      for (const line of lines) {
+        try {
+          const r=JSON.parse(line);
+          if (r.status==="materialized") { console.log(r.replaced ? "packages replaced" : "packages installed; " + JSON.stringify({key:r.key})); return; }
+          if (r.reason) { console.log(r.reason.replace(/[\r\n]+/g," ")); return; }
+        } catch {}
+      }
+      console.log(lines.find(line => line && !line.startsWith("{")) || "replacement was not confirmed");
+    });
+  ' 2>/dev/null) || summary="replacement result could not be read"
+  if [ "$rc" -eq 0 ] && [[ "$summary" == packages* ]]; then
+    echo "post-merge: $summary for package-lock.json." >&2
+  else
+    echo "post-merge: old packages are still in place: $summary. Remedy: $tool prime \"$top\" --proof" >&2
+  fi
 fi
 exit 0

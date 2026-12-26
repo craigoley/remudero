@@ -18,6 +18,8 @@
 # R139: W1-T15349's four earlier runs are refused against #24054, owned by its fifth run, and W1-T15751, W1-T15757,
 # W1-T15851 and W1-T17647 each have one earlier run refused against a sibling-owned merged PR. W1-T18939's run is refused against
 # #24057, which merged on base, yet no run of W1-T18939 appears in the SHIPPED union, so that merge is credited nowhere.
+# R140: R139's RETRO run is refused against #18670 and a triage run against #11574; six task runs (W1-T15717 x2, W1-T18297,
+# W1-T18959, W1-T18961, W1-T18971) are refused for PRs a later sibling run owns, each merged and credited to that sibling.
 id: P74
 title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
 status: open

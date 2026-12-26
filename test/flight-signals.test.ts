@@ -1,5 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
+import * as flightSignals from "#src/lib/flight-signals.js";
+import type { LedgerLine } from "#src/lib/ledger.js";
+import { FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP, LIVE_FLIGHT_SIGNAL_THRESHOLD, withFlightSignals } from "#src/lib/worker.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import {
   burnRatePredicate,
   diffGrowthPredicate,
@@ -209,4 +215,96 @@ test("extractTurnSnapshots: reduces raw SDK-shaped messages into turns, tool cal
 
 test("extractTurnSnapshots: an empty stream yields no turns", () => {
   assert.deepEqual(extractTurnSnapshots([]), []);
+});
+
+function tripRow(runId: string, predicate: string): LedgerLine {
+  return { run_id: runId, task_id: "flight-measurement", step: FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP,
+    predicate, turn: 5, fingerprints: ["0123456789abcdef"], count: 5, threshold: 5, evidence: "loop" };
+}
+
+test("summarizeFlightSignalTrips counts each tripped run once per predicate by outcome", () => {
+  const rows = [
+    tripRow("merged-1", "repeated_tool_call"),
+    tripRow("merged-1", "repeated_tool_call"),
+    { ...tripRow("merged-1", "repeated_tool_call"), turn: 30, fingerprints: ["fedcba9876543210"] },
+    tripRow("merged-2", "repeated_tool_call"),
+    tripRow("failed", "repeated_tool_call"),
+    tripRow("pending", "repeated_tool_call"),
+    tripRow("pending", "repeated_tool_call"),
+    tripRow("merged-1", "error_signature_loop"),
+    tripRow("failed", "error_signature_loop"),
+    tripRow("failed", "error_signature_loop"),
+    tripRow("pending", "error_signature_loop"),
+    { ...tripRow("untripped", "repeated_tool_call"), step: "worker.flight_signal.error" },
+  ];
+  const outcomes = new Map<string, "merged" | "not-merged">([
+    ["merged-1", "merged"], ["merged-2", "merged"], ["failed", "not-merged"], ["untripped", "merged"],
+  ]);
+  const summary = flightSignals.summarizeFlightSignalTrips(rows, outcomes);
+  assert.deepEqual(summary.repeated_tool_call, { merged: 2, "not-merged": 1, unknown: 1 });
+  assert.deepEqual(summary.error_signature_loop, { merged: 1, "not-merged": 1, unknown: 1 });
+  for (const predicate of ["burn_rate", "diff_growth", "scope_drift", "stall_timeout"] as const) {
+    assert.deepEqual(summary[predicate], { merged: 0, "not-merged": 0, unknown: 0 });
+  }
+});
+
+test("summarizeFlightSignalTrips reports a tripped run with no outcome as unknown", () => {
+  const rows = [tripRow("unresolved", "repeated_tool_call"), tripRow("unresolved", "repeated_tool_call")];
+  const outcomes = new Map<string, "merged" | "not-merged">([["another-run", "merged"]]);
+  assert.deepEqual(flightSignals.summarizeFlightSignalTrips(rows, outcomes).repeated_tool_call,
+    { merged: 0, "not-merged": 0, unknown: 1 });
+  outcomes.set("unresolved", "not-merged");
+  assert.deepEqual(flightSignals.summarizeFlightSignalTrips(rows, outcomes).repeated_tool_call,
+    { merged: 0, "not-merged": 1, unknown: 0 });
+  outcomes.set("unresolved", "merged");
+  assert.deepEqual(flightSignals.summarizeFlightSignalTrips(rows, outcomes).repeated_tool_call,
+    { merged: 1, "not-merged": 0, unknown: 0 });
+});
+
+test("the flight-signal reader step literal equals the worker writer constant", () => {
+  assert.equal(flightSignals.FLIGHT_SIGNAL_TRIPPED_READ_STEP, FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP);
+  const rows: LedgerLine[] = [];
+  const observe = withFlightSignals(undefined, { runId: "reader-writer-identity", sink: (row) => { rows.push(row); } })!;
+  for (let turn = 1; turn <= LIVE_FLIGHT_SIGNAL_THRESHOLD; turn += 1) {
+    observe({ kind: "tool-executing", tsMs: turn, turnsSoFar: turn, toolFingerprint: "0123456789abcdef" });
+    observe({ kind: "message", tsMs: turn, turnsSoFar: turn, toolOutcome: "error", errorFingerprint: "fedcba9876543210" });
+  }
+  assert.equal(rows.length, 2);
+  const summary = flightSignals.summarizeFlightSignalTrips(rows, new Map([["reader-writer-identity", "merged"]]));
+  assert.deepEqual(summary.repeated_tool_call, { merged: 1, "not-merged": 0, unknown: 0 });
+  assert.deepEqual(summary.error_signature_loop, { merged: 1, "not-merged": 0, unknown: 0 });
+});
+
+test("the record-only baseline drops worker.flight_signal.tripped once a reader exists", () => {
+  const baseline = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/write-only-ledger-step-baseline.json"), "utf8"));
+  assert.equal(Object.hasOwn(baseline.recordOnly, FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP), false);
+  assert.equal(baseline.writeOnly.includes(FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP), false);
+  assert.deepEqual(flightSignals.summarizeFlightSignalTrips([tripRow("baseline-check", "error_signature_loop")],
+    new Map()).error_signature_loop, { merged: 0, "not-merged": 0, unknown: 1 });
+});
+
+test("summarizeFlightSignalTrips returns plain counts and leaves its input rows unmodified", () => {
+  const rows = [tripRow("frozen", "repeated_tool_call"), tripRow("frozen", "error_signature_loop")];
+  const before = structuredClone(rows);
+  for (const row of rows) {
+    Object.freeze(row.fingerprints);
+    Object.freeze(row);
+  }
+  Object.freeze(rows);
+  const outcomes = new Map<string, "merged" | "not-merged">([["frozen", "merged"]]);
+  const summary = flightSignals.summarizeFlightSignalTrips(rows, outcomes);
+  assert.deepEqual(rows, before);
+  assert.deepEqual([...outcomes], [["frozen", "merged"]]);
+  assert.equal(Object.getPrototypeOf(summary), Object.prototype);
+  assert.deepEqual(JSON.parse(JSON.stringify(summary)), summary);
+  for (const counts of Object.values(summary)) {
+    assert.equal(Object.getPrototypeOf(counts), Object.prototype);
+    assert.deepEqual(Object.keys(counts).sort(), ["merged", "not-merged", "unknown"]);
+    assert.ok(Object.values(counts).every((count) => Number.isInteger(count) && count >= 0));
+  }
+  summary.repeated_tool_call.merged = 99;
+  assert.equal(summary.error_signature_loop.merged, 1);
+  assert.equal(flightSignals.summarizeFlightSignalTrips(rows, outcomes).repeated_tool_call.merged, 1);
+  assert.ok(Object.values(flightSignals.summarizeFlightSignalTrips([], outcomes))
+    .every((counts) => Object.values(counts).every((count) => count === 0)));
 });
