@@ -136,6 +136,7 @@ import { DEFAULT_ESTIMATE_MIB, defaultGeneration, defaultInstance, defaultMemory
   type ContainerGeneration, type FlowWorkerLaunchCheck, type HostMemoryReading, type LedgerInstance } from "./host-memory-ledger.js";
 import { ESTIMATE_LEARNING, classEstimate, classSurvival, classTypical, ownInstanceClassEstimate, type LearnedEstimate, type PeakStoreOptions, type Survival } from "./host-memory-learning.js";
 import { currentRunChildReservationId } from "./run-child-reservation.js";
+import { parseSpec, RUN_CHILD_SPEC_FILE } from "./run-child-contract.js";
 import {
   loadHostMemoryBudgetPolicy, ownContainerWorkLive, readContainerMemoryHeadroom, residentsOf, type ContainerMemoryHeadroom,
   type HostMemoryBudgetPolicy,
@@ -9041,9 +9042,27 @@ export const ARTIFACT_FINALIZE_INTERMEDIARY_403 = "artifact-finalize-intermediar
 /** W1-T9932: a transport reset while finalizing an artifact, after the job's tests all passed (#12415). */
 export const ARTIFACT_FINALIZE_TRANSPORT_RESET = "artifact-finalize-transport-reset" as const;
 
+/** ci.yml bounds a shard's checkout and retries it once (W1-T13825). When both sat in one silent fetch until their bound
+ *  the job ran no code, so there is nothing to repair: #24189, #24198 and #24261 each got a fix round for it. */
+export const CHECKOUT_STALLED_TWICE = "checkout-stalled-twice" as const;
+
 export type CiInfrastructureFailureSignature =
   | typeof ARTIFACT_FINALIZE_INTERMEDIARY_403
-  | typeof ARTIFACT_FINALIZE_TRANSPORT_RESET;
+  | typeof ARTIFACT_FINALIZE_TRANSPORT_RESET
+  | typeof CHECKOUT_STALLED_TWICE;
+
+/** The runner's own line for the retried checkout, in a job log or an annotation. */
+const CHECKOUT_RETRY_TIMED_OUT = /^(?:##\[error\])?The action 'Retry the checkout once after a stalled fetch[^']*' has timed out after \d+ minutes\.$/;
+/** Every line such a job leaves: git's commands, the two timeouts, and the reset of a checkout that has no commit yet. */
+const STALLED_CHECKOUT_LINE =
+  /^(?:\[command\]\S*\/git |(?:##\[error\])?(?:The action 'Run actions\/checkout@[^']*' has timed out after |(?:fatal: )?ambiguous argument 'HEAD': ))/;
+
+/** True only when the excerpt holds nothing but the two stalled checkouts: any other line may be a real failure. */
+function checkoutStalledTwice(text: string): boolean {
+  const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  return lines.some((line) => CHECKOUT_RETRY_TIMED_OUT.test(line)) &&
+    lines.every((line) => CHECKOUT_RETRY_TIMED_OUT.test(line) || STALLED_CHECKOUT_LINE.test(line));
+}
 
 const FINALIZE_TRANSPORT_RESET_LINE =
   /Failed to FinalizeArtifact: Unable to make request:\s*(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket hang up)\b/;
@@ -9053,7 +9072,8 @@ const ARTIFACT_UPLOADED_LINE = /Finished uploading artifact content to blob stor
 
 /** The classified error line itself, at most 200 chars, for the requeue row. */
 export function ciInfrastructureMatchedError(logTail: string): string | undefined {
-  return logTail.split("\n").find((line) => line.includes("Failed to FinalizeArtifact"))?.trim().slice(0, 200);
+  return logTail.split("\n").map((line) => line.trim())
+    .find((line) => line.includes("Failed to FinalizeArtifact") || CHECKOUT_RETRY_TIMED_OUT.test(line))?.slice(0, 200);
 }
 
 /** The `##[group]Run …` header the region names for the failed step, at most 200 chars. */
@@ -9084,6 +9104,7 @@ export function classifyCiInfrastructureFailure(
   ) {
     return undefined;
   }
+  if (checkoutStalledTwice(text)) return CHECKOUT_STALLED_TWICE;
   const uploadedAt = text.search(ARTIFACT_UPLOADED_LINE);
   const finalizingAt = text.search(/finalizing artifact upload/i);
   const failedAt = text.search(
@@ -18575,7 +18596,7 @@ interface FixAdmissionLock { path: string; owner: FixAdmissionHolder }
 type PrFixAdmission =
   /** `adopted`: the lock is the dispatching sweep's, which frees it at the hosted child's settlement; `release` then frees
    *  only the charge. */
-  | { admitted: true; release?: () => void; releaseCharge?: () => void; handOffCharge?: () => void; flowSlot?: SweepFlowWorkerClaim; lock?: FixAdmissionLock; adopted?: true }
+  | { admitted: true; release?: () => void; releaseCharge?: () => void; handOffCharge?: (childRunId?: string) => void; flowSlot?: SweepFlowWorkerClaim; lock?: FixAdmissionLock; adopted?: true }
   | { admitted: false; reason: string };
 
 function readFixAdmissionHolder(path: string): FixAdmissionHolder | null {
@@ -20905,8 +20926,9 @@ export interface SweepDeps {
    *  full sweep and CLI paths byte-for-byte. A refusal spends no strike and re-derives next pass. */
   claimFixAdmission?: (pr: OpenPrView) =>
     /** W1-T15115: `handOff` gives the charge to the host at a hosted spawn: it is held until the child's own entry is
-     *  visible, and a `release` after it (no child launched) frees it. Absent: the hand-off is a `release`. */
-    | { admitted: true; release?: () => void; handOff?: () => void }
+     *  visible, and a `release` after it (no child launched) frees it. Absent: the hand-off is a `release`.
+     *  W1-T15702: `childRunId` is the admission holder's `run_id` the child adopts, which identifies that entry. */
+    | { admitted: true; release?: () => void; handOff?: (childRunId?: string) => void }
     | { admitted: false; reason: string };
   /** Shared by the sweep and its hosted children before either charges a fix admission. */
   fixAdmissionLockDir?: string;
@@ -26437,6 +26459,9 @@ export type FixAdmissionResidents = ({ readonly [K in FixAdmissionClass]: readon
   readonly live?: readonly LiveHostedChild[];
   /** W1-T15115: the reading run child's own fix entry, never in `live`; `residentMib` absent when it cannot be read. */
   readonly ownFix?: { readonly residentMib?: number; readonly rssMib?: number };
+  /** W1-T15702: the entry id of the fix child adopting admission `ownerRunId`, read from its run contract. Absent (an
+   *  injected reading, or a root with no state directory): a hand-off pairs by count, as before this field existed. */
+  readonly childEntryOf?: (ownerRunId: string) => string | undefined;
 }) | undefined;
 
 /** W1-T15115: one owned, unreleased fix or review entry of this container, as the fix admission charges it. */
@@ -26556,6 +26581,31 @@ export function productionFixMemoryCalm(
   return memory.someAvg10 <= policy.psiSomeAvg10Max && (memory.fullAvg10 ?? 0) <= policy.psiFullAvg10Max;
 }
 
+/** W1-T15702: the memory entry id named by the run contract of the fix child that adopts admission `ownerRunId`: the
+ *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
+function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
+  const runs = join(stateRoot, "runs");
+  let names: string[];
+  try {
+    names = fs.readdirSync(runs);
+  } catch (error) {
+    void error; // No readable run directory: the child is not identified, so its hand-off stays charged whole.
+    return undefined;
+  }
+  for (const name of names) {
+    try {
+      const raw = JSON.parse(readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8")) as { work?: { inputs?: { envelope?: unknown } } };
+      const spec = parseSpec(raw);
+      if (spec.ok && readFixDispatchEnvelope(raw.work?.inputs?.envelope)?.fixAdmissionOwner?.run_id === ownerRunId) {
+        return spec.value.reservationId || undefined;
+      }
+    } catch (error) {
+      void error; // Not a run directory, or a spec that is missing or torn: it names no child.
+    }
+  }
+  return undefined;
+}
+
 /**
  * W1-T9498: this container's live fix and review worker trees, measured as the shadow budget does (rss+swap, once per process). Only own unreleased reservations count
  * ({@link ownContainerWorkLive}); an unreadable tree is left out, charging its reservation whole; an unreadable store is undefined.
@@ -26620,6 +26670,8 @@ export function productionFixAdmissionResidents(
   Object.defineProperties(out, {
     pendingFix: { value: pendingFix }, readFixMemoryCalm: { value: readFixMemoryCalm }, live: { value: children },
     ownFix: { value: ownFix },
+    childEntryOf: { value: existsSync(join(root, "state"))
+      ? (ownerRunId: string) => fixChildEntryId(join(root, "state"), ownerRunId) : undefined },
   });
   return out;
 }
@@ -27118,8 +27170,18 @@ function sweepFlowLaunchHold(deps: SweepDeps, policy: SweepPolicy, lane: "review
 
 // A detached or hosted fix keeps its slot across overlapping passes until the claim releases. The
 // shared record also carries the hand-off baseline so a later controller can pair a live child with the reservation even though it did not perform the hand-off itself.
-type FlowFixReservation = { flowMatched?: string; baseline?: ReadonlySet<string> };
+// W1-T15702: a handed-off one records the admission `run_id` its child adopts, and that child's entry id once read.
+type FlowFixReservation = { flowMatched?: string; baseline?: ReadonlySet<string>; handed: boolean; childRunId?: string; childEntry?: string };
 const flowFixReservations = new Map<string, Set<FlowFixReservation>>();
+
+/** W1-T15702: which of the `open` entries a reservation may pair with. Where the reading carries the run contracts, a
+ *  handed-off one takes only its own child's entry: none until that child is identified, and never another by count. */
+function fixPairingCandidates(r: FlowFixReservation, open: readonly string[],
+  childEntryOf: ((ownerRunId: string) => string | undefined) | undefined): string[] {
+  if (!r.handed || childEntryOf === undefined) return open.filter((id) => r.baseline?.has(id) !== true);
+  if (r.childEntry === undefined && r.childRunId !== undefined) r.childEntry = childEntryOf(r.childRunId);
+  return open.filter((id) => id === r.childEntry);
+}
 
 /**
  * W1-T7243: reserve concurrent starts, re-read occupancy and pressure, release completed rounds.
@@ -27189,8 +27251,9 @@ export function createSweepFixAdmissionController(input: {
   // the reservation terms and rungs read, exposed exactly when origin/main read it.
   let reading: FixAdmissionResidents;
   // W1-T15115: each reservation and the live fix entries that cannot be its child's: those there at its claim or
-  // hand-off. Its child is an entry seen since (pair by count), which then carries its charge.
-  type HeldReservation = FlowFixReservation & { handed: boolean; matched?: string };
+  // hand-off. Its child is an entry seen since, which then carries its charge: paired by count until a hand-off, and
+  // after it by identity (W1-T15702, {@link fixPairingCandidates}).
+  type HeldReservation = FlowFixReservation & { matched?: string };
   // Every reservation until its own release, a hand-off its child's entry carries included: a release or abandonment
   // then drops exactly its own reservation, never one another hand-off's entry was standing in for.
   const held: HeldReservation[] = [];
@@ -27214,9 +27277,9 @@ export function createSweepFixAdmissionController(input: {
     if (fixes === undefined || reading?.ownFix !== undefined) return;
     const ids = new Set(fixes.map((child) => child.id));
     const carrying = new Set(fixes.filter((child) => !child.chargeReleased).map((child) => child.id));
-    // The hand-offs are paired afresh on every reading. Which of their children an entry is cannot be read, only how
-    // many are visible, so no pairing outlives the reading it was made on: when a child ends, its entry and its own
-    // reservation go, and the hand-offs still live are re-paired with the entries still live.
+    // The hand-offs are paired afresh on every reading, so no pairing outlives the reading it was made on: when a child
+    // ends, its entry and its own reservation go. A reading without the run contracts sees only how many children are
+    // visible, and re-pairs the hand-offs still live with the entries still live.
     for (const r of held) {
       if (!r.handed || r.matched === undefined) continue;
       paired.delete(r.matched);
@@ -27230,11 +27293,12 @@ export function createSweepFixAdmissionController(input: {
       // An entry already seen while the lost one carried this charge is another worker's.
       r.baseline = new Set([...(r.baseline ?? []), ...seenFixIds].filter((id) => id !== lost));
     }
+    const childEntryOf = reading?.childEntryOf;
     const candidates = (r: HeldReservation): string[] =>
-      [...(r.handed ? ids : carrying)].filter((id) => !r.baseline!.has(id) && !paired.has(id));
+      fixPairingCandidates(r, [...(r.handed ? ids : carrying)].filter((id) => !paired.has(id)), childEntryOf);
     // The fewest candidates first (the latest hand-off, whose baseline holds the earlier children): the most hand-offs
     // carried, so none stays charged whole while an entry that could only be its child's goes unpaired.
-    const handed = held.filter((r) => r.handed && r.baseline !== undefined)
+    const handed = held.filter((r) => r.handed && (childEntryOf !== undefined || r.baseline !== undefined))
       .map((r) => ({ r, n: candidates(r).length })).sort((x, y) => x.n - y.n).map(({ r }) => r);
     for (const r of [...handed, ...held.filter((h) => !h.handed && h.matched === undefined && h.baseline !== undefined)]) {
       const id = candidates(r)[0];
@@ -27362,9 +27426,8 @@ export function createSweepFixAdmissionController(input: {
         if (reservation.flowMatched !== undefined && !liveIds.has(reservation.flowMatched)) reservation.flowMatched = undefined;
       }
       const paired = new Set(claimed.map((reservation) => reservation.flowMatched).filter((id): id is string => id !== undefined));
-      const candidates = (reservation: FlowFixReservation): string[] => live
-        .filter((entry) => reservation.baseline?.has(entry.id) !== true && !paired.has(entry.id))
-        .map((entry) => entry.id);
+      const candidates = (reservation: FlowFixReservation): string[] => fixPairingCandidates(reservation,
+        live.map((entry) => entry.id).filter((id) => !paired.has(id)), reading?.childEntryOf);
       const unmatched = claimed.filter((reservation) => reservation.flowMatched === undefined)
         .map((reservation) => ({ reservation, count: candidates(reservation).length }))
         .sort((a, b) => a.count - b.count);
@@ -27537,9 +27600,10 @@ export function createSweepFixAdmissionController(input: {
         if (carried) return;
         refresh();
         emit();
-      }, handOff: standIn && !flowLimited ? undefined : () => {
+      }, handOff: standIn && !flowLimited ? undefined : (childRunId) => {
         // W1-T15115: the host spawns the child after this; its entry takes the charge over once visible ({@link handOver}).
         if (state !== "held") return;
+        mine.childRunId = childRunId;
         refresh(mine);
         state = held.includes(mine) ? "handed" : "gone";
         emit();
@@ -29739,7 +29803,7 @@ async function runSweepPinned(
   }
   const fixCapacityReleases = new Map<string, () => void>();
   // W1-T13991: the per-PR admission lock each held charge carries, handed to a hosted child in place.
-  const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: () => void; flowSlot?: SweepFlowWorkerClaim }>();
+  const fixAdmissionLocks = new Map<string, { lock: FixAdmissionLock; releaseCharge?: () => void; handOffCharge?: (childRunId?: string) => void; flowSlot?: SweepFlowWorkerClaim }>();
   const fixCapacityKey = (pr: OpenPrView) => `${pr.prNumber}@${pr.headSha}`;
   const buildCapacityClaim = () => deps.claimFixAdmission ?? countedYieldingFixClaim("full", fullRepairAdmission?.claim, ledgerLines, now, log,
     fullReviewCandidates ?? [], fullReviewQueue);
@@ -30914,7 +30978,8 @@ async function runSweepPinned(
         // W1-T15115: a controller that can see the child's entry keeps the charge until that entry carries it.
         fixCapacityReleases.delete(capacityKey);
         fixAdmissionLocks.delete(capacityKey);
-        (heldAdmission.handOffCharge ?? heldAdmission.releaseCharge)?.();
+        // W1-T15702: the child adopts this holder's run_id, so the charge pairs with that child's entry and no other.
+        (heldAdmission.handOffCharge ?? heldAdmission.releaseCharge)?.(heldAdmission.lock.owner.run_id);
         markFixAdmissionChargeReleased(heldAdmission.lock);
       } else if (deps.fixAdmissionLockDir !== undefined) releaseFixCapacity(pr);
       pendingFixLaunches.set(claim.fixKey, deps.now?.() ?? systemClock.now());

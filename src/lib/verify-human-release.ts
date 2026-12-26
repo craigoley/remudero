@@ -137,6 +137,22 @@ export interface ReleaseAudit {
 /** W1-T16790: the fleet records a merge as this step (sweep.credit_backfill), not as a `verdict` row. */
 const VERDICT_MERGED_STEP = "verdict.merged";
 
+/** W1-T19056: every step the audit judges by. It looks at no other row, here or in what it is given, so a step that a
+ *  later rule needs and this list lacks fails that rule's own test instead of missing only on the host. */
+const RELEASE_AUDIT_SOURCE_STEPS: ReadonlySet<unknown> = new Set(["verify_human.release_escalated", "ratify.approved", "verdict", VERDICT_MERGED_STEP]);
+const RELEASE_AUDIT_NEEDLES = [...RELEASE_AUDIT_SOURCE_STEPS].map((step) => JSON.stringify(step));
+
+/** W1-T19056: whether a raw ledger line is a row the audit judges by. The audit's week of the whole ledger took more
+ *  memory than the measurement run has, and ended three runs from 2026-12-25 on; these rows are a small part of it. */
+export function isReleaseAuditLine(line: string): boolean {
+  if (!RELEASE_AUDIT_NEEDLES.some((needle) => line.includes(needle))) return false;
+  try {
+    return RELEASE_AUDIT_SOURCE_STEPS.has((JSON.parse(line) as { step?: unknown } | null)?.step);
+  } catch {
+    return false; // a torn line is no row, as the ledger reader drops it
+  }
+}
+
 function outcomeClass(row: Record<string, unknown>): "merged" | "failed" | undefined {
   if (row.step === VERDICT_MERGED_STEP) return "merged";
   return row.step === "verdict" ? verdictClass(row.verdict) : undefined;
@@ -159,9 +175,10 @@ export const EMPTY_RELEASE_AUDIT_STATE: ReleaseAuditState = { released: {}, esca
 
 /** Join each machine release to its latest decisive verdict, against other tasks' failure rate. */
 export function auditMachineReleases(
-  rows: readonly Record<string, unknown>[],
+  given: readonly Record<string, unknown>[],
   prior: ReleaseAuditState = EMPTY_RELEASE_AUDIT_STATE,
 ): { audit: ReleaseAudit; state: ReleaseAuditState } {
+  const rows = given.filter((row) => RELEASE_AUDIT_SOURCE_STEPS.has(row.step));
   const released = new Map(Object.entries(prior.released));
   const escalationKeys = new Set(prior.escalationKeys);
   for (const row of rows) {
