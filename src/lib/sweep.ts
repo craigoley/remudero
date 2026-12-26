@@ -31987,7 +31987,12 @@ async function runSweepPinned(
       const answeredAt = `(${pr.prUrl}) at head ${short}${answer.at === undefined ? "" : ` at ${answer.at}`}`;
       const grilled = pr.taskId === undefined
         ? `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect answered GRILL for PR #${pr.prNumber} ${answeredAt}: it has ` +
-          `no task record to amend, so a person rebuilds or re-scopes it against this threat model: ${answer.reason}`
+          `no task record to amend, so a person rebuilds or re-scopes it against this threat model: ${answer.reason}. ` +
+          `PR-${pr.prNumber} is the case and ledger key only, never a plan task ID. ` +
+          "Do not invent a W1-T ID or infer a contract from a missing task record. " +
+          `The contract is the PR body's Acceptance block at held head ${pr.headSha}. ` +
+          "If the operator chooses to file remediation work, present it as a ratification candidate with a NEW-* placeholder; " +
+          "rmd approve reserves the real task ID."
         : `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect ${answer.outcome === "grill" ? "answered GRILL" : "could not amend"} ` +
           `${pr.taskId} for PR #${pr.prNumber} ${answeredAt}, so no amendment will release this hold and a person rebuilds or ` +
           `re-scopes it: ${answer.reason}`;
@@ -35218,7 +35223,7 @@ async function runSweepPinned(
                 if (mainCannotFail) extraDisposedFields = { ...extraDisposedFields, main_probe_skipped: reproductionFiles };
               }
               if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
-                // W1-T18996: a later main cannot have caused a red this head already had, so a finished clear probe is not run again.
+                // W1-T18996: a later main cannot have caused a red this head already had, so a finished probe that was clear or only timed out is not run again.
                 const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
                   ? standingClearProbe(reproductionHistory, pr, reproductionFiles) : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
