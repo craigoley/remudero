@@ -80,6 +80,7 @@ export const PRODUCER_IDENTITIES: Readonly<Record<string, ProducerIdentity>> = O
   DRAIN: producer("drain", "Drain"),
   SWEEP: producer("sweep", "Sweep"),
   FIX: producer("fix", "Fix Rung"),
+  "FIX-LINEAGE": producer("fix-lineage", "Fix Lineage Replay"),
   FLEET: producer("fleet", "Fleet"),
   SERVE: producer("serve", "Serve"),
   CONSOLE: producer("console", "Console Telemetry"),
