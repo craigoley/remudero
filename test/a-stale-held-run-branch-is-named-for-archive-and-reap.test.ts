@@ -404,7 +404,8 @@ test("the armed disposition closes only a PR whose attempt a pair row measured, 
 
 test("the armed disposition never closes or deletes an unmeasured attempt", () => {
   for (const armed of [false, true]) for (const state of ["open", "closed", "none", "merged"]) {
-    const run = wipePass({ armed, measured: [1], indices: [1, 2], states: { 2: state }, staleArchive: true });
+    const run = wipePass({ armed, measured: [1], indices: [1, 2], states: { 2: state }, staleArchive: true,
+      rest: armed ? ["--prune", "--archive-stale"] : ["--archive-stale"] });
     assert.equal(run.shadow.unmeasured, 1);
     assert.ok(run.pushes.every((c) => !c.some((arg) => arg.includes(wipeBranch(2)))));
     assert.ok(run.closes.every((c) => !c.some((arg) => arg.endsWith("/102"))));
@@ -484,6 +485,15 @@ test("the wipe-test attempt disposition is off by default and ledgers only the s
     assert.deepEqual(run.rows.filter((r) => r.step.startsWith("wipe_test.")).map((r) => r.step), ["wipe_test.attempt_shadow"]);
     assert.equal(run.shadow.measured, 2);
     assert.deepEqual([run.closes, run.pushes], [[], []]);
+    for (const measured of [[], [1]]) {
+      const ordinary = wipePass({ armed, indices: [1], measured, states: { 1: "closed" }, staleArchive: true });
+      assert.deepEqual(ordinary.closes, []);
+      assert.deepEqual(ordinary.rows.filter((r) => r.step.startsWith("wipe_test.")).map((r) => r.step), ["wipe_test.attempt_shadow"]);
+      assert.deepEqual(ordinary.rows.find((r) => r.step === "branch_reap.pruned")?.deleted_branches, [wipeBranch(1)],
+        "with the disposition off, ordinary --prune still deletes a closed-unmerged PR head");
+      assert.deepEqual(ordinary.pushes, [["git", "push", "origin", "--delete", wipeBranch(1)]],
+        "the existing prune path performs the deletion");
+    }
   }
   for (const opts of [{ unreadablePolicy: true }, { rest: [] }]) {
     const run = wipePass({ armed: true, ...opts });

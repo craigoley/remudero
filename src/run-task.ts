@@ -14572,7 +14572,11 @@ function* reapBranchesSteps(
   const claimedTaskIds = "ids" in claims ? claims.ids : undefined;
   const hygieneNowMs = (opts.clock ?? systemClock).now();
   const attemptNames = new Set(classifyWipeTestAttemptRefs({ branches: facts, pairRows: [] }).map((a) => a.name));
-  const staleHolds = planStaleHoldArchive({ facts: facts.filter((f) => !attemptNames.has(f.name)), reasons: plan.reasons, tips: remoteTips, liveShaByName: liveHeads,
+  const attemptArm = opts.ledgerPath && rest.includes("--archive-stale") && attemptNames.size > 0
+    ? readBranchReapArm(checkoutRoot, "armWipeTestAttemptDisposition") : false;
+  if (typeof attemptArm === "object") printError(`rmd reap-branches: wipe-test disposition staying in shadow: ${attemptArm.unreadable}`);
+  const disposeAttempts = attemptArm === true;
+  const staleHolds = planStaleHoldArchive({ facts: disposeAttempts ? facts.filter((f) => !attemptNames.has(f.name)) : facts, reasons: plan.reasons, tips: remoteTips, liveShaByName: liveHeads,
     nowMs: hygieneNowMs, claimedTaskIds, runTaskByBranch,
     ...(creditReadSucceeded ? { creditedTaskIds } : {}) });
   const staleCount = (reason: string) => staleHolds.filter((c) => c.reason === reason).length;
@@ -14620,22 +14624,18 @@ function* reapBranchesSteps(
       open_pr: attempts.filter((a) => a.openPr).length,
       names: attempts.map((a) => ({ name: a.name, measured: a.measured, reason: a.reason, open_pr: a.openPr })),
     });
-    if (rest.includes("--archive-stale") && hasAttempts) {
-      const armed = readBranchReapArm(checkoutRoot, "armWipeTestAttemptDisposition");
-      if (typeof armed === "object") printError(`rmd reap-branches: wipe-test disposition staying in shadow: ${armed.unreadable}`);
-      if (armed === true) {
-        const candidates = planMeasuredWipeTestAttemptDisposition({
-          branches: facts.filter((f) => !f.namedInSource && !receiptBranches.has(f.name)), pairRows, shaByName: liveHeads,
-        });
-        const outcome = yield* disposeMeasuredWipeTestAttemptsSteps(candidates, owner, repo, exec);
-        appendLedger(opts.ledgerPath, {
-          run_id: opts.runId ?? `REAP-${hygieneNowMs}`, task_id: "REAP", step: "wipe_test.attempt_disposition",
-          mode: "act", repo: `${owner}/${repo}`, ...outcome,
-          restore: outcome.archived.map((a) => staleHoldRestoreCommand(a.name, a.sha)),
-        });
-        for (const a of outcome.archived) print(`  restore: ${staleHoldRestoreCommand(a.name, a.sha)}`);
-        for (const f of outcome.failed) printError(`rmd reap-branches: wipe-test disposition refused for ${f.name}: ${f.error}`);
-      }
+    if (disposeAttempts) {
+      const candidates = planMeasuredWipeTestAttemptDisposition({
+        branches: facts.filter((f) => !f.namedInSource && !receiptBranches.has(f.name)), pairRows, shaByName: liveHeads,
+      });
+      const outcome = yield* disposeMeasuredWipeTestAttemptsSteps(candidates, owner, repo, exec);
+      appendLedger(opts.ledgerPath, {
+        run_id: opts.runId ?? `REAP-${hygieneNowMs}`, task_id: "REAP", step: "wipe_test.attempt_disposition",
+        mode: "act", repo: `${owner}/${repo}`, ...outcome,
+        restore: outcome.archived.map((a) => staleHoldRestoreCommand(a.name, a.sha)),
+      });
+      for (const a of outcome.archived) print(`  restore: ${staleHoldRestoreCommand(a.name, a.sha)}`);
+      for (const f of outcome.failed) printError(`rmd reap-branches: wipe-test disposition refused for ${f.name}: ${f.error}`);
     }
   }
 
@@ -14706,7 +14706,7 @@ function* reapBranchesSteps(
   };
 
   const blockedByOpenContainment = (name: string): string | undefined => {
-    if (attemptNames.has(name)) return "wipe-test attempts require the measured disposition lane";
+    if (disposeAttempts && attemptNames.has(name)) return "wipe-test attempts require the measured disposition lane";
     if (unverifiedTips.has(name)) return "its live tip differs from the local tracking ref";
     const pulls = pullsByBranch.get(name);
     if (!pulls) return undefined;
