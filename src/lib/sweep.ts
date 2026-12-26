@@ -35,7 +35,7 @@ import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { execFileSync } from "node:child_process";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale } from "./fs-race-safe.js";
-import { readBoundedProcessCwdCensus } from "./process-cwd-census.js";
+import { readBoundedProcessCwdCensus, type ProcessCwdCensusDeps } from "./process-cwd-census.js";
 import { HOST_GIT_CONFIG, hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 import { CONFLICT_GARDEN_ESCALATED, CONFLICT_GARDEN_JUDGED, type ConflictGardenPorts } from "./conflict-gardener.js";
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_VERIFIED, CONFLICT_GARDEN_WINDOW_MS } from "./conflict-gardener-governor.js";
@@ -365,6 +365,7 @@ import {
   cashFallbackRefusal,
   capStderrExcerpt,
   listRegisteredWorktrees,
+  readRunLock,
   removeRunLock,
   renderWorkerSettings,
   STDERR_EXCERPT_CAP,
@@ -3304,6 +3305,17 @@ function productPlanReviewSweep(deps: BuildSweepEffectsDeps, readJson: NonNullab
   };
 }
 
+/** W1-T15614: the fix owner's sibling run lock, read through the run-lock reader, as the namespace the process cwd census
+ *  compares with its own. An absent lock is `absent`; a corrupt lock, or one with no namespace, is `namespaceless`, so
+ *  the census keeps its answer for it and only a lock naming a foreign namespace turns the census `unknown`. */
+function readOwnerPidNs(ownerPath: string): ReturnType<NonNullable<ProcessCwdCensusDeps["readOwnerPidNs"]>> {
+  const lock = readRunLock(ownerPath);
+  if (lock.kind === "absent") return { kind: "absent" };
+  if (lock.kind === "corrupt" || typeof lock.info.pidNs !== "string" || lock.info.pidNs.length === 0) return { kind: "namespaceless" };
+  const { pidNs, containerId } = lock.info;
+  return { kind: "namespace", pidNs, ...(typeof containerId === "string" && containerId ? { containerId } : {}) };
+}
+
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   SweepDeps,
   | "readerAgreement"
@@ -5235,7 +5247,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
         if (!claimClear) return false;
         try {
-          return ownerProcessCwdCensusImpl(ownerPath).state === "clear";
+          return ownerProcessCwdCensusImpl(ownerPath, { readOwnerPidNs }).state === "clear";
         } catch (error) {
           log("sweep.fix.owner_process_probe_unreadable", { pr_number: pr.prNumber,
             head_sha: pr.headSha, worktree_path: ownerPath, reason: String(error) });
@@ -5265,7 +5277,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             else log("sweep.fix.owner_claim_probe_unreadable", { pr_number: pr.prNumber,
               head_sha: pr.headSha, worktree_path: ownerPath, reason: String(error) });
           }
-          if (claimClear && ownerProcessCwdCensusImpl(ownerPath).state === "clear") return true;
+          if (claimClear && ownerProcessCwdCensusImpl(ownerPath, { readOwnerPidNs }).state === "clear") return true;
         }
         // This probe answers whether the recorded owner still owns the checkout. A stale or
         // unreadable history can block recovery, but cannot keep a cleared claim/process cause held.
@@ -10276,6 +10288,13 @@ export const DEFAULT_SWEEP_POLICY: SweepPolicy = {
     "conflict": { kind: "BACKSTOP", minutes: 30 },
     "own-red": { kind: "BACKSTOP", minutes: 45 },
     "awaiting-review": { kind: "BACKSTOP", minutes: 30 },
+    // W1-T12840: each at or above the p95 of its cleared episodes on the core ledger, 2026-12-12 to 2026-12-26. A class with
+    // fewer than 20 takes the p95 of every class together (115.8 minutes, 8889 episodes), as blockerDeadlineMs does.
+    "review-failed": { kind: "BACKSTOP", minutes: 170 }, // p95 167.5 over 373 episodes
+    "base-red": { kind: "BACKSTOP", minutes: 95 }, // p95 91.4 over 42 episodes
+    "stale-reviewer-withheld": { kind: "BACKSTOP", minutes: 120 }, // p95 69.1 over 5 episodes: pooled
+    "held-draft": { kind: "BACKSTOP", minutes: 120 }, // p95 0.4 over 1 episode: pooled
+    "operator-hold": { kind: "BACKSTOP", minutes: 120 }, // no episode cleared: pooled
   },
   staleDays: POLICY_SWEEP.staleDays,
   strikeCap: POLICY_SWEEP.strikeCap,
@@ -29074,11 +29093,13 @@ async function runSweepPinned(
       ledgerLines.some(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber && row.acted === true &&
         row.head_sha === pr.headSha && Date.parse(String(row.ts)) >= since);
     // W1-T12542: an ended round silences the backstop only while its quiet time since, less held time, is in bound.
-    const lastRoundEnd = fields.blocker === "conflict" || fields.blocker === "own-red" ? lastFixRoundEndedAt(stageRows) : undefined;
+    // W1-T12840: a failed review is repaired by the same lane, so its rounds are no stall either.
+    const fixLaneStage = fields.blocker === "conflict" || fields.blocker === "own-red" || fields.blocker === "review-failed";
+    const lastRoundEnd = fixLaneStage ? lastFixRoundEndedAt(stageRows) : undefined;
     const lastRoundEndMs = Date.parse(String(lastRoundEnd));
     const recentRound = lastRoundEnd !== undefined && (!bound || now - lastRoundEndMs -
       fleetWithheldStageMs(stageRows.filter(row => Date.parse(String(row.ts)) >= lastRoundEndMs), now) <= bound.minutes * 60_000);
-    if ((fields.blocker === "conflict" || fields.blocker === "own-red") && (repairStarted || roundInFlight || recentRound ||
+    if (fixLaneStage && (repairStarted || roundInFlight || recentRound ||
           (priorBlockerByPr.get(pr.prNumber)?.blocker === fields.blocker &&
             ledgerLines.findLast(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber)?.head_sha !== pr.headSha))) return;
     const signatureOf = (reason: string): string => reason
@@ -31458,7 +31479,9 @@ async function runSweepPinned(
         (acted || deduped || actionError !== undefined || (pr.isPlanFiling === true && !pr.taskId)) ||
         // Ownerless stages still report immediately; the disposition owns repairs, waits and prior escalations.
         (blockerRow.blocker_owner === "NONE" && (acted || deduped || actionError !== undefined || disposition === "wait" ||
-          (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true))));
+          (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true)))) ||
+        // W1-T12840: this pass read an open escalation at this head, so a person is already asked.
+        (blockerRow.blocker === "review-failed" && typeof extraDisposedFields?.open_escalation_hold_since === "string");
       const stageStandDown = disposition === "stale" && acted ? "CLOSED" : standDownReason;
       await reportStuckStage(pr, blockerRow, repairStarted, stageStandDown, escalationHandled, shownReason);
     }
