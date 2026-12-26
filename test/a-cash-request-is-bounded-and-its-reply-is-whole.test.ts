@@ -40,8 +40,8 @@ test("the truncation refusal names the budget it hit, so the remedy is readable 
 test("the timeout refusal states that the reservation STAYS CHARGED, and why", () => {
   // The direction is deliberate: the endpoint may have served and billed an abandoned request, so
   // returning the allowance would let a timeout buy free authority against dailyCapUsd.
-  const e = new OpenWeightRequestTimeoutError(OPENWEIGHT_REQUEST_TIMEOUT_MS, "gpt-5.6-luna");
-  assert.match(e.message, /gpt-5\.6-luna/);
+  const e = new OpenWeightRequestTimeoutError(OPENWEIGHT_REQUEST_TIMEOUT_MS, "gpt-6-luna");
+  assert.match(e.message, /gpt-6-luna/);
   assert.match(e.message, /stays CHARGED/);
   assert.match(e.message, /free authority/);
 });

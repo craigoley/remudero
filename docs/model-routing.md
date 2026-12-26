@@ -199,20 +199,21 @@ economy rows, and Terra was phased out:
   reserve or unreadable (`capabilities.provider_preference` in `.remudero/mounts.yaml`). Before
   this, the auction split frontier work by headroom alone, and 84 of 127 Opus-requested runs went
   to `gpt-5.6-sol`.
-- Codex economy work leads with `gpt-6-luna` when Spark is unavailable; `gpt-5.6-luna` trails as
-  a fallback. Terra is in no Codex row. The original balanced Luna policy was superseded above.
+- Codex economy rows put Spark first at low and high effort, with `gpt-6-luna` next. The
+  medium-effort row puts Luna first. The original balanced Luna policy was superseded above.
 - Every assignment an automatic auction decided under that preference records
   `routing.capabilityPreference`; a Sol fallback also records `routing.preferenceBypass`.
-- The cash (Azure) ladder is unchanged: GPT-6 models reach the Codex subscription before Azure.
+- GPT-6 models reach the Codex subscription before the pay-per-token cash (Azure) ladder.
 - `gpt-6-astra` is visible on the account (and is its default) but is not routed.
 
-The earlier decision follows. Codex balanced work preferred `gpt-5.6-luna`, then `gpt-5.6-terra`.
-Frontier work still preferred Sol. The cash provider keeps its own ordered deployments because that ordering is based on
-measured task shapes, context limits, and per-request receipts rather than subscription capacity.
+**W1-T4081 follow-up: retired models are historical evidence only.** The shipped mount ranks,
+capabilities, Codex rows and default fallbacks, and cash request tables exclude `gpt-5.6-luna`
+and `gpt-5.6-terra`. The Azure rank entries use `gpt-6-luna` and `gpt-6.1-terra`.
 
-The earlier Luna-first balanced policy was a subscription-capacity experiment. Its task mix and
-terminal receipts remain useful when comparing the new balanced ladder. Neither a subscription
-assignment nor an API list price is an invoice for this fleet.
+The earlier Luna-first balanced experiment preferred `gpt-5.6-luna`, then `gpt-5.6-terra`.
+Historical assignments, ledger entries, telemetry and experiment receipts keep their original
+model IDs so results can still be compared with the current ladder. Cash deployment ordering
+continues to use measured task shapes, context limits, and per-request receipts.
 
 ## What is measured
 
