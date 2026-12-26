@@ -3,7 +3,7 @@
 // judgeReviewAsync with no injected executor against a temp HOME whose config names a temp instance root, a fake
 // `npm` first on PATH that logs each call with its start and end time, and real `node --test` proofs.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -16,6 +16,7 @@ import {
   proofExecutionSlots,
   registerReviewerCheckout,
   runPendingProofExecutions,
+  setProofSandboxForTests,
   type AsyncProofExecutor,
   type ProofExecutor,
   type ReviewEvidence,
@@ -57,16 +58,27 @@ interface PhaseRow {
   total_ms?: number;
 }
 
-/** A fake npm: logs argv, cwd and its start and end time; `ci` waits the tree's `ci-delay-ms`, then writes the lockfile's
- *  packages as real ES modules exporting their locked version. */
+/** The one ceiling of every gate wait, in the fake npm and in a proof child: a wait past it fails, never hangs. */
+const GATE_CEILING_MS = 30_000;
+
+/** A fake npm: logs argv, cwd and its start and end time. `ci` writes `ci-started`, holds a `ci-gated` tree until its
+ *  `ci-release` exists, waits the tree's `ci-delay-ms`, writes the lockfile's packages as real ES modules exporting their
+ *  locked version, then writes `ci-done` holding its pid. */
 function fakeNpm(log: string): string {
   return `#!${process.execPath}
 const fs = require("node:fs"), path = require("node:path");
 const call = { argv: process.argv.slice(2), cwd: process.cwd(), startedMs: Date.now() };
 if (process.argv[2] === "--version") { console.log("10.9.9"); process.exit(0); }
+const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 if (process.argv[2] === "ci") {
+  fs.writeFileSync("ci-started", "");
+  const deadline = Date.now() + ${GATE_CEILING_MS};
+  while (fs.existsSync("ci-gated") && !fs.existsSync("ci-release")) {
+    if (Date.now() > deadline) { console.error("fake npm ci: no ci-release within ${GATE_CEILING_MS} ms"); process.exit(1); }
+    sleep(20);
+  }
   const delay = fs.existsSync("ci-delay-ms") ? Number(fs.readFileSync("ci-delay-ms", "utf8")) : 0;
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
+  sleep(delay);
   const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
   for (const [name, pkg] of Object.entries(lock.packages || {})) {
     if (!name.startsWith("node_modules/")) continue;
@@ -78,6 +90,10 @@ if (process.argv[2] === "ci") {
 }
 call.endedMs = Date.now();
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(call) + "\\n");
+if (process.argv[2] === "ci") {
+  fs.writeFileSync("ci-done.tmp", String(process.pid));
+  fs.renameSync("ci-done.tmp", "ci-done");
+}
 `;
 }
 
@@ -128,10 +144,36 @@ function writePackages(dir: string, packages: Record<string, string>): void {
   }
 }
 
+/** Head proof-child source: waits for the base install of `base` to start, then releases it. */
+const releaseStartedBaseInstall = (base: string): string[] => [
+  `await until(() => existsSync(${JSON.stringify(join(base, "ci-started"))}), "the base install's start");`,
+  `writeFileSync(${JSON.stringify(join(base, "ci-release"))}, "");`,
+];
+
+/** Head proof-child source: releases the base install of `base`, then waits until it wrote `ci-done` and its process was
+ *  reaped, so the review holds no pending install when this proof ends. */
+const releaseBaseInstallAndAwaitIt = (base: string): string[] => {
+  const done = JSON.stringify(join(base, "ci-done"));
+  return [
+    `writeFileSync(${JSON.stringify(join(base, "ci-release"))}, "");`,
+    `await until(() => existsSync(${done}), "the base install's ci-done");`,
+    `const pid = Number(readFileSync(${done}, "utf8"));`,
+    `await until(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, "the base install's exit");`,
+  ];
+};
+
+/** The gated head proofs read and write the base checkout, which the proof sandbox does not mount. */
+function unsandboxedProofs(t: TestContext): void {
+  setProofSandboxForTests({ mode: "unsandboxed", reason: "fixture: the head proof reaches into the base checkout" });
+  t.after(() => setProofSandboxForTests());
+}
+
 /** A reviewer-owned proof tree. Its real `node --test` proof passes only when the installed `answer` is 1.0.0, and its
- *  grep proof matches only in a head tree. `primed` writes node_modules first; otherwise the fake npm installs it. */
+ *  grep proof matches only in a head tree. `primed` writes node_modules first; otherwise the fake npm installs it, waiting
+ *  for `ci-release` when `gated`. The test proof runs `child` before it asserts; a base tree's proof first writes its
+ *  start time to `base-test-started`. */
 function proofTree(w: World, side: "head" | "base",
-  options: { answer?: string; primed?: boolean; ciDelayMs?: number; testDelayMs?: number } = {}): string {
+  options: { answer?: string; primed?: boolean; ciDelayMs?: number; gated?: boolean; child?: string[] } = {}): string {
   const dir = join(w.root, `${side}-${++w.trees}`);
   const answer = options.answer ?? (side === "head" ? "1.0.0" : "2.0.0");
   mkdirSync(join(dir, "test", "setup"), { recursive: true });
@@ -143,11 +185,21 @@ function proofTree(w: World, side: "head" | "base",
     packages: { "": manifest, "node_modules/answer": { version: answer }, "node_modules/tsx": { version: "4.0.0" } },
   }));
   writeFileSync(join(dir, "ci-delay-ms"), String(options.ciDelayMs ?? 0));
+  if (options.gated) writeFileSync(join(dir, "ci-gated"), "");
   writeFileSync(join(dir, "test", "setup", "tmp-hygiene.ts"), "export {};\n");
   writeFileSync(join(dir, "test", "seeded.test.ts"), [
     `import assert from "node:assert/strict";`, `import { test } from "node:test";`, `import { version } from "answer";`,
+    `import { existsSync, readFileSync, writeFileSync } from "node:fs";`,
+    `async function until(done, what) {`,
+    `  const deadline = Date.now() + ${GATE_CEILING_MS};`,
+    `  while (!done()) {`,
+    `    assert.ok(Date.now() <= deadline, "gave up after ${GATE_CEILING_MS} ms on " + what);`,
+    `    await new Promise((resolve) => setTimeout(resolve, 20));`,
+    `  }`,
+    `}`,
     `test("the installed answer", async () => {`,
-    `  await new Promise((resolve) => setTimeout(resolve, ${options.testDelayMs ?? 0}));`,
+    ...(side === "base" ? [`writeFileSync("base-test-started", String(Date.now()));`] : []),
+    ...(options.child ?? []),
     `  assert.equal(version, "1.0.0");`, `});`, "",
   ].join("\n"));
   writeFileSync(join(dir, "src", "marker.ts"), side === "head" ? "export const proofPhaseMarker = 1;\n" : "export const unrelated = 1;\n");
@@ -302,30 +354,32 @@ test("W1-T14036 criterion 2: judgeReviewAsync runs a fold's independent executio
   assert.equal(run.most(), Math.min(slots!, 4), "as many at once as the fold's slots allow, never more");
 });
 
-test("W1-T14036 criterion 3: the base checkout's priming starts while the first fold's head proofs run, and the base run awaits that install", async (t) => {
+test("W1-T14036 criterion 3: the base install starts during the head proof, and the base run starts only after it ends", async (t) => {
+  unsandboxedProofs(t);
   const w = world(t);
-  const head = proofTree(w, "head", { primed: true });
-  const base = proofTree(w, "base", { ciDelayMs: 1500 });
-  const startedMs = Date.now();
+  // The delay follows the release and orders nothing here: it keeps a base run that skipped the install ahead of its end.
+  const base = proofTree(w, "base", { gated: true, ciDelayMs: 1500 });
+  // The base install is held until this head proof has seen it start: a review that starts it later fails the head proof.
+  const head = proofTree(w, "head", { primed: true, child: releaseStartedBaseInstall(base) });
   const verdict = await judgeReviewAsync(REAL_CRITERIA, realEvidence(head, base));
   assert.deepEqual(verdict.criteria.map((c) => c.proof_exec), ["executed_pass", "executed_pass"], JSON.stringify(verdict.criteria));
   const rows = executionRows(w);
   const firstFold = rows.filter((row) => row.fold === 0);
   assert.ok(firstFold.length > 0 && firstFold.every((row) => row.side === "head"), "the first fold runs only head proofs");
-  const firstFoldMs = firstFold.reduce((sum, row) => sum + row.run_ms! + row.install_ms!, 0);
   const install = only(npmCalls(w, base), "base install");
-  assert.ok(install.startedMs - startedMs < firstFoldMs,
-    `the base install started ${install.startedMs - startedMs} ms in, before the head fold's ${firstFoldMs} ms ended`);
+  const baseStartedMs = Number(readFileSync(join(base, "base-test-started"), "utf8"));
+  assert.ok(baseStartedMs >= install.endedMs!, `the base run started at ${baseStartedMs}, its install ended at ${install.endedMs}`);
   const baseTest = only(rows.filter((row) => row.side === "base" && row.kind === "test"), "base test row");
-  assert.ok(baseTest.install_ms! > 0, "the base run awaited the install that was still running");
   const headTest = only(rows.filter((row) => row.side === "head" && row.kind === "test"), "head test row");
   assert.ok(baseTest.fold! > headTest.fold!, "the base run is requested only in a fold after its head proof passed");
 });
 
-test("W1-T14036 criterion 3: a base checkout primed before its run starts waits on nothing, and a failing head proof requests no base run", async (t) => {
+test("W1-T14036 criterion 3: a primed base waits on nothing, and a failing head proof requests no base run", async (t) => {
+  unsandboxedProofs(t);
   const w = world(t);
-  const head = proofTree(w, "head", { ciDelayMs: 500, testDelayMs: 1000 });
-  const base = proofTree(w, "base", { ciDelayMs: 0 });
+  const base = proofTree(w, "base", { gated: true });
+  // The head's install takes a while, so a base install that did not wait for it would start before it ended.
+  const head = proofTree(w, "head", { ciDelayMs: 500, child: releaseBaseInstallAndAwaitIt(base) });
   await judgeReviewAsync(REAL_CRITERIA, realEvidence(head, base));
   const baseTest = only(executionRows(w).filter((row) => row.side === "base" && row.kind === "test"), "base test row");
   assert.equal(baseTest.install_ms, 0, "the early priming finished during the head run, so the base run found its checkout primed");
