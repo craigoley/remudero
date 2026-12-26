@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 
 import { CENSUS_COUNTS_STEP_JOB } from "#src/lib/ci-parity.js";
-import { HOSTED_GATE_JOB, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW, type HostedGatePorts, type HostedGateRun } from "#src/lib/preopen-gate-hosted.js";
+import { HOSTED_GATE_JOB, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW, hostedSuitesArtifact, type HostedGatePorts, type HostedGateRun } from "#src/lib/preopen-gate-hosted.js";
 import type { GateRun } from "#src/lib/preopen-gate.js";
 
 export const NOW = 1_700_000_000_000;
@@ -78,12 +78,20 @@ export interface World {
   /** The light gate's job, and the suite jobs that GitHub lists around it. */
   job?: Record<string, unknown>;
   suiteJobs?: Array<Record<string, unknown>>;
+  /** The artifact zip of each suite part, and what GitHub says of it. A part has a job that ended after 300 s unless `suiteJobs` is given. */
+  suites?: Record<string, (gateId: string) => Buffer | Promise<Buffer>>;
+  suiteArtifact?: Record<string, unknown>;
   /** Refs another builder left on origin. */
   leftRefs?: string[];
 }
 
+/** The job of one suite part, ended 300 s after the run was created. */
+export const suiteJob = (part: string, fields: Record<string, unknown> = {}): Record<string, unknown> =>
+  ({ name: `preopen-suites-hosted (${part})`, status: "completed", started_at: at(20), completed_at: at(300), ...fields });
+
 /** GitHub as the harness sees it: refs appear when pushed, and a run exists once its event was sent. */
 export function hostedWorld(world: World = {}) {
+  const parts = Object.keys(world.suites ?? {});
   const events: string[] = [];
   const refs = new Set(world.leftRefs ?? []);
   let gateId = "";
@@ -117,14 +125,20 @@ export function hostedWorld(world: World = {}) {
       }
       if (path.includes("/runs/7/jobs")) {
         const status = world.run?.status ?? "completed";
-        const [first, ...others] = world.suiteJobs ?? [];
+        const [first, ...others] = world.suiteJobs ?? parts.map((part) => suiteJob(part));
         return { jobs: [...(first ? [first] : []), { name: HOSTED_GATE_JOB, status, started_at: at(12), completed_at: status === "completed" ? at(132) : null, ...world.job }, ...others] };
       }
       assert.match(path, /\/runs\/7\/artifacts/);
-      return { artifacts: [{ id: 9, name: `preopen-gate-${gateId}`, size_in_bytes: 900, expired: false, ...world.artifact }] };
+      return { artifacts: [{ id: 9, name: `preopen-gate-${gateId}`, size_in_bytes: 900, expired: false, ...world.artifact },
+        ...parts.map((part, i) => ({ id: 21 + i, name: hostedSuitesArtifact(gateId, part), size_in_bytes: 900, expired: false, ...world.suiteArtifact }))] };
     },
     async readZip(args) {
-      assert.match(args[1]!, /\/actions\/artifacts\/9\/zip$/);
+      const id = Number(/\/actions\/artifacts\/(\d+)\/zip$/.exec(args[1]!)?.[1]);
+      if (id > 20) {
+        events.push(`read suites ${parts[id - 21]}`);
+        return world.suites![parts[id - 21]!]!(gateId);
+      }
+      assert.equal(id, 9);
       return (world.zip ?? ((id: string) => zipOf(passed(id))))(gateId);
     },
     ...world.ports,

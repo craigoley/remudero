@@ -8,6 +8,7 @@
  *
  * A failure is judged as `attributeFailure` (coverage-narrow.ts) judges one: run again alone at the head, then at the merge
  * base. What cannot be judged is said, and is never a pass. scripts/nearby-suites.mjs is the edge: git, files, processes.
+ * The builder's host reads the reports back with `readSuiteReport`, and preopen-gate.ts hands the build's failures to its worker.
  */
 // @ts-expect-error Repository script ports have no emitted declarations.
 import { balanceFilesByDuration, medianMeasuredDurationMs, weightedDurationMs } from "../../scripts/test-tier-manifest.mjs";
@@ -195,6 +196,38 @@ export interface SuiteReport {
   passed_alone: string[];
   unjudged: Array<{ suite: string; reason: string }>;
   predicted_ms: number; run_ms: number; judge_ms: number;
+}
+
+/** BACKSTOP: what a report may hold when it is read back. The workflow uploads none over 1 MiB, and a plan holds a few hundred suites. */
+const MAX_REPORT_CHARS = 1024 * 1024;
+const MAX_REPORT_SUITES = 1_000;
+const MAX_SUITE_LENGTH = 255;
+
+/**
+ * A part's report as it came back from GitHub, checked field by field because the host did not write it. Throws the reason
+ * when it is for another gate, head or part, or is not a report. Only what is checked here is returned.
+ */
+export function readSuiteReport(
+  text: string, expected: Pick<SuiteReport, "gate_id" | "head_sha" | "part">,
+): Pick<SuiteReport, "failing" | "main_failing" | "unjudged" | "reason"> {
+  if (text.length > MAX_REPORT_CHARS) throw new Error(`its report is ${text.length} characters`);
+  const report = JSON.parse(text) as Partial<SuiteReport> | null;
+  if (report?.version !== 1) throw new Error("its report has another format");
+  for (const key of ["gate_id", "head_sha", "part"] as const) {
+    if (report[key] !== expected[key]) throw new Error(`its report has ${key} ${String(report[key]).slice(0, 60)}`);
+  }
+  const short = (value: unknown): value is string => typeof value === "string" && value.length <= MAX_TITLE_LENGTH * 2;
+  const suite = (value: unknown): boolean => typeof value === "string" && value.length <= MAX_SUITE_LENGTH && NEARBY_TEST_FILE.test(value);
+  const titles = (value: unknown): boolean => Array.isArray(value) && value.length <= MAX_TITLES && value.every(short);
+  const listed = <T extends { suite: string }>(rows: T[] | undefined, holds: (row: T) => boolean): rows is T[] =>
+    Array.isArray(rows) && rows.length <= MAX_REPORT_SUITES && rows.every((row) => suite(row?.suite) && holds(row));
+  const { result, failing, main_failing, unjudged, reason } = report;
+  if (!["pass", "fail", "incomplete"].includes(String(result)) || typeof (reason ?? "") !== "string"
+    || !listed(failing, (row) => ["passed", "absent"].includes(row.base) && titles(row.titles) && typeof row.detail === "string")
+    || !listed(main_failing, (row) => titles(row.titles)) || !listed(unjudged, (row) => short(row.reason))) {
+    throw new Error("its report is malformed");
+  }
+  return { failing, main_failing, unjudged, ...(reason ? { reason: reason.slice(0, MAX_TITLE_LENGTH) } : {}) };
 }
 
 export function emptyReport(gateId: string, plan: Omit<SuitePlan, "suites">, reason: string): SuiteReport {
