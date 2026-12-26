@@ -189,8 +189,11 @@ test("W1-T19108: a restart's exit does not wait for a pass its own decision left
 test("W1-T19108: the wait for an open pass ends at its bound", async () => {
   const passes = trackOpenSweepPasses();
   void passes.track(() => new Promise<void>(() => {}))();
-  await passes.settled(5);
-  assert.ok(true, "a pass that never settles does not hold the command for good");
+  let guard: NodeJS.Timeout | undefined;
+  const held = new Promise<string>((resolve) => { guard = setTimeout(() => resolve("still held"), 5_000); });
+  const outcome = await Promise.race([passes.settled(5).then(() => "let go"), held]);
+  clearTimeout(guard);
+  assert.equal(outcome, "let go", "a pass that never settles does not hold the command for good");
 });
 
 test("W1-T19108: the wait lasts as long as the open pass may run, not only the shorter policy bound", async () => {
