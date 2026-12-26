@@ -3768,15 +3768,15 @@ async function releaseSetAsideTaskIdAsync(
 export async function landTaskFilesAsync(root: string, inputs: readonly TaskFileInput[], opts: LandTaskFilesOpts): Promise<TaskFilesLandingResult> {
   const { planPrPreflight, ...landOpts } = opts;
   const preflight = planPrPreflight ?? ((sha, pr) => planPrPreflightAtCommitAsync(root, sha, pr, { log: opts.log }));
-  // W1-T19139: a reservation's own git keeps its direct start; only the landing's git goes through the helper.
-  const reservationDefaultGitAsync = landOpts.gitAsync ?? (landOpts.git ? undefined : defaultGitAsync(root, execFileAsync));
-  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts), reservationDefaultGitAsync }), preflight);
+  // W1-T19139: all git that gives an id back keeps its direct start; only the landing's git goes through the helper.
+  const releaseGitAsync = landOpts.gitAsync ?? (landOpts.git ? undefined : defaultGitAsync(root, execFileAsync));
+  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts), releaseGitAsync }), preflight);
 }
 
 function* taskFilesLandingSteps(
   root: string,
   inputs: readonly TaskFileInput[],
-  opts: Omit<LandTaskFilesOpts, "planPrPreflight"> & { reservationDefaultGitAsync?: GitExecAsync },
+  opts: Omit<LandTaskFilesOpts, "planPrPreflight"> & { releaseGitAsync?: GitExecAsync },
 ): PreflightSteps<TaskFilesLandingResult> {
   const result: TaskFilesLandingResult = { landed: [], waiting: [], refused: [], setAside: [], pushed: false };
   const { stateRoot } = opts;
@@ -3804,7 +3804,8 @@ function* taskFilesLandingSteps(
       f.repository === undefined ? !isPlanDestination : f.repository === repository);
     // W1-T13169: the reservations are in the public repository. A landing into the plan destination reads them
     // only through the git its caller gives for that repository; its own git would ask the destination.
-    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : opts.reservationDefaultGitAsync ?? opts.gitAsync!);
+    const releaseGit = opts.releaseGitAsync ?? opts.gitAsync!;
+    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : releaseGit);
     scratchDir = mkdtempSync(join(tmpdir(), `rmd-${kind.branch}-`));
     const scratch = scratchDir;
     const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
@@ -3874,7 +3875,7 @@ function* taskFilesLandingSteps(
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };
       }
       const target = {
-        git: opts.gitAsync!, planDir: relative(root, resolveRepoLayout(root).planDir),
+        git: releaseGit, planDir: relative(root, resolveRepoLayout(root).planDir),
         // W1-T17987: a landing into the public repository asks the plan destination too.
         elsewhere: () => (isPlanDestination ? [] : planDestinationPlacesAsync(join(stateRoot, "state"))),
         // The refused file has left the queue by now, so an id found here is another file's.

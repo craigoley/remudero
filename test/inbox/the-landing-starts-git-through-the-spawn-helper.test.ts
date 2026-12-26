@@ -4,6 +4,7 @@
  * whether the push arrived. These tests kill it before, during and after a push to a real repository; only `gh` is faked.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -188,8 +189,16 @@ test("W1-T19139: a task file that a landing refuses gives its id back through a 
   const reserved = (): string => f.origin.git("for-each-ref", "--format=%(objectname)", taskIdReservationRef(id)).trim();
   assert.equal(reserved(), anchor);
 
-  const asked = join(stateRoot, "asked");
-  install(t, [], patched("let child;", `require("node:fs").appendFileSync(${JSON.stringify(asked)}, req.args.join(" ") + "\\n");`));
+  // Every git that starts writes its parent and its arguments.
+  const bin = makeTempDir("landing-release-bin");
+  const seen = join(bin, "seen");
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  writeFileSync(join(bin, "git"), `#!/bin/sh\necho "$PPID $*" >> "${seen}"\nexec "${real}" "$@"\n`);
+  chmodSync(join(bin, "git"), 0o755);
+  const helper = install(t, []);
+  const prior = process.env.PATH;
+  process.env.PATH = `${bin}${delimiter}${prior ?? ""}`;
+  t.after(() => { process.env.PATH = prior; });
   const relPath = `plan/tasks.d/${id}-fixture.yaml`;
   const content = `- id: ${id}\n  repo: r\n  status: queued\n  attempts: 0\n  origin: "fixture:${id}"\n`;
   const result = await withLiveWritesAllowed(() => landTaskFilesAsync(root.dir,
@@ -200,7 +209,10 @@ test("W1-T19139: a task file that a landing refuses gives its id back through a 
 
   assert.deepEqual(result.refused.map((row) => [row.path, row.id_release]), [[relPath, "released"]], JSON.stringify({ result, rows }));
   assert.equal(reserved(), "", "the id is free again");
-  const through = readFileSync(asked, "utf8").split("\n");
-  assert.ok(through.some((line) => line.includes("fetch")), "the control: the landing's own git went through the helper");
-  assert.deepEqual(through.filter((line) => line.includes("refs/rmd-id")), []);
+  const starts = readFileSync(seen, "utf8").trim().split("\n");
+  const release = starts.findIndex((line) => line.includes(taskIdReservationRef(id)));
+  const through = (lines: string[]): string[] => lines.filter((line) => line.startsWith(`${helper.pid} `));
+  assert.ok(through(starts.slice(0, release)).length > 0, "the control: the landing's own git went through the helper");
+  assert.ok(starts.slice(release).some((line) => / grep /.test(line)), "the control: the release looked for the id in task files");
+  assert.deepEqual(through(starts.slice(release)), [], "from the first look at the reservation on");
 });
