@@ -9,16 +9,12 @@ import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { pathToFileURL } from "node:url";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { carriedSourceEditDigests, commitGeneratorOutputViaGit, runFixRung, runGeneratorFixForCiFailures } from "#test/helpers/run-task-test.js";
 
-interface Digests { carriedSourceEditDigests(cwd: string): Map<string, string> }
-interface Commit {
+const runTask = { carriedSourceEditDigests, commitGeneratorOutputViaGit, runFixRung, runGeneratorFixForCiFailures } as unknown as {
+  carriedSourceEditDigests(cwd: string): Map<string, string>;
   commitGeneratorOutputViaGit(opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }): { sha: string; changed: boolean };
-}
-// Loaded by a computed path so this suite does not join the run-task importers the reach ratchet counts.
-const runTask = (await import(pathToFileURL(join(REPO_ROOT, "src", "run-task.ts")).href)) as Digests & Commit & {
   runFixRung: (opts: Record<string, unknown>) => Promise<unknown>;
   runGeneratorFixForCiFailures: (opts: Record<string, unknown>) => Promise<{
     applied: boolean; generators: string[]; commitSha?: string; carriedOverlap?: string[]; escalate?: unknown;
