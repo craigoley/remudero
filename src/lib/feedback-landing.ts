@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { execFileRouted } from "./spawn-helper.js";
 import { secretScanArgs } from "./worktree-git.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
@@ -407,11 +408,22 @@ function defaultGh(): GhExec {
 
 const execFileAsync = promisify(execFile);
 
-/** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
+/** The code of a git whose answer was lost with the spawn helper that started it: whether it had its effect is unknown. */
+const ANSWER_LOST = "helper_died_in_flight";
+const answerLost = (e: unknown): boolean => (e as { code?: unknown })?.code === ANSWER_LOST;
+
+/** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here.
+ *  W1-T19139: the daemon's spawn helper starts it, so the loop pays a pipe write and not a copy of its own page tables.
+ *  INVARIANT a-lost-push-is-never-repeated: a push whose answer was lost fails, and the next pass reads the remote
+ *  first. Any other landing command can run twice, so it is asked again. */
 function defaultGitAsync(root: string): GitExecAsync {
   return async (args, opts) => {
-    const run = async (argv: string[]) =>
-      (await execFileAsync("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const start = async (argv: string[]) =>
+      (await execFileRouted("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const run = (argv: string[]) => start(argv).catch((e: unknown) => {
+      if (!answerLost(e) || argv === args && args[0] === "push") throw e;
+      return start(argv);
+    });
     const scan = secretScanArgs(args);
     if (scan) await run(scan);
     return run(args);
@@ -1471,6 +1483,7 @@ export function pushFailure(branch: string, e: unknown): string {
     seen.add(link);
     parts.push(String((link as Error)?.message ?? link));
   }
+  if (answerLost(e)) return `the answer to the push of ${branch} was lost, so the next pass reads the branch before it pushes: ${parts.join(": caused by ")}`;
   return `${branch} was not pushed, and no lease was lost, so nothing was re-derived: ${parts.join(": caused by ")}`;
 }
 
