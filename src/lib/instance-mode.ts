@@ -199,7 +199,7 @@ export function createSelectedModeQualification(
     }
     const known = new Set(["armed", "direct-merged", "no-task-id", "head-unavailable", "ledger-refused",
       "direct-merge-failed", "direct-merge-updated", "direct-merge-preflight-refused", "direct-merge-update-failed",
-      "arm-error-ignored", "irreversible-refused", "hold-refused", "draft-refused", "stack-parent-refused",
+      "arm-error-ignored", "irreversible-refused", "hold-refused", "risk-refused", "draft-refused", "stack-parent-refused",
       "plan-pr-held", "shadow-refused", "shadow-instance-refused", "no-merge-boundary-refused", "result-unreadable"]);
     const legacy = threw ? "threw" : typeof outcome === "string" && known.has(outcome) ? outcome : "returned";
     const fields = Object.freeze({ mode: "shadow", action, ...evidence, ...target.fields,
