@@ -188,7 +188,7 @@ test("a fixture that seeds a wrong-shaped config.json and spawns no lint-plan ch
   const seeds = [
     `import { loadConfig } from "#src/lib/config.js";`,
     `writeFileSync(join(dir, ${legacy}), "{}");`,
-    `spawnSync("git", ["commit", "-m", "chore: tidy the lint-plan notes"], { cwd: dir });`,
+    `spawnSync("git", ["log", "--grep", "tidy the lint-plan notes"], { cwd: dir });`,
     `// spawnSync("rmd", ["lint-plan"]);`,
     `const hit = /lint-plan/.exec("lint-plan");`,
     "const DATA = `spawnSync(\"rmd\", [\"lint-plan\"]);`;",
