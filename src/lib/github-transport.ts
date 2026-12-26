@@ -983,6 +983,28 @@ export interface GhPaceLoopWaitRow {
 
 const ghPaceLoopWaits: GhPaceLoopWaitRow[] = [];
 
+/** W1-T14006: the step of the one row that stands for a tick's waits. */
+export const GH_PACE_LOOP_WAIT_SUMMARY_STEP = "github.pace.loop_wait_summary";
+
+/** W1-T14006: a tick's waits counted by call site and lock, with the sum and maximum of `wait_ms`. */
+export function summarizeGhPaceLoopWaits(rows: readonly GhPaceLoopWaitRow[]) {
+  const sites = new Map<string, { call_site: string; lock?: GhPaceLoopWaitRow["lock"]; count: number;
+    wait_ms_sum: number; wait_ms_max: number }>();
+  for (const { call_site, lock, wait_ms } of rows) {
+    const key = `${call_site}\u0000${lock ?? ""}`;
+    let site = sites.get(key);
+    if (!site) {
+      site = { call_site, ...(lock === undefined ? {} : { lock }), count: 0, wait_ms_sum: 0, wait_ms_max: 0 };
+      sites.set(key, site);
+    }
+    site.count++;
+    site.wait_ms_sum += wait_ms;
+    site.wait_ms_max = Math.max(site.wait_ms_max, wait_ms);
+  }
+  return { waits: rows.length, wait_ms_sum: rows.reduce((n, row) => n + row.wait_ms, 0),
+    wait_ms_max: rows.reduce((max, row) => Math.max(max, row.wait_ms), 0), by_call_site: [...sites.values()] };
+}
+
 /** W1-T12057: one row for each wait slept on the daemon loop since the previous call, then reset.
  *  This module cannot import the ledger, so the daemon drains these rows every tick and appends them.
  *  Rows are kept only inside the daemon's loop scope, so a process that never drains never holds any. */

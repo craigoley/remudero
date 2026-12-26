@@ -1,7 +1,9 @@
 import { execFile, spawn, type ChildProcess, type ExecFileOptionsWithStringEncoding } from "node:child_process";
+import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
-import { clockFromMillisFn, type Clock } from "./clock.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { boundChildByLoopTime, execFileLoopBounded, LoopBoundedChildTimeout, type LoopBound } from "./loop-bounded-child.js";
 
 /** The sub-millisecond reading a spawn's loop time is measured with, through the Clock port. */
@@ -21,6 +23,104 @@ const monotonicClock = (): Clock => clockFromMillisFn(() => performance.now());
  */
 
 export type SpawnVia = "helper" | "direct";
+
+/**
+ * W1-T14006 — per-call telemetry nothing decides on is one summary ledger row per tick or per run; each call's own
+ * line goes to `<stateDir>/telemetry/<name>.<UTC day>.ndjson`, a path no ledger reader opens.
+ */
+export const TELEMETRY_DETAIL_DIR = "telemetry";
+/** One side file's append bound: twice the largest per-day ledger bytes measured for these steps on 2026-12-26
+ *  (`spawn.routed`, 41 MB a day over 7 days). */
+export const TELEMETRY_DETAIL_DAY_BOUND_BYTES = 82_000_000;
+
+/** Appends `records` to the day's side file and names it (relative to `stateDir`). Past `boundBytes` none are written
+ *  and `detail_dropped` counts them. A filesystem failure throws. */
+export function appendTelemetryDetail(stateDir: string, name: string, records: readonly object[], atIso: string,
+  boundBytes: number = TELEMETRY_DETAIL_DAY_BOUND_BYTES): { detail_file: string; detail_dropped?: number } {
+  const detail_file = join(TELEMETRY_DETAIL_DIR, `${name}.${atIso.slice(0, 10)}.ndjson`);
+  const path = join(stateDir, detail_file);
+  const text = records.map((record) => `${JSON.stringify(record)}\n`).join("");
+  mkdirSync(dirname(path), { recursive: true });
+  const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
+  if (size + Buffer.byteLength(text) > boundBytes) return { detail_file, detail_dropped: records.length };
+  appendFileSync(path, text);
+  return { detail_file };
+}
+
+/** {@link appendTelemetryDetail} for a writer whose summary row must be written either way: a failure is named on
+ *  the row as `detail_error` rather than thrown. */
+export function tryAppendTelemetryDetail(stateDir: string, name: string, records: readonly object[], atIso: string):
+  { detail_file: string | null; detail_dropped?: number; detail_error?: string } {
+  try {
+    return appendTelemetryDetail(stateDir, name, records, atIso);
+  } catch (error) {
+    // Reason: the detail is observability; the row says it was lost and why, and no caller pays for it.
+    return { detail_file: null, detail_dropped: records.length,
+      detail_error: String((error as Error)?.message ?? error).slice(0, 120) };
+  }
+}
+
+export const SPAWN_ROUTED_SUMMARY_STEP = "spawn.routed_summary";
+/** PRIMARY CONTROL: the detail lines held between two ticks; the counts stay exact past it. */
+const SPAWN_ROUTED_PENDING_MAX = 100_000;
+
+type RoutedCall = { via: SpawnVia; sync_ms: number; command: string | undefined; reason?: string };
+type RoutedGroup = { via: SpawnVia; command: string | undefined; count: number; sync_ms_sum: number; sync_ms_max: number };
+
+const routedGroups = new Map<string, RoutedGroup>();
+let routedDetail: Array<RoutedCall & { ts: string }> = [];
+let routedDropped = 0;
+
+const twoPlaces = (value: number): number => Math.round(value * 100) / 100;
+
+function tallyRouted(call: RoutedCall): void {
+  const key = `${call.via}\u0000${call.command}`;
+  let group = routedGroups.get(key);
+  if (!group) {
+    group = { via: call.via, command: call.command, count: 0, sync_ms_sum: 0, sync_ms_max: 0 };
+    routedGroups.set(key, group);
+  }
+  group.count++;
+  group.sync_ms_sum = twoPlaces(group.sync_ms_sum + call.sync_ms);
+  group.sync_ms_max = Math.max(group.sync_ms_max, call.sync_ms);
+  if (routedDetail.length < SPAWN_ROUTED_PENDING_MAX) routedDetail.push({ ts: systemClock.iso(), ...call });
+  else routedDropped++;
+}
+
+/**
+ * W1-T14006: writes the one `spawn.routed_summary` row of the calls tallied since the previous flush and appends
+ * their lines to the side file. With no state directory the detail has nowhere to go, so each call is logged as its
+ * own `spawn.routed` row instead. A call carrying a `reason` already wrote that row. Never throws.
+ */
+export function flushSpawnRoutedSummary(log: (step: string, extra?: Record<string, unknown>) => void,
+  stateDir: string | undefined, clock: Pick<Clock, "iso"> = systemClock): void {
+  if (routedGroups.size === 0) return;
+  const groups = [...routedGroups.values()];
+  const detail = routedDetail;
+  const dropped = routedDropped;
+  routedGroups.clear();
+  routedDetail = [];
+  routedDropped = 0;
+  try {
+    if (stateDir === undefined) {
+      for (const { ts, ...call } of detail) if (call.reason === undefined) log("spawn.routed", call);
+      return;
+    }
+    const written = tryAppendTelemetryDetail(stateDir, "spawn-routed", detail, clock.iso());
+    const lost = dropped + (written.detail_dropped ?? 0);
+    log(SPAWN_ROUTED_SUMMARY_STEP, {
+      calls: groups.reduce((n, group) => n + group.count, 0),
+      with_reason: detail.filter((call) => call.reason !== undefined).length,
+      sync_ms_sum: twoPlaces(groups.reduce((n, group) => n + group.sync_ms_sum, 0)),
+      sync_ms_max: groups.reduce((max, group) => Math.max(max, group.sync_ms_max), 0),
+      by_via_command: groups,
+      ...written,
+      ...(lost > 0 ? { detail_dropped: lost } : {}),
+    });
+  } catch (error) {
+    void error; // Reason: the row is observability; a throwing logger must never cost the tick.
+  }
+}
 
 let keepsLoopPriority = false;
 
@@ -86,7 +186,8 @@ export interface SpawnHelper {
 }
 
 export interface SpawnHelperOptions {
-  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms and any fallback reason. */
+  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms and any fallback reason. With
+   *  `summarizeRouted`, only the rows carrying a reason. */
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** The helper's old-space ceiling, in MB. Its resident size is what it touches, not this bound. */
   heapMb?: number;
@@ -96,6 +197,9 @@ export interface SpawnHelperOptions {
   source?: string;
   /** W1-T18527: the niceness a routed child running `file` starts at; absent or undefined, it keeps the helper's. */
   niceness?: (file: string) => number | undefined;
+  /** W1-T14006: set by a caller that runs {@link flushSpawnRoutedSummary} on its tick: each call is tallied for that
+   *  summary, and only a call carrying a `reason` also writes its own `spawn.routed` row. */
+  summarizeRouted?: boolean;
 }
 
 /** The helper's whole program: CommonJS on `node -e`, so it loads nothing from this repository. */
@@ -242,8 +346,11 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   refs();
   function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined): void {
     try {
-      options.log?.("spawn.routed", { via, sync_ms: Math.round(syncMs * 100) / 100, command: file.split("/").pop(),
-        ...(reason === undefined ? {} : { reason }) });
+      if (!options.log) return;
+      const call = { via, sync_ms: twoPlaces(syncMs), command: file.split("/").pop(),
+        ...(reason === undefined ? {} : { reason }) };
+      if (options.summarizeRouted) tallyRouted(call);
+      if (!options.summarizeRouted || reason !== undefined) options.log("spawn.routed", call);
     } catch (error) {
       void error; // Reason: the row is observability; a throwing logger must never cost the spawn's result.
     }

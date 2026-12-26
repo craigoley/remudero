@@ -1144,6 +1144,37 @@ const SEED_ROWS: readonly SeedRow[] = [
     writer: ["untrackedMemoryNamer"],
     outcomes: ["named"],
   },
+  {
+    // W1-T14006: nothing decides on the row.
+    step: "spawn.routed_summary",
+    meaning:
+      "One daemon tick's awaited child spawns: `calls` counted by `via` and `command` in `by_via_command`, each with the sum " +
+      "and maximum of `sync_ms` (the time the spawn held the loop). Each call's own line is in `detail_file` under the state " +
+      "directory. A call that carried a fallback `reason` is counted here and also wrote its own `spawn.routed` row. " +
+      "`detail_dropped` counts lines not kept. Nothing decides on the row.",
+    writer: ["flushSpawnRoutedSummary"],
+    outcomes: ["tallied"],
+  },
+  {
+    // W1-T14006: nothing decides on the row.
+    step: "github.pace.loop_wait_summary",
+    meaning:
+      "The waits the gh pacer and the read cadence slept on the daemon loop since the previous tick: `waits` counted by " +
+      "`call_site` and `lock` in `by_call_site`, with the sum and maximum of `wait_ms`. Each wait's line is in `detail_file` " +
+      "under the state directory. Nothing decides on the row.",
+    writer: ["drainGhPaceLoopWaits"],
+    outcomes: ["tallied"],
+  },
+  {
+    // W1-T14006: nothing decides on the row.
+    step: "worker.tool_lineage_summary",
+    meaning:
+      "One worker run's tool receipts, written when its stream closes: per tool the receipts by state and the joined calls " +
+      "by result, the admissions, the reasons and the `streamId`. Each receipt is in `detail_file` under the state directory. " +
+      "`delivery` is `failed` when a receipt could not be kept. Nothing decides on the row.",
+    writer: ["WorkerToolLineage"],
+    outcomes: ["stream-ended", "interrupted"],
+  },
 ];
 
 /** THE REGISTRY — every step this task has decoded so far, `family` derived from `step` (never

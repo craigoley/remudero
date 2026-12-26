@@ -44,7 +44,7 @@ import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js"
 import { createTickSteps, DISPATCH_TICK_STEP, type TickStepStage } from "./tick-steps.js";
 import { DAEMON_LOOP_STALL_STEPS, type StallLog } from "./loop-stall-profiler.js";
 import { daemonChildNiceness } from "./daemon-child-priority.js";
-import { bootSpawnHelper, SPAWN_HELPER_SWITCH, startSpawnHelper } from "./spawn-helper.js";
+import { bootSpawnHelper, flushSpawnRoutedSummary, SPAWN_HELPER_SWITCH, startSpawnHelper, tryAppendTelemetryDetail } from "./spawn-helper.js";
 
 
 import type {
@@ -238,7 +238,7 @@ import {
   OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome, type OpsCatalogShadowInput,
   type OpsCatalogTarget,
 } from "./ops-catalog-source.js";
-import { ghJsonAsync, ghTextAsync, GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
+import { ghJsonAsync, ghTextAsync, GH_PACE_LOOP_WAIT_SUMMARY_STEP, GhJsonUnreadableResponseError, summarizeGhPaceLoopWaits, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
 import { watchReadBrokerHeartbeat, type ReadBrokerWatchState } from "./gh-read-broker-watch.js";
 // Type-only: retro.ts owns this shape, so the two hooks below never re-declare it (W1-T160).
 import type { RetroTriggerDecision } from "./retro.js";
@@ -4793,7 +4793,9 @@ export async function daemonBoot(
     sweepMarkMs = atMs;
   };
   // W1-T9754/W1-T13437: the helper starts while this process is small, unless the switch is "off"; one row either way.
-  bootSpawnHelper(log, env, "daemon.spawn_helper", (options) => startSpawnHelper({ ...options, niceness: daemonChildNiceness }));
+  // W1-T14006: runDaemon flushes the helper's per-call tally into one summary row each tick.
+  bootSpawnHelper(log, env, "daemon.spawn_helper", (options) =>
+    startSpawnHelper({ ...options, niceness: daemonChildNiceness, summarizeRouted: true }));
   sweepDone("spawn_helper");
   // The boot-rate invariant: the shape-not-cause check. Logged either way, so the invariant's own
   // pass or fail is part of the boot record, not only its breaches (W1-T215).
@@ -5441,10 +5443,24 @@ function hostHeadroomGate(verdict: DispatchGovernorVerdict | undefined, nowMs: n
   return undefined;
 }
 
-/** W1-T12057: appends one `github.pace.loop_wait` row for each wait the gh pacer or the read cadence
- *  slept on this loop since the previous tick. The transport's buffer is empty afterwards. */
-export function drainGhPaceLoopWaits(log: (step: string, extra?: Record<string, unknown>) => void): void {
-  for (const { step, ...row } of takeGhPaceLoopWaits()) log(step, row);
+/** W1-T12057: drains the waits the gh pacer or the read cadence slept on this loop since the previous tick. The
+ *  transport's buffer is empty afterwards. W1-T14006: one `github.pace.loop_wait_summary` row, with each wait's line
+ *  in the side file under `stateDir`; with no state directory, one `github.pace.loop_wait` row for each wait. */
+export function drainGhPaceLoopWaits(log: (step: string, extra?: Record<string, unknown>) => void,
+  stateDir?: string, clock: Pick<Clock, "iso"> = systemClock): void {
+  const waits = takeGhPaceLoopWaits();
+  if (stateDir === undefined) {
+    for (const { step, ...row } of waits) log(step, row);
+    return;
+  }
+  if (waits.length === 0) return;
+  const ts = clock.iso();
+  const written = tryAppendTelemetryDetail(stateDir, "github-pace-loop-wait", waits.map(({ step, ...row }) => ({ ts, ...row })), ts);
+  try {
+    log(GH_PACE_LOOP_WAIT_SUMMARY_STEP, { ...summarizeGhPaceLoopWaits(waits), ...written });
+  } catch (error) {
+    void error; // Reason: the row is observability; a throwing logger must never cost the tick or the stop.
+  }
 }
 
 /** W1-T18813: the ledger text and rows a daemon boot reads. `history` is the live text until the archives are read too. */
@@ -6547,6 +6563,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // W1-T8883: the heap-ceiling shadow learns from live heap samples kept across boots (7 days) and ledgers the ceiling
   // it would propose, at start and hourly. REPORT ONLY: the ceiling in force is unchanged. Needs the state directory.
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  // W1-T14006: where the tick's per-call telemetry detail goes; undefined keeps one row for each call.
+  const telemetryStateDir = heapShadowStateDir;
   let nearLimitHeapTelemetry = deps.nearLimitHeapTelemetry;
   let nearLimitFailureReported = false;
   const nearLimitFailure = ({ reason }: { reason: unknown }): void => {
@@ -6826,7 +6844,14 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
     try { return await settleSummary(stopReason, stopDetail, reporting); }
     // W1-T15983: the pulse outlives the stop drain (an in-flight sweep, reviews, judging), so a held exit is named.
-    finally { releaseReviewIntake(); livenessPulse?.stop(); }
+    finally {
+      releaseReviewIntake(); livenessPulse?.stop();
+      // W1-T14006: the last tick's tallies are written before the process goes; neither write throws with a directory.
+      if (telemetryStateDir !== undefined) {
+        drainGhPaceLoopWaits(log, telemetryStateDir);
+        flushSpawnRoutedSummary(emitLog, telemetryStateDir);
+      }
+    }
   };
   const settleSummary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
@@ -10559,7 +10584,9 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     }
 
     // W1-T12057: every tick appends the waits slept on this loop, so the buffer never outlives a tick.
-    drainGhPaceLoopWaits(log);
+    drainGhPaceLoopWaits(log, telemetryStateDir);
+    // Past the step-noting wrapper, as the `spawn.routed` rows it stands for were.
+    flushSpawnRoutedSummary(emitLog, telemetryStateDir);
     watchReadBrokerHeartbeat(readBrokerWatch, log);
 
     // Quota, beside the headroom block above on the same tick; the due timer reads it again while this tick runs on.

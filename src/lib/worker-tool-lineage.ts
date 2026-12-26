@@ -2,6 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { appendLedgerWhole, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { systemClock } from "./clock.js";
+import { appendTelemetryDetail } from "./spawn-helper.js";
+import { assertLedgerPathNotLive } from "./live-write-guard.js";
 
 // PRIMARY CONTROL: bound retained identities; exhaustion reports unknown rather than evicting joins.
 export const WORKER_TOOL_LINEAGE_MAX_CALLS = 2048;
@@ -206,6 +209,19 @@ function resultOf(value: unknown): Result {
   return value === true ? "error" : value === false || value === undefined ? "success" : "unknown";
 }
 
+/** W1-T14006: the step of the one row per worker run that stands for its per-call receipts. */
+export const WORKER_TOOL_LINEAGE_SUMMARY_STEP = "worker.tool_lineage_summary";
+
+type ToolTally = { tool: Tool; receipts: number; states: Partial<Record<WorkerToolReceipt["state"], number>>;
+  results: Partial<Record<Result, number>> };
+/** The receipts of one run as the default ledger sink accumulates them. */
+type ReceiptTally = { receipts: number; dropped: number; detailFile?: string; tools: Map<Tool, ToolTally>;
+  admissions: Partial<Record<WorkerToolReceipt["admission"], number>>; reasons: Partial<Record<Reason, number>> };
+
+function bump<K extends string>(counts: Partial<Record<K, number>>, key: K): void {
+  counts[key] = (counts[key] ?? 0) + 1;
+}
+
 type Closure = "stream-ended" | "interrupted";
 type ShadowResult = Exclude<Result, "unknown">;
 type ShadowEvidence = { call: Call; result?: ShadowResult } | null;
@@ -295,7 +311,8 @@ export class WorkerToolLineage {
   private readonly calls = new Map<string, Map<string, Call>>();
   private callCount = 0;
   private readonly sink?: WorkerToolLineageOptions["sink"];
-  private readonly ledger?: { path: string; run_id: string; task_id: string };
+  private readonly ledger?: { path: string; stateDir: string; run_id: string; task_id: string };
+  private readonly tally: ReceiptTally = { receipts: 0, dropped: 0, tools: new Map(), admissions: {}, reasons: {} };
   private readonly excluded = shadowExclusions();
   // At most one attempt and one joined result per retained call, with coalesced gaps.
   private readonly evidence: ShadowEvidence[] = [];
@@ -320,10 +337,11 @@ export class WorkerToolLineage {
     } else if (options.root) {
       this.ledger = {
         path: join(options.root, "state", LEDGER_FILENAME),
+        stateDir: join(options.root, "state"),
         run_id: this.runId ?? "unattributed",
         task_id: encoded(options.taskId) ?? "unattributed",
       };
-      this.sink = receipt => this.append({ step: "worker.tool_lineage", tool_lineage: receipt });
+      this.sink = receipt => this.keep(receipt);
     }
   }
 
@@ -331,6 +349,44 @@ export class WorkerToolLineage {
     const { path, run_id, task_id } = this.ledger!;
     if (!appendLedgerWhole(path, { run_id, task_id, ...fields })) {
       this.delivery = { state: "failed", reason: "sink-short-write" };
+    }
+  }
+
+  /** W1-T14006: tallies one receipt for the run's summary row and appends its line to the side file. */
+  private keep(receipt: WorkerToolReceipt): void {
+    const { stateDir, run_id, task_id } = this.ledger!;
+    this.tally.receipts++;
+    let counts = this.tally.tools.get(receipt.tool);
+    if (!counts) this.tally.tools.set(receipt.tool, counts = { tool: receipt.tool, receipts: 0, states: {}, results: {} });
+    counts.receipts++;
+    bump(counts.states, receipt.state);
+    // Only a joined receipt reports an outcome; every other state's `unknown` is not a result.
+    if (receipt.state === "joined") bump(counts.results, receipt.result);
+    bump(this.tally.admissions, receipt.admission);
+    if (receipt.reason !== undefined) bump(this.tally.reasons, receipt.reason);
+    assertLedgerPathNotLive(this.ledger!.path); // The ledger append's own refusal of a test run's live write.
+    const ts = systemClock.iso();
+    const written = appendTelemetryDetail(stateDir, "worker-tool-lineage", [{ ts, run_id, task_id, tool_lineage: receipt }], ts);
+    this.tally.detailFile = written.detail_file;
+    if (written.detail_dropped !== undefined) {
+      this.tally.dropped += written.detail_dropped;
+      this.delivery = { state: "failed", reason: "sink-short-write" };
+    }
+  }
+
+  /** W1-T14006: the run's one row for its receipts; a failed write is recorded on `delivery`, never thrown. */
+  private summarize(closure: Closure): void {
+    if (!this.ledger || this.tally.receipts === 0) return;
+    const { receipts, dropped, detailFile, tools, admissions, reasons } = this.tally;
+    try {
+      this.append({ step: WORKER_TOOL_LINEAGE_SUMMARY_STEP, tool_lineage_summary: {
+        provider: this.provider, streamId: this.streamId, runId: this.runId, closure, receipts,
+        tools: [...tools.values()], admissions, reasons,
+        ...(this.kindCounts ? { commandKinds: { ...this.kindCounts } } : {}),
+        delivery: this.delivery.state, detail_file: detailFile ?? null, ...(dropped > 0 ? { detail_dropped: dropped } : {}),
+      } });
+    } catch (error) {
+      this.delivery = { state: "failed", reason: "sink-threw", errorClass: errorClass(error) };
     }
   }
 
@@ -526,6 +582,7 @@ export class WorkerToolLineage {
     const tools = foldEpisodes(this.evidence, this.excluded);
     this.evidence.length = 0;
     this.calls.clear();
+    this.summarize(reason);
     const summary: WorkerToolLineageShadow = {
       version: 1, window: "worker-stream", provider: this.provider, streamId: this.streamId, runId: this.runId,
       closure: reason, admission: "unknown", taskOutcome: "unknown", tools, excluded: { ...this.excluded },
