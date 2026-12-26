@@ -14,6 +14,7 @@ import {
   measurementCadenceChildMain, noteMeasurementCadencePhase, readMeasurementCadenceCompletions, runFixLineageCadence,
   withFixLineageCadence, type MeasurementCadenceRunResult,
 } from "#src/lib/measurement-cadence.js";
+import { resolveProducerIdentity } from "#src/lib/producer-identity.js";
 import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { fixLineageCadencePorts } from "#src/measurement-cadence-child.js";
@@ -177,6 +178,10 @@ test("fix-lineage cadence: a significant arm pair mints one proposal naming its 
     assert.deepEqual(others, []);
     assert.match(proposal!.summary, /A alone passed 6, B alone passed 0, of 7; exact McNemar p=0\.03125/);
     assert.match(proposal!.summary, /arm A median tokens 100, notional USD 0\.5, wall ms 10; arm B median tokens 300, notional USD 2, wall ms 30/);
+    // The proposal's ledger row is sent by a declared producer, so every reader that groups by sender can name it.
+    const filed = await read(dir, "fix.lineage_replay.proposal");
+    assert.deepEqual(filed.map(row => [row.proposal_id, resolveProducerIdentity(String(row.task_id)).displayName]),
+      [["fix-lineage:A-over-B", "Measurement Cadence"]]);
   });
 });
 

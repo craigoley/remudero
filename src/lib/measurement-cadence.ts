@@ -1543,7 +1543,7 @@ function mintFixLineageProposals(rows: readonly Record<string, unknown>[], state
     return next === current ? null : next;
   });
   for (const { pair, id } of found) {
-    appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `FIX-LINEAGE-${systemClock.now()}`, task_id: "FIX-LINEAGE",
+    appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `FIX-LINEAGE-${systemClock.now()}`, task_id: "measurement-cadence",
       lane: "measurement-cadence", step: FIX_LINEAGE_PROPOSAL_STEP, pair, proposal_id: id });
   }
   return { mintedProposalIds, supersededProposalIds };
