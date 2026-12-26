@@ -240,7 +240,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "machine_judge.attempt_spend",
     meaning: "One machine-filing judge attempt's own reported monetary evidence, before parsing. Unknown prices and unstarted calls stay unknown; subscription notional is separate and no figure is an invoice. Assignment and attempt receipts do not produce additional spend.",
-    writer: ["productionMachineFilingJudgePorts"],
+    writer: ["productionFilingRiskJudge"],
     outcomes: ["result", "failed", "not-started"],
   },
   {

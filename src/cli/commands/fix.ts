@@ -154,7 +154,7 @@ export interface FixCommandHost {
   readonly buildProofAmendmentWritePorts: RunTaskCommandHost["buildProofAmendmentWritePorts"];
   readonly buildOpsScopeAmendmentIo: (config: Config, publicRepo: { owner: string; repo: string }, log: FixRungOptions["deps"]["log"],
     io?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">) => OpsScopeAmendmentIo;
-  readonly buildPinRequestJudge: (config: Config, publicRepo: { owner: string; repo: string }, log: FixRungOptions["deps"]["log"]) => PinRequestJudgePorts;
+  readonly buildPinRequestJudge: (log: FixRungOptions["deps"]["log"]) => PinRequestJudgePorts;
   readonly requestFixScopeAmendment: (
     request: ScopeAmendmentRequest,
     ...args: Parameters<RunTaskCommandHost["buildProofAmendmentWritePorts"]>
@@ -4120,7 +4120,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (found.outcome !== "found" || found.catalog !== "ops") return ineligible("the task record could not be read from the ops catalog");
       const diffs = new Map<string, string>();
       for (const path of paths) diffs.set(path, await git(["diff", "--no-ext-diff", round.base, "--", path]));
-      const { judge, confidenceThreshold } = { ...host.buildPinRequestJudge(opts.config, opts.reviewBase, deps.log), ...deps.pinRequest };
+      const { judge, confidenceThreshold } = { ...host.buildPinRequestJudge(deps.log), ...deps.pinRequest };
       const ruling = await rulePinRequest(pinRequestJudgeInput({ task: found.task, ...at, pins, diffs }), judge, confidenceThreshold);
       deps.log(PIN_REQUEST_STEP, { ...asked, ...ruling });
       if (ruling.outcome !== "approved") return undefined;

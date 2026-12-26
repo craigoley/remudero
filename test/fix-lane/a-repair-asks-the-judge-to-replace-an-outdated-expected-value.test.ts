@@ -272,9 +272,8 @@ test("pin request criterion 5: the judge reads the operator's rule, the task, th
   assert.deepEqual(await rulePinRequest(long, async () => low, () => { throw new Error("no policy"); }), { outcome: "unavailable", reason: "Error: no policy" });
 
   // The default is the machine-filing judge itself: its mount, its prompt and its confidence bar.
-  const { dir } = ownedFixtureDir(t, "pin-judge");
   const spawned: string[] = [];
-  const ports = buildPinRequestJudge({ root: dir } as Config, { owner: "acme", repo: "remudero" }, () => {}, (async (args) => {
+  const ports = buildPinRequestJudge(() => {}, (async (args) => {
     spawned.push(args.prompt);
     return { sessionId: "judge", costUsd: 0, numTurns: 1, text: "RISK_VERDICT: LOW\nRISK_CONFIDENCE: 0.91\nRISK_REASONS:\n- the task changes it", blocks: [], stderr: "",
       subtype: "success", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "medium",
