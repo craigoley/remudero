@@ -19,8 +19,8 @@ const [PARSED] = parseTasksFromYaml(`- id: ${ID}
   design: |
     Inline the contract.
 `, LABEL);
-// Marked an ops record only by its blob label, as the dispatch's label-driven ops decision sees it.
-const OPS_TASK = PARSED!;
+// As a successful ops lookup hands the task over: marked `catalog: "ops"` (task-lookup.ts foundOpsTask).
+const OPS_TASK = { ...PARSED!, catalog: "ops" as const };
 
 const CORE_POINTER =
   "YOUR TASK'S OWN RECORD IS AT plan/tasks.d/W1-T990002-fixture.yaml — the design, rationale and acceptance " +
@@ -41,6 +41,8 @@ test("W1-T16580 criterion 1: an ops-catalog task's recon brief carries its contr
   assert.ok(!prompt.includes("HELD IN THE PRIVATE OPS CATALOG"));
   assert.ok(!prompt.includes("one `Read` away"));
   assert.doesNotMatch(prompt, /tasks\.d/);
+  // CONTROL: the same marked task with no contract still gets the held-record notice, no body.
+  assert.ok(renderReconPrompt("", "", OPS_TASK, recordPath).includes("HELD IN THE PRIVATE OPS CATALOG"));
 });
 
 test("W1-T16580 criterion 2: workerVisibleRecordPath refuses an ops-catalog blob label instead of passing it through", () => {
