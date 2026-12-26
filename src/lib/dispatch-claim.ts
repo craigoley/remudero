@@ -1,5 +1,4 @@
-import { execFile } from "node:child_process";
-import { boundChildByLoopTime } from "./loop-bounded-child.js";
+import { routedAnswer } from "./spawn-helper.js";
 import { existsSync, readFileSync } from "node:fs";
 import { hostname, uptime } from "node:os";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -607,20 +606,8 @@ export function gitClaimRunnerAsync(
   opts: { timeoutMs?: number; graceMs?: number; gitBin?: string } = {},
 ): ClaimGitDepsAsync["run"] {
   const timeoutMs = opts.timeoutMs ?? DISPATCH_CLAIM_GIT_TIMEOUT_MS;
-  return (args) =>
-    new Promise((resolve) => {
-      const child = execFile(opts.gitBin ?? "git", ["-C", repoDir, ...args], { encoding: "utf8", maxBuffer: 1 << 26 }, (err, stdout, stderr) => {
-        bound.cancel();
-        if (bound.timedOut) {
-          const said = stderr.trim() ? ` git said: ${stderr.trim()}` : "";
-          return resolve({ status: 1, stdout, stderr: `git ${args[0]} timed out after ${timeoutMs}ms and was killed.${said}` });
-        }
-        if (!err) return resolve({ status: 0, stdout, stderr });
-        const code = (err as { code?: unknown }).code;
-        return resolve({ status: typeof code === "number" ? code : 1, stdout, stderr: stderr || err.message });
-      });
-      const bound = boundChildByLoopTime(child, timeoutMs, { escalateAfterMs: opts.graceMs ?? GIT_FETCH_KILL_GRACE_MS });
-    });
+  return (args) => routedAnswer(opts.gitBin ?? "git", ["-C", repoDir, ...args],
+    { what: `git ${args[0]}`, timeoutMs, graceMs: opts.graceMs ?? GIT_FETCH_KILL_GRACE_MS });
 }
 
 /** W1-T13201: the darwin start this process's first good production read derived; never written to disk. */
