@@ -21,6 +21,12 @@ import { makeTempDir } from "#src/lib/tmp.js";
 import { finishJudgedRun, isJudgedRun } from "#test/helpers/judged-pool-run.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const diagnosticPool = (await import(pathToFileURL(join(REPO_ROOT, "scripts/pure-test-pool.mjs")).href)) as {
+  prepareJudgedRun: (options?: { files?: string[]; root?: string }) => {
+    args: string[]; env: NodeJS.ProcessEnv; read: () => { tallyText: string; markerText: string }; cleanup: () => void;
+  };
+  inlineJudgedArgs: () => string[];
+};
 
 type Verdict = {
   status: number;
@@ -237,12 +243,6 @@ const DIAGNOSTIC_PREFIX = "RMD-TEST-FILE-DIAGNOSTIC ";
 function diagnosticRows(stderr: string): FileDiagnostic[] {
   return stderr.split("\n").filter(line => line.startsWith(DIAGNOSTIC_PREFIX)).map(line => JSON.parse(line.slice(DIAGNOSTIC_PREFIX.length)));
 }
-const diagnosticPool = (await import(pathToFileURL(join(REPO_ROOT, "scripts/pure-test-pool.mjs")).href)) as {
-  prepareJudgedRun: (options?: { files?: string[]; root?: string }) => {
-    args: string[]; env: NodeJS.ProcessEnv; read: () => { tallyText: string; markerText: string }; cleanup: () => void;
-  };
-  inlineJudgedArgs: () => string[];
-};
 
 function diagnosticFixture() {
   const root = makeTempDir("file-diagnostics");
