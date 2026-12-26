@@ -17,12 +17,15 @@ test("W1-T18311: the symptom is still recorded when its failure occurs", async t
     const evidence = await reviewHostedCiFileEvidence({
       owner: "craigoley", repo: "remudero", headSha,
       criteria: [{ claim: "hosted proof", proof: "unit test: test/passed.test.ts" }],
-      log: (step, extra) => appendLedger(ledgerPath, { run_id: "hosted-ci-unavailable", step, ...extra }),
+      log: (step, extra) => appendLedger(ledgerPath, {
+        run_id: "hosted-ci-unavailable", task_id: "W1-T18311", step, ...extra,
+      }),
     });
     assert.equal(evidence, undefined);
     assert.ok(shim.calls().some(call => call.includes(`/commits/${headSha}/check-runs?`)));
     const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map(line => JSON.parse(line));
     assert.equal(rows.length, 1);
+    assert.equal(rows[0].task_id, "W1-T18311");
     assert.equal(rows[0].step, "review.hosted_ci.unavailable");
     assert.equal(rows[0].head_sha, headSha);
     assert.match(rows[0].reason, /HTTP 503: Service Unavailable/);
