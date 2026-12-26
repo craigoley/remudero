@@ -2339,6 +2339,23 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   const demanded = (unit: ViewUnit): boolean => unit.view.demand !== true || !opts.demand || opts.demand.keys(unit.view.name).length > 0;
   /** W1-T13536: a view thread asks on every pass; the counter store is re-read at most once per refresh interval. */
   const storedReadiness = storedShadowReadinessReader(clock);
+  let shadowReadError: string | undefined;
+  function readViewReadiness(home: ReadModelDb, now: number): ShadowReadiness[] | undefined {
+    if (comparator?.db === home && slots[0]?.lease !== undefined) return comparator.shadow.readiness();
+    try {
+      const readiness = storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined);
+      shadowReadError = undefined;
+      return readiness;
+    } catch (error) {
+      if (!viewsOnly) throw error;
+      // The first shadow save exposes the SQLite file before its migration commits. Keep building with
+      // readiness unavailable until the store can be read, so this pass cannot report an unverified view as ready.
+      const message = String((error as Error)?.message ?? error);
+      if (shadowReadError !== message) log("view.shadow_failed", { phase: "readiness", error: message });
+      shadowReadError = message;
+      return undefined;
+    }
+  }
   const dueUnits = (now: number): ViewUnit[] => units.filter((unit) => owns(unit) && built(unit.view.name) && !unit.stopped && unit.dueAt <= now && demanded(unit)).sort((a, b) => a.dueAt - b.dueAt);
 
   /**
@@ -2350,8 +2367,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     seedUnitCosts();
     sweepDemand();
     const home = slots[0]?.db;
-    const shadow = home ? comparator?.db === home && slots[0]?.lease !== undefined ? comparator.shadow.readiness()
-      : storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined) : undefined;
+    const shadow = home ? readViewReadiness(home, now) : undefined;
     const ctx: ReadModelViewContext = { now, switches, ...(home ? { sourceStore: home, committed: (view: string, key: string) => committedBody(home, view, key) } : {}), instances: slots.map((slot) => ({ state: slot.state, ...(slot.db ? { db: slot.db } : {}), ...(slot.lease ? { lease: slot.lease } : {}) })), ...(shadow ? { shadow } : {}) };
     const generation = slots.reduce((sum, slot) => sum + slot.state.generation, 0);
     // W1-T12270: a unit stopped while its view could stop resumes, at its stretch, once its view no longer may.
