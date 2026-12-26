@@ -1093,7 +1093,12 @@ export interface RiskPolicy {
    *  still uncertain and is re-judged with the diff. 0 (the default) is no band: only a verdict BELOW the
    *  threshold is uncertain. */
   borderlineBand?: number;
+  /** W1-T19157 — what a ruling on a pull request no run handed off does, in the repository this checkout is of. `record`
+   *  (the default): the ruling is logged and holds nothing. `block`: its merge waits for the ruling, and a stop holds it. */
+  pullRequestsOutsideRuns?: OutsideRunMode;
 }
+
+export type OutsideRunMode = "block" | "record";
 
 /** Today's behaviour, verbatim — what an absent `risk:` section (or an absent field within a
  *  present one) resolves to. */
@@ -1101,7 +1106,17 @@ export const DEFAULT_RISK_POLICY: RiskPolicy = {
   confidenceThreshold: DEFAULT_CONFIDENCE_THRESHOLD,
   verifyHumanReleaseEnabled: true,
   borderlineBand: 0,
+  pullRequestsOutsideRuns: "record",
 };
+
+function outsideRunModeRow(path: string, raw: unknown): OutsideRunMode {
+  if (raw === undefined) return "record";
+  const value = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>).value : undefined;
+  if (value !== "block" && value !== "record") {
+    throw new Error(`policy.yaml: '${path}.value' must be "block" or "record", got ${JSON.stringify(value)}.`);
+  }
+  return value;
+}
 
 function boundedNumberRow(path: string, raw: unknown, fallback: number): number {
   if (raw === undefined) return fallback;
@@ -1153,6 +1168,7 @@ export function parseRiskPolicy(raw: unknown): RiskPolicy {
       DEFAULT_RISK_POLICY.verifyHumanReleaseEnabled,
     ),
     borderlineBand: boundedNumberRow("risk.borderlineBand", section.borderlineBand, DEFAULT_RISK_POLICY.borderlineBand ?? 0),
+    pullRequestsOutsideRuns: outsideRunModeRow("risk.pullRequestsOutsideRuns", section.pullRequestsOutsideRuns),
   };
 }
 

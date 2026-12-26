@@ -4,7 +4,7 @@
 // binding remudero-review FAILURE although every criterion was met. The exact reuse path then re-posted it on
 // the next head 10 s after admission. Invariants: aborted-is-not-judged, and a-lint-that-never-ran-is-no-pass.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -13,15 +13,16 @@ import type { Config } from "#src/lib/config.js";
 import * as ledger from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { CensusChildResult } from "#src/cli/commands/run-task-verb.js";
-import type { PlanLintOutcome, ReviewVerdict } from "#src/lib/review.js";
+import { reviewLaneCancellation, type PlanLintOutcome, type ReviewVerdict } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 // The shared run-task test helper, not a direct src/run-task.ts import (the affected-suite reach ratchet bounds direct importers).
-import { buildOpenPrViews, buildSweepEffects, lintPlanForReview, runReview } from "#test/helpers/run-task-test.js";
+import { buildOpenPrViews, buildSweepEffects, lintPlanForReview, reviewCommand, runReview } from "#test/helpers/run-task-test.js";
 import { drainInFlightReviews, trackInFlightReview, type OpenPrView, type ReviewReuseInputs } from "#src/lib/sweep.js";
 import { DEFAULT_SWEEP_POLICY, deriveDisposition, runSweep, type SweepDeps } from "#test/helpers/sweep-test.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /** Fixture dates age from the real clock their thresholds read: a fixed date literal crossed sweep.staleDays as the wall
  *  clock moved (expiring-fixture census, W1-T15072). Each date keeps its offset from the
@@ -48,6 +49,68 @@ const CRITERION = { claim: "the shard carries its note", proof: `grep: noted ${S
 const BODY = `Remudero-Task: ${TASK_ID} Acceptance: ${CRITERION.claim} — ${CRITERION.proof} matched`;
 const CLEAN_LINT: PlanLintOutcome = { ran: true, label: "fixture", checked: 1, violations: [] };
 const WITHHELD = "plan-only PASS withheld, lint-plan could not run";
+
+async function abortPendingPost(assertRejected: (rows: readonly Record<string, unknown>[]) => void) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}pending-post-abort-`));
+  const ledgerPath = join(root, "state", "ledger.ndjson");
+  const inflight = join(root, "state", "inflight", "reviews");
+  const controller = new AbortController();
+  const reason = new Error("review lane drained during pending post");
+  let runId: string | undefined;
+  try {
+    await assert.rejects(() => reviewLaneCancellation.run(controller.signal, () =>
+      reviewCommand(String(PR_NUMBER), ["--repo", "acme/remudero"], {
+        fetchView: () => ({
+          body: "Acceptance:\n- the shard carries its note | grep: noted in plan/tasks.yaml",
+          html_url: PR_URL,
+          number: PR_NUMBER,
+          head: { ref: "run-unfiled-1", sha: HEAD_SHA },
+          updated_at: new Date().toISOString(),
+        }),
+        loadConfig: () => ({ root, installRoot: REPO_ROOT }) as Config,
+        fetchHead: () => {},
+        postReviewPending: async (args) => {
+          runId = args.runId;
+          assert.equal(readdirSync(inflight).length, 1, "the command owns a review lane lock during the post");
+          assert.equal(args.signal, controller.signal);
+          controller.abort(reason);
+          throw new Error("pending status transport stopped");
+        },
+        materialize: () => assert.fail("an aborted pending post cannot materialize the review"),
+      })),
+    (error) => {
+      assert.equal(error, reason);
+      assert.deepEqual(readdirSync(inflight), [], "the lock is released before the caller sees the rejection");
+      const rows = readLedgerLines(ledgerPath);
+      assert.ok(runId);
+      assertRejected(rows.filter(row => row.run_id === runId));
+      return true;
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("a pending-post abort ledgers one review.lane_aborted row before it rethrows", async () => {
+  await abortPendingPost(rows => {
+    const aborted = rows.filter(row => row.step === REVIEW_LANE_ABORTED_STEP);
+    assert.equal(aborted.length, 1);
+    assert.equal(aborted[0]?.phase, "pending-post");
+    assert.equal(aborted[0]?.pr_number, PR_NUMBER);
+    assert.equal(aborted[0]?.pr_url, PR_URL);
+    assert.equal(aborted[0]?.head_sha, HEAD_SHA);
+    assert.equal(aborted[0]?.task_id, `PR-${PR_NUMBER}`);
+    assert.equal(aborted[0]?.reason, "review lane drained during pending post");
+    assert.equal(rows.some(row => row.step === "review.pending_post.error" || row.step === "review.posted"), false);
+  });
+});
+
+test("a pending-post abort rethrows its signal reason only after its lane-abort row", async () => {
+  await abortPendingPost(rows => {
+    assert.ok(rows.some(row => row.step === REVIEW_LANE_ABORTED_STEP && row.phase === "pending-post"),
+      "the lane abort is already in the ledger when the command rejects");
+  });
+});
 
 type LintRun = (argv: string[], options: { cwd: string; signal?: AbortSignal }) => Promise<CensusChildResult>;
 

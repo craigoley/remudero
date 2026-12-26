@@ -10,8 +10,11 @@
  * no secret (503) -> body too large (413) -> bad signature (401) -> invalid JSON (400) -> wrong repository (403)
  * or unmanaged repository (202) -> unlisted event/action (202 ignored) -> missing delivery id (400) ->
  * duplicate id (202) -> successful leaf under enforce (202) -> accepted (202).
+ * W1-T18855: an accept that runs past {@link SLOW_ACCEPT_MS} ledgers one `github.wake.slow` row naming each stage's milliseconds
+ * and the slowest one; the timing reads a clock around each stage and adds no read, write or check.
  */
 import type { IncomingHttpHeaders, IncomingMessage } from "node:http";
+import { performance } from "node:perf_hooks";
 import type { Clock } from "./clock.js";
 
 /** Verified `check_run:completed` fields for the CI incident consumer; `branch` is absent when GitHub names none. */
@@ -88,6 +91,13 @@ export interface GithubDeliveryChecks {
   writeWorkflowRunCompleted(markerPath: string, record: { deliveryId: string; repository: string; receivedAtIso: string }): Promise<void>;
 }
 
+/** W1-T18855: the accept stages whose milliseconds a `github.wake.slow` row carries, in the order they run. */
+export const ACCEPT_STAGES = ["wakes", "marker_pending", "write_marker", "journal_changed_head", "dedup_record"] as const;
+export type AcceptStage = (typeof ACCEPT_STAGES)[number];
+
+/** W1-T18855: an accept that takes longer than this (ms) ledgers a `github.wake.slow` row. */
+export const SLOW_ACCEPT_MS = 100;
+
 export type GithubDeliveryCount = "accepted_coalesced" | "ignored" | "duplicate";
 
 export interface GithubDeliveryContext {
@@ -105,6 +115,8 @@ export interface GithubDeliveryContext {
   log: (step: string, extra?: Record<string, unknown>) => void;
   /** When set, a coalesced, an ignored and a duplicate delivery are counted here instead of logged. */
   count?: (kind: GithubDeliveryCount, event: string | undefined, action: string | undefined) => void;
+  /** W1-T18855: which surface answered, so a slow row says whose loop held it: serve's route or the hook listener thread. */
+  surface?: "route" | "listener";
 }
 
 /** The post-ack work an answer carries: today, the CI incident consumer's check run. */
@@ -141,6 +153,32 @@ export async function answerGithubDeliveryRequest(req: IncomingMessage, deps: Gi
 
 /** The fast path from a body already read; see the module header for the order. */
 export async function acceptGithubDelivery(rawBody: string, headers: IncomingHttpHeaders, deps: GithubDeliveryContext & { secret: string }): Promise<GithubDeliveryAnswer> {
+  const started = performance.now();
+  const stages = Object.fromEntries(ACCEPT_STAGES.map((stage) => [stage, 0])) as Record<AcceptStage, number>;
+  try {
+    return await acceptTimed(rawBody, headers, deps, stages);
+  } finally {
+    const total = performance.now() - started;
+    if (total > SLOW_ACCEPT_MS) deps.log("github.wake.slow", slowAcceptRow(deps.surface, total, stages));
+  }
+}
+
+const tenth = (ms: number): number => Math.round(ms * 10) / 10;
+
+/** W1-T18855: the `github.wake.slow` row: surface, total, the slowest stage and every stage's milliseconds. */
+function slowAcceptRow(surface: GithubDeliveryContext["surface"], total: number, stages: Record<AcceptStage, number>): Record<string, unknown> {
+  let slowest: AcceptStage | undefined;
+  for (const stage of ACCEPT_STAGES) if (stages[stage] > 0 && (slowest === undefined || stages[stage] > stages[slowest])) slowest = stage;
+  return {
+    surface: surface ?? "unknown",
+    total_ms: tenth(total),
+    slowest_stage: slowest ?? "none",
+    slowest_ms: slowest === undefined ? 0 : tenth(stages[slowest]),
+    ...Object.fromEntries(ACCEPT_STAGES.map((stage) => [`${stage}_ms`, tenth(stages[stage])])),
+  };
+}
+
+async function acceptTimed(rawBody: string, headers: IncomingHttpHeaders, deps: GithubDeliveryContext & { secret: string }, stages: Record<AcceptStage, number>): Promise<GithubDeliveryAnswer> {
   const { checks, log } = deps;
   const signatureHeader = headerOf(headers, "x-hub-signature-256");
   if (!signatureHeader || !checks.verifySignature(rawBody, signatureHeader, deps.secret)) {
@@ -182,7 +220,10 @@ export async function acceptGithubDelivery(rawBody: string, headers: IncomingHtt
 
   const event = headerOf(headers, "x-github-event");
   const action = checks.actionOf(body);
-  if (!event || !checks.wakes(event, action, body)) {
+  const wakesAt = performance.now();
+  const wakes = !!event && checks.wakes(event, action, body);
+  if (event) stages.wakes += performance.now() - wakesAt;
+  if (!event || !wakes) {
     if (deps.count) deps.count("ignored", event, action);
     else log("github.wake.ignored", { reason: "unsupported_event_or_action", event, action });
     return { status: 202, body: { error: "ignored" } };
@@ -205,13 +246,20 @@ export async function acceptGithubDelivery(rawBody: string, headers: IncomingHtt
 
   const actionable = checks.classify(event, action, body);
   if (deps.semanticCheckMode === "enforce" && !actionable) {
+    const journalAt = performance.now();
     await checks.journalChangedHead?.(markerPath, event, body, deps.clock.iso());
+    stages.journal_changed_head += performance.now() - journalAt;
+    const dedupAt = performance.now();
     await deps.dedup.record(deliveryId);
+    stages.dedup_record += performance.now() - dedupAt;
     return { status: 202, body: { accepted: false, reason: "successful_leaf" }, ...followUp };
   }
 
   const record: GithubDeliveryMarker = { deliveryId, event, action, repository: owningRepository, receivedAtIso: deps.clock.iso() };
+  const pendingAt = performance.now();
   const armed = !checks.markerPending(markerPath);
+  stages.marker_pending += performance.now() - pendingAt;
+  const writeAt = performance.now();
   if (event === "workflow_run" && action === "completed") {
     // W1-T14810: written before the marker, so the sweep the marker wakes already sees the run.
     await checks.writeWorkflowRunCompleted(markerPath, { deliveryId, repository: owningRepository, receivedAtIso: record.receivedAtIso });
@@ -222,10 +270,17 @@ export async function acceptGithubDelivery(rawBody: string, headers: IncomingHtt
   const askerPath = asker === undefined || asker === owningRepository ? undefined : deps.resolveMarkerPath?.(asker);
   if (asker !== undefined && askerPath !== undefined) await deps.writeMarker(askerPath, { ...record, repository: asker });
   await deps.writeMarker(markerPath, record);
+  stages.write_marker += performance.now() - writeAt;
+  const journalAt = performance.now();
   await checks.journalChangedHead?.(markerPath, event, body, record.receivedAtIso);
+  stages.journal_changed_head += performance.now() - journalAt;
   const closedWakePath = checks.closedPullRequestWakePath(markerPath, record);
+  const closedAt = performance.now();
   if (closedWakePath) await deps.writeMarker(closedWakePath, record);
+  stages.write_marker += performance.now() - closedAt;
+  const dedupAt = performance.now();
   await deps.dedup.record(deliveryId);
+  stages.dedup_record += performance.now() - dedupAt;
   if (deps.count && !armed && askerPath === undefined) {
     deps.count("accepted_coalesced", event, action);
     return { status: 202, body: { accepted: true }, ...followUp };

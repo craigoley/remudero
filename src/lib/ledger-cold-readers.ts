@@ -106,6 +106,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/cost-anomaly.ts": "readReportedAnomalies",
     "src/lib/coverage-improvement.ts": "fetchMergedCoverageArtifact",
     "src/lib/coverage-nightly-intake.ts": "readCoverageNightlySummary",
+    "src/lib/cpu-waste.ts": "forgetOldCounts",
     "src/lib/daemon.ts": "readClosedDependencyRows readRestartHistoryLines recordAlertInboxItems readTrace",
     "src/lib/daily-progress-collector.ts": "readArchive readDailyActivity",
     "src/lib/dep-review.ts": "proposalTaskLedgerRows",

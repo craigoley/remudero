@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -842,4 +842,162 @@ test("a dangling link into a removed part of the same scratch tree does not keep
   } finally {
     rmSync(fx.base, { recursive: true, force: true });
   }
+});
+
+const NODE_CACHE_FILE = Buffer.from("b2dbdf8a01020304", "hex");
+/** W1-T19174: a slot folder as test runs leave it: a slot record, a host-memory file, and a compile cache with old files
+ *  and one young file. The helper runs with its clock eight hours ahead, because no fixture can backdate kernel ctime. */
+function slotFolder(fx: Fixture, helperGlobals = "") {
+  const slots = join(fx.root, "rmd-test-slots");
+  const version = join(slots, "node-compile-cache", `v24.24.0-arm64-964aae3f-${process.getuid!()}`);
+  mkdirSync(version, { recursive: true });
+  mkdirSync(join(slots, "host-memory"));
+  const kept = [join(slots, "slot-1.json"), join(slots, "host-memory", "reservations.json"), join(slots, "abcdef12")];
+  for (const path of kept) writeFileSync(path, "{}\n");
+  const old = ["00000001", "00000002", "00000003"].map((name) => join(version, name));
+  const young = join(version, "ffffffff");
+  for (const path of [...old, young]) writeFileSync(path, NODE_CACHE_FILE);
+  const later = new Date(osNowMs() + 7 * 3600_000);
+  utimesSync(young, later, later);
+  const python = sh(fx.base, "sh", "-c", "command -v python3").trim();
+  const program = join(fx.base, "helper-clock.py");
+  writeFileSync(program, ["import runpy, sys, time", "script, *argv = sys.argv[1:]", "ns = runpy.run_path(script)",
+    "now = time.time", "ns['time'].time = lambda: now() + 8 * 3600", "g = ns['main'].__globals__", helperGlobals,
+    "raise SystemExit(ns['main'](argv))"].join("\n") + "\n");
+  writeFileSync(join(fx.bin, "python3"), `#!/bin/bash\nexec '${python}' '${program}' "$@"\n`, { mode: 0o755 });
+  return { old, young, kept, version };
+}
+
+test("W1-T19174 criterion 1: old files leave the compile cache in the test slot folder", () => {
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx);
+    const { out } = reclaim(fx, 40);
+    assert.deepEqual(slot.old.filter((path) => existsSync(path)), [], out);
+    assert.match(out, /"action":"removed","removedFiles":3/);
+    assert.ok(existsSync(slot.version), "the cache root and its version folder stay");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("W1-T19174 criterion 2: every other file in the test slot folder stays", () => {
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx);
+    age(fx.root, HOURS_AGO(72));
+    utimesSync(slot.young, new Date(osNowMs() + 7 * 3600_000), new Date(osNowMs() + 7 * 3600_000));
+    const { out, report } = reclaim(fx, 40);
+    for (const path of slot.kept) assert.equal(readFileSync(path, "utf8"), "{}\n", path + out);
+    assert.match(report, /kept host-service name \(rmd-test-slots\) \| .*rmd-test-slots$/m, "the folder itself is still a kept name");
+    assert.equal(existsSync(slot.old[0]!), false, "positive control: the cache beside them was trimmed");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+  // A name the account keeps, inside that cache, still holds all of it.
+  const named = fixture();
+  try {
+    const slot = slotFolder(named);
+    writeFileSync(join(named.base, "keep.txt"), "v24.24.0-*\n");
+    const { out, report } = reclaim(named, 40);
+    for (const path of [...slot.old, ...slot.kept]) assert.ok(existsSync(path), path + out);
+    assert.match(report, /contains kept host-service name: .*v24\.24\.0-/);
+  } finally { rmSync(named.base, { recursive: true, force: true }); }
+});
+
+test("W1-T19174 criterion 3: a young compile cache file in the test slot folder stays", () => {
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx);
+    const { out } = reclaim(fx, 40);
+    assert.ok(existsSync(slot.young), out);
+    assert.equal(existsSync(slot.old[0]!), false, "positive control: the old files beside it left");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("W1-T19174 criterion 4: a dry run removes nothing from the test slot folder", () => {
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx);
+    const { out } = reclaim(fx, 40, false);
+    for (const path of [...slot.old, slot.young, ...slot.kept]) assert.ok(existsSync(path), path + out);
+    assert.match(out, /"action":"would-remove","selectedFiles":3/);
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("W1-T19174: a cache too large for one scan, or one still being written, is trimmed in part", () => {
+  // The scan clock passes its bound after the version folder and two files; the second case adds a file during the scan.
+  const cut = ["real = time.monotonic", "seen = {'n': 0}", "walk = g['walk']", "def counted(root, budget, exclude=()):",
+    "    for item in walk(root, budget, exclude):", "        seen['n'] += 1", "        yield item", "g['walk'] = counted",
+    "ns['time'].monotonic = lambda: real() + (1 if seen['n'] > 4 else 0)", "g['NODE_BATCH_SECONDS'] = 0.9"].join("\n");
+  const grown = ["import os, pathlib", "walk = g['walk']", "def growing(root, budget, exclude=()):",
+    "    for item in walk(root, budget, exclude):", "        yield item",
+    "        if item[0].name == '00000002': (item[0].parent / 'eeeeeeee').write_bytes(bytes.fromhex('b2dbdf8a01020304'))",
+    "g['walk'] = growing"].join("\n");
+  // The entry limit is reached at the third of the four files.
+  const crowded = "g['MAX_ENTRIES'] = 10";
+  for (const [label, globals] of [["cut", cut], ["grown", grown], ["crowded", crowded]] as const) {
+    const fx = fixture();
+    try {
+      const slot = slotFolder(fx, globals);
+      const { out } = reclaim(fx, 40);
+      const removed = slot.old.filter((path) => !existsSync(path)).length;
+      assert.ok(removed >= 1, `${label}: ${out}`);
+      assert.ok(existsSync(slot.young) && slot.kept.every((path) => existsSync(path)), `${label}: ${out}`);
+      assert.match(out, /"action":"removed","partial":true/, label);
+    } finally { rmSync(fx.base, { recursive: true, force: true }); }
+  }
+});
+
+test("W1-T19174: a cache file that a live process holds open keeps the whole cache until it is closed", () => {
+  const fx = fixture();
+  let fd: number | undefined;
+  try {
+    const slot = slotFolder(fx);
+    fd = openSync(slot.old[1]!, "r"); // this test process is the live holder
+    const { out } = reclaim(fx, 40);
+    for (const path of [...slot.old, slot.young, ...slot.kept]) assert.ok(existsSync(path), path + out);
+    assert.match(out, /"action":"keep","reason":"active-or-unknown-open-file"/);
+    closeSync(fd);
+    fd = undefined;
+    const after = reclaim(fx, 40);
+    assert.deepEqual(slot.old.filter((path) => existsSync(path)), [], after.out);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+    rmSync(fx.base, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19174: the removal ends at the helper's 45-second bound and leaves the rest to the next pass", () => {
+  // A manual clock that only a removal moves, by 22 seconds each, so the load of the host cannot change the result.
+  const slowRemoval = ["clock = [0.0]", "ns['time'].monotonic = lambda: clock[0]", "unlink = ns['os'].unlink",
+    "def slow(*args, **kwargs):", "    unlink(*args, **kwargs)", "    clock[0] += 22", "ns['os'].unlink = slow"].join("\n");
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx, slowRemoval);
+    const { out } = reclaim(fx, 40);
+    const receipt = JSON.parse(out.match(/^cache-reclaim: (.+)$/m)?.[1] ?? "null");
+    assert.ok(receipt, out);
+    assert.equal(receipt.durationMs, 44_000, "two removals reach the 44-second work deadline and a third never starts: " + out);
+    assert.match(out, /"action":"removed","partial":true,"removedFiles":2/);
+    assert.equal(slot.old.filter((path) => existsSync(path)).length, 1, out);
+    assert.ok(existsSync(slot.young) && slot.kept.every((path) => existsSync(path)), out);
+    reclaim(fx, 40);
+    assert.deepEqual(slot.old.filter((path) => existsSync(path)), [], "the next pass takes the file that was left");
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
+
+test("W1-T19174: a 200,000-file cache pass stays inside the helper deadline", () => {
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx);
+    const create = spawnSync("python3", ["-c",
+      "import pathlib, sys; root=pathlib.Path(sys.argv[1]); data=bytes.fromhex('b2dbdf8a01020304'); " +
+      "[(root / format(n, '08x')).write_bytes(data) for n in range(200000)]", slot.version], { encoding: "utf8" });
+    assert.equal(create.status, 0, create.stderr);
+    const { out } = reclaim(fx, 40);
+    const receipt = JSON.parse(out.match(/^cache-reclaim: (.+)$/m)?.[1] ?? "null");
+    assert.ok(receipt, out);
+    assert.equal(receipt.inspection.exhausted, null, "no limit of the helper ended the pass: " + out);
+    assert.match(out, /"action":"removed"/);
+    assert.ok(receipt.decisions[0].removedFiles > 0, "the pass removed files, not only reached the removal: " + out);
+    assert.ok(slot.kept.every((path) => existsSync(path)), out);
+    assert.ok(existsSync(slot.young), out);
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
 });

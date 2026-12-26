@@ -153,7 +153,7 @@ export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
 import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
+import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
@@ -200,6 +200,7 @@ import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
 import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { cpuHistory, runCpuWaste } from "./lib/cpu-waste.js";
 import { gitMemoryHistory, memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
@@ -210,7 +211,7 @@ import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type B
 import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapabilityReplays,
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
-import { fixRoundClaimId } from "./lib/sweep.js";
+import { fixRoundClaimId, mergedRiskStops, type ClosedPrFact } from "./lib/sweep.js";
 import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
@@ -413,6 +414,7 @@ import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGarden
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
+import { sampleChildCpu } from "./lib/run-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
@@ -421,7 +423,7 @@ import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, p
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
 import { cliInvocationTarget } from "./lib/operator-interventions.js";
-import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
+import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, readOpsRecordsAtPin, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
 import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
@@ -1511,7 +1513,7 @@ import {
   taskRecordPath,
   readBlobsAtRef,
   readBlobsAtRefAsync,
-  mergePlanBlobs,
+  mergeSyncedPlanBlobs,
   loadPlanAtRefAsync,
   TaskAdmissionError,
 } from "./lib/plan.js";
@@ -1634,7 +1636,6 @@ import {
   filingDatesFromPlanHistory,
   planSeed,
   sortRowsByJson,
-  type DispatchValueContext,
   type CostOfDelaySnapshot,
   type OperatorHoldState,
 } from "./lib/dispatch-value.js";
@@ -1646,6 +1647,7 @@ import {
   DEFAULT_RISK_POLICY,
   readRiskPolicy,
   realRiskJudge,
+  RISK_JUDGE_TOOLS,
   resolveRiskJudgeMount,
   resolveRiskJudgeRoleMount,
   riskJudgeDiffInputBudget,
@@ -1660,6 +1662,9 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
+import { outsideRunMode } from "./lib/risk-judgment-gate.js";
+import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
+import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
 import { evaluateRiskJudgeDisposition } from "./lib/risk-judge-eval.js";
@@ -2802,6 +2807,7 @@ export function buildSweepEffects(
   | "fixOwnerReclaimableAtHold"
   | "readLiveState"
   | "terminalFixStandDown"
+  | "readyTerminalFixHistory"
   | "readRedBaseRefreshFacts"
   | "readOpenEscalations"
   | "depReview"
@@ -2817,6 +2823,7 @@ export function buildSweepEffects(
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
   | "withdrawUnreviewedAutoMerge"
+  | "outsideRunMode"
   | "requeueCheck"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
@@ -2954,6 +2961,54 @@ export function codeScanningJudgeDeps(
       ghExec(["pr", "comment", pr.prUrl, "--repo", `${owner}/${repo}`, "--body", body], { stdio: "pipe" });
     },
   };
+}
+
+const riskStopChecks = newRiskStopCheckLane();
+
+/**
+ * W1-T19073 — check one stopped, merged pull request against main, beside the pass: the change over GitHub, main's text from the
+ * code checkout, the filing judge's mount (its answer files work, as that judge's does) and the feedback queue. Without a
+ * `spawn` of its own a test starts nothing.
+ */
+export function checkMergedRiskStops(
+  closed: Iterable<ClosedPrFact>, config: Config, ledgerPath: string, runId: string,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<RiskStopCheckPorts & RiskStopFiling>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+): void {
+  if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+  const github = over.github ?? ghJsonAsync;
+  startRiskStopCheck(mergedRiskStops(closed, ledgerPath, over.clock), {
+    covers: (prUrl) => outsideRunMode(prUrl, undefined) !== undefined,
+    mainHoldsMerge: async (prUrl) => {
+      const merge = ((await github(headShaRestArgs(prUrl))) as { merge_commit_sha?: unknown }).merge_commit_sha;
+      if (typeof merge !== "string") throw new Error("GitHub names no merge commit");
+      return (await hostWorktreeGitAsync(repoRoot, ["branch", "--remotes", "--list", "origin/main", "--contains", merge])).trim() !== "";
+    },
+    settle: (stop, signal) => {
+      const mounts = loadMounts(mountsPath(repoRoot));
+      const mount = mounts.machine_filing_judge ?? resolveRiskJudgeRoleMount(mounts);
+      const install = resolveInstallRoot(config);
+      const settingsFile = renderWorkerSettings({ templatePath: join(install, "settings", "worker.json"), hooksDir: join(install, "hooks"),
+        outPath: join(config.root, "tmp", `risk-stop-check-settings-${runId}.json`) });
+      const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+      const main = originMainReader(repoRoot);
+      let spent = 0;
+      return settleRiskStop(stop, {
+        view: (prUrl) => changeViewAsync(prUrl, github),
+        main: { read: main.read, commit: main.commit! },
+        ask: async (prompt) => {
+          const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
+            maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, signal });
+          if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+          spent += result.costUsd ?? 0;
+          return result.text;
+        },
+        ports: liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath))),
+        log, spentUsd: () => spent, judgeModel: mount.model, ...over.ports,
+      });
+    },
+    ...over.ports,
+  }, over.lane ?? riskStopChecks, over.clock);
 }
 
 /**
@@ -3856,17 +3911,17 @@ export async function peekCommand(
   const runId = rest[0];
   const badArg = unknownArgError("peek", rest.slice(1), ["--lines"], ["--follow"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("peek"));
     return 2;
   }
   if (!runId) {
-    console.error(`rmd peek: <runId> is required — usage: ${commandSyntax("peek")}\n` + USAGE);
+    console.error(`rmd peek: <runId> is required — usage: ${commandSyntax("peek")}\n` + usageOf("peek"));
     return 2;
   }
   const linesRaw = flagValue(rest, "--lines");
   const maxLines = linesRaw === undefined ? PEEK_DEFAULT_LINES : Number(linesRaw);
   if (!Number.isInteger(maxLines) || maxLines <= 0) {
-    console.error(`rmd peek: --lines must be a positive integer, got ${JSON.stringify(linesRaw)}\n` + USAGE);
+    console.error(`rmd peek: --lines must be a positive integer, got ${JSON.stringify(linesRaw)}\n` + usageOf("peek"));
     return 2;
   }
   const follow = rest.includes("--follow");
@@ -4224,12 +4279,12 @@ export function prOwnerCommand(
 ): number | Promise<number> {
   const badArg = unknownArgError("pr-owner", rest.slice(1), [], []);
   if (badArg) {
-    (deps.error ?? console.error)(badArg + "\n" + USAGE);
+    (deps.error ?? console.error)(badArg + "\n" + usageOf("pr-owner"));
     return 2;
   }
   const prNumber = parsePrOwnerNumber(rest[0]);
   if (prNumber === undefined) {
-    (deps.error ?? console.error)(`rmd pr-owner: <pr-number> is required — usage: ${commandSyntax("pr-owner")}\n` + USAGE);
+    (deps.error ?? console.error)(`rmd pr-owner: <pr-number> is required — usage: ${commandSyntax("pr-owner")}\n` + usageOf("pr-owner"));
     return 2;
   }
   const stateDir = deps.stateDir ?? (deps.readLedger ? "" : dirname(ledgerPathFor(loadConfig())));
@@ -4329,7 +4384,7 @@ export async function prOwnerRecoverCommand(
   const prNumber = parsePrOwnerNumber(rest[0]);
   const mode = rest.includes("--authorize") === rest.includes("--apply") ? undefined : rest.includes("--apply") ? "apply" : "authorize";
   if (badArg || prNumber === undefined || mode === undefined) {
-    error(`${badArg ?? "rmd pr-owner-recover: <pr-number> and exactly one of --authorize or --apply are required"} — usage: ${commandSyntax("pr-owner-recover")}\n` + USAGE);
+    error(`${badArg ?? "rmd pr-owner-recover: <pr-number> and exactly one of --authorize or --apply are required"} — usage: ${commandSyntax("pr-owner-recover")}\n` + usageOf("pr-owner-recover"));
     return 2;
   }
   const flag = (name: string) => flagValue(rest, name) ?? "";
@@ -4449,7 +4504,7 @@ function syncedPlanFromBlobs(
   quarantine: ((quarantined: QuarantinedTask[]) => void) | undefined,
 ): SyncedPlan {
   const blobs = originPlanBlobs(relPath, blob, shards);
-  if (!quarantine) return { plan: mergePlanBlobs(blobs), staleDispatch };
+  if (!quarantine) return { plan: mergeSyncedPlanBlobs(relPath, blobs), staleDispatch };
   // W1-T4421: the core daemon's boot degrades on a duplicate id instead of exiting.
   const { plan, quarantined } = mergePlanBlobsQuarantiningDuplicates(blobs);
   quarantine(quarantined);
@@ -4516,7 +4571,7 @@ export async function readPlanRevisionAsync(repoDir: string, relPath: string, ru
 
 async function strictPlanOf(read: RevisionLoad, revision: PlanRevision, runGit: GitRunnerAsync): Promise<Plan> {
   if (read.quarantined.length === 0) return read.plan;
-  return mergePlanBlobs(await planBlobsAtRevision(revision, runGit));
+  return mergeSyncedPlanBlobs(revision.relPath, await planBlobsAtRevision(revision, runGit));
 }
 
 /** W1-T9763: the daemon's boot sync, lane sync (the coalescer's), reload and tick read share ONE store, so one
@@ -6925,7 +6980,7 @@ export async function liveEditsCommand(rest: string[], clock: Clock = systemCloc
   const checkout = flagValue(rest, "--checkout");
   const stateDir = flagValue(rest, "--state-root");
   if (badArg || !tree || !LIVE_EDIT_TREES.includes(tree) || !checkout || !stateDir) {
-    console.error((badArg ?? `rmd live-edits: --tree (${LIVE_EDIT_TREES.join("|")}), --checkout and --state-root are required`) + "\n" + USAGE);
+    console.error((badArg ?? `rmd live-edits: --tree (${LIVE_EDIT_TREES.join("|")}), --checkout and --state-root are required`) + "\n" + usageOf("live-edits"));
     return 2;
   }
   const voice = spoolingIssueVoice(stateDir, { source: "live-edits", host: hostname(), clock });
@@ -6941,7 +6996,7 @@ export function hostAlertCommand(rest: string[], clock: Clock = systemClock): nu
     { host: hostname(), clock },
   );
   if (typeof result === "string") {
-    console.error(`${result}\n${USAGE}`);
+    console.error(`${result}\n${usageOf("host-alert")}`);
     return 2;
   }
   console.log(rest.includes("--json") ? JSON.stringify(result) : `host-alert ${result.condition} (${result.instance}): ${result.tier}, count ${result.count}`);
@@ -6952,7 +7007,7 @@ export function hostAlertCommand(rest: string[], clock: Clock = systemClock): nu
 export function testPlaceCommand(rest: string[], root: string = repoRoot): number {
   const done = testPlaceOutcome(rest, root, () => hostWorktreeGit(root, ["rev-parse", "HEAD^{tree}"]).trim());
   if (done.out !== "") console.log(done.out);
-  if (done.error !== "") console.error(done.code === 2 ? `${done.error}\n${USAGE}` : done.error);
+  if (done.error !== "") console.error(done.code === 2 ? `${done.error}\n${usageOf("test-place")}` : done.error);
   return done.code;
 }
 
@@ -12419,7 +12474,11 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     // `post-review`, and the shared review lane refuses `dependabot/` heads by name. So an arm
     // that did not take leaves the PR green, unobjected-to and permanently unmerged, with nothing
     // to rescue it — the one silent failure in this repo that no other surface reports.
-    if (!armOutcomeArmed(armOutcome)) {
+    // W1-T19157: a head the risk judge has not ruled on is not stuck. The sweep asks the judge, then arms this head again;
+    // a stop files the judge's own issue.
+    if (armOutcome === "risk-refused") {
+      console.log(`dep-review: the merge waits for the risk judge's ruling on this head: ${view.url}`);
+    } else if (!armOutcomeArmed(armOutcome)) {
       const stuck = buildDepReviewArmUnreachableEscalation({
         prUrl: view.url,
         prNumber: view.number,
@@ -13348,7 +13407,7 @@ export function checkAcceptanceCommand(
   const baseFlagIdx = rest.indexOf("--base");
   const baseRef = baseFlagIdx >= 0 ? rest[baseFlagIdx + 1] : undefined;
   if (baseFlagIdx >= 0 && baseRef === undefined) {
-    console.error("rmd check-acceptance: --base needs a <ref> argument, e.g. `--base origin/main`\n" + USAGE);
+    console.error("rmd check-acceptance: --base needs a <ref> argument, e.g. `--base origin/main`\n" + usageOf("check-acceptance"));
     return 2;
   }
   const file = rest.find((a, i) => !a.startsWith("--") && !(baseFlagIdx >= 0 && i === baseFlagIdx + 1));
@@ -13625,7 +13684,7 @@ export function authorityCommand(rest: string[], deps: AuthorityCommandDeps = {}
   const err = deps.err ?? console.error;
   if (rest[0] === "inspect") return capabilityInspectCommand(rest.slice(1), deps);
   if (badArg) {
-    err(`${badArg}\n${USAGE}`);
+    err(`${badArg}\n${usageOf("authority")}`);
     return 2;
   }
   const stateDir = deps.stateDir ?? dirname(ledgerPathFor(loadConfig()));
@@ -13682,13 +13741,13 @@ function assertVerbScanAgreesWithRegistry(scanned: ReadonlyArray<string>, declar
 export function emissionsCommand(rest: string[], opts: { stateDir?: string } = {}): number {
   const badArg = unknownArgError("emissions", rest, ["--days"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("emissions"));
     return 2;
   }
   const daysRaw = flagValue(rest, "--days");
   const days = daysRaw === undefined ? EMISSIONS_DEFAULT_DAYS : Number(daysRaw);
   if (!Number.isFinite(days) || days <= 0) {
-    console.error(`rmd emissions: --days must be a positive number, got ${JSON.stringify(daysRaw)}\n` + USAGE);
+    console.error(`rmd emissions: --days must be a positive number, got ${JSON.stringify(daysRaw)}\n` + usageOf("emissions"));
     return 2;
   }
 
@@ -14722,7 +14781,7 @@ export function worktreeCommand(rest: string[], opts: { repoDir?: string } = {})
       else if (tok === "-b") branch = value;
       else donorArg = value;
       i++;
-    } else if (tok.startsWith("-")) badArg = `rmd worktree add: unexpected argument '${tok}' — see \`rmd --help\``;
+    } else if (tok.startsWith("-")) badArg = `rmd worktree add: unexpected argument '${tok}' — see \`rmd worktree --help\``;
     else positional.push(tok);
   }
   const [dir, base] = positional;
@@ -14760,7 +14819,7 @@ export function handRunsCommand(rest: string[], opts: { stateDir?: string } = {}
   const badArg = unknownArgError("hand-runs", rest, [], []);
   if (badArg) {
     console.error(badArg);
-    console.error(`usage: ${commandSyntax("hand-runs")}\n` + USAGE);
+    console.error(`usage: ${commandSyntax("hand-runs")}\n` + usageOf("hand-runs"));
     return 2;
   }
 
@@ -15010,7 +15069,7 @@ export interface CiFailuresCommandDeps {
 export function ciFailuresCommand(rest: string[], deps: CiFailuresCommandDeps = {}): number {
   const badArg = unknownArgError("ci-failures", rest, ["--days"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ci-failures"));
     return 2;
   }
   const at = rest.indexOf("--days");
@@ -15085,7 +15144,7 @@ function defaultFleetRepos(deps: BoardCommandOptions): readonly string[] {
 export function boardCommand(rest: string[], deps: BoardCommandOptions = {}): number {
   const badArg = unknownArgError("board", rest, ["--repo"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("board"));
     return 2;
   }
   const requested: string[] = [];
@@ -15138,7 +15197,7 @@ export function censusMembershipCommand(
 ): number {
   const badArg = unknownArgError("census-membership", rest, ["--base"], ["--files"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("census-membership"));
     return 2;
   }
   const at = rest.indexOf("--base");
@@ -15150,13 +15209,18 @@ export function censusMembershipCommand(
 
   const root = deps.repoRoot ?? repoRoot;
   let changed: readonly string[];
+  let uncommitted = 0;
   if (deps.changedPaths) {
     changed = deps.changedPaths;
   } else {
     try {
-      changed = execFileSync("git", ["-C", root, "diff", "--name-only", `${base}...HEAD`], { encoding: "utf8" })
+      const committed = execFileSync("git", ["-C", root, "diff", "--name-only", `${base}...HEAD`], { encoding: "utf8" })
         .split("\n")
         .filter(Boolean);
+      // Builders ask before they commit. Read from commits alone, such a change was told that it joins no census.
+      const pending = uncommittedPaths(root);
+      uncommitted = pending.length;
+      changed = [...new Set([...committed, ...pending])];
     } catch (e) {
       // A diff that could not be READ is not a diff with no files — the naked zero forbidden.
       console.error(
@@ -15205,7 +15269,7 @@ export function censusMembershipCommand(
     }
     return 0;
   }
-  console.log(`rmd census-membership — ${changed.length} changed path(s) against ${base}`);
+  console.log(`rmd census-membership — ${changed.length} changed path(s) against ${base}${uncommitted > 0 ? `, ${uncommitted} of them not committed` : ""}`);
   const joining = report.entries.filter((e) => e.suites.length > 0);
   if (joining.length === 0 && censusReaders.length === 0) {
     // A MEASURED ABSENCE, not a bare zero: say which corpus was read (P48).
@@ -15253,7 +15317,7 @@ export function callerSweepCommand(
   const symbols = rest.filter((a) => a !== "--files");
   const badFlag = symbols.find((a) => a.startsWith("--"));
   if (badFlag) {
-    console.error(`rmd caller-sweep: unexpected argument '${badFlag}' — see \`rmd --help\`\n${USAGE}`);
+    console.error(`rmd caller-sweep: unexpected argument '${badFlag}' — see \`rmd caller-sweep --help\`\n${usageOf("caller-sweep")}`);
     return 2;
   }
   if (symbols.length === 0) {
@@ -15337,7 +15401,7 @@ export function ciLearningCommand(
 ): number {
   const badArg = unknownArgError("ci-learning", rest, ["--days"], ["--force"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ci-learning"));
     return 2;
   }
   const at = rest.indexOf("--days");
@@ -15686,7 +15750,7 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
 export function ruleEfficacyCommand(rest: string[], opts: { stateDir?: string; signatures?: readonly RuleSignature[] } = {}): number {
   const badArg = unknownArgError("rule-efficacy", rest, [], ["--no-escalate"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("rule-efficacy"));
     return 2;
   }
 
@@ -15783,18 +15847,18 @@ export function coverageImproveCommand(
 ): number {
   const badArg = unknownArgError("coverage-improve", rest, ["--lcov"], ["--from-ci"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("coverage-improve"));
     return 2;
   }
   const fromCi = rest.includes("--from-ci");
   const lcovFlagIdx = rest.indexOf("--lcov");
   const lcovArg = lcovFlagIdx >= 0 ? rest[lcovFlagIdx + 1] : undefined;
   if (fromCi && lcovFlagIdx >= 0) {
-    console.error("rmd coverage-improve: choose exactly one of --from-ci or --lcov\n" + USAGE);
+    console.error("rmd coverage-improve: choose exactly one of --from-ci or --lcov\n" + usageOf("coverage-improve"));
     return 2;
   }
   if (lcovFlagIdx >= 0 && lcovArg === undefined) {
-    console.error("rmd coverage-improve: --lcov requires a value\n" + USAGE);
+    console.error("rmd coverage-improve: --lcov requires a value\n" + usageOf("coverage-improve"));
     return 2;
   }
 
@@ -15916,7 +15980,7 @@ export function defaultVerdictCalibrationGitLog(cwd: string): { dump: string; re
 export function verdictCalibrationCommand(rest: string[], opts: { stateDir?: string; cwd?: string } = {}): number {
   const badArg = unknownArgError("verdict-calibration", rest, [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("verdict-calibration"));
     return 2;
   }
 
@@ -16016,7 +16080,7 @@ export function verdictCalibrationCommand(rest: string[], opts: { stateDir?: str
 export function autonomyRateCommand(rest: string[], opts: { stateDir?: string; cwd?: string; planPath?: string } = {}): number {
   const badArg = unknownArgError("autonomy-rate", rest, [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("autonomy-rate"));
     return 2;
   }
 
@@ -16710,7 +16774,7 @@ function prefixedNextTaskIdCommand(rest: string[], deps: NextTaskIdReserveDeps):
   const parsed = parsePrefixedTaskId(`${(flagValue(rest, "--prefix") ?? "").replace(/-T$/, "")}-T1`);
   const repo = flagValue(rest, "--repo") ?? "";
   if (!parsed || !/^[\w.-]+\/[\w.-]+$/.test(repo) || ["--offline", "--no-reserve", "--audit", "--plan"].some((f) => rest.includes(f))) {
-    console.error("### rmd next-task-id: --prefix <P> needs --repo <owner/name>, and always reserves on that repo's origin (no --offline, --no-reserve, --audit or --plan)\n" + USAGE);
+    console.error("### rmd next-task-id: --prefix <P> needs --repo <owner/name>, and always reserves on that repo's origin (no --offline, --no-reserve, --audit or --plan)\n" + usageOf("next-task-id"));
     return 2;
   }
   const prefix = parsed.prefix;
@@ -17495,7 +17559,7 @@ export async function nextTaskIdCommand(
 ): Promise<number> {
   const badArg = unknownArgError("next-task-id", rest, ["--plan", "--files", "--audit-age-days", "--prefix", "--repo", "--branch", "--count", "--max-scan"], ["--offline", "--reserve", "--no-reserve", "--audit", "--reap", "--apply", "--reconcile"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("next-task-id"));
     return 2;
   }
   const maxScanFlagCount = rest.filter((arg) => arg === "--max-scan").length;
@@ -17504,15 +17568,15 @@ export async function nextTaskIdCommand(
     const rawMaxScan = flagValue(rest, "--max-scan");
     const parsedMaxScan = rawMaxScan !== undefined && /^\d+$/.test(rawMaxScan) ? Number(rawMaxScan) : NaN;
     if (maxScanFlagCount !== 1 || !Number.isSafeInteger(parsedMaxScan) || parsedMaxScan < 1 || parsedMaxScan > 200) {
-      console.error("### rmd next-task-id: --max-scan must be an integer between 1 and 200\n" + USAGE);
+      console.error("### rmd next-task-id: --max-scan must be an integer between 1 and 200\n" + usageOf("next-task-id"));
       return 2;
     }
     if (!rest.includes("--reserve")) {
-      console.error("### rmd next-task-id: --max-scan requires explicit --reserve\n" + USAGE);
+      console.error("### rmd next-task-id: --max-scan requires explicit --reserve\n" + usageOf("next-task-id"));
       return 2;
     }
     if (rest.includes("--prefix") || rest.includes("--repo")) {
-      console.error("### rmd next-task-id: --max-scan applies only to W1 task reservations, not --prefix\n" + USAGE);
+      console.error("### rmd next-task-id: --max-scan applies only to W1 task reservations, not --prefix\n" + usageOf("next-task-id"));
       return 2;
     }
     requestedMaxScan = parsedMaxScan;
@@ -17526,22 +17590,22 @@ export async function nextTaskIdCommand(
   }
   const countArg = parseTaskIdCount(rest);
   if ("error" in countArg) {
-    console.error(countArg.error + "\n" + USAGE);
+    console.error(countArg.error + "\n" + usageOf("next-task-id"));
     return 2;
   }
   if (rest.includes("--prefix") || rest.includes("--repo")) return prefixedNextTaskIdCommand(rest, deps);
   const auditAgeDays = reservationAuditAgeDays(rest);
   if (auditAgeDays === null) {
-    console.error("### rmd next-task-id: --audit-age-days must be a non-negative number\n" + USAGE);
+    console.error("### rmd next-task-id: --audit-age-days must be a non-negative number\n" + usageOf("next-task-id"));
     return 2;
   }
   const contradiction = validateReserveArgs(rest);
   if (contradiction) {
-    console.error(contradiction + "\n" + USAGE);
+    console.error(contradiction + "\n" + usageOf("next-task-id"));
     return 2;
   }
   if (rest.includes("--audit") && rest.includes("--reserve")) {
-    console.error("### rmd next-task-id: --audit and --reserve are contradictory — the audit is read-only\n" + USAGE);
+    console.error("### rmd next-task-id: --audit and --reserve are contradictory — the audit is read-only\n" + usageOf("next-task-id"));
     return 2;
   }
   // W1-T12216: a session in the plan destination mints and reserves on the public checkout, for its own branch.
@@ -17657,7 +17721,7 @@ export async function nextTaskIdCommand(
     const filingBranch = flagValue(rest, "--branch")
       ?? (destinationSession === undefined ? undefined : (hostWorktreeGit(process.cwd(), ["branch", "--show-current"]).trim() || undefined));
     if (destinationSession !== undefined && filingBranch === undefined) {
-      console.error("### rmd next-task-id: this checkout of the plan destination is on no branch; name the filing branch with --branch\n" + USAGE);
+      console.error("### rmd next-task-id: this checkout of the plan destination is on no branch; name the filing branch with --branch\n" + usageOf("next-task-id"));
       return 2;
     }
     const base = deps.reserver ?? gitRemoteRefReserver({ run: gitRunAdapter(run), filingBranch, policyCurrency: deps.policyCurrency ?? reservationPolicyCurrency });
@@ -18231,7 +18295,7 @@ export function windowShortShards(
 export async function planReconcileCommand(rest: string[], deps: PlanReconcileDeps = {}): Promise<number> {
   const badArg = unknownArgError("plan-reconcile", rest, ["--plan"], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("plan-reconcile"));
     return 2;
   }
   const write = rest.includes("--write");
@@ -18452,6 +18516,16 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
     .map(violation => violation.check);
 }
 
+/** W1-T15962: the ops gate's core lint (lintTask, proofResolvability warn) holds a record it already blocked at the pinned
+ *  base, whatever its repo or source file, when the same rule still blocks after the status flip. A rule only the queued
+ *  status trips (an open record's sizing) is gone after the flip and does not hold it. */
+function opsPlanReconcileBaseLintRules(task: Task): string[] {
+  const blocking = (candidate: Task) => new Set(lintTask(candidate, { proofResolvability: "warn" }).violations
+    .filter(violation => violation.severity === "block").map(violation => violation.check));
+  const atBase = blocking(task);
+  return [...blocking({ ...task, status: "merged" })].filter(rule => atBase.has(rule));
+}
+
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
@@ -18478,7 +18552,8 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
   };
   const target = context.destination, pin = context.commit, ops = context.opsPlan;
   if (context.outcome !== "ok" || !target || !pin || !ops || ops.tasks.length === 0) return { ...publicInput, catalogOutcome: context.outcome };
-  const sources = new Map<string, string>(), taskPaths = new Map<string, string>();
+  const taskPaths = new Map<string, string>();
+  let sources: Map<string, string>;
   try {
     // The checkout may lag the API-pinned default branch: the shared plan-landing helper fetches without switching
     // its branch and proceeds only when the fetched main is the same commit as the read snapshot.
@@ -18486,9 +18561,9 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
     for (const task of ops.tasks) {
       const source = task.sourcePath;
       if (!source || !/^(?:tasks\.yaml|tasks\.d\/[^/]+\.ya?ml)$/.test(source)) throw new Error("ops-status-source-unbound");
-      const path = `plan/${source}`; taskPaths.set(task.id, path);
-      if (!sources.has(path)) sources.set(path, await hostWorktreeGitAsync(target.checkoutDir, ["show", `${pin}:${path}`]));
+      taskPaths.set(task.id, `plan/${source}`);
     }
+    sources = await readOpsRecordsAtPin(target.checkoutDir, pin, taskPaths.values());
   } catch (error) {
     // The public group remains valid; catalogOutcome carries the private failure without adding ops rows.
     void error; reportUnknown("unreadable"); return { ...publicInput, catalogOutcome: "unreadable" };
@@ -18539,7 +18614,8 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
           const landable = selected.filter(write => {
             const prior = rules(before, write.taskId);
             const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
-            const blocks = new Set([...opsPlanReconcileCandidateLintRules(opsById.get(write.taskId)!), ...gained]);
+            const record = opsById.get(write.taskId)!;
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(record), ...opsPlanReconcileBaseLintRules(record), ...gained]);
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
@@ -18606,7 +18682,7 @@ export function renderPlanReconcile(summary: ReconcileSummary, write: boolean, i
 export async function proofQueueAuditCommand(rest: string[], deps: ProofQueueAuditDeps = {}): Promise<number> {
   const badArg = unknownArgError("proof-queue-audit", rest, ["--plan"], ["--credited"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("proof-queue-audit"));
     return 2;
   }
   const planPathArg = flagValue(rest, "--plan");
@@ -18811,7 +18887,7 @@ function readPlanFiles(root: string, monolithRel: string): Map<string, string> {
 export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps = {}): Promise<number> {
   const badArg = unknownArgError("lint-plan", rest, ["--plan", "--base", "--repo-root", "--code-root"], ["--all", "--merge-base", "--offline"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("lint-plan"));
     return 2;
   }
   // W1-T324: a standalone token, never a substring match on a proof body quoting "--all".
@@ -19985,7 +20061,7 @@ export function preflightSummaryTarget(
 export async function preflightCommand(rest: string[], deps: PreflightCommandDeps = {}): Promise<number> {
   const badArg = unknownArgError("preflight", rest, [...PREFLIGHT_VALUE_FLAGS], [...PREFLIGHT_BOOL_FLAGS]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("preflight"));
     return 2;
   }
   const startedAtMs = Date.now();
@@ -21067,13 +21143,13 @@ export function ratifyCommand(rest: string[], deps: { now?: () => Date; ratified
   const rung = rest[0];
   const badArg = unknownArgError("ratify", rest.slice(1), [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ratify"));
     return 2;
   }
   if (!rung || !GATED_RUNGS.includes(rung)) {
     console.error(
       `rmd ratify: <rung> must be one of policy.ts's gated rungs (${GATED_RUNGS.join(", ")}) — got '${rung ?? ""}'\n` +
-        USAGE,
+        usageOf("ratify"),
     );
     return 2;
   }
@@ -24585,7 +24661,7 @@ export function breakerGateFor(
       // Unavailable history keeps the live-only sensor. Pressure still never refuses dispatch.
       const tally = auditedLifetimeHistory?.tallyFor(taskId, snap);
       pressure = tally === undefined
-        ? hasRepeatedTaskAttributableLifetimeDispatches(snap.lines, taskId)
+        ? hasRepeatedTaskAttributableLifetimeDispatches(snap.lines, taskId, snap.index)
         : effectiveLifetimeDispatches(tally) > 1;
       pressures.set(taskId, pressure);
     }
@@ -25257,7 +25333,7 @@ export function dispatchValueContextForSelection(
   // W1-T14643: the release and answer state this lane's dispatch consults, so the censored tier-wait sample
   // holds back exactly the records dispatch holds back.
   holds?: OperatorHoldState,
-): DispatchValueContext | undefined {
+): DispatchObservationContext | undefined {
   const union = readLedger(stateDir, {
     step: [...DISPATCH_VALUE_LEDGER_STEPS, "dispatch.cost_of_delay.fallback", "dispatch.cost_of_delay.ready", "dispatch.refused_already_merged"],
     refuseIncomplete: true,
@@ -25306,7 +25382,9 @@ export function dispatchValueContextForSelection(
     ? buildDispatchValueContext(plan.tasks, evidence, openIds, nowMs, true, seed, filing.snapshot, holds) : filing;
   if (scheduled.kind === "refused") {
     fallback(scheduled.reasons, seed);
-    return Object.freeze({ ...calibrated.context, costOfDelayFallback: true });
+    return Object.freeze({ ...calibrated.context, costOfDelayFallback: true,
+      ...(filing.kind === "ready" ? { observationFiledAtByTaskId: filing.snapshot.filedAtByTaskId } : {}),
+    });
   }
   // W1-T7534: an open task the filing history cannot date is left unscored, never a whole-queue fallback;
   // the ready row names those ids once per plan tree so the gap stays visible.
@@ -25365,7 +25443,7 @@ async function drainCommand(
   // must spawn NOTHING — the daemon-install hazard). drain takes only these flags.
   const badArg = unknownArgError("drain", rest, ["--until", "--max", "--repo", "--curated"], ["--dry-run", "--allow-stale"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("drain"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -27845,6 +27923,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
               ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
           ]),
         });
+        await runCpuWaste({ stateDir, log, ...cpuHistory(gitMemoryHistory(repoRoot, async () => []), { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), github: ghJsonAsync }) });
       };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
@@ -28206,13 +28285,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
   }
 }
 
-/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. */
+/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. The CPU
+ *  shares it measures are kept in `stateDir`. */
 export function daemonGardenPassSpawn(
   log: (step: string, extra?: Record<string, unknown>) => void,
   injected?: GardenPassSpawn,
   childOpts: Parameters<typeof childGardenPassSpawn>[0] = {},
+  stateDir?: string,
 ): GardenPassSpawn {
-  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }));
+  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }), { stateDir, log });
 }
 
 export function registeredGardenDueProbe(name: RegisteredGardenName, ctx: GardenBuildContext): () => boolean | Promise<boolean> {
@@ -28294,7 +28375,7 @@ export function gardenReplayCommand(rest: string[], opts: GardenReplayOptions = 
   const days = value(GARDEN_REPLAY_DAYS_FLAG, 7);
   const stepHours = value(GARDEN_REPLAY_STEP_FLAG, 6);
   if (name !== "ci-friction" || badArg || Number.isNaN(days) || Number.isNaN(stepHours)) {
-    console.error(`${badArg ?? "rmd garden: usage: rmd garden replay ci-friction [--days <n>] [--step-hours <h>]"}\n` + USAGE);
+    console.error(`${badArg ?? "rmd garden: usage: rmd garden replay ci-friction [--days <n>] [--step-hours <h>]"}\n` + usageOf("garden"));
     return 2;
   }
   const say = opts.say ?? ((line: string) => console.log(line));
@@ -28366,7 +28447,7 @@ export async function gardenCommand(rest: string[], source: { repoRoot?: string 
 async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): Promise<number> {
   const parsed = parseGardenRunArgs(rest);
   if ("error" in parsed) {
-    console.error(`${parsed.error}\n` + USAGE);
+    console.error(`${parsed.error}\n` + usageOf("garden"));
     return 2;
   }
   const { name, repoFlag, planFlag, opsCache } = parsed;
@@ -28381,7 +28462,9 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
   const opsCatalog = opsCache ? await keptDestinationOpsCatalog(join(config.root, "state")) : undefined;
   const ctx: GardenBuildContext = { config, repoRoot: source.repoRoot ?? repoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate,
     ...(opsCatalog ? { opsCatalog } : {}) };
-  return await runRegisteredGardenPass(name, rest.slice(2), { ...ctx, ...gardenTargetContext(name, repoFlag, self, config.root, planFlag) });
+  return await sampleChildCpu({ run_id: runId, task_id: "DAEMON", kind: `garden ${name}` },
+    () => runRegisteredGardenPass(name, rest.slice(2), { ...ctx, ...gardenTargetContext(name, repoFlag, self, config.root, planFlag) }),
+    (row) => appendLedger(ledgerPath, row));
 }
 
 export function sweepPrTerminalRung(github: Pick<GitHub, "prByRef">, ledgerPath: string, runId: string, // W1-T5318
@@ -28636,7 +28719,7 @@ export function daemonCommandHost(): DaemonCommandHost {
   // W1-T14551: none under test, so a test driving the real loop never reads GitHub for alerts.
   installDaemonAlertPoll({ alertPoll: isTestRunner() ? undefined : (target) => runDaemonAlertPoll(target, { engine: resolveOwnerRepo, engineRoot: repoRoot }) });
   return {
-    USAGE,
+    USAGE: usageOf("daemon"),
     auditedLifetimeTalliesFromArchives,
     baseReproductionHostCache,
     boardReviewHooksForTick,
@@ -28735,7 +28818,7 @@ export function daemonCommandHost(): DaemonCommandHost {
 export async function daemonPlistCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("daemon-plist", rest, ["--poll-ms", "--repo"], ["--write", "--allow-self-target"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("daemon-plist"));
     return 2;
   }
   const config = loadConfig();
@@ -28786,7 +28869,7 @@ export async function daemonPlistCommand(rest: string[]): Promise<number> {
 async function deployCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("deploy", rest, ["--reason"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("deploy"));
     return 2;
   }
   const config = loadConfig();
@@ -28813,7 +28896,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
   markLedgerProcessActor("host_automation");
   const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("deploy-run"));
     return 2;
   }
   const hasStateRootOverride = rest.includes("--state-root");
@@ -28922,7 +29005,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
 async function installCheckoutCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("install-checkout", rest, [], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("install-checkout"));
     return 2;
   }
   const config = loadConfig();
@@ -28966,7 +29049,7 @@ async function installCheckoutCommand(rest: string[]): Promise<number> {
 export async function deployPlistCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("deploy-plist", rest, ["--interval"], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("deploy-plist"));
     return 2;
   }
   const config = loadConfig();
@@ -29020,7 +29103,7 @@ export async function deployPlistCommand(rest: string[]): Promise<number> {
 export async function servePlistCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("serve-plist", rest, ["--port", "--host"], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("serve-plist"));
     return 2;
   }
   const config = loadConfig();
@@ -29030,7 +29113,7 @@ export async function servePlistCommand(rest: string[]): Promise<number> {
     port = resolveServePort(rest, config.serve?.port);
     hosts = resolveServeHosts(rest, process.env, config.serve?.host);
   } catch (e) {
-    console.error(`### rmd serve-plist — ${(e as Error).message}\n${USAGE}`);
+    console.error(`### rmd serve-plist — ${(e as Error).message}\n${usageOf("serve-plist")}`);
     return 2;
   }
   // W1-T925: install-derived, never repoRoot — see daemonPlistCommand's identical comment above.
@@ -29260,7 +29343,7 @@ export async function downCommand(rest: string[], deps: DownDeps = {}): Promise<
   const err = deps.err ?? ((l: string) => console.error(l));
   const badArg = unknownArgError("down", rest, ["--port", "--host"], []);
   if (badArg) {
-    err(badArg + "\n" + USAGE);
+    err(badArg + "\n" + usageOf("down"));
     return 2;
   }
   const config = (deps.loadConfig ?? loadConfig)();
@@ -29376,7 +29459,7 @@ export async function upCommand(rest: string[], deps: UpDeps = {}): Promise<numb
   const err = deps.err ?? ((l: string) => console.error(l));
   const badArg = unknownArgError("up", rest, ["--port", "--host"], ["--allow-off-main"]);
   if (badArg) {
-    err(badArg + "\n" + USAGE);
+    err(badArg + "\n" + usageOf("up"));
     return 2;
   }
 
@@ -29561,7 +29644,7 @@ export async function serveCommand(
   // flag and the tailnet bind was reachable only via RMD_SERVE_HOST (W1-T152).
   const badArg = unknownArgError("serve", rest, ["--port", "--host"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("serve"));
     return 2;
   }
 
@@ -29577,7 +29660,7 @@ export async function serveCommand(
     // clean startup refusal, not a silent inherited default discovered later at request time.
     identity = resolveServeIdentity(config.serve?.identityCapability, config.serve?.trustedProxy);
   } catch (e) {
-    console.error(`### rmd serve — ${(e as Error).message}\n${USAGE}`);
+    console.error(`### rmd serve — ${(e as Error).message}\n${usageOf("serve")}`);
     return 2;
   }
   const self = resolveOwnerRepo();
@@ -29955,7 +30038,7 @@ export async function serveCommand(
 export async function relayConnectCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("relay", rest, [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("relay"));
     return 2;
   }
 
@@ -33648,7 +33731,7 @@ export async function wipeTestCommand(
   const badArg = unknownArgError("wipe-test", rest.slice(1), ["--repo", "--factor"], ["--allow-non-sandbox"]);
   if (!taskId || badArg) {
     if (badArg) console.error(badArg);
-    console.error(`usage: ${commandSyntax("wipe-test")}\n` + USAGE);
+    console.error(`usage: ${commandSyntax("wipe-test")}\n` + usageOf("wipe-test"));
     return 2;
   }
 
@@ -33658,14 +33741,14 @@ export async function wipeTestCommand(
   // `resolveWipeTestFactor`'s own doc for why that keeps every pre-existing invocation byte-identical.
   const resolvedFactor = resolveWipeTestFactor(rest.slice(1));
   if ("error" in resolvedFactor) {
-    console.error(resolvedFactor.error + "\n" + USAGE);
+    console.error(resolvedFactor.error + "\n" + usageOf("wipe-test"));
     return 2;
   }
   const { factor } = resolvedFactor;
 
   const resolvedTarget = resolveWipeTestTarget(rest.slice(1));
   if ("error" in resolvedTarget) {
-    console.error(resolvedTarget.error + "\n" + USAGE);
+    console.error(resolvedTarget.error + "\n" + usageOf("wipe-test"));
     return 2;
   }
 
@@ -33694,7 +33777,7 @@ export async function wipeTestCommand(
     },
   );
   if (result.status === "refused") {
-    console.error(result.reason + (result.target ? "" : "\n" + USAGE));
+    console.error(result.reason + (result.target ? "" : "\n" + usageOf("wipe-test")));
     return 2;
   }
   console.log("\n" + JSON.stringify({ pair: result.pair, delta: result.delta }, null, 2));
@@ -33715,7 +33798,7 @@ export function syncCommand(
 ): number {
   const badArg = unknownArgError("sync", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("sync"));
     return 2;
   }
   const result = runOperatorSync(opts.repoDir ?? repoRoot, { dryRun: rest.includes("--dry-run") }, opts.deps);
@@ -34003,12 +34086,12 @@ export function mergeHoldCommand(
 ): number {
   const parsed = parseOperatorMergeHoldArgs(rest);
   if (!parsed.ok) {
-    console.error(`rmd merge-hold: ${parsed.error} — usage: ${commandSyntax("merge-hold")}\n` + USAGE);
+    console.error(`rmd merge-hold: ${parsed.error} — usage: ${commandSyntax("merge-hold")}\n` + usageOf("merge-hold"));
     return 2;
   }
   if (!(deps.isInteractive ?? (() => process.stdin.isTTY === true))()) {
     console.error(
-      `rmd merge-hold: refusing a non-interactive hold writer — use the confirmed console control instead.\n` + USAGE,
+      `rmd merge-hold: refusing a non-interactive hold writer — use the confirmed console control instead.\n` + usageOf("merge-hold"),
     );
     return 2;
   }
@@ -34279,14 +34362,14 @@ export function renderFeedbackReconcile(result: ReconcileFeedbackLandingResult, 
 export async function feedbackReconcileCommand(rest: string[], configOverride?: Config, gh?: LandFeedbackOpts["gh"]): Promise<number> {
   const badArg = unknownArgError("feedback-reconcile", rest, ["--root", "--checkout"], ["--apply"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("feedback-reconcile"));
     return 2;
   }
   const rawRoots = parseReconcileRootArgs(rest);
   if (rawRoots.length === 0) {
     console.error(
       "rmd feedback-reconcile: at least one --root <name>=<path> is required — an explicit enrolment, " +
-        "never discovered by globbing the host's filesystem (design iv)\n" + USAGE,
+        "never discovered by globbing the host's filesystem (design iv)\n" + usageOf("feedback-reconcile"),
     );
     return 2;
   }
@@ -34694,7 +34777,7 @@ async function triageCommandLocked(
 ): Promise<number> {
   const parsed = parseTriageArgs(rest);
   if ("error" in parsed) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("triage"));
     return 2;
   }
   const { feedbackId } = parsed;
@@ -35577,7 +35660,7 @@ export async function planCommand(
 ): Promise<number> {
   const parsed = parsePlanArgs(rest);
   if ("error" in parsed) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("plan"));
     return 2;
   }
   const { mode, brief } = parsed;
@@ -36311,13 +36394,13 @@ export async function inboxBakeoffCommand(
 ): Promise<number> {
   const badArg = unknownArgError("inbox-bakeoff", rest, ["--sample"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("inbox-bakeoff"));
     return 2;
   }
   const sampleRaw = flagValue(rest, "--sample");
   const sample = sampleRaw === undefined ? INBOX_BAKEOFF_DEFAULT_SAMPLE : Number(sampleRaw);
   if (!Number.isInteger(sample) || sample < 1) {
-    console.error(`inbox-bakeoff: --sample must be a positive integer, got ${sampleRaw}\n${USAGE}`);
+    console.error(`inbox-bakeoff: --sample must be a positive integer, got ${sampleRaw}\n${usageOf("inbox-bakeoff")}`);
     return 2;
   }
   const replayCandidates = createInboxBakeoffReplay(loadConfig(), sample, rawSpawn, replay, repoClone);
@@ -36933,7 +37016,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   readInboxCatalog?: PanelGraphDeps["readInboxCatalog"] } = {}): Promise<number> {
   const badArg = unknownArgError("inbox", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("inbox"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -37935,7 +38018,7 @@ export async function verifyHumanSweepCommand(
   const dryRun = rest.includes("--dry-run");
   const badArg = unknownArgError("verify-human-sweep", rest, ["--limit"], ["--dry-run"]);
   if (badArg) {
-    console.error(`${badArg}\n` + USAGE);
+    console.error(`${badArg}\n` + usageOf("verify-human-sweep"));
     return 2;
   }
   const limitProvided = rest.includes("--limit");
@@ -38199,7 +38282,7 @@ export async function ruleCommand(
     ...(supersedes.length > 0 ? { supersedes } : {}),
   };
   if (!ruling.taskId) {
-    console.error(`rmd rule: --task <W#-T#> is required — usage: ${commandSyntax("rule")}\n` + USAGE);
+    console.error(`rmd rule: --task <W#-T#> is required — usage: ${commandSyntax("rule")}\n` + usageOf("rule"));
     return 2;
   }
 
@@ -38660,7 +38743,7 @@ export async function approveCommand(
     return approveBatchCommand(rest, deps);
   }
   if (!proposalId || badArg) {
-    console.error((badArg ?? `rmd approve: <P##> is required — usage: ${commandSyntax("approve")}`) + "\n" + USAGE);
+    console.error((badArg ?? `rmd approve: <P##> is required — usage: ${commandSyntax("approve")}`) + "\n" + usageOf("approve"));
     return 2;
   }
 
@@ -39798,7 +39881,7 @@ export async function noteCommand(
   const text = rest.slice(1).join(" ");
   if (!taskId || taskId.startsWith("--") || text.trim().length === 0) {
     console.error(
-      `rmd note: <id> and <text...> are both required — usage: ${commandSyntax("note")}\n` + USAGE,
+      `rmd note: <id> and <text...> are both required — usage: ${commandSyntax("note")}\n` + usageOf("note"),
     );
     return 2;
   }
@@ -39852,12 +39935,12 @@ export async function reframeCommand(rest: string[], deps: { config?: Config } =
   const proposalId = rest[0];
   const badArg = unknownArgError("reframe", rest.slice(1), ["--feedback", "--supersedes", "--input-id", "--instance"], []);
   if (!proposalId || badArg) {
-    console.error((badArg ?? `rmd reframe: <P##> is required — usage: ${commandSyntax("reframe")}`) + "\n" + USAGE);
+    console.error((badArg ?? `rmd reframe: <P##> is required — usage: ${commandSyntax("reframe")}`) + "\n" + usageOf("reframe"));
     return 2;
   }
   const feedback = flagValue(rest, "--feedback");
   if (!feedback) {
-    console.error(`rmd reframe: --feedback "<text>" is required — usage: ${commandSyntax("reframe")}\n` + USAGE);
+    console.error(`rmd reframe: --feedback "<text>" is required — usage: ${commandSyntax("reframe")}\n` + usageOf("reframe"));
     return 2;
   }
 
@@ -39911,7 +39994,7 @@ export async function reframeCommand(rest: string[], deps: { config?: Config } =
       console.error(
         `rmd reframe: --supersedes '${supersedesExpr}' is not a valid round expression for ${proposalId} ` +
           `(${historyLength} round${historyLength === 1 ? "" : "s"} on record) — expected round numbers, a ` +
-          `range (e.g. "2-3"), or ALL. Usage: ${commandSyntax("reframe")}\n${USAGE}`,
+          `range (e.g. "2-3"), or ALL. Usage: ${commandSyntax("reframe")}\n${usageOf("reframe")}`,
       );
       return 2;
     }
@@ -39976,7 +40059,7 @@ export async function opsCommand(
 ): Promise<number> {
   const badArg = unknownArgError("ops", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ops"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -40988,7 +41071,7 @@ export interface AlertFixCommandDeps {
 export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps = {}): Promise<number> {
   const badArg = unknownArgError("alert-fix", rest, ["--repo"], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("alert-fix"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -41049,7 +41132,7 @@ export function feedbackIntakeAdmission(config: Pick<Config, "contributorAdmissi
 async function issuesCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("issues", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("issues"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -41175,13 +41258,13 @@ async function initCommand(rest: string[]): Promise<number> {
 async function projectCommand(rest: string[]): Promise<number> {
   const sub = rest[0];
   if (sub !== "init") {
-    console.error(`rmd project: unknown subcommand '${sub ?? ""}' — usage: ${commandSyntax("project")}\n` + USAGE);
+    console.error(`rmd project: unknown subcommand '${sub ?? ""}' — usage: ${commandSyntax("project")}\n` + usageOf("project"));
     return 2;
   }
 
   const parsed = parseProjectInitArgs(rest.slice(1));
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("project"));
     return 2;
   }
 
@@ -41261,7 +41344,7 @@ export async function onboardCommand(rest: string[], deps: OnboardCommandDeps = 
   };
   const parsed = parseOnboardArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir, owner: ownerFlag, repo: repoFlag } = parsed.args;
@@ -41378,7 +41461,7 @@ export function defaultReconRunLens(
 export async function reconCommand(rest: string[], deps: ReconCommandDeps = {}): Promise<number> {
   const parsed = parseReconArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir, owner: ownerFlag, repo: repoFlag } = parsed.args;
@@ -41469,7 +41552,7 @@ export async function readlineAsk(
 export async function sessionCommand(rest: string[], deps: SessionCommandDeps = {}): Promise<number> {
   const parsed = parseSessionArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir } = parsed.args;
@@ -41667,7 +41750,7 @@ export function defaultSynthesizeDraft(
 export async function synthesizeCommand(rest: string[], deps: SynthesizeCommandDeps = {}): Promise<number> {
   const parsed = parseSynthesizeArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir } = parsed.args;
@@ -41714,12 +41797,12 @@ export async function skillCommand(
   if (sub === "effectiveness") return (deps.effectiveness ?? skillEffectivenessCommand)(rest.slice(1));
   if (sub === "lifecycle") return (deps.lifecycle ?? skillLifecycleCommand)(rest.slice(1));
   if (sub !== "list") {
-    console.error(`rmd skill: unknown subcommand '${sub ?? ""}' — usage: rmd skill list | rmd skill effectiveness <approved-skill> | rmd skill lifecycle <approved-skill>\n` + USAGE);
+    console.error(`rmd skill: unknown subcommand '${sub ?? ""}' — usage: rmd skill list | rmd skill effectiveness <approved-skill> | rmd skill lifecycle <approved-skill>\n` + usageOf("skill"));
     return 2;
   }
   const badArg = unknownArgError("skill list", rest.slice(1), [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("skill"));
     return 2;
   }
 
@@ -41757,7 +41840,7 @@ export function skillEffectivenessCommand(
   }
   const badArg = unknownArgError("skill effectiveness", rest.slice(1), [], []);
   if (badArg) {
-    (deps.error ?? console.error)(badArg + "\n" + USAGE);
+    (deps.error ?? console.error)(badArg + "\n" + usageOf("skill"));
     return 2;
   }
   const stateDir = deps.stateDir ?? dirname(ledgerPathFor(loadConfig()));
@@ -41806,7 +41889,7 @@ export function skillLifecycleCommand(
   }
   const badArg = unknownArgError("skill lifecycle", rest.slice(1), [], []);
   if (badArg) {
-    (deps.error ?? console.error)(badArg + "\n" + USAGE);
+    (deps.error ?? console.error)(badArg + "\n" + usageOf("skill"));
     return 2;
   }
   const config = deps.stateDir && deps.registryPath && deps.approvedSkillsDir ? undefined : loadConfig();
@@ -41858,18 +41941,18 @@ const NARRATIVE_FOLD_KINDS: NarrativeFoldKind[] = ["decisions", "master-plan", "
 export function knowledgeCommand(rest: string[], opts: { root?: string } = {}): number {
   const sub = rest[0];
   if (sub !== "fold") {
-    console.error(`rmd knowledge: unknown subcommand '${sub ?? ""}' — usage: rmd knowledge fold [--store <kind>] [--dry-run]\n` + USAGE);
+    console.error(`rmd knowledge: unknown subcommand '${sub ?? ""}' — usage: rmd knowledge fold [--store <kind>] [--dry-run]\n` + usageOf("knowledge"));
     return 2;
   }
   const args = rest.slice(1);
   const badArg = unknownArgError("knowledge fold", args, ["--store"], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("knowledge"));
     return 2;
   }
   const storeFlag = flagValue(args, "--store");
   if (storeFlag && !NARRATIVE_FOLD_KINDS.includes(storeFlag as NarrativeFoldKind)) {
-    console.error(`rmd knowledge fold: unknown --store '${storeFlag}' — one of ${NARRATIVE_FOLD_KINDS.join(", ")}\n` + USAGE);
+    console.error(`rmd knowledge fold: unknown --store '${storeFlag}' — one of ${NARRATIVE_FOLD_KINDS.join(", ")}\n` + usageOf("knowledge"));
     return 2;
   }
   const kinds = storeFlag ? [storeFlag as NarrativeFoldKind] : NARRATIVE_FOLD_KINDS;
@@ -41898,7 +41981,7 @@ export function bundleCommand(rest: string[]): number {
   if (sub === "import") return bundleImportCommand(rest.slice(1));
   console.error(
     `rmd bundle: unknown subcommand '${sub ?? ""}' — usage: rmd bundle export <path> | rmd bundle import <file> --pin <hash>\n` +
-      USAGE,
+      usageOf("bundle"),
   );
   return 2;
 }
@@ -41925,16 +42008,16 @@ export function bundleImportCommand(rest: string[], opts: { registryPath?: strin
   const file = rest[0];
   const badArg = unknownArgError("bundle import", rest.slice(1), ["--pin"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("bundle"));
     return 2;
   }
   if (!file) {
-    console.error(`rmd bundle import: <file> is required — usage: rmd bundle import <file> --pin <hash>\n` + USAGE);
+    console.error(`rmd bundle import: <file> is required — usage: rmd bundle import <file> --pin <hash>\n` + usageOf("bundle"));
     return 2;
   }
   const pin = flagValue(rest, "--pin");
   if (!pin) {
-    console.error(`rmd bundle import: --pin <hash> is required — the operator-supplied hash the bundle must match\n` + USAGE);
+    console.error(`rmd bundle import: --pin <hash> is required — the operator-supplied hash the bundle must match\n` + usageOf("bundle"));
     return 2;
   }
   let text: string;
@@ -41945,7 +42028,7 @@ export function bundleImportCommand(rest: string[], opts: { registryPath?: strin
     return 2;
   }
 
-  const learningsExit = learningsImportCommand(rest, { usage: USAGE });
+  const learningsExit = learningsImportCommand(rest, { usage: usageOf("bundle") });
   if (learningsExit !== 0) return learningsExit;
 
   const proposalsCheck = verifyBundlePolicyProposalsPin(text);
@@ -42000,11 +42083,11 @@ export function bundleExportCommand(
   const out = rest[0];
   const badArg = unknownArgError("bundle export", rest.slice(1), [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("bundle"));
     return 2;
   }
   if (!out) {
-    console.error(`rmd bundle export: <path> is required — usage: rmd bundle export <path>\n` + USAGE);
+    console.error(`rmd bundle export: <path> is required — usage: rmd bundle export <path>\n` + usageOf("bundle"));
     return 2;
   }
   const settingsPath = opts.settingsPath ?? join(repoRoot, "settings", "worker.json");
@@ -42106,12 +42189,12 @@ async function correctCommand(rest: string[]): Promise<number> {
   const taskId = rest[0];
   const badArg = unknownArgError("correct", rest.slice(1), ["--pr", "--reason"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("correct"));
     return 2;
   }
   const prFlag = flagValue(rest, "--pr");
   if (!prFlag) {
-    console.error(`rmd correct: --pr <n> is required — usage: ${commandSyntax("correct")}\n` + USAGE);
+    console.error(`rmd correct: --pr <n> is required — usage: ${commandSyntax("correct")}\n` + usageOf("correct"));
     return 2;
   }
 
@@ -42156,12 +42239,12 @@ async function releaseCommand(rest: string[]): Promise<number> {
   const taskId = rest[0];
   const badArg = unknownArgError("release", rest.slice(1), ["--reason"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("release"));
     return 2;
   }
   const reason = flagValue(rest, "--reason");
   if (!reason) {
-    console.error(`rmd release: --reason <text> is required — usage: ${commandSyntax("release")}\n` + USAGE);
+    console.error(`rmd release: --reason <text> is required — usage: ${commandSyntax("release")}\n` + usageOf("release"));
     return 2;
   }
 
@@ -42258,7 +42341,7 @@ export function progressWatchdogCommand(
 ): number {
   const badArg = unknownArgError("progress-watchdog", rest, ["--state-root"], ["--json", "--request-restart"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("progress-watchdog"));
     return 2;
   }
   const stateDir = flagValue(rest, "--state-root") ?? join(loadConfig().root, "state");
@@ -42452,7 +42535,7 @@ export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedR
   const taskId = rest[0];
   const badArg = claimArgumentError(rest);
   if (badArg !== null || taskId === undefined) {
-    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + usageOf("claim"));
     return 2;
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
@@ -42533,7 +42616,7 @@ export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {})
   const taskId = rest[0];
   const badArg = claimArgumentError(rest, true);
   if (badArg !== null || taskId === undefined) {
-    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + usageOf("claim"));
     return 2;
   }
   const intervalMs = Number(flagValue(rest, "--interval-ms") ?? DISPATCH_CLAIM_RENEW_INTERVAL_MS);
@@ -43473,8 +43556,8 @@ const COMMANDS: readonly CommandSpec[] = [
 // reaches an operator on either surface without a per-command rewrite; docs/operator-guide.md's
 // verb-table preamble states the same condition in full prose for the reader who wants it.
 const USAGE_FOOTER =
-  "An UNKNOWN command, or an unrecognized argument to a command, prints this usage and exits\n" +
-  "NON-ZERO, spawning nothing — the control surface never falls through to a drain on bad input.\n" +
+  "An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.\n" +
+  "Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.\n" +
   "\n" +
   "A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT\n" +
   "can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a\n" +
@@ -43515,6 +43598,11 @@ function commandSpec(name: string): CommandSpec {
  */
 function commandSyntax(name: string): string {
   return commandSpec(name).syntax;
+}
+
+/** What an argument error prints after its message: that one command's usage. The whole list took 20 KB of a worker's context for one wrong flag. */
+function usageOf(name: string): string {
+  return `usage:\n  ${commandSyntax(name)}\n\nSee \`rmd ${name} --help\` for what each argument does.`;
 }
 
 // W1-T2777: moved to `src/lib/install-hash.ts` so `src/lib/worker.ts` can consume it
@@ -44056,7 +44144,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("note"));
         return 2;
       }
       return await noteCommand(rest);
@@ -44067,7 +44155,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("wipe-test"));
         return 2;
       }
       return await wipeTestCommand(rest);
@@ -44078,12 +44166,12 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("run-task"));
         return 2;
       }
       const badArg = unknownArgError("run-task", rest.slice(1), [], ["--allow-stale", "--rerun"]);
       if (badArg) {
-        console.error(badArg + "\n" + USAGE);
+        console.error(badArg + "\n" + usageOf("run-task"));
         return 2;
       }
       /* c8 ignore next 6 -- entering a real task run mutates git/PR state; runTask itself is tested through injectable deps */
@@ -44101,7 +44189,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("review"));
         return 2;
       }
       /* c8 ignore next 2 -- dispatch glue enters GitHub-backed reviewCommand; reviewCommand has injectable tests */
@@ -44117,7 +44205,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("dep-review"));
         return 2;
       }
       /* c8 ignore next 2 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
@@ -44130,7 +44218,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("receipt"));
         return 2;
       }
       return await receiptCommand(arg, rest.slice(1), { repoRoot, resolveOwnerRepo });
@@ -44141,10 +44229,10 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("replay"));
         return 2;
       }
-      return replayCommand(arg, rest[1], rest.slice(2), { usage: USAGE, commandSyntax: commandSyntax("replay") });
+      return replayCommand(arg, rest[1], rest.slice(2), { usage: usageOf("replay"), commandSyntax: commandSyntax("replay") });
     },
   ],
   ["risk-judge-eval", async (rest) => await evaluateRiskJudgeDispositionCommand(rest)],
@@ -44156,9 +44244,9 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["emissions", (rest) => emissionsCommand(rest)],
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
   // W1-T15792: host memory admits it before that reservation opens.
-  ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, USAGE))],
+  ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, usageOf("check-proof")))],
   ["reap-branches", (rest) => reapBranchesCommand(rest)],
-  ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("ledger-grep") })],
+  ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: usageOf("ledger-grep"), commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
     ? selectedRegistryShadowMain(rest.slice(1)) : readOnlyInspectionCommand(rest)],
   ["gh", async (rest) => await ghCommand(rest)],
@@ -44265,16 +44353,16 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["up", async (rest) => await upCommand(rest)],
   ["sync", (rest) => syncCommand(rest)],
   ["doctor", async (rest) => await doctorCommand(rest, { repoRoot })],
-  ["status", async (rest) => await statusCommand(rest, { usage: USAGE, repoRoot, resolveOwnerRepo })],
+  ["status", async (rest) => await statusCommand(rest, { usage: usageOf("status"), repoRoot, resolveOwnerRepo })],
   ["mcp", async (rest) => await operatorMcpCommand(rest, loadConfig(), repoRoot, (deps) => createOperatorMcpServer(deps))],
-  ["case-file", async (rest) => await caseFileCommand(rest, { usage: USAGE, repoRoot, resolveOwnerRepo, resolveTaskPlan: reportTaskPlan })],
+  ["case-file", async (rest) => await caseFileCommand(rest, { usage: usageOf("case-file"), repoRoot, resolveOwnerRepo, resolveTaskPlan: reportTaskPlan })],
   ["sweep", async (rest) => await sweepCommand(rest)],
   [
     "fix",
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("fix"));
         return 2;
       }
       return await fixCommand(rest);
@@ -44289,7 +44377,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("correct"));
         return 2;
       }
       return await correctCommand(rest);
@@ -44300,7 +44388,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("release"));
         return 2;
       }
       return await releaseCommand(rest);
@@ -44313,7 +44401,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["triage", async (rest) => await triageCommand(rest)],
   ["ratify", (rest) => ratifyCommand(rest)],
   ["digest", async (rest) => await digestCommand(rest)],
-  ["digest-plist", async (rest) => await digestPlistCommand(rest, { usage: USAGE })],
+  ["digest-plist", async (rest) => await digestPlistCommand(rest, { usage: usageOf("digest-plist") })],
   ["ops", async (rest) => await opsCommand(rest)],
   ["alert-fix", async (rest) => await alertFixCommand(rest)],
   ["issues", async (rest) => await issuesCommand(rest)],
@@ -44321,13 +44409,13 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["project", async (rest) => await projectCommand(rest)],
   ["onboard", async (rest) => await onboardCommand(rest)],
   ["skill", async (rest) => await skillCommand(rest)],
-  ["learnings", (rest) => learningsCommand(rest, { usage: USAGE, repoRoot, resolveOwnerRepo })],
+  ["learnings", (rest) => learningsCommand(rest, { usage: usageOf("learnings"), repoRoot, resolveOwnerRepo })],
   ["bundle", (rest) => bundleCommand(rest)],
   ["knowledge", (rest) => knowledgeCommand(rest)],
   [
     "trace",
     async (rest) => {
-      return await traceCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("trace"), repoRoot,
+      return await traceCommand(rest, { usage: usageOf("trace"), commandSyntax: commandSyntax("trace"), repoRoot,
         resolveOwnerRepo, resolveTaskPlan: reportTaskPlan });
     },
   ],
@@ -44344,7 +44432,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("approve"));
         return 2;
       }
       return await approveCommandMirrored(rest);
@@ -44360,7 +44448,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("reframe"));
         return 2;
       }
       return await reframeCommand(rest);
@@ -45065,7 +45153,7 @@ export function fixCommandHost(): FixCommandHost {
     get MERGE_UP_TO_DATE_REASON() { return MERGE_UP_TO_DATE_REASON; },
     get MISSING_COMMIT_MESSAGE_REASON() { return MISSING_COMMIT_MESSAGE_REASON; },
     get PLAN_SCOPE_PATHS() { return "plan/** (or MASTER-PLAN.md/ORIENTATION.md)"; },
-    get USAGE() { return USAGE; },
+    get USAGE() { return usageOf("fix"); },
     get acceptanceGateBodyRepair() { return acceptanceGateBodyRepair; },
     get addedTestCriterion() { return addedTestCriterion; },
     get addedTestFilesAtHead() { return addedTestFilesAtHead; },
@@ -45155,7 +45243,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
   return {
     ...ports,
     buildSweepEffects,
-    USAGE,
+    USAGE: usageOf("sweep"),
     DEFAULT_BUDGET_USD,
     DEFAULT_WORKER_STALL_MS,
     buildReviewerHealthRoute,
@@ -45222,7 +45310,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     sweepPostFixReverification,
     updatedForWorkflowFromLedger,
     runOneShotSweep,
-    handedOffHeadRiskJudge,
+    handedOffHeadRiskJudge, checkMergedRiskStops,
     codeScanningJudgeDeps,
     sweepEscalationReconcile,
     sweepEscalationTriage,
