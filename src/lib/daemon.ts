@@ -4471,6 +4471,12 @@ interface SweepRetrigger {
 export interface SweepLiveness {
   /** True while a `deps.sweep()` promise is still executing, INCLUDING after its await was abandoned by the wall-clock bound. */
   inFlight: boolean;
+  /** W1-T19108: the pass's own promise while it executes, so a STOP can wait out an abandoned pass before the read plane closes under it. */
+  settled?: Promise<unknown>;
+  /** W1-T19108: how long a STOP waits on `settled`: the pass's own wall-clock bound again, so a read only as slow as one more bound is waited out. */
+  settledWaitMs?: number;
+  /** W1-T19108: the loop returned with this pass still executing, so the caller now closes the read plane under it. */
+  leftAtExit?: boolean;
   /** W1-T8170: successful completion, including a pass that settled after its wait bound. */
   lastCompletedAtMs?: number;
   conflictGarden?: SweepConflictGarden;
@@ -4512,6 +4518,13 @@ async function runGatedSweep(
   // W1-T3618: the pass's own outcome, captured ONLY when it genuinely settles inside the race below — an abandoned pass's eventual value arrives after this
   // function has already returned to its caller and must never be attributed to a LATER tick's cycle.
   let outcome: SweepCycleOutcome | undefined;
+  // W1-T19108: the exit closing the plane under a pass it left behind is not a failure of the pass. Any other error still is, and so
+  // is a plane that stops while the loop runs.
+  const logSweepError = (e: unknown, extra: Record<string, unknown> = {}): void => {
+    const error = String((e as Error)?.message ?? e);
+    if (liveness?.leftAtExit && error === "read plane stopped") log("daemon.sweep.left_at_exit", { error, ...extra });
+    else log("daemon.sweep.failed", { error, ...extra });
+  };
   try {
     if (deps.claimSweepSettled) await deps.claimSweepSettled;
     const bound = learnedSweepBound(sweepBound);
@@ -4557,6 +4570,7 @@ async function runGatedSweep(
       if (elapsedMs > bound.boundMs) reportOverdue(elapsedMs);
     };
     const sweepPromise: Promise<SweepCycleOutcome | void | undefined> = Promise.resolve().then(() => deps.sweep!(continueReviewAdmissions));
+    if (liveness) { liveness.settled = sweepPromise; liveness.settledWaitMs = bound.boundMs; }
     // Clear on settlement, never abandonment: attaching to the pass promise keeps the flag through the abandon-to-settle re-entry window. Use `then(onOk,
     // onErr)`, not `finally`, to avoid a derived unhandled rejection.
     void sweepPromise.then(() => {
@@ -4594,9 +4608,7 @@ async function runGatedSweep(
         log("daemon.sweep.abandoned", { elapsed_ms: elapsedMs, bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
         // Never leave the real pass's eventual outcome unhandled — it may resolve or throw well after this
         // call has moved on, which the reconciler's shared mutex is what makes safe.
-        sweepPromise.catch((e) => {
-          log("daemon.sweep.failed", { error: String((e as Error)?.message ?? e), after_abandon: true });
-        });
+        sweepPromise.catch((e) => logSweepError(e, { after_abandon: true }));
       } else {
         outcome = winner ?? undefined;
       }
@@ -4604,7 +4616,7 @@ async function runGatedSweep(
       if (timer) clearTimeout(timer);
     }
   } catch (e) {
-    log("daemon.sweep.failed", { error: String((e as Error)?.message ?? e) });
+    logSweepError(e);
   } finally {
     await stopSweepTicker();
   }
@@ -6826,7 +6838,22 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     const releaseReviewIntake = holdReviewIntake(`daemon exiting (${stopReason}); review intake is closed`);
     try { return await settleSummary(stopReason, stopDetail, reporting); }
     // W1-T15983: the pulse outlives the stop drain (an in-flight sweep, reviews, judging), so a held exit is named.
-    finally { releaseReviewIntake(); livenessPulse?.stop(); }
+    finally {
+      releaseReviewIntake(); livenessPulse?.stop();
+      if (sweepLiveness.inFlight) sweepLiveness.leftAtExit = true;
+    }
+  };
+  /** W1-T19108: a STOP waits out a pass abandoned past its bound, for up to one more of its own bounds, so the read plane does not
+   *  close under it. Only a STOP waits: the other exits have their own limit on a pass (W1-T13888, W1-T14709) and leave it. */
+  const settleAbandonedSweep = async (report: typeof emitLog): Promise<void> => {
+    if (!sweepLiveness.inFlight || !sweepLiveness.settled) return;
+    const waitMs = sweepLiveness.settledWaitMs ?? 0;
+    report("daemon.exit_waiting_on_sweep", { wait_ms: waitMs, reason: "an abandoned sweep pass is still reading; the read plane closes after it settles" });
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([sweepLiveness.settled.then(() => undefined, () => undefined),
+        new Promise<void>((resolve) => { drainTimer = setTimeout(resolve, Math.min(2 ** 31 - 1, waitMs)); })]);
+    } finally { clearTimeout(drainTimer); }
   };
   const settleSummary = async (stopReason: DaemonStopReason, stopDetail?: string, reporting: SettlementReporting = createSettlementReporting()): Promise<DaemonSummary> => {
     const report = reporting.report;
@@ -6857,6 +6884,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       if (stopReason === "stopped" && !stoppingForSignal) {
         closeLightPassRefills();
         if (backgroundSweep) await backgroundSweep;
+        await settleAbandonedSweep(report);
         abandonedInFlightReviews = await drainInFlightReviews({ boundMs: sweepWallClockBoundMs });
       }
       await awaitDetachedJudging();
