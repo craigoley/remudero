@@ -8,8 +8,9 @@
  * This module runs the same gate as a child process (never on the daemon's event loop) and names the
  * failing steps so the worker can be handed them before the PR opens.
  *
- * Only the census/ratchet fast gate runs here, not the selector's neighbouring suites: those take
- * minutes per build and already run under CI; the fast gate is the set a build can satisfy alone.
+ * Only the census/ratchet fast gate runs on the host, not the selector's neighbouring suites: those take
+ * minutes per build and already run under CI; the fast gate is the set a build can satisfy alone. A build with a hosted
+ * run also has the tests it is most likely to break run there, and the older ones it broke join the failed steps.
  *
  * W1-T9619 — THE GATE RUNS TRUSTED CODE, CONTAINED, AND ITS VERDICT IS ONE THE HARNESS OBSERVED. The gate's
  * steps run scripts the worktree holds, unreviewed. So: the entry is always the harness's own code with
@@ -43,10 +44,11 @@ import { TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
 import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-spool.js";
-import { hostedGateStanding, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
+import { BROKEN_SUITE_STEP, hostedGateStanding, hostedSuitesWaitMs, hostGateRow, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
 import { producerAudit, producerAuditLedgerField, PRODUCER_AUDIT_METHOD, type ProducerAudit } from "./producer-audit.js";
-import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGateFiles, type HostedGateRecord, type HostedGateRun, type HostedGateVerdict } from "./preopen-gate-hosted.js";
+import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGateFiles, type HostedGateRecord, type HostedGateRun, type HostedGateVerdict, type HostedSuites } from "./preopen-gate-hosted.js";
+import { HOSTED_LIMITS, type FailingSuite } from "./nearby-suites.js";
 
 export const PREOPEN_GATE_STEP = "implement.preopen_gate";
 export const PREOPEN_UNMEASURED_ALERT_AT = 3;
@@ -88,7 +90,7 @@ export function updatePreopenGateAlert(opts: {
     const prior = rows.findLast(row => row.step === `${PREOPEN_GATE_STEP}.alert` && (row.action === "raised" || row.action === "cleared"));
     const identity = { taskId: "HARNESS", summary: "fleet pre-open gates are unmeasured" };
     const meta = { source: PREOPEN_GATE_STEP, host: opts.host ?? "fleet", clock: opts.clock ?? systemClock };
-    const lastGate = rows.findLast(row => row.step === PREOPEN_GATE_STEP);
+    const lastGate = rows.map(hostGateRow).findLast(row => row.step === PREOPEN_GATE_STEP);
     const unhealthy = health.state === "unhealthy";
     if ((unhealthy || streak.alert) && (prior?.action !== "raised" || unhealthy && prior.health_state !== "unhealthy")) {
       spoolEscalation(opts.stateDir, {
@@ -918,20 +920,53 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
     beside = deps.hosted ? await startHostedBeside(worktreePath, deps.hosted, deps, clock) : undefined;
     const asked = now();
     const decision = beside ? await decideByHosted(beside, health.state === "unhealthy" ? "the host's gate is on trial" : hostedGateStanding(rows, asked), deps) : undefined;
+    // The first time, a part gets the time after which it would end itself (HOSTED_LIMITS).
+    if (beside) beside.suitesWaitMs = hostedSuitesWaitMs(rows, asked) ?? HOSTED_LIMITS.endMs;
     const measured = await measurePreopenGate(worktreePath, deps, health.backstopMs, decision?.run ? asked : beside ? now() : startedAt, beside, decision?.run);
-    const result = beside ? { ...measured, hosted: { ...await beside.gate.finish(), hostResult: beside.hostResult, ...decision?.record } } : measured;
+    const result = beside ? await withHosted(measured, beside, decision, clock) : measured;
     // An injected runner without history owns its deadline; do not claim a bound it did not use.
     if (deps.runGate && !deps.history) return result;
     return { ...result, backstopMs: health.backstopMs, backstopBasis: health.backstopBasis, canary: lease !== undefined };
   } finally {
     lease?.release();
+    beside?.over.abort();
     // A gate that threw still takes its scratch ref down.
     await beside?.gate.finish(true);
   }
 }
 
-/** W1-T17962: the hosted run of one gate, the pre-push answer it waited for, and the host's own fast-gate result. */
-interface HostedBeside { gate: HostedGate; prePush?: { asked: PushGateOutcome; durationMs: number }; hostResult?: PreopenGateResult["kind"] }
+/**
+ * W1-T17962: the hosted run of one gate, the pre-push answer it waited for, and the host's own fast-gate result. `suites` is
+ * the wait for the run's suite reports, which goes on beside the host's own checks; `over` ends it with the gate.
+ */
+interface HostedBeside {
+  gate: HostedGate; prePush?: { asked: PushGateOutcome; durationMs: number }; hostResult?: PreopenGateResult["kind"];
+  suitesWaitMs?: number; suites?: Promise<HostedSuites | undefined>; over: AbortController;
+}
+
+/** `measured` with what the hosted run said: its record for the row, and the older tests the build broke as failed steps. */
+async function withHosted(measured: PreopenGateResult, beside: HostedBeside, decision: HostedDecision | undefined, clock: Clock): Promise<PreopenGateResult> {
+  const record = await beside.gate.finish();
+  const doneAt = clock.now();
+  const suites = await beside.suites;
+  const hosted = { ...record, hostResult: beside.hostResult, ...decision?.record, ...(suites ? { suites: { ...suites, waitedMs: clock.now() - doneAt } } : {}) };
+  const broken = suites?.broken ?? [];
+  if (broken.length === 0 || (measured.kind !== "pass" && measured.kind !== "fail")) return { ...measured, hosted };
+  const failed = measured.kind === "fail" ? measured : { failedSteps: [], failedDetail: {} };
+  const details = broken.slice(0, BROKEN_SUITES_WITH_DETAIL).map((suite) => [brokenSuiteStep(suite), brokenSuiteDetail(suite)]);
+  return { ...measured, kind: "fail", failedSteps: [...failed.failedSteps, ...broken.map(brokenSuiteStep)],
+    failedDetail: { ...failed.failedDetail, ...Object.fromEntries(details) }, hosted };
+}
+
+/** BACKSTOP: how many broken tests are handed back with what they said, so that the prompt stays readable. The others are named. */
+const BROKEN_SUITES_WITH_DETAIL = 10;
+const brokenSuiteStep = ({ suite }: FailingSuite): string => `${BROKEN_SUITE_STEP}${suite}`;
+
+/** What a broken test said, and every title when its cut text lost one. It comes from outside, so it is redacted and cut here again. */
+function brokenSuiteDetail({ titles, detail }: FailingSuite): string {
+  const whole = titles.every((title) => detail.includes(title));
+  return gateDetailTail(redactProofOutput([detail, ...(whole ? [] : titles.map((title) => `✖ ${title}`))].join("\n")));
+}
 
 /** One head in this many is still judged by both gates, so that a hosted gate that has gone wrong is seen. */
 export const HOSTED_GATE_COMPARE_ONE_IN = 10;
@@ -962,22 +997,23 @@ async function decideByHosted({ gate, prePush }: HostedBeside, standing: HostedG
  * push and the event go on beside the host's gate. Undefined for a build that has no hosted run.
  */
 async function startHostedBeside(worktreePath: string, hosted: NonNullable<PreopenGateOptions["hosted"]>, deps: PreopenGateOptions, clock: Clock): Promise<HostedBeside | undefined> {
+  const over = new AbortController();
   const unsent = (reason: string): HostedGate => {
     const answer = () => Promise.resolve<HostedGateRecord>({ outcome: "not_pushed", reason });
-    return { wait: answer, finish: answer };
+    return { wait: answer, finish: answer, suites: () => Promise.resolve(undefined) };
   };
   try {
     const run = await hosted(worktreePath);
     if (run === undefined) return undefined;
     const from = clock.now();
     const asked = await unlessStopped(() => (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath), deps.signal);
-    if (asked === undefined) return { gate: unsent("the build was stopped") };
+    if (asked === undefined) return { over, gate: unsent("the build was stopped") };
     const prePush = { asked, durationMs: clock.now() - from };
-    if (asked.kind !== "pass" || asked.key === undefined) return { prePush, gate: unsent(`the pre-push checks did not pass: ${asked.kind === "skipped" ? asked.reason : asked.kind}`) };
-    return { prePush, gate: startHostedGate(run, asked.key, classifyHostedGate, clock) };
+    if (asked.kind !== "pass" || asked.key === undefined) return { over, prePush, gate: unsent(`the pre-push checks did not pass: ${asked.kind === "skipped" ? asked.reason : asked.kind}`) };
+    return { over, prePush, gate: startHostedGate(run, asked.key, classifyHostedGate, clock) };
   } catch (error) {
     // The host's gate runs whatever happened here, and the row says why nothing was sent.
-    return { gate: unsent(`the hosted run could not be prepared: ${boundFailureLine(String((error as Error)?.message ?? error))}`) };
+    return { over, gate: unsent(`the hosted run could not be prepared: ${boundFailureLine(String((error as Error)?.message ?? error))}`) };
   }
 }
 
@@ -1042,6 +1078,10 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   const progress = run.stepLog === undefined ? undefined : gateProgress(run.stepLog, endedAt);
   const lightShadow = <R extends PreopenGateResult>(result: R): R => (light === undefined && !lightMode && progress === undefined ? result : { ...result, ...(light === undefined ? {} : { light }), ...(lightMode ? { gateMode: "light" as const } : {}), ...(progress === undefined ? {} : { progress }) });
   if (fast.kind === "unmeasured") return lightShadow(fast);
+  if (beside) {
+    beside.suites = beside.gate.suites({ waitMs: beside.suitesWaitMs!, lookEveryMs: deps.hostedLooks?.lookEveryMs,
+      signal: AbortSignal.any([beside.over.signal, ...(deps.signal ? [deps.signal] : [])]) });
+  }
   // W1-T11257: in shadow, recorded beside the gate's own verdict and never handed to the worker.
   const audited = await shadowProducerAudit(worktreePath, deps);
   const shadow = <R extends PreopenGateResult>(result: R): R => {
@@ -1192,12 +1232,32 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
  * step in `failedSteps` is printed: `failedDetail` also holds the steps the gate's own sandbox broke.
  * W1-T18788: `leftOut` names the worker's changes the commit does not hold, while the worker can still act on them.
  * W1-T18884: it asks for `--light`, the check the harness itself repeats, and names any failed step that check leaves out.
+ * An older test the build broke ({@link BROKEN_SUITE_STEP}) is listed by itself, with the choice between the change and the test.
  */
 export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = []): string {
   const notInLight = failedSteps.filter((step) => LIGHT_GATE_SKIPPED_JOBS.includes(step));
+  const broken = failedSteps.filter((step) => step.startsWith(BROKEN_SUITE_STEP));
+  const steps = failedSteps.filter((step) => !broken.includes(step));
+  const item = (step: string, name: string): string[] => [`  - ${name}`, ...(Object.hasOwn(failedDetail, step) ? [envelope(neutralizeFenceMarkers(failedDetail[step]), "ci-log")] : [])];
   return [
-    "Before your pull request opens, the harness ran `rmd preflight --fast` on your tree and these steps FAILED:",
-    ...failedSteps.flatMap((s) => [`  - ${s}`, ...(Object.hasOwn(failedDetail, s) ? [envelope(neutralizeFenceMarkers(failedDetail[s]), "ci-log")] : [])]),
+    ...(steps.length === 0 ? [] : [
+      "Before your pull request opens, the harness ran `rmd preflight --fast` on your tree and these steps FAILED:",
+      ...steps.flatMap((step) => item(step, step)),
+    ]),
+    ...(broken.length === 0 ? [] : [
+      ...(steps.length === 0 ? [] : [""]),
+      `${steps.length === 0 ? "Before your pull request opens, the harness ran" : "It also ran"} the older tests that your change is most likely to break. These passed on main and FAIL with your change:`,
+      ...broken.flatMap((step) => item(step, step.slice(BROKEN_SUITE_STEP.length))),
+      "Decide for each one which of these is true:",
+      "  - Your change is wrong: the test protects something that must still hold. Fix your change.",
+      "  - Your task really makes the test outdated. Make the smallest edit to it that matches the new behaviour, and keep every assertion that still applies.",
+      "Never delete, skip or weaken a test to make it pass.",
+      harnessOwnsGit
+        ? "The harness commits only the files your task declares. If it does not declare that test file, make the older test pass with a change inside a declared file."
+        : "If your task does not declare that test file, leave it as it is: make the older test pass with a change inside a declared file.",
+      "If that is not possible, name the test file and what needs it in your REPORT, so the task's `files:` can be corrected.",
+      "The check named below does not run these tests. Run each by itself: `node --test --import tsx --import ./test/setup/tmp-hygiene.ts <test file>`.",
+    ]),
     ...(leftOut.length === 0 ? [] : [
       "",
       "You changed these files, but your commit does NOT hold them, so the checks ran without them, as they will on the pull request:",
