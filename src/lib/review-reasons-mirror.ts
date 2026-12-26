@@ -21,7 +21,7 @@ import { join } from "node:path";
 import type { Clock } from "./clock.js";
 import { reviewFindingsRelPath } from "./feedback-landing.js";
 import { earlierAnswersOfRow, type AnsweredFinding } from "./review-earlier-findings.js";
-import { createIncrementalLedgerUnion } from "./ledger-union.js";
+import { createIncrementalLedgerUnion, ledgerRowsFor } from "./ledger-union.js";
 import { privateRecordsDestination, type EscalationRegistryRead } from "./plan-destination.js";
 
 type Row = Record<string, unknown>;
@@ -177,6 +177,8 @@ export type MirrorApi = (args: string[], body?: unknown) => Promise<unknown>;
 
 export interface ReviewReasonsMirrorPorts {
   readRows: () => readonly Row[];
+  /** These pull requests' whole `review.posted` rows, for a failed review that {@link readRows} returns with no reason. */
+  readWholeReviews: (prNumbers: readonly number[]) => Promise<readonly Row[]>;
   destination: () => { owner: string; repo: string } | { off: string };
   api: MirrorApi;
   log: (row: Row) => void;
@@ -266,8 +268,21 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   if (pending.length === 0) return { state: "idle" };
   const destination = ports.destination();
   if ("off" in destination) return { state: "off", reason: destination.off };
+  const pendingPaths = new Set(pending.map(pathOf));
+  let reviews = mirroredReviewsOf(rows);
+  // A digest written before W1-T18044 widened the projection holds a failed review without its reason or its findings.
+  const short = [...new Set(reviews.filter((r) => pendingPaths.has(pathOf(r)) && r.state === "failure" && r.failure === undefined).map((r) => r.prNumber))];
+  if (short.length > 0) {
+    try {
+      const whole = new Map((await ports.readWholeReviews(short)).map((row) => [reviewKeyOf(row), row]));
+      reviews = mirroredReviewsOf(rows.map((row) => (row.step === "review.posted" ? whole.get(reviewKeyOf(row)) : undefined) ?? row));
+    } catch (e) {
+      // deliberate: a record without its reason is what this read prevents, so nothing is pushed and the reviews stay pending.
+      return failure(ports, rows, pending, `the failed reviews could not be read in full: ${errorText(e)}`);
+    }
+  }
   const reviewsAt = new Map<string, MirroredReview[]>();
-  for (const r of mirroredReviewsOf(rows)) {
+  for (const r of reviews) {
     const path = pathOf(r);
     reviewsAt.set(path, [...(reviewsAt.get(path) ?? []), r]);
   }
@@ -276,10 +291,10 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   let commit = "";
   try {
     for (const batch of batchesOf(pending)) {
-      const reviews = pending.filter((r) => batch.includes(pathOf(r)));
-      commit = await commitHeads(ports, destination, new Map(batch.map((path) => [path, renderHeadRecord(reviewsAt.get(path)!)])), reviews.length);
+      const landing = pending.filter((r) => batch.includes(pathOf(r)));
+      commit = await commitHeads(ports, destination, new Map(batch.map((path) => [path, renderHeadRecord(reviewsAt.get(path)!)])), landing.length);
       const at = ports.clock.iso();
-      for (const r of reviews) {
+      for (const r of landing) {
         ports.log({ step: REVIEW_REASONS_MIRRORED_STEP, at, review_key: r.key, pr_number: r.prNumber, head_sha: r.headSha,
           round: r.round, path: pathOf(r), commit });
         landed.add(r.key);
@@ -300,8 +315,8 @@ const PROJECTED_FIELDS = ["step", "ts", "pr_url", "head_sha", "state", "reviewer
   "finding_unverified_count", "review_record_path"] as const;
 
 /** The daemon's one long-lived reader: each rotation is parsed once, then only the live file's new bytes.
- *  `reducerVersion` stays at 1 although W1-T18044 widened the projection: a rotation digested before then lacks only the
- *  new fields of reviews already mirrored, and a new version would re-read every archive on the daemon's loop. */
+ *  `reducerVersion` stays at 1 although W1-T18044 widened the projection: a new version would re-read every archive on the
+ *  daemon's loop. A pending failed review that an older digest holds without its reason is read by {@link readWholeReviews}. */
 const mirrorUnion = createIncrementalLedgerUnion({
   holder: "review-reasons-mirror", reducerVersion: "1",
   project: (row) => Object.fromEntries(PROJECTED_FIELDS.filter((f) => f in row).map((f) => [f, row[f]])),
@@ -312,6 +327,13 @@ export function readReviewReasonsRows(stateDir: string): readonly Row[] {
   const read = mirrorUnion(stateDir, { step: [...REVIEW_REASONS_READ_STEPS], refuseIncomplete: true });
   if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
   return read.rows as readonly Row[];
+}
+
+/** These pull requests' `review.posted` rows with every field, read off the daemon's loop from the archives that hold them. */
+export async function readWholeReviews(stateDir: string, prNumbers: readonly number[]): Promise<readonly Row[]> {
+  const read = await ledgerRowsFor(stateDir, { prNumbers, steps: ["review.posted"] }, { refuseIncomplete: true });
+  if (!read.ok) throw new Error(`the ledger under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
+  return read.rows;
 }
 
 /** A `gh` JSON call: the daemon's own GitHub App credential. */
@@ -337,6 +359,7 @@ export function liveReviewReasonsMirrorPorts(stateDir: string, w: { code?: strin
   registry?: EscalationRegistryRead }): ReviewReasonsMirrorPorts {
   return {
     readRows: () => readReviewReasonsRows(stateDir),
+    readWholeReviews: (prNumbers) => readWholeReviews(stateDir, prNumbers),
     destination: privateRecordsDestination({ stateDir, code: w.code, reader: "review-reasons", log: w.log, registry: w.registry }),
     api: ghMirrorApi(w.gh),
     log: ({ step, ...rest }) => w.log(String(step), rest),
