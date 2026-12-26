@@ -11,11 +11,10 @@ const policy = { intervalMs: 86400000, probeIntervalMs: 60000, timeoutMs: 300000
   backoffMs: 60000, maxBackoffMs: 3600000, maxFailures: 3, maxActiveLanes: 1 };
 const BLOBS = 1200;
 
-/** A store with young loose objects that nothing refers to and with packs, more of both than its own limits tolerate. Git
+/** A store with young loose objects that nothing refers to and with packs, more of both than the limits here tolerate. Git
  *  gathers unreachable objects only in the gc that many packs call for; loose objects alone call for a smaller one. */
 function storeWithYoungUnreachableObjects(kind: string): { store: GitRepo; ids: string[] } {
   const store = gitRepo({ kind });
-  store.git("config", "gc.auto", "1");
   store.git("config", "gc.autoPackLimit", "2");
   store.git("config", "gc.autoDetach", "false");
   for (const n of [1, 2, 3]) {
@@ -32,10 +31,11 @@ function storeWithYoungUnreachableObjects(kind: string): { store: GitRepo; ids: 
   return { store, ids: made.stdout.trim().split("\n") };
 }
 
-/** Whether git's own automatic upkeep finds the store due from a worktree that was just cut. */
+/** Whether git's own automatic upkeep finds the store due from a worktree that was just cut. The suite's
+ *  setup turns automatic gc off through the environment, so the limit is named on the command line, which wins. */
 function tidiesWhenNew(store: GitRepo, name: string): boolean {
   const tree = store.addWorktree(join(store.dir, ".git", `rmd-test-${name}`), name);
-  const run = spawnSync("git", ["-C", tree.dir, "gc", "--auto"], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
+  const run = spawnSync("git", ["-C", tree.dir, "-c", "gc.auto=1", "gc", "--auto"], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } });
   assert.equal(run.status, 0, run.stderr);
   return /Auto packing the repository/.test(run.stderr);
 }
