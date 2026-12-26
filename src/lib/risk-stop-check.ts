@@ -24,6 +24,8 @@ export interface MergedRiskStop {
   key: string;
   headSha: string;
   findings: readonly string[];
+  /** W1-T19178 — the digest its judge's prompt is kept under, for a replay. */
+  inputDigest?: string;
 }
 
 /** `confirmed`: main holds the fault. `false_alarm`: no finding holds. `unproven`: the judge never showed a place that
@@ -187,7 +189,7 @@ export async function settleRiskStop(stop: MergedRiskStop, deps: RiskStopFiling)
   }
   deps.log(RISK_STOP_CHECKED_STEP, {
     pull_request: stop.key, pr_number: stop.prNumber, head_sha: stop.headSha, label: verdict.label, decided_by: "main_check",
-    judge_model: deps.judgeModel, evidence_sha: mainSha, findings: stop.findings, asks: verdict.asks, reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), ...(entry === undefined ? {} : { feedback_id: entry }),
+    judge_model: deps.judgeModel, evidence_sha: mainSha, findings: stop.findings, ...(stop.inputDigest === undefined ? {} : { input_digest: stop.inputDigest }), asks: verdict.asks, reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), ...(entry === undefined ? {} : { feedback_id: entry }),
     cost_usd: deps.spentUsd(),
   });
   return verdict;
