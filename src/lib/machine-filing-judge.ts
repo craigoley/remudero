@@ -64,7 +64,7 @@ import {
   FLAKE_INCIDENT_MAIN_INHERITED_STEP, flakeIncidentMainInherited, type FlakeIncidentRecordEvidence, type FlakeJudgeEvidencePort, type MainRedAtBase,
 } from "./flake-incident-gardener.js";
 import {
-  isMechanicalDecision, mechanicalReleaseProvenance, mechanicalRetirementReason, mechanicalRuleName, mechanicalRuling, mechanicalRulingRow,
+  isMechanicalDecision, mechanicalEscalation, mechanicalReleaseProvenance, mechanicalRetirementReason, mechanicalRuleName, mechanicalRuling, mechanicalRulingRow,
   corpusCoversWindow, queuedStoppedCauseRuling, RULE_3_LOW_PRIVILEGE, TASK_ACTIVITY_STEPS, taskActivity, type MechanicalDecision, type MechanicalReleaseProvenance, type SymptomReading,
 } from "./mechanical-rulings.js";
 import { lintTask, promoteIntroducedPlanOnlyDiagnostics, rulingVerifyViolation, taskRulingPin, type LintViolation } from "./task-linter.js";
@@ -771,6 +771,9 @@ interface MachineJudgeState {
   flakeReleased?: Record<string, string>;
   /** W1-T10371: the symptom count a rule-4 hold was last ledgered at, so a hold is re-recorded only when the count moves. */
   mechanicalHeld?: Record<string, number>;
+  /** W1-T19023: when each of those holds began, ISO-8601, kept until the hold ends ({@link runningHolds}). Beside the
+   *  counts, not in them, so an older daemon still reads the counts and writes these times back untouched. */
+  mechanicalHeldSince?: Record<string, string>;
 }
 
 interface ReaskEntry {
@@ -1386,6 +1389,8 @@ export function mechanicalDecisions(c: {
   released: ReadonlySet<string>;
   isMerged: (id: string) => boolean;
   log: MachineJudgePorts["log"];
+  /** W1-T19023: when each running rule-4 hold began, ISO-8601, and now. Absent: no hold ends by its age. */
+  holds?: { since: Readonly<Record<string, string>>; nowMs: number };
 }): Map<string, MechanicalDecision> {
   const decisions = new Map<string, MechanicalDecision>();
   const live = c.plan.tasks.filter((t) => t.status === "queued" && t.verify === "human" && t.retirement === undefined);
@@ -1430,9 +1435,10 @@ export function mechanicalDecisions(c: {
     return busy === undefined;
   };
   for (const task of c.candidates) {
+    const since = c.holds?.since[task.id];
     const ruling = mechanicalRuling(task, {
       operatorReleased: c.released.has(task.id), shipped: c.isMerged(task.id), declined: read.declined(task), symptom: reading(task),
-      familyCounts: countsOf(machineFamily(task)),
+      familyCounts: countsOf(machineFamily(task)), ...(since === undefined ? {} : { hold: { sinceMs: Date.parse(since), nowMs: c.holds!.nowMs } }),
     });
     if (!isMechanicalDecision(ruling)) continue;
     if (ruling.verdict === "release" && task.verify !== "human") continue;
@@ -1450,9 +1456,31 @@ export function mechanicalDecisions(c: {
 }
 
 /**
+ * W1-T19023: the starts of the holds still running. A hold ends when its record is released, retired, gone, escalated
+ * after the hold began, or edited into what rule 4 may not hold; a pass that could not read the record ends nothing.
+ * A start that is unreadable or in the future is dropped, so the hold begins again and is ledgered again.
+ */
+function runningHolds(c: {
+  state: MachineJudgeState;
+  plan: Plan;
+  released: ReadonlySet<string>;
+  /** True for a record this pass's plan may lack because it was not read or is held out. */
+  unread: (id: string) => boolean;
+  nowMs: number;
+}): Record<string, string> {
+  return Object.fromEntries(Object.entries(c.state.mechanicalHeldSince ?? {}).filter(([id, since]) => {
+    if (!(Date.parse(since) <= c.nowMs)) return false;
+    const task = c.plan.byId.get(id);
+    if (task === undefined) return c.unread(id);
+    if (c.released.has(id) || !(needsMachineJudgement(task) || parkedEscalation(task)) || mechanicalEscalation(task) !== undefined) return false;
+    return !(task.risk_ruling?.action === "escalate" && Date.parse(task.risk_ruling.judged_at) > Date.parse(since));
+  }));
+}
+
+/**
  * W1-T10371: apply the rules to every record this pass would judge or re-ask (a due record or a parked
  * escalation), BEFORE any model is asked. Each decision is ledgered as `machine_judge.mechanical_ruling`; a
- * hold only when its symptom count moved, so a quiet record is not re-recorded every pass.
+ * hold only when it begins or its symptom count moved, so a quiet record is not re-recorded every pass.
  * W1-T12838: rule 2 also re-measures every released machine record still waiting in the queue, unless the operator
  * declined the judge PR that retired it at its current pin.
  */
@@ -1465,8 +1493,10 @@ function decideMechanically(c: {
   excluded: ReadonlySet<string>;
   due: readonly Task[];
   isMerged: (id: string) => boolean;
+  unread: (id: string) => boolean;
 }): Map<string, MechanicalDecision> {
   if (c.ports.mechanical === undefined) return new Map();
+  const since = runningHolds({ ...c, nowMs: c.ports.clock.now() });
   const dueIds = new Set(c.due.map((t) => t.id));
   const candidates = c.plan.tasks.filter((t) =>
     !c.reapproval.has(t.id) && (dueIds.has(t.id) || parkedEscalation(t, c.released)) &&
@@ -1476,16 +1506,26 @@ function decideMechanically(c: {
   const queued = c.plan.tasks.filter((t) =>
     !candidateIds.has(t.id) && !c.reapproval.has(t.id) && releasedQueuedMachineTask(t, c.released) &&
     !c.excluded.has(judgementFamily(t)) && c.state.declined?.[t.id] !== taskRulingPin(t));
-  const decisions = mechanicalDecisions({ port: c.ports.mechanical, plan: c.plan, candidates, queued, released: c.released, isMerged: c.isMerged, log: c.ports.log });
+  const decisions = mechanicalDecisions({ port: c.ports.mechanical, plan: c.plan, candidates, queued, released: c.released, isMerged: c.isMerged, log: c.ports.log,
+    holds: { since, nowMs: c.ports.clock.now() } });
   const held: Record<string, number> = {};
+  let began = false;
   for (const [id, decision] of decisions) {
     if (decision.verdict === "hold") {
       held[id] = decision.count ?? 0;
-      if (c.state.mechanicalHeld?.[id] === held[id]) continue;
+      if (since[id] !== undefined && c.state.mechanicalHeld?.[id] === held[id]) continue;
+      began ||= since[id] === undefined;
+      since[id] ??= c.ports.clock.iso();
     }
-    c.ports.log("machine_judge.mechanical_ruling", { task_id: id, ...mechanicalRulingRow(decision) });
+    c.ports.log("machine_judge.mechanical_ruling", {
+      task_id: id, ...mechanicalRulingRow(decision), ...(decision.count === undefined ? {} : { count: decision.count }),
+      ...(decision.verdict === "hold" ? { held_since: since[id] } : decision.heldMs === undefined ? {} : { held_ms: decision.heldMs }),
+    });
   }
   c.state.mechanicalHeld = held;
+  c.state.mechanicalHeldSince = since;
+  // A new start is saved at once: a pass that dies in a later model call must not begin the window again.
+  if (began) writeAtomic(join(c.ports.stateDir, MACHINE_JUDGE_STATE_FILE), JSON.stringify(c.state) + "\n");
   return decisions;
 }
 
@@ -1578,6 +1618,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         if (t) {
           state.declined[id] = taskRulingPin(t);
           (state.operatorDeclined ??= {})[id] = ports.clock.iso();
+          delete state.mechanicalHeldSince?.[id];
         }
       }
     }
@@ -1659,7 +1700,9 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   const records = new Map<string, FamilyTrackRecord>();
   const ruled: Extract<MachineJudgement, { kind: "ruled" }>[] = [];
   // W1-T10371: the operator's four rulings come first; a record a rule decides is never judged or re-asked.
-  const decisions = decideMechanically({ ports, plan, state, released, reapproval: releaseEvidence.reapproval, excluded, due, isMerged });
+  const opsUnread = ports.ops?.().refusal !== undefined;
+  const decisions = decideMechanically({ ports, plan, state, released, reapproval: releaseEvidence.reapproval, excluded, due, isMerged,
+    unread: (id) => opsUnread || heldIds.has(id) });
   const mechRetire: { task: Task; decision: MechanicalDecision }[] = [];
   for (const [id, decision] of decisions) {
     const task = plan.byId.get(id)!;

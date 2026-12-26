@@ -28,7 +28,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
 import { fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, type GitRunner } from "./git-fetch-retry.js";
 import { ensureWorktreeConfigEnabledAsync } from "./worktree-config.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { SDKAssistantMessageError } from "@anthropic-ai/claude-agent-sdk";
 import {
   appendFileSync,
@@ -4636,6 +4636,7 @@ export const FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP = "worker.flight_signal.tripped";
 export const FLIGHT_SIGNAL_ERROR_LEDGER_STEP = "worker.flight_signal.error";
 /** Fingerprints are 16 hex characters: bounded, stable, and carrying no byte of the payload they stand for. */
 const FLIGHT_FINGERPRINT_CHARS = 16;
+const FLIGHT_FINGERPRINT_KEY = randomBytes(32);
 /** Turns the rolling window keeps per run; older turns fall out, so the hot path's cost is capped however long a run is. */
 export const FLIGHT_SIGNAL_WINDOW_TURNS = 24;
 /** Occurrences inside the window that trip either live predicate. Five, not the module's N>=3 default: re-running one
@@ -4647,7 +4648,8 @@ const FLIGHT_SIGNAL_MAX_RUNS = 64;
 
 /** A bounded identity for one tool call — the same name + stable-stringified input {@link hashToolCall} keys on. */
 export function toolCallFingerprint(name: string, input: unknown, cwd?: string): string {
-  return hashToolCall({ name, input: canonicalToolInput(name, input, cwd) }).slice(0, FLIGHT_FINGERPRINT_CHARS);
+  const identity = hashToolCall({ name, input: canonicalToolInput(name, input, cwd) });
+  return createHmac("sha256", FLIGHT_FINGERPRINT_KEY).update(identity).digest("hex").slice(0, FLIGHT_FINGERPRINT_CHARS);
 }
 
 /** A bounded identity for one error tool_result, normalised as flight-signals' own reducer normalises error text: numbers

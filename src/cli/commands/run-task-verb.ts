@@ -139,7 +139,7 @@ import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../
 import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
 import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
-import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
+import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, recordSelfCheckProofs, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
@@ -8647,6 +8647,7 @@ export async function maybeRunImplementSelfCheck(input: {
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
   timeoutMs?: number;
+  runProof?: SelfCheckProofRunner;
 }): Promise<ImplementSelfCheckOutcome | undefined> {
   const criteria = input.task.acceptance ?? [];
   const runner = input.runner;
@@ -8654,10 +8655,12 @@ export async function maybeRunImplementSelfCheck(input: {
   const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
-    check: async (_attempt, commitSha) => {
+    recordProofs: (headSha) => recordSelfCheckProofs({ criteria, worktreePath: input.worktreePath, headSha,
+      target: { owner: input.owner, repo: input.repo }, runProof: input.runProof }),
+    check: async (_attempt, commitSha, proofEvidencePath) => {
       const bound = new AbortController();
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
-        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
+        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha, proofEvidencePath }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
         budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId }), bound, timeoutMs);
       return result.transcript;

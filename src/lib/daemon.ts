@@ -181,6 +181,7 @@ import {
   type StaleReviewerSkipObservation,
 } from "./sweep.js";
 import { PLAN_TASK_MOVE_ACTION, planTaskMoveTickPhase, runPlanTaskMoveTick, type PlanTaskMover } from "./plan-task-move-janitor.js";
+import { writePlanMoveActive } from "./plan-reconcile.js";
 // The same cycle-free sweep.ts value edge (W1-T2744).
 import {
   adoptChildWork,
@@ -6485,7 +6486,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // no judge/proposal failure can change eligibility or hold a healthy sibling lane.
   const lifetimePressureTasks = new Map<string, Task>();
   const lifetimePressureObserved = new Set<string>();
-  /** W1-T14788: the tasks a decided restart left unjudged; its daemon.freshness_exit row names them. */
+  /** W1-T14788: the tasks a decided restart leaves unjudged, recorded separately at exit. */
   const lifetimePressureLeftToSuccessor = new Set<string>();
   /** W1-T15435: a detached judging's refused failure report, kept for the next settle and the summary to name. */
   const detachedReportingFaults: SettlementReporting["faults"] = [];
@@ -7676,14 +7677,24 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     { clock: daemonClock, log, run: (input) => watchOpsPullRequests(input),
       // Only the watch's own rows: the once-per-head memory and the unreadable row it does not repeat.
       ledgerLines: () => (deps.readLedgerLines?.() ?? []).filter(isOpsPullRequestWatchRow) });
+  // W1-T15569: the plan reconcile (a cadence child that cannot read this process's memory) holds the public status flip of
+  // every task a plan move carries, so publish its preview before apply. Each tick ends by writing the move it
+  // still holds, or removing the note when its pull request landed or closed, so no hold outlives the move.
+  const planMoveHoldStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const publishPlanMoveHold = (ids: readonly string[]): void => {
+    if (planMoveHoldStateDir === undefined) return;
+    try { writePlanMoveActive(planMoveHoldStateDir, ids); }
+    catch (error) { emitLog("plan.move.hold_unpublished", { reason: String((error as Error)?.message ?? error).slice(0, 160) }); }
+  };
   const startPlanTaskMoveTick = (readHold: () => string | undefined): void => {
     if (!deps.planTaskMover) return;
     if (!detachedActionInFlight(PLAN_TASK_MOVE_ACTION)) {
       planTaskMoveTickStartedAtMs = daemonClock.now();
       planTaskMoveInFlightRowAtMs = undefined;
       planTaskMoveInFlightRowPhase = undefined;
-      detachSweepAction(runPlanTaskMoveTick({ opsDispatchHold: readHold(), log, startedAtMs: planTaskMoveTickStartedAtMs },
-        deps.planTaskMover), { actionKind: PLAN_TASK_MOVE_ACTION, taskId: "DAEMON" });
+      const mover = deps.planTaskMover;
+      detachSweepAction(runPlanTaskMoveTick({ opsDispatchHold: readHold(), log, startedAtMs: planTaskMoveTickStartedAtMs,
+        publishActiveIds: publishPlanMoveHold }, mover), { actionKind: PLAN_TASK_MOVE_ACTION, taskId: "DAEMON" });
       return;
     }
     // W1-T14532: a tick that never settles holds every later one; say so, with its age, at most once an hour.
@@ -8621,8 +8632,11 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`
       : `origin/main advanced ${freshness.oldSha.slice(0, 7)}..${freshness.newSha.slice(0, 7)} ` +
         `past this process's boot sha`;
+    if (deps.onLifetimePressure !== undefined) {
+      const tasks = new Set([...lifetimePressureLeftToSuccessor, ...lifetimePressureTasks.keys(), ...lifetimePressure.judging]);
+      if (tasks.size > 0) log("dispatch.lifetime_pressure.left_to_successor", { tasks: [...tasks] });
+    }
     log("daemon.freshness_exit", { children_left_running: [...children.values()].map((child) => child.runId),
-      ...(lifetimePressureLeftToSuccessor.size === 0 ? {} : { lifetime_pressure_left_to_successor: [...lifetimePressureLeftToSuccessor] }),
       phases_ms: { ...freshnessPhases, ...(freshnessDecidedAtMs === undefined ? {} : {
         total: Math.max(0, daemonClock.now() - freshnessDecidedAtMs),
       }) },
@@ -11546,8 +11560,10 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         // would otherwise hold the task until its next restart.
         // W1-T18537: and so does a stop for more files, once the record declares them.
         // W1-T18774: and so does a finished build that could not open, once the record replaced the proof that stopped it.
+        // W1-T18880: and so does a failed build that waited its quiet time with nothing else changed.
         const hold = independentFailureBlocksThisRun.get(taskId);
-        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted" || release?.evidence === "proof_corrected") &&
+        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted" || release?.evidence === "proof_corrected" ||
+            release?.evidence === "waited_alone") &&
           hold?.runId !== undefined && release?.blockingRunId === hold.runId) {
           independentFailureBlocksThisRun.delete(taskId);
         }

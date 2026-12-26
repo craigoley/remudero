@@ -1219,6 +1219,7 @@ export const OPENWEIGHT_CONTEXT_WINDOWS: Readonly<Record<string, OpenWeightConte
   // Terra metadata (2026-10-27): 922K input, conservatively leaving room for output as above.
   // https://learn.microsoft.com/en-us/azure/foundry/foundry-models/concepts/models-sold-directly-by-azure#gpt-61
   "gpt-6.1-terra": { totalTokens: 922_000, readAt: "2026-10-27" },
+  "muse-ember-1.1": { totalTokens: 1_048_576, readAt: "2026-12-25" },
 };
 
 /** Fit-only bytes/token estimate, NEVER pricing. Nano's $0.05/1M input, 5,000 output ceiling,
@@ -4755,6 +4756,12 @@ export const OPENWEIGHT_PRICES: Readonly<Record<string, OpenWeightPrice>> = {
       cachedInputUsdPerMillion: 0.1, cacheWriteUsdPerMillion: 2.5, reservationInputUsdPerMillion: 2.5 },
     readAt: "2026-10-27",
   },
+  // One tier. Its Azure meter names are not known yet, so the invoice check reads "no export rows" for it.
+  // Azure retires this version on 2027-03-18.
+  "muse-ember-1.1": {
+    inputUsdPerMillion: 0.07, outputUsdPerMillion: 0.35, cachedInputUsdPerMillion: 0.002,
+    reservationInputUsdPerMillion: 0.07, readAt: "2026-12-25",
+  },
 };
 
 /** Codex analytics only; these rows never admit a cash deployment (W1-T5664). */
@@ -4839,6 +4846,7 @@ export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly strin
   // Clean json_object measured on the adapter's Azure route; Kimi remains undeclared.
   "DeepSeek-V4-Flash": ["json_object"],
   "gpt-6.1-sol": ["json_object"],
+  "muse-ember-1.1": ["json_object"],
 };
 
 /** Exact deployment ids only. Azure DeepSeek thinking is off when effort is omitted;
@@ -4903,6 +4911,7 @@ export const OPENWEIGHT_TEMPERATURE: Readonly<Record<string, number | null>> = {
   // GA request shape, read 2026-10-27; omit temperature for Terra reasoning requests.
   // https://techcommunity.microsoft.com/blog/azure-ai-foundry-blog/gpt-6-1-terra-now-generally-available-in-microsoft-foundry-build-agents-that-see/4567769
   "gpt-6.1-terra": null,
+  "muse-ember-1.1": null,
 };
 
 /** Raised INSTEAD of guessing a request shape. Thrown before the transport, like its pricing
