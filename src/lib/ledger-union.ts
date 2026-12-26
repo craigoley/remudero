@@ -2821,6 +2821,8 @@ export interface IncrementalLedgerUnionHandle {
   /** With `verifyRotationContents`: another reader hashed the rotation's bytes to `fingerprint` while its strict stat key
    *  was `key`. The next call then does not read them again, unless the key or the kept rows' fingerprint differs. */
   hashed(path: string, key: string, fingerprint: string): void;
+  /** Whether a call already checked the rotation's bytes under this strict stat key, or {@link hashed} did for the next. */
+  vouchesFor(path: string, key: string): boolean;
   lastPass(): IncrementalUnionPass;
   /** Drops every kept rotation, live tail and answer; the next call reads the digests again: each rotation it keeps by
    *  key has one. Returns the milliseconds its reads, and its owner's loads for it, took since it was last dropped. */
@@ -3270,6 +3272,8 @@ export function createIncrementalLedgerUnion(
     size: states.size,
     seed: (path: string, key: string, read: LedgerRotationRecords): void => void seeds.set(path, { key, read }),
     hashed: (path: string, key: string, fingerprint: string): void => void hashes.set(path, { key, fingerprint }),
+    vouchesFor: (path: string, key: string): boolean =>
+      hashes.get(path)?.key === key || [...states.keys()].some((name) => states.get(name)?.verified?.get(path) === key),
     lastPass: (): IncrementalUnionPass => ({ ...pass }),
     forget: (): number => {
       states.clear();

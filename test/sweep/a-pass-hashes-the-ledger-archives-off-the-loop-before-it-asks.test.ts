@@ -12,6 +12,7 @@ import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { rotateLedger } from "#src/lib/ledger.js";
 import { buildSweepEffects, DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -30,20 +31,37 @@ function effectsFor(root: string, ledgerPath: string) {
     plan: { tasks: [], byId: new Map() }, log: () => {}, policy: DEFAULT_SWEEP_POLICY });
 }
 
-/** The archives read synchronously while `act` runs. */
-async function syncReads<T>(act: () => Promise<T> | T): Promise<{ value: T; reads: string[] }> {
+/** Records every archive read synchronously until `stop`. */
+function recordReads(): { reads: string[]; stop(): void } {
   const read = fs.readFileSync;
   const reads: string[] = [];
   fs.readFileSync = new Proxy(read, { apply(target, receiver, args) {
-    if (typeof args[0] === "string" && /^ledger\..+\.ndjson\.gz$/.test(basename(args[0]))) reads.push(basename(args[0]));
+    if (typeof args[0] === "string" && /^ledger\..+\.ndjson(\.gz)?$/.test(basename(args[0]))) reads.push(basename(args[0]));
     return Reflect.apply(target, receiver, args);
   } });
   syncBuiltinESMExports();
+  return { reads, stop: () => {
+    fs.readFileSync = read;
+    syncBuiltinESMExports();
+  } };
+}
+
+/** The archives read synchronously while `act` runs. */
+async function syncReads<T>(act: () => Promise<T> | T): Promise<{ value: T; reads: string[] }> {
+  const { reads, stop } = recordReads();
   try {
     return { value: await act(), reads };
   } finally {
-    fs.readFileSync = read;
-    syncBuiltinESMExports();
+    stop();
+  }
+}
+
+function readsDuring<T>(act: () => T): { value: T; reads: string[] } {
+  const { reads, stop } = recordReads();
+  try {
+    return { value: act(), reads };
+  } finally {
+    stop();
   }
 }
 
@@ -106,15 +124,39 @@ if (process.argv[2] === childFlag) {
     assert.deepEqual(freshProcess(root, ledgerPath, "clean", damaged).answers, [UNREAD, UNREAD, UNREAD]);
   });
 
-  test("a pass readies the history before it asks for any stand-down", async (t) => {
-    const { ledgerPath } = fixture(t);
-    const order: string[] = [];
+  const blocked = (prNumber: number, over: Partial<OpenPrView> = {}): OpenPrView => ({ prNumber, prUrl: `url/${prNumber}`, taskId: `W1-T${prNumber}`,
+    reviewState: "failure", checksState: "green", priorStrikes: 0, lastActivityAt: "2026-07-19T12:00:00Z", headSha: `sha-${prNumber}`, autoMergeArmed: false,
+    unmetCriteria: [{ claim: "a claim", proof: "unit test: x", met: false, reason: "not done", proof_exec: "executed_fail" }], ...over }) as OpenPrView;
+  const conflicted = (prNumber: number): OpenPrView => blocked(prNumber, { reviewState: "pending", checksState: "pending", unmetCriteria: [],
+    mergeState: "dirty", headRefName: `run-W1-T${prNumber}-1789468055864`,
+    mergeConflict: { files: [{ path: "src/x.ts", oursDeleted: 0, theirsDeleted: 0 }], oursLog: "a ours", theirsLog: "b theirs" } });
+
+  test("a pass readies the history before each stand-down it asks for, also after an ordinary rotation", async (t) => {
+    const { root, ledgerPath } = fixture(t);
+    const effects = effectsFor(root, ledgerPath);
+    const asked: Array<{ pr: number; answer: string | undefined; archivesReadOnTheLoop: string[] }> = [];
+    /** What a size-triggered rotation does: the live rows move into a new archive. */
+    const rotate = (prNumber: number): void => {
+      appendFileSync(ledgerPath, [terminal(prNumber), escalated(prNumber)].map((row) => `${JSON.stringify(row)}\n`).join(""));
+      const rotated = rotateLedger(ledgerPath, { ceilingBytes: 1, smoothingWindowMs: 0 });
+      assert.equal(rotated.rotated, true);
+    };
     const deps = {
-      ledgerPath, runId: "SWEEP-hash-ahead", log: () => {}, readLedger: () => [], appendLine: () => {},
-      readyTerminalFixHistory: async () => { await new Promise((resolve) => setImmediate(resolve)); order.push("ready"); },
-      markPrelude: () => void order.push("pass"),
+      ledgerPath, runId: "SWEEP-hash-ahead", log: () => {}, now: () => Date.parse("2026-07-29T18:00:00Z"),
+      arm: () => {}, close: () => {}, escalate: () => {}, dispatchFix: () => assert.fail("an escalated head is never dispatched"),
+      readyTerminalFixHistory: effects.readyTerminalFixHistory,
+      terminalFixStandDown: (view: OpenPrView) => {
+        const { value, reads } = readsDuring(() => effects.terminalFixStandDown!(view));
+        asked.push({ pr: view.prNumber, answer: value, archivesReadOnTheLoop: reads });
+        if (view.prNumber === 4) rotate(5); // The ledger may rotate between two questions of one pass.
+        return value;
+      },
     } as unknown as SweepDeps;
-    await runSweep([], deps, DEFAULT_SWEEP_POLICY);
-    assert.deepEqual(order.slice(0, 2), ["ready", "pass"]);
+
+    await runSweep([blocked(1)], deps, DEFAULT_SWEEP_POLICY);
+    rotate(4);
+    await runSweep([blocked(4), conflicted(5)], deps, DEFAULT_SWEEP_POLICY);
+
+    assert.deepEqual(asked, [1, 4, 5].map((n) => ({ pr: n, answer: ESCALATED, archivesReadOnTheLoop: [] })));
   });
 }
