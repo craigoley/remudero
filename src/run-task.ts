@@ -18892,8 +18892,11 @@ function spawnReviewPlanLint(argv: string[], options: { cwd: string; signal?: Ab
 export function planLintOutcomeFromOutput(code: number, lines: string[], mergeBase: string, hasShardDir: boolean): PlanLintOutcome {
   const summary = lines.map((l) => /rmd lint-plan: (\d+) task\(s\) checked/.exec(l)).find((m) => m !== null);
   if (code === 2 || !summary) {
-    const said = lines.find((l) => l.startsWith("### rmd lint-plan:")) ?? `lint-plan exited ${code} with no summary`;
-    return { ran: false, reason: said.replace(/^### rmd lint-plan: /, "") };
+    const named = lines.find((l) => l.startsWith("### rmd lint-plan:"));
+    const reason = (named ?? `lint-plan exited ${code} with no summary`).replace(/^### rmd lint-plan: /, "");
+    // W1-T15550: `refused` marks a child that ran and turned its input down by name; see {@link filedPlanRefusal}.
+    const outcome = { ran: false as const, reason, ...(code === 2 && named !== undefined ? { refused: true as const } : {}) };
+    return outcome;
   }
   const violations: string[] = [];
   let taskId = "";
@@ -35052,6 +35055,8 @@ async function triageCommandLocked(
       ]),
     });
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(await (opts.lintPlanForReviewFn ?? lintPlanForReview)(
+      worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }), reservedIds);
     const loop = await runRelintLoop<{ decision: ReturnType<typeof decideTriage>; changedFiles: string[] }>({
       lane: "triage",
       filedIds: reservedIds,
@@ -35100,9 +35105,7 @@ async function triageCommandLocked(
           changedFiles.every(file => previous.changedFiles.includes(file))
           ? { decision: { ...previous.decision, files: changedFiles }, changedFiles }
           : { decision, changedFiles };
-        changedTaskLint = result.decision.action === "propose"
-          ? await (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath })
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("triage.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35168,9 +35171,7 @@ async function triageCommandLocked(
       removeLane();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint,
-      () => (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removeLane();
@@ -45323,6 +45324,17 @@ async function unlintedFilingRefusal(
     stop: "plan-lint-retried", checks: [...new Set(violations.map((v) => v.check))], violations: violations.map((v) => v.message),
   });
   return relintRefusalMessage(lane, filedIds, violations, 1, "exhausted");
+}
+
+/**
+ * W1-T15550: a lint child that refused the plan by name, about a filed id, judged the filing. It is a `plan-load`
+ * violation the worker can redraft, not an unavailable linter. Every other `ran: false` is returned unchanged.
+ */
+function filedPlanRefusal(outcome: PlanLintOutcome, filedIds: readonly string[]): PlanLintOutcome {
+  if (outcome.ran || !("refused" in outcome)) return outcome;
+  const id = filedIds.find((filed) => new RegExp(`\\b${filed}(?!\\d)`).test(outcome.reason));
+  if (id === undefined) return outcome;
+  return { ran: true, label: "lint-plan refused the filed plan", checked: 0, violations: [`${id} [plan-load] ${outcome.reason}`] };
 }
 
 /** W1-T11254: feed the review's changed-task lint back into a lane only for ids it reserved. */
