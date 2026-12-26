@@ -4,7 +4,7 @@
  * under it, and the ledger got `daemon.sweep.failed` with "read plane stopped": 6 of the 7 rows of 2026-12-19..26.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -14,7 +14,10 @@ import { DEPLOY_RESTART_SCORE_THRESHOLD, FRESHNESS_COALESCE_WINDOW_MS } from "#s
 import { loadPlan } from "#src/lib/plan.js";
 import { detachSweepAction } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { trackOpenSweepPasses } from "#src/cli/commands/daemon.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 
 type Row = { step: string; extra: Record<string, unknown> };
 const windowMs = FRESHNESS_COALESCE_WINDOW_MS.value;
@@ -131,4 +134,60 @@ test("W1-T19108: with no restart decided the interval still starts a full pass",
   await h.tick(4 * windowMs);
   assert.equal(h.passes.length, 2);
   assert.deepEqual(h.steps("daemon.sweep.retrigger_held"), []);
+});
+
+/** The daemon command over a stand-in loop that starts one full pass and returns at once with `stopReason`. */
+async function command(stopReason: "max_reached" | "blocked" | "error" | "stale") {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}open-pass-`));
+  mkdirSync(join(root, "state"));
+  const plan = join(root, "tasks.yaml");
+  writeFileSync(plan, "[]\n");
+  const pass = deferred();
+  let returned!: () => void;
+  const loopReturned = new Promise<void>((resolve) => { returned = resolve; });
+  let ended = false;
+  const run = daemonCommand(["--allow-self-target", "--plan", plan, "--max", "0"], {
+    config: { root, claudeBin: "/bin/true" }, repoRoot: REPO_ROOT,
+    startGithubAppRefresh: () => ({ armed: false }), applyMemoryPolicy: () => ({ heap_growing_percent: 10 }),
+    daemonBoot: async () => ({ env_clean: true, billing_mode: "subscription", node_path: process.execPath, node_version: process.version }),
+    checkPause: () => undefined, checkStop: () => undefined, readRunChildMode: () => "off",
+    bootClaimReserver: { mintAnchor: () => "fixture", attempt: () => "unreachable", holder: () => undefined, drop: () => false, list: () => [] },
+    buildSweepHook: () => () => pass.promise, buildSweepLightHook: () => async () => {},
+    runDaemon: async (_plan, deps) => {
+      void Promise.resolve(deps.sweep!()).catch(() => {});
+      returned();
+      return { attempted: [], merged: [], stopReason, costUsd: 0, ticks: 0 };
+    },
+  }).then((code) => { ended = true; return code; });
+  await loopReturned;
+  for (let i = 0; i < 20; i++) await flush();
+  return { run, pass, ended: () => ended, lockHeld: () => existsSync(join(root, "state", "drain.lock")),
+    cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+for (const stopReason of ["max_reached", "blocked", "error"] as const) {
+  test(`W1-T19108: a run that ends with ${stopReason} closes nothing before its open pass has settled`, async () => {
+    const h = await command(stopReason);
+    assert.equal(h.ended(), false, "the command waits for the pass");
+    assert.equal(h.lockHeld(), true, "and still holds the lock, so no other daemon starts beside that pass");
+    if (stopReason === "error") h.pass.reject(new Error("the pass failed on its own")); else h.pass.resolve();
+    await h.run;
+    assert.equal(h.lockHeld(), false);
+    h.cleanup();
+  });
+}
+
+test("W1-T19108: a restart's exit does not wait for a pass its own decision left behind", async () => {
+  const h = await command("stale");
+  await h.run;
+  assert.equal(h.lockHeld(), false);
+  h.pass.resolve();
+  h.cleanup();
+});
+
+test("W1-T19108: the wait for an open pass ends at its bound", async () => {
+  const passes = trackOpenSweepPasses();
+  void passes.track(() => new Promise<void>(() => {}))();
+  await passes.settled(5);
+  assert.ok(true, "a pass that never settles does not hold the command for good");
 });

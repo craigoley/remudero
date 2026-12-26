@@ -42,7 +42,7 @@ import { watchProviderReadability, withProviderReadabilityWatch, writeProviderRo
 import { readOpsPrJobLog, readOpsPullRequestWatchLines } from "../../lib/ops-pr-watch.js";
 import { readFileIfExists } from "../../lib/fs-race-safe.js";
 import { mergedInLastDayAsync, type FleetLaneDeps } from "../../lib/fleet-lane.js";
-import { DEFAULT_POLL_INTERVAL_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
+import { DEFAULT_POLL_INTERVAL_MS, DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS, startDaemonSreLane, type LightPassScope, type RestartAdmission, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import { REGISTERED_GARDEN_NAMES, createGardenFlightRegistry, gardenAndJudgeUnits, startGardenOffLoop, type GardenPassSpawn, type RegisteredGardenName } from "../../lib/garden-registry.js";
 import { gardenSchedule } from "../../lib/garden-registry.js";
 import { createGardenerRuntimeWriter } from "../../lib/gardener-runtime.js";
@@ -2820,7 +2820,9 @@ export async function daemonCommand(
 
   const runDaemonUnscoped = deps.runDaemon ?? runDaemon;
   // W1-T14916: every pass, timer and worker start runDaemon makes inherits the retirement's spawn scope.
-  const runDaemonFn: typeof runDaemonUnscoped = (...args) => retirement.inSpawnScope(() => runDaemonUnscoped(...args));
+  const openPasses = trackOpenSweepPasses();
+  const runDaemonFn: typeof runDaemonUnscoped = (daemonPlan, daemonDeps, ...rest) => retirement.inSpawnScope(() =>
+    runDaemonUnscoped(daemonPlan, daemonDeps.sweep ? { ...daemonDeps, sweep: openPasses.track(daemonDeps.sweep) } : daemonDeps, ...rest));
   const runTaskFn = deps.runTask ?? runTask;
   // W1-T160: the retro cadence hooks (self-target only) — see buildRetroDaemonHooks.
   const retroHooks = target.isSelf ? buildRetroDaemonHooks() : undefined;
@@ -3737,6 +3739,10 @@ export async function daemonCommand(
       },
       opts,
     );
+    // W1-T19108: a run that ends for good has no successor to redo its open pass, and the cleanup below closes the read plane
+    // under it. A restart has decided on its own which pass it waits for.
+    if (summary.stopReason === "max_reached" || summary.stopReason === "blocked" || summary.stopReason === "error")
+      await openPasses.settled(opts.sweepWallClockBoundMs ?? DEFAULT_SWEEP_WALL_CLOCK_BOUND_MS);
     writeSyncLine(1, "\n" + renderDaemonSummary(summary));
     // daemonExitCode: zero for clean stops, nonzero for holds or errors (Rule 18, W1-T12b); environmental errors spare
     // the container crash budget (W1-T2546).
@@ -3944,6 +3950,27 @@ export interface DaemonRetirement {
   admissionHold: <H>(fallback: () => H | undefined) => H | FleetControlHold | undefined;
   /** Runs work in this retirement's spawn scope: once retired, its spawnWorker calls return not-started (worker.ts). */
   inSpawnScope: <T>(run: () => T) => T;
+}
+
+/** W1-T19108: the full passes the loop started and that still read, so the command can wait for them after the loop returns. */
+export function trackOpenSweepPasses() {
+  const open = new Set<Promise<unknown>>();
+  return {
+    track: <A extends unknown[], R>(sweep: (...args: A) => R) => (...args: A): R => {
+      const pass = sweep(...args);
+      const settled: Promise<unknown> = Promise.resolve(pass).then(() => undefined, () => undefined).finally(() => { open.delete(settled); });
+      open.add(settled);
+      return pass;
+    },
+    /** Resolves once every open pass has settled, or at the bound. */
+    settled: async (boundMs: number): Promise<void> => {
+      if (open.size === 0) return;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([Promise.all(open), new Promise<void>((resolve) => { timer = setTimeout(resolve, boundMs); })]);
+      } finally { clearTimeout(timer); }
+    },
+  };
 }
 
 const RETIRED_DETAIL = "drain lock released; the successor owns this work";
