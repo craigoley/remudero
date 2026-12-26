@@ -1594,6 +1594,7 @@
     "triage.not_run": "W1-T15068: the receipt that a triage worker never started (a fleet hold or a retired daemon withheld it), so the entry stays new and its claim is released. Nothing decides on the row; the next pass triages the entry again.",
     "typecheck.waited_for_worktree": "W1-T15169: a stderr line that one npm run typecheck waited for another of the same worktree, naming the holder pid and the wait; the lock itself decides, and nothing reads the line.",
     "typecheck.worktree_beat_failed": "W1-T15169: a stderr diagnostic that a worktree typecheck lock could not be beaten because it was already released or taken over; the holder runs on, and nothing reads the line.",
+    "usage.weekly_only": "W1-T19098: records a readable weekly-only usage answer that the governor can act on; the caller receives the snapshot directly, so no code needs to read this ledger row.",
     "wipe_test.attempt_disposition": "W1-T15572: an operator audit of measured attempts closed, archived or refused, including restore commands; later passes decide from fresh branch and PR state and pair rows, not this receipt.",
     "wipe_test.attempt_shadow": "W1-T15571: a shadow census of wipe-test attempt branches (measured, unmeasured, open PR) against the pair rows that name their run id; it drops nothing, and an operator reads it to see which attempts no pair measured.",
     "wipetest.arm_pr_closed": "One row per wipe-test arm PR the pair closes (closed or failed, with the error). An operator reads it to see that no arm PR was left open in the sandbox.",

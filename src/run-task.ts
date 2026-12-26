@@ -1181,7 +1181,7 @@ import {
   writeFeedbackDocketMarker,
   type FeedbackDocket,
 } from "./lib/feedback-docket.js";
-import { headroomPolicyFromCurve, parseUsage, readUsagePreferringSdk, sdkProbeSnapshot, usageOutputShape, type UsageProbeStage, type UsageSnapshot } from "./lib/headroom.js";
+import { headroomPolicyFromCurve, parseUsage, readUsagePreferringSdk, SDK_WEEKLY_ONLY_REASON, sdkProbeSnapshot, usageOutputShape, type UsageProbeStage, type UsageSnapshot } from "./lib/headroom.js";
 import {
   aggregateCitationEvidence,
   assertArchitectAboveWorker,
@@ -23930,7 +23930,8 @@ export function ledgerUsageProbeFailure(config: Config, stage: UsageProbeFailure
     appendLedger(ledgerPathFor(config), {
       run_id: "USAGE-PROBE",
       task_id: "DAEMON",
-      step: "usage.probe_failed",
+      // W1-T19098: the SDK's weekly-only answer is a handled reading; the CLI's keeps its row (W1-T12153).
+      step: stage === "weekly-only" && reason === SDK_WEEKLY_ONLY_REASON ? "usage.weekly_only" : "usage.probe_failed",
       stage,
       reason: reason.slice(0, USAGE_PROBE_REASON_MAX),
       ...(shape !== undefined ? { shape: shape.slice(0, USAGE_PROBE_REASON_MAX) } : {}),
