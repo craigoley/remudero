@@ -34,6 +34,9 @@ async function check(runSuite: Runner, days = 0.5, inherited = false, duplicate 
     readFile: () => text, now: () => NOW, log: (line: string) => output.push(line),
     assertAged: () => undefined, assertComplete: () => undefined,
     recordedPopulationByFile: {}, runSuite,
+    // The ordinary lane: a runner's run-main-repair-* GITHUB_HEAD_REF selects the main-repair lane,
+    // which reports an inherited confirmed crossing without blocking (expiring-fixture-census.test.ts).
+    env: {},
   });
   return { code, report: output.join("\n") };
 }
