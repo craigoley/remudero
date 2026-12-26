@@ -14,12 +14,13 @@
 //      gateway's REST shape — the same disciplines W1-T4471 already proved for comments.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { operatorVerdictEvidence } from "../src/lib/sweep.js";
 import { renderIssueBody, type Escalation, type OpenIssue } from "../src/lib/escalate.js";
+import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "../src/lib/status.js";
 import { fixedClock } from "../src/lib/clock.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
@@ -29,6 +30,7 @@ import {
   reactionAnswerText,
   readEscalationAnswers,
   type EscalationAnswerGateway,
+  type EscalationIssueComment,
   type EscalationIssueReaction,
 } from "../src/lib/escalation-answers.js";
 import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
@@ -258,6 +260,131 @@ test("W1-T4676: an unreadable reaction list is counted as unreadable and the iss
   const result = await readEscalationAnswers(root, "RUN-1", gateway, { ledgerPath });
   assert.deepEqual(result, { accepted: 1, ignored: 0, unreadable: 1 });
   assert.deepEqual(readQuestionsStore(root).map((r) => r.origin), ["issue#1007:comment:6001"]);
+});
+
+// ── W1-T16077: a +1 after the first legacy reaction answer may be the old reader's own ─────────
+// The fleet posted that acknowledgement under a human-looking login, so these fixtures use the
+// owner's and an admin's own logins, never a bot's.
+
+const ADMIN_LOGIN = "cao825";
+const ANCHOR_TS = "2026-09-29T10:00:00.500Z";
+const ANCHOR_SECOND = "2026-09-29T10:00:00Z";
+const BEFORE_ANCHOR = "2026-09-29T09:59:59Z";
+const AFTER_ANCHOR = "2026-09-29T10:05:00Z";
+const UNATTRIBUTED = "fleet-acknowledgement-unattributed";
+
+function vote(id: number, authorLogin: string, content: string, createdAt: string): EscalationIssueReaction {
+  return { id, content, authorLogin, authorType: "User", createdAt };
+}
+
+/** An issue whose first answer the old reader recorded from reaction 1, plus the reads and writes a pass makes. */
+function answeredIssue(number: number, reactions: EscalationIssueReaction[], comments: EscalationIssueComment[] = []) {
+  const root = tmpRoot();
+  const ledgerPath = join(root, "state", "ledger.ndjson");
+  const url = `https://github.com/craigoley/remudero/issues/${number}`;
+  const issue: OpenIssue = { number, url, body: renderIssueBody(escalation()) };
+  const seed = `issue#${number}:reaction:1`;
+  mkdirSync(join(root, "plan"), { recursive: true });
+  mkdirSync(join(root, "state"), { recursive: true });
+  writeFileSync(ledgerPath, "");
+  writeFileSync(questionsStorePath(root), `${JSON.stringify({ ts: ANCHOR_TS, task: "W1-T9501", answer: "retry", origin: seed })}\n`);
+  const permissionReads: string[] = [];
+  const alarms: string[] = [];
+  const commentAcks: number[] = [];
+  const gateway = {
+    ...fakeGateway(issue, reactions),
+    listComments: () => comments,
+    reactPlusOne: (id: number) => { commentAcks.push(id); },
+    isRepoAdmin: async (login: string) => { permissionReads.push(login); return true; },
+    refusalIssues: {
+      listOpen: () => [],
+      create: (title: string) => { alarms.push(title); return "https://github.com/craigoley/remudero/issues/9999"; },
+    },
+  };
+  return {
+    ledgerPath, permissionReads, alarms, commentAcks, seed,
+    reactedOnIssue: gateway.reactedOnIssue,
+    pass: () => readEscalationAnswers(root, "RUN-1", gateway, { ledgerPath }, fixedClock(CLOCK_MS)),
+    landed: () => readQuestionsStore(root).map((r) => r.origin).filter((origin) => origin !== seed),
+    stored: () => readQuestionsStore(root),
+    rows: (step: string) => (existsSync(ledgerPath) ? readLedgerLines(ledgerPath) : []).filter((r) => r.step === step),
+  };
+}
+
+const excluded = (f: ReturnType<typeof answeredIssue>) =>
+  f.rows("escalation_answer.ignored").map((r) => [r.origin, r.author_login, r.reason]);
+
+test("a post-answer owner +1 is refused as an unattributed fleet acknowledgement and ledgered once", async () => {
+  const f = answeredIssue(1101, [vote(2, OWNER_LOGIN, "+1", AFTER_ANCHOR)]);
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  await f.pass();
+  await f.pass();
+  assert.deepEqual(f.landed(), []);
+  assert.deepEqual(f.reactedOnIssue, []);
+  assert.deepEqual(excluded(f), [["issue#1101:reaction:2", OWNER_LOGIN, UNATTRIBUTED]]);
+
+  // A restarted process learns the origin from the ledger history and writes no second row.
+  const restarted = answeredIssue(1102, [vote(2, OWNER_LOGIN, "+1", AFTER_ANCHOR)]);
+  appendLedger(restarted.ledgerPath, { step: "escalation_answer.ignored", run_id: "EARLIER", task_id: "W1-T9501",
+    origin: "issue#1102:reaction:2", reason: UNATTRIBUTED });
+  assert.equal((await restarted.pass()).ignored, 1);
+  assert.equal(restarted.rows("escalation_answer.ignored").length, 1);
+});
+
+test("a post-answer admin +1 lands no answer on either path", async () => {
+  // The admin login takes the repository-admin path; the owner login, also an admin, takes the owner path.
+  const f = answeredIssue(1103, [vote(2, ADMIN_LOGIN, "+1", AFTER_ANCHOR), vote(3, OWNER_LOGIN, "+1", ANCHOR_SECOND)]);
+  assert.equal((await f.pass()).accepted, 0);
+  assert.deepEqual(f.landed(), []);
+  assert.deepEqual(f.rows("panel.question_answered"), []);
+  assert.deepEqual(f.permissionReads, [], "no permission read can turn the vote into admin authority");
+});
+
+test("a post-answer owner -1 still lands as a decline", async () => {
+  const f = answeredIssue(1104, [vote(2, OWNER_LOGIN, "+1", AFTER_ANCHOR), vote(3, OWNER_LOGIN, "-1", AFTER_ANCHOR)]);
+  assert.equal((await f.pass()).accepted, 1);
+  assert.deepEqual(f.stored().slice(1).map((r) => [r.origin, r.answer]), [["issue#1104:reaction:3", 'no — declining "retry"']]);
+  assert.deepEqual(excluded(f), [["issue#1104:reaction:2", OWNER_LOGIN, UNATTRIBUTED]]);
+});
+
+test("an excluded fleet acknowledgement raises no refusal alarm", async () => {
+  // Three refused comments from one login raise the alarm; three excluded reactions must not.
+  const f = answeredIssue(1105, [2, 3, 4].map((id) => vote(id, OWNER_LOGIN, "+1", AFTER_ANCHOR)));
+  await f.pass();
+  await f.pass();
+  assert.deepEqual(excluded(f).map((row) => row[2]), [UNATTRIBUTED, UNATTRIBUTED, UNATTRIBUTED]);
+  assert.deepEqual(f.alarms, []);
+  assert.deepEqual(f.rows("escalation_answer.refusal_alarm"), []);
+});
+
+test("a pre-anchor owner +1 and admin +1 land exactly as before the rule", async () => {
+  const f = answeredIssue(1106, [
+    // The recorded answer's own reaction shares the floored anchor second: known, never excluded.
+    vote(1, OWNER_LOGIN, "+1", ANCHOR_SECOND),
+    vote(2, OWNER_LOGIN, "+1", BEFORE_ANCHOR),
+    vote(3, ADMIN_LOGIN, "+1", BEFORE_ANCHOR),
+    vote(4, ADMIN_LOGIN, "-1", AFTER_ANCHOR),
+    { id: 5, content: "+1", authorLogin: OWNER_LOGIN, authorType: "User" },
+  ]);
+  assert.equal((await f.pass()).accepted, 3);
+  assert.deepEqual(f.rows("panel.question_answered").map((r) => [r.origin, r.authority, r.answer]), [
+    ["issue#1106:reaction:2", "repository-owner", "retry"],
+    ["issue#1106:reaction:3", "repository-admin", "retry"],
+    ["issue#1106:reaction:4", "repository-admin", 'no — declining "retry"'],
+  ]);
+  assert.deepEqual(excluded(f), [["issue#1106:reaction:5", OWNER_LOGIN, UNATTRIBUTED]], "a time that cannot be read is not before");
+});
+
+test("a comment answer keeps its origin, authority and ledger row under the reaction rule", async () => {
+  const f = answeredIssue(1107, [vote(2, OWNER_LOGIN, "+1", AFTER_ANCHOR)],
+    [{ id: 6002, body: "abandon", authorLogin: OWNER_LOGIN, authorAssociation: "OWNER", authorType: "User" }]);
+  assert.equal((await f.pass()).accepted, 1);
+  assert.deepEqual(
+    f.rows("panel.question_answered").map((r) => [r.origin, r.authority, r.answer, r.author_login, r.bare_option]),
+    [["issue#1107:comment:6002", "repository-owner", "abandon", OWNER_LOGIN, true]],
+  );
+  assert.deepEqual(f.commentAcks, [6002]);
+  assert.deepEqual(excluded(f), [["issue#1107:reaction:2", OWNER_LOGIN, UNATTRIBUTED]]);
 });
 
 // ── the real `gh` gateway (a PATH shim, never the network) ─────────────────────────────────────
