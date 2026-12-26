@@ -21,6 +21,7 @@ import { createHash } from "node:crypto";
 import { CI_DEPENDENCY_EVIDENCE_SCHEMA } from "#scripts/lib/ci-dependency-evidence.mjs";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { setProcessEnv } from "#test/helpers/process-env.js";
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 // Operator resource contract for each offline CLI invocation.
@@ -336,7 +337,7 @@ for (const source of ["trailer", "head-branch"] as const) {
 
 test("W1-T17572 pins the cause of the intermittent failure", async t => {
   await withTempDir("offline-lint-shard-coverage", async shardCoverage => {
-    t.mock.property(process, "env", { ...process.env, NODE_V8_COVERAGE: shardCoverage });
+    setProcessEnv(t, { NODE_V8_COVERAGE: shardCoverage });
     await withDependencyCreditFixture(t, f => {
       f.store(nativeFixtureCredit("head-branch"));
       const result = f.offline();
