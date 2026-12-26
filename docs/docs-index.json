@@ -1934,6 +1934,12 @@
       "grepHint": "Cash-cap source-text census finding"
     },
     {
+      "path": "docs/recon/state-telemetry-day-files.md",
+      "title": "Who writes and who reads `state/telemetry/` day files (W1-T19123)",
+      "summary": "Read against `origin/main` at `451bd484c005e63c254f0d79c42b0dc8194836e0` on 2026-12-26.",
+      "grepHint": "Who writes and who reads `state/telemetry/` day files (W1-T19123)"
+    },
+    {
       "path": "docs/recon/the-polled-404.md",
       "title": "The polled 404 — a real `gh` 404, silently caught, that leaks anyway (W1-T3679)",
       "summary": "METHOD, STATED UP FRONT. This repo (checked out here as a worktree) has no live shell into the",
