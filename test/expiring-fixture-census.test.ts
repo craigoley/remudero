@@ -1149,6 +1149,9 @@ function assertJsonFixtureIsoManifest(rows: readonly JsonFixtureIsoRow[], liveCo
   const classified = new Set<string>();
   for (const { file, count, classification } of rows) {
     assert.ok(JSON_FIXTURE_ISO_CLASSIFICATIONS.has(classification), `${file}: unknown classification ${classification}`);
+    if (classification === "threshold-live") {
+      assert.ok(file.startsWith("test/fixtures/"), `${file}: threshold-live row is outside the aging root test/fixtures/`);
+    }
     const liveCount = liveCounts.get(file) ?? 0;
     assert.ok(liveCount === count, `${file}: found ${liveCount} ISO stamps, manifest records ${count}`);
     assert.ok(liveCount > 0, `${file}: manifest row has no tracked ISO stamps`);
@@ -1158,6 +1161,27 @@ function assertJsonFixtureIsoManifest(rows: readonly JsonFixtureIsoRow[], liveCo
   const missing = [...liveCounts.keys()].filter((file) => !classified.has(file));
   assert.ok(missing.length === 0, `Missing ISO classification for ${missing.join(", ")}`);
 }
+
+test("W1-T19163 criterion 1: a threshold-live row outside test/fixtures is refused by name", () => {
+  const rows = [{ file: CONTRACT_JSON_FIXTURE, count: 1, classification: "threshold-live", evidence: [] }];
+  assert.throws(() => assertJsonFixtureIsoManifest(rows, new Map([[CONTRACT_JSON_FIXTURE, 1]])), {
+    message: /^contracts\/automation-flow-v1-fixtures\.json:/,
+  });
+});
+
+test("W1-T19163 criterion 3: a threshold-live row under test/fixtures still validates", () => {
+  const file = "test/fixtures/aged/clock.json";
+  const rows = [{ file, count: 1, classification: "threshold-live", evidence: [] }];
+  assertJsonFixtureIsoManifest(rows, new Map([[file, 1]]));
+});
+
+test("W1-T19163 criterion 4: the exempt-by-design and inert rows still validate", () => {
+  const rows = [
+    { file: CONTRACT_JSON_FIXTURE, count: 1, classification: "exempt-by-design", evidence: [] },
+    { file: "test/snapshots/result.json", count: 2, classification: "inert", evidence: [] },
+  ];
+  assertJsonFixtureIsoManifest(rows, new Map(rows.map(({ file, count }) => [file, count])));
+});
 
 test("W1-T17394 criterion 1: an ISO-bearing tracked JSON file with no manifest row fails the test", () => {
   const rows = readJsonFixtureIsoManifest().filter(({ file }) => file !== CONTRACT_JSON_FIXTURE);

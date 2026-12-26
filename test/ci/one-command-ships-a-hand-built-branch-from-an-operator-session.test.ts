@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,6 +18,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const sha = "a".repeat(40);
 const main = "b".repeat(40);
 const previous = "c".repeat(40);
+const ancestor = "d".repeat(40);
 const branch = "run-unfiled-1795426791312";
 const failure = { file: "test/ci/example.test.ts", title: "outer > fails [exactly]" };
 const other = { ...failure, title: "second test" };
@@ -53,6 +54,7 @@ function fixture() {
       events.push(`preflight ${host.name} ${priority}`);
       return { receipt: receipt(), failures: [] };
     },
+    mergeBase: async () => main,
     rerun: async (_host, ref, failed) => {
       events.push(`test ${ref} ${failed.file} :: ${failed.title}`);
       return "red";
@@ -130,6 +132,7 @@ if (existsSync(${JSON.stringify(disagree)})) process.exitCode = 1;
   const source = await deps.source();
   assert.deepEqual(source, { branch, sha: commit, repo: "example/repo" });
   const host = { ...mac, path: dir };
+  assert.equal(await deps.mergeBase(host, base, commit), undefined);
   writeFileSync(join(dir, "hand-ship-hosts.json"), JSON.stringify([host, linux]));
   assert.deepEqual(deps.hosts(), [host, linux]);
   writeFileSync(join(dir, "hand-ship-hosts.json"), JSON.stringify([{ ...linux, donor: null }]));
@@ -139,6 +142,8 @@ if (existsSync(${JSON.stringify(disagree)})) process.exitCode = 1;
   assert.equal(result.receipt.baseSha, base);
   assert.equal(result.receipt.verdict, "passed");
   assert.deepEqual(result.failures, []);
+  assert.equal(await deps.mergeBase(host, ancestor, commit), undefined);
+  assert.equal(await deps.mergeBase(host, base, commit), base);
   const selected = { file, title: "isolated" };
   assert.equal(await deps.rerun(host, commit, selected), "green");
   assert.equal(await deps.rerun(host, base, selected), "green");
@@ -167,7 +172,7 @@ test("W1-T12169 criterion 3 classifies by file and full title in head-then-main 
   await assert.rejects(run, /not eligible/);
   assert.deepEqual(events.filter((event) => event.startsWith("test ")), [sha, main].flatMap((ref) =>
     [failure, other, hostOnly].map(({ file, title }) => `test ${ref} ${file} :: ${title}`)));
-  assert.ok(events.includes(`${failure.file} :: ${failure.title} — also failing on main`));
+  assert.ok(events.includes(`${failure.file} :: ${failure.title} — also failing at the merge base ${main}`));
   assert.ok(events.includes(`${other.file} :: ${other.title} — caused by the change`));
   assert.ok(events.includes(`${hostOnly.file} :: ${hostOnly.title} — caused by the host`));
   assert.ok(!events.includes("read tip"));
@@ -178,8 +183,8 @@ test("W1-T12169 criterion 4 publishes all named main reds with an exact SHA and 
   deps.preflight = async () => ({ receipt: receipt(failure, other), failures: [failure, other] });
   deps.findPr = async () => pr;
   await run();
-  assert.ok(events.some((line) => line.includes(failure.title) && line.includes("also failing on main")));
-  assert.ok(events.some((line) => line.includes(other.title) && line.includes("also failing on main")));
+  assert.ok(events.some((line) => line.includes(failure.title) && line.includes(`also failing at the merge base ${main}`)));
+  assert.ok(events.some((line) => line.includes(other.title) && line.includes(`also failing at the merge base ${main}`)));
   assert.deepEqual(events.filter((line) => /^(read tip|push |amend )/.test(line)),
     ["read tip", `push ${sha} over ${previous}`, "amend 7"]);
   deps.push = async () => { throw new Error("stale lease"); };
@@ -194,6 +199,70 @@ test("a named static failure stops without rerunning or publishing", async () =>
   deps.preflight = async () => ({ receipt: failed, failures: [failure] });
   await assert.rejects(run, /static-preflight failed/);
   assert.ok(!events.some((event) => event.startsWith("test ") || event === "read tip"));
+});
+
+test("W1-T18275 criterion 1: a red that origin/main's tip shares but the merge base does not is caused by the change and refuses the ship", async () => {
+  const { deps, events, run } = fixture();
+  deps.preflight = async () => ({ receipt: receipt(failure), failures: [failure] });
+  deps.mergeBase = async (host, tip, head) => {
+    assert.deepEqual([host, tip, head], [mac, main, sha]);
+    return ancestor;
+  };
+  const rerun = deps.rerun;
+  deps.rerun = async (host, ref, failed) => {
+    await rerun(host, ref, failed);
+    return ref === ancestor ? "green" : "red";
+  };
+  await assert.rejects(run, /not eligible to push/);
+  assert.deepEqual(events.filter(event => event.startsWith("test ")), [sha, ancestor].map(
+    ref => `test ${ref} ${failure.file} :: ${failure.title}`));
+  assert.ok(events.some(event => event.endsWith("caused by the change")));
+  assert.ok(!events.includes("read tip"));
+});
+
+test("W1-T18275 criterion 2: the also-red reason names the merge base, not origin/main's tip", async () => {
+  const { deps, events, run } = fixture();
+  deps.preflight = async () => ({ receipt: receipt(failure), failures: [failure] });
+  deps.mergeBase = async () => ancestor;
+  assert.equal(await run(), pr.url);
+  assert.ok(events.some(event => event.includes(`every failing test is also red at the merge base ${ancestor}`)));
+  assert.ok(!events.some(event => event.includes(`merge base ${main}`)));
+});
+
+test("W1-T18275 criterion 3: an unreadable merge base refuses the ship and is never replaced by origin/main's tip", async () => {
+  for (const mergeBase of [async () => undefined, async () => { throw new Error("missing object"); }]) {
+    const { deps, events, run } = fixture();
+    deps.preflight = async () => ({ receipt: receipt(failure), failures: [failure] });
+    deps.mergeBase = mergeBase;
+    await assert.rejects(run, /not eligible to push/);
+    assert.ok(!events.some(event => event.startsWith(`test ${main}`) || event === "read tip"));
+  }
+});
+
+test("W1-T18275 criterion 4: a red only at the head is refused with the judge's own reason, as today", async () => {
+  const { deps, run } = fixture();
+  deps.preflight = async () => ({ receipt: receipt(failure), failures: [failure] });
+  deps.mergeBase = async () => main;
+  deps.rerun = async (_host, ref) => ref === sha ? "red" : "green";
+  await assert.rejects(run, { message: "not eligible to push: affected-tests failed: 1 failing test(s)" });
+});
+
+test("W1-T18275 criterion 5: a refused ship throws not eligible to push followed by the judge's reason", async () => {
+  const { deps, run } = fixture();
+  const failed = receipt(failure);
+  failed.steps[1] = { name: "static-preflight", ok: false };
+  deps.preflight = async () => ({ receipt: failed, failures: [failure] });
+  await assert.rejects(run, { message: "not eligible to push: static-preflight failed" });
+});
+
+test("W1-T18275 criterion 6: a receipt refused at the static gate reruns no test and reads no merge base", async () => {
+  const { deps, events, run } = fixture();
+  const failed = receipt(failure);
+  failed.steps[1] = { name: "static-preflight", ok: false };
+  deps.preflight = async () => ({ receipt: failed, failures: [failure] });
+  deps.mergeBase = async () => { events.push("read merge base"); return main; };
+  await assert.rejects(run, /static-preflight failed/);
+  assert.ok(!events.some(event => event === "read merge base" || event.startsWith("test ")));
 });
 
 test("amendment metadata needs Acceptance and the stored PR must match the tested SHA", async () => {
@@ -239,7 +308,7 @@ test("the publication adapter uses REST for lookup, open, amendment and stored-b
 });
 
 test("W1-T12169 criterion 3 a changed assertion message retains the nested test identity", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hand-ship-rerun-`));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}hand-ship-rerun-`)));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "rerun.log");
   const file = "test/ci/example.test.mjs";
