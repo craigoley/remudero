@@ -280,6 +280,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "arm-error-ignored",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
       "no-merge-boundary-refused",
     ],
   },
@@ -302,6 +303,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "direct-merge-preflight-refused",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
       "plan-pr-held",
       "skipped",
     ],
@@ -338,6 +340,7 @@ const SEED_ROWS: readonly SeedRow[] = [
       "arm-error-ignored",
       "irreversible-refused",
       "hold-refused",
+      "risk-refused",
     ],
   },
   {

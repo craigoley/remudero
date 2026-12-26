@@ -9101,7 +9101,15 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           if (deps.runCiLearningCadence) {
             const reason = ciLearningDecision.reason;
             try {
-              const work = deps.runCiLearningCadence();
+              // W1-T18736: compaction can move an archive, or a row can be half written, while the rung reads its hand-fix
+              // evidence. It has filed nothing by then, so run it once more; damage that stays fails again and is recorded.
+              let rereadAfter: string | undefined;
+              const work = deps.runCiLearningCadence().catch((e) => {
+                const error = String((e as Error)?.message ?? e);
+                if (!error.startsWith("operator.intervention ledger is incomplete")) throw e;
+                rereadAfter = error;
+                return deps.runCiLearningCadence!();
+              });
               detachSweepAction(
                 work
                   .then((result) => {
@@ -9123,6 +9131,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
                       git_wall_ms: Math.round(result.git?.wallMs ?? 0),
                       git_loop_ms: Math.round(result.git?.loopMs ?? 0),
                       lesson_recurrences: result.lessonRecurrences,
+                      ...(rereadAfter ? { reread_after: rereadAfter } : {}),
                     });
                   })
                   .catch((e) => {

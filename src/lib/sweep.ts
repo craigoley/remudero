@@ -35,7 +35,7 @@ import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { execFileSync } from "node:child_process";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale } from "./fs-race-safe.js";
-import { readBoundedProcessCwdCensus } from "./process-cwd-census.js";
+import { readBoundedProcessCwdCensus, type ProcessCwdCensusDeps } from "./process-cwd-census.js";
 import { HOST_GIT_CONFIG, hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 import { CONFLICT_GARDEN_ESCALATED, CONFLICT_GARDEN_JUDGED, type ConflictGardenPorts } from "./conflict-gardener.js";
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_VERIFIED, CONFLICT_GARDEN_WINDOW_MS } from "./conflict-gardener-governor.js";
@@ -179,6 +179,7 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
+import { riskJudgmentAtHead } from "./risk-judgment-gate.js";
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
@@ -365,6 +366,7 @@ import {
   cashFallbackRefusal,
   capStderrExcerpt,
   listRegisteredWorktrees,
+  readRunLock,
   removeRunLock,
   renderWorkerSettings,
   STDERR_EXCERPT_CAP,
@@ -3304,6 +3306,17 @@ function productPlanReviewSweep(deps: BuildSweepEffectsDeps, readJson: NonNullab
   };
 }
 
+/** W1-T15614: the fix owner's sibling run lock, read through the run-lock reader, as the namespace the process cwd census
+ *  compares with its own. An absent lock is `absent`; a corrupt lock, or one with no namespace, is `namespaceless`, so
+ *  the census keeps its answer for it and only a lock naming a foreign namespace turns the census `unknown`. */
+function readOwnerPidNs(ownerPath: string): ReturnType<NonNullable<ProcessCwdCensusDeps["readOwnerPidNs"]>> {
+  const lock = readRunLock(ownerPath);
+  if (lock.kind === "absent") return { kind: "absent" };
+  if (lock.kind === "corrupt" || typeof lock.info.pidNs !== "string" || lock.info.pidNs.length === 0) return { kind: "namespaceless" };
+  const { pidNs, containerId } = lock.info;
+  return { kind: "namespace", pidNs, ...(typeof containerId === "string" && containerId ? { containerId } : {}) };
+}
+
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   SweepDeps,
   | "readerAgreement"
@@ -5235,7 +5248,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
         if (!claimClear) return false;
         try {
-          return ownerProcessCwdCensusImpl(ownerPath).state === "clear";
+          return ownerProcessCwdCensusImpl(ownerPath, { readOwnerPidNs }).state === "clear";
         } catch (error) {
           log("sweep.fix.owner_process_probe_unreadable", { pr_number: pr.prNumber,
             head_sha: pr.headSha, worktree_path: ownerPath, reason: String(error) });
@@ -5265,7 +5278,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             else log("sweep.fix.owner_claim_probe_unreadable", { pr_number: pr.prNumber,
               head_sha: pr.headSha, worktree_path: ownerPath, reason: String(error) });
           }
-          if (claimClear && ownerProcessCwdCensusImpl(ownerPath).state === "clear") return true;
+          if (claimClear && ownerProcessCwdCensusImpl(ownerPath, { readOwnerPidNs }).state === "clear") return true;
         }
         // This probe answers whether the recorded owner still owns the checkout. A stale or
         // unreadable history can block recovery, but cannot keep a cleared claim/process cause held.
@@ -10276,6 +10289,13 @@ export const DEFAULT_SWEEP_POLICY: SweepPolicy = {
     "conflict": { kind: "BACKSTOP", minutes: 30 },
     "own-red": { kind: "BACKSTOP", minutes: 45 },
     "awaiting-review": { kind: "BACKSTOP", minutes: 30 },
+    // W1-T12840: each at or above the p95 of its cleared episodes on the core ledger, 2026-12-12 to 2026-12-26. A class with
+    // fewer than 20 takes the p95 of every class together (115.8 minutes, 8889 episodes), as blockerDeadlineMs does.
+    "review-failed": { kind: "BACKSTOP", minutes: 170 }, // p95 167.5 over 373 episodes
+    "base-red": { kind: "BACKSTOP", minutes: 95 }, // p95 91.4 over 42 episodes
+    "stale-reviewer-withheld": { kind: "BACKSTOP", minutes: 120 }, // p95 69.1 over 5 episodes: pooled
+    "held-draft": { kind: "BACKSTOP", minutes: 120 }, // p95 0.4 over 1 episode: pooled
+    "operator-hold": { kind: "BACKSTOP", minutes: 120 }, // no episode cleared: pooled
   },
   staleDays: POLICY_SWEEP.staleDays,
   strikeCap: POLICY_SWEEP.strikeCap,
@@ -19880,6 +19900,8 @@ export type ArmOutcomeName =
   // W1-T1000002: refused because an operator hold stands over this PR. A deliberate refusal,
   // never armed here or later, until the hold is released and a fresh pass re-derives whole.
   | "hold-refused"
+  // W1-T19072: the risk judge stopped this head, or has not ruled on it yet; the next pass asks it.
+  | "risk-refused"
   // W1-T3551: refused because the PR is a draft — GitHub refuses auto-merge on a draft. A deliberate refusal, mirrored here for the same reason every other member is.
   | "draft-refused"
   // W1-T4581: declared stack parents are not all merged, or their state could not be read.
@@ -22222,26 +22244,14 @@ export function riskJudgeHandedOffHead(
 
 /** W1-T5403 — the hand-off reason (`pr_open_yield`, `freshness_yield`, `recycle_yield`) when a run
  *  that opened THIS PR ended `handed_off` and no available `risk_judge.decision` row exists for its
- *  CURRENT head; `undefined` otherwise. A decision whose judge was unavailable is not a judgment. */
+ *  CURRENT head; `undefined` otherwise. A decision whose judge was unavailable is not a judgment.
+ *  W1-T19072: the merge gate's own reading, so every head the gate holds as unjudged is one this asks the judge about. */
 export function handedOffHeadAwaitingJudgment(
   pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha">,
   lines: ReadonlyArray<Record<string, unknown>>,
 ): string | undefined {
-  let handoff: string | undefined;
-  for (const line of lines) {
-    if (
-      line.step === "risk_judge.decision" &&
-      line.pr_number === pr.prNumber &&
-      line.head_sha === pr.headSha &&
-      line.availability !== "unavailable"
-    ) {
-      return undefined;
-    }
-    if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === pr.prUrl) {
-      handoff = typeof line.reason === "string" ? line.reason : "handed_off";
-    }
-  }
-  return handoff;
+  const judged = riskJudgmentAtHead(lines, pr);
+  return judged.state === "unjudged" ? judged.handoff : undefined;
 }
 
 /** PRIMARY CONTROL (W1-T5523): handed-off-head risk judgments in flight at once, process-wide. A
@@ -23720,6 +23730,8 @@ export interface FixRungInputs {
   headSha: string; contractRevision?: string; bodySha256?: string;
   /** W1-T14871: the rollup state and red checks an empty-CI-evidence stand-down read; a hold releases once either moves. */
   checksState?: string; redChecks?: readonly string[];
+  /** W1-T15617: release on ANY move of the recorded rollup state, not only pending to settled (the conflict gardener's read). */
+  anyChecksStateChange?: boolean;
 }
 
 /** The non-conflict rung defers a dirty PR to the existing conflict repair route. */
@@ -23760,6 +23772,8 @@ export function fixRungInputsUnchanged(row: Record<string, unknown>, current: Fi
   // W1-T14871: a stand-down taken while CI was still pending is released once it settles, and one that recorded its
   // red checks is released when the red checks differ. A row without these fields keeps today's hold.
   if (row.read_checks_state === "pending" && current.checksState !== undefined && current.checksState !== "pending") return false;
+  if (current.anyChecksStateChange === true && typeof row.read_checks_state === "string" && current.checksState !== undefined &&
+      row.read_checks_state !== current.checksState) return false;
   if (Array.isArray(row.read_red_checks) && current.redChecks !== undefined) {
     const recorded = [...new Set(row.read_red_checks.map(String))].sort();
     const now = [...new Set(current.redChecks)].sort();
@@ -29074,11 +29088,13 @@ async function runSweepPinned(
       ledgerLines.some(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber && row.acted === true &&
         row.head_sha === pr.headSha && Date.parse(String(row.ts)) >= since);
     // W1-T12542: an ended round silences the backstop only while its quiet time since, less held time, is in bound.
-    const lastRoundEnd = fields.blocker === "conflict" || fields.blocker === "own-red" ? lastFixRoundEndedAt(stageRows) : undefined;
+    // W1-T12840: a failed review is repaired by the same lane, so its rounds are no stall either.
+    const fixLaneStage = fields.blocker === "conflict" || fields.blocker === "own-red" || fields.blocker === "review-failed";
+    const lastRoundEnd = fixLaneStage ? lastFixRoundEndedAt(stageRows) : undefined;
     const lastRoundEndMs = Date.parse(String(lastRoundEnd));
     const recentRound = lastRoundEnd !== undefined && (!bound || now - lastRoundEndMs -
       fleetWithheldStageMs(stageRows.filter(row => Date.parse(String(row.ts)) >= lastRoundEndMs), now) <= bound.minutes * 60_000);
-    if ((fields.blocker === "conflict" || fields.blocker === "own-red") && (repairStarted || roundInFlight || recentRound ||
+    if (fixLaneStage && (repairStarted || roundInFlight || recentRound ||
           (priorBlockerByPr.get(pr.prNumber)?.blocker === fields.blocker &&
             ledgerLines.findLast(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber)?.head_sha !== pr.headSha))) return;
     const signatureOf = (reason: string): string => reason
@@ -31458,7 +31474,9 @@ async function runSweepPinned(
         (acted || deduped || actionError !== undefined || (pr.isPlanFiling === true && !pr.taskId)) ||
         // Ownerless stages still report immediately; the disposition owns repairs, waits and prior escalations.
         (blockerRow.blocker_owner === "NONE" && (acted || deduped || actionError !== undefined || disposition === "wait" ||
-          (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true))));
+          (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true)))) ||
+        // W1-T12840: this pass read an open escalation at this head, so a person is already asked.
+        (blockerRow.blocker === "review-failed" && typeof extraDisposedFields?.open_escalation_hold_since === "string");
       const stageStandDown = disposition === "stale" && acted ? "CLOSED" : standDownReason;
       await reportStuckStage(pr, blockerRow, repairStarted, stageStandDown, escalationHandled, shownReason);
     }
@@ -34134,7 +34152,7 @@ async function runSweepPinned(
               if (armedIdleDue) {
                 const step = armOutcomeName === "direct-merged" ? "automerge.armed_idle_merged"
                   : armOutcomeName === "armed" ? "automerge.armed_idle_enqueued" : "automerge.armed_idle_refused";
-                const stillIdle = !["direct-merged", "head-unavailable", "ledger-refused", "hold-refused",
+                const stillIdle = !["direct-merged", "head-unavailable", "ledger-refused", "hold-refused", "risk-refused",
                   "draft-refused", "stack-parent-refused"].includes(armOutcomeName ?? "unknown");
                 const idleError = typeof armResult === "object" && armResult !== null ? armResult.error : undefined;
                 recordIdle(step, pr, stillIdle, { outcome: armOutcomeName ?? "unknown", ...(idleError === undefined ? {} : { error: idleError }) });
@@ -37316,7 +37334,8 @@ async function runSweepPinned(
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
       const seed = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
         contractRevision: pr.taskId ? deps.readTaskContractRevision?.(pr.taskId) : undefined,
-        bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body) });
+        bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body),
+        checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [], anyChecksStateChange: true });
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
         ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),

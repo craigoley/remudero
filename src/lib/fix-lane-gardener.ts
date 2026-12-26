@@ -540,6 +540,9 @@ export async function readFixLaneEvidence(
   };
 }
 
+/** What a strike's stand-down says when a newer attempt of its red checks is running or green; the row's writer uses it too. */
+export const SUPERSEDED_RED_STAND_DOWN = "now show a later attempt already in flight or green on this head";
+
 /** Clusters the fix lane's ledger rows into defect events, each with a normalised class key. */
 export function defectEventsOf(records: readonly LedgerRecord[], now: number, sources: FixLaneEvidence = {}): DefectEvent[] {
   const rows = records.filter(r => Number.isFinite(tsOf(r)) && tsOf(r) <= now).sort((a, b) => tsOf(a) - tsOf(b));
@@ -627,6 +630,8 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
       if (r.outcome === "handed_off") continue; // a handoff to the sweep is the lane working, not a defect
       const site = String(r.site ?? "unknown");
       const reason = String(r.reason ?? "");
+      // So is a strike not spent on a check already running again. Counted, it took the price of every later hand push on the PR.
+      if (reason.includes(SUPERSEDED_RED_STAND_DOWN)) continue;
       if (site === "rung.empty_ci_failures") add(r, "red-no-actionable-test", `required checks red with no failing test extractable from the CI log: ${reason}`);
       else add(r, `stood-down:${site}:${reasonClass(reason)}`, reason);
     } else if (r.step === "sweep.disposed" && typeof r.head_sha === "string" && pushed.has(r.head_sha)) {

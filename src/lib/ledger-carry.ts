@@ -91,6 +91,32 @@ export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
   return matches !== undefined && prUrlKey(row.pr_url) !== undefined && matches(row);
 }
 
+/** What risk-judgment-gate.ts reads to decide whether an open PR's head may merge: a PR's hand-off, each ruling, each stop
+ *  and a person's release. */
+const RISK_GATE_STEPS: ReadonlySet<string> = new Set([
+  "risk_judge.decision", "risk_judge.escalated", "automerge.risk_override_observed", "automerge.capped_override_granted",
+]);
+
+/**
+ * W1-T19072 — which of `rows` the merge gate still needs, as a test over one row. Such a row is under no newest-N cap: with
+ * its stop or its hand-off gone, a PR reads as one the risk judge never covered, and merges. A PR counts as open while the
+ * sweep's own `sweep.disposed` rows of it are carried, which leave at its merge or close. A row of any other PR keeps its
+ * step's cap, so nothing here is kept for good and a finished run's `handed_off` verdict stays in its history as before.
+ */
+export function riskGateRowTest(rows: Iterable<CarriedRow>): (row: Record<string, unknown>) => boolean {
+  const open = new Set<unknown>();
+  for (const { json } of rows) {
+    // A reversibly closed PR's `keep_head_branch` row is carried at any age, so it is no sign of an open PR.
+    if (json?.step === "sweep.disposed" && typeof json.keep_head_branch !== "string") open.add(json.pr_number);
+  }
+  return (row) => {
+    const gated = RISK_GATE_STEPS.has(String(row.step)) || (row.step === "verdict" && row.verdict === "handed_off");
+    if (!gated) return false;
+    const key = prUrlKey(row.pr_url);
+    return open.has(key === undefined ? row.pr_number : Number(key.slice(key.lastIndexOf("#") + 1)));
+  };
+}
+
 /** A ledger row that records a PR MERGE: `verdict.merged`, a `verdict` row reading `merged`, or a sweep
  *  `pr.terminal` row reading `merged` — most merges are ledgered only as the last. */
 export function isMergedLedgerRow(row: Record<string, unknown>): boolean {
