@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import { rmSync } from "node:fs";
 import { test } from "node:test";
-import { armAutoMergeDetailedAsync, fixRebaseMergeFactsFromRest, logArmAttribution, realArmDepsAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { armAutoMergeDetailedAsync, fixRebaseMergeFactsFromRest, logArmAttribution, realArmDeps, realArmDepsAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { emptyHoldLedger } from "#test/helpers/empty-hold-ledger.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 
 const PR_URL = "https://github.com/craigoley/remudero/pull/16320";
@@ -110,6 +112,22 @@ test("the daemon's merge-facts reader names the head of the pull row it read, an
   assert.match(String(refused.directMergePreflight?.error), new RegExp(`head moved from ${HEAD} to ${MOVED}`));
   assert.deepEqual(merges(s.calls), []);
   assert.ok(shim.calls().some((call) => call.includes("pulls/16320")), "positive control: the facts came through gh");
+});
+
+test("the synchronous merge port names the judged head to GitHub too", (t) => {
+  // Outside the core repository no security read supplies a head, so the judged one is the only pin.
+  const other = "https://github.com/acme/sandboxrepo/pull/16320";
+  const shim = ghShim([{ when: "pulls/16320/merge", stdout: "{}" }]);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${shim.dir}:${priorPath ?? ""}`;
+  const holds = emptyHoldLedger();
+  t.after(() => {
+    process.env.PATH = priorPath;
+    holds.dispose();
+    rmSync(shim.dir, { recursive: true, force: true });
+  });
+  withLiveWritesAllowed(() => realArmDeps(holds.config).mergeDirect(other, HEAD));
+  assert.ok(shim.calls().some((call) => call.includes("pulls/16320/merge") && call.includes(`sha=${HEAD}`)));
 });
 
 test("a direct merge retried after GitHub refused it still names the head it was judged on", async () => {
