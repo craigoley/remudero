@@ -30945,7 +30945,9 @@ async function runSweepPinned(
         // W1-T15115: a launched child that ends before its entry is ever seen (a recheck, hold or admission refusal in the
         // child) leaves no entry to carry its handed-off charge, so the charge goes back at its settlement, with the lock.
         // One its entry already carried releases nothing (the controller's release is a no-op then).
-        else if (hosted !== undefined && !("abandoned" in hosted)) void hosted.settled.finally(() => {
+        // W1-T19102: the child's own failure (a rejected `settled`) is not a failed release. It is the child's to record,
+        // and must not reach the release handler below: only a throw from the release steps is `admission_release_failed`.
+        else if (hosted !== undefined && !("abandoned" in hosted)) void hosted.settled.then(() => undefined, (_childFailure: unknown) => undefined).then(() => {
           try { releaseFixAdmissionLineage(path, owner); }
           finally {
             try { heldAdmission.flowSlot?.release(); }
