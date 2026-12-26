@@ -10,6 +10,8 @@ import { readUsageSnapshotAsync, readUsageSnapshotPreferSdk } from "#test/helper
 
 type Row = Record<string, unknown>;
 
+const WEEKLY_ONLY_CLI = "You are currently using your subscription\n\nCurrent week (all models): 40% used\n";
+
 /** The host's SDK answer as its rows record it: a null five-hour window beside a readable weekly one. */
 const WEEKLY_ONLY_SDK = {
   subscription_type: "max",
@@ -39,15 +41,21 @@ async function readRows(
 }
 
 test("W1-T19098: usage.probe_failed no longer recurs", async () => {
-  const { snap, rows } = await readRows(() => ({ viaSdk: async (sink) => sdkProbeSnapshot(WEEKLY_ONLY_SDK, sink) }));
+  const viaSdk = await readRows(() => ({ viaSdk: async (sink) => sdkProbeSnapshot(WEEKLY_ONLY_SDK, sink) }));
+  const viaCli = await readRows((config) => ({
+    viaSdk: async () => undefined,
+    viaCli: (sink) => readUsageSnapshotAsync(config, async () => WEEKLY_ONLY_CLI, sink, 5_000),
+  }));
 
-  assert.ok(snap, "the weekly windows are read");
-  assert.deepEqual(rows.filter((row) => row.step === "usage.probe_failed"), [], "a handled reading is not a failed probe");
-  const weekly = rows.filter((row) => row.step === "usage.weekly_only");
-  assert.equal(weekly.length, 1, "the reading is still on the ledger");
-  assert.equal(weekly[0]!.stage, "weekly-only");
-  assert.equal(weekly[0]!.reason, SDK_WEEKLY_ONLY_REASON);
-  assert.ok(weekly[0]!.shape, "with the shape that shows which window was missing");
+  for (const { snap, rows } of [viaSdk, viaCli]) {
+    assert.ok(snap, "the weekly windows are read");
+    assert.deepEqual(rows.filter((row) => row.step === "usage.probe_failed"), [], "a handled reading is not a failed probe");
+    const weekly = rows.filter((row) => row.step === "usage.weekly_only");
+    assert.equal(weekly.length, 1, "the reading is still on the ledger");
+    assert.equal(weekly[0]!.stage, "weekly-only");
+    assert.ok(weekly[0]!.shape, "with the shape that shows which window was missing");
+  }
+  assert.equal(viaSdk.rows.find((row) => row.step === "usage.weekly_only")?.reason, SDK_WEEKLY_ONLY_REASON);
   assert.equal(isFailureShapedStep("usage.weekly_only"), false, "the scout does not count the new step as a failure");
 });
 
