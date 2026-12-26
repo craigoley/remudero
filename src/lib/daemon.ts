@@ -11718,13 +11718,13 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     // batch (W1-T254; startInFlightTicker). Clear on every exit after lanes settle; never abort a call. W1-T2984: stopInterphaseReviewClock must not discard
     // selected work on a wake. That lost two logged batches (W1-T2655/W1-T2673) without run.start or worktrees; 77 wakes in five minutes starved dispatch. As with
     // W1-T2960/W1-T2981, honor post-selection interrupts next tick, dispatch the admitted batch now. Workers use fresh origin/main worktrees.
-        const interphaseWakeSeen = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-        if (restorePublicTickCatalog()) {
-          restartInterphaseReviewClock();
-          continue;
-        }
-        if (interphaseWakeSeen) log("daemon.dispatch.wake_deferred", { tasks: admitted.map((t) => t.id) });
-        break;
+    const interphaseWakeSeen = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
+    if (restorePublicTickCatalog()) {
+      restartInterphaseReviewClock();
+      continue;
+    }
+    if (interphaseWakeSeen) log("daemon.dispatch.wake_deferred", { tasks: admitted.map((t) => t.id) });
+    break;
     }
     // Concurrent dispatch: settle-all, never fail-fast, so a sibling lane's rejection can never abort another lane
     // in flight, and every lane's outcome is recorded before this tick decides anything (W1-T343). W1-T4416: a lane
