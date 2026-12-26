@@ -72,7 +72,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "reads through auditLedgerUnion and keeps no history when it is not ok; its slice path is declared in sweep.ts" },
   ...declare("never-reaches", LIVE_ONLY, {
     "src/cli/commands/review.ts": "fetchLifecycle withdrawArmIfVerdictRefusesAsync reviewClaimLost keptVerdictPosted claimedReviewSpan " +
-      "untasked",
+      "untasked unjudgedPassHold",
     "src/lib/fix-routing-learner.ts": "readEvidence readDispatchHistory",
     "src/lib/review.ts": "readLiveLedgerRecords measuredReviewMedianMs",
     "src/lib/task-dispatch-hold.ts": "emitterRecordsPlanOnlyFiling",
@@ -185,7 +185,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/report-commands.ts": "ledgerGrepCommand",
     "src/lib/repository-flow.ts": "commitTrailerIndex",
     "src/lib/retro.ts": "readRetroLedgerNdjson readFixCorpus",
-    "src/lib/review-reasons-mirror.ts": "mirrorReviewReasons",
+    "src/lib/review-reasons-mirror.ts": "mirrorReviewReasons readWholeReviews",
     "src/lib/review-replay-sample.ts": "readReviewReplayLedger",
     "src/lib/review-shadow-pairs.ts": "readShadowPairRows",
     "src/lib/review-triage.ts": "readReviewTriageLines",
