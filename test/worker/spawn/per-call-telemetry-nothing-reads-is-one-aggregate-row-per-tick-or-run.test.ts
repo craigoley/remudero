@@ -34,6 +34,7 @@ import {
 } from "#src/lib/spawn-helper.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { createWorkerToolLineage } from "#src/lib/worker-tool-lineage.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 type Row = { step: string } & Record<string, unknown>;
 type Group = Record<string, unknown> & { count: number };
@@ -69,6 +70,7 @@ async function ticks(t: TestContext, stateDir: string, log: (step: string, extra
   writeFileSync(join(planDir, "tasks.yaml"), "- id: M\n  title: merged\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
   let polls = 0;
   await runDaemon(loadPlan(join(planDir, "tasks.yaml")), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id) => id === "M",
     runOne: async (id) => { throw new Error(`falsifier: ${id} dispatched`); },
     log,

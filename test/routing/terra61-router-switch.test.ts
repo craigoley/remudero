@@ -100,8 +100,12 @@ test("W1-T10839: the Responses deployment set carries Sol and Terra and its erro
     assert.equal(result.isError, false, result.stderr);
     assert.equal(result.text, "done");
     assert.equal(result.costUsd, 2 * openWeightUsageUsd(model, 100, 20, 60, 10));
-    const lineage = readFileSync(join(dir, "state", "ledger.ndjson"), "utf8").trim().split("\n")
-      .map((line) => JSON.parse(line)).filter((row) => row.step === "worker.tool_lineage");
+    // W1-T14006: the ledger keeps one count per run; each receipt is a line of the side file that count names.
+    const counted = readFileSync(join(dir, "state", "ledger.ndjson"), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line)).filter((row) => row.step === "worker.tool_lineage_summary");
+    assert.equal(counted.length, 1);
+    const lineage = readFileSync(join(dir, "state", counted[0].tool_lineage_summary.detail_file), "utf8").trim().split("\n")
+      .map((line) => JSON.parse(line));
     assert.equal(lineage.length, 2);
     assert.ok(lineage.every((row) => row.tool_lineage.provider === "cash-responses"));
     assert.equal(lineage[1].tool_lineage.result, "success");

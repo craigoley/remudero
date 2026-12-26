@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
@@ -10,14 +10,33 @@ import { CLAUDE_BIN_ENV_OVERRIDE, collectWorkerResult, createClaudeExecutableCac
 import { spawnCodexWorker, spawnOpenWeightWorker } from "#src/lib/worker-provider.js";
 import { createWorkerToolLineage, observeWorkerToolLineage, type WorkerToolLineageShadow, type WorkerToolReceipt } from "#src/lib/worker-tool-lineage.js";
 
+type DetailLine = { tool_lineage: WorkerToolReceipt };
 type LineageRow = { step: "worker.tool_lineage"; tool_lineage: WorkerToolReceipt }
+  | { step: "worker.tool_lineage_summary"; tool_lineage_summary: { receipts: number } }
   | { step: "worker.tool_lineage_shadow"; run_id: string; tool_lineage_shadow: WorkerToolLineageShadow };
 
-function partitionLineage(ledger: readonly LineageRow[], provider: string, runId: string, closure = "stream-ended") {
-  const rows = ledger.filter(row => row.step === "worker.tool_lineage");
+/** One run's records: every receipt from the side file (W1-T14006), its ledger rows, and the text of both. */
+function readLineage(root: string) {
+  const state = join(root, "state");
+  const files = readdirSync(join(state, "telemetry")).filter(name => name.startsWith("worker-tool-lineage."));
+  const detail = files.map(name => readFileSync(join(state, "telemetry", name), "utf8")).join("");
+  const ledger = readFileSync(join(state, "ledger.ndjson"), "utf8");
+  const parse = (text: string) => text.trim().split("\n").map(line => JSON.parse(line));
+  return { receipts: parse(detail) as DetailLine[], ledger: parse(ledger) as LineageRow[], text: detail + ledger };
+}
+
+function partitionLineage({ receipts: rows, ledger }: ReturnType<typeof readLineage>, provider: string, runId: string,
+  closure = "stream-ended") {
   const shadow = ledger.filter(row => row.step === "worker.tool_lineage_shadow");
+  const tallies = ledger.filter(row => row.step === "worker.tool_lineage_summary");
+  const own = ledger.filter(row => row.step === "worker.tool_lineage");
   assert.equal(shadow.length, 1);
-  assert.deepEqual(ledger, [...rows, ...shadow]);
+  assert.equal(tallies.length, 1);
+  assert.deepEqual(ledger, [...own, ...tallies, ...shadow]);
+  // An error or a refusal keeps its own ledger row; every other receipt is only in the side file and the count.
+  assert.deepEqual(own.map(row => row.tool_lineage),
+    rows.map(row => row.tool_lineage).filter(receipt => receipt.result === "error" || receipt.reason !== undefined));
+  assert.equal(tallies[0]!.tool_lineage_summary.receipts, rows.length);
   const [row] = shadow;
   assert.ok(row);
   const summary = row.tool_lineage_shadow;
@@ -49,16 +68,15 @@ test("test/worker-tool-lineage-wiring.test.ts the consumed stream uses the defau
   const root = mkdtempSync(join(tmpdir(), "rmd-tool-lineage-"));
   const result = await collectWorkerResult(stream(), { childEnvKeys: [], root, runId: "r", taskId: "task" });
   assert.equal(result.text, "done");
-  const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
-  const { rows, summary } = partitionLineage(text.trim().split("\n").map(line => JSON.parse(line)), "claude", "r");
-  assert.ok(rows.every(r => r.step === "worker.tool_lineage"));
+  const lineage = readLineage(root);
+  const { rows, summary } = partitionLineage(lineage, "claude", "r");
   assert.deepEqual(rows.map(r => r.tool_lineage.state), ["attempt", "attempt", "joined", "joined"]);
   assert.deepEqual(rows.slice(2).map(r => [r.tool_lineage.tool, r.tool_lineage.result]), [["Read", "error"], ["Bash", "success"]]);
   assert.deepEqual(summary.tools, [
     { tool: "Read", eligibleResults: 1, successes: 0, errors: 1, episodes: 0, longestEpisode: 0 },
     { tool: "Bash", eligibleResults: 1, successes: 1, errors: 0, episodes: 0, longestEpisode: 0 },
   ]);
-  assert.ok(!text.includes("secret-command") && !text.includes("secret-result") && !text.includes("/private/secret"));
+  assert.ok(!lineage.text.includes("secret-command") && !lineage.text.includes("secret-result") && !lineage.text.includes("/private/secret"));
 });
 
 test("test/worker-tool-lineage-wiring.test.ts durable sink failure and interruption preserve execution outcomes", async () => {
@@ -77,7 +95,7 @@ test("test/worker-tool-lineage-wiring.test.ts durable sink failure and interrupt
   const interruptedRoot = mkdtempSync(join(tmpdir(), "rmd-tool-lineage-interrupted-"));
   await assert.rejects(collectWorkerResult(interrupted(), { childEnvKeys: [], root: interruptedRoot, runId: "r" }), /transport ended/);
   const { rows, summary } = partitionLineage(
-    readFileSync(join(interruptedRoot, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line)),
+    readLineage(interruptedRoot),
     "claude", "r", "interrupted",
   );
   assert.equal(rows.at(-1)?.tool_lineage.state, "unfinished");
@@ -102,11 +120,11 @@ test("test/worker-tool-lineage-wiring.test.ts spawnWorker forwards attribution t
   });
   assert.equal(result.text, "done");
   assert.equal(consumed, 1);
-  const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
-  const { rows } = partitionLineage(text.trim().split("\n").map(line => JSON.parse(line)), "claude", "assembly-run");
+  const lineage = readLineage(root);
+  const { rows } = partitionLineage(lineage, "claude", "assembly-run");
   assert.equal(rows.filter(r => r.tool_lineage?.state === "joined").length, 2);
   assert.ok(rows.every(r => r.tool_lineage.provider === "claude" && r.tool_lineage.runId !== null));
-  assert.ok(!text.includes("secret-command") && !text.includes("secret-result") && !text.includes("/private/secret"));
+  assert.ok(!lineage.text.includes("secret-command") && !lineage.text.includes("secret-result") && !lineage.text.includes("/private/secret"));
 });
 
 test("test/worker-tool-lineage-wiring.test.ts the real Codex JSONL consumer joins split chunks exactly once", async () => {
@@ -137,12 +155,12 @@ test("test/worker-tool-lineage-wiring.test.ts the real Codex JSONL consumer join
   assert.equal(result.isError, false);
   assert.equal(result.text, "done");
   assert.equal(spawns, 1);
-  const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
-  const { rows, summary } = partitionLineage(text.trim().split("\n").map(line => JSON.parse(line)), "codex", "r");
+  const lineage = readLineage(root);
+  const { rows, summary } = partitionLineage(lineage, "codex", "r");
   assert.deepEqual(rows.map(r => r.tool_lineage.state), ["attempt", "joined"]);
   assert.equal(rows[1].tool_lineage.result, "success");
   assert.equal(summary.tools[0].successes, 1);
-  assert.ok(!text.includes("secret-command") && !text.includes("secret-output"));
+  assert.ok(!lineage.text.includes("secret-command") && !lineage.text.includes("secret-output"));
 });
 
 test("test/worker-tool-lineage-wiring.test.ts cash adapters retain actual IDs and execution survives a failed ledger sink", async () => {
@@ -175,15 +193,15 @@ test("test/worker-tool-lineage-wiring.test.ts cash adapters retain actual IDs an
       assert.equal(result.isError, failedTool && (foundry || responses), result.stderr);
       assert.equal(requests, failedTool && (foundry || responses) ? 1 : 2);
       if (failedSink) continue;
-      const text = readFileSync(join(root, "state", "ledger.ndjson"), "utf8");
-      const { rows, summary } = partitionLineage(text.trim().split("\n").map(line => JSON.parse(line)),
+      const lineage = readLineage(root);
+      const { rows, summary } = partitionLineage(lineage,
         foundry ? "cash-claude" : responses ? "cash-responses" : "cash-chat", "r",
         failedTool && (foundry || responses) ? "interrupted" : "stream-ended");
       assert.deepEqual(rows.map(r => r.tool_lineage.state), ["attempt", "joined"]);
       assert.equal(rows[1].tool_lineage.result, failedTool ? "error" : "success");
       assert.equal(rows[0].tool_lineage.callId, rows[1].tool_lineage.callId);
       assert.equal(summary.tools[0].errors, failedTool ? 1 : 0);
-      assert.ok(!text.includes("private-file-body") && !text.includes("input.txt") && !text.includes("actual-call"));
+      assert.ok(!lineage.text.includes("private-file-body") && !lineage.text.includes("input.txt") && !lineage.text.includes("actual-call"));
     }
   }
 });

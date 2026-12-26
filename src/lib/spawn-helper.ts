@@ -1,5 +1,5 @@
 import { execFile, spawn, type ChildProcess, type ExecFileOptionsWithStringEncoding } from "node:child_process";
-import { appendFileSync, mkdirSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
@@ -40,11 +40,17 @@ export function appendTelemetryDetail(stateDir: string, name: string, records: r
   const detail_file = join(TELEMETRY_DETAIL_DIR, `${name}.${atIso.slice(0, 10)}.ndjson`);
   const path = join(stateDir, detail_file);
   const text = records.map((record) => `${JSON.stringify(record)}\n`).join("");
+  if (Buffer.byteLength(text) > boundBytes) return { detail_file, detail_dropped: records.length };
   mkdirSync(dirname(path), { recursive: true });
-  const size = statSync(path, { throwIfNoEntry: false })?.size ?? 0;
-  if (size + Buffer.byteLength(text) > boundBytes) return { detail_file, detail_dropped: records.length };
-  appendFileSync(path, text);
-  return { detail_file };
+  // One descriptor for the size read and the append, so both are of the same file.
+  const fd = openSync(path, "a");
+  try {
+    if (fstatSync(fd).size + Buffer.byteLength(text) > boundBytes) return { detail_file, detail_dropped: records.length };
+    appendFileSync(fd, text);
+    return { detail_file };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** {@link appendTelemetryDetail} for a writer whose summary row must be written either way: a failure is named on
@@ -110,7 +116,7 @@ export function flushSpawnRoutedSummary(log: (step: string, extra?: Record<strin
   routedDropped = 0;
   try {
     if (stateDir === undefined) {
-      for (const { ts, ...call } of detail) if (call.reason === undefined) log("spawn.routed", call);
+      for (const { via, sync_ms, command, reason } of detail) if (reason === undefined) log("spawn.routed", { via, sync_ms, command });
       return;
     }
     const written = tryAppendTelemetryDetail(stateDir, "spawn-routed", detail, clock.iso());
