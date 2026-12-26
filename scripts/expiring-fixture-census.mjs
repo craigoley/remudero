@@ -1331,6 +1331,9 @@ function crossingIsNear(row) {
   return row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS;
 }
 
+/** W1-T15653: the branch of a main-repair run, `run-<task id>-<ms>`, as the sweep reads it (src/lib/sweep.ts). */
+const MAIN_REPAIR_HEAD_REF = /^run-main-repair-(?:(?:revert|ratchet)-)?[0-9a-f]{12}-\d+$/;
+
 /** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
 export function isBlocked({ reported, populationDrop = [], mainRepairLane = false }) {
   return populationDrop.length > 0 || reported.some((row) => {
@@ -1575,7 +1578,7 @@ export async function main({
     for (const rows of batches) proveNearCrossings(rows, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
-  const mainRepairLane = env.GITHUB_HEAD_REF?.startsWith("main-repair-") === true;
+  const mainRepairLane = MAIN_REPAIR_HEAD_REF.test(env.GITHUB_HEAD_REF ?? "");
   const report = formatReport({ ...result, populationDrop, mainRepairLane });
   log(report);
   // W1-T7812: near verdicts decide the block; W1-T5826 warnings remain for further inherited crossings.

@@ -1197,7 +1197,7 @@ test("W1-T17394 criterion 4: an unknown classification value fails the test", ()
 async function mainRepairCensus({
   inherited = true,
   introduced = false,
-  headRef = "main-repair-abcdef123456",
+  headRef = "run-main-repair-c76efd624ec7-1798275752170",
   unreadableBase = false,
   verdict = "confirmed",
   populationDrop = false,
@@ -1245,12 +1245,16 @@ async function mainRepairCensus({
 }
 
 test("a main repair reports a confirmed inherited fixture crossing without blocking", async () => {
-  const { code, report } = await mainRepairCensus();
-  assert.equal(code, 0);
-  assert.match(report, /expiring-fixture-census: CLEAR/);
-  assert.doesNotMatch(report, /BLOCKED/);
-  assert.match(report, /test\/inherited.test.ts:1.*goes red 2026-09-10.*inherited from the base/);
-  assert.match(report, /confirmed/);
+  // The names the fleet has pushed: a repair, a revert and a ratchet repair.
+  for (const headRef of ["run-main-repair-c76efd624ec7-1798275752170", "run-main-repair-revert-cdf2364a4bcf-1795740334310",
+    "run-main-repair-ratchet-cdf2364a4bcf-1795740334310"]) {
+    const { code, report } = await mainRepairCensus({ headRef });
+    assert.equal(code, 0, headRef);
+    assert.match(report, /expiring-fixture-census: CLEAR/);
+    assert.doesNotMatch(report, /BLOCKED/);
+    assert.match(report, /test\/inherited.test.ts:1.*goes red 2026-09-10.*inherited from the base/);
+    assert.match(report, /confirmed/);
+  }
 });
 
 test("a main repair that introduces a confirmed fixture crossing remains blocked", async () => {
@@ -1274,7 +1278,7 @@ test("a main repair charges only the introduced crossing beside an inherited one
 });
 
 test("a confirmed inherited fixture crossing still blocks outside the main repair lane", async () => {
-  for (const headRef of ["run-feature-123", "run-main-repair-abcdef123456-123", "feature/main-repair-123", ""]) {
+  for (const headRef of ["run-feature-123", "main-repair-abcdef123456", "run-main-repair-notes-123", "feature/run-main-repair-abcdef123456-123", ""]) {
     const { code, report } = await mainRepairCensus({ headRef });
     assert.equal(code, 1, headRef || "absent head ref");
     assert.match(report, /BLOCKED/);
