@@ -55,11 +55,13 @@ export interface CrossLabInput {
   coAuthors: readonly string[] | undefined;
   /** The exclusion the caller passed; a non-empty one is kept as it is. */
   callerExclusion: readonly WorkerProviderId[] | undefined;
+  /** The providers this run's own workers ran on, for a change that is not pushed yet. */
+  runWriters?: Iterable<WorkerProviderId>;
 }
 
 export interface CrossLabPreference {
   authorLabs: ModelLab[];
-  /** The evidence each author lab came from: `exact-head`, `head-claim` or `co-author`. */
+  /** The evidence each author lab came from: `exact-head`, `head-claim`, `co-author` or `run-worker`. */
   sources: string[];
   /** The providers this preference adds to the reviewer's exclusion; empty when it adds none. */
   excludeProviders: WorkerProviderId[];
@@ -76,6 +78,7 @@ export function crossLabReviewerPreference(input: CrossLabInput): CrossLabPrefer
   if (input.exactHead.state === "ambiguous") for (const provider of input.exactHead.providers) add(labOfProvider(provider), "exact-head");
   for (const provider of input.prClaims) add(labOfProvider(provider), "head-claim");
   for (const value of input.coAuthors ?? []) add(labOfCoAuthor(value), "co-author");
+  for (const provider of input.runWriters ?? []) add(labOfProvider(provider), "run-worker");
   const authorLabs = [...labs.keys()].sort();
   const sources = [...new Set([...labs.values()].flatMap((set) => [...set]))].sort();
   const none = (reason: string): CrossLabPreference => ({ authorLabs, sources, excludeProviders: [], reason });
@@ -94,6 +97,32 @@ export function crossLabReviewerPreference(input: CrossLabInput): CrossLabPrefer
     reason: `${lab} wrote this pull request (${sources.join(", ")}); prefers a reviewer that is not ${provider}` };
 }
 
+/** Add the provider `worker` ran on. A worker that never started, or that names no provider, wrote nothing we can place. */
+export function noteWriter(writers: Set<WorkerProviderId>, worker: { provider?: WorkerProviderId; notStarted?: unknown }): void {
+  if (worker.provider !== undefined && worker.notStarted === undefined) writers.add(worker.provider);
+}
+
+/** The same preference for the check a run asks for before it pushes. It never asks for the Codex credits lane, which
+ *  W1-T16623 opened for the posted review alone. A mount that pins its reviewer keeps it: without the pin the spawn would
+ *  enter the capacity auction, which can refuse a check that runs today. */
+export function selfCheckReviewerPreference(input: {
+  runWriters: Iterable<WorkerProviderId>;
+  prClaims?: readonly WorkerProviderId[];
+  pinnedReviewer: WorkerProviderId | undefined;
+}): CrossLabPreference {
+  const preference = crossLabReviewerPreference({ exactHead: { state: "unknown", reason: "no-exact-claim" },
+    prClaims: input.prClaims ?? [], coAuthors: [], callerExclusion: undefined, runWriters: input.runWriters });
+  return input.pinnedReviewer === undefined ? preference
+    : { ...preference, excludeProviders: [], reason: `the reviewer mount pins ${input.pinnedReviewer}` };
+}
+
+/** Who wrote and who judged, as a `*.self_check` row carries it. `reviewer_provider` is null when no worker reported one. */
+export function selfCheckReviewerFields(
+  preference: CrossLabPreference, judge?: { provider?: WorkerProviderId },
+): Record<string, unknown> {
+  return { author_labs: preference.authorLabs, exclude_providers: preference.excludeProviders,
+    reviewer_provider: judge?.provider ?? null };
+}
 
 /** The `Co-authored-by` values of the commits `headSha` holds that `origin/main` does not, merges left out: the pull
  *  request's own commits, never main's. Rejects when git cannot read them; the caller then names them unread. */

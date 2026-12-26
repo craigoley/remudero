@@ -282,6 +282,39 @@ test("W1-T15287: a named string-constant stamp is measured like a literal one in
   }
 });
 
+test("W1-T19064: a stamp is found in every form the census accepts, though a line without the field is skipped", () => {
+  const stamp = at(-13 * DAY);
+  const forms = {
+    "plain": [`lastActivityAt: "${stamp}",`],
+    "wide spacing": [`lastActivityAt  :   "${stamp}"  ,`],
+    "a quoted name": [`"lastActivityAt": "${stamp}",`],
+    "a name in single quotes": [`'lastActivityAt': '${stamp}',`],
+    "packed": [`{lastActivityAt:"${stamp}"}`],
+    "escaped inside a string": [`const body = "{\\"lastActivityAt\\": \\"${stamp}\\"}";`],
+    "among other fields on one line": [`{ number: 1, title: "x", lastActivityAt: "${stamp}", draft: false }`],
+    "a named constant": [`const STAMP = "${stamp}";`, "const pr = { 'lastActivityAt' : STAMP };"],
+    "a template of a constant": [`const STAMP = "${stamp}";`, "const pr = { lastActivityAt: `${STAMP}` };"],
+    "between lines that hold no field": ["const other = {", `  lastActivityAt: "${stamp}",`, "};"],
+  };
+  for (const [form, lines] of Object.entries(forms)) {
+    const result = censusExpiringFixtures(tree({ "test/a.test.ts": lines.join("\n") }));
+    assert.deepEqual(result.reported.map((r) => r.line), [lines.findIndex((line) => line.includes("lastActivityAt")) + 1], form);
+  }
+});
+
+test("W1-T19064: a line that holds no aged field is never matched against a field's pattern", (t) => {
+  const compiled: string[] = [];
+  const matchAll = String.prototype.matchAll;
+  t.mock.method(String.prototype, "matchAll", function (this: string, pattern: RegExp) {
+    if (this.includes("ordinary")) compiled.push(pattern.source);
+    return matchAll.call(this, pattern);
+  });
+  const quiet = censusExpiringFixtures(tree({ "test/a.test.ts": "const ordinary = 1;\nconst ordinaryToo = 2;\n" }));
+  assert.equal(quiet.population, 0);
+  const perField = compiled.filter((source) => AGED_FIELDS.some((row) => source.includes(row.field)));
+  assert.deepEqual(perField, []);
+});
+
 test("W1-T15287: the 2026-11-14 STAMP fixture reports a crossing on 2026-11-28 in test/expiring-fixture-census.test.ts", () => {
   const reply = ["const github = async () => ({", "  data: [{ number: 12702, updated_at: STAMP }],", "});"];
   const declaration = 'const STAMP = "2026-11-14T16:41:24.000Z"';

@@ -5635,6 +5635,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // (`acted = false`): swallowing it (e.g. a `checkout -B` racing `.git/config`) recorded `acted:true` and seeded the `prior.fixed` dedup for a head that never
       // got a `fix.*` row, so `fixRungStalledWithoutNewHead` (W1-T1110) could never re-arm it. A throw AFTER is still swallowed, because the strike is real.
       let dispatchStarted = false;
+      let priorWorkerHold = false;
       // W1-T5919: a registered-owner decline names its head and reports itself, never a dispatch.
       const declineClaim = (fields: Record<string, unknown> & { owner_recovery_reason: string }): FixClaimDeclined => {
         log("sweep.fix.checkout_claim_declined", { ...fields, head_sha: pr.headSha });
@@ -6645,6 +6646,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
               // is still real engagement — a worker demonstrably ran and pushed — so a throw AFTER it must reach this SAME "already acted" path, never the "wrote no fix.* row"
               // rethrow meant for a dispatch that never got this far.
               if (s === "fix.dispatch" || s === "fix.retrigger") dispatchStarted = true;
+              if (s === "fix.dispatch_held") priorWorkerHold = true; // W1-T15758
               // The next sweep compares main to this revision. The worker's task above came from the PR head.
               // A round that stood down on a moved record keeps its own revision: main's would hold the head against that record.
               log(s, { task_id: task.id, pr_number: pr.prNumber, ...extra,
@@ -6705,6 +6707,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         });
         keepWorktree = rung?.superseded !== undefined || rung?.retainWorktree !== undefined;
         if (resumeCi && !resumeStarted) return { roundNotRun: true, reason: rung.reason };
+        if (priorWorkerHold && !dispatchStarted) return { roundNotRun: true, reason: rung.reason };
         if (rung?.outcome === "handed_off" && !dispatchStarted) return { roundNotRun: true, reason: rung.reason };
       } catch (e) {
         if (evidence.conflictGardenRound && e === gardenerYield)
@@ -31984,7 +31987,12 @@ async function runSweepPinned(
       const answeredAt = `(${pr.prUrl}) at head ${short}${answer.at === undefined ? "" : ` at ${answer.at}`}`;
       const grilled = pr.taskId === undefined
         ? `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect answered GRILL for PR #${pr.prNumber} ${answeredAt}: it has ` +
-          `no task record to amend, so a person rebuilds or re-scopes it against this threat model: ${answer.reason}`
+          `no task record to amend, so a person rebuilds or re-scopes it against this threat model: ${answer.reason}. ` +
+          `PR-${pr.prNumber} is the case and ledger key only, never a plan task ID. ` +
+          "Do not invent a W1-T ID or infer a contract from a missing task record. " +
+          `The contract is the PR body's Acceptance block at held head ${pr.headSha}. ` +
+          "If the operator chooses to file remediation work, present it as a ratification candidate with a NEW-* placeholder; " +
+          "rmd approve reserves the real task ID."
         : `${hold}${REDESIGN_ANSWER_MARKER}the redesign Architect ${answer.outcome === "grill" ? "answered GRILL" : "could not amend"} ` +
           `${pr.taskId} for PR #${pr.prNumber} ${answeredAt}, so no amendment will release this hold and a person rebuilds or ` +
           `re-scopes it: ${answer.reason}`;
@@ -33825,7 +33833,7 @@ async function runSweepPinned(
           // W1-T5922: a light pass reads the live head for its arm only (W1-T12755: every lane on a last good list).
           // W1-T7734: a view read during this pass (the re-derive below) needs no second live read.
           const guardHead = !rederivedIndices.has(prIndex) && (deps.repairAdmissionSurface !== "light" || disposition === "mergeable" || deps.guardEveryHeadAtAct === true);
-          const liveAtAct = guardHead ? await deps.readLiveStateAtAct?.(pr) : undefined;
+          const liveAtAct = guardHead ? await deps.readLiveStateAtAct?.(pr, true) : undefined;
           const liveHead = !guardHead ? undefined : deps.readLiveStateAtAct
             ? liveAtAct?.headSha : await deps.readLiveHeadSha?.(pr);
           if (liveHead !== undefined && liveHead !== pr.headSha) {
@@ -35215,7 +35223,7 @@ async function runSweepPinned(
                 if (mainCannotFail) extraDisposedFields = { ...extraDisposedFields, main_probe_skipped: reproductionFiles };
               }
               if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
-                // W1-T18996: a later main cannot have caused a red this head already had, so a finished clear probe is not run again.
+                // W1-T18996: a later main cannot have caused a red this head already had, so a finished probe that was clear or only timed out is not run again.
                 const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
                   ? standingClearProbe(reproductionHistory, pr, reproductionFiles) : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
@@ -40027,7 +40035,7 @@ async function runSweepLightPassCore(
     let skip: string | undefined;
     try {
       note({ prNumber: next.prNumber, step: "refill" });
-      const live = deps.readLiveStateAtAct ? await deps.readLiveStateAtAct(next) : undefined;
+      const live = deps.readLiveStateAtAct ? await deps.readLiveStateAtAct(next, true) : undefined;
       const liveHead = deps.readLiveStateAtAct ? live?.headSha : await deps.readLiveHeadSha?.(next);
       const terminal = live?.ok === true ? terminalStateReason(live.state) : undefined;
       if (terminal !== undefined) skip = terminal;
