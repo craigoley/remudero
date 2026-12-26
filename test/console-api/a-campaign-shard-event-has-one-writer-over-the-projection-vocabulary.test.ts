@@ -3,7 +3,8 @@ import { readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { campaignProgress } from "#src/lib/campaign-progress.js";
-import { appendCampaignShardEvent, campaignShadowPass, parseCampaign } from "#src/lib/campaigns.js";
+import * as campaigns from "#src/lib/campaigns.js";
+import { campaignShadowPass, parseCampaign } from "#src/lib/campaigns.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
@@ -21,6 +22,10 @@ const campaign = parseCampaign({
 const selected = managed.slice(0, 2);
 const clock = fixedClock(1_700_000_000_000);
 const root = () => makeTempDir("campaign-shard-event");
+// The campaign is promoted in every test here, so each refusal below is the one its test names and not W1-T16637's.
+const promoted = () => [{ step: "campaign.promoted", campaign_id: campaign.id }];
+const appendCampaignShardEvent = (record: campaigns.CampaignRecord, deps: Omit<campaigns.CampaignShardEventPorts, "rows">,
+  input: campaigns.CampaignShardEventInput) => campaigns.appendCampaignShardEvent(record, { rows: promoted, ...deps }, input);
 
 test("a shard event appends one campaign.shard row the projection reads back as that state", () => {
   const stateForEvent = { filed: "filed", pr_open: "pr-open", merged: "merged", refused: "refused" } as const;

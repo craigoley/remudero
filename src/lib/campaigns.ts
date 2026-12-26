@@ -21,7 +21,6 @@ import { systemClock, type Clock } from "./clock.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { loadManagedRepos, type ManagedRepo } from "./managed-repos.js";
-import { readLedgerLines } from "./status.js";
 import { targetProfileFor } from "./target-profiles.js";
 
 const text = z.string().min(1);
@@ -208,21 +207,19 @@ const isPromoted = (rows: readonly LedgerRow[], campaignId: string): boolean =>
 export interface CampaignPromotePorts {
   /** The state root whose live ledger under `state/` takes the row. */
   root: string;
-  /** The campaign's ledger rows, oldest first; defaults to the live ledger under `root`. */
-  rows?: () => readonly LedgerRow[];
+  /** The campaign's ledger rows, oldest first. The caller reads them, archives included: rotation moves the shadow pass
+   *  and the promotion out of the live ledger, and a row this port leaves out reads as never written. */
+  rows: () => readonly LedgerRow[];
   append?: (path: string, line: LedgerLine) => void;
   clock?: Clock;
 }
-
-const liveRows = (root: string): readonly LedgerRow[] =>
-  readLedgerLines(join(root, "state", LEDGER_FILENAME)); // ledger-read-intent: live — the promotion record is read from the live ledger.
 
 /**
  * Write the one `campaign.promoted` row. It throws, writing nothing, unless the campaign's ledger rows already hold a
  * `campaign.shadow_pass` row: promotion follows a shadow pass.
  */
 export function campaignPromote(campaign: CampaignRecord, deps: CampaignPromotePorts): LedgerLine {
-  const rows = (deps.rows ?? (() => liveRows(deps.root)))();
+  const rows = deps.rows();
   if (!hasShadowPass(rows, campaign.id)) {
     throw new Error(`campaign ${campaign.id}: cannot be promoted before a shadow pass`);
   }
@@ -242,8 +239,9 @@ export function campaignPromote(campaign: CampaignRecord, deps: CampaignPromoteP
 export interface CampaignShardEventPorts {
   /** The state root whose live ledger under `state/` takes the row. */
   root: string;
-  /** The campaign's ledger rows, oldest first; defaults to the live ledger under `root`. */
-  rows?: () => readonly LedgerRow[];
+  /** The campaign's ledger rows, oldest first. The caller reads them, archives included: rotation moves the shadow pass
+   *  and the promotion out of the live ledger, and a row this port leaves out reads as never written. */
+  rows: () => readonly LedgerRow[];
   managed?: readonly ManagedRepo[];
   append?: (path: string, line: LedgerLine) => void;
   clock?: Clock;
@@ -271,7 +269,7 @@ export function appendCampaignShardEvent(
   if (event === "refused" && (typeof reason !== "string" || reason.trim() === "")) {
     throw new Error(`campaign ${campaign.id}: a refused shard event for ${repo} needs a non-empty reason`);
   }
-  if (!isPromoted((deps.rows ?? (() => liveRows(deps.root)))(), campaign.id)) {
+  if (!isPromoted(deps.rows(), campaign.id)) {
     throw new Error(`campaign ${campaign.id}: shard event "${event}" for ${repo} is refused until the campaign is promoted`);
   }
   const append = deps.append ?? ((path: string, line: LedgerLine) => appendLedger(path, line));
