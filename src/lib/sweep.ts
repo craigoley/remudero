@@ -179,6 +179,7 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
+import { riskJudgmentAtHead } from "./risk-judgment-gate.js";
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
@@ -11464,7 +11465,8 @@ export function deferredRequeueTarget(rollup: RollupCheckEntry[] | undefined, na
   };
 }
 
-type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string };
+type DeferredJobRequeue = Extract<JobRequeueOutcome, { kind: "deferred" }>;
+type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string; refused?: DeferredJobRequeue };
 type RequeueCheck = CancelledRequiredCheck | CiFailure;
 
 /** W1-T5920 — a previously deferred requeue's gate: it waits for its run (a pass blind to it holds, W1-T5953), re-resolves
@@ -11499,10 +11501,15 @@ async function postCheckJobRequeue(deps: SweepDeps, pr: OpenPrView, check: Reque
   const row = requeueRow(deps, pr, check);
   append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields, ...(check.jobId ? { job_id: check.jobId } : {}) });
   const outcome = jobRequeueOutcome(deps.requeueCheck ? await deps.requeueCheck(pr, check) : false);
-  if (outcome.kind !== "deferred") return { kind: outcome.kind };
-  append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId, refusal: outcome.refusal,
-    outcome: "deferred", error: outcome.error });
-  return { kind: "deferred", note: `"${check.name}" requeue deferred (${outcome.refusal})` };
+  return outcome.kind === "deferred" ? deferCheckRequeue(deps, pr, check, outcome) : { kind: outcome.kind };
+}
+
+/** One check's deferral row for a refusal GitHub gave: its own POST's, or that of an earlier job of the same run. */
+function deferCheckRequeue(deps: SweepDeps, pr: OpenPrView, check: RequeueCheck, refused: DeferredJobRequeue,
+  extra: Record<string, unknown> = {}): CheckJobRequeue {
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...requeueRow(deps, pr, check), step: CHECK_REQUEUE_DEFERRED_STEP,
+    job_id: check.jobId, refusal: refused.refusal, outcome: "deferred", error: refused.error, ...extra });
+  return { kind: "deferred", note: `"${check.name}" requeue deferred (${refused.refusal})`, refused };
 }
 
 /** W1-T5920 — one job requeue for runSweep: {@link deferredRequeueGate}, then {@link postCheckJobRequeue}. */
@@ -11552,11 +11559,18 @@ export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, a
     REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunAttempt(c) === attempt).map((c) => c.name ?? c.context ?? ""));
 }
 
+/** True when `name` is red only as a consequence of the jobs in `names`: `ci-gate`, or the matrix aggregator of a shard among them.
+ *  A shard red in its own right is itself a failed job outside `names`, so it still keeps its run from a whole re-run. */
+function failsBecauseOf(name: string, names: ReadonlySet<string>): boolean {
+  return name === CI_GATE_CHECK_NAME ||
+    CI_MATRIX_AGGREGATORS.some((a) => a.aggregator === name && [...names].some((n) => a.constituent.test(n)));
+}
+
 /**
- * W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt is re-run by
- * one `rerun-failed-jobs` request (`rerunRunFailedJobs`), which re-runs no green job; each check's bounding row is written first, and a refusal is one deferral per
- * check. Other groups use each check's own job, and once one restarts the run later checks of it are HELD (no POST, no deferral row) for the next pass. `restarted`
- * carries `${headSha}@${runId}` across the pass's loops. Results align with `targets`.
+ * W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt, its
+ * aggregators' consequent reds aside ({@link failsBecauseOf}), is re-run by one `rerun-failed-jobs` request (`rerunRunFailedJobs`), which re-runs no green job; each
+ * check's bounding row is written first, and a refusal is one deferral per check. Other groups use each check's own job: once one restarts the run later checks of it
+ * are HELD (no POST, no deferral row) for the next pass, and once GitHub refuses one the rest take that answer as their own deferral, unsent. `restarted` carries `${headSha}@${runId}` across the pass's loops. Results align with `targets`.
  */
 export async function requeueCheckJobs(
   deps: SweepDeps,
@@ -11582,7 +11596,8 @@ export async function requeueCheckJobs(
     const runKey = runId === undefined ? undefined : `${pr.headSha}@${runId}`;
     const names = new Set(group.map((g) => g.check.name));
     const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
-    const everyFailedJob = failed !== undefined && failed.size === names.size && [...failed].every((n) => names.has(n));
+    const everyFailedJob = failed !== undefined && [...names].every((n) => failed.has(n)) &&
+      [...failed].every((n) => names.has(n) || failsBecauseOf(n, names));
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
       for (const { check, fields } of group) {
         append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
@@ -11599,13 +11614,20 @@ export async function requeueCheckJobs(
       }
       continue;
     }
+    let refusal: DeferredJobRequeue | undefined;
     for (const { index, check, fields } of group) {
       if (runKey !== undefined && restarted.has(runKey)) {
         results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, restarted this pass` };
         continue;
       }
-      results[index] = await postCheckJobRequeue(deps, pr, check, fields);
-      if (results[index]!.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+      if (refusal !== undefined) {
+        results[index] = deferCheckRequeue(deps, pr, check, refusal, { workflow_run_id: runId, refused_with: group[0]!.check.name });
+        continue;
+      }
+      const posted = await postCheckJobRequeue(deps, pr, check, fields);
+      results[index] = posted;
+      if (posted.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+      refusal = posted.refused;
     }
   }
   return results;
@@ -19899,6 +19921,8 @@ export type ArmOutcomeName =
   // W1-T1000002: refused because an operator hold stands over this PR. A deliberate refusal,
   // never armed here or later, until the hold is released and a fresh pass re-derives whole.
   | "hold-refused"
+  // W1-T19072: the risk judge stopped this head, or has not ruled on it yet; the next pass asks it.
+  | "risk-refused"
   // W1-T3551: refused because the PR is a draft — GitHub refuses auto-merge on a draft. A deliberate refusal, mirrored here for the same reason every other member is.
   | "draft-refused"
   // W1-T4581: declared stack parents are not all merged, or their state could not be read.
@@ -22241,26 +22265,14 @@ export function riskJudgeHandedOffHead(
 
 /** W1-T5403 — the hand-off reason (`pr_open_yield`, `freshness_yield`, `recycle_yield`) when a run
  *  that opened THIS PR ended `handed_off` and no available `risk_judge.decision` row exists for its
- *  CURRENT head; `undefined` otherwise. A decision whose judge was unavailable is not a judgment. */
+ *  CURRENT head; `undefined` otherwise. A decision whose judge was unavailable is not a judgment.
+ *  W1-T19072: the merge gate's own reading, so every head the gate holds as unjudged is one this asks the judge about. */
 export function handedOffHeadAwaitingJudgment(
   pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha">,
   lines: ReadonlyArray<Record<string, unknown>>,
 ): string | undefined {
-  let handoff: string | undefined;
-  for (const line of lines) {
-    if (
-      line.step === "risk_judge.decision" &&
-      line.pr_number === pr.prNumber &&
-      line.head_sha === pr.headSha &&
-      line.availability !== "unavailable"
-    ) {
-      return undefined;
-    }
-    if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === pr.prUrl) {
-      handoff = typeof line.reason === "string" ? line.reason : "handed_off";
-    }
-  }
-  return handoff;
+  const judged = riskJudgmentAtHead(lines, pr);
+  return judged.state === "unjudged" ? judged.handoff : undefined;
 }
 
 /** PRIMARY CONTROL (W1-T5523): handed-off-head risk judgments in flight at once, process-wide. A
@@ -34161,7 +34173,7 @@ async function runSweepPinned(
               if (armedIdleDue) {
                 const step = armOutcomeName === "direct-merged" ? "automerge.armed_idle_merged"
                   : armOutcomeName === "armed" ? "automerge.armed_idle_enqueued" : "automerge.armed_idle_refused";
-                const stillIdle = !["direct-merged", "head-unavailable", "ledger-refused", "hold-refused",
+                const stillIdle = !["direct-merged", "head-unavailable", "ledger-refused", "hold-refused", "risk-refused",
                   "draft-refused", "stack-parent-refused"].includes(armOutcomeName ?? "unknown");
                 const idleError = typeof armResult === "object" && armResult !== null ? armResult.error : undefined;
                 recordIdle(step, pr, stillIdle, { outcome: armOutcomeName ?? "unknown", ...(idleError === undefined ? {} : { error: idleError }) });
