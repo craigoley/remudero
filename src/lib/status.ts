@@ -1869,7 +1869,9 @@ export function taskAttributableLifetimeDispatches(
   return effectiveLifetimeDispatches({ starts, capacityBlocked });
 }
 
-/** Repeated attributable work is a signal for the adaptive judge, never a refusal wall. */
+/** Repeated attributable work is a signal for the adaptive judge, never a refusal wall. Asked once per candidate, so a caller
+ *  hands over its snapshot's `index`: without one, each call reads every row's timestamp and task again. OBSERVED 2026-12-26
+ *  on core: 95 s of the daemon's 1,597 busy seconds in one half hour. */
 export function hasRepeatedTaskAttributableLifetimeDispatches(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,

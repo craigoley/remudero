@@ -708,6 +708,17 @@ export async function assertOpsCheckoutAtPin(checkoutDir: string, pin: string): 
   if ((await hostWorktreeGitAsync(checkoutDir, ["rev-parse", "origin/main"])).trim() !== pin) throw new Error("ops-status-source-moved");
 }
 
+/**
+ * The bytes at `pin` of the ops records `paths` name, keyed by path, in one batch read however many there are. Reading
+ * them one `git show` at a time cost two git processes a record: 296 s for the catalog's 4,256 records against 0.4 s
+ * (measured 2026-12-26). A record the pin does not hold throws, so a caller never sees part of a catalog.
+ */
+export async function readOpsRecordsAtPin(checkoutDir: string, pin: string, paths: Iterable<string>): Promise<Map<string, string>> {
+  const wanted = [...new Set(paths)];
+  const texts = await readBlobsAtRefAsync((args, input, opts) => hostWorktreeGitAsync(checkoutDir, args, { input, maxBuffer: opts?.maxBuffer }), pin, wanted);
+  return new Map(wanted.map((path, i) => [path, texts[i]!]));
+}
+
 export interface OpsPlanLandingPreflightOptions {
   /** The ops repository's checkout the landing builds its candidate in. */
   checkoutDir: string;
@@ -799,17 +810,16 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     if (snapshot.plan.tasks.some((t) => publicPlan.byId.has(t.id))) return { outcome: "unavailable", reason: "ops-duplicate_task_id" };
     const pin = snapshot.binding.commit;
     const shards = new Map<string, string>();
-    const sources = new Map<string, string>();
+    let sources: Map<string, string>;
     try {
       // The records' bytes are read at the pin, so the checkout must hold it, exactly as the ops status reconcile requires.
       await assertOpsCheckoutAtPin(destination.checkoutDir, pin);
-      for (const task of snapshot.plan.tasks) {
-        const source = task.sourcePath;
-        if (!source || !/^tasks\.d\/[^/]+\.ya?ml$/.test(source)) continue;
-        const path = `plan/${source}`;
-        if (!sources.has(path)) sources.set(path, await hostWorktreeGitAsync(destination.checkoutDir, ["show", `${pin}:${path}`]));
+      const records = snapshot.plan.tasks.flatMap((task) =>
+        task.sourcePath && /^tasks\.d\/[^/]+\.ya?ml$/.test(task.sourcePath) ? [{ id: task.id, path: `plan/${task.sourcePath}` }] : []);
+      sources = await readOpsRecordsAtPin(destination.checkoutDir, pin, records.map((r) => r.path));
+      for (const { id, path } of records) {
         // Only a record that sits alone in its file can be edited without touching a neighbour.
-        if (soleTaskId(sources.get(path)!) === task.id) shards.set(task.id, path);
+        if (soleTaskId(sources.get(path)!) === id) shards.set(id, path);
       }
     } catch (error) {
       // A checkout that lags or lacks the pin leaves the ops catalog unknown, never failing the public pass.

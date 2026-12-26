@@ -8,7 +8,7 @@
 // status, and SIGTERM aborts the run through the AbortController the worker spawns chain (ADR 0007 A.7).
 import { readFileSync } from "node:fs";
 import { Socket } from "node:net";
-import { basename } from "node:path";
+import { basename, dirname } from "node:path";
 import type { Duplex, Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { isMainThread } from "node:worker_threads";
@@ -17,6 +17,7 @@ import { collectAtAgentWait, installAgentStartHook, observeAgentWait, type Agent
 import { runsBundled } from "./lib/child-entry-argv.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { startRunChildInstallationBudget } from "./lib/installation-budget-start.js";
+import { keepPlanParses } from "./lib/kept-plan-parses.js";
 import { markRunChildProcessActor } from "./lib/ledger.js";
 import { appendLedger } from "./lib/ledger.js";
 import { loadConfig } from "./lib/config.js";
@@ -237,6 +238,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
   const onTerm = (): void => abort.abort();
   if (!probeMode) signals.on("SIGTERM", onTerm);
   let restoreActor: (() => void) | undefined;
+  let stopKeepingParses: (() => void) | undefined;
   const cleanup = async (): Promise<void> => {
     try {
       try { refresh?.stop?.(); }
@@ -285,6 +287,12 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
         return 1;
       }
       planSnapshot = handOver.planSnapshot;
+    }
+    try {
+      stopKeepingParses = keepPlanParses(dirname(ledgerPathFor(loadConfig())), value.engine.sourceHash);
+    } catch (error) {
+      // Carried, not erased: stderr names it. Without the store the run parses its plan itself, as before.
+      stderr(`run-child: the kept plan parses are not used: ${String(error)}\n`);
     }
     status("starting", "load", {});
     const loaded = await (deps.loadRunPath ?? defaultLoadRunPath)() as { runTask?: RunChildRunTask; runDetachedWork?: RunChildDetachedWork } | undefined;
@@ -463,6 +471,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
     if (!probeMode) {
       signals.off("SIGTERM", onTerm);
       restoreActor?.();
+      stopKeepingParses?.();
     }
     if (credentialsEntered) {
       if (previousDir === undefined) delete process.env[RUN_CHILD_DIR_ENV];
