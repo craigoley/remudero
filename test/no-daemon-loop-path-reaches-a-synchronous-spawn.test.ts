@@ -1189,6 +1189,22 @@ test("W1-T12753 criterion 5: the census counts synchronous ledger scans and name
   }
 });
 
+test("W1-T15738 criterion 4: the daemon-loop merge-credit baseline row equals the serve-path call sites removed", () => {
+  const fns = loopCensusFunctions();
+  // The serve pass's own file: the functions its sliced inbox pass reaches, read by their bodies.
+  const panel = fns.filter((f) => f.file.endsWith("src/lib/panel-graph.ts"));
+  const serve = loopReachable(panel, "classifyAllProposalsSliced");
+  const reads = (name: string) => panel.filter((f) => serve.has(f.name) && new RegExp(`\\b${name}\\s*\\(`).test(codeOnly(f.body))).map((f) => f.name);
+  // The serve path's unmerged ops-ask credit read is the sliced async reader; the whole-archive walk is not on it.
+  assert.deepEqual(reads("readMergeCreditedTaskIdsAsync"), ["inboxFingerprintSliced"], "the serve pass reads merge credit through the sliced async reader");
+  assert.deepEqual(reads("readMergeCreditedTaskIds"), [], "no serve-path caller reaches the synchronous whole-archive walk");
+  // That call site was never one the daemon loop reached, so no loop-reachable site went with it: the row keeps
+  // the scans of the reader itself, held by the loop's own remaining callers (the branch reap and the cadence).
+  const real = population(fns, syncScanCalls).get("readMergeCreditedTaskIds")!;
+  assert.equal(SYNC_LEDGER_SCAN_LOOP_BASELINE.readMergeCreditedTaskIds, real, "the row is exactly what the loop still reaches");
+  assert.equal(real, 2);
+});
+
 test("W1-T12753 criterion 4: the daemon's verify-human cadence reads its ledger rows through the async readers", () => {
   const fns = loopCensusFunctions();
   const reach = loopReachable(fns, "daemonCommand");

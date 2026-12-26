@@ -9,8 +9,8 @@ import type { Config } from "#src/lib/config.js";
 import { buildMeasurementCadenceRow, measurementCadenceChildMain, noteMeasurementCadencePhase, type MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
 import { readLedgerUnionBounded } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { auditMachineReleases, isReleaseAuditLine } from "#src/lib/verify-human-release.js";
-import { buildMeasurementCadenceDaemonHooks, defaultVerifyHumanCadenceResult, rowsWithArchivedVerifyHumanVerdictsAsync } from "#test/helpers/run-task-test.js";
+import { auditMachineReleases, EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, RELEASE_AUDIT_MIN_RELEASES, runReleaseAudit } from "#src/lib/verify-human-release.js";
+import { buildMeasurementCadenceDaemonHooks, defaultVerifyHumanCadenceResult, rowsWithArchivedVerifyHumanVerdictsAsync, stageInboxProposalOnce } from "#test/helpers/run-task-test.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
@@ -78,7 +78,7 @@ test("W1-T19056: the release audit holds none of the week's other rows and gives
     "a row of another step is dropped as text; one that carries a judged step's name is parsed once, to be dropped");
   assert.deepEqual(readLedgerUnionBounded(ledger, { keep: isReleaseAuditLine }), JUDGED, "the audit is handed its own rows and no others");
   const { releases, escalations, merged, failed, alerts } = whole.audit;
-  assert.deepEqual(result?.releaseAudit, { releases, escalations, merged, failed, alerts: alerts.map((a) => a.kind) });
+  assert.deepEqual(result?.releaseAudit, { releases, escalations, merged, failed, alerts: alerts.map((a) => a.kind), unreadArchives: 1 });
   assert.deepEqual(parse(readFileSync(join(root, "state", "verify-human-release-audit.json"), "utf8")), whole.state);
   const recorded = parse(readFileSync(statePath, "utf8")) as { phase?: { verb: string } };
   assert.equal(recorded.phase?.verb, "release_audit", "a run that dies here names the audit");
@@ -123,4 +123,46 @@ test("W1-T19056: a run that ends before its report names the step it was in and 
   assert.equal(phase.verb, "successor_watch");
   assert.deepEqual(Object.keys(phase.stepPeaksMb), ["routing_experiment_results", "model_trial_results", "routing_policy_estimates", "cost_export", "verify_human"]);
   assert.ok(Object.values(phase.stepPeaksMb).every((mb) => mb > 0));
+});
+
+/** The audit's own row, as the measurement run writes it. */
+async function auditRow(fixture: ReturnType<typeof fleet>): Promise<Row> {
+  const { root, checkout, ledger } = fixture;
+  const result = await defaultVerifyHumanCadenceResult(checkout, { claudeBin: "/unused", root } as Config, "VH-TEST");
+  assert.notEqual(result.status, "refused", result.refusedReason);
+  const rows = readFileSync(ledger, "utf8").trim().split("\n").map((line) => JSON.parse(line) as Row).filter((r) => r.step === "verify_human.release_audit");
+  assert.equal(rows.length, 1);
+  assert.equal(result.releaseAudit?.unreadArchives, rows[0]!.unread_archives, "the run's own result carries the same number");
+  const { ts: _ts, ...said } = rows[0]!;
+  return said;
+}
+
+test("W1-T19160: an audit that could not read an archive says incomplete and how many, and a full read says complete", async (t) => {
+  const damaged = fleet(t), sound = fleet(t);
+  writeFileSync(join(sound.root, "state", "ledger.2026-12-25T05-00-00-000Z.ndjson.gz"), gzipSync(`${JSON.stringify(row(NOISE, "Q", 1))}\n`));
+  const incomplete = await auditRow(damaged), complete = await auditRow(sound);
+  assert.deepEqual([incomplete.coverage, incomplete.unread_archives], ["incomplete", 1]);
+  assert.deepEqual([complete.coverage, complete.unread_archives], ["complete", 0]);
+  assert.deepEqual({ ...incomplete, coverage: "complete", unread_archives: 0 }, complete, "what was read is judged the same either way");
+});
+
+test("W1-T19160: an alert from an incomplete audit is raised all the same and names the gap", (t) => {
+  const rows = Array.from({ length: RELEASE_AUDIT_MIN_RELEASES }, (_, i) => row("ratify.approved", `T${i}`, 1, { author_class: "machine" }));
+  const [alert] = auditMachineReleases(rows).audit.alerts;
+  const gap = " This count is incomplete: 2 ledger archive(s) of the week could not be read.";
+  // The once-only stager that the measurement run uses, so an alert that is already open is met here as it is there.
+  const audits = (...unread: number[]): { open: Array<{ id: string; summary: string }>; coverage: unknown[] } => {
+    const registry = join(fleet(t).root, "state", "inbox-proposals.json"), coverage: unknown[] = [];
+    for (const unreadArchives of unread) {
+      runReleaseAudit(rows, { unreadArchives, runId: "AUDIT", appendRow: (r) => void coverage.push(r.coverage),
+        stageProposal: (proposal) => void stageInboxProposalOnce(registry, proposal),
+        readState: () => EMPTY_RELEASE_AUDIT_STATE, writeState: () => {} });
+    }
+    const { proposals } = JSON.parse(readFileSync(registry, "utf8")) as { proposals: Array<{ id: string; summary: string }> };
+    return { open: proposals.map(({ id, summary }) => ({ id, summary })), coverage };
+  };
+  const id = `verify-human-release-audit-${alert!.kind}`;
+  assert.deepEqual(audits(2), { open: [{ id, summary: alert!.detail + gap }], coverage: ["incomplete"] });
+  assert.deepEqual(audits(0, 2), { open: [{ id, summary: alert!.detail }], coverage: ["complete", "incomplete"] },
+    "an open alert keeps the text of the complete audit that raised it, and the later audit's row names its own gap");
 });

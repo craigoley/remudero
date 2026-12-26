@@ -794,6 +794,12 @@
       "grepHint": "W1-T15534 authoritative task record"
     },
     {
+      "path": "docs/forensics/followup-w1-t15617-stand-down-map.md",
+      "title": "Conflict-gardener, stand-down and required-checks code map",
+      "summary": "A docs-only map of where the conflict gardener, the stand-down writers and the required-checks readers live. Line numbers are at this HEAD and drift; search by…",
+      "grepHint": "Conflict-gardener, stand-down and required-checks code map"
+    },
+    {
       "path": "docs/forensics/followup-w1-t16705-authoritative-record.md",
       "title": "W1-T16705 authoritative record",
       "summary": "AUTHORITATIVE RECORD FINDING: unresolved. The ops-catalog lookup could not be run from this worker, so",
@@ -1158,6 +1164,12 @@
       "title": "Root-helper codemod rule suite: measured timing (W1-T12080)",
       "summary": "Measured 2026-11-10 on one Azure host (8 cores, load average 25-37 throughout, MemAvailable 14-16 GB), inside a",
       "grepHint": "Root-helper codemod rule suite: measured timing (W1-T12080)"
+    },
+    {
+      "path": "docs/forensics/run-child-pid-readers.md",
+      "title": "Run-child pid readers: which ones trust a bare pid",
+      "summary": "This page inventories the readers that act on a pid taken from a run child, or from a ledger row that records one.",
+      "grepHint": "Run-child pid readers: which ones trust a bare pid"
     },
     {
       "path": "docs/forensics/scope-judged-on-request-record.md",
@@ -1940,6 +1952,12 @@
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
     },
     {
+      "path": "docs/recon/slo-ladder-replay-over-refused-escalate-and-held-blocked-fixable-prs.md",
+      "title": "SLO ladder replay over refused-escalate and held blocked-fixable PRs (W1-T10990)",
+      "summary": "Recommendation: do not widen the entry gate. Making both dispositions eligible adds no",
+      "grepHint": "SLO ladder replay over refused-escalate and held blocked-fixable PRs (W1-T10990)"
+    },
+    {
       "path": "docs/recon/source-text-cash-cap-census.md",
       "title": "Cash-cap source-text census finding",
       "summary": "Close the finding as stale. The flagged test is absent from `origin/main`, and the source-text census passes.",
@@ -2106,6 +2124,12 @@
       "title": "Trace and document the existing escalation close path for sweep reuse",
       "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
+    },
+    {
+      "path": "docs/research/expiring-updated-at-pairings.md",
+      "title": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read",
+      "summary": "Task W1-T15756. Measured on 2026-12-26 at commit `135383b124`. This is a record of what is in the tree. It names no",
+      "grepHint": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read"
     },
     {
       "path": "docs/research/fix-round-weakening-map.md",

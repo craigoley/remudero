@@ -22,6 +22,16 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "learnings-budget-ratchet.mjs");
 const FIXTURES = join(__dirname, "fixtures", "learnings-budget-ratchet");
+const gateMod = await import("#scripts/learnings-budget-ratchet.mjs" as string) as {
+  evaluateRatchet: (chars: number, baseline: Record<string, unknown>) => string[];
+  exceedsCurationTarget: (chars: number, baseline: Record<string, unknown>) => boolean;
+};
+const textMod = await import("#scripts/learnings-budget-ratchet.mjs" as string) as {
+  loadCorpus: (dir: string) => unknown[];
+  corpusFromTexts: (texts: Iterable<[string, string]>) => unknown[];
+  parseShardEntries: (text: string, path: string) => unknown[];
+  shardPathsInListing: (paths: readonly string[]) => string[];
+};
 
 function run(dir: string, baseline: string) {
   return spawnSync(process.execPath, [SCRIPT, "--dir", join(FIXTURES, dir), "--baseline", join(FIXTURES, baseline)], {
@@ -204,12 +214,7 @@ test("learnings-budget-ratchet module: importing (not spawning as the entry scri
 // records it as "orthogonal to DEFAULT_KNOWLEDGE_BUDGET_CHARS". These pin the new split, including
 // the part that matters most: the gate must still be able to FAIL.
 
-// The rest of this file drives the CLI with fixtures; these five need the predicates directly, so
-// they load the .mjs the same way the script itself is run. No .d.ts exists for it by design.
-const gateMod = await import("#scripts/learnings-budget-ratchet.mjs" as string) as {
-  evaluateRatchet: (chars: number, baseline: Record<string, unknown>) => string[];
-  exceedsCurationTarget: (chars: number, baseline: Record<string, unknown>) => boolean;
-};
+// The rest of this file drives the CLI with fixtures; these five need the predicates directly.
 const evalRatchet2 = gateMod.evaluateRatchet;
 const exceedsCurationTarget = gateMod.exceedsCurationTarget;
 
@@ -244,12 +249,6 @@ test("W1-T3734: an absent hardCapChars enforces nothing, and says nothing about 
 });
 
 // ── W1-T12526: the parse runs over shard text, so the merge-time verdict counts a tree it read from git ──
-const textMod = await import("#scripts/learnings-budget-ratchet.mjs" as string) as {
-  loadCorpus: (dir: string) => unknown[];
-  corpusFromTexts: (texts: Iterable<[string, string]>) => unknown[];
-  parseShardEntries: (text: string, path: string) => unknown[];
-  shardPathsInListing: (paths: readonly string[]) => string[];
-};
 
 test("W1-T12526: the corpus parsed from shard texts equals the corpus loadCorpus reads from the directory", async () => {
   const { readFileSync } = await import("node:fs");

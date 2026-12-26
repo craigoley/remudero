@@ -47,6 +47,8 @@ export interface SpawnRequest {
   input?: string | Buffer;
   timeoutMs?: number;
   killSignal?: NodeJS.Signals;
+  /** A child still running this long after the signal at `timeoutMs` is sent SIGKILL. */
+  escalateAfterMs?: number;
   maxBuffer?: number;
   /** W1-T17788: once this aborts the child is sent SIGTERM; the request still settles only when the child has exited. */
   stop?: AbortSignal;
@@ -85,6 +87,15 @@ export interface SpawnHelper {
   stop(): void;
 }
 
+/** W1-T19146: how a helper process ended by itself. `exitCode` and `signal` are both null when it never started. */
+export interface SpawnHelperEnd {
+  reason: string;
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  /** The requests it had taken and not answered. */
+  inFlight: number;
+}
+
 export interface SpawnHelperOptions {
   /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms and any fallback reason. */
   log?: (step: string, extra?: Record<string, unknown>) => void;
@@ -94,6 +105,8 @@ export interface SpawnHelperOptions {
   clock?: Clock;
   /** The helper's program; absent, {@link HELPER_SOURCE}. A test seam for a helper that dies or garbles. */
   source?: string;
+  /** W1-T19146: called once when the process has ended without {@link SpawnHelper.stop}. */
+  onEnd?: (end: SpawnHelperEnd) => void;
   /** W1-T18527: the niceness a routed child running `file` starts at; absent or undefined, it keeps the helper's. */
   niceness?: (file: string) => number | undefined;
 }
@@ -136,6 +149,7 @@ rl.on("line", (line) => {
       if (child.exitCode !== null || child.signalCode !== null) return;
       timedOut = true;
       child.kill(req.killSignal || "SIGTERM");
+      if (req.escalateAfterMs > 0) timer = setTimeout(() => child.kill("SIGKILL"), req.escalateAfterMs);
     }, req.timeoutMs);
   }
   child.stdin?.on("error", () => {});
@@ -184,7 +198,7 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
       return;
     }
     if (request.timeoutMs !== undefined && request.timeoutMs > 0) {
-      bound = boundChildByLoopTime(child, request.timeoutMs, { killSignal: request.killSignal });
+      bound = boundChildByLoopTime(child, request.timeoutMs, { killSignal: request.killSignal, escalateAfterMs: request.escalateAfterMs });
     }
     child.stdin?.on("error", () => { /* Reason: a child that exits before reading its input settles by its exit. */ });
     child.stdin?.end(request.input);
@@ -202,6 +216,8 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   const pending = new Map<number, Pending>();
   let nextId = 1;
   let dead: string | undefined;
+  let stopped = false;
+  let inFlight = 0;
   // The one fork this process pays for the helper, at boot while the daemon is still small.
   const child = atLoopPriority(() => spawn(process.execPath, [`--max-old-space-size=${options.heapMb ?? 256}`, "-e",
     options.source ?? HELPER_SOURCE], { stdio: ["pipe", "pipe", "ignore"] }));
@@ -213,6 +229,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
   };
   const die = (why: string): void => {
     dead ??= why;
+    inFlight += pending.size;
     for (const [id, waiting] of pending) {
       pending.delete(id);
       waiting.resolve({ exitCode: null, signal: null, stdout: "", stderr: "", error: "helper_died_in_flight",
@@ -220,8 +237,18 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     }
     refs();
   };
-  child.on("error", (error) => die(`helper_error: ${String(error?.message ?? error).slice(0, 120)}`));
-  child.on("exit", (code, signal) => die(`helper_exited: ${signal ?? code}`));
+  const ended = (exitCode: number | null, signal: NodeJS.Signals | null): void => {
+    if (!stopped) options.onEnd?.({ reason: dead ?? "unknown", exitCode, signal, inFlight });
+    stopped = true;
+  };
+  child.on("error", (error) => {
+    die(`helper_error: ${String(error?.message ?? error).slice(0, 120)}`);
+    if (child.pid === undefined) ended(null, null);
+  });
+  child.on("exit", (code, signal) => {
+    die(`helper_exited: ${signal ?? code}`);
+    ended(code, signal);
+  });
   child.stdin?.on("error", (error) => die(`helper_stdin_closed: ${String(error?.message ?? error).slice(0, 120)}`));
   if (child.stdout) {
     createInterface({ input: child.stdout }).on("line", (line) => {
@@ -229,6 +256,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       try { answer = JSON.parse(line); } catch (error) {
         // Reason: an unreadable answer means the protocol is lost; every waiting request is failed and named.
         die(`helper_garbled: ${String((error as Error)?.message ?? error).slice(0, 80)}`);
+        child.kill(); // Nothing reads its answers any more.
         return;
       }
       const waiting = pending.get(Number(answer.id));
@@ -267,7 +295,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
         env: request.env ?? process.env, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
-        niceness: options.niceness?.(request.file),
+        escalateAfterMs: request.escalateAfterMs, niceness: options.niceness?.(request.file),
         // JSON has no Infinity: it would arrive as null, which execFile reads as a bound of nothing at all.
         maxBuffer: request.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : request.maxBuffer,
         input: request.input === undefined ? undefined : Buffer.from(request.input).toString("base64") });
@@ -283,9 +311,84 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     },
     noteDirect: (file, syncMs, reason) => row(file, "direct", syncMs, reason),
     stop() {
+      stopped = true;
       die("helper_stopped");
       child.stdin?.end();
       child.kill();
+    },
+  };
+}
+
+/** A helper that lived this long was healthy: the next one starts at once. */
+const HEALTHY_LIFETIME_MS = 60_000;
+const FIRST_RESTART_WAIT_MS = 1_000;
+const LONGEST_RESTART_WAIT_MS = 10 * 60_000;
+
+/**
+ * W1-T19146 — a helper that is started again when its process has ended. INVARIANT a-lost-request-is-never-re-run: the
+ * requests the old process had taken settle as failed, and the new one never sees them.
+ *
+ * The first request after the end runs directly, as every request did for the rest of the daemon's life, and then the
+ * next helper starts. After a helper that ended within {@link HEALTHY_LIFETIME_MS} requests stay direct for a wait
+ * that doubles with each such end. One `<step>_ended` row names each end, one `<step>` row each new start.
+ */
+export function keepSpawnHelper(
+  step: string,
+  options: SpawnHelperOptions,
+  start: (options: SpawnHelperOptions) => SpawnHelper = startSpawnHelper,
+): SpawnHelper {
+  const { now } = options.clock ?? monotonicClock();
+  const log = (name: string, extra: Record<string, unknown>): void => {
+    try { options.log?.(name, extra); } catch (error) {
+      void error; // Reason: the row is observability; a throwing logger must never cost a spawn.
+    }
+  };
+  let startedAt = now();
+  let quickEnds = 0;
+  let restarts = 0;
+  let stopped = false;
+  /** When the next helper may start; undefined while this one's process has not ended. */
+  let restartAt: number | undefined;
+  const begin = (): SpawnHelper => {
+    startedAt = now();
+    restartAt = undefined;
+    return start({ ...options, onEnd: (end) => { wait(end); } });
+  };
+  function wait(end: SpawnHelperEnd): void {
+    const lifetimeMs = now() - startedAt;
+    quickEnds = lifetimeMs < HEALTHY_LIFETIME_MS ? quickEnds + 1 : 0;
+    const waitMs = quickEnds === 0 ? 0 : Math.min(FIRST_RESTART_WAIT_MS * 2 ** (quickEnds - 1), LONGEST_RESTART_WAIT_MS);
+    restartAt = now() + waitMs;
+    log(`${step}_ended`, { reason: end.reason, exit_code: end.exitCode, signal: end.signal, in_flight: end.inFlight,
+      lifetime_ms: Math.round(lifetimeMs), quick_ends: quickEnds, restart_wait_ms: waitMs });
+  }
+  let current = begin();
+  function startAgain(): void {
+    if (stopped || restartAt === undefined || now() < restartAt) return;
+    restarts++;
+    try {
+      current = begin();
+      log(step, { started: true, pid: current.pid, restarts });
+    } catch (error) {
+      // Reason: a helper that cannot start costs no spawn; it counts as one that ended at once.
+      wait({ reason: `start_failed: ${String((error as Error)?.message ?? error).slice(0, 120)}`, exitCode: null, signal: null, inFlight: 0 });
+    }
+  }
+  return {
+    get pid() { return current.pid; },
+    unhealthy: () => current.unhealthy(),
+    run(request) {
+      const answer = current.run(request);
+      startAgain();
+      return answer;
+    },
+    noteDirect(file, syncMs, reason) {
+      current.noteDirect(file, syncMs, reason);
+      startAgain();
+    },
+    stop() {
+      stopped = true;
+      current.stop();
     },
   };
 }
@@ -308,7 +411,7 @@ export const SPAWN_HELPER_SWITCH = "RMD_SPAWN_HELPER";
 /**
  * W1-T13664 — the one boot routine the daemon and serve share: starts a helper while this process is still small and
  * installs it, unless the switch is exactly "off". One `<step>` row either way (`started`, and the reason when not); a
- * start that throws leaves the direct path with that named row. Returns the helper it installed, if any.
+ * start that throws leaves the direct path with that named row. {@link keepSpawnHelper} starts it again. Returns the helper it installed, if any.
  */
 export function bootSpawnHelper(
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -324,7 +427,7 @@ export function bootSpawnHelper(
   }
   try {
     installedSpawnHelper()?.stop();
-    const helper = start({ log });
+    const helper = keepSpawnHelper(step, { log }, start);
     installSpawnHelper(helper);
     log(step, { started: true, pid: helper.pid, ...helperRow });
     return helper;
@@ -360,7 +463,6 @@ function unroutable(options: ExecFileRoutedOptions): string | undefined {
   if (extra.length > 0) return `unsupported_option: ${extra.map(([key]) => key).join(",")}`;
   if (options.encoding !== undefined && options.encoding !== "utf8" && options.encoding !== "utf-8") return "unsupported_encoding";
   if (typeof options.killSignal === "number") return "numeric_kill_signal";
-  if (options.escalateAfterMs !== undefined && options.escalateAfterMs > 0) return "escalation_requested";
   return undefined;
 }
 
@@ -423,8 +525,40 @@ export function execFileRouted(file: string, args: readonly string[], options: E
   }
   return helper.run({ file, args, cwd: options.cwd === undefined ? undefined : String(options.cwd), env: options.env,
     timeoutMs: options.timeout, killSignal: typeof options.killSignal === "string" ? options.killSignal : undefined,
-    maxBuffer: options.maxBuffer, input: options.input, stop: options.stop }).then((result) => {
+    escalateAfterMs: options.escalateAfterMs, maxBuffer: options.maxBuffer, input: options.input, stop: options.stop }).then((result) => {
     if (result.exitCode === 0 && result.error === undefined && !result.timedOut) return { stdout: result.stdout, stderr: result.stderr };
     throw failure(file, args, result, options);
   });
+}
+
+/** How {@link routedAnswer} names and bounds one call. */
+export interface RoutedAnswerBounds {
+  /** What a stopped call is named as, such as `git fetch`. */
+  what: string;
+  timeoutMs: number;
+  /** How long a program that ignores SIGTERM may linger before SIGKILL. */
+  graceMs: number;
+}
+
+/**
+ * One program as an exit answer that never rejects, through {@link execFileRouted}. Exit N is N. A program stopped at its
+ * bound is 1 with stderr naming the bound. One ended by a signal, one that never started, and one whose answer was lost
+ * with the helper are 1 with stderr naming why, so none reads as an answer the program gave.
+ */
+export async function routedAnswer(file: string, args: readonly string[], bounds: RoutedAnswerBounds):
+  Promise<{ status: number; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileRouted(file, args,
+      { encoding: "utf8", maxBuffer: 1 << 26, timeout: bounds.timeoutMs, escalateAfterMs: bounds.graceMs });
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    const failed = error as Error & { code?: unknown; stdout?: string; stderr?: string };
+    const stdout = failed.stdout ?? "";
+    const stderr = failed.stderr ?? "";
+    if (error instanceof LoopBoundedChildTimeout) {
+      const said = stderr.trim() ? ` ${file.split("/").pop()} said: ${stderr.trim()}` : "";
+      return { status: 1, stdout, stderr: `${bounds.what} timed out after ${bounds.timeoutMs}ms and was killed.${said}` };
+    }
+    return { status: typeof failed.code === "number" ? failed.code : 1, stdout, stderr: stderr || failed.message };
+  }
 }

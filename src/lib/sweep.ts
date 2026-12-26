@@ -9,7 +9,7 @@ import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
 import { isUnreadHoldRefusal } from "./task-dispatch-hold.js";
-import { setHoldRetryView, startTaskHoldReads, taskHoldWait, type TaskHoldWatch } from "./held-task-comment.js";
+import { forgetTaskHold, setHoldRetryView, startTaskHoldReads, taskHoldWait, type TaskHoldWatch } from "./held-task-comment.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
 import { decideLoopOutcome, type LoopDecision } from "./loop-decision.js";
@@ -37972,7 +37972,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
     "readPrFileSource" | "behindMainByPr" | "baseChangedFilesByPr" | "inFlightTaskIds" | "now" | "readLedger" |
     "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch" |
-    "readReviewEvidenceRecord">,
+    "readReviewEvidenceRecord" | "readCommitParents" | "waitForUpdatedHead">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
   timing?: LightPassPreReviewTiming,
   postedPassReadMaxMs?: number,
@@ -38068,9 +38068,13 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.attempted" });
     try {
       let error: string | undefined;
-      const update = () => updateBranch(chosen, (text) => { error = text; });
-      const outcome = await (timing ? timing.measure("ready_update", update) : update());
-      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...refreshRefusalFields(error) });
+      const update = async () => {
+        const outcome = await updateBranch(chosen, (text) => { error = text; });
+        const head = outcome === "updated" ? await confirmedUpdateHead(deps, byNumber.get(chosen.prNumber)!, chosen.headSha) : {};
+        return { outcome, head };
+      };
+      const { outcome, head } = await (timing ? timing.measure("ready_update", update) : update());
+      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...head, ...refreshRefusalFields(error) });
     } catch (e) {
       const error = updateBranchErrorText(e);
       appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", ...refreshRefusalFields(error) });
@@ -38507,9 +38511,9 @@ const lightPassHeadKey = (pr: OpenPrView): string => `${pr.prNumber}@${pr.headSh
 // W1-T11340: each reserved head's release (its pass's `releases` entry), and the in-process reviews a pass aborted.
 const lightPassHeadReleases = new Map<string, () => void>();
 const reclaimedInProcessReviews = new Map<string, ReclaimedInProcessReview>();
-/** An aborted review, the view it was aborted on, and what only it holds: its mutex key and its own head's release. */
+/** An aborted review, the view it was aborted on, and what only it holds: its own head, its mutex key and its own head's release. */
 interface ReclaimedInProcessReview {
-  settled: Promise<void>; pr: OpenPrView; reviewKey?: string; releaseHead?: () => void;
+  settled: Promise<void>; pr: OpenPrView; headSha?: string; reviewKey?: string; releaseHead?: () => void;
 }
 export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 
@@ -38520,9 +38524,11 @@ export const REVIEW_IN_PROCESS_RECLAIMED_STEP = "review.in_process_reclaimed";
 async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: readonly OpenPrView[], deps: SweepDeps,
   policy: SweepPolicy, now: number): Promise<void> {
   const ceilingMs = policy.pendingCeilingMinutes * 60_000;
-  const record = (pr: OpenPrView, fields: Record<string, unknown>): void => {
+  // W1-T18990: a row names the ABORTED review's own head, since a reader ends that head's claims on it. The listed head stands
+  // in only for a review that names none.
+  const record = (pr: OpenPrView, reviewHeadSha: string | undefined, fields: Record<string, unknown>): void => {
     if (!deps.dryRun) (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
-      step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
+      step: REVIEW_IN_PROCESS_RECLAIMED_STEP, pr_number: pr.prNumber, head_sha: reviewHeadSha ?? pr.headSha,
       ceiling_minutes: policy.pendingCeilingMinutes, ...fields });
   };
   const freeHead = (key: string): void => {
@@ -38540,7 +38546,7 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     abandonInProcessReview(aborted.settled);
     if (aborted.reviewKey !== undefined && !childWorkHoldsReviewKey(aborted.reviewKey)) inFlightReviewKeys.delete(aborted.reviewKey);
     aborted.releaseHead?.();
-    record(aborted.pr, { outcome: "released-unsettled" });
+    record(aborted.pr, aborted.headSha, { outcome: "released-unsettled" });
   }
   for (const pr of openPrs) {
     const key = lightPassHeadKey(pr);
@@ -38552,7 +38558,7 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
       // W1-T513's review-key mutex releases only when an attempt settles; this one never did.
       inFlightReviewKeys.delete(reviewOutcomeKeyForPr(pr));
       freeHead(key);
-      record(pr, { outcome: "released-unsettled" });
+      record(pr, aborted.headSha, { outcome: "released-unsettled" });
       continue;
     }
     if (pr.reviewState !== "pending" || !reviewPendingIsStale(pr, policy, now)) continue;
@@ -38560,9 +38566,9 @@ async function reclaimStuckInProcessReviews(openPrs: OpenPrView[], queuePrs: rea
     if (stuck === undefined) continue;
     // The abort finds its review by PR number, so the review may be an older head's: keep what that review itself holds.
     const review = inFlightReviewRuns.get(stuck.settled);
-    reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, reviewKey: review?.reviewKey,
+    reclaimedInProcessReviews.set(key, { settled: stuck.settled, pr, headSha: review?.headSha, reviewKey: review?.reviewKey,
       releaseHead: lightPassHeadReleases.get(`${pr.prNumber}@${review?.headSha}`) });
-    record(pr, { outcome: "aborted", run_age_ms: stuck.ageMs });
+    record(pr, review?.headSha, { outcome: "aborted", run_age_ms: stuck.ageMs });
     // The head frees when the REVIEW settles, not when its admitting pass finishes disposing of it.
     void stuck.settled.then(() => { if (reclaimedInProcessReviews.get(key)?.settled === stuck.settled) freeHead(key); });
     // One loop turn for an abort that settles at once, so this pass admits the freed head itself.
@@ -40411,6 +40417,7 @@ function reviewAdmissionOutcomeKnown(
 /** W1-T17941: the pass's hold reads, detached as the refresh asks below are. A head already under review is not read. */
 function readTaskHolds(prs: readonly OpenPrView[], deps: Pick<SweepDeps, "taskHoldWatch" | "dryRun" | "log">,
   lines: ReadonlyArray<Record<string, unknown>>): Promise<void> {
+  for (const pr of prs) if (pr.taskId === undefined || reviewsInPlanLane(pr)) forgetTaskHold(pr.prUrl);
   return startTaskHoldReads(prs.filter((pr) => !reviewsInPlanLane(pr) && !lightPassReservedHeads.has(lightPassHeadKey(pr))), deps, lines,
     (work, pr) => { detachSweepAction(work, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` }); });
 }

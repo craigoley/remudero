@@ -1701,10 +1701,18 @@ jobs:
           # W1-T3720: the NAME stays the required context; a failing check is TITLED by the gate(s)
           # that refused (scripts/bundled-gate-report.mjs, `<step-id>=<outcome>` args).
           SETUP_FAILED=""
+          # A setup that the runner cancelled judged nothing, so its gates post `cancelled`: still not a pass, but
+          # not a defect either. Any setup step that failed, or whose outcome is unknown, still fails every gate.
+          SETUP_CANCELLED=""
           SETUP_OBSERVED=false
           for setup in ${SETUP_OUTCOMES:-}; do
             SETUP_OBSERVED=true
             case "${setup##*=}" in success) ;; *) SETUP_FAILED="${SETUP_FAILED:+$SETUP_FAILED }${setup}" ;; esac
+            case "${setup##*=}" in
+              success|skipped) ;;
+              cancelled) SETUP_CANCELLED="${SETUP_CANCELLED:-true}" ;;
+              *) SETUP_CANCELLED=false ;;
+            esac
           done
           [ "$SETUP_OBSERVED" = true ] || SETUP_FAILED="setup-outcomes=unavailable"
           report() {
@@ -1713,6 +1721,7 @@ jobs:
             local conclusion="success" title constituent outcome step_id
             local cancelled_steps=""
             local attempt=1 error
+            [ "$SETUP_CANCELLED" != true ] || set -- cancelled
             for constituent in "$@"; do
               outcome="${constituent##*=}"
               case "$outcome" in
@@ -1728,7 +1737,9 @@ jobs:
                 *) conclusion="failure" ;;
               esac
             done
-            if [ -n "$SETUP_FAILED" ]; then
+            if [ "$SETUP_CANCELLED" = true ]; then
+              title="Cancelled: setup (${SETUP_FAILED}), so no gate ran"
+            elif [ -n "$SETUP_FAILED" ]; then
               conclusion="failure"
               title="${check_name}: setup did not succeed (${SETUP_FAILED}), so no gate ran"
             elif [ "$conclusion" = "cancelled" ]; then
