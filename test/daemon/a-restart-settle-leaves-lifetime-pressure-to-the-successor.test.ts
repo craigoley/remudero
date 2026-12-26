@@ -24,7 +24,7 @@ function deferred<T>() {
 }
 const result = (id: string): RunResult => ({ taskId: id, runId: id, merged: false, verdict: "no_pr", costUsd: 0 });
 
-function harness() {
+function harness(underLifetimePressure = true) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t14788-`));
   scratch.push(root);
   const planPath = join(root, "tasks.yaml");
@@ -41,8 +41,7 @@ function harness() {
     checkStop: () => state.stop ? "cleanup" : undefined,
     checkFreshness: () => ({ stale: false }),
     consumeRestartRequest: () => { const request = state.armed ?? null; state.armed = undefined; return request; },
-    // Every task is under lifetime pressure, and its judging never ends until the test ends it.
-    isLifetimeCapExceeded: () => true,
+    isLifetimeCapExceeded: () => underLifetimePressure,
     onLifetimePressure: async (tasks) => {
       state.judged.push(tasks.map((task) => task.id));
       await judging.promise;
@@ -70,24 +69,30 @@ function harness() {
 }
 
 const waitFor = async (done: () => boolean): Promise<void> => { for (let i = 0; i < 2000 && !done(); i++) await delay(2); };
+const handoffStep = "dispatch.lifetime_pressure.left_to_successor";
 
-test("W1-T14788 a settle after a decided restart does not await the lifetime-pressure judging", async () => {
-  const h = harness();
-  try {
-    await waitFor(() => h.state.started >= 2);
-    assert.equal(h.state.started, 2, "both runs started as children");
-    h.state.armed = { origin: "progress-watchdog", requestedAt: new Date(h.state.now).toISOString(), codeSha: "c".repeat(40) };
-    const summary = await Promise.race([h.run, delay(10_000, undefined, { ref: false })]);
-    assert.ok(summary, "the daemon exits while the judging it would have awaited never ends");
-    assert.equal(h.state.judgingDone, false, "no judging finished before the exit");
-    const exit = h.rows.find((r) => r.step === "daemon.freshness_exit");
-    assert.ok(exit, "positive control: the restart exited through the freshness exit");
-    assert.deepEqual([...(exit.lifetime_pressure_left_to_successor as string[])].sort(), ["A", "B"],
-      `the exit names the tasks left to the successor: ${JSON.stringify(exit)}`);
-  } finally {
-    await h.finish();
-  }
-});
+for (const underLifetimePressure of [true, false]) {
+  const condition = underLifetimePressure ? "with pending lifetime pressure" : "without pending lifetime pressure";
+  test(`W1-T14788 a settle after a decided restart does not await the lifetime-pressure judging ${condition}`, async () => {
+    const h = harness(underLifetimePressure);
+    try {
+      await waitFor(() => h.state.started >= 2);
+      assert.equal(h.state.started, 2, "both runs started as children");
+      h.state.armed = { origin: "progress-watchdog", requestedAt: new Date(h.state.now).toISOString(), codeSha: "c".repeat(40) };
+      const summary = await Promise.race([h.run, delay(10_000, undefined, { ref: false })]);
+      assert.equal(summary?.stopReason, "stale", "the decided restart exits without waiting for judging");
+      assert.deepEqual(h.state.judged, [], "the predecessor did not start judging");
+      const exit = h.rows.find((r) => r.step === "daemon.freshness_exit");
+      assert.ok(exit, "positive control: the restart exited through the freshness exit");
+      const handoffs = h.rows.filter((r) => r.step === handoffStep);
+      assert.deepEqual(handoffs.map((r) => [...(r.tasks as string[])].sort()),
+        underLifetimePressure ? [["A", "B"]] : []);
+      assert.equal(Object.hasOwn(exit, "lifetime_pressure_left_to_successor"), false);
+    } finally {
+      await h.finish();
+    }
+  });
+}
 
 // W1-T15435: the settle no longer awaits the judging at all; it still runs to its end while the loop goes on.
 test("W1-T15435 a settle with no restart decided returns before the lifetime-pressure judging ends", async () => {
@@ -109,4 +114,5 @@ test("W1-T15435 a settle with no restart decided returns before the lifetime-pre
   } finally {
     await h.finish();
   }
+  assert.equal(h.rows.some((r) => r.step === handoffStep), false, "no restart handed judging off");
 });
