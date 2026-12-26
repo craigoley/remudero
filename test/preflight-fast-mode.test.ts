@@ -274,7 +274,7 @@ test("runPreflightFast: a script that IS defined and genuinely fails is reported
 // ── W1-T15966: the sandbox's registered fast profile ────────────────────────────────────────
 
 /** The sandbox as it is: scripts/*.mjs and no package.json, tsconfig.json or node_modules. */
-function sandboxCheckout(t: TestContext) {
+function sandboxFastFixture(t: TestContext) {
   const f = gitRepo({ kind: "sandbox-fast", scope: t });
   f.addRemote("origin", "https://github.com/craigoley/remudero-sandbox.git");
   mkdirSync(join(f.dir, "scripts/lib"), { recursive: true });
@@ -284,7 +284,7 @@ function sandboxCheckout(t: TestContext) {
 }
 
 test("W1-T15966 criterion 1: runPreflightFast selects and runs the registered sandbox quality profile", async (t) => {
-  const f = sandboxCheckout(t);
+  const f = sandboxFastFixture(t);
   const { spawn, calls } = recordingSpawn();
   // Direct: the explicit identity selects the profile.
   const direct = runPreflightFast(f.dir, { spawn, repository: SANDBOX_REPOSITORY });
@@ -315,7 +315,7 @@ test("W1-T15966 criterion 1: runPreflightFast selects and runs the registered sa
 });
 
 test("W1-T15966 criterion 2: the sandbox quality profile omits checks unavailable in sandbox worktrees", (t) => {
-  const f = sandboxCheckout(t);
+  const f = sandboxFastFixture(t);
   const { spawn, calls } = recordingSpawn();
   // No package.json exists here: core's selection would throw reading it, the sandbox's never reads it.
   const result = runPreflightFast(f.dir, { spawn, repository: SANDBOX_REPOSITORY });
