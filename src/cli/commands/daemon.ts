@@ -114,7 +114,7 @@ import {
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type LedgerSnapshot, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
-import { addedLinesFromPullFiles, DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
+import { addedLinesFromPullFiles, DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, watchRiskGoAheads, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
@@ -3574,8 +3574,8 @@ export async function daemonCommand(
         // W1-T2568: interrupt only top-level poll waits; a shared interruptible clock could consume a wake unreconciled.
         sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
         sleepUntilSweepWake: githubEventWake.sleep,
-        // W1-T18328; W1-T18721: a head whose merge with main just passed its check takes the same lane.
-        watchPostedPasses: (onPass) => { const posted = watchPostedPasses(config.root, onPass, log), unwatch = watchMergedHeadPasses(onPass); return () => { posted.close(); unwatch(); }; },
+        // W1-T18328; W1-T18721, W1-T19205: a head whose merge with main just passed its check, or that the risk judge let go, takes the same lane.
+        watchPostedPasses: (onPass) => { const posted = watchPostedPasses(config.root, onPass, log), unwatch = watchMergedHeadPasses(onPass), goAheads = watchRiskGoAheads(ledgerPath, onPass); return () => { posted.close(); unwatch(); goAheads(); }; },
         acknowledgeSweepWake: () => {
           // W1-T14893: the refill reader sees each wake the full sweep consumes.
           refillReader?.observeWake(readSweepWakeMarker(wakeMarkerPath));

@@ -22361,6 +22361,8 @@ export interface HandedOffHeadJudgmentPool {
   /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
    *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
   onProceed?: (key: string) => void;
+  /** W1-T19205: told the head sha at the same moment, so the daemon's one-pull-request lane merges it beside a running pass. */
+  readonly goAheadListeners: Set<(headSha: string) => void>;
 }
 
 export function handedOffHeadJudgmentPool(
@@ -22377,6 +22379,7 @@ export function handedOffHeadJudgmentPool(
     ...over,
     flights: new Map(),
     settled: new Map(),
+    goAheadListeners: new Set(),
   };
 }
 
@@ -22406,7 +22409,7 @@ const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool
 function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
   let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
-    pool = { ...sharedHandedOffHeadJudgments, settled: new Map() };
+    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), goAheadListeners: new Set() };
     handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
@@ -22425,6 +22428,14 @@ export function wakeOnProceedingHandedOffHeadJudgment(ledgerPath: string, wake: 
   return () => {
     if (pool.onProceed === wake) pool.onProceed = undefined;
   };
+}
+
+/** W1-T19205 — calls `onPass` with each open head the risk judge lets go in the pool the sweep keeps for `ledgerPath`. The
+ *  wake above only ends a sleep; a pass already running left the go-ahead unread a median 4.3 minutes (63 heads, 2026-12-26). */
+export function watchRiskGoAheads(ledgerPath: string, onPass: (headSha: string) => void): () => void {
+  const { goAheadListeners } = judgmentPoolForLedger(ledgerPath);
+  goAheadListeners.add(onPass);
+  return () => { goAheadListeners.delete(onPass); };
 }
 
 function logRiskJudgeUnavailable(
@@ -22473,7 +22484,10 @@ function startHandedOffHeadJudgment(
     }
     finished();
     // W1-T17475: a proceeding open head is armed by the next pass, so wake it rather than wait out the interval.
-    if (judgment.action === "proceed" && open && record !== true) pool.onProceed?.(key);
+    if (judgment.action === "proceed" && open && record !== true) {
+      pool.onProceed?.(key);
+      for (const listener of pool.goAheadListeners) listener(pr.headSha);
+    }
     if (judgment.action !== "unavailable" || unattempted) return;
     logRiskJudgeUnavailable(pr, handoff, judgment.reason, log);
   };
