@@ -5268,6 +5268,8 @@ export interface components {
           day: string;
           /** As in `ChangesWrittenDay`. */
           state: "waiting" | "nothing" | "failed" | "unreadable" | "written";
+          /** Only for `unreadable`. */
+          reason?: string;
           headline?: string;
           cited?: number;
           changes?: number;
@@ -5290,7 +5292,10 @@ export interface components {
     };
     /** The text a small model wrote about one finished day (src/lib/changes-summary.ts; W1-T19254), or why there is none. `waiting`: not written yet. `nothing`: only upkeep and plan records merged. `failed`: the calls gave no usable text or reached the cost limit. `unreadable`: a file is stored that holds no whole text. */
     ChangesWrittenDay: ({
-      state: "waiting" | "nothing" | "failed" | "unreadable";
+      state: "waiting" | "nothing" | "failed";
+    }) | ({
+      state: "unreadable";
+      reason: string;
     }) | ({
       state: "written";
       headline: string;

@@ -81,13 +81,14 @@ export interface SummaryTheme { title: string; what: string; prs: number[]; impa
 export interface SummaryCheck { do: string; why: string; prs: number[] }
 
 /** What is stored for one finished day. `waiting`: nothing yet. `nothing`: only upkeep and plan records merged. `failed`: the calls
- *  gave no usable text, or cost too much. `unreadable`: a file is there and does not hold a text. */
+ *  gave no usable text, or cost too much. `unreadable`: a file is there and does not hold a whole text, for the reason named. */
 export type WrittenDay =
-  | { state: "waiting" | "nothing" | "failed" | "unreadable" }
+  | { state: "waiting" | "nothing" | "failed" }
+  | { state: "unreadable"; reason: string }
   | { state: "written"; headline: string; themes: SummaryTheme[]; check: SummaryCheck[]; cited: number; changes: number };
 /** The overview's part of a day's text. `cited` of the day's `changes` are named by the text. */
 export type WrittenHeadline = { day: string } & (
-  | { state: Exclude<WrittenDay["state"], "written"> }
+  | Exclude<WrittenDay, { state: "written" }>
   | { state: "written"; headline: string; cited: number; changes: number });
 
 export const summaryDirectory = (stateDir: string): string => join(stateDir, "changes-summary");
@@ -95,18 +96,21 @@ export const summaryDayPath = (stateDir: string, day: string): string => join(su
 
 const NOT_WRITTEN: Readonly<Record<string, "waiting" | "nothing" | "failed">> = { not_ready: "waiting", trying: "waiting", no_changes: "nothing", failed: "failed", over_limit: "failed" };
 
+const NOT_WHOLE = { state: "unreadable", reason: "the stored text is not whole" } as const;
+
 /** The stored text of `day`, for a reader. A text whose shape is not whole is `unreadable`, never shown in part. */
 export function writtenDay(stateDir: string, day: string): WrittenDay {
   let text: string;
   try {
     text = readFileSync(summaryDayPath(stateDir, day), "utf8");
   } catch (error) {
-    return { state: (error as NodeJS.ErrnoException).code === "ENOENT" ? "waiting" : "unreadable" };
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === "ENOENT" ? { state: "waiting" } : { state: "unreadable", reason: `the stored text cannot be read (${code})` };
   }
   try {
     const { day: about, state, summary, input } = JSON.parse(text);
-    if (about !== day) return { state: "unreadable" };
-    if (state !== "written") return { state: NOT_WRITTEN[state] ?? "unreadable" };
+    if (about !== day) return { state: "unreadable", reason: "the stored text is about another day" };
+    if (state !== "written") return NOT_WRITTEN[state] ? { state: NOT_WRITTEN[state] } : { state: "unreadable", reason: "the stored state is not known" };
     const said = (value: unknown): value is string => typeof value === "string" && value !== "";
     const cites = (prs: unknown): prs is number[] => Array.isArray(prs) && prs.length > 0 && prs.every((number) => Number.isSafeInteger(number) && number > 0);
     const themes: SummaryTheme[] = summary.themes.map(({ title, what, prs, impact }: SummaryTheme) => ({ title, what, prs, impact }));
@@ -114,10 +118,11 @@ export function writtenDay(stateDir: string, day: string): WrittenDay {
     const whole = said(summary.headline) && themes.length > 0 && themes.every((t) => said(t.title) && said(t.what) && cites(t.prs) && (t.impact === "noticeable" || t.impact === "internal"))
       && check.every((c) => said(c.do) && said(c.why) && cites(c.prs));
     const changes = input.listed.length + input.leftOut;
-    if (!whole || !Number.isSafeInteger(changes)) return { state: "unreadable" };
+    if (!whole || !Number.isSafeInteger(changes)) return NOT_WHOLE;
     return { state: "written", headline: summary.headline, themes, check, cited: new Set([...themes, ...check].flatMap(({ prs }) => prs)).size, changes };
   } catch {
-    return { state: "unreadable" };
+    // Text that is no JSON and a missing part are one case to a reader: the writer stores each file in one step.
+    return NOT_WHOLE;
   }
 }
 
@@ -127,6 +132,7 @@ function writtenIdentity(stateDir: string, day: string): string {
     const file = statSync(summaryDayPath(stateDir, day), { throwIfNoEntry: false });
     return file ? `${file.mtimeMs}:${file.size}` : "0";
   } catch (error) {
+    // The code differs from every file's identity, so the reader looks again and names the reason itself.
     return String((error as NodeJS.ErrnoException).code);
   }
 }
@@ -311,7 +317,7 @@ export function createChangesView(opts: { instances: readonly ChangesInstance[] 
     const finished = new Set(finishedDays(now));
     const made = days.map((day) => (finished.has(day.day) ? { ...day, written: writtenDay(stateDir, day.day) } : day));
     const written = made.flatMap(({ day, written: text }): WrittenHeadline[] => !text ? []
-      : [text.state === "written" ? { day, state: text.state, headline: text.headline, cited: text.cited, changes: text.changes } : { day, state: text.state }]);
+      : [text.state === "written" ? { day, state: text.state, headline: text.headline, cited: text.cited, changes: text.changes } : { day, ...text }]);
     return { identity, entry: { ...entry, written }, days: made };
   };
 

@@ -12443,6 +12443,7 @@ components:
                       properties:
                         day: {type: string, format: date}
                         state: {type: string, enum: [waiting, nothing, failed, unreadable, written], description: As in `ChangesWrittenDay`.}
+                        reason: {type: string, description: Only for `unreadable`.}
                         headline: {type: string}
                         cited: {type: integer, minimum: 1}
                         changes: {type: integer, minimum: 1}
@@ -12479,7 +12480,12 @@ components:
         - type: object
           required: [state]
           properties:
-            state: {type: string, enum: [waiting, nothing, failed, unreadable]}
+            state: {type: string, enum: [waiting, nothing, failed]}
+        - type: object
+          required: [state, reason]
+          properties:
+            state: {type: string, enum: [unreadable]}
+            reason: {type: string}
         - type: object
           required: [state, headline, themes, check, cited, changes]
           properties:

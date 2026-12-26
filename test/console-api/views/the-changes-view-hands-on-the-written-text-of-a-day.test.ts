@@ -56,17 +56,23 @@ test("W1-T19254 criterion 2: a day without a text says whether it waits, has not
   store(21, { state: "failed" });
   store(20);
   assert.deepEqual(read().written, [["25", "waiting"], ["24", "waiting"], ["23", "nothing"], ["22", "failed"], ["21", "failed"]].map(([day, state]) => ({ day: `2026-12-${day}`, state })), "a day without a merge has no entry");
-  const broken: object[] = [{ day: "2026-12-01" }, { state: "new" }, { summary: undefined }, { input: {} }, { summary: { ...TEXT, headline: "" } }, { summary: { ...TEXT, themes: [] } },
+  const because = (reason: string) => ({ state: "unreadable", reason });
+  store(25, { day: "2026-12-01" });
+  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), because("the stored text is about another day"));
+  store(25, { state: "new" });
+  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), because("the stored state is not known"));
+  assert.deepEqual(read().written?.[0], { day: "2026-12-25", ...because("the stored state is not known") });
+  const broken: object[] = [{ summary: undefined }, { input: {} }, { summary: { ...TEXT, headline: "" } }, { summary: { ...TEXT, themes: [] } },
     { summary: { ...TEXT, themes: [{ ...THEME, prs: [] }] } }, { summary: { ...TEXT, themes: [{ ...THEME, impact: "huge" }] } }, { summary: { ...TEXT, check: [{ do: "Open it", prs: [2] }] } }];
   for (const over of broken) {
     store(25, over);
-    assert.deepEqual(writtenDay(stateDir, "2026-12-25"), { state: "unreadable" }, JSON.stringify(over));
+    assert.deepEqual(writtenDay(stateDir, "2026-12-25"), because("the stored text is not whole"), JSON.stringify(over));
   }
   writeFileSync(summaryDayPath(stateDir, "2026-12-25"), "{");
-  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), { state: "unreadable" });
+  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), because("the stored text is not whole"));
   rmSync(summaryDayPath(stateDir, "2026-12-25"));
   mkdirSync(summaryDayPath(stateDir, "2026-12-25"));
-  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), { state: "unreadable" });
+  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), because("the stored text cannot be read (EISDIR)"));
 });
 
 test("W1-T19254 criterion 3: a new text moves the view without reading the saved pull requests again", (t) => {
