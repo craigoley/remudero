@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { buildInstanceGatewayRoutes } from "#src/lib/instance-gateway.js";
 import { loadPlan } from "#src/lib/plan.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const REGISTRY = ["instances:", "  core:", "    repo: remudero", "    project: remudero", "    github_repo: o/remudero", "    state_dir: /h/core",
   "  site:", "    repo: site", "    project: remudero", "    github_repo: o/site", "    state_dir: /h/site", ""].join("\n");
@@ -12,7 +13,7 @@ const REGISTRY = ["instances:", "  core:", "    repo: remudero", "    project: r
 const PLAN = (title: string): string => `- id: S-T1\n  title: ${title}\n  repo: site\n  type: implement\n  depends_on: []\n  status: queued\n`;
 
 function setup(): { base: string; plan: string } {
-  const base = mkdtempSync(join(tmpdir(), "w1t18310-"));
+  const base = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t18310-`));
   const checkout = join(base, "site", "repos", "site");
   mkdirSync(join(checkout, "plan"), { recursive: true });
   mkdirSync(join(base, "site", "state"), { recursive: true });
