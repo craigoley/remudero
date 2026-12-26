@@ -1181,7 +1181,7 @@ import {
   writeFeedbackDocketMarker,
   type FeedbackDocket,
 } from "./lib/feedback-docket.js";
-import { headroomPolicyFromCurve, parseUsage, readUsagePreferringSdk, sdkProbeSnapshot, usageOutputShape, type UsageProbeStage, type UsageSnapshot } from "./lib/headroom.js";
+import { headroomPolicyFromCurve, parseUsage, readUsagePreferringSdk, SDK_WEEKLY_ONLY_REASON, sdkProbeSnapshot, usageOutputShape, type UsageProbeStage, type UsageSnapshot } from "./lib/headroom.js";
 import {
   aggregateCitationEvidence,
   assertArchitectAboveWorker,
@@ -1353,7 +1353,7 @@ import {
 } from "./lib/verify-human-judge.js";
 import { withWhyMeJudgmentInput } from "./lib/inbox-why-me.js";
 import { readPersistedInbox } from "./lib/fleet-lane.js";
-import { EMPTY_RELEASE_AUDIT_STATE, releaseAutomatedShard, runReleaseAudit, type ReleaseAuditState } from "./lib/verify-human-release.js";
+import { EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, releaseAutomatedShard, runReleaseAudit, type ReleaseAuditState } from "./lib/verify-human-release.js";
 import { censusHandRuns } from "./lib/hand-run-census.js";
 import { gunzipSync } from "node:zlib";
 import { getHeapStatistics } from "node:v8";
@@ -1461,7 +1461,7 @@ import {
 import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
@@ -21682,7 +21682,8 @@ export async function defaultVerifyHumanCadenceResult(
     // W1-T4083: measure the release judge over the board's week of rotations, remembering what older
     // rotations showed in a state file, so a judge that never escalates is caught.
     const auditStatePath = join(config.root, "state", "verify-human-release-audit.json");
-    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath) as unknown as Record<string, unknown>[], {
+    noteMeasurementCadencePhase("release_audit");
+    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine }) as unknown as Record<string, unknown>[], {
       appendRow: (row) => appendLedger(ledgerPath, row as LedgerLine),
       stageProposal: (proposal) => void stageInboxProposalOnce(registryPath, proposal),
       runId,
@@ -21889,21 +21890,27 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       // hold, so a failure costs one skipped period rather than an unbounded immediate retry.
       if (deps.recordFire !== false) recordMeasurementCadenceFire(measurementCadenceMarkerPath(root), cadenceClock.date(), 24 * 60 * 60 * 1000);
       const coverageRunId = `MEASUREMENT-CADENCE-${cadenceClock.now()}`;
+      noteMeasurementCadencePhase("routing_experiment_results");
       await recordRoutingExperimentResults({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
+      noteMeasurementCadencePhase("model_trial_results");
       await recordModelTrialResults({ stateDir: join(root, "state"), nowMs: cadenceClock.now(), trials: deps.modelTrials,
         // W1-T17917: a running trial that can never decide files its own fix through the incident lane.
         onResult: (trial, result, earlier) => {
           for (const fault of modelTrialFaults(trial, result, earlier)) appendLedger(ledgerPathFor(config), invariantFindingLedgerLine(fault, cadenceClock.now()));
         } });
       // W1-T14146: the same provider choice, estimated from the auction's logged probabilities over all routed traffic.
+      noteMeasurementCadencePhase("routing_policy_estimates");
       await recordRoutingPolicyEstimates({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
+      noteMeasurementCadencePhase("cost_export");
       await reconcileNewestCostExport(config, cadenceClock);
+      noteMeasurementCadencePhase("verify_human");
       const verifyHumanRunId = `VERIFY-HUMAN-CADENCE-${cadenceClock.iso()}`;
       // `repoRoot`, NOT `root` (which is `config.root`, the state volume) — see this function's own
       // parameter doc. The sibling `coverageImprovement` below already passes `repoRoot`.
       const verifyHuman = await (deps.verifyHumanCadenceResult ?? defaultVerifyHumanCadenceResult)(
         repoRoot, configFor(), verifyHumanRunId, cadenceClock,
       );
+      noteMeasurementCadencePhase("successor_watch");
       const successorRunId = `MODEL-SUCCESSOR-CADENCE-${cadenceClock.now()}`;
       const successorLedgerPath = ledgerPathFor(configFor());
       const successorAlerts = policyFor().values.measurementCadence.escalate
@@ -21923,6 +21930,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         } as LedgerLine),
         alert: successorAlerts && buildSuccessorAlertHandler(successorAlerts),
       });
+      noteMeasurementCadencePhase("bakeoff");
       const bakeoffConfig = configFor();
       const bakeoffMounts = loadMounts(mountsPath(repoRoot));
       const baseMount = bakeoffMounts.synthesis.inbox_draft;
@@ -21947,6 +21955,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       // cadence fire, and land through the scratch-index bridge rather than dirtying this daemon
       // checkout. A failed landing throws so the cadence records an error and retries later; it
       // must never report a successful reconciliation on an unlanded PR.
+      noteMeasurementCadencePhase("plan_reconcile_input");
       const planReconcile = await buildPlanReconcileProductionInput({
         checkoutRoot: repoRoot, stateDir: join(root, "state"),
         log: (step, extra = {}) => appendLedger(successorLedgerPath, { run_id: coverageRunId, step, ...extra } as LedgerLine),
@@ -22012,12 +22021,16 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         },
       });
       // W1-T9695: the plan-reconcile landing the report started; a refused one throws and the cadence records it.
+      noteMeasurementCadencePhase("plan_reconcile_landing");
       await planReconcile?.settled();
+      noteMeasurementCadencePhase("risk_replay");
       await growPrivateRiskReplayAtMeasurement(config, cadenceClock, repoRoot);
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
+      noteMeasurementCadencePhase("reviewer_calibration");
       await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
       // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
+      noteMeasurementCadencePhase("shadow_pairs");
       await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
       return { ...report, successorWatch: successorWatchReading };
     });
@@ -23930,7 +23943,8 @@ export function ledgerUsageProbeFailure(config: Config, stage: UsageProbeFailure
     appendLedger(ledgerPathFor(config), {
       run_id: "USAGE-PROBE",
       task_id: "DAEMON",
-      step: "usage.probe_failed",
+      // W1-T19098: the SDK's weekly-only answer is a handled reading; the CLI's keeps its row (W1-T12153).
+      step: stage === "weekly-only" && reason === SDK_WEEKLY_ONLY_REASON ? "usage.weekly_only" : "usage.probe_failed",
       stage,
       reason: reason.slice(0, USAGE_PROBE_REASON_MAX),
       ...(shape !== undefined ? { shape: shape.slice(0, USAGE_PROBE_REASON_MAX) } : {}),

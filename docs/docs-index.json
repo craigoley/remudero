@@ -854,6 +854,12 @@
       "grepHint": "Forensics: src/lib/github-event-wake.ts"
     },
     {
+      "path": "docs/forensics/grep-absent-minimum-refusal.md",
+      "title": "What a grep-absent proof with a `>= N` minimum prints",
+      "summary": "Recorded at head `54605cbc63cae8a8afa47c77a3b7ddc33adba0e0`, by running the tools. The source was not read for these outputs. No source file changed.",
+      "grepHint": "What a grep-absent proof with a `>= N` minimum prints"
+    },
+    {
       "path": "docs/forensics/heartbeat-shift-control.md",
       "title": "Shifted heartbeat control and publish failure",
       "summary": "The heartbeat interval passed at every measured shift. The historical failure occurred at the shell exit assertion in the separate publish subtest.",
@@ -2100,6 +2106,12 @@
       "title": "Trace and document the existing escalation close path for sweep reuse",
       "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
+    },
+    {
+      "path": "docs/research/fix-round-weakening-map.md",
+      "title": "Fix-round weakening guards: who refuses what (W1-T16503)",
+      "summary": "Read at commit `120f8a52cd`. Line numbers drift, so search for the symbol name. The behaviour under",
+      "grepHint": "Fix-round weakening guards: who refuses what (W1-T16503)"
     },
     {
       "path": "docs/research/followup-w1-t10990-strike-ladder-entry.md",

@@ -205,20 +205,22 @@ test("in-place secondary plan snapshot changes invalidate cached canonical verdi
 });
 
 test("secondary plan snapshot validation bounds auxiliary memory without whole-plan copies", t => {
-  const secondary = plan("OPS-W", 3);
   const [small, large] = [50, 500].map(count => {
+    const secondary = plan("OPS-W", 3);
     const primary = plan("W1-W", count);
     const cold = compose(t, primary, secondary);
     const warm = compose(t, primary, secondary);
     for (const seen of [cold, warm]) {
       assert.equal(seen.result.outcome, "ok");
-      assert.equal(seen.longestWritten, 1, "no list of more than one task is serialized");
+      assert.ok(seen.longestWritten <= 1, "no list of more than one task is serialized");
       assert.deepEqual(seen.lists, ones(seen.lists.length), "no parsed array of more than one task is built");
     }
+    assert.equal(cold.longestWritten, 1, "the first check serializes each task alone");
     return Math.max(cold.longest, warm.longest);
   });
   assert.equal(large, small, "ten times the tasks needs no longer a scratch text");
 
+  const secondary = plan("OPS-W", 3);
   const primary = plan("W1-W", 500);
   primary.byId.set(primary.tasks[499]!.id, { ...primary.tasks[499]! });
   const malformed = trackedTaskIdSetAdds(t, [primary, secondary], () => composeSecondaryPlan(primary, secondary));

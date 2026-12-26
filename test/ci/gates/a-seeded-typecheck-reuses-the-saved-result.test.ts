@@ -70,7 +70,8 @@ function layout(t: TestContext, modules: "linked" | "own" = "linked") {
   const canonical = realpathSync(repo.dir);
   install(join(canonical, "node_modules"));
   write(canonical, FILES);
-  assert.equal(check(t, canonical).status, 0);
+  // Twice, as a checkout in use: the first check finds the packages' global files that the shared part then loads too.
+  for (let i = 0; i < 2; i += 1) assert.equal(check(t, canonical).status, 0);
   const home = realpathSync(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}typecheck-reuse-`)));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, "worktrees"));
@@ -162,7 +163,8 @@ test("W1-T19055 criterion 5: a package that moved its declarations is named, and
   });
   const moved = check(t, lane);
   assert.deepEqual([moved.status, moved.row.changed_files, moved.row.reuse_lost], [0, 0, "packages:rmd-lib"]);
-  write(lane, Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`test/t${i}.ts`, testFile(i).replace(/^import .*rmd-lib.*$/m, "const depth = 1;")])));
+  // As long as before, so the tree keeps its part count.
+  write(lane, Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`test/t${i}.ts`, testFile(i).replace(/^import .*rmd-lib.*$/m, (line) => "const depth = 1;".padEnd(line.length))])));
   const dropped = check(t, lane);
   assert.deepEqual([dropped.status, dropped.row.reuse_lost], [0, undefined]);
   assert.equal(dropped.row.warm, true);
