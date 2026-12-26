@@ -30,7 +30,7 @@ test("W1-T19113: board_snapshot.load_refused no longer recurs", (t) => {
   const first = open();
   assert.equal(first.closedSeed(), undefined, "no seed, so the caller still walks the whole board");
   assert.equal(first.issueSeed(), undefined);
-  assert.deepEqual(events, [], "a repository nothing has written a snapshot for refuses no load");
+  assert.deepEqual(events, [], "a repository with no snapshot yet has nothing to refuse");
 
   assert.equal(first.commitClosed([closed]), true);
   first.recordClosedAttempt?.({ ok: true, persisted: true });
