@@ -18441,6 +18441,16 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
     .map(violation => violation.check);
 }
 
+/** W1-T15962: the ops gate's core lint (lintTask, proofResolvability warn) holds a record it already blocked at the pinned
+ *  base, whatever its repo or source file, when the same rule still blocks after the status flip. A rule only the queued
+ *  status trips (an open record's sizing) is gone after the flip and does not hold it. */
+function opsPlanReconcileBaseLintRules(task: Task): string[] {
+  const blocking = (candidate: Task) => new Set(lintTask(candidate, { proofResolvability: "warn" }).violations
+    .filter(violation => violation.severity === "block").map(violation => violation.check));
+  const atBase = blocking(task);
+  return [...blocking({ ...task, status: "merged" })].filter(rule => atBase.has(rule));
+}
+
 async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProductionInputOptions): Promise<PlanReconcileProductionInput | undefined> {
   if (planDestinationRepository(deps.stateDir).outcome === "off") return buildPublicPlanReconcileInput(deps);
   let context: CatalogStatusContext;
@@ -18528,7 +18538,8 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
           const landable = selected.filter(write => {
             const prior = rules(before, write.taskId);
             const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
-            const blocks = new Set([...opsPlanReconcileCandidateLintRules(opsById.get(write.taskId)!), ...gained]);
+            const record = opsById.get(write.taskId)!;
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(record), ...opsPlanReconcileBaseLintRules(record), ...gained]);
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
