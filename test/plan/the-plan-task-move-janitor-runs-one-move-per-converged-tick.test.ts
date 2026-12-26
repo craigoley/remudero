@@ -265,7 +265,7 @@ test("W1-T13681 criterion 2: no new pick while a move is pending (only its conve
 test("W1-T14414 criterion 1: after a batch converges, the next pick waits for a fresh ops catalog read and then resumes into a COPY of the record left behind", async t => {
   const w = moveWorld(t, { [A]: record(A), [B]: record(B), [LEFT]: record(LEFT), [LEFT_2]: record(LEFT_2) });
   const m = janitorModel(w);
-  m.set({ bodyLimit: 300 });
+  m.set({ bodyLimit: 500 }); // room for one record's pull request, not for two
   const mover: PlanTaskMover = { ports: m.ports, memory: {} };
   const rows: Row[] = [];
 

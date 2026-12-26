@@ -1130,16 +1130,8 @@ export function splitOpenPrOwnership(openPrs: ReadonlyArray<{ number: number; he
  * Synthetic PRs may use descriptive heads, but NEVER another task's run branch: that would
  * amend foreign work under a mis-trailered identity. Disposition eligibility stays unchanged. */
 
-/**
- * Is `head` ANY dispatched run's own branch, `run-<taskId>-<epochMs>`? TASK-AGNOSTIC, unlike status.ts's `ownsBranch`/`isBareRunBranch`, which ask "does this head
- * claim THIS task".
- * W1-T385: it is the only authorship signal the review path holds; `runReview` derives `humanAuthored` (see {@link "./lib/review.js".RubricPrMeta.humanAuthored}) as
- * "a head ref exists AND is not this shape". Absent head ⇒ `false`, so that consumer fails CLOSED.
- * `fixHeadAcceptable` calls this, so the shape has ONE home.
- */
-export function isDispatchedRunBranch(head: string | undefined): boolean {
-  return head !== undefined && /^run-.+-\d+$/.test(head);
-}
+import { isDispatchedRunBranch } from "./head-shapes.js";
+export { isDispatchedRunBranch };
 
 export function fixHeadAcceptable(head: string | undefined, taskId: string, synthetic: boolean): boolean {
   if (!head) return false;
@@ -4662,9 +4654,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           });
           releaseHead = undefined;
           stickyRowUnwritten = writeStickyReviewerRow(pr, reviewAttemptId);
-          // W1-T15116: the launched child's pid (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
+          // W1-T15116: the launched child's pid and start (run-child.ts spawnReview), so memory.high admission reads its own live RSS.
           void adoptChildWork({
-            runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, reservationId: hosted.reservationId,
+            runId: hosted.runId, taskId: pr.taskId ?? `PR-${pr.prNumber}`, pid: hosted.pid, startTicks: hosted.startTicks, reservationId: hosted.reservationId,
             work: { kind: "review", prNumber: pr.prNumber, headSha: pr.headSha, reviewKey, planLane, recheck: mode.kind === "discriminate-only" },
             admittedAtMs, settled, readPhase: hosted.readPhase, abort: hosted.abort,
             ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
@@ -11465,7 +11457,8 @@ export function deferredRequeueTarget(rollup: RollupCheckEntry[] | undefined, na
   };
 }
 
-type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string };
+type DeferredJobRequeue = Extract<JobRequeueOutcome, { kind: "deferred" }>;
+type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string; refused?: DeferredJobRequeue };
 type RequeueCheck = CancelledRequiredCheck | CiFailure;
 
 /** W1-T5920 — a previously deferred requeue's gate: it waits for its run (a pass blind to it holds, W1-T5953), re-resolves
@@ -11500,10 +11493,15 @@ async function postCheckJobRequeue(deps: SweepDeps, pr: OpenPrView, check: Reque
   const row = requeueRow(deps, pr, check);
   append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields, ...(check.jobId ? { job_id: check.jobId } : {}) });
   const outcome = jobRequeueOutcome(deps.requeueCheck ? await deps.requeueCheck(pr, check) : false);
-  if (outcome.kind !== "deferred") return { kind: outcome.kind };
-  append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId, refusal: outcome.refusal,
-    outcome: "deferred", error: outcome.error });
-  return { kind: "deferred", note: `"${check.name}" requeue deferred (${outcome.refusal})` };
+  return outcome.kind === "deferred" ? deferCheckRequeue(deps, pr, check, outcome) : { kind: outcome.kind };
+}
+
+/** One check's deferral row for a refusal GitHub gave: its own POST's, or that of an earlier job of the same run. */
+function deferCheckRequeue(deps: SweepDeps, pr: OpenPrView, check: RequeueCheck, refused: DeferredJobRequeue,
+  extra: Record<string, unknown> = {}): CheckJobRequeue {
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...requeueRow(deps, pr, check), step: CHECK_REQUEUE_DEFERRED_STEP,
+    job_id: check.jobId, refusal: refused.refusal, outcome: "deferred", error: refused.error, ...extra });
+  return { kind: "deferred", note: `"${check.name}" requeue deferred (${refused.refusal})`, refused };
 }
 
 /** W1-T5920 — one job requeue for runSweep: {@link deferredRequeueGate}, then {@link postCheckJobRequeue}. */
@@ -11553,11 +11551,18 @@ export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, a
     REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunAttempt(c) === attempt).map((c) => c.name ?? c.context ?? ""));
 }
 
+/** True when `name` is red only as a consequence of the jobs in `names`: `ci-gate`, or the matrix aggregator of a shard among them.
+ *  A shard red in its own right is itself a failed job outside `names`, so it still keeps its run from a whole re-run. */
+function failsBecauseOf(name: string, names: ReadonlySet<string>): boolean {
+  return name === CI_GATE_CHECK_NAME ||
+    CI_MATRIX_AGGREGATORS.some((a) => a.aggregator === name && [...names].some((n) => a.constituent.test(n)));
+}
+
 /**
- * W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt is re-run by
- * one `rerun-failed-jobs` request (`rerunRunFailedJobs`), which re-runs no green job; each check's bounding row is written first, and a refusal is one deferral per
- * check. Other groups use each check's own job, and once one restarts the run later checks of it are HELD (no POST, no deferral row) for the next pass. `restarted`
- * carries `${headSha}@${runId}` across the pass's loops. Results align with `targets`.
+ * W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt, its
+ * aggregators' consequent reds aside ({@link failsBecauseOf}), is re-run by one `rerun-failed-jobs` request (`rerunRunFailedJobs`), which re-runs no green job; each
+ * check's bounding row is written first, and a refusal is one deferral per check. Other groups use each check's own job: once one restarts the run later checks of it
+ * are HELD (no POST, no deferral row) for the next pass, and once GitHub refuses one the rest take that answer as their own deferral, unsent. `restarted` carries `${headSha}@${runId}` across the pass's loops. Results align with `targets`.
  */
 export async function requeueCheckJobs(
   deps: SweepDeps,
@@ -11583,7 +11588,8 @@ export async function requeueCheckJobs(
     const runKey = runId === undefined ? undefined : `${pr.headSha}@${runId}`;
     const names = new Set(group.map((g) => g.check.name));
     const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
-    const everyFailedJob = failed !== undefined && failed.size === names.size && [...failed].every((n) => names.has(n));
+    const everyFailedJob = failed !== undefined && [...names].every((n) => failed.has(n)) &&
+      [...failed].every((n) => names.has(n) || failsBecauseOf(n, names));
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
       for (const { check, fields } of group) {
         append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
@@ -11600,13 +11606,20 @@ export async function requeueCheckJobs(
       }
       continue;
     }
+    let refusal: DeferredJobRequeue | undefined;
     for (const { index, check, fields } of group) {
       if (runKey !== undefined && restarted.has(runKey)) {
         results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, restarted this pass` };
         continue;
       }
-      results[index] = await postCheckJobRequeue(deps, pr, check, fields);
-      if (results[index]!.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+      if (refusal !== undefined) {
+        results[index] = deferCheckRequeue(deps, pr, check, refusal, { workflow_run_id: runId, refused_with: group[0]!.check.name });
+        continue;
+      }
+      const posted = await postCheckJobRequeue(deps, pr, check, fields);
+      results[index] = posted;
+      if (posted.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+      refusal = posted.refused;
     }
   }
   return results;
@@ -16217,10 +16230,9 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     // W1-T13470 / W1-T12281 — a policy-only red waits for trusted CodeQL evidence. The configuration warning has its own observer.
     disposition: "wait",
     blocker: "security-unknown-hold",
-    when: (pr) => codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlConfigurationWarningWait(pr) ||
-      securityApiUnavailableWait(pr),
-    reason: (pr) => pr.securityMergePolicy?.reason === CODEQL_RESULT_MISSING
-      ? `security-merge-policy unknown at this head: ${CODEQL_RESULT_MISSING} — waiting for trusted CodeQL evidence at this head`
+    when: (pr) => codeqlResultWait(pr) || codeqlConfigurationWarningWait(pr) || securityApiUnavailableWait(pr),
+    reason: (pr) => codeqlResultWait(pr)
+      ? `security-merge-policy unknown at this head: ${pr.securityMergePolicy?.reason} — waiting for trusted CodeQL evidence at this head`
       : pr.securityMergePolicy?.reason === SECURITY_API_UNAVAILABLE ? SECURITY_API_UNAVAILABLE_WAIT_REASON
       : CODEQL_CONFIGURATION_WAIT_REASON,
   },
@@ -22678,6 +22690,7 @@ export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.code
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
 const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
+const SECURITY_ANALYSIS_PENDING = "security-analysis-pending";
 /** W1-T17505 — the producer's description on a PENDING status that waits for this head's CodeQL result. */
 const CODEQL_RESULT_MISSING_STATUS = `unknown: ${CODEQL_RESULT_MISSING}`;
 const SECURITY_API_UNAVAILABLE_WAIT_REASON = `security-merge-policy unknown at this head: ${SECURITY_API_UNAVAILABLE} — ` +
@@ -22700,6 +22713,11 @@ export interface SecurityMergeObservation {
 
 export function codeqlConfigurationWarningWait(pr: OpenPrView): boolean {
   return codeqlEvidenceWait(pr, CODEQL_CONFIGURATION_NOT_FOUND);
+}
+
+/** W1-T15960 — this head's CodeQL result is absent or still being analysed. */
+function codeqlResultWait(pr: OpenPrView): boolean {
+  return codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlEvidenceWait(pr, SECURITY_ANALYSIS_PENDING);
 }
 
 /** Hold only a positively named policy-only red with no independent review failure, cancelled check or exact-head alert. */
@@ -25233,6 +25251,17 @@ export function restartInterruptibleDetachedActionCount(): number {
   return count;
 }
 
+/** W1-T15712: a lane's noted processes, each with the start its pid had when noted, just after its spawn. */
+class LaneChildPids extends Set<number> {
+  readonly starts = new Map<number, string>();
+  override add(pid: number): this {
+    const seen = probeProcess(pid);
+    if (seen.state === "alive") this.starts.set(pid, seen.start);
+    else this.starts.delete(pid);
+    return super.add(pid);
+  }
+}
+
 /** Reviews in flight in this process. A freshness exit used to wait only for detached actions, so a
  *  review started by a light pass the exit never awaits was killed mid-judgement (PR 6993, 2026-09-24). */
 interface ReviewRegistration {
@@ -25243,7 +25272,7 @@ interface ReviewRegistration {
   // The runner can change cost without changing the lane that owns the review.
   memoryHighKind?: "restore" | "full-review";
   // W1-T18465: the processes this in-process review started and that still run: its reviewer and its proofs.
-  childPids?: ReadonlySet<number>;
+  childPids?: LaneChildPids;
   // W1-T18330: every head this attempt took a hold on. The command reads the PR's head itself, so it can judge a newer one
   // than the head the lane was admitted for.
   heldHeads?: Set<string>;
@@ -25345,7 +25374,7 @@ export function trackInFlightReview(start: Promise<void> | ((registration: Revie
   const registration: ReviewRegistration = { ...review, admittedAtMs: review?.admittedAtMs ?? systemClock.now(), heldHeads: new Set() };
   const stop = new AbortController();
   laneRegistrations.set(stop.signal, registration);
-  const childPids = new Set<number>();
+  const childPids = new LaneChildPids();
   registration.childPids = childPids;
   const work = typeof start === "function"
     ? reviewCancellation.run(stop.signal, () => runWithReviewLaneChildren(childPids, async () => start(registration))) : start;
@@ -25420,24 +25449,28 @@ export async function drainInboxDraftBatches(boundMs: number, onWait: (item: Res
 /** W1-T15116: this process's admitted full reviews still running, from every pass and surface (a light pass's
  *  per-PR runSweep included), each of which the memory.high admission charges until it settles. */
 export function inFlightFullReviewCount(): number {
-  return inFlightFullReviewPids().length;
+  return inFlightFullReviewRoots().length;
 }
 
 /** W1-T15116: deduplicate by PR/head across the in-process registry and the hosted child registry.
  * After the in-process wrapper settles, the child remains charged until its own settlement. W1-T18465: a review in this
- * process is known by the processes it started itself, a hosted one by its launched child. */
-function inFlightFullReviewPids(): number[][] {
-  const running = new Map<string, number[]>();
+ * process is known by the processes it started itself, a hosted one by its launched child. Each review is its pids, each
+ * with its recorded start (W1-T15712), or `undefined` where none was recorded. */
+function inFlightFullReviewRoots(): Map<number, string | undefined>[] {
+  const running = new Map<string, Map<number, string | undefined>>();
   let anonymous = 0;
-  const add = (prNumber: number | undefined, headSha: string | undefined, pids: Iterable<number> = []): void => {
+  const add = (prNumber: number | undefined, headSha: string | undefined, roots: Iterable<[number, string | undefined]> = []): void => {
     const key = prNumber === undefined || headSha === undefined ? `anonymous-${anonymous++}` : `${prNumber}@${headSha}`;
-    running.set(key, [...new Set([...(running.get(key) ?? []), ...pids])]);
+    running.set(key, new Map([...(running.get(key) ?? []), ...roots]));
   };
   for (const review of inFlightReviewRuns.values()) {
-    if ((review.memoryHighKind ?? review.kind) === "full-review") add(review.prNumber, review.headSha, review.childPids);
+    if ((review.memoryHighKind ?? review.kind) !== "full-review") continue;
+    add(review.prNumber, review.headSha, [...(review.childPids ?? [])].map((pid) => [pid, review.childPids?.starts.get(pid)]));
   }
   for (const work of childWork.values()) {
-    if (work.kind === "review" && work.planLane !== true && work.recheck !== true) add(work.prNumber, work.headSha, work.pid === undefined ? [] : [work.pid]);
+    if (work.kind === "review" && work.planLane !== true && work.recheck !== true) {
+      add(work.prNumber, work.headSha, work.pid === undefined ? [] : [[work.pid, work.startTicks]]);
+    }
   }
   return [...running.values()];
 }
@@ -25522,6 +25555,8 @@ export async function drainInFlightReviews(opts: {
  *  does not own. A posted review frees admission but retains its mutex key until settlement (W1-T11151). */
 export interface ChildWorkRegistration {
   runId: string; kind: string; taskId: string; prNumber?: number; headSha?: string; pid?: number; reviewKey?: string; fixKey?: string;
+  /** W1-T15712: the start `pid` had at launch; absent, the child's RSS is never read. */
+  startTicks?: string;
   reservationId?: string;
   /** Original admission from the sweep or recovered from run_child.spawned on boot. */
   admittedAtMs?: number;
@@ -25703,6 +25738,8 @@ export interface ReviewChildLaunch {
   runId: string;
   /** Process id for child kinds whose lifecycle is observed by the daemon. */
   pid?: number;
+  /** W1-T15712: the start `pid` had at launch. */
+  startTicks?: string;
   reservationId?: string;
   settled: Promise<unknown>;
   readPhase?: () => string | undefined;
@@ -26126,6 +26163,7 @@ export function installedDetachedWorkHost(): DetachedWorkHost | undefined {
 export interface AdoptedWorkChild {
   runId: string; taskId: string;
   pid?: number;
+  startTicks?: string;
   reservationId?: string;
   admittedAtMs?: number;
   memoryShed?: boolean;
@@ -26150,7 +26188,8 @@ export function adoptChildWork(child: AdoptedWorkChild, log: (step: string, extr
   const resumesFixCi = child.work.kind === "fix-dispatch" && (inputs?.resumesFixCi === true ||
     readFixDispatchEnvelope(inputs?.envelope)?.evidence.resumeCi !== undefined);
   registerChildWork({
-    runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, reservationId: child.reservationId,
+    runId: child.runId, taskId: child.taskId, ...registered, pid: child.pid ?? registered.pid, startTicks: child.startTicks,
+    reservationId: child.reservationId,
     ...(planLane ? { planLane } : {}), ...(recheck ? { recheck: true } : {}), readPhase: child.readPhase, abort: child.abort,
     ...(resumesFixCi ? { resumesFixCi } : {}),
     admittedAtMs: child.admittedAtMs,
@@ -26606,9 +26645,9 @@ export interface ReviewMemoryHighReaders {
   read: () => DaemonCgroupMemoryReading;
   estimateMib: () => number;
   /** Live tree RSS of each admitted review child, read from the pid its launch returned (spawnReview), or
-   *  from the pids a review inside the daemon started (W1-T18465); a pid absent
-   *  from the result is not visible yet, so its review keeps its learned peak charged. */
-  residents: (pids: readonly number[]) => readonly { pid: number; mib: number }[] | undefined;
+   *  from the pids a review inside the daemon started (W1-T18465). `starts` holds each pid's recorded start
+   *  (W1-T15712); a pid absent from the result keeps its review's learned peak charged. */
+  residents: (pids: readonly number[], starts: ReadonlyMap<number, string>) => readonly { pid: number; mib: number }[] | undefined;
 }
 
 /** W1-T15116: the production readers, in a live process only (the fix admission readers' rule). A test or CLI caller
@@ -26619,7 +26658,7 @@ export function productionReviewMemoryHighReaders(deps: Pick<SweepDeps, "fixProg
   if (!live) return undefined;
   // W1-T17835: one container's memory.high is judged with that instance's own measured reviews where they are smaller.
   return { read: () => readDaemonCgroupMemory(), estimateMib: () => ownInstanceClassEstimate("review", store).estimateMib,
-    residents: (pids) => readReviewTreeResidents(pids) };
+    residents: (pids, starts) => readReviewTreeResidents(pids.map((pid) => ({ pid, startTicks: starts.get(pid) }))) };
 }
 
 function sweepActiveWorkerCount(deps: Pick<SweepDeps, "ledgerPath" | "readActiveWorkerCount" | "fixProgressJudge">,
@@ -33661,11 +33700,11 @@ async function runSweepPinned(
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
         // W1-T14772: the same full-pass gate re-reads a security-api-unavailable wait.
-        // W1-T11776: and a missing CodeQL result, which is settled only once the decision allows the merge or blocks it.
+        // W1-T11776: and a missing or unfinished CodeQL result, settled only once the decision allows the merge or blocks it.
         if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
           if (codeqlConfigurationWarningWait(pr)) reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
           else if (securityApiUnavailableWait(pr)) reason = await observeSecurityApiUnavailable(deps, ledgerLines, pr, reason);
-          else if (codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING)) reason = await redispatchOnSettledRead(deps, ledgerLines, pr, reason,
+          else if (codeqlResultWait(pr)) reason = await redispatchOnSettledRead(deps, ledgerLines, pr, reason,
             (decision) => decision.mergeAllowed || decision.state === "blocked");
         }
         dedupStandDownReason = reason;
@@ -36534,9 +36573,12 @@ async function runSweepPinned(
   const reviewMemoryHighHold = (pr: OpenPrView): string | undefined => {
     if (memoryHigh === undefined) return undefined;
     const estimateMib = memoryHigh.estimateMib();
-    const admittedPids = inFlightFullReviewPids();
-    const known = admittedPids.flat();
-    const charge = reviewAdmissionCharge(admittedPids, estimateMib, known.length === 0 ? [] : memoryHigh.residents(known));
+    const admitted = inFlightFullReviewRoots();
+    const starts = new Map(admitted.flatMap((roots) => [...roots].flatMap(([pid, start]) => start === undefined ? [] : [[pid, start] as const])));
+    const known = admitted.flatMap((roots) => [...roots.keys()]);
+    // A pid two reviews hold was reused: only the later launch's start names it, so the earlier review is not credited.
+    const admittedPids = admitted.map((roots) => [...roots].flatMap(([pid, start]) => starts.get(pid) === start ? [pid] : []));
+    const charge = reviewAdmissionCharge(admittedPids, estimateMib, known.length === 0 ? [] : memoryHigh.residents(known, starts));
     const verdict = reviewMemoryHighVerdict(memoryHigh.read(), { admitted: admittedPids.length,
       admittedChargeMib: charge.chargeMib, measured: charge.measured, measuredMib: charge.measuredMib, candidateMib: estimateMib,
       // Every kind of review counts here, a plan review and one hosted in its own child as well: each ends and frees its room.

@@ -351,9 +351,15 @@ The `implement.preopen_gate` ledger row says which gate decided a build: `decide
 
 The same GitHub run has three more parts. They run the tests the build is most likely to break: its own, those that share
 the rarest words with its diff, those that lately failed on several branches, and every rule suite. Each part uploads a report, `suites.json`, whose `result` is `pass`,
-`fail` or `incomplete`; `failing` lists only tests that fail twice at the head and not at its merge base with main. No
-build waits for these reports or is decided by them yet. To run the same tests by hand, on a clean checkout of a head
-with its dependencies installed:
+`fail` or `incomplete`; `failing` lists only tests that fail twice at the head and not at its merge base with main.
+
+The host waits for these reports, no longer than the parts took in the last seven days. The tests that pass at the merge
+base and fail at the head go back to the build's worker, in the one repair turn it gets before its PR opens. On the ledger
+row, `suites_outcome` says how the reports were taken, `suites_failed` names the tests handed back, and `suites_recorded`
+the others that did not pass. `suites_ms` is how long the parts took, and `suites_wait_ms` how long the build waited for
+them alone. No answer in time never holds a build.
+
+To run the same tests by hand, on a clean checkout of a head with its dependencies installed:
 
 ```
 node --import tsx scripts/nearby-suites.mjs --repo <checkout> --out /tmp/suites.json --no-limit

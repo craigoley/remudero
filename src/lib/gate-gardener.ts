@@ -1048,6 +1048,7 @@ export function renderCommentCompressionShard(finding: CommentCompressionFinding
       "Never cut a comment in mid-sentence or end it with an ellipsis: rewrite it as a whole sentence, or leave it.",
       `Add the named regression in ${testFile}; compare executable tokens against the pre-compression source and verify a real comment-count reduction.`,
       "Read the pre-compression source with compressionPinBase from #test/helpers/compression-pin.js, never a frozen digest or token count: a frozen pin fails every later feature edit to the module (#16082).",
+      "Return from the test when compressionPinBase answers undefined, which it does once main holds the compression: a test that demands a base there turns main red (#24256).",
       "Compare the token streams with assertSameTokens from #test/helpers/compression-pin.js, never assert.deepEqual: its failure diff over two whole token arrays grows quadratically (W1-T11342).",
       "Preserve every existing behavioral assertion and run the actual callers. Do not invent a new hard comment ceiling or claim success from a title-only proof.",
       "Preserve existing owners, stops and deployment holds. This maintenance task grants no service restart, release or publication override.",

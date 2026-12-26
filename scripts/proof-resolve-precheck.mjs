@@ -38,7 +38,7 @@ import { linkWorktreeNodeModules, worktreeRemove } from "../src/lib/worker.js";
 import { hostWorktreeGit } from "../src/lib/worktree-git.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { withClosestTitle } from "./lib/closest-test-title.mjs";
-import { gitOrThrow } from "./lib/git.mjs";
+import { git, gitOrThrow } from "./lib/git.mjs";
 
 const PLAN = "plan/tasks.yaml";
 
@@ -133,8 +133,20 @@ function proofVerdict(taskId, criteria, { refusalsFor, staleFor = () => [] }) {
   return { exit: blocking.length > 0 ? 1 : 0, lines };
 }
 
+/**
+ * Does the plan at `headSha` hold a record with this id? Loading the plan to ask parses about 5,600 records and takes
+ * about 4.7 s, and most pushes build a task that is filed in ops or not at all, so git looks for the id line first.
+ * Only a clean "no match" says no: a match may be text inside another record, and the plan's own loader settles that.
+ */
+export function planMayHoldTask(taskId, repoRoot, headSha, runGit = git) {
+  const id = taskId.replace(/[^A-Za-z0-9_-]/g, "[$&]");
+  const pattern = `id["\']?[[:space:]]*:[[:space:]]*["\']?${id}([^A-Za-z0-9_-]|$)`;
+  if (runGit(["cat-file", "-e", `${headSha}:${PLAN}`], { cwd: repoRoot }).status !== 0) return true;
+  return runGit(["grep", "-qE", pattern, headSha, "--", PLAN, "plan/tasks.d"], { cwd: repoRoot }).status !== 1;
+}
+
 async function criteriaAtHead(taskId, repoRoot, headSha) {
-  const { byId } = loadPlanAtRef(repoRoot, PLAN, headSha);
+  const byId = planMayHoldTask(taskId, repoRoot, headSha) ? loadPlanAtRef(repoRoot, PLAN, headSha).byId : new Map();
   const publicTask = byId.get(taskId);
   if (publicTask !== undefined) return publicTask.acceptance ?? [];
 

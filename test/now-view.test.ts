@@ -715,7 +715,9 @@ test("a sample taken before the read model ingests a claim is timing across coun
   assert.equal(byPath["board.counts.running"], "timing", JSON.stringify(diffs));
   assert.equal(byPath["board.groups.running"], "timing");
   assert.equal(byPath["board.groups.queued"], "timing");
-  assert.equal(byPath["board.spendTodayUsd"], "timing");
+  // W1-T16514: the day's spend is read from the ledger itself, so the claim's cost is on both sides before the ingest.
+  assert.equal(body.data.board.spendTodayUsd, 0.42);
+  assert.equal(byPath["board.spendTodayUsd"], undefined, JSON.stringify(diffs));
   assert.equal(byPath["board.taskProjection.returned"], "timing");
   assert.equal(byPath[`board.tasks[taskId=W1-T${100 + NOW_QUEUED_ROWS - 1}]`], "timing", "the task the window let in on one side only");
   assert.deepEqual(diffs.filter((d) => d.classification === "real"), []);
@@ -1438,4 +1440,71 @@ test("snapshot gateway receives immutable head evidence from the real tick produ
   await new Promise<void>(resolve => setImmediate(resolve));
   assert.equal(shim.calls().length, 1, "persisted view hits and misses never fetch");
   assert.equal(readFileSync(path, "utf8"), before, "view does not rewrite producer evidence");
+});
+
+/** W1-T16514: rows the live file takes and a rotation moves away before the projector's next tick: no board row holds them. */
+function rotatedUnread(r: Rig, cutMs: number, form: "gzip" | "plain", rows: Array<Record<string, unknown>>): void {
+  archive(r, cutMs, form, rows.map((row) => JSON.stringify({ host: "h1", ...row })));
+}
+
+const stamped = (ms: number, row: Record<string, unknown>): Record<string, unknown> => ({ ts: new Date(ms).toISOString(), ...row });
+
+test("the now view's spendTodayUsd equals the legacy board figure after a rotation cut today", (t) => {
+  const root = scratch(t);
+  const clock = stepped();
+  const core = rig(t, root, "core", clock);
+  const view = viewOf(clock, [{ name: "core", ledgerDir: core.ledgerDir }], { listGrilling: () => [] });
+  clock.set(T0 - 60_000);
+  core.append({ step: "implement.done", task_id: "W1-T1", run_id: "r1", cost_usd: 0.25 });
+  rotatedUnread(core, T0 - 30_000, "gzip", [stamped(T0 - 45_000, { step: "implement.done", task_id: "W1-T2", run_id: "r2", cost_usd: 0.5 })]);
+  clock.set(T0);
+  const [body] = view.materialize(ctxOf(clock, [core]));
+  assert.ok(body);
+  const status = computeBoardSnapshot({ plan: PLAN, ledgerPath: join(core.ledgerDir, "ledger.ndjson"), github: stubGateway(), now: () => clock.now() });
+  assert.equal(status.spend.spendTodayUsd, 0.75, "GET /v1/status reads the rotation");
+  assert.equal(body.data.board.spendTodayUsd, status.spend.spendTodayUsd);
+  const legacy = view.legacy("instance=core", T0 + 30_000, body.data);
+  assert.equal((legacy?.data as NowViewData | undefined)?.board.spendTodayUsd, 0.75);
+  const paired = legacy!.sums!["board.spendTodayUsd"]!;
+  assert.deepEqual([...paired.view].sort(), [...paired.legacy].sort(), "the shadow pairs the rows the body added");
+  assert.deepEqual(compareNow(view, core, body, T0 + 30_000).filter((d) => d.path === "board.spendTodayUsd"), []);
+});
+
+test("the now view's glance spend sums today's rows across every rotation of the day", (t) => {
+  const root = scratch(t);
+  const clock = stepped();
+  const core = rig(t, root, "core", clock);
+  const view = viewOf(clock, [{ name: "core", ledgerDir: core.ledgerDir }], { listGrilling: () => [] });
+  const cost = (ms: number, n: number, usd: number) => stamped(ms, { step: "implement.done", task_id: `W1-T${n}`, run_id: `r${n}`, cost_usd: usd });
+  const midnight = Date.parse("2026-09-30T00:00:00.000Z");
+  // The projector's only tick: every rotation below is cut after it, so no board row holds what they carry.
+  clock.set(T0);
+  core.append({ step: "implement.done", task_id: "W1-T3", run_id: "r3", cost_usd: 4 });
+  rotatedUnread(core, midnight - 1_000, "gzip", [cost(midnight - 2_000, 5, 100)]);
+  rotatedUnread(core, midnight + 3_600_000, "gzip", [cost(midnight - 500, 4, 50), cost(midnight + 1_000, 1, 1)]);
+  rotatedUnread(core, midnight + 7_200_000, "plain", [cost(midnight + 3_700_000, 2, 2)]);
+  const [body] = view.materialize(ctxOf(clock, [core]));
+  assert.ok(body);
+  assert.equal(body.data.board.spendTodayUsd, 7, "both of today's rotations and the live file, and nothing stamped yesterday");
+});
+
+test("the now view's day spend keeps one verdict-preferred cost per run", (t) => {
+  const root = scratch(t);
+  const clock = stepped();
+  const core = rig(t, root, "core", clock);
+  const view = viewOf(clock, [{ name: "core", ledgerDir: core.ledgerDir }], { listGrilling: () => [] });
+  const judged = { task_id: "W1-T1", run_id: "r1" };
+  const unjudged = { task_id: "W1-T2", run_id: "r2" };
+  const implemented = stamped(T0 - 7_200_000, { step: "implement.done", ...judged, cost_usd: 1 });
+  clock.set(T0);
+  core.append({ step: "daemon.tick" });
+  rotatedUnread(core, T0 - 3_600_000, "gzip", [implemented, stamped(T0 - 7_100_000, { step: "implement.done", ...unjudged, cost_usd: 8 })]);
+  rotatedUnread(core, T0 - 1_800_000, "plain", [
+    implemented,
+    stamped(T0 - 3_000_000, { step: "fix.done", ...unjudged, cost_usd: 16 }),
+    stamped(T0 - 2_000_000, { step: "verdict", verdict: "merged", ...judged, cost_usd: 3 }),
+  ]);
+  const [body] = view.materialize(ctxOf(clock, [core]));
+  assert.ok(body);
+  assert.equal(body.data.board.spendTodayUsd, 11, "r1's verdict cost, and r2's first cost row");
 });
