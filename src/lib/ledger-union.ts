@@ -1116,7 +1116,12 @@ export async function* openLedgerUnion(
           identities?.push(identity);
           if (seen.has(identity)) continue;
           seen.add(identity);
-          if (kept !== undefined) kept.rows.set(identity, kept.rows.get(identity) ?? parsed);
+          const earlier = kept?.rows.get(identity);
+          if (earlier !== undefined) { // A merged archive repeats a row an earlier pass kept: hand on that one, not its copy.
+            yield earlier;
+            continue;
+          }
+          kept?.rows.set(identity, parsed);
         }
         const step = typeof parsed.step === "string" ? parsed.step : "";
         const fingerprint = opts.dedupeWindowPerStep === undefined ? undefined : fingerprintLedgerLine(line);

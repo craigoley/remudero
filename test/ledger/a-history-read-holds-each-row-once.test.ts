@@ -56,33 +56,45 @@ test("W1-T19184: a stream over the whole log keeps no row it has handed on", asy
   assert.ok(held < bytes / 4, `the stream holds ${mib(held)} of ${mib(bytes)} of text`);
 });
 
-test("W1-T19184: a read that returns the whole log holds each row once, also after it starts over", async (t) => {
+/** Reads the whole log while compaction merges the archives of `hours` into one as the read reaches its second archive. */
+async function readThroughMerge(t: TestContext, hours: readonly number[], mergedName: string): Promise<{ archives: string[]; held: number; bytes: number }> {
   const { dir, bytes, part, row } = corpus(t);
   const opened: string[] = [];
   let held = 0;
   let before = 0;
   const open = fs.createReadStream;
-  t.mock.method(fs, "createReadStream", ((path: string, options?: Parameters<typeof open>[1]) => {
+  const mocked = t.mock.method(fs, "createReadStream", ((path: string, options?: Parameters<typeof open>[1]) => {
     opened.push(basename(path));
-    if (opened.length === 2) { // Compaction merges the last two archives as the read reaches the first of them.
-      writeFileSync(join(dir, name(4)), gzipSync(lines([...part(1_000), ...part(2_000)]), { level: 1 }));
+    if (opened.length === 2) {
+      writeFileSync(join(dir, mergedName), gzipSync(lines(hours.flatMap((hour) => part((hour - 1) * 1_000))), { level: 1 }));
       mkdirSync(join(dir, "ledger-superseded"));
-      for (const hour of [2, 3]) renameSync(join(dir, name(hour)), join(dir, "ledger-superseded", name(hour)));
+      for (const hour of hours) renameSync(join(dir, name(hour)), join(dir, "ledger-superseded", name(hour)));
     }
     if (path.endsWith("ledger.ndjson")) held = gc() - before; // The live file comes last: every archive of this pass is read.
     return open(path, options);
   }) as typeof open);
   syncBuiltinESMExports();
-  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  try {
+    before = gc();
+    const read = await readLedgerUnionRecords(dir, { step: "worker.assignment" });
+    assert.equal(read.length, ROWS);
+    read.forEach((got, seq) => assert.deepEqual(got, row(seq)));
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+  return { archives: opened.filter((file) => file !== "ledger.ndjson"), held, bytes };
+}
 
-  before = gc();
-  const read = await readLedgerUnionRecords(dir, { step: "worker.assignment" });
-
-  const archives = opened.filter((file) => file !== "ledger.ndjson");
-  assert.equal(archives.at(-1), name(4), "fixture: the read started over and read the merged archive");
-  assert.deepEqual(archives, [1, 2, 3, 4].map(name), "no archive is opened twice, not even across the two passes");
-  assert.equal(read.length, ROWS);
-  read.forEach((got, seq) => assert.deepEqual(got, row(seq)));
-  t.diagnostic(`held ${mib(held)} of ${mib(bytes)}`);
-  assert.ok(held > bytes * 0.9 && held < bytes * 1.5, `the read holds ${mib(held)} for ${mib(bytes)} of text`);
+test("W1-T19184: a read that returns the whole log holds each row once, also after it starts over", async (t) => {
+  const early = "ledger.2026-12-26T01-30-00-000Z.ndjson.gz";
+  for (const [what, hours, mergedName, order] of [
+    ["the merge takes two archives this read has not read yet", [2, 3], name(4), [name(1), name(2), name(3), name(4)]],
+    ["the merge takes an archive this read has read, and the next one", [1, 2], early, [name(1), name(2), name(3), early]],
+  ] as const) {
+    const { archives, held, bytes } = await readThroughMerge(t, hours, mergedName);
+    assert.deepEqual(archives, order, `${what}: the read starts over, and no archive is opened twice`);
+    t.diagnostic(`${what}: held ${mib(held)} of ${mib(bytes)}`);
+    assert.ok(held > bytes * 0.9 && held < bytes * 1.3, `${what}: the read holds ${mib(held)} for ${mib(bytes)} of text`);
+  }
 });
