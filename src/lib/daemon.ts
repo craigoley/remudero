@@ -141,8 +141,9 @@ import {
   type ObservedScopeByTask,
 } from "./dispatch-overlap.js";
 import { OVERLAP_SHADOW_STEP, observedOverlapShadow, overlapShadowPayload, type ObservedOpenPrScope } from "./observed-overlap.js";
-import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, readDrainWaitLanes, readImplementDurationsMs, type DerivedDrainWait, type DrainWaitLane } from "./deployer.js";
+import { DEPLOY_IDLE_DEFER_CEILING_MS, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readImplementDurationsMs, type DerivedDrainWait, type DrainWaitLane } from "./deployer.js";
 import { predictRecycleWaitRuns, recycleWaitAdmits, soonestRecycleWaitRun, type RecycleWaitInput } from "./recycle-wait-admission.js";
+import { recycleLetsBuildsStay } from "./recycle-yield.js";
 import { evaluatePauseTier, isRecyclePauseDetail, type PauseTier, type PauseTierInput } from "./fleet-control.js";
 import { createFleetAccountEpisode, redactedAccountLabel, type FleetAccountDivergence, type FleetAccountPair } from "./account-usage.js";
 import { buildDefaultHeadroomPolicy, resolveHeadroomLimitPct, RESET_UNKNOWN, UNREADABLE_DEGRADED_LIMIT, UnreadableUsageEpisode } from "./headroom.js";
@@ -4249,7 +4250,10 @@ export function recycleWaitAdmission(
     const fixLanes = restartDrainInventory().filter((work) => work.what === "detached" && work.kind === "fix-dispatch")
       .map((work, i): DrainWaitLane => ({ runId: work.task_id ?? `fix-${i}`, ...(work.task_id === undefined ? {} : { taskId: work.task_id }),
         ageS: Math.max(0, Math.floor((nowMs - work.admitted_at_ms) / 1000)) }));
-    const buildLanes = read.stateDir === undefined ? [] : readDrainWaitLanes(read.stateDir, text, () => nowMs);
+    const lanes = read.stateDir === undefined ? [] : readDrainWaitLanes(read.stateDir, text, () => nowMs);
+    // Builds that keep working while the recycle waits for a fix round or a review end nothing it waits for.
+    const buildsStay = read.stateDir !== undefined && recycleLetsBuildsStay(dirname(read.stateDir), clockFromMillisFn(() => nowMs));
+    const buildLanes = buildsStay ? lanes.filter(fixRoundClaimLane) : lanes;
     memo = { atS, input: { lengthsMs: read.lengthsMs,
       runs: [...predictRecycleWaitRuns("build", buildMs, buildLanes), ...predictRecycleWaitRuns("fix", fixMs, fixLanes)] } };
     return memo.input;
@@ -6482,7 +6486,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // no judge/proposal failure can change eligibility or hold a healthy sibling lane.
   const lifetimePressureTasks = new Map<string, Task>();
   const lifetimePressureObserved = new Set<string>();
-  /** W1-T14788: the tasks a decided restart left unjudged; its daemon.freshness_exit row names them. */
+  /** W1-T14788: the tasks a decided restart leaves unjudged, recorded separately at exit. */
   const lifetimePressureLeftToSuccessor = new Set<string>();
   /** W1-T15435: a detached judging's refused failure report, kept for the next settle and the summary to name. */
   const detachedReportingFaults: SettlementReporting["faults"] = [];
@@ -8628,8 +8632,11 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`
       : `origin/main advanced ${freshness.oldSha.slice(0, 7)}..${freshness.newSha.slice(0, 7)} ` +
         `past this process's boot sha`;
+    if (deps.onLifetimePressure !== undefined) {
+      const tasks = new Set([...lifetimePressureLeftToSuccessor, ...lifetimePressureTasks.keys(), ...lifetimePressure.judging]);
+      if (tasks.size > 0) log("dispatch.lifetime_pressure.left_to_successor", { tasks: [...tasks] });
+    }
     log("daemon.freshness_exit", { children_left_running: [...children.values()].map((child) => child.runId),
-      ...(lifetimePressureLeftToSuccessor.size === 0 ? {} : { lifetime_pressure_left_to_successor: [...lifetimePressureLeftToSuccessor] }),
       phases_ms: { ...freshnessPhases, ...(freshnessDecidedAtMs === undefined ? {} : {
         total: Math.max(0, daemonClock.now() - freshnessDecidedAtMs),
       }) },

@@ -251,11 +251,15 @@ function harnessCheckLines(): string[] {
  * name a commit subject; the harness commits, pushes and opens the PR. Reporting, follow-ups,
  * learnings and ALREADY_SATISFIED remain required; forge authority stays with the harness.
  */
-export function outputContractLines(taskId: string, harnessCommits = false): string[] {
+export function outputContractLines(taskId: string, harnessCommits = false, recordDelivery: "pointer" | "inline" = "pointer"): string[] {
   return [
     "# OUTPUT CONTRACT",
     // Check scope before editing, including in the shell-less variant (IMPLEMENT_CASH_TOOLS).
-    "- BEFORE EDITING, open your task record and, using Read and Grep at this HEAD: (a) re-verify",
+    // W1-T18822: an inline contract has no record file in the worktree to open.
+    ...(recordDelivery === "inline"
+      ? ["- BEFORE EDITING, read the task contract given inline in CONTEXT: it is your task record, and there",
+        "  is no record file to look for. Then, using Read and Grep at this HEAD: (a) re-verify"]
+      : ["- BEFORE EDITING, open your task record and, using Read and Grep at this HEAD: (a) re-verify"]),
     "  every file:line it cites — cited lines drift, and a record that names a symbol that no longer",
     "  exists is premise-rotted (REFUSED, class `premise-rotted`); (b) check whether each acceptance",
     "  proof already passes on origin/main — if every one does, the exit is ALREADY_SATISFIED (below).",
@@ -382,6 +386,7 @@ export function renderAnchorBlock(
   ruleHeadlinesPart = "",
   // W1-T3696: match turn 0 or compaction tells a shell-less worker to commit again.
   harnessCommits = false,
+  recordDelivery: "pointer" | "inline" = "pointer",
 ): string {
   const goal = (task.prompt ?? task.title).split("${RUN_ID}").join(runId).split("${TASK_ID}").join(task.id);
   const criteria = visibleCriteria(task.acceptance ?? [])
@@ -400,7 +405,7 @@ export function renderAnchorBlock(
     "## ACCEPTANCE CRITERIA",
     criteria || "(none declared)",
     "",
-    ...outputContractLines(task.id, harnessCommits),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
 }
 

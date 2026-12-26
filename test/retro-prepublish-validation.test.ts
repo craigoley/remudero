@@ -35,7 +35,7 @@ function subprocessOptions(maxBuffer = 64 * 1024, timeout = 5_000) {
 function retroProductionSource(): string {
   const source = readFileSync(new URL("../src/run-task.ts", import.meta.url), "utf8");
   const start = source.indexOf("async function retroCommand(");
-  const end = source.indexOf("\n/**\n * The retro's OWN Acceptance-block", start);
+  const end = source.indexOf("\n}\n", start);
   assert.ok(start >= 0 && end > start, "the production retroCommand source must remain locatable");
   return source.slice(start, end);
 }
