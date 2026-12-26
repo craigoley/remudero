@@ -418,6 +418,23 @@ projector applied) instead of a request-time ledger union. A filtered read (`tas
 - A torn row is not seen: the projector keeps no text of it to classify. Where the route answers
   `ledger-partial`, the view answers the rows it holds, and the shadow shows that diff.
 
+## `changes` (version 1)
+
+`GET /v1/views/changes`: what merged in each repository over the last days (W1-T19199, `src/lib/changes-view.ts`).
+Schema: `ChangesView`. Served with no switch entry: no older route answers the same, so there is nothing to compare.
+
+- `""` is the overview: per instance `{ instance, repository, state, hours[], newest[], unchecked[] }`. `hours` counts
+  merges per UTC hour by kind (`change`, `upkeep`, `plan`, `dependencies`), and changes per area their titles name.
+- `?day=<YYYY-MM-DD>&instance=<i>` is every merge of one repository in one UTC day. A day with none answers 404
+  `no_changes`, so read only days that `hours` names.
+- Kept: today and the seven UTC days before it.
+- Kind and area come from the title by rule. `summary` quotes the pull request: its opening sentences (`from: text`) or
+  its first acceptance claim (`from: promise`). `unchecked` quotes what its author wrote was not checked.
+- **Merged only.** The view does not know whether a change is live, and a reader must not say so.
+- Source: `github:<i>` per instance, `asOf` when its closed list was last seen, `unavailable` with why when the saved
+  file cannot be read. It is read in one pass that parses only the kept days' lines (`readRecentMergedRows`): measured on
+  94 MB, 23,666 rows: 0.4 s, 16 MiB at the peak, under 1 MiB held.
+
 ## `agent` (version 1)
 
 `GET /v1/views/agent?instance=&part=`: the agent pages' reads, one body per (instance, part) (arch Phase 4
