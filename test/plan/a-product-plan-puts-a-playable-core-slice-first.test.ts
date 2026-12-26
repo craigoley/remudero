@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { promisify } from "node:util";
 import { stringify } from "yaml";
 import { planArchitectPrompt } from "#src/lib/plan-architect.js";
 import { ProductIntentStore } from "#src/lib/product-intent-store.js";
 import {
   productCasePlanText, productPlanOrigin, ProductPlanOperationService, verifyProductPlanEvidence, type ProductPlanVerification,
 } from "#src/lib/product-plan-operation.js";
+import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const actor = "clerk:alice";
@@ -27,28 +31,34 @@ const brief = {
 type Task = { id: string; depends_on?: string[]; design: string };
 const shardOf = (task: Task) => `plan/tasks.d/${task.id}-x.yaml`;
 
-/** The plan pull request's GitHub reads: each task is one shard that the pull request adds. */
-function github(tasks: Task[]) {
-  const routes = new Map<string, string>([
-    [`${slug}/pulls/7`, JSON.stringify({ number: 7, merged_at: repository.verifiedAt, merge_commit_sha: merge,
-      base: { ref: "main", repo: { id: repository.id } }, head: { sha: reviewed } })],
-    [`${slug}/pulls/7/files?per_page=100`, JSON.stringify(tasks.map((task) => ({ filename: shardOf(task), status: "added" })))],
-    [`${slug}/pulls/7/reviews?per_page=100`, "[]"],
-    [`${slug}/commits/${reviewed}/status`, JSON.stringify({ statuses: [{ context: "remudero-review", state: "success",
-      creator: { login: reviewer, type: "Bot" } }] })],
-    [`${slug}/contents/plan/tasks.d?ref=${head}`, JSON.stringify(tasks.map((task) => ({ name: `${task.id}-x.yaml` })))],
-    ...tasks.flatMap((task) => [head, reviewed, merge].map((ref): [string, string] =>
-      [`${slug}/contents/${shardOf(task)}?ref=${ref}`, stringify([task])])),
-  ]);
-  return async (args: string[]) => {
-    const response = routes.get(args[1]!);
-    if (response === undefined) throw new Error(`gh: Not Found (HTTP 404) ${args[1]}`);
-    return response;
-  };
+/** The shared `gh` shim, run directly as the `text` port: the default transport paces every call. */
+function scriptedReads(t: TestContext) {
+  const shim = ghShim();
+  t.after(() => rmSync(shim.dir, { recursive: true, force: true }));
+  const text = async (args: string[]) => (await promisify(execFile)(join(shim.dir, "gh"), args)).stdout;
+  return { shim, text };
+}
+
+/** The plan pull request's reads: each task is one shard that the pull request adds. */
+function servePlanPull(shim: GhShim, tasks: Task[]) {
+  const route = (when: string, body: unknown) => shim.addRoute({ when, stdout: typeof body === "string" ? body : JSON.stringify(body) });
+  // The shim takes the newest matching route, so `pulls/7` goes in before its own sub-routes.
+  route(`${slug}/pulls/7`, { number: 7, merged_at: repository.verifiedAt, merge_commit_sha: merge,
+    base: { ref: "main", repo: { id: repository.id } }, head: { sha: reviewed } });
+  route(`${slug}/pulls/7/files`, tasks.map((task) => ({ filename: shardOf(task), status: "added" })));
+  route(`${slug}/pulls/7/reviews`, []);
+  route(`${slug}/commits/${reviewed}/status`, { statuses: [{ context: "remudero-review", state: "success",
+    creator: { login: reviewer, type: "Bot" } }] });
+  route(`${slug}/contents/plan/tasks.d?ref=${head}`, tasks.map((task) => ({ name: `${task.id}-x.yaml` })));
+  for (const task of tasks) {
+    for (const ref of [head, reviewed, merge]) route(`${slug}/contents/${shardOf(task)}?ref=${ref}`, stringify([task]));
+  }
 }
 
 /** A product with one plan handed to the planner; `opens` makes that run's plan pull request visible in the ledger. */
-async function planned(t: TestContext, options: { existing?: boolean; text?: (args: string[]) => Promise<string> } = {}) {
+async function planned(t: TestContext, options: { existing?: boolean } = {}) {
+  const { shim, text } = scriptedReads(t);
+  shim.addRoute({ when: `${slug}/contents/plan/tasks.d?ref=${head}`, stdout: JSON.stringify(options.existing ? [{ name: "ARENA-T1-first.yaml" }] : []) });
   const root = ownedFixtureDir(t, "product-plan-core-slice").dir;
   const store = new ProductIntentStore({ root });
   const saved = store.write(actor, { version: "product-intent-v1", requestId: "seed-product-00001", expectedRevision: 0, brief });
@@ -64,7 +74,7 @@ async function planned(t: TestContext, options: { existing?: boolean; text?: (ar
     target: { runnerRegistered: () => true, inspect: async () => ({ enrolled: true, head, readmeOnly: false }) },
     checkout: () => join(root, "target"), bootstrapConfirmed: () => true,
     runnerConfig: async () => ({ state: "present", head, path: ".remudero/mounts.yaml", digest: "0".repeat(64) }),
-    text: options.text ?? (async () => JSON.stringify(options.existing ? [{ name: "ARENA-T1-first.yaml" }] : [])),
+    text,
     readLedgerLines: async () => {
       const call = calls[0];
       if (!opens || !call) return { ok: true, rawLines: [] };
@@ -86,11 +96,13 @@ async function planned(t: TestContext, options: { existing?: boolean; text?: (ar
   const product = () => { const read = store.read(actor, id); assert.ok(read.ok); return read.value; };
   const { planEvidenceId } = first.value.observation;
   const design = (line = "") => `${line}\n${productCasePlanText(brief)}\n\nTask origin: ${productPlanOrigin(id, planEvidenceId)}`;
-  const verify = (tasks: Task[], over: Partial<ProductPlanVerification> = {}) => verifyProductPlanEvidence({
-    product: product(), planEvidenceId, taskId: tasks[0]!.id, purpose: "record", pullRequest: 7, targetHead: head,
-    trustedReviewer: reviewer, text: github(tasks),
-    task: { origin: productPlanOrigin(id, planEvidenceId), budgetUsd: 10 }, ...over,
-  });
+  const verify = (tasks: Task[], over: Partial<ProductPlanVerification> = {}) => {
+    servePlanPull(shim, tasks);
+    return verifyProductPlanEvidence({
+      product: product(), planEvidenceId, taskId: tasks[0]!.id, purpose: "record", pullRequest: 7, targetHead: head,
+      trustedReviewer: reviewer, text, task: { origin: productPlanOrigin(id, planEvidenceId), budgetUsd: 10 }, ...over,
+    });
+  };
   const propose = async () => {
     opens = true;
     const result = await service.execute(actor, command);
@@ -98,7 +110,7 @@ async function planned(t: TestContext, options: { existing?: boolean; text?: (ar
     assert.equal(result.value.observation.state, "proposed");
     return product().stageEvidence.find((item) => item.id.endsWith(":proposed"))!.references.map((item) => item.label);
   };
-  return { sent: calls[0]!.brief, mode: calls[0]!.mode, product, design, verify, propose };
+  return { sent: calls[0]!.brief, mode: calls[0]!.mode, shim, product, design, verify, propose };
 }
 
 test("W1-T14599: the planner brief asks for a playable core slice first", async (t) => {
@@ -132,22 +144,18 @@ test("W1-T14599: a plan with no core slice first is refused with a reason", asyn
 });
 
 test("W1-T14599: the open proposal carries the refusal reason on the product", async (t) => {
-  const tasks: Task[] = [{ id: "ARENA-T1", design: "Build a menu." }];
-  let text: (args: string[]) => Promise<string> = async () => "[]";
-  const refused = await planned(t, { text: (args) => text(args) });
-  text = github(tasks);
+  const refused = await planned(t);
+  servePlanPull(refused.shim, [{ id: "ARENA-T1", design: "Build a menu." }]);
   const labels = ["Plan proposal", 'Plan refused: first free task ARENA-T1 names no core slice; add a "Core slice:" line to its design'];
   assert.deepEqual(await refused.propose(), labels);
   assert.deepEqual(await refused.propose(), labels, "a replay keeps the one recorded review");
 
-  tasks[0]!.design = "Core slice: one match.";
-  const accepted = await planned(t, { text: (args) => text(args) });
-  text = github(tasks);
+  const accepted = await planned(t);
+  servePlanPull(accepted.shim, [{ id: "ARENA-T1", design: "Core slice: one match." }]);
   assert.deepEqual(await accepted.propose(), ["Plan proposal"]);
 
-  text = async () => "[]";
-  const unread = await planned(t, { text: (args) => text(args) });
-  text = async () => { throw new Error("gh: rate limited"); };
+  const unread = await planned(t);
+  unread.shim.addRoute({ when: `${slug}/pulls/7`, stdout: "not-json" });
   assert.deepEqual(await unread.propose(), ["Plan proposal", "Core slice not checked: the plan proposal was unreadable"]);
 });
 
