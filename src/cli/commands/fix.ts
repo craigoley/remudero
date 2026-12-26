@@ -6946,9 +6946,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           : { kind: "scope-needed" as const, paths: outcome.paths, testPaths: [] };
       }
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
-      const attribution = await attributeRed(outcome);
-      const paths = outcome?.kind === "NEEDS_SCOPE"
-        ? outcome.paths.filter(path => !admitFixTests || !path.startsWith("test/") || refusedTests().includes(path)) : [];
+      // W1-T15884: a path the scope amendment merged for this round already admits is the amended contract's, whether or not
+      // the catalog was readable; only a path it does not admit is a new refusal. A request naming only merged paths keeps
+      // its own route (merged-scope-admitted), so the split applies only to a mixed one.
+      const mergedAdmitted = outcome?.kind === "NEEDS_SCOPE" && verifiedScopePaths.length > 0
+        ? outcome.paths.filter(path => verifiedScopePaths.includes(path) &&
+          changedPathsOutsideDeclaredFiles([path], roundDeclaredFiles()).length === 0 && (roundDeclaredFiles()?.length ?? 0) > 0) : [];
+      const roundOutcome: typeof outcome = outcome?.kind === "NEEDS_SCOPE" && mergedAdmitted.length > 0 &&
+          mergedAdmitted.length < outcome.paths.length
+        ? { kind: "NEEDS_SCOPE", paths: outcome.paths.filter(path => !mergedAdmitted.includes(path)) } : outcome;
+      if (roundOutcome !== outcome) deps.log("fix.scope_amendment", { outcome: "merged-amendment-applied", paths: mergedAdmitted,
+        held_paths: roundOutcome?.kind === "NEEDS_SCOPE" ? roundOutcome.paths : [], head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
+      const attribution = await attributeRed(roundOutcome);
+      const paths = roundOutcome?.kind === "NEEDS_SCOPE"
+        ? roundOutcome.paths.filter(path => !admitFixTests || !path.startsWith("test/") || refusedTests().includes(path)) : [];
       const declaredAtMain = !unfiledScope && paths.length > 0
         ? await scopeDeclaredAtCatalogMain(opts.taskId, paths) : undefined;
       const declaredFiles = roundDeclaredFiles();
@@ -6956,9 +6967,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? changedPathsOutsideDeclaredFiles(paths, declaredFiles) : paths;
       const hasInScopeEdits = attribution?.kind === "diff-cannot-reach" &&
         (await readWorkerPaths())?.some((path) => fixDeclaredPaths.includes(path)) === true;
-      const action = decideFixOutcomeAction(outcome, {
+      const action = decideFixOutcomeAction(roundOutcome, {
         admitTests: admitFixTests, refusedTests: refusedTests(), attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
-        hasWorktreeEdits: outcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
+        hasWorktreeEdits: roundOutcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
       });
       if (action.kind === "tests-admitted") {
         const correctedPaths = scopeCorrection?.paths;
