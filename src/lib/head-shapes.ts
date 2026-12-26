@@ -52,7 +52,7 @@ export const LINT_FILING_SUBJECT_RE =
  *  surfaces, never source (W1-T3706). ONE exported list so `scripts/head-identity-gate.mjs`'s
  *  diff-shaped admitted form matches these paths without re-spelling them per caller, the same
  *  discipline {@link LINT_FILING_SUBJECT_RE} already holds for the subject-shaped form it sits
- *  beside: `*.md` at any depth, plus everything under `plan/`, `docs/`, or `learnings/`. */
+ *  beside: `*.md` at any depth, plus everything under `plan/`, `docs/` or the learnings directory. */
 export const NON_CODE_PATH_PATTERNS: RegExp[] = [/\.md$/i, /^plan\//, /^docs\//, /^learnings\//];
 
 /** Is `path` a non-code (documentation/plan) path per {@link NON_CODE_PATH_PATTERNS}? A path
