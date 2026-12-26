@@ -46,7 +46,9 @@ const COMMAND_OUTPUT_BYTES = 256 * 1024 ** 2;
 const GLOBAL_DECLARATION = "^[[:space:]]*(export[[:space:]]+)?declare[[:space:]]+(global|module)([^[:alnum:]_]|$)";
 const SOURCE_GLOBS = ["*.ts", "*.tsx", "*.mts", "*.cts"].map((glob) => `--include=${glob}`);
 
-const TEST_FILE = /(?:^|\/)(?:tests?|__tests__)\/|\.(?:test|spec)\.[cm]?tsx?$/;
+const TEST_FOLDERS = new Set(["test", "tests", "__tests__"]);
+const TEST_NAME = /\.(?:test|spec)\.[cm]?tsx?$/;
+const isTestFile = (file: string): boolean => TEST_NAME.test(file) || file.split("/").slice(0, -1).some((folder) => TEST_FOLDERS.has(folder));
 
 /** The parts of `files` (tree-relative): what the tests share first, then the tests by size; a tree without both kinds is
  *  split by size alone. */
@@ -54,8 +56,8 @@ export function planPartFiles(
   files: readonly string[], sizeOf: (file: string) => number, partBytes: number, everywhere: ReadonlySet<string>,
 ): { shared: boolean; parts: string[][] } {
   const total = (list: readonly string[]): number => list.reduce((sum, file) => sum + sizeOf(file), 0);
-  const tests = files.filter((file) => TEST_FILE.test(file) && !everywhere.has(file));
-  const rest = files.filter((file) => !TEST_FILE.test(file) || everywhere.has(file));
+  const tests = files.filter((file) => isTestFile(file) && !everywhere.has(file));
+  const rest = files.filter((file) => !isTestFile(file) || everywhere.has(file));
   if (tests.length === 0 || rest.every((file) => everywhere.has(file))) {
     return { shared: false, parts: partitionRootFiles(files, Math.ceil(total(files) / partBytes), everywhere) };
   }
