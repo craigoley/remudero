@@ -27,14 +27,19 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 
+import { planReconcileCadence } from "#src/lib/measurement-cadence.js";
+import type { PlanReconcileLint } from "#src/lib/measurement-cadence.js";
+import type { OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
 import { lintPlanCommand } from "#src/run-task.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { gitRepo, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { buildPlanReconcileProductionInput } from "#test/helpers/run-task-test.js";
 
 const FIXTURE_REPO = gitRepo({ kind: "base-lint-attribution" });
 const REPO_ROOT = FIXTURE_REPO.dir;
@@ -545,4 +550,106 @@ test("W1-T2995: the base-lint fixture asserts its pre-existing-violation attribu
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ── W1-T15962 — the ops plan producer holds a record whose lint violation the pinned base already carried ──
+
+const OPS_REPOSITORY = "fixture-private/ops";
+const opsShardPath = (id: string) => `plan/tasks.d/${id}.yaml`;
+
+function opsApiOf(repo: GitRepo): OpsCatalogApi {
+  return async path => {
+    const prefix = `repos/${OPS_REPOSITORY}`;
+    if (path === prefix) return { id: 15962, full_name: OPS_REPOSITORY, default_branch: "main" };
+    assert.ok(path.startsWith(`${prefix}/git/`), path);
+    const route = path.slice(`${prefix}/git/`.length);
+    if (route === "ref/heads/main") return { object: { type: "commit", sha: repo.git("rev-parse", "main") } };
+    const [kind, sha] = route.split("/");
+    assert.ok(sha, path);
+    if (kind === "commits") return { sha, tree: { sha: repo.git("rev-parse", `${sha}^{tree}`) } };
+    if (kind === "trees") {
+      const tree = repo.git("ls-tree", sha).split("\n").map(line => {
+        const entry = /^(\d+) (tree|blob) ([a-f0-9]+)\t(.+)$/.exec(line);
+        assert.ok(entry, line);
+        return { mode: entry[1], type: entry[2], sha: entry[3], path: entry[4] };
+      });
+      return { sha, truncated: false, tree };
+    }
+    assert.equal(kind, "blobs", path);
+    const content = `${repo.git("cat-file", "blob", sha)}\n`;
+    return { sha, encoding: "base64", size: Buffer.byteLength(content), content: Buffer.from(content).toString("base64") };
+  };
+}
+
+function opsQueuedShard(id: string): string {
+  return `- id: ${id}
+  title: Reconcile the fixture status
+  repo: remudero
+  depends_on: []
+  type: implement
+  verify: auto
+  risk: medium
+  status: 'queued'
+  attempts: 0
+  origin: test#reconcile
+  files: [src/fixture.ts]
+  acceptance:
+    - claim: the fixture has its exported value
+      proof: "grep: publicValue in src/fixture.ts"
+`;
+}
+
+/** Reconcile three queued ops records through the production input. `shardOf` may spoil the held record's text;
+ *  `lint` (optional) replaces the plan-wide lint. Returns the cadence row and the paths that reached a landing. */
+async function reconcileOpsRecords(t: TestContext, shardOf: (id: string, held: boolean) => string, lint?: PlanReconcileLint) {
+  const ids = ["W1-T900300", "W1-T900301", "W1-T900302"];
+  const heldId = ids[1]!;
+  const root = ownedFixtureDir(t, "ops-reconcile-base-lint").dir;
+  const stateDir = join(root, "state");
+  mkdirSync(stateDir);
+  mkdirSync(join(root, "repos"));
+  writeFileSync(join(stateDir, "plan-destination.json"), JSON.stringify({ repository: OPS_REPOSITORY, kinds: [] }));
+  const publicRepo = gitRepo({ scope: t });
+  mkdirSync(join(publicRepo.dir, "plan"));
+  writeFileSync(join(publicRepo.dir, "plan/tasks.yaml"), "[]\n");
+  const { clone: ops, origin } = originWithClone(join(root, "repos/ops"), {
+    scope: t,
+    seed: { "plan/tasks.yaml": "[]\n", ...Object.fromEntries(ids.map(id => [opsShardPath(id), shardOf(id, id === heldId)])) },
+  });
+  const landedPaths: string[] = [];
+  const input = await buildPlanReconcileProductionInput({
+    checkoutRoot: publicRepo.dir,
+    stateDir,
+    opsApi: opsApiOf(origin),
+    readShards: () => [],
+    creditedMergedIds: () => new Set(ids),
+    ...(lint ? { lint } : {}),
+    land: (holdingRoot, writes) => {
+      assert.equal(holdingRoot, ops.dir);
+      landedPaths.push(...writes.map(write => write.relPath));
+      return { landed: true, files: writes.map(write => write.relPath) };
+    },
+  });
+  assert.equal(input?.catalogOutcome, "ok");
+  const row = planReconcileCadence(input);
+  await input.settled();
+  return { row, landedPaths: landedPaths.sort(), landable: ids.filter(id => id !== heldId).map(opsShardPath), heldId };
+}
+
+test("W1-T15962 criterion 1: the plan producer holds ops records with core-lint violations already present at the pinned base", async t => {
+  // A `remudero-ops` record with no origin: the ops gate's core lint blocks it (provenance) at the pinned base and
+  // still after the flip, and the plan-wide before/after comparison sees no GAIN, so only the base lint can hold it.
+  const { row, landedPaths, landable, heldId } = await reconcileOpsRecords(t, (id, held) =>
+    held ? opsQueuedShard(id).replace("repo: remudero\n", "repo: remudero-ops\n").replace("  origin: test#reconcile\n", "") : opsQueuedShard(id));
+  assert.deepEqual(row.held, [{ taskId: heldId, rule: "provenance" }], "the record the base already failed is held");
+  assert.deepEqual(landedPaths, landable, "the other flips still land");
+});
+
+test("W1-T15962 criterion 2: the plan producer still holds ops records with newly introduced core-lint violations", async t => {
+  // Clean at the base, so no base rule exists; the flip alone introduces `fixture-rule`.
+  const { row, landedPaths, landable, heldId } = await reconcileOpsRecords(t, id => opsQueuedShard(id), (plan, only) =>
+    new Map([...only].flatMap(id => id === "W1-T900301" && plan.byId.get(id)?.status === "merged"
+      ? [[id, { ok: false, violations: [{ check: "fixture-rule", severity: "block", message: "fixture" }] }] as never] : [])));
+  assert.deepEqual(row.held, [{ taskId: heldId, rule: "fixture-rule" }], "a rule only the flip introduces still holds");
+  assert.deepEqual(landedPaths, landable);
 });

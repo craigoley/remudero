@@ -12,7 +12,7 @@
  */
 import { createReadStream, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { createGunzip, gunzipSync } from "node:zlib";
 
@@ -105,8 +105,11 @@ export function ledgerRowMatchesKeys(row: Record<string, unknown>, query: Ledger
   return false;
 }
 
+/** The parts of a manifest that decide whether its archive can hold a queried row. */
+type ManifestKeys = Pick<LedgerKeyManifest, "minTs" | "maxTs" | "hasInvalidStringTs" | "taskIds" | "prNumbers" | "runIds" | "steps">;
+
 /** Whether an archive with this manifest can hold a row the query keeps. Exact: the key sets are complete. */
-export function ledgerManifestMayHold(manifest: LedgerKeyManifest, query: LedgerKeyQuery): boolean {
+export function ledgerManifestMayHold(manifest: ManifestKeys, query: LedgerKeyQuery): boolean {
   if (query.since !== undefined) {
     const since = Date.parse(query.since);
     // The union retains invalid strings (NaN < since is false), but rejects missing/non-string stamps.
@@ -358,9 +361,117 @@ export function readLedgerKeyManifestSync(
   return { kind: "built", manifest, rebuiltBecause: cached.kind, writeFailed: !written };
 }
 
+/** One archive's manifest as this process keeps it: everything but the run ids, which are most of its size. */
+interface RememberedArchive extends Omit<ManifestKeys, "runIds"> {
+  /** The archive's identity, and the stored manifest's own size and mtime: a change to either forgets the entry. */
+  key: string;
+  stored: string;
+  torn: number;
+}
+
+/**
+ * The manifests this process has already read, by the stored manifest's path. A keyed lookup asks every archive the
+ * same question, and hundreds of manifests parsed for each lookup held the daemon's loop 44 s of one half hour
+ * (OBSERVED 2026-12-26). An entry goes when its archive does ({@link pruneLedgerKeyManifests}).
+ */
+const rememberedArchives = new Map<string, RememberedArchive>();
+/** One copy of each step name and task id: the same ones are in most archives. */
+const words = new Map<string, string>();
+
+function oneCopy(list: readonly string[]): string[] {
+  return list.map((word) => {
+    const kept = words.get(word);
+    if (kept !== undefined) return kept;
+    words.set(word, word);
+    return word;
+  });
+}
+
+function storedStamp(path: string, fs: LedgerKeyManifestFs): string | undefined {
+  try {
+    const stat = fs.statSync(path);
+    return `${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    // deliberate: a manifest that is gone or unreadable is remembered by nobody, and the next read rebuilds it.
+    return undefined;
+  }
+}
+
+function recall(id: ReturnType<typeof identity>, fs: LedgerKeyManifestFs): RememberedArchive | undefined {
+  const kept = rememberedArchives.get(id.path);
+  return kept !== undefined && kept.key === id.key && kept.stored === storedStamp(id.path, fs) ? kept : undefined;
+}
+
+function remember(id: ReturnType<typeof identity>, manifest: LedgerKeyManifest, fs: LedgerKeyManifestFs): void {
+  const stored = storedStamp(id.path, fs);
+  if (stored === undefined) rememberedArchives.delete(id.path);
+  else rememberedArchives.set(id.path, { key: id.key, stored, torn: manifest.torn, minTs: manifest.minTs, maxTs: manifest.maxTs,
+    hasInvalidStringTs: manifest.hasInvalidStringTs, prNumbers: manifest.prNumbers, steps: oneCopy(manifest.steps), taskIds: oneCopy(manifest.taskIds) });
+}
+
+/** {@link ledgerManifestMayHold} from what is remembered; undefined when only the run ids on disk can decide. */
+function rememberedMayHold(kept: RememberedArchive, query: LedgerKeyQuery): boolean | undefined {
+  const manifest = { ...kept, runIds: [] };
+  if (!ledgerManifestMayHold(manifest, { since: query.since, steps: query.steps })) return false;
+  if (ledgerManifestMayHold(manifest, query)) return true;
+  return query.runIds?.length ? undefined : false;
+}
+
+export type LedgerArchiveMayHold =
+  | { kind: "hit" | "built"; mayHold: boolean; torn: number }
+  | { kind: "unbuildable"; error: string };
+
+function noteRead(id: ReturnType<typeof identity>, read: LedgerKeyManifestRead, query: LedgerKeyQuery, fs: LedgerKeyManifestFs): LedgerArchiveMayHold {
+  if (read.kind === "unbuildable") return read;
+  remember(id, read.manifest, fs);
+  return { kind: read.kind, mayHold: ledgerManifestMayHold(read.manifest, query), torn: read.manifest.torn };
+}
+
+function askRemembered(
+  stateDir: string, entry: LedgerManifestEntry, query: LedgerKeyQuery, fs: LedgerKeyManifestFs,
+): { answer: LedgerArchiveMayHold } | { id: ReturnType<typeof identity> } {
+  let id: ReturnType<typeof identity>;
+  try {
+    id = identity(entry, stateDir, fs);
+  } catch (error) {
+    return { answer: { kind: "unbuildable", error: (error as NodeJS.ErrnoException).code ?? (error as Error).name } };
+  }
+  const kept = recall(id, fs);
+  const mayHold = kept && rememberedMayHold(kept, query);
+  return kept !== undefined && mayHold !== undefined ? { answer: { kind: "hit", mayHold, torn: kept.torn } } : { id };
+}
+
+/** Whether one archive can hold a row the query keeps. The manifest is read (or built) by {@link readLedgerKeyManifest}
+ *  the first time, and again only when the archive or the manifest changed or the question turns on a run id. */
+export async function ledgerArchiveMayHold(
+  stateDir: string, entry: LedgerManifestEntry, query: LedgerKeyQuery, fs: LedgerKeyManifestFs = realLedgerKeyManifestFs,
+): Promise<LedgerArchiveMayHold> {
+  const asked = askRemembered(stateDir, entry, query, fs);
+  return "answer" in asked ? asked.answer : noteRead(asked.id, await readLedgerKeyManifest(stateDir, entry, fs), query, fs);
+}
+
+/** {@link ledgerArchiveMayHold} for a synchronous reader. */
+export function ledgerArchiveMayHoldSync(
+  stateDir: string, entry: LedgerManifestEntry, query: LedgerKeyQuery, fs: LedgerKeyManifestFs = realLedgerKeyManifestFs,
+): LedgerArchiveMayHold {
+  const asked = askRemembered(stateDir, entry, query, fs);
+  return "answer" in asked ? asked.answer : noteRead(asked.id, readLedgerKeyManifestSync(stateDir, entry, fs), query, fs);
+}
+
+/** The time range of an archive whose manifest this process has read and that has not changed since; it reads no file. */
+export function rememberedArchiveSpan(
+  stateDir: string, entry: LedgerManifestEntry, fs: LedgerKeyManifestFs = realLedgerKeyManifestFs,
+): Pick<LedgerKeyManifest, "minTs" | "maxTs"> | undefined {
+  const kept = recall(identity(entry, stateDir, fs), fs);
+  return kept && { minTs: kept.minTs, maxTs: kept.maxTs };
+}
+
 /** Removes manifests of archives that no longer exist; returns how many it removed. */
 export function pruneLedgerKeyManifests(stateDir: string, liveArchives: ReadonlySet<string>, fs: LedgerKeyManifestFs = realLedgerKeyManifestFs): number {
   const directory = ledgerKeyManifestDirectory(stateDir);
+  for (const path of rememberedArchives.keys()) {
+    if (dirname(path) === directory && !liveArchives.has(basename(path, ".json"))) rememberedArchives.delete(path);
+  }
   let pruned = 0;
   let names: string[];
   try {

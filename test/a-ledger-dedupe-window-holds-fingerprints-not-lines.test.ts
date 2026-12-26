@@ -55,5 +55,5 @@ test("an accepted row's callback is handed the fingerprint its window kept", asy
   for (const [raw, fingerprint] of handed) assert.equal(fingerprint, fingerprintLedgerLine(raw));
   const unwindowed: Array<string | undefined> = [];
   for await (const _ of openLedgerUnion(dir, { onAcceptedRecord: (_row, _raw, fingerprint) => unwindowed.push(fingerprint) })) void _;
-  assert.deepEqual([...new Set(unwindowed)], [undefined], "a read with no window hashes nothing");
+  assert.deepEqual([...new Set(unwindowed)], [undefined], "a read with no window hands no fingerprint on");
 });

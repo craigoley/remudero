@@ -1233,8 +1233,9 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
  * W1-T18788: `leftOut` names the worker's changes the commit does not hold, while the worker can still act on them.
  * W1-T18884: it asks for `--light`, the check the harness itself repeats, and names any failed step that check leaves out.
  * An older test the build broke ({@link BROKEN_SUITE_STEP}) is listed by itself, with the choice between the change and the test.
+ * W1-T19217: `mayAskForTests` says the harness will ask for such a test when the task does not declare it (build-test-scope.ts).
  */
-export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = []): string {
+export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = [], mayAskForTests = false): string {
   const notInLight = failedSteps.filter((step) => LIGHT_GATE_SKIPPED_JOBS.includes(step));
   const broken = failedSteps.filter((step) => step.startsWith(BROKEN_SUITE_STEP));
   const steps = failedSteps.filter((step) => !broken.includes(step));
@@ -1252,7 +1253,9 @@ export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessO
       "  - Your change is wrong: the test protects something that must still hold. Fix your change.",
       "  - Your task really makes the test outdated. Make the smallest edit to it that matches the new behaviour, and keep every assertion that still applies.",
       "Never delete, skip or weaken a test to make it pass.",
-      harnessOwnsGit
+      harnessOwnsGit && mayAskForTests
+        ? "If your task does not declare that test file and the test really is outdated, edit it all the same: the harness then asks to add it to the task. It asks only when every assertion and expected value that main holds is still there. If one of those must change, leave the test as it is."
+        : harnessOwnsGit
         ? "The harness commits only the files your task declares. If it does not declare that test file, make the older test pass with a change inside a declared file."
         : "If your task does not declare that test file, leave it as it is: make the older test pass with a change inside a declared file.",
       "If that is not possible, name the test file and what needs it in your REPORT, so the task's `files:` can be corrected.",

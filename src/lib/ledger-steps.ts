@@ -136,6 +136,24 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["off", "unavailable"],
   },
   {
+    step: "cpu_waste.day",
+    meaning: "One ended day's CPU per run, pass or hour of each kind of work, by source file or program, and how many run children started.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "cpu_waste.found",
+    meaning: "What the CPU loop would file for the newest ended day: a part that got dearer, work that runs more often, or the costliest part; what is under way already, what rose and is no finding, and whose earlier days no longer compare.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "cpu_waste.declined",
+    meaning: "The CPU pass could not read the whole ledger or a history, or another pass was running.",
+    writer: ["pass", "runCpuWaste"],
+    outcomes: ["unavailable"],
+  },
+  {
     step: "inbox.draft_cache_missing",
     meaning: "The daemon skipped a proposal because its current input already has a lint-clean draft receipt, and the cache has no draft for that input. Recorded once per proposal and input.",
     writer: ["buildInboxDraftHook"],
@@ -1176,11 +1194,12 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "run_child.main_thread_cpu",
     meaning:
-      "What one run child of `kind` spent its CPU on from start to end; one child in eight writes it. `cpu_ms` is its own CPU, " +
+      "What one run child of `kind` spent its CPU on from start to end; one child in eight writes it, and one garden pass or " +
+      "measurement child in three. `cpu_ms` is its own CPU, " +
       "`children_cpu_ms` that of the programs it waited for, and `wall_ms` how long it ran. The rankings are those of " +
       "`daemon.main_thread_cpu`. `profile_failed` says why a row has none, or why it names no modules. Read it with the log " +
       "request form `run_child_cpu`.",
-    writer: ["runChildMain"],
+    writer: ["runChildMain", "sampleChildCpu"],
     outcomes: ["counted"],
   },
 ];
