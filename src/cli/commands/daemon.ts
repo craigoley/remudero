@@ -2200,7 +2200,7 @@ export async function daemonCommand(
     : { ...gardenContext, owner: target.owner, repo: target.repo, isSelf: false, targetRoot: daemonTargetCheckoutRoot(target, config.root), planPath: resolve(target.planPath) };
   const injectedPassSpawn: GardenPassSpawn | undefined = deps.gardenPassSpawn
     ?? (deps.gardenPassesInProcess ? (name, args, signal) => runRegisteredGardenPass(name, args, gardenContextFor(name), signal) : undefined);
-  const boundedPassSpawn = daemonGardenPassSpawn(log, injectedPassSpawn);
+  const boundedPassSpawn = daemonGardenPassSpawn(log, injectedPassSpawn, undefined, join(config.root, "state"));
   const opsCacheArgs = (name: RegisteredGardenName): string[] =>
     name === "machine-judge" && gardenContextFor(name).opsCatalog?.()?.outcome === "ok" ? [GARDEN_OPS_CACHE_FLAG] : [];
   const gardenPassSpawn: GardenPassSpawn = (name, args, signal) =>
