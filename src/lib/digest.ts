@@ -660,7 +660,8 @@ export function summarizeKnowledgeMeasured(lines: readonly LedgerLine[]): Knowle
 }
 
 export function renderKnowledgeMeasured(s: KnowledgeMeasuredSummary): string {
-  const head = `knowledge (${s.windowDays}d`;
+  // W1-T19132: a measurement run that stops finishing leaves its last result here, so the line names the result's day.
+  const head = `knowledge (measured ${s.ts.slice(0, 10)}, ${s.windowDays}d`;
   if (s.status !== "measured" || !s.gaps) return `${head}): refused: ${s.refusedReason ?? `status ${s.status}`}`;
   const g = s.gaps;
   const count = (v: string) => g.areas.filter((a) => a.verdict === v).length;

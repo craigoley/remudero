@@ -456,7 +456,7 @@ test("W1-T15505 criterion 4: every other cause updates the branch, alone and bes
   const own = { "src/lib/mine.ts": "export const mine = 1;\n// main\n" };
   const others: Array<[string, Files, Files?]> = [
     ["another own file", own],
-    ["another baseline", { "scripts/clock-signature-baseline.json": "{}\n" }],
+    ["another baseline", { "scripts/coverage-baseline.json": "{}\n" }],
     ["ci.yml", { ".github/workflows/ci.yml": "on: push\n" }],
     ["ci-gate.yml", { ".github/workflows/ci-gate.yml": "on: push\n" }],
     ["package.json", { "package.json": '{ "type": "module" }\n' }],

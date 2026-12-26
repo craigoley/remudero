@@ -177,6 +177,8 @@ export function triagePrompt(
     "  An absent or EMPTY list is fail-closed at dispatch: overlappingPaths reports it as overlapping",
     "  every co-dispatched candidate, so the task can never batch and serialises the lane behind it.",
     "  You have Read/Grep/Glob here — derive the paths, never omit the field and never leave it empty.",
+    "  EVERY new task MUST carry `status: queued`. NEVER write `status: pending`: the plan loader knows no such status,",
+    "  so it refuses the whole filing and you are asked to draft it again.",
     "  MASTER-PLAN.md remains a legitimate target for a plan amendment. Every new or rewired task MUST carry",
     `  \`origin: feedback#${entry.id}\` so the provenance is traceable.`,
     ...(mintedId

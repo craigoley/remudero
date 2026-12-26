@@ -709,6 +709,20 @@ test("W1-T19116 criterion 5: every limits file named has suites that exist and r
   }
 });
 
+test("W1-T19144 criterion 1: a passed PR is merged at its exact head when main changed the fixture-copy, clock or console limits, once that file's suite passes on the merged tree", async (t) => {
+  for (const name of ["fixture-copy", "clock-signature", "console-parity"]) await t.test(name, async (sub) => {
+    const file = `scripts/${name}-baseline.json`, [suite] = mergeSafety.MERGED_TREE_SUITES.get(file) ?? [];
+    assert.ok(suite, `${file} has a suite`);
+    const start = { [file]: "{\"max\":9}\n", [suite]: LIMITED[LIMITS_SUITE]!.replace(LIMITS, file) };
+    const merged = world(sub, { start, main: { [file]: "{\"max\":2}\n" } });
+    const p = await inside(merged, (shim) => pass(merged, shim));
+    assert.deepEqual([p.outcome, p.updates, p.merges.length, p.check.limits_suites], ["direct-merged", 0, 1, [suite]], `${p.said}\n${JSON.stringify(p.check)}`);
+    const crossed = world(sub, { start, main: { [file]: "{\"max\":1}\n" }, pr: { ...PR_SIDE, "src/extra.ts": "export {};\n" } });
+    const refused = await inside(crossed, (shim) => pass(crossed, shim));
+    assert.deepEqual([refused.outcome, refused.updates, refused.merges.length], ["direct-merge-updated", 1, 0], refused.said);
+  });
+});
+
 test("W1-T19116 criterion 6: invariant:any-other-cause-still-refreshes — a PR that edits a package file, the limits file or its suite, a limits file with no named suite, a compiler file and a cut list keep the branch update", () => {
   const only = (files: string[], pr: string[] = [], truncated = false) => onlyOwnFilesRefresh(["src/mine.ts", ...pr], { files, truncated });
   assert.equal(only([PACKAGE, LOCK, LIMITS]), true, "the control");

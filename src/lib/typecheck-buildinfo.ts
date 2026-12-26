@@ -374,6 +374,115 @@ function refreshSeed(donor: { root: string; buildInfo: string }, seed: { root: s
   return publishBuildInfo(donor, seed, version);
 }
 
+/** What {@link startFromShared} reads of a tsc 7 buildinfo; a file's id is its place in `fileNames`, from 1. */
+interface BuildInfoGraph {
+  names: string[];
+  hash: Map<string, string>;
+  /** The hash of what a file declares to its importers. tsc works it out only for a file it checked again. */
+  shape: Map<string, string>;
+  globals: Set<string>;
+  importers: Map<string, string[]>;
+}
+
+/** Throws on anything but a tsc buildinfo of `tsVersion`: both callers then leave the check as it was. */
+function readBuildInfoGraph(path: string, tsVersion: string): BuildInfoGraph {
+  const info = JSON.parse(readFileSync(path, "utf8")) as {
+    version: unknown; fileNames: string[]; fileInfos: Array<string | { version: string; signature?: string; affectsGlobalScope?: boolean }>;
+    fileIdsList?: number[][]; referencedMap?: Array<[number, number]>;
+  };
+  if (info.version !== tsVersion) throw new Error(`written by another compiler (${String(info.version)})`);
+  // Resolved, so two buildinfos of one tree name a file alike wherever they lie. A bare name is tsc's own lib.
+  const names = info.fileNames.map((name) => (name.startsWith(".") || isAbsolute(name) ? resolve(dirname(path), name) : name));
+  const hash = new Map<string, string>(), shape = new Map<string, string>(), globals = new Set<string>(), importers = new Map<string, string[]>();
+  info.fileInfos.forEach((file, i) => {
+    hash.set(names[i]!, typeof file === "string" ? file : file.version);
+    if (typeof file !== "string" && file.signature !== undefined) shape.set(names[i]!, file.signature);
+    if (typeof file !== "string" && file.affectsGlobalScope) globals.add(names[i]!);
+  });
+  for (const [file, list] of info.referencedMap ?? []) {
+    for (const imported of info.fileIdsList?.[list - 1] ?? []) {
+      const known = importers.get(names[imported - 1]!);
+      if (known) known.push(names[file - 1]!);
+      else importers.set(names[imported - 1]!, [names[file - 1]!]);
+    }
+  }
+  return { names, hash, shape, globals, importers };
+}
+
+/**
+ * The packages' declaration files with global names that the test parts of the last check at `buildInfo` loaded, where
+ * `root`'s own `node_modules` holds them. The shared part loads them too, since tsc keeps no result across a new global.
+ *
+ * The shared part's own list is left out, or a package that the tests dropped would stay for ever. A missing name costs
+ * time: the test part that loads it is checked in full. A name that the tests dropped goes with the check after that one.
+ *
+ * Undefined when no test part has a result there. That is not the same as tests that load no such file: only the first
+ * may be answered from another checkout.
+ */
+export function globalPackageFiles(buildInfo: string | undefined, tsVersion: string | undefined, root: string): string[] | undefined {
+  if (buildInfo === undefined || tsVersion === undefined || !existsSync(dirname(buildInfo))) return undefined;
+  const dir = dirname(buildInfo), stem = basename(buildInfo).replace(/\.tsbuildinfo$/, ".");
+  const parts = readdirSync(dir).flatMap((name) => {
+    const [, index, count] = name.startsWith(stem) ? /^(\d+)of(\d+)\.tsbuildinfo$/.exec(name.slice(stem.length)) ?? [] : [];
+    const written = index === undefined ? undefined : statSync(join(dir, name), { throwIfNoEntry: false })?.mtimeMs;
+    return written === undefined ? [] : [{ name, index: Number(index), count, written }];
+  }).sort((a, b) => b.written - a.written);
+  // Results of another part count are of an older tree.
+  const tests = parts.filter((part) => part.index > 1 && part.count === parts[0]!.count);
+  if (tests.length === 0) return undefined;
+  const found = new Set<string>();
+  for (const { name } of tests) {
+    try {
+      for (const file of readBuildInfoGraph(join(dir, name), tsVersion).globals) {
+        const packaged = inPackages(file), here = packaged === undefined ? "" : join(root, "node_modules", packaged);
+        if (/\.d\.[cm]?ts$/.test(here) && existsSync(here)) found.add(realpathSync(here));
+      }
+    } catch (error) {
+      process.stderr.write(`typecheck: no hint from ${name}: ${String(error).slice(0, 200)}\n`);
+    }
+  }
+  return [...found].sort();
+}
+
+/**
+ * Where a test part starts: its OWN last result, or the SHARED part's, which this same check has just written over the
+ * same files. Own is better when little of `src` changed, since the untouched tests stay done. Shared is better when much
+ * did, since `src` is then not checked again. The one with fewer bytes to check wins.
+ *
+ * ONLY TIME AND MEMORY DEPEND ON THIS. tsc hashes every file of the part, whichever result it starts from, and checks
+ * again whatever differs, so an unreadable, stale or foreign buildinfo costs a full check, never a passed one.
+ */
+export function startFromShared(root: string, shared: string, own: string, tsVersion: string | undefined): "own" | "shared" {
+  if (tsVersion === undefined) return "own";
+  let from: BuildInfoGraph, mine: BuildInfoGraph | undefined;
+  try {
+    from = readBuildInfoGraph(shared, tsVersion);
+    mine = hasUsableTypecheckBuildInfo(own, tsVersion) ? readBuildInfoGraph(own, tsVersion) : undefined;
+  } catch (error) {
+    process.stderr.write(`typecheck: no shared result to start from: ${String(error).slice(0, 200)}\n`);
+    return "own";
+  }
+  if (mine !== undefined) {
+    const { names, hash, shape, globals, importers } = mine;
+    // tsc drops every result when a global file is new, so the shared one would save nothing.
+    if ([...globals].some((file) => !from.hash.has(file))) return "own";
+    const changed = names.filter((file) => from.hash.has(file) && from.hash.get(file) !== hash.get(file));
+    // A changed file that declares to its importers what it did before leaves them done. One whose shape is not known on
+    // both sides does not, and neither does any file that imports it.
+    const reshaped = changed.filter((file) => globals.has(file) || !shape.has(file) || shape.get(file) !== from.shape.get(file));
+    const stale = new Set(reshaped.some((file) => globals.has(file)) ? names : reshaped);
+    for (const file of stale) for (const importer of importers.get(file) ?? []) stale.add(importer);
+    for (const file of changed) stale.add(file);
+    const bytes = (files: Iterable<string>): number => {
+      let sum = 0;
+      for (const file of files) if (isAbsolute(file) && inPackages(file) === undefined) sum += statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+      return sum;
+    };
+    if (bytes(stale) <= bytes(names.filter((file) => !from.hash.has(file)))) return "own";
+  }
+  return publishBuildInfo({ root, buildInfo: shared }, { root, buildInfo: own }, tsVersion) === "published" ? "shared" : "own";
+}
+
 /**
  * Seed `buildInfo` — the check of the tree at `root` — from the canonical checkout behind `root`, when it has none yet.
  * The canonical checkout's own check needs no seed: its buildinfo IS the seed.
