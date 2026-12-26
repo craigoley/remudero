@@ -1534,7 +1534,7 @@
     {
       "path": "docs/forensics/w1-t7755-owner-comment-forwarding-on-this-host.md",
       "title": "W1-T7755 owner-comment forwarding test on this host",
-      "summary": "Task W1-T19096. Cause: sandbox. The worker sandbox shows the host's shared `gh` pacing directory",
+      "summary": "Task W1-T19096. Cause: fixture defect. The test does not keep its `gh` read pacing to itself. Its",
       "grepHint": "W1-T7755 owner-comment forwarding test on this host"
     },
     {

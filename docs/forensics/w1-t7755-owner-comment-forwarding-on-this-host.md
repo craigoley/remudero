@@ -1,14 +1,24 @@
 # W1-T7755 owner-comment forwarding test on this host
 
-Task W1-T19096. Cause: **sandbox**. The worker sandbox shows the host's shared `gh` pacing directory
-read-only. Each paced read then spends the 1 s lock bound, and reads that also wait behind another
-process's stamp run past the admission budget of 15 s.
+Task W1-T19096. Cause: **fixture defect**. The test does not keep its `gh` read pacing to itself. Its
+reads wait behind whatever the host's other processes stamp in the shared pacing file, inside a 15 s
+real-time admission budget. The worker sandbox makes this worse.
 
-Measured 2026-12-26, 07:52 to 08:06 UTC, inside a worker's Bash sandbox. Host `727f50987cdb`, 8 CPUs,
-load average 35 to 48, Node v24.24.0. `origin/main` was `c8e7970392`, this head `0caa73fe9d`.
+**One exclusion is not confirmed.** The sandbox is set aside on runs made inside it. The test filter was
+not run outside a sandbox, so that part of the verdict waits for the host check under Cause.
 
 The test under study is `W1-T7755: CLI owner comment forwarding preserves current-head checks and
-ordinary effects` in `test/close-and-escalate-external-prs.test.ts`.
+ordinary effects` in `test/close-and-escalate-external-prs.test.ts`. The failure depends on host
+traffic, so a run in a quiet window can pass: a pre-PR reviewer reported both tests of the command
+below passing at `b98ee43a0e` in its own sandbox.
+
+Measured 2026-12-26, 08:18 to 08:52 UTC, inside a worker's Bash sandbox. Host `727f50987cdb`, load
+average 27 to 50, Node v24.24.0.
+
+- **This head:** `b98ee43a0e`, which adds only this record and its index entry to `0caa73fe9d`.
+- **`origin/main`:** `c76efd624e` when measured. `main` has moved since, to `cbf3a613c2` at the last
+  check, with no change to the test, its `gh` shim, `test/setup`, `action-executor.ts`,
+  `contributor-admission.ts` or `github-transport.ts`.
 
 ## Reproduction
 
@@ -18,22 +28,24 @@ node --import tsx --import ./test/setup/tmp-hygiene.ts --test \
   test/close-and-escalate-external-prs.test.ts
 ```
 
-It fails at both shas: `1 !== 2` at line 486, the count of owner-comment reads. The test loops over
-`review`, `dep-review` and `fix` and stops at the first failure, so this run reports only `review`.
+In the sandbox as it stands, this failed every time it was run here: 6 of 6 runs at `b98ee43a0e` and 3
+of 3 at `c76efd624e`. The usual assertion is `1 !== 2` at line 486, the count of owner-comment reads.
+The test loops over `review`, `dep-review` and `fix` and stops at the first failure, so this command
+reports only `review`.
 
 To get each caller leg's own first failure, a scratch copy of the test ran one leg per test case and
 printed the disposition row. The copy was not committed and the real test was not edited. Line 485
 (the ordinary effect was reached) passed in every leg. Every leg's disposition row read
-`owner-action`, `attempt-bound-reached`, written 15.0 s after the leg started.
+`owner-action`, `attempt-bound-reached`, written 15.0 to 15.1 s after the leg started.
 
 | sha | leg | comment reads | first failing assertion |
 | --- | --- | --- | --- |
-| `c8e7970392` (main) | `review` | 1 | line 486, `1 !== 2` |
-| `c8e7970392` (main) | `dep-review` | 2 | line 490, no `0.json` receipt to read |
-| `c8e7970392` (main) | `fix` | 2 | line 490, no `0.json` receipt to read |
-| `0caa73fe9d` (head) | `review` | 1 | line 486, `1 !== 2` |
-| `0caa73fe9d` (head) | `dep-review` | 1 | line 486, `1 !== 2` |
-| `0caa73fe9d` (head) | `fix` | 0 | line 486, `0 !== 2` |
+| `b98ee43a0e` (head) | `review` | 1 | line 486, `1 !== 2` |
+| `b98ee43a0e` (head) | `dep-review` | 1 | line 486, `1 !== 2` |
+| `b98ee43a0e` (head) | `fix` | 0 | line 486, `0 !== 2` |
+| `c76efd624e` (main) | `review` | 1 | line 486, `1 !== 2` |
+| `c76efd624e` (main) | `dep-review` | 1 | line 486, `1 !== 2` |
+| `c76efd624e` (main) | `fix` | 2 | line 490, `ENOENT` reading the `0.json` receipt |
 
 The failing line moves with how far the leg got before the 15 s bound. At line 490 both comment reads
 had started, but the adoption was never committed.
@@ -49,99 +61,122 @@ ledger rows do not name a caller leg or a line.
 
 ## Positive controls
 
-- **Sibling test.** `W1-T7755: a fresh existing owner comment is adoptable on the first observation`
-  passed at both shas, in the same invocation as the failure. It injects its reader, so it controls the
-  adoption logic and says nothing about the `gh` transport.
-- **`git rev-parse HEAD` inside the sandbox.** Exit 0 in this worktree (`0caa73fe9d`) and in the two
-  scratch checkouts used for the per-leg runs, one at each sha. The worktree's `.git` is a file that
-  points into the main checkout's gitdir, and that gitdir is readable.
-- **`git rev-parse HEAD` outside the sandbox: not run.** A worker session cannot leave its sandbox. The
-  nearest evidence is indirect: the worktree's `HEAD` reflog holds entries at 07:38:51 and 07:38:53,
-  before the session's first command, resolving `0caa73fe9d`. They come from the harness's own git,
-  taken here to run unsandboxed. To close this control, an operator runs
-  `git -C <a worktree at this sha> rev-parse HEAD` on the host.
-- **The directory is read-only here.** `mkdir` inside `/home/node/.cache/remudero` returned `EROFS`.
-- **Other processes stamp it.** The mtime of `gh-last-read` there read 07:56:38.7, 41.3, 43.0, 47.2 and
-  49.5 over twelve seconds, while this sandbox could not write it. Which processes wrote it was not
-  identified.
+All on host `727f50987cdb`.
+
+| control | at `c76efd624e` (main) | at `b98ee43a0e` (head) |
+| --- | --- | --- |
+| sibling test, in the same invocation as the failure | passed | passed |
+| `git rev-parse HEAD` inside the sandbox | exit 0 | exit 0 |
+| `git rev-parse` of `HEAD` outside the sandbox | succeeded, 08:28:54 | succeeded, 08:14:15 |
+
+- **Sibling test.** `W1-T7755: a fresh existing owner comment is adoptable on the first observation`.
+  It injects its reader, so it controls the adoption logic and says nothing about the `gh` transport.
+- **Outside the sandbox.** A worker cannot leave its sandbox, so these two runs are the harness's own,
+  read from the host ledger.
+  - `daemon.boot` at 08:28:54.602Z carries `head_sha` `c76efd624e`. It is the output of
+    `git -C <the daemon's checkout> rev-parse HEAD` (`src/cli/commands/daemon.ts:2011`).
+  - `implement.preopen_gate` at 08:14:15.436Z, run `W1-T19096-1798270676201`, carries `head`
+    `b98ee43a0e`. It is the output of `git rev-parse HEAD^{tree} HEAD` in this worktree
+    (`pushGateKeySteps`, `src/lib/git-push.ts`, through `hostWorktreeGitAsync`).
 
 ## Cause
 
-**Sandbox.** The mechanism has two parts, and the test fails only with both.
+**Fixture defect.** The test gives each leg its own temp root and `gh` shim, but not its own pacing
+directory. `ghReadCadenceStampPath` therefore resolves to the host's, here
+`/home/node/.cache/remudero`. Each paced read can wait up to 1.5 s behind another process's stamp, and
+each leg makes 12 reads. `test/setup/tmp-hygiene.ts` zeroes that gap only under coverage.
 
-1. **Lock bound, from the read-only directory.** `tryGhCadenceLock` (`src/lib/github-transport.ts`)
-   gets `EROFS` from `mkdirSync` of the lock and treats it like a held lock. It retries until
-   `GH_CADENCE_LOCK_MAX_WAIT_MS` (1 s), then gives up and reads without a lock.
-2. **Shared gap, from other processes.** The same directory holds their stamps, so a read also waits up
-   to 1.5 s behind a newer one.
+Results by what the test could see:
 
-Each leg makes 12 reads. The lock bound alone costs 12 s of the 15 s budget.
-
-The cadence step alone, ten calls to `applyGhReadCadenceAsync` 50 ms apart, at head:
-
-| pacing directory | per read | ten reads |
+| pacing directory | the host's live stamps | passed |
 | --- | --- | --- |
-| shared, as the sandbox sees it | 1.0 to 2.4 s | 19.3 s |
-| private, read-only, no other writer | 1.0 s | 10.2 s |
-| private, writable, stamped by another loop every 0.5 s | 1.1 s once, then under 20 ms | 1.1 s |
-| private, writable, no other writer | under 60 ms | 0.06 s |
+| own, writable and empty | not seen | 6 of 6 legs, under 0.7 s each |
+| own, read-only (`chmod 555`) | not seen | 6 of 6 legs, 12.7 to 14.1 s each |
+| writable copy of the host's | seen | 10 of 18 legs; 4 of 5 whole runs |
+| the host's, read-only (the sandbox) | seen | 0 of 6 legs; 0 of 9 whole runs |
 
-The per-leg runs under each condition (private directories set with `RMD_GH_CACHE_HOME`; times are
-until the adoption row):
+No leg failed without the host's stamps. Every failed leg with a writable directory read
+`attempt-bound-reached`, the same row as in the sandbox.
 
-| pacing directory | other writers | read gap | main legs passed | head legs passed |
-| --- | --- | --- | --- | --- |
-| shared, read-only | yes, live | default | 0 of 3 | 0 of 3 |
-| private, read-only (`chmod 555`) | none | default | 3 of 3, 13.0 to 13.6 s | 3 of 3, 13.1 to 14.2 s |
-| private, writable | every 0.5 s | default | 3 of 3, 0.7 to 13.7 s | 3 of 3, 2.2 to 14.2 s |
-| private, writable | none | default | 3 of 3, 0.9 to 1.5 s | 3 of 3, 0.5 to 0.9 s |
-| shared, read-only | yes, live | `RMD_GH_SHARED_READ_GAP_MS=0` | not run | 3 of 3, 13.0 to 13.4 s |
+**How the writable copy was made.** An unsandboxed process could not be started, so a loop stood in for
+one. Every 50 ms it copied the live `gh-last-read` mtime, when newer, to a private writable directory
+(`RMD_GH_CACHE_HOME`), and held a lock there while the live lock existed. The unmodified test
+alternated between the real directory and the copy in one window, 08:38 to 08:45:
 
-Other writers exist outside a sandbox too. With a writable directory they did not fail the test, even
-stamping more often than was seen live. The read-only directory is the part only the sandbox adds. The
-margin is thin: one `review` leg under the 0.5 s stamper took 14.2 s of 15 s.
+| sha | real directory, read-only | writable copy |
+| --- | --- | --- |
+| `b98ee43a0e` | failed, failed, failed | passed, passed, passed |
+| `c76efd624e` | failed, failed | passed, **failed** |
+
+The live file took 33 to 92 new stamps during a run of 21 to 53 s.
+
+**Why the sandbox still fails more often.** It shows the host's directory read-only. `tryGhCadenceLock`
+(`src/lib/github-transport.ts`) treats that error like a held lock and waits 1 s
+(`GH_CADENCE_LOCK_MAX_WAIT_MS`) before reading without it. Ten paced reads against a read-only
+directory took 10.2 s, so one leg spends about 12 of its 15 s before any gap.
 
 What rules out the other two answers:
 
-- **Fixture defect: ruled out.** The `review` leg does pair a real `git rev-parse HEAD` with a
-  `reviewerCodeFreshness` answer fixed at forty `a`s. That is the reviewer's own code sha, not the pull
-  request head, and the unchanged fixture passes wherever the reads fit the budget. `dep-review` and
-  `fix` fail the same way and never call git.
-- **Real defect on main: ruled out for this failure.** At `c8e7970392` all three legs read the comment
-  twice and adopt it when the reads fit the budget. No `gh` call was left unrouted: each leg's 12 calls
-  were `api ... -i` reads of the repository, pull 42 and comment 9, which the three shim routes answer.
-- **Unreachable gitdir, the other sandbox route: ruled out.** `git rev-parse HEAD` works inside it.
+- **Sandbox: argued against, not ruled out.** Its read-only directory alone did not fail a leg. With a
+  writable directory the test still failed while the host's stamps reached it. `git` and the `gh` shim
+  work inside it. All of these runs were inside the sandbox.
+- **Real defect on main: ruled out for this failure.** At `c76efd624e` all three legs read the comment
+  twice and adopt it when the reads fit the budget. No `gh` call was left unrouted: each passing leg's
+  12 calls were `api ... -i` reads of the repository, pull 42 and comment 9, which the three shim
+  routes answer.
 
-Two facts make the test exposed to this, without being the cause. It reads the host's pacing state,
-because `test/setup/tmp-hygiene.ts` zeroes the gap only under coverage. And the lock waits its full
-second on an unwritable directory, although the `catch` beside it calls that case fail-open.
+The `review` leg also pairs a real `git rev-parse HEAD` with a `reviewerCodeFreshness` answer fixed at
+forty `a`s. That is not this defect: it is the reviewer's own code sha, not the pull request head, and
+the unchanged values pass wherever the reads fit the budget.
 
-Not established here: a run of the test outside the sandbox on this host, and the hosted CI result for
-either sha.
+**Limits.** The writable copy is an approximation: other readers never saw the test's own stamps, so
+they did not take turns with it. Two earlier trials with a loop stamping every 0.5 s passed 6 of 6 legs
+each, so evenly spaced artificial stamps do not reproduce what live traffic does.
+
+**Not run: the filter outside a sandbox.** A worker session cannot leave its sandbox. The live ledger
+and its 573 archives were searched for this file. The daemon runs of it found there are whole-file runs
+at other commits, dated 2026-10-30 and 2026-11-19, so they decide nothing here.
+
+**Host check that would settle it.** On the host, outside any sandbox, at `b98ee43a0e` or `c76efd624e`,
+with the cache variables the daemon uses:
+
+```sh
+stamp="${RMD_GH_CACHE_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}}/remudero/gh-last-read"
+for run in 1 2 3 4 5 6 7 8 9 10; do
+  stat -c %y "$stamp"
+  node --import tsx --import ./test/setup/tmp-hygiene.ts --test \
+    --test-name-pattern='W1-T7755: (CLI owner comment|a fresh existing owner)' \
+    test/close-and-escalate-external-prs.test.ts 2>&1 | grep -E '^ℹ (pass|fail)|!=='
+done
+```
+
+- Any run failing on the comment count or the receipt confirms the fixture defect: it fails with no
+  sandbox.
+- Ten passing runs, with the stamp time moving between them, would overturn this verdict. The read-only
+  directory would then be the cause, and the fix an operator action on the sandbox.
+- Runs where the stamp time does not move show nothing either way.
 
 ## Remedy proposal
 
-A separate task. No test is skipped, relaxed or edited, here or there.
+A separate test-fixture task. No test is skipped, relaxed or edited in this one.
 
-**Title:** A worker's sandbox can write the shared gh pacing directory.
+**Title:** The owner-comment forwarding test keeps its gh read pacing to itself.
 
-**Operator decision first.** This widens what a worker may write, so it needs an explicit yes. A worker
-that can write the directory can also delay host reads, with a future stamp or a held lock.
+**Change:** in `test/close-and-escalate-external-prs.test.ts`, point `RMD_GH_CACHE_HOME` at a directory
+under each leg's temp root, and restore it afterwards. No assertion changes. The test's `gh` is a shim
+that never reaches GitHub, so there is no host budget for it to respect.
 
-**Change:** grant the worker sandbox write access to the pacing directory, and nothing else under the
-cache root. Workers then lock and stamp like host processes, inside one shared window. Two things the
-task must handle:
+**Proof, which fails on main today:**
 
-- `privateRegistryWorkerSettings` (`src/lib/worker.ts:5575`) refuses a worker policy with any
-  `filesystem.allowWrite` entry, so adding one to `settings/worker.json` alone would break
-  private-registry workers.
-- The directory follows `RMD_GH_CACHE_HOME`, then `XDG_CACHE_HOME`, then `$HOME/.cache`
-  (`ghReadCadenceStampPath`). The grant must name the directory the worker's environment resolves to.
+```
+grep: RMD_GH_CACHE_HOME in test/close-and-escalate-external-prs.test.ts
+```
 
-**Proof that fails on main:**
-`unit test: a worker's sandbox can write the shared gh pacing directory`. No file under `test/` holds
-that title at this head. The operator's live check is the command under Reproduction, run inside a
-worker sandbox and reporting two passes.
+`grep -arn -- 'RMD_GH_CACHE_HOME' test/close-and-escalate-external-prs.test.ts` exits 1 with no match
+at this head, and `git grep` finds none on `origin/main`. The text proves only that the variable is
+named. The behaviour check is the command under Reproduction, run inside a worker sandbox while the
+host is reading GitHub, reporting two passes. The private directory used here gave 6 of 6 legs. File
+this task after the host check above.
 
-**Not proposed:** a private pacing directory per worker. It passes the test, but workers would stop
-pacing against the host's other readers.
+**Not part of this remedy:** the 1 s wait on a read-only directory, and whether production reaches the
+15 s bound while pacing. Both concern shipped code and need their own tasks.
