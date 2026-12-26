@@ -2029,7 +2029,7 @@ function unitTestRefusalExample(when: string, proof: string): { when: string; pr
 export const PROOF_DIALECT = {
   grep: {
     prefixRe: DIALECT_GREP_RE,
-    form: "grep: <pattern> in <path>",
+    form: "grep: <pattern> in <path>, with an optional >= N clause (a minimum match count, N a positive integer)",
     pathRe: DIALECT_GREP_PATH_RE,
     fileTargetRequirement: GREP_PROOF_FILE_TARGET_REQUIREMENT,
     refusals: [

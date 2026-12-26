@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import base64
 import argparse
-import copy
 import csv
 import gzip
 import hashlib

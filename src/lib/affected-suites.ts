@@ -469,7 +469,7 @@ export function affectedSourceWalkScans(): number {
 function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileGraphFacts {
   const root = graphRoot(file);
   const key = textKey(files, file);
-  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key);
+  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key) ?? graphFactsHandedOn?.given.get(root)?.get(key);
   const facts = cached ?? (() => {
     graphFileParses += 1;
     const content = stripComments(files.get(file)!);
@@ -484,6 +484,11 @@ function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileG
   let bucket = graphFactsNow.get(root);
   if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
   bucket.set(key, facts);
+  if (graphFactsHandedOn !== undefined) {
+    let used = graphFactsHandedOn.used.get(root);
+    if (used === undefined) graphFactsHandedOn.used.set(root, used = new Map());
+    used.set(key, facts);
+  }
   return facts;
 }
 
@@ -491,6 +496,25 @@ function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileG
 function retireGraphFacts(): void {
   graphFactsBefore = graphFactsNow;
   graphFactsNow = new Map();
+}
+
+/** W1-T19059: parsed facts as plain data, by root then by {@link textKey}. A thread that ends hands them to the next one. */
+export type GraphFactsData = Array<[root: string, facts: Array<[key: string, facts: FileGraphFacts]>]>;
+
+/** W1-T19059: what an earlier thread gave this one, and all this one used. A merge judgement can build two graphs, the merged
+ *  tree's and main's, and the cache above ends with the last, so it alone would lose the texts that only the first holds. */
+let graphFactsHandedOn: { given: ReadonlyMap<string, Map<string, FileGraphFacts>>; used: Map<string, Map<string, FileGraphFacts>> } | undefined;
+
+/** W1-T19059: takes {@link graphFactsData} of an earlier thread, for every graph this thread builds. */
+export function restoreGraphFacts(data: GraphFactsData): void {
+  graphFactsHandedOn = { given: new Map(data.map(([root, facts]) => [root, new Map(facts)])), used: new Map() };
+}
+
+/** W1-T19059: what every graph since {@link restoreGraphFacts} used, or what that gave when none was built. The walks are
+ *  left out: only a selection asks for them, and it finds them again. */
+export function graphFactsData(): GraphFactsData {
+  const { given, used } = graphFactsHandedOn ?? { given: new Map<string, Map<string, FileGraphFacts>>(), used: new Map<string, Map<string, FileGraphFacts>>() };
+  return [...(used.size > 0 ? used : given)].map(([root, facts]) => [root, [...facts].map(([key, { specs, named, runsOrReads }]) => [key, { specs, named, runsOrReads }])]);
 }
 
 /** The candidate files a resolved base path may name, TS's `.js` → `.ts` included. */

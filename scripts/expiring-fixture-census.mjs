@@ -532,6 +532,8 @@ function inheritanceStampKey(stampText) {
 
 /** A literal stamp or a supported expression based on a preceding clock binding. */
 function stampOnLine(line, row, constants, offset) {
+  // Both patterns below hold the field's name as it is written, so a line without it can match neither.
+  if (!line.includes(row.field)) return undefined;
   const literal = stampRe(row.field).exec(line);
   if (literal) return { stampText: literal[1], named: false };
   // The regex bounds the parse work. Only a property at that exact source position can supply a named stamp.

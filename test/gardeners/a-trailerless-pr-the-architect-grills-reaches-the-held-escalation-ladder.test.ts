@@ -50,6 +50,7 @@ function fixture(taskId: string | undefined) {
   const rows = newEachRound(taskId ?? KEY);
   const escalated: Array<{ reason: string; prNumber: number; headSha: string }> = [];
   const dispatched: unknown[] = [];
+  const prompts: string[] = [];
   const ladderReads: string[] = [];
   const strikeLadder: StrikeLadderEffects = {
     readNotes: () => [], appendNote: () => true, readAuthor: async () => undefined,
@@ -73,14 +74,14 @@ function fixture(taskId: string | undefined) {
     readShard: () => assert.fail("a trailerless PR has no shard to read"),
     ledger: (steps: readonly string[], since: string) => rows.filter(r => steps.includes(String(r.step)) && String(r.ts) >= since),
     settled: () => new Set<string>(),
-    judgeText: async () => answer,
+    judgeText: async (prompt: string) => { prompts.push(prompt); return answer; },
   } as unknown as RedesignSources);
   const garden = async (answer: string) => {
     const log = (step: string, fields: Row) => void rows.push({ ts: new Date(now).toISOString(), step, ...fields });
     return redesignInventory(sources(answer), { log } as never);
   };
   return {
-    rows, deps, pr, escalated, dispatched, ladderReads, garden, sources,
+    rows, deps, pr, escalated, dispatched, prompts, ladderReads, garden, sources,
     advance: (ms: number) => { now += ms; },
     pass: (at: OpenPrView = pr) => runSweep([at], deps, DEFAULT_SWEEP_POLICY),
     disposed: () => rows.filter(r => r.step === "sweep.disposed" && r.pr_number === PR),
@@ -103,6 +104,40 @@ async function heldPastTheHour(taskId: string | undefined) {
 const grill = `REDESIGN: ${JSON.stringify({ verdict: "grill", reason: THREAT })}`;
 
 describe("a trailerless PR the redesign Architect grills reaches the held-escalation ladder", () => {
+  test("held trailerless PR handoff uses the PR body's Acceptance block as its contract", async () => {
+    const f = await heldPastTheHour(undefined);
+    const inventory = await f.garden(grill);
+    assert.equal(f.prompts.length, 1);
+    const [prompt] = f.prompts;
+    assert.ok(prompt!.includes(`${KEY} is the case and ledger key only, never a plan task ID`));
+    assert.match(prompt!, /Do not invent a W1-T ID or infer a contract from a missing task record/);
+    assert.ok(prompt!.includes(`The contract is the PR body's Acceptance block at held head ${f.pr.headSha}`));
+    assert.match(prompt!, /Answer GRILL/);
+    assert.deepEqual(inventory.actions, []);
+    const judged = f.rows.findLast(r => r.step === REDESIGN_JUDGED_STEP)!;
+    assert.equal(judged.task_id, KEY);
+    assert.equal(judged.head_sha, f.pr.headSha);
+  });
+
+  test("held trailerless PR remediation uses a NEW-* placeholder until rmd approve", async () => {
+    const f = await heldPastTheHour(undefined);
+    await f.garden(grill);
+    await f.pass();
+    assert.equal(f.escalated.length, 1);
+    const handoffs = [f.prompts[0]!, f.escalated[0]!.reason];
+    for (const handoff of handoffs) {
+      assert.match(handoff, /If the operator chooses to file remediation work/);
+      assert.match(handoff, /ratification candidate with a NEW-\* placeholder/);
+      assert.match(handoff, /rmd approve reserves the real task ID/);
+    }
+    const reason = f.escalated[0]!.reason;
+    assert.ok(reason.includes(`${KEY} is the case and ledger key only, never a plan task ID`));
+    assert.ok(reason.includes(`The contract is the PR body's Acceptance block at held head ${f.pr.headSha}`));
+    assert.match(reason, /Do not invent a W1-T ID or infer a contract from a missing task record/);
+    assert.ok(reason.includes(THREAT));
+    assert.equal(f.dispatched.length, 0);
+  });
+
   test("W1-T15489 criterion 1: a GRILL for a PR-<n> candidate escalates the PR once per head, naming the PR, head and threat model", async () => {
     const f = await heldPastTheHour(undefined);
     const before = f.escalated.length;
