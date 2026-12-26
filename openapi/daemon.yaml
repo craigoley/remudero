@@ -10753,6 +10753,14 @@ components:
               totalDurationMs: {type: number}
               totalCostUsd: {type: number}
               unpricedCostRows: {type: integer}
+              notionalCostUsd:
+                type: number
+                minimum: 0
+                description: Sum of observed API-equivalent prices in USD.
+              unpricedNotionalRows:
+                type: integer
+                minimum: 0
+                description: Terminal receipts without an observed API-equivalent price.
               fallbackReasons:
                 type: array
                 items: {type: object, required: [reason, count], properties: {reason: {type: string}, count: {type: integer}}}
@@ -10767,6 +10775,14 @@ components:
               totalTokens: {type: number}
               totalCostUsd: {type: number}
               unpricedCostRows: {type: integer}
+              notionalCostUsd:
+                type: number
+                minimum: 0
+                description: Sum of observed API-equivalent prices in USD.
+              unpricedNotionalRows:
+                type: integer
+                minimum: 0
+                description: Terminal receipts without an observed API-equivalent price.
         stepUps:
           type: object
           required: [total, byStep, byTargetModel]
