@@ -51,6 +51,14 @@ test("W1-T19178 criterion 1: a stop that names a fault the head holds stands at 
   assert.equal((f.decision.reasons as string[])[0], "src/pay.ts:2 — a paid order is refunded");
 });
 
+test("W1-T19178 criterion 1: a short line, or one the head holds twice, is a fault too and every place is told", async () => {
+  const source = "if (a) {\n  return;\n}\nif (b) {\n  return;\n}\n";
+  const fault = `RISK_FAULT: ${JSON.stringify({ path: "src/pay.ts", line: "return;", breaks: "the order is dropped" })}`;
+  const f = await judged([say("high"), say("high", fault)], { headFiles: async () => new Map([["src/pay.ts", source]]) });
+  assert.deepEqual([f.action, f.prompts.length, f.decision.fault_named], ["escalate", 2, true]);
+  assert.equal((f.decision.reasons as string[])[0], "src/pay.ts:2, 5 — the order is dropped");
+});
+
 test("W1-T19178 criterion 2: a judge that lacks code gets what it asks for and rules again", async () => {
   const f = await judged([say("high"), say("high", needs({ path: "src/other.ts" }, { path: "src/none.ts", find: "x" })), say("low")]);
   assert.equal(f.action, "proceed");
