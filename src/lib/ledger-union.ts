@@ -1356,7 +1356,9 @@ export function rotationWindowExcludedThroughMs(stateDir: string, windowMs: numb
  *  accumulated into `rawLines` one buffer (or one slice of one) at a time. */
 function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawLines: string[]; scan: (buf: Buffer, start?: number, maxLines?: number) => number; checkpoint: () => () => void } {
   const stepFilter = rawLineStepFilter(opts.step);
-  const wantedLines = opts.step === undefined || opts.pattern !== undefined ? undefined : lineNeedles(stepNeedlesOf(opts.step));
+  // A kept line passes every filter given, so one that names no wanted step need not be decoded. Only a global or sticky
+  // pattern must see every line: it starts each test where its last match ended.
+  const wantedLines = opts.step === undefined || opts.pattern?.global || opts.pattern?.sticky ? undefined : lineNeedles(stepNeedlesOf(opts.step));
   const seen = new Set<string>();
   const rawLines: string[] = [];
   const kept = { bytes: 0 };

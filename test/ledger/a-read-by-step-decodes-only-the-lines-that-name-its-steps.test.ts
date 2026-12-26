@@ -68,6 +68,24 @@ test("a raw-line read by step decodes only the lines that name its steps, on the
   }
 });
 
+test("a raw-line read by step and pattern decodes only the lines that name its steps, on the loop and off it", async (t) => {
+  const dir = corpus(t);
+  const both = { step: "review.posted", pattern: /"i":\d*5\d\d\b/ };
+  const wanted = WANTED.filter((i) => Math.floor(i / 100) % 10 === 5);
+  assert.ok(wanted.length > 0);
+  for (const read of [async () => numbers((await readLedgerUnionRawLinesAsync(dir, both)).rawLines),
+    () => numbers(readLedgerUnionRawLinesSync(dir, both).rawLines)]) {
+    const { kept, decoded } = await linesDecoded(t, read);
+    assert.deepEqual(kept, wanted);
+    assert.ok(decoded <= WANTED.length, `${decoded} lines decoded, of which ${WANTED.length} name the step`);
+  }
+  // A global pattern resumes where its last match ended, so it still sees every line, as it did before.
+  const resuming = /"i":/g;
+  const everyLine = linesOf(Array.from({ length: 2_000 }, (_, i) => row(i))).trimEnd().split("\n");
+  const expected = numbers(everyLine.filter((line) => resuming.test(line) && line.includes('"review.posted"')));
+  assert.deepEqual(numbers(readLedgerUnionRawLinesSync(dir, { step: "review.posted", pattern: /"i":/g }).rawLines), expected);
+});
+
 test("the search finds the same lines as reading every line, wherever a chunk is cut", async () => {
   const names = ['"a.b"', '"é.ü"', 'failed"', '"a+b.(c)"'];
   const texts = ['{"step":"a.b"}', '{"step":"é.ü","x":"\u2028"}', '{"step":"aXb"}', "", '{"step":"push_failed"}', '{"step":"a+b.(c)"}\r', '{"x":"a.b","step":"a.b"}', "naïve"];
