@@ -39,6 +39,7 @@ import { isMainThread } from "node:worker_threads";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { readBoundedFileTail } from "./bounded-file-tail.js";
 import { loadConfig } from "./config.js";
+import { createContainerCpuCensus } from "./container-cpu-census.js";
 import {
   descendantBoundPorts, descendantMemoryBoundHook, untrackedMemoryNamer, type DescendantBoundPorts, type MemberFacts,
 } from "./descendant-memory-bound.js";
@@ -62,6 +63,7 @@ import {
   type WorkerClass,
 } from "./host-memory-ledger.js";
 import { DAEMON_PID_ENV, type LedgerLine } from "./ledger.js";
+import { installedSpawnHelper } from "./spawn-helper.js";
 import { isTestRunnerArgv } from "./test-file-admission.js";
 import { TEST_FILE_PEAK_BYTES, type TestFileSize } from "./test-slot.js";
 
@@ -657,6 +659,8 @@ export interface UntrackedWatch {
   here: () => boolean;
   selfPid: number;
   write: (row: LedgerLine) => void;
+  /** The process that starts children for the daemon, once there is one. */
+  relayPid?: () => number | undefined;
 }
 
 /** The daemon's own watch. A process the daemon started inherits its marks but not its pid, and a thread of the daemon
@@ -670,6 +674,7 @@ export function daemonUntrackedWatch(
     here: () => isMainThread && daemonOwnedProcess(env) && env[DAEMON_PID_ENV] === String(selfPid),
     selfPid,
     write: (row) => descendantBoundPorts({ root: stateRoot(), daemonOwned: () => true }).write(row),
+    relayPid: () => installedSpawnHelper()?.pid,
   };
 }
 
@@ -686,6 +691,8 @@ export interface NestedTestRun {
 }
 
 export interface TrackHooks {
+  /** The work this tree is, for the container's CPU census: its worker class. A test run inside a tree names both. */
+  work?: string;
   /** A `node --test` runner appeared in this tree: open its reservation, or return undefined to leave it in this tree. */
   onTestRunner?: (pid: number) => NestedTestRun | undefined;
   onTestFilePeak?: (path: string, peakMib: number) => void;
@@ -767,6 +774,8 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
   let timer: unknown;
   let sampling = false;
   const nameUntracked = untrackedMemoryNamer();
+  const countCpu = ports.untracked && createContainerCpuCensus({ readFile: ports.readFile, clock: ports.clock, write: ports.untracked.write,
+    selfPid: ports.untracked.selfPid, relays: () => new Set([ports.untracked?.relayPid?.()].filter((pid) => pid !== undefined)) });
   const arm = (): void => {
     if (timer !== undefined) return;
     const handle = ports.setTimer(sampleNow, TREE_SAMPLE_MS);
@@ -905,7 +914,7 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
         if (!run) continue;
         const nestedId = `${id}>test:${key}`;
         tracked.set(nestedId, { roots: [{ pid, start }], peakMib: 0, observed: false, nested: run,
-          hooks: { onTestFilePeak: entry.hooks?.onTestFilePeak, onMember: run.onMember ?? entry.hooks?.onMember, openedAtMs: ports.clock.now() } });
+          hooks: { work: [entry.hooks?.work, "tests"].filter(Boolean).join(" "), onTestFilePeak: entry.hooks?.onTestFilePeak, onMember: run.onMember ?? entry.hooks?.onMember, openedAtMs: ports.clock.now() } });
         rootOwner.set(key, nestedId);
       }
     }
@@ -927,9 +936,15 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
   /** W1-T17834: every member of every tracked tree here is held; the rest of the listing is the untracked pass's. */
   const watchUntracked = (listing: ProcessListing, watch: UntrackedWatch): void => {
     const held = new Set<number>();
+    const workOf = new Map<number, string>();
     for (const trees of new Set([tracked, ...openTrees])) {
-      for (const entry of trees.values()) for (const pid of treeMembers(entry.roots, listing)) held.add(pid);
+      for (const entry of trees.values()) {
+        for (const pid of treeMembers(entry.roots, listing)) held.add(pid);
+        // Only the roots: the census walks up from each process, so the innermost tree names it.
+        for (const root of entry.roots) workOf.set(root.pid, entry.hooks?.work ?? "tracked");
+      }
     }
+    countCpu?.(listing.rows, workOf);
     nameUntracked(listing.rows, held, watch.selfPid, { readFile: ports.readFile, write: watch.write });
   };
 
@@ -1156,6 +1171,7 @@ function learnedHandle(
     ...descendantBoundPorts({ root: root ?? deps.ledger?.root, daemonOwned: daemonOwnedProcess }), ...deps.descendantBound };
   const bound = descendantMemoryBoundHook({ workerClass, reservationId: handle.id }, boundPorts);
   const hooks: TrackHooks = {
+    work: workerClass,
     openedAtMs,
     onMember: (pid, start, rssKb, facts) => bound.onMember(pid, start, rssKb, facts),
     ...(workerClass === "test" ? {} : {
