@@ -1915,6 +1915,13 @@ function mergePlanBlobsReusingParses(blobs: Array<{ label: string; text: string 
   }
 }
 
+/** {@link mergePlanBlobs} for a plan sync, sharing the parses {@link loadPlanAtRefAsync} keeps for the same plan path: a
+ *  process that syncs its plan and then reads it at a commit parses each file once. MEASURED 2026-12-26: one fix round
+ *  parsed all 5,621 records twice, 20 s of its first 48. */
+export function mergeSyncedPlanBlobs(planRelPath: string, blobs: Array<{ label: string; text: string }>): Plan {
+  return mergePlanBlobsReusingParses(blobs, planAtRefParseCache(planRelPath));
+}
+
 /** The parses a load used, newest last, bounded to twice the load's own blob count plus a margin: the sweep reads each
  *  PR's head in turn, so a tree seen before (A, B, then A) finds its shards, and a daemon's plan history cannot grow
  *  without limit, only keep the neighbouring trees' differing blobs. */

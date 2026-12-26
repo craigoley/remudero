@@ -1511,7 +1511,7 @@ import {
   taskRecordPath,
   readBlobsAtRef,
   readBlobsAtRefAsync,
-  mergePlanBlobs,
+  mergeSyncedPlanBlobs,
   loadPlanAtRefAsync,
   TaskAdmissionError,
 } from "./lib/plan.js";
@@ -4450,7 +4450,7 @@ function syncedPlanFromBlobs(
   quarantine: ((quarantined: QuarantinedTask[]) => void) | undefined,
 ): SyncedPlan {
   const blobs = originPlanBlobs(relPath, blob, shards);
-  if (!quarantine) return { plan: mergePlanBlobs(blobs), staleDispatch };
+  if (!quarantine) return { plan: mergeSyncedPlanBlobs(relPath, blobs), staleDispatch };
   // W1-T4421: the core daemon's boot degrades on a duplicate id instead of exiting.
   const { plan, quarantined } = mergePlanBlobsQuarantiningDuplicates(blobs);
   quarantine(quarantined);
@@ -4517,7 +4517,7 @@ export async function readPlanRevisionAsync(repoDir: string, relPath: string, ru
 
 async function strictPlanOf(read: RevisionLoad, revision: PlanRevision, runGit: GitRunnerAsync): Promise<Plan> {
   if (read.quarantined.length === 0) return read.plan;
-  return mergePlanBlobs(await planBlobsAtRevision(revision, runGit));
+  return mergeSyncedPlanBlobs(revision.relPath, await planBlobsAtRevision(revision, runGit));
 }
 
 /** W1-T9763: the daemon's boot sync, lane sync (the coalescer's), reload and tick read share ONE store, so one
