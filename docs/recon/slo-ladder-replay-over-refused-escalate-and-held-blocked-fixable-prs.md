@@ -39,12 +39,16 @@ Terminal receipts came from every rotation, joined with the squash commits on `o
 - Plan filings take no rung, as in production. A refresh is assumed to be available.
 - Caps are read from the ladder receipts before each poll: two rebuilds in a task's lifetime and
   one per task per UTC day. The receipts read begin at the oldest seed row.
-- **Requeueable** means an attributed task, the fleet App as author, an acceptable head branch
-  and not a plan filing. October reuses the GitHub-verified values from an earlier, unmerged run
-  of this replay (commit `67916b1513`) where PR and head match, and otherwise the ledger.
-  December is ledger-derived: a `run-task` `pr.opened` receipt stands for the App author and
-  its run id for the branch. A head without one reads `unknown`. GitHub was not queried for
-  this run.
+- **Requeueable** is yes or no for every pair: an attributed task, the fleet App as PR author,
+  a head branch that `fixHeadAcceptable` accepts for that task
+  ([predicate](../../src/lib/sweep.ts#L1137)) and not a plan filing. The branch is the
+  `headRefName` in the host's board snapshot cache of GitHub's PR list. The author is that
+  snapshot's `authorLogin`; where it has none, a `run-task` `pr.opened` receipt (the App), then
+  the author of the PR's squash commit on `main`. A plan filing is read from the sweep's
+  classification receipts and the squash commit's files. GitHub's API was not queried for this
+  run. As a check, these sources were compared with the 334 October pairs that an earlier, unmerged
+  run of this replay verified against GitHub (commit `67916b1513`): 333 agree, 0 differ and
+  1 could not be read locally. That one, #13673, keeps the earlier verified value.
 
 ## Results
 
@@ -56,8 +60,7 @@ Terminal receipts came from every rotation, joined with the squash commits on `o
 | Pairs with blocked-fixable past 45 minutes | 344 | 166 |
 | Pairs past the deadline the selector read | 362 | 17 |
 | Requeueable: yes | 240 | 137 |
-| Requeueable: no | 136 | 11 |
-| Requeueable: unknown | 10 | 23 |
+| Requeueable: no | 146 | 34 |
 | Pairs with the lifetime cap already reached | 0 | 0 |
 | Pairs with a rebuild already run that UTC day | 0 | 3 |
 | Added refreshes | 0 | 0 |
@@ -327,7 +330,7 @@ characters.
 | [#14176](https://github.com/craigoley/remudero/pull/14176) | `W1-T10559` | `d175c661bc9c` | R | `own-red` / `fix-lane` | 419.0 | none | — | no |
 | [#14176](https://github.com/craigoley/remudero/pull/14176) | `W1-T10559` | `d6a699fc5d78` | F | `review-failed` / `fix-lane` | 145.3 | none | — | no |
 | [#14176](https://github.com/craigoley/remudero/pull/14176) | `W1-T10559` | `db550385af26` | F | `own-red` / `fix-lane` | 95.5 | none | — | no |
-| [#14180](https://github.com/craigoley/remudero/pull/14180) | `W1-T10614` | `0f13faefde7e` | F | `own-red` / `fix-lane` | 117.1 | none | — | unknown |
+| [#14180](https://github.com/craigoley/remudero/pull/14180) | `W1-T10614` | `0f13faefde7e` | F | `own-red` / `fix-lane` | 117.1 | none | — | no |
 | [#14180](https://github.com/craigoley/remudero/pull/14180) | `W1-T10614` | `829d07642b93` | F | `own-red` / `fix-lane` | 53.4 | none | — | no |
 | [#14195](https://github.com/craigoley/remudero/pull/14195) | `W1-T10431` | `243e14ee6b4a` | F | `review-failed` / `fix-lane` | 94.1 | none | — | no |
 | [#14195](https://github.com/craigoley/remudero/pull/14195) | `W1-T10431` | `4f36a6b65ea1` | F | `review-failed` / `fix-lane` | 78.8 | none | — | no |
@@ -380,21 +383,21 @@ characters.
 | [#14363](https://github.com/craigoley/remudero/pull/14363) | `W1-T10561` | `a718e54209c6` | F | `own-red` / `fix-lane` | 70.4 | none | — | no |
 | [#14363](https://github.com/craigoley/remudero/pull/14363) | `W1-T10561` | `fa94f25e59aa` | R | `own-red` / `fix-lane` | 233.4 | none | — | no |
 | [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `17489e47069d` | F | `review-failed` / `fix-lane` | 205.5 | none | — | no |
-| [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `1f3f8b96527a` | F | `review-failed` / `fix-lane` | 106.0 | none | — | unknown |
+| [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `1f3f8b96527a` | F | `review-failed` / `fix-lane` | 106.0 | none | — | no |
 | [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `3cde39fb11d4` | F | `own-red` / `fix-lane` | 113.9 | none | — | no |
 | [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `426c9aaff78d` | R | `own-red` / `fix-lane` | 359.2 | none | — | no |
 | [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `7af725ee56d1` | R | `own-red` / `fix-lane` | 182.8 | none | — | no |
-| [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `7d53efb6c34f` | F | `review-failed` / `fix-lane` | 97.7 | none | — | unknown |
+| [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `7d53efb6c34f` | F | `review-failed` / `fix-lane` | 97.7 | none | — | no |
 | [#14367](https://github.com/craigoley/remudero/pull/14367) | `W1-T10617` | `d0a5d8452e3a` | R | `escalated` / `NONE` | 0.0 | none | — | no |
 | [#14383](https://github.com/craigoley/remudero/pull/14383) | `W1-T10613` | `49229ce43ef2` | F | `own-red` / `fix-lane` | 83.6 | none | — | no |
 | [#14391](https://github.com/craigoley/remudero/pull/14391) | unattributed | `314f5613df52` | F | `own-red` / `fix-lane` | 61.5 | none | — | no |
 | [#14392](https://github.com/craigoley/remudero/pull/14392) | unattributed | `9c9e3193ae84` | R | `plan-proof-unrunnable` / `operator` | 8.5 | none | — | no |
 | [#14393](https://github.com/craigoley/remudero/pull/14393) | `W1-T10675` | `ef538a82a457` | F | `own-red` / `fix-lane` | 98.7 | none | — | no |
-| [#14394](https://github.com/craigoley/remudero/pull/14394) | `W1-T10683` | `c37811b77668` | F | `own-red` / `fix-lane` | 109.6 | none | — | unknown |
+| [#14394](https://github.com/craigoley/remudero/pull/14394) | `W1-T10683` | `c37811b77668` | F | `own-red` / `fix-lane` | 109.6 | none | — | no |
 | [#14418](https://github.com/craigoley/remudero/pull/14418) | `W1-T10239` | `927371ab4a85` | F | `review-failed` / `fix-lane` | 88.0 | none | — | yes |
 | [#14428](https://github.com/craigoley/remudero/pull/14428) | `W1-T10662` | `ad671808ec90` | F | `own-red` / `fix-lane` | 81.6 | none | — | no |
-| [#14428](https://github.com/craigoley/remudero/pull/14428) | `W1-T10662` | `c54ea691f0de` | F | `review-failed` / `fix-lane` | 114.7 | none | — | unknown |
-| [#14428](https://github.com/craigoley/remudero/pull/14428) | `W1-T10662` | `f572e4495849` | F | `review-failed` / `fix-lane` | 51.6 | none | — | unknown |
+| [#14428](https://github.com/craigoley/remudero/pull/14428) | `W1-T10662` | `c54ea691f0de` | F | `review-failed` / `fix-lane` | 114.7 | none | — | no |
+| [#14428](https://github.com/craigoley/remudero/pull/14428) | `W1-T10662` | `f572e4495849` | F | `review-failed` / `fix-lane` | 51.6 | none | — | no |
 | [#14465](https://github.com/craigoley/remudero/pull/14465) | `W1-T10135` | `7b0bc7ec1c2c` | F | `own-red` / `fix-lane` | 49.8 | none | — | no |
 | [#14465](https://github.com/craigoley/remudero/pull/14465) | `W1-T10135` | `adf8c2712af8` | F | `own-red` / `fix-lane` | 84.8 | none | — | no |
 | [#14465](https://github.com/craigoley/remudero/pull/14465) | `W1-T10135` | `d2a850b14cd8` | F | `own-red` / `fix-lane` | 85.4 | none | — | no |
@@ -485,7 +488,7 @@ characters.
 | [#15041](https://github.com/craigoley/remudero/pull/15041) | `W1-T10799` | `bc873a0b9ad2` | F | `review-failed` / `fix-lane` | 163.4 | none | — | yes |
 | [#15041](https://github.com/craigoley/remudero/pull/15041) | `W1-T10799` | `db9c3893d7b0` | F | `own-red` / `fix-lane` | 54.4 | none | — | yes |
 | [#15041](https://github.com/craigoley/remudero/pull/15041) | `W1-T10799` | `e9a790f1ddfa` | F | `own-red` / `fix-lane` | 47.5 | none | — | yes |
-| [#15043](https://github.com/craigoley/remudero/pull/15043) | `W1-T4787` | `7d21f9068698` | F | `own-red` / `fix-lane` | 74.8 | none | — | unknown |
+| [#15043](https://github.com/craigoley/remudero/pull/15043) | `W1-T4787` | `7d21f9068698` | F | `own-red` / `fix-lane` | 74.8 | none | — | no |
 | [#15046](https://github.com/craigoley/remudero/pull/15046) | `W1-T9867` | `3638bc8c7012` | R | `own-red` / `fix-lane` | 107.0 | none | — | yes |
 | [#15046](https://github.com/craigoley/remudero/pull/15046) | `W1-T9867` | `7fd1ed0df19b` | F | `own-red` / `fix-lane` | 931.1 | none | — | yes |
 | [#15046](https://github.com/craigoley/remudero/pull/15046) | `W1-T9867` | `96b7fd4a5def` | F | `own-red` / `fix-lane` | 856.9 | none | — | yes |
@@ -534,7 +537,7 @@ characters.
 | [#15158](https://github.com/craigoley/remudero/pull/15158) | `W1-T9515` | `f076c6ab1fea` | F | `own-red` / `fix-lane` | 159.3 | none | — | yes |
 | [#15160](https://github.com/craigoley/remudero/pull/15160) | `W1-T10830` | `b8db47a7c434` | F | `own-red` / `fix-lane` | 78.3 | none | — | yes |
 | [#15160](https://github.com/craigoley/remudero/pull/15160) | `W1-T10830` | `ff2aa6873d4e` | F | `own-red` / `fix-lane` | 91.4 | none | — | yes |
-| [#15175](https://github.com/craigoley/remudero/pull/15175) | `W1-T10920` | `447e619c47d6` | F | `review-failed` / `fix-lane` | 107.2 | none | — | unknown |
+| [#15175](https://github.com/craigoley/remudero/pull/15175) | `W1-T10920` | `447e619c47d6` | F | `review-failed` / `fix-lane` | 107.2 | none | — | no |
 | [#15181](https://github.com/craigoley/remudero/pull/15181) | unattributed | `e207c8f1ebeb` | F | `own-red` / `fix-lane` | 109.9 | none | — | no |
 | [#15183](https://github.com/craigoley/remudero/pull/15183) | `W1-T10885` | `4564285c44f0` | R | `review-failed` / `fix-lane` | 288.8 | none | — | no |
 | [#15183](https://github.com/craigoley/remudero/pull/15183) | `W1-T10885` | `a42f4d467977` | F | `review-failed` / `fix-lane` | 94.8 | none | — | no |
@@ -569,8 +572,8 @@ characters.
 | [#15332](https://github.com/craigoley/remudero/pull/15332) | `W1-T9734` | `83965be728d2` | R | `own-red` / `fix-lane` | 17.9 | none | — | yes |
 | [#15332](https://github.com/craigoley/remudero/pull/15332) | `W1-T9734` | `bf736388b7b2` | F | `own-red` / `fix-lane` | 108.5 | none | — | yes |
 | [#15335](https://github.com/craigoley/remudero/pull/15335) | `W1-T10935` | `6400aee75970` | F | `own-red` / `fix-lane` | 113.9 | none | — | no |
-| [#15335](https://github.com/craigoley/remudero/pull/15335) | `W1-T10935` | `8621f15403f5` | F | `review-failed` / `fix-lane` | 59.4 | none | — | unknown |
-| [#15335](https://github.com/craigoley/remudero/pull/15335) | `W1-T10935` | `dbd375ec4d24` | F | `review-failed` / `fix-lane` | 80.9 | none | — | unknown |
+| [#15335](https://github.com/craigoley/remudero/pull/15335) | `W1-T10935` | `8621f15403f5` | F | `review-failed` / `fix-lane` | 59.4 | none | — | no |
+| [#15335](https://github.com/craigoley/remudero/pull/15335) | `W1-T10935` | `dbd375ec4d24` | F | `review-failed` / `fix-lane` | 80.9 | none | — | no |
 | [#15342](https://github.com/craigoley/remudero/pull/15342) | `W1-T10839` | `2183e109c3dc` | F | `review-failed` / `fix-lane` | 87.5 | none | — | yes |
 | [#15342](https://github.com/craigoley/remudero/pull/15342) | `W1-T10839` | `a07aa529b429` | R | `own-red` / `fix-lane` | 98.7 | none | — | yes |
 | [#15345](https://github.com/craigoley/remudero/pull/15345) | `W1-T10865` | `2199787271df` | R | `own-red` / `fix-lane` | 74.4 | none | — | yes |
@@ -622,7 +625,7 @@ characters.
 | [#22870](https://github.com/craigoley/remudero/pull/22870) | `W1-T17059` | `845ea22250fd` | F | `own-red` / `fix-lane` | 122.4 | none | — | yes |
 | [#22870](https://github.com/craigoley/remudero/pull/22870) | `W1-T17059` | `8b5cfc9adf48` | F | `review-failed` / `fix-lane` | 218.9 | none | — | yes |
 | [#22880](https://github.com/craigoley/remudero/pull/22880) | `W1-T17031` | `dc52292faa46` | F | `own-red` / `fix-lane` | 129.5 | none | — | yes |
-| [#22884](https://github.com/craigoley/remudero/pull/22884) | `W1-T17487` | `9bccbed614df` | F | `own-red` / `fix-lane` | 50.7 | none | — | unknown |
+| [#22884](https://github.com/craigoley/remudero/pull/22884) | `W1-T17487` | `9bccbed614df` | F | `own-red` / `fix-lane` | 50.7 | none | — | no |
 | [#22886](https://github.com/craigoley/remudero/pull/22886) | `W1-T14312` | `0917c008c330` | F | `own-red` / `fix-lane` | 70.9 | none | — | yes |
 | [#22886](https://github.com/craigoley/remudero/pull/22886) | `W1-T14312` | `6d9f8728541d` | R | `own-red` / `fix-lane` | 163.5 | none | — | yes |
 | [#22886](https://github.com/craigoley/remudero/pull/22886) | `W1-T14312` | `c1c77428f5b4` | F | `review-failed` / `fix-lane` | 452.2 | none | — | yes |
@@ -662,10 +665,10 @@ characters.
 | [#22963](https://github.com/craigoley/remudero/pull/22963) | `W1-T14119` | `d2dec8519408` | F | `own-red` / `fix-lane` | 137.2 | none | — | yes |
 | [#22969](https://github.com/craigoley/remudero/pull/22969) | `W1-T14034` | `8210db2facf7` | F | `own-red` / `fix-lane` | 153.1 | none | — | yes |
 | [#22969](https://github.com/craigoley/remudero/pull/22969) | `W1-T14034` | `92642bcc2022` | F | `own-red` / `fix-lane` | 99.3 | none | — | yes |
-| [#22973](https://github.com/craigoley/remudero/pull/22973) | `W1-T17575` | `e69bfbe53b9d` | F | `own-red` / `fix-lane` | 114.2 | none | — | unknown |
+| [#22973](https://github.com/craigoley/remudero/pull/22973) | `W1-T17575` | `e69bfbe53b9d` | F | `own-red` / `fix-lane` | 114.2 | none | — | no |
 | [#22977](https://github.com/craigoley/remudero/pull/22977) | `W1-T15237` | `9bfb60d565aa` | F | `own-red` / `fix-lane` | 78.7 | none | — | yes |
 | [#22977](https://github.com/craigoley/remudero/pull/22977) | `W1-T15237` | `b68a0688ee33` | F | `own-red` / `fix-lane` | 72.4 | none | — | yes |
-| [#22985](https://github.com/craigoley/remudero/pull/22985) | `W1-T17582` | `312ceec91ecf` | F | `review-failed` / `fix-lane` | 65.8 | none | — | unknown |
+| [#22985](https://github.com/craigoley/remudero/pull/22985) | `W1-T17582` | `312ceec91ecf` | F | `review-failed` / `fix-lane` | 65.8 | none | — | no |
 | [#22994](https://github.com/craigoley/remudero/pull/22994) | `W1-T14139` | `cbd0aa00050d` | F | `own-red` / `fix-lane` | 231.3 | none | — | yes |
 | [#23013](https://github.com/craigoley/remudero/pull/23013) | `W1-T17335` | `7446758dc156` | F | `own-red` / `fix-lane` | 89.0 | none | — | yes |
 | [#23014](https://github.com/craigoley/remudero/pull/23014) | `W1-T13976` | `346247521ce3` | F | `own-red` / `fix-lane` | 83.3 | none | — | yes |
@@ -680,32 +683,32 @@ characters.
 | [#23031](https://github.com/craigoley/remudero/pull/23031) | `W1-T16140` | `62c8cca2d7a3` | F | `own-red` / `fix-lane` | 397.8 | none | — | yes |
 | [#23065](https://github.com/craigoley/remudero/pull/23065) | `W1-T16182` | `5676baa41995` | F | `own-red` / `fix-lane` | 126.2 | none | — | yes |
 | [#23086](https://github.com/craigoley/remudero/pull/23086) | `W1-T17656` | `a2ccb92c298e` | F | `own-red` / `fix-lane` | 62.2 | none | — | yes |
-| [#23087](https://github.com/craigoley/remudero/pull/23087) | `W1-T17681` | `3e66b646cdbc` | F | `own-red` / `fix-lane` | 78.1 | none | — | unknown |
-| [#23098](https://github.com/craigoley/remudero/pull/23098) | `W1-T16705` | `6cb71cb38087` | F | `own-red` / `fix-lane` | 86.2 | none | — | unknown |
-| [#23099](https://github.com/craigoley/remudero/pull/23099) | `W1-T14507` | `951558b57f0e` | F | `own-red` / `fix-lane` | 71.9 | none | — | unknown |
+| [#23087](https://github.com/craigoley/remudero/pull/23087) | `W1-T17681` | `3e66b646cdbc` | F | `own-red` / `fix-lane` | 78.1 | none | — | no |
+| [#23098](https://github.com/craigoley/remudero/pull/23098) | `W1-T16705` | `6cb71cb38087` | F | `own-red` / `fix-lane` | 86.2 | none | — | no |
+| [#23099](https://github.com/craigoley/remudero/pull/23099) | `W1-T14507` | `951558b57f0e` | F | `own-red` / `fix-lane` | 71.9 | none | — | no |
 | [#23106](https://github.com/craigoley/remudero/pull/23106) | `W1-T14414` | `2763eabddd3f` | F | `own-red` / `fix-lane` | 152.3 | none | — | yes |
-| [#23125](https://github.com/craigoley/remudero/pull/23125) | `W1-T17740` | `2245214bb6de` | F | `review-failed` / `fix-lane` | 88.6 | none | — | unknown |
-| [#23143](https://github.com/craigoley/remudero/pull/23143) | `W1-T17738` | `596f1ad51b75` | F | `own-red` / `fix-lane` | 62.3 | none | — | unknown |
-| [#23143](https://github.com/craigoley/remudero/pull/23143) | `W1-T17738` | `e9668af2f5c7` | F | `own-red` / `fix-lane` | 66.2 | none | — | unknown |
-| [#23163](https://github.com/craigoley/remudero/pull/23163) | `W1-T17788` | `b35f58e6238a` | F | `own-red` / `fix-lane` | 45.3 | none | — | unknown |
-| [#23180](https://github.com/craigoley/remudero/pull/23180) | `W1-T17819` | `a72eac1265b9` | F | `review-failed` / `fix-lane` | 82.6 | none | — | unknown |
+| [#23125](https://github.com/craigoley/remudero/pull/23125) | `W1-T17740` | `2245214bb6de` | F | `review-failed` / `fix-lane` | 88.6 | none | — | no |
+| [#23143](https://github.com/craigoley/remudero/pull/23143) | `W1-T17738` | `596f1ad51b75` | F | `own-red` / `fix-lane` | 62.3 | none | — | no |
+| [#23143](https://github.com/craigoley/remudero/pull/23143) | `W1-T17738` | `e9668af2f5c7` | F | `own-red` / `fix-lane` | 66.2 | none | — | no |
+| [#23163](https://github.com/craigoley/remudero/pull/23163) | `W1-T17788` | `b35f58e6238a` | F | `own-red` / `fix-lane` | 45.3 | none | — | no |
+| [#23180](https://github.com/craigoley/remudero/pull/23180) | `W1-T17819` | `a72eac1265b9` | F | `review-failed` / `fix-lane` | 82.6 | none | — | no |
 | [#23200](https://github.com/craigoley/remudero/pull/23200) | `W1-T11114` | `4d7f0d6af1b0` | F | `own-red` / `fix-lane` | 68.8 | none | — | yes |
-| [#23204](https://github.com/craigoley/remudero/pull/23204) | `W1-T17853` | `fb52bc993191` | F | `own-red` / `fix-lane` | 63.7 | none | — | unknown |
+| [#23204](https://github.com/craigoley/remudero/pull/23204) | `W1-T17853` | `fb52bc993191` | F | `own-red` / `fix-lane` | 63.7 | none | — | no |
 | [#23213](https://github.com/craigoley/remudero/pull/23213) | `W1-T10779` | `7e450c8dca10` | F | `own-red` / `fix-lane` | 67.8 | none | — | yes |
 | [#23214](https://github.com/craigoley/remudero/pull/23214) | `W1-T17699` | `69c688481654` | R | `own-red` / `fix-lane` | 83.4 | none | — | yes |
 | [#23215](https://github.com/craigoley/remudero/pull/23215) | `W1-T17881` | `9a844775c706` | F | `own-red` / `fix-lane` | 63.6 | none | — | yes |
 | [#23216](https://github.com/craigoley/remudero/pull/23216) | `W1-T16877` | `7e12fd69d03c` | F | `own-red` / `fix-lane` | 74.3 | none | — | yes |
 | [#23231](https://github.com/craigoley/remudero/pull/23231) | `W1-T10786` | `b13e99710e76` | F | `own-red` / `fix-lane` | 85.9 | none | — | yes |
 | [#23297](https://github.com/craigoley/remudero/pull/23297) | `W1-T17482` | `c76dd19d5024` | F | `own-red` / `fix-lane` | 129.7 | none | — | yes |
-| [#23341](https://github.com/craigoley/remudero/pull/23341) | `W1-T17714` | `4a5eafa01a29` | F | `review-failed` / `fix-lane` | 106.3 | none | — | unknown |
-| [#23366](https://github.com/craigoley/remudero/pull/23366) | `W1-T18131` | `69dd09678c95` | F | `own-red` / `fix-lane` | 50.8 | none | — | unknown |
+| [#23341](https://github.com/craigoley/remudero/pull/23341) | `W1-T17714` | `4a5eafa01a29` | F | `review-failed` / `fix-lane` | 106.3 | none | — | no |
+| [#23366](https://github.com/craigoley/remudero/pull/23366) | `W1-T18131` | `69dd09678c95` | F | `own-red` / `fix-lane` | 50.8 | none | — | no |
 | [#23376](https://github.com/craigoley/remudero/pull/23376) | unattributed | `65f4d76eff62` | F | `own-red` / `fix-lane` | 51.1 | none | — | no |
 | [#23376](https://github.com/craigoley/remudero/pull/23376) | unattributed | `b86823696051` | F | `own-red` / `fix-lane` | 78.6 | none | — | no |
 | [#23376](https://github.com/craigoley/remudero/pull/23376) | unattributed | `ba6079cffdb1` | F | `own-red` / `fix-lane` | 51.6 | none | — | no |
-| [#23511](https://github.com/craigoley/remudero/pull/23511) | `PR-23511` | `1148b8daac67` | F | `own-red` / `fix-lane` | 78.8 | none | — | unknown |
+| [#23511](https://github.com/craigoley/remudero/pull/23511) | `PR-23511` | `1148b8daac67` | F | `own-red` / `fix-lane` | 78.8 | none | — | no |
 | [#23528](https://github.com/craigoley/remudero/pull/23528) | `W1-T9117` | `2e58b7959c52` | F | `own-red` / `fix-lane` | 89.3 | none | — | yes |
 | [#23622](https://github.com/craigoley/remudero/pull/23622) | unattributed | `445a2da718c1` | F | `own-red` / `fix-lane` | 63.5 | none | — | no |
-| [#23627](https://github.com/craigoley/remudero/pull/23627) | `W1-T18553` | `e7fb7448f8f4` | F | `own-red` / `fix-lane` | 52.8 | none | — | unknown |
+| [#23627](https://github.com/craigoley/remudero/pull/23627) | `W1-T18553` | `e7fb7448f8f4` | F | `own-red` / `fix-lane` | 52.8 | none | — | no |
 | [#23693](https://github.com/craigoley/remudero/pull/23693) | `W1-T18492` | `950eae214e03` | F | `own-red` / `fix-lane` | 65.4 | none | — | yes |
 | [#23847](https://github.com/craigoley/remudero/pull/23847) | `W1-T17609` | `b78bb9c3f3c3` | F | `own-red` / `fix-lane` | 46.3 | none | — | yes |
 | [#23878](https://github.com/craigoley/remudero/pull/23878) | `W1-T18777` | `10875a507506` | F | `own-red` / `fix-lane` | 45.4 | none | — | yes |
@@ -715,10 +718,10 @@ characters.
 | [#23978](https://github.com/craigoley/remudero/pull/23978) | `W1-T18729` | `8037fd4e56f4` | F | `own-red` / `fix-lane` | 61.3 | none | — | yes |
 | [#24018](https://github.com/craigoley/remudero/pull/24018) | `W1-T15732` | `4b588e9680bd` | F | `own-red` / `fix-lane` | 87.7 | none | — | yes |
 | [#24021](https://github.com/craigoley/remudero/pull/24021) | `W1-T15846` | `74d972d53ba0` | F | `review-failed` / `fix-lane` | 61.3 | none | — | yes |
-| [#24026](https://github.com/craigoley/remudero/pull/24026) | `W1-T18941` | `6a22f90b156a` | F | `review-failed` / `fix-lane` | 59.4 | none | — | unknown |
+| [#24026](https://github.com/craigoley/remudero/pull/24026) | `W1-T18941` | `6a22f90b156a` | F | `review-failed` / `fix-lane` | 59.4 | none | — | no |
 | [#24037](https://github.com/craigoley/remudero/pull/24037) | `W1-T18896` | `7dab7bde4591` | F | `own-red` / `fix-lane` | 66.1 | none | — | yes |
 | [#24039](https://github.com/craigoley/remudero/pull/24039) | `W1-T18731` | `17efe9e3f4c5` | F | `review-failed` / `fix-lane` | 94.3 | none | — | yes |
-| [#24041](https://github.com/craigoley/remudero/pull/24041) | `W1-T18954` | `1f55e38a5c33` | F | `review-failed` / `fix-lane` | 47.2 | none | — | unknown |
+| [#24041](https://github.com/craigoley/remudero/pull/24041) | `W1-T18954` | `1f55e38a5c33` | F | `review-failed` / `fix-lane` | 47.2 | none | — | no |
 | [#24042](https://github.com/craigoley/remudero/pull/24042) | `W1-T15806` | `483d687de84c` | F | `review-failed` / `fix-lane` | 75.5 | none | — | yes |
 | [#24058](https://github.com/craigoley/remudero/pull/24058) | `W1-T18732` | `e25dad9a8d76` | F | `own-red` / `fix-lane` | 87.4 | none | — | yes |
 | [#24063](https://github.com/craigoley/remudero/pull/24063) | `W1-T18725` | `2c185ee0a61e` | F | `own-red` / `fix-lane` | 59.3 | none | — | yes |
@@ -753,15 +756,15 @@ characters.
 | [#24188](https://github.com/craigoley/remudero/pull/24188) | `W1-T15961` | `24d191e44484` | F | `own-red` / `fix-lane` | 46.6 | none | — | yes |
 | [#24196](https://github.com/craigoley/remudero/pull/24196) | `W1-T15959` | `9780a6413da7` | R | `own-red` / `fix-lane` | 73.5 | none | — | yes |
 | [#24198](https://github.com/craigoley/remudero/pull/24198) | `W1-T15976` | `9917e382a986` | R | `review-failed` / `fix-lane` | 59.8 | none | — | yes |
-| [#24204](https://github.com/craigoley/remudero/pull/24204) | `W1-T19059` | `50f16abe3ad6` | F | `review-failed` / `fix-lane` | 52.8 | none | — | unknown |
+| [#24204](https://github.com/craigoley/remudero/pull/24204) | `W1-T19059` | `50f16abe3ad6` | F | `review-failed` / `fix-lane` | 52.8 | none | — | no |
 | [#24213](https://github.com/craigoley/remudero/pull/24213) | `W1-T15572` | `29140ae24c16` | F | `own-red` / `fix-lane` | 97.4 | none | — | yes |
-| [#24218](https://github.com/craigoley/remudero/pull/24218) | `W1-T19065` | `6cf3b31b17b5` | F | `own-red` / `fix-lane` | 100.3 | none | — | unknown |
+| [#24218](https://github.com/craigoley/remudero/pull/24218) | `W1-T19065` | `6cf3b31b17b5` | F | `own-red` / `fix-lane` | 100.3 | none | — | no |
 | [#24228](https://github.com/craigoley/remudero/pull/24228) | `W1-T16013` | `13a44a489ed5` | F | `own-red` / `fix-lane` | 65.2 | none | — | yes |
 | [#24233](https://github.com/craigoley/remudero/pull/24233) | `unfiled` | `5a63e5ecd6c8` | F | `review-failed` / `fix-lane` | 78.3 | none | — | no |
-| [#24268](https://github.com/craigoley/remudero/pull/24268) | `W1-T18752` | `fda1342cc93f` | F | `own-red` / `fix-lane` | 47.7 | none | — | unknown |
+| [#24268](https://github.com/craigoley/remudero/pull/24268) | `W1-T18752` | `fda1342cc93f` | F | `own-red` / `fix-lane` | 47.7 | none | — | no |
 | [#24272](https://github.com/craigoley/remudero/pull/24272) | `W1-T15548` | `94d098333c06` | R | `own-red` / `fix-lane` | 55.6 | none | — | yes |
 | [#24272](https://github.com/craigoley/remudero/pull/24272) | `W1-T15548` | `b00886292f72` | F | `own-red` / `fix-lane` | 66.8 | none | — | yes |
-| [#24273](https://github.com/craigoley/remudero/pull/24273) | `W1-T19097` | `5e9c7e640deb` | F | `own-red` / `fix-lane` | 46.0 | none | — | unknown |
+| [#24273](https://github.com/craigoley/remudero/pull/24273) | `W1-T19097` | `5e9c7e640deb` | F | `own-red` / `fix-lane` | 46.0 | none | — | no |
 | [#24275](https://github.com/craigoley/remudero/pull/24275) | `W1-T14006` | `db9a144bc23e` | F | `own-red` / `fix-lane` | 84.6 | none | — | yes |
 | [#24276](https://github.com/craigoley/remudero/pull/24276) | `unfiled` | `65e1896d4b4c` | F | `own-red` / `fix-lane` | 97.5 | none | — | no |
 | [#24281](https://github.com/craigoley/remudero/pull/24281) | `W1-T15550` | `b59d2aed9e8c` | F | `own-red` / `fix-lane` | 52.0 | none | — | yes |
@@ -778,6 +781,6 @@ characters.
 | [#24342](https://github.com/craigoley/remudero/pull/24342) | `W1-T19108` | `4acb52f191df` | F | `own-red` / `fix-lane` | 69.9 | none | — | yes |
 | [#24342](https://github.com/craigoley/remudero/pull/24342) | `W1-T19108` | `f5ef9a07c67a` | F | `own-red` / `fix-lane` | 69.9 | none | — | yes |
 | [#24364](https://github.com/craigoley/remudero/pull/24364) | `W1-T15748` | `ad7dfea599c7` | F | `own-red` / `fix-lane` | 108.8 | none | — | yes |
-| [#24372](https://github.com/craigoley/remudero/pull/24372) | `W1-T19139` | `1564a806ebf6` | F | `review-failed` / `fix-lane` | 64.0 | none | — | unknown |
+| [#24372](https://github.com/craigoley/remudero/pull/24372) | `W1-T19139` | `1564a806ebf6` | F | `review-failed` / `fix-lane` | 64.0 | none | — | no |
 | [#24378](https://github.com/craigoley/remudero/pull/24378) | `W1-T19113` | `389208f34eb2` | F | `own-red` / `fix-lane` | 71.3 | none | — | yes |
 | [#24380](https://github.com/craigoley/remudero/pull/24380) | `W1-T16481` | `033d64a47fb3` | F | `own-red` / `fix-lane` | 71.0 | none | — | yes |
