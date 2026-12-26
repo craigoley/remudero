@@ -7,6 +7,9 @@
  * It covers the pull requests a run handed off and those with a risk row of their own, in every repository. In the
  * repository this checkout is of, it covers every pull request, also one opened by hand or by Dependabot (W1-T19157),
  * unless policy says that those rulings are only recorded.
+ *
+ * A go-ahead holds for a later head that only took main in. Main moves during most waits for a ruling, so asking again at
+ * every refresh kept a passed pull request waiting: #24340 was let go three times on 2026-12-26 with one unchanged diff.
  */
 import { statSync } from "node:fs";
 import { prUrlKey } from "./ledger-carry.js";
@@ -90,13 +93,28 @@ export function isOutsideRunStop(row: Row): boolean {
     row.availability !== "unavailable" && row.handoff === OPENED_OUTSIDE_A_RUN;
 }
 
+/** What the reviewer recorded a head to be: the pull request's own diff over main, and the task contract it was held to.
+ *  `undefined` when either is unread, which never matches another head. */
+function changeAt(lines: Iterable<Row>, prUrl: string, headSha: string): string | undefined {
+  let change: string | undefined;
+  for (const line of lines) {
+    if (line.step !== "review.posted" || line.pr_url !== prUrl || line.head_sha !== headSha) continue;
+    change = typeof line.own_diff_digest === "string" && typeof line.review_contract_digest === "string"
+      ? `${line.own_diff_digest} ${line.review_contract_digest}`
+      : undefined;
+  }
+  return change;
+}
+
 /** The judge's newest word on this head. A ruling whose judge was unavailable is no ruling, and a stop whose issue was
- *  never filed (the run ended between the two rows) is asked again, since nobody was told of it. `outsideRuns` is
- *  {@link outsideRunMode} on every production path: the arm's real deps, the sweep's effects and the review post. */
-export function riskJudgmentAtHead(lines: Iterable<Row>, head: RiskGateHead,
+ *  never filed (the run ended between the two rows) is asked again, since nobody was told of it. A head with no word of
+ *  its own takes the pull request's newest one when that is a go-ahead for the same change; a stop is never taken over.
+ *  `outsideRuns` is {@link outsideRunMode} on every production path: the arm's real deps, the sweep's effects and the review post. */
+export function riskJudgmentAtHead(lines: ReadonlyArray<Row>, head: RiskGateHead,
   outsideRuns?: OutsideRunModeReader): RiskJudgmentAtHead {
   let handoff: string | undefined;
   let judgedElsewhere: string | undefined;
+  let letGoAt: string | undefined;
   let ruling: RiskJudgmentAtHead | undefined;
   for (const line of lines) {
     if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === head.prUrl) {
@@ -107,6 +125,7 @@ export function riskJudgmentAtHead(lines: Iterable<Row>, head: RiskGateHead,
     if (line.head_sha !== head.headSha) {
       // A ruling on an older head of a PR no run handed off covers the next head only as far as policy still says so.
       if (line.handoff !== OPENED_OUTSIDE_A_RUN) judgedElsewhere = JUDGED_AT_ANOTHER_HEAD;
+      letGoAt = decided && line.action === "proceed" && typeof line.head_sha === "string" ? line.head_sha : undefined;
     } else if (!decided) {
       ruling = { state: "stopped", ...(typeof line.issue_url === "string" ? { issueUrl: line.issue_url } : {}) };
     } else {
@@ -114,6 +133,8 @@ export function riskJudgmentAtHead(lines: Iterable<Row>, head: RiskGateHead,
     }
   }
   if (ruling !== undefined) return ruling;
+  const change = letGoAt === undefined ? undefined : changeAt(lines, head.prUrl, head.headSha);
+  if (letGoAt !== undefined && change !== undefined && change === changeAt(lines, head.prUrl, letGoAt)) return { state: "proceed" };
   if (handoff !== undefined) return { state: "unjudged", handoff };
   if (judgedElsewhere !== undefined) return { state: "unjudged", handoff: judgedElsewhere };
   return outsideRuns?.(head.prUrl) === "block" ? { state: "unjudged", handoff: OPENED_OUTSIDE_A_RUN } : { state: "not-covered" };
