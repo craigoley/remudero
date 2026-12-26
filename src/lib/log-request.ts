@@ -740,12 +740,38 @@ function containerCpuFold(): Fold {
   };
 }
 
+/** Where each loop's thread was during its stalls. A row from before the profiler read this adds nothing, so its silence is never a zero. */
+class StalledThreadTime {
+  readonly #loops = new Map<string, { stalls: number; queued: number; faults: number; ms: number[] }>();
+
+  add(row: Row): void {
+    const [blocked, ran] = [usableMs(row.lag_ms), usableMs(row.cpu_ms)];
+    if (blocked === undefined || ran === undefined) return;
+    const queued = usableMs(row.run_queue_ms);
+    const children = usableMs(row.sync_spawn_ms) ?? 0;
+    const step = row.step as string;
+    const loop = this.#loops.get(step) ?? { stalls: 0, queued: 0, faults: 0, ms: [0, 0, 0, 0, 0] };
+    const times = [blocked, ran, queued ?? 0, children, Math.max(0, blocked - ran - (queued ?? 0) - children)];
+    this.#loops.set(step, { stalls: loop.stalls + 1, queued: loop.queued + (queued === undefined ? 0 : 1),
+      faults: loop.faults + (usableMs(row.process_major_faults) ?? 0), ms: loop.ms.map((ms, i) => ms + times[i]!) });
+  }
+
+  tables(): LogRequestTable[] {
+    if (this.#loops.size === 0) return [];
+    return [table("Where the loop's thread was in those stalls, in seconds",
+      ["step", "stalls that say", "blocked", "running", "waiting for a CPU", "in sync children", "waiting for something else", "pages read from disk by the process"],
+      [...this.#loops].sort((a, b) => a[0].localeCompare(b[0])).map(([step, { stalls, queued, faults, ms: [blocked, ran, wait, children, rest] }]) =>
+        [step, String(stalls), seconds(blocked!), seconds(ran!), queued === 0 ? "not known" : seconds(wait!), seconds(children!), seconds(rest!), String(faults)]))];
+  }
+}
+
 /** What blocked the event loops of the daemon and of serve, from the profile that each stall leaves. */
 function loopBlockersFold(): Fold {
   const loops = new Map<string, { stalls: number; longest: number; ms: number[] }>();
   const callers = new FrameRanking("top_callers", "self_ms");
   const inclusive = new FrameRanking("top_inclusive", "total_ms", true);
   const spawns = new FrameRanking("sync_spawn_callers", "self_ms");
+  const thread = new StalledThreadTime();
   let unusable = 0;
   let unnamed = 0;
   const stallMs: StallMs = (value) => {
@@ -762,6 +788,7 @@ function loopBlockersFold(): Fold {
       if (!callers.add(row, stallMs)) unnamed++;
       inclusive.add(row, stallMs);
       spawns.add(row, stallMs);
+      thread.add(row);
     },
     result() {
       if (loops.size === 0) return { facts: ["No loop stall is recorded in this window. A profiler that failed records none until the next restart."], tables: [] };
@@ -773,6 +800,7 @@ function loopBlockersFold(): Fold {
           `Code outside this repository, its packages and Node reads "${OTHER_CODE}"`],
         tables: [table("Stalls of each loop, in seconds", ["step", "stalls", "longest", ...Object.keys(STALL_TIMES)], [...loops]
           .sort((a, b) => a[0].localeCompare(b[0])).map(([step, l]) => [step, String(l.stalls), seconds(l.longest), ...l.ms.map(seconds)])),
+        ...thread.tables(),
         ...callers.tables("Functions that held the loop, with the builtins they called", blockedMs),
         ...inclusive.tables("Functions with everything they called", blockedMs),
         ...spawns.tables("Functions that waited for a synchronous child process", blockedMs)],
@@ -899,7 +927,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | timeline | the steps of named runs or tasks in order | \`runs\` or \`tasks\`, up to 20 of each |
 | next | what followed each row, and how soon | \`then\`: \`steps\`, \`where\`, \`match\` (${MATCH_FIELDS.join(", ")}), \`within_minutes\`, optional \`by\` |
 | repeats | how often one task or pull request ended the same way without success and which error steps came back all day (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
-| loop_blockers | how long the event loops of the daemon and of serve were blocked, and which functions held them longest (its steps are fixed, so it takes no \`steps\`; ask for one loop with \`"where": {"step": "${DAEMON_LOOP_STALL_STEPS.profile}"}\`) | none |
+| loop_blockers | how long the event loops of the daemon and of serve were blocked, which functions held them longest, and whether their threads ran or waited (its steps are fixed, so it takes no \`steps\`; ask for one loop with \`"where": {"step": "${DAEMON_LOOP_STALL_STEPS.profile}"}\`) | none |
 | main_thread_cpu | what the daemon's main thread spends its CPU on, and which functions make the garbage it collects (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | container_cpu | which work and which programs use the CPU of the daemon's container, from the daemon itself to its reviews, tests and git (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | run_child_cpu | what the processes that run builds, fixes, reviews, garden passes and measurements spend their CPU on, by kind and by function; one run in eight reports, and one garden pass or measurement in three (its steps are fixed, so it takes no \`steps\`; ask for one kind with \`"where": {"kind": "measurement"}\`) | none |
