@@ -97,6 +97,32 @@ test("a recycle recognizes formatted running state with either numeric field las
   }
 });
 
+const killRows = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+  .filter((row) => row.step === "recycle.cadence_child_killed");
+
+test("W1-T19251: a recycle records the live run when the state also names an older run", (t) => {
+  const older = { runId: "MEASUREMENT-CADENCE-CHILD-1791000000000", pid: 7, attempt: 2, startedAt: "2026-10-09T07:26:18Z", status: "done" };
+  for (const nested of [
+    { history: { unfinished: { runs: 1, newest: { ...older, cause: "crash" } } } },
+    { previousMeasurementCompletion: { runId: older.runId, startedAt: older.startedAt } },
+  ]) {
+    const r = recycle(t, { stateText: JSON.stringify({ ...DEAD, ...nested }) });
+    const marker = JSON.parse(readFileSync(join(r.dir, "marker-before-stop"), "utf8"));
+    assert.deepEqual({ ...marker, at: MARKER.at }, MARKER);
+    assert.deepEqual(killRows(join(r.dir, "ledger-before-stop")).map((row) => [row.cadence_run_id, row.cadence_pid, row.attempt]), [[RUN, 42, 1]]);
+  }
+});
+
+test("W1-T19251: a recycle records nothing from a malformed state and still completes", (t) => {
+  const live = JSON.stringify(DEAD);
+  for (const stateText of [live.slice(0, -1), "", "null", `[${live}]`, JSON.stringify({ previous: DEAD }),
+    JSON.stringify({ ...DEAD, pid: "42" }), JSON.stringify({ ...DEAD, attempt: 0 }), JSON.stringify({ ...DEAD, runId: `${RUN} x` })]) {
+    const r = recycle(t, { stateText });
+    assert.equal(existsSync(r.marker), false, stateText);
+    assert.deepEqual(killRows(join(r.dir, "ledger-before-stop")), [], stateText);
+  }
+});
+
 test("a recycle records only a running state and the exact live cadence run and pid", (t) => {
   for (const opts of [
     { absent: true }, { state: { status: "done" as const } }, { process: "" },
