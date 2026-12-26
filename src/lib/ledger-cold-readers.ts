@@ -163,7 +163,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/operator-agent.ts": "readOperatorAgentUnion readOperatorAgentUnionAsync",
     "src/lib/opportunity-outcomes.ts": "readSources",
     "src/lib/ops-pr-watch.ts": "readOpsPullRequestWatchLines",
-    "src/lib/panel-graph.ts": "readRetainedHumanReleases inboxReplyAuditState",
+    "src/lib/panel-graph.ts": "readRetainedHumanReleases inboxReplyAuditState newestActivityRows",
     "src/lib/papercuts.ts": "readPapercutInventory",
     "src/lib/plan-task-move.ts": "observeStalledMoves",
     "src/lib/pr-open.ts": "previousRefusedOpen",
