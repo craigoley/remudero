@@ -34464,7 +34464,7 @@ function uncommittedPaths(checkoutRoot: string): string[] {
 }
 
 /** A sandbox placeholder (char device, fifo, socket) is no change a builder made; a deleted path (no entry) stays. */
-function isDeviceEntry(checkoutRoot: string, path: string): boolean {
+export function isDeviceEntry(checkoutRoot: string, path: string): boolean {
   try {
     const st = lstatSync(join(checkoutRoot, path));
     return st.isCharacterDevice() || st.isBlockDevice() || st.isFIFO() || st.isSocket();
