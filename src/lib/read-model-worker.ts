@@ -1682,13 +1682,18 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     const home = slots[0];
     if (home === undefined || home.db === undefined || home.lease === undefined) return;
     const db = home.db;
-    const write = (): void => withWriteTransaction(db, home.lease!, () => persistBodyInTransaction(db, entry));
-    try { write(); }
+    retryBusy(() => withWriteTransaction(db, home.lease!, () => persistBodyInTransaction(db, entry)));
+  }
+
+  /**
+   * W1-T19112: a competing writer (the projector) that held the file past one busy deadline is transient; one more
+   * deadline's wait ends most of those failures. Every other failure, and a second busy one, still propagates and is logged.
+   */
+  function retryBusy<T>(write: () => T): T {
+    try { return write(); }
     catch (error) {
-      // W1-T19112: a competing writer (the projector) that held the file past one busy deadline is transient; one more
-      // deadline's wait ends most of those failures. Every other failure, and a second busy one, still propagates and is logged.
       if (((error as { errcode?: number }).errcode ?? 0) % 256 !== 5) throw error;
-      write();
+      return write();
     }
   }
 
@@ -1851,7 +1856,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     try {
       if (switches.projector !== "on" || home === undefined || home.db === undefined || home.lease === undefined) throw new Error("Inbox population has no held projector write fence");
       const db = home.db, now = clock.now();
-      const committed = withWriteTransaction(db, home.lease, () => {
+      const committed = retryBusy(() => withWriteTransaction(db, home.lease!, () => {
         const raw = db.meta(INBOX_QUALIFICATION_POPULATION_META), previous = raw === undefined ? undefined : parseInboxShadowPopulation(raw);
         const population = inboxShadowPopulation(built.bodies, inboxScope, now, previous);
         const entries: ReadModelBodyEntry[] = built.bodies.map(({ key, data, sources }) => {
@@ -1869,7 +1874,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         db.prepare("INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").run(INBOX_QUALIFICATION_POPULATION_META, JSON.stringify(population));
         db.prepare("DELETE FROM meta WHERE k = ?").run(INBOX_QUALIFICATION_ERROR_META);
         return { population, entries, retired };
-      });
+      }));
       inboxQualificationRefusal = undefined;
       for (const entry of committed.entries) publishEntry(entry, true);
       for (const key of committed.retired) drop(INBOX_VIEW_NAME, key, true);
