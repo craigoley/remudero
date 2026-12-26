@@ -29,8 +29,8 @@ export type SpawnVia = "helper" | "direct";
  * line goes to `<stateDir>/telemetry/<name>.<UTC day>.ndjson`, a path no ledger reader opens.
  */
 export const TELEMETRY_DETAIL_DIR = "telemetry";
-/** One side file's append bound: twice the largest per-day ledger bytes measured for these steps on 2026-12-26
- *  (`spawn.routed`, 41 MB a day over 7 days). */
+/** BACKSTOP: one side file's append bound, twice the largest per-day ledger bytes measured for these steps on
+ *  2026-12-26 (`spawn.routed`, 41 MB a day over 7 days), so a healthy day stays under half of it. */
 export const TELEMETRY_DETAIL_DAY_BOUND_BYTES = 82_000_000;
 
 /** Appends `records` to the day's side file and names it (relative to `stateDir`). Past `boundBytes` none are written
@@ -70,6 +70,13 @@ type RoutedGroup = { via: SpawnVia; command: string | undefined; count: number; 
 const routedGroups = new Map<string, RoutedGroup>();
 let routedDetail: Array<RoutedCall & { ts: string }> = [];
 let routedDropped = 0;
+let summarizingRouted = false;
+
+/** W1-T14006: on while a caller runs {@link flushSpawnRoutedSummary} on its tick: each helper call is then tallied for
+ *  that summary, and only a call carrying a `reason` also writes its own `spawn.routed` row. */
+export function summarizeRoutedSpawns(on: boolean): void {
+  summarizingRouted = on;
+}
 
 const twoPlaces = (value: number): number => Math.round(value * 100) / 100;
 
@@ -187,7 +194,7 @@ export interface SpawnHelper {
 
 export interface SpawnHelperOptions {
   /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms and any fallback reason. With
-   *  `summarizeRouted`, only the rows carrying a reason. */
+   *  {@link summarizeRoutedSpawns} on, only the rows carrying a reason. */
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** The helper's old-space ceiling, in MB. Its resident size is what it touches, not this bound. */
   heapMb?: number;
@@ -197,9 +204,6 @@ export interface SpawnHelperOptions {
   source?: string;
   /** W1-T18527: the niceness a routed child running `file` starts at; absent or undefined, it keeps the helper's. */
   niceness?: (file: string) => number | undefined;
-  /** W1-T14006: set by a caller that runs {@link flushSpawnRoutedSummary} on its tick: each call is tallied for that
-   *  summary, and only a call carrying a `reason` also writes its own `spawn.routed` row. */
-  summarizeRouted?: boolean;
 }
 
 /** The helper's whole program: CommonJS on `node -e`, so it loads nothing from this repository. */
@@ -349,8 +353,8 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       if (!options.log) return;
       const call = { via, sync_ms: twoPlaces(syncMs), command: file.split("/").pop(),
         ...(reason === undefined ? {} : { reason }) };
-      if (options.summarizeRouted) tallyRouted(call);
-      if (!options.summarizeRouted || reason !== undefined) options.log("spawn.routed", call);
+      if (summarizingRouted) tallyRouted(call);
+      if (!summarizingRouted || reason !== undefined) options.log("spawn.routed", call);
     } catch (error) {
       void error; // Reason: the row is observability; a throwing logger must never cost the spawn's result.
     }

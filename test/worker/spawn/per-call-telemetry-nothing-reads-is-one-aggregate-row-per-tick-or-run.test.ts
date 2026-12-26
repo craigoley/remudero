@@ -28,6 +28,7 @@ import {
   installSpawnHelper,
   runRouted,
   startSpawnHelper,
+  summarizeRoutedSpawns,
   TELEMETRY_DETAIL_DAY_BOUND_BYTES,
 } from "#src/lib/spawn-helper.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -87,7 +88,7 @@ test("W1-T14006 criterion 1: spawn.routed and pacing waits are one summary row p
   installSpawnHelper(undefined);
   const stateDir = temp(t, "telemetry-state");
   const { rows, log } = capture();
-  // The production boot installs the helper; the production tick loop flushes it.
+  // The production boot installs the helper; the production tick loop switches the tally on and flushes it.
   await daemonBoot(log, {});
   const helper = installedSpawnHelper();
   t.after(() => { helper?.stop(); installSpawnHelper(undefined); });
@@ -96,11 +97,19 @@ test("W1-T14006 criterion 1: spawn.routed and pacing waits are one summary row p
     await runRouted({ file: "true" });
     await runRouted({ file: "true" });
   };
-  await spawnTwice();
-  await execFileRouted("git", ["--version"], { encoding: "utf8" });
+  // Before the loop runs nothing would flush a tally, so a call writes its own row.
+  await runRouted({ file: "true" });
+  assert.equal(of(rows, "spawn.routed").length, 1);
+  rows.length = 0;
   for (const waitMs of [8, 25]) await loopWait(waitMs);
-  await ticks(t, stateDir, log, [async () => { await spawnTwice(); await loopWait(62); }],
-    async () => { await runRouted({ file: "true" }); await loopWait(40); });
+  await ticks(t, stateDir, log, [
+    async () => {
+      await spawnTwice();
+      await execFileRouted("git", ["--version"], { encoding: "utf8" });
+      await loopWait(62);
+    },
+    spawnTwice,
+  ], async () => { await runRouted({ file: "true" }); await loopWait(40); });
 
   assert.deepEqual(of(rows, "spawn.routed"), [], "no call writes its own row");
   assert.deepEqual(of(rows, "github.pace.loop_wait"), [], "no wait writes its own row");
@@ -134,6 +143,9 @@ test("W1-T14006 criterion 1: spawn.routed and pacing waits are one summary row p
   const detail = (rowsNamed: Row[]) => jsonLines(join(stateDir, String(rowsNamed[0]!.detail_file)));
   assert.equal(detail(spawned).length, spawned.reduce((n, row) => n + (row.calls as number), 0), "a line for every call");
   assert.deepEqual(detail(paced).map((line) => line.wait_ms), [8, 25, 62, 40]);
+  // The stopped loop leaves the tally off again.
+  await runRouted({ file: "true" });
+  assert.equal(of(rows, "spawn.routed").length, 1);
 });
 
 test("W1-T14006 criterion 2: a worker run writes one tool-lineage summary row, and a delivery failure is still recorded", (t) => {
@@ -210,8 +222,9 @@ test("W1-T14006 criterion 3: per-call detail is a side file outside the ledger, 
   writeFileSync(rotation, history);
 
   const { rows, log } = capture();
-  const helper = startSpawnHelper({ log, summarizeRouted: true });
-  t.after(() => helper.stop());
+  summarizeRoutedSpawns(true);
+  const helper = startSpawnHelper({ log });
+  t.after(() => { helper.stop(); summarizeRoutedSpawns(false); });
   await helper.run({ file: "true" });
   flushSpawnRoutedSummary(log, stateDir);
   await loopWait(8);
@@ -245,8 +258,9 @@ test("W1-T14006 criterion 3: per-call detail is a side file outside the ledger, 
 test("W1-T14006 criterion 4: error rows stay per call, no state directory keeps per-call rows, and a logger's throw costs nothing", async (t) => {
   takeGhPaceLoopWaits();
   const { rows, log } = capture();
-  const helper = startSpawnHelper({ log, summarizeRouted: true });
-  t.after(() => helper.stop());
+  summarizeRoutedSpawns(true);
+  const helper = startSpawnHelper({ log });
+  t.after(() => { helper.stop(); summarizeRoutedSpawns(false); });
 
   // A fallback's row is written at once, unchanged, and the call is counted too.
   helper.noteDirect("/usr/bin/git", 1.234, "unsupported_encoding");
@@ -264,7 +278,7 @@ test("W1-T14006 criterion 4: error rows stay per call, no state directory keeps 
   // A throwing logger costs neither a spawn's result nor the tick.
   const broken = () => { throw new Error("ledger down"); };
   const stateDir = temp(t, "telemetry-throw");
-  const throwing = startSpawnHelper({ log: broken, summarizeRouted: true });
+  const throwing = startSpawnHelper({ log: broken });
   t.after(() => throwing.stop());
   assert.equal((await throwing.run({ file: "true" })).exitCode, 0);
   assert.doesNotThrow(() => flushSpawnRoutedSummary(broken, stateDir));

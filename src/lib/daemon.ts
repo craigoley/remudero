@@ -44,7 +44,7 @@ import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js"
 import { createTickSteps, DISPATCH_TICK_STEP, type TickStepStage } from "./tick-steps.js";
 import { DAEMON_LOOP_STALL_STEPS, type StallLog } from "./loop-stall-profiler.js";
 import { daemonChildNiceness } from "./daemon-child-priority.js";
-import { bootSpawnHelper, flushSpawnRoutedSummary, SPAWN_HELPER_SWITCH, startSpawnHelper, tryAppendTelemetryDetail } from "./spawn-helper.js";
+import { bootSpawnHelper, flushSpawnRoutedSummary, SPAWN_HELPER_SWITCH, startSpawnHelper, summarizeRoutedSpawns, tryAppendTelemetryDetail } from "./spawn-helper.js";
 
 
 import type {
@@ -4793,9 +4793,7 @@ export async function daemonBoot(
     sweepMarkMs = atMs;
   };
   // W1-T9754/W1-T13437: the helper starts while this process is small, unless the switch is "off"; one row either way.
-  // W1-T14006: runDaemon flushes the helper's per-call tally into one summary row each tick.
-  bootSpawnHelper(log, env, "daemon.spawn_helper", (options) =>
-    startSpawnHelper({ ...options, niceness: daemonChildNiceness, summarizeRouted: true }));
+  bootSpawnHelper(log, env, "daemon.spawn_helper", (options) => startSpawnHelper({ ...options, niceness: daemonChildNiceness }));
   sweepDone("spawn_helper");
   // The boot-rate invariant: the shape-not-cause check. Logged either way, so the invariant's own
   // pass or fail is part of the boot record, not only its breaches (W1-T215).
@@ -6565,6 +6563,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   const heapShadowStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
   // W1-T14006: where the tick's per-call telemetry detail goes; undefined keeps one row for each call.
   const telemetryStateDir = heapShadowStateDir;
+  // From here the loop flushes the helper's calls each tick; a boot's calls before it wrote their own rows.
+  if (telemetryStateDir !== undefined) summarizeRoutedSpawns(true);
   let nearLimitHeapTelemetry = deps.nearLimitHeapTelemetry;
   let nearLimitFailureReported = false;
   const nearLimitFailure = ({ reason }: { reason: unknown }): void => {
@@ -6850,6 +6850,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       if (telemetryStateDir !== undefined) {
         drainGhPaceLoopWaits(log, telemetryStateDir);
         flushSpawnRoutedSummary(emitLog, telemetryStateDir);
+        summarizeRoutedSpawns(false);
       }
     }
   };
