@@ -14392,6 +14392,10 @@ export interface PostReviewStatusGuardedOpts {
   state: PostableReviewState;
   signal?: AbortSignal;
   outboxBeforePost?: true;
+  /** W1-T12053: the comment and the status text a verdict is kept with when it can't be posted: the ones its caller would
+   *  have published. Without them the entry holds text built from the full verdict. */
+  commentBody?: (verdict: ReviewVerdict) => string | undefined;
+  keptDescription?: (state: PostableReviewState) => string;
   description?: string;
   /** The PR the lock/ledger key off — every real caller already keys its `review.posted` ledger lines by this same id
    * (the task id, or the `dep-review-PR<n>`/`PR-<n>` synthetic ids `run-task.ts` falls back to). */
@@ -15382,19 +15386,22 @@ function writeReviewOutboxEntry(opts: PostReviewStatusGuardedOpts, description: 
   if (opts.state === "pending" || opts.prUrl === undefined || opts.reviewInputDigest === undefined) {
     return { ok: false, reason: "not a terminal verdict keyed by its PR and review input" };
   }
-  const entry: ReviewOutboxEntry = {
-    version: REVIEW_OUTBOX_VERSION, input_key: opts.reviewInputDigest, head_sha: opts.sha, state: opts.state,
-    description, comment_body: reviewOutboxCommentBody(opts.verdict), owner: opts.owner, repo: opts.repo, task_id: opts.taskId,
-    pr_url: opts.prUrl, run_id: opts.runId, evidence: opts.evidence, review_decision_digest: opts.reviewDecisionDigest,
-    review_engine_revision: opts.reviewEngineRevision, decision_verdict: opts.verdict,
-    evaluator_provenance: opts.evaluatorProvenance,
-    ...(opts.presentedFailureIds !== undefined ? { presented_failure_ids: [...opts.presentedFailureIds] } : {}),
-    ...(opts.reviewerCodeFreshness?.status === "fresh" ? { reviewer_code_sha: opts.reviewerCodeFreshness.codeSha } : {}),
-    ...(typeof opts.semanticJudgement?.reviewerOutcome === "string" ? { reviewer_outcome: opts.semanticJudgement.reviewerOutcome } : {}),
-    written_at: systemClock.iso(),
-    ...(posting ? { posting: true as const } : {}),
-  };
   try {
+    // Inside the try: text the caller could not build is no entry, never one with the full reasons in it.
+    const entry: ReviewOutboxEntry = {
+      version: REVIEW_OUTBOX_VERSION, input_key: opts.reviewInputDigest, head_sha: opts.sha, state: opts.state,
+      description: opts.keptDescription ? opts.keptDescription(opts.state) : description,
+      comment_body: opts.commentBody && opts.verdict ? opts.commentBody(opts.verdict) : reviewOutboxCommentBody(opts.verdict),
+      owner: opts.owner, repo: opts.repo, task_id: opts.taskId,
+      pr_url: opts.prUrl, run_id: opts.runId, evidence: opts.evidence, review_decision_digest: opts.reviewDecisionDigest,
+      review_engine_revision: opts.reviewEngineRevision, decision_verdict: opts.verdict,
+      evaluator_provenance: opts.evaluatorProvenance,
+      ...(opts.presentedFailureIds !== undefined ? { presented_failure_ids: [...opts.presentedFailureIds] } : {}),
+      ...(opts.reviewerCodeFreshness?.status === "fresh" ? { reviewer_code_sha: opts.reviewerCodeFreshness.codeSha } : {}),
+      ...(typeof opts.semanticJudgement?.reviewerOutcome === "string" ? { reviewer_outcome: opts.semanticJudgement.reviewerOutcome } : {}),
+      written_at: systemClock.iso(),
+      ...(posting ? { posting: true as const } : {}),
+    };
     const renamed = writeAtomic(reviewOutboxEntryPath(opts.ledgerPath, opts.prUrl, opts.reviewInputDigest), `${JSON.stringify(entry)}\n`);
     return renamed ? { ok: true } : { ok: false, reason: "the staged entry was withdrawn before its rename" };
   } catch (error) {
@@ -15532,6 +15539,7 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
       taskId: opts.taskId, evidence: entry.evidence, ledgerPath: opts.ledgerPath, runId: opts.runId, prUrl: opts.prUrl,
       reviewInputDigest: entry.input_key, reviewDecisionDigest: entry.review_decision_digest,
       verdict: entry.decision_verdict, presentedFailureIds: entry.presented_failure_ids,
+      ...(entry.comment_body === undefined ? {} : { commentBody: () => entry.comment_body }), // a post that fails again keeps it
       reviewEngineRevision: entry.review_engine_revision, evaluatorProvenance: entry.evaluator_provenance,
       semanticJudgement: judgement,
       // The live status this drain was handed is the one a hold must not replace when it is a failure.
