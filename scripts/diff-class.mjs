@@ -772,7 +772,6 @@ export function censusSuiteFiles(changedFiles, root = REPO_ROOT, unresolved = ne
   const runsOrReads = new Map();
   for (const abs of suiteFiles(testDir)) {
     const rel = relative(root, abs).split(sep).join("/");
-    if (changed.has(rel)) continue; // a suite the diff itself edits is already in hand
     let content;
     try {
       content = fs.readFileSync(abs, "utf8");
@@ -791,14 +790,15 @@ export function censusSuiteFiles(changedFiles, root = REPO_ROOT, unresolved = ne
       if ((err && /** @type {{code?: string}} */ (err).code) === "ENOENT") continue;
       throw err;
     }
+    const lost = unresolvedImports(content, dirname(abs), root);
+    if (lost.length > 0) unresolved.set(rel, lost);
+    if (changed.has(rel)) continue; // a suite the diff itself edits is already in hand
     // A suite walking its own roots names them as bare segments as often as an imported walker does:
     // `["plan", "docs"].map((d) => join(REPO_ROOT, d))` went unselected for #12389 and turned main red.
     const walksAnArea =
       (enumeratesPopulation(content) && namesAreaLoosely(content, areas)) ||
       importedWalkerWalksArea(content, dirname(abs), root, areas) ||
       callsHelperWalker(content, dirname(abs), root, areas);
-    const lost = unresolvedImports(content, dirname(abs), root);
-    if (lost.length > 0) unresolved.set(rel, lost);
     // W1-T13788: a test path read only inside a comment is named, not read.
     const namesATest = content.includes(".test.ts");
     const code = namesATest ? stripComments(content) : content;

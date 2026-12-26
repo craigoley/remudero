@@ -75,9 +75,12 @@ test("W1-T19248: an import the selector finds no file for is counted and named",
   assert.deepEqual(unresolvedImports(suite, testDir, root), ["#src/lib/gone.js", NEAR]);
 
   writeFileSync(join(testDir, "lost.test.ts"), suite);
-  const unresolved = new Map<string, string[]>();
-  censusSuiteFiles(["src/lib/walk.ts"], root, unresolved);
-  assert.deepEqual([...unresolved], [["test/lost.test.ts", ["#src/lib/gone.js", NEAR]]]);
+  // A suite the diff itself edits is not listed, but its lost imports are told all the same.
+  for (const changed of ["src/lib/walk.ts", "test/lost.test.ts"]) {
+    const unresolved = new Map<string, string[]>();
+    censusSuiteFiles([changed], root, unresolved);
+    assert.deepEqual([...unresolved], [["test/lost.test.ts", ["#src/lib/gone.js", NEAR]]], changed);
+  }
 });
 
 test("W1-T19248: the job log shows the count of unresolved imports", async (t) => {
