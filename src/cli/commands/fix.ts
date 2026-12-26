@@ -65,6 +65,7 @@ import { PR_TERMINAL_STEP, prUrlKey } from "../../lib/ledger-carry.js";
 import { ledgerRowsFor } from "../../lib/ledger-union.js";
 import { setDanglingRefRepairLog } from "../../lib/git-fetch-retry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
+import { RUN_ID_ENV } from "../../lib/worker-containment.js";
 import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines, metCriteriaForFix, readSelfCheckBound, recordSelfCheckProofs, runBoundedFixSelfCheck, selfCheckBoundFields, selfCheckProofFields, selfCheckStalled, type FixSelfCheckDecision, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeFeedbackInputs, type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -99,7 +100,7 @@ import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, gateScopeExceededPaths, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingChecksField, pendingForJudge, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { ghJson, parseReport, WorkerAbandonedError, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
@@ -3447,8 +3448,109 @@ export async function pendingScopeAmendmentFor(
   return undefined;
 }
 
+const FIX_SPAWN_ABANDONED = "fix.spawn_abandoned";
+const FIX_SPAWN_LATE_ACTIVITY = "fix.spawn_activity_after_abandon";
+const FIX_SPAWN_RECLAIMED = "fix.spawn_reclaimed";
+
+/** W1-T15758: whether a live process still carries `runId`'s marker. A process table that can't be read, or that doesn't list
+ *  this process, proves nothing. */
+async function fixRunMarkerPresence(runId: string): Promise<"present" | "absent" | { unreadable: string }> {
+  let listing: string;
+  try {
+    listing = (await execFileRouted("ps", ["eww", "-Ao", "pid=,stat=,command="],
+      { encoding: "utf8", timeout: 5_000, maxBuffer: 1 << 28 })).stdout;
+  } catch (error) {
+    return { unreadable: String((error as Error)?.message ?? error) };
+  }
+  let sawSelf = false;
+  for (const line of listing.split("\n")) {
+    const row = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    if (!row) continue;
+    if (Number(row[1]) === process.pid) sawSelf = true;
+    if (!/^[ZX]/.test(row[2]!) && row[3]!.split(/\s+/).includes(`${RUN_ID_ENV}=${runId}`)) return "present";
+  }
+  return sawSelf ? "absent" : { unreadable: "the process table does not list this process" };
+}
+
+/** W1-T15758: why this PR's next fix round must wait for the worker an earlier round abandoned, or undefined. The wait ends when
+ *  that worker's reclaim is recorded, or when it has been silent for longer than its clock bound, and in both cases only once no
+ *  process carries its marker. An unreadable history names no worker, so it holds nothing (W1-T14595). */
+async function priorFixDispatchHold(opts: FixRungOptions, host: FixCommandHost): Promise<{ prior_run_id: string; reason: string } | undefined> {
+  const { ledgerPath, ledgerLines } = opts.deps;
+  const read = ledgerLines ? { ok: true, rows: ledgerLines() } : await ledgerRowsFor(dirname(ledgerPath), {
+    taskIds: [opts.taskId], steps: [FIX_SPAWN_ABANDONED, FIX_SPAWN_LATE_ACTIVITY, FIX_SPAWN_RECLAIMED],
+  }, { refuseIncomplete: true });
+  if (!read.ok) {
+    opts.deps.say("fix: the abandoned-worker history could not be read, so no earlier worker is known to wait for");
+    return undefined;
+  }
+  const prNumber = host.prNumberFromRef(opts.prUrl);
+  const ofThisPr = (row: Record<string, unknown>) => row.task_id === opts.taskId &&
+    (typeof row.branch === "string" ? row.branch === opts.branch && row.pr_url === opts.prUrl
+      : row.pr_url === opts.prUrl || (prNumber !== undefined && row.pr_number === prNumber)
+        || (typeof row.run_id === "string" && opts.branch === `run-${row.run_id}`));
+  const index = read.rows.findLastIndex((row) => row.step === FIX_SPAWN_ABANDONED && ofThisPr(row));
+  const prior = read.rows[index];
+  if (typeof prior?.run_id !== "string") return undefined;
+
+  const after = read.rows.slice(index + 1).filter((row) => row.run_id === prior.run_id && row.task_id === opts.taskId);
+  const reclaimed = after.some((row) => row.step === FIX_SPAWN_RECLAIMED && (row.branch === undefined || ofThisPr(row)));
+  const lastActivityMs = after.reduce((latest, row) => row.step === FIX_SPAWN_LATE_ACTIVITY && typeof row.last_activity_ms === "number"
+    ? Math.max(latest, row.last_activity_ms) : latest,
+  typeof prior.last_activity_ms === "number" ? prior.last_activity_ms : Date.parse(String(prior.ts)));
+  const silent = typeof prior.bound_ms === "number" && systemClock.now() - lastActivityMs > prior.bound_ms;
+  if (!reclaimed && !silent) {
+    return { prior_run_id: prior.run_id, reason: "prior abandoned fix worker has no confirmed reclaim and has not passed its activity bound" };
+  }
+  // A reclaim row is written as soon as the signal is sent. The process table shows whether it took effect.
+  const marker = await fixRunMarkerPresence(prior.run_id);
+  if (marker === "absent") return undefined;
+  return { prior_run_id: prior.run_id, reason: marker === "present"
+    ? "a process still carries the prior abandoned fix worker's run marker"
+    : `could not verify the prior abandoned fix worker is gone: ${marker.unreadable}` };
+}
+
+/** W1-T15758: the bounded spawn, whose abandonment row also names the PR and the worker's last activity, for
+ *  {@link priorFixDispatchHold}. */
+function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost): FixCommandHost["spawnFixWorkerBounded"] {
+  const subject = { branch: opts.branch, pr_url: opts.prUrl };
+  return async (deps, args, ctx) => {
+    let abandoned = false;
+    let lastActivityMs: number | undefined;
+    const noteAbandonment = (fields: Record<string, unknown>) => {
+      abandoned = true;
+      deps.log(FIX_SPAWN_ABANDONED, { ...subject, ...fields, last_activity_ms: lastActivityMs ?? systemClock.now() });
+    };
+    const track: NonNullable<SpawnWorkerArgs["streamObserver"]> = (event) => {
+      lastActivityMs = event.tsMs;
+      args.streamObserver?.(event);
+      if (abandoned) deps.log(FIX_SPAWN_LATE_ACTIVITY, { ...subject, run_id: ctx.runId, task_id: ctx.taskId, last_activity_ms: lastActivityMs });
+    };
+    try {
+      // A follow-up spawn without an observer keeps its provider's default.
+      return await host.spawnFixWorkerBounded({ ...deps,
+        log: (step, fields) => step === FIX_SPAWN_ABANDONED ? noteAbandonment(fields ?? {}) : deps.log(step, fields),
+      }, ctx.fixRound || args.streamObserver ? { ...args, streamObserver: track } : args, ctx);
+    } catch (error) {
+      if (!(error instanceof WorkerAbandonedError)) throw error;
+      const { evidence } = error;
+      lastActivityMs = evidence.lastStateMs ?? lastActivityMs ?? systemClock.now() - evidence.elapsedMs;
+      noteAbandonment({ run_id: ctx.runId, task_id: ctx.taskId, reason: error.message, reason_class: error.reasonClass,
+        elapsed_ms: evidence.elapsedMs, bound_ms: evidence.boundMs });
+      throw error;
+    }
+  };
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
+  const held = await priorFixDispatchHold(opts, host);
+  if (held !== undefined) {
+    opts.deps.log("fix.dispatch_held", { run_id: opts.runId, task_id: opts.taskId, branch: opts.branch,
+      pr_number: host.prNumberFromRef(opts.prUrl) ?? null, ...held });
+    return { outcome: "stood_down", review: opts.initialReview, strikes: 0, retriggers: 0, reason: held.reason, standDownReason: held.reason };
+  }
+  host = { ...host, spawnFixWorkerBounded: spawnFixWorkerWithActivity(opts, host) };
   const opsTask = isOpsCatalogTask(opts.task);
   const recheck = opts.readEarlyCiFailures && earlyCiRecheck(opts, opts.readEarlyCiFailures);
   const finish = (outcome: FixRungOutcome): FixRungOutcome => {
