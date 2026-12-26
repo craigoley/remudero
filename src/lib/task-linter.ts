@@ -100,6 +100,7 @@ export type LintCheck =
   | "proof-unit-test-base-wrapper"
   | "proof-test-only-discrimination"
   | "new-shard-rule-suite"
+  | "new-shard-flat-test"
   | "rule-suite-precheck-scope"
   | "human-only-report"
   | "shard-shape"
@@ -2024,6 +2025,31 @@ export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): Li
   ];
 }
 
+/** A new shard may not name a test path directly under test/ that is absent at base (W1-T9876). Existing shards are
+ *  the legacy allowance test/rules/every-test-sits-in-a-mapped-folder.test.ts reads. No base fact, no opinion. */
+export function newShardFlatTestViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
+  const isNew = opts.riskTransition
+    ? opts.riskTransition.baseTask === undefined
+    : opts.postMergeAmendment !== undefined &&
+      opts.postMergeAmendment.baseTask === undefined &&
+      opts.baseAcceptance !== undefined;
+  const exists = opts.pathExistsAtBase ?? opts.moduleExists;
+  if (!isNew || !exists) return [];
+  const named = [...(task.files ?? []), ...(task.acceptance ?? []).map((c) => c.proof ?? "")];
+  const flat = named.flatMap((text) => text.match(/(?<![\w./-])test\/[\w.-]+\.test\.ts(?![\w/-])/g) ?? []);
+  const refused = [...new Set(flat)].filter((p) => !exists(p));
+  if (refused.length === 0) return [];
+  return [
+    {
+      check: "new-shard-flat-test",
+      severity: "block",
+      message:
+        `new shard ${task.id} names ${refused.join(", ")} directly under test/, where no new test may land — name it in ` +
+        "the folder `rmd test-place` computes from its imports",
+    },
+  ];
+}
+
 // ── RULE-SUITE-PRECHECK-SCOPE (W1-T17563 — the check above never reads an amended record) ──
 // WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a finding a plan-only change introduces to BLOCK.
 
@@ -3892,6 +3918,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofUnitTestBaseWrapperViolations(task, opts));
   violations.push(...proofTestOnlyDiscriminationViolations(task));
   violations.push(...newShardRuleSuiteViolations(task, opts));
+  violations.push(...newShardFlatTestViolations(task, opts));
   violations.push(...ruleSuitePrecheckScopeViolations(task, opts));
   violations.push(...humanOnlyReportViolations(task, opts));
   violations.push(...postMergeAmendmentViolations(task, opts));
