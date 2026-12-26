@@ -175,5 +175,9 @@ test("a run child fills the store under its instance's state and stops using it 
   assert.deepEqual(readdirSync(kept), ["house%20plan%2Ftasks.yaml.v8"]);
   await loadPlanAtRefAsync(repo.dir, "plan/tasks.yaml", "HEAD", undefined, undefined, new PlanBlobCache("after the run"));
   assert.equal(readdirSync(kept).length, 1, "a load after the run keeps nothing");
-  assert.equal(typeof keepPlanParses(state, "engine"), "function");
+  keepPlanParses(state, "engine")();
+  // A child that cannot tell where its instance keeps state still runs, and says so.
+  writeFileSync(configPath(), "{");
+  const said = await child("run-unkept", () => loadPlanAtRefAsync(repo.dir, "plan/tasks.yaml"));
+  assert.match(said, /the kept plan parses are not used: SyntaxError/);
 });
