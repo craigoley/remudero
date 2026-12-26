@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { Config } from "#src/lib/config.js";
 import type { Plan } from "#src/lib/plan.js";
@@ -17,7 +18,7 @@ import {
 
 const pr = { prNumber: 19148, prUrl: "https://github.com/craigoley/remudero/pull/19148", headSha: "head-19148" } as OpenPrView;
 
-test("W1-T19148 criterion 1: repeat.sweep-check-requeue-error no longer recurs", async () => {
+test("W1-T19148: repeat.sweep-check-requeue-error no longer recurs", async () => {
   const activeRollup: RollupCheckEntry[] = [
     { name: "ci-shard (1/2)", jobId: "101", workflowRunId: 900, status: "COMPLETED", conclusion: "CANCELLED" },
     { name: "ci-shard (2/2)", jobId: "102", workflowRunId: 900, status: "COMPLETED", conclusion: "CANCELLED" },
@@ -46,8 +47,8 @@ test("W1-T19148 criterion 1: repeat.sweep-check-requeue-error no longer recurs",
   assert.deepEqual(errors, []);
 });
 
-test("W1-T19148 criterion 2: the symptom is still recorded when its failure occurs", () => {
-  const dir = mkdtempSync(join(tmpdir(), "w1-t19148-ledger-"));
+test("W1-T19148: the symptom is still recorded when its failure occurs", () => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t19148-ledger-`));
   const ledgerPath = join(dir, "ledger.ndjson");
   const effects = buildSweepEffects({
     owner: "craigoley", repo: "remudero", config: { root: "/dev/null/w1-t19148" } as Config,
