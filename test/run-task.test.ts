@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, cpSync, readdirSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { readlineAsk, type GitRunner, materializeOriginShards, escalateCommand, digestCommand, pushDrainRundown,
   armAutoMerge,
@@ -112,6 +112,7 @@ import {
 import { SELF_SYNC_GUARD_ENV } from "../src/lib/self-sync.js";
 import { readQueuedFeedbackRecords, type recordDecision } from "#src/lib/feedback-landing.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { runWorkState } from "#src/cli/commands/run-task-verb.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import type { Config } from "../src/lib/config.js";
 import type { ProbeExecResult } from "../src/lib/containment.js";
@@ -1946,6 +1947,110 @@ test("BEHAVIORAL (W1-T382): a real runTask run whose merge poll never moves reac
     process.env.PATH = savedPath;
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+/** W1-T16080: drives a real runTask and returns the one `verdict` row its production logger wrote. */
+async function verdictRowOfRealRun(
+  t: TestContext,
+  fixedTs: number,
+  pr: { state: string; ci: string },
+  implement: Partial<WorkerResult>,
+): Promise<Record<string, unknown>> {
+  const root = mkdtempSync(join(tmpdir(), "runtask-workstate-root-"));
+  const planPath = join(root, "tasks.yaml");
+  writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
+  const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
+  followupGitFixture(root);
+  const dateNowSpy = t.mock.method(Date, "now", () => fixedTs);
+  const fakeBinDir = statefulFakeGh({
+    branch: `run-T-FOLLOWUP-${fixedTs}`,
+    ciSeq: [[{ name: "ci", conclusion: "SUCCESS" }]],
+    pollSeq: [{ state: pr.state, statusCheckRollup: [{ name: "ci", conclusion: pr.ci }] }],
+  });
+  writeFileSync(join(fakeBinDir, "sleep"), ["#!/bin/bash", "exit 0", ""].join("\n"));
+  chmodSync(join(fakeBinDir, "sleep"), 0o755);
+  const savedPath = process.env.PATH;
+  process.env.PATH = `${fakeBinDir}:${savedPath}`;
+
+  let calls = 0;
+  const spawn: typeof spawnWorker = async () => {
+    calls += 1;
+    if (calls === 1) {
+      return result({ sessionId: "s-recon", text: "RECON REPORT\nOBSERVED: nothing\nINFERRED: nothing\nCOULDN'T-VERIFY: nothing\n" });
+    }
+    if (calls === 2) return result({ sessionId: "s-implement", ...implement });
+    return result({ sessionId: "s-later", ...implement, ...(implement.isError ? {} : {
+      text: "RISK_VERDICT: low\nRISK_CONFIDENCE: 0.95\nRISK_REASON: a small, well-tested fixture change\n",
+    }) });
+  };
+
+  try {
+    await withLiveWritesAllowed(() =>
+      runTask("T-FOLLOWUP", {
+        skipGitSync: true,
+        planPath,
+        config,
+        github: FOLLOWUP_OFFLINE_GITHUB,
+        spawn,
+        containmentExec: followupHoldingContainmentExec,
+        isolationExec: followupCleanIsolationExec,
+        runReview: async () => fakeReview("success", []),
+      }),
+    );
+    const verdicts = readLedgerLinesFor(root).filter((l) => l.step === "verdict");
+    assert.equal(verdicts.length, 1, "one run, one verdict row");
+    return verdicts[0];
+  } finally {
+    dateNowSpy.mock.restore();
+    process.env.PATH = savedPath;
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const OPENED_PR_REPORT: Partial<WorkerResult> = { text: "REPORT\nPR_URL: https://github.com/acme/remudero/pull/601\n" };
+
+test("terminal build failure is classified as terminal, not open work", async (t) => {
+  const failed = await verdictRowOfRealRun(t, 1785000016080, { state: "OPEN", ci: "SUCCESS" }, {
+    isError: true,
+    subtype: "error_max_turns",
+    text: "",
+  });
+  assert.equal(failed.verdict, "failed");
+  assert.equal(failed.work_state, "terminal_failure");
+
+  // A PR closed unmerged shares `blocked_ci` with open work, so the row itself has to tell them apart.
+  const closed = await verdictRowOfRealRun(t, 1785000016081, { state: "CLOSED", ci: "SUCCESS" }, OPENED_PR_REPORT);
+  assert.equal(closed.verdict, "blocked_ci");
+  assert.equal(closed.pr_state, "CLOSED");
+  assert.equal(closed.work_state, "terminal_failure");
+
+  // The rows a real run cannot cheaply reach: each producer's fields, read by the same classifier.
+  assert.equal(runWorkState({ verdict: "blocked", pr_url: "u", pr_state: "CLOSED" }, true), "terminal_failure");
+  assert.equal(runWorkState({ verdict: "blocked" }, false), "terminal_failure", "a judged no-progress loop holds no PR");
+  assert.equal(runWorkState({ verdict: "pr_attribution_failed" }, true), "terminal_failure");
+  for (const verdict of ["no_pr", "blocked_budget", "failed"]) {
+    assert.equal(runWorkState({ verdict }, false), "terminal_failure", verdict);
+  }
+});
+
+test("nonterminal work remains classified as open work", async (t) => {
+  const waiting = await verdictRowOfRealRun(t, 1785000016082, { state: "OPEN", ci: "IN_PROGRESS" }, OPENED_PR_REPORT);
+  assert.equal(waiting.verdict, "blocked_ci");
+  assert.equal(waiting.pr_state, undefined);
+  assert.equal(waiting.work_state, "open_work");
+
+  for (const verdict of ["awaiting_merge", "handed_off", "blocked_review", "blocked_inflight", "blocked_transient",
+    "blocked_containment", "blocked_isolation", "blocked_external_data"]) {
+    assert.equal(runWorkState({ verdict }, false), "open_work", verdict);
+  }
+  assert.equal(runWorkState({ verdict: "no_pr", reason: "scope_needed" }, false), "open_work");
+  // A run that throws after its PR opened writes `failed`, and that PR is still open.
+  assert.equal(runWorkState({ verdict: "failed" }, true), "open_work");
+  assert.equal(runWorkState({ verdict: "blocked", pr_url: "u" }, false), "open_work");
+  // Finished work is neither, and an unknown verdict is never guessed.
+  assert.equal(runWorkState({ verdict: "merged", pr_url: "u" }, true), "completed");
+  assert.equal(runWorkState({ verdict: "blocked", pr_url: "u", pr_state: "MERGED" }, true), "completed");
+  assert.equal(runWorkState({ verdict: "not-a-verdict" }, false), undefined);
 });
 
 test("BEHAVIORAL (recon-GK): a real runTask run whose fetchPrBody THROWS falls back to the worker's REPORT text for the implementation review, ledgers review.body_fetch_error, and still reaches a MERGED verdict", async (t) => {

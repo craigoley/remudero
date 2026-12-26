@@ -766,6 +766,8 @@ export interface GateOutcome {
   reason: string;
   headSha?: string;
   checks?: string[];
+  /** W1-T16080: set only when the poll read the PR as closed unmerged. */
+  prState?: "CLOSED";
 }
 
 export interface PollDeps {
@@ -2284,7 +2286,7 @@ async function pollToGate(
     const row = (await retryPollRead(() => read(singlePrRestArgs(owner, repo, number)), { log, sleep })) as RestPullRow;
     const state = prStateFromRest(row);
     if (state === "MERGED") return { merged: true, reason: "checks green" };
-    if (state === "CLOSED") return { merged: false, verdict: "blocked_ci", reason: "pr closed" };
+    if (state === "CLOSED") return { merged: false, verdict: "blocked_ci", reason: "pr closed", prState: "CLOSED" };
     const sha = mapRestPr(row).headRefOid;
     const roll = await retryPollRead(() => restRollupFor(owner, repo, sha, read), { log, sleep });
     const checks = rollupCheckSummary(roll);
@@ -2467,6 +2469,35 @@ function noPrVerdict(
       ...(terminalClass === "harness_commit_refused" ? { terminal_class: terminalClass } : {}),
     },
   };
+}
+
+/** W1-T16080: what a run's `verdict` row leaves behind. `open_work` can still move; `terminal_failure` cannot. */
+export type RunWorkState = "open_work" | "terminal_failure" | "completed";
+
+/** Each verdict of a run that holds no open PR. A new verdict does not compile until it is classified here. */
+const VERDICT_WORK_STATE: Record<RunResult["verdict"] | typeof EXTERNAL_DATA_VERDICT, RunWorkState> = {
+  merged: "completed", already_satisfied: "completed", task_already_merged: "completed",
+  failed: "terminal_failure", no_pr: "terminal_failure", blocked: "terminal_failure",
+  blocked_budget: "terminal_failure", pr_attribution_failed: "terminal_failure",
+  awaiting_merge: "open_work", handed_off: "open_work", blocked_ci: "open_work", blocked_review: "open_work",
+  blocked_inflight: "open_work", blocked_transient: "open_work", blocked_containment: "open_work",
+  blocked_isolation: "open_work", blocked_git_fetch: "open_work", blocked_illformed: "open_work",
+  [EXTERNAL_DATA_VERDICT]: "open_work",
+};
+
+/** INVARIANT open-work-is-not-terminal. `prOpen` is true once this run holds a PR; the row's `pr_state` is set only
+ *  when the producer read that PR as no longer open. An unknown verdict is left unclassified, never guessed. */
+export function runWorkState(row: Record<string, unknown>, prOpen: boolean): RunWorkState | undefined {
+  if (!Object.hasOwn(VERDICT_WORK_STATE, String(row.verdict))) return undefined;
+  const verdict = row.verdict as keyof typeof VERDICT_WORK_STATE;
+  const withoutPr = VERDICT_WORK_STATE[verdict];
+  if (withoutPr === "completed" || row.pr_state === "MERGED") return "completed";
+  if (row.pr_state === "CLOSED") return "terminal_failure";
+  // A build stopped for more files keeps its committed head and waits on the scope amendment.
+  if (verdict === "no_pr" && row.reason === "scope_needed") return "open_work";
+  // `pr_attribution_failed` means the PR in hand is not this run's own, so it keeps nothing open.
+  if (verdict !== "pr_attribution_failed" && (prOpen || typeof row.pr_url === "string")) return "open_work";
+  return withoutPr;
 }
 
 function parseAlreadySatisfied(text: string): AlreadySatisfiedClaim | undefined {
@@ -5278,6 +5309,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let verdictWritten = false;
   let prOpened = false;
   let openedPrUrl: string | undefined;
+  let publishedPrUrl: string | undefined; // W1-T16080: known before `pr.opened`, so a throw in between is still open work.
   let plannerRecordPath: string | undefined;
   let pendingRunStart: Record<string, unknown> | undefined;
   const writeRunStart = (worktreePath?: string): void => {
@@ -5295,6 +5327,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (step === "verdict") {
       writeRunStart();
       verdictWritten = true;
+      const workState = runWorkState(extra ?? {}, prOpened || publishedPrUrl !== undefined);
+      if (workState !== undefined) extra = { ...extra, work_state: workState };
     }
     if (step === "pr.opened") {
       prOpened = true;
@@ -7433,6 +7467,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── PR (worker REPORT or orchestrator fallback).
     let prUrl = parseReport(fullText(impl))?.prUrl;
+    publishedPrUrl = prUrl;
     let stagedClosureCatalogFiles: string[] = [];
 
     // W1-T9741: a build that ran no pre-open gate is committed here, exactly once; one that ran it commits what its
@@ -7847,9 +7882,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return { taskId, runId, merged: false, costUsd, verdict: "failed" };
       }
       // After the local open checks: a refused open never reads GitHub, and a sibling still stops the create.
-      const deferred = await deferOpenToSiblingPr(ctx, { impl, branch, worktreePath, repoDir, costUsd }, retireQualifiedWorktree);
+      const deferred = await deferOpenToSiblingPr({ ...ctx, log }, { impl, branch, worktreePath, repoDir, costUsd }, retireQualifiedWorktree);
       if (deferred) return deferred;
       prUrl = runGhPrCreate(prCreate, branch, log, say, opts.prCreateExec).prUrl;
+      publishedPrUrl = prUrl;
       // A worker may have opened this exact PR without reporting its URL. The generic-422
       // adoption above discovers it only here, after the earlier direct-PR normalization point.
       if (prUrl) await normalizePublishedRunPr(prUrl);
@@ -8228,9 +8264,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         // W1-T177: a terminal PR stands down before another strike or escalation.
         // W1-T1095: park an out-of-diff blocker without spending a strike or opening an issue.
         const termination = fixRungTerminationVerdict(rung);
+        const endedPrState = (["CLOSED", "MERGED"] as const).find((s) => rung.standDownReason === terminalStateReason(s));
         log("verdict", {
           verdict: "blocked",
           pr_url: prUrl,
+          ...(endedPrState ? { pr_state: endedPrState } : {}),
           reason: termination.reason,
           ...termination.extra,
           cost_usd: costUsd,
@@ -8534,12 +8572,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       reason: outcome.reason,
       ...(outcome.headSha ? { head_sha: outcome.headSha } : {}),
       ...(outcome.checks ? { checks: outcome.checks } : {}),
+      ...(outcome.prState ? { pr_state: outcome.prState } : {}),
       cost_usd: costUsd,
       billing_mode: billingMode(impl.childEnvKeys),
       account_label: impl.accountLabel,
       ...terminalVerdictFields(impl),
     });
-    say(`verdict: ${terminalVerdict} (${outcome.reason}) — PR left OPEN: ${prUrl}`);
+    say(`verdict: ${terminalVerdict} (${outcome.reason}) — PR ${outcome.prState ?? "left OPEN"}: ${prUrl}`);
     return { taskId, runId, prUrl, merged: false, costUsd, verdict: terminalVerdict };
   } catch (err) {
     // W1-T7807: the quiet-worker watchdog's `end_round` verdict (or a pending recycle) stopped this round AFTER pushing a
