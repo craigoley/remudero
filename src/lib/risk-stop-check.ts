@@ -44,7 +44,7 @@ export interface RiskStopVerdict {
   asks: number;
 }
 
-export interface RiskStopCheckDeps {
+export interface RiskStopJudge {
   view: (prUrl: string) => Promise<RiskJudgeChangeView>;
   main: Pick<OriginMainReader, "read"> & { commit: () => Promise<string> };
   ask: (prompt: string) => Promise<string>;
@@ -144,7 +144,7 @@ function renderChange(view: RiskJudgeChangeView): string {
 }
 
 /** Ask until every finding is answered with a place that main holds, or the asks run out. A failed read or spawn throws. */
-export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopCheckDeps): Promise<RiskStopVerdict> {
+export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge): Promise<RiskStopVerdict> {
   const change = renderChange(await deps.view(stop.prUrl));
   const mainSha = await deps.main.commit();
   const shown: string[] = [];
@@ -194,14 +194,14 @@ export function riskStopEntry(stop: MergedRiskStop, verdict: RiskStopVerdict, ma
   ].join("\n");
 }
 
-export interface RiskStopFilingDeps extends RiskStopCheckDeps {
+export interface RiskStopFiling extends RiskStopJudge {
   ports: Pick<ReviewFollowUpFilingPorts, "read" | "stage">;
   log: (step: string, extra?: Record<string, unknown>) => void;
   spentUsd: () => number;
 }
 
 /** Check one stop, file its fault once, then write its label. The label comes last: a filing that failed is tried again. */
-export async function settleRiskStop(stop: MergedRiskStop, deps: RiskStopFilingDeps): Promise<RiskStopVerdict> {
+export async function settleRiskStop(stop: MergedRiskStop, deps: RiskStopFiling): Promise<RiskStopVerdict> {
   const verdict = await checkRiskStop(stop, deps);
   let entry: string | undefined;
   if (verdict.label === "confirmed") {

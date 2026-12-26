@@ -1660,7 +1660,7 @@ import {
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
-import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFilingDeps } from "./lib/risk-stop-check.js";
+import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
 import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
@@ -2969,7 +2969,7 @@ const riskStopChecks = newRiskStopCheckLane();
 export function checkMergedRiskStops(
   closed: Iterable<ClosedPrFact>, config: Config, ledgerPath: string, runId: string,
   log: (step: string, extra?: Record<string, unknown>) => void,
-  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<RiskStopCheckPorts & RiskStopFilingDeps>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<RiskStopCheckPorts & RiskStopFiling>; lane?: RiskStopCheckLane; clock?: Clock } = {},
 ): void {
   if (over.spawn === undefined && deriveLedgerActor() === "test") return;
   const github = over.github ?? ghJsonAsync;

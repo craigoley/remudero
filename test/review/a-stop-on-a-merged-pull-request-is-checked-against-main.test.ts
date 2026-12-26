@@ -64,7 +64,7 @@ function checker(t: TestContext, rows: Row[], replies: Array<string | Error>, fi
   return { pass, prompts, entries, labels, ledgerPath, behind: (value: boolean) => { held = !value; } };
 }
 
-test("W1-T19073: a stop whose fault main still holds becomes one fix item that names the place", async (t) => {
+test("W1-T19073 criterion 1: a stop whose fault main still holds becomes one fix item that names the place", async (t) => {
   const f = checker(t, [stopRow(1), stopRow(2)], [real(), real()]);
   await f.pass([merged(1), merged(2)]);
   assert.equal(f.prompts.length, 1, "one stop at a time");
@@ -82,14 +82,14 @@ test("W1-T19073: a stop whose fault main still holds becomes one fix item that n
   assert.equal(f.prompts.length, 2, "a labelled stop is not checked again");
 });
 
-test("W1-T19073: a stop that main disproves is a false alarm and files nothing", async (t) => {
+test("W1-T19073 criterion 2: a stop that main disproves is a false alarm and files nothing", async (t) => {
   const f = checker(t, [stopRow(1)], [WRONG]);
   await f.pass([merged(1)]);
   assert.deepEqual(f.labels.map((row) => row.label), ["false_alarm"]);
   assert.equal(f.entries.size, 0);
 });
 
-test("W1-T19073: a fault the judge cannot show on main files nothing and is no false alarm", async (t) => {
+test("W1-T19073 criterion 3: a fault the judge cannot show on main files nothing and is no false alarm", async (t) => {
   const f = checker(t, [stopRow(1)], [real({ quote: "a line main does not hold" }), "no marked line", real({ path: "src/gone.ts" })]);
   await f.pass([merged(1)]);
   assert.match(f.prompts[1]!, /was refused: main does not hold the quoted line at src\/a\.ts/);
@@ -98,7 +98,7 @@ test("W1-T19073: a fault the judge cannot show on main files nothing and is no f
   assert.equal(f.entries.size, 0);
 });
 
-test("W1-T19073: the judge gets the part of main that it asks for", async (t) => {
+test("W1-T19073 criterion 4: the judge gets the part of main that it asks for", async (t) => {
   const long = `${"// filler line\n".repeat(6000)}export const LIMIT = 3;\n${"// more filler\n".repeat(6000)}`;
   const need = `STOP_CHECK ${JSON.stringify({ need: [{ path: "src/b.ts", find: "LIMIT = " }, { path: "src/b.ts" }, { path: "src/none.ts" }, { path: "src/a.ts" }] })}`;
   const f = checker(t, [stopRow(1)], [need, WRONG], { "src/b.ts": long, "src/a.ts": "short file\n" });
@@ -111,7 +111,7 @@ test("W1-T19073: the judge gets the part of main that it asks for", async (t) =>
   assert.equal(f.labels[0]!.label, "false_alarm");
 });
 
-test("W1-T19073: a judge that cannot be asked, or a main without the merge, leaves the stop for a later pass", async (t) => {
+test("W1-T19073 criterion 5: a judge that cannot be asked or a main without the merge leaves the stop for a later pass", async (t) => {
   const f = checker(t, [stopRow(1)], [new Error("no capacity"), WRONG]);
   f.behind(true);
   await f.pass([merged(1)]);
@@ -142,7 +142,7 @@ test("W1-T19073: the live wiring asks only about this repository, and only once 
   checkMergedRiskStops(closed, config, f.ledgerPath, "SWEEP-19073", () => {}, { lane: newRiskStopCheckLane(), github: async () => assert.fail("a test without a judge of its own asks nothing") });
 });
 
-test("W1-T19073: only recent merges with a real stop are due, and a pass never waits for a check", async (t) => {
+test("W1-T19073 criterion 6: only recent merges with a real stop are due and a pass never waits for a check", async (t) => {
   const f = checker(t, [stopRow(1), stopRow(2, { action: "proceed" }), stopRow(3, { availability: "unavailable" }), stopRow(4), stopRow(5),
     stopRow(6, { step: "risk_judge.decision", handoff: "pr_open_yield", reasons: [] })], []);
   const due = mergedRiskStops([merged(1), merged(2), merged(3), merged(4, { state: "closed" }), merged(5, { at: "2026-12-25T17:00:00Z" }), merged(6)], f.ledgerPath, fixedClock(NOW));
@@ -168,7 +168,7 @@ test("W1-T19073: an answer that skips a finding, gives no reason or is not JSON 
   assert.match((parseRiskStopReply("STOP_CHECK {nope", 1) as { why: string }).why, /is not JSON/);
 });
 
-test("W1-T19073: a label outlives a ledger rotation", (t) => {
+test("W1-T19073 criterion 7: a label outlives a ledger rotation", (t) => {
   const f = checker(t, [], []);
   const label = { ...stopRow(9), step: "risk_judge.stop_checked", pr_url: undefined, pull_request: "craigoley/remudero#9", label: "false_alarm" };
   const noise = Array.from({ length: MAX_RETAINED_LINES_PER_STEP + 50 }, (_, i) => ({ ts: "2026-12-26T17:30:00.000Z", run_id: "R", task_id: "T", step: "daemon.tick_noise", i }));
