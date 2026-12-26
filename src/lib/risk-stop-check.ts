@@ -123,6 +123,13 @@ function renderChange(view: RiskJudgeChangeView): string {
   ].join("\n");
 }
 
+/** Of a standing stop, part of a line is a place too: a real fault must not let the merge through over how it was copied. */
+function partOf(source: string | undefined, quote: string): number | undefined {
+  if (source === undefined || quote.replace(/\s/g, "").length < 8) return undefined;
+  const at = source.indexOf(quote);
+  return at < 0 ? undefined : source.slice(0, at).split("\n").length;
+}
+
 /** Ask until every finding is answered with a place that main holds, or the asks run out. A failed read or spawn throws.
  *  W1-T19179: of a `standing` stop the tree is the head, and a fault without a place there, asked for twice, is not real. */
 export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge,
@@ -133,6 +140,7 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge,
   const mainSha = await deps.main.commit();
   const shown: string[] = [];
   let refusal = "";
+  let partly: RiskStopVerdict | undefined;
   for (let asks = 1; asks <= maxAsks; asks++) {
     const last = asks === maxAsks ? ["This is the last ask. Answer every finding from what you have."] : [];
     const reply = parseRiskStopReply(await deps.ask(buildRiskStopPrompt(stop, change, mainSha, [
@@ -152,16 +160,19 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge,
     }
     const real = [...reply.answers].filter(([n, a]) => a.real && n >= 1 && n <= stop.findings.length);
     const faults = real.flatMap(([n, a]): RiskStopFault[] => {
-      const line = lineOf(sources.get(a.path), a.quote);
+      const source = sources.get(a.path);
+      const line = lineOf(source, a.quote) ?? (standing ? partOf(source, a.quote) : undefined);
       return line === undefined ? [] : [{ finding: stop.findings[n - 1]!, path: a.path, line, quote: a.quote, why: a.why }];
     });
     const reasons = [...reply.answers.values()].map((a) => a.why);
-    if (faults.length > 0) return { label: "confirmed", faults, reasons, asks };
     if (real.length === 0) return { label: "false_alarm", faults, reasons, asks };
+    // A fault without its place is asked for again; the ones that were shown are kept if the asks run out.
+    if (faults.length > 0) partly = { label: "confirmed", faults, reasons, asks };
+    if (partly !== undefined && (standing || faults.length === real.length)) return partly;
     if (standing && ++placeless === 2) return { label: "false_alarm", faults, reasons: [...reasons, "asked twice, it named no place that the head holds"], asks };
-    refusal = `${tree} does not hold the quoted line at ${real.map(([, a]) => a.path || "an unnamed file").join(", ")}`;
+    refusal = `${tree} does not hold the quoted line, whole and word for word, at ${real.filter(([n]) => !faults.some((f) => f.finding === stop.findings[n - 1])).map(([, a]) => a.path || "an unnamed file").join(", ")}`;
   }
-  return { label: "unproven", faults: [], reasons: [refusal], asks: maxAsks };
+  return partly ?? { label: "unproven", faults: [], reasons: [refusal], asks: maxAsks };
 }
 
 /** The entry's id is the fault's place, so two pull requests stopped for one fault file one entry. */
@@ -171,11 +182,11 @@ export function riskStopEntryId(stop: MergedRiskStop, fault: Pick<RiskStopFault,
   return `evidence-risk-stop-${repo}-${place}`;
 }
 
-export function riskStopEntry(stop: MergedRiskStop, verdict: RiskStopVerdict, mainSha: string): string {
+function riskStopEntry(stop: MergedRiskStop, fault: RiskStopFault, mainSha: string): string {
   return [
     `The risk judge stopped ${stop.key} at ${stop.headSha.slice(0, 12)}, and the pull request has merged. A second look at main (${mainSha.slice(0, 12)}) finds the fault there. ` +
       "Triage: file one task that fixes it, with a test that fails on this fault.",
-    ...verdict.faults.flatMap((f) => ["", `- ${f.path}:${f.line}: ${f.why}`, `  line: ${f.quote}`, `  finding: ${f.finding}`]),
+    "", `- ${fault.path}:${fault.line}: ${fault.why}`, `  line: ${fault.quote}`, `  finding: ${fault.finding}`,
   ].join("\n");
 }
 
@@ -186,18 +197,17 @@ export interface RiskStopFiling extends RiskStopJudge {
   judgeModel: string;
 }
 
-/** Check one stop, file its fault once, then write its label. The label comes last: a filing that failed is tried again. */
+/** Check one stop, file each fault it shows once, then write its label. The label comes last: a filing that failed is tried again. */
 export async function settleRiskStop(stop: MergedRiskStop, deps: RiskStopFiling): Promise<RiskStopVerdict> {
   const verdict = await checkRiskStop(stop, deps);
   const mainSha = await deps.main.commit();
-  let entry: string | undefined;
-  if (verdict.label === "confirmed") {
-    entry = riskStopEntryId(stop, verdict.faults[0]!);
-    if (deps.ports.read(entry) === undefined) await deps.ports.stage(entry, riskStopEntry(stop, verdict, mainSha));
+  const entries = new Map(verdict.faults.map((fault) => [riskStopEntryId(stop, fault), fault]));
+  for (const [id, fault] of entries) {
+    if (deps.ports.read(id) === undefined) await deps.ports.stage(id, riskStopEntry(stop, fault, mainSha));
   }
   deps.log(RISK_STOP_CHECKED_STEP, {
     pull_request: stop.key, pr_number: stop.prNumber, head_sha: stop.headSha, label: verdict.label, decided_by: "main_check",
-    judge_model: deps.judgeModel, evidence_sha: mainSha, findings: stop.findings, ...(stop.inputDigest === undefined ? {} : { input_digest: stop.inputDigest }), asks: verdict.asks, reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), ...(entry === undefined ? {} : { feedback_id: entry }),
+    judge_model: deps.judgeModel, evidence_sha: mainSha, findings: stop.findings, ...(stop.inputDigest === undefined ? {} : { input_digest: stop.inputDigest }), asks: verdict.asks, reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), feedback_ids: [...entries.keys()],
     cost_usd: deps.spentUsd(),
   });
   return verdict;

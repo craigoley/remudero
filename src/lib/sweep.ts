@@ -33220,7 +33220,12 @@ async function runSweepPinned(
           semanticCurrent = semanticStandingOn === undefined || pr.taskId === undefined ? undefined : deps.readTaskSemanticRevision?.(pr.taskId);
         }
         catch (error) { unreadable = { reason: String(error) }; }
-        if (unreadable) {
+        if (unreadable && conflictRoundOutranksEscalationHold({ disposition, mergeConflict: pr.mergeConflict }, { kind: "design" })) {
+          // W1-T15842: the conflict-only round reads no contract, so an unreadable witness does not stop it; the design hold still applies at the head it pushes.
+          designHoldKept = true;
+          reason = `fix needs design at ${holdHead.slice(0, 7)} (round ${handoff.roundId}), and its task contract revision is unreadable ` +
+            `(${unreadable.reason}) — the conflict round runs, and the design hold still applies at the head it pushes: ${handoff.reason}`;
+        } else if (unreadable) {
           disposition = "wait";
           reason = `terminal design handoff task contract revision unavailable — no fix admitted: ${unreadable.reason}`;
         } else if (typeof held.read_body_sha256 === "string" && standDownBodySha !== undefined && held.read_body_sha256 !== standDownBodySha) {
@@ -33342,9 +33347,17 @@ async function runSweepPinned(
         ruleBlockerByIndex.set(prIndex, "escalated");
       }
     }
+    // W1-T15842: an unreadable witness reads as no revision here, so the conflict-only round it gates still runs.
+    const readRevisionForConflict = (): string | undefined => {
+      try { return deps.readTaskContractRevision?.(escalationTaskIdFor(pr)); }
+      catch (error) {
+        deps.log?.("sweep.stand_down_hold.unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) });
+        return undefined;
+      }
+    };
     if (disposition === "conflicted" && hasCapturedMergeConflictEvidence(pr.mergeConflict) && !deps.dryRun) {
       const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha, true, isBlockedCi(pr),
-        deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
+        readRevisionForConflict());
       const open = matchDuplicateEscalation({ ...key, cause: undefined }, await readOpenEscalations());
       if (open !== undefined && openEscalationStandDownReason(pr.headSha, open, key.contractRevision,
         { conflictEvidenceCaptured: true, baseSha: mainTipSha }, undefined, pr.pendingAnswer) !== undefined &&
@@ -33366,7 +33379,7 @@ async function runSweepPinned(
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
         const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
-          pr.mergeConflict !== undefined, isBlockedCi(pr), deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
+          pr.mergeConflict !== undefined, isBlockedCi(pr), readRevisionForConflict());
         const stillOpen = openEscalationStandDownReason(pr.headSha, matchDuplicateEscalation(key, issues),
           key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
             ...(conflictAsked ? { conflictRound: true as const } : {}) },

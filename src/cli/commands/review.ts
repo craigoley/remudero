@@ -2868,8 +2868,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   let earlierFindings: EarlierFinding[] = [];
   const reviewerSamples: { transcript: string; semantic: readonly (boolean | undefined)[] }[] = [];
   let reuseFactsRead = retryReuseFacts;
-  const readReuseFacts = (): ReviewReuseFacts | undefined =>
-    reuseFactsRead ??= (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))();
+  const readReuseFacts = async (): Promise<ReviewReuseFacts | undefined> => reuseFactsRead ??= await (args.readReviewReuseFacts ?? (async () => {
+    // A failed read is thrown inside tryFetchReviewReuseFacts, which answers undefined: a full review.
+    const compare = await ghJsonAsync(compareRestArgs(owner, repo, "main", headSha)).then((read) => () => read, (error: unknown) => () => { throw error; });
+    return tryFetchReviewReuseFacts(owner, repo, "main", headSha, compare);
+  }))();
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2886,7 +2889,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       const earlierRows = await priorHeadReviewRows(args.ledgerPath, reviewerHistory, task.id, prUrl, { prCreatedAt, signal });
       const priorHeadFindings = priorHeadFindingsFromLedger(earlierRows, task.id, prUrl, headSha);
       earlierFindings = unchangedCodeFindings(earlierRows, { taskId: task.id, prUrl, headSha, criteria,
-        ownDiffDigest: earlierDigestToCompare(earlierRows, task.id, prUrl, headSha) ? readReuseFacts()?.ownDiffDigest : undefined });
+        ownDiffDigest: earlierDigestToCompare(earlierRows, task.id, prUrl, headSha) ? (await readReuseFacts())?.ownDiffDigest : undefined });
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
         const snapshot = await materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
@@ -3420,7 +3423,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (replayDecision.class !== "posted") return withholdSemanticVerdict(replayDecision);
 
   // W1-T3704: attach reuse provenance after applyVerdictStability so it cannot change the verdict.
-  const reuseFacts = readReuseFacts();
+  const reuseFacts = await readReuseFacts();
   if (reuseFacts) verdict = { ...verdict, ...reuseFacts };
 
   let decisionDisposition: "computed" | "conflict" = "computed";
