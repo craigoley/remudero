@@ -2,8 +2,8 @@
  * W1-T19199 — the `changes` view: what merged in each repository over the last days, for a person who wants to know in a
  * minute what changed and then drill into one repository, one day and one change.
  *
- * TWO KINDS OF KEY. `""` is the overview: per repository, merges per hour by kind and area, the newest changes, and those
- * whose author wrote that something was not checked. `day=<YYYY-MM-DD>&instance=<i>` is every merge of one repository in
+ * TWO KINDS OF KEY. `""` is the overview: per repository, merges per hour by kind and area, titles that read
+ * plainly, repairs of an earlier merge, and changes whose author wrote that something was not checked. `day=<YYYY-MM-DD>&instance=<i>` is every merge of one repository in
  * one UTC day. A finished day's body no longer moves, so a merge re-posts today's body and the overview, not the week.
  *
  * SORTED BY RULE, from the pull request's own title and text ({@link changeKind}): no model, no GitHub read, no ledger
@@ -27,6 +27,9 @@ export const CHANGES_VIEW_VERSION = 1;
 export const CHANGES_DAYS_BACK = 7;
 /** PRIMARY CONTROL: rows of each short list in the overview; every row is in its day's body. */
 export const CHANGES_OVERVIEW_ROWS = 12;
+/** PRIMARY CONTROL: plain titles kept per repository and half UTC day, so that any stretch of the week has some. */
+export const CHANGES_PLAIN_TITLES = 4;
+const HALF_DAY_MS = 43_200_000;
 /** PRIMARY CONTROL: characters of a quoted summary or note. */
 export const CHANGES_QUOTE_CHARS = 240;
 const DAY_MS = 86_400_000;
@@ -44,6 +47,10 @@ export interface ChangeRow {
   author?: string;
   /** Quoted from the pull request: its opening sentences (`text`), or the first thing it promised (`promise`). */
   summary?: { from: "text" | "promise"; text: string };
+  /** The title without its head, task id and cut end, when what is left reads without knowing the code ({@link plainTitle}). */
+  plainTitle?: string;
+  /** The earlier pull request of this repository whose effect this one repairs or takes back, by its own account. */
+  repairs?: number;
   /** The author's own sentences that say something was not checked, at most two. */
   unchecked?: string[];
 }
@@ -57,8 +64,10 @@ export interface ChangeHour {
   noArea?: number;
 }
 
+export type PlainChange = Required<Pick<ChangeRow, "number" | "plainTitle" | "mergedAt">> & Pick<ChangeRow, "area">;
+
 export type RepositoryChanges = { instance: string; repository: string } & (
-  | { state: "ok"; hours: ChangeHour[]; newest: ChangeRow[]; unchecked: ChangeRow[] }
+  | { state: "ok"; hours: ChangeHour[]; plain: PlainChange[]; repairs: ChangeRow[]; unchecked: ChangeRow[] }
   | { state: "unavailable"; reason: string });
 
 export interface ChangesOverview { from: string; repositories: RepositoryChanges[] }
@@ -82,6 +91,20 @@ export function changeKind(title: string, author?: string): ChangeKind {
   if (/^plan$/i.test(type) || /^plan$/i.test(scope) || FILES_A_TASK.test(title.replace(TITLE_HEAD, ""))) return "plan";
   if (/^deps(?:-dev)?$/i.test(scope)) return "dependencies";
   return UPKEEP_TYPES.has(type.toLowerCase()) || UPKEEP_SCOPES.has(scope.toLowerCase()) || UPKEEP_TITLES.test(title) ? "upkeep" : "change";
+}
+
+/** What a code name looks like: punctuation of code, a task id, a pull request number, a file name, a date or camelCase. */
+const CODE_NAME = /[`_/\\{}<>=()[\]:]|--|#\d|\b[A-Za-z][A-Za-z0-9]*-[Tt]\d|\.[a-z]{2,4}\b|[a-z][A-Z]|\d{4}-\d{2}-\d{2}/;
+
+/** The part of a title a person can read without knowing the code, or nothing. A cut title keeps its whole clauses. */
+export function plainTitle(title: string): string | undefined {
+  let rest = title.replace(TITLE_HEAD, "").replace(/(?:\s*\((?:#\d+|[A-Z][A-Z0-9]*-T\d+)\))+$/, "").replace(/^(?:[a-z][a-z ]{0,20}:\s+)+/i, "").trim();
+  if (/(?:…|\.\.\.)$/.test(rest)) {
+    rest = rest.slice(0, Math.max(0, rest.lastIndexOf(",")));
+    // What is left of a cut sentence that opened with a condition, or is short, says nothing by itself.
+    if (/^(?:when|if|after|on an?)\b/i.test(rest) || rest.split(" ").length < 7) return undefined;
+  }
+  return rest.length <= 90 && rest.split(" ").length >= 4 && !CODE_NAME.test(rest) ? rest : undefined;
 }
 
 /** Plain words of one stretch of Markdown, on one line. */
@@ -119,13 +142,23 @@ export function changeText(body: string): Pick<ChangeRow, "summary" | "unchecked
   return { ...(taskId && !/^PR-\d+$/.test(taskId) ? { taskId } : {}), ...(summary?.text ? { summary } : {}), ...(unchecked.length > 0 ? { unchecked } : {}) };
 }
 
+/** "Since #N ..." in a fix, or "Reverts #N": the earlier pull request of `repository` that this one names as the cause. */
+export function repairedChange(row: Pick<SavedRow, "number" | "title" | "body">, repository: string): number | undefined {
+  const back = /^revert\b/i.test(row.title);
+  if (!back && !/^fix\b/i.test(row.title)) return undefined;
+  const account = row.body.replace(/<!--[\s\S]*?-->/g, "").split(AFTER_ACCOUNT)[0].replaceAll(`https://github.com/${repository}/pull/`, "#").replaceAll(`${repository}#`, "#");
+  const named = Number((back ? /\breverts?\b[^.\n]{0,60}?(?<![\w/])#(\d+)/i : /\bsince\b[^.\n]{0,60}?(?<![\w/])#(\d+)/i).exec(account)?.[1]);
+  return named > 0 && named < row.number ? named : undefined;
+}
+
 type SavedRow = Extract<RecentMergedRows, { ok: true }>["rows"][number];
 
-export function changeRow(row: Pick<SavedRow, "number" | "title" | "body" | "mergedAt" | "authorLogin">): ChangeRow {
+export function changeRow(row: Pick<SavedRow, "number" | "title" | "body" | "mergedAt" | "authorLogin">, repository = ""): ChangeRow {
   const kind = changeKind(row.title, row.authorLogin);
   const area = TITLE_HEAD.exec(row.title)?.[2];
+  const [short, repairs] = [kind === "change" ? plainTitle(row.title) : undefined, repairedChange(row, repository)];
   const made: ChangeRow = { number: row.number, title: row.title, kind, ...(area ? { area } : {}), mergedAt: row.mergedAt!,
-    ...(row.authorLogin ? { author: row.authorLogin } : {}), ...changeText(row.body) };
+    ...(row.authorLogin ? { author: row.authorLogin } : {}), ...(short ? { plainTitle: short } : {}), ...(repairs ? { repairs } : {}), ...changeText(row.body) };
   // A field cut from the text is a slice that keeps the whole text in memory; a round trip through JSON is a copy of its own.
   return JSON.parse(JSON.stringify(made)) as ChangeRow;
 }
@@ -142,6 +175,21 @@ function hoursOf(changes: readonly ChangeRow[]): ChangeHour[] {
     else at.noArea = (at.noArea ?? 0) + 1;
   }
   return [...hours.values()];
+}
+
+/** Of each half UTC day, the newest plain title of every area first, then the next newest, up to {@link CHANGES_PLAIN_TITLES}. */
+function plainOf(changes: readonly ChangeRow[]): PlainChange[] {
+  const halves = new Map<number, ChangeRow[]>();
+  for (const change of changes) {
+    if (!change.plainTitle) continue;
+    const half = Math.floor(Date.parse(change.mergedAt) / HALF_DAY_MS);
+    halves.set(half, [...(halves.get(half) ?? []), change]);
+  }
+  return [...halves.values()].flatMap((rows) => {
+    const first = rows.filter((row, at) => rows.findIndex(({ area }) => area === row.area) === at);
+    const kept = new Set([...new Set([...first, ...rows])].slice(0, CHANGES_PLAIN_TITLES));
+    return rows.filter((row) => kept.has(row)).map(({ number, plainTitle: said, area, mergedAt }) => ({ number, plainTitle: said!, ...(area ? { area } : {}), mergedAt }));
+  });
 }
 
 export interface ChangesInstance { name: string; boardRoot?: string; repo?: string }
@@ -172,13 +220,14 @@ export function createChangesView(opts: { instances: readonly ChangesInstance[] 
     const { instance, repository } = target;
     const saved = readRecentMergedRows(target.root, target.owner, target.short, from);
     if (!saved.ok) return { identity, entry: { instance, repository, state: "unavailable", reason: saved.reason }, days: [] };
-    const changes = saved.rows.map(changeRow).sort((a, b) => (a.mergedAt < b.mergedAt ? 1 : a.mergedAt > b.mergedAt ? -1 : b.number - a.number));
+    const changes = saved.rows.map((row) => changeRow(row, repository)).sort((a, b) => (a.mergedAt < b.mergedAt ? 1 : a.mergedAt > b.mergedAt ? -1 : b.number - a.number));
     const byDay = new Map<string, ChangeRow[]>();
     for (const change of changes) byDay.set(change.mergedAt.slice(0, 10), [...(byDay.get(change.mergedAt.slice(0, 10)) ?? []), change]);
     return {
       identity, content: saved.content, savedAt: saved.savedAt,
       entry: { instance, repository, state: "ok", hours: hoursOf(changes),
-        newest: changes.filter((change) => change.kind === "change").slice(0, CHANGES_OVERVIEW_ROWS),
+        plain: plainOf(changes),
+        repairs: changes.filter((change) => change.repairs).slice(0, CHANGES_OVERVIEW_ROWS),
         unchecked: changes.filter((change) => change.unchecked).slice(0, CHANGES_OVERVIEW_ROWS) },
       days: [...byDay].map(([day, rows]) => ({ instance, repository, day, changes: rows })),
     };

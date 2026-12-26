@@ -12386,7 +12386,7 @@ components:
           items:
             oneOf:
               - type: object
-                required: [instance, repository, state, hours, newest, unchecked]
+                required: [instance, repository, state, hours, plain, repairs, unchecked]
                 properties:
                   instance: {type: string}
                   repository: {type: string}
@@ -12411,8 +12411,20 @@ components:
                           description: Changes of kind `change` per scope that a title names.
                           additionalProperties: {type: integer, minimum: 1}
                         noArea: {type: integer, minimum: 1, description: Changes of kind `change` whose title names no scope.}
-                  newest:
+                  plain:
                     type: array
+                    description: Changes whose title reads without knowing the code, newest first, at most 4 per half UTC day, one per area first.
+                    items:
+                      type: object
+                      required: [number, plainTitle, mergedAt]
+                      properties:
+                        number: {type: integer, minimum: 1}
+                        plainTitle: {type: string, maxLength: 90}
+                        area: {type: string}
+                        mergedAt: {type: string, format: date-time}
+                  repairs:
+                    type: array
+                    description: Merges that by their own account repair or take back an earlier pull request, newest first.
                     maxItems: 12
                     items:
                       $ref: "#/components/schemas/ChangeRow"
@@ -12453,6 +12465,8 @@ components:
         taskId: {type: string}
         mergedAt: {type: string, format: date-time}
         author: {type: string}
+        plainTitle: {type: string, maxLength: 90, description: The title's readable part; absent when it holds a code name or was cut too short.}
+        repairs: {type: integer, minimum: 1, description: The earlier pull request of this repository that this one names as the cause of what it fixes or takes back.}
         summary:
           type: object
           description: Quoted from the pull request, its opening sentences (`text`) or its first acceptance claim (`promise`).

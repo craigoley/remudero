@@ -423,8 +423,10 @@ projector applied) instead of a request-time ledger union. A filtered read (`tas
 `GET /v1/views/changes`: what merged in each repository over the last days (W1-T19199, `src/lib/changes-view.ts`).
 Schema: `ChangesView`. Served with no switch entry: no older route answers the same, so there is nothing to compare.
 
-- `""` is the overview: per instance `{ instance, repository, state, hours[], newest[], unchecked[] }`. `hours` counts
+- `""` is the overview: per instance `{ instance, repository, state, hours[], plain[], repairs[], unchecked[] }`. `hours` counts
   merges per UTC hour by kind (`change`, `upkeep`, `plan`, `dependencies`), and changes per area their titles name.
+  `plain` holds titles that read without knowing the code (at most 4 per half UTC day, one per area first). `repairs`
+  holds merges whose own text names the earlier pull request they fix ("Since #N ...") or take back; it misses any other.
 - `?day=<YYYY-MM-DD>&instance=<i>` is every merge of one repository in one UTC day. A day with none answers 404
   `no_changes`, so read only days that `hours` names.
 - Kept: today and the seven UTC days before it.

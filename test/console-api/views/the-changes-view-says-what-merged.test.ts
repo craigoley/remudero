@@ -12,10 +12,13 @@ import {
   changeKind,
   changeRow,
   CHANGES_OVERVIEW_ROWS,
+  CHANGES_PLAIN_TITLES,
   CHANGES_QUOTE_CHARS,
   changesDayKey,
   changeText,
   createChangesView,
+  plainTitle,
+  repairedChange,
   validateChangesRequest,
   type ChangesDay,
   type ChangesOverview,
@@ -59,16 +62,43 @@ test("W1-T19199 criterion 1: each repository shows its merges of the kept days b
   const core = overview.repositories[0];
   assert.ok(core.state === "ok");
   assert.deepEqual(core.hours, [{ hour: "2026-12-26T16", kinds: { change: 2 }, areas: { review: 1 }, noArea: 1 }, { hour: "2026-12-25T11", kinds: { plan: 1 } }]);
-  assert.deepEqual(core.newest.map((c) => c.number), [1, 2], "only changes, newest first");
+  assert.deepEqual(core.plain, [], "titles this short say nothing by themselves");
   assert.deepEqual(bodies.slice(1).map((b) => [b.key, (b.data as ChangesDay).changes.map((c) => c.number)]), [
     [changesDayKey("core", "2026-12-26"), [1, 2]], [changesDayKey("core", "2026-12-25"), [3]], [changesDayKey("site", "2026-12-26"), [9]]]);
 });
 
 test("W1-T19199 criterion 1: the overview's lists are short however many merges a repository has", (t) => {
-  const root = saved(t, Array.from({ length: 40 }, (_, i) => pr(i + 1, { body: "Fine.\n\nNot checked: the sound." })));
+  const root = saved(t, Array.from({ length: 40 }, (_, i) => pr(i + 1, { title: `fix(${i < 39 ? "map" : "hud"}): the wheel turns with the car`, body: "Since #0 it stood still.\n\nNot checked: the sound." })));
   const core = overviewOf(createChangesView({ instances: [{ name: "core", boardRoot: root, repo: "o/r" }] }).materialize({ now: NOW })).repositories[0];
   assert.ok(core.state === "ok");
-  assert.deepEqual([core.newest.length, core.unchecked.length, core.newest[0].number], [CHANGES_OVERVIEW_ROWS, CHANGES_OVERVIEW_ROWS, 40]);
+  assert.deepEqual([core.unchecked.length, core.repairs.length, core.unchecked[0].number], [CHANGES_OVERVIEW_ROWS, 0, 40], "#0 is no pull request");
+  assert.deepEqual(core.plain.map(({ number, area }) => [number, area]), [[40, "hud"], [39, "map"], [38, "map"], [37, "map"]]);
+  assert.equal(core.plain.length, CHANGES_PLAIN_TITLES);
+});
+
+test("W1-T19199 criterion 1: an area with one plain title is not crowded out by a busy one", (t) => {
+  const rows = Array.from({ length: 6 }, (_, i) => pr(i + 2, { title: "feat(map): the wheel turns with the car" }));
+  const root = saved(t, [pr(1, { title: "feat(hud): the horn says who you hit", mergedAt: iso(NOW - 2 * HOUR) }), ...rows, pr(8, { title: "feat: the wheel turns with the car", mergedAt: iso(NOW - 20 * HOUR) })]);
+  const core = overviewOf(createChangesView({ instances: [{ name: "core", boardRoot: root, repo: "o/r" }] }).materialize({ now: NOW })).repositories[0];
+  assert.ok(core.state === "ok");
+  assert.deepEqual(core.plain.map((c) => c.number), [7, 6, 5, 1, 8], "each half day has its own four");
+});
+
+test("W1-T19199 criterion 2: a plain title is the part of a title that reads without knowing the code", () => {
+  assert.equal(plainTitle("feat(maps): lay San Francisco's real cable-car tracks (WRECK-T73) (#257)"), "lay San Francisco's real cable-car tracks");
+  assert.equal(plainTitle("feat(animals): animals: on the moor the curlew stands tall on long legs, the… (WILDTRAILS-T29)"), "on the moor the curlew stands tall on long legs");
+  for (const title of ["feat: observe what the w1-t5690 slo ladder would do, and… (W1-T1)", "feat(chip): next step: when any animal counts for the tracked mission, the play…", "feat(animals): on the savanna the zebra, the…",
+    "fix: one word that runs on without any comma until it…", "fix: read `x` in the file again", "fix: the status.ts comment pin rests once", "fix: make startUp faster for all", "fix: refresh the data of 2026-12-26 again", `fix: ${"long ".repeat(20)}`, "fix: two words"]) {
+    assert.equal(plainTitle(title), undefined, title);
+  }
+});
+
+test("W1-T19199 criterion 2: a fix that names the earlier pull request behind the fault repairs it, any other names none", () => {
+  const of = (title: string, body: string) => repairedChange({ number: 50, title, body }, "o/r");
+  assert.equal(of("fix(results): x", "Since https://github.com/o/r/pull/41, the page counts back."), 41);
+  assert.equal(of("fix: x", "Main is red since c76efd (#42)."), 42);
+  assert.equal(of('Revert "feat: x" (#50)', "Reverts o/r#43"), 43);
+  assert.deepEqual([of("feat: x", "Since #41 it can."), of("fix: x", "Since https://github.com/o/other/pull/41 it fails."), of("fix: x", "Since #51 it fails."), of("fix: x", "See #41."), of("fix: x", "Fine.\n\n## Decisions\n\nSince #41.")], Array(5).fill(undefined));
 });
 
 test("W1-T19199 criterion 2: a merge is sorted by its author and title alone", () => {
