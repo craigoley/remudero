@@ -516,8 +516,14 @@ export interface HeadReadGate {
   answer(args: string[]): { value: unknown } | undefined;
   /** `read` with every head read gated and every other read passed through. */
   wrap(read: GhApiFetcher): GhApiFetcher;
-  /** This sweep's counts so far. */
+  /** This sweep's own counts so far (a peek: nothing is removed). */
   counts(): HeadReadCounts;
+  /**
+   * INVARIANT counts-reach-the-summary-once: every count made since the last take, by this sweep and by any
+   * earlier sweep that began and was overtaken, handed over once and then zeroed. A read still in flight
+   * when a newer sweep began keeps what it counted; the sweep that takes first records it, no other does.
+   */
+  takeCounts(): HeadReadCounts;
   /** Drops every kept rollup: a daemon that just took the drain lock re-reads each head it serves. */
   reset(): void;
 }
@@ -531,6 +537,16 @@ export function createHeadReadGate(): HeadReadGate {
   let recheckMs = 0;
   let unguarded: string | undefined = "no sweep begun";
   let counts: HeadReadCounts = { head_reads_made: 0, head_reads_skipped: 0 };
+  // Counts of sweeps a newer `beginSweep` overtook before anyone took them: banked, never dropped.
+  let carried: HeadReadCounts = { head_reads_made: 0, head_reads_skipped: 0 };
+  const pending = (): HeadReadCounts => {
+    const unguardedReason = counts.head_reads_unguarded ?? carried.head_reads_unguarded;
+    return {
+      head_reads_made: carried.head_reads_made + counts.head_reads_made,
+      head_reads_skipped: carried.head_reads_skipped + counts.head_reads_skipped,
+      ...(unguardedReason === undefined ? {} : { head_reads_unguarded: unguardedReason }),
+    };
+  };
   const decide = (sha: string): "skip" | "read" => {
     const known = decided.get(sha);
     if (known) return known;
@@ -555,6 +571,7 @@ export function createHeadReadGate(): HeadReadGate {
       for (const delivery of input.changed) kept.delete(delivery.sha);
       for (const [sha, entry] of kept) if ((heads && !heads.has(sha)) || nowMs - entry.readAtMs >= recheckMs) kept.delete(sha);
       unguarded = input.unguardedReason ?? (heads === undefined ? "head shas unknown" : undefined);
+      carried = pending();
       counts = { head_reads_made: 0, head_reads_skipped: 0, ...(unguarded === undefined ? {} : { head_reads_unguarded: unguarded }) };
     },
     answer,
@@ -585,6 +602,12 @@ export function createHeadReadGate(): HeadReadGate {
       };
     },
     counts: () => ({ ...counts }),
+    takeCounts() {
+      const taken = pending();
+      carried = { head_reads_made: 0, head_reads_skipped: 0 };
+      counts = { head_reads_made: 0, head_reads_skipped: 0 };
+      return taken;
+    },
     reset: () => kept.clear(),
   };
 }
