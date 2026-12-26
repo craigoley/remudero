@@ -6468,7 +6468,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : review.criteria.filter(criterion => !criterion.met).map(criterion => `review:${criterion.claim}`);
       const { rounds } = buildFixProgressInput({ taskId: opts.taskId, prNumber, headSha: currentPrHeadSha,
         currentRed, pendingChecks: pendingFixChecks, ledger });
-      const decision = fixRoundCapabilityFor({ rounds, ledger, currentHead: currentPrHeadSha });
+      // W1-T19151: a FLAKE round whose rerun went green or was deferred did not fail, so it moves no tier. A refuted one does.
+      const flakeRounds = new Set(ledger.filter(row => row.step === "fix.done" &&
+        (row.flake_claim === "confirmed" || row.flake_claim === "requeue_deferred")).map(row => row.round_id));
+      const decision = fixRoundCapabilityFor({ rounds: rounds.filter(r => !flakeRounds.has(r.id)), ledger, currentHead: currentPrHeadSha });
       if (decision.start === "mount-tier") {
         startReason = "escalated";
         const failedRoundId = decision.escalation?.failedRoundId;
