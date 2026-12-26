@@ -24366,7 +24366,9 @@ interface LifetimeReplayWindow {
   seen: Set<string>;
 }
 
-export const MAX_LIFETIME_ARCHIVE_START_IDENTITIES = 4_096; // BACKSTOP: resident joins and per-task identities retain the live-only refusal.
+export const MAX_LIFETIME_ARCHIVE_START_IDENTITIES = 4_096; // BACKSTOP: one task's starts; more of them retain the live-only refusal.
+/** BACKSTOP: every task that ever started, and every ending that waits for its start, across all tasks. */
+export const MAX_LIFETIME_RESIDENT_KEYS = 16_384;
 
 type LifetimeArchiveHistoryUnavailableReason =
   | "archive_unreadable"
@@ -24403,7 +24405,7 @@ function replayedLifetimeLedgerLine(
 }
 
 function lifetimeAccounting(onUnavailable?: (failure: LifetimeIndexFailure) => void) {
-  const indexed = createIndexedLifetimeAccounting(MAX_LIFETIME_ARCHIVE_START_IDENTITIES, { onUnavailable });
+  const indexed = createIndexedLifetimeAccounting(MAX_LIFETIME_ARCHIVE_START_IDENTITIES, { residentKeys: MAX_LIFETIME_RESIDENT_KEYS, onUnavailable });
   return {
     record: (row: Record<string, unknown>) => indexed.record(row, lifetimeStartIdentity(row),
       row.step === "verdict" && streakRefusal(row) !== undefined),

@@ -9,7 +9,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import { taskAttributableLifetimeDispatches } from "#src/lib/status.js";
 import type { spawnWorker, WorkerResult } from "#src/lib/worker.js";
 import {
-  auditedLifetimeTalliesFromArchives, breakerGateFor, MAX_LIFETIME_ARCHIVE_START_IDENTITIES,
+  auditedLifetimeTalliesFromArchives, breakerGateFor, MAX_LIFETIME_ARCHIVE_START_IDENTITIES, MAX_LIFETIME_RESIDENT_KEYS,
   routeAdaptiveLifetimePressure,
 } from "#test/helpers/run-task-test.js"; // the shared run-task seam: the reach ratchet admits no new direct importer
 
@@ -184,7 +184,7 @@ test("W1-T8164: a retained verdict before its archived start still excludes that
 
 test("W1-T8164: unmatched terminal joins obey the existing identity ceiling", async (t) => {
   const f = fixture(t);
-  f.archive(Array.from({ length: MAX_LIFETIME_ARCHIVE_START_IDENTITIES }, (_, n) => verdict(`unmatched-${n}`, "handed_off")), 1);
+  f.archive(Array.from({ length: MAX_LIFETIME_RESIDENT_KEYS }, (_, n) => verdict(`unmatched-${n}`, "handed_off")), 1);
   const audit = await auditedLifetimeTalliesFromArchives(f.stateDir);
   assert.equal(audit.history, undefined);
   assert.equal(audit.unavailableReason, "start_identity_ceiling");
