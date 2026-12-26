@@ -54,10 +54,8 @@ import { mechanicalAskPurpose, inboxMechanicalTaskDigest, inboxMechanicalProposa
 import { inboxDismissalReceipt } from "./inbox-dismissal-audit.js";
 import { DEFAULT_DEPENDS_ON_SHORTLIST_K, dependsOnShortlistWithDependencies, pathsInText, shortlistRecall, type DependsOnCandidateRow, type ShortlistRecall } from "./depends-on-candidates.js";
 
-/**
- * Ratification core (MASTER-PLAN P25(i), W1-T110; docs/forensics/inbox.md): only READY surfaces
- * [research: hitl-approval-fatigue-2026]. runDraftRung uses an LLM; classifyProposal is pure.
- */
+/** Ratification core (MASTER-PLAN P25(i), W1-T110; docs/forensics/inbox.md): only READY surfaces
+ *  [research: hitl-approval-fatigue-2026]. runDraftRung uses an LLM; classifyProposal is pure. */
 
 // ── Evidence anchors + triggers (proposal-level facts, supplied by the registry) ──────────
 
@@ -125,8 +123,7 @@ export interface Proposal {
   skillFile?: SkillFilePayload;
   skillFileStagedAt?: string;
   skillEval?: SkillEvalRecord;
-  /** W1-T13861: the fleet's own eval of the text with this sha256: claimed (running, or stopped with no verdict) or
-   *  waiting on a gate. Written only by skill-eval-auto.ts. */
+  /** W1-T13861: the fleet's eval of the text with this sha256, claimed or waiting on a gate. Only skill-eval-auto.ts writes it. */
   skillEvalAuto?: SkillEvalAutoRecord;
   skillDraftClose?: { at: string; reason: string; skillSha256: string };
 }
@@ -155,9 +152,8 @@ export interface SkillEvalRecord {
   evaluatedAt: string;
 }
 
-// ── BUNDLE-SOURCED POLICY PROPOSALS (W1-T2702) ────────────────────────────────────────────────
-// Bundles transfer knowledge, never authority: updateProposalRegistry stages each row; only
-// `rmd approve` initiates its policy plan PR for operator review/merge (Rule 15/Law 5).
+// ── BUNDLE-SOURCED POLICY PROPOSALS (W1-T2702) ── Bundles transfer knowledge, never authority:
+// rows are staged, and only `rmd approve` opens the policy plan PR for operator review (Rule 15/Law 5).
 
 /** Structural PolicyProposalRow copy avoids a bundle.ts cycle; bundleImportCommand passes rows unchanged. */
 export interface BundlePolicyProposalRow {
@@ -225,10 +221,8 @@ export interface StageBundleProposalsResult {
   alreadyStaged: string[];
 }
 
-/**
- * W1-T2702(ii): bundle import stages via updateProposalRegistry, NEVER writes policy files.
- * bundlePolicyProposalId deduplicates row hashes into alreadyStaged; changed rows need fresh ratification.
- */
+/** W1-T2702(ii): bundle import stages via updateProposalRegistry and NEVER writes policy files. Row hashes
+ *  deduplicate into alreadyStaged; a changed row needs fresh ratification. */
 export function stageBundleProposals(
   registryPath: string,
   rows: BundlePolicyProposalRow[],
@@ -267,8 +261,7 @@ export function stageBundleProposals(
   return { staged, alreadyStaged };
 }
 
-// ── The understood-request handoff (W1-T2500) ──────────────────────────────────────────────
-// interpretReply stops at "understood"; mint only a Proposal for tiering, never file, auto-approve or pace.
+// ── The understood-request handoff (W1-T2500): mint only a Proposal; never file, auto-approve or pace. ──
 
 /** A fully clarified request and its source thread for {@link proposalFromUnderstoodRequest}. */
 export interface UnderstoodRequest {
@@ -293,8 +286,7 @@ export function proposalFromUnderstoodRequest(request: UnderstoodRequest, interp
   };
 }
 
-// ── Board-review referent retirement (W1-T2451) ────────────────────────────────────────────
-// Empty evidenceAnchors cannot drift: check board referents in ONE BATCH per pass, never N calls per tick.
+// ── Board-review referent retirement (W1-T2451): ONE BATCH read per pass, never one call per proposal. ──
 
 /** Structural `BoardItem` state avoids a cycle with board-review.ts, which imports this module. */
 export interface BoardReferentState {
@@ -319,20 +311,15 @@ function deriveLegacyReferent(proposalId: string): string | undefined {
   return /^board-review:(?:stale|escalation):(.+)$/.exec(proposalId)?.[1];
 }
 
-/**
- * W1-T3385: read task referents from `proof-debt:<taskId>[:<criterionIndex>]`, `verify-human:<taskId>`,
- * `verify-human-automate:<taskId>` and `machine-judge:<taskId>` only; never guess from run/symbol/hash ids.
- */
+/** W1-T3385: task referents come only from `proof-debt:<taskId>[:<n>]`, `verify-human:<taskId>`,
+ *  `verify-human-automate:<taskId>` and `machine-judge:<taskId>`; never guess from run, symbol or hash ids. */
 export function deriveTaskReferent(proposalId: string): string | undefined {
   const match = /^(?:verify-human|verify-human-automate|machine-judge):([A-Za-z0-9][A-Za-z0-9-]*)$|^proof-debt:([A-Za-z0-9][A-Za-z0-9-]*?)(?::\d+)?$/.exec(proposalId);
   return match?.[1] ?? match?.[2];
 }
 
-/**
- * W1-T3511: derive only the strict `proof-debt:<task>:<n>` → `proof-debt:<task>` successor.
- * W1-T3385b consolidated new mints but left predecessors open: measured 2026-09-13, two days later,
- * 22 per-criterion proposals remained against one per-task successor; the inbox grew 139 → 143.
- */
+/** W1-T3511: only `proof-debt:<task>:<n>` has a successor, `proof-debt:<task>`. W1-T3385b consolidated new mints
+ *  but left predecessors open: 22 per-criterion proposals against one successor two days later (2026-09-13). */
 export function supersedingProposalId(proposalId: string): string | undefined {
   return /^(proof-debt:[A-Za-z0-9][A-Za-z0-9-]*):\d+$/.exec(proposalId)?.[1];
 }
@@ -342,8 +329,7 @@ function taskReferentMerged(proposal: Proposal, ctx: ReadinessContext): string |
   const taskId = deriveTaskReferent(proposal.id);
   if (taskId === undefined) return undefined;
   const task = ctx.plan.byId.get(taskId);
-  // A task the CURRENT plan does not hold is unreadable, not resolved: a renumbered or
-  // still-unfiled id must never be read as "finished".
+  // A task the CURRENT plan lacks is unreadable, not resolved: a renumbered or unfiled id is never "finished".
   if (!task) return undefined;
   return ctx.isMerged(task) ? taskId : undefined;
 }
@@ -378,8 +364,8 @@ export interface DraftedCandidate {
   anchorFingerprint: string;
 }
 
-/** W1-T18636: a draft that would file nothing. It is an answer (nothing is left to file), never something to approve.
- *  The parse decides, as it does in the lint; a fragment that names an id is never parsed here, so a pass stays cheap. */
+/** W1-T18636: a draft that would file nothing is an answer, never something to approve. The parse decides,
+ *  and a fragment that names an id is never parsed, so a pass stays cheap. */
 function draftFilesNoTask(draft: Pick<DraftedCandidate, "fragmentYaml">): boolean {
   if (/\bid["']?\s*:/.test(draft.fragmentYaml)) return false;
   const parsed = safeParseFragment(draft.fragmentYaml, "empty check");
@@ -409,8 +395,7 @@ export function isDraftStale(draft: DraftedCandidate, currentAnchors: EvidenceAn
   return draft.anchorFingerprint !== anchorFingerprint(currentAnchors);
 }
 
-// ── The draft rung's "needs a draft" predicate (W1-T192) ──────────────────────────────────
-// Shared by `rmd inbox` and the daemon poll rung.
+// ── The draft rung's "needs a draft" predicate (W1-T192), shared by `rmd inbox` and the daemon. ──
 
 export type DraftExclusionPredicate = "ratified" | "declined" | "referent_resolved" | "trigger" | "evidence_anchors" | "no_conflict";
 
@@ -436,8 +421,7 @@ function readDraftExclusion(check: () => DraftExclusion | undefined): DraftExclu
   }
 }
 
-/** The draft-independent reason a proposal can never render READY. Unreadable facts return
- *  `undefined`, so the daemon spends rather than silently dropping uncertain work. */
+/** The draft-independent reason a proposal can never be READY. Unreadable facts return `undefined`, so the daemon drafts. */
 export function draftExclusionForProposal(proposal: Proposal, ctx: DraftSelectionContext): DraftExclusion | undefined {
   const ratified = readDraftExclusion(() =>
     ctx.isRatified(proposal.id) ? { predicate: "ratified", detail: `${proposal.id} is already ratified` } : undefined,
@@ -517,8 +501,7 @@ export function proposalsNeedingDraft(proposals: Proposal[], drafts: DraftCache,
   });
 }
 
-// ── Daemon-side idempotence (W1-T192) ──────────────────────────────────────────────────────
-// Clean inputs are retired by ledger receipts. Failed attempts are throttled per lane.
+// ── Daemon idempotence (W1-T192): receipts retire clean inputs; failed attempts are throttled per lane. ──
 
 /** The configured drafting lane whose attempts share one idempotence key. */
 export interface DraftLaneIdentity {
@@ -547,8 +530,8 @@ export function inboxDraftLaneForMount(mount: Mount, capabilities: CapabilityLad
     : { leadDeployment, effort: mount.effort };
 }
 
-/** W1-T13864: a draft's input: anchor fingerprint, reframe count, (W1-T17170) any CodeQL-Snapshot alert set and
- *  (W1-T18636) the draft a filing refused. */
+/** W1-T13864: a draft's input: anchor fingerprint, reframe count, any CodeQL-Snapshot alert set (W1-T17170) and
+ *  the draft a filing refused (W1-T18636). */
 export function draftInputKey(proposal: Pick<Proposal, "evidenceAnchors" | "reframeHistory" | "filingRefusal"> & { summary?: unknown }): string {
   const refused = proposal.filingRefusal ? `::refused=${proposal.filingRefusal.draft}` : "";
   const base = `${anchorFingerprint(proposal.evidenceAnchors)}::${(proposal.reframeHistory ?? []).length}${refused}`;
@@ -569,11 +552,8 @@ function codeqlSnapshotAlerts(summary: unknown): string[] | undefined {
   }
 }
 
-/**
- * Every draft_input_key that has a lint-clean inbox.drafted row, per proposal. Design item 2 (invariant
- * one-clean-draft-per-input): each clean input stays retired, so a proposal that returns to an input it already had
- * (a retired proposal recreated under its stable id at the same anchors and reframe count) is not drafted again.
- */
+/** Every draft_input_key with a lint-clean inbox.drafted row, per proposal. Invariant one-clean-draft-per-input:
+ *  a proposal that returns to an earlier input is not drafted again. */
 export function cleanDraftInputKeys(rows: readonly Record<string, unknown>[]): Map<string, Set<string>> {
   const clean = new Map<string, Set<string>>();
   for (const row of rows) {
@@ -596,10 +576,7 @@ function draftReceiptRow(row: Record<string, unknown>): Record<string, unknown> 
   return undefined;
 }
 
-/**
- * GitHub names a repository case-insensitively, and the daemon keeps `--repo` as typed: `Owner/target` and
- * `owner/target` are one repository, so its receipts are scoped and indexed under one lower-case name.
- */
+/** GitHub repository names are case-insensitive and `--repo` is kept as typed, so receipts use the lower-case name. */
 function receiptRepository(repository: string): string {
   return repository.trim().toLowerCase();
 }
@@ -687,19 +664,11 @@ export function parseDraftAttemptCache(text: string | undefined): DraftAttemptCa
   }
 }
 
-/**
- * W1-T2561: the MOST proposals one daemon poll may spawn an Architect for.
- *
- * THE INVARIANT. {@link DraftAttemptCache} bounds REPETITION — one attempt per cause — and says nothing about how
- * many DISTINCT proposals may draft at once, which `routeFollowupsToRegistry` (lib/retro.ts) made unbounded. THE
- * TRAP: a headroom gate would have bounded nothing, because the rung is what DRIVES the account to exhaustion while
- * the governor still reads healthy. A CAP DELAYS WORK, NEVER DROPS IT: no key is written for a proposal that was not
- * attempted. PRIMARY CONTROL, not a fallback. DIRECTIVE: keep that upper-case tag here — `KIND_TAG_RE`
- * (test/bound-kind-declared.test.ts) reads this block. Why: docs/forensics/inbox.md.
- */
-// W1-T2569 correction: a per-batch SIZE, never a concurrency limit; the "300s poll cadence" this file used to cite
-// was wrong.
-// Why: the measured batch duration and rung cadence — docs/forensics/inbox.md.
+/** W1-T2561: the MOST proposals one daemon poll may spawn an Architect for. {@link DraftAttemptCache} bounds
+ *  repetition, not how many DISTINCT proposals draft, and a headroom gate would bound nothing: the rung itself
+ *  drives the account to exhaustion. A CAP DELAYS WORK, NEVER DROPS IT. PRIMARY CONTROL, not a fallback; keep
+ *  that upper-case tag, which `KIND_TAG_RE` (test/bound-kind-declared.test.ts) reads.
+ *  W1-T2569: a per-batch size, never a concurrency limit. Why, with measurements: docs/forensics/inbox.md. */
 export const DAEMON_DRAFT_BATCH_CAP = 3;
 
 export interface DaemonDraftSelectionOptions {
@@ -744,25 +713,20 @@ export function draftsDueOnDaemon(
   return cap > 0 ? due.slice(0, cap) : due;
 }
 
-/**
- * W1-T2564 MIGRATION: re-open every attempt key that never produced a draft. Not writing a key for a refusal fixes
- * the write path forward and repairs nothing on disk, because `draftsDueOnDaemon` compares against a routed
- * follow-up's key of literal `::0` and that is false forever.
- */
+/** W1-T2564 MIGRATION: re-open every attempt key that never produced a draft. Fixing the write path repairs
+ *  nothing on disk, because a routed follow-up's literal `::0` key stays false forever in `draftsDueOnDaemon`. */
 export function evictRefusalPoisonedKeys(
   attempts: DraftAttemptCache,
   drafts: DraftCache,
   liveProposalIds: ReadonlySet<string>,
-  /** W1-T2566 — ids this host has ALREADY re-opened. An EXCLUSION, not a change to the predicate: it makes an id
-   *  re-opened at most once ever rather than once per boot. Defaults to empty. */
+  /** W1-T2566: ids already re-opened here are excluded, so each is re-opened at most once ever, not once per boot. */
   alreadyReopened: ReadonlySet<string> = new Set(),
 ): string[] {
   const freed: string[] = [];
   for (const id of Object.keys(attempts)) {
     if (!liveProposalIds.has(id)) continue;
     if (drafts[id]) continue;
-    // W1-T2566: a repeatedly failing proposal never acquires a cached draft, so it satisfies the predicate every boot
-    // and a closure flag cannot see across the restart that resets it.
+    // W1-T2566: a proposal that keeps failing never caches a draft, and a closure flag resets on restart.
     if (alreadyReopened.has(id)) continue;
     delete attempts[id];
     freed.push(id);
@@ -770,12 +734,8 @@ export function evictRefusalPoisonedKeys(
   return freed;
 }
 
-/**
- * W1-T2569: merge this batch's results onto the caches AS THEY ARE ON DISK NOW, not onto the snapshot the batch read
- * when it started. THE INVARIANT is independent of the re-entrancy guard: `buildInboxDraftHook` writes `{...drafts,
- * ...mine}` at the bottom of a batch, so any overlap silently drops the earlier writer's work. Precedence is this
- * batch's own results, the fresher observation. Why: the frozen 62-entry cache this closed — docs/forensics/inbox.md.
- */
+/** W1-T2569: merge a batch's results onto the caches AS THEY ARE ON DISK NOW, not its starting snapshot, so an
+ *  overlapping writer's work survives; this batch wins a conflict. Why: docs/forensics/inbox.md. */
 export function mergeDraftCaches(
   onDisk: { drafts: DraftCache; attempts: DraftAttemptCache },
   mine: { drafts: DraftCache; attempts: DraftAttemptCache },
@@ -786,11 +746,8 @@ export function mergeDraftCaches(
   };
 }
 
-/**
- * W1-T2590: `state/inbox-draft-deferred-until.json` — the instant the account itself said its window reopens, after a
- * draft was refused for a usage or session limit. A refusal now writes no attempt key and retries next poll
- * (W1-T2564), which made {@link DAEMON_DRAFT_BATCH_CAP} the only limit on a retry storm during an outage.
- */
+/** W1-T2590: `state/inbox-draft-deferred-until.json`, when the account said its window reopens. A refusal writes
+ *  no attempt key (W1-T2564), so only this and {@link DAEMON_DRAFT_BATCH_CAP} bound a retry storm in an outage. */
 export interface DraftDeferralCache {
   /** Epoch ms the provider said its window reopens. */
   deferredUntilMs: number;
@@ -798,8 +755,7 @@ export interface DraftDeferralCache {
   matched: string;
 }
 
-/** Parse a {@link DraftDeferralCache}; `undefined` on missing or malformed input. A corrupt file must never wedge the
- *  rung shut, which is the failure direction that costs the most. */
+/** Parse a {@link DraftDeferralCache}; missing or malformed is `undefined`, so a corrupt file never wedges the rung shut. */
 export function parseDraftDeferralCache(text: string | undefined): DraftDeferralCache | undefined {
   if (!text) return undefined;
   try {
@@ -807,16 +763,13 @@ export function parseDraftDeferralCache(text: string | undefined): DraftDeferral
     if (typeof raw?.deferredUntilMs !== "number" || !Number.isFinite(raw.deferredUntilMs)) return undefined;
     return { deferredUntilMs: raw.deferredUntilMs, matched: typeof raw.matched === "string" ? raw.matched : "" };
   } catch {
-    // Fail-soft to nothing, by contract: absent and malformed are ONE answer to every caller, so the parse cause is
-    // deliberately not carried out of here.
+    // Fail-soft by contract: absent and malformed are ONE answer, so the parse cause is deliberately dropped.
     return undefined;
   }
 }
 
-/** Should this poll's draft batch run, or is the account's stated window still shut? PURE, so the decision is a unit
- *  fixture rather than a clock race, and it returns the remaining wait so the caller can ledger a number.
- *  SELF-LIMITING BY CONSTRUCTION — an INSTANT, not a latch, so the W1-T1067 stranded-marker failure mode has nothing
- *  here to strand. */
+/** Is the account's stated window still shut? PURE, and returns the remaining wait to ledger. It compares an
+ *  INSTANT, not a latch, so there is no stranded marker (the W1-T1067 failure). */
 export function decideDraftDeferral(
   cache: DraftDeferralCache | undefined,
   nowMs: number,
@@ -831,8 +784,7 @@ export function decideDraftDeferral(
   };
 }
 
-/** The deferral a batch's outcomes justify. THE LATEST STATED RESET WINS: the earlier of two would resume into a shut
- *  door. ⚠ A refusal with no stated instant contributes nothing. */
+/** The deferral a batch justifies: THE LATEST STATED RESET WINS. ⚠ A refusal with no stated instant adds nothing. */
 export function deferralFromOutcomes(outcomes: DraftRungOutcome[]): DraftDeferralCache | undefined {
   let best: DraftDeferralCache | undefined;
   for (const o of outcomes) {
@@ -844,14 +796,12 @@ export function deferralFromOutcomes(outcomes: DraftRungOutcome[]): DraftDeferra
   return best;
 }
 
-/** `state/inbox-draft-inflight.json` — spawn timestamps for drafts an Architect is running now (W1-T193). Cleared in
- *  a `finally`, so only a crash mid-draft leaves a stale entry. */
+/** `state/inbox-draft-inflight.json`: spawn times of running drafts (W1-T193). Only a mid-draft crash leaves one stale. */
 export interface DraftInFlightCache {
   [proposalId: string]: string;
 }
 
-/** Parse a {@link DraftInFlightCache} JSON blob; `{}` on missing/malformed input (mirrors {@link
- *  parseDraftAttemptCache}'s fail-soft-to-empty discipline). */
+/** Parse a {@link DraftInFlightCache}; missing or malformed input is `{}`. */
 export function parseDraftInFlightCache(text: string | undefined): DraftInFlightCache {
   if (!text) return {};
   try {
@@ -898,17 +848,13 @@ export interface InboxClassification {
   skillFile?: SkillFilePayload;
   skillEval?: SkillEvalRecord;
   skillEvalAuto?: SkillEvalAutoRecord;
-  /** Present iff state === "drafting" — when the in-flight Architect worker for this proposal's draft was spawned
-   *  (W1-T193's "never renders nothing during a legitimate multi-minute mid-draft window" bar). */
+  /** Present iff state === "drafting": when the in-flight Architect was spawned (W1-T193). */
   draftSpawnedAt?: string;
-  /** W1-T2451: present iff state === "retired" — why the referent resolved, so an operator sees the finding existed
-   *  and why it went moot. Retirement is a state, never a deletion. */
+  /** W1-T2451: present iff state === "retired"; why the referent resolved. Retirement is a state, never a deletion. */
   retiredReason?: string;
-  /** W1-T2604: present iff state === "declined" — the operator's own reason, never inferred from the proposal's
-   *  prose. Like retirement, a state and never a deletion. */
+  /** W1-T2604: present iff state === "declined"; the operator's own reason, never inferred from the proposal's prose. */
   declinedReason?: string;
-  /** W1-T2451: true iff this proposal's referent could not be read this pass. `state` is otherwise computed as if
-   *  referent tracking did not exist — cannot-observe means WAIT (W1-T130). */
+  /** W1-T2451: the referent could not be read this pass. `state` ignores it: cannot-observe means WAIT (W1-T130). */
   referentUnverified?: boolean;
   referentUnverifiedReason?: BoardReferentUnverifiedReason;
 }
@@ -924,43 +870,30 @@ export function needsDraftBeforeApprove(proposal: Proposal, classification: Inbo
 export interface ReadinessContext {
   retirement?: (proposal: Proposal) => InboxRetirementView | { unknown: string } | undefined;
   clock?: Clock;
-  /** The CURRENT plan (plan/tasks.yaml on main) the drafted tasks would land into — resolves depends_on ids the
-   *  fragment cites that already exist. */
+  /** The CURRENT plan on main, which resolves existing depends_on ids the fragment cites. */
   plan: Plan;
   /** Landed-ness resolver — GITHUB-DERIVED (deriveStatus) in the real runner, a plain yaml-status check in fixtures. */
   isMerged: MergedResolver;
   /** Whether one evidence anchor is still grep-true (on main, in the real runner). */
   grepAnchorTrue: (anchor: EvidenceAnchor) => boolean;
-  /** Every OTHER proposal id currently open (not yet ratified) — the conflict source. Only `has` is read, so a
-   *  caller classifying N proposals can hand every one the SAME registry-wide set behind a self-excluding view
-   *  (W1-T4261) instead of copying it N times. */
+  /** Every OTHER open proposal id, the conflict source. Only `has` is read, so callers can share one set (W1-T4261). */
   openProposalIds: Pick<ReadonlySet<string>, "has">;
-  /** True when the ledger already carries `ratify.approved` for this id — checked FIRST and overriding the registry's
-   *  copy (W1-T190), which a crash between the two writes can leave stale. */
+  /** The ledger already has `ratify.approved`: checked FIRST, overriding a possibly stale registry copy (W1-T190). */
   isRatified: (proposalId: string) => boolean;
-  /** W1-T2604: the reason a `panel.proposal_declined` ledger line records. ⚠ NEVER inferred from the proposal's own
-   *  prose — a keyword rule would let a worker retire its own proposal by phrasing. */
+  /** W1-T2604: the recorded decline reason. ⚠ NEVER inferred from prose, or a worker could retire its own proposal. */
   isDeclined?: (proposalId: string) => string | undefined;
-  /** A verified task-scoped verify-human release receipt. Absent means no opinion: a missing
-   * ledger read never retires an operator ask by assumption. */
+  /** A verified task-scoped verify-human release receipt; an absent reader never retires an operator ask. */
   isReleasedHumanTask?: (taskId: string) => boolean;
-  /** W1-T3518: does the LAST adoption scan show this proposal's finding is GONE — adopted, retired, or
-   *  fixed by a scanner correction? Optional, and absent means NO OPINION, never "gone": a caller that
-   *  cannot read the scan's own record must not retire the backlog by forgetting to supply this. */
+  /** W1-T3518: does the LAST adoption scan show this finding is GONE? Absent means NO OPINION, never "gone". */
   adoptionFindingGone?: (proposalId: string) => boolean;
-  /** W1-T2451: the ONE batched read of every referent's state this pass. Optional; omitting it makes such a proposal
-   *  unreadable rather than live, so a forgetful caller never false-retires one. */
+  /** W1-T2451: the batched referent read. Omitted means unreadable, not live, so nothing is falsely retired. */
   boardReferents?: BoardReferentRead;
-  /** Present iff the daemon's rung currently has an Architect drafting this proposal (W1-T193) — the ISO spawn
-   *  timestamp. Derived from {@link DraftInFlightCache}; optional. */
+  /** The ISO spawn time of an in-flight draft (W1-T193), from {@link DraftInFlightCache}. */
   draftSpawnedAt?: (proposalId: string) => string | undefined;
-  /** W1-T510: the readiness predicate's THIRD value for a dependency's landed-ness, since `isMerged` cannot tell
-   *  "read, and not merged" from "never actually read". THE INVARIANT: an unobservable id is never folded into
-   *  `deps_merged` and surfaces as `deps_observable`. THE POLARITY DOES NOT FLIP — it still keeps the proposal out of
-   *  READY (W1-T130). Only what is SAID changes. */
+  /** W1-T510: tells "not merged" from "never read". An unobservable id is reported as `deps_observable`, never
+   *  `deps_merged`, and still keeps the proposal out of READY (W1-T130). */
   depsUnobservable?: (taskId: string) => GhFailureReason | undefined;
-  /** W1-T4261: reuse of each draft's fragment parse and lint verdict across passes over the SAME plan object — see
-   *  {@link FragmentMemo}. Optional; absent recomputes both, exactly as before. */
+  /** W1-T4261: reuses each draft's parse and lint verdict across passes over the SAME plan object. */
   fragmentMemo?: FragmentMemo;
   /** W1-T9039: the checkout a draft is judged against; absent means the harness's own. */
   draftRepoFacts?: DraftRepoFacts;
@@ -973,10 +906,8 @@ interface FragmentVerdict {
   blocking?: string[];
 }
 
-/**
- * W1-T4261: cache parse/lint by fragment, proposal id (used in errors) and plan object identity.
- * Measured on 700 proposals: ~500 ms of ~750 ms recompute, repeated on ledger/registry changes.
- */
+/** W1-T4261: cache parse and lint by fragment, proposal id and plan object identity.
+ *  On 700 proposals this was ~500 ms of a ~750 ms recompute. */
 export interface FragmentMemo {
   plan?: Plan;
   previous: Map<string, FragmentVerdict>;
@@ -1012,10 +943,9 @@ function fragmentVerdict(memo: FragmentMemo | undefined, plan: Plan, fragmentYam
   return verdict;
 }
 
-/** The ledger's answer to "has this proposal already been ratified?". Re-derived on every read rather than trusted
- *  from a stored flag, so a drifted entry heals with no migration (W1-T190). */
-/** Exact task-scoped release receipts (`ratify.approved` rows with `released: "verify-human"`), not a verdict
- * inferred from proposal prose. W1-T14977: every classifyProposal caller reads releases from this one rule. */
+/** The ledger's "already ratified?", re-derived each read, so a drifted entry heals with no migration (W1-T190). */
+/** Task-scoped release receipts (`ratify.approved` with `released: "verify-human"`), the one rule every
+ *  classifyProposal caller reads releases from (W1-T14977). */
 export function releasedHumanTaskIds(lines: readonly { step?: unknown; released?: unknown; task_id?: unknown }[]): Set<string> {
   const out = new Set<string>();
   for (const row of lines) {
@@ -1024,9 +954,8 @@ export function releasedHumanTaskIds(lines: readonly { step?: unknown; released?
   return out;
 }
 
-/** W1-T14977: the {@link ReadinessContext.isReleasedHumanTask} a CLI caller (`rmd inbox`, `rmd approve`, `rmd status`)
- * builds from the ledger it already read. A release moves a task into the fleet only if the plan allows dispatch, so a
- * held task's old release row does not hide its human ask. Without it the draft-free release would refuse every ask. */
+/** W1-T14977: the CLI callers' {@link ReadinessContext.isReleasedHumanTask}. A release counts only if the plan
+ *  allows dispatch, so a held task's old release row does not hide its human ask. */
 export function releasedHumanTaskPredicate(plan: Plan, lines: readonly { step?: unknown; released?: unknown; task_id?: unknown }[]): (taskId: string) => boolean {
   const released = releasedHumanTaskIds(lines);
   return (taskId) => plan.byId.get(taskId)?.dispatch_hold !== true && released.has(taskId);
@@ -1036,11 +965,8 @@ export function isRatifiedInLedger(ledgerLines: { step?: unknown; task_id?: unkn
   return ledgerLines.some((l) => l.step === "ratify.approved" && l.task_id === proposalId);
 }
 
-/**
- * W1-T2604/W1-T3407: latest decline/restore wins; decline reasons remain verbatim.
- * Measured 2026-09-11: 16 proposals declined on a source-refuted `proofQueueAudit` claim could
- * only receive another decline explaining the mistake, leaving them declined. Restore makes it reversible.
- */
+/** W1-T2604/W1-T3407: latest decline or restore wins, reasons verbatim. Restore exists because 16 proposals
+ *  declined on a refuted claim (2026-09-11) could otherwise never be reopened. */
 export function declinedReasonInLedger(
   ledgerLines: { step?: unknown; task_id?: unknown; reason?: unknown }[],
   proposalId: string,
@@ -1061,11 +987,8 @@ export function declinedReasonInLedger(
 /** The steps {@link ledgerProposalVerdicts} reads. */
 export const PROPOSAL_VERDICT_STEPS = ["ratify.approved", "panel.proposal_declined", "panel.proposal_restored"] as const;
 
-/**
- * W1-T4261: precompute {@link isRatifiedInLedger}/{@link declinedReasonInLedger} in one ledger pass
- * instead of ~2N walks for N proposals. Preserve row order and latest-wins decline/restore;
- * non-string `task_id` matches nothing in either form.
- */
+/** W1-T4261: {@link isRatifiedInLedger} and {@link declinedReasonInLedger} precomputed in one ledger pass, with the
+ *  same row order and latest-wins rule; a non-string `task_id` matches nothing. */
 export function ledgerProposalVerdicts(ledgerLines: { step?: unknown; task_id?: unknown; reason?: unknown }[]): {
   isRatified: (proposalId: string) => boolean;
   isDeclined: (proposalId: string) => string | undefined;
@@ -1107,12 +1030,8 @@ function taskIdsOfPaths(paths: unknown): string[] {
   return [...new Set(ids.filter((id): id is string => id !== undefined))];
 }
 
-/**
- * W1-T9252 — what a ledger row means on an item's thread. PURE: the verb that writes the row, the daemon's
- * live tail and the boot backfill all read a row through here, so they cannot disagree about its key
- * (`run_id|step|ts`) or its text. `proposals` bounds the answer to the proposals the registry holds; absent,
- * a row's own proposal is taken as given and a release has no known targets.
- */
+/** W1-T9252: a ledger row's meaning on an item's thread. PURE, so the writing verb, live tail and boot backfill
+ *  agree on key (`run_id|step|ts`) and text. `proposals`, when given, bounds the answer to the registry's. */
 export function threadEventsForRow(
   row: Record<string, unknown>,
   proposals?: ReadonlyArray<Pick<Proposal, "id" | "reframeHistory">>,
@@ -1214,11 +1133,8 @@ export type ProposalVerdictKind = "decline" | "restore";
 /** Why a decline or restore was refused, in the HTTP status the serve route answers with. */
 export type ProposalVerdictOutcome = { ok: true } | { ok: false; status: 404 | 409; error: string; detail: string };
 
-/**
- * THE ONE DECISION behind `POST /v1/inbox/decline`, `POST /v1/inbox/restore`, `rmd decline` and `rmd restore`. Each
- * caller classifies the proposal its own way and hands the result here, so the refusals and the ledger row cannot
- * drift between the console and the terminal. `record` writes the row and is called only when nothing refused.
- */
+/** THE ONE DECISION behind the decline and restore routes and verbs, so refusals and the ledger row cannot drift.
+ *  `record` writes the row and is called only when nothing refused. */
 export function applyProposalVerdict(
   kind: ProposalVerdictKind,
   input: { proposalId: string; reason: string },
@@ -1253,15 +1169,11 @@ export function applyProposalVerdict(
   return { ok: true };
 }
 
-/**
- * THE ONE PLACE an approve run's `run_id` becomes a GIT REF NAME (and a worktree directory name). Sanitising happens
- * HERE and NEVER on the proposal id, which is a registry key and a `task_id` on every ledger row the proposal wrote,
- * so rewriting it would orphan both.
- */
+/** THE ONE PLACE an approve `run_id` becomes a GIT REF (and worktree directory) name. Never sanitise the proposal
+ *  id, which is the registry key and every ledger row's `task_id`. */
 export function approveRunBranch(runId: string): string {
   const slug = runId
-    // Whitelist. Every byte git forbids in a ref (space, control chars, and ~^:?*[\ ) plus "/" and "@" falls outside
-    // it, so one rule covers them all rather than a list that can rot.
+    // A whitelist covers every byte git forbids in a ref, plus "/" and "@".
     .replace(/[^A-Za-z0-9._-]/g, "-")
     .replace(/\.{2,}/g, "-") // git forbids ".." anywhere in a ref name
     .replace(/-{2,}/g, "-") // collapse runs, so the appended digest's own "-" stays a boundary
@@ -1271,10 +1183,8 @@ export function approveRunBranch(runId: string): string {
   return `run-${slug || "approve"}-${digest}`;
 }
 
-/** W1-T903: the branch a PRIOR `rmd approve` run would have pushed, derived purely from ledger evidence — run ids are
- *  `APPROVE-<proposalId>-<ms>` and the gateway pushes `run-<run_id>`. EVIDENCE ONLY: confirming it was pushed is the
- *  caller's job. Taking the most recent match is safe, because this is reachable only when the ledger lacks
- *  `ratify.approved`. */
+/** W1-T903: the branch a PRIOR approve run would have pushed (`run-APPROVE-<proposalId>-<ms>`), from ledger
+ *  evidence only; the caller confirms it was pushed. The latest match is safe without a `ratify.approved`. */
 export function priorApproveRunBranch(ledgerLines: { run_id?: unknown; task_id?: unknown }[], proposalId: string): string | undefined {
   const prefix = `APPROVE-${proposalId}-`;
   let best: string | undefined;
@@ -1288,12 +1198,8 @@ export function priorApproveRunBranch(ledgerLines: { run_id?: unknown; task_id?:
   return best === undefined ? undefined : approveRunBranch(best);
 }
 
-/** W1-T4437: the branch/PR of the MOST RECENT `ratify.approved` row in the ledger — evidence only,
- *  of a PRIOR approve run's own filing, from ANY proposal (this is the candidate to JOIN, not to
- *  resume: {@link priorApproveRunBranch} above stays the one-proposal-only resume lookup). Ledger
- *  lines are append-ordered, so the last matching row wins over an earlier one whose PR has since
- *  merged and been superseded by a fresh pass. Confirming the PR is STILL OPEN and not already
- *  queued to merge is the caller's job — a live GitHub read, never derivable from the ledger alone. */
+/** W1-T4437: the branch and PR of the latest `ratify.approved` row from ANY proposal, a candidate to JOIN.
+ *  The caller confirms live that the PR is still open and not queued to merge. */
 export function mostRecentApprovePr(
   ledgerLines: { step?: unknown; branch?: unknown; pr_url?: unknown; pr_number?: unknown; actor_pid?: unknown; host?: unknown }[],
 ): ApprovePrCandidate | undefined {
@@ -1323,8 +1229,7 @@ export interface ApprovePrCandidate { // W1-T9161: the PR, and the approve proce
 const DRAFT_UNCHANGED = "draft-refused-unchanged";
 const EMPTY_DRAFT = "[draft-empty] the draft holds no task, so there is nothing to file";
 
-/** Parse a fragment's tasks WITHOUT requiring every `depends_on` to resolve inside it — {@link unmetOutsideDeps}
- *  checks that separately. A schema problem is draft-unclean, not a crash. */
+/** Parse a fragment's tasks without requiring `depends_on` to resolve inside it. A schema problem is draft-unclean. */
 function safeParseFragment(fragmentYaml: string, proposalId: string): { plan: Plan } | { error: string } {
   try {
     const tasks = parseTasksFromYaml(fragmentYaml, `inbox draft ${proposalId}`);
@@ -1334,26 +1239,22 @@ function safeParseFragment(fragmentYaml: string, proposalId: string): { plan: Pl
   }
 }
 
-/** Merge a drafted fragment's tasks into the base plan — later (fragment) entries win, so a fragment task with the
- *  same id as an existing one shadows it for dep resolution. */
+/** Merge a fragment into the base plan; a fragment task shadows a base task with the same id. */
 function mergedPlan(base: Plan, fragment: Plan): Plan {
   const byId = new Map(base.byId);
   for (const t of fragment.tasks) byId.set(t.id, t);
   return { tasks: [...byId.values()], byId };
 }
 
-/** One dependency `unmetOutsideDeps` found INDETERMINATE rather than genuinely unmerged — `pair` mirrors the plain
- *  `task->dep` shape the `deps_merged` predicate's own list uses. */
+/** A dependency whose landed-ness is INDETERMINATE; `pair` is the `task->dep` shape of the `deps_merged` list. */
 interface UnobservableDep {
   pair: string;
   depId: string;
   reason: GhFailureReason;
 }
 
-/** Dependency ids a fragment names OUTSIDE itself that are not yet merged; a SIBLING dep is exempt, since both land
- *  in one plan PR. W1-T510: an INDETERMINATE read reports the same `false` as a genuinely unmerged dep, so any dep
- *  `depsUnobservable` names is split into `unobservable`, NEVER `unmet` — never claim "not merged" about a dependency
- *  nobody read. */
+/** Unmerged dependencies outside the fragment; a sibling dep is exempt, as both land in one PR. W1-T510: an
+ *  unreadable one is split into `unobservable`, NEVER claimed as "not merged". */
 function unmetOutsideDeps(
   basePlan: Plan,
   fragmentPlan: Plan,
@@ -1387,8 +1288,7 @@ function dependencyReasons({ unmet, unobservable }: { unmet: string[]; unobserva
   if (unmet.length > 0) {
     reasons.push({ predicate: "deps_merged", detail: `dep-unmet: ${unmet.join(", ")} not merged` });
   }
-  // W1-T510: an unobservable dep is never folded into `dep-unmet` — it names the classified reason instead of
-  // accusing an unread dependency. Still an AND-clause failure, just an honest one.
+  // W1-T510: an unobservable dep still fails the AND-clause, but names its classified reason.
   if (unobservable.length > 0) {
     const detail = unobservable.map((u) => `${u.depId} (${u.reason})`).join(", ");
     reasons.push({
@@ -1409,21 +1309,16 @@ function parkedDependencyReasons(task: Task | undefined, ctx: ReadinessContext):
 export function blockingLintMessages(
   basePlan: Plan,
   fragmentPlan: Plan,
-  // INJECTABLE so a test can assert WHAT THIS CALLER ASKS FOR, not merely that `lintPlan` can
-  // narrow when asked. A previous fix in this repo narrowed a predicate correctly and left its one
-  // caller still invoking the wide form (#5816); the saving lives entirely in the argument below.
+  // INJECTABLE so a test can assert what this caller asks for; the saving lives in this argument (#5816).
   lint: typeof lintPlan = lintPlan,
   facts?: DraftRepoFacts,
 ): string[] {
   const merged = mergedPlan(basePlan, fragmentPlan);
-  // LINT ONLY WHAT IS READ BACK. The loop below reads `results` for the FRAGMENT's tasks and
-  // nothing else, but this asked for every task in the merged plan — 1,849 of them on the live
-  // fleet — and discarded all but one or two. `classifyProposal` calls this once per proposal, so
-  // GET /v1/inbox ran ~783,000 task lints per request, synchronously, on the daemon's only thread.
+  // LINT ONLY WHAT IS READ BACK: the fragment's tasks. Linting the whole plan per proposal cost ~783,000 task
+  // lints per GET /v1/inbox, synchronously, on the daemon's only thread.
   const fragmentIds = new Set(fragmentPlan.tasks.map((t) => t.id));
   const filingOpts = facts ? draftFilingLintOptions(facts) : {};
-  // W1-T14310: the declaration is asked of a task exactly as the plan PR preflight asks it (run-task.ts lintPlanCommand):
-  // one new, re-authored against its base-plan twin, or already declaring. A shadowed base task left as it was is not.
+  // W1-T14310: ask for the declaration as `lint-plan` does: of a new, re-authored or already-declaring task.
   const results = lint(merged, (task) => ({
     ...filingOpts,
     requireDesignInvariantDeclaration: designContractChanged(basePlan.byId.get(task.id), task) || declaresDesignInvariant(task),
@@ -1443,13 +1338,9 @@ export function blockingLintMessages(
   return out;
 }
 
-/**
- * The violations `rmd lint-plan --base` BLOCKS on a drafted task once it lands as a plan-only shard.
- * W1-T3814 promotes shared-proof, call-site and proof-scope from warn to block on a new or newly
- * warned shard, but this module's two readers (the draft rung's self-lint and the readiness check)
- * kept only `severity === "block"` from a plain lint, so a draft CI was certain to refuse read as
- * READY. MEASURED 2026-09-23: 10 of 15 ratify PRs opened in one batch were refused on exactly this.
- */
+/** The violations `rmd lint-plan --base` BLOCKS on a drafted task landing as a shard. W1-T3814 promotes
+ *  shared-proof, call-site and proof-scope to block there, so keeping only plain `block` passed drafts CI
+ *  refused: 10 of 15 ratify PRs on 2026-09-23. */
 export function filingBlockers(
   violations: readonly LintViolation[],
   base: readonly LintViolation[] | undefined,
@@ -1514,27 +1405,23 @@ export function parkedTaskTwinAsk(proposalId: string): string | undefined {
   return `${match[1] === "verify-human" ? "machine-judge" : "verify-human"}:${match[2]}`;
 }
 
-/** The PURE readiness predicate. Trigger-deferral is checked first and unconditionally: an unfired trigger means
- *  DEFERRED_WITH_TRIGGER whatever the other clauses say (the dead-consumer discipline). Every other branch collects
- *  EVERY failing predicate, never the first. */
+/** The PURE readiness predicate. An unfired trigger is checked first and always means DEFERRED_WITH_TRIGGER.
+ *  Every other branch collects EVERY failing predicate. */
 export function classifyProposal(
   proposal: Proposal,
   draft: DraftedCandidate | undefined,
   ctx: ReadinessContext,
 ): InboxClassification {
-  // W1-T190: the ledger's ratify.approved receipt is checked FIRST and overrides every predicate below. This heals an
-  // existing drifted entry, because it never trusts a stored flag at all.
+  // W1-T190: the ledger's ratify.approved receipt is checked FIRST, healing drifted entries without a stored flag.
   if (ctx.isRatified(proposal.id)) {
     return { proposalId: proposal.id, state: "ratified", reasons: [] };
   }
-  // W1-T13693: verify-human:<id> and machine-judge:<id> ask one question, so a ratified twin settles this ask too.
-  // The ratified twin is pruned from the registry, which once let this ask resurface on its own (W1-T12032).
+  // W1-T13693: verify-human:<id> and machine-judge:<id> ask one question, so a ratified twin settles both (W1-T12032).
   const twin = parkedTaskTwinAsk(proposal.id);
   if (twin !== undefined && ctx.isRatified(twin)) {
     return { proposalId: proposal.id, state: "ratified", reasons: [] };
   }
-  // W1-T2604: an operator's decline is checked next and overrides everything below. It is recorded ONCE by an
-  // explicit operator act, never inferred here from prose a worker wrote.
+  // W1-T2604: an operator's explicit decline overrides everything below.
   const declinedReason = ctx.isDeclined?.(proposal.id);
   if (declinedReason !== undefined) {
     return { proposalId: proposal.id, state: "declined", reasons: [], declinedReason };
@@ -1560,17 +1447,15 @@ export function classifyProposal(
     if (lifecycle.state === "retired") return { proposalId: proposal.id, state: "retired", reasons: [], retiredReason: lifecycle.reason, retirement: lifecycle };
     return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: restored ask requires operator review" }], needsTriageReason: lifecycle.reason, retirement: lifecycle };
   }
-  // A release moves this parked task to the fleet BEFORE it merges, so its ask (a machine-judge ask
-  // requests exactly this `rmd approve <task>`) is now history. Never apply this to another proposal
-  // kind (proof-debt, verify-human-automate) or to an id the current plan does not hold.
+  // A release moves this parked task to the fleet BEFORE it merges, so its ask is history. Never apply this to
+  // another proposal kind or to an id the current plan does not hold.
   const releasedTaskId = /^(?:verify-human|machine-judge):([A-Za-z0-9][A-Za-z0-9-]*)$/.exec(proposal.id)?.[1];
   const verifiedFamily = proposal.verificationAsk?.producer === "verify-human-judge-v1" ? `verify-human:${releasedTaskId}`
     : proposal.verificationAsk?.producer === "machine-filing-judge-v1" ? `machine-judge:${releasedTaskId}` : undefined;
   const typedRelease = releasedTaskId !== undefined && proposal.verificationAsk !== undefined && proposal.verificationAsk.taskId === releasedTaskId &&
     proposal.verificationAsk.proposalDigest === inboxMechanicalProposalDigest(proposal) && proposal.id === verifiedFamily;
-  // W1-T14976 (operator ruling 2026-11-26 15:10Z): an UNTYPED ask, filed before stampVerificationAsk shipped
-  // (#12507, 2026-10-17), asked for this same release, so the task's verified release receipt answers it too.
-  // A typed ask whose stamp no longer matches stays open, and a held task's receipt answers nothing.
+  // W1-T14976 (operator ruling 2026-11-26 15:10Z): an UNTYPED ask predating stampVerificationAsk (#12507) is also
+  // answered by the task's release receipt. A mismatched typed ask stays open; a held task's receipt answers nothing.
   const untypedRelease = proposal.verificationAsk === undefined && !proposal.automaticRetirement;
   if (!held && releasedTaskId && (typedRelease || untypedRelease) && ctx.plan.byId.has(releasedTaskId) && ctx.isReleasedHumanTask?.(releasedTaskId) === true) {
     return {
@@ -1584,12 +1469,10 @@ export function classifyProposal(
   if (currentTaskReferent && ((currentTaskReferent.status === "blocked" && currentTaskReferent.retirement) ||
     ctx.depsUnobservable?.(currentTaskReferent.id) === undefined && ctx.isMerged(currentTaskReferent)))
     return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: terminal task facts require an exact reversible ask receipt" }], needsTriageReason: "A task's terminal state alone does not answer an unqualified operator ask; source revalidation is required" };
-  // Typed mechanical asks retire through the reversible journal. Untyped human asks never gain
-  // terminal authority from their ID, changed verification mode, or a related task's merge; the
-  // only exception is their own task's verified release receipt above (W1-T14976).
+  // Typed mechanical asks retire through the journal. Untyped human asks never gain terminal authority from an ID,
+  // verify mode or related merge; only their own task's release receipt above does (W1-T14976).
   const automaticTerminal = !held && !proposal.automaticRetirement && !taskIdForProtection;
-  // W1-T2451: RESOLVED is a terminal override — such a proposal has no live referent to be ABOUT. UNREADABLE never
-  // short-circuits: it only sets a flag, so a failed read never blocks a READY.
+  // W1-T2451: RESOLVED is a terminal override. UNREADABLE only sets a flag, so a failed read never blocks a READY.
   const referent = resolveBoardReferent(proposal, ctx.boardReferents);
   if (automaticTerminal && referent.kind === "resolved" && proposal.id.startsWith("board-review:")) {
     return {
@@ -1602,8 +1485,7 @@ export function classifyProposal(
         `as a record of the finding, never deleted`,
     };
   }
-  // W1-T3518: the same terminal override, for an ADOPTION proposal whose finding the current scan no
-  // longer reports. Third sibling, same reason they sit together.
+  // W1-T3518: the same override for an adoption finding the current scan no longer reports.
   if (automaticTerminal && proposal.id.startsWith("adoption:") && ctx.adoptionFindingGone?.(proposal.id) === true) {
     return {
       proposalId: proposal.id,
@@ -1617,9 +1499,7 @@ export function classifyProposal(
         `state/adoption-latest.json every pass, so a finding that returns un-retires this proposal`,
     };
   }
-  // W1-T3385: the same terminal override, for a proposal whose referent is a PLAN TASK rather than a
-  // board item. Checked HERE, beside its sibling, so both resolutions read together and neither can
-  // be reached only through the draft rung — these proposals already HAVE drafts.
+  // W1-T3385: the same override for a PLAN TASK referent, here because such proposals already have drafts.
   const successor = supersedingProposalId(proposal.id);
   if (automaticTerminal && successor !== undefined && ctx.openProposalIds.has(successor) && ctx.isDeclined?.(successor) === undefined) {
     return {
@@ -1642,8 +1522,7 @@ export function classifyProposal(
       retiredReason: `${proposal.id}'s task ${taskAskId} was explicitly ${taskAsk.retirement} in the plan; its prior operator ask remains in history`,
     };
   }
-  // A risk-judge escalation is not cleared by verify: auto alone: only the exact
-  // task's explicit retirement or authoritative merge credit resolves that ask.
+  // verify: auto alone clears no risk-judge escalation: only explicit retirement or merge credit does.
   const mergedTaskReferent = taskReferentMerged(proposal, ctx);
   if (automaticTerminal && mergedTaskReferent !== undefined) {
     return {
@@ -1659,8 +1538,7 @@ export function classifyProposal(
   const referentUnverified = referent.kind === "unreadable"
     ? { referentUnverified: true as const, referentUnverifiedReason: referent.reason }
     : {};
-  // W1-T193: an Architect currently drafting is checked before the ordinary predicates, since a proposal mid-draft
-  // for minutes must never render "not ready" — indistinguishable from broken.
+  // W1-T193: a mid-draft proposal is checked first, so it never renders "not ready" like a broken one.
   const draftSpawnedAt = ctx.draftSpawnedAt?.(proposal.id);
   if (draftSpawnedAt) {
     return { proposalId: proposal.id, state: "drafting", reasons: [], draftSpawnedAt, ...referentUnverified };
@@ -1669,8 +1547,7 @@ export function classifyProposal(
     return {
       proposalId: proposal.id,
       state: "deferred_with_trigger",
-      // No AND-clause reasons: the trigger gate is checked BEFORE those four and short-circuits. {@link
-      // ProposalTrigger} names the unfired condition, which is the whole reason.
+      // No AND-clause reasons: the trigger gate short-circuits, and {@link ProposalTrigger} names the condition.
       reasons: [],
       trigger: proposal.trigger,
       ...referentUnverified,
@@ -1699,9 +1576,7 @@ export function classifyProposal(
     // W1-T14977 (operator ruling 2026-11-26 15:10Z): a parked verify:human task's own ask needs no Architect draft.
     const parkedId = /^(?:verify-human|machine-judge):([A-Za-z0-9][A-Za-z0-9-]*)$/.exec(proposal.id)?.[1];
     const reframed = (proposal.reframeHistory ?? []).some((round) => !round.retracted);
-    // A task already released to the fleet is never offered for release again. A caller that cannot say whether the
-    // task was released (no isReleasedHumanTask) gets no draft-free release: unknown is not "no". Every caller in
-    // this repo supplies one; the terminal verbs build it with releasedHumanTaskPredicate.
+    // Never offer a released task again. An absent isReleasedHumanTask grants no draft-free release: unknown is not "no".
     if (parkedId && !reframed && isReleasableTask(ctx.plan.byId.get(parkedId)) && ctx.isReleasedHumanTask?.(parkedId) === false &&
       proposal.evidenceAnchors.every((a) => ctx.grepAnchorTrue(a)) &&
       !(proposal.conflictsWith ?? []).some((id) => ctx.openProposalIds.has(id))) {
@@ -1775,35 +1650,25 @@ export function classifyProposal(
 
 // ── The draft rung: pure prompt + parser (LLM call is harness-owned, run-task.ts) ─────────
 
-/** The bounded Architect worker's prompt for ONE proposal — a fragment plus the stamp line, nothing else. The worker
- *  has Read/Grep/Glob only, enforced by {@link INBOX_DRAFT_DISALLOWED_TOOLS}. */
+/** The Architect worker's prompt for ONE proposal. The worker has Read/Grep/Glob only
+ *  ({@link INBOX_DRAFT_DISALLOWED_TOOLS}). */
 const SCOPE_HINT = "files: — the repo-relative paths this task will touch";
 const AFTER_CHECK_FORM = "after_check: {step: <ledger step>, match: {<field>: <value>}, has: [<field>], appears_when: {step: <ledger step>}}";
 const LEDGER_EVIDENCE_FORM = "ledger_evidence: {steps: [<exact ledger step names it counts>], window_days: <whole days>}";
 
-/**
- * W1-T2591 — the tools the draft prompt already claims this rung does not have, now enforced.
- *
- * THE TRAP. That prompt sentence was the only thing between a draft worker and the checkout, and after #3588
- * parallelised `runDraftRung` it stopped being enough: one worktree per batch is now shared by up to {@link
- * DAEMON_DRAFT_BATCH_CAP} lanes, and worker HOMES are isolated while the cwd is not. The rung needs none of these
- * tools, so enforcement is cheaper than per-lane worktrees, which would multiply checkout disk by the cap on a host
- * that hit 100% full (W1-T2585). Why: the measured settings/worker.json permissions — docs/forensics/inbox.md.
- */
+/** W1-T2591: enforces what the draft prompt claims. After #3588 parallelised {@link runDraftRung}, up to
+ *  {@link DAEMON_DRAFT_BATCH_CAP} lanes share one worktree cwd, and denying tools is cheaper than per-lane
+ *  worktrees on a host that hit 100% full (W1-T2585). Why: docs/forensics/inbox.md. */
 export const INBOX_DRAFT_DISALLOWED_TOOLS: readonly string[] = ["Write", "Edit", "NotebookEdit", "Bash"];
 
-/** Raised instead of silently pasting the whole plan back into the prompt when it cannot be
- *  projected. Falling back to the full file would restore the 258K-token request this exists to
- *  remove, and it would do it invisibly. */
+/** Raised rather than silently pasting the whole plan (a 258K-token request) when it cannot be projected. */
 export class PlanProjectionError extends RmdError {
   constructor(reason: string) {
     super("usage", 1, `cannot project plan/tasks.yaml for depends_on grounding: ${reason}`, { reason });
   }
 }
 
-/** The fields a `depends_on` choice actually reads. Everything else in a task record -- rationale,
- *  design, acceptance, files, note, plan_refs -- is 94% of the bytes and answers a different
- *  question. The worker keeps Read/Grep/Glob, so a task it wants in full is one tool call away. */
+/** The fields a `depends_on` choice reads; the rest of a record is 94% of the bytes, and the worker can Read it. */
 export const PLAN_PROJECTION_FIELDS = ["title", "status", "type", "depends_on"] as const;
 
 export type DraftPlan = string | Pick<Plan, "tasks">;
@@ -1828,25 +1693,11 @@ export async function readDraftPlan(worktreePath: string, cache?: PlanBlobCache)
   return { tasks, byId: new Map(tasks.map(task => [task.id, task])) };
 }
 
-/**
- * Project plan/tasks.yaml down to what grounds a `depends_on` field.
- *
- * MEASURED 2026-09-15 over 269 tasks on origin/main: the full file is 1,031,510 bytes (~257,877
- * tokens) and was 97.9% of every inbox_draft request. This projection is 61,303 bytes (~15,325
- * tokens, 5.9%), which fits gpt-oss-120b's 131,072 window with ~8x headroom -- the lane could not
- * reach that deployment AT ALL before, and was pinned to gpt-5-nano by prompt size rather than by
- * preference.
- *
- * TITLES ARE EMITTED WHOLE -- never a clipped title. In this repo a title IS the finding, a long
- * sentence carrying the defect rather than a label, so clipping one to save a further 1% would
- * degrade exactly the signal a dependency choice reads.
- *
- * EVERY OPEN TASK APPEARS. A projection that dropped an open row would make a real dependency
- * unnameable, which is a worse failure than a large prompt: the worker would invent an id or omit
- * the edge. W1-T14296: a merged or done task is left out unless its id is in `keepIds` (the ids the
- * proposal names), because a depends_on on it is already satisfied. MEASURED 2026-11-22: every
- * draft prompt carried ~2,047,965 index chars over 6,224 tasks, 4,516 of them landed.
- */
+/** Project plan/tasks.yaml to what grounds `depends_on`. Measured 2026-09-15 on 269 tasks: the full file was
+ *  ~257,877 tokens (97.9% of each inbox_draft request); this is ~15,325, fitting gpt-oss-120b's 131,072 window.
+ *  TITLES ARE WHOLE, never clipped, because a title IS the finding. EVERY OPEN TASK APPEARS, or a real dependency
+ *  is unnameable. W1-T14296: a merged or done task appears only if in `keepIds`, since that dependency is already
+ *  satisfied (2026-11-22: ~2,047,965 index chars over 6,224 tasks, 4,516 landed). */
 export function planProjectionForDependsOn(planText: string, keepIds: ReadonlySet<string> = new Set()): string {
   return dependsOnIndexFromRows(projectPlanRows(planText), keepIds).text;
 }
@@ -1859,8 +1710,7 @@ interface ProjectedPlanRow {
   candidate: DependsOnCandidateRow;
 }
 
-/** The depends_on index a draft prompt carries; `omitsLanded` says whether any landed row was left out, and
- *  `shortlist` whether open rows were left out too (config `inboxDraftIndex: "topk"`). */
+/** A draft prompt's depends_on index; `omitsLanded` and `shortlist` say which rows were left out. */
 export interface PlanDependsOnIndex {
   text: string;
   omitsLanded: boolean;
@@ -1876,8 +1726,7 @@ export function hostInboxDraftIndexMode(config: { inboxDraftIndex?: InboxDraftIn
   return config.inboxDraftIndex ?? "topk";
 }
 
-/** plan.ts's own landed reading (its MERGED_STATUSES behind `unmetDependencies`' default resolver), so this file
- *  keeps no second list: a status is landed exactly when a dependency on a task holding only it is satisfied. */
+/** plan.ts's landed reading (its MERGED_STATUSES), so this file keeps no second status list. */
 function statusHasLanded(status: unknown): boolean {
   if (typeof status !== "string") return false;
   const probe = { id: "landed-probe", status, depends_on: [] } as unknown as Task;
@@ -1894,9 +1743,8 @@ function proposalText(proposal: Proposal): string {
   return [proposal.id, proposal.summary, ...(proposal.reframeHistory ?? []).filter((round) => !round.retracted).map((round) => round.feedback)].join("\n");
 }
 
-/** Every whole id-shaped token in the proposal's own text (its id, summary and live reframe rounds): a landed task
- *  it names keeps its index row. Whole tokens, so `W1-T5` never matches inside `W1-T55`. A split, not a matching
- *  regex: a backtracking id pattern is quadratic on a long dashless summary and spun a 300K-char proposal. */
+/** Every whole id token in the proposal's text, so a named landed task keeps its row. A split, not a matching
+ *  regex: a backtracking id pattern is quadratic and spun a 300K-char dashless proposal. */
 function proposalNamedTaskIds(proposal: Proposal): Set<string> {
   const text = proposalText(proposal);
   return new Set(text.split(/[^A-Za-z0-9-]+/).map((token) => token.replace(/^-+|-+$/g, "")));
@@ -1906,8 +1754,8 @@ function dependsOnIndexFor(proposal: Proposal, rows: readonly ProjectedPlanRow[]
   return dependsOnIndexFromRows(rows, proposalNamedTaskIds(proposal));
 }
 
-/** The rows the shortlist may draw on (every open row, and a landed one the proposal names) and the ids it keeps:
- *  the named rows, the top `k` scored, and every open row one of those depends on (one hop). */
+/** The rows a shortlist may draw on (open, or named landed) and the ids it keeps: named, top `k`, and their
+ *  open dependencies (one hop). */
 function shortlistFor(proposal: Proposal, rows: readonly ProjectedPlanRow[], k?: number): { open: ProjectedPlanRow[]; kept: Set<string> } {
   const named = proposalNamedTaskIds(proposal);
   const text = proposalText(proposal);
@@ -1918,16 +1766,14 @@ function shortlistFor(proposal: Proposal, rows: readonly ProjectedPlanRow[], k?:
   return { open, kept };
 }
 
-/** The "topk" index: the rows {@link shortlistFor} keeps, a named landed row too (as the full index keeps it). Rows
- *  keep the full index's text and plan order. */
+/** The "topk" index: {@link shortlistFor}'s rows plus named landed rows, in the full index's text and plan order. */
 function dependsOnShortlistIndexFor(proposal: Proposal, rows: readonly ProjectedPlanRow[], k?: number): PlanDependsOnIndex {
   const { open, kept } = shortlistFor(proposal, rows, k);
   const shortlisted = open.filter((row) => kept.has(row.id));
   return { text: shortlisted.map((row) => row.text).join("\n"), omitsLanded: open.length < rows.length, shortlist: true };
 }
 
-/** The fragment's depends_on ids that are real OPEN plan rows, in citation order: a NEW-n placeholder, a landed id
- *  and an id the plan lacks all drop. Throws on a fragment that does not parse; the caller logs nothing then. */
+/** The fragment's depends_on ids that are OPEN plan rows, in citation order. Throws on an unparseable fragment. */
 function fragmentOpenDependsOn(fragmentYaml: string, rows: readonly ProjectedPlanRow[]): string[] {
   const open = new Set(rows.filter((row) => !row.landed).map((row) => row.id));
   const records = parseYaml(fragmentYaml) as unknown;
@@ -1939,15 +1785,13 @@ function fragmentOpenDependsOn(fragmentYaml: string, rows: readonly ProjectedPla
   return cited;
 }
 
-/** inbox.draft_shortlist_recall's evidence for one lint-clean fragment, in either index mode: what the shortlist at
- *  `k` would hold for this proposal against what the fragment cited. Undefined when it cannot be computed (an
- *  unparseable fragment, say): the row is evidence only, and the draft it describes is cached either way. */
+/** Evidence for inbox.draft_shortlist_recall: the shortlist at `k` against what the fragment cited. Undefined
+ *  when it cannot be computed; the draft is cached either way. */
 function draftShortlistRecallFromRows(proposal: Proposal, rows: readonly ProjectedPlanRow[], fragmentYaml: string, k: number): ShortlistRecall | undefined {
   try {
     return shortlistRecall(fragmentOpenDependsOn(fragmentYaml, rows), shortlistFor(proposal, rows, k).kept);
   } catch {
-    // Deliberate: the recall row is optional evidence beside a draft the rung caches regardless; an absent row and a
-    // failed computation both mean "no evidence for this draft", so nothing is logged and the rung carries on.
+    // Deliberate: the recall row is optional, so absence and failure both mean "no evidence" and the rung carries on.
     return undefined;
   }
 }
@@ -1987,8 +1831,8 @@ function fragmentDependsOnIds(fragmentYaml: string): string[] {
   });
 }
 
-/** W1-T4442 meant a redraft to carry no copy of the first prompt, yet each one repeated it, full index included.
- *  This index keeps only the rows a redraft can still need, in plan order and row text. */
+/** W1-T4442 meant a redraft to carry no copy of the first prompt, yet each repeated it. Keep only the rows a
+ *  redraft can still need. */
 function citedDependsOnIndex(proposal: Proposal, rows: readonly ProjectedPlanRow[], fragments: readonly string[]): PlanDependsOnIndex {
   const keep = new Set([...proposalNamedTaskIds(proposal), ...fragments.flatMap(fragmentDependsOnIds)]);
   return { text: rows.filter((row) => keep.has(row.id)).map((row) => row.text).join("\n"), omitsLanded: false, cited: true };
@@ -2030,10 +1874,7 @@ function projectPlanRows(plan: DraftPlan): ProjectedPlanRow[] {
   return rows;
 }
 
-/**
- * W1-T4442 — the ONE worked example the draft prompt shows the shape it parses against, so the
- * drafting model no longer has to GUESS what "acceptance" or "type" mean from a bare field list.
- */
+/** W1-T4442: the ONE worked example of the parsed shape, so the drafter need not guess "acceptance" or "type". */
 export function inboxDraftExampleFragmentYaml(): string {
   const exampleType: (typeof TASK_TYPES)[number] = TASK_TYPES.includes("implement") ? "implement" : TASK_TYPES[0];
   return [
@@ -2083,8 +1924,7 @@ function filingRefusalLines(refusal: FilingRefusal | undefined): string[] {
 export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan, runId: string,
   planIndex: PlanDependsOnIndex = dependsOnIndexFor(proposal, projectPlanRows(currentPlanText))): string {
   const parked = parkedProposalTask(proposal.id, currentPlanText);
-  // W1-T194: retraction is STRUCTURAL — a retracted round is omitted entirely, never summarised. Numbering stays
-  // POSITIONAL against the FULL history, so "round N" always means the same round.
+  // W1-T194: a retracted round is omitted entirely. Numbering stays POSITIONAL against the FULL history.
   const history = proposal.reframeHistory ?? [];
   const numbered = history.map((round, i) => ({ round, n: i + 1 }));
   const survivors = numbered.filter(({ round }) => !round.retracted);
@@ -2150,8 +1990,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     "=== OUTPUT (exactly this shape, nothing else) ===",
     "Print ONE or more new tasks.yaml entries (schema v1 — id/title/repo/depends_on/type/verify/",
     "risk/status/attempts/acceptance/origin/files at minimum) between the two FRAGMENT markers below,",
-    // W1-T509-adjacent, W1-T512: an absent or empty `files:` is fail-closed at dispatch — `overlappingPaths` reports
-    // it as overlapping every candidate, so it can never batch.
+    // W1-T509-adjacent, W1-T512: absent or empty `files:` overlaps every candidate at dispatch, so it never batches.
     "then STAMP: followed only by the one-line summary of the work, without dates, times or ids.",
     "The harness supplies the proposal id, UTC date and fragment task ids for MASTER-PLAN.md's stamp.",
     "\"RATIFICATION CANDIDATE\" and \"§7/P25\" above name this PROCESS: never put them in a task title.",
@@ -2222,17 +2061,12 @@ const FRAGMENT_RE = /=== FRAGMENT START ===\r?\n([\s\S]*?)\r?\n=== FRAGMENT END 
 const STAMP_RE = /^[ \t]*STAMP:[ \t]*(.+)$/gim;
 const FENCE_LINE_RE = /^```[A-Za-z0-9_+-]*[ \t]*$/;
 
-/**
- * Strip a markdown code fence wrapping an Architect-drafted fragment, so a FENCED draft parses as plain YAML instead
- * of falsely failing the `lint_clean` predicate (W1-T173). A NO-OP when the fragment is not fenced. FAILS LOUD
- * ({@link PlanError}) on a malformed fence rather than guessing where the content ends, because a silent partial
- * strip could truncate real tasks unseen. Why: the P19 inaugural ratification this rejected —
- * docs/forensics/inbox.md.
- */
+/** Strip a markdown fence around a drafted fragment so it does not falsely fail `lint_clean` (W1-T173); a no-op
+ *  when unfenced. FAILS LOUD ({@link PlanError}) on a malformed fence, since a partial strip could silently drop
+ *  tasks. Why: docs/forensics/inbox.md. */
 export function stripMarkdownFence(fragmentYaml: string): string {
   const lines = fragmentYaml.split(/\r?\n/);
-  // An Architect's fragment may have incidental leading/trailing blank lines around the fence itself — only the
-  // first/last NON-blank line counts as a candidate fence marker.
+  // Only the first and last NON-blank lines can be fence markers.
   let start = 0;
   while (start < lines.length && lines[start].trim() === "") start++;
   let end = lines.length - 1;
@@ -2245,8 +2079,7 @@ export function stripMarkdownFence(fragmentYaml: string): string {
   if (!closeIsFence) {
     throw new PlanError("draft fragment has an opening ``` fence with no matching closing ``` — refusing to guess where it ends");
   }
-  // A stray standalone ``` line strictly BETWEEN open and close is a malformed/nested fence — fail loud rather than
-  // silently picking the first/last markers and truncating content.
+  // A stray ``` line between open and close is a nested fence: fail loud rather than truncate.
   for (let i = start + 1; i < end; i++) {
     if (FENCE_LINE_RE.test(lines[i].trim())) {
       throw new PlanError(`draft fragment has a stray \`\`\` fence marker mid-document at line ${i + 1} — refusing to guess where it ends`);
@@ -2256,9 +2089,7 @@ export function stripMarkdownFence(fragmentYaml: string): string {
 }
 
 
-/** What a failed draft parse can be told apart into. COUNTS AND A LENGTH ONLY — never worker
- *  content: a draft that failed may still have printed credentials, and a diagnostic that leaks
- *  them is a worse defect than the one it explains. */
+/** The distinguishable parse failures. COUNTS AND A LENGTH ONLY, never worker content, which may hold credentials. */
 export interface DraftParseFailure {
   fragments: number;
   stamps: number;
@@ -2267,19 +2098,8 @@ export interface DraftParseFailure {
   reason?: string;
 }
 
-/**
- * W1-T3350 — WHY a draft failed to parse, as four distinguishable causes rather than one string.
- *
- * `parseDraftedCandidate` returns `null` when either marker is missing, and the failure site logged
- * one fixed message for every case. MEASURED over the ledger union: 951 `inbox.draft_error` rows,
- * 947 of them that identical message, carrying nothing but `proposal_id` — no size, no
- * which-marker, no empty-vs-prose. Four causes with four different fixes, recorded as one.
- *
- * That is the #981 defect class — a row whose stated reason cannot identify the decision that
- * produced it — and it is live: the same union shows the failure recurring at 46.1% / 74.7% / 69.7%
- * on 2026-09-08/09/10, after running at 1-6% for the week before. Nobody noticed, because 947
- * identical strings cannot show a shape.
- */
+/** W1-T3350: WHY a draft failed to parse, as four causes. One fixed message covered 947 of 951
+ *  `inbox.draft_error` rows (the #981 defect class), hiding a failure rate that rose to 46-75% on 2026-09-08/10. */
 export function describeDraftParseFailure(text: string): DraftParseFailure {
   const fragments = [...text.matchAll(FRAGMENT_RE)].length;
   const stamps = [...text.matchAll(STAMP_RE)].length;
@@ -2354,11 +2174,8 @@ export function parseDraftedCandidate(text: string, proposal?: Proposal, current
   };
 }
 
-// ── W1-T4864: the draft as schema-checked DATA, rendered to YAML by the harness ────────────────
-//
-// 46 of the 200 terminal nano drafts were YAML that failed to PARSE — a formatting failure of the model's, not a
-// judgement failure. Asked for data instead, the model cannot mis-quote a `proof:` or mis-indent a list, and the
-// harness owns the one serializer, so a schema-valid draft is parseable by construction.
+// ── W1-T4864: the draft as schema-checked DATA that the harness renders to YAML. ──
+// 46 of 200 terminal nano drafts were YAML that failed to PARSE; a schema-valid draft is parseable by construction.
 
 /** The structured-fragment block. Not global, so `.test` is stateless; the parser matches with a global copy. */
 export const FRAGMENT_JSON_RE = /=== FRAGMENT JSON START ===\r?\n([\s\S]*?)\r?\n=== FRAGMENT JSON END ===/;
@@ -2403,8 +2220,7 @@ export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
       },
       after_check: { type: "object", required: ["step"], properties: { ...LEDGER_ROW_SELECTOR_SCHEMA, appears_when: { type: "object", required: ["step"], properties: LEDGER_ROW_SELECTOR_SCHEMA } } },
     },
-    // An implement task without a design always fails invariantSlugViolations, so requiring it here refuses no draft the
-    // lint would have passed; other types keep design optional, as the linter does.
+    // An implement task without a design always fails invariantSlugViolations; other types keep design optional.
     if: { properties: { type: { const: "implement" } } },
     then: { required: ["design"] },
   },
@@ -2445,16 +2261,14 @@ export function validateDraftFragmentData(data: unknown): string[] {
   return errors;
 }
 
-/** Render schema-valid fragment data to the YAML the plan parser reads. THROWS on data that is not schema-valid: the
- *  guarantee is "valid in, parseable out", never a best-effort dump of something the schema refused. */
+/** Render schema-valid fragment data to YAML. THROWS on anything else: valid in, parseable out. */
 export function renderDraftFragmentYaml(data: unknown): string {
   const errors = validateDraftFragmentData(data);
   if (errors.length > 0) throw new PlanError(`draft fragment data is not schema-valid: ${errors.join("; ")}`);
   return stringifyYaml(data, { lineWidth: 0 }).trimEnd();
 }
 
-/** A structured block's text as fragment YAML. Data that is not schema-valid is NOT rendered: its raw text is returned
- *  (JSON is itself YAML), so the ordinary lint reports the real problem and the relint prompt carries it back. */
+/** A structured block as fragment YAML. Invalid data is returned raw (JSON is YAML) so the lint reports it. */
 function fragmentJsonToYaml(raw: string): string {
   const text = raw.trim();
   let data: unknown;
@@ -2467,18 +2281,14 @@ function fragmentJsonToYaml(raw: string): string {
   return validateDraftFragmentData(data).length === 0 ? renderDraftFragmentYaml(data) : text;
 }
 
-// ── The draft rung's INJECTABLE orchestration core (W1-T192) ─────────────────────────────
-// CLI and daemon share this loop; the harness supplies the Architect side effect through deps.spawn.
+// ── The draft rung's INJECTABLE core (W1-T192), shared by CLI and daemon; deps.spawn runs the Architect. ──
 
-/** One Architect worker call for one proposal's draft prompt; tests inject a fake. Returns the full {@link
- *  WorkerResult} so {@link runDraftRung} logs the same `workerLedgerFields` as every spawn. */
+/** One Architect call's result; {@link runDraftRung} logs its `workerLedgerFields` as every spawn does. */
 export type DraftWorkerResult = WorkerResult & { requestedModel?: string | null };
 export type DraftSpawn = (proposal: Proposal, prompt: string, ctx?: DraftSpawnContext) => Promise<DraftWorkerResult>;
 
-/**
- * W1-T4864: dirty drafts exclude that model on the next ladder attempt (`avoidModels` starts empty).
- * Re-rolling one model cost 3,311 syntheses for 200 terminal drafts; run-task.ts skips failed candidates.
- */
+/** W1-T4864: a dirty draft excludes its model on the next attempt (`avoidModels` starts empty).
+ *  Re-rolling one model cost 3,311 syntheses for 200 terminal drafts. */
 export interface DraftSpawnContext {
   /** 1-based synthesis attempt within this proposal's bounded self-lint. */
   attempt: number;
@@ -2537,21 +2347,18 @@ export interface DraftRungDeps {
   draftAutofix?: boolean;
   /** {@link hostInboxDraftIndexMode}'s answer; absent here is "full", the index every open task appears in. */
   indexMode?: InboxDraftIndexMode;
-  /** config.json `inboxDraftTopK`: the shortlist's scored rows under "topk", and the k the recall row measures in
-   *  both modes; absent is {@link DEFAULT_DEPENDS_ON_SHORTLIST_K}. */
+  /** config.json `inboxDraftTopK`: the "topk" rows and the recall k; default {@link DEFAULT_DEPENDS_ON_SHORTLIST_K}. */
   topK?: number;
   /** `state/DRAFT_RETRY_FULL_INDEX` is present: a redraft repeats the first prompt's full index. */
   retryFullIndex?: boolean;
   log: (step: string, extra?: Record<string, unknown>) => void;
 }
 
-/** One proposal's draft-rung outcome — `ok: true` carries the candidate to cache; `ok: false` names why, whether
- *  malformed output or a spawn-level exception, without ever throwing. */
+/** One proposal's outcome: `ok: true` carries the candidate; `ok: false` says why, without throwing. */
 export type DraftRungOutcome =
   | { proposalId: string; ok: true; candidate: DraftedCandidate; snapshot?: InboxDraftSnapshot }
-  /** W1-T2564: `refused` marks a run the ACCOUNT turned away, as distinct from a run that happened and failed. That
-   *  decides whether a {@link DraftAttemptCache} key is written, and keying a refusal retires work that never ran.
-   *  Why: the 267-of-353 measurement — docs/forensics/inbox.md. */
+  /** W1-T2564: `refused` means the ACCOUNT turned the run away; keying a {@link DraftAttemptCache} entry for it
+   *  would retire work that never ran. Why: docs/forensics/inbox.md. */
   | { proposalId: string; ok: false; error: string; refused?: { matched: string; resetsAtMs?: number };
       cashDeferred?: true; cashResume?: DraftCashResume; snapshot?: InboxDraftSnapshot };
 
@@ -2708,14 +2515,11 @@ function draftOutcomeCommit(opts: DraftOutcomeCommitOpts): ((current: Proposal[]
   };
 }
 
-/** cc71f2: the draft rung's own bounded self-lint — the first attempt is the ordinary draft, and
- *  each further attempt carries the prior fragment's violations, so the Architect never re-rolls
- *  blind and never loops unboundedly. */
-// impl-FU: re-exported from lib/relint.ts so triage, plan and inbox share ONE bound.
+/** cc71f2: the draft rung's bounded self-lint; each retry carries the prior violations, so none is blind.
+ *  impl-FU: re-exported from lib/relint.ts so triage, plan and inbox share ONE bound. */
 export const MAX_DRAFT_LINT_ATTEMPTS = MAX_RELINT_ATTEMPTS;
 
-/** W1-T4700: the names a task's `repo:` may carry — every fleet-registry instance, the managed set, and `none`
- *  (status.ts's no-repo sentinel). `undefined` on an unreadable registry, which leaves the repo rule silent. */
+/** W1-T4700: the names a task's `repo:` may carry, `none` included; an unreadable registry is `undefined`. */
 export function knownPlanRepos(repoRoot: string, observer: SelectedRegistryObserver | undefined = selectedRegistryObserverInContext()): ReadonlySet<string> | undefined {
   return observeSelectedRegistrySync(observer, "inbox-discovery", { instanceName: undefined }, () => {
   const text = readInstanceRegistryText(repoRoot);
@@ -2777,10 +2581,9 @@ function draftLedgerEvidenceViolations(task: import("./plan.js").Task): DraftLin
       "extracts those rows into the worker's checkout before it starts" }];
 }
 
-// W1-T5827: the executor's `grep:` split (review.ts DIALECT_GREP_PATH_RE) — the pattern is everything before the last
-// ` in <path>`, so `grep: "x" not found in f.md` greps for the literal `"x" not found`, which no file holds.
-/** A drafted `grep:` proof written as an absence can never pass: refuse it, drafts only. The patterns are
- *  function-local on purpose: the negative-reachability ratchet counts module-scope `_RE` validators. */
+/** A drafted `grep:` proof written as an absence can never pass: review.ts DIALECT_GREP_PATH_RE splits at the last
+ *  ` in <path>`, so the absence wording becomes the literal pattern (W1-T5827). Patterns are function-local on
+ *  purpose: the negative-reachability ratchet counts module-scope `_RE` validators. */
 function draftAbsenceProofViolations(task: import("./plan.js").Task): DraftLintViolation[] {
   const splitPattern = /^(.*?)\s+in\s+(\S*[./*]\S*)$/i;
   const out: DraftLintViolation[] = [];
@@ -2915,8 +2718,7 @@ function draftMissingPathViolations(task: import("./plan.js").Task, facts: Draft
   return out;
 }
 
-/** W1-T9307: a call-site-shaped proof (`grep: <sym>( in src/<x>.ts`) must name a caller the tree HOLDS. A path absent from
- *  the checkout, or declared on a `CREATES:` line, is a module under test and never evidence the program reaches it. */
+/** W1-T9307: a call-site proof must name a caller the tree HOLDS; an absent or `CREATES:` path is not evidence. */
 function draftCallSiteAbsentViolations(task: import("./plan.js").Task, facts: DraftRepoFacts): DraftLintViolation[] {
   const creates = draftCreatedPaths(task);
   const out: DraftLintViolation[] = [];
@@ -2933,16 +2735,13 @@ function draftCallSiteAbsentViolations(task: import("./plan.js").Task, facts: Dr
   return out;
 }
 
-/** W1-T9327: the stem `plan/tasks.d/<id>-<stem>.yaml` carries for a task titled `title`, or "" for a title that
- *  slugs to nothing. The shard writer and every draft lint read this ONE derivation, so a draft is sized under the slug
- *  its approve will mint. The cap is the SHARD convention's; the trailing-hyphen trim is this writer's own, since `slug`
- *  strips edges BEFORE slicing and a cut can land on a separator. */
+/** W1-T9327: the `plan/tasks.d/<id>-<stem>.yaml` stem for `title`, or "". The shard writer and every draft lint
+ *  share it; trailing hyphens are trimmed after the cut. */
 export function draftShardSlug(title: string): string {
   return kebabSlug((title ?? "").replace(/^["']|["']$/g, ""), SHARD_SLUG_MAX_LEN).replace(/-+$/, "");
 }
 
-/** W1-T9327: `opts` with the task's minted shard slug as `duplicateSlug`, as the push preflight sizes the written shard.
- *  A task with no title keeps the unknown-slug behaviour, as the writer files it under its id alone. */
+/** W1-T9327: `opts` with the minted shard slug as `duplicateSlug`, as push preflight sizes the written shard. */
 function draftSizingOptions(opts: LintOpts, task: import("./plan.js").Task): LintOpts {
   const slug = draftShardSlug(task.title);
   return task.title?.trim() && slug ? { ...opts, duplicateSlug: slug } : opts;
@@ -2958,22 +2757,20 @@ function draftGrepTargetReader(pathExists: DraftRepoFacts["moduleExists"], isDir
 
 /** W1-T9039: every floor lints a drafted task as the push floor lints a task its diff adds. */
 export function draftFilingLintOptions(facts: DraftRepoFacts, knownRepos?: ReadonlySet<string>): LintOpts {
-  // W1-T14310: a drafted task is new, so the preflight asks it for its design-invariant declaration. `addedTaskIds` is
-  // deliberately not set: a draft's `NEW-n` placeholder is minted at approve, and the option would refuse every draft.
+  // W1-T14310: a drafted task is new, so it is asked for its invariant declaration. `addedTaskIds` stays unset,
+  // as it would refuse every `NEW-n` draft.
   return { ...DRAFT_FILING_LINT_OPTIONS, requireDesignInvariantDeclaration: true, blockedDisposition: { baseTask: undefined }, baseAcceptance: [],
     moduleExists: facts.moduleExists, readGrepProofFile: facts.readGrepProofFile, knownRepos,
     grepProofTargetKind: draftGrepTargetReader(facts.moduleExists, facts.pathIsDirectory),
   };
 }
 
-/** The priority an operator-approved ratification files at when its draft names none. Dispatch sorts ascending and
- *  reads a missing priority as +Infinity, so an unstamped filing always ran last. 1 sits inside the 0.4..4 band most
- *  queued tasks use. */
+/** The priority a ratification files at when its draft names none. Dispatch sorts ascending and a missing
+ *  priority ran last; 1 is within the 0.4..4 band most queued tasks use. */
 export const RATIFIED_TASK_DEFAULT_PRIORITY = 1;
 
-/** Give every drafted task that names no `priority` the {@link RATIFIED_TASK_DEFAULT_PRIORITY}, inserted as its own
- *  line right after the task's `id`, so no other byte of the draft moves. A priority the draft states is kept. A
- *  fragment that does not parse as a sequence comes back unchanged, for the lint that follows to refuse. */
+/** Give each drafted task lacking `priority` the {@link RATIFIED_TASK_DEFAULT_PRIORITY} on its own line after `id`,
+ *  moving no other byte. A fragment that is not a sequence is returned unchanged for the lint to refuse. */
 export function stampDraftedPriority(fragmentYaml: string, priority: number = RATIFIED_TASK_DEFAULT_PRIORITY): string {
   const document = parseDocument(fragmentYaml);
   if (document.errors.length > 0 || !isSeq(document.contents)) return fragmentYaml;
@@ -3010,8 +2807,7 @@ export function queueDraftedBlockedTasks(fragmentYaml: string): string {
   return queued;
 }
 
-/** Lint a drafted fragment exactly as `rmd approve` will: both pass {@link draftFilingLintOptions} (W1-T8714, W1-T9039), a
- *  new task's filing lint. A fragment that does not parse is one block violation, so it drives a redraft. */
+/** Lint a fragment as `rmd approve` will (W1-T8714, W1-T9039). An unparseable one is a block violation. */
 export function lintDraftedFragment(
   fragmentYaml: string,
   proposalId: string,
@@ -3049,10 +2845,8 @@ export function lintDraftedFragment(
       if (directory(path)) violations.push({ check: "draft-directory-files", severity: "block",
         message: `${task.id} files entry ${JSON.stringify(path)} is a directory${directoryGuidance}` });
     }
-    // An approval of ANY proposal IS the operator's judgment. A task it files as `verify: human` re-asks the same question,
-    // and drain's isDispatchEligible holds it as verify-not-auto until a second release, so the approved work never runs
-    // (W1-T13650, 2026-11-18; widened from the parked asks to every proposal by W1-T14659). A task that declares a workflow
-    // path is the exception: the fleet App cannot push it, so an operator builds it and `verify: human` is honest.
+    // Approving a proposal IS the operator's judgment, so filing it as `verify: human` asks twice and drain holds it
+    // (W1-T13650, W1-T14659). Workflow-path tasks are exempt: the fleet App cannot push them.
     if (task.verify === "human" && workflowPaths(task).length === 0) violations.push({
       check: "draft-human-ask-repeated", severity: "block",
       message: `${task.id} is verify: human, but approving ${proposalId} already gives the human judgment; file it verify: auto ` +
@@ -3083,8 +2877,7 @@ export interface RepairedDraftLint {
   repaired: string[];
 }
 
-/** Lint a fragment; when dirty, repair ONCE ({@link repairDraftedFragment}, then {@link repairRatificationFragment})
- *  and lint again. A repair raising a check the first lint did not is dropped whole, so it never worsens a draft. */
+/** Lint, and when dirty repair ONCE and lint again. A repair that raises a new check is dropped whole. */
 export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: string, stampLine: string,
   facts?: DraftRepoFacts, autofix = true): RepairedDraftLint {
   const moduleExists = facts?.moduleExists ?? HARNESS_FACTS.moduleExists;
@@ -3113,8 +2906,7 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
   return { fragmentYaml: repairedYaml, violations: second, repaired };
 }
 
-/** W1-T9307: for every `[call-site]` violation, the callers the TREE holds (via {@link callSiteCandidates}), so the drafter
- *  — which cannot see the tree — picks a real path or drops the claim. Empty when no call-site violation fired. */
+/** W1-T9307: for each `[call-site]` violation, the callers the TREE holds, since the drafter cannot see it. */
 function draftCallSiteCandidateLines(fragmentYaml: string, violations: DraftLintViolation[], root: string): string[] {
   const lines: string[] = [];
   let declared: ReadonlyMap<string, string[]> = new Map();
@@ -3142,16 +2934,13 @@ function draftCallSiteCandidateLines(fragmentYaml: string, violations: DraftLint
   return lines.length > 0 ? [...lines, ""] : [];
 }
 
-/** The redraft prompt: the failed fragment + its violations + the Rule-19 resolution doctrine (the #588 merits test),
- *  so the Architect fixes the SPECIFIC failures rather than re-rolling. */
+/** The redraft prompt: failed fragment, violations and the Rule-19 resolution doctrine (the #588 merits test). */
 export function inboxDraftRelintPrompt(proposal: Proposal, fragmentYaml: string, violations: DraftLintViolation[], root: string = HARNESS_ROOT): string {
   return [
     `Your drafted plan fragment for ${proposal.id} FAILED the plan's own linter (rmd lint-plan) and CANNOT be cached as-is. Fix EVERY blocking violation below, then re-emit the COMPLETE corrected fragment + one-line summary between the SAME literal markers as before:`,
     "",
-    // W1-T4442: a redraft carries no copy of the original draft prompt, so the ONLY place it can
-    // see the literal marker text it must reproduce is HERE. Naming "the FRAGMENT/STAMP marker
-    // format" in prose was not enough — 3-of-3 attempt-2 rows measured 2026-09-24 answered in
-    // prose instead, because they had no marker to copy.
+    // W1-T4442: a redraft has no copy of the original prompt, so the literal markers must appear HERE; naming them in
+    // prose left 3 of 3 second attempts (2026-09-24) answering in prose.
     "=== FRAGMENT START ===",
     "<the corrected tasks.yaml entries as YAML — a list of task mappings>",
     "=== FRAGMENT END ===",
@@ -3198,8 +2987,7 @@ function draftHasPaidCashWork(result: WorkerResult): boolean {
   return result.provider === "cash" && (result.costUsd > 0 || (result.budgetHeldUsd ?? 0) > 0);
 }
 
-/** Independent proposals run concurrently up to {@link DAEMON_DRAFT_BATCH_CAP}. Each proposal's
- *  projection, spawn and parse failures are caught within that proposal. */
+/** Proposals run concurrently up to {@link DAEMON_DRAFT_BATCH_CAP}; each one's failures are caught within it. */
 export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPlan, deps: DraftRungDeps, runId: string): Promise<DraftRungOutcome[]> {
   const captured = toDraft.map(proposal => ({ proposal: structuredClone(proposal),
     snapshot: deps.causalScope ? captureInboxDraftSnapshot(proposal, deps.causalScope) : undefined }));
@@ -3254,9 +3042,8 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
       let promptIndex: ReturnType<typeof retryBase> | undefined;
       let parsed: ReturnType<typeof parseDraftedCandidate> = null;
       let violations: DraftLintViolation[] = [];
-      // cc71f2 SELF-LINT: draft, lint, and on a blocking violation redraft with the failures in hand, bounded, so a
-      // fired proposal reaches READY without an operator cleanup pass.
-      // W1-T4864: a dirty relint walks the LADDER instead of re-rolling the same model.
+      // cc71f2 SELF-LINT: redraft with the blocking violations in hand, bounded.
+      // W1-T4864: a dirty relint walks the model LADDER.
       let avoidModels: string[] = [];
       let hasPaidCashWork = false;
       let attempts = 0;
@@ -3339,8 +3126,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
         hasPaidCashWork ||= draftHasPaidCashWork(worker) || paidDeployments.length > 0;
         if (cashFit && worker.provider === "cash") observeCashDraftRequests(requestHistory, worker);
         if (dirty) {
-          // NAME THE FALL-THROUGH, with the model that actually answered — a spawn that ignored `avoidModels` shows up
-          // here as from === to, which is the record a retried-same-model regression must leave.
+          // NAME THE FALL-THROUGH: a spawn that ignored `avoidModels` shows from === to.
           log("inbox.draft_fellthrough", {
             proposal_id: proposal.id,
             attempt,
@@ -3432,11 +3218,9 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
       }
       if (unreadableCash && !lastWorker) return unreadableCash.outcome;
       if (!parsed) {
-        // W1-T2564: A REFUSED RUN PRODUCES NO OUTPUT, SO IT LANDS HERE LOOKING MALFORMED. The bare error sent every
-        // reader toward the prompt; `lastWorker.usageRefusal` re-labels it.
+        // W1-T2564: a REFUSED run has no output and looks malformed; `lastWorker.usageRefusal` re-labels it.
         const refusal = lastWorker?.usageRefusal;
-        // W1-T3350: the four ways a parse can fail are FOUR reasons, not one string, and the
-        // counts ride alongside so a rate spike has a shape a reader can act on.
+        // W1-T3350: four parse failures are FOUR reasons, with counts alongside.
         const failure = describeDraftParseFailure(lastWorker ? workerTranscript(lastWorker) : "");
         const error = refusal
           ? `refused by the account before any output: ${refusal.matched}`
@@ -3465,8 +3249,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
             : {}),
         };
       }
-      // W1-T18636: the readiness check can't tell this draft from a good one, so it is never cached: the try is spent and
-      // the refused draft stays as it was, with its own wait.
+      // W1-T18636: readiness cannot tell an unchanged draft from a good one, so it is never cached; the try is spent.
       const unchanged = violations.find((v) => v.check === DRAFT_UNCHANGED);
       if (unchanged) {
         log("inbox.draft_error", { proposal_id: proposal.id, ...draftModelFields(lastWorker), error: unchanged.message });
@@ -3482,14 +3265,12 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
         anchorFingerprint: anchorFingerprint(proposal.evidenceAnchors),
       };
       if (violations.length === 0 && !parsed.releaseTaskId) {
-        // The evidence the operator flips inboxDraftIndex on: under "full", what a shortlist at this k would have
-        // missed; under "topk", a dependency the drafter found by its own search.
+        // Evidence for flipping inboxDraftIndex: what a shortlist at this k missed, or what the drafter searched out.
         const k = deps.topK ?? DEFAULT_DEPENDS_ON_SHORTLIST_K;
         const recall = draftShortlistRecallFromRows(proposal, rows, parsed.fragmentYaml, k);
         if (recall) log("inbox.draft_shortlist_recall", { proposal_id: proposal.id, mode: deps.indexMode ?? "full", k, ...recall });
       }
-      // A still-dirty draft after the bounded retries is cached anyway and surfaces NOT-READY, but the unresolved set
-      // is named on the ledger so the retro sees what the rung could not fix.
+      // A still-dirty draft is cached and surfaces NOT-READY, with the unresolved checks ledgered.
       settleDraftAccount(accounts, proposal.id, violations.map((v) => v.check));
       if (!deps.causalScope) log("inbox.drafted", { proposal_id: proposal.id, draft_input_key: draftInputKey(proposal), ...draftModelFields(lastWorker), lint_clean: violations.length === 0, unresolved_violations: violations.map((v) => v.message) });
       return { proposalId: proposal.id, ok: true, candidate };
@@ -3501,9 +3282,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
     }
   };
 
-  // W1-T2664: the volume cap was also an accidental wall-clock multiplier. A tiny indexed pool makes elapsed time
-  // approach the slowest proposal, not their sum.
-  // Why: the measured sequential drafts that crossed the sweep's await bound — docs/forensics/inbox.md.
+  // W1-T2664: a pool keeps elapsed time near the slowest proposal, not the sum. Why: docs/forensics/inbox.md.
   const outcomes = new Array<DraftRungOutcome>(toDraft.length);
   let nextIndex = 0;
   const runLane = async (): Promise<void> => {
@@ -3526,8 +3305,7 @@ export async function runDraftRung(toDraft: Proposal[], currentPlanText: DraftPl
 
 // ── Real-world evidence-anchor adapter (git grep, never a network call) ──────────────────
 
-/** REAL {@link ReadinessContext.grepAnchorTrue}. Git grep's exit codes decide: 0 is true, EXACTLY 1 is false, and
- *  anything else is a genuine error and is thrown, never folded into "not true". */
+/** REAL {@link ReadinessContext.grepAnchorTrue}: git grep exit 0 is true, EXACTLY 1 false, anything else throws. */
 export function gitGrepAnchorTrue(cwd: string, ref: string, anchor: EvidenceAnchor): boolean {
   const args = anchor.path ? ["grep", "-I", "-q", "-e", anchor.pattern, ref, "--", anchor.path] : ["grep", "-I", "-q", "-e", anchor.pattern, ref];
   try {
@@ -3540,8 +3318,7 @@ export function gitGrepAnchorTrue(cwd: string, ref: string, anchor: EvidenceAnch
   }
 }
 
-/** BACKSTOP: how long one evidence-anchor `git grep` may run off the loop before it is killed. A sync grep held the
- *  daemon loop up to 29 s (2026-10-06 loop_lag rows); this fires only on a grep already far past that. */
+/** BACKSTOP: one off-loop anchor `git grep`'s bound; a sync grep held the daemon loop 29 s (2026-10-06). */
 export const ANCHOR_GREP_TIMEOUT_MS = 120_000;
 
 /** An evidence-anchor grep that ran past its bound and was killed: neither "true" nor "false". */
@@ -3571,9 +3348,8 @@ function batchableAnchor(anchor: EvidenceAnchor): boolean {
   return /^[\x20-\x7e]*$/.test(anchor.pattern) && !/[\\.*+?^$()[\]{}|]/.test(anchor.pattern);
 }
 
-/** {@link gitGrepAnchorTrue} OFF THE EVENT LOOP, with the same exit-code contract: 0 is true, EXACTLY 1 is false, and
- *  anything else rejects with the child's own error. Past `timeoutMs` the child gets SIGTERM, then SIGKILL after a
- *  grace, and the call rejects with {@link AnchorGrepTimeoutError} — a named failure, never a guessed answer. */
+/** {@link gitGrepAnchorTrue} OFF THE EVENT LOOP with the same exit-code contract. Past `timeoutMs` the child gets
+ *  SIGTERM, then SIGKILL, and the call rejects with {@link AnchorGrepTimeoutError}. */
 export function gitGrepAnchorTrueAsync(
   cwd: string,
   ref: string,
@@ -3605,8 +3381,7 @@ export function gitGrepAnchorTrueAsync(
   const result = pending ?? grep();
   if (grouped && pending === undefined) batches!.set(groupKey, result);
   return result.then(
-    // A batchable pattern holds no line break, so a match in the text is a match in one of its lines. Splitting the text
-    // for each anchor held core's loop 72 s in 30 min (2026-12-26).
+    // A batchable pattern has no line break; splitting the text per anchor held core's loop 72 s in 30 min (2026-12-26).
     (text) => grouped ? text !== "" && text.includes(anchor.pattern) : text === "matched",
     (err: unknown) => {
       if (err instanceof AnchorGrepTimeoutError) throw new AnchorGrepTimeoutError(anchor, timeoutMs);
@@ -3615,33 +3390,25 @@ export function gitGrepAnchorTrueAsync(
   );
 }
 
-/**
- * W1-T4261: cache {@link gitGrepAnchorTrue} by commit sha and anchor pattern/path; a new sha clears it,
- * an unresolved sha caches nothing. Per-proposal spawns cost 39% of serve CPU across 693 proposals
- * on 2026-09-23; a fixed tree makes these cached answers exact.
- */
+/** W1-T4261: cache {@link gitGrepAnchorTrue} by sha, pattern and path; an unresolved sha caches nothing.
+ *  Per-proposal spawns cost 39% of serve CPU over 693 proposals (2026-09-23). */
 export interface AnchorGrepCache {
   sha?: string;
   results: Map<string, boolean>;
-  /** W1-T13302: the files changed between two commits, or undefined when that cannot be read. With it, a move to a
-   *  new sha keeps every answer whose path scope holds no changed file; without it, a new sha empties the cache. */
+  /** W1-T13302: files changed between two commits; a move keeps answers whose scope is untouched, else empties. */
   changedFiles?: AnchorChangedFiles;
 }
 
 /** The repo-relative files that differ between commits `from` and `to` (both names of a rename), or undefined. */
 export type AnchorChangedFiles = (from: string, to: string) => readonly string[] | undefined;
 
-/** W1-T13302: past this many changed files, a move empties the cache instead of carrying it.
- *  BACKSTOP: a normal main move changes a handful of files and is carried; only a bulk move trips this. */
+/** W1-T13302. BACKSTOP: only a bulk move exceeds this many changed files and empties the cache. */
 export const ANCHOR_CARRY_MAX_CHANGED_FILES = 2_000;
 
-/** How long the one `git diff --name-only` of a move may run before the move empties the cache instead.
- *  BACKSTOP: a healthy diff of two commits returns in well under a second; only a wedged git trips this. */
+/** BACKSTOP: a move's `git diff --name-only` bound; only a wedged git trips it. */
 export const ANCHOR_CARRY_DIFF_TIMEOUT_MS = 10_000;
 
-/** REAL {@link AnchorChangedFiles}: `git diff --name-only --no-renames -z from to` in `cwd`, through the hardened
- *  leaf (pinned gitdir, no ext-diff/textconv, no code-executing config). Any failure (a commit gone, a timeout, a
- *  refused pin or config) answers undefined, and the caller empties the cache as before. */
+/** REAL {@link AnchorChangedFiles}, through the hardened git leaf. Any failure is undefined, emptying the cache. */
 export function gitAnchorChangedFiles(cwd: string): AnchorChangedFiles {
   return (from, to) => {
     try {
@@ -3655,8 +3422,7 @@ export function gitAnchorChangedFiles(cwd: string): AnchorChangedFiles {
   };
 }
 
-/** True when a grep of `path` at the new commit could answer differently: a changed file lies in its scope. A
- *  path-less anchor, or a pathspec with glob or magic characters, is in scope of every change. */
+/** Could a grep of `path` answer differently? A path-less or glob/magic anchor is in scope of every change. */
 function anchorScopeChanged(path: string | null, changed: ReadonlySet<string>, changedList: readonly string[]): boolean {
   if (changedList.length === 0) return false;
   if (path === null || path === "" || path === "." || /[*?[\]\\]/.test(path) || path.startsWith(":")) return true;
@@ -3666,16 +3432,14 @@ function anchorScopeChanged(path: string | null, changed: ReadonlySet<string>, c
   return changedList.some((name) => name.startsWith(prefix));
 }
 
-/** BACKSTOP, not the control: a new main sha is what normally empties {@link AnchorGrepCache}. This only stops one
- *  sha's map outgrowing any registry this repo has held (693 proposals, one or two anchors each, on 2026-09-23). */
+/** BACKSTOP, not the control: a new main sha empties {@link AnchorGrepCache}; this only bounds one sha's map. */
 export const ANCHOR_GREP_CACHE_MAX_ENTRIES = 20_000;
 
 export function createAnchorGrepCache(changedFiles?: AnchorChangedFiles): AnchorGrepCache {
   return changedFiles === undefined ? { results: new Map() } : { results: new Map(), changedFiles };
 }
 
-/** Look `anchor` up in `cache` for commit `sha`, running `grep` (against that sha) only on a miss. A throwing grep is
- *  never cached — the error propagates exactly as the uncached call's would. */
+/** Answer `anchor` for `sha` from `cache`, running `grep` only on a miss. A throw is never cached. */
 export function cachedAnchorGrep(
   cache: AnchorGrepCache,
   sha: string | undefined,
@@ -3697,8 +3461,7 @@ function anchorGrepKey(anchor: EvidenceAnchor): string {
   return JSON.stringify([anchor.pattern, anchor.path ?? null]);
 }
 
-/** A new sha empties the cache, unless W1-T13302's carry can keep the answers no changed file can affect; the
- *  {@link ANCHOR_GREP_CACHE_MAX_ENTRIES} backstop always empties it. */
+/** A new sha empties the cache unless the W1-T13302 carry applies; the max-entries backstop always empties it. */
 function resetAnchorGrepCacheFor(cache: AnchorGrepCache, sha: string): void {
   if (cache.sha === sha && cache.results.size < ANCHOR_GREP_CACHE_MAX_ENTRIES) return;
   const from = cache.sha;
@@ -3723,12 +3486,9 @@ function resetAnchorGrepCacheFor(cache: AnchorGrepCache, sha: string): void {
 /** How many anchor greps one warm pass keeps in flight at once. */
 export const ANCHOR_GREP_WARM_CONCURRENCY = 4;
 
-/**
- * Fill `cache` for `sha` with every anchor's answer BEFORE the sync readiness pass reads it, each miss through the
- * async `grep`, so the daemon loop never waits on a `git grep` child (2026-10-06: up to 29 s a spawn). A failed or
- * timed-out grep is NOT cached, as {@link cachedAnchorGrep} never caches a throw; it is returned by key so
- * {@link warmedAnchorGrep} rethrows it where the sync grep would have thrown, and the next pass retries it.
- */
+/** Fill `cache` for `sha` through the async `grep` BEFORE the sync readiness pass, so the daemon loop never waits
+ *  on a child (up to 29 s, 2026-10-06). A failure is not cached; it is returned by key for
+ *  {@link warmedAnchorGrep} to rethrow, and the next pass retries. */
 export async function warmAnchorGrepCache(
   cache: AnchorGrepCache,
   sha: string | undefined,
@@ -3763,8 +3523,7 @@ export async function warmAnchorGrepCache(
   return failures;
 }
 
-/** The readiness pass's grep after {@link warmAnchorGrepCache}: a key whose warm grep failed rethrows THAT error
- *  (the sync grep would have thrown there too); every other key answers through {@link cachedAnchorGrep}. */
+/** The grep after {@link warmAnchorGrepCache}: rethrows a key's warm failure, else {@link cachedAnchorGrep}. */
 export function warmedAnchorGrep(
   cache: AnchorGrepCache,
   sha: string | undefined,
@@ -3784,18 +3543,13 @@ function readGitFileOrUndefined(path: string): string | undefined {
   try {
     return fs.readFileSync(path, "utf8");
   } catch (_err) {
-    // Absent, a directory, or unreadable all mean "this layout does not carry the ref here"; the resolver
-    // below tries the next place and finally answers undefined, which caches nothing.
+    // Absent, a directory or unreadable all mean "not here"; the resolver tries the next place.
     return undefined;
   }
 }
 
-/**
- * W1-T4261 — `origin/main`'s sha read straight from the repo's ref files, never a subprocess: `.git` (a directory,
- * or a worktree's `gitdir:` file), its `commondir`, then the loose ref and `packed-refs`. MEASURED: `git rev-parse`
- * costs ~5 ms a spawn; these reads cost microseconds, so the memo can check the commit on every pass. Undefined for
- * any layout this does not recognise (a symbolic ref, a reftable store) — the caller then caches nothing.
- */
+/** W1-T4261: `origin/main`'s sha from the ref files (`.git`, `commondir`, loose ref, `packed-refs`), costing
+ *  microseconds against ~5 ms for `git rev-parse`. An unrecognised layout is undefined and caches nothing. */
 export function readOriginMainSha(root: string, readText: ReadGitFile = readGitFileOrUndefined): string | undefined {
   const dotGit = join(root, ".git");
   const pointer = readText(dotGit);
@@ -3810,8 +3564,7 @@ export function readOriginMainSha(root: string, readText: ReadGitFile = readGitF
 
 // ── Rendering (design (c): the reasoning rides with the recommendation) ──────────────────
 
-/** Human-readable inbox listing — READY items carry their drafted tasks, every non-ready item names its failing
- *  predicates, and a deferred item is never presented as a recommendation. */
+/** Human-readable inbox: READY items carry their tasks, others name failing predicates; deferred is never advised. */
 export function renderInbox(classifications: InboxClassification[]): string {
   if (classifications.length === 0) return "rmd inbox: no active proposals.";
   const lines: string[] = [];
@@ -3831,8 +3584,7 @@ export function renderInbox(classifications: InboxClassification[]): string {
   for (const c of ready) {
     lines.push("");
     lines.push(`READY — ${c.proposalId}`);
-    // W1-T2461: a READY row with no cached draft used to print two blank fields, which read as a rendering failure.
-    // Readiness is untouched — still computed, never read off the draft cache.
+    // W1-T2461: an undrafted READY row once printed two blank fields; readiness is computed, not read off the cache.
     if (c.draft) {
       lines.push(`  stamp: ${c.draft.stampLine}`);
       lines.push(`  drafted tasks:\n${c.draft.fragmentYaml.replace(/^/gm, "    ")}`);
@@ -3844,8 +3596,7 @@ export function renderInbox(classifications: InboxClassification[]): string {
     // W1-T13861: a skill draft's held-out eval state, the line the panel's ready item carries too.
     if (c.skillFile) lines.push(`  ${skillEvalInboxStatus(c.skillFile.markdown, c.skillEval, c.skillEvalAuto)}`);
   }
-  // W1-T193: a proposal currently mid-draft is named, with its spawn time — the same
-  // never-render-nothing-during-a-legitimate-window bar the console's card carries.
+  // W1-T193: a mid-draft proposal is named with its spawn time, never rendered as nothing.
   for (const c of drafting) {
     lines.push("");
     lines.push(`DRAFTING — ${c.proposalId} (spawned ${c.draftSpawnedAt ?? "unknown time"})`);
@@ -3860,20 +3611,17 @@ export function renderInbox(classifications: InboxClassification[]): string {
     lines.push(`DEFERRED-WITH-TRIGGER — ${c.proposalId} (never recommended)`);
     lines.push(`  trigger: ${c.trigger?.description ?? ""} (fired=${String(c.trigger?.fired ?? false)})`);
   }
-  // W1-T190: a ratified proposal is NEVER listed under READY, since offering an affordance `rmd approve` would refuse
-  // is the wrong-affordance shape W1-T182 removes elsewhere.
+  // W1-T190: a ratified proposal is NEVER listed as READY, since `rmd approve` would refuse it (W1-T182).
   for (const c of ratified) {
     lines.push("");
     lines.push(`RATIFIED — ${c.proposalId} (already ratified via a prior \`rmd approve\`; no longer active)`);
   }
-  // W1-T2451: a proposal whose referent resolved is named here, not silently dropped — retirement is a state, and
-  // this is where an operator sees the finding existed and why it went moot.
+  // W1-T2451: retired proposals are named, so the operator sees the finding and why it went moot.
   for (const c of retired) {
     lines.push("");
     lines.push(`RETIRED — ${c.proposalId} (${c.retiredReason ?? "referent resolved"})`);
   }
-  // W1-T2604: a declined proposal is named here too, mirroring RETIRED above — the two "state, never delete"
-  // families, each with its own reason field and its own trigger.
+  // W1-T2604: declined proposals are named too: a state, never a delete.
   for (const c of declined) {
     lines.push("");
     lines.push(`DECLINED — ${c.proposalId} (${c.declinedReason ?? "declined by an operator"})`);
@@ -3881,11 +3629,7 @@ export function renderInbox(classifications: InboxClassification[]): string {
   return lines.join("\n");
 }
 
-// ── The digest's ready-count block (W1-T112: the morning pulse) ──────────────────────────
-//
-// Latest-wins snapshot discipline, like ops.ts's AlertsPollSummary: digest.ts reads the LATEST `inbox.polled` line in
-// its window, a snapshot rather than an additive event count. Rendered SOFT, so this module can land or not without
-// the digest depending on it.
+// ── The digest's ready-count block (W1-T112): latest `inbox.polled` wins, a snapshot the digest renders SOFT. ──
 
 export interface InboxPollSummary {
   /** How many active proposals classified READY this poll — the digest's "N ready" count. */
@@ -3914,16 +3658,14 @@ export interface DraftCache {
   [proposalId: string]: DraftedCandidate;
 }
 
-/** W1-T1270: the discriminated outcome {@link parseProposalRegistryResult} reports, keeping apart the classes {@link
- *  parseProposalRegistry} collapses to `[]`. `"absent"` is the normal pre-population state; `"fault"` is a parse
- *  throw or a bad `proposals` key; `"ok"` may legitimately carry `[]`, which is never a fault. */
+/** W1-T1270: separates what {@link parseProposalRegistry} collapses to `[]`: "absent" is normal, "fault" a parse
+ *  throw or bad `proposals` key, and "ok" may legitimately be empty. */
 export type ProposalRegistryParseResult =
   | { kind: "absent" }
   | { kind: "fault"; reason: "malformed" | "wrong-shape" }
   | { kind: "ok"; proposals: Proposal[] };
 
-/** Discriminated parse of a {@link ProposalRegistry} blob — see {@link ProposalRegistryParseResult} for what each
- *  outcome means. Never throws. {@link parseProposalRegistry} is the fail-soft-to-`[]` projection of this. */
+/** Discriminated parse of a {@link ProposalRegistry} blob; never throws. */
 export function parseProposalRegistryResult(text: string | undefined): ProposalRegistryParseResult {
   if (!text) return { kind: "absent" };
   let raw: unknown;
@@ -3939,19 +3681,15 @@ export function parseProposalRegistryResult(text: string | undefined): ProposalR
   return { kind: "ok", proposals: r.proposals as Proposal[] };
 }
 
-/** Parse a {@link ProposalRegistry} blob; `[]`, never a throw, on missing or malformed input. A caller needing to
- *  know WHY it came back empty calls {@link parseProposalRegistryResult}. */
+/** Parse a registry; `[]`, never a throw. For WHY it is empty, call {@link parseProposalRegistryResult}. */
 export function parseProposalRegistry(text: string | undefined): Proposal[] {
   const result = parseProposalRegistryResult(text);
   return result.kind === "ok" ? result.proposals : [];
 }
 
-// ── W1-T2490: PROPOSAL SHARDING — one record per file, as `plan/tasks.d/` gave tasks ──────
-//
-// The registry was the last plan artifact still a single blob, so two minters filing in the same window contended on
-// one file. {@link loadProposalRegistry} now merges the legacy blob with a sibling `inbox-proposals.d/` exactly as
-// plan.ts's `loadPlan` merges `tasks.yaml` with `tasks.d/`, duplicate-id refusal included. Only a NEW or
-// actively-rewritten proposal lands in a shard.
+// ── W1-T2490: PROPOSAL SHARDING, one record per file, so concurrent minters stop contending on one blob. ──
+// {@link loadProposalRegistry} merges the blob with `inbox-proposals.d/` as plan.ts's `loadPlan` does tasks.
+// Only a NEW or rewritten proposal lands in a shard.
 
 /** Sibling shard directory to `registryPath` — derived from the registry's own path, never hardcoded. */
 export function proposalShardDir(registryPath: string): string {
@@ -3959,8 +3697,7 @@ export function proposalShardDir(registryPath: string): string {
   return join(dirname(registryPath), `${stem}.d`);
 }
 
-/** The shard file a proposal `id` is written to — DERIVED: a slug prefix plus a content hash, so two ids that slugify
- *  alike cannot collide. Reading keys on each shard's OWN `id`, never this name. */
+/** The shard file for `id`: slug plus content hash, so slugs cannot collide. Reads key on the file's OWN `id`. */
 function proposalShardFilename(id: string): string {
   const hash = createHash("sha256").update(id).digest("hex").slice(0, 12);
   const slug = id
@@ -3992,8 +3729,7 @@ export function syncProposalRegistryEntry(registryPath: string, proposalId: stri
   sync(dirname(registryPath), true);
 }
 
-/** List the shard files under `shardDir`. `[]` when it does not exist, the unmigrated case; any OTHER read failure is
- *  NOT forgiven, since an empty answer would hide every proposal it holds. */
+/** The shard files under `shardDir`; `[]` only when it is absent, since other failures would hide proposals. */
 function listProposalShardFiles(shardDir: string): string[] {
   let entries: string[];
   try {
@@ -4097,11 +3833,8 @@ export interface ProposalShardReader {
 
 const isEnoent = (err: unknown): boolean => (err as NodeJS.ErrnoException)?.code === "ENOENT";
 
-/**
- * W1-T9443: {@link readProposalShards}' population and refusals, held for a daemon's life: `refresh()` re-reads only a file whose
- * (inode, size, mtime ns) moved. Writers land shards by rename, so a rewrite always moves the inode. A file unlinked
- * mid-refresh is gone; a refused refresh keeps the last good memo.
- */
+/** W1-T9443: {@link readProposalShards} held for a daemon's life: `refresh()` re-reads files whose (inode, size,
+ *  mtime ns) moved. A vanished file is gone; a refused refresh keeps the last good memo. */
 export function createProposalShardReader(
   shardDir: string,
   io: { fs?: ProposalShardReaderFs; log?: (step: string, extra?: Record<string, unknown>) => void; clock?: Clock } = {},
@@ -4166,9 +3899,8 @@ export function createProposalShardReader(
   };
 }
 
-/** Load `registryPath` merged with the sibling `inbox-proposals.d/` shards as ONE population, with the same signature
- *  every current reader's idiom already has. An id in BOTH resolves to the shard's copy, ONCE; an id claimed by TWO
- *  shard files is the collision {@link readProposalShards} refuses. */
+/** Load `registryPath` merged with its shards as ONE population. A shard beats the blob for an id; two shards
+ *  with one id are refused. */
 export function loadProposalRegistry(registryPath: string): Proposal[] {
   const blobProposals = parseProposalRegistry(fs.existsSync(registryPath) ? fs.readFileSync(registryPath, "utf8") : undefined);
   const shards = readProposalShards(proposalShardDir(registryPath));
@@ -4178,12 +3910,9 @@ export function loadProposalRegistry(registryPath: string): Proposal[] {
   return [...byId.values()];
 }
 
-// ── W1-T240: the ONE registry-write helper every writer of inbox-proposals.json goes through ──
-//
-// FOUR unsynchronised read-modify-write round trips used to exist, and the multi-writer path is genuine: `rmd serve`
-// is a long-lived daemon, so any concurrent CLI invocation overlaps it. Two failure modes result — a TORN FILE, which
-// {@link parseProposalRegistry}'s fail-soft "malformed -> []" turns into a SILENT empty registry rather than a
-// visible error; and a LOST UPDATE, where whichever updater writes last wins.
+// ── W1-T240: the ONE registry-write helper for inbox-proposals.json. ──
+// `rmd serve` overlaps CLI writers, so unsynchronised writes risk a TORN FILE, which fail-soft parsing turns
+// into a SILENT empty registry, or a LOST UPDATE.
 
 export interface UpdateProposalRegistryOpts {
   /** Bounded synchronous compatibility wait (default 2000ms), not evidence that a holder is dead. */
@@ -4194,17 +3923,13 @@ export interface UpdateProposalRegistryOpts {
   pollIntervalMs?: number;
   /** Injectable liveness probe (tests). Defaults to {@link defaultIsPidAlive}. */
   isPidAlive?: (pid: number) => boolean;
-  /** Injectable blocking sleep (tests fake it to skip real delay). Default = a real, busy-wait-free sleep (mirrors
-   *  lib/deployer.ts's own injected-sleep discipline). */
+  /** Injectable blocking sleep; the default is real and busy-wait-free. */
   sleep?: (ms: number) => void;
-  /** Injectable process-start-time probe, forwarded to {@link isHolderStale} (tests).
-   *  Defaults to a process-free /proc read; unavailable identity remains indeterminate. */
+  /** Injectable process-start probe for {@link isHolderStale}; unavailable identity is indeterminate. */
   getProcessStartTime?: (pid: number) => number | null;
-  /** Called whenever a reclaim attempt loses the race to another reclaimer (see {@link reclaimStaleLock}). Defaults
-   *  to a `console.error` trace; tests override it to observe the event directly instead of scraping stderr. */
+  /** Called when a reclaim loses to another reclaimer (see {@link reclaimStaleLock}); defaults to `console.error`. */
   onLostReclaim?: (detail: { lockPath: string; reason: string }) => void;
-  /** TEST-ONLY seam forwarded to {@link reclaimStaleLock}'s `beforeDelete`, so a test can prove the delete-time
-   *  identity check refuses to clear a lock that is no longer the one it judged stale. */
+  /** TEST-ONLY `beforeDelete` seam of {@link reclaimStaleLock}, proving the delete-time identity check. */
   __beforeReclaimDelete?: () => void;
 }
 
@@ -4214,8 +3939,7 @@ interface RegistryLockInfo {
   startedAt?: string;
 }
 
-/** Parse raw lock contents into a holder record, or `null` for garbage — the `parseHolder` contract. Takes bytes, not
- *  a path: {@link reclaimStaleLock} reads the lock through ONE descriptor. */
+/** Parse lock contents, `null` for garbage. Takes bytes: {@link reclaimStaleLock} reads through ONE descriptor. */
 function parseRegistryLockInfo(raw: string): RegistryLockInfo | null {
   try {
     const o = JSON.parse(raw);
@@ -4225,8 +3949,7 @@ function parseRegistryLockInfo(raw: string): RegistryLockInfo | null {
   }
 }
 
-/** W1-T11128: the poll waits on a SharedArrayBuffer, never a forked `sleep` child — a fork per 20 ms poll is what
- *  stalled serve's main thread on a host already forking ~190 processes a second. Same bound, same interval. */
+/** W1-T11128: wait on a SharedArrayBuffer, never a forked `sleep` child, which stalled serve's main thread. */
 function defaultRegistryLockSleep(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.max(0, ms));
 }
@@ -4267,8 +3990,7 @@ function registryWaitRefusal(opts: UpdateProposalRegistryOpts, outcome: Proposal
   throw new ProposalRegistryBusyError(outcome, lockPath, holder, budgetMs);
 }
 
-/** Whether `lockPath` still names the lock this process created: the identity and the bytes come from ONE
- *  descriptor, so they cannot describe two different files (CodeQL js/file-system-race). No symlink is followed. */
+/** Is `lockPath` still our lock? Identity and bytes come from ONE descriptor (CodeQL js/file-system-race). */
 function registryLockStillOurs(lockPath: string, ours: { dev: number; ino: number }, bytesMatch: (raw: string) => boolean): boolean {
   const fd = fs.openSync(lockPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
   try {
@@ -4288,8 +4010,7 @@ function recordRegistryHold(registryPath: string, started: number, opts: UpdateP
   }
 }
 
-/** Read-modify-write `registryPath`, guarded against the hazards this section's header describes. `update` sees the
- *  CURRENT proposals, re-read under the lock; returning `null` skips the write. */
+/** Locked read-modify-write of `registryPath`: `update` sees the current proposals; returning `null` skips it. */
 export function updateProposalRegistry(
   registryPath: string,
   update: (current: Proposal[]) => Proposal[] | null,
@@ -4306,16 +4027,14 @@ export function updateProposalRegistry(
   const deadline = Date.now() + maxWaitMs;
   for (;;) {
     try {
-      // O_EXCL: create-or-fail, no TOCTOU gap — same discipline as acquireDrainLock / acquireInflightLock
-      // (lib/drain-lock.ts, lib/inflight-lock.ts).
+      // O_EXCL create-or-fail, no TOCTOU gap, as in lib/drain-lock.ts and lib/inflight-lock.ts.
       const fd = fs.openSync(lockPath, "wx");
       fs.writeSync(fd, JSON.stringify({ pid: process.pid, host: hostname(), startedAt: new Date().toISOString() }));
       fs.closeSync(fd);
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-      // R-4: staleness is judged by isHolderStale — host, pid liveness and start-time reuse — NEVER by pid liveness
-      // alone, and the reclaim's delete is conditioned on the lock's on-disk identity.
+      // R-4: isHolderStale judges host, pid and start-time reuse, never pid alone; reclaim checks on-disk identity.
       const result = reclaimStaleLock(lockPath, {
         parseHolder: parseRegistryLockInfo,
         isStale: (held) => isHolderStale(held, { isPidAlive: isAlive, getProcessStartTime: opts.getProcessStartTime }),
@@ -4323,8 +4042,7 @@ export function updateProposalRegistry(
         beforeDelete: opts.__beforeReclaimDelete,
       });
       if (result.outcome === "live") {
-        // Only locally owned async acquisitions are known to need this event loop to release.
-        // A lock merely naming our pid (including another thread) retains the bounded compatibility wait.
+        // Only our own async holders need this event loop to release; another same-pid lock still gets the bounded wait.
         if (result.holder.pid === process.pid && ownedAsyncRegistryLocks.has(resolvePath(lockPath))) {
           registryWaitRefusal(opts, "same-process-busy", lockPath, result.holder);
         }
@@ -4338,8 +4056,7 @@ export function updateProposalRegistry(
     }
   }
 
-  // No hold is recorded here: only an async holder spans awaited reads, and the default synchronous writers keep
-  // their exact on-disk footprint (the registry and its shard directory, nothing else).
+  // Only async holders record a hold; synchronous writers keep their exact on-disk footprint.
   try {
     return updateLockedProposalRegistry(registryPath, update);
   } finally {
@@ -4349,8 +4066,7 @@ export function updateProposalRegistry(
 
 /** Shared by both acquisition paths: one parser, shard population and atomic writer, always under the same lock. */
 function updateLockedProposalRegistry(registryPath: string, update: (current: Proposal[]) => Proposal[] | null): Proposal[] | null {
-    // W1-T2490: `current` is the SHARD-MERGED population, read under this SAME lock. `shards` is kept so the write
-    // half below knows, per id, whether it already lives in its own file.
+    // W1-T2490: `current` is shard-merged under this SAME lock; `shards` says which ids have their own file.
     const shardDir = proposalShardDir(registryPath);
     const shards = readProposalShards(shardDir);
     const blobProposals = parseProposalRegistry(fs.existsSync(registryPath) ? fs.readFileSync(registryPath, "utf8") : undefined);
@@ -4373,8 +4089,7 @@ function updateLockedProposalRegistry(registryPath: string, update: (current: Pr
     const currentIds = new Set(current.map((p) => p.id));
     const nextIds = new Set(next.map((p) => p.id));
 
-    // A shard mirror ABSENT from `next` was just dispositioned, so its file goes: the directory must never claim a
-    // dispositioned record, and no later read may resurrect it.
+    // A shard absent from `next` was dispositioned: delete it so no read resurrects it.
     for (const { proposal, path: shardPath } of shards.values()) {
       if (!nextIds.has(proposal.id)) {
         try {
@@ -4385,9 +4100,7 @@ function updateLockedProposalRegistry(registryPath: string, update: (current: Pr
       }
     }
 
-    // A `next` proposal that is NEW, or already had a shard mirror, gets its OWN file atomically — MIRRORED alongside
-    // the blob write below, never instead of it, so every existing reader keeps seeing the same population. Promoting
-    // an UNTOUCHED legacy entry is a migration, not a side effect of an unrelated write.
+    // A new or already-sharded proposal gets its own file, MIRRORED beside the blob. Untouched legacy entries stay.
     for (const proposal of next) {
       const isNew = !currentIds.has(proposal.id);
       const prior = shards.get(proposal.id);
@@ -4402,8 +4115,7 @@ function updateLockedProposalRegistry(registryPath: string, update: (current: Pr
       }
     }
 
-    // ATOMIC WRITE: temp file plus rename (see this section's header). Live `fs.` lookups so a test can intercept
-    // them. The blob always carries the WHOLE of `next`.
+    // ATOMIC WRITE: temp file plus rename, via live `fs.` lookups tests can intercept. The blob holds all of `next`.
     const tmpPath = `${registryPath}.tmp-${process.pid}-${Date.now()}`;
     fs.writeFileSync(tmpPath, JSON.stringify({ proposals: next }, null, 2), "utf8");
     fs.renameSync(tmpPath, registryPath);
@@ -4426,29 +4138,21 @@ export async function updateProposalRegistryAsync(registryPath: string, update: 
   }
 }
 
-// ── W1-T241: the ONE atomic-write helper for the daemon draft rung's cache PAIR ───────────
-//
-// The two caches used to be written as independent, torn-write-prone calls, and the PAIR was not atomic. Each now
-// lands via a temp file plus `renameSync`, and the renames commit in a FIXED order: drafts before attempts. THE
-// INVARIANT THAT BUYS: the only one-sided state a crash can land is a fresh draft with no attempts entry, which
-// {@link proposalsNeedingDraft} stops selecting. Never the reverse — an attempt with no draft would throttle that
-// cause FOREVER.
+// ── W1-T241: the ONE atomic writer for the draft rung's cache PAIR. Each file lands by temp plus `renameSync`,
+// drafts before attempts, so a crash leaves at worst a draft with no attempt, which
+// {@link proposalsNeedingDraft} skips; an attempt with no draft would throttle that cause FOREVER. ──
 export function writeDraftAttemptPair(draftsPath: string, attemptsPath: string, nextDrafts: DraftCache, nextAttempts: DraftAttemptCache): void {
   const draftsTmpPath = `${draftsPath}.tmp-${process.pid}-${Date.now()}`;
   const attemptsTmpPath = `${attemptsPath}.tmp-${process.pid}-${Date.now()}`;
-  // Both temp files are fully staged BEFORE either commits (see this section's header). Live `fs.` property lookups,
-  // never destructured imports, so a test's `t.mock.method(fs, ...)` intercepts.
+  // Both temp files are staged BEFORE either commits, via live `fs.` lookups so `t.mock.method` intercepts.
   fs.writeFileSync(draftsTmpPath, JSON.stringify(nextDrafts, null, 2), "utf8");
   fs.writeFileSync(attemptsTmpPath, JSON.stringify(nextAttempts, null, 2), "utf8");
   fs.renameSync(draftsTmpPath, draftsPath);
   fs.renameSync(attemptsTmpPath, attemptsPath);
 }
 
-/**
- * W1-T4118 — drop cached drafts whose proposal has left the registry. The cache had writers and no collector:
- * on 2026-09-23 482 of 728 drafts (8.5 MB) were orphans every inbox read still parsed. Runs under the registry's
- * own lock, against the blob-plus-shard population that lock guards, and lands by temp file plus rename.
- */
+/** W1-T4118: drop drafts whose proposal left the registry (482 of 728, 8.5 MB, on 2026-09-23), under the
+ *  registry lock, landing by temp plus rename. */
 export function pruneOrphanedDrafts(draftsPath: string, registryPath: string): { count: number; bytesBefore: number; bytesAfter: number } | undefined {
   const blob = parseProposalRegistryResult(fs.existsSync(registryPath) ? fs.readFileSync(registryPath, "utf8") : undefined);
   if (blob.kind !== "ok" || !fs.existsSync(draftsPath)) return undefined;
@@ -4515,8 +4219,7 @@ async function acquireProposalRegistryLockAsync(registryPath: string, opts: Upda
         try { await handle.writeFile(contents); }
         finally { await handle.close(); }
       } catch (error) {
-        // A failed publication is ours to clean only if the pathname still names our descriptor's file.
-        // A reclaimer's replacement is not ours, even when writing the original lock failed.
+        // Clean up a failed publication only if the path still names our file, never a reclaimer's replacement.
         try {
           if (registryLockStillOurs(lockPath, identity, raw => raw === "" || raw === contents)) fs.unlinkSync(lockPath);
         } catch (cleanup) {
@@ -4581,8 +4284,7 @@ async function acquireProposalRegistryLockAsync(registryPath: string, opts: Upda
   return release;
 }
 
-/** W1-T9443: {@link pruneOrphanedDrafts} with every read awaited. Only an orphan takes the lock, and it looks again
- *  under it; `undefined` when it did not look. */
+/** W1-T9443: {@link pruneOrphanedDrafts} with awaited reads; only an orphan takes the lock. `undefined` if unlooked. */
 export async function pruneOrphanedDraftsAsync(
   draftsPath: string,
   registryPath: string,
@@ -4618,15 +4320,13 @@ export async function pruneOrphanedDraftsAsync(
   }
 }
 
-/** `state/inbox-reopened-keys.json` (W1-T2566) — one entry per proposal id this host has re-opened. ⚠ KEYED ON
- *  PROPOSAL ID, NEVER A GLOBAL "MIGRATION DONE" FLAG: W1-T2564 chose a closure flag because every boot runs it, so a
- *  fresh host recovers with no operator step, and a per-id marker preserves that where one global flag would not. */
+/** `state/inbox-reopened-keys.json` (W1-T2566). ⚠ KEYED ON PROPOSAL ID, NEVER A GLOBAL "MIGRATION DONE" FLAG,
+ *  so a fresh host still recovers with no operator step (W1-T2564). */
 export interface ReopenedKeysCache {
   [proposalId: string]: string;
 }
 
-/** Parse a {@link ReopenedKeysCache}; `{}` on missing or malformed input. An unreadable marker must mean "nothing
- *  re-opened yet", so the host still recovers, never a crash on the boot path. */
+/** Parse a {@link ReopenedKeysCache}; missing or malformed is `{}`, so boot recovers rather than crashes. */
 export function parseReopenedKeysCache(text: string | undefined): ReopenedKeysCache {
   if (!text) return {};
   try {
@@ -4638,22 +4338,19 @@ export function parseReopenedKeysCache(text: string | undefined): ReopenedKeysCa
     }
     return out;
   } catch {
-    // Deliberate: a malformed marker file re-opens each id once more rather than failing the boot. Losing the marker
-    // costs one extra attempt per id; failing the boot costs the fleet.
+    // Deliberate: a malformed marker costs one more attempt per id; failing the boot costs the fleet.
     return {};
   }
 }
 
-/** W1-T2566 — record the ids just re-opened, preserving any stamp already present so a re-read never moves an
- *  existing entry's time. Pure: returns the next cache, mutating nothing. */
+/** W1-T2566: record re-opened ids, keeping existing stamps. Pure. */
 export function markReopened(current: ReopenedKeysCache, ids: readonly string[], at: string): ReopenedKeysCache {
   const next: ReopenedKeysCache = { ...current };
   for (const id of ids) if (next[id] === undefined) next[id] = at;
   return next;
 }
 
-/** W1-T2566 — commit the marker with the same stage-then-rename discipline, so a torn write can never leave a
- *  half-written marker that parses as "everything already re-opened". */
+/** W1-T2566: stage then rename, so a torn marker can never parse as "all re-opened". */
 export function writeReopenedKeys(path: string, next: ReopenedKeysCache): void {
   const tmpPath = `${path}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2), "utf8");
@@ -4672,18 +4369,15 @@ export function parseDraftCache(text: string | undefined): DraftCache {
   }
 }
 
-/** Drop one proposal's cached draft — the invalidation `rmd reframe` applies so the next pass re-drafts rather than
- *  re-surfacing the candidate just objected to. A no-op when none is cached. */
+/** Drop one cached draft, as `rmd reframe` does so the next pass re-drafts. */
 export function invalidateDraft(drafts: DraftCache, proposalId: string): DraftCache {
   const next: DraftCache = { ...drafts };
   delete next[proposalId];
   return next;
 }
 
-/** W1-T190 (round 2): heal a drifted registry entry rather than merely work around it. The read-side override in
- *  {@link classifyProposal} stops a misclassification, but the drifted row would sit there forever, so pruning it
- *  lets any OTHER consumer see the corrected state. A no-op — same array reference, empty `prunedIds` — when nothing
- *  needs healing. */
+/** W1-T190: prune drifted ratified rows, not only override them in {@link classifyProposal}, so other consumers
+ *  see them corrected. A no-op returns the same array. */
 export function pruneRatifiedProposals(
   proposals: Proposal[],
   classifications: InboxClassification[],
@@ -4698,28 +4392,20 @@ export function pruneRatifiedProposals(
   };
 }
 
-// ── W1-T2455: THE DUPLICATE CHECK AT THE RATIFICATION SEAM ──────────────────────────────────
-//
-// `duplicateTitleViolations` (task-linter.ts) has been wired since W1-T1076, but TWO things keep it off this path:
-// its severity is `warn` while `lintPlanCommand` only fails a task inside `if (blocking.length)`; and it is scoped to
-// the `--base` pass and returns `{}` for the whole-plan one. So `rmd approve` can file a task for a defect that
-// already shipped. W1-T2486 corrected a false third reason this comment used to give — `lint-plan` IS required, but a
-// `warn` never enters the `blocking` array. IT KEYS ON THE DRAFTED SHARD SLUG, NEVER ON THE PROPOSAL, because eleven
-// board-review summaries read near-identically yet are legitimately distinct. HONEST RECALL: a LEXICAL check misses
-// drafts in other words, and no cutoff is invented to reach them.
-// Why: the measured 2026-08-29 scores and the named residue — docs/forensics/inbox.md.
+// ── W1-T2455: THE DUPLICATE CHECK AT THE RATIFICATION SEAM ──
+// `duplicateTitleViolations` (W1-T1076) misses this path: it only warns, and `lint-plan` blocks on `blocking`
+// only (W1-T2486), and it runs only in the `--base` pass. So `rmd approve` could file already-shipped work.
+// IT KEYS ON THE DRAFTED SHARD SLUG, NEVER THE PROPOSAL, whose summaries can read alike yet differ. The check
+// is LEXICAL, so it misses rewordings. Why, with scores: docs/forensics/inbox.md.
 
-/** The slug stem of each shard a drafted fragment would be filed as — the SAME stems {@link ratificationShardFiles}
- *  emits, so the check scores what would land on disk. PLACEHOLDER-TOLERANT BY NECESSITY: at approve time the
- *  fragment still carries `NEW-<n>` ids, so `shardSlugFromPath` scored 0 of 32. This reads the stem after the FIRST
- *  `-`. */
+/** The stems {@link ratificationShardFiles} would file. PLACEHOLDER-TOLERANT: at approve time ids are still
+ *  `NEW-<n>`, so this takes the stem after the FIRST `-`. */
 export function draftedShardSlugs(fragmentYaml: string): DuplicateCorpusEntry[] {
   const shards = ratificationShardFiles(fragmentYaml);
   if (!shards.ok) return []; // an unsplittable fragment is refused by the writer, not here
   const out: DuplicateCorpusEntry[] = [];
   for (const f of shards.files) {
-    // The id is read from the shard's OWN contents, never guessed off the path: a lazy `<id>-` regex splits
-    // `NEW-1-<slug>` after "NEW" and leaves "1-" glued to the stem, perturbing every score.
+    // Read the id from the shard's contents: a path regex splits `NEW-1-<slug>` after "NEW" and skews scores.
     const id = /^\s*-\s*id:\s*(\S+)/m.exec(f.contents)?.[1];
     const prefix = id ? `plan/tasks.d/${id}-` : undefined;
     if (!prefix || !f.relPath.startsWith(prefix)) continue;
@@ -4738,14 +4424,12 @@ export interface DraftedDuplicate {
   score: number;
 }
 
-/** The similarity at which an APPROVAL is refused as a duplicate. It refuses, where the plan lint and the learnings check
- *  only warn at `DEFAULT_DUPLICATE_CUTOFF` (0.2), so it needs stronger evidence. MEASURED 2026-12-24 over the slugs of
- *  9,076 filed tasks: 28% match another at 0.2 and 11% at 0.4; of 120 recorded duplicate pairs 30 reach 0.2 and 26 reach
- *  0.4. Of 43 refused approvals 40 score below 0.4, and none of the 15 read by hand was a duplicate. */
+/** The similarity that refuses an APPROVAL, stricter than the warn-only `DEFAULT_DUPLICATE_CUTOFF` (0.2).
+ *  Measured 2026-12-24 on 9,076 task slugs: 28% match at 0.2, 11% at 0.4; of 120 recorded duplicate pairs 30 reach 0.2 and 26 reach 0.4; of 40 refused approvals below 0.4
+ *  (43 refused), none of the 15 read was a duplicate. */
 export const APPROVAL_DUPLICATE_CUTOFF = 0.4;
 
-/** The FIRST drafted shard at or above the cutoff, or `undefined`. Pure. AN EMPTY `corpus` YIELDS `undefined`, never
- *  a refusal — a corpus-build failure must not block a ratification. */
+/** The FIRST drafted shard at or above the cutoff. An empty `corpus` never refuses a ratification. */
 export function draftedDuplicate(
   fragmentYaml: string,
   corpus: readonly DuplicateCorpusEntry[],
@@ -4763,8 +4447,7 @@ export function draftedDuplicate(
   return undefined;
 }
 
-/** The refusal text a {@link DraftedDuplicate} produces — the score, the cutoff, the filed id, what the check
- *  compares, and the two answers that change its result. Never "file less work". */
+/** The refusal text: score, cutoff, filed id, what is compared and two answers that change it. */
 export function draftedDuplicateRefusal(proposalId: string, dup: DraftedDuplicate, cutoff = APPROVAL_DUPLICATE_CUTOFF): string {
   return (
     `${proposalId} would file ${dup.draftedPath}, which scores ${dup.score.toFixed(2)} ` +
@@ -4776,55 +4459,42 @@ export function draftedDuplicateRefusal(proposalId: string, dup: DraftedDuplicat
   );
 }
 
-// ── rmd approve — one bit ratifies through the gate (MASTER-PLAN P25 ii, W1-T111) ────────
-//
-// APPROVE = one bit: the thumbs-up INITIATES the plan PR carrying the pre-drafted, lint-clean tasks plus the RATIFIED
-// stamp. {@link approveProposal} is the pure DECISION; the side effects are injected via {@link RatifyGateway},
-// mirroring escalate.ts's `IssueGateway` split. W1-T2456 correction: this used to cite a §12 rule 15 the doctrine
-// does not carry — rule 27 permits automatic filing outright. The approve bit initiates; the gate still reviews.
+// ── rmd approve: one bit ratifies through the gate (MASTER-PLAN P25 ii, W1-T111). ──
+// The bit INITIATES the plan PR with the lint-clean tasks and RATIFIED stamp; the gate still reviews (rule 27).
+// {@link approveProposal} decides; side effects go through {@link RatifyGateway}, like escalate.ts's `IssueGateway`.
 
-/** The fragment and stamp a READY classification carries. The shard writer re-lints the materialized
- *  fragment and applies only mechanical repairs before filing. */
+/** A READY classification's fragment and stamp; the shard writer re-lints and repairs only mechanically. */
 export interface RatificationPayload {
   proposalId: string;
   fragmentYaml: string;
   stampLine: string;
 }
 
-/** Git and GitHub side effects `approveProposal` drives. Each is called AT MOST ONCE on a READY classification not
- *  resuming a prior push; a non-ready classification calls neither. */
+/** Git and GitHub effects of `approveProposal`, each called AT MOST ONCE and never for a non-ready one. */
 export interface RatifyGateway {
-  /** File the fragment as one `plan/tasks.d/` shard per task — NEVER an append to plan/tasks.yaml, which
-   *  `monolith-filing` refuses for a new id — plus the stamp, in ONE branch and commit. */
+  /** File one `plan/tasks.d/` shard per task (`monolith-filing` refuses a plan/tasks.yaml append) plus the stamp. */
   createRatificationBranch(payload: RatificationPayload): string;
-  /** Open the plan PR for the pushed branch. Returns its URL. Skipped when `findExistingPr` already found one (ADOPT)
-   *  — a found PR is never re-created. */
+  /** Open the plan PR and return its URL; skipped when an existing PR is adopted. */
   openPlanPr(branch: string, proposalId: string): string;
 
-  /** OPTIONAL (W1-T903 iii). The branch a PRIOR run of this proposal pushed, CONFIRMED still on the remote. Omitting
-   *  it is exactly the pre-W1-T903 path: straight through to `createRatificationBranch`. */
+  /** OPTIONAL (W1-T903 iii): a PRIOR run's branch, CONFIRMED still on the remote. */
   findPushedBranch?(proposalId: string): string | undefined;
 
-  /** OPTIONAL (W1-T903 ii/iii). True when a PR already exists for `branch`, checked BEFORE anything is created, so a
-   *  prior run's server-side success is ADOPTED rather than duplicated. */
+  /** OPTIONAL (W1-T903 ii/iii): an existing PR for `branch`, checked first so it is ADOPTED, not duplicated. */
   findExistingPr?(branch: string): { prUrl: string; prNumber: number } | undefined;
 
-  /** OPTIONAL (W1-T903 iii/vi). COMPLETE an already-pushed branch carrying no PR, with NO new commit, re-push or
-   *  re-mint. Called only when a branch was found and no PR was. */
+  /** OPTIONAL (W1-T903 iii/vi): complete a pushed branch with no PR, with no new commit, re-push or re-mint. */
   completeRatificationBranch?(branch: string, proposalId: string): string;
 
-  /** W1-T4338. Write `.claude/skills/<name>/SKILL.md` on a fresh branch, commit and push it, and return the branch —
-   *  the skill-draft twin of {@link createRatificationBranch}. A gateway without it cannot approve a skill draft. */
+  /** W1-T4338: commit and push SKILL.md on a fresh branch and return it; without this, skill drafts cannot be approved. */
   writeSkillFile?(proposalId: string, skillFile: SkillFilePayload): string;
 
-  /** W1-T4437(i/ii): join another approve run's OPEN, not-yet-queued plan PR in this pass.
-   *  Consult only after {@link findPushedBranch} misses: own-push resumption always wins.
-   *  Avoids six simultaneous ratify PRs conflicting pairwise. Absent/undefined creates a new branch. */
+  /** W1-T4437(i/ii): another approve run's OPEN, unqueued plan PR to join, only when {@link findPushedBranch}
+   *  misses, avoiding pairwise-conflicting ratify PRs. */
   findJoinablePr?(): { branch: string; prUrl: string; prNumber?: number } | undefined;
 
-  /** After {@link findJoinablePr} succeeds, add shards/stamp as ONE NEW COMMIT, never amend/squash (iii).
-   *  Returns that branch; W1-T9161 non-fast-forward returns undefined and opens an own PR, without retry.
-   *  W1-T4706 rebuilds `prUrl`'s body over the whole joined branch. */
+  /** Add shards and stamp as ONE NEW COMMIT, never amend or squash. W1-T9161: a non-fast-forward returns undefined,
+   *  and an own PR opens without retry. W1-T4706 rebuilds `prUrl`'s body over the whole branch. */
   joinRatificationBranch?(branch: string, payload: RatificationPayload, prUrl: string): string | undefined;
 }
 
@@ -4834,16 +4504,12 @@ export type ApproveResult =
       proposalId: string;
       branch: string;
       prUrl: string;
-      /** W1-T903 design (v): from the REST response when freshly created/adopted, or parsed off `prUrl` for a legacy
-       *  gateway that only ever returned a bare url — `undefined` only when neither source yields a usable integer. */
+      /** W1-T903 (v): from the REST response or parsed off `prUrl`; `undefined` if neither gives an integer. */
       prNumber?: number;
       payload: RatificationPayload;
-      /** W1-T903: true when this PR was ADOPTED from a prior run rather than opened by this one —
-       *  `createRatificationBranch`/`openPlanPr` were both skipped. */
+      /** W1-T903: ADOPTED from a prior run, so nothing was created or opened. */
       adopted?: boolean;
-      /** W1-T4437: true when this proposal's payload landed as a new commit on an ALREADY-OPEN plan
-       *  PR from a DIFFERENT approve run of this same pass — `createRatificationBranch`/`openPlanPr`
-       *  were both skipped in favour of {@link RatifyGateway.joinRatificationBranch}. */
+      /** W1-T4437: landed as a commit on another run's open PR via {@link RatifyGateway.joinRatificationBranch}. */
       joined?: boolean;
     }
   | {
@@ -4851,21 +4517,17 @@ export type ApproveResult =
       proposalId: string;
       state: InboxState;
       refusal: string;
-      /** W1-T2455: the already-filed task id this proposal's draft duplicates, when THAT is why it was refused.
-       *  Absent on every other refusal, so a reader can tell the two apart without parsing `refusal` prose. */
+      /** W1-T2455: the filed task this draft duplicates, when that is why it was refused. */
       duplicateOf?: string;
     };
 
-/** GitHub's PR url is always `.../pull/<number>`. `undefined` on anything else, never a thrown parse error: a legacy
- *  url degrades to "no number recorded" rather than blocking the ratification. */
+/** The number in `.../pull/<number>`; anything else is `undefined`, never a throw that blocks ratification. */
 function prNumberFromUrl(url: string): number | undefined {
   const n = Number(url.match(/\/pull\/(\d+)/)?.[1]);
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
-/** W1-T903 (vii): a rate-limit-classified PR-create failure is described as THROTTLED — the branch survived, the pull
- *  request is missing, a plain re-run resumes it — never a bare failure that reads as "nothing happened". Any other
- *  failure keeps its message UNCHANGED, and the caller's `approve.error` line carries this text verbatim. */
+/** W1-T903 (vii): a rate-limited PR create reads as THROTTLED (branch survived, re-run resumes); others unchanged. */
 export function describeApproveGatewayError(e: unknown, proposalId: string, branch: string): string {
   const message = String((e as Error)?.message ?? e);
   if (!isGhRateLimitError(e)) return message;
@@ -4876,8 +4538,7 @@ export function describeApproveGatewayError(e: unknown, proposalId: string, bran
   );
 }
 
-/** Human-readable reason a classification cannot be approved right now — every non-ready or deferred state names ITS
- *  failing predicate(s)/trigger, never a bare refusal. */
+/** Why a classification cannot be approved, always naming the failing predicates or trigger. */
 export function refusalReason(c: InboxClassification): string {
   if (c.state === "ready") return "";
   if (c.state === "ratified") {
@@ -4902,11 +4563,9 @@ export function refusalReason(c: InboxClassification): string {
 export interface RatifyLedgerDeps {
   ledgerPath: string;
   runId: string;
-  /** W1-T2455: already-filed task records to score this proposal's drafted slugs against, built by the caller.
-   *  OMITTED or EMPTY means the check does not run — it never blocks on its own blindness. */
+  /** W1-T2455: filed tasks to score drafted slugs against; omitted or empty skips the check. */
   duplicateCorpus?: readonly DuplicateCorpusEntry[];
-  /** W1-T9252: where to mirror an operator action onto the item's thread (the inbox thread store). Absent, the
-   *  verb writes its ledger row alone and the daemon's live tail mirrors it later. */
+  /** W1-T9252: the inbox thread store to mirror into; absent, the daemon's live tail mirrors it later. */
   threadStorePath?: string;
   causalScope?: InboxCausalScope;
   input?: InboxInputReference;
@@ -4915,26 +4574,18 @@ export interface RatifyLedgerDeps {
   log?: (step: string, extra: Record<string, unknown>) => void;
 }
 
-/**
- * `rmd approve <P##>` — valid ONLY for a READY classification. Anything else is REFUSED, naming the state, with ZERO
- * gateway calls: a bit on a non-ready item initiates NOTHING. On a READY classification with no prior push,
- * `createRatificationBranch` then `openPlanPr` run exactly once each, carrying the cached draft for
- * post-materialization re-lint at the shard writer. W1-T903
- * (iii): when `findPushedBranch` names a prior run's branch, an existing PR is checked for FIRST, so a found PR is
- * ADOPTED and a branch without one is COMPLETED. Exactly one `ratify.*` line per outcome, and `ratify.approved` only
- * after a pull request is confirmed to exist — never on a thrown gateway error.
- */
+/** `rmd approve <P##>` acts ONLY on READY; anything else is REFUSED with ZERO gateway calls. With no prior push,
+ *  `createRatificationBranch` and `openPlanPr` run once each. W1-T903 (iii): a prior branch's PR is ADOPTED, or
+ *  the branch COMPLETED. One `ratify.*` line per outcome; `ratify.approved` only once a PR is confirmed. */
 export function approveProposal(
   classification: InboxClassification,
   gateway: RatifyGateway,
   deps: RatifyLedgerDeps,
 ): ApproveResult {
-  // W1-T4338: a skill draft carries its file, not a task fragment, so it takes neither the draft requirement nor the
-  // duplicate-filing check below — both are about minting tasks. Everything after branch creation is shared.
+  // W1-T4338: a skill draft carries its file, so it skips the draft and duplicate checks, which concern tasks.
   const skillFile = classification.state === "ready" ? classification.skillFile : undefined;
-  // A skill draft staged before W1-T4338 carries no file, so approving it would file a TASK about the skill instead
-  // of writing it. The workshop's next pass backfills the file onto a procedure-keyed id; a legacy run-set id has no
-  // successor to gain one and is for the operator to decline.
+  // A skill draft staged before W1-T4338 has no file and would file a TASK instead. The workshop backfills
+  // procedure-keyed ids; a legacy run-set id is for the operator to decline.
   const skillFileMissing =
     classification.state === "ready" && !skillFile && classification.proposalId.startsWith(SKILL_DRAFT_ID_PREFIX);
   const skillRefusal = skillFileMissing
@@ -4959,10 +4610,8 @@ export function approveProposal(
     return { ok: false, proposalId: classification.proposalId, state: classification.state, refusal };
   }
   const draft = classification.draft;
-  // W1-T2455: a READY proposal whose DRAFT would re-file work already on origin/main is refused HERE, with ZERO
-  // gateway calls. BLOCKING ON THIS PATH ONLY: the same check stays `warn` for the whole-plan pass, where promoting
-  // it would redden long-open siblings. Ratification MINTS, and a mint is not something a later reader can undo
-  // cheaply.
+  // W1-T2455: a READY draft that would re-file work on origin/main is refused HERE with ZERO gateway calls.
+  // It blocks only here (the whole-plan pass stays `warn`), because a mint cannot be cheaply undone.
   const dup = !skillFile && draft ? draftedDuplicate(draft.fragmentYaml, deps.duplicateCorpus ?? []) : undefined;
   if (dup) {
     const refusal = draftedDuplicateRefusal(classification.proposalId, dup);
@@ -4988,9 +4637,7 @@ export function approveProposal(
 
   const resumeBranch = gateway.findPushedBranch?.(classification.proposalId);
   const adopted = resumeBranch !== undefined ? gateway.findExistingPr?.(resumeBranch) : undefined;
-  // W1-T4437: joining someone else's open PR is considered ONLY when this proposal has no history
-  // of its OWN to resume, and never for a skill draft (which carries a file, not a plan fragment, and
-  // opens its own `chore(skill):`-titled PR) — resuming/skill-writing above always wins.
+  // W1-T4437: join another run's PR only with no own history to resume, and never for a skill draft.
   const joinable = resumeBranch === undefined && !skillFile ? gateway.findJoinablePr?.() : undefined;
 
   let branch: string | undefined;
@@ -5048,9 +4695,8 @@ export function approvePrTitle(proposalId: string): string {
   return fitConventionalTitle(`chore(plan): ratify ${proposalId} via rmd approve`).header;
 }
 
-/** The harness-authored commit message for a ratification branch — never the LLM. Carries NO `Remudero-Task:`
- *  trailer: this is a plan-FILING PR, and `findMergedByTrailer` (lib/status.ts) would mark a never-built task
- *  complete on merge. Uses `buildPlanPrCommitMessage` so the stamp is WRAPPED, never spliced raw (#387). */
+/** The harness's ratification commit message. NO `Remudero-Task:` trailer: `findMergedByTrailer` would mark a
+ *  never-built task complete. `buildPlanPrCommitMessage` WRAPS the stamp (#387). */
 export function approveCommitMessage(payload: RatificationPayload): string {
   return buildPlanPrCommitMessage({
     scope: "plan",
@@ -5079,11 +4725,8 @@ export interface RatificationShardFile {
   contents: string;
 }
 
-/**
- * One `plan/tasks.d/` shard per task; the former monolith append first met `monolith-filing` at ratification.
- * Split at column-zero `- `, NEVER reserialize authored YAML. An unreadable `- id:` refuses the fragment:
- * guessing a filename would prevent lint-plan from matching the task.
- */
+/** One shard per task, split at column-zero `- ` and NEVER reserialized. An unreadable `- id:` refuses the
+ *  fragment, since a guessed filename would not match lint-plan. */
 export function ratificationShardFiles(
   fragmentYaml: string,
 ): { ok: true; files: RatificationShardFile[] } | { ok: false; reason: string } {
@@ -5103,20 +4746,17 @@ export function ratificationShardFiles(
   for (const block of blocks) {
     const id = /^- id:\s*(\S+)/m.exec(block)?.[1];
     if (!id) return { ok: false, reason: `a drafted task block carries no readable "- id:" line (starts: ${block.slice(0, 60)})` };
-    // The title is the slug's source. A block with none still files — under the id alone — since the id is what
-    // `monolith-filing` matches on and the slug is readability.
+    // A block with no title files under its id alone, which is what `monolith-filing` matches.
     const title = /^\s+title:\s*(.*)$/m.exec(block)?.[1] ?? "";
-    // The cap is the SHARD convention's, not the docket's; the trailing-hyphen trim is this writer's own, since
-    // `slug` strips edges BEFORE slicing and a cut can land on a separator.
+    // The cap is the SHARD convention's; the writer trims trailing hyphens after the cut.
     const stem = draftShardSlug(title);
     files.push({ relPath: `plan/tasks.d/${id}${stem ? `-${stem}` : ""}.yaml`, contents: `${block.replace(/\s*$/, "")}\n` });
   }
   return { ok: true, files };
 }
 
-/** W1-T18636: why one approve outcome refused the DRAFT, or undefined when the cause lies elsewhere (an id reservation, a time
- *  limit, an unmerged dependency). `again` is whether this draft was refused before: a plan-PR preflight can be red because of
- *  main, so its first refusal of a draft proves nothing about the draft. */
+/** W1-T18636: why an approve refused the DRAFT, or undefined for other causes. `again` means refused before:
+ *  a preflight can be red from main, so a first such refusal proves nothing. */
 export function draftRefusalReason(row: Record<string, unknown>, again: boolean): string | undefined {
   const reason = String(row.error ?? row.reason ?? "");
   const drafts = row.step === "ratify.approve_refused"
@@ -5126,8 +4766,7 @@ export function draftRefusalReason(row: Record<string, unknown>, again: boolean)
   return drafts ? reason.slice(0, 4000) : undefined;
 }
 
-/** Whether an approve stopped before it read the draft: main moved while it started, or a plan repository did not answer.
- *  Such a failure says nothing about the draft, so it is not a refusal of it. */
+/** Did approve stop before reading the draft (main moved, or a plan repository was silent)? Not a refusal of it. */
 export function approveStoppedBeforeDraft(row: Record<string, unknown>): boolean {
   return row.step === "approve.error" && /— the base is stale —|^plan destination is unreadable at /.test(String(row.error ?? ""));
 }
@@ -5182,8 +4821,7 @@ function carryRatificationRationale(fragmentYaml: string, proposal: Ratification
   return carried;
 }
 
-/** Repair only mechanical filing failures (proofs, sizing, W1-T8714's undeclared band, W1-T9039's drafted status), then
- *  lint as the push floor will. Ranges keep all other bytes. */
+/** Repair mechanical filing failures (proofs, sizing, W1-T8714's band, W1-T9039's status), then lint as push does. */
 export function relintRatificationFragment(fragmentYaml: string, proposalId: string, facts: DraftRepoFacts = HARNESS_FACTS):
   | { ok: true; fragmentYaml: string }
   | { ok: false; reason: string } {
@@ -5274,10 +4912,8 @@ function repairRatificationFragment(draftYaml: string, proposalId: string):
   return { ok: true, fragmentYaml: repaired };
 }
 
-/** Compose {@link ratificationShardFiles} and WRITE them under `worktreePath`. THROWS on a refusal rather than
- *  returning a partial result: a ratification that cannot name its own shard must write nothing and open no PR.
- *  EXTRACTED FROM THE GATEWAY so it is reachable by a test — an untestable write is what let the monolith append
- *  survive until the first ratification met the gate. */
+/** Compose and WRITE shards under `worktreePath`, THROWING on a refusal so no PR opens. Outside the gateway to be
+ *  testable. */
 export function writeRatificationShards(
   worktreePath: string,
   fragmentYaml: string,
@@ -5305,8 +4941,7 @@ export class RatificationDraftRefusedError extends RmdError {
   }
 }
 
-/** Throws {@link RatificationDraftRefusedError} unless the fragment, as {@link writeRatificationShards} would repair
- *  it, lints clean WITH its stamp. #7608 filed `repo: master-plan` shards with a `verify` object and no criteria. */
+/** Throws {@link RatificationDraftRefusedError} unless the repaired fragment lints clean WITH its stamp (#7608). */
 export function assertRatificationDraftFileable(
   fragmentYaml: string,
   proposalId: string,
@@ -5325,8 +4960,7 @@ export function assertRatificationDraftFileable(
   if (violations.length > 0) throw new RatificationDraftRefusedError(proposalId, violations);
 }
 
-/** Check, then write the shards and the stamp. Returns exactly the paths changed: MASTER-PLAN.md only when the
- *  stamp replaced a bullet, which the PR body's Changed files once named regardless. */
+/** Check, then write shards and stamp. Returns only changed paths: MASTER-PLAN.md only if a bullet was replaced. */
 export function fileRatificationDraft(
   worktreePath: string,
   payload: { fragmentYaml: string; proposalId: string; stampLine: string; proposal?: RatificationProvenance },
@@ -5361,9 +4995,8 @@ export function ratificationPrBody(
   return buildPlanPrBody({ intro, criteria: filingAcceptanceCriteria([...filedIds], [...writtenPaths]), changedFiles: [...writtenPaths], ...opts });
 }
 
-/** W1-T4706: the batch lane files through the single lane's check. Every member's draft is checked before anything is
- *  minted or written; each materialized member then goes through {@link fileRatificationDraft}. Returns the union of
- *  paths written, MASTER-PLAN.md once and only when a stamp changed it. */
+/** W1-T4706: every batch member is checked before any mint or write, then filed by {@link fileRatificationDraft}.
+ *  Returns all paths written. */
 export function fileRatificationBatch(
   worktreePath: string,
   payloads: readonly RatificationPayload[],
@@ -5384,8 +5017,7 @@ export function fileRatificationBatch(
   return { writtenPaths: [...written], filedIds };
 }
 
-/** W1-T4706: a joined ratify PR's body over every proposal on its branch — the stamps the current body names plus the
- *  joining one, over the branch's written paths. #7608 kept its first approve's body: five shards under two. */
+/** W1-T4706: a joined PR's body over every proposal on its branch, not just the first approve's (#7608). */
 export function joinedRatificationPrBody(
   currentBody: string,
   stampLine: string,
@@ -5398,9 +5030,8 @@ export function joinedRatificationPrBody(
   return ratificationPrBody([...new Set(stamps.filter(Boolean))].join("\n"), filedIds, writtenPaths, opts);
 }
 
-/** W1-T4338: write an approved skill draft's SKILL.md, verbatim, at its one path under `worktreePath`. Returns that
- *  repo-relative path. Refuses rather than guesses on a name {@link approvedSkillRelPath} rejects, and refuses to
- *  replace a skill already approved at that path — an approval adds a skill, it never silently rewrites one. */
+/** W1-T4338: write an approved SKILL.md verbatim and return its path. Refuses an unsafe name, and refuses to
+ *  replace an approved skill. */
 export function writeApprovedSkillFile(
   worktreePath: string,
   skillFile: SkillFilePayload,
@@ -5422,11 +5053,8 @@ export function applyFragmentToPlanYaml(tasksYaml: string, fragmentYaml: string)
   return `${base}\n${fragmentYaml.trim()}\n`;
 }
 
-/** Splice a ratification stamp into MASTER-PLAN.md's proposal list: replace an existing `- <id> (…)` bullet in place
- *  when there is one, otherwise leave the file UNCHANGED (W1-T4350). Appending at EOF made every bulletless
- *  proposal's stamp land on the SAME line, so any two open APPROVE PRs collided there and each merge dirtied the
- *  rest — 15 of 32 open PRs, measured 2026-09-23. `isRatifiedInLedger` (the ratify.approved row) is the record of
- *  "already ratified"; nothing reads the appended stamp back, and the stamp line still ships in the commit body. */
+/** Replace the `- <id> (…)` bullet in MASTER-PLAN.md, else leave it UNCHANGED (W1-T4350): appending at EOF made
+ *  open APPROVE PRs collide (15 of 32, 2026-09-23). `ratify.approved` is the record of ratification. */
 export function applyStampToMasterPlan(masterPlanMd: string, proposalId: string, stampLine: string): string {
   const bulletRe = new RegExp(`^- ${proposalId} \\(.*$`, "m");
   if (bulletRe.test(masterPlanMd)) {
@@ -5435,25 +5063,18 @@ export function applyStampToMasterPlan(masterPlanMd: string, proposalId: string,
   return masterPlanMd;
 }
 
-// ── W1-T2471: RATIFY A BATCH — one branch, one commit, one MASTER-PLAN block, one PR ───────
-//
-// `approveProposal` ships ONE proposal per branch, commit, PR and review spawn, and PARALLEL single-approves cannot
-// fix that: `applyStampToMasterPlan` appended at EOF, so N branches off one base conflicted pairwise on merge
-// (measured). Folding N stamps SEQUENTIALLY through ONE accumulator leaves only one branch to conflict on, over an
-// EXPLICIT, ORDERED set the caller names. (W1-T4350 has since stopped the EOF append itself; the fold remains for
-// the bullet-replace case and for one-commit, one-PR batching.)
+// ── W1-T2471: RATIFY A BATCH: one branch, commit, MASTER-PLAN block and PR ──
+// Parallel single approves conflict pairwise. Folding N stamps through ONE accumulator over an EXPLICIT, ORDERED
+// set leaves one branch; it still serves the bullet-replace case after W1-T4350.
 
-/** One batch member that did NOT reach `accepted`, carrying its OWN reason — the ordinary {@link refusalReason}, or a
- *  duplicate refusal against an earlier-accepted member of this batch. */
+/** A batch member not accepted, with its OWN reason (see {@link refusalReason}). */
 export interface BatchSkip {
   proposalId: string;
   state: InboxState;
   reason: string;
-  /** Present iff skipped for duplicating an already-filed task (the caller-supplied origin/main corpus) OR an
-   *  earlier-accepted member of this same batch. */
+  /** Present iff it duplicates a filed task or an earlier-accepted member of this batch. */
   duplicateOf?: string;
-  /** The drafted shard path that would have been written, present alongside `duplicateOf` — same {@link
-   *  DraftedDuplicate} fields {@link approveProposal}'s own duplicate-refusal ledger line carries. */
+  /** The drafted shard path, beside `duplicateOf`, as in {@link DraftedDuplicate}. */
   draftedPath?: string;
   score?: number;
 }
@@ -5462,31 +5083,24 @@ export interface BatchSkip {
 export type RatifyBatchPlan =
   | {
       ok: true;
-      /** Ready, non-duplicate members, in the order they were classified — what the gateway files, one {@link
-       *  RatificationPayload} per accepted proposal. */
+      /** Ready, non-duplicate members in classification order. */
       accepted: RatificationPayload[];
-      /** Every member that did NOT make `accepted`, each naming its own reason (Q4: an unready member neither blocks
-       *  nor drags in the rest of the batch). */
+      /** Every other member with its reason; an unready one neither blocks nor drags in the rest. */
       skipped: BatchSkip[];
-      /** Every accepted member's shard files in accepted order — exactly what {@link ratificationShardFiles} produces
-       *  for each alone, since the writer holds no state. */
+      /** Every accepted member's shard files, in accepted order. */
       shardFiles: RatificationShardFile[];
-      /** `masterPlanMd` with every stamp folded in, IN ORDER, through ONE accumulator — the whole reason a batch
-       *  cannot hit the EOF-append conflict that sinks N parallel branches. */
+      /** `masterPlanMd` with every stamp folded in, in order. */
       masterPlanMd: string;
     }
   | {
       ok: false;
-      /** A BATCH-LEVEL refusal — nothing is filed for ANY member, because two members' drafts collide on one shard
-       *  path. Partial filing would silently clobber whichever wrote second. */
+      /** A BATCH-LEVEL refusal: two drafts collide on one shard path, so nothing is filed. */
       refusal: string;
       skipped: BatchSkip[];
     };
 
-/** Reduce already-computed {@link InboxClassification}s into a {@link RatifyBatchPlan} — PURE, over the EXPLICIT,
- *  ORDERED set the caller named, which this never expands or reorders. WITHIN-BATCH DUPLICATES:
- *  `opts.duplicateCorpus` GROWS by each accepted member's own drafted slugs before the next is checked; an empty
- *  corpus still fails open. */
+/** PURE reduction into a {@link RatifyBatchPlan} over the caller's ordered set, never expanded or reordered.
+ *  `opts.duplicateCorpus` GROWS with each accepted member's slugs; an empty corpus fails open. */
 export function planRatificationBatch(
   classifications: readonly InboxClassification[],
   masterPlanMd: string,
@@ -5518,13 +5132,11 @@ export function planRatificationBatch(
       fragmentYaml: c.proposal ? carryRatificationRationale(c.draft.fragmentYaml, c.proposal, c.draft.stampLine) : c.draft.fragmentYaml,
       stampLine: c.draft.stampLine,
     });
-    // Q5: fold this NOW-accepted member's own drafted shard slugs into the corpus BEFORE the next member is checked —
-    // dedupping against main UNION accepted-so-far, additive only.
+    // Q5: add this accepted member's slugs before checking the next: main UNION accepted-so-far.
     corpus = [...corpus, ...draftedShardSlugs(c.draft.fragmentYaml)];
   }
 
-  // Two accepted members declaring the SAME task id would write the SAME shard path. Checked over every accepted
-  // payload BEFORE any shard is folded in, refusing the WHOLE batch, not half of it.
+  // Two members with one task id would write one shard path: refuse the WHOLE batch before folding any shard.
   const shardFiles: RatificationShardFile[] = [];
   const ownerOf = new Map<string, string>(); // relPath -> the FIRST proposalId to claim it
   for (const payload of accepted) {
@@ -5553,11 +5165,9 @@ export function planRatificationBatch(
   return { ok: true, accepted, skipped, shardFiles, masterPlanMd: foldedMasterPlanMd };
 }
 
-/** Git and GitHub side effects {@link approveBatch} drives — ONE branch, commit and PR for the WHOLE accepted set,
- *  called exactly once each however many members the batch accepts. */
+/** Git and GitHub effects of {@link approveBatch}, each called once for the whole accepted set. */
 export interface RatifyBatchGateway {
-  /** File every accepted payload's shards plus the folded MASTER-PLAN.md text, in ONE branch, commit and push.
-   *  Returns the branch name actually pushed. */
+  /** File all shards and the folded MASTER-PLAN.md in ONE commit and push; returns the pushed branch. */
   createRatificationBranch(payloads: RatificationPayload[]): string;
   /** Open the plan PR for the pushed branch, naming every accepted proposal id. Returns its URL. */
   openPlanPr(branch: string, proposalIds: string[]): string;
@@ -5576,15 +5186,9 @@ export type BatchApproveResult =
     }
   | { ok: false; refusal: string; skipped: BatchSkip[] };
 
-/**
- * `rmd approve <P##> <P##> ...` — the N-proposal counterpart of {@link approveProposal}. Every member is classified
- * INDIVIDUALLY by the caller and an unready one is SKIPPED with its own reason, never aborting the batch — except the
- * one batch-level precondition: two accepted members colliding on one shard path, which refuses the WHOLE batch
- * before either gateway call. ONE gateway call each for the WHOLE set, and one ledger line per member, so a reader
- * sees the same one-line-per-proposal receipt either way. A batch of exactly ONE READY classification produces output
- * BYTE-IDENTICAL to {@link approveProposal}'s — test/ratify-batch.test.ts pins it. Both gateway
- * paths use {@link fileRatificationDraft} after id materialization.
- */
+/** `rmd approve <P##> <P##> ...`: an unready member is SKIPPED with its reason, but a shard-path collision refuses
+ *  the WHOLE batch before any gateway call. One gateway call each, one ledger line per member. A batch of ONE
+ *  matches {@link approveProposal} byte for byte (test/ratify-batch.test.ts). */
 export function approveBatch(
   classifications: readonly InboxClassification[],
   masterPlanMd: string,
@@ -5627,8 +5231,7 @@ export function approveBatch(
   return { ok: true, branch, prUrl, prNumber, accepted: plan.accepted, skipped: plan.skipped, shardFiles: plan.shardFiles, masterPlanMd: plan.masterPlanMd };
 }
 
-/** The harness-authored commit message for a BATCH ratification branch — same discipline as {@link
- *  approveCommitMessage}. The subject omits the id list, which unbounded N would overflow. */
+/** The batch commit message, as {@link approveCommitMessage}; the subject omits the unbounded id list. */
 export function approveBatchCommitMessage(payloads: readonly RatificationPayload[]): string {
   return buildPlanPrCommitMessage({
     scope: "plan",
@@ -5645,20 +5248,17 @@ export function approveBatchCommitMessage(payloads: readonly RatificationPayload
   });
 }
 
-// ── Draft placeholder ids -> concrete ids AT APPROVE TIME (lib/task-id.ts is the derivation) ──
-// {@link inboxDraftPrompt} hands the worker NO real id, only `NEW-…` placeholders; {@link materializeDraftTaskIds}
-// mints and RESERVES the real ids and rewrites every placeholder before anything is written.
+// ── Draft placeholder ids become concrete AT APPROVE TIME: {@link materializeDraftTaskIds} mints, RESERVES
+// and rewrites every `NEW-…` of {@link inboxDraftPrompt} before anything is written. ──
 
-/** A drafted placeholder, never `W1-T`-shaped: the WHOLE `NEW-<letters/digits>` token, case-sensitive (NEW-1 ≠ NEW-1A ≠
- *  NEW-1a). Reading NEW-1 out of NEW-1A minted nothing for it and leaked two unminted ids (#11378, W1-T9292). */
+/** The WHOLE case-sensitive `NEW-<alnum>` token; reading NEW-1 out of NEW-1A leaked unminted ids (#11378). */
 const DRAFT_PLACEHOLDER_TOKEN = "NEW-[A-Za-z0-9]+";
 const DRAFT_PLACEHOLDER_DECL_RE = new RegExp(`^\\s*(?:-\\s*)?id:\\s*["']?(${DRAFT_PLACEHOLDER_TOKEN})(?![A-Za-z0-9])`, "gm");
 export const DRAFT_PLACEHOLDER_IN_TEXT_RE = new RegExp(`\\b${DRAFT_PLACEHOLDER_TOKEN}(?![A-Za-z0-9])`);
 const placeholderTokensIn = (text: string): string[] =>
   [...text.matchAll(new RegExp(DRAFT_PLACEHOLDER_IN_TEXT_RE.source, "g"))].map((m) => m[0]);
 
-/** A fragment's placeholder ids in first-DECLARATION order (the `- id:` key, never a stray `depends_on`). Empty means
- *  nothing to materialize, never an error. */
+/** A fragment's placeholder ids in first `- id:` DECLARATION order; empty means nothing to materialize. */
 export function draftPlaceholderIds(fragmentYaml: string): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
@@ -5671,8 +5271,7 @@ export function draftPlaceholderIds(fragmentYaml: string): string[] {
   return out;
 }
 
-/** Replace every mapped placeholder — a declaration or a reference — with its real id. WHOLE TOKENS ONLY: `NEW-1`
- *  never eats into `NEW-10`, `NEW-1A` or `NEW-1a`, since a placeholder is never followed by a letter or digit. */
+/** Replace mapped placeholders, WHOLE TOKENS ONLY: `NEW-1` never matches inside `NEW-10` or `NEW-1A`. */
 export function substitutePlaceholderIds(text: string, mapping: ReadonlyMap<string, string>): string {
   let out = text;
   for (const [placeholder, real] of mapping) {
@@ -5681,8 +5280,7 @@ export function substitutePlaceholderIds(text: string, mapping: ReadonlyMap<stri
   return out;
 }
 
-/** W1-T9292: what would land unminted — a declared id neither minted nor `pending`, an undeclared placeholder in a
- *  depends_on or the stamp. Run before minting (a refusal reserves nothing) and again after substitution. */
+/** W1-T9292: what would land unminted. Run before minting (a refusal reserves nothing) and after substitution. */
 function unmintedDraftResidue(fragmentYaml: string, stampLine: string, pending: ReadonlySet<string>): string[] {
   const out = new Set<string>();
   let records: unknown;
@@ -5705,15 +5303,12 @@ function unmintedDraftResidue(fragmentYaml: string, stampLine: string, pending: 
   return [...out];
 }
 
-/** What {@link materializeDraftTaskIds} needs FROM its caller, I/O-injected so its decision logic stays pure — the
- *  same mint/reserve split `rmd triage` and `rmd plan` already wire in. */
+/** I/O injected into {@link materializeDraftTaskIds}, the mint/reserve split `rmd triage` and `rmd plan` use. */
 export interface DraftTaskIdMintDeps {
-  /** The shared mint (lib/task-id.ts's derivation, or run-task.ts's history-layered wrapper) — called ONCE, after the
-   *  placeholder count is known, before anything is reserved. */
+  /** The shared id mint, called ONCE, after the placeholder count and before any reservation. */
   mint(): { n: number; degraded: { source: string; reason: string }[] };
-  /** Reserve `count` ids at or above `startId` as a block; THROWS on a non-contention failure, such as an unwritable
-   *  state dir. `taskIds` are the ids as reserved: a product repository's carry its own prefix (W1-T18017). Without it
-   *  they are W1 ids. */
+  /** Reserve a block of `count` ids from `startId`; THROWS on non-contention failure. `taskIds` carry a product
+   *  repository's prefix (W1-T18017); without them they are W1 ids. */
   reserveBlock(startId: number, count: number): { ids: number[]; taskIds?: string[] };
 }
 
@@ -5735,9 +5330,8 @@ function undeclaredInvariantRefusals(fragmentYaml: string, proposalId: string): 
   return out.length > 0 ? { ok: false, reason: out.join("; ") } : { ok: true };
 }
 
-/** Materialize `NEW-…` placeholders into concrete, RESERVED ids. DEGRADE HONESTLY, NEVER GUESS: a degraded
- *  mint, a reservation failing for anything but contention, or an id that would land unminted (W1-T9292, #11402)
- *  REFUSES, and the caller must treat `{ ok: false }` as "write nothing, open no PR" (it releases what was reserved). */
+/** Materialize `NEW-…` into RESERVED ids. DEGRADE HONESTLY: a degraded mint, non-contention failure or unminted
+ *  id (W1-T9292, #11402) REFUSES; on `{ ok: false }` write nothing and open no PR. */
 export function materializeDraftTaskIds(
   payload: { fragmentYaml: string; stampLine: string },
   deps: DraftTaskIdMintDeps,
@@ -5787,9 +5381,8 @@ export interface ReframeResult {
   drafts: DraftCache;
 }
 
-/** Parse an `rmd reframe --supersedes <expr>` expression (W1-T194) against the CURRENT `reframeHistory.length`, in
- *  the 1-indexed numbering {@link inboxDraftPrompt} renders. Accepts numbers, inclusive ranges and `"ALL"`; returns
- *  `null` for anything not definite and in range, because retraction must be EXPLICIT, never inferred from recency. */
+/** Parse `--supersedes` (W1-T194) against the current history length: numbers, inclusive ranges or `"ALL"`,
+ *  1-indexed as {@link inboxDraftPrompt} renders. Else `null`: retraction is EXPLICIT. */
 export function parseSupersedesExpr(expr: string, historyLength: number): number[] | null {
   if (historyLength <= 0) return null;
   const trimmed = expr.trim();
@@ -5817,11 +5410,8 @@ export function parseSupersedesExpr(expr: string, historyLength: number): number
   return [...rounds].sort((a, b) => a - b);
 }
 
-/** `rmd reframe <P##> --feedback "<text>" [--supersedes <rounds>]` — the objection is captured VERBATIM and ledgered
- *  as `ratify.reframed`, the cached draft is invalidated so the next pass re-drafts, and the feedback joins
- *  `reframeHistory`. Opens NO PR and is valid for ANY state — the "one bit OR feedback" choice P25 promises.
- *  `supersedes` marks EXISTING rounds `retracted` in place: their text and ledger lines survive, but the prompt stops
- *  emitting them. */
+/** `rmd reframe`: ledger the VERBATIM feedback as `ratify.reframed`, invalidate the draft and append to
+ *  `reframeHistory`. Opens NO PR, valid in ANY state. `supersedes` marks rounds `retracted`, keeping their text. */
 export function reframeProposal(
   proposal: Proposal,
   feedback: string,
@@ -5863,11 +5453,8 @@ export function reframeProposal(
   return { proposal: reframedProposal, drafts: invalidateDraft(drafts, proposal.id) };
 }
 
-// ── Approve/reframe telemetry — the retro's fatigue signal (MASTER-PLAN P25 iv, W1-T111) ─
-//
-// The failure mode is the rubber-stamp queue: a sustained approval rate near 100% means the bit has become ceremony
-// [research: hitl-approval-fatigue-2026]. Reduced the way retro.ts's own gather is, and rendered as a section the
-// harness appends.
+// ── Approve/reframe telemetry, the retro's fatigue signal (MASTER-PLAN P25 iv, W1-T111). ──
+// An approval rate near 100% means the bit has become ceremony [research: hitl-approval-fatigue-2026].
 
 export interface RatifyTelemetry {
   approved: number;

@@ -747,7 +747,6 @@
     "pr.body_normalized",
     "pr.checks",
     "pr.closing_reference_defused",
-    "pr.identity_trailer.refused",
     "pr.open_deferred_to_existing",
     "pr.open_existing_check_unreadable",
     "pr.open_guard_proof_amendment",

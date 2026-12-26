@@ -277,7 +277,7 @@ test("checkCliFreshness: a rev-parse failure AFTER a clean fetch also degrades (
   // fetch succeeds, but resolving HEAD/origin/main throws — a corrupt/absent ref must degrade,
   // not refuse the command (same best-effort contract as the fetch-failure path above).
   const git: GitRunner = (args) => {
-    if (args[0] === "fetch") return "";
+    if (args.includes("fetch")) return "";
     throw new Error(`rev-parse unavailable: ${args.join(" ")}`);
   };
   let reexecCalls = 0;
