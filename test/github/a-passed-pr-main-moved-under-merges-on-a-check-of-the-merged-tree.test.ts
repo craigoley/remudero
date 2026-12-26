@@ -314,6 +314,9 @@ function lightWorld(t: TestContext, options: Parameters<typeof world>[1] = {}): 
   appendFileSync(join(w.root, "state", "ledger.ndjson"), `${JSON.stringify({ ts: new Date().toISOString(), step: "review.posted", run_id: "review", task_id: "W1-T4242",
     pr_url: PR_URL, head_sha: w.headSha, state: "success", capped: false, plan_only: false, proof_exec: ["executed_pass"],
     review_input_digest: reviewInputDigest(w.headSha, BODY), decision_verdict: { state: "success", criteria: [] } })}\n`);
+  // The risk judge has let this head go: a core merge waits for its ruling (W1-T19157).
+  appendFileSync(join(w.root, "state", "ledger.ndjson"), `${JSON.stringify({ ts: new Date().toISOString(), step: "risk_judge.decision", run_id: "judge",
+    task_id: "RISK", pr_number: PR, head_sha: w.headSha, action: "proceed" })}\n`);
   const pull = JSON.parse(w.routes.find((route) => route.when === `/pulls/${PR}`)!.stdout!) as Row;
   const json = (when: string, value: unknown): GhShimRoute => ({ when, stdout: JSON.stringify(value) });
   w.routes.unshift(
