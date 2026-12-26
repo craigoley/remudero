@@ -54,7 +54,7 @@ async function readThroughProduction(cliText: string): Promise<{ snap: UsageSnap
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     const rows = text.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as Row)
-      .filter((row) => row.step === "usage.probe_failed");
+      .filter((row) => row.step === "usage.probe_failed" || row.step === "usage.weekly_only");
     return { snap, rows };
   } finally {
     if (prior === undefined) delete process.env.HOME;
