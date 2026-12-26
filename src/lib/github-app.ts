@@ -24,8 +24,9 @@
 import { readFileSync } from "node:fs";
 import { statSync } from "node:fs";
 import { sign as cryptoSign } from "node:crypto";
-import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
+import { MessageChannel, receiveMessageOnPort, SHARE_ENV, Worker } from "node:worker_threads";
 import { clockFromMillisFn, fixedClock, loopAvailableDeadline, type Clock } from "./clock.js";
+import { threadName } from "./thread-names.js";
 
 /** Env var names, not values — mirrors `GH_TOKEN`'s own shape. `GH_APP_PRIVATE_KEY_PATH_ENV`
  *  names a path to the mounted key file, never the key material itself. */
@@ -247,6 +248,8 @@ export const offLoopFetch = ((input: Parameters<typeof fetch>[0], init?: Request
     const worker = new Worker(new URL(`data:text/javascript,${encodeURIComponent(EXCHANGE_WORKER_SOURCE)}`), {
       workerData: { url: String(input), method: init?.method, headers: init?.headers, port: port2 },
       transferList: [port2],
+      env: SHARE_ENV,
+      name: threadName("tokenExchange"),
     });
     let done = false;
     const finish = (reply: ExchangeReply | undefined, gaveUp?: unknown): void => {
