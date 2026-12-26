@@ -33,7 +33,6 @@ interface ShipPr { number: number; url: string; title: string; body: string; sha
 interface ShipBody { title?: string; body?: string }
 type Priority = "low" | "normal";
 type TestResult = "red" | "green" | "unmeasured";
-type FailureClass = "also failing on main" | "caused by the host" | "caused by the change" | "unmeasured";
 
 export interface HandShipReceipt {
   headSha: string;
@@ -78,19 +77,19 @@ function isTestStep(name: string): boolean {
   return name === "affected-tests" || name === "affected-tests-subset";
 }
 
-async function compareFailures(deps: HandShipPorts, host: ShipHost, receipt: HandShipReceipt, failures: FailedTest[]) {
+async function compareFailures(deps: HandShipPorts, host: ShipHost, headSha: string, mergeBase: string, failures: FailedTest[]) {
   const atHead: TestResult[] = [];
-  for (const failure of failures) atHead.push(await deps.rerun(host, receipt.headSha, failure));
+  for (const failure of failures) atHead.push(await deps.rerun(host, headSha, failure));
   const tests = [];
   for (const [index, failure] of failures.entries()) {
-    const onMain = await deps.rerun(host, receipt.baseSha, failure);
+    const onBase = await deps.rerun(host, mergeBase, failure);
     const head = atHead[index];
-    const classification: FailureClass = head === "green" ? "caused by the host"
-      : head === "red" && onMain === "red" ? "also failing on main"
-      : head === "red" && onMain === "green" ? "caused by the change" : "unmeasured";
+    const state = head === "red" && onBase === "red" ? "also-red"
+      : head === "red" && onBase === "green" ? "only-head" : "unattributed";
+    const classification = state === "also-red" ? `also failing at the merge base ${mergeBase}`
+      : state === "only-head" ? "caused by the change" : head === "green" ? "caused by the host" : "unmeasured";
     deps.log(`${failure.file} :: ${failure.title} — ${classification}`);
-    tests.push({ ...failure, state: classification === "also failing on main" ? "also-red"
-      : classification === "caused by the change" ? "only-head" : "unattributed" });
+    tests.push({ ...failure, state });
   }
   return tests;
 }
@@ -108,16 +107,28 @@ export async function runHandShip(input: ShipBody, deps: HandShipPorts): Promise
     throw new Error("the author receipt does not bind the requested head and a main commit");
   }
   const failed = receipt.steps.find((step) => !step.ok);
-  // Use our head-then-main evidence in place of the preflight's merge-base attribution.
+  // Reproduce each named test on this host and compare it with the head's common ancestor.
   let eligibility = authorPushEligibility({ ...receipt, failureAttribution: undefined });
   if (failed && isTestStep(failed.name)) {
     const identities = [...new Map(failures.map((failure) => [testKey(failure), failure])).values()];
-    const tests = await compareFailures(deps, host, receipt, identities);
+    let mergeBase: string | undefined;
+    try {
+      mergeBase = await deps.mergeBase(host, receipt.baseSha, receipt.headSha);
+    } catch (error) {
+      deps.signal?.throwIfAborted();
+      deps.log(`could not read merge base: ${String(error)}`);
+    }
+    deps.signal?.throwIfAborted();
+    const verifiedBase = mergeBase && SHA.test(mergeBase) ? mergeBase : undefined;
+    const tests = verifiedBase === undefined ? identities.map(failure => {
+      deps.log(`${failure.file} :: ${failure.title} — unmeasured (merge base unavailable)`);
+      return { ...failure, state: "unattributed" };
+    }) : await compareFailures(deps, host, receipt.headSha, verifiedBase, identities);
     const failingAtHead = failed.testSummary?.fail ?? 0;
     const alsoFailingAtBase = tests.filter(({ state }) => state === "also-red").length;
     const failingOnlyAtHead = tests.filter(({ state }) => state === "only-head").length;
     eligibility = authorPushEligibility({ ...receipt, failureAttribution: {
-      tests, base: { mergeBase: receipt.baseSha }, counts: {
+      tests, base: { mergeBase: verifiedBase }, counts: {
         failingAtHead, alsoFailingAtBase, failingOnlyAtHead, unattributed: failingAtHead - alsoFailingAtBase - failingOnlyAtHead,
       },
     } });
@@ -463,6 +474,17 @@ export function handShipProduction(
       base = receipt.baseSha;
       return { receipt, failures: failedTests(tap, head) };
     },
+    async mergeBase(host: ShipHost, tipSha: string, headSha: string): Promise<string | undefined> {
+      journal.checkStop();
+      if (!scratch) return undefined;
+      const result = await onHost(host, ["git", "merge-base", tipSha, headSha], {
+        cwd: join(scratch.dir, "head"), signal, boundMs: 15_000, log: output,
+      });
+      const sha = result.stdout.trim();
+      if (result.code !== 0 || !SHA.test(sha)) return undefined;
+      base = sha;
+      return sha;
+    },
     async rerun(host: ShipHost, sha: string, failure: FailedTest): Promise<TestResult> {
       journal.checkStop();
       if (!scratch || !SHA.test(sha)) throw new Error("the comparison checkout was not prepared");
@@ -471,7 +493,7 @@ export function handShipProduction(
       const inDir = (args: string[]) => onHost(host, args, { signal, cwd: dir, log: output });
       if (main && (await onHost(host, ["test", "-d", dir], { signal })).code !== 0) {
         const head = join(scratch.dir, "head");
-        await checked(onHost(host, ["git", "worktree", "add", "--detach", dir, sha], { cwd: head, signal, log: output }), "cut unchanged main");
+        await checked(onHost(host, ["git", "worktree", "add", "--detach", dir, sha], { cwd: head, signal, log: output }), "cut the comparison checkout");
         const donor = host.donor ?? cwd;
         if ((await inDir(["cmp", "package-lock.json", join(donor, "package-lock.json")])).code !== 0) {
           // No result can be attributed to main against another tree's dependencies.

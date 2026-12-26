@@ -11611,6 +11611,14 @@ export async function requeueCheckJobs(
     const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
     const everyFailedJob = failed !== undefined && [...names].every((n) => failed.has(n)) &&
       [...failed].every((n) => names.has(n) || failsBecauseOf(n, names));
+    // GitHub refuses a re-run of a job, or of a run's failed jobs, while that run is active. Wait for the run to settle
+    // instead of sending a request that is bound to fail; deferredRequeueGate already waits after a refusal (W1-T19148).
+    if (runId !== undefined && rollup?.some((entry) => rollupRunId(entry) === runId && (entry.status ?? "COMPLETED") !== "COMPLETED")) {
+      for (const { index, check } of group) {
+        results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, still in flight` };
+      }
+      continue;
+    }
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
       for (const { check, fields } of group) {
         append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
@@ -22320,6 +22328,8 @@ export interface HandedOffHeadJudgmentPool {
   /** W1-T17475 — called once with `pr@head` when a judgment settles `proceed` for a head still open, after the pool
    *  holds it, so the daemon's sleep ends and the next pass arms the head. The daemon's wake is an in-memory edge. */
   onProceed?: (key: string) => void;
+  /** W1-T19205: told the head sha at the same moment, so the daemon's one-pull-request lane merges it beside a running pass. */
+  readonly goAheadListeners: Set<(headSha: string) => void>;
 }
 
 export function handedOffHeadJudgmentPool(
@@ -22336,6 +22346,7 @@ export function handedOffHeadJudgmentPool(
     ...over,
     flights: new Map(),
     settled: new Map(),
+    goAheadListeners: new Set(),
   };
 }
 
@@ -22365,7 +22376,7 @@ const handedOffHeadJudgmentsByLedger = new Map<string, HandedOffHeadJudgmentPool
 function judgmentPoolForLedger(ledgerPath: string): HandedOffHeadJudgmentPool {
   let pool = handedOffHeadJudgmentsByLedger.get(ledgerPath);
   if (pool === undefined) {
-    pool = { ...sharedHandedOffHeadJudgments, settled: new Map() };
+    pool = { ...sharedHandedOffHeadJudgments, settled: new Map(), goAheadListeners: new Set() };
     handedOffHeadJudgmentsByLedger.set(ledgerPath, pool);
   }
   return pool;
@@ -22384,6 +22395,14 @@ export function wakeOnProceedingHandedOffHeadJudgment(ledgerPath: string, wake: 
   return () => {
     if (pool.onProceed === wake) pool.onProceed = undefined;
   };
+}
+
+/** W1-T19205 — calls `onPass` with each open head the risk judge lets go in the pool the sweep keeps for `ledgerPath`. The
+ *  wake above only ends a sleep; a pass already running left the go-ahead unread a median 4.3 minutes (63 heads, 2026-12-26). */
+export function watchRiskGoAheads(ledgerPath: string, onPass: (headSha: string) => void): () => void {
+  const { goAheadListeners } = judgmentPoolForLedger(ledgerPath);
+  goAheadListeners.add(onPass);
+  return () => { goAheadListeners.delete(onPass); };
 }
 
 function logRiskJudgeUnavailable(
@@ -22431,7 +22450,10 @@ function startHandedOffHeadJudgment(
     }
     finished();
     // W1-T17475: a proceeding open head is armed by the next pass, so wake it rather than wait out the interval.
-    if (judgment.action === "proceed" && open) pool.onProceed?.(key);
+    if (judgment.action === "proceed" && open) {
+      pool.onProceed?.(key);
+      for (const listener of pool.goAheadListeners) listener(pr.headSha);
+    }
     if (judgment.action !== "unavailable" || unattempted) return;
     logRiskJudgeUnavailable(pr, handoff, judgment.reason, log);
   };
@@ -26585,6 +26607,7 @@ export function productionFixMemoryCalm(
  *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
 function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
   const runs = join(stateRoot, "runs");
+  const holder = JSON.stringify(ownerRunId);
   let names: string[];
   try {
     names = fs.readdirSync(runs);
@@ -26594,7 +26617,10 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
   }
   for (const name of names) {
     try {
-      const raw = JSON.parse(readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8")) as { work?: { inputs?: { envelope?: unknown } } };
+      const text = readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8");
+      // Every kept run has a contract, and one names this holder. Parsing them all held core's loop 4.3 s in 30 min on 2026-12-26.
+      if (!text.includes(holder)) continue;
+      const raw = JSON.parse(text) as { work?: { inputs?: { envelope?: unknown } } };
       const spec = parseSpec(raw);
       if (spec.ok && readFixDispatchEnvelope(raw.work?.inputs?.envelope)?.fixAdmissionOwner?.run_id === ownerRunId) {
         return spec.value.reservationId || undefined;
