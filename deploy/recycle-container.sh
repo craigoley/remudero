@@ -3250,17 +3250,18 @@ COMMISSION_PHASE="replace"
 recycle_phase stop "${AFTER_WAIT_SMOKE_FIELDS:-}"
 
 record_recycled_cadence_child() {
-  local state run_id pid attempt status at
+  local fields run_id pid attempt at
   [ -r "${STATE_DIR}/state/measurement-cadence-child.json" ] || return 0
-  state="$(tr '\n' ' ' < "${STATE_DIR}/state/measurement-cadence-child.json" 2>/dev/null)" || return 0
-  run_id="$(printf '%s\n' "${state}" | sed -n 's/.*"runId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  pid="$(printf '%s\n' "${state}" | sed -n 's/.*"pid"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*[,}].*/\1/p')"
-  attempt="$(printf '%s\n' "${state}" | sed -n 's/.*"attempt"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\)[[:space:]]*[,}].*/\1/p')"
-  status="$(printf '%s\n' "${state}" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-  [ "${status}" = running ] || return 0
-  case "${run_id}" in ''|*[!a-zA-Z0-9_-]*) return 0 ;; esac
-  case "${pid}:${attempt}" in *[!0-9:]*|:*|*:) return 0 ;; esac
-  [ "${pid}" -gt 0 ] && [ "${attempt}" -gt 0 ] || return 0
+  # W1-T19251: the state also holds the ids of older runs, nested, so only a JSON parser can tell the live run's own.
+  fields="$(node -e '
+const state = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+const count = (value) => Number.isSafeInteger(value) && value > 0;
+if (state?.status === "running" && typeof state.runId === "string" && /^[\w-]+$/.test(state.runId) && count(state.pid) && count(state.attempt)) {
+  process.stdout.write([state.runId, state.pid, state.attempt].join(" "));
+}
+' "${STATE_DIR}/state/measurement-cadence-child.json" 2>/dev/null)" || return 0
+  read -r run_id pid attempt <<< "${fields}" || return 0
+  [ -n "${attempt}" ] || return 0
   docker exec "${CONTAINER_NAME}" ps -eo pid,etimes,args --no-headers 2>/dev/null \
     | awk -v pid="${pid}" -v run="${run_id}" '
         $1 == pid { for (i = 3; i <= NF - 2; i++)
