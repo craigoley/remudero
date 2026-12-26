@@ -46,13 +46,14 @@ export async function withMeasurementCadenceChildToken(opts: {
 }
 
 /** The cadence's ledger and the replay verb itself. The verb's ports read $HOME's config, so a fire measuring another
- *  root refuses before it spends (W1-T6495). */
+ *  root refuses before it spends (W1-T6495). That config is read inside `replay`, whose failure is named on the result:
+ *  a throw from here would lose the fire's other measurements. */
 export function fixLineageCadencePorts(named: Config | undefined): FixLineageCadencePorts {
-  const own = loadConfig();
-  const config = named ?? own;
+  const config = named ?? loadConfig();
   return {
     stateDir: dirname(ledgerPathFor(config)),
     replay: async (argv) => {
+      const own = loadConfig();
       if (config.root !== own.root) throw new Error(`the replay reads ${own.root}, not the cadence's root ${config.root}`);
       return await HANDLERS.get("fix-lineage-replay")!(argv);
     },

@@ -1490,6 +1490,8 @@ export function mintAdoptionProposals(
 export const FIX_LINEAGE_SIGNIFICANCE_P = 0.05;
 /** The direction last filed for a pair, so a proposal the operator has since retired is not filed again. */
 const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
+/** The one step a run enters after its report, so a finished run ends on this or on `spend_per_merged`. */
+const FIX_LINEAGE_PHASE = "fix_lineage_replay";
 
 export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
   pendingCases: number;
@@ -1578,7 +1580,7 @@ export function withFixLineageCadence(
   return {
     runMeasurementCadence: async () => {
       const result = await hooks.runMeasurementCadence();
-      noteMeasurementCadencePhase("fix_lineage_replay");
+      noteMeasurementCadencePhase(FIX_LINEAGE_PHASE);
       return { ...result, fixLineage: await runFixLineageCadence(ports()) };
     },
   };
@@ -4657,7 +4659,7 @@ function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletio
 
 function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
-  if (state.status !== "done" || state.phase?.verb !== "spend_per_merged"
+  if (state.status !== "done" || (state.phase?.verb !== "spend_per_merged" && state.phase?.verb !== FIX_LINEAGE_PHASE)
     || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
   // The report reaches spend_per_merged after writing its knowledge result.
   return parseMeasurementCompletion({ ...state, reportedAt: state.phase.at });

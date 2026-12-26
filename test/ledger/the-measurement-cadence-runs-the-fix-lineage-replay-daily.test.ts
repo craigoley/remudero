@@ -11,7 +11,8 @@ import { updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { ledgerLivePath } from "#src/lib/ledger-union.js";
 import {
-  runFixLineageCadence, withFixLineageCadence, type MeasurementCadenceRunResult,
+  measurementCadenceChildMain, noteMeasurementCadencePhase, readMeasurementCadenceCompletions, runFixLineageCadence,
+  withFixLineageCadence, type MeasurementCadenceRunResult,
 } from "#src/lib/measurement-cadence.js";
 import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
 import { withTempDir } from "#src/lib/tmp.js";
@@ -229,6 +230,19 @@ test("fix-lineage cadence: a failed or thrown replay is named on the result and 
   });
 });
 
+test("fix-lineage cadence: a child run that ends in the replay still records its measurement completion", async () => {
+  await withTempDir("t16370", async dir => {
+    const runId = `MEASUREMENT-CADENCE-CHILD-${Date.now() - 1}`;
+    const hooks = withFixLineageCadence({ runMeasurementCadence: async () => {
+      noteMeasurementCadencePhase("spend_per_merged");
+      return { knowledge: { status: "measured" } } as unknown as MeasurementCadenceRunResult;
+    } }, () => ({ stateDir: dir, replay: () => 0 }));
+    const statePath = join(dir, "measurement-cadence-child.json");
+    assert.equal(await measurementCadenceChildMain(statePath, runId, hooks.runMeasurementCadence), 0);
+    assert.deepEqual((await readMeasurementCadenceCompletions(dir)).map(completion => completion.runId), [runId]);
+  });
+});
+
 /** Points `$HOME` at a config whose root is under `dir`, for the duration of the test. */
 function homeConfig(t: TestContext, dir: string): Config {
   const config = { claudeBin: "/bin/true", root: join(dir, "root") } as Config;
@@ -258,5 +272,10 @@ test("fix-lineage cadence: the child's production ports run the replay verb and 
     assert.deepEqual([result.status, result.pendingCases], ["measured", 1]);
     const [done] = await caseRows(state);
     assert.deepEqual(done?.skipped_arms, Object.fromEntries(["A", "B", "C", "D"].map(arm => [arm, "failed-review-criteria-unavailable"])));
+    // A broken $HOME config under a daemon-named one is named on the result, never thrown past the other measurements.
+    writeFileSync(join(dir, ...FIXTURE_CONFIG_PATH_SEGMENTS), "{");
+    seed(state, failedCase("W1-T3", 20));
+    const broken = await runFixLineageCadence(fixLineageCadencePorts(config));
+    assert.deepEqual([broken.status, broken.pendingCases], ["refused", 1]);
   });
 });
