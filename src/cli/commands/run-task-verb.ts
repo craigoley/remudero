@@ -104,7 +104,8 @@ import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-rea
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
 import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
-import { recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
+import { captureSettledRiskInput, recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
+import { pullRequestHeadFiles } from "../../lib/pull-request-head-files.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_WITHHOLDING_SHARE, skillsInjectedEvent, skillWithheldUnderRetirement, stagedSkillRetirements, type ObservedSkillSelection } from "../../lib/skill-workshop.js";
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
@@ -8359,6 +8360,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const riskJudgeSpend = riskJudgeSpendCollector();
     let primaryRiskServedModel: string | null = null;
     let judgedRiskInput = riskJudgeInput;
+    let ruledOnRiskPrompt: string | undefined;
     // W1-T7724: the view is read ONCE; the diff tier (a second judgment of an uncertain `low`) reuses its patches.
     let readChangeViewOnce: RiskJudgeChangeView | undefined;
     const judgeWithChangeView = async (input: RiskJudgeInput): Promise<RiskJudgeVerdict> => {
@@ -8369,6 +8371,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       };
       return realRiskJudge({
         mount: riskJudgeMount, cwd: worktreePath, settingsFile, spend: riskJudgeSpend, shadowLog: log,
+        onRuled: (prompt) => { ruledOnRiskPrompt = prompt; },
         spawn: async (options) => {
           const result = await spawn(options);
           // W1-T12187: the cash shadow rides this spawn too; its served model is not the primary's.
@@ -8384,6 +8387,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         read: () => readChangeViewOnce ?? changeView(prUrl),
         inputBudgetChars: riskJudgeDiffInputBudget(riskJudgeMount),
       },
+      // W1-T19178: an objection names a fault of this head, or is shown the code it lacks; the prompt it ruled on is kept.
+      headFiles: pullRequestHeadFiles(prUrl, review.headSha),
+      captureInput: () => (ruledOnRiskPrompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOnRiskPrompt)),
       escalate: async (verdict, action) => {
         // W1-T125/W1-T975: withdraw an arm sweep may have raced in after the review posted.
         // W1-T1215/W1-T1056: record the actual withdrawal outcome. #2506 was already merged when GitHub refused.

@@ -42311,7 +42311,7 @@ interface PrTerminalLiveCursor {
   /** W1-T19157 — `pr@head` of every ruling that names its PR. */
   riskRuled: Set<string>;
   /** W1-T19073 — the newest stop per PR, whoever opened it, and the PRs whose stop has its label. */
-  riskFindings: Map<string, { headSha: string; findings: string[] }>;
+  riskFindings: Map<string, Pick<MergedRiskStop, "headSha" | "findings" | "inputDigest">>;
   riskChecked: Set<string>;
 }
 
@@ -42331,7 +42331,8 @@ function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Reco
     if (key === undefined) continue;
     if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
     const findings = riskStopFindings(row);
-    if (findings !== undefined) cursor.riskFindings.set(key, { headSha: String(row.head_sha), findings });
+    if (findings !== undefined) cursor.riskFindings.set(key, { headSha: String(row.head_sha), findings,
+      ...(typeof row.input_digest === "string" ? { inputDigest: row.input_digest } : {}) });
     if (isOutsideRunStop(row)) cursor.riskStops.set(key, (cursor.riskStops.get(key) ?? new Set()).add(String(row.head_sha)));
     const seq = cursor.seq++;
     if (row.step === PR_TERMINAL_STEP) {
