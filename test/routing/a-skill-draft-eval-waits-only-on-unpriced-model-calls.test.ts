@@ -251,6 +251,7 @@ test("W1-T14631 criterion 5: invariant:spend-dollars-unchanged every dollar figu
     ...nonCallRows(),
     // Keep the recorded corpus fixed. PRE-1 below already supplies the historical reviewer row.
     ...Object.keys(SPEND_STEP_ROLES).filter((step) =>
+      step !== "risk_judge.recorded" && // W1-T19157 added it after this corpus was recorded
       step !== calibrationSummaryStep && step !== "review.reviewer" && step !== "review.reviewer.rerun")
       .map((step, i) => ({ ts: TS, run_id: `S-${i}`, step, model: "sonnet", cost_usd: (i + 1) * 0.25 })),
     { ts: TS, run_id: "PRE-1", step: "review.reviewer", model: "opus", total_cost_usd: 2.5 },

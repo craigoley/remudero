@@ -240,7 +240,7 @@ function statusClassOf(code: string | undefined): OpsCatalogHttpStatusClass {
 
 const AUTH_DIAGNOSTIC = /^(?:gh: )?(?:To get started with GitHub CLI, please run:|To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment variable\.)/m;
 const HTTP_DIAGNOSTIC = /^(?:HTTP (\d{3})(?:[ \t:]|$)|gh: [^\r\n]*?\(HTTP (\d{3})\))/m;
-const snapshotStore = createPlanRevisionStore({ strict: true, yamlLogLevel: "error", dependencyMode: "preserve-external" });
+const snapshotStore = createPlanRevisionStore({ strict: true, yamlLogLevel: "error", dependencyMode: "preserve-external", keptAs: "ops catalog" });
 
 /** Private handles remain available to the shadow composer, but ordinary logging cannot traverse them. */
 function privateHandles<T extends object>(summary: T, handles: object): T {
