@@ -151,6 +151,7 @@ test("a managed repo runs the issue and flow gardens in shadow: the self flow pa
 });
 
 test("a managed repo runs the issue and flow gardens in shadow: every other garden stays self-only", () => {
+  // ci-friction is per-target since W1-T13689 (its own managed-shadow test pins it); every garden beyond these three is self-only.
   const perTarget = new Set(["flow", "issue-revalidation", "ci-friction"]);
   for (const name of REGISTERED_GARDEN_NAMES) {
     if (perTarget.has(name)) continue;

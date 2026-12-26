@@ -27661,8 +27661,12 @@ export function queueJudgeRunTaskPorts(
   };
 }
 
-/** W1-T5114: the ONE place each registered garden is built, for the daemon's in-process mode and `rmd garden run`. */
+/** A managed target's flow pass builds over THAT target's checkout, not the self repo's: the daemon's `repoRoot` is self. */
+export function managedFlowGardenDeps(d: GardenerDeps, ctx: Pick<GardenBuildContext, "isSelf" | "targetRoot">): GardenerDeps {
+  return ctx.isSelf === false && ctx.targetRoot !== undefined ? { ...d, repoRoot: ctx.targetRoot } : d;
+}
 
+/** W1-T5114: the ONE place each registered garden is built, for the daemon's in-process mode and `rmd garden run`. */
 export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBuildContext, opts: { hourly?: boolean } = {}): RegisteredGardenPass | Promise<RegisteredGardenPass> {
   const { config, repoRoot, owner, repo, log, raiseDuplicate } = ctx;
   const stateDir = join(config.root, "state");
@@ -28050,7 +28054,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
     }
     case "flow":
       if (ctx.isSelf === false) {
-        return flowGardenPass(deps("flow"), owner, repo,
+        return flowGardenPass(managedFlowGardenDeps(deps("flow"), ctx), owner, repo,
           () => { throw new Error("managed flow cannot mint a task id"); }, { shadow: true });
       }
       return flowGardenPass(deps("flow"), owner, repo, ciLearningTaskIdMinter(repoRoot, log, undefined, mintOptions),

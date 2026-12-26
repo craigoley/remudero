@@ -33,7 +33,7 @@ import { HOST_RESOURCE_MIN_INTERVAL_MS } from "#src/lib/host-resource-gardener.j
 import { OVERSEER_MIN_INTERVAL_MS } from "#src/lib/gardener-overseer.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
-  buildRegisteredGarden, daemonCommand, gardenCommand as runGardenCommand, gardenTargetContext, issueRevalidationRunTaskPorts, parseGardenRunArgs,
+  buildRegisteredGarden, daemonCommand, gardenCommand as runGardenCommand, gardenTargetContext, issueRevalidationRunTaskPorts, managedFlowGardenDeps, parseGardenRunArgs,
   registeredGardenDueProbe, runRegisteredGardenPass, type GardenBuildContext,
 } from "#src/run-task.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
@@ -743,6 +743,11 @@ test("a managed repo runs the issue and flow gardens in shadow: the flow child b
   assert.deepEqual(gardenTargetContext("flow", "acme/consumer", self, "/cfg"),
     { owner: "acme", repo: "consumer", isSelf: false, targetRoot: join("/cfg", "repos", "consumer") });
   assert.deepEqual(gardenTargetContext("flow", "CraigOley/Remudero", self, "/cfg"), {}, "naming self is self");
+  // The built pass: the flow deps the registry hands flowGardenPass carry the target's checkout, never the self repo's.
+  const target = gardenTargetContext("flow", "acme/consumer", self, "/cfg");
+  const selfDeps = { stateDir: "/cfg/state", repoRoot: "/self/checkout", log: () => {}, openWorkspace: () => { throw new Error("none"); } } as unknown as Parameters<typeof managedFlowGardenDeps>[0];
+  assert.equal(managedFlowGardenDeps(selfDeps, target).repoRoot, join("/cfg", "repos", "consumer"));
+  assert.equal(managedFlowGardenDeps(selfDeps, {}).repoRoot, "/self/checkout", "a self pass keeps its own checkout");
 });
 
 test("W1-T13592 criterion 2: the managed flow child pass reads the target and ledgers tagged rows, filing nothing", async (t) => {
