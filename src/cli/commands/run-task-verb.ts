@@ -20,7 +20,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
-import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { absentPublicTaskRecordContract, isOpsBlobLabel, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
@@ -2644,6 +2644,8 @@ function workerVisibleRecordPath(
   recordPath: string | undefined,
 ): string | undefined {
   if (!recordPath) return undefined;
+  // An ops blob label is relative to the ops repo's plan/, not a tree path: nothing to re-anchor or point at.
+  if (isOpsBlobLabel(recordPath)) return undefined;
   if (!isAbsolute(recordPath)) return recordPath; // already tree-relative — nothing to re-anchor
   // The tree `planPath` LIVES IN, never the module-level `repoRoot`: that one is resolved from
   // `process.cwd()` at import time, so for an injected `opts.planPath` it names an unrelated tree

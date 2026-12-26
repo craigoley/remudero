@@ -18,6 +18,11 @@ export function taskRecordInBase(worktreePath: string | undefined, recordPath: s
   return existsSync(candidate) ? "present" : "absent";
 }
 
+/** An ops-catalog blob label (`tasks.yaml`, `tasks.d/<file>`): relative to the ops repo's plan/, never a path in a worker's tree. */
+export function isOpsBlobLabel(path: string): boolean {
+  return /^tasks(?:\.yaml|\.d\/[^/]+)$/.test(path);
+}
+
 /** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not. */
 export type TaskRecordContract = CatalogTaskContract & {
   taskTitle: string;
