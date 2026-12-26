@@ -20961,6 +20961,8 @@ export interface SweepDeps {
      *  W1-T15702: `childRunId` is the admission holder's `run_id` the child adopts, which identifies that entry. */
     | { admitted: true; release?: () => void; handOff?: (childRunId?: string) => void }
     | { admitted: false; reason: string };
+  /** W1-T15998: set only by a light pass, on a red or conflicting head ({@link fixClaimTurns}). */
+  fixClaimTurn?: FixClaimTurn;
   /** Shared by the sweep and its hosted children before either charges a fix admission. */
   fixAdmissionLockDir?: string;
   /** W1-T13991 — the live fix round already waiting on CI for this PR's head, which takes its new failure
@@ -28129,6 +28131,37 @@ export function sweepWalkOrder(prs: readonly Pick<OpenPrView, "createdAt" | "prN
   return orderPendingReviews(prs.map((pr, index) => ({ pr, index }))).map((job) => job.index);
 }
 
+/** One head's turn to claim fix capacity: `wait` resolves once every longer-waiting head of the same light pass has
+ *  given its turn up, and `done` gives up this one. */
+export interface FixClaimTurn { wait: () => Promise<void>; done: () => void }
+
+/** W1-T15998: a light pass runs one `runSweep` per pull request, so fix capacity went to whichever walk reached its
+ *  claim first, and a head that had waited an hour lost to one opened a minute ago. Each red (checks or review) or
+ *  conflicting head now claims after those waiting longer, counted from the later of its opening and its latest fix
+ *  round. Other heads get no turn. A turn only orders the claims: every refusal is still the claim's own. */
+export function fixClaimTurns(prs: readonly OpenPrView[], lines: ReadonlyArray<Record<string, unknown>>): Map<number, FixClaimTurn> {
+  const latestRound = new Map<unknown, number>();
+  for (const line of lines) {
+    if (line.step !== "fix.dispatch" && line.step !== "fix.done") continue;
+    const at = Date.parse(String(line.ts));
+    if (at > (latestRound.get(line.pr_number) ?? 0)) latestRound.set(line.pr_number, at);
+  }
+  const waitingSince = (pr: OpenPrView): number =>
+    Math.max(Date.parse(pr.createdAt ?? "") || 0, latestRound.get(pr.prNumber) ?? 0) || Number.MAX_SAFE_INTEGER;
+  const ordered = prs
+    .filter((pr) => pr.checksState === "red" || pr.reviewState === "failure" ||
+      withInheritedMergeState(pr, lines).pr.mergeState === "dirty")
+    .sort((a, b) => waitingSince(a) - waitingSince(b) || a.prNumber - b.prNumber);
+  let ahead: Promise<unknown> = Promise.resolve();
+  return new Map(ordered.map((pr) => {
+    const before = ahead;
+    let done!: () => void;
+    const own = new Promise<void>((resolve) => { done = resolve; });
+    ahead = Promise.all([before, own]);
+    return [pr.prNumber, { wait: async () => { await before; }, done }];
+  }));
+}
+
 function effectiveReviewWidth(
   deps: SweepDeps,
   policy: SweepPolicy,
@@ -31005,6 +31038,7 @@ async function runSweepPinned(
       return `fix context unbound (${unbound}) — re-derived next pass`;
     }
     const admission = claimFixAdmission?.(pr);
+    deps.fixClaimTurn?.done();
     if (admission?.admitted === false) {
       claim.release();
       return admission.reason;
@@ -31210,6 +31244,7 @@ async function runSweepPinned(
   }
 
   async function resumeHandedOffFix(pr: OpenPrView, handoff: FixCiWaitHandoff, state: "green" | "red"): Promise<string | undefined> {
+    if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
     const claim = claimFixDispatch(pr, false, true);
     if (!claim.ok) return claim.reason;
     try {
@@ -35723,6 +35758,7 @@ async function runSweepPinned(
               // W1-T2520 — THE FIX-DISPATCH CLAIM. See {@link claimFixDispatch} for why a claim alone, without the fresh re-read it also performs, would not have stopped the
               // observed race. A refusal spends nothing and stands down like any declined lane.
               if (standDownForNewPathRefusal()) break;
+              if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
               const fixClaim = claimFixDispatch(pr, proofRepairRoute !== undefined && !proofRepairActive);
               if (!fixClaim.ok) {
                 acted = false;
@@ -35930,6 +35966,7 @@ async function runSweepPinned(
                 standDownReason = conflictedDeclineHold.reason;
                 break;
               }
+              if (deps.fixClaimTurn) await deps.fixClaimTurn.wait();
               const conflictedFixClaim = admitConflictWorker(pr, ownedRound?.kind, true);
               if (!conflictedFixClaim.ok) {
                 acted = false;
@@ -39814,6 +39851,7 @@ async function runSweepLightPassCore(
       .map((pr) => pr.prNumber),
   );
   const admittedNumbers = spawning.map((p) => `#${p.prNumber}`).join(", ");
+  const claimTurns = fixClaimTurns(openPrs, selectionLedgerLines);
   stageTiming?.mark("fan_out_start");
   // Started here and awaited below, once this pass's refill is armed: a slot freed while a slow walk runs is refilled then.
   let fanOutRunning = true;
@@ -39889,6 +39927,8 @@ async function runSweepLightPassCore(
       }
       const startTimer = reviewStartTimers.get(pr.prNumber);
       if (startTimer !== undefined) Object.assign(scopedDeps, reviewStartSeams(startTimer, deps.markPrelude));
+      const fixClaimTurn = claimTurns.get(pr.prNumber);
+      scopedDeps.fixClaimTurn = fixClaimTurn;
       const planMergeTurn = planMergeSequence.get(pr.prNumber);
       if (planMergeTurn !== undefined) {
         // W1-T5901: the plan-merge owner preserves one-at-a-time merge-queue/safety behavior; a measured
@@ -40013,6 +40053,7 @@ async function runSweepLightPassCore(
         }
         return summary;
       }).finally(() => {
+        fixClaimTurn?.done();
         planMergeTurn?.finish();
         if (pr.prNumber === lastPlanMergeNumber) releasePlanMerge();
         if (!detachedNumbers.has(pr.prNumber)) releases.get(pr.prNumber)?.();
@@ -40025,6 +40066,7 @@ async function runSweepLightPassCore(
         const hold = { sinceMs: deps.now ? deps.now() : systemClock.now(), passed: passedAndGreen(pr) };
         lightPassMemoryWaits.set(key, hold);
         memoryDetachedNumbers.add(pr.prNumber);
+        fixClaimTurn?.done(); // a walk waiting on memory admission holds no other head's claim
         detachSweepAction(settled.finally(() => {
           if (lightPassMemoryWaits.get(key) === hold) lightPassMemoryWaits.delete(key);
         }), { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}`, startedAtMs });
