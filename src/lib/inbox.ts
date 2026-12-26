@@ -2,7 +2,8 @@ import { execFile, execFileSync } from "node:child_process";
 import { withGuardrailAttempt } from "./benchmark-run.js";
 import { setTimeout as waitForRegistryPoll } from "node:timers/promises";
 import { observeSelectedRegistrySync, selectedRegistryObserverInContext, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
-import { boundChildByLoopTime, type LoopBound } from "./loop-bounded-child.js";
+import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
+import { execFileRouted } from "./spawn-helper.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -3554,8 +3555,8 @@ export class AnchorGrepTimeoutError extends RmdError {
   }
 }
 
-/** One `execFile` call, injectable so a test can stand in a slow or failing child. */
-export type AnchorGrepExecFile = typeof execFile;
+/** One awaited program, injectable so a test can stand in a slow or failing child. */
+export type AnchorGrepExecFile = typeof execFileRouted;
 
 interface AnchorGrepWarmPass {
   anchors: readonly EvidenceAnchor[];
@@ -3578,7 +3579,7 @@ export function gitGrepAnchorTrueAsync(
   ref: string,
   anchor: EvidenceAnchor,
   timeoutMs = ANCHOR_GREP_TIMEOUT_MS,
-  run: AnchorGrepExecFile = execFile,
+  run: AnchorGrepExecFile = execFileRouted,
 ): Promise<boolean> {
   const pass = anchorGrepWarmPass.getStore();
   const grouped = pass !== undefined && batchableAnchor(anchor);
@@ -3586,25 +3587,22 @@ export function gitGrepAnchorTrueAsync(
   let batches = pass?.batches.get(run);
   if (pass !== undefined && batches === undefined) pass.batches.set(run, batches = new Map());
   const pending = grouped ? batches?.get(groupKey) : undefined;
-  const result = pending ?? new Promise<string>((resolve, reject) => {
+  const grep = (): Promise<string> => {
     const patterns = grouped
       ? [...new Set(pass.anchors.filter((a) => (a.path || null) === (anchor.path || null) && batchableAnchor(a)).map((a) => a.pattern))]
       : [anchor.pattern];
     const args = ["grep", "-I", ...(grouped ? ["--no-color", "--no-line-number", "--no-column", "--no-heading", "--no-break", "-h"] : ["-q"]), ...patterns.flatMap((pattern) => ["-e", pattern]), ref, ...(anchor.path ? ["--", anchor.path] : [])];
-    let done = false;
-    let bound: LoopBound | undefined;
-    const child = run("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
-      done = true;
-      bound?.cancel();
-      if (bound?.timedOut) return reject(new AnchorGrepTimeoutError(anchor, timeoutMs));
-      if (!err) return resolve(grouped ? stdout : "matched");
-      // execFile's error carries the exit code as `code` (a number); a spawn failure carries a string code.
-      if ((err as { code?: unknown }).code === 1) return resolve("");
-      reject(err);
-    });
-    if (done) return;
-    bound = boundChildByLoopTime(child, timeoutMs, { escalateAfterMs: GIT_FETCH_KILL_GRACE_MS });
-  });
+    return run("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, escalateAfterMs: GIT_FETCH_KILL_GRACE_MS }).then(
+      ({ stdout }) => (grouped ? stdout : "matched"),
+      (err: unknown) => {
+        if (err instanceof LoopBoundedChildTimeout) throw new AnchorGrepTimeoutError(anchor, timeoutMs);
+        // The error carries the exit code as `code` (a number); a spawn failure or a lost answer carries a string code.
+        if ((err as { code?: unknown }).code === 1) return "";
+        throw err;
+      },
+    );
+  };
+  const result = pending ?? grep();
   if (grouped && pending === undefined) batches!.set(groupKey, result);
   return result.then(
     (text) => grouped ? text.split("\n").slice(0, -1).some((line) => line.includes(anchor.pattern)) : text === "matched",

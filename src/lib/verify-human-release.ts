@@ -263,6 +263,9 @@ export function runReleaseAudit(
     runId: string;
     readState: () => ReleaseAuditState;
     writeState: (state: ReleaseAuditState) => void;
+    /** W1-T19160: how many of the week's archives could not be read. A row in one of them is missing from every number
+     *  here, so the audit says that it is incomplete instead of looking clean. */
+    unreadArchives: number;
   },
 ): ReleaseAudit {
   const { audit, state } = auditMachineReleases(rows, hooks.readState());
@@ -279,9 +282,14 @@ export function runReleaseAudit(
     failure_rate: audit.failureRate,
     base_failure_rate: audit.baseFailureRate,
     alerts: audit.alerts.map((a) => a.kind),
+    unread_archives: hooks.unreadArchives,
+    coverage: hooks.unreadArchives > 0 ? "incomplete" : "complete",
   });
+  // A new alert still stands on what was read, but its reader must know that more may lie in the unread part. An alert that
+  // is already open keeps the text of the audit that raised it; the row above says how complete each later audit is.
+  const gap = hooks.unreadArchives > 0 ? ` This count is incomplete: ${hooks.unreadArchives} ledger archive(s) of the week could not be read.` : "";
   for (const alert of audit.alerts) {
-    hooks.stageProposal({ id: `verify-human-release-audit-${alert.kind}`, summary: alert.detail, evidenceAnchors: [] });
+    hooks.stageProposal({ id: `verify-human-release-audit-${alert.kind}`, summary: alert.detail + gap, evidenceAnchors: [] });
   }
   return audit;
 }

@@ -32,14 +32,14 @@
 // implementation detail of the function that owns it. A gate that required literal `export` would
 // cover a population of one and would miss the shard's own motivating defect. So the surface this
 // file enumerates is corrected to: every module-scope (non-indented) `NAME_RE` regex declaration
-// in a tracked src/**/*.ts file, `export`ed or not — re-measured at THIS run's HEAD via
+// in a src/**/*.ts file, `export`ed or not — re-measured at THIS run's HEAD via
 // `^(?:export )?const [A-Z][A-Z0-9_]*_RE\b\s*=` (anchored at the suffix, so "_REVIEW" and
 // "_RETRY" no longer false-match) at 95 declarations across 21 files. This is not a smaller ask
 // than the shard's "55" — it is the corrected count of the same population the shard described,
 // re-run against reality per the shard's own instruction never to trust an inherited number.
 //
 // WHAT SATISFIES A SURFACE, MADE MECHANICAL (still an approximation — see below). For a `_RE`
-// validator, this file looks for a `SYMBOL.test(...)` or `SYMBOL.exec(...)` call in a tracked
+// validator, this file looks for a `SYMBOL.test(...)` or `SYMBOL.exec(...)` call in
 // test/**/*.ts source whose surrounding statement asserts a falsy/rejecting outcome (the unhealthy
 // arm) AND, separately, a call whose surrounding statement asserts a truthy/accepting outcome (the
 // healthy arm) — both required, so the refusal is provably DISTINCT from acceptance rather than
@@ -94,6 +94,17 @@ const TEST_SRC_RE = /^test\/.*\.(ts|mjs)$/;
 
 function trackedFiles(root: string, filterRe: RegExp): string[] {
   const listing = execFileSync("git", ["-C", root, "ls-files"], {
+    encoding: "utf8",
+    maxBuffer: 1024 * 1024 * 64,
+  });
+  return listing
+    .split("\n")
+    .filter(Boolean)
+    .filter((p) => filterRe.test(p));
+}
+
+function censusFiles(root: string, filterRe: RegExp): string[] {
+  const listing = execFileSync("git", ["-C", root, "ls-files", "--cached", "--others", "--exclude-standard"], {
     encoding: "utf8",
     maxBuffer: 1024 * 1024 * 64,
   });
@@ -166,7 +177,7 @@ function indexReInvocations(testSource: string): ReInvocationIndex {
   return index;
 }
 
-function concatTrackedSource(root: string, files: string[]): string {
+function concatSource(root: string, files: string[]): string {
   let out = "";
   for (const f of files) out += readFileSync(join(root, f), "utf8") + "\n";
   return out;
@@ -201,7 +212,7 @@ function reSurfacesInSource(file: string, source: string): ReSurface[] {
 
 function allReSurfaces(root: string): ReSurface[] {
   const surfaces: ReSurface[] = [];
-  for (const file of trackedFiles(root, SRC_TS_RE)) {
+  for (const file of censusFiles(root, SRC_TS_RE)) {
     surfaces.push(...reSurfacesInSource(file, readFileSync(join(root, file), "utf8")));
   }
   return surfaces;
@@ -244,7 +255,7 @@ function reFixturelessViolations(
   baseline: Record<string, number>,
   buildIndex: (testSource: string) => ReInvocationIndex = indexReInvocations,
 ): FixturelessViolation[] {
-  const testSource = concatTrackedSource(root, trackedFiles(root, TEST_SRC_RE));
+  const testSource = concatSource(root, censusFiles(root, TEST_SRC_RE));
   const index = buildIndex(testSource);
   const byFile = new Map<string, string[]>();
   for (const s of allReSurfaces(root)) {
@@ -318,7 +329,7 @@ function fixClassSurfaceExercised(symbol: string, testSource: string): boolean {
 }
 
 function fixClassFixturelessViolations(root: string, baseline: Record<string, number>): FixturelessViolation[] {
-  const testSource = concatTrackedSource(root, trackedFiles(root, TEST_SRC_RE));
+  const testSource = concatSource(root, censusFiles(root, TEST_SRC_RE));
   const byFile = new Map<string, string[]>();
   for (const s of fixClassSurfaces(root)) {
     if (s.structurallyTotal) continue;
@@ -574,7 +585,68 @@ test("negative-reachability-ratchet: every validator uses one real corpus index 
   }
 });
 
-test("negative-reachability-ratchet: an unreadable tracked fixture is refused, never credited as an empty index", () => {
+test("negative-reachability-ratchet: an untracked test file driving both arms satisfies a committed surface before the worker commits it", () => {
+  const dir = initFixtureRepo();
+  try {
+    mkdirSync(join(dir, "src"));
+    mkdirSync(join(dir, "test"));
+    writeFileSync(join(dir, "src", "draft.ts"), [
+      'export const FIXTURE_DRAFT_RE = /^draft$/;',
+      'export const FIXTURE_DRAFT_CLASS = { matchesFailure: (input: string) => input === "draft" };',
+      'export const DEFAULT_FIX_CLASSES = [FIXTURE_DRAFT_CLASS];',
+      "",
+    ].join("\n"));
+    commitFixture(dir);
+    assert.deepEqual(reFixturelessViolations(dir, {}), [
+      { file: "src/draft.ts", actual: 1, baseline: 0, symbols: ["FIXTURE_DRAFT_RE"] },
+    ]);
+    assert.deepEqual(fixClassFixturelessViolations(dir, {}), [
+      { file: "src/draft.ts", actual: 1, baseline: 0, symbols: ["FIXTURE_DRAFT_CLASS"] },
+    ]);
+
+    writeFileSync(join(dir, "test", "draft.test.ts"), [
+      'import assert from "node:assert/strict";',
+      'import { test } from "node:test";',
+      'import { FIXTURE_DRAFT_RE, FIXTURE_DRAFT_CLASS } from "../src/draft.js";',
+      'test("draft surfaces", () => {',
+      '  assert.equal(FIXTURE_DRAFT_RE.test("draft"), true);',
+      '  assert.equal(FIXTURE_DRAFT_RE.test("other"), false);',
+      '  assert.equal(FIXTURE_DRAFT_CLASS.matchesFailure("draft"), true);',
+      '  assert.equal(FIXTURE_DRAFT_CLASS.matchesFailure("other"), false);',
+      '});',
+      "",
+    ].join("\n"));
+    assert.deepEqual(reFixturelessViolations(dir, {}), []);
+    assert.deepEqual(fixClassFixturelessViolations(dir, {}), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("negative-reachability-ratchet: an untracked src file with a fixture-less _RE still fails the census, never passes unseen", () => {
+  const dir = initFixtureRepo();
+  try {
+    writeFileSync(join(dir, ".gitignore"), "/src/ignored.ts\n/test/ignored.test.ts\n");
+    commitFixture(dir);
+    mkdirSync(join(dir, "src"));
+    mkdirSync(join(dir, "test"));
+    writeFileSync(join(dir, "src", "draft.ts"), "export const FIXTURE_UNREACHED_RE = /^draft$/;\n");
+    writeFileSync(join(dir, "src", "ignored.ts"), "export const FIXTURE_IGNORED_RE = /^ignored$/;\n");
+    writeFileSync(join(dir, "test", "ignored.test.ts"), [
+      'assert.equal(FIXTURE_UNREACHED_RE.test("draft"), true);',
+      'assert.equal(FIXTURE_UNREACHED_RE.test("other"), false);',
+      "",
+    ].join("\n"));
+
+    assert.deepEqual(reFixturelessViolations(dir, {}), [
+      { file: "src/draft.ts", actual: 1, baseline: 0, symbols: ["FIXTURE_UNREACHED_RE"] },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("negative-reachability-ratchet: a deleted tracked fixture is still refused with ENOENT, never credited as an empty index", () => {
   const dir = initFixtureRepo();
   try {
     mkdirSync(join(dir, "src", "lib"), { recursive: true });
@@ -585,13 +657,14 @@ test("negative-reachability-ratchet: an unreadable tracked fixture is refused, n
     commitFixture(dir);
     assert.deepEqual(reFixturelessViolations(dir, {}), []);
     unlinkSync(fixture);
-    assert.throws(() => reFixturelessViolations(dir, {}), { code: "ENOENT" });
+    assert.throws(() => reFixturelessViolations(dir, {}), { code: "ENOENT", path: fixture });
+    assert.throws(() => fixClassFixturelessViolations(dir, {}), { code: "ENOENT", path: fixture });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
-test("negative-reachability-ratchet: a fixture-less surface past its file's baseline fails naming file and surface (acceptance criterion 1)", () => {
+test("negative-reachability-ratchet: a committed tree with no untracked files yields the same violations as before", () => {
   const dir = initFixtureRepo();
   try {
     mkdirSync(join(dir, "src", "lib"), { recursive: true });
@@ -700,9 +773,9 @@ test("negative-reachability-ratchet: a structurally-total surface never counts a
   }
 });
 
-// ── the real gates, as they run against this repo's own tracked sources
+// ── the real gates, as they run against this repo's working tree
 
-test("PROPERTY no tracked src/**/*.ts file's fixture-less `_RE` validator count exceeds its baseline", () => {
+test("PROPERTY no src/**/*.ts file's fixture-less `_RE` validator count exceeds its baseline", () => {
   const violations = reFixturelessViolations(REPO_ROOT, BASELINE_RE_FIXTURELESS);
   assert.deepEqual(
     violations,

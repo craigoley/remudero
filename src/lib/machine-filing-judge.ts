@@ -685,12 +685,14 @@ export function renderRuledShard(
   if (added.length > 0) return { refused: `${reparsed.id}: at verify: auto it fails lint (${added.join(", ")})`, lint: true };
   // lint-plan --base also runs the machine-filing admission on every changed machine record, and a plain lintTask
   // skips it: at verify: auto it refuses unmerged depends_on, which verify: human parks past. Only what the
-  // rewrite introduces counts, as above, except a missing declared path on a rule 3 release: the landing preflight
-  // refuses that either way, and by then the release row is written (W1-T19109).
+  // Rewrite-introduced admission failures count, as above. Existing failures normally stay with the
+  // record; the landing preflight has enough checkout context to refuse missing declared paths too.
+  // A named new-path approval carries verified facts for lint-plan, so leave that case to the preflight.
   if (admission !== undefined) {
     const admit = (t: Task) => machineFilingAdmissionViolations(t, { ...admission, releasedIds: new Set() });
     const held = new Set(admit(before).filter((r) => !(admission.releasesByRule && r.includes("declares file path(s) that exist in neither"))));
-    const refusedBy = admit(reparsed).filter((r) => !held.has(r));
+    const answers = reparsed.new_path_approval_ref === undefined && admission.pathExists?.("package.json") === true;
+    const refusedBy = admit(reparsed).filter((r) => !held.has(r) || (answers && r.includes("exist in neither the checkout nor the base tree")));
     if (refusedBy.length > 0) return { refused: `${reparsed.id}: at verify: auto lint-plan's machine-filing admission refuses it (${refusedBy.join("; ")})`, lint: true };
   }
   return { contents };
