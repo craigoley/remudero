@@ -313,7 +313,8 @@ test("W1-T15815: an exhausted cash attempt keeps papercut details out of its ret
     stderr?: string,
     installRoot?: string,
   ) {
-    const fx = selfCheckBuildRun("grep: NEVER_WRITTEN_MARK in README.md", installRoot);
+    const fx = selfCheckBuildRun("grep: worker's change in README.md", installRoot);
+    // W1-T19172: the self-check runs this proof for real, so the worker's commit satisfies it; only the open's run is faked to fail.
     const worker = selfCheckSpawnRecording(papercut, stderr);
     const order: string[] = [];
     let proofCalls = 0;

@@ -140,7 +140,7 @@ import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../
 import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
 import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
-import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, recordSelfCheckProofs, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
+import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, recordSelfCheckProofs, runBoundedFixSelfCheck, runImplementSelfCheck, selfCheckProofBase, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
@@ -8703,7 +8703,8 @@ export async function maybeRunImplementSelfCheck(input: {
   let reviewerFields: Record<string, unknown> = {};
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
-    recordProofs: (headSha) => recordSelfCheckProofs({ criteria, worktreePath: input.worktreePath, headSha,
+    recordProofs: async (headSha) => recordSelfCheckProofs({ criteria, worktreePath: input.worktreePath, headSha,
+      mergeBase: await selfCheckProofBase(input.worktreePath),
       target: { owner: input.owner, repo: input.repo }, runProof: input.runProof }),
     check: async (_attempt, commitSha, proofEvidencePath) => {
       const bound = new AbortController();
