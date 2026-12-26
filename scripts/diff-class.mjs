@@ -562,7 +562,7 @@ export function importedWalkerWalksArea(content, testDir, root, areas) {
     try {
       moduleContent = fs.readFileSync(join(root, rel), "utf8");
     } catch (err) {
-      if ((err && /** @type {{code?: string}} */ (err).code) === "ENOENT") continue;
+      if ((err && /** @type {{code?: string}} */ (err).code) === "ENOENT") continue; // `x.ts` on disk: callsHelperWalker's
       throw err;
     }
     if (enumeratesPopulation(moduleContent) && namesAreaLoosely(moduleContent, areas)) return true;
@@ -647,23 +647,42 @@ export function clonesTheRepository(content, testDir, root) {
 
 const TOP_LEVEL_FUNCTION = /^(?:export\s+)?(?:(?:async\s+)?function\b\s*\*?\s*|const\s+)([A-Za-z_$][\w$]*)/gm;
 
-/** The top-level functions of a helper's comment-free `code` that list tracked files under one of
- *  `areas`, directly or by calling one that does. */
-function trackedFileWalkers(code, areas) {
+/** The name and body of each top-level function of comment-free `code`. */
+function topLevelBodies(code) {
   const joined = code.replace(/(["'])[ \t]*\+[ \t]*\1/g, "");
   const found = [...joined.matchAll(TOP_LEVEL_FUNCTION)];
-  const bodies = found.map((m, i) => [m[1], joined.slice(m.index + m[0].length, found[i + 1]?.index)]);
-  const namesArea = (body) => [...areas].some((area) => new RegExp(`["'\`]${area}`).test(body));
-  const walkers = new Set(bodies.filter(([, body]) => namesArea(body) && lsFilesWalksRepo(body)).map(([name]) => name));
-  for (let grew = walkers.size > 0; grew;) {
+  return found.map((m, i) => [m[1], joined.slice(m.index + m[0].length, found[i + 1]?.index)]);
+}
+
+/** The functions of `bodies` that pass `test`, and every one that calls such a function, at any depth. */
+function withCallers(bodies, test) {
+  const reached = new Set(bodies.filter(([name, body]) => test(body, name)).map(([name]) => name));
+  for (let grew = reached.size > 0; grew;) {
     grew = false;
     for (const [name, body] of bodies) {
-      if (walkers.has(name) || ![...walkers].some((w) => calls(body, w))) continue;
-      walkers.add(name);
+      if (reached.has(name) || ![...reached].some((r) => calls(body, r))) continue;
+      reached.add(name);
       grew = true;
     }
   }
-  return walkers;
+  return reached;
+}
+
+/** The top-level functions of a helper's comment-free `code` that list tracked files under one of
+ *  `areas`, directly or by calling one that does. */
+function trackedFileWalkers(code, areas) {
+  const namesArea = (body) => [...areas].some((area) => new RegExp(`["'\`]${area}`).test(body));
+  return withCallers(topLevelBodies(code), (body) => namesArea(body) && lsFilesWalksRepo(body));
+}
+
+/** The top-level functions of a source module's comment-free `code` that list files and name one of
+ *  `areas`, each itself or through a function it calls. `test/` does not count: the test runners list
+ *  it, and every test of a runner would join each diff that touches a test. */
+function sourceTreeWalkers(code, areas) {
+  const bodies = topLevelBodies(code);
+  const lists = withCallers(bodies, enumeratesPopulation);
+  const walked = new Set([...areas].filter((area) => !area.startsWith("test/")));
+  return withCallers(bodies, (body, name) => lists.has(name) && namesAreaLoosely(body, walked));
 }
 
 function calls(code, name) {
@@ -671,18 +690,45 @@ function calls(code, name) {
   return new RegExp(`(?<![\\w$.])${escapedName}\\s*\\(`).test(code);
 }
 
+/** The files a specifier's path can stand for: `x.js` is `x.ts` on disk, `x.mjs` may be `x.mts`. */
+const sourceSpellings = (abs) => [abs.replace(/\.(m?)js$/, ".$1ts"), abs];
+
+/** One module's walkers, kept while its text and the areas stay the same: hundreds of suites import one. */
+const walkersByModule = new Map();
+function walkersOf(rel, text, find, areas) {
+  const key = [...areas].sort().join(" ");
+  const kept = walkersByModule.get(rel);
+  if (kept !== undefined && kept.text === text && kept.key === key) return kept.walkers;
+  const walkers = find(runOrReadScanner().stripComments(text), areas);
+  walkersByModule.set(rel, { text, key, walkers });
+  return walkers;
+}
+
+/** Whether `code` calls `name` with the repository itself as the first argument. */
+function callsOnTheRepository(code, name) {
+  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\w$.])${escapedName}\\s*\\(\\s*(?:REPO_ROOT\\b|repoRoot\\s*\\(\\s*\\)|process\\.cwd\\s*\\(\\s*\\))`).test(code);
+}
+
 /**
  * Whether the suite `content` (in `testDir`) calls a function it imports from a `test/helpers/`
- * module that lists tracked files under one of `areas`. A suite borrowing only that helper's text
- * functions is not selected.
+ * module that lists tracked files under one of `areas`, or hands the repository itself to a function
+ * of a TypeScript source module that does. A suite borrowing only that module's other functions, or
+ * running its walk over a fixture, is not selected: thousands of suites import such a module.
  */
 export function callsHelperWalker(content, testDir, root, areas) {
   const { stripComments } = runOrReadScanner();
   for (const m of content.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*["']([.#][^"']+)["']/g)) {
     const abs = repoImportPath(m[2], testDir, root);
-    if (abs === undefined || !relative(root, abs).split(sep).join("/").startsWith("test/helpers/")) continue;
+    const rel = abs === undefined ? "" : relative(root, abs).split(sep).join("/");
+    const isHelper = rel.startsWith("test/helpers/");
+    if (!isHelper && !/^(?:scripts|src|bin)\//.test(rel)) continue;
+    const names = m[1].split(",").map((specifier) => specifier.trim().split(/\s+as\s+/));
+    const called = isHelper ? names : names.filter(([imported, local = imported]) => callsOnTheRepository(content, local));
+    if (called.length === 0) continue;
     let helper;
-    for (const candidate of [abs.replace(/\.js$/, ".ts"), abs]) {
+    // A source module under its own spelling is importedWalkerWalksArea's.
+    for (const candidate of isHelper ? sourceSpellings(abs) : sourceSpellings(abs).slice(0, 1)) {
       try {
         helper = fs.readFileSync(candidate, "utf8");
         break;
@@ -691,12 +737,11 @@ export function callsHelperWalker(content, testDir, root, areas) {
       }
     }
     if (helper === undefined) continue;
-    const walkers = trackedFileWalkers(stripComments(helper), areas);
+    const walkers = walkersOf(rel, helper, isHelper ? trackedFileWalkers : sourceTreeWalkers, areas);
     if (walkers.size === 0) continue;
     const code = stripComments(content);
-    for (const specifier of m[1].split(",")) {
-      const [imported, local = imported] = specifier.trim().split(/\s+as\s+/);
-      if (walkers.has(imported) && calls(code, local)) return true;
+    for (const [imported, local = imported] of called) {
+      if (walkers.has(imported) && (isHelper ? calls : callsOnTheRepository)(code, local)) return true;
     }
   }
   return false;
@@ -715,7 +760,7 @@ let scanner;
 const runOrReadScanner = () => (scanner ??= createRequire(import.meta.url)("../src/lib/test-impact-map.ts"));
 
 // Why: docs/forensics/diff-class.md#censussuitefiles.
-export function censusSuiteFiles(changedFiles, root = REPO_ROOT) {
+export function censusSuiteFiles(changedFiles, root = REPO_ROOT, unresolved = new Map()) {
   const files = (changedFiles ?? []).filter((f) => typeof f === "string" && f.length > 0);
   if (files.length === 0) return [];
   const { stripComments, testFilesASuiteRunsOrReads } = runOrReadScanner();
@@ -752,6 +797,8 @@ export function censusSuiteFiles(changedFiles, root = REPO_ROOT) {
       (enumeratesPopulation(content) && namesAreaLoosely(content, areas)) ||
       importedWalkerWalksArea(content, dirname(abs), root, areas) ||
       callsHelperWalker(content, dirname(abs), root, areas);
+    const lost = unresolvedImports(content, dirname(abs), root);
+    if (lost.length > 0) unresolved.set(rel, lost);
     // W1-T13788: a test path read only inside a comment is named, not read.
     const namesATest = content.includes(".test.ts");
     const code = namesATest ? stripComments(content) : content;
@@ -779,6 +826,28 @@ export function censusSuiteFiles(changedFiles, root = REPO_ROOT) {
   }
   out.sort();
   return out;
+}
+
+/** The repository modules the import statements at the head of a suite name in a form this selector finds
+ *  no file for, so no walk in them can select it. One such form, skipped in silence, let #24511 merge red.
+ *  Only the head: a fixture quoted further down imports modules that exist nowhere. */
+export function unresolvedImports(content, testDir, root) {
+  const lost = [];
+  const statement = /(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*import\s[^"';]*["']([^"']+)["'](?:\s*with\s*\{[^}]*\})?;?/y;
+  for (let m = statement.exec(content); m !== null; m = statement.exec(content)) {
+    const abs = /^[.#]/.test(m[1]) ? repoImportPath(m[1], testDir, root) : undefined;
+    if (abs === undefined) continue;
+    if (!sourceSpellings(abs).some((path) => fs.statSync(path, { throwIfNoEntry: false })?.isFile())) {
+      lost.push(m[1]);
+    }
+  }
+  return lost;
+}
+
+/** One line for the job log: how many suites import a module the selector found no file for, and which. */
+function unresolvedImportsLine(unresolved) {
+  const named = [...unresolved].map(([suite, modules]) => `${suite} (${modules.join(", ")})`);
+  return `diff-class: census unresolved_imports=${named.length}${named.length > 0 ? `: ${named.join("; ")}` : ""}`;
 }
 
 // ── CLI ──────────────────────────────────────────────────────────────────────────────────────
@@ -846,7 +915,9 @@ export function main(argv) {
     try {
       const files = readChangedFilesArg(values["changed-files"]);
       const root = values["plan-reading-root"] ?? REPO_ROOT;
-      for (const path of censusSuiteFiles(files, root)) console.log(path);
+      const unresolved = new Map();
+      for (const path of censusSuiteFiles(files, root, unresolved)) console.log(path);
+      console.error(unresolvedImportsLine(unresolved));
       process.exitCode = 0;
     } catch (err) {
       console.error(`diff-class: FAILED to enumerate the census suite set — ${err && err.message ? err.message : String(err)}`);
