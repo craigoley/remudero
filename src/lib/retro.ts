@@ -1694,6 +1694,23 @@ export function renderReplayCalibration(r: ReplayCalibration): string {
   ].join("\n");
 }
 
+/** Runs whose `dispatch.task_record` row reads absent (W1-T16481). No marker row is unmeasured, never zero (P48). */
+export type ReconWithoutSpec = { kind: "unmeasured" } | { kind: "measured"; runIds: string[] };
+
+function reconWithoutSpec(records: LedgerRecord[], runs: RunSummary[]): ReconWithoutSpec {
+  const inScope = new Set(runs.map((r) => r.runId));
+  const marks = records.filter((r) => r.step === "dispatch.task_record" && inScope.has(r.run_id ?? ""));
+  if (marks.length === 0) return { kind: "unmeasured" };
+  return { kind: "measured", runIds: [...new Set(marks.filter((r) => r.state === "absent").map((r) => r.run_id!))].sort() };
+}
+
+function renderReconWithoutSpec(r: ReconWithoutSpec): string {
+  if (r.kind === "unmeasured") return "RECON WITHOUT SPEC — unmeasured";
+  return r.runIds.length === 0
+    ? "RECON WITHOUT SPEC — none (0)"
+    : `RECON WITHOUT SPEC — ${r.runIds.length}: ${r.runIds.join(", ")}`;
+}
+
 /** PRIMARY CONTROL: caps one retro pass so an OOM retry cannot re-scope a larger window. */
 export const RETRO_MAX_RUNS_PER_PASS = 40;
 
@@ -1750,6 +1767,7 @@ export interface RetroGather {
   planCoherence: PlanCoherenceReport;
   closureByClass: ClassClosure[];
   guardFireCounts: GuardFireCount[];
+  reconWithoutSpec: ReconWithoutSpec;
 }
 
 /** The deterministic gather. Pure over injected `github`; without it `shipped` is ledger-only, unasserted. */
@@ -1867,6 +1885,7 @@ export function buildGather(opts: {
     // renders `unexamined` with a stated reason, never a silent omission or a bare zero (P48).
     planCoherence,
     closureByClass: closureByClass(runs, shipped, opts.openTaskClasses ?? [], opts.sinceTs),
+    reconWithoutSpec: reconWithoutSpec(records, scoped),
     guardFireCounts: guardFireCounts(scoped, mapping, opts.sinceTs, { fallbackRows: GUARD_REASON_FALLBACK_ROWS, priorZeroStreak: opts.priorGuardZeroStreak }),
   };
 }
@@ -1947,6 +1966,7 @@ export function renderGather(g: RetroGather): string {
     `Runs in scope: ${g.totalRuns}`,
     `Verdicts: ${JSON.stringify(g.verdicts)}`,
     `LEARNINGS entries: ${g.learningsNow} now (${g.learningsNow - g.learningsAtMarker} added since marker)`,
+    renderReconWithoutSpec(g.reconWithoutSpec),
     "",
     "## Goals needing another remedy or measurement repair — propose changes through the governed plan",
     ...(g.unmovedGoals ?? []).map((row) => `- ${row.goal_id}: ${row.baseline} -> ${row.value} (${row.measurement}, ${row.windowDays} days); ${row.pricedUsd} priced ledger USD + ${row.unpricedRows} unpriced rows; cost complete: ${row.costComplete}; tasks: ${JSON.stringify(row.tasks)}; receipt ${row.key}. Propose a lower priority or another remedy through plan review; this observation is not causal attribution.`),
