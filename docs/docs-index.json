@@ -2102,6 +2102,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/expiring-updated-at-pairings.md",
+      "title": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read",
+      "summary": "Task W1-T15756. Measured on 2026-12-26 at commit `135383b124`. This is a record of what is in the tree. It names no",
+      "grepHint": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read"
+    },
+    {
       "path": "docs/research/followup-w1-t10990-strike-ladder-entry.md",
       "title": "Strike ladder entry predicates and widening effects",
       "summary": "Sweep reaches the strike ladder through a judged strike stop, a blocker past its",
