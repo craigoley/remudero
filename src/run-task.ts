@@ -902,7 +902,10 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
 import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, ratchetEmittedSteps, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
-import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, SCOPED_COVERAGE_SUITE_CEILING } from "./lib/coverage-narrow.js";
+import {
+  COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
+  SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,
+} from "./lib/coverage-narrow.js";
 // W1-T4108 — the same suite selector CI's shadow selector and `--coverage`'s report-only step
 // already share (affectedSuitesStep, lib/ci-parity.ts), reused here so the new scoped-coverage
 // default step can never independently derive a second notion of "which suites reach a changed src module".
@@ -10891,55 +10894,72 @@ export async function coveragePrecheck(wt: string, ports: CoveragePrecheckPorts 
   if (!changed.some((f) => COVERAGE_SRC_FILE.test(f))) {
     return { outcome: "covered", reason: "no changed src file for diff-coverage to prove", suites: 0 };
   }
-  // W1-T9483: the diff's own test files and the direct importers of its changed src files run FIRST (lib/coverage-narrow.ts).
-  // An unreadable listing is no narrow pass, never a verdict: the reach passes then decide exactly as they always did.
-  let narrow: string[] = [];
-  let narrowUnreadable = "";
-  try {
-    narrow = await (ports.narrow ?? coverageNarrowSuites)(wt, changed);
-  } catch (e) {
-    narrowUnreadable = ` (the narrow suite listing was unreadable: ${reasonOf(e)})`;
-  }
-  let selection: AffectedSelection;
   let manifest: { thresholdMs: number; files: Record<string, number> };
   try {
-    // W1-T7744: the default selection awaits its git and diff-class listing children (14.9 s held, 2026-10-10).
-    selection = await (ports.select ?? ((w, c) => affectedSelectionOrFullAsync(c, () => readAffectedSuitesInputAsync(w, c))))(wt, changed);
     manifest = (ports.manifest ?? ((w) => loadManifest(join(w, DEFAULT_MANIFEST_RELATIVE_PATH))))(wt);
   } catch (e) {
     return { outcome: "unavailable", reason: `could not derive the affected-suite scope: ${reasonOf(e)}` };
   }
   const run = ports.run ?? ((w: string, suites: string[], timeoutMs: number) => realCoverageRun(w, suites, timeoutMs, ports.maxOutputBytes ?? COVERAGE_RUN_MAX_BUFFER));
-  const tiers = tierFiles(selection.suites, manifest) as { fast: string[]; slow: string[] };
-  const passes = [tiers.fast.length > 0 ? tiers.fast : tiers.slow];
-  if (tiers.fast.length > 0 && tiers.slow.length > 0) passes.push([...tiers.fast, ...tiers.slow]);
   const boundOf = (suites: string[]) => {
     const predictedMs = suites.reduce((sum, f) => sum + (weightedDurationMs(f, manifest) as number), 0);
-    return { predictedMs, boundMs: Math.max(manifest.thresholdMs, Math.ceil(predictedMs * (DURATION_STALENESS_FACTOR as number))) };
+    return { predictedMs, boundMs: scopedCoverageBoundMs(predictedMs, DURATION_STALENESS_FACTOR as number, manifest.thresholdMs) };
   };
   const maxOutput = ports.maxOutputBytes ?? COVERAGE_RUN_MAX_BUFFER;
   let base: Promise<CoverageBase> | undefined;
+  const rerunOnce = async (suites: string[], at: "head" | "merge-base"): Promise<SuiteRerun> => {
+    const { boundMs } = boundOf(suites);
+    if (ports.rerun !== undefined) return ports.rerun(wt, suites, at, boundMs);
+    if (at === "head") return { boundMs, r: await sandboxedCoverageNode(wt, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
+    const tree = await (base ??= cutCoverageBase(wt));
+    if (tree.reason !== undefined) return { boundMs, r: { status: null, output: "", timedOut: false, spawnError: tree.reason } };
+    if (suites.some((s) => !existsSync(join(tree.dir, s)))) return { absent: true };
+    return { boundMs, r: await sandboxedCoverageNode(tree.dir, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
+  };
+  // The same failing suite can be asked about by the diff's own run and by a wider one: one answer serves both.
+  const reruns = new Map<string, Promise<SuiteRerun>>();
+  const judge: Pick<CoverageJudgement, "ceiling" | "bounded" | "rerun"> = {
+    ceiling: PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING,
+    bounded: async (suites) => {
+      const { predictedMs, boundMs } = boundOf(suites);
+      return { predictedMs, boundMs, r: await run(wt, suites, boundMs) };
+    },
+    // W1-T16405: the build's own push attributes a failure too; only the fix push refuses on it (coverageVerdictRefuses).
+    rerun: site !== COVERAGE_FIX_PUSH_SITE && site !== COVERAGE_BUILD_PUSH_SITE ? undefined : (suites, at) => {
+      const key = [at, ...suites].join("\n");
+      const answer = reruns.get(key) ?? rerunOnce(suites, at);
+      reruns.set(key, answer);
+      return answer;
+    },
+  };
   try {
+    const own = await judgeOwnSuites(changed, wt, judge);
+    if ("verdict" in own) return own.verdict;
+    // W1-T9483: then the direct importers of the changed src files join them (lib/coverage-narrow.ts). An unreadable
+    // listing is no narrow pass, never a verdict: the reach passes then decide exactly as they always did.
+    let narrow: string[] = [];
+    let narrowUnreadable = "";
+    try {
+      narrow = await (ports.narrow ?? coverageNarrowSuites)(wt, changed);
+    } catch (e) {
+      narrowUnreadable = ` (the narrow suite listing was unreadable: ${reasonOf(e)})`;
+    }
+    let selection: AffectedSelection;
+    try {
+      // W1-T7744: the default selection awaits its git and diff-class listing children (14.9 s held, 2026-10-10).
+      selection = await (ports.select ?? ((w, c) => affectedSelectionOrFullAsync(c, () => readAffectedSuitesInputAsync(w, c))))(wt, changed);
+    } catch (e) {
+      return { outcome: "unavailable", reason: `could not derive the affected-suite scope: ${reasonOf(e)}` };
+    }
+    const tiers = tierFiles(selection.suites, manifest) as { fast: string[]; slow: string[] };
+    const passes = [tiers.fast.length > 0 ? tiers.fast : tiers.slow];
+    if (tiers.fast.length > 0 && tiers.slow.length > 0) passes.push([...tiers.fast, ...tiers.slow]);
     return await judgeCoverage({
-      narrow, narrowUnreadable, selection, passes, ceiling: PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING,
-      bounded: async (suites) => {
-        const { predictedMs, boundMs } = boundOf(suites);
-        return { predictedMs, boundMs, r: await run(wt, suites, boundMs) };
-      },
+      ...judge, narrow, narrowUnreadable, selection, passes, own: own.ran,
       head: () => (ports.head ?? ((w) => hostWorktreeGitAsync(w, ["rev-parse", "HEAD"]).then((t) => t.trim())))(wt),
       isUncovered: (output) => COVERAGE_UNCOVERED_HEADLINE.test(output),
       refusalText: coverageRefusalText,
       isMissingSf: (output) => COVERAGE_MISSING_SF.test(output),
-      // W1-T16405: the build's own push attributes a failure too; only the fix push refuses on it (coverageVerdictRefuses).
-      rerun: site !== COVERAGE_FIX_PUSH_SITE && site !== COVERAGE_BUILD_PUSH_SITE ? undefined : async (suites, at) => {
-        const { boundMs } = boundOf(suites);
-        if (ports.rerun !== undefined) return ports.rerun(wt, suites, at, boundMs);
-        if (at === "head") return { boundMs, r: await sandboxedCoverageNode(wt, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
-        const tree = await (base ??= cutCoverageBase(wt));
-        if (tree.reason !== undefined) return { boundMs, r: { status: null, output: "", timedOut: false, spawnError: tree.reason } };
-        if (suites.some((s) => !existsSync(join(tree.dir, s)))) return { absent: true };
-        return { boundMs, r: await sandboxedCoverageNode(tree.dir, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
-      },
     });
   } finally {
     if (base !== undefined) await releaseCoverageBase(wt, await base);
