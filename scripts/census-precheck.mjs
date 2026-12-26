@@ -2219,6 +2219,7 @@ export const PRECHECK_PARITY = {
   "test/bound-kind-declared.test.ts": { run: "census:bound-kind" },
   "test/ledger-literal-census.test.ts": { run: "census:ledger-literal" },
   "test/catch-erasure-ratchet.test.ts": { run: "census:catch-erasure" },
+  // negative-reachability-ratchet.test.ts uses an untracked-included census population.
   "test/negative-reachability-ratchet.test.ts": { run: "census:negative-reachability" },
   "test/authority-ratchet.test.ts": { run: "census:authority" },
   "test/no-shallowing-of-the-canonical-checkout.test.ts": { run: "census:no-shallowing" },
