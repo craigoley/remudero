@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
-import { SDK_WEEKLY_ONLY_REASON, sdkProbeSnapshot, type UsageSnapshot } from "#src/lib/headroom.js";
+import { SDK_WEEKLY_ONLY_REASON, headroomExhausted, sdkProbeSnapshot, type UsageSnapshot } from "#src/lib/headroom.js";
 import { isFailureShapedStep } from "#src/lib/scout-gardener.js";
 import { readUsageSnapshotAsync, readUsageSnapshotPreferSdk } from "#test/helpers/run-task-test.js";
 
@@ -57,13 +57,39 @@ test("W1-T19098: usage.probe_failed no longer recurs", async () => {
     assert.ok(weekly[0]!.shape, "with the shape that shows which window was missing");
   }
   assert.equal(isFailureShapedStep("usage.weekly_only"), false, "the scout does not count the new step as a failure");
+
+  // The probe did not fail: the governor holds or dispatches on this reading.
+  const governed = async (utilization: number) => {
+    const { snap } = await readRows(() => ({
+      viaSdk: async (sink) => sdkProbeSnapshot({ ...WEEKLY_ONLY_SDK, rate_limits: { five_hour: null, seven_day: { utilization } } }, sink),
+      viaCli: () => assert.fail("a read SDK answer needs no CLI fallback"),
+    }));
+    assert.ok(snap);
+    return headroomExhausted(snap)?.window;
+  };
+  assert.equal(await governed(99), "weekly (all models)", "a spent weekly window holds dispatch");
+  assert.equal(await governed(40), undefined, "a weekly window with headroom does not");
 });
 
 test("W1-T19098: the symptom is still recorded when its failure occurs", async () => {
-  const unreadable = await readRows((config) => ({
-    viaSdk: async (sink) => sdkProbeSnapshot({ ...WEEKLY_ONLY_SDK, rate_limits: null }, sink),
-    viaCli: (sink) => readUsageSnapshotAsync(config, async () => "Total cost: $0.00\n", sink, 5_000),
-  }));
+  const failedStages = (rows: Row[]) => rows.filter((row) => row.step === "usage.probe_failed").map((row) => row.stage);
+  // Every SDK answer the governor cannot decide on is a failure, and none of them reads as weekly-only.
+  const unusableAnswers = [
+    { ...WEEKLY_ONLY_SDK, rate_limits_available: false },
+    { ...WEEKLY_ONLY_SDK, rate_limits: null },
+    { ...WEEKLY_ONLY_SDK, rate_limits: { five_hour: null, seven_day: null } },
+    { ...WEEKLY_ONLY_SDK, rate_limits: { five_hour: null, seven_day: { utilization: null } } },
+    { ...WEEKLY_ONLY_SDK, rate_limits: { five_hour: { utilization: 10 }, seven_day: null } },
+  ];
+  for (const answer of unusableAnswers) {
+    const { snap, rows } = await readRows((config) => ({
+      viaSdk: async (sink) => sdkProbeSnapshot(answer, sink),
+      viaCli: (sink) => readUsageSnapshotAsync(config, async () => "Total cost: $0.00\n", sink, 5_000),
+    }));
+    assert.equal(snap, undefined, JSON.stringify(answer));
+    assert.deepEqual(failedStages(rows), ["sdk", "parse"], JSON.stringify(answer));
+    assert.equal(rows.some((row) => row.step === "usage.weekly_only"), false, JSON.stringify(answer));
+  }
   const unspawnable = await readRows((config) => ({
     viaSdk: async () => {
       throw new Error("transport refused");
@@ -79,9 +105,6 @@ test("W1-T19098: the symptom is still recorded when its failure occurs", async (
     viaCli: (sink) => readUsageSnapshotAsync(config, async () => WEEKLY_ONLY_CLI, sink, 5_000),
   }));
 
-  const failedStages = (rows: Row[]) => rows.filter((row) => row.step === "usage.probe_failed").map((row) => row.stage);
-  assert.equal(unreadable.snap, undefined);
-  assert.deepEqual(failedStages(unreadable.rows), ["sdk", "parse"]);
   assert.equal(unspawnable.snap, undefined);
   assert.deepEqual(failedStages(unspawnable.rows), ["sdk", "spawn"]);
   assert.ok(degraded.snap, "the CLI's weekly windows are read");
