@@ -36,6 +36,7 @@ import {
   PROOF_REPAIR_FIX_MODE,
   type FixDeps,
   type FixOutcome,
+  type PinRequestJudgePorts,
 } from "./cli/commands/fix.js";
 export { DEFAULT_FIX_RETRIGGER_CAP, CI_LOG_LINE_PREFIX_RE, CI_LOG_BANNER_RE, CI_LOG_BARE_TIMESTAMP_RE, CI_LOG_DIAGNOSTIC_RE, PROOF_REPAIR_FIX_MODE_RULES, PROOF_REPAIR_FIX_MODE };
 export type { FixRoundLanding, GeneratorFixResult, FixRungGateRemedyScopeDeadlock, FixRebaseFacts, FixRebaseDecision, FixDeps, FixOutcome };
@@ -8657,6 +8658,12 @@ async function requestFixScopeAmendment(
     // A shard can be refused before the writer reaches its own cleanup block.
     if (existsSync(checkout)) ports.worktreeRemove(ports.repoDir, checkout);
   }
+}
+
+/** The machine-filing judge, asked by a repair about replaced expected values: the same mount, prompt and confidence bar. */
+export function buildPinRequestJudge(log: (step: string, extra?: Record<string, unknown>) => void, spawn?: typeof spawnWorker): PinRequestJudgePorts {
+  const { riskJudge, riskPolicy } = productionFilingRiskJudge({ repoRoot, log, ...(spawn ? { spawn } : {}) });
+  return { judge: riskJudge, confidenceThreshold: () => riskPolicy().confidenceThreshold };
 }
 
 function buildOpsScopeAmendmentIo(
@@ -37778,67 +37785,12 @@ export function productionMechanicalPort(opts: {
   };
 }
 
-export function productionMachineFilingJudgePorts(opts: {
-  repoRoot: string;
-  stateDir: string;
-  worktreesRoot: string;
-  owner: string;
-  repo: string;
-  log: (step: string, extra?: Record<string, unknown>) => void;
-  spawn?: typeof spawnWorker;
-  fetcher?: GhApiFetcher;
-  clock?: Clock;
-  /** Test files main's CI failed at a sha (W1-T9694). Absent: read from GitHub, as the flake-incident gardener does. */
-  mainFailures?: SelectorShadowMainFailures;
-  /** W1-T12221: the shared landing of task files, as {@link GardenCheckoutOpts.taskFilesLanding}. */
-  taskFilesLanding?: GardenCheckoutOpts["taskFilesLanding"];
-  /** W1-T15246: the ops snapshot the judge's plan composes with. Absent: the named destination's snapshot is read. */
-  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
-}): MachineJudgePorts {
+/** The filing risk judge alone: its mount, its confidence bar and one spend row per attempt. A caller that only asks for a
+ *  ruling, as a repair does, takes this and none of the checkout and GitHub ports around it. */
+function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string, extra?: Record<string, unknown>) => void;
+  spawn?: typeof spawnWorker }): Required<Pick<MachineJudgePorts, "riskJudge" | "riskPolicy">> {
   let mount: Mount | undefined;
-  const fetcher = opts.fetcher ?? ghJson;
-  // W1-T15246: the ops-only records of the plan the pass read (held, never ruled on), and why none are composed when the ops catalog is not.
-  let ops: { ids: ReadonlySet<string>; refusal?: string } = { ids: new Set() };
-  let held: ReadonlySet<string> = new Set();
-  let refusalLogged: string | undefined;
   return {
-    ops: () => ops,
-    opsHeld: () => held,
-    codeRoot: opts.repoRoot,
-    mechanical: productionMechanicalPort({ repoRoot: opts.repoRoot, stateDir: opts.stateDir, clock: opts.clock }),
-    flakeEvidence: flakeJudgeEvidencePort({
-      stateDir: opts.stateDir, log: opts.log, clock: opts.clock ?? systemClock,
-      mainFailures: opts.mainFailures ?? selectorShadowMainFailures(opts.owner, opts.repo),
-      // ledger-read-intent: live — the main.repair rows the main-health rung itself reads.
-      repairs: () => [...mainRepairRecordsFromLedger(readLedgerLines(join(opts.stateDir, LEDGER_FILENAME))).values()],
-    }),
-    stateDir: opts.stateDir,
-    plan: async () => {
-      const mainSha = await mainTipViaGit(opts.repoRoot);
-      const committed = await loadPlanAtRefAsync(opts.repoRoot, relative(opts.repoRoot, resolveRepoLayout(opts.repoRoot).planMonolith), mainSha);
-      // The judge uses sourcePath to address the corresponding record in its fresh landing
-      // checkout. Keep those paths anchored here while every record's bytes come from mainSha.
-      const tasks = committed.tasks.map(task => ({
-        ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
-      }));
-      // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
-      // W1-T17635: the named destination's checkout anchors the ops records, also when the snapshot is handed in.
-      const destination = planDestinationRepository(opts.stateDir);
-      const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
-        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
-          ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
-      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
-      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
-      const judgeOps = source.opsCheckoutDir !== undefined;
-      held = judgeOps ? new Set() : source.opsIds;
-      ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
-      // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
-      if (source.refusal !== refusalLogged) {
-        refusalLogged = source.refusal;
-        if (source.refusal !== undefined) opts.log("machine_judge.ops_composition_refused", { outcome: source.refusal });
-      }
-      return source.plan;
-    },
     riskJudge: (input) => {
       if (!mount) {
         const mounts = loadMounts(mountsPath(opts.repoRoot));
@@ -37899,6 +37851,70 @@ export function productionMachineFilingJudgePorts(opts: {
         } })(input);
     },
     riskPolicy: () => readRiskPolicy(policyPath(opts.repoRoot)),
+  };
+}
+
+export function productionMachineFilingJudgePorts(opts: {
+  repoRoot: string;
+  stateDir: string;
+  worktreesRoot: string;
+  owner: string;
+  repo: string;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  spawn?: typeof spawnWorker;
+  fetcher?: GhApiFetcher;
+  clock?: Clock;
+  /** Test files main's CI failed at a sha (W1-T9694). Absent: read from GitHub, as the flake-incident gardener does. */
+  mainFailures?: SelectorShadowMainFailures;
+  /** W1-T12221: the shared landing of task files, as {@link GardenCheckoutOpts.taskFilesLanding}. */
+  taskFilesLanding?: GardenCheckoutOpts["taskFilesLanding"];
+  /** W1-T15246: the ops snapshot the judge's plan composes with. Absent: the named destination's snapshot is read. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
+}): MachineJudgePorts {
+  const fetcher = opts.fetcher ?? ghJson;
+  // W1-T15246: the ops-only records of the plan the pass read (held, never ruled on), and why none are composed when the ops catalog is not.
+  let ops: { ids: ReadonlySet<string>; refusal?: string } = { ids: new Set() };
+  let held: ReadonlySet<string> = new Set();
+  let refusalLogged: string | undefined;
+  return {
+    ops: () => ops,
+    opsHeld: () => held,
+    codeRoot: opts.repoRoot,
+    mechanical: productionMechanicalPort({ repoRoot: opts.repoRoot, stateDir: opts.stateDir, clock: opts.clock }),
+    flakeEvidence: flakeJudgeEvidencePort({
+      stateDir: opts.stateDir, log: opts.log, clock: opts.clock ?? systemClock,
+      mainFailures: opts.mainFailures ?? selectorShadowMainFailures(opts.owner, opts.repo),
+      // ledger-read-intent: live — the main.repair rows the main-health rung itself reads.
+      repairs: () => [...mainRepairRecordsFromLedger(readLedgerLines(join(opts.stateDir, LEDGER_FILENAME))).values()],
+    }),
+    stateDir: opts.stateDir,
+    plan: async () => {
+      const mainSha = await mainTipViaGit(opts.repoRoot);
+      const committed = await loadPlanAtRefAsync(opts.repoRoot, relative(opts.repoRoot, resolveRepoLayout(opts.repoRoot).planMonolith), mainSha);
+      // The judge uses sourcePath to address the corresponding record in its fresh landing
+      // checkout. Keep those paths anchored here while every record's bytes come from mainSha.
+      const tasks = committed.tasks.map(task => ({
+        ...task, sourcePath: join(opts.repoRoot, task.sourcePath!.slice(mainSha.length + 1)),
+      }));
+      // W1-T15246: the dispatch composition's plan; its ops-only records are held, never ruled on, and carry no sourcePath.
+      // W1-T17635: the named destination's checkout anchors the ops records, also when the snapshot is handed in.
+      const destination = planDestinationRepository(opts.stateDir);
+      const source = await machineJudgeComposedPlan({ tasks, byId: new Map(tasks.map(task => [task.id, task])) },
+        { stateDir: opts.stateDir, ...(opts.opsSnapshot === undefined ? {} : { opsSnapshot: opts.opsSnapshot }),
+          ...(destination.outcome === "named" ? { opsCheckoutDir: destination.checkoutDir } : {}) });
+      // W1-T17635: an ops-only record anchored in the ops checkout is judged and lands through openOpsWorkspace (W1-T14656);
+      // only one with no known checkout is held. Every machine filing lands in ops since core's catalog closed (W1-T14343).
+      const judgeOps = source.opsCheckoutDir !== undefined;
+      held = judgeOps ? new Set() : source.opsIds;
+      ops = { ids: judgeOps ? source.opsIds : new Set(), ...(source.refusal === undefined ? {} : { refusal: source.refusal }) };
+      // One row per change of refusal, carrying the outcome code alone: never a title, path or id.
+      if (source.refusal !== refusalLogged) {
+        refusalLogged = source.refusal;
+        if (source.refusal !== undefined) opts.log("machine_judge.ops_composition_refused", { outcome: source.refusal });
+      }
+      return source.plan;
+    },
+    ...productionFilingRiskJudge(opts),
     gardenRecord: (family) => gardenFamilyRecord(opts.stateDir, family),
     operatorReleases: () => readOperatorReleaseRecords(opts.stateDir),
     releaseLedgerLines: () => readReleaseLedgerLines(join(opts.stateDir, LEDGER_FILENAME)),
@@ -45107,6 +45123,7 @@ export function fixCommandHost(): FixCommandHost {
     get buildProofAmendmentGitOps() { return buildProofAmendmentGitOps; },
     get buildProofAmendmentWritePorts() { return buildProofAmendmentWritePorts; },
     get buildOpsScopeAmendmentIo() { return buildOpsScopeAmendmentIo; },
+    get buildPinRequestJudge() { return buildPinRequestJudge; },
     get requestFixScopeAmendment() { return requestFixScopeAmendment; },
     get buildSweepEffects() { return buildSweepEffects; },
     get checkFixCensusSnapshotAsync() { return checkFixCensusSnapshotAsync; },
