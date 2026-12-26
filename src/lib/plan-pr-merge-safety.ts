@@ -198,8 +198,27 @@ export function onlyWriteOnlyBaselineRefreshes(prFiles: readonly string[] | unde
  *  merged tree and not sent through CI again (the operator's decision, 2026-12-23). A PR that edits one itself is not. */
 const CI_WORKFLOWS: ReadonlySet<string> = new Set([".github/workflows/ci.yml", ".github/workflows/ci-gate.yml"]);
 
-/** W1-T17930 — is everything that refreshes this PR a main change the merged-tree check judges: to the PR's own files, or to
- *  the CI workflows (W1-T18476)? The write-only ledger step baseline may stand beside either, because that check runs its
+/** The package manifests. A PR that edits neither lands on main's, and the merged-tree check compiles against their install. */
+const PACKAGE_FILES: readonly string[] = ["package.json", "package-lock.json"];
+
+/** W1-T19116 — the suites that enforce each limits file. The merged-tree check runs them when main changed the file, so a
+ *  passed PR is not sent through CI again for it (the operator's decision, 2026-12-26). A limits file not named here still
+ *  refreshes the branch. */
+export const MERGED_TREE_SUITES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["scripts/bound-kind-baseline.json", ["test/bound-kind-declared.test.ts"]],
+  ["scripts/census-precheck-parity-baseline.json", ["test/every-ci-census-is-asked-before-the-push.test.ts", "test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts"]],
+  ["scripts/knowledge-budget-baseline.json", ["test/knowledge-budget-derivation.test.ts", "test/claude-md-rules-reach-their-scope.test.ts"]],
+  ["scripts/plan-reader-catalog-baseline.json", ["test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts"]],
+]);
+
+/** The suites the merged-tree check owes main's changes to the limits files. */
+export function limitsSuitesFor(mainFiles: readonly string[]): string[] {
+  return mainFiles.flatMap((f) => MERGED_TREE_SUITES.get(f) ?? []);
+}
+
+/** W1-T17930 — is everything that refreshes this PR a main change the merged-tree check judges: to the PR's own files, to the
+ *  CI workflows (W1-T18476), or to the package files or a {@link MERGED_TREE_SUITES} file (W1-T19116), which the PR must not
+ *  edit itself? The write-only ledger step baseline may stand beside either, because that check runs its
  *  gate too (W1-T18270), and with main's own edit to the gate's script it is a change of its own: the check runs that script
  *  (W1-T18529). Any other refresh-relevant path, a PR that edits that script or a file it imports, a PR that edits a CI
  *  workflow main changed, an unread or cut list, or no such change at all answers no. */
@@ -209,9 +228,14 @@ export function onlyOwnFilesRefresh(prFiles: readonly string[] | undefined, base
   if (prFiles.some((f) => WRITE_ONLY_LEDGER_GATE_FILES.includes(f))) return false;
   const workflow = base.files.some((f) => CI_WORKFLOWS.has(f));
   if (workflow && prFiles.some((f) => CI_WORKFLOWS.has(f))) return false;
-  const rest = { ...base, files: base.files.filter((f) => f !== WRITE_ONLY_LEDGER_BASELINE && !CI_WORKFLOWS.has(f)) };
+  const packages = base.files.some((f) => PACKAGE_FILES.includes(f));
+  if (packages && prFiles.some((f) => PACKAGE_FILES.includes(f))) return false;
+  const limits = base.files.filter((f) => MERGED_TREE_SUITES.has(f));
+  if ([...limits, ...limitsSuitesFor(limits)].some((f) => prFiles.includes(f))) return false;
+  const judged = new Set([WRITE_ONLY_LEDGER_BASELINE, ...CI_WORKFLOWS, ...PACKAGE_FILES, ...limits]);
+  const rest = { ...base, files: base.files.filter((f) => !judged.has(f)) };
   const { reason } = distanceRefreshCause(0, prFiles, rest, Infinity);
-  if (reason === undefined) return workflow || (gated && base.files.includes(WRITE_ONLY_LEDGER_GATE_SCRIPT));
+  if (reason === undefined) return workflow || packages || limits.length > 0 || (gated && base.files.includes(WRITE_ONLY_LEDGER_GATE_SCRIPT));
   return reason === "distance-overlap" && distanceRefreshCause(0, prFiles, rest, Infinity, { pastOwnFilesBound: true }).reason === undefined;
 }
 
