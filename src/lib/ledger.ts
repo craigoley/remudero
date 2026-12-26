@@ -682,6 +682,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.in_flight_review_abandoned", // W1-T12229: restart-cycle recovery needs the pre-cancel review identity and age after rotation.
   DISPATCH_PICK_SCORED_STEP, // W1-T15198: boot restores measured waits even after a quiet week.
   "dispatch.claim", // W1-T9001: promise recovery uses the earliest claim to bound its archive read.
+  // reclaimSilentDispatchClaim (dispatch-claim.ts) dedups by judged sha; daemon.ts's claim reader finds the last row by ref and sha.
+  "dispatch.claim_unrenewed",
   "memory_read.recovered", // W1-T7720: past recovery durations derive the sustained-unreadable bound.
   "sweep.fix.owner_residue_preserved", // W1-T6434: the next fix round reads the preserved patch it names.
   "host_resource.janitor_pass", // Recover the cursor if the gardener stopped after appending the row.

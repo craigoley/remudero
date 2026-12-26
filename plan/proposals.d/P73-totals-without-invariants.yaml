@@ -12,6 +12,8 @@
 # gate-side ships (W1-T15600, W1-T15807, W1-T15808, W1-T15821 and seven more) outside the merge-state join, unexplained.
 # R138: closure prints src at 1.92 (48 merges of 25 attempts) as a rate, unrefused; docs prints 6 of 2, plan-lint 4 of 1,
 # design 1 of 0. Types and classes reconcile at 32 runs / $22.496 / 4 merged a third cycle (a covered window, DR-18(i)).
+# R140: closure prints src at 1.031 (66 merges of 64 attempts) and plan-lint 3 of 0; G-17 prices 4 triage rows at $0.27
+# while calibration prices the lane's 4 runs at $0.000. Types and classes reconcile at 40 runs / $59.374 a fifth cycle.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open
