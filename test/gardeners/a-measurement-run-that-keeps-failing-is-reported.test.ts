@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -10,6 +10,7 @@ import { escalate, type IssueGateway, type OpenIssue } from "#src/lib/escalate.j
 import { productionGardenerOverseerPorts, runGardenerOverseer } from "#src/lib/gardener-overseer.js";
 import { measurementCadenceChildLogPath, measurementCadenceChildMain, measurementCadenceChildRunner, type MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const HOUR = 3_600_000;
 const T0 = Date.parse("2026-12-25T09:29:00Z");
@@ -21,6 +22,8 @@ function fleet(t: TestContext) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}run-health-`));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   mkdirSync(join(dir, "state"), { recursive: true });
+  mkdirSync(join(dir, "plan"));
+  copyFileSync(join(REPO_ROOT, "plan", "policy.yaml"), join(dir, "plan", "policy.yaml"));
   const stateDir = join(dir, "state");
   const statePath = join(stateDir, "measurement-cadence-child.json");
   writeFileSync(join(stateDir, "ledger.ndjson"), "");
@@ -149,6 +152,14 @@ test("W1-T19132: with no lost run on record, eighteen hours without a finished r
   assert.equal(f.issues.length, 1);
   assert.match(f.issues[0]!.title, /no measurement run has finished for more than 18 hours/);
   assert.match(f.issues[0]!.body, /No run is recorded as lost, so a run hangs or none starts/);
+  // The first run ever hangs, so there is no finished run to count from.
+  const first = fleet(t);
+  first.at(T0).start(true);
+  first.at(T0 + 18 * HOUR).oversee();
+  assert.equal(first.issues.length, 0);
+  first.at(T0 + 18.1 * HOUR).oversee();
+  assert.match(first.issues[0]!.title, /no measurement run has finished for more than 18 hours/);
+  assert.match(first.issues[0]!.body, /No finished run is on record\. The first on record started at 2026-12-25T09:29:00\.000Z\./);
 });
 
 test("W1-T19132: the digest's knowledge line names the day of its measurement", () => {

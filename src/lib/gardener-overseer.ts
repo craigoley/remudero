@@ -14,10 +14,9 @@ import { briefCause } from "./flow-remedy-gardener.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.js";
-import { readMeasurementRunHistory } from "./measurement-cadence.js";
-import { measurementRunEscalation, measurementRunFault, type MeasurementRunReading } from "./measurement-run-health.js";
+import { measurementRunEscalation, measurementRunFault, readMeasurementRunHistory, type MeasurementRunReading } from "./measurement-run-health.js";
 import { planDestinationRepository } from "./plan-destination.js";
-import { installPolicyPath, loadPolicy } from "./policy.js";
+import { loadPolicy, policyPath } from "./policy.js";
 import { loadRetroAttemptRecord, type RetroAttemptRecord } from "./retro.js";
 
 /**
@@ -1225,6 +1224,7 @@ export function productionGardenerOverseerPorts(opts: {
   registeredGardenNames?: GardenerOverseerPorts["registeredGardenNames"];
 }): GardenerOverseerPorts {
   const clock = opts.clock ?? systemClock;
+  const checkout = opts.repoRoot;
   // Read lazily and once per pass: only a merged ci-friction filing awaiting its verdict needs them.
   let remedies: CiFrictionRemedyTask[] | undefined;
   let rounds: RemedyRound[] | undefined;
@@ -1317,7 +1317,7 @@ export function productionGardenerOverseerPorts(opts: {
     measurementRuns: () => {
       const history = readMeasurementRunHistory(opts.stateDir);
       if (history === undefined) return undefined;
-      const { enabled, minIntervalMinutes } = loadPolicy(installPolicyPath()).values.measurementCadence;
+      const { enabled, minIntervalMinutes } = loadPolicy(policyPath(checkout)).values.measurementCadence;
       return { ...history, enabled, minIntervalMinutes };
     },
     prInfo: (url) => {

@@ -1,4 +1,4 @@
-import { deathLine, withUnfinishedRun, type MeasurementRunHistory, type UnfinishedRun } from "./measurement-run-health.js";
+import { deathLine, measurementRunHistory, withUnfinishedRun, type MeasurementRunHistory, type UnfinishedRun } from "./measurement-run-health.js";
 import { clusterRefusalReasons, type RefusalClusterPorts, type RefusalClusterResult } from "./refusal-clusters.js";
 import { inboxMechanicalProposalDigest, inboxSemanticDigest, mechanicalAskPurpose, stampMechanicalAsk } from "./inbox-retirement.js";
 import { PLAN_MOVE_HOLD_RULE, composeRecordStatuses, readPlanMoveActive, reconcilePlanByFile, reconcileRecordStatus, requeueRevertedShard, type PlanMoveHold, type RevertedRequeue } from "./plan-reconcile.js";
@@ -4579,21 +4579,6 @@ function deadRun(state: CadenceChildState<unknown, unknown>, death: CadenceChild
   return { runId: state.runId, startedAt: state.startedAt, cause: named.cause === "recycled" ? "container_change" : "crash", detail: named.detail };
 }
 
-/** W1-T19132: which runs finished and which were lost, up to and including the one `state` describes. */
-function cadenceRunHistory(state: CadenceChildState<unknown, unknown>): MeasurementRunHistory {
-  if (state.status === "done") return { lastFinishedAt: state.finishedAt ?? state.phase?.at ?? state.startedAt };
-  const history = state.history ?? {};
-  if (state.status === "running" || (state.status === "discarded" && state.history !== undefined)) return history;
-  const detail = deathLine(state.error ?? "no error recorded");
-  return withUnfinishedRun(history, { runId: state.runId, startedAt: state.startedAt, cause: state.status === "failed" ? "error" : "crash", detail });
-}
-
-/** W1-T19132: that history from the run's state file; `undefined` when there is no file or it cannot be read. */
-export function readMeasurementRunHistory(stateDir: string): MeasurementRunHistory | undefined {
-  const read = readChildState<unknown, unknown>(join(stateDir, "measurement-cadence-child.json"));
-  return read.kind === "ok" ? cadenceRunHistory(read.state) : undefined;
-}
-
 function writeChildState<Result, Input>(path: string, state: CadenceChildState<Result, Input>): void {
   writeAtomic(path, `${JSON.stringify(state)}\n`);
 }
@@ -4695,7 +4680,7 @@ function cadenceChildRunner<Result, Input = undefined>(
       const state = read.kind === "ok" && read.state.status === "running" ? read.state : undefined;
       if (!state) {
         const completed = label === "measurement cadence" && read.kind === "ok" ? doneMeasurementCompletion(read.state) : undefined;
-        const history = read.kind === "ok" ? cadenceRunHistory(read.state) : undefined;
+        const history = read.kind === "ok" ? measurementRunHistory(read.state) : undefined;
         return fire ? startFresh(input, undefined, { previousMeasurementCompletion: completed, history }) : { kind: "none" };
       }
       if (isAlive(state.pid)) {

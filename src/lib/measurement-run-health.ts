@@ -6,6 +6,8 @@
  * last result. The run's state file now carries this history from run to run, because a daemon restart can lose any
  * ledger row about a run but not that file. The gardener overseer reads it and holds one finding while runs are lost.
  */
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Escalation } from "./escalate.js";
 
 /** Why a run ended without a result. A container change is no fault of the run, so it is named apart from a crash. */
@@ -29,6 +31,19 @@ export interface UnfinishedRuns {
 export interface MeasurementRunHistory {
   lastFinishedAt?: string;
   unfinished?: UnfinishedRuns;
+  /** When the run now under way started. With no run before it on record, the wait for a finished run counts from here. */
+  runningSince?: string;
+}
+
+/** What this file reads of the run's state file (measurement-cadence.ts writes it). */
+export interface MeasurementRunState {
+  runId: string;
+  startedAt: string;
+  status: "running" | "done" | "failed" | "discarded";
+  finishedAt?: string;
+  phase?: { at: string };
+  error?: string;
+  history?: MeasurementRunHistory;
 }
 
 export interface MeasurementRunReading extends MeasurementRunHistory {
@@ -60,6 +75,26 @@ export function withUnfinishedRun(history: MeasurementRunHistory, run: Unfinishe
   return { ...history, unfinished: { runs: (before?.runs ?? 0) + 1, causes, since: before?.since ?? run.startedAt, newest: run } };
 }
 
+/** Which runs finished and which were lost, up to and including the one `state` describes. */
+export function measurementRunHistory(state: MeasurementRunState): MeasurementRunHistory {
+  if (state.status === "done") return { lastFinishedAt: state.finishedAt ?? state.phase?.at ?? state.startedAt };
+  const history = state.history ?? {};
+  if (state.status === "running") return { ...history, runningSince: state.startedAt };
+  if (state.status === "discarded" && state.history !== undefined) return history;
+  const detail = deathLine(state.error ?? "no error recorded");
+  return withUnfinishedRun(history, { runId: state.runId, startedAt: state.startedAt, cause: state.status === "failed" ? "error" : "crash", detail });
+}
+
+/** That history from the run's state file; `undefined` when there is no file or it cannot be read. */
+export function readMeasurementRunHistory(stateDir: string): MeasurementRunHistory | undefined {
+  try {
+    const state = JSON.parse(readFileSync(join(stateDir, "measurement-cadence-child.json"), "utf8")) as MeasurementRunState | null;
+    return typeof state?.runId === "string" && typeof state.startedAt === "string" ? measurementRunHistory(state) : undefined;
+  } catch {
+    return undefined; // no reading, so no finding opens or closes on it; the next start of a run writes the file anew
+  }
+}
+
 export interface MeasurementRunFault {
   runs: number;
   summary: string;
@@ -75,10 +110,11 @@ export function measurementRunFault(reading: MeasurementRunReading, nowMs: numbe
   if (!reading.enabled) return undefined;
   const { unfinished, lastFinishedAt } = reading;
   const runs = unfinished?.runs ?? 0;
-  const quietMs = lastFinishedAt === undefined ? 0 : nowMs - Date.parse(lastFinishedAt);
+  const waitingSince = lastFinishedAt ?? unfinished?.since ?? reading.runningSince;
+  const quietMs = waitingSince === undefined ? 0 : nowMs - Date.parse(waitingSince);
   const overdueMs = OVERDUE_INTERVALS * reading.minIntervalMinutes * MINUTE_MS;
   if (runs < UNFINISHED_RUNS_LIMIT && !(quietMs > overdueMs)) return undefined;
-  const last = lastFinishedAt === undefined ? "No finished run is on record." : `The last run that finished ended at ${lastFinishedAt}.`;
+  const last = lastFinishedAt === undefined ? `No finished run is on record. The first on record started at ${waitingSince ?? "an unknown time"}.` : `The last run that finished ended at ${lastFinishedAt}.`;
   const causes = Object.entries(unfinished?.causes ?? {}).map(([cause, n]) => `${n} ${CAUSE_TEXT[cause as UnfinishedRunCause]}`).join(", ");
   const newest = unfinished?.newest;
   return {
