@@ -131,6 +131,46 @@ test("a green re-read at the snapshot head reads the live head before it admits 
   assert.deepEqual(s.calls.slice(s.calls.indexOf(`checks:${HEAD}`)), [`checks:${HEAD}`, "head:asked-github", `merge:${HEAD}`]);
 });
 
+test("every arm, enqueue and merge write of a reviewed head reads the live head first, whatever GitHub reports", async () => {
+  const state = (mergeableState: string, behindBy = 0) => () => ({ mergeable: "MERGEABLE", behindBy, mergeableState });
+  const cases: Array<[string, Partial<ArmDeps<true>>, string]> = [
+    ["clean plan PR", { readMergeFacts: state("clean") }, `merge:${HEAD}`],
+    ["unstable plan PR", { readMergeFacts: state("unstable") }, `merge:${HEAD}`],
+    ["clean code PR", codePr(CLEAN_STATUS), `merge:${HEAD}`],
+    ["quota fallback", codePr("API rate limit exceeded"), `merge:${HEAD}`],
+    ["auto-merge arm", { readPlanTouch: () => "untouched", readMergeFacts: state("blocked") }, "armAuto"],
+    ["merge-queue arm", { mergeQueue: () => true }, "armAuto"],
+  ];
+  for (const [kind, over, write] of cases) {
+    const same = scene(over);
+    await armAutoMergeDetailedAsync(PR_URL, TASK, same.deps);
+    assert.ok(same.calls.includes("head:asked-github"), `${kind}: the live head is asked of GitHub`);
+    if (write.startsWith("merge:")) assert.deepEqual(merges(same.calls), [write], kind);
+
+    // The push lands after the snapshot read, and the facts name no head: only the read before the write can see it.
+    const moved = scene(over);
+    let reads = 0;
+    moved.deps.headSha = () => (reads++ === 0 ? HEAD : MOVED);
+    const refused = await armAutoMergeDetailedAsync(PR_URL, TASK, moved.deps);
+    assert.equal(refused.outcome, "direct-merge-preflight-refused", kind);
+    assert.match(String(refused.directMergePreflight?.error), new RegExp(`head moved from ${HEAD} to ${MOVED}`), kind);
+    assert.deepEqual(merges(moved.calls), [], kind);
+  }
+});
+
+test("an unreadable live head admits no write and is asked again on a later pass", async () => {
+  const s = scene({ readMergeFacts: () => ({ mergeable: "MERGEABLE", behindBy: 0, mergeableState: "clean" }) });
+  let reads = 0;
+  s.deps.headSha = () => {
+    if (reads++ > 0) throw new Error("HTTP 502");
+    return HEAD;
+  };
+  const refused = await armAutoMergeDetailedAsync(PR_URL, TASK, s.deps);
+  assert.equal(refused.outcome, "direct-merge-preflight-refused");
+  assert.deepEqual(refused.directMergePreflight, { priorHeadSha: HEAD, remedy: "retry-later", error: "HTTP 502" });
+  assert.deepEqual(merges(s.calls), []);
+});
+
 test("a head that moved between the snapshot and the green re-read is refused for the next pass, naming both heads", async () => {
   const s = scene();
   s.deps.readChecksGreenReviewed = () => {
