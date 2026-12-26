@@ -81,7 +81,7 @@ import { appendLedger, TASK_RECORD_ABSENT_STEP } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
-import { benchmarkNonDispatchSpawn, callerOwnsBenchmarkReceipt, type BenchmarkStackEvidence, dispatchTaskShape, fixLaneBenchmarkWork, type BenchmarkWorkInput } from "../../lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, callerOwnsBenchmarkReceipt, type BenchmarkStackEvidence, dispatchTaskShape, fixLaneBenchmarkWork, taskRecordBenchmarkWork, type BenchmarkWorkInput } from "../../lib/benchmark-run.js";
 import { type RepairReceiptContext } from "../../lib/repair-cost-evidence.js";
 import { type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -6614,8 +6614,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
-      if (parsed.tools.length === 0) return worker;
-      const paths = parsed.tools.filter(isPapercutRepositoryPath);
+      if (parsed.papercuts.length === 0) return worker;
+      const paths = parsed.papercuts.map((papercut) => papercut.tool).filter(isPapercutRepositoryPath);
       const identifyTool = paths.length === 0
         ? (knownTools ??= host.papercutTool(installRoot))
         : host.papercutTool(installRoot, await readReportedToolPaths(paths));
@@ -6623,9 +6623,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         taskClass, provider: worker.provider ?? implementMount.provider ?? "claude",
       });
       for (const row of papercuts.rows) {
-        if (countedPapercuts.has(row.tool_fingerprint)) continue;
+        // Once per run for each tool and symptom, so a second, different problem with one tool still counts.
+        const counted = `${row.tool_fingerprint}:${row.symptom}`;
+        if (countedPapercuts.has(counted)) continue;
         log(WORKER_PAPERCUT_STEP, row);
-        countedPapercuts.add(row.tool_fingerprint);
+        countedPapercuts.add(counted);
       }
       return worker;
     };
@@ -8710,7 +8712,8 @@ export async function maybeRunImplementSelfCheck(input: {
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
         prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha, proofEvidencePath }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
-        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId, excludeProviders: preference.excludeProviders }), bound, timeoutMs);
+        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId,
+        work: taskRecordBenchmarkWork(input.task), excludeProviders: preference.excludeProviders }), bound, timeoutMs);
       reviewerFields = selfCheckReviewerFields(preference, result.worker);
       return result.transcript;
     },

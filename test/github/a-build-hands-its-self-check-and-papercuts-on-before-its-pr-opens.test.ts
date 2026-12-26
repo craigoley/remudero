@@ -133,6 +133,15 @@ test("W1-T15815: a worker blocked before it can commit keeps papercut details ou
   assert.doesNotMatch(JSON.stringify(rows), /private-(?:trial|target|outcome|remedy)/);
 });
 
+test("W1-T19086: a run records each different problem with one tool, and a repeated one once", async () => {
+  const text = ["REPORT: implementation blocked", ...["crashed", "too-slow", "crashed"].map(symptom => `PAPERCUT: tool=git | symptom=${symptom} | tried=private-trial`),
+    "The checkout could not be updated."].join("\n");
+  const { rows } = await blockedImplement(workerResult({ provider: "codex", text }));
+  const findings = rows.filter(row => row.step === "worker.papercut");
+  assert.deepEqual(findings.map(row => [row.tool, row.symptom]), [["git", "crashed"], ["git", "too-slow"]]);
+  assert.doesNotMatch(JSON.stringify(rows), /private-trial/);
+});
+
 test("W1-T15815: a tool quota in a papercut does not shut the worker usage window", async (t: TestContext) => {
   // The doesNotMatch checks below forbid "03:17" anywhere in the ledger rows, and every row carries a wall-clock
   // `ts`. A CI run on 2026-12-05 wrote its rows at 03:17:30Z, so the papercut never leaked; the timestamps

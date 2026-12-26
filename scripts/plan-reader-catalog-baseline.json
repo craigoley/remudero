@@ -30,6 +30,7 @@
   { "file": "src/lib/panel-skill-run.ts", "catalog": "two-catalog", "reason": "Refine uses the public lookup followed by the ops lookup in resolveVerbTask." },
   { "file": "src/lib/papercuts.ts", "catalog": "two-catalog", "reason": "Papercut dedupe reads the public plan at main together with the ops plan, and refuses the pass when the ops plan is unavailable." },
   { "file": "src/lib/plan-gardener.ts", "catalog": "two-catalog", "reason": "The production inventory reads public tasks and a pinned ops snapshot." },
+  { "file": "src/lib/plan-lint-review.ts", "catalog": "public-by-design", "reason": "The review-time lint checks the plan in the pull request head checkout supplied by the caller." },
   { "file": "src/lib/plan-pr-emitter.ts", "catalog": "public-by-design", "reason": "The path literal identifies files in the plan PR being validated." },
   { "file": "src/lib/plan.ts", "catalog": "public-by-design", "reason": "The underlying loader parses one checkout's monolith and shards. A satellite checkout's core records resolve an unseen dependency in the running code checkout's plan; every wider composition still belongs to its callers." },
   { "file": "src/lib/pr-open.ts", "catalog": "two-catalog", "reason": "PR creation carries criteria from a public task record or from the canonical ops contract supplied by dispatch." },

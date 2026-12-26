@@ -586,7 +586,8 @@ function literalFixtureText(text) {
 function* fixtureLines(text, json = false) {
   if (json) {
     // Keep each JSON property visible even when several rows share one physical line.
-    for (const match of text.matchAll(/"(?:updated_at|updatedAt|lastActivityAt)"\s*:\s*"\d{4}-\d{2}-\d{2}T[^"\n]*"/g)) {
+    const names = [...new Set(AGED_FIELDS.map((row) => row.field))].join("|");
+    for (const match of text.matchAll(new RegExp(`"(?:${names})"\\s*:\\s*"\\d{4}-\\d{2}-\\d{2}T[^"\\n]*"`, "g"))) {
       yield { index: text.slice(0, match.index).split("\n").length - 1, line: match[0], offset: Buffer.byteLength(text.slice(0, match.index)) };
     }
     return;
@@ -1180,6 +1181,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   const alreadyExpired = [];
   const populationByFile = {};
   let population = 0;
+  const jsonRowsByFile = new Map();
   const testTexts = new Map(files.filter(file => file.endsWith(".test.ts")).map(file => [file, readFile(file)]));
 
   for (const file of new Set(files)) {
@@ -1190,7 +1192,12 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
-    const rows = AGED_FIELDS.filter((row) => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, text));
+    // A JSON fixture is measured against the same rows as a .ts one; a row scoped by `consumers`
+    // applies when a suite that loads the fixture names one of them. The 14-day row needs no such suite.
+    const rows = AGED_FIELDS.filter((row) => json
+      ? row.offsetDays === STALE_DAYS_OFFSET || readers.some(([, source]) => rowAppliesTo(row, source))
+      : rowAppliesTo(row, text));
+    if (json) jsonRowsByFile.set(file, rows);
     for (const { index, line, literalLine, offset } of fixtureLines(text, json)) {
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
@@ -1242,7 +1249,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
       const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
-      const baseRows = AGED_FIELDS.filter(row => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, baseText));
+      const baseRows = json ? (jsonRowsByFile.get(file) ?? []) : AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
       for (const { line, literalLine, offset } of fixtureLines(baseText, json)) {
         for (const row of baseRows) {
           const match = stampOnLine(line, row, baseConstants, offset, literalLine);
