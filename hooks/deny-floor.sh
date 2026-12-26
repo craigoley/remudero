@@ -1466,7 +1466,7 @@ gh_segment_api_is_write() {  # $1 = one hr_tokens line; true when it runs a `gh 
 
 # W1-T10311: rules 2, 5 and 10 classify the argv gh actually receives, including quoted words
 # and joined method flags. Skip redirections and heredoc bodies. Keep the raw-text checks as
-# backstops. Without jq, only those checks run. Rule 7 uses invokes_gh (W1-T5670, W1-T9281, W1-T14048).
+# backstops. Without jq, only those checks run. Rule 7 is W1-T1066's; invokes_gh is W1-T14048's, which made it read executed text only; W1-T5670 and W1-T9281 owned it before.
 # Falsifier: test/github/every-gh-rule-judges-the-argv-gh-receives.test.ts.
 gh_av_local=0 gh_av_nonlocal=0 gh_av_auth_mut=0 gh_av_pr_merge=0 gh_av_api_merge=0
 gh_av_write=0 gh_av_exempt=0 gh_av_inv_num="" gh_av_inv_repo=""

@@ -22,6 +22,7 @@ ACCEPTANCE PROOFS are EXECUTED by the reviewer, and CI's `rmd lint-plan` REFUSES
 any task you touch — an unparseable proof means your own proposal cannot merge. Common forms:
   proof: "unit test: test/<name>.test.ts"   — runs that whole test file
   proof: "grep: <pattern> in <path>"        — greps <pattern> in ONE real file or directory
+  proof: "grep: GREP_PROOF_DIALECT_RULES in src/lib/proof-grammar.ts >= 2"  — a minimum match count: passes only at 2 or more matched lines
 DEFAULT TO THE WHOLE-FILE `unit test:` FORM. You are FILING work, so its test does not exist
 yet: the path form parses NOW and executes that file once someone implements it, while a test
 title you invent would match zero tests forever. The path need not exist yet.
@@ -63,7 +64,7 @@ Accepted markers: `-`, `*`, `1.`, `1)`. Any other leading marker is not a bullet
 
 ## `grep:` proofs (`PROOF_DIALECT.grep`)
 
-Form: `grep: <pattern> in <path>`
+Form: `grep: <pattern> in <path>, with an optional >= N clause (a minimum match count, N a positive integer)`
 
 Path requirement: a `grep:` proof must name a FILE (a path whose final segment carries an extension, e.g. src/lib/plan.ts) — a directory target is not a proof of anything specific.
 
@@ -100,7 +101,7 @@ Use `unit test file: encoded:<base64url UTF-8 path>` to name a test file whose p
 
 ## Scenario-narrative bounds (`SCENARIO_NARRATIVE_BOUNDS`)
 
-A `unit test:` body reads as a multi-clause SCENARIO NARRATIVE, not a single test's title, and is refused by `proof-resolvability` (`looksLikeScenarioNarrative`, src/lib/task-linter.ts), when it carries 2+ commas, or carries `"; "` plus 1+ comma(s). No length limit applies: a long single title passes filing, and whether it resolves is judged when the build runs the proof.
+A `unit test:` body reads as a multi-clause SCENARIO NARRATIVE, not a single test's title, and is refused by `proof-resolvability` (`looksLikeScenarioNarrative`, src/lib/task-linter.ts), when it carries 2+ commas, or carries `"; "` plus 1+ comma(s). No length limit applies: a long single title passes filing, and whether it resolves is judged when the build runs the proof. Exception: a body that STARTS with a task id (such as `W1-T123` or `CONSOLE-T12`) is one title, whatever its commas and semicolons; filing accepts it, and the build fails it when no test matches.
 
 ## Verdict -> exit code (`rmd check-proof`, `CHECK_PROOF_EXIT`)
 

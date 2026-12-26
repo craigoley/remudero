@@ -15,10 +15,12 @@
 // fixed-string `grep -rl -F` over test/, so a prose mention alone recruits this file into
 // a teardown-shape guard it has no browser to satisfy.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { ensureBrowsers, pinnedPlaywrightCli, requiredChromiumDirs } from "#src/lib/review.js";
+import { ensureBrowsers, ownBrowserInstall, requiredChromiumDirs } from "#src/lib/review.js";
 import { playwrightCacheRoot } from "#src/lib/worker-home.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /** A trimmed real `node_modules/playwright-core/browsers.json` — the shape and the
  * exact revisions from the 1.62.0 bump that caused the incident. */
@@ -143,11 +145,11 @@ test("playwrightCacheRoot: PLAYWRIGHT_BROWSERS_PATH=0 means 'inside node_modules
   assert.equal(playwrightCacheRoot({ PLAYWRIGHT_BROWSERS_PATH: "" }, "linux", "/home/x"), "/home/x/.cache/ms-playwright");
 });
 
-test("pinnedPlaywrightCli: runs the CHECKOUT's own Playwright CLI, never a name npx could re-resolve", () => {
+test("ownBrowserInstall: runs this installation's Playwright CLI, never a name npx could re-resolve", () => {
   // `npx playwright install` would, on a cache miss, fetch whatever Playwright the
   // registry hands back — installing a revision the pinned tests do not want, which is
   // the very drift this preflight exists to end.
-  assert.equal(pinnedPlaywrightCli("/w/t"), "/w/t/node_modules/playwright/cli.js");
+  assert.equal(realpathSync(ownBrowserInstall()!.cli), realpathSync(join(REPO_ROOT, "node_modules", "playwright", "cli.js")));
 });
 
 test("browser preflight is wired into the real proof-execution path, gated to resolved browser-using test files", () => {

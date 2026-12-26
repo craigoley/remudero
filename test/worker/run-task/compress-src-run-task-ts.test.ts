@@ -89,3 +89,39 @@ test("W1-T17040: the compressed file keeps its executable tokens", ({ name }) =>
   assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
   assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
 });
+
+test("W1-T18720: comment compression preserves executable code", ({ name }) => {
+  const comparison = taskCompressionSnapshots(name);
+  if (comparison === undefined) return;
+  const { actual, original } = comparison;
+  assertSameTokens(actual.tokens, original.tokens, "all executable token kinds and spellings survive");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+  assert.ok(actual.commentLines < original.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
+});
+
+test("W1-T18720: the compressed file keeps its executable tokens", ({ name }) => {
+  const comparison = taskCompressionSnapshots(name);
+  if (comparison === undefined) return;
+  const { actual, original } = comparison;
+  assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+});
+
+test("W1-T19011: comment compression preserves executable code", ({ name }) => {
+  const comparison = taskCompressionSnapshots(name);
+  if (comparison === undefined) return;
+  const { actual, original } = comparison;
+  assertSameTokens(actual.tokens, original.tokens, "all executable token kinds and spellings survive");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+  assert.ok(actual.commentLines < original.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
+});
+
+test("W1-T19011: the compressed file keeps its executable tokens", ({ name }) => {
+  const comparison = taskCompressionSnapshots(name);
+  if (comparison === undefined) return;
+  const { actual, original } = comparison;
+  assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+});

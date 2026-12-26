@@ -999,7 +999,9 @@ export function poolOrTimeoutSignature(lines: readonly string[]): string | undef
   if (hung !== undefined) return `timed out during ${hung}`;
   const failZero = bodies.some((b) => /^(?:#|ℹ) fail 0\b/.test(b) || /^pure-test-pool: \w+ run complete\b.*# fail 0\b/.test(b));
   const ran = bodies.some((b) => /^(?:#|ℹ) (?:tests|pass) [1-9]/.test(b) || /^pure-test-pool: \w+ run complete\b/.test(b));
-  if (failZero && ran) return "timed out after a passing summary";
+  // W1-T10056: a timed-out test counts as cancelled, not failed, so one such summary, in any file, is no pass.
+  const cancelled = bodies.some((b) => /^(?:#|ℹ|pure-test-pool: \w+ RUN\b.*#) cancelled [1-9]/.test(b));
+  if (failZero && ran && !cancelled) return "timed out after a passing summary";
   for (let i = bodies.length - 1; i >= 0; i -= 1) {
     const unfinished = /Last started unfinished test: (?!unavailable)(.+?)(?: \(.*\))?\.?$/.exec(bodies[i]!)?.[1]
       ?? /Last test started: (?!none\b)(.+?)\.?$/.exec(bodies[i]!)?.[1];

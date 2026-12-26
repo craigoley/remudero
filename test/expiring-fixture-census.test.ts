@@ -1,3 +1,4 @@
+// @not-a-rule-suite: tests fixture census behavior.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -20,6 +21,7 @@ const {
   AGED_FIELDS,
   EXEMPT_MARKER,
   MARGIN_DAYS,
+  RECORDED_POPULATION_BY_FILE,
   KNOWN_UNCOVERED_CLOCK_FIELDS,
   assertFieldListComplete,
   assertFieldsStillAged,
@@ -29,15 +31,18 @@ const {
   encodeAnnotation,
   formatReport,
   isBlocked,
+  listJsonFixtureFiles,
   main,
   refusePopulationDrop,
 } = (await import(pathToFileURL(SCRIPT).href)) as {
     AGED_FIELDS: ReadonlyArray<{ field: string; threshold: string; source: string; evidence: string[]; offsetDays: number | string; consumers?: readonly string[] }>;
     EXEMPT_MARKER: string;
     MARGIN_DAYS: number;
+    RECORDED_POPULATION_BY_FILE: Readonly<Record<string, number>>;
     KNOWN_UNCOVERED_CLOCK_FIELDS: ReadonlyArray<{ field: string; source: string }>;
     assertFieldListComplete: (o: { files: string[]; readFile: (p: string) => string; agedFields?: ReadonlyArray<{ field: string }> }) => unknown;
     isBlocked: (o: { reported: Array<{ inherited?: boolean }>; populationDrop?: Array<unknown> }) => boolean;
+    listJsonFixtureFiles: () => string[];
     assertFieldsStillAged: (readFile?: (p: string) => string) => void;
     discoverClockAgedFields: (o: { files: string[]; readFile: (p: string) => string }) => Array<{ field: string; source: string; line: number; waived: boolean }>;
     censusExpiringFixtures: (o: {
@@ -105,6 +110,82 @@ function tree(files: Record<string, string>) {
 }
 
 const at = (msFromNow: number) => new Date(NOW + msFromNow).toISOString();
+
+test("W1-T15284: a field-shaped ISO stamp in a // comment is not counted", () => {
+  const stamp = at(-10 * DAY);
+  for (const source of [
+    `// lastActivityAt: "${stamp}"`,
+    `  // Example: lastActivityAt: "${stamp}"`,
+    `const unrelated = 1; // lastActivityAt: "${stamp}"`,
+    `/* lastActivityAt: "${stamp}" */`,
+    `/* Example:\nlastActivityAt: "${stamp}"\n*/`,
+    `const text = \`\${1 + 2 // lastActivityAt: "${stamp}"\n}\`;`,
+  ]) {
+    const result = censusExpiringFixtures(tree({ "test/comment.test.ts": source }));
+    assert.equal(result.population, 0, source);
+    assert.deepEqual(result.populationByFile, {});
+    assert.deepEqual(result.reported, []);
+    assert.deepEqual(result.exempt, []);
+    assert.deepEqual(result.alreadyExpired, []);
+  }
+  const file = "test/promoted-comment.test.ts";
+  const result = censusExpiringFixtures({
+    ...tree({ [file]: `const fixture = { lastActivityAt: "${stamp}" };` }),
+    readBaseFile: () => `// lastActivityAt: "${stamp}"`,
+  });
+  assert.deepEqual(result.reported.map(row => row.inherited), [false], "a base comment cannot excuse a new executable stamp");
+});
+
+test("W1-T15284: executable and string-literal fixture stamps remain counted", () => {
+  const stamp = at(-10 * DAY);
+  for (const field of ["lastActivityAt", "updated_at", "updatedAt"]) {
+    const cases = [
+      `const fixture = { ${field}: "${stamp}" };`,
+      `const fixture = { "${field}": '${stamp}' };`,
+      `const STAMP = "${stamp}";\nconst fixture = { ${field}: STAMP };`,
+      `const fixture = '{"${field}":"${stamp}"}';`,
+      `const fixture = ${JSON.stringify(JSON.stringify({ [field]: stamp }))};`,
+      `const fixture = \`https://example.test/ ${field}: "${stamp}"\`;`,
+      `const fixture = \`\n// ${field}: "${stamp}"\n\`;`,
+      `const fixture = \`\${\`nested\`} ${field}: "${stamp}"\`;`,
+      `const pattern = /["/]/;\nconst fixture = { ${field}: "${stamp}" };`,
+      `/* π example */ const fixture = { ${field}: "${stamp}" };`,
+    ];
+    for (const source of cases) {
+      const file = "test/executable.test.ts";
+      const text = `// ${field}: "${stamp}"\n${source}`;
+      const result = censusExpiringFixtures({ ...tree({ [file]: text }), readBaseFile: () => source });
+      assert.equal(result.population, 1, text);
+      assert.deepEqual(result.populationByFile, { [file]: 1 });
+      assert.equal(result.reported.length, 1);
+      assert.equal(result.reported[0].expiresAt, NOW + 4 * DAY);
+      assert.equal(result.reported[0].daysLeft, 4);
+      assert.equal(result.reported[0].inherited, true);
+      if (!source.includes("\n")) {
+        const waived = censusExpiringFixtures(tree({ [file]: text.replace(source, `// ${EXEMPT_MARKER} -- injected clock\n${source}`) }));
+        assert.equal(waived.population, 1);
+        assert.equal(waived.exempt.length, 1);
+        assert.deepEqual(waived.reported, []);
+      }
+    }
+  }
+});
+
+test("W1-T15284: full test-tree population matches the comment-aware baseline", () => {
+  const result = censusExpiringFixtures({
+    files: [...realTestFiles(), ...listJsonFixtureFiles()],
+    readFile: (file: string) => readFileSync(joinPath(PROJECT_ROOT, file), "utf8"),
+    now: NOW,
+    thresholdDays: THRESHOLD,
+  });
+  assert.ok(result.population > 50, "positive control: the census sees the test corpus");
+  // The ledger ratchets one way. A change that adds a dated fixture needs no edit here: an exact match would turn main
+  // red whenever two such changes merged (11 raised a count between 2026-12-24 and 2026-12-26).
+  assert.deepEqual(refusePopulationDrop(result.populationByFile), [], "no file counts fewer stamps than recorded");
+  assert.ok(Object.keys(RECORDED_POPULATION_BY_FILE).length > 300, "the ledger covers the corpus, not a sample of it");
+  const added = "test/zz-new-dated-fixture.test.ts";
+  assert.deepEqual(refusePopulationDrop({ ...result.populationByFile, [added]: 1 }), [], "a new dated fixture is not refused");
+});
 
 
 test("Code health scope clocks are registered without weakening the fixture census", () => {
@@ -280,6 +361,39 @@ test("W1-T15287: a named string-constant stamp is measured like a literal one in
       assert.match(formatReport(named), /goes red 2026-09-13/, `${field}, ${shape}`);
     }
   }
+});
+
+test("W1-T19064: a stamp is found in every form the census accepts, though a line without the field is skipped", () => {
+  const stamp = at(-13 * DAY);
+  const forms = {
+    "plain": [`lastActivityAt: "${stamp}",`],
+    "wide spacing": [`lastActivityAt  :   "${stamp}"  ,`],
+    "a quoted name": [`"lastActivityAt": "${stamp}",`],
+    "a name in single quotes": [`'lastActivityAt': '${stamp}',`],
+    "packed": [`{lastActivityAt:"${stamp}"}`],
+    "escaped inside a string": [`const body = "{\\"lastActivityAt\\": \\"${stamp}\\"}";`],
+    "among other fields on one line": [`{ number: 1, title: "x", lastActivityAt: "${stamp}", draft: false }`],
+    "a named constant": [`const STAMP = "${stamp}";`, "const pr = { 'lastActivityAt' : STAMP };"],
+    "a template of a constant": [`const STAMP = "${stamp}";`, "const pr = { lastActivityAt: `${STAMP}` };"],
+    "between lines that hold no field": ["const other = {", `  lastActivityAt: "${stamp}",`, "};"],
+  };
+  for (const [form, lines] of Object.entries(forms)) {
+    const result = censusExpiringFixtures(tree({ "test/a.test.ts": lines.join("\n") }));
+    assert.deepEqual(result.reported.map((r) => r.line), [lines.findIndex((line) => line.includes("lastActivityAt")) + 1], form);
+  }
+});
+
+test("W1-T19064: a line that holds no aged field is never matched against a field's pattern", (t) => {
+  const compiled: string[] = [];
+  const matchAll = String.prototype.matchAll;
+  t.mock.method(String.prototype, "matchAll", function (this: string, pattern: RegExp) {
+    if (this.includes("ordinary")) compiled.push(pattern.source);
+    return matchAll.call(this, pattern);
+  });
+  const quiet = censusExpiringFixtures(tree({ "test/a.test.ts": "const ordinary = 1;\nconst ordinaryToo = 2;\n" }));
+  assert.equal(quiet.population, 0);
+  const perField = compiled.filter((source) => AGED_FIELDS.some((row) => source.includes(row.field)));
+  assert.deepEqual(perField, []);
 });
 
 test("W1-T15287: the 2026-11-14 STAMP fixture reports a crossing on 2026-11-28 in test/expiring-fixture-census.test.ts", () => {

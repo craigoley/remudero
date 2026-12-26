@@ -39,8 +39,15 @@ function beatOnce(opts: { prevAgoS?: number; prevCoreId?: string; publish?: bool
       writeFileSync(join(scope(id), "memory.events"), `low 0\nhigh ${f.high_events}\nmax 0\noom 0\noom_kill 0\n`);
       writeFileSync(join(scope(id), "memory.stat"), `anon ${f.anon}\nfile ${f.file}\nkernel 1000\nworkingset_refault_anon 5\nworkingset_refault_file ${f.refault}\n`);
     };
+    const swap = (id: string, current: number, max: string) => {
+      writeFileSync(join(scope(id), "memory.swap.current"), `${current}\n`);
+      writeFileSync(join(scope(id), "memory.swap.max"), `${max}\n`);
+    };
     memory(CORE_ID, { high: String(8379 * MIB), max: String(8820 * MIB), current: 5690 * MIB, anon: 4146 * MIB, file: 1309 * MIB, high_events: 403_335, refault: 12_518_220 });
     memory(CONSOLE_ID, { high: String((opts.consoleHighMib ?? 2560) * MIB), max: "max", current: 1946 * MIB, anon: 1607 * MIB, file: 278 * MIB, high_events: 0, refault: 14_289 });
+
+    swap(CORE_ID, 4095 * MIB, String(4096 * MIB));
+    swap(CONSOLE_ID, 12 * MIB, "max");
 
     const state = join(dir, "state-root/state");
     writeFileSync(join(state, "memory-high-tuned-remudero-daemon.json"),
@@ -205,4 +212,12 @@ test("a memory.high above policy with no tuner record found reads unknown, never
   assert.equal(beat["mem_remudero-console-daemon_tuner_action"], "unknown", "something raised it; none would be a false claim");
   assert.equal(beat["mem_remudero-console-daemon_tuner_ts"], "unknown");
   assert.equal(beatOnce().beat["mem_remudero-console-daemon_tuner_action"], "none", "at its policy with no record, none stays true");
+});
+
+test("W1-T18927: the beat publishes each container's swap and its own swap limit, and an unreadable one as unknown", () => {
+  const { beat } = beatOnce();
+  const of = (name: string) => [beat[`mem_${name}_swap_mib`], beat[`mem_${name}_swap_max_mib`]];
+  assert.deepEqual(of("remudero-daemon"), ["4095", "4096"]);
+  assert.deepEqual(of("remudero-console-daemon"), ["12", "max"]);
+  assert.deepEqual(of("remudero-site-daemon"), ["unknown", "unknown"]);
 });

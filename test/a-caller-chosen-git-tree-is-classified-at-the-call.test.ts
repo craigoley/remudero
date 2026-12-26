@@ -90,8 +90,8 @@ const RECORDS: readonly CallerRecord[] = [
   },
   {
     file: "src/lib/proof-base-stale.ts", helper: "certainStaleProofs", via: ["certainStaleProofs"],
-    callers: ["scripts/proof-resolve-precheck.mjs", "src/run-task.ts"],
-    tree: "WORKTREE: the harness pre-push gate's proof-resolve-precheck passes the worktree being pushed", decision: "leaf",
+    callers: ["scripts/proof-discrimination-gate.mjs", "scripts/proof-resolve-precheck.mjs", "src/run-task.ts"],
+    tree: "WORKTREE: the harness pre-push gate's proof-resolve-precheck passes the worktree being pushed, and the discrimination gate a checkout of the pull request's head", decision: "leaf",
   },
   {
     file: "src/lib/status.ts", helper: "buildCommitTrailerIndex", via: ["buildCommitTrailerIndex", "buildGitLogSupersessionSearch"],

@@ -18,7 +18,7 @@
  * authority: every write here is DERIVED from it and it is never consulted in preference to it.
  */
 
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 
@@ -327,4 +327,47 @@ export function readPlanShards(dir: string): PlanShardRecord[] {
     }
   }
   return out;
+}
+
+/** W1-T15569: why a flip was held while its task's plan move is in flight, as the reconcile report names it. */
+export const PLAN_MOVE_HOLD_RULE = "plan-move-in-flight";
+/** W1-T15569: the daemon's note of the tasks a plan move carries right now, in the state directory it shares with the reconcile. */
+export const PLAN_MOVE_ACTIVE_FILE = "plan-task-move-active.json";
+
+/** Which task ids a reconcile pass holds while a plan move carries them. */
+export interface PlanMoveHold { has(taskId: string): boolean }
+
+/**
+ * W1-T15569: record the tasks an active plan move carries; an empty list removes the record, so none survives the move.
+ * The write is a rename, so a reader sees the old list or the new one, never half of one.
+ */
+export function writePlanMoveActive(stateDir: string, ids: readonly string[]): void {
+  const path = join(stateDir, PLAN_MOVE_ACTIVE_FILE);
+  if (ids.length === 0) {
+    if (existsSync(path)) unlinkSync(path);
+    return;
+  }
+  mkdirSync(stateDir, { recursive: true });
+  const scratch = `${path}.${process.pid}.tmp`;
+  writeFileSync(scratch, `${JSON.stringify({ ids: [...new Set(ids)].sort() })}\n`);
+  renameSync(scratch, path);
+}
+
+/**
+ * W1-T15569: the tasks a plan move carries, as the daemon last recorded them. No record is no move. A record this read
+ * cannot parse holds EVERY flip (it cannot say which task is moving, and a held flip is applied by a later pass,
+ * while a flip made during a move rolls it back); the daemon replaces the record at the end of its next move tick.
+ */
+export function readPlanMoveActive(stateDir: string): PlanMoveHold {
+  const path = join(stateDir, PLAN_MOVE_ACTIVE_FILE);
+  if (!existsSync(path)) return { has: () => false };
+  try {
+    const parsed = JSON.parse(readFileSync(path, "utf8")) as { ids?: unknown };
+    if (!Array.isArray(parsed.ids) || !parsed.ids.every((id) => typeof id === "string")) return { has: () => true };
+    const ids = new Set<string>(parsed.ids);
+    return { has: (taskId) => ids.has(taskId) };
+  } catch (error) {
+    void error; // An unreadable record cannot name its tasks: hold every flip, as the doc above says.
+    return { has: () => true };
+  }
 }

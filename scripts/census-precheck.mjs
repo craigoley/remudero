@@ -1626,6 +1626,9 @@ function childCoverageFindings(text) {
   return [...defects.map((finding) => `delete:${finding.expr}`), ...suspects.map((finding) => `strip:${finding.ident}`)];
 }
 
+/** Where a suite gets a function src/run-task.ts itself defines: the helper re-exports it, and only a suite's own import counts. */
+export const RUN_TASK_TEST_HELPER = "#test/helpers/run-task-test.js";
+
 /** W1-T5692: these slower censuses join the same child when changed source adds a literal. */
 export const PRECHECK_TRIGGERED_SUITES = [
   { testFile: "test/ledger-rotation.test.ts",
@@ -1680,7 +1683,8 @@ export const PRECHECK_TRIGGERED_SUITES = [
       (typeof input.readHead === "function" && typeof input.readBase === "function" &&
         input.changed.some((p) => /^(?:src|scripts|bin|test)\/.+\.(?:ts|mts|mjs|js|cjs)$/.test(p) &&
           input.readHead(p) === null && input.readBase(p) !== null)),
-    remedy: "import the module the suite tests rather than src/run-task.ts; a recorded reach count can only fall, so the ceiling is never the repair" },
+    remedy: `import the module the suite tests rather than src/run-task.ts, or ${RUN_TASK_TEST_HELPER} when src/run-task.ts defines the function; ` +
+      "a recorded reach count can only fall, so the ceiling is never the repair" },
   { testFile: "test/node-24-runtime-compatibility.test.ts",
     gateRegex: NODE24_RUNTIME_RE,
     recognizer: "scripts/census-precheck.mjs", ownFiles: ["test/node-24-runtime-compatibility.test.ts"], script: "census:node24-runtime", trigger: node24RuntimeTrigger,
@@ -1876,6 +1880,11 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed }) => changed.some((p) => [".gitignore", "scripts/census-precheck.mjs",
       "test/rules/the-root-scratch-ignore-stays-root-only.test.ts"].includes(p)),
     remedy: "preserve the operator-approved root-only scratch ignore and existing or tracked contents" },
+  // W1-T18829: only a push that adds or changes a protected name, or the list of them, can make the answer differ.
+  { testFile: "test/rules/no-empty-sandbox-file-is-tracked.test.ts",
+    trigger: ({ changed }) => changed.some((p) => /^(\.[a-z_]+|\.mcp\.json|\.claude\/[^/]+)$/.test(p) || [
+      "src/lib/porcelain-status.ts", "test/rules/no-empty-sandbox-file-is-tracked.test.ts"].includes(p)),
+    remedy: "delete the empty file that an agent's sandbox left at this name" },
   // The trust-root census joins a push that changes the scanner, or a file that instructs an agent whose new text the
   // same scanner refuses. A clean plan or doctrine push starts no child.
   { testFile: "test/rules/trust-root-hidden-text-census.test.ts",
@@ -2970,7 +2979,8 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
     const without = importerCount - gained.length + dropped.length;
     if (!caused(importerCount, ceiling, without, mainBaseline === null ? ceiling : reachCeiling(mainBaseline, "on main"))) return none;
     return { unmeasured: null, violations: [`affected-reach: importerCount ${importerCount} > ceiling ${ceiling}: this branch makes ` +
-      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it; ` +
+      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it, or, when that module is ` +
+      `src/run-task.ts itself, from ${RUN_TASK_TEST_HELPER}; ` +
       "the ceiling can only fall, so raising it is never the repair"] };
   } catch (e) {
     return { violations: [], unmeasured: String(e?.message ?? e) };

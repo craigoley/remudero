@@ -14,8 +14,8 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
-import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
-import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn, workflowPaths } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
 import { isGhRateLimitError } from "./status.js";
@@ -36,7 +36,7 @@ import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filin
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
+import { EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { placeTest } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
@@ -1358,18 +1358,48 @@ function unmetOutsideDeps(
 ): { unmet: string[]; unobservable: UnobservableDep[] } {
   const fragmentIds = new Set(fragmentPlan.tasks.map((t) => t.id));
   const merged = mergedPlan(basePlan, fragmentPlan);
+  const pending = fragmentPlan.tasks.flatMap((task) => unmetDependencies(merged, task, isMerged)
+    .filter((dep) => !fragmentIds.has(dep))
+    .map((depId) => ({ pair: `${task.id}->${depId}`, depId })));
+  return splitUnobservableDeps(pending, depsUnobservable);
+}
+
+function splitUnobservableDeps(
+  pending: readonly { pair: string; depId: string }[],
+  depsUnobservable?: (taskId: string) => GhFailureReason | undefined,
+): { unmet: string[]; unobservable: UnobservableDep[] } {
   const unmet: string[] = [];
   const unobservable: UnobservableDep[] = [];
-  for (const task of fragmentPlan.tasks) {
-    for (const dep of unmetDependencies(merged, task, isMerged)) {
-      if (fragmentIds.has(dep)) continue;
-      const pair = `${task.id}->${dep}`;
-      const reason = depsUnobservable?.(dep);
-      if (reason) unobservable.push({ pair, depId: dep, reason });
-      else unmet.push(pair);
-    }
+  for (const { pair, depId } of pending) {
+    const reason = depsUnobservable?.(depId);
+    if (reason) unobservable.push({ pair, depId, reason });
+    else unmet.push(pair);
   }
   return { unmet, unobservable };
+}
+
+function dependencyReasons({ unmet, unobservable }: { unmet: string[]; unobservable: UnobservableDep[] }): PredicateFailure[] {
+  const reasons: PredicateFailure[] = [];
+  if (unmet.length > 0) {
+    reasons.push({ predicate: "deps_merged", detail: `dep-unmet: ${unmet.join(", ")} not merged` });
+  }
+  // W1-T510: an unobservable dep is never folded into `dep-unmet` — it names the classified reason instead of
+  // accusing an unread dependency. Still an AND-clause failure, just an honest one.
+  if (unobservable.length > 0) {
+    const detail = unobservable.map((u) => `${u.depId} (${u.reason})`).join(", ");
+    reasons.push({
+      predicate: "deps_observable",
+      detail: `deps-unobservable: ${detail} — GitHub could not be read, this is not a claim that it is unmerged`,
+    });
+  }
+  return reasons;
+}
+
+/** W1-T15717: a parked task's release waits on its direct `depends_on`, the same check dispatch admission applies. */
+function parkedDependencyReasons(task: Task | undefined, ctx: ReadinessContext): PredicateFailure[] {
+  if (!task) return [];
+  const pending = unmetDependencies(ctx.plan, task, ctx.isMerged).map((depId) => ({ pair: `${task.id}->${depId}`, depId }));
+  return dependencyReasons(splitUnobservableDeps(pending, ctx.depsUnobservable));
 }
 
 export function blockingLintMessages(
@@ -1403,6 +1433,7 @@ export function blockingLintMessages(
       baseTask ? lintTask(baseTask).violations : undefined,
       baseTask === undefined,
     );
+    if (baseTask === undefined) violations.push(...planGateProofViolations(task)); // W1-T18828
     for (const v of violations) out.push(`${task.id}: [${v.check}] ${v.message}`);
   }
   return out;
@@ -1670,7 +1701,10 @@ export function classifyProposal(
     if (parkedId && !reframed && isReleasableTask(ctx.plan.byId.get(parkedId)) && ctx.isReleasedHumanTask?.(parkedId) === false &&
       proposal.evidenceAnchors.every((a) => ctx.grepAnchorTrue(a)) &&
       !(proposal.conflictsWith ?? []).some((id) => ctx.openProposalIds.has(id))) {
-      return { proposalId: proposal.id, state: "ready", reasons, releaseTaskId: parkedId, proposal, ...referentUnverified };
+      reasons.push(...parkedDependencyReasons(ctx.plan.byId.get(parkedId), ctx));
+      return reasons.length > 0
+        ? { proposalId: proposal.id, state: "not_ready", reasons, ...referentUnverified }
+        : { proposalId: proposal.id, state: "ready", reasons, releaseTaskId: parkedId, proposal, ...referentUnverified };
     }
     reasons.push({ predicate: "drafted", detail: "not-drafted: no drafted candidate available yet" });
     return { proposalId: proposal.id, state: "not_ready", reasons, ...referentUnverified };
@@ -1688,6 +1722,7 @@ export function classifyProposal(
     if ((proposal.conflictsWith ?? []).some((id) => ctx.openProposalIds.has(id))) {
       reasons.push({ predicate: "no_conflict", detail: "conflict: release proposal conflicts with another open proposal" });
     }
+    reasons.push(...parkedDependencyReasons(task, ctx));
     return reasons.length > 0
       ? { proposalId: proposal.id, state: "not_ready", reasons, draftStale, ...referentUnverified }
       : { proposalId: proposal.id, state: "ready", reasons, releaseTaskId: draft.releaseTaskId, proposal, ...referentUnverified };
@@ -1702,19 +1737,7 @@ export function classifyProposal(
   } else {
     const stampLine = composeStampLine(proposal.id, draft.stampLine, fragment.plan.tasks.map((t) => t.id), ctx.clock);
     draft = { ...draft, fragmentYaml: verdict.judged, stampLine };
-    const { unmet, unobservable } = unmetOutsideDeps(ctx.plan, fragment.plan, ctx.isMerged, ctx.depsUnobservable);
-    if (unmet.length > 0) {
-      reasons.push({ predicate: "deps_merged", detail: `dep-unmet: ${unmet.join(", ")} not merged` });
-    }
-    // W1-T510: an unobservable dep is never folded into `dep-unmet` — it names the classified reason instead of
-    // accusing an unread dependency. Still an AND-clause failure, just an honest one.
-    if (unobservable.length > 0) {
-      const detail = unobservable.map((u) => `${u.depId} (${u.reason})`).join(", ");
-      reasons.push({
-        predicate: "deps_observable",
-        detail: `deps-unobservable: ${detail} — GitHub could not be read, this is not a claim that it is unmerged`,
-      });
-    }
+    reasons.push(...dependencyReasons(unmetOutsideDeps(ctx.plan, fragment.plan, ctx.isMerged, ctx.depsUnobservable)));
     const repoFacts = ctx.draftRepoFacts ?? HARNESS_FACTS;
     verdict.blocking ??= blockingLintMessages(ctx.plan, fragment.plan, lintPlan, repoFacts)
       .filter((message) => !message.includes("[draft-path-missing]"));
@@ -1751,6 +1774,7 @@ export function classifyProposal(
 /** The bounded Architect worker's prompt for ONE proposal — a fragment plus the stamp line, nothing else. The worker
  *  has Read/Grep/Glob only, enforced by {@link INBOX_DRAFT_DISALLOWED_TOOLS}. */
 const SCOPE_HINT = "files: — the repo-relative paths this task will touch";
+const AFTER_CHECK_FORM = "after_check: {step: <ledger step>, match: {<field>: <value>}, has: [<field>], appears_when: {step: <ledger step>}}";
 const LEDGER_EVIDENCE_FORM = "ledger_evidence: {steps: [<exact ledger step names it counts>], window_days: <whole days>}";
 
 /**
@@ -2133,7 +2157,10 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     "behavior it keeps, each mapped by ONE claim `invariant:<slug>` with its own proof, or else the line `NO-INVARIANTS: <reason>`.",
     `A \`type: recon\` or \`type: diagnose\` task that reads host ledger rows MUST carry \`${LEDGER_EVIDENCE_FORM}\`: its worker cannot`,
     "read the ledger, and gets only the rows named there. `run_ids: [<run or task id>]` selects the rows that name an id instead.",
+    `A \`type: implement\` task whose result shows in ledger rows says so with \`${AFTER_CHECK_FORM}\`: \`step\` alone names rows that`,
+    "should become rarer; with `appears_when`, `step` names rows the new behaviour writes and `appears_when` the rows that show it had a chance to run.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
+    ...EXISTING_TEST_SCOPE_RULES,
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a `kind: guard` criterion's.",
     ...GUARD_CRITERION_RULES,
@@ -2332,6 +2359,8 @@ export function parseDraftedCandidate(text: string, proposal?: Proposal, current
 /** The structured-fragment block. Not global, so `.test` is stateless; the parser matches with a global copy. */
 export const FRAGMENT_JSON_RE = /=== FRAGMENT JSON START ===\r?\n([\s\S]*?)\r?\n=== FRAGMENT JSON END ===/;
 
+const LEDGER_ROW_SELECTOR_SCHEMA = { step: { type: "string", minLength: 1 }, match: { type: "object" }, has: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } } } as const;
+
 /** The JSON schema the draft's structured form is requested against (and {@link validateDraftFragmentData} enforces). */
 export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
   type: "array",
@@ -2368,6 +2397,7 @@ export const INBOX_DRAFT_FRAGMENT_SCHEMA = {
           window_days: { type: "integer", minimum: 1 },
         },
       },
+      after_check: { type: "object", required: ["step"], properties: { ...LEDGER_ROW_SELECTOR_SCHEMA, appears_when: { type: "object", required: ["step"], properties: LEDGER_ROW_SELECTOR_SCHEMA } } },
     },
     // An implement task without a design always fails invariantSlugViolations, so requiring it here refuses no draft the
     // lint would have passed; other types keep design optional, as the linter does.
@@ -2976,11 +3006,6 @@ export function queueDraftedBlockedTasks(fragmentYaml: string): string {
   return queued;
 }
 
-/** W1-T14659: a task that edits `.github/workflows/`, which the fleet App cannot push, so it needs an operator build. */
-function declaresWorkflowPath(task: { files?: readonly string[] }): boolean {
-  return (task.files ?? []).some((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
-}
-
 /** Lint a drafted fragment exactly as `rmd approve` will: both pass {@link draftFilingLintOptions} (W1-T8714, W1-T9039), a
  *  new task's filing lint. A fragment that does not parse is one block violation, so it drives a redraft. */
 export function lintDraftedFragment(
@@ -3011,6 +3036,7 @@ export function lintDraftedFragment(
     violations.push(...draftMissingPathViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...draftCallSiteAbsentViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...filingBlockers(lintTask(task, draftSizingOptions(opts, task)).violations, undefined, true));
+    violations.push(...planGateProofViolations(task)); // W1-T18828
     violations.push(...draftPlaceholderViolations(task, pathExists));
     violations.push(...draftAbsenceProofViolations(task));
     violations.push(...draftResolvingProofViolations(task, baseTestTitles));
@@ -3023,7 +3049,7 @@ export function lintDraftedFragment(
     // and drain's isDispatchEligible holds it as verify-not-auto until a second release, so the approved work never runs
     // (W1-T13650, 2026-11-18; widened from the parked asks to every proposal by W1-T14659). A task that declares a workflow
     // path is the exception: the fleet App cannot push it, so an operator builds it and `verify: human` is honest.
-    if (task.verify === "human" && !declaresWorkflowPath(task)) violations.push({
+    if (task.verify === "human" && workflowPaths(task).length === 0) violations.push({
       check: "draft-human-ask-repeated", severity: "block",
       message: `${task.id} is verify: human, but approving ${proposalId} already gives the human judgment; file it verify: auto ` +
         (parkedProposalTaskId(proposalId) !== undefined
@@ -5163,7 +5189,7 @@ export function relintRatificationFragment(fragmentYaml: string, proposalId: str
   const violations: DraftLintViolation[] = [];
   try {
     for (const task of parseTasksFromYaml(repaired.fragmentYaml, `approve ${proposalId}`)) {
-      violations.push(...filingBlockers(lintTask(task, draftSizingOptions(draftFilingLintOptions(facts), task)).violations, undefined, true));
+      violations.push(...filingBlockers(lintTask(task, draftSizingOptions(draftFilingLintOptions(facts), task)).violations, undefined, true), ...planGateProofViolations(task));
     }
   } catch (error) {
     return { ok: false, reason: `draft-parse: ${String((error as Error)?.message ?? error)}` };

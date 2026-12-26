@@ -99,6 +99,16 @@ export function isOwnerEscalationReply(
   return labels.some((l) => l?.name === "needs-human");
 }
 
+/** W1-T18863: the repository that an escalation's machine fields record as the asker, or undefined. The fields are the last section, so a
+ *  question that quotes such a line above them does not decide. escalate.ts's escalationCodeRepository reads the same field; this one
+ *  stands alone because the hook listener loads neither escalate.ts nor what it imports. */
+export function escalationAskerRepository(body: unknown): string | undefined {
+  const text = (body as { issue?: { body?: unknown } } | null)?.issue?.body;
+  if (typeof text !== "string") return undefined;
+  const fields = text.slice(Math.max(0, text.lastIndexOf("## Machine fields")));
+  return /^\*\*Code-Repository:\*\*[ \t]*([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)[ \t]*\r?$/m.exec(fields)?.[1];
+}
+
 // ── (ii) SIGNATURE VERIFICATION — HMAC-SHA256 over the byte-identical raw body ──────────────
 
 const SIGNATURE_HEADER_PATTERN = /^sha256=([0-9a-f]+)$/i;
@@ -899,6 +909,8 @@ export function githubDeliveryChecks(
     // Only a created issue_comment can be an escalation reply, so no other delivery pays for the logins read.
     wakes: (event, action, body) => isAllowlistedGithubEvent(event, action)
       || (event === "issue_comment" && action === "created" && isOwnerEscalationReply(event, action, body, operatorLoginsNow())),
+    answeredRepository: (event, action, body) =>
+      event === "issue_comment" && isOwnerEscalationReply(event, action, body, operatorLoginsNow()) ? escalationAskerRepository(body) : undefined,
     classify: (event, action, body) => {
       const classification = classifyGithubEventWake(event, action, body, aggregateCheckNames);
       recordClassification(classification, body);

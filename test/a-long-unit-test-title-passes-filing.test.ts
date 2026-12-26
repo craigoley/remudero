@@ -60,3 +60,15 @@ test("W1-T14653: a title with two commas is still refused as prose", () => {
   const longProse = longBody.replace(" and reads", ", reads").replace(" and then", ", then");
   assert.equal(proofResolvabilityViolations(taskWithProof(`unit test: ${longProse}`)).length, 1);
 });
+
+test("comma-title criterion 1: filing accepts a title with commas that starts with a task id", () => {
+  for (const body of [
+    "W1-T123: the daemon starts, reads its plan, and dispatches the next task",
+    "CONSOLE-T12: the daemon starts; it reads its plan, then dispatches",
+  ]) {
+    assert.deepEqual(proofResolvabilityViolations(taskWithProof(`unit test: ${body}`)), [], body);
+  }
+  // The id must come first: the same body behind other words is still prose.
+  const behind = "unit test: see W1-T123: the daemon starts, reads its plan, and dispatches";
+  assert.equal(proofResolvabilityViolations(taskWithProof(behind)).length, 1);
+});

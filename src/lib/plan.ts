@@ -8,6 +8,7 @@ import { parse as parseYaml, type DocumentOptions } from "yaml";
 import { RmdError } from "./errors.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 import { readFileIfExists } from "./fs-race-safe.js";
+import { enterKeptRead, taskItems } from "./kept-reads.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { RepoLayout } from "./repo-layout.js";
@@ -184,23 +185,39 @@ function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec 
   };
 }
 
-/** W1-T18047: the ledger step a fix expects to see less of, and the field values that narrow it when it also carries healthy rows. */
-export interface AfterCheckSpec {
+/** Rows of one ledger step. `match` (field values) and `has` (fields that are present) narrow a step that also carries other rows. */
+export interface LedgerRowSelector {
   step: string;
   match?: Readonly<Record<string, string | number | boolean>>;
+  has?: readonly string[];
+}
+
+/** W1-T18047: what the ledger should show once a task is live. Alone, `step` names rows that should become rarer. With
+ *  `appears_when`, it names rows that new behaviour should write, and `appears_when` the rows that show it had a chance to. */
+export interface AfterCheckSpec extends LedgerRowSelector {
+  appears_when?: LedgerRowSelector;
 }
 
 function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
   const refuse = (): never => {
-    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name) and an optional match (field: text, number or true/false)`);
+    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name), an optional match (field: text, number or true/false), ` +
+      "an optional has (a list of fields) and an optional appears_when with the same three keys");
   };
-  if (value === null || typeof value !== "object" || Array.isArray(value)) refuse();
-  const { step, match, ...unknown } = value as Record<string, unknown>;
-  if (Object.keys(unknown).length > 0 || typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) refuse();
-  if (match === undefined) return { step: step as string };
-  if (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
-    !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v))) refuse();
-  return { step: step as string, match: match as AfterCheckSpec["match"] };
+  const selector = (raw: unknown): { rows: LedgerRowSelector; rest: Record<string, unknown> } => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return refuse();
+    const { step, match, has, ...rest } = raw as Record<string, unknown>;
+    if (typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) return refuse();
+    if (match !== undefined && (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
+      !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v)))) refuse();
+    if (has !== undefined && (!Array.isArray(has) || has.length === 0 || !has.every((field) => typeof field === "string" && field !== ""))) refuse();
+    return { rest, rows: { step, ...(match === undefined ? {} : { match: match as LedgerRowSelector["match"] }), ...(has === undefined ? {} : { has: has as string[] }) } };
+  };
+  const { rows, rest: { appears_when, ...unknown } } = selector(value);
+  if (Object.keys(unknown).length > 0) refuse();
+  if (appears_when === undefined) return rows;
+  const chance = selector(appears_when);
+  if (Object.keys(chance.rest).length > 0) refuse();
+  return { ...rows, appears_when: chance.rows };
 }
 
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
@@ -227,7 +244,7 @@ export interface Task {
   symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
-  /** W1-T18047: what should happen less often after this merges; lib/after-check.ts measures it, and nothing acts on it. */
+  /** W1-T18047: what the ledger should show less of, or start to show, after this merges; lib/after-check.ts measures it. */
   after_check?: AfterCheckSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
@@ -1412,6 +1429,8 @@ export class PlanBlobCache {
   retained = new Map<string, CachedPlanBlob>();
   parsedBlobs = 0;
   reusedBlobs = 0;
+  /** Time spent on the parses this cache keeps. */
+  parseMs = 0;
 }
 
 /** Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content. */
@@ -1450,6 +1469,7 @@ function cachedBlobParser(
       entry = relabelled(entry, label);
     } else {
       counts.parsedBlobs++;
+      const started = performance.now();
       entry = { hash, label, tasks: [], duplicates: [] };
       try {
         entry.tasks = parse(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
@@ -1465,6 +1485,7 @@ function cachedBlobParser(
             ? { prefix: "task", message: err.message.slice(taskPrefix.length) }
             : { prefix: "plain", message: err.message };
       }
+      cache.parseMs += performance.now() - started;
     }
     next.set(path, entry);
     return answerBlob(entry, label, onDuplicate);
@@ -1648,7 +1669,8 @@ function validatedPlan(tasks: Task[], dependencyMode: "strict" | "preserve-exter
       }
     }    assertSupersededByResolves(t, byId);
   }
-  return { tasks, byId };
+  // W1-T18932: every reader's plan passes here. The memory census sizes it by its tasks, so no bytes are named.
+  return enterKeptRead("plan-read", { tasks, byId }, { entries: tasks.length, bytes: 0 }, taskItems(tasks));
 }
 
 /** W1-T16243: the checkout this module runs from (two levels above it, as PRECONDITION_RMD_BIN reads it). */
@@ -1849,6 +1871,23 @@ export async function loadPlanAtRefAsync(
 }
 
 const planAtRefParseCaches = new Map<string, PlanBlobCache>();
+
+/** MEASURED 2026-12-25 (Node 24.24.0): the parses of core's 5,621 plan files held 53 MiB of heap. For the row that names what
+ *  a waiting process dropped, never for a decision. */
+const PARSED_PLAN_FILE_BYTES = 10 * 1024;
+
+// W1-T18930: a parse is a function of its file's text alone, so the next load parses the same tasks again. A plan already
+// handed out keeps its tasks and is untouched, and a load under way keeps the store it began with.
+export function forgetPlanParses(): { name: string; approx_bytes: number; load_ms: number }[] {
+  let files = 0, load_ms = 0;
+  for (const cache of planAtRefParseCaches.values()) {
+    files += cache.retained.size;
+    load_ms += cache.parseMs;
+  }
+  if (files === 0) return [];
+  planAtRefParseCaches.clear();
+  return [{ name: "plan-parses", approx_bytes: files * PARSED_PLAN_FILE_BYTES, load_ms }];
+}
 
 /** W1-T13969: {@link loadPlanAtRefAsync}'s parses for one plan path, kept for the process's lifetime. Each shard's entry
  *  is keyed by its content hash, so an unchanged blob is parsed once and a changed one again; one plan's shards at most. */

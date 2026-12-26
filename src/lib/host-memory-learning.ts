@@ -12,7 +12,7 @@
  *     A tree never observed records nothing; it is never recorded as zero.
  * (2) STORE. One append-only NDJSON file per instance under `estimates/` in the shared ledger directory, so instances
  *     never write the same file. Fix reads the retained file and other readers take a bounded tail. Compaction keeps
- *     the newest samples per class and uses the remaining byte budget for test-file histories.
+ *     the newest samples per class and trims test-file histories well below the compaction trigger.
  * (3) LEARN. The estimate is a decayed, weighted quantile of the class's peaks. The class default is a PRIOR, a
  *     pseudo-sample that never decays: with no samples the estimate IS the default (and says it is unmeasured); as fresh
  *     samples arrive they outweigh it; if samples stop arriving their weight decays and the prior regains its pull. The
@@ -21,6 +21,9 @@
  * (4) NEST. A `node --test` runner found inside a sampled tree (a worker's `npm test`, or a hand-typed run) gets its own
  *     "test" reservation, so the budget sees a test run's spike as it starts, and its peak teaches the test class. The
  *     enclosing tree's peak leaves the runner's members out, so no process is counted in two classes.
+ *
+ * (5) NAME THE UNTRACKED (W1-T17834). In the daemon, the shared sampler runs even with no tree tracked, and each pass
+ *     also names a process no tracked tree holds that passed the descendant memory bound (never signalling it).
  *
  * BEST-EFFORT: nothing here throws to a caller. A failed read is no samples (the prior, named unmeasured), a failed
  * write loses one sample. Nothing here delays, refuses or alters work; a TrackHooks.onMember owner may (W1-T11344:
@@ -31,10 +34,14 @@ import { appendFileSync, closeSync, constants, fstatSync, mkdirSync, openSync, r
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize } from "node:path";
+import { isMainThread } from "node:worker_threads";
 
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { readBoundedFileTail } from "./bounded-file-tail.js";
-import { descendantBoundPorts, descendantMemoryBoundHook, type DescendantBoundPorts, type MemberFacts } from "./descendant-memory-bound.js";
+import { loadConfig } from "./config.js";
+import {
+  descendantBoundPorts, descendantMemoryBoundHook, untrackedMemoryNamer, type DescendantBoundPorts, type MemberFacts,
+} from "./descendant-memory-bound.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import {
   DEFAULT_ESTIMATE_MIB,
@@ -54,6 +61,7 @@ import {
   type ProcessListing,
   type WorkerClass,
 } from "./host-memory-ledger.js";
+import { DAEMON_PID_ENV, type LedgerLine } from "./ledger.js";
 import { isTestRunnerArgv } from "./test-file-admission.js";
 import { TEST_FILE_PEAK_BYTES, type TestFileSize } from "./test-slot.js";
 
@@ -329,13 +337,24 @@ function compactStore(text: string): string {
   ];
   const rows = compactSamples(samples, ESTIMATE_LEARNING.keepPerClass)
     .map((sample) => ({ line: lineOf(sample), testFile: sample.testFile !== undefined }));
-  let bytesLeft = rows.reduce((budget, row) => row.testFile ? budget : budget - Buffer.byteLength(row.line), PEAK_COMPACT_BYTES);
+  // W1-T17795: per-test rows trim below the compaction trigger, so a full store does not rewrite on every new sample.
+  // Rows inside the per-test reader's tail stay even past that lower mark.
+  let total = rows.reduce((sum, row) => row.testFile ? sum : sum + Buffer.byteLength(row.line), 0);
+  let newer = 0;
+  let dropping = false; // The first per-test row that doesn't fit drops every older one, so only the oldest go.
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!;
-    if (!row.testFile) continue;
     const bytes = Buffer.byteLength(row.line);
-    if (bytes > bytesLeft) row.line = "";
-    else bytesLeft -= bytes;
+    if (row.testFile) {
+      const keep = total + bytes <= PEAK_COMPACT_BYTES / 2 || newer + bytes <= PEAK_TAIL_BYTES;
+      dropping ||= !keep || total + bytes > PEAK_COMPACT_BYTES;
+      if (dropping) {
+        row.line = "";
+        continue;
+      }
+      total += bytes;
+    }
+    newer += bytes;
   }
   return rows.map((row) => row.line).join("");
 }
@@ -621,7 +640,33 @@ export interface TreeSamplerPorts {
   clearTimer: (timer: unknown) => void;
   /** When a peak is raised, so its age can be recorded. */
   clock: Clock;
+  /** W1-T17834: given to the process's shared sampler only; its timer then runs for the life of the process. */
+  untracked?: UntrackedWatch;
 }
+
+export interface UntrackedWatch {
+  /** Whether this process is the daemon itself, asked on every pass: it marks itself after this module has loaded. */
+  here: () => boolean;
+  selfPid: number;
+  write: (row: LedgerLine) => void;
+}
+
+/** The daemon's own watch. A process the daemon started inherits its marks but not its pid, and a thread of the daemon
+ *  shares both: neither watches, so one process is named by one pass. */
+export function daemonUntrackedWatch(
+  env: NodeJS.ProcessEnv = process.env,
+  selfPid: number = process.pid,
+  stateRoot: () => string = () => loadConfig().root,
+): UntrackedWatch {
+  return {
+    here: () => isMainThread && daemonOwnedProcess(env) && env[DAEMON_PID_ENV] === String(selfPid),
+    selfPid,
+    write: (row) => descendantBoundPorts({ root: stateRoot(), daemonOwned: () => true }).write(row),
+  };
+}
+
+/** The tracked trees of every sampler in this process with a tree open: none of their members is untracked. */
+const openTrees = new Set<ReadonlyMap<string, Tracked>>();
 
 /** A test run the sampler found inside a tracked tree, ended once the runner's whole tree has exited. */
 export interface NestedTestRun {
@@ -713,6 +758,13 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
   const asked = new Set<string>();
   let timer: unknown;
   let sampling = false;
+  const nameUntracked = untrackedMemoryNamer();
+  const arm = (): void => {
+    if (timer !== undefined) return;
+    const handle = ports.setTimer(sampleNow, TREE_SAMPLE_MS);
+    handle?.unref?.();
+    timer = handle;
+  };
 
   const argvOf = (key: string, pid: number): { runner: boolean; cli?: boolean; tsc?: boolean; file?: string } => {
     const known = runnerMemo.get(key);
@@ -808,7 +860,8 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
   };
 
   const stopIfIdle = (): void => {
-    if (tracked.size > 0 || timer === undefined) return;
+    if (tracked.size === 0) openTrees.delete(tracked);
+    if (tracked.size > 0 || timer === undefined || ports.untracked) return;
     ports.clearTimer(timer);
     timer = undefined;
   };
@@ -863,8 +916,18 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
     }
   };
 
+  /** W1-T17834: every member of every tracked tree here is held; the rest of the listing is the untracked pass's. */
+  const watchUntracked = (listing: ProcessListing, watch: UntrackedWatch): void => {
+    const held = new Set<number>();
+    for (const trees of new Set([tracked, ...openTrees])) {
+      for (const entry of trees.values()) for (const pid of treeMembers(entry.roots, listing)) held.add(pid);
+    }
+    nameUntracked(listing.rows, held, watch.selfPid, { readFile: ports.readFile, write: watch.write });
+  };
+
   const sampleNow = (): void => {
-    if (tracked.size === 0 || sampling) return;
+    const watch = ports.untracked?.here() ? ports.untracked : undefined;
+    if ((tracked.size === 0 && !watch) || sampling) return;
     sampling = true;
     const ended: Array<{ run: NestedTestRun; peakMib: number | undefined; legacyPeakMib?: number; peakAgeMs?: number; cliPeakMib?: number;
       tscPeakMib?: number; unmeasuredReason?: UnmeasuredReason }> = [];
@@ -911,6 +974,7 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
             peakAgeMs: measured ? peakAgeOf(entry) : undefined, unmeasuredReason: unmeasuredReasonOf(entry) });
         }
       }
+      if (watch) watchUntracked(listing, watch);
     } finally {
       sampling = false;
     }
@@ -932,6 +996,7 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
     stopIfIdle();
     return entry?.legacyPeakMib;
   };
+  if (ports.untracked) arm(); // W1-T17834: an idle daemon tracks no tree, and still has to look.
   return {
     track(id, pid, hooks) {
       try {
@@ -941,12 +1006,9 @@ export function createTreePeakSampler(overrides: Partial<TreeSamplerPorts> = {})
         entry.roots.push({ pid, start: stat.start });
         if (hooks) entry.hooks = hooks;
         tracked.set(id, entry);
+        openTrees.add(tracked);
         sampleNow();
-        if (timer === undefined) {
-          const handle = ports.setTimer(sampleNow, TREE_SAMPLE_MS);
-          handle?.unref?.();
-          timer = handle;
-        }
+        arm();
       } catch (error) {
         void error; // No /proc (or the root already exited): this tree is never observed and records nothing.
       }
@@ -990,7 +1052,7 @@ function peakAgeOf(entry: Tracked): number | undefined {
 let processSampler: TreePeakSampler | undefined;
 
 function sharedSampler(): TreePeakSampler {
-  processSampler ??= createTreePeakSampler();
+  processSampler ??= createTreePeakSampler({ untracked: daemonUntrackedWatch() });
   return processSampler;
 }
 
@@ -1182,3 +1244,7 @@ export function withSyncChildReservation<T>(
 export function daemonOwnedProcess(env: NodeJS.ProcessEnv = process.env): boolean {
   return env.REMUDERO_DAEMON_PROCESS === "1" && !env.NODE_TEST_CONTEXT;
 }
+
+// W1-T17834: the daemon runs no tree of its own while idle, so the shared sampler starts when this module loads. Its
+// timer is unref'd, and outside the daemon a pass with no tracked tree does nothing.
+sharedSampler();

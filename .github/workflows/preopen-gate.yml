@@ -1,9 +1,16 @@
-# W1-T17962: the pre-open gate of a build of this repository, run here beside the host's own gate. It only records:
-# the host's answer decides the build, and src/lib/preopen-gate-hosted.ts reads this one back for the ledger row.
+# W1-T17962: the pre-open gate of a build of this repository, run here. W1-T18857: this answer decides the build when
+# there is one. The host's own gate decides otherwise, and also for one head in ten, so that the two are still compared.
+# src/lib/preopen-gate-hosted.ts reads this answer back.
+#
+# Beside it, three more parts run the tests this build is most likely to break: its own, those that share the rarest words
+# with its diff, those that lately failed on several branches, and every rule suite (src/lib/nearby-suites.ts). Their reports
+# decide nothing yet. Their recorded times add up to about 1,300 s, which three runners work off in 113 to 148 s, close to the light gate's own time. Two runners would need
+# 170 s for the rule suites alone, and a fourth could not pass the longest suite, 120 s.
 #
 # THE HEAD IS UNREVIEWED CODE, and this event runs on the default branch, whose cache scope it may write. So: a read-only
 # token that no step stores, no secret, no cache, and the gate runs as `nobody`, which cannot reach the runner's
-# processes or root. The harness checkout (main) stays read-only to it.
+# processes or root. The harness checkout (main) stays read-only to it. A suite part plans before any code of the head has
+# run, and its report is written by the runner's own user, so nothing the head writes is in it but the text of a failure.
 #
 # The run belongs to main's newest commit, so no step may leave it red: a failed step ends the chain, and the absent
 # or incomplete artifact is the answer the harness records.
@@ -19,11 +26,21 @@ permissions:
 
 jobs:
   preopen-gate:
-    name: preopen-gate-hosted
+    name: ${{ matrix.check }}
     # Runners are free for a public repository only.
     if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-26.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The harness finds the light gate's answer by this name (HOSTED_GATE_JOB). It stays first, because a harness from
+          # before the suite parts reads the first job's times.
+          - { part: gate, check: preopen-gate-hosted }
+          - { part: 1/3, check: preopen-suites-hosted (1/3) }
+          - { part: 2/3, check: preopen-suites-hosted (2/3) }
+          - { part: 3/3, check: preopen-suites-hosted (3/3) }
     env:
       GATE_ID: ${{ github.event.client_payload.gate_id }}
       HEAD_SHA: ${{ github.event.client_payload.head_sha }}
@@ -71,7 +88,7 @@ jobs:
         run: npm ci
       - name: Run main's light gate on the head, as nobody
         id: gate
-        if: steps.install.outcome == 'success'
+        if: matrix.part == 'gate' && steps.install.outcome == 'success'
         continue-on-error: true
         # Shorter than the job's own limit, so a gate cut off here still uploads its step log.
         timeout-minutes: 11
@@ -104,7 +121,7 @@ jobs:
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"
       - name: Collect what the gate wrote
         id: collect
-        if: always() && steps.install.outcome == 'success'
+        if: always() && matrix.part == 'gate' && steps.install.outcome == 'success'
         continue-on-error: true
         shell: bash
         env:
@@ -128,5 +145,69 @@ jobs:
         with:
           name: preopen-gate-${{ github.event.client_payload.gate_id }}
           path: ${{ runner.temp }}/preopen-gate
+          retention-days: 14
+          if-no-files-found: ignore
+      - name: Plan this part's suites, before any code of the head has run
+        id: plan
+        if: matrix.part != 'gate' && steps.install.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 2
+        working-directory: harness
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          mkdir -m 700 "$RUNNER_TEMP/preopen-suites"
+          node --import tsx scripts/nearby-suites.mjs --repo "$GITHUB_WORKSPACE/head" --part "$PART" --plan-only \
+            --plan "$RUNNER_TEMP/preopen-suites/plan.json" --out "$RUNNER_TEMP/preopen-suites/suites.json"
+      - name: Run this part's suites on the head, as nobody
+        id: suites
+        if: matrix.part != 'gate' && steps.plan.outcome == 'success'
+        continue-on-error: true
+        # Longer than the script's own end (HOSTED_LIMITS), so that it writes its report.
+        timeout-minutes: 11
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Nothing the head prints is read as a workflow command.
+          stop="$(openssl rand -hex 16)"
+          echo "::stop-commands::$stop"
+          sudo install -d "$GATE_ROOT"
+          sudo install -d -o nobody "$GATE_ROOT/home" "$GATE_ROOT/out"
+          sudo mv harness head "$GATE_ROOT/"
+          sudo chown -R nobody "$GATE_ROOT/head"
+          cd "$GATE_ROOT"
+          as_nobody=(sudo -u nobody env -i "HOME=$GATE_ROOT/home" LANG=C.UTF-8 "PATH=$(dirname "$(command -v node)"):/usr/local/bin:/usr/bin:/bin")
+          "${as_nobody[@]}" git config --global --add safe.directory '*'
+          "${as_nobody[@]}" git -C head switch --quiet --force-create "$HEAD_BRANCH"
+          if cmp -s harness/package-lock.json head/package-lock.json; then
+            "${as_nobody[@]}" ln -s "$GATE_ROOT/harness/node_modules" head/node_modules
+          else
+            "${as_nobody[@]}" npm --prefix head ci
+          fi
+          code=0
+          (cd harness && node --import tsx scripts/nearby-suites.mjs --repo "$GATE_ROOT/head" --base-dir "$GATE_ROOT/out/base" \
+            --plan "$RUNNER_TEMP/preopen-suites/plan.json" --out "$RUNNER_TEMP/preopen-suites/suites.json" -- "${as_nobody[@]}") || code=$?
+          echo "::$stop::"
+          echo "This part ended with $code: 0 is a pass, 1 a failure of this build, 2 not wholly measured."
+      - name: Check this part's report
+        id: report
+        if: always() && matrix.part != 'gate' && steps.install.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo pkill -KILL -u nobody || true
+          file="$RUNNER_TEMP/preopen-suites/suites.json"
+          # The artifact is public, and holds the harness's own report of this head or nothing.
+          [ -f "$file" ] && [ ! -L "$file" ] && [ "$(stat -c %s "$file")" -le 1048576 ]
+          jq -e --arg gate_id "$GATE_ID" --arg head_sha "$HEAD_SHA" '.gate_id == $gate_id and .head_sha == $head_sha' "$file"
+      - name: Upload this part's report
+        if: always() && steps.report.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preopen-gate-${{ github.event.client_payload.gate_id }}-suites-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/preopen-suites/suites.json
           retention-days: 14
           if-no-files-found: ignore

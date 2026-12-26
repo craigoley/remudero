@@ -2,6 +2,8 @@
 
 The ops catalog preserves the original requirements for W1-T14400, W1-T14929, and W1-T13396.
 
+W1-T16831 has its own page: [record location and recovered criteria](w1-t16831-record-location.md).
+
 Run `W1-T16470-1797208293010` examined W1-T14400 and W1-T14929. Its
 [held-worktree retirement report](held-worktree-retirement-record.md) recovered
 their merged PR acceptance text. The originating task shard names both tasks

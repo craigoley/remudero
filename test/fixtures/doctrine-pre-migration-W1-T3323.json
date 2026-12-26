@@ -28,11 +28,11 @@
     {
       "id": "every-proof-needs-a-dialect-prefix-unit-test-or-grep-a-bare-titl",
       "headline": "EVERY proof needs a dialect prefix — `unit test:` or `grep:`. A bare title is PROSE and never\n  executes.",
-      "bodyBytes": 1703,
-      "bodySha256": "ef2491bfd69194fbd88aeeba7971dc903f422cd679632b2ed5e6692ead908128",
+      "bodyBytes": 1796,
+      "bodySha256": "5c35065152cc5ce5e3be7233bdda6d7e16eb13427a5c9cf993bf3f74be8f3b07",
       "meaningHash": "f067c0ac8dc0cdc5e6584ba0b7d3d5540e7d1f706a21bfb18a53d493ddd07294",
-      "refrozenAt": "2026-12-17",
-      "refrozenReason": "W1-T16720: name grep-absent, which the executor already runs, as the proof form for a removal; the headline and what the rule asks for are unchanged."
+      "refrozenAt": "2026-12-25",
+      "refrozenReason": "W1-T16720 named grep-absent, which the executor runs, as the proof form for a removal. That advice holds in a PR body only: the gate on plan PRs refuses the form in a task record, so the body now says so. The headline and what the rule asks for are unchanged."
     },
     {
       "id": "a-unit-test-title-is-matched-as-a-literal-substring-after-escapi",

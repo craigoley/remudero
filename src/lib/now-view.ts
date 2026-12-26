@@ -37,6 +37,7 @@ import {
 import {
   boardSweepRepeat, createBoardProjection, githubDigest, githubViewOf, recordingGithub, rowsNamingTasksBefore,
   type BoardProjection, type BoardProjectionOptions, type GithubReadLog, type Row,
+  savedBoardIsOld,
 } from "./board-projection.js";
 import { boardOpenSnapshotPath, boardSnapshotPath, createBoardSnapshotReader, OPEN_SNAPSHOT_RESAVE_MS, readOpenBoardSnapshot, type SharedBoardSnapshotRows } from "./board-snapshot-cache.js";
 import { changedFilesCachePath, createChangedFilesCache } from "./changed-files-cache.js";
@@ -586,7 +587,7 @@ function answeredByFact(facts: (taskId: string) => AnswerRecord[]): (taskId: str
   return (taskId) => facts(taskId).reduce<string | undefined>((newest, fact) => newest === undefined || fact.ts > newest ? fact.ts : newest, undefined);
 }
 
-const asBatched = (r: BoardPrRest): BatchedPr => ({ number: r.number, url: r.url, state: r.state, headRefName: r.headRefName, headRefOid: r.headRefOid, body: r.body, autoMergeRequest: r.autoMergeRequest, title: r.title });
+const asBatched = (r: BoardPrRest): BatchedPr => ({ number: r.number, url: r.url, state: r.state, headRefName: r.headRefName, headRefOid: r.headRefOid, body: r.body, ...(r.bodyCut ? { bodyCut: true } : {}), autoMergeRequest: r.autoMergeRequest, title: r.title });
 
 /** What one parse of the closed/issues snapshot yields for a gateway, and the newest gateway built over it. */
 interface ClosedHalf {
@@ -598,7 +599,27 @@ interface ClosedHalf {
 }
 
 const sharedBoardSnapshots = createBoardSnapshotReader();
-const closedHalves = new WeakMap<SharedBoardSnapshotRows, ClosedHalf>();
+/** By the closed rows' own map: a minute's new observation time answers a new envelope around the same maps (W1-T18903). */
+const closedHalves = new WeakMap<object, { issues: SharedBoardSnapshotRows["issues"]; half: ClosedHalf }>();
+/** W1-T18903: a row the reader kept keeps its gateway form and its hash, so a changed file hashes only its changed rows. */
+const batchedRows = new WeakMap<BoardPrRest, { row: BatchedPr; hash: string }>();
+const batchedOnce = (source: BoardPrRest): { row: BatchedPr; hash: string } => {
+  const held = batchedRows.get(source);
+  if (held) return held;
+  const row = asBatched(source);
+  const made = { row, hash: createHash("sha1").update(JSON.stringify(row)).digest("hex") };
+  batchedRows.set(source, made);
+  return made;
+};
+/** An issue row is taken as it is, so only its hash is kept. */
+const issueHashes = new WeakMap<BoardIssueRest, string>();
+const issueHashOnce = (row: BoardIssueRest): string => {
+  const held = issueHashes.get(row);
+  if (held !== undefined) return held;
+  const hash = createHash("sha1").update(JSON.stringify(row)).digest("hex");
+  issueHashes.set(row, hash);
+  return hash;
+};
 
 /** A gateway keeps the rows it was built over, so a reader that keeps one keeps its parse from being repeated. */
 const gatewayRows = new WeakMap<GitHub, SharedBoardSnapshotRows>();
@@ -606,16 +627,18 @@ const gatewayRows = new WeakMap<GitHub, SharedBoardSnapshotRows>();
 export const releaseBoardSnapshots = (): void => sharedBoardSnapshots.release();
 
 function closedHalfOf(rows: SharedBoardSnapshotRows): ClosedHalf {
-  const hit = closedHalves.get(rows);
-  if (hit) return hit;
-  const closed = [...(rows.closed?.values() ?? [])].map(asBatched);
+  const key = rows.closed ?? rows;
+  const hit = closedHalves.get(key);
+  if (hit && hit.issues === rows.issues) return hit.half;
+  const batched = [...(rows.closed?.values() ?? [])].map(batchedOnce);
+  const closed = batched.map((b) => b.row);
   const issues = [...(rows.issues?.values() ?? [])];
   const hash = createHash("sha1");
-  for (const row of closed) hash.update(`${JSON.stringify(row)}\n`);
+  for (const b of batched) hash.update(`${b.hash}\n`);
   hash.update("issues\n");
-  for (const row of issues) hash.update(`${JSON.stringify(row)}\n`);
+  for (const row of issues) hash.update(`${issueHashOnce(row)}\n`);
   const half: ClosedHalf = { closed, issues, present: rows.closed !== undefined, digest: hash.digest("hex") };
-  closedHalves.set(rows, half);
+  closedHalves.set(key, { issues: rows.issues, half });
   return half;
 }
 
@@ -655,8 +678,8 @@ export function snapshotGithub(
       },
     });
     half.gateway = { key, github };
-    gatewayRows.set(github, rows);
   }
+  gatewayRows.set(half.gateway.github, rows);
   const source = unavailable !== undefined ? { asOf: null, state: "unavailable" as const, reason: unavailable } : snapshotSource(open.ok ? open.snapshot.savedAt : null, open.ok ? undefined : open.reason, clock.now());
   return { github: half.gateway.github, generation: snapshotFileGeneration(root, owner, repo, main), content, projectionKey: key, source, ...(unavailable !== undefined ? { unavailable } : {}) };
 }
@@ -1154,6 +1177,9 @@ const tsIsNewer = (a: unknown, b: unknown): boolean => {
   return !Number.isFinite(pb) || pa > pb;
 };
 /** The `now` view as the read-model worker materializes it: one body per instance, keyed `instance=<name>`. */
+/** W1-T18973: whether the next build of this instance's board reads all its facts, because other code saved it. */
+export const nowBoardIsOld = (db: ReadModelDb): boolean => savedBoardIsOld(db, savedRecentActivity.code());
+
 export function createNowView(opts: NowViewOptions): {
   name: string;
   version: number;

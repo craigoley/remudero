@@ -4,7 +4,7 @@
  * OBSERVED 2026-10-09 on the 15.6 GiB fleet host: three build daemons at memory.max 8.6 GiB + 4 GiB
  * swap each and serve at 7.5 GiB, none with memory.high, so nothing pushed back until the host was
  * already swapping (600-2,300 pages/s, 23 OOM kills since boot). Operator ruling: SOFT LIMITS ONLY —
- * memory.max and swap stay exactly as they were; memory.high is added, sized from one host budget by
+ * memory.max and swap stay exactly as they were (core's swap limit rose on 2026-12-25, W1-T18939); memory.high is added, sized from one host budget by
  * weight and never below an instance's observed working set. These drive the SHIPPED drift reader
  * (src/lib/deployer.ts), which evaluates deploy/resource-policy.sh through real bash; only docker is faked.
  */
@@ -97,7 +97,8 @@ test("each instance's memory.high sits above its working set and below its share
       const p = policyOf(root, env, role, container);
       const max = sharedMax(hostMib, container, role);
       assert.equal(p.max, max * MIB, `${container}: memory.max is the shared budget's share, not total - 5120 - 2048`);
-      assert.equal(p.swap, max > 0 ? (max + baseSwap[role]) * MIB : 0, `${container}: swap follows the ceiling`);
+      const swap = container === "remudero-daemon" ? 8192 : baseSwap[role]; // W1-T18939: core alone has the larger limit
+      assert.equal(p.swap, max > 0 ? (max + swap) * MIB : 0, `${container}: swap follows the ceiling`);
       assert.ok(p.high > 0, `${container}: memory.high is sized`);
       if (max > 0) assert.ok(p.high < p.max, `${container}: memory.high ${p.high / MIB} MiB below memory.max ${p.max / MIB} MiB`);
     }

@@ -1352,7 +1352,8 @@ test("W1-T9511: the env-name suite is selected for each recorded miss edge", () 
     assert.ok(!absent.suites.includes(suite), changed);
     assert.ok(!absent.narrow?.includes(suite), changed);
   }
-  const unrelated = selectAffectedSuites(["src/a.ts"], { files, pathReaders: [], symbolSuites: [], readMap });
+  // W1-T18961: the census reads every tracked src file, so a src change now selects it; a doc does not.
+  const unrelated = selectAffectedSuites(["docs/unrelated-note.md"], { files, pathReaders: [], symbolSuites: [], readMap });
   assert.ok(!unrelated.suites.includes(suite));
   assert.ok(!unrelated.narrow?.includes(suite));
 });
@@ -2782,5 +2783,192 @@ test("W1-T15375: the selector still selects every suite it selected before the r
     assert.deepEqual(selection.narrow, [
       ...changedTests, ...input.pathReaders, ...input.symbolSuites, ...input.recentFailures, healedTreeUnavailableSuite,
     ].sort(), `${edge}: narrow preserves prior selections and includes the target`);
+  }
+});
+
+const wallClockChildSuite = "test/no-daemon-loop-path-arms-a-wall-clock-child-timeout.test.ts";
+const wallClockChildEdges = [
+    "scripts/write-only-ledger-step-baseline.json",
+    "src/cli/commands/fix.ts",
+    "src/cli/commands/run-task-verb.ts",
+    "src/run-task.ts",
+    "test/a-commit-names-the-assignment-that-wrote-it.test.ts",
+    "test/a-conflict-marker-never-reaches-a-commit.test.ts",
+    "test/a-fix-commit-cannot-land-on-a-moved-branch.test.ts",
+    "test/a-fix-round-may-add-its-own-registry-row.test.ts",
+    "test/a-merge-conflict-round-merges-the-current-main.test.ts",
+    "test/a-new-test-is-committed-through-the-subpath-alias.test.ts",
+    "test/a-round-that-changed-nothing-is-not-a-missing-commit-line.test.ts",
+    "test/a-worker-may-add-the-test-its-proof-names.test.ts",
+    "test/a-writer-that-cannot-resume-still-names-its-commit.test.ts",
+    "test/an-unresolved-conflict-outside-the-declared-paths-is-a-named-refusal.test.ts",
+    "test/harness-commit-refusal-retry.test.ts",
+    "test/retro-cash-divert.test.ts",
+    "test/review-provider-provenance.test.ts",
+    "test/the-harness-commits-for-a-worker-with-no-shell.test.ts",
+    "test/worker/a-harness-commit-that-changes-a-doc-carries-a-fresh-docs-index.test.ts",
+    "test/worker/run-task/a-fix-lane-commit-body-never-carries-an-over-long-line.test.ts",
+];
+
+function wallClockChildInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [wallClockChildSuite, ...wallClockChildEdges]) files.set(path, "export {};\n");
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16730: the selector covers the recorded suite for every recorded edge", () => {
+  const input = wallClockChildInput();
+  for (const edge of wallClockChildEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(wallClockChildSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(wallClockChildSuite), `${edge}: narrow`);
+  }
+  const unrelated = selectAffectedSuites(["src/a.ts"], input);
+  assert.ok(!unrelated.suites.includes(wallClockChildSuite));
+});
+
+test("W1-T16730: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = wallClockChildInput();
+  for (const edge of wallClockChildEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [wallClockChildSuite], { [wallClockChildSuite]: "failed" });
+    assert.deepEqual(failures, [{
+      file: wallClockChildSuite, floor: "selected", narrow: "selected", retry: "failed",
+    }], edge);
+  }
+});
+
+test("W1-T16730: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...wallClockChildInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  // Without the target, its repair rule is inactive; every other selector arm still runs.
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(wallClockChildSuite);
+  const withTarget = (suites: readonly string[]) => [...new Set([...suites, wallClockChildSuite])].sort();
+  for (const edge of [...wallClockChildEdges, "src/a.ts"]) {
+    const before = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.ok(before.narrow, edge);
+    for (const suite of [...input.pathReaders, ...input.symbolSuites, ...input.recentFailures]) {
+      assert.ok(before.narrow.includes(suite), `${edge}: prior arm selects ${suite}`);
+    }
+    const expected = wallClockChildEdges.includes(edge) ? withTarget : (suites: readonly string[]) => suites;
+    assert.deepEqual(after.suites, expected(before.suites), `${edge}: floor preserved`);
+    assert.deepEqual(after.narrow, expected(before.narrow), `${edge}: narrow preserved`);
+  }
+});
+
+const spawnGuardSuite = "test/spawn-guard.test.ts";
+const spawnGuardEdges = [
+  "docs/cli-reference.md",
+  "src/lib/fix-lineage-replay.ts",
+  "src/run-task.ts",
+  "test/fix-lane/a-failed-review-fix-replays-in-sealed-lineage-arms.test.ts",
+];
+
+function spawnGuardInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [spawnGuardSuite, ...spawnGuardEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16753: the selector covers the recorded suite for every recorded edge", () => {
+  const input = spawnGuardInput();
+  for (const edge of spawnGuardEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(spawnGuardSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(spawnGuardSuite), `${edge}: narrow`);
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).suites.includes(spawnGuardSuite));
+});
+
+test("W1-T16753: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = spawnGuardInput();
+  for (const edge of spawnGuardEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [spawnGuardSuite], { [spawnGuardSuite]: "failed" });
+    assert.deepEqual(failures, [{ file: spawnGuardSuite, floor: "selected", narrow: "selected", retry: "failed" }], edge);
+  }
+});
+
+test("W1-T16753: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...spawnGuardInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(spawnGuardSuite);
+  for (const edge of [...spawnGuardEdges, "src/a.ts"]) {
+    const before = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(before.fullRun, false, edge);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(before.narrow, edge);
+    assert.ok(before.suites.every((suite) => after.suites.includes(suite)), `${edge}: floor preserved`);
+    assert.ok(before.narrow.every((suite) => after.narrow?.includes(suite)), `${edge}: narrow preserved`);
+    assert.equal(after.suites.includes(spawnGuardSuite), spawnGuardEdges.includes(edge), `${edge}: target`);
+  }
+});
+
+const fixArmsLearnSuite = "test/fix-lane/fix-arms-learn-by-kind-of-red-round-and-pr.test.ts";
+const fixArmsLearnEdges = ["src/lib/affected-suites.ts", "test/the-affected-suite-selector-runs-in-shadow.test.ts"];
+
+function fixArmsLearnInput(): AffectedSuitesInput {
+  const files = new Map(Object.entries(TREE));
+  for (const path of [fixArmsLearnSuite, ...fixArmsLearnEdges]) {
+    files.set(path, readFileSync(join(REPO_ROOT, path), "utf8"));
+  }
+  return { files, pathReaders: [], symbolSuites: [], packageRoot: REPO_ROOT };
+}
+
+test("W1-T16905: the selector covers the recorded suite for every recorded edge", () => {
+  const input = fixArmsLearnInput();
+  for (const edge of fixArmsLearnEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    assert.equal(selection.fullRun, false, edge);
+    assert.ok(selection.suites.includes(fixArmsLearnSuite), `${edge}: floor`);
+    assert.ok(selection.narrow?.includes(fixArmsLearnSuite), `${edge}: narrow`);
+  }
+  assert.ok(!selectAffectedSuites(["src/a.ts"], input).suites.includes(fixArmsLearnSuite));
+});
+
+test("W1-T16905: the shadow record reads the recorded suite as selected for every recorded edge", () => {
+  const input = fixArmsLearnInput();
+  for (const edge of fixArmsLearnEdges) {
+    const selection = selectAffectedSuites([edge], input);
+    const { failures } = shadowRecord(selection, [fixArmsLearnSuite], { [fixArmsLearnSuite]: "failed" });
+    assert.deepEqual(failures, [{ file: fixArmsLearnSuite, floor: "selected", narrow: "selected", retry: "failed" }], edge);
+  }
+});
+
+test("W1-T16905: the selector still selects every suite it selected before the repair", () => {
+  const input = {
+    ...fixArmsLearnInput(),
+    pathReaders: ["test/census.test.ts"],
+    symbolSuites: ["test/b.test.ts"],
+    recentFailures: ["test/unrelated.test.ts"],
+  };
+  // Without the target, its repair rule is inactive; every other selector arm still runs.
+  const priorFiles = new Map(input.files);
+  priorFiles.delete(fixArmsLearnSuite);
+  for (const edge of [...fixArmsLearnEdges, "src/a.ts"]) {
+    const before = selectAffectedSuites([edge], { ...input, files: priorFiles });
+    const after = selectAffectedSuites([edge], input);
+    assert.equal(before.fullRun, false, edge);
+    assert.equal(after.fullRun, false, edge);
+    assert.ok(before.narrow, edge);
+    assert.ok(before.suites.every((suite) => after.suites.includes(suite)), `${edge}: floor preserved`);
+    assert.ok(before.narrow.every((suite) => after.narrow?.includes(suite)), `${edge}: narrow preserved`);
+    assert.equal(after.suites.includes(fixArmsLearnSuite), fixArmsLearnEdges.includes(edge), `${edge}: target`);
   }
 });

@@ -34,12 +34,10 @@ import { isBasenameEligibleTestPath, sameTestFile } from "./test-path-resolver.j
 // observation, so this bounds the reads, not the evidence (30 failures in 60 runs needed a ~50% rate).
 export const SELECTOR_SHADOW_RUN_LIMIT = 60;
 export const SELECTOR_SHADOW_SHARDS = 8;
-/** W1-T13270: the coverage matrix moved from 8 to 12 shards, W1-T14558 to 16, W1-T17887 to 24. A run is read at the width its own
- *  job names carry (`coverage-shard (k/N)`), so stored 8-, 12- and 16-shard runs and new 24-shard runs all stay evidence. */
-export const SELECTOR_SHADOW_SHARD_COUNTS: readonly number[] = Object.freeze([SELECTOR_SHADOW_SHARDS, 12, 16, 24]);
 const SHARD_PREFIX = /coverage-shard \((\d+)\/(\d+)\)/;
 
-/** The one matrix width a run's evidence lines name, or undefined when they disagree or name an unknown width.
+/** W1-T18729: a run is read at the width its own job names carry (`coverage-shard (k/N)`), whatever N is, so
+ *  widening the CI matrix needs no change here. Undefined when the lines disagree or name a width below 1.
  *  A log with no shard prefix at all reads at the legacy width, as every reader did before W1-T13270. */
 export function selectorShadowShardCount(log: string): number | undefined {
   const widths = new Set<number>();
@@ -49,7 +47,7 @@ export function selectorShadowShardCount(log: string): number | undefined {
   }
   if (widths.size === 0) return SELECTOR_SHADOW_SHARDS;
   const [width] = [...widths];
-  return widths.size === 1 && SELECTOR_SHADOW_SHARD_COUNTS.includes(width!) ? width : undefined;
+  return widths.size === 1 && width! >= 1 ? width : undefined;
 }
 export const SELECTOR_SHADOW_MIN_FAILURES = 30;
 export const SELECTOR_SHADOW_MIN_RUNS = 40;
@@ -315,7 +313,7 @@ export async function readCoverageShardLogsAsync(
     if (!match) continue;
     const shard = Number(match[1]);
     const of = Number(match[2]);
-    if (!SELECTOR_SHADOW_SHARD_COUNTS.includes(of) || shard < 1 || shard > of || (width !== undefined && width !== of)) {
+    if (shard < 1 || shard > of || (width !== undefined && width !== of)) {
       throw new Error(`selector shadow: invalid coverage job ${job.name ?? ""} for run ${runId}`);
     }
     width = of;

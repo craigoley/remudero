@@ -340,6 +340,25 @@ CI. The receipt (`coverage/preflight-author.json`) lists them under `leftToCi` w
 required check that runs each one. If a job cannot be confirmed in ci.yml, its check stays local and
 `authorPathKept` says why. More: doctrine/before-you-push/preflight-before-first-push.md.
 
+### Which pre-open gate decided a build (W1-T18857)
+
+A build of core is gated before its PR opens. GitHub's free runner runs that gate (`.github/workflows/preopen-gate.yml`),
+and its answer, pass or fail, decides the build. The host's own gate decides when GitHub gives no answer or its recent
+answers cannot be relied on, and for one head in ten, so that the two gates are still compared.
+
+The `implement.preopen_gate` ledger row says which gate decided a build: `decided_by` is `hosted` or `host`, and
+`host_decides` gives the reason whenever the host's gate decided. `RMD_PREOPEN_GATE=full` always uses the host's gate.
+
+The same GitHub run has three more parts. They run the tests the build is most likely to break: its own, those that share
+the rarest words with its diff, those that lately failed on several branches, and every rule suite. Each part uploads a report, `suites.json`, whose `result` is `pass`,
+`fail` or `incomplete`; `failing` lists only tests that fail twice at the head and not at its merge base with main. No
+build waits for these reports or is decided by them yet. To run the same tests by hand, on a clean checkout of a head
+with its dependencies installed:
+
+```
+node --import tsx scripts/nearby-suites.mjs --repo <checkout> --out /tmp/suites.json --no-limit
+```
+
 ## Where to cut a worktree, and why it matters
 
 Cut ad-hoc lanes under **`<config.root>/lanes/`**. Nowhere else under `config.root`, and never

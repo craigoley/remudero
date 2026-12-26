@@ -9,15 +9,20 @@
  * failure step that no fix named halved in 38% of the same windows. So a plain before-and-after count credits falls that
  * happen anyway, and `fell` here means that at most one in ten of the compared steps fell as far.
  *
- * INVARIANT measures-only: the pass writes three kinds of ledger row and one small state file. It files nothing, reopens
- * nothing and changes no priority, credit or dispatch decision.
+ * New behaviour fails in another way: it merges with green tests and then never runs. A record that names `appears_when`
+ * asks for that. Its `step` must appear once the merge is live, and `appears_when` counts the rows that show a chance to.
+ * Silence without chances is not measured. Silence through enough of them is `never_ran`, and is handed to triage once.
+ *
+ * INVARIANT: the pass reopens nothing and changes no priority, credit or dispatch decision, and a failure that did not
+ * become rarer files nothing, because a plain count is weak evidence.
  */
+import { createHash } from "node:crypto";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { fixedClock, type Clock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { ledgerRotationDigests, ledgerRotationEntries, openLedgerUnion, rotationStampIso, rotationStatKey } from "./ledger-union.js";
-import type { AfterCheckSpec, Task } from "./plan.js";
+import type { AfterCheckSpec, LedgerRowSelector, Task } from "./plan.js";
 import { mergeCredit } from "./remedy-effect.js";
 
 export const AFTER_CHECK_VERDICT_STEP = "after_check.verdict";
@@ -38,6 +43,10 @@ const SIMILAR_SIZE_FACTOR = 4;
 const MAX_SHARE_FALLING_AS_FAR = 0.1;
 /** Bump when {@link readStepHours} counts differently: it keys the kept per-archive counts. */
 const DIGEST_VERSION = "1";
+/** `appears_when`: a daemon can hold a restart back, so chances count from a day after the merge, over a day or more. */
+const CHANCES_AFTER_HOURS = DAY_HOURS;
+const FIRST_LOOK_HOURS = 2 * DAY_HOURS;
+const MIN_CHANCES = 10;
 
 /** Rows per hour, by hour since 1970. */
 type Hours = ReadonlyMap<number, number>;
@@ -46,14 +55,17 @@ export interface StepHours {
   steps: ReadonlyMap<string, Hours>;
   /** The hours of each `match` selection, by {@link selectionKey}. */
   matched: ReadonlyMap<string, Hours>;
+  /** By record id, for a check that names chances: its rows in the week before the exact merge time, and since it. */
+  appeared: ReadonlyMap<string, { before: number; after: number }>;
   /** Spans in hours whose archive could not be read. */
   unread: ReadonlyArray<readonly [from: number, to: number]>;
 }
 
-export type AfterCheckGap = "no-step-named" | "no-merge-time" | "windows-too-old" | "logs-missing" | "too-few-rows-before" | "too-few-steps-to-compare";
+export type AfterCheckGap = "no-step-named" | "no-merge-time" | "windows-too-old" | "logs-missing" | "too-few-rows-before" | "too-few-steps-to-compare"
+  | "appeared-before-merge" | "too-few-chances";
 
 export interface AfterCheckVerdict {
-  verdict: "fell" | "did_not_fall" | "not_measured";
+  verdict: "fell" | "did_not_fall" | "appeared" | "never_ran" | "not_measured";
   /** Present exactly when the verdict is `not_measured`. */
   why?: AfterCheckGap;
   before: number;
@@ -63,6 +75,8 @@ export interface AfterCheckVerdict {
   fell_as_far: number;
   /** Other merged records that name the same step in overlapping windows. With any, no record is credited alone. */
   shared_with: string[];
+  /** The `appears_when` rows while the merge was live; only a check that names them has a count. */
+  chances?: number;
 }
 
 export interface MergedRecord { id: string; mergedMs: number | undefined; check: AfterCheckSpec }
@@ -82,9 +96,21 @@ const sum = (hours: Hours | undefined, [from, to]: readonly [number, number]): n
   return total;
 };
 
-const selectionKey = (check: AfterCheckSpec): string => JSON.stringify([check.step, Object.entries(check.match ?? {}).sort(([a], [b]) => a.localeCompare(b))]);
-const selects = (check: AfterCheckSpec, row: Record<string, unknown>): boolean =>
-  row.step === check.step && Object.entries(check.match ?? {}).every(([field, value]) => row[field] === value);
+const selectionKey = (rows: LedgerRowSelector): string =>
+  JSON.stringify([rows.step, Object.entries(rows.match ?? {}).sort(([a], [b]) => a.localeCompare(b)), [...(rows.has ?? [])].sort()]);
+const narrows = (rows: LedgerRowSelector): boolean => rows.match !== undefined || rows.has !== undefined;
+const selects = (rows: LedgerRowSelector, row: Record<string, unknown>): boolean =>
+  row.step === rows.step && Object.entries(rows.match ?? {}).every(([field, value]) => row[field] === value) &&
+  (rows.has ?? []).every((field) => row[field] !== undefined && row[field] !== null);
+const hoursOf = (rows: LedgerRowSelector, hours: StepHours): Hours | undefined => narrows(rows) ? hours.matched.get(selectionKey(rows)) : hours.steps.get(rows.step);
+/** Whether an archive in this span could not be read, or a day of it holds no row at all. */
+const logsMissing = (window: readonly [number, number], hours: StepHours, readTo = window[1]): boolean => {
+  if (hours.unread.some(([from, to]) => from < readTo && window[0] < to)) return true;
+  for (let from = window[0]; from < window[1]; from += DAY_HOURS) {
+    if (![...hours.steps.values()].some((step) => sum(step, [from, Math.min(from + DAY_HOURS, window[1])]) > 0)) return true;
+  }
+  return false;
+};
 
 const overlap = (a: number, b: number): boolean => windowsOf(a).before[0] < windowsOf(b).after[1] && windowsOf(b).before[0] < windowsOf(a).after[1];
 
@@ -94,7 +120,41 @@ export const afterCheckDueMs = (mergedMs: number): number => windowsOf(mergedMs)
 /** The other merged records whose windows overlap this one's. */
 const nearTo = (record: MergedRecord, others: readonly MergedRecord[]): MergedRecord[] =>
   others.filter((o) => o.id !== record.id && o.mergedMs !== undefined && record.mergedMs !== undefined && overlap(o.mergedMs, record.mergedMs));
-const sharedWith = (record: MergedRecord, near: readonly MergedRecord[]): string[] => near.filter((o) => o.check.step === record.check.step).map((o) => o.id).sort();
+const sharedWith = (record: MergedRecord, near: readonly MergedRecord[]): string[] => record.check.appears_when !== undefined ? []
+  : near.filter((o) => o.check.step === record.check.step && o.check.appears_when === undefined).map((o) => o.id).sort();
+
+/** Whether the behaviour a merged record added has run, as far as the rows up to `nowMs` say. Undefined: ask again later. */
+export function judgeAppearance(record: MergedRecord & { mergedMs: number }, chance: LedgerRowSelector, hours: StepHours, nowMs: number): AfterCheckVerdict | undefined {
+  const merged = Math.ceil(record.mergedMs / HOUR_MS);
+  if (nowMs < (merged + FIRST_LOOK_HOURS) * HOUR_MS) return undefined;
+  const windows = windowsOf(record.mergedMs);
+  const end = Math.min(Math.floor(nowMs / HOUR_MS), windows.after[1]);
+  const { before, after } = hours.appeared.get(record.id) ?? { before: 0, after: 0 };
+  const counts = { before, after, chances: sum(hoursOf(chance, hours), [merged + CHANCES_AFTER_HOURS, end]), compared: 0, fell_as_far: 0, shared_with: [] };
+  const gap = (why: AfterCheckGap): AfterCheckVerdict => ({ verdict: "not_measured", why, ...counts });
+  if (counts.before > 0) return gap("appeared-before-merge");
+  if (counts.after > 0) return { verdict: "appeared", ...counts };
+  const missing = logsMissing([windows.before[0], end], hours, Infinity);
+  if (!missing && counts.chances >= MIN_CHANCES) return { verdict: "never_ran", ...counts };
+  return nowMs < afterCheckDueMs(record.mergedMs) ? undefined : gap(missing ? "logs-missing" : "too-few-chances");
+}
+
+const rowsText = (rows: LedgerRowSelector): string => [`\`${rows.step}\` rows`,
+  ...(rows.match === undefined ? [] : [`with ${Object.entries(rows.match).map(([field, value]) => `${field} = ${JSON.stringify(value)}`).join(", ")}`]),
+  ...(rows.has === undefined ? [] : [`that carry ${rows.has.join(", ")}`])].join(" ");
+
+/** What triage is handed about behaviour that merged and never ran: one incident for each task. */
+export function neverRanIncident(record: MergedRecord & { mergedMs: number }, chance: LedgerRowSelector, verdict: AfterCheckVerdict): { id: string; raw: string; origin: string } {
+  const fingerprint = createHash("sha256").update(`after-check:${record.id}`).digest("hex");
+  return { origin: `incident#${fingerprint}`, id: `after-check-${fingerprint.slice(0, 16)}`, raw: [
+    `after-check: the work of ${record.id} merged and has never run`, "",
+    `Merged ${fixedClock(record.mergedMs).iso()}. Its record expects ${rowsText(record.check)}, and the ledger has none since the merge.`,
+    `In the same time, from a day after the merge, it has ${verdict.chances} ${rowsText(chance)}, which the record names as its chances to run.`, "",
+    `Read the record of ${record.id} and the code it merged, and trace the live path from the chance to the row. Tests that inject ` +
+      "their own wiring can pass while the daemon never reaches the code. File the repair with a test that goes through the real wiring.",
+    "If the row is written under another name, or the chances are not chances, the fault is in the record's after_check: close this and say so.",
+  ].join("\n") };
+}
 
 /** The verdict for one merged record whose windows are complete. */
 export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: readonly MergedRecord[], hours: StepHours): AfterCheckVerdict {
@@ -105,17 +165,12 @@ export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: re
   const near = nearTo(record, others);
   const shared_with = sharedWith(record, near);
   const windows = windowsOf(mergedMs);
-  const counted = check.match === undefined ? hours.steps.get(check.step) : hours.matched.get(selectionKey(check));
+  const counted = hoursOf(check, hours);
   const before = sum(counted, windows.before);
   const after = sum(counted, windows.after);
   const gap = (why: AfterCheckGap, compared = 0): AfterCheckVerdict => ({ verdict: "not_measured", why, before, after, compared, fell_as_far: 0, shared_with });
 
-  for (const window of [windows.before, windows.after]) {
-    if (hours.unread.some(([from, to]) => from < window[1] && window[0] < to)) return gap("logs-missing");
-    for (let from = window[0]; from < window[1]; from += DAY_HOURS) {
-      if (![...hours.steps.values()].some((step) => sum(step, [from, from + DAY_HOURS]) > 0)) return gap("logs-missing");
-    }
-  }
+  if (logsMissing(windows.before, hours) || logsMissing(windows.after, hours)) return gap("logs-missing");
   if (before < MIN_ROWS_BEFORE) return gap("too-few-rows-before");
 
   const aimedAt = new Set([check.step, ...near.map((o) => o.check.step)]);
@@ -137,9 +192,11 @@ export function judgeAfterCheck(record: MergedRecord | UnnamedRecord, others: re
  * Rows per step and hour since `sinceMs`. Rotation carries rows forward into the next file, so a row counts only in the
  * first file cut after it was written. Each archive's counts are kept beside the ledger, so it is read once.
  */
-export async function readStepHours(stateDir: string, sinceMs: number, checks: readonly AfterCheckSpec[]): Promise<StepHours> {
+export async function readStepHours(stateDir: string, sinceMs: number, checks: readonly LedgerRowSelector[],
+  appearing: ReadonlyArray<MergedRecord & { mergedMs: number }> = []): Promise<StepHours> {
   const steps = new Map<string, Map<number, number>>();
   const matched = new Map<string, Map<number, number>>();
+  const appeared = new Map(appearing.map(({ id }) => [id, { before: 0, after: 0 }]));
   const unread: Array<readonly [number, number]> = [];
   const add = (into: Map<string, Map<number, number>>, key: string, hour: number, n: number): void => {
     if (hour * HOUR_MS < sinceMs) return;
@@ -147,9 +204,13 @@ export async function readStepHours(stateDir: string, sinceMs: number, checks: r
     held.set(hour, (held.get(hour) ?? 0) + n);
     into.set(key, held);
   };
-  const hourOf = (row: Record<string, unknown>, cutMs: number): number | undefined => {
+  const timeOf = (row: Record<string, unknown>, cutMs: number): number | undefined => {
     const ms = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-    return ms > cutMs && typeof row.step === "string" ? Math.floor(ms / HOUR_MS) : undefined;
+    return ms > cutMs && typeof row.step === "string" ? ms : undefined;
+  };
+  const hourOf = (row: Record<string, unknown>, cutMs: number): number | undefined => {
+    const ms = timeOf(row, cutMs);
+    return ms === undefined ? undefined : Math.floor(ms / HOUR_MS);
   };
   const stampMs = (path: string): number => Date.parse(rotationStampIso(basename(path)) ?? "");
 
@@ -186,17 +247,22 @@ export async function readStepHours(stateDir: string, sinceMs: number, checks: r
     if (hour !== undefined) add(steps, row.step as string, hour, 1);
   }
 
-  const selections = new Map(checks.filter((c) => c.match !== undefined).map((c) => [selectionKey(c), c]));
-  if (selections.size > 0) {
+  const selections = new Map(checks.filter(narrows).map((c) => [selectionKey(c), c]));
+  if (selections.size + appearing.length > 0) {
+    const named = new Set([...selections.values(), ...appearing.map((r) => r.check)].map((c) => c.step));
     let readTo = -Infinity;
-    for await (const row of openLedgerUnion(stateDir, { since, dedupe: false, step: [...new Set([...selections.values()].map((c) => c.step))],
+    for await (const row of openLedgerUnion(stateDir, { since, dedupe: false, step: [...named],
       onSourceRead: ({ path }) => { readTo = Math.max(readTo, stampMs(path) || -Infinity); } })) {
-      const hour = hourOf(row, readTo);
-      if (hour === undefined) continue;
-      for (const [key, check] of selections) if (selects(check, row)) add(matched, key, hour, 1);
+      const ms = timeOf(row, readTo);
+      if (ms === undefined) continue;
+      for (const [key, check] of selections) if (selects(check, row)) add(matched, key, Math.floor(ms / HOUR_MS), 1);
+      // By exact time, not by the hour: one row decides here, and it can share the clock hour of the merge or of this pass.
+      for (const { id, check, mergedMs } of appearing) {
+        if (ms >= mergedMs - WINDOW_HOURS * HOUR_MS && selects(check, row)) appeared.get(id)![ms < mergedMs ? "before" : "after"]++;
+      }
     }
   }
-  return { steps, matched, unread };
+  return { steps, matched, appeared, unread };
 }
 
 /** The first merge of each task that changed more than plan files, from `git log` in {@link AFTER_CHECK_MERGE_LOG_ARGS}' shape. */
@@ -234,6 +300,8 @@ export interface AfterCheckPorts {
   credited: () => ReadonlySet<string>;
   mergeLog: () => Promise<string>;
   record: (step: string, fields: Record<string, unknown>) => void;
+  /** Gives triage one incident; the caller drops one whose origin is still open. It throws when the incident was not taken. */
+  handoff: (incident: { id: string; raw: string; origin: string }) => void;
 }
 
 /** The daily pass: one verdict row for each record whose windows are complete, then one scorecard row. A pass that fails says
@@ -252,14 +320,30 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
     const merged = tasks.map((task) => ({ task, mergedMs: mergeCredit(task.id, { bodies }) }))
       .filter(({ task, mergedMs }) => mergedMs !== undefined || (task.after_check !== undefined && credited.has(task.id)));
     const named: MergedRecord[] = merged.flatMap(({ task, mergedMs }) => (task.after_check === undefined ? [] : [{ id: task.id, mergedMs, check: task.after_check }]));
-    const ready = named.filter((r) => state.judged[r.id] === undefined && (r.mergedMs === undefined || afterCheckDueMs(r.mergedMs) <= now));
+    const dueMs = (r: MergedRecord & { mergedMs: number }): number => r.check.appears_when === undefined ? afterCheckDueMs(r.mergedMs)
+      : (Math.ceil(r.mergedMs / HOUR_MS) + FIRST_LOOK_HOURS) * HOUR_MS;
+    const ready = named.filter((r) => state.judged[r.id] === undefined && (r.mergedMs === undefined || dueMs({ ...r, mergedMs: r.mergedMs }) <= now));
     const readable = ready.filter((r): r is MergedRecord & { mergedMs: number } => r.mergedMs !== undefined && recent(r.mergedMs));
-    const hours: StepHours = readable.length === 0 ? { steps: new Map(), matched: new Map(), unread: [] }
-      : await readStepHours(ports.stateDir, Math.min(...readable.map((r) => windowsOf(r.mergedMs).before[0])) * HOUR_MS, readable.map((r) => r.check));
+    const hours: StepHours = readable.length === 0 ? { steps: new Map(), matched: new Map(), appeared: new Map(), unread: [] }
+      : await readStepHours(ports.stateDir, Math.min(...readable.map((r) => windowsOf(r.mergedMs).before[0])) * HOUR_MS, readable.map(({ check }) => check.appears_when ?? check), readable.filter(({ check }) => check.appears_when !== undefined));
+    const handoffFailed: string[] = [];
     for (const r of ready) {
-      const judged = judgeAfterCheck(r, named, hours);
-      const verdict: AfterCheckVerdict = r.mergedMs !== undefined && !recent(r.mergedMs) ? { ...judged, verdict: "not_measured", why: "windows-too-old" } : judged;
+      const chance = r.check.appears_when;
+      const timed = r.mergedMs === undefined || !recent(r.mergedMs) ? undefined : { ...r, mergedMs: r.mergedMs };
+      const judged = chance !== undefined && timed !== undefined ? judgeAppearance(timed, chance, hours, now) : judgeAfterCheck(r, named, hours);
+      if (judged === undefined) continue;
+      const verdict: AfterCheckVerdict = r.mergedMs !== undefined && timed === undefined ? { ...judged, verdict: "not_measured", why: "windows-too-old" } : judged;
+      if (verdict.verdict === "never_ran") {
+        try {
+          ports.handoff(neverRanIncident(timed!, chance!, verdict));
+        } catch {
+          // deliberate: no verdict is kept, so tomorrow's pass judges the record again and hands it over then; the scorecard names it.
+          handoffFailed.push(r.id);
+          continue;
+        }
+      }
       ports.record(AFTER_CHECK_VERDICT_STEP, { checked_task: r.id, checked_step: r.check.step, ...(r.check.match === undefined ? {} : { match: r.check.match }),
+        ...(r.check.has === undefined ? {} : { has: r.check.has }), ...(chance === undefined ? {} : { appears_when: chance }),
         ...(r.mergedMs === undefined ? {} : { merged_at: fixedClock(r.mergedMs).iso() }), ...verdict });
       state.judged[r.id] = { verdict: verdict.verdict, ...(verdict.why === undefined ? {} : { why: verdict.why }), shared_with: verdict.shared_with };
     }
@@ -281,7 +365,9 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       verdicts.filter((v) => v.verdict === verdict && (shared === undefined || (v.shared_with.length > 0) === shared)).length;
     const names = window.length - unnamed.length;
     return { merged: window.length, named: names, unnamed: unnamed.length,
-      waiting: names - measured.length, fell: count("fell", false), fell_shared: count("fell", true), did_not_fall: count("did_not_fall"), not_measured: count("not_measured"), not_measured_why: why };
+      waiting: names - measured.length, fell: count("fell", false), fell_shared: count("fell", true), did_not_fall: count("did_not_fall"),
+      appeared: count("appeared"), never_ran: count("never_ran"), ...(handoffFailed.length === 0 ? {} : { handoff_failed: handoffFailed }),
+      not_measured: count("not_measured"), not_measured_why: why };
   };
   return {
     due,

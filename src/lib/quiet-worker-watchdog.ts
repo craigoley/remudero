@@ -132,7 +132,10 @@ export interface QuietBoundHistoryCost {
   history_seeded_rotations: number;
 }
 
-export type QuietBoundHistory = (stateDir: string) => Promise<{ rows: ReadonlyArray<Record<string, unknown>>; cost: QuietBoundHistoryCost }>;
+export type QuietBoundHistory = ((stateDir: string) => Promise<{ rows: ReadonlyArray<Record<string, unknown>>; cost: QuietBoundHistoryCost }>) & {
+  /** Forgets every kept row once the passes already asked for are done. The next pass loads the rotations again. */
+  release?: () => Promise<void>;
+};
 
 /** The slice reader a {@link QuietBoundHistory} reads through: `createEscalationTriageHistoryReader` in production. */
 export type QuietHistoryReaderFactory = (io: {
@@ -175,7 +178,7 @@ export function createQuietBoundHistory(io: { holder: string; createReader: Quie
   };
   const slice = { holder: io.holder, steps: QUIET_HISTORY_STEPS, project: projectQuietHistoryRow, version: "1" };
   const dirs = new Map<string, { reader: ReturnType<QuietHistoryReaderFactory>; seen: Map<string, string> }>();
-  let queue: Promise<unknown> = Promise.resolve();
+  let queue: Promise<void> = Promise.resolve();
   const run = async (stateDir: string): ReturnType<QuietBoundHistory> => {
     let dir = dirs.get(stateDir);
     if (!dir) {
@@ -213,17 +216,30 @@ export function createQuietBoundHistory(io: { holder: string; createReader: Quie
     dir.seen = seen;
     return { rows: read.ok ? read.rows : [], cost };
   };
-  return (stateDir) => {
-    const next = queue.then(() => run(stateDir));
-    queue = next.catch(() => {
-      // deliberate: this pass's failure reaches its own caller through `next`; the queue only orders the next pass.
-    });
-    return next;
+  const settled = (): void => {
+    // deliberate: a pass's failure reaches its own caller; the queue only orders the next pass, and keeps no pass's rows.
   };
+  return Object.assign((stateDir: string): ReturnType<QuietBoundHistory> => {
+    const next = queue.then(() => run(stateDir));
+    queue = next.then(settled, settled);
+    return next;
+  }, {
+    release: (): Promise<void> => {
+      const released = queue.then(() => dirs.clear());
+      queue = released;
+      return released;
+    },
+  });
 }
 
-/** The watchdog's `history` and `historyCost` over one state dir's {@link QuietBoundHistory}. */
-export function quietHistoryOptions(stateDir: string, history: QuietBoundHistory): Pick<QuietWatchdogOptions, "history" | "historyCost"> {
+/** The watchdog's `history` and `historyCost` over one state dir's {@link QuietBoundHistory}.
+ *
+ * `collect` is for a run child, which derives one bound per agent and then only waits. OBSERVED 2026-12-25 on core: a child
+ * held 245,440 rows, over 90 MB after a full collection, from its agent's first quiet spell to its end. So once the bound is
+ * derived the child forgets the rows and collects. The daemon passes none: its next bound reads only what is new. */
+export function quietHistoryOptions(
+  stateDir: string, history: QuietBoundHistory, collect?: () => Promise<unknown>,
+): Pick<QuietWatchdogOptions, "history" | "historyCost" | "afterBound"> {
   let cost: QuietBoundHistoryCost | undefined;
   return {
     history: async () => {
@@ -233,6 +249,14 @@ export function quietHistoryOptions(stateDir: string, history: QuietBoundHistory
       return read.rows;
     },
     historyCost: () => ({ ...cost }),
+    ...(collect ? {
+      afterBound: async () => {
+        await history.release?.();
+        // V8 keeps what a WeakRef was made for (the ledger memos' book) until the current job ends.
+        await new Promise((resolve) => setImmediate(resolve));
+        await collect();
+      },
+    } : {}),
   };
 }
 
@@ -607,6 +631,8 @@ export interface QuietWatchdogOptions {
   history: () => ReadonlyArray<Record<string, unknown>> | Promise<ReadonlyArray<Record<string, unknown>>>;
   /** What the last `history` read cost (bytes and rotations read vs reused), carried on the `worker.quiet_bound` row. */
   historyCost?: () => Record<string, unknown>;
+  /** Runs once the bound is derived and its rows are no longer needed. The watchdog never waits for it. */
+  afterBound?: () => Promise<void>;
   /** The policy `workerStall` row — the fallback bound when a provider has no history. */
   fallbackBoundMs: number;
   /** The quiet floor the `worker.state` sensor uses; a quiet episode begins this long after the last activity. */
@@ -693,6 +719,28 @@ export function runQuietWorkerWatchdog(opts: QuietWatchdogOptions): QuietWatchdo
     return result.ended;
   };
 
+  /** Its own function, so that the tick, which can wait long after this, does not keep the rows alive. */
+  const readBound = async (): Promise<QuietBound> => {
+    const provider = opts.provider() ?? "unknown";
+    const startedMs = now();
+    let rows: ReadonlyArray<Record<string, unknown>> = [];
+    let historyError: string | undefined;
+    try {
+      rows = await opts.history();
+    } catch (error) {
+      // An unreadable history is the empty one (the policy fallback bound), and the row says why.
+      historyError = String((error as Error)?.message ?? error);
+    }
+    const loadedMs = now();
+    const derived = deriveQuietBound(rows, provider, opts.fallbackBoundMs);
+    opts.ledger(QUIET_BASIS_LEDGER_STEP, {
+      provider: derived.provider, bound_ms: derived.boundMs, bound_source: derived.source, samples: derived.samples,
+      history_ms: loadedMs - startedMs, derive_ms: now() - loadedMs, ...opts.historyCost?.(),
+      ...(historyError ? { history_error: historyError } : {}),
+    });
+    return derived;
+  };
+
   const tick = async (): Promise<void> => {
     if (busy || finished) return;
     busy = true;
@@ -700,22 +748,10 @@ export function runQuietWorkerWatchdog(opts: QuietWatchdogOptions): QuietWatchdo
       if (await yieldToRecycle()) return;
       if (now() - lastActivityMs - opts.quietFloorMs <= 0) return;
       if (!bound) {
-        const provider = opts.provider() ?? "unknown";
-        const startedMs = now();
-        let rows: ReadonlyArray<Record<string, unknown>> = [];
-        let historyError: string | undefined;
-        try {
-          rows = await opts.history();
-        } catch (error) {
-          // An unreadable history is the empty one (the policy fallback bound), and the row says why.
-          historyError = String((error as Error)?.message ?? error);
-        }
-        const loadedMs = now();
-        bound = deriveQuietBound(rows, provider, opts.fallbackBoundMs);
-        opts.ledger(QUIET_BASIS_LEDGER_STEP, {
-          provider: bound.provider, bound_ms: bound.boundMs, bound_source: bound.source, samples: bound.samples,
-          history_ms: loadedMs - startedMs, derive_ms: now() - loadedMs, ...opts.historyCost?.(),
-          ...(historyError ? { history_error: historyError } : {}),
+        bound = await readBound();
+        opts.afterBound?.().catch((error: unknown) => {
+          // Carried, not erased: stderr names it. Memory kept longer never stops the watch.
+          console.error(`quiet-worker watchdog: the bound's history was not released: ${String(error)}`);
         });
       }
       // Read after the history: the worker may have spoken while it loaded.

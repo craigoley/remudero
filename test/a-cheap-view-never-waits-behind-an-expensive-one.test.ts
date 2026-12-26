@@ -88,6 +88,7 @@ export default [
   const logs: string[] = [];
   handle = createReadModelWorker({ stateDir, instances: [{ name: "core", ledgerDir }], viewsModule, log: (step) => void logs.push(step), every: () => () => undefined });
   handle.start();
+  handle.noteViewRead?.("/v1/views/slow"); // W1-T18973: a start waits for a reader before it runs the heavy lane.
   const lines = (): string[] => (existsSync(marks) ? readFileSync(marks, "utf8").trim().split("\n") : []);
   // The first build of the unmeasured slow unit runs on the fast lane; it measures over soloMs and moves.
   await until(() => lines().filter((l) => l.startsWith("end")).length >= 1, "the slow unit's first build finished");
@@ -241,6 +242,7 @@ setInterval(() => {}, 1000);
     await until(() => book.live().length === 0, "both view-lane workers exit before fixture cleanup");
   });
   const got = (): string[] => (existsSync(inputs) ? readFileSync(inputs, "utf8").trim().split("\n") : []);
+  lanes.read("/v1/views/now"); // W1-T18973: a start waits for a reader before it runs the heavy lane.
   await until(() => got().includes("heavy:lane:now:true"), "the fast lane's hand-off reached a heavy lane spawned for it");
   const kinds = book.live().map((w) => w.kind);
   assert.ok(kinds.includes("read-model-worker:spawnViews") && kinds.includes("read-model-worker:spawnHeavyViews"), `each lane's thread is named by its own spawn site: ${kinds.join(", ")}`);

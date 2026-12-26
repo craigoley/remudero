@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { Task } from "#src/lib/plan.js";
-import { ONE_TEST_SUITE_AT_A_TIME_LINE, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
+import { BUILD_TEST_SCOPE_LINES, ONE_TEST_SUITE_AT_A_TIME_LINE, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
 
 // W1-T4106 — MEASURED 2026-09-23: a fix-rung worker backgrounded four coverage suites at once from its
 // Bash tool (~28 test processes on a 15.6 GiB host) and the swap storm took the console down. The deny
@@ -172,14 +172,17 @@ test("W1-T4106: the parallel-suite refusal names the sequential preflight route"
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }
-  // The worker contract carries the same route, in the implement and the fix prompt alike.
+  // The worker contract carries the same route: a build agent's in its test scope (W1-T18885), a fix round's in its own line.
   const task: Task = {
     id: "W1-T4106X", title: "t", repo: "remudero", depends_on: [], type: "implement", risk: "high",
     verify: "auto", status: "queued", attempts: 0, context: [], prompt: "p", files: ["hooks/deny-floor.sh"],
   };
   assert.match(ONE_TEST_SUITE_AT_A_TIME_LINE, /`rmd preflight --coverage`/);
-  assert.ok(renderImplementPrompt(task, "", "RUN-4106").includes(ONE_TEST_SUITE_AT_A_TIME_LINE));
-  assert.ok(renderImplementPromptWithParts(task, "", "RUN-4106").prompt.includes(ONE_TEST_SUITE_AT_A_TIME_LINE));
+  const buildScope = BUILD_TEST_SCOPE_LINES.join("\n");
+  assert.match(buildScope, /`rmd preflight --coverage`/);
+  assert.match(buildScope, /never background or parallelize `node --test` runs/);
+  assert.ok(renderImplementPrompt(task, "", "RUN-4106").includes(buildScope));
+  assert.ok(renderImplementPromptWithParts(task, "", "RUN-4106").prompt.includes(buildScope));
   const fix = renderFixPrompt({
     task, round: 1, branch: "run-W1-T4106X-1", evidence: { review: { unmetCriteria: [], summary: "s" } },
   });

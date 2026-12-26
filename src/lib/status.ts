@@ -14,6 +14,7 @@ import { gunzipSync as nodeGunzipSync } from "node:zlib";
 import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
+import { enterKeptRead } from "./kept-reads.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
@@ -218,7 +219,7 @@ const BOARD_GH_SERVER_RETRY_DELAY_MS = 250;
 function isTransientGhServerFailure(err: unknown): boolean {
   const e = err as { message?: unknown; stderr?: unknown } | null;
   const detail = `${String(e?.stderr ?? "")}\n${String(e?.message ?? "")}`;
-  return /\bHTTP\s+(?:502|503|504)\b/i.test(detail);
+  return /\bHTTP\s+(?:500|502|503|504)\b/i.test(detail);
 }
 
 /** Retry only an individual, idempotent board API page; persistent errors still reach the gateway catch. */
@@ -248,6 +249,8 @@ export interface PrRef {
   headRefOid?: string;
   /** The PR's raw body text (W1-T2392), riding the SAME batched fetch. Omitted ⇒ title alone. */
   body?: string;
+  /** W1-T18934: `body` lacks part of the text, so a marker missing from it proves nothing. */
+  bodyCut?: true;
   /** W1-T15170: the author login off the SAME batched fetch (REST `user.login`). Omitted means unread, never human. */
   authorLogin?: string;
 }
@@ -1101,6 +1104,8 @@ export function readLedgerUnionBounded(
     rotationRecords?: LedgerRotationHook;
     /** W1-T9981: parses only the raw lines this accepts, live and rotated alike; omitted, every line is parsed. */
     keep?: (line: string) => boolean;
+    /** W1-T19031: receives each archive whose read failed; the answer keeps the rows of the others, as without it. */
+    onUnreadArchive?: (path: string) => void;
   } = {},
 ): LedgerLines {
   const ledgerFs = opts.ledgerFs ?? realLedgerFs;
@@ -1123,6 +1128,7 @@ export function readLedgerUnionBounded(
     },
     statusLedgerUnionFsDeps(ledgerFs, opts),
   );
+  for (const archive of read.unread) opts.onUnreadArchive?.(archive);
   return withReadMeta(read.rows, (live.torn ?? 0) + read.torn, live.present);
 }
 
@@ -1196,45 +1202,40 @@ export function readLedgerLines(
 function parseLedgerContent(path: string, content: string, onTorn?: (raw: string) => void, keep?: (line: string) => boolean): LedgerLines {
   const out: Array<Record<string, unknown>> = [];
   let torn = 0;
+  let bytes = 0;
   for (const raw of content.split("\n")) {
     const l = raw.trim();
     if (!l || (keep && !keep(l))) continue;
     try {
       out.push(JSON.parse(l) as Record<string, unknown>);
+      bytes += l.length;
     } catch {
       torn++;
       onTorn?.(l);
       console.error(`ledger: dropping unparseable line in ${path}: ${l}`);
     }
   }
-  return withReadMeta(out, torn, true);
+  return enterKeptRead("live-read", withReadMeta(out, torn, true), { entries: out.length, bytes });
 }
 
-/** W1-T6358: one fd read a selection pass shares; absent is `identity: undefined`, other errors propagate. */
+/** W1-T6358: the rows and index one selection pass shares. Its rows can be another reader's (W1-T18962), so they are
+ *  read-only. */
 export interface LedgerSnapshot {
-  identity: string | undefined;
-  content: string;
-  lines: LedgerLines;
-  index: LedgerIndex;
+  readonly lines: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  readonly index: LedgerIndex;
 }
 
-export function readLedgerSnapshot(path: string): LedgerSnapshot {
-  let fd: number;
+export function readLedgerSnapshot(path: string): LedgerSnapshot & { readonly lines: LedgerLines } {
+  let content: string;
   try {
-    fd = fs.openSync(path, "r");
+    content = fs.readFileSync(path, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     const lines = withReadMeta([], 0, false);
-    return { identity: undefined, content: "", lines, index: buildLedgerIndex(lines) };
+    return { lines, index: buildLedgerIndex(lines) };
   }
-  try {
-    const stat = fs.fstatSync(fd);
-    const content = fs.readFileSync(fd, "utf8");
-    const lines = parseLedgerContent(path, content);
-    return { identity: `${stat.dev}:${stat.ino}`, content, lines, index: buildLedgerIndex(lines) };
-  } finally {
-    fs.closeSync(fd);
-  }
+  const lines = parseLedgerContent(path, content);
+  return { lines, index: buildLedgerIndex(lines) };
 }
 
 /** The two ways a {@link readLedgerLines} call can be answered, and the only two a caller may declare. Neither
@@ -2015,7 +2016,7 @@ export function evaluateDispatchBreakerDetailed(
     maxDispatches?: number;
     ledgerFs?: LedgerFsDeps;
     openHeadBranches?: OpenHeadBranchesSource;
-    snapshot?: Pick<LedgerSnapshot, "lines" | "index">;
+    snapshot?: LedgerSnapshot;
   } = {},
 ): DispatchBreakerDetail {
   const maxDispatches = opts.maxDispatches ?? DEFAULT_MAX_TASK_DISPATCHES;
@@ -2121,7 +2122,7 @@ export function evaluateDispatchBreakerCorroboratedDetailed(
   taskId: string,
   cache: DispatchBreakerCache,
   openHeadBranches: OpenHeadBranchesSource,
-  opts: { maxDispatches?: number; ledgerFs?: LedgerFsDeps; snapshot?: Pick<LedgerSnapshot, "lines" | "index"> } = {},
+  opts: { maxDispatches?: number; ledgerFs?: LedgerFsDeps; snapshot?: LedgerSnapshot } = {},
 ): DispatchBreakerDetail {
   return evaluateDispatchBreakerDetailed(ledgerPath, taskId, cache, { ...opts, openHeadBranches });
 }
@@ -3546,6 +3547,11 @@ export const INDEPENDENT_BLOCK_BASE_BACKOFF_MS = 60 * 60 * 1000;
 /** The stops that release on a back-off plus new evidence. Data a build could not fetch arrives as a merge or a changed
  *  record, and until this list named that stop nothing could start such a task again. */
 const LATCH_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr", EXTERNAL_DATA_VERDICT]);
+/** W1-T18880: how long a `failed`/`no_pr` latch waits with no merge and no changed record before the clock alone re-offers
+ *  its task; each further failure in a row doubles it, counted from the block. */
+export const INDEPENDENT_BLOCK_QUIET_WAIT_MS = 24 * 60 * 60 * 1000;
+/** W1-T18880: the verdicts a quiet wait may release. A stop for data a build could not fetch keeps waiting for evidence. */
+const QUIET_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr"]);
 /** W1-T7533: the ledger step a writer records once per released latch, keyed by `blocking_run_id`. */
 export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_released";
 
@@ -3555,8 +3561,9 @@ export interface IndependentBlockRelease {
   blockingRunId: string;
   blockedAt: string;
   /** W1-T18537, `scope_granted`: the record now declares every file that the stopped build asked for.
-   *  W1-T18774, `proof_corrected`: the record no longer holds the proof that kept the finished build from opening. */
-  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted" | "proof_corrected";
+   *  W1-T18774, `proof_corrected`: the record no longer holds the proof that kept the finished build from opening.
+   *  W1-T18880, `waited_alone`: no merge and no changed record came, and the quiet wait ended. */
+  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted" | "proof_corrected" | "waited_alone";
   /** For `main_moved`: the first merge credit (any task) dated after the block. */
   mergedTaskId?: string;
   mergedAt?: string;
@@ -3567,7 +3574,7 @@ export interface IndependentBlockRelease {
   recoveredStep?: string;
   /** Consecutive `failed`/`no_pr` latches on this task, this one included. */
   latchCount: number;
-  /** The back-off served: the base doubled for each earlier consecutive latch. */
+  /** The back-off served: the base doubled for each earlier consecutive latch; for `waited_alone`, the quiet wait. */
   backoffMs: number;
   /** A {@link INDEPENDENT_BLOCK_RELEASED_STEP} row already names this blocking run, so it is not re-ledgered. */
   receiptRecorded: boolean;
@@ -3713,6 +3720,8 @@ export function isIdenticalPrOpenRefusal(
  * (`record`): it is checked again, not built again. A record that still holds that proof keeps the wait.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
  * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
+ * W1-T18880: a `failed`/`no_pr` latch that neither of those freed is offered again once 24 h, doubled for each earlier failure in
+ * a row, have passed since the block (`waited_alone`); until then `retryAtMs` names that time. An identical refusal never is.
  * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
  * and only a revised contract releases it. A run handed off before it opened a PR keeps the streak. */
 export function independentFailureLatch(
@@ -3930,6 +3939,15 @@ export function independentFailureLatch(
       const merge = hold === undefined ? firstMergeAfter(lines, failureLatch.ms, index) : undefined;
       if (merge) {
         return { blocked: false, release: { ...served, evidence: "main_moved", mergedTaskId: merge.taskId, mergedAt: merge.ts } };
+      }
+      // W1-T18880: nothing changed, so only the clock can end the hold; an identical refusal gets neither release nor retry time,
+      // and neither does a harness commit refusal still standing (W1-T17841: time alone does not release it).
+      if (hold === undefined && harnessRefusalRun === undefined && typeof failureLatch.verdict === "string" && QUIET_RELEASING_VERDICTS.has(failureLatch.verdict)) {
+        const quietMs = INDEPENDENT_BLOCK_QUIET_WAIT_MS * 2 ** (latchCount - 1);
+        if (now - failureLatch.ms >= quietMs) {
+          return { blocked: false, release: { ...served, backoffMs: quietMs, evidence: "waited_alone" } };
+        }
+        retryAtMs = failureLatch.ms + quietMs;
       }
     } else retryAtMs = failureLatch.ms + backoffMs;
   }
@@ -5121,6 +5139,8 @@ export interface BatchedPr {
   /** The exact current head commit; see {@link PrRef.headRefOid}. */
   headRefOid?: string;
   body?: string;
+  /** See {@link PrRef.bodyCut}. */
+  bodyCut?: true;
   /** GitHub's raw auto-merge field (W1-T155): absent when not armed, an object when it is. Carried verbatim,
    *  never pre-reduced, so the gateway applies the SAME null test `ghGateway` and run-task.ts already use. */
   autoMergeRequest?: unknown;
@@ -5910,6 +5930,7 @@ export function buildBatchedGithub(
     headRefName: p.headRefName,
     ...(p.headRefOid ? { headRefOid: p.headRefOid } : {}),
     body: p.body,
+    ...(p.bodyCut ? { bodyCut: p.bodyCut } : {}),
     ...(typeof p.authorLogin === "string" ? { authorLogin: p.authorLogin } : {}),
   });
   const mergedBatches = new WeakMap<readonly PrRef[], Index>();

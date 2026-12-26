@@ -21,7 +21,7 @@ import {
 import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
@@ -35,13 +35,15 @@ import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP,
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
+import { reviewerPreferenceAt } from "../../lib/reviewer-accuracy-preference.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { reapWorkerScratch } from "../../lib/worker-scratch.js";
 import type { ReviewerCommandCall } from "../../lib/worker-tool-lineage.js";
 import { resolveInstallRoot } from "../../lib/install-root.js";
 import { escalate, ghIssueGatewayAsync, tryEscalateAsync, type AsyncIssueGateway } from "../../lib/escalate.js";
-import { combinedStatusRestArgs, compareRestArgs, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
+import { combinedStatusRestArgs, compareRestArgs, headRepositoryRefusal, mapRestPr, rollupForAsync, tryFetchReviewReuseFacts, type OpenPrRest, type ReviewReuseFacts, type RestPullRow } from "../../lib/open-prs-rest.js";
+import { leftToPersonRecorder } from "../../lib/left-to-person.js";
 import { ghJsonAsync, ghLinesAsync, ghTextAsync, type GhAsyncExecutor } from "../../lib/github-transport.js";
 import { appendLedger, appendLedgerWhole, deriveLedgerActor, type LedgerLine, REVIEW_LANE_ABORTED_STEP } from "../../lib/ledger.js";
 import { NO_CRITERIA_FAIL_SUMMARY, NO_CRITERIA_REVIEWER_OUTCOME, requiredSemanticDecisionDigest, UNTASKED_NO_CRITERIA_FAIL_SUMMARY } from "../../lib/required-semantic-review.js";
@@ -75,7 +77,7 @@ import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -366,10 +368,11 @@ export async function claimProofRecheck(at: ProofRecheckAt): Promise<ProofRechec
       fetchLifecycle: () => fetchPrLifecycleAsync(prUrl), fetchStatus: () => status, standDownOnMovedHead: true,
     });
     claimed = claim.posted;
+    // W1-T12053: a kept verdict was posted or is still held, so nothing is left to re-check.
+    if (claim.headMoved !== undefined || claim.outbox !== undefined) return standDown(claim.reason!);
     // The live rows only, off the event loop: a holder whose rows are gone reads as still reviewing.
     const claimRows = await readLedgerUnionRecords(dirname(ledgerPath), { selectRotation: () => false,
       step: ["review.pending_posted", ...REVIEW_RUN_SETTLED_STEPS], where: (row) => row.head_sha === headSha });
-    if (claim.headMoved !== undefined) return standDown(claim.reason!);
     const heldBy = pendingClaimHeldByAnotherRun(claim, runId, claimRows, headSha);
     if (heldBy !== undefined) return standDown(heldBy);
     underDaemonsClaim = claim.heldByRun !== undefined;
@@ -463,7 +466,7 @@ function reviewPhaseFileWriter(rest: string[]): ((phase: string) => void) | unde
 
 const REVIEW_EXIT_STEPS = ["view", "setup", "materialize", "review", "publish"] as const;
 export const REVIEW_EXIT_CAUSES = [
-  "repo-unresolvable", "closed-before-review", "subject-refused", "task-narrative-unavailable",
+  "repo-unresolvable", "closed-before-review", "left-to-person", "subject-refused", "task-narrative-unavailable",
   "task-metadata-unavailable", "semantic-setup-unavailable", "own-task-record-missing",
   "shadow-verdict-withheld", "replayed-verdict-withheld", "verdict-not-posted",
   "verdict-failure", "verdict-pending", "verdict-not-success", "review-claim-held", "reviewer-stale-at-start",
@@ -919,7 +922,47 @@ export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHo
 
 /** What {@link reappendLostReviewPosted} found: THIS run's `review.posted` row in the ledger the arm
  *  gate reads, a row it had to re-append, or a ledger it could not re-read (nothing appended). */
-export type ReviewPostedRecheck = "present" | "reappended" | "unreadable";
+export type ReviewPostedRecheck = "present" | "reappended" | "unreadable" | "append_failed";
+
+/** W1-T15940: what {@link tailSafeAppend} made of one multi-row append. */
+export type TailSafeAppendResult = { ok: true } | { ok: false; error: string; restored: boolean };
+
+/** W1-T15940: run `write` (one or more ledger appends) and, if it throws, put the ledger back to the exact bytes it held
+ *  before — a partial write (ENOSPC mid-row) must not leave a torn tail for the next row to be swallowed by. The restore
+ *  only truncates the SAME file (inode) at or past the recorded size; a replaced or shrunk ledger is left alone and
+ *  reported as `restored: false`. `truncate` is a seam for the restore's own failure arm. */
+export function tailSafeAppend(ledgerPath: string, write: () => void,
+  truncate: (path: string, size: number) => void = truncateSync): TailSafeAppendResult {
+  let before: { size: number; ino: number } | undefined;
+  try {
+    const st = statSync(ledgerPath);
+    before = { size: st.size, ino: st.ino };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, error: `could not stat the ledger before the re-append: ${String((e as Error)?.message ?? e)}`, restored: false };
+    }
+  }
+  try {
+    write();
+    return { ok: true };
+  } catch (writeError) {
+    const error = String((writeError as Error)?.message ?? writeError);
+    try {
+      if (before === undefined) {
+        rmSync(ledgerPath, { force: true });
+        return { ok: false, error, restored: true };
+      }
+      const now = statSync(ledgerPath);
+      if (now.ino !== before.ino || now.size < before.size) {
+        return { ok: false, error: `${error}; the ledger was replaced, so the tail was not restored`, restored: false };
+      }
+      if (now.size > before.size) truncate(ledgerPath, before.size);
+      return { ok: false, error, restored: true };
+    } catch (restoreError) {
+      return { ok: false, error: `${error}; restoring the ledger tail failed: ${String((restoreError as Error)?.message ?? restoreError)}`, restored: false };
+    }
+  }
+}
 
 /** W1-T5516 — re-read the ledger for THIS run's `review.posted` (run, head, decision digest) and
  *  re-append `row` plus a `review.posted_reappended` row when it is gone, so a row lost by any cause
@@ -936,6 +979,7 @@ export function reappendLostReviewPosted(
     say: (msg: string) => void;
   },
   readLines: (path: string) => ReadonlyArray<Record<string, unknown>> = readLedgerLines,
+  appendTailSafe: (ledgerPath: string, write: () => void) => TailSafeAppendResult = tailSafeAppend,
 ): ReviewPostedRecheck {
   let lines: ReadonlyArray<Record<string, unknown>>;
   try {
@@ -953,13 +997,21 @@ export function reappendLostReviewPosted(
       l.review_decision_digest === ctx.decisionDigest,
   );
   if (present) return "present";
-  ctx.log("review.posted", ctx.row);
-  ctx.log("review.posted_reappended", {
-    head_sha: ctx.headSha,
-    pr_url: ctx.prUrl,
-    review_decision_digest: ctx.decisionDigest,
-    reason: "this run's review.posted row was not in the ledger the arm gate reads",
+  // W1-T15940: both rows land or neither does; a failed write is its own outcome, never a re-append.
+  const appended = appendTailSafe(ctx.ledgerPath, () => {
+    ctx.log("review.posted", ctx.row);
+    ctx.log("review.posted_reappended", {
+      head_sha: ctx.headSha,
+      pr_url: ctx.prUrl,
+      review_decision_digest: ctx.decisionDigest,
+      reason: "this run's review.posted row was not in the ledger the arm gate reads",
+    });
   });
+  if (!appended.ok) {
+    ctx.say(`remudero-review: re-appending review.posted for ${ctx.headSha.slice(0, 7)} failed (${appended.error}); ` +
+      `${appended.restored ? "the ledger tail was restored" : "the ledger tail could not be restored"} — the arm gate fails closed (W1-T15940)`);
+    return "append_failed";
+  }
   ctx.say(`remudero-review: review.posted for ${ctx.headSha.slice(0, 7)} was missing from the ledger — re-appended (W1-T5516)`);
   return "reappended";
 }
@@ -1214,6 +1266,21 @@ export function failureRecordingPoster(): { post: (o: Parameters<typeof postRevi
     published: () => published,
   };
 }
+
+/** W1-T12053: the verdict this run's pending step just posted from the outbox, read back from the row that step wrote. */
+async function keptVerdictPosted(ledgerPath: string, runId: string, headSha: string): Promise<ReviewRunResult | undefined> {
+  // The live rows only, off the event loop: this process wrote the row a moment ago.
+  const row = (await readLedgerUnionRecords(dirname(ledgerPath), { selectRotation: () => false, step: ["review.posted"],
+    where: (line) => line.run_id === runId && line.head_sha === headSha && line.outbox_run_id !== undefined })).at(-1);
+  if (row === undefined) return undefined;
+  return { ...row.decision_verdict as ReviewVerdict, headSha, reviewerOutcome: String(row.reviewer_outcome ?? "unrecorded"),
+    reviewDecisionDigest: String(row.review_decision_digest), decisionDisposition: "replayed",
+    evaluatorProvenance: row.evaluator_provenance as ReviewEvaluatorProvenance | undefined };
+}
+
+/** W1-T12053: why a review ends at a kept verdict it has no posted row for. */
+const keptVerdictReason = (pending: PostReviewPendingResult): string => pending.outbox === "held"
+  ? `a kept verdict is still held: ${pending.reason}` : `a kept verdict was posted, but its row could not be read back: ${pending.reason}`;
 
 async function readReviewHostedJobLog(argv: string[]): Promise<string> {
   const lines: string[] = [];
@@ -1633,6 +1700,12 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
 export const noReviewRunningDescription = (runId: string, why?: string): string =>
   `pending (owned by run ${runId}) — no review running${why === undefined ? "; re-review due" : `: ${why}`}`;
 
+/** The public status text of an ops task's verdict: its reasons stay on the host. */
+const opsVerdictDescription = (state: string, codeSha: string | undefined): string => {
+  const description = `remudero-review: ${state} — detailed evidence retained on host`;
+  return codeSha ? reviewDescriptionWithCodeProvenance(description, codeSha) : description;
+};
+
 // Project at the final write: status guards may replace a description with a private failure reason.
 export function catalogReviewPoster(catalog: "public" | "ops" | undefined, post: typeof postReviewStatus, codeSha?: string): typeof postReviewStatus {
   return catalog !== "ops" ? post : async options => {
@@ -1644,7 +1717,7 @@ export function catalogReviewPoster(catalog: "public" | "ops" | undefined, post:
       await post({ ...options, description: noReviewRunningDescription(ended) });
       return;
     }
-    const description = held ?? `remudero-review: ${options.state} — detailed evidence retained on host`;
+    const description = held ?? opsVerdictDescription(options.state, undefined);
     const owner = options.state === "pending" ? reviewStatusOwnerRun(options.description) : undefined;
     await post({ ...options, description: owner !== undefined ? reviewPendingDescriptionWithOwner(description, owner)
       : codeSha ? reviewDescriptionWithCodeProvenance(description, codeSha) : description });
@@ -2050,7 +2123,7 @@ async function opsScopeAdmission(files: readonly string[], diffPaths: readonly s
     const mergeBase = (await git(["merge-base", "origin/main", headSha])).trim();
     // W1-T17883: the placement rule reads the files: that bound this diff, never the current record's; a failed read admits no test.
     const placedTests = reviewPlacementAdmitted(diff, headCheckoutDir, files, criteria);
-    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git, placedTests });
+    return await admittedOutsideScope({ files, diffPaths, mergeBase, headSha, git, placedTests, proofTests: admittedProofTests(diff, criteria) });
   } catch (error) {
     // An unread merge base admits nothing: every path is judged by the plain files: filter, as before W1-T17470.
     return { paths: new Set(), notes: [`scope admission unread: ${String((error as Error)?.message ?? error).slice(0, 200)}`] };
@@ -2347,6 +2420,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       headSha, reviewerOutcome: recorded!.reviewer_outcome, verdictWithheld: recordRefusal,
     };
   }
+  let keptVerdict: PostReviewPendingResult | undefined;
   if (!args.shadow) try {
     const pending = await (args.postReviewPendingFn ?? postReviewPending)({
       owner,
@@ -2366,6 +2440,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       },
     });
     ownClaimPosted = pending.posted === true;
+    if (pending.outbox !== undefined) keptVerdict = pending;
     // W1-T14872: this run holds the claim when it posted it, or when its own reviewCommand already had (a same-run no-op).
     // W1-T18807: it also beats under the claim of the daemon that started it. reviewCommand has stood down for another reviewer's.
     if (pending.posted || pending.heldByRun !== undefined) {
@@ -2391,6 +2466,23 @@ export async function runReview(host: ReviewCommandHost, args: {
     // reviewer start and the plan lint each read the same signal, and the first of them returns the lane-aborted
     // result (W1-T13151 keeps its review.lane_aborted row; W1-T16176 starts no proof or reviewer).
     log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
+  }
+  // W1-T12053: the pending step posted a kept verdict, or its post failed again. Either way no second reviewer starts.
+  if (keptVerdict !== undefined) {
+    const kept = keptVerdict.outbox === "posted" ? await keptVerdictPosted(args.ledgerPath, args.runId, headSha) : undefined;
+    if (kept !== undefined) {
+      reportPhase("posted");
+      say(`remudero-review=${kept.state} for ${headSha.slice(0, 7)} — ${keptVerdict.reason}`);
+      return kept;
+    }
+    const reason = keptVerdictReason(keptVerdict);
+    log("review.stood_down", { context: REVIEW_CONTEXT, state: "pending", head_sha: headSha, pr_url: prUrl, reason });
+    say(`remudero-review: verdict WITHHELD for ${headSha.slice(0, 7)} — ${reason}`);
+    return {
+      state: "pending", criteria: [], testTheater: false, summary: `review stood down: ${reason}`,
+      floorDegraded: false, capped: false, keywordOnly: false, planOnly: false,
+      headSha, reviewerOutcome: "not_attempted_verdict_kept", verdictWithheld: reason,
+    };
   }
   const readStatusHistory = args.readReviewStatusHistory ?? readSharedReviewStatusHistory;
   if (!args.shadow) markDecisionStep("status-history");
@@ -2835,10 +2927,13 @@ export async function runReview(host: ReviewCommandHost, args: {
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment
         // receipt records the plan task's class.
         const reviewedWork = reviewedTaskWork(task, replayInput);
+        const reviewerPreference = reviewerSpawnMount!.provider === undefined && !args.shadow && task.risk !== undefined
+          ? await reviewerPreferenceAt(args.ledgerPath, args.runId, systemClock, task.risk) : undefined;
         const reviewerSpawnWithReceipt: typeof spawnWorker = (spawnArgs) => {
           signal?.throwIfAborted();
           const workerSignal = signal && spawnArgs.signal ? AbortSignal.any([signal, spawnArgs.signal]) : signal ?? spawnArgs.signal;
-          return reviewerSpawn(withReceiptWork({ ...spawnArgs, signal: workerSignal }, reviewedWork));
+          return reviewerSpawn(withReceiptWork(
+            { ...spawnArgs, signal: workerSignal, ...(reviewerPreference ? { reviewerPreference } : {}) }, reviewedWork));
         };
         // The calibration case reports its total separately; its call rows supply that total.
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
@@ -3458,9 +3553,61 @@ export async function runReview(host: ReviewCommandHost, args: {
     await publishOpsReviewFindings(dirname(args.ledgerPath), record, { prNumber: reviewPrNumber(prUrl), capped: capped || verdict.capped === true },
       log, args.landReviewFindings, say);
   };
+  // The pull request comment for `verdict`. W1-T12053: built before the post too, so a verdict that is kept takes it along.
+  const reviewComment = (verdict: ReviewVerdict): string => {
+    const { visibleUnmet, unmetClaims, reasons } = reviewUnmetFields(verdict);
+    const hasUnmet = verdict.state !== "success" && (unmetClaims.length > 0 || verdict.testTheater);
+    // W1-T359: advisories share one best-effort PR comment and remain visible on passing reviews.
+    const rubricSection = rubric ? rubricAdvisorySection(rubric) : undefined;
+    // W1-T434: render the same scope advisories already ledgered, including passing verdicts (W1-T401).
+    const scopeSection = scopeAdvisorySection(verdict.unwiredAdvisories);
+    // Render the ledgered unwired_export advisory in the same comment. Blocking awaits W1-T323.
+    const unwiredSection = unwiredExportAdvisorySection(verdict.unwiredAdvisories);
+    // Render the ledgered inverse-scope advisory as well. unresolved_task_scope has no producer
+    // (see inverseScopeAdvisorySection). Blocking awaits W1-T323.
+    const inverseScopeSection = inverseScopeAdvisorySection(verdict.unwiredAdvisories);
+    const parts: string[] = [];
+    if (hasUnmet) {
+      parts.push(
+        `**remudero-review=failure** — the following acceptance ${unmetClaims.length === 1 ? "criterion is" : "criteria are"} unmet:\n\n` +
+          visibleUnmet.map((c, i) => {
+            const tail = c.failureTail?.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+            return `${i + 1}. ${c.claim}\n   - ${reasons[i]}` + (tail
+              ? `\n\n   <details>\n   <summary>Proof failure output</summary>\n\n   <pre>${tail}</pre>\n   </details>\n`
+              : "");
+          }).join("\n") +
+          (verdict.testTheater ? `\n\n_Also: test theater — added tests assert nothing._` : "") +
+          `\n\nAdd the missing work (or escalate). Do NOT edit the acceptance criteria to match the diff.`,
+      );
+    }
+    // The standing-FAIL lookup reads only a comment that opens as a failure, so every failure opens as one. Behind an
+    // advisory section it was skipped, and the lookup answered from an older failure's input instead.
+    const failsWithoutCriterion = verdict.state === "failure" && !hasUnmet;
+    if (failsWithoutCriterion) parts.push(`**remudero-review=failure** — ${verdict.summary}`);
+    if (rubricSection) parts.push(rubricSection);
+    if (scopeSection) parts.push(scopeSection);
+    if (unwiredSection) parts.push(unwiredSection);
+    if (inverseScopeSection) parts.push(inverseScopeSection);
+    const hasAdvisory = parts.length > 1;
+    if (parts.length === 0) parts.push(`**remudero-review=${verdict.state}** — ${verdict.summary}`);
+    // A holdout criterion's text never reaches a worker-readable surface (W1-T166), so its follow-ups stay host-side.
+    const followUpSection = followUpFindingsSection(reviewFollowUps(verdict.criteria, reviewerFindingText).filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
+    if (followUpSection) parts.push(followUpSection);
+    // Ops publication permits only acceptance text and fixed-category reasons (W1-T14859); record reasons, proof output and
+    // scope stay local.
+    return task.catalog === "ops"
+      ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
+      : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId,
+        // An edited body answers missing criteria, never another finding, so a failure carrying one names no input to move
+        // past. Any other failure behind an advisory section named none that the lookup could read, and still names none.
+        verdict.noCriteriaFailure === "with_other_findings" ||
+          (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
+  };
   const posted = await postReviewStatusGuarded({
-    post: catalogReviewPoster(task.catalog, poster.post, reviewerCodeFreshness?.status === "fresh" ? reviewerCodeFreshness.codeSha : undefined),
+    post: catalogReviewPoster(task.catalog, poster.post, codeSha),
     outboxBeforePost: true,
+    commentBody: reviewComment,
+    ...(task.catalog === "ops" ? { keptDescription: (state) => opsVerdictDescription(state, codeSha) } : {}),
     owner,
     repo,
     sha: headSha,
@@ -3618,7 +3765,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   // W1-T166: holdout criteria affect judgment but stay out of worker-visible ledger reasons
   // (read by unmetFromLedger) and PR comments. W1-T1016: reviewLedgerReasons also covers
   // changeset contradictions so a blocked-fixable verdict has reasons.
-  const { visibleUnmet, unmetClaims, reasons } = reviewUnmetFields(verdict);
+  const { unmetClaims, reasons } = reviewUnmetFields(verdict);
   // W1-T65: proof_exec distinguishes execution, keyword judging and runner errors.
   const proofExec = verdict.criteria.map((c) => c.proof_exec);
   // The gate TEACHES: the FULL list of unmet criteria goes to the ledger (and the
@@ -3745,52 +3892,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (verdict.keywordOnly && !verdict.capped) {
     say(keywordOnlyAnnotation());
   }
-  const hasUnmet = verdict.state !== "success" && (unmetClaims.length > 0 || verdict.testTheater);
-  // W1-T359: advisories share one best-effort PR comment and remain visible on passing reviews.
-  const rubricSection = rubric ? rubricAdvisorySection(rubric) : undefined;
-  // W1-T434: render the same scope advisories already ledgered, including passing verdicts (W1-T401).
-  const scopeSection = scopeAdvisorySection(verdict.unwiredAdvisories);
-  // Render the ledgered unwired_export advisory in the same comment. Blocking awaits W1-T323.
-  const unwiredSection = unwiredExportAdvisorySection(verdict.unwiredAdvisories);
-  // Render the ledgered inverse-scope advisory as well. unresolved_task_scope has no producer
-  // (see inverseScopeAdvisorySection). Blocking awaits W1-T323.
-  const inverseScopeSection = inverseScopeAdvisorySection(verdict.unwiredAdvisories);
-  const parts: string[] = [];
-  if (hasUnmet) {
-    parts.push(
-      `**remudero-review=failure** — the following acceptance ${unmetClaims.length === 1 ? "criterion is" : "criteria are"} unmet:\n\n` +
-        visibleUnmet.map((c, i) => {
-          const tail = c.failureTail?.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-          return `${i + 1}. ${c.claim}\n   - ${reasons[i]}` + (tail
-            ? `\n\n   <details>\n   <summary>Proof failure output</summary>\n\n   <pre>${tail}</pre>\n   </details>\n`
-            : "");
-        }).join("\n") +
-        (verdict.testTheater ? `\n\n_Also: test theater — added tests assert nothing._` : "") +
-        `\n\nAdd the missing work (or escalate). Do NOT edit the acceptance criteria to match the diff.`,
-    );
-  }
-  // The standing-FAIL lookup reads only a comment that opens as a failure, so every failure opens as one. Behind an
-  // advisory section it was skipped, and the lookup answered from an older failure's input instead.
-  const failsWithoutCriterion = verdict.state === "failure" && !hasUnmet;
-  if (failsWithoutCriterion) parts.push(`**remudero-review=failure** — ${verdict.summary}`);
-  if (rubricSection) parts.push(rubricSection);
-  if (scopeSection) parts.push(scopeSection);
-  if (unwiredSection) parts.push(unwiredSection);
-  if (inverseScopeSection) parts.push(inverseScopeSection);
-  const hasAdvisory = parts.length > 1;
-  if (parts.length === 0) parts.push(`**remudero-review=${verdict.state}** — ${verdict.summary}`);
-  // A holdout criterion's text never reaches a worker-readable surface (W1-T166), so its follow-ups stay host-side.
-  const followUpSection = followUpFindingsSection(followUps.filter((f) => verdict.criteria[f.criterion - 1]?.holdout !== true));
-  if (followUpSection) parts.push(followUpSection);
-  // Ops publication permits only acceptance text and fixed-category reasons (W1-T14859); record reasons, proof output and
-  // scope stay local.
-  const body = task.catalog === "ops"
-    ? opsReviewCommentBody(verdict.state, task.acceptance ?? [], verdict.criteria)
-    : `${parts.join("\n\n---\n\n")}\n\n${reviewWriterMarker(args.runId,
-      // An edited body answers missing criteria, never another finding, so a failure carrying one names no input to move
-      // past. Any other failure behind an advisory section named none that the lookup could read, and still names none.
-      verdict.noCriteriaFailure === "with_other_findings" ||
-        (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
+  const body = reviewComment(verdict);
   postReviewCommentGuarded(prUrl, body, { commitSha: headSha });
   // W1-T63/P10-a and W1-T65/P15: show reviewer completion and proof execution separately from keyword judging.
   const executed = proofExec.filter((p) => p === "executed_pass" || p === "executed_fail").length;
@@ -4252,17 +4354,14 @@ export function planTreeIsBehindMain(host: ReviewCommandHost, source: string, re
   }
 }
 
-/** W1-T15438: removes the record at `path`, so a failed run leaves no file there. A removal that fails is named on
- *  stderr and returned, so the review.recorded row names the leftover: the run exits 1 regardless, and a leftover
- *  earlier decision is bound to its own request, so no reader serving this one accepts it (C5). */
-function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): string | undefined {
+/** W1-T15438: removes a record this run wrote but could not row. A removal that fails is named on stderr: the run
+ *  exits 1 regardless. */
+function removeRecord(path: string, remove: (path: string) => void = (p) => rmSync(p, { force: true })): void {
   try {
     remove(path);
-    return undefined;
   } catch (error) {
     const reason = String((error as Error)?.message ?? error);
     console.error(`rmd review: the record at ${path} could not be removed (${reason})`);
-    return reason;
   }
 }
 
@@ -4402,16 +4501,20 @@ export async function writeRecordOnlyReview(args: {
     (args.write ?? writeReviewDecisionRecord)(args.path, record);
   } catch (error) {
     args.exit.as("record-unwritten");
-    // W1-T15438 C5: no file at the path, so a retry's earlier record never stands in for this run's unwritten one.
-    const leftover = removeRecord(args.path, args.remove);
+    // W1-T15919: the path is left alone. The write is whole or nothing, so any record there is an earlier complete
+    // decision, readable only for its own request (W1-T15438 C5).
     // ENOSPC can refuse the ledger append too (one filesystem): the command still exits 1, naming both on stderr.
+    // W1-T15925: a stage the failed write could not remove stays on disk; name it beside the record path.
+    const { stage, stageError } = error as { stage?: unknown; stageError?: unknown };
+    const leftover = typeof stage === "string" ? { leftover_stage: stage, leftover_stage_error: String(stageError ?? "") } : {};
+    const leftoverNote = typeof stage === "string" ? `; the staging file ${stage} could not be removed (${String(stageError ?? "")})` : "";
     try {
-      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error),
-        ...(leftover === undefined ? {} : { leftover_record: args.path, leftover_error: leftover }) });
+      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error), ...leftover });
     } catch (logError) {
       console.error(`rmd review: the record was not written (${String((error as Error)?.message ?? error)}) and its ` +
         `${REVIEW_RECORDED_STEP} row was refused too (${String((logError as Error)?.message ?? logError)})`);
     }
+    if (typeof stage === "string") console.error(`rmd review: the record at ${args.path} was not written${leftoverNote}`);
     return 1;
   }
   try {
@@ -4574,6 +4677,14 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     });
     console.log(`rmd review: PR #${prArg} closed before review; no verdict posted`);
     exit.as("closed-before-review");
+    return 2;
+  }
+  const refusal = headRepositoryRefusal(raw as object, owner, repo);
+  if (refusal !== undefined) {
+    const pr = reviewPrNumber(prArg) !== undefined ? mapRestPr(raw as RestPullRow) : raw as Pick<OpenPrRest, "number" | "url" | "headRefOid">;
+    leftToPersonRecorder(ledgerPathFor(loadConfigDep()), "review")({ number: pr.number, url: pr.url, headSha: pr.headRefOid }, refusal);
+    console.error(`rmd review: PR #${pr.number} is left to a person: ${refusal}; no verdict posted`);
+    exit.as("left-to-person");
     return 2;
   }
   const view = (reviewPrNumber(prArg) !== undefined ? mapRestPr(raw as RestPullRow) : raw) as {
@@ -5063,6 +5174,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   try {
     let claimHeld: string | undefined;
     let headMovedBeforeClaim: string | undefined;
+    let keptVerdict: PostReviewPendingResult | undefined;
     // W1-T15005: held from before the claim is posted, so no read of the ledger ever finds this claim unheld; released
     // in the outer command's finally, after materialization and the review.
     if (!shadow) deps.onReviewClaim?.(holdReviewOfHead({ headSha: view.headRefOid, prUrl: view.url }, { ledgerPath, runId }));
@@ -5131,6 +5243,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         fetchStatus: checkedStatus === undefined ? undefined : () => checkedStatus.combined,
       });
       claimPosted = claim?.posted === true;
+      if (claim?.outbox !== undefined) keptVerdict = claim;
       // W1-T14872: the claim beats from its post; runReview's own beats follow from its first phase.
       // W1-T18807: a daemon that admits a re-review posts the claim itself, and the review that runs under it beats as well.
       const underDaemonsClaim = claim?.heldByRun !== undefined && pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid) === undefined;
@@ -5160,6 +5273,27 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       console.log(`rmd review: PR #${view.number} not reviewed — ${claimHeld}`);
       exit.as("review-claim-held");
       return 2;
+    }
+
+    // W1-T12053: the pending step posted a kept verdict, or its post failed again. A posted one ends the command as that
+    // verdict ends any review: the same arm, exit code and cause. A held one is a review with nothing to post yet.
+    if (keptVerdict !== undefined) {
+      const kept = keptVerdict.outbox === "posted" ? await keptVerdictPosted(ledgerPath, runId, view.headRefOid) : undefined;
+      if (kept === undefined) {
+        const reason = keptVerdictReason(keptVerdict);
+        log("review.stood_down", { pr_url: view.url, head_sha: view.headRefOid, review_input_digest: inputDigest, reason });
+        console.log(`rmd review: PR #${view.number} not reviewed — ${reason}`);
+        exit.as("review-claim-held");
+        return 2;
+      }
+      console.log(`rmd review: PR #${view.number} not reviewed again — ${keptVerdict.reason}`);
+      (deps.onPhase ?? reportReviewPhase)("posted");
+      await armIfVerdictPermitsAsync(kept, reviewedHeadArmContext({ owner, repo, prUrl: view.url, taskId: reviewKey,
+        headSha: view.headRefOid, ledgerPath, headRefName: view.headRefName, log, runId, reviewAttemptId, repoMode: deps.repoMode }),
+        { arm: deps.arm });
+      if (kept.state === "success") return 0;
+      exit.as("verdict-failure");
+      return 1;
     }
 
     // W1-T9232: the pending status just posted STANDS — no verdict is judged on a plan that lacks the task's own record.
@@ -5368,6 +5502,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       const restorePoster = failureRecordingPoster();
       const restoringState = verdict.state;
       const restoringFreshness = await publicationFreshness();
+      const restoringCode = restoringFreshness.status === "fresh" ? restoringFreshness.codeSha : undefined;
       // W1-T15030: replay withdrawals renew refused tokens and check the claim before disarming.
       const replayClaimLost = () => reviewClaimLost(ledgerPath, runId, view.headRefOid, view.url);
       const withdrawReplayed = (v: ReviewVerdict) => withdrawAfterPublication(v,
@@ -5375,7 +5510,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         { disarm: deps.disarm, claimLost: replayClaimLost });
       let replayDispute: ReviewPassDispute | undefined;
       const restored = await postStatusDep({
-        post: catalogReviewPoster(taskCatalog, restorePoster.post, restoringFreshness.status === "fresh" ? restoringFreshness.codeSha : undefined),
+        post: catalogReviewPoster(taskCatalog, restorePoster.post, restoringCode),
+        ...(taskCatalog === "ops" ? { keptDescription: (state: string) => opsVerdictDescription(state, restoringCode),
+          commentBody: (kept: ReviewVerdict) => opsReviewCommentBody(kept.state, criteria, kept.criteria) } : {}),
         owner, repo, sha: view.headRefOid, state: verdict.state, verdict,
         readReviewStatusHistory: disputeGuardedHistoryReader(deps.readReviewStatusHistory ?? readSharedReviewStatusHistory, verdict,
           { runId, inputDigest, codeSha: restoringFreshness.status === "fresh" ? restoringFreshness.codeSha : undefined },

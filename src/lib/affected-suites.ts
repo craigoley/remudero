@@ -469,7 +469,7 @@ export function affectedSourceWalkScans(): number {
 function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileGraphFacts {
   const root = graphRoot(file);
   const key = textKey(files, file);
-  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key);
+  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key) ?? graphFactsHandedOn?.given.get(root)?.get(key);
   const facts = cached ?? (() => {
     graphFileParses += 1;
     const content = stripComments(files.get(file)!);
@@ -484,6 +484,11 @@ function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileG
   let bucket = graphFactsNow.get(root);
   if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
   bucket.set(key, facts);
+  if (graphFactsHandedOn !== undefined) {
+    let used = graphFactsHandedOn.used.get(root);
+    if (used === undefined) graphFactsHandedOn.used.set(root, used = new Map());
+    used.set(key, facts);
+  }
   return facts;
 }
 
@@ -491,6 +496,25 @@ function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileG
 function retireGraphFacts(): void {
   graphFactsBefore = graphFactsNow;
   graphFactsNow = new Map();
+}
+
+/** W1-T19059: parsed facts as plain data, by root then by {@link textKey}. A thread that ends hands them to the next one. */
+export type GraphFactsData = Array<[root: string, facts: Array<[key: string, facts: FileGraphFacts]>]>;
+
+/** W1-T19059: what an earlier thread gave this one, and all this one used. A merge judgement can build two graphs, the merged
+ *  tree's and main's, and the cache above ends with the last, so it alone would lose the texts that only the first holds. */
+let graphFactsHandedOn: { given: ReadonlyMap<string, Map<string, FileGraphFacts>>; used: Map<string, Map<string, FileGraphFacts>> } | undefined;
+
+/** W1-T19059: takes {@link graphFactsData} of an earlier thread, for every graph this thread builds. */
+export function restoreGraphFacts(data: GraphFactsData): void {
+  graphFactsHandedOn = { given: new Map(data.map(([root, facts]) => [root, new Map(facts)])), used: new Map() };
+}
+
+/** W1-T19059: what every graph since {@link restoreGraphFacts} used, or what that gave when none was built. The walks are
+ *  left out: only a selection asks for them, and it finds them again. */
+export function graphFactsData(): GraphFactsData {
+  const { given, used } = graphFactsHandedOn ?? { given: new Map<string, Map<string, FileGraphFacts>>(), used: new Map<string, Map<string, FileGraphFacts>>() };
+  return [...(used.size > 0 ? used : given)].map(([root, facts]) => [root, [...facts].map(([key, { specs, named, runsOrReads }]) => [key, { specs, named, runsOrReads }])]);
 }
 
 /** The candidate files a resolved base path may name, TS's `.js` → `.ts` included. */
@@ -627,6 +651,27 @@ const CLOSURE_CENSUS_SUITE = "test/rules/a-suite-that-follows-imports-is-selecte
 export interface SelectorEdge {
   path: string;
   recordedBy: string;
+}
+
+/** W1-T17397 — the first changed suite that imports, directly or transitively, a source file a recorded edge names. */
+function changedSuiteReachingEdge(
+  edges: readonly SelectorEdge[],
+  changed: readonly string[],
+  importers: ReadonlyMap<string, ReadonlySet<string>>,
+  suitePath: (cited: string) => string,
+): { suite: string; edge: string } | undefined {
+  const changedSuites = new Set(changed.filter((f) => SUITE.test(f)));
+  if (changedSuites.size === 0) return undefined;
+  for (const edge of edges) {
+    const start = suitePath(edge.path);
+    if (SUITE.test(start)) continue;
+    const seen = new Set([start]);
+    for (const file of seen) {
+      if (changedSuites.has(file)) return { suite: file, edge: edge.path };
+      for (const next of importers.get(file) ?? []) seen.add(next);
+    }
+  }
+  return undefined;
 }
 
 /** Every file of the directory but its README, so a misnamed or nested one is refused rather than ignored. */
@@ -1203,9 +1248,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   // W1-T17022: the recorded edges kept as data feed the same list as the blocks below.
   for (const { file, suite, edges } of recordedEdges) {
     const hit = edges.find((edge) => changedSet.has(suitePath(edge.path)));
-    if (hit === undefined && !changedSet.has(file)) continue;
+    // W1-T17397: a changed suite that reaches a recorded source edge shares that edge's coverage, so it selects the
+    // suite too, rather than needing its own filename recorded after each miss.
+    const sharing = hit === undefined && !changedSet.has(file) ? changedSuiteReachingEdge(edges, files, importers, suitePath) : undefined;
+    if (hit === undefined && sharing === undefined && !changedSet.has(file)) continue;
     pathReaders.push(suite);
-    pick(suite, hit === undefined ? `its edges changed in ${file}` : `recorded edge from ${hit.path} in ${file}`);
+    pick(suite, hit === undefined
+      ? sharing === undefined ? `its edges changed in ${file}` : `changed suite ${sharing.suite} reaches recorded edge ${sharing.edge} in ${file}`
+      : `recorded edge from ${hit.path} in ${file}`);
   }
   const edgesSuite = trackedSuite(SELECTOR_EDGES_SUITE);
   if (edgesSuite !== undefined && files.some(isSelectorEdgeFile)) pathReaders.push(edgesSuite);
@@ -1503,6 +1553,26 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(prerequisiteSplit) && prerequisiteSplitEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(prerequisiteSplit);
   }
+  // W1-T17401: test/triage.test.ts was missed again after its narrow edge merged (#22791). Every recorded edge, whole.
+  const triageSuite = suitePath("test/triage.test.ts");
+  const triageEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  if (input.files.has(triageSuite) && files.some((f) => triageEdges.includes(f))) {
+    pathReaders.push(triageSuite);
+  }
   // W1-T8471: a coverage shard failed on this suite (run 38231421366, PR #11044) and the narrow selector missed it.
   const repoLayoutSuite = suitePath("test/repo-layout.test.ts");
   const repoLayoutSuiteEdges = [
@@ -1624,8 +1694,10 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     "src/lib/status.ts",
     "src/lib/worker-heaps.ts",
     suitePath("test/serve-starts-its-workers-from-current-worker-bundles.test.ts"),
+    // W1-T18961: missed again; the census reads every tracked src/**/*.ts, so any src change selects it.
+    "scripts/write-only-ledger-step-baseline.json",
   ];
-  if (input.files.has(envNames) && files.some((f) => envNamesEdges.includes(f))) {
+  if (input.files.has(envNames) && (changedSrcTypeScript || files.some((f) => envNamesEdges.includes(f)))) {
     pathReaders.push(envNames);
   }
   // W1-T10546: recorded miss on coverage run 40056042457, PR #13876.
@@ -1979,6 +2051,71 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(opsGateMover) && opsGateMoverEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(opsGateMover);
   }
+  // W1-T16730: keep the wall-clock child-timeout census selected for each recorded edge.
+  const wallClockChild = suitePath("test/no-daemon-loop-path-arms-a-wall-clock-child-timeout.test.ts");
+  const wallClockChildEdges = [
+    "scripts/write-only-ledger-step-baseline.json",
+    "src/cli/commands/fix.ts",
+    "src/cli/commands/run-task-verb.ts",
+    "src/run-task.ts",
+    "test/a-commit-names-the-assignment-that-wrote-it.test.ts",
+    "test/a-conflict-marker-never-reaches-a-commit.test.ts",
+    "test/a-fix-commit-cannot-land-on-a-moved-branch.test.ts",
+    "test/a-fix-round-may-add-its-own-registry-row.test.ts",
+    "test/a-merge-conflict-round-merges-the-current-main.test.ts",
+    "test/a-new-test-is-committed-through-the-subpath-alias.test.ts",
+    "test/a-round-that-changed-nothing-is-not-a-missing-commit-line.test.ts",
+    "test/a-worker-may-add-the-test-its-proof-names.test.ts",
+    "test/a-writer-that-cannot-resume-still-names-its-commit.test.ts",
+    "test/an-unresolved-conflict-outside-the-declared-paths-is-a-named-refusal.test.ts",
+    "test/harness-commit-refusal-retry.test.ts",
+    "test/retro-cash-divert.test.ts",
+    "test/review-provider-provenance.test.ts",
+    "test/the-harness-commits-for-a-worker-with-no-shell.test.ts",
+    "test/worker/a-harness-commit-that-changes-a-doc-carries-a-fresh-docs-index.test.ts",
+    "test/worker/run-task/a-fix-lane-commit-body-never-carries-an-over-long-line.test.ts",
+  ];
+  if (input.files.has(wallClockChild) && wallClockChildEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(wallClockChild);
+  }
+  // W1-T17387: the triage-claim suite was missed again after its narrow edge merged. Select it
+  // structurally for every source file its subjects import directly (one hop from the modules it loads),
+  // and keep the recorded edges, including their tests, as a floor when the graph is incomplete.
+  const triageClaim = suitePath("test/the-triage-claim-runs-git-off-the-daemon-loop.test.ts");
+  const triageClaimEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  // The src/ modules `suite` imports, and the src/ modules those import.
+  const twoSrcHops = (suite: string): Set<string> => {
+    const hop = new Set<string>();
+    for (const first of directImports.get(suite) ?? []) {
+      if (!first.startsWith("src/")) continue;
+      hop.add(first);
+      for (const second of directImports.get(first) ?? []) if (second.startsWith("src/")) hop.add(second);
+    }
+    return hop;
+  };
+  if (input.files.has(triageClaim)) {
+    const hop = twoSrcHops(triageClaim);
+    if (files.some((f) => hop.has(f) || triageClaimEdges.includes(f))) pathReaders.push(triageClaim);
+  }
+  // W1-T17286: the diff-coverage strike suite was missed again after its narrow edge merged (#22714). Select it
+  // for the src/ modules it loads and their direct imports; its recorded edges stay in scripts/selector-edges/.
+  const coverageStrike = suitePath("test/a-diff-coverage-red-on-the-prs-own-lines-takes-a-strike-not-a-refresh.test.ts");
+  const coverageStrikeHop = twoSrcHops(coverageStrike);
+  if (files.some((f) => coverageStrikeHop.has(f))) pathReaders.push(coverageStrike);
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [
     "src/lib/ledger.ts",
@@ -2026,6 +2163,23 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   ];
   if (input.files.has(instancePause) && instancePauseEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(instancePause);
+  }
+  // W1-T16753: a coverage shard missed the spawn-guard suite on these recorded edges; its src/ walk joins only narrow.
+  const spawnGuard = suitePath("test/spawn-guard.test.ts");
+  const spawnGuardEdges = [
+    "docs/cli-reference.md",
+    "src/lib/fix-lineage-replay.ts",
+    "src/run-task.ts",
+    suitePath("test/fix-lane/a-failed-review-fix-replays-in-sealed-lineage-arms.test.ts"),
+  ];
+  if (input.files.has(spawnGuard) && spawnGuardEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(spawnGuard);
+  }
+  // W1-T16905: a coverage shard missed the fix-arm learning suite on these recorded edges, which it does not import.
+  const fixArmsLearn = suitePath("test/fix-lane/fix-arms-learn-by-kind-of-red-round-and-pr.test.ts");
+  const fixArmsLearnEdges = ["src/lib/affected-suites.ts", suitePath("test/the-affected-suite-selector-runs-in-shadow.test.ts")];
+  if (input.files.has(fixArmsLearn) && fixArmsLearnEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(fixArmsLearn);
   }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");

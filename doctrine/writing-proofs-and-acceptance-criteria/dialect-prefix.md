@@ -4,7 +4,8 @@
   verdict lands CAPPED at `proof_exec: 0/N`, which will not arm auto-merge. #1194 posted 0/3 that
   way, and **#1189 MERGED at 2/4** — only its two `grep:` proofs ever ran, and nothing said so.
   `grep-absent: <pattern> in <path>` is the third prefix the executor runs, beside those two: it
-  passes when the pattern is gone from that path, so it is the form a removal's proof takes.
+  passes when the pattern is gone from that path. Use it only in a PR body's acceptance block. The
+  gate on plan PRs refuses it in a task record, so there a unit test proves a removal.
   Write `unit test: <exact-title substring>`: the prefix is required; `test/foo.test.ts::title`
   feeds the whole string to `--test-name-pattern`. In a **plan shard** use ONLY the pure-path form
   `unit test: test/foo.test.ts`: `judgeCriterion`'s `not_yet_built` carve-out has four conditions not two

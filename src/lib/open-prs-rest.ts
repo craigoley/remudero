@@ -128,6 +128,48 @@ export function readingEveryCheckRunAttempt<O>(owner: string, repo: string, sha:
   };
 }
 
+/** One page of a head's check-runs listing, as REST answers it. */
+interface CheckRunListing { total_count?: number; check_runs?: RestCheckRun[] }
+
+const CHECK_RUN_PAGE_SIZE = 100;
+
+/** `next` appended to `sofar`, keeping GitHub's order. A run registered between two reads moves an older one onto the
+ *  next page, so a run already in hand is not added twice. */
+function withCheckRunPage(sofar: CheckRunListing | undefined, next: CheckRunListing | undefined): CheckRunListing {
+  const held = sofar?.check_runs ?? [];
+  const ids = new Set(held.map((run) => run.id));
+  return {
+    total_count: next?.total_count ?? sofar?.total_count,
+    check_runs: [...held, ...(next?.check_runs ?? []).filter((run) => run.id === undefined || !ids.has(run.id))],
+  };
+}
+
+/** Whether GitHub counts more runs than are in hand. Only a full page can have another one behind it. */
+function hasMoreCheckRuns(listing: CheckRunListing | undefined): boolean {
+  const held = listing?.check_runs?.length ?? 0;
+  return held >= CHECK_RUN_PAGE_SIZE && typeof listing?.total_count === "number" && held < listing.total_count;
+}
+
+/** `sofar` with one more page. A page that adds no run while GitHub still counts more throws: a partial set of checks is
+ *  unreadable, never a rollup, because a required check it lacks reads as one that never started. */
+function joinCheckRunPage(sofar: CheckRunListing, next: CheckRunListing | undefined, sha: string): CheckRunListing {
+  const joined = withCheckRunPage(sofar, next);
+  if (joined.check_runs!.length === sofar.check_runs!.length && hasMoreCheckRuns(joined)) {
+    throw new Error(`check runs for ${sha}: read ${joined.check_runs!.length}, fewer than GitHub's total_count`);
+  }
+  return joined;
+}
+
+/** Keep a check-runs response under its first page's path, with later pages joined in the order the rollup holds them:
+ *  {@link rollupForAsync}'s rows and these runs are matched by position. Any other response is ignored. */
+export function rememberCheckRunPages(kept: Map<string, unknown>, args: string[], response: unknown): void {
+  const path = args[1];
+  if (path === undefined || !path.includes("/check-runs?")) return;
+  const first = path.replace(/&page=\d+$/, "");
+  kept.set(first, first === path ? response
+    : withCheckRunPage(kept.get(first) as CheckRunListing | undefined, response as CheckRunListing | undefined));
+}
+
 /** The COMBINED commit status for a head SHA — where `remudero-review` (a commit status, not a
  *  check run) lives. The sweep's review lane is blind without this half. */
 export function combinedStatusRestArgs(owner: string, repo: string, sha: string): string[] {
@@ -342,6 +384,44 @@ export function mapRestPr(row: RestPullRow): OpenPrRest {
   };
 }
 
+/** W1-T18901: why the fleet leaves a pull request to a person: its head is in another repository, or GitHub did not say where it
+ *  is (a deleted repository reads null). */
+export type HeadRepositoryRefusal = "head-in-another-repository" | "head-repository-unreadable";
+
+/** What either GitHub API says about where a pull request's head is. */
+interface HeadRepositoryFacts {
+  head?: { repo?: { id?: unknown; full_name?: unknown } | null };
+  base?: { repo?: { id?: unknown } | null };
+  /** GraphQL and `gh --json`: true for a fork, a deleted one included. */
+  isCrossRepository?: unknown;
+}
+
+/** Undefined for a head in `owner/repo` itself, whoever opened the pull request. The REST ids match across a rename.
+ *  Every GitHub answer states the place or null, because the transport's parser fills it in
+ *  (`withHeadRepositoriesStated`). Only a row built in this process can carry neither field, and it stays. */
+export function headRepositoryRefusal(pr: object | null | undefined, owner: string, repo: string): HeadRepositoryRefusal | undefined {
+  const { head, base, isCrossRepository } = (pr ?? {}) as HeadRepositoryFacts;
+  if (typeof isCrossRepository === "boolean") return isCrossRepository ? "head-in-another-repository" : undefined;
+  if (isCrossRepository === undefined && head?.repo === undefined) return undefined;
+  const name = head?.repo?.full_name;
+  if (typeof name !== "string" || name === "") return "head-repository-unreadable";
+  const id = head?.repo?.id;
+  if (typeof id === "number" && id === base?.repo?.id) return undefined;
+  return name.toLowerCase() === `${owner}/${repo}`.toLowerCase() ? undefined : "head-in-another-repository";
+}
+
+/** Told of each listed pull request that is left to a person. */
+export type LeftToPerson = (pr: { number: number; url: string; headSha: string }, reason: HeadRepositoryRefusal) => void;
+
+/** The listed rows whose head is in `owner/repo`; `left` hears of every other one. */
+export function ownHeadRows(rows: RestPullRow[], owner: string, repo: string, left?: LeftToPerson): RestPullRow[] {
+  return rows.filter((row) => {
+    const reason = headRepositoryRefusal(row, owner, repo);
+    if (reason !== undefined) left?.({ number: row.number, url: row.html_url, headSha: row.head?.sha ?? "" }, reason);
+    return reason === undefined;
+  });
+}
+
 /** Return terminalStateReason's uppercase state. Both endpoints carry merged_at; only single-PR
  *  carries merged. Ignoring merged_at mislabels merged list rows CLOSED; leaving open lowercase
  *  makes rmd fix refuse live PRs. Falsifier: test/open-prs-rest.test.ts's live-list fixtures.
@@ -358,7 +438,10 @@ export function rollupFor(owner: string, repo: string, sha: string, fetch: GhApi
 }
 
 function* rollupSteps(owner: string, repo: string, sha: string, fetch: GhApiFetcher): GhReadSteps<RestRollupEntry[]> {
-  const runs = (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as { check_runs?: RestCheckRun[] };
+  let runs = (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as CheckRunListing;
+  for (let page = 2; hasMoreCheckRuns(runs); page += 1) {
+    runs = joinCheckRunPage(runs, (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha, { page }))) as CheckRunListing, sha);
+  }
   const combined = (yield* ghRead(fetch, combinedStatusRestArgs(owner, repo, sha))) as { statuses?: RestStatus[] };
   const checks = runs?.check_runs ?? [];
   const listing = needsWorkflowIdentity(checks)
@@ -373,7 +456,10 @@ export async function rollupForAsync(
   sha: string,
   fetch: (args: string[]) => unknown,
 ): Promise<RestRollupEntry[]> {
-  const runs = (await fetch(checkRunsRestArgs(owner, repo, sha))) as { check_runs?: RestCheckRun[] };
+  let runs = (await fetch(checkRunsRestArgs(owner, repo, sha))) as CheckRunListing;
+  for (let page = 2; hasMoreCheckRuns(runs); page += 1) {
+    runs = joinCheckRunPage(runs, (await fetch(checkRunsRestArgs(owner, repo, sha, { page }))) as CheckRunListing, sha);
+  }
   const combined = (await fetch(combinedStatusRestArgs(owner, repo, sha))) as { statuses?: RestStatus[] };
   const checks = runs?.check_runs ?? [];
   const listing = needsWorkflowIdentity(checks)
@@ -402,7 +488,7 @@ export interface HeadReadCounts {
 }
 
 /** A head's own rollup reads: check-runs, combined status and the runs-for-head listing. */
-const HEAD_READ_PATH = /^repos\/[^/]+\/[^/]+\/(?:commits\/([0-9a-f]{40})\/(?:check-runs\?per_page=100|status)|actions\/runs\?head_sha=([0-9a-f]{40})&per_page=100)$/;
+const HEAD_READ_PATH = /^repos\/[^/]+\/[^/]+\/(?:commits\/([0-9a-f]{40})\/(?:check-runs\?per_page=100(?:&page=\d+)?|status)|actions\/runs\?head_sha=([0-9a-f]{40})&per_page=100)$/;
 
 function headReadSha(args: string[]): string | undefined {
   if (args.length !== 2 || args[0] !== "api") return undefined;
@@ -559,13 +645,13 @@ export function fetchOpenPrsRest(owner: string, repo: string, fetch: GhApiFetche
   return runGhReadSteps(fetchOpenPrsRestSteps(owner, repo, fetch));
 }
 
-export function* fetchOpenPrsRestSteps(owner: string, repo: string, fetch: GhApiFetcher): GhReadSteps<OpenPrRest[]> {
+export function* fetchOpenPrsRestSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): GhReadSteps<OpenPrRest[]> {
   let budget: GhBudgetReading | undefined;
   const rows = (yield* ghRead(fetch, openPrsRestArgs(owner, repo), (reading) => {
     budget = budgetFromRateLimitLikeReading(reading);
   })) as RestPullRow[];
   const result: OpenPrRest[] = [];
-  for (const row of rows) result.push(yield* openPrWithRollupSteps(owner, repo, mapRestPr(row), fetch));
+  for (const row of ownHeadRows(rows, owner, repo, left)) result.push(yield* openPrWithRollupSteps(owner, repo, mapRestPr(row), fetch));
   return withGhBudgetReading(result, budget);
 }
 
@@ -583,9 +669,11 @@ export function fetchSinglePrRest(
   repo: string,
   prNumber: number,
   fetch: GhApiFetcher,
-): OpenPrRest & { state: string } {
+): OpenPrRest & { state: string; leftToPerson?: HeadRepositoryRefusal } {
   const row = fetch(singlePrRestArgs(owner, repo, prNumber)) as RestPullRow;
   const pr = mapRestPr(row);
+  const leftToPerson = headRepositoryRefusal(row, owner, repo);
+  if (leftToPerson !== undefined) return { ...pr, state: prStateFromRest(row), leftToPerson };
   return {
     ...pr,
     state: prStateFromRest(row),
@@ -638,6 +726,8 @@ export interface BoardPrRest {
   /** REST's current `head.sha`; empty only when GitHub omitted it from a malformed/legacy row. */
   headRefOid: string;
   body: string;
+  /** W1-T18934: `body` lacks part of the pull request's text, so a marker missing from it proves nothing. */
+  bodyCut?: true;
   autoMergeRequest: unknown;
   title: string;
   /** REST's `updated_at`. Not rendered — the delta's stop key. */

@@ -34,6 +34,7 @@ import { loadPlan, type Plan } from "../src/lib/plan.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { offlineGithub } from "./setup/offline-github.js";
 import { withHealthyRetroProbeGh } from "./helpers/w4226-g1-retro-probe-gh.js";
+import { RETRO_YIELD_EXIT_CODE } from "#src/lib/retro-subprocess.js";
 import { runRetroPrepublishPreflight, type RunRetroPrepublishPreflightOptions, type RetroPrepublishResult } from "#src/lib/retro-preflight.js";
 
 /**
@@ -682,8 +683,8 @@ function setupFakeRetroFixture(
       // A green run goes on into review, which reads the PR's own url off this row the way every real
       // REST pulls response carries it; the red-CI variants never get that far and keep the old shape.
       opts.ciGreen
-        ? `    */pulls/*) echo '{"number":999999,"html_url":"https://github.com/craigoley/remudero/pull/999999","state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef"}}'; exit 0 ;;`
-        : `    */pulls/*) echo '{"number":999999,"state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef"}}'; exit 0 ;;`,
+        ? `    */pulls/*) echo '{"number":999999,"html_url":"https://github.com/craigoley/remudero/pull/999999","state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef","repo":{"full_name":"craigoley/remudero"}}}'; exit 0 ;;`
+        : `    */pulls/*) echo '{"number":999999,"state":"open","merged":false,"merged_at":null,"head":{"sha":"deadbeef","repo":{"full_name":"craigoley/remudero"}}}'; exit 0 ;;`,
       `    */check-runs*) echo '{"check_runs":[{"name":"ci","status":"completed","conclusion":"${opts.ciGreen ? "success" : "failure"}"}]}'; exit 0 ;;`,
       `    */status) echo '{"statuses":[]}'; exit 0 ;;`,
       `  esac`,
@@ -1041,7 +1042,7 @@ test("retroCommand accepts the validated Codex fresh-writer handoff only after t
     assert.match(repairs[0].continuation?.contextPrompt ?? "", /Fresh-session handoff.*[\s\S]*Workspace:/);
     const rows = readFileSync(join(fx.root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line));
     const repaired = rows.find(row => row.step === "retro.preflight_repair");
-    assert.deepEqual(repaired.continuation, { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" });
+    assert.deepEqual(repaired.continuation, { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" });
     assert.equal(repaired.session_id, "fresh-retro-fixture");
     assert.deepEqual(rows.filter(row => /retro\.preflight_(failed|passed)$/.test(row.step)).map(row => [row.step, row.attempt]),
       [["retro.preflight_failed", 1], ["retro.preflight_passed", 2]]);
@@ -1066,7 +1067,7 @@ test("retroCommand keeps a failed second gate terminal even after a validated Co
 });
 
 test("retroCommand refuses absent inconsistent and foreign continuation receipts before rerunning gates", async (t) => {
-  const fresh = { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" } as const;
+  const fresh = { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" } as const;
   const variants: Array<{ name: string; provider: "claude" | "codex"; result: Partial<WorkerResult> }> = [
     { name: "missing fresh receipt", provider: "codex", result: { continuation: undefined } },
     { name: "foreign origin", provider: "codex", result: { continuation: { ...fresh, from: "claude" } } },
@@ -1664,8 +1665,9 @@ function draftFixture(t: TestContext, opts: Parameters<typeof setupFakeRetroFixt
 test("W1-T18445: a retro cut by a restart during its check is published by the next one without a second synthesis", async (t) => {
   const fx = draftFixture(t);
   await fx.run(async () => {
-    assert.equal(await fx.retro({ prepublishPreflight: fx.cutByRestart }), 1);
+    assert.equal(await fx.retro({ prepublishPreflight: fx.cutByRestart }), RETRO_YIELD_EXIT_CODE);
     assert.deepEqual(fx.steps("retro.recycle_yield").map((row) => row.phase), ["prepublish-preflight"]);
+    assert.notEqual(RETRO_YIELD_EXIT_CODE, 1, "a retro that made way for a restart is not a failed one");
     const draft = JSON.parse(readFileSync(fx.draftPath, "utf8"));
     assert.match(draft.patch, new RegExp(DRAFT_LINE));
     assert.doesNotMatch(draft.patch, /ORIENTATION/, "the harness's own files are regenerated, not kept");

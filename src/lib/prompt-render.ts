@@ -49,6 +49,16 @@ export const ONE_TEST_SUITE_AT_A_TIME_LINE =
   "floor refuses it); a single file or --test-name-pattern is fine, and `rmd preflight --coverage` " +
   "runs the coverage shards one after another.";
 
+/** W1-T18885: what a first build agent tests itself. "Run ONE full test suite at a time" read as leave to run them all: in
+ *  three days builds waited 629 minutes on test runs that named no file, and 206 commands were cut off at ten minutes. */
+export const BUILD_TEST_SCOPE_LINES: readonly string[] = [
+  "Run the test files that cover your change, by name. Do not run the whole test suite or",
+  "`rmd preflight --fast`: the harness runs the fast checks before the pull request opens, and CI runs the",
+  "tests your change can reach. Your shell tool may stop a command after 10 minutes, so split a long list of",
+  "files over several commands, one after another: never background or parallelize `node --test` runs (the",
+  "deny floor refuses it). `rmd preflight --coverage` runs the coverage shards one after another.",
+];
+
 /**
  * W1-T142: `git reset --soft origin/main` forged a merge-base and silently reverted unrelated
  * merged work. Return out-of-scope paths to catch phantom reverts and scope creep.
@@ -1028,6 +1038,27 @@ export function renderFixPrompt(opts: {
       ? renderUnmetCriteria(opts.evidence.review!)
       : `(no single criterion is unmet — the review floor's overall verdict is: ${summary})`;
 
+  if (mode === "body-coverage" && opts.harnessCommits) {
+    // W1-T15944: a shell-less worker cannot edit the PR body, and the harness repairs it automatically
+    // before dispatch; the shell-bearing wording below stays intact.
+    return [
+      header,
+      ...constraintBlock,
+      ...scopeBlock,
+      ...skillsBlock,
+      `The review gate is FAILING on ${n} unmet acceptance criteri${n === 1 ? "on" : "a"} whose reviewer`,
+      `reason is a PROOF-KEYWORD COVERAGE gap — the report text never mentions the proof, this is`,
+      `NOT an executed failure. The harness owns the PR body and repairs its Acceptance block`,
+      `automatically before this round is dispatched; do NOT edit the PR body. Change code ONLY if the`,
+      `body's claim would actually be FALSE — never patch code just to satisfy keywords (the #157/#143`,
+      `lesson). Flag any remaining body wording concern with an \`action:\` line under '## Follow-ups'.`,
+      `Review summary: ${summary}`,
+      "",
+      list,
+      ...footer,
+    ].join("\n");
+  }
+
   if (mode === "body-coverage") {
     return [
       header,
@@ -1549,6 +1580,8 @@ export function renderImplementPromptWithParts(
   capabilityContextPart = "",
   prerequisiteOutcomePart = "",
   ledgerEvidencePart = "",
+  // W1-T18822: `taskRecordDelivery`'s answer, for the OUTPUT CONTRACT's record sentence.
+  recordDelivery: "pointer" | "inline" = "pointer",
 ): { prompt: string; parts: Array<{ name: string; value: string }> } {
   const parts = implementPromptParts(
     task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart, harnessCommits,
@@ -1587,14 +1620,14 @@ export function renderImplementPromptWithParts(
     "# TASK",
     partValue("task_body"),
     "",
-    ONE_TEST_SUITE_AT_A_TIME_LINE,
+    ...BUILD_TEST_SCOPE_LINES,
     ...(speaksOfFetching([task.title, task.design, task.amendment, ...(task.acceptance ?? []).map((c) => c.claim)].join("\n"))
       ? NO_INVENTED_INPUTS_LINES : []),
     // Shared verbatim with the post-compaction ANCHOR (compaction.ts,
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
     // worker was told at turn 0, never a re-derived/paraphrased copy.
-    ...outputContractLines(task.id, harnessCommits),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
   return { prompt, parts };
 }

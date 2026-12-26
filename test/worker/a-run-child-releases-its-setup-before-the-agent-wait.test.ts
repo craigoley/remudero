@@ -15,6 +15,7 @@ import { after, test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 
+import { AGENT_WAIT_SECOND_READING_MS } from "#src/lib/agent-wait-heap.js";
 import type { Config } from "#src/lib/config.js";
 import type { ProbeExecResult } from "#src/lib/containment.js";
 import { applyDaemonMemoryPolicy, DEFAULT_DAEMON_MEMORY_POLICY } from "#src/lib/daemon-memory-policy.js";
@@ -174,6 +175,26 @@ test("a run child ledgers its heap before and after the collection at each agent
   }
   assert.ok((row.max_rss_bytes as number) >= (row.rss_after_bytes as number) - 4096 * 1024, "the high-water mark is at least the resident size");
   assert.ok((row.heap_used_after_bytes as number) > 0);
+});
+
+test("W1-T18833 criterion 5: a build is read again while its agent runs, and not once the agent has ended", { timeout: 120_000 }, async (t) => {
+  const pending = new Map<unknown, () => void>();
+  const realSet = globalThis.setTimeout, realClear = globalThis.clearTimeout;
+  t.mock.method(globalThis, "setTimeout", ((run: () => void, ms?: number, ...rest: unknown[]) => {
+    const timer = realSet(run, ms, ...rest);
+    if (ms === AGENT_WAIT_SECOND_READING_MS) pending.set(timer, run);
+    return timer;
+  }) as never);
+  t.mock.method(globalThis, "clearTimeout", ((timer: NodeJS.Timeout) => { pending.delete(timer); realClear(timer); }) as never);
+  let ahead: number | undefined;
+  const { ledger } = await runToFirstAgentWait(async () => {
+    ahead ??= pending.size;
+    for (const read of pending.values()) read();
+  });
+  assert.equal(ahead, 1, "the running agent has one reading ahead");
+  assert.equal(pending.size, 0, "an agent that ended leaves no reading behind");
+  const [row] = rowsOf(ledger, "run.agent_wait_memory");
+  assert.deepEqual([row?.waiting_on, row?.after_ms], ["recon", 600_000]);
 });
 
 test("a failed collection at an agent wait is ledgered with its error and the run goes on", { timeout: 120_000 }, async () => {

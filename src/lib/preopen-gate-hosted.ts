@@ -1,10 +1,10 @@
 /**
  * W1-T17962: THE PRE-OPEN GATE ALSO RUNS ON GITHUB'S FREE RUNNER, AND ONE ROW COMPARES BOTH ANSWERS.
  *
- * The host's gate decides the build; this only records. The committed head goes to a scratch ref, one
- * `repository_dispatch` event starts .github/workflows/preopen-gate.yml, and when the host's gate has ended GitHub is
- * asked once for the answer. A run still going then is recorded as unfinished with its id, never waited for. Nothing
- * here throws into the build: every way to have no answer is a named {@link HostedGateOutcome}.
+ * The committed head goes to a scratch ref, and one `repository_dispatch` event starts .github/workflows/preopen-gate.yml.
+ * W1-T18857: the answer decides the build, and the host runs its own gate only when there is none. runPreopenGate says when,
+ * and {@link HostedGate.wait} waits. When the host's gate runs too, GitHub is asked once more after it, and a run still going
+ * then is recorded as unfinished. Nothing here throws into the build: no answer is always a named {@link HostedGateOutcome}.
  *
  * A pushed commit is public for good, also when its ref is deleted. So every commit the push would publish is scanned
  * for secrets first ({@link findSecretInNewCommits}); a match, or a scan that fails, pushes nothing.
@@ -22,9 +22,15 @@ export const HOSTED_GATE_WORKFLOW = "preopen-gate.yml";
 /** The event's type; also the first word of the run's name and of its artifact's. */
 export const HOSTED_GATE_EVENT = "preopen-gate";
 export const HOSTED_GATE_REF_PREFIX = "refs/rmd-gate/";
+/** The light gate's job in that workflow. The run's other jobs run suites, and end after it. */
+export const HOSTED_GATE_JOB = "preopen-gate-hosted";
 
 /** BACKSTOP: how long a finished host gate may be held while the answer is read and the ref deleted. */
 export const HOSTED_GATE_READ_TIMEOUT_MS = 10_000;
+/** When a waiting build first asks for the answer: the checkouts and the install alone take longer than this. */
+export const HOSTED_GATE_FIRST_LOOK_MS = 90_000;
+/** How often it asks again. */
+export const HOSTED_GATE_LOOK_EVERY_MS = 20_000;
 /** BACKSTOP: a scratch ref this old lost its builder; the workflow ends a run at 15 minutes. */
 export const HOSTED_GATE_REF_MAX_AGE_MS = 60 * 60_000;
 /** BACKSTOP: a larger artifact is not one the workflow uploads, and unpacking it would cost the host its memory. */
@@ -35,7 +41,7 @@ export type HostedGateOutcome =
   | "not_pushed" // the host's own pre-push checks or the secret scan did not pass, so nothing was sent
   | "push_failed" | "event_refused"
   | "never_started" // no run holds this gate id
-  | "unfinished" // the run was still going when the host's gate ended
+  | "unfinished" // the light gate was still going when the host's gate ended
   | "no_summary" // the run ended without one: cut off, or stopped before the gate
   | "unreadable_summary" | "wrong_head" | "wrong_gate_id"
   | "unread"; // GitHub could not be asked, or did not answer in time
@@ -71,20 +77,36 @@ export interface HostedGateRecord {
   headSha?: string;
   runId?: number;
   verdict?: HostedGateVerdict;
+  /** What the run uploaded, for the gate it decides. Never on the ledger. */
+  files?: HostedGateFiles;
+  /** W1-T18857: whose fast gate decided this build, and, when it was the host's, why. */
+  decidedBy?: "hosted" | "host";
+  hostDecides?: string;
+  /** How long the build waited for the answer before it was decided, or before the host's own gate began. */
+  waitedMs?: number;
   /** What the host's own fast gate came to, before its pre-push checks and filed proofs, which run on the host only. */
   hostResult?: string;
   /** The gate's own time, by its summary. */
   gateMs?: number;
-  /** Created to started, and started to ended, by GitHub's own clock. */
+  /** The light gate's job: created to started, and started to ended, by GitHub's own clock. */
   queueMs?: number;
   runMs?: number;
+  /** The whole run, created to the end of its last job. Only a run that had ended when it was read has one. */
+  totalMs?: number;
   /** What became of the scratch ref: "deleted", "absent", or why it is still there. */
   ref?: string;
   /** How long the host's finished gate was held for this record. */
   heldMs?: number;
 }
 
+export interface HostedGateWait { waitMs: number; signal?: AbortSignal; firstLookMs?: number; lookEveryMs?: number }
+
 export interface HostedGate {
+  /**
+   * W1-T18857: ask until the light gate has ended, `waitMs` have passed or `signal` aborts, and say what was found last. Never rejects.
+   * A run that could not be started is answered at once.
+   */
+  wait(options: HostedGateWait): Promise<HostedGateRecord>;
   /** Ask once for the answer, delete the scratch ref, and say what was found. Never rejects; a second call joins the first. */
   finish(stopped?: boolean): Promise<HostedGateRecord>;
 }
@@ -115,6 +137,26 @@ async function within<T>(work: Promise<T>, ms: number, late: T): Promise<T> {
     clearTimeout(timer);
   }
 }
+
+/** Resolves after `ms`, or as soon as `signal` aborts. */
+async function pause(ms: number, signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted) return;
+  let timer: NodeJS.Timeout | undefined;
+  let stop = (): void => {};
+  try {
+    await new Promise<void>((resolve) => {
+      stop = resolve;
+      timer = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", stop, { once: true });
+    });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", stop);
+  }
+}
+
+/** The outcomes a later look can still change. */
+const MAY_STILL_ANSWER: ReadonlySet<HostedGateOutcome> = new Set(["never_started", "unfinished", "unread"]);
 
 /** CI's own leak-grep, in the harness checkout: the one list of secret formats. */
 const LEAK_GREP = fileURLToPath(new URL("../../.github/scripts/leak-grep.sh", import.meta.url));
@@ -210,14 +252,39 @@ export function startHostedGate(
     }
   };
 
+  const STOPPED: HostedGateRecord = { ...known, outcome: "unread", reason: "the build was stopped" };
+  const look = () => within<HostedGateRecord>(answer(), timeoutMs, { ...known, outcome: "unread", reason: `no answer from GitHub in ${timeoutMs} ms` });
+  const wait = async ({ waitMs, signal, firstLookMs = HOSTED_GATE_FIRST_LOOK_MS, lookEveryMs = HOSTED_GATE_LOOK_EVERY_MS }: HostedGateWait): Promise<HostedGateRecord> => {
+    const from = clock.now();
+    const after = async (record: HostedGateRecord): Promise<HostedGateRecord> => ({ ...record, waitedMs: clock.now() - from });
+    // A stop must not wait for the scan and the push.
+    const stop = new Promise<"stopped">((resolve) => {
+      if (signal?.aborted) resolve("stopped");
+      else signal?.addEventListener("abort", () => resolve("stopped"), { once: true });
+    });
+    const failed = await Promise.race([started, stop]);
+    if (failed === "stopped") return after(STOPPED);
+    if (failed) return after(failed);
+    let pauseMs = firstLookMs;
+    for (;;) {
+      await pause(pauseMs, signal);
+      if (signal?.aborted) return after(STOPPED);
+      const record = await look();
+      if (record.outcome === "answered") answered = record;
+      if (!MAY_STILL_ANSWER.has(record.outcome) || clock.now() - from >= waitMs) return after(record);
+      pauseMs = lookEveryMs;
+    }
+  };
+
+  let answered: HostedGateRecord | undefined;
   let finished: Promise<HostedGateRecord> | undefined;
   return {
+    wait,
     finish: (stopped = false) => finished ??= (async () => {
       const from = clock.now();
       const [record, left] = await Promise.all([
-        stopped
-          ? { ...known, outcome: "unread" as const, reason: "the build was stopped" }
-          : within<HostedGateRecord>(answer(), timeoutMs, { ...known, outcome: "unread", reason: `no answer from GitHub in ${timeoutMs} ms` }),
+        // An answer the build waited for is this record's answer: it is not asked for again.
+        answered ?? (stopped ? STOPPED : look()),
         within(release(), timeoutMs, `not deleted in ${timeoutMs} ms; the deletion goes on`),
       ]);
       return { ...record, ref: left, heldMs: clock.now() - from };
@@ -243,16 +310,23 @@ export async function readHostedGate(
   const found = rows(object(listed).workflow_runs).find((candidate) => candidate.display_title === `${HOSTED_GATE_EVENT} ${gateId}`);
   if (found === undefined || typeof found.id !== "number") return { outcome: "never_started", reason: "no run holds this gate id" };
   const runId = found.id;
-  if (found.status !== "completed") return { outcome: "unfinished", reason: `the run is ${String(found.status)}`, runId };
+  const ended = found.status === "completed";
+  const unfinished: Answer = { outcome: "unfinished", reason: `the run is ${String(found.status)}`, runId };
+  if (!ended && found.status !== "in_progress") return unfinished;
 
-  const [jobs, artifacts] = await Promise.all([
-    run.readJson(workflowJobsForRunRestArgs(owner, repo, runId)), run.readJson(workflowArtifactsForRunRestArgs(owner, repo, runId)),
-  ]);
-  const job = rows(object(jobs).jobs)[0] ?? {};
+  // The suites beside the light gate can take longer than it does, and its answer does not wait for them.
+  const jobs = rows(object(await run.readJson(workflowJobsForRunRestArgs(owner, repo, runId))).jobs);
+  const job = jobs.find((candidate) => candidate.name === HOSTED_GATE_JOB) ?? {};
+  if (!ended && job.status !== "completed") return unfinished;
+  const artifacts = await run.readJson(workflowArtifactsForRunRestArgs(owner, repo, runId));
   const queueMs = between(found.created_at, job.started_at);
   const runMs = between(job.started_at, job.completed_at);
-  const at = { runId, ...(queueMs === undefined ? {} : { queueMs }), ...(runMs === undefined ? {} : { runMs }) };
+  const lengths = jobs.map((candidate) => between(found.created_at, candidate.completed_at)).filter((ms) => ms !== undefined);
+  const totalMs = ended && lengths.length > 0 ? Math.max(...lengths) : undefined;
+  const at = { runId, ...(queueMs === undefined ? {} : { queueMs }), ...(runMs === undefined ? {} : { runMs }), ...(totalMs === undefined ? {} : { totalMs }) };
   const artifact = rows(object(artifacts).artifacts).find((candidate) => candidate.name === `${HOSTED_GATE_EVENT}-${gateId}` && candidate.expired !== true);
+  // GitHub can list an artifact a moment after the job that uploaded it, so a run that goes on is asked again.
+  if (typeof artifact?.id !== "number" && !ended) return unfinished;
   if (typeof artifact?.id !== "number") return { outcome: "no_summary", reason: `the run ended ${String(found.conclusion)} with no artifact`, ...at };
   if (!(Number(artifact.size_in_bytes) <= HOSTED_GATE_ARTIFACT_MAX_BYTES)) {
     return { outcome: "unreadable_summary", reason: `the artifact is ${String(artifact.size_in_bytes)} bytes`, ...at };
@@ -271,16 +345,14 @@ function readHostedArtifact(zip: Buffer, gateId: string, headSha: string, classi
     if (summary === undefined) return { outcome: "no_summary", reason: "the gate ended before it wrote its summary" };
     const measured = object(JSON.parse(summary));
     if (receipt.head_sha !== headSha || measured.headSha !== headSha) return { outcome: "wrong_head", reason: `the summary is for ${String(measured.headSha)}` };
-    return {
-      outcome: "answered", ...(typeof measured.durationMs === "number" ? { gateMs: measured.durationMs } : {}),
-      verdict: classify({ exitCode: typeof receipt.exit_code === "number" ? receipt.exit_code : null, summary, stepLog: text.get("steps.ndjson") }),
-    };
+    const files: HostedGateFiles = { exitCode: typeof receipt.exit_code === "number" ? receipt.exit_code : null, summary, stepLog: text.get("steps.ndjson") };
+    return { outcome: "answered", ...(typeof measured.durationMs === "number" ? { gateMs: measured.durationMs } : {}), verdict: classify(files), files };
   } catch (error) {
     return { outcome: "unreadable_summary", reason: line(error) };
   }
 }
 
-/** The hosted fields on the `implement.preopen_gate` row, beside the host's own. They decide nothing. */
+/** The hosted fields on the `implement.preopen_gate` row. {@link hostedGateStanding} reads them back to say whether the next answer decides. */
 export function hostedGateLedgerFields(record: HostedGateRecord | undefined): Record<string, unknown> {
   if (record === undefined) return {};
   const { verdict, hostResult } = record;
@@ -298,7 +370,11 @@ export function hostedGateLedgerFields(record: HostedGateRecord | undefined): Re
     hosted_gate_ms: record.gateMs,
     hosted_queue_ms: record.queueMs,
     hosted_run_ms: record.runMs,
+    hosted_total_ms: record.totalMs,
     hosted_ref: record.ref,
     hosted_held_ms: record.heldMs,
+    decided_by: record.decidedBy,
+    host_decides: record.hostDecides,
+    decision_wait_ms: record.waitedMs,
   }).filter(([, value]) => value !== undefined));
 }

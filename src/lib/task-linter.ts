@@ -101,6 +101,7 @@ export type LintCheck =
   | "proof-unit-test-base-wrapper"
   | "proof-test-only-discrimination"
   | "new-shard-rule-suite"
+  | "rule-suite-precheck-scope"
   | "human-only-report"
   | "shard-shape"
   | "unminted-task-id"
@@ -870,6 +871,25 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
   return violations;
 }
 
+/** W1-T18828: what a proof starts with for remudero-ops' ops-gate (its PROOF_PREFIXES): the one copy core reads. */
+export const PLAN_GATE_PROOF_PREFIXES = ["unit test:", "grep:"] as const;
+
+/** Whether the plan PR's gate reads `proof` as executable: it starts, letter for letter, with one of the two prefixes. */
+export const hasPlanGateProofPrefix = (proof: string): boolean => PLAN_GATE_PROOF_PREFIXES.some((prefix) => proof.startsWith(prefix));
+
+/** W1-T18828 — a proof this linter can run and the plan PR's gate refuses. {@link parseWhitelistedProof} runs prose that names
+ *  one test file; ops-gate reads the prefix alone, so two machine filings went red (ops #6704 and #7489) and #7489 held two
+ *  good records back with it. Only the checks that run before a plan PR opens ask this; a filed record is not judged again. */
+export function planGateProofViolations(task: Task): LintViolation[] {
+  return (task.acceptance ?? []).flatMap((criterion, i): LintViolation[] => {
+    const proof = criterion.proof ?? "";
+    if (criterion.satisfied_by || isDemonstrationProof(proof) || hasPlanGateProofPrefix(proof) || !parseWhitelistedProof(proof)) return [];
+    return [{ check: "proof-dialect", severity: "block", message:
+      `criterion ${i + 1} ("${(criterion.claim ?? "").slice(0, 60)}") proof "${proof.trim().slice(0, 80)}" does not start with ` +
+      "`unit test:` or `grep:`, so the plan PR's gate refuses it: rewrite as `unit test: <path-or-test-title>` or `grep: <pattern> in <path>`" }];
+  });
+}
+
 // ── PROOF-RESOLVABILITY (W1-T101 — a dialect prefix is a promise) ───────────
 // A dialect prefix promises a resolvable artifact ({@link PROOF_PAYLOAD_SHAPES}); no prefix is
 // untouched. TRAP: parseTestTarget accepts any non-path `unit test:` body, including zero matches.
@@ -918,6 +938,9 @@ export const SCENARIO_NARRATIVE_BOUNDS = {
  *  See the module comment above for why a lone arrow does not, by itself, qualify. No LENGTH decides
  *  it (W1-T14653): a long single title is judged when the build runs the proof, not here. */
 function looksLikeScenarioNarrative(body: string): boolean {
+  // W1-T18867: a body whose FIRST thing is a task id (`W1-T123`, `CONSOLE-T12`) is one title, whatever its commas
+  // and semicolons. Mirrored by review.ts `readsAsScenarioNarrative`; the two change together.
+  if (/^[A-Z][A-Z0-9]*-T[0-9]+[A-Za-z]?(?![A-Za-z0-9])/.test(body)) return false;
   const commas = (body.match(/,/g) ?? []).length;
   return (
     commas >= SCENARIO_NARRATIVE_BOUNDS.commasToRefuseAlone ||
@@ -2098,22 +2121,23 @@ export function proofUnitTestBaseWrapperViolations(task: Task, opts: LintOpts = 
 
 /** W1-T5662 — a `verify: auto` task whose every non-`plan/` `files:` entry is under `test/` and
  *  whose every judged criterion (not `kind: guard`, no `satisfied_by`) is a `unit test:` proof,
- *  with no `grep:` proof among them. WARN; see the section comment above for the promotion. */
+ *  with no `grep:` proof among them. When every criterion is a guard, the guards are read instead: they pass at base
+ *  too, so the review counts 0 proofs executed and holds the pull request for good (#23969). WARN; see the section comment above for the promotion. */
 export function proofTestOnlyDiscriminationViolations(task: Task): LintViolation[] {
   if (task.verify !== "auto") return [];
   const declared = (task.files ?? []).filter((f) => !f.startsWith("plan/"));
   if (declared.length === 0 || !declared.every((f) => f.startsWith("test/"))) return [];
-  const judged = (task.acceptance ?? []).filter(
-    (c) => !c.satisfied_by && (c as { kind?: unknown }).kind !== "guard",
-  );
-  const kinds = judged.map((c) => parseWhitelistedProof(c.proof ?? "")?.kind);
+  const checked = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
+  const judged = checked.filter((c) => (c as { kind?: unknown }).kind !== "guard");
+  const onlyGuards = judged.length === 0;
+  const kinds = (onlyGuards ? checked : judged).map((c) => parseWhitelistedProof(c.proof ?? "")?.kind);
   if (kinds.length === 0 || kinds.some((k) => k !== "test")) return []; // a grep (or unparsed) proof is another check's concern
   return [
     {
       check: "proof-test-only-discrimination",
       severity: "warn",
       message:
-        `task ${task.id} declares only test/ files (${declared.join(", ")}) and every judged criterion is a ` +
+        `task ${task.id} declares only test/ files (${declared.join(", ")}) and every ${onlyGuards ? "criterion is a `kind: guard`" : "judged criterion is a"} ` +
         "`unit test:` proof, so it discriminates nothing: buildBaseProofDir copies the diff's added test " +
         "files into the merge-base checkout, the proof passes on BOTH trees, grades executed_stale, and " +
         "the build cannot go green without a plan amendment (W1-T5527 #9103, W1-T5622 #9120). Add a " +
@@ -2154,6 +2178,14 @@ export function humanOnlyReportViolations(task: Task, opts: LintOpts = {}): Lint
   ];
 }
 
+/** The task's prose, and the header a suite it files will carry: the design promises that future header,
+ *  so only a reasoned `@not-a-rule-suite` marker is used as it. */
+function plannedSuiteProse(task: Task): { prose: string; header: string } {
+  const prose = [task.rationale, task.note, task.prompt, (task as Task & { design?: string }).design].join("\n");
+  const marker = prose.match(/@not-a-rule-suite[ \t]*:[ \t]*\S[^\r\n]*/)?.[0];
+  return { prose, header: marker ? `// ${marker}` : "" };
+}
+
 export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const isNew = opts.riskTransition
     ? opts.riskTransition.baseTask === undefined
@@ -2163,12 +2195,8 @@ export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): Li
   if (!isNew) return [];
   const proofs = (task.acceptance ?? []).map((c) => c.proof ?? "").filter((p) => /^\s*`?unit test:/i.test(p));
   const named = [...(task.files ?? []), ...proofs.flatMap((p) => p.match(/test\/[^\s"'`,;()]+\.test\.ts/g) ?? [])];
-  const prose = [task.rationale, task.note, task.prompt, (task as Task & { design?: string }).design].join("\n");
-  // The design promises a future header; use only a reasoned marker as that header.
-  const marker = prose.match(/@not-a-rule-suite[ \t]*:[ \t]*\S[^\r\n]*/)?.[0];
-  const paths = [...new Set(named)].filter(
-    (p) => isRuleSuitePath(p, marker ? `// ${marker}` : "") && !opts.pathExistsAtBase?.(p),
-  );
+  const { prose, header } = plannedSuiteProse(task);
+  const paths = [...new Set(named)].filter((p) => isRuleSuitePath(p, header) && !opts.pathExistsAtBase?.(p));
   if (paths.length === 0) return [];
   const parityRow = (p: string): boolean =>
     (task.files ?? []).includes("scripts/census-precheck.mjs") &&
@@ -2186,6 +2214,32 @@ export function newShardRuleSuiteViolations(task: Task, opts: LintOpts = {}): Li
         "(test/rules/, census roster, or census/ratchet/baseline basename) and every-ci-census-is-asked-before-the-push refuses with no " +
         "parity row — for a legacy name match rename the slug or declare `@not-a-rule-suite: <reason>` in the design; otherwise list " +
         "scripts/census-precheck.mjs in files and name the test's basename beside PRECHECK_PARITY",
+    },
+  ];
+}
+
+// ── RULE-SUITE-PRECHECK-SCOPE (W1-T17563 — the check above never reads an amended record) ──
+// WARN; PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS promotes a finding a plan-only change introduces to BLOCK.
+
+/** A record whose `files:` adds a rule suite but leaves out scripts/census-precheck.mjs cannot write the
+ *  suite's parity row. The base lint of an edited record carries only `moduleExists`, so that is the
+ *  fallback: a finding the record already had then reads as inherited, not as this edit's own. */
+export function ruleSuitePrecheckScopeViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
+  const exists = opts.pathExistsAtBase ?? opts.moduleExists;
+  const files = task.files ?? [];
+  if (!exists || files.includes("scripts/census-precheck.mjs")) return [];
+  const { header } = plannedSuiteProse(task);
+  const paths = files.filter((p) => isRuleSuitePath(p, header) && !exists(p));
+  if (paths.length === 0) return [];
+  return [
+    {
+      check: "rule-suite-precheck-scope",
+      severity: "warn",
+      message:
+        `task ${task.id} adds the CI rule suite ${paths.join(", ")} without scripts/census-precheck.mjs in files:, so its ` +
+        "build cannot write the parity row every-ci-census-is-asked-before-the-push requires. Add " +
+        "scripts/census-precheck.mjs to files:, or place the suite where `rmd test-place` puts it outside test/rules/ " +
+        "(a census, ratchet or baseline basename must be renamed too)",
     },
   ];
 }
@@ -2445,8 +2499,12 @@ function afterCheckMissingViolations(task: Task): LintViolation[] {
   // The author gate lints a record built from its own fields only, which may hold no title.
   const words = (task.title ?? "").match(/(?<![\w./-])[a-z][a-z0-9_:-]*(?:\.[a-z0-9_:-]*[a-z0-9_])*\.[a-z0-9_:-]+[a-z0-9_](?![\w/(-])/g) ?? [];
   const step = words.find((word) => !FILE_OR_SITE_WORD.test(word));
-  return step === undefined ? [] : [{ check: "after-check-missing", severity: "warn",
+  if (step !== undefined) return [{ check: "after-check-missing", severity: "warn",
     message: `task ${task.id}'s title names ${step}; if that is a ledger step this work should make rarer, add after_check: {step: ${step}}` }];
+  const inWords = [task.design, task.rationale, task.note].some((text) => /\bAFTER-CHECK\b|\bEFFECT,? measured after\b/.test(text ?? ""));
+  return !inWords ? [] : [{ check: "after-check-missing", severity: "warn",
+    message: `task ${task.id} describes its after-check in words, which nothing reads. If a ledger row shows it, add ` +
+      "after_check: {step: <rows that should become rarer>}, or after_check: {step: <rows the new behaviour writes>, appears_when: {step: <rows that show it had a chance to>}}" }];
 }
 
 /** W1-T12715: a needs_input block holds a queued task until its question is answered, so it must ask something. */
@@ -3810,6 +3868,7 @@ export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new 
   "proof-test-only-discrimination",
   "invariant-unguarded",
   "guards-only",
+  "rule-suite-precheck-scope",
 ]);
 
 /** W1-T4700 (#7608): verify in the enum, a known repo, criteria unless human. WARN; promoted above when introduced. */
@@ -4103,6 +4162,7 @@ const BUILD_VERIFICATION_CHECKS = new Set<LintCheck>([
   "proof-base-discrimination",
   "proof-unit-test-base-wrapper",
   "proof-test-only-discrimination",
+  "rule-suite-precheck-scope",
   "shared-proof",
   "unbound-criterion",
 ]);
@@ -4342,6 +4402,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofUnitTestBaseWrapperViolations(task, opts));
   violations.push(...proofTestOnlyDiscriminationViolations(task));
   violations.push(...newShardRuleSuiteViolations(task, opts));
+  violations.push(...ruleSuitePrecheckScopeViolations(task, opts));
   violations.push(...humanOnlyReportViolations(task, opts));
   violations.push(...postMergeAmendmentViolations(task, opts));
   violations.push(...blockedDispositionViolations(task, opts));
@@ -4432,15 +4493,17 @@ export function lintPlan(
 }
 
 /** Split a raw plan yaml corpus into per-task RECORD blocks, keyed by id. A block runs from its
- *  `- id:` line to the next one or EOF, trimmed of trailing whitespace so a record moved to a
- *  file's tail never differs by its final newline alone. Pure over the supplied text. Why: W1-T428. */
+ *  top-level `- ` line to the next one or EOF, trimmed of trailing whitespace so a record moved to a
+ *  file's tail never differs by its final newline alone. The id comes from a first-line `- id:`, else
+ *  the record's own two-space `  id:`; a record with neither is skipped. Why: W1-T428, W1-T15674. */
 export function splitTaskRecordBlocks(text: string): Map<string, string> {
   const blocks = new Map<string, string>();
-  const starts = [...text.matchAll(/^- id:[ \t]*(\S+)/gm)];
+  const starts = [...text.matchAll(/^- /gm)];
   for (let i = 0; i < starts.length; i++) {
-    const from = starts[i].index!;
     const to = i + 1 < starts.length ? starts[i + 1].index! : text.length;
-    blocks.set(starts[i][1], text.slice(from, to).trimEnd());
+    const record = text.slice(starts[i].index!, to);
+    const id = record.match(/^- id:[ \t]*(\S+)/)?.[1] ?? record.match(/^ {2}id:[ \t]*["']?([^"'\s#]+)/m)?.[1];
+    if (id !== undefined) blocks.set(id, record.trimEnd());
   }
   return blocks;
 }

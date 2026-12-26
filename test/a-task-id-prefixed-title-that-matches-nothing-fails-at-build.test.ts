@@ -14,7 +14,7 @@ import { proofResolvabilityViolations } from "#src/lib/task-linter.js";
 const PREFIXED_TITLE =
   "W1-T14715: a merged pull request names its task in the trailer when its run branch carries the same id as its plan's row";
 /** A body with two commas: a narrative the linter refuses as one title. */
-const TWO_COMMA_BODY = "W1-T14715: the retry loop backs off, waits longer each time, and gives up after the last attempt";
+const TWO_COMMA_BODY = "the retry loop backs off, waits longer each time, and gives up after the last attempt";
 
 /** The executor is injected, so no head checkout is read; the cwd is only a label and is never created. */
 const HEAD = join(tmpdir(), "w1-t14715-uncreated-head");
@@ -53,10 +53,24 @@ test("W1-T14715: a body with two commas that matches nothing stays prose", () =>
 
   // A "; " with one comma is a narrative to both. Contrast: the same body without its commas and semicolon is one
   // title to both, and fails at build — which holds only once the build shares the linter's rule.
-  const semicolon = "W1-T14715: the loop backs off; then it waits, and stops";
+  const semicolon = "the loop backs off; then it waits, and stops";
   assert.equal(filingRefuses(semicolon), true);
   assert.equal(judge(semicolon).proof_skip, "prose-no-match");
-  const single = "W1-T14715: the loop backs off then it waits and stops";
+  const single = "the loop backs off then it waits and stops";
   assert.equal(filingRefuses(single), false);
   assert.equal(judge(single).proof_exec, "executed_fail");
+});
+
+test("comma-title criterion 2: the build fails a comma title with a task id that no test matches", () => {
+  for (const body of [
+    "W1-T14715: the loop backs off, waits longer each time, and gives up",
+    "CONSOLE-T12: the loop backs off; then it waits, and stops",
+  ]) {
+    assert.equal(filingRefuses(body), false, `filing accepts ${body}`);
+    const v = judge(body);
+    assert.equal(v.proof_exec, "executed_fail", body);
+    assert.equal(v.met, false, body);
+  }
+  // The id must be the FIRST thing: the same commas behind other words stay prose.
+  assert.equal(judge("see W1-T14715: the loop backs off, waits, and stops").proof_skip, "prose-no-match");
 });

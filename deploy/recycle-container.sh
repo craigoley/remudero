@@ -530,6 +530,7 @@ RECYCLE_OUTCOME=aborted
 RECYCLE_FINAL_REASON=""
 RECYCLE_BLOCKERS_JSON=""
 RECYCLE_WAITED_S=0
+RECYCLE_BUILDS_KEPT_S=0
 RECYCLE_IN_FLIGHT_JSON=""
 RECYCLE_HOST_LOCK_WAIT_JSON=""
 RECYCLE_IMAGE_HOLD_ID=""
@@ -574,9 +575,9 @@ record_recycle_ended() {
   smoke_at=null smoke_s=null
   case "${SMOKE_AT:-}" in before_pause|after_wait) smoke_at="\"${SMOKE_AT}\"" ;; esac
   case "${SMOKE_S:-}" in ''|*[!0-9]*) ;; *) smoke_s="${SMOKE_S}" ;; esac
-  printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.ended","lane":"deploy","outcome":"%s","rc":%s,"reason":%s,"wait_s":%s,"wait_source":%s,"waited_s":%s,"phase":%s,"smoke_at":%s,"smoke_s":%s%s}\n' \
+  printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.ended","lane":"deploy","outcome":"%s","rc":%s,"reason":%s,"wait_s":%s,"wait_source":%s,"waited_s":%s,"builds_kept_s":%s,"phase":%s,"smoke_at":%s,"smoke_s":%s%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$RECYCLE_OUTCOME" "$status" \
-    "$(recycle_json_string "$reason")" "$wait_s" "$(recycle_json_string "$wait_source")" "$RECYCLE_WAITED_S" \
+    "$(recycle_json_string "$reason")" "$wait_s" "$(recycle_json_string "$wait_source")" "$RECYCLE_WAITED_S" "$RECYCLE_BUILDS_KEPT_S" \
     "$(recycle_json_string "$RECYCLE_PHASE")" "$smoke_at" "$smoke_s" "$blockers" \
     >> "$ledger" 2>/dev/null || true
 }
@@ -898,6 +899,37 @@ PAUSE_FILE="${STATE_DIR}/state/PAUSE"
 # wrote, and is empty until it writes one. An operator hold never matches that text and is left alone.
 RECYCLE_PAUSE_REASON="container recycle (deploy/recycle-container.sh)"
 RECYCLE_PAUSE_BODY=""
+
+# A build that steps aside while this run still waits for a fix round or a live review only leaves its lane empty. So
+# until then this file beside the PAUSE lets builds keep working (recycleStepAsideDetail in src/lib/recycle-yield.ts).
+# It names this run's PAUSE by requestedAt and pid, and ends by itself at the epoch second `until`, so a killed recycle
+# holds no build back. It is taken away once, for good: builds that were called in are not sent back to work.
+BUILDS_STAY_FILE="${STATE_DIR}/state/recycle-builds-stay.json"
+RECYCLE_PAUSE_REQUESTED_AT=""
+BUILDS_STAY_SINCE_S=""
+BUILDS_STAY_RENEWED_S=0
+BUILDS_STAY_UNTIL_S=0
+# Writes the file, to end in $1 seconds or when it did before, whichever is later. A failed write never stops the recycle.
+let_builds_stay() {
+  local now
+  now="$(date -u +%s)"
+  BUILDS_STAY_SINCE_S="${BUILDS_STAY_SINCE_S:-${now}}"
+  BUILDS_STAY_RENEWED_S="${now}"
+  [ "$((now + $1))" -le "${BUILDS_STAY_UNTIL_S}" ] || BUILDS_STAY_UNTIL_S=$((now + $1))
+  { printf '{"requestedAt":"%s","pid":%s,"until":%s}\n' "${RECYCLE_PAUSE_REQUESTED_AT}" "$$" "${BUILDS_STAY_UNTIL_S}" > "${BUILDS_STAY_FILE}.$$" &&
+    mv -f "${BUILDS_STAY_FILE}.$$" "${BUILDS_STAY_FILE}"; } 2>/dev/null || rm -f "${BUILDS_STAY_FILE}.$$" 2>/dev/null || true
+}
+# The next poll may be slower than the last one, so the file outlives two turns as long as the last, plus their sleeps.
+renew_builds_stay() {
+  local poll_s="${POLL_INTERVAL_S%%[!0-9]*}"
+  let_builds_stay $((2 * ($(date -u +%s) - BUILDS_STAY_RENEWED_S + 10#${poll_s:-0})))
+}
+call_builds_in() {
+  [ -n "${BUILDS_STAY_SINCE_S}" ] || return 0
+  RECYCLE_BUILDS_KEPT_S=$(($(date -u +%s) - BUILDS_STAY_SINCE_S))
+  BUILDS_STAY_SINCE_S=""
+  rm -f "${BUILDS_STAY_FILE}" "${BUILDS_STAY_FILE}.$$" 2>/dev/null || true
+}
 
 # How long to wait for in-flight workers before refusing, and how often to re-check while waiting. The
 # wait is bounded, so that it can refuse rather than hang a recycle with no visible cause.
@@ -1824,6 +1856,7 @@ recycle_cleanup_tmp() {
   local exit_status=$?
   set +e
   trap '' PIPE
+  call_builds_in
   # W1-T9409: an ERROR exit while nothing has been stopped takes this run's own PAUSE with it, as a
   # signal already does (W1-T5281). On 2026-10-14 a `set -e` abort (rc=2) in the wait left the PAUSE
   # holding core dispatch for ~2h45m. A no-op unless the file still holds the exact body this run wrote.
@@ -2254,8 +2287,11 @@ else
   # stopped nothing — the one case no trap covers (SIGKILL). `reason` is unchanged: W1-T5127 and
   # W1-T5804 key on it. The start time is C-locale UTC, the exact form the release check re-reads.
   RECYCLE_PAUSE_CONTAINER_ID="$(docker inspect --format '{{.Id}}' "${CONTAINER_NAME}" 2>/dev/null | head -n 1 | tr -d '"\\' || true)"
-  RECYCLE_PAUSE_BODY="{\"reason\":\"${RECYCLE_PAUSE_REASON}\",\"requestedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"pid\":$$,\"host\":\"$(hostname)\",\"container\":\"${RECYCLE_PAUSE_CONTAINER_ID}\",\"containerName\":\"${CONTAINER_NAME}\",\"writerStart\":\"${RECYCLE_WRITER_START}\",\"caller\":$(recycle_json_string "$RECYCLE_CALLER"),\"actor_evidence\":${RECYCLE_ACTOR_EVIDENCE},\"phase\":\"waiting\"}"
+  RECYCLE_PAUSE_REQUESTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+  RECYCLE_PAUSE_BODY="{\"reason\":\"${RECYCLE_PAUSE_REASON}\",\"requestedAt\":\"${RECYCLE_PAUSE_REQUESTED_AT}\",\"pid\":$$,\"host\":\"$(hostname)\",\"container\":\"${RECYCLE_PAUSE_CONTAINER_ID}\",\"containerName\":\"${CONTAINER_NAME}\",\"writerStart\":\"${RECYCLE_WRITER_START}\",\"caller\":$(recycle_json_string "$RECYCLE_CALLER"),\"actor_evidence\":${RECYCLE_ACTOR_EVIDENCE},\"phase\":\"waiting\"}"
   registry_shadow_observe recycle "$INSTANCE_NAME" "${github_repo:-}" host "$STATE_DIR|$CONTAINER_NAME"
+  # Before the PAUSE: a build that read the PAUSE alone would step aside before the first poll has counted anything.
+  let_builds_stay "$((10#${DOCKER_CONTROL_TIMEOUT_S}))"
   printf '%s\n' "${RECYCLE_PAUSE_BODY}" > "${PAUSE_FILE}"
   echo "recycle-container: PAUSE engaged — new dispatch halts, in-flight work is allowed to finish"
 fi
@@ -3016,10 +3052,13 @@ while :; do
   reclaim_dead_inflight_locks
   n=0
   counted_locks=""
+  fix_rounds=0
   for f in "${INFLIGHT_DIR}"/*.lock; do
     [ -e "${f}" ] || [ -L "${f}" ] || continue
     n=$((n + 1))
     counted_locks="${counted_locks}${f}"$'\n'
+    # By run id (FIX_CLAIM_RUN_ID in src/lib/deployer.ts), not by file name: a build that repairs its own PR takes the same file.
+    case "$(lock_run_id_field "${f}")" in *:fix-claim:[0-9]*:[0-9]*) fix_rounds=$((fix_rounds + 1)) ;; esac
   done
   # W1-T14947: a live review is in flight like a lane, so the same bounded wait covers it.
   review_locks="$(live_review_locks)"
@@ -3030,6 +3069,12 @@ while :; do
   done <<REVIEW_LOCKS
 ${review_locks}
 REVIEW_LOCKS
+  # Lane-less workers do not count here: a build may have started one, and the two would then wait for each other.
+  if [ -n "${BUILDS_STAY_SINCE_S}" ] && { [ "${fix_rounds}" -gt 0 ] || [ -n "${review_locks}" ]; }; then
+    renew_builds_stay
+  else
+    call_builds_in
+  fi
 
   # Lane-less workers, split by age. `busy` blocks the recycle exactly like a lock does; `hung` does
   # not, because it never will.

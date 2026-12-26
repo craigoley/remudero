@@ -180,7 +180,7 @@ test("unit test: a reconciled row older than the route's window is in neither th
 // Serve reading 2026-12-24 00:11:48Z, just after a planned replacement: four comparisons of actions each found 40 real
 // differences. The view said `ledger-unavailable` for all eight instances, whose stores its thread had not opened yet,
 // and the route said `verified`. The streak went from 67 samples to 0.
-const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 };
+const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 };
 
 /** Two projected instances whose projectors are both caught up; `open` says which stores the view's thread has open. */
 function twoInstances(t: TestCtx) {
@@ -299,4 +299,64 @@ test("W1-T18755 criterion 3: a ledger file with no external-effect row still ans
   assert.deepEqual(resultsOf(pass(NOW)), ["verified", []], "a file without a row");
   writeLedger([{ ts: iso(NOW + 1_000), step: "daemon.tick" }], { dir: fresh.ledgerDir });
   assert.deepEqual(resultsOf(pass(NOW + 60_000)), ["verified", []], "a file with other rows");
+});
+
+/** `seeded`'s core beside a registered project whose folder this host does not have, in serve and in a thread that only reads. */
+function besideNotInstalled(t: TestCtx) {
+  const f = seeded(t);
+  const mount = join(readModelFixtureDir(t, "actions-view-mounts").dir, "game");
+  const instances = [...f.instances, { name: "game", ledgerDir: join(mount, "state") }];
+  const posted: ReadModelWorkerMessage[] = [];
+  const view = createActionsView<ReadModelInstanceState>({ instances, ledgerSource });
+  switchViewsOn(f.stateDir, [ACTIONS_VIEW_NAME]);
+  const clock = movingClock(NOW);
+  const ticker = createReadModelTicker({ stateDir: f.stateDir, instances, views: [view], clock, holder: "actions-test", oracle: "off", post: (m) => posted.push(m) });
+  onReadModelClose(t, () => ticker.release());
+  ticker.start();
+  const shadow = createViewShadow({ clock, log: () => {}, evidence: () => NO_EVIDENCE });
+  const pass = (at: number) => {
+    clock.set(at);
+    ticker.tick();
+    return bodiesOf(posted).at(-1)!.body;
+  };
+  /** The same view in a thread that has only the stores in `open`, by the states the worker published last. */
+  const elsewhere = (open: readonly string[]) => {
+    const states = posted.flatMap((m) => (m.type === "state" ? [m.instances] : [])).at(-1)!;
+    const stores = new Map(open.map((name) => [name, openProjectorReadModel(f.stateDir, name)] as const));
+    onReadModelClose(t, () => stores.forEach((db) => db.close()));
+    if (stores.has("game")) assert.equal(Number(stores.get("game")!.prepare("SELECT count(*) AS n FROM fact").get()!.n), 0, "control: the game's store is open and empty");
+    return view.materialize({ now: clock.now(), instances: states.map((state) => ({ state, ...(stores.has(state.instance) ? { db: stores.get(state.instance)! } : {}) })) })[0]!;
+  };
+  const compare = (body: { data: unknown; sources: Parameters<typeof oldestAsOf>[0] }) =>
+    shadow.compare({ view: ACTIONS_VIEW_NAME, key: "", requests: 0, legacy: view.legacy("", clock.now(), body.data)!, body: { data: body.data, asOf: oldestAsOf(body.sources), sources: [...body.sources] } });
+  const streak = (): number | undefined => shadow.readiness().find((r) => r.view === ACTIONS_VIEW_NAME)?.streakSamples;
+  return { pass, elsewhere, compare, streak, game: instances[1]!, mount };
+}
+const gameSource = (body: { sources: ReadonlyArray<{ name: string; state: string; phase?: string }> }): unknown => {
+  const source = body.sources.find((s) => s.name === "ledger:game")!;
+  return [source.state, source.phase];
+};
+
+test("W1-T18970 criterion 1: a registered project that is not installed holds back no sample", (t) => {
+  const { pass, elsewhere, compare, streak } = besideNotInstalled(t);
+  for (const [at, body] of [pass(NOW), elsewhere(["core", "game"]), elsewhere(["core"])].entries()) {
+    assert.deepEqual(gameSource(body), ["unavailable", undefined], `the project's lasting state, reading ${at}`);
+    const compared = compare(body);
+    assert.deepEqual([compared.skipped, compared.diffs], [undefined, []]);
+    assert.equal(streak(), at + 1, "the sample counts");
+  }
+});
+
+test("W1-T18970 criterion 2: a project that is installed and not open yet still holds the sample back", (t) => {
+  const { pass, elsewhere, compare, streak, game, mount } = besideNotInstalled(t);
+  pass(NOW);
+  writeLedger([reconciled("game-action", NOW)], { dir: game.ledgerDir });
+  assert.ok(existsSync(mount), "control: the project is installed now, and no try has read it yet");
+  const body = elsewhere(["core"]);
+  assert.deepEqual(gameSource(body), ["stale", "warming"]);
+  assert.equal(compare(body).skipped, "view ledger:game warming");
+  assert.ok(!streak(), "nothing is counted");
+  const read = pass(NOW + 120_000);
+  assert.deepEqual(gameSource(read), ["fresh", undefined]);
+  assert.deepEqual([compare(read).skipped, compare(read).diffs], [undefined, []], "once it is read, samples count again");
 });

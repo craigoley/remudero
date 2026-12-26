@@ -6,6 +6,8 @@
 # entry its scope forbids.
 # R126: W1-T14053 trips canonical-task-scope-exceeded on scripts/write-only-ledger-step-baseline.json, and W1-T16794's
 # harvest asks for a scope amendment to the same baseline file.
+# R142: fix rounds of W1-T12053 (src/lib/review.ts), W1-T15961 (scripts/census-precheck-parity-baseline.json) and W1-T15976
+# (scripts/bound-kind-baseline.json) each ask for a scope amendment; W1-T15611 asks the operator to pick fixture edits or a weaker invariant.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

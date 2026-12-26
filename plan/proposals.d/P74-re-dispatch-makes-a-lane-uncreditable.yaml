@@ -11,6 +11,17 @@
 # R134: eleven task-run trailers refused for a PR a later sibling owns (W1-T18352 x3, W1-T17668 x2, W1-T18492, W1-T18514,
 # W1-T18518, W1-T18532, W1-T18561, W1-T9650 once). Every one of those PRs merged.
 # R135: W1-T9941 refused twice for #23787 and W1-T18646 twice for #23866, each PR owned by a later sibling run; both merged.
+# R136: W1-T17563 refused twice for #23907, W1-T16520 once for #23927 and W1-T18646 twice more for #23866, each PR
+# owned by a later sibling run; all three merged.
+# R137: W1-T16520 (#23927), W1-T17834 (#23982), W1-T18720 (#23950), W1-T18841 (#23969), W1-T18728 (#23979), W1-T15620 (#23974)
+# and W1-T17401 (#23965) each refused for a PR a later sibling owns, all merged; five owners share one re-dispatch second.
+# R139: W1-T15349's four earlier runs are refused against #24054, owned by its fifth run, and W1-T15751, W1-T15757,
+# W1-T15851 and W1-T17647 each have one earlier run refused against a sibling-owned merged PR. W1-T18939's run is refused against
+# #24057, which merged on base, yet no run of W1-T18939 appears in the SHIPPED union, so that merge is credited nowhere.
+# R140: R139's RETRO run is refused against #18670 and a triage run against #11574; six task runs (W1-T15717 x2, W1-T18297,
+# W1-T18959, W1-T18961, W1-T18971) are refused for PRs a later sibling run owns, each merged and credited to that sibling.
+# R141: R140's RETRO run is refused against #18670; six task runs (W1-T18297, W1-T18961, W1-T15940, W1-T19027, W1-T18310,
+# W1-T15837) are refused for PRs a later sibling owns, all merged. Eleven new ships are priced on <=2 turns on the owning run alone.
 id: P74
 title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
 status: open

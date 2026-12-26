@@ -37,6 +37,7 @@ export const ACCEPTANCE_PROOF_GRAMMAR: readonly string[] = [
   "  any task you touch — an unparseable proof means your own proposal cannot merge. Common forms:",
   '    proof: "unit test: test/<name>.test.ts"   — runs that whole test file',
   '    proof: "grep: <pattern> in <path>"        — greps <pattern> in ONE real file or directory',
+  '    proof: "grep: GREP_PROOF_DIALECT_RULES in src/lib/proof-grammar.ts >= 2"  — a minimum match count: passes only at 2 or more matched lines',
   "  DEFAULT TO THE WHOLE-FILE `unit test:` FORM. You are FILING work, so its test does not exist",
   "  yet: the path form parses NOW and executes that file once someone implements it, while a test",
   "  title you invent would match zero tests forever. The path need not exist yet.",
@@ -55,6 +56,19 @@ export const GUARD_CRITERION_RULES: readonly string[] = [
   "and at least one criterion of a task that changes source must not be a guard.",
   "Example of a guard with no `invariant:` label: \"a score from the current hour's puzzle is still sent\", when main sends it today.",
   "Never join new and kept behaviour in one claim (\"records the new revision and still copies nine files\"): write two criteria, the kept one a guard.",
+];
+
+/**
+ * Which existing tests belong in `files:`, worded ONCE for every prompt that files a task. A build may change only the
+ * paths its task lists. WRECK-T72 recompiled two cities with railways and had to keep a test passing that compiled the
+ * same cities without them. That test was not listed, so no build could finish.
+ */
+export const EXISTING_TEST_SCOPE_RULES: readonly string[] = [
+  "EXISTING TESTS IN `files:`: a build may change only the paths in `files:`, so a test it has to update must be listed there.",
+  "Before you file, search the repository's tests for each function, data file and visible text that the task changes.",
+  "List each existing test whose input or expected value the change makes different. That includes a test that a `proof:` names.",
+  "Leave out a test that only imports the module and still passes unchanged.",
+  "Example: a task recompiled city data with railways, and a test it had to keep passing compiled the same city without them.",
 ];
 
 /**

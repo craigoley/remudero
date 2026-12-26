@@ -1240,7 +1240,7 @@
     {
       "path": "docs/forensics/sweep-quiet-poll-drain.md",
       "title": "Does the sweep quiet poll still guard late gh calls at zero gap?",
-      "summary": "Yes, within its observation window. All five fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
+      "summary": "Yes, within its observation window. All six fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
       "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap?"
     },
     {
@@ -1290,6 +1290,12 @@
       "title": "Forensics: src/lib/tick-read-worker.ts",
       "summary": "Every measured fact, incident and design argument the longest comment blocks in `src/lib/tick-read-worker.ts`",
       "grepHint": "Forensics: src/lib/tick-read-worker.ts"
+    },
+    {
+      "path": "docs/forensics/tracked-source-write-scope.md",
+      "title": "Is the tracked write guard too broad?",
+      "summary": "W1-T15711 asks whether `scripts/tracked-source-write-check.mjs` (W1-T2291) refuses more than it should.",
+      "grepHint": "Is the tracked write guard too broad?"
     },
     {
       "path": "docs/forensics/triage-incident-901cace1adefcf4b.md",
@@ -1488,6 +1494,12 @@
       "title": "W1-T16553 authoritative record lookup",
       "summary": "Inspected on 2026-12-18. Result: **no W1-T16553 public plan record at the",
       "grepHint": "W1-T16553 authoritative record lookup"
+    },
+    {
+      "path": "docs/forensics/w1-t16831-record-location.md",
+      "title": "W1-T16831 task record location",
+      "summary": "The W1-T16831 task record is in the `craigoley/remudero-ops` catalog, not in this repository's plan.",
+      "grepHint": "W1-T16831 task record location"
     },
     {
       "path": "docs/forensics/w1-t16913-authoritative-record.md",
@@ -1964,6 +1976,18 @@
       "grepHint": "Ops-catalog task record delivery"
     },
     {
+      "path": "docs/recon/w1-t15362-head-vs-main.md",
+      "title": "HEAD vs origin/main rebase measurement",
+      "summary": "Measured after `git fetch origin main`.",
+      "grepHint": "HEAD vs origin/main rebase measurement"
+    },
+    {
+      "path": "docs/recon/w1-t15500-self-check-proof-path.md",
+      "title": "Why the self-check reviewer re-ran cited proofs literally (W1-T15500)",
+      "summary": "Read at HEAD 497b147d93. Line numbers drift.",
+      "grepHint": "Why the self-check reviewer re-ran cited proofs literally (W1-T15500)"
+    },
+    {
       "path": "docs/recon/w1-t16298-task-record-missing.md",
       "title": "W1-T16298 task record location",
       "summary": "W1-T16298 was filed in the ops catalog and never merged into the public `plan/tasks.d` history checked here.",
@@ -2308,7 +2332,7 @@
     {
       "path": "docs/ripgrep-invocation.md",
       "title": "Ripgrep invocation inside task workers",
-      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default; the empty root .ripgreprc has no effect.",
+      "summary": "Worker shells can reach bundled ripgrep, but ambient RIPGREP_CONFIG_PATH is not inherited by default, and ripgrep never finds a .ripgreprc by name.",
       "grepHint": "Ripgrep invocation inside task workers"
     },
     {
