@@ -49,11 +49,12 @@ test("W1-T19152: the symptom is still recorded when its failure occurs", async (
       record: (r) => recorded.push(r.text),
       repair: (wt, modules, tool, top) => repairBorrowedModules(wt, modules, tool, top, async () => { throw new Error("prime failed"); }) }), err);
     assert.equal(recorded.length, 1);
+    assert.match((err as unknown as { repairRefused: string }).repairRefused, /prime failed: Error: prime failed/);
     assert.equal(readlinkSync(f.modules), f.donor);
     // An unrelated refusal is never repaired and propagates untouched.
     const other = refusalError("census-precheck: grows 1 count");
     await assert.rejects(pushRepairingBorrowedModules(() => { throw other; }, { worktree: f.worktree, record: () => assert.fail("not recorded here") }), other);
     // A remedy naming a path outside the worktree is refused.
-    assert.equal(await repairBorrowedModules(f.worktree, join(f.root, "elsewhere", "node_modules"), "/usr/bin/tool", f.worktree, async () => assert.fail("no prime")), false);
+    assert.equal(await repairBorrowedModules(f.worktree, join(f.root, "elsewhere", "node_modules"), "/usr/bin/tool", f.worktree, async () => assert.fail("no prime")), "remedy names a path outside this worktree");
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

@@ -3553,29 +3553,34 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
  * The refusal is about the checkout, not the commit, so apply the remedy once and push again. */
 const BORROWED_MODULES_REFUSAL = /node_modules is a whole-directory symlink\. Remedy: rm (\S+) \(the link only[^)]*\), then (\S+) prime (\S+)/;
 export async function repairBorrowedModules(worktree: string, modulesPath: string, tool: string, top: string,
-  prime: (tool: string, top: string) => Promise<unknown> = (file, dir) => execFileRouted(file, ["prime", dir], { cwd: dir, encoding: "utf8", timeout: 600_000 })): Promise<boolean> {
+  prime: (tool: string, top: string) => Promise<unknown> = (file, dir) => execFileRouted(file, ["prime", dir], { cwd: dir, encoding: "utf8", timeout: 600_000 })): Promise<true | string> {
   const root = await realpath(worktree);
-  if (modulesPath !== join(root, "node_modules") || top !== root || !isAbsolute(tool)) return false;
-  if (!(await lstat(modulesPath)).isSymbolicLink()) return false;
+  if (modulesPath !== join(root, "node_modules") || top !== root || !isAbsolute(tool)) return "remedy names a path outside this worktree";
+  if (!(await lstat(modulesPath)).isSymbolicLink()) return "node_modules is not a symlink";
   const target = await readlink(modulesPath);
   await unlink(modulesPath);
   try { await prime(tool, top); return true; }
-  catch {
+  catch (error) {
     // A failed prime must not leave the checkout with no node_modules at all: put the borrowed link back.
     await symlink(target, modulesPath, "dir");
-    return false;
+    return `prime failed: ${String(error).slice(0, 300)}`;
   }
 }
 export async function pushRepairingBorrowedModules(push: () => unknown, opts: { worktree: string;
   record: (refusal: { censuses: string[]; text: string }) => void;
-  repair?: (worktree: string, modulesPath: string, tool: string, top: string) => Promise<boolean> }): Promise<unknown> {
+  repair?: (worktree: string, modulesPath: string, tool: string, top: string) => Promise<true | string> }): Promise<unknown> {
   try { return await push(); }
   catch (e) {
     const refusal = (e as { refusal?: { censuses: string[]; text: string } } | null)?.refusal;
     const match = refusal === undefined ? null : BORROWED_MODULES_REFUSAL.exec(refusal.text);
     if (refusal === undefined || match === null) throw e;
     opts.record(refusal); // the refusal is still recorded; only its cause is repaired
-    if (!(await (opts.repair ?? repairBorrowedModules)(opts.worktree, match[1]!, match[2]!, match[3]!).catch(() => false))) throw e;
+    const repaired = await (opts.repair ?? repairBorrowedModules)(opts.worktree, match[1]!, match[2]!, match[3]!)
+      .catch((error: unknown) => {
+        // A repair that throws is refused with its reason, which rides on the rethrown refusal.
+        return `repair threw: ${String(error).slice(0, 300)}`;
+      });
+    if (repaired !== true) throw Object.assign(e as object, { repairRefused: repaired });
     return await push();
   }
 }
