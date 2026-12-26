@@ -219,7 +219,7 @@ const BOARD_GH_SERVER_RETRY_DELAY_MS = 250;
 function isTransientGhServerFailure(err: unknown): boolean {
   const e = err as { message?: unknown; stderr?: unknown } | null;
   const detail = `${String(e?.stderr ?? "")}\n${String(e?.message ?? "")}`;
-  return /\bHTTP\s+(?:502|503|504)\b/i.test(detail);
+  return /\bHTTP\s+(?:500|502|503|504)\b/i.test(detail);
 }
 
 /** Retry only an individual, idempotent board API page; persistent errors still reach the gateway catch. */
