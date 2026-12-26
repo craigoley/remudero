@@ -2051,6 +2051,8 @@ export interface MeasurementCadenceRunResult {
   /** W1-T4243's knowledge measurement, set when `opts.knowledge` is supplied — see
    *  {@link runKnowledgeMeasurement}. Its own row family: `knowledge.measured`. */
   knowledge?: KnowledgeMeasurementResult;
+  /** W1-T19056: the child's largest committed heap (MB) while each step ran, so the step that grows is on the row. */
+  stepHeapPeakMb?: Record<string, number>;
 }
 
 /** The verdict-calibration/autonomy-rate git join's only I/O — same shallow-clone refusal as
@@ -4457,11 +4459,14 @@ export interface MeasurementCadencePhase {
   heapUsedMb: number;
   heapLimitMb: number;
   at: string;
+  /** W1-T19056: the largest committed heap (MB) while each earlier step ran. */
+  stepPeaksMb?: Record<string, number>;
 }
 
 let cadencePhaseSink: ((verb: string) => void) | undefined;
 
-/** W1-T11178: names the verb the cadence is entering; a child records it, since a heap abort leaves no JS stack. */
+/** W1-T11178: names the step the cadence is entering; a child records it, since a heap abort leaves no JS stack.
+ *  W1-T19056: the steps before and after the report too, not only its verbs. */
 export function noteMeasurementCadencePhase(verb: string): void {
   cadencePhaseSink?.(verb);
 }
@@ -4718,18 +4723,28 @@ export async function measurementCadenceChildMain(
   // less, so the derived limit descends run by run instead of aborting.
   const committedBytes = heap.committedBytes ?? (() => process.memoryUsage().heapTotal);
   let peakHeapCommittedMb = 0;
+  let step: string | undefined;
+  const stepPeaksMb: Record<string, number> = {};
   const sampleCommitted = () => {
-    peakHeapCommittedMb = Math.max(peakHeapCommittedMb, mb(committedBytes()));
+    const committedMb = mb(committedBytes());
+    peakHeapCommittedMb = Math.max(peakHeapCommittedMb, committedMb);
+    if (step !== undefined) stepPeaksMb[step] = Math.max(stepPeaksMb[step] ?? 0, committedMb);
   };
   const sampler = setInterval(sampleCommitted, heap.everyMs ?? MEASUREMENT_CADENCE_CHILD_POLL_MS);
   sampler.unref?.();
   cadencePhaseSink = (verb) => {
-    sampleCommitted();
+    sampleCommitted(); // the end of the step before this one, whose synchronous work no timer could sample
+    step = verb;
     const stats = getHeapStatistics();
-    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: systemClock.iso() } });
+    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: systemClock.iso(), stepPeaksMb } });
+  };
+  const measured = async (): Promise<MeasurementCadenceRunResult> => {
+    const result = await run();
+    sampleCommitted();
+    return { ...result, stepHeapPeakMb: stepPeaksMb };
   };
   try {
-    return await cadenceChildMain(statePath, runId, run, () => {
+    return await cadenceChildMain(statePath, runId, measured, () => {
       sampleCommitted();
       return { peakHeapCommittedMb };
     });
