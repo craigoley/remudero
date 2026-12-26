@@ -365,7 +365,7 @@ const BASELINE_RE_FIXTURELESS: Record<string, number> = {
   "src/lib/task-id.ts": 2,
   "src/lib/task-linter.ts": 4,
   "src/lib/verdict-calibration.ts": 1,
-  "src/run-task.ts": 4,
+  "src/run-task.ts": 2,
 };
 
 const BASELINE_FIX_CLASS_FIXTURELESS: Record<string, number> = {

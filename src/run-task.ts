@@ -517,20 +517,8 @@ export type { FixEvidence, FixMode };
  * task NAMED it as the canonical spelling for the excluded case, so no worker ever reached for it. Fixed here, ONCE, so {@link BRANCH_NAME_CONTRACT_PART}
  * (the turn-0 prompt text) and `scripts/head-identity-gate.mjs` (the refusal gate) can never name a different spelling for the same case.
  */
-/** {@link RUN_BRANCH_UNFILED_FORM} as a matchable shape (a real epoch-ms literal in place of the
- *  placeholder) — the one `scripts/head-identity-gate.mjs` tests a real head ref against. */
-export const RUN_BRANCH_UNFILED_RE = /^run-unfiled-\d+$/;
-
-/** A GARDENER'S OWN HEAD: `gardenCheckout` names every garden PR's branch `<gardener>-garden-<epochMs>`,
- *  and `scripts/head-identity-gate.mjs` admits exactly this shape. A garden PR tends the repo on a
- *  schedule and builds no filed task, and it is not a fleet run either — so it has its own form rather
- *  than borrowing {@link RUN_BRANCH_UNFILED_FORM}, which the sweep treats as a fleet worker's. Only the
- *  registered gardeners match, so an arbitrary `*-garden-*` branch is not admitted. */
-export const GARDEN_NAMES = ["knowledge", "plan", "backlog", "gate", "test", "config", "export", "ci-friction", "selector-shadow", "hot-file", "machine-judge", "host-resource", "flow", "flow-remedy", "fix-lane", "scout", "review-replay", "queue-judge", "redesign", "model-adoption"] as const;
-// Papercuts needs a scratch checkout but publishes only through the shared task-file landing.
-export type GardenName = (typeof GARDEN_NAMES)[number] | "papercuts" | "efficiency";
-export const GARDEN_BRANCH_FORM = "<gardener>-garden-<epochMs>";
-export const GARDEN_BRANCH_RE = new RegExp(`^(?:${GARDEN_NAMES.join("|")})-garden-\\d+$`);
+import { LINT_FILING_SUBJECT_RE, type GardenName } from "./lib/head-shapes.js";
+export { GARDEN_BRANCH_FORM, GARDEN_BRANCH_RE, GARDEN_NAMES, RUN_BRANCH_UNFILED_RE, type GardenName } from "./lib/head-shapes.js";
 
 /**
  * THE BRANCH-NAME CONTRACT, CARRIED INTO THE PROMPT ITSELF (W1-T3388). CLAUDE.md's own maintenance note says a DISPATCHED WORKER never loads CLAUDE.md at
@@ -17877,30 +17865,7 @@ export function duplicateCorpusOpts(
   };
 }
 
-/** Filing-family subjects are citations ABOUT a task (minting it, triaging it, renumbering it),
- *  never evidence its implementation merged. This one boundary is the failing-split classifier's
- *  whole judgment surface — moving it swung the recon's count 47 → 156 → 167
- *  (docs/research/recon-open-failing-composition.md) — which is why the printed summary names the rule
- *  and not just the counts. Includes both the current conventional-commit filing subjects
- *  (`chore(plan)`/`fix(plan)`/`chore(triage)`/`chore(feedback)`/`docs(plan)`) AND the older bare `plan:`/
- *  `docs:`/`chore:` convention this repo used before them (W1-T1078) — without the bare forms,
- *  filing commits predating the scoped convention read as implementation evidence. */
-export const LINT_FILING_SUBJECT_RE =
-  /^(?:chore\(plan\)|fix\(plan\)|chore\(triage\)|chore\(feedback\)|docs\(plan\)|plan:|docs:|chore:)/i;
-
-/** Path shapes this repository already treats as non-implementing — documentation and plan
- *  surfaces, never source (W1-T3706). ONE exported list so `scripts/head-identity-gate.mjs`'s
- *  diff-shaped admitted form matches these paths without re-spelling them per caller, the same
- *  discipline {@link LINT_FILING_SUBJECT_RE} already holds for the subject-shaped form it sits
- *  beside: `*.md` at any depth, plus everything under `plan/`, `docs/`, or `learnings/`. */
-export const NON_CODE_PATH_PATTERNS: RegExp[] = [/\.md$/i, /^plan\//, /^docs\//, /^learnings\//];
-
-/** Is `path` a non-code (documentation/plan) path per {@link NON_CODE_PATH_PATTERNS}? A path
- *  matching NONE of the patterns is code (or at least not provably non-code), and the caller
- *  must treat that as refusing the whole head — see the gate's own `isNonCodeHead`. */
-export function isNonCodePath(path: string): boolean {
-  return NON_CODE_PATH_PATTERNS.some((re) => re.test(path));
-}
+export { LINT_FILING_SUBJECT_RE, NON_CODE_PATH_PATTERNS, isNonCodePath } from "./lib/head-shapes.js";
 
 /** Splits lint-plan's failing tasks by MERGE EVIDENCE in a `git log` dump (`%s%x00%b%x01`
  *  format): a task "has a merged implementation" when any non-filing commit carries its id as a

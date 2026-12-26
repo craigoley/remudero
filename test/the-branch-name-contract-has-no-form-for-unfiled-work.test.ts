@@ -117,6 +117,8 @@ test("W1-T3388: the NEW unfiled run-branch shape satisfies the check — the gap
   // And it really is the literal src/run-task.ts names, matchable by its own regex — the prompt
   // part and the gate can never silently name a different spelling for this case.
   assert.match("run-unfiled-1787425298842", RUN_BRANCH_UNFILED_RE);
+  assert.equal(RUN_BRANCH_UNFILED_RE.test("run-unfiled-1787425298842"), true);
+  assert.equal(RUN_BRANCH_UNFILED_RE.test("run-unfiled-soon"), false, "the suffix is an epoch, not any word");
 });
 
 test("W1-T3388: a trailer AND a run-shaped ref together name the both-surfaces message", () => {
