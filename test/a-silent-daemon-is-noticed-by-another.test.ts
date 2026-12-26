@@ -263,6 +263,21 @@ test("an unreadable ledger is logged and never escalated", (t) => {
   assert.match(String(logged[0][1]?.reason), /no ledger is readable under .*console/);
 });
 
+test("a project that is registered but not installed is not logged as an unreadable ledger", (t) => {
+  const f = fleet(t, { live: [] });
+  const logged: string[] = [];
+  const watched = watch(f, fakeGh().gh, () => NOW, (step) => void logged.push(step));
+  rmSync(join(f.stateBase, "console"), { recursive: true });
+  watched.tick();
+  assert.deepEqual(logged, [], "no folder: nobody installed it here");
+  mkdirSync(join(f.stateBase, "console"));
+  watched.tick();
+  assert.deepEqual(logged, ["fleet.instance_unreadable"], "installed, and its state is gone: a fault");
+  rmSync(f.stateBase, { recursive: true });
+  watched.tick();
+  assert.equal(logged.length, 2, "no folder for any project: the mount is the fault");
+});
+
 test("a failed dedup read opens nothing and is retried on the next tick", (t) => {
   const f = fleet(t, { live: [sweep(LAST_SWEEP), ...crashLoop()] });
   let failList = true;
