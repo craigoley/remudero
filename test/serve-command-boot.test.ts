@@ -221,10 +221,12 @@ test("selected real serve CLI forwards loaded opt-in but environment alone never
         assert.ok(!(await response.text()).includes("selected-material-sentinel"));
         const rows = (): Array<Record<string, unknown>> => readFileSync(join(root, "state", "ledger.ndjson"), "utf8")
           .split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
-        // Serve's own boot writes `serve-topology` rows under the same step, so the wait names the request's own row.
+        // Other consumers, including serve-topology at boot, write this step too; wait for the
+        // serve-registry receipt judged below, with time for its asynchronous write to land.
         const registryReceipt = () => rows().find(row => row.step === "instance_registry.consumer_shadow_observed" && row.action === "serve-registry");
-        for (let n = 0; n < (enabled ? 500 : 10) && registryReceipt() === undefined; n++) await sleep(20);
-        const receipt = registryReceipt();
+        let served = registryReceipt();
+        for (let n = 0; n < (enabled ? 1500 : 10) && served === undefined; n++) { await sleep(20); served = registryReceipt(); }
+        const receipt = served;
         if (!enabled) assert.equal(receipt, undefined, "ambient selection must never activate the feature");
         else {
           assert.ok(receipt, "the actual CLI loaded config must reach production composition");

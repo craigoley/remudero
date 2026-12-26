@@ -20396,7 +20396,8 @@ const FLEET_PAUSE_REFUSAL = /PAUSE held on |cannot reach origin|origin.*unreadab
 
 function dispatchFailureCause(row: Record<string, unknown>): string {
   const reason = String(row.owner_recovery_reason ?? row.error ?? row.reason ?? "unreadable dispatch failure");
-  if (FLEET_PAUSE_REFUSAL.test(reason)) return "fleet-held";
+  // W1-T19128: a start dropped before its worker began is a pause or a retired daemon, not a failed round, so it goes once no pause is read.
+  if (FLEET_PAUSE_REFUSAL.test(reason) || row.reason === "admission-abandoned") return "fleet-held";
   // A verified preservation does not prove that a failed index reset has cleared.
   if (isOwnerClaimDecline(row) && reason === "owner_stale_dirty_reset_failed") return `reset:${reason}`;
   // This failure has no separate cause probe: a worktree liveness check cannot establish that the untracked preservation operation will succeed on retry.
@@ -29357,13 +29358,14 @@ async function runSweepPinned(
   let dispatchFleetHold: string | undefined;
   for (const pr of openPrs) {
     const opts: FixDispatchHoldOptions = { nowMs: now,
-      fleetHold: () => {
+      // W1-T19128: with neither reader wired there is no pause to read, and that is not a clear read.
+      ...(deps.fixDispatchFleetHold || deps.workerAdmissionHold ? { fleetHold: () => {
         if (!dispatchFleetHoldRead) {
           dispatchFleetHold = deps.fixDispatchFleetHold ? deps.fixDispatchFleetHold() : workerAdmissionHoldReason(deps);
           dispatchFleetHoldRead = true;
         }
         return dispatchFleetHold;
-      },
+      } } : {}),
       onProgress: progress => dispatchCauseProgress.set(pr.prNumber, progress), causeProbe: deps.fixDispatchCauseProbe,
       ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}) };
     if (!deps.dryRun) {
@@ -30945,7 +30947,9 @@ async function runSweepPinned(
         // W1-T15115: a launched child that ends before its entry is ever seen (a recheck, hold or admission refusal in the
         // child) leaves no entry to carry its handed-off charge, so the charge goes back at its settlement, with the lock.
         // One its entry already carried releases nothing (the controller's release is a no-op then).
-        else if (hosted !== undefined && !("abandoned" in hosted)) void hosted.settled.finally(() => {
+        // W1-T19102: the child's own failure (a rejected `settled`) is not a failed release. It is the child's to record,
+        // and must not reach the release handler below: only a throw from the release steps is `admission_release_failed`.
+        else if (hosted !== undefined && !("abandoned" in hosted)) void hosted.settled.then(() => undefined, (_childFailure: unknown) => undefined).then(() => {
           try { releaseFixAdmissionLineage(path, owner); }
           finally {
             try { heldAdmission.flowSlot?.release(); }
