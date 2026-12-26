@@ -16,9 +16,11 @@ import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { systemClock } from "./clock.js";
 import { loadConfig, type Config, type WorkerProviderId } from "./config.js";
+import { appendLedger, type LedgerLine } from "./ledger.js";
 import { headRepositoryRefusal } from "./open-prs-rest.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
-import { CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference } from "./review-cross-lab.js";
+import { CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf } from "./review-cross-lab.js";
+import { readLedgerLines } from "./status.js";
 import { providerEligibility, readCodexCapacity } from "./worker-provider.js";
 import { readClaudeProviderCapacity, workerHeadroomTiming } from "./worker.js";
 import { hostWorktreeGit } from "./worktree-git.js";
@@ -168,6 +170,8 @@ export interface RemotePostTarget {
   /** Where rmd runs inside the container, and the command there. */
   containerWorkdir: string;
   containerRmd: readonly string[];
+  /** The live ledger inside the container: the file `rmd review` reads there. */
+  containerLedger: string;
 }
 
 export type RemoteReviewOutcome =
@@ -186,6 +190,7 @@ export const AZURE_POST_TARGET: RemotePostTarget = {
   container: "remudero-daemon",
   containerWorkdir: "/home/node/Remudero/remudero",
   containerRmd: ["./bin/rmd"],
+  containerLedger: "/home/node/Remudero/state/ledger.ndjson",
 };
 
 /** Whether this host can serve a reviewer on one provider. `creditsOnly`: only on prepaid credits, which an exclusion
@@ -229,18 +234,69 @@ async function prCoAuthors(candidate: ReviewCandidate, run: RunCommand): Promise
   }
 }
 
+/** The providers `pr.head_provider` rows name for this PR. A push writes its row on the host that pushed, so both the
+ *  posting host's live ledger and this host's are read. A ledger that cannot be read is named, never taken as empty. */
+async function headWriterClaims(prUrl: string, run: RunCommand, target: RemotePostTarget, localLedger: string | undefined,
+): Promise<{ providers: WorkerProviderId[]; unread: string[]; posted: Array<Record<string, unknown>> }> {
+  const rows: Array<Record<string, unknown>> = [];
+  const unread: string[] = [];
+  const note = (where: string, why: unknown) => unread.push(`${where}: ${String((why as Error)?.message ?? why).trim().slice(0, 300)}`);
+  const found = await run("ssh", [target.sshHost, "docker", "exec", target.container, "grep", "-hF", "--", prUrl, target.containerLedger]);
+  // grep exits 1 when it read the file and nothing matched.
+  if (found.code > 1) note("posting host ledger", found.stderr);
+  for (const line of found.code === 0 ? found.stdout.split("\n") : []) {
+    if (!line.includes("pr.head_provider")) continue;
+    try {
+      rows.push(JSON.parse(line) as Record<string, unknown>);
+    } catch (error) {
+      // A torn row names no writer; the other rows still do.
+      note("posting host ledger row", error);
+    }
+  }
+  const posted = rows.filter((row) => headProviderClaimsOf([row], prUrl).length > 0);
+  if (localLedger !== undefined) {
+    try {
+      rows.push(...readLedgerLines(localLedger, undefined, undefined, (line) => line.includes("pr.head_provider")));
+    } catch (error) {
+      // This host's ledger is one source of two: the review runs on what the rest say.
+      note("local ledger", error);
+    }
+  }
+  return { providers: headProviderClaimsOf(rows, prUrl), unread, posted };
+}
+
+/** Copies the posting host's writer rows into the ledger `rmd review` reads here, so its own preference sees the writer.
+ *  Answers why it could not. */
+function shareWriterRows(rows: ReadonlyArray<Record<string, unknown>>, localLedger: string | undefined, from: string): string | undefined {
+  if (rows.length === 0) return undefined;
+  if (localLedger === undefined) return "this host's ledger is not named";
+  try {
+    for (const row of rows) appendLedger(localLedger, { ...(row as LedgerLine), copied_from: from });
+    return undefined;
+  } catch (error) {
+    // The caller falls back to the other lab and records this reason: a writer row the review cannot read is no row.
+    return String((error as Error)?.message ?? error).slice(0, 300);
+  }
+}
+
 /** W1-T16029: the exclusion one review passes, by the preference `rmd review` uses. An unavailable preferred lane uses
  *  the other one at once: no candidate waits. No known writer passes nothing, and `rmd review` decides. */
 export async function chooseReviewer(input: {
   candidate: ReviewCandidate;
   run: RunCommand;
+  target: RemotePostTarget;
+  localLedger?: string;
   lane?: (provider: WorkerProviderId) => Promise<ReviewerLane>;
 }): Promise<{ excludeProviders: WorkerProviderId[]; row: Record<string, unknown> }> {
   const { candidate } = input;
+  const prUrl = `https://github.com/${candidate.owner}/${candidate.repo}/pull/${candidate.number}`;
   const read = await prCoAuthors(candidate, input.run);
-  const preference = crossLabReviewerPreference({ exactHead: { state: "unknown", reason: "no-exact-claim" }, prClaims: [],
+  const claims = await headWriterClaims(prUrl, input.run, input.target, input.localLedger);
+  // The claims cover every head of the PR, the exact one included, so no separate exact-head read is needed.
+  const preference = crossLabReviewerPreference({ exactHead: { state: "unknown", reason: "no-exact-claim" }, prClaims: claims.providers,
     coAuthors: read.coAuthors, callerExclusion: undefined });
-  const row = { pr_url: `https://github.com/${candidate.owner}/${candidate.repo}/pull/${candidate.number}`, head_sha: candidate.headSha,
+  const row = { pr_url: prUrl, head_sha: candidate.headSha,
+    ...(claims.unread.length > 0 ? { writer_ledger_unread: claims.unread } : {}),
     author_labs: preference.authorLabs, sources: preference.sources, exclude_providers: preference.excludeProviders,
     reason: preference.reason, ...("unread" in read ? { co_authors_unread: read.unread } : {}) };
   const writer = preference.excludeProviders[0];
@@ -252,6 +308,14 @@ export async function chooseReviewer(input: {
   } catch (error) {
     // Unknown is not unavailable: the exclusion is never a pin, so the router still falls back by itself.
     lane = { available: true, unread: `${preferred} availability unread: ${String((error as Error)?.message ?? error).slice(0, 300)}` };
+  }
+  // Credits serve only `rmd review`'s own preference (W1-T16623), never an exclusion passed to it. So none is passed,
+  // and that preference has to see the writer. A review that cannot see it would pick the writer's lab: fall back.
+  if (lane.available && lane.creditsOnly) {
+    const unshared = shareWriterRows(claims.posted, input.localLedger, input.target.sshHost);
+    if (unshared !== undefined) {
+      lane = { available: false, reason: `${preferred} has only prepaid credits and the writer rows could not be shared: ${unshared}` };
+    }
   }
   const excludeProviders = !lane.available ? [preferred] : lane.creditsOnly ? [] : [writer];
   return { excludeProviders, row: { ...row, reviewer_exclude_providers: excludeProviders, reviewer: lane.available ? preferred : writer,
@@ -351,6 +415,8 @@ export interface RemoteReviewRunnerConfig {
   run: RunCommand;
   /** Git into `checkout`; the hardened leaf ({@link checkoutGit}) when not given. */
   git?: CheckoutGit;
+  /** This host's own ledger, read for the writers of a PR beside the posting host's. */
+  localLedger?: string;
   /** Whether a preferred reviewer's lane can serve; {@link hostReviewerLane} when not given. */
   lane?: (provider: WorkerProviderId) => Promise<ReviewerLane>;
   log: (step: string, extra?: Record<string, unknown>) => void;
@@ -405,7 +471,8 @@ export async function remoteReviewTick(state: RemoteReviewRunnerState, config: R
     for (const other of state.inFlight.values()) other.peakInFlight = Math.max(other.peakInFlight, state.inFlight.size);
     startedSinceReading += 1;
     log("remote_review.started", { pr: key, why: verdict.why, in_flight: state.inFlight.size, ...reading });
-    started.push(chooseReviewer({ candidate, run: config.run, lane: config.lane }).then(({ excludeProviders, row }) => {
+    started.push(chooseReviewer({ candidate, run: config.run, target: config.target,
+      localLedger: config.localLedger, lane: config.lane }).then(({ excludeProviders, row }) => {
       log(CROSS_LAB_REVIEWER_STEP, row);
       return reviewOnce({ candidate, rmd: config.rmd, cwd: config.checkout, localSpoolDir: config.localSpoolDir, target: config.target,
         env: config.env, claudeTokenFile: config.claudeTokenFile, excludeProviders, run: config.run });
