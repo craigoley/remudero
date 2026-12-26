@@ -3308,13 +3308,13 @@ function productPlanReviewSweep(deps: BuildSweepEffectsDeps, readJson: NonNullab
 /** W1-T15614: the fix owner's sibling run lock, read through the run-lock reader, as the namespace the process cwd census
  *  compares with its own. An absent lock is `absent`; a corrupt lock, or one with no namespace, is `namespaceless`, so
  *  the census keeps its answer for it and only a lock naming a foreign namespace turns the census `unknown`. */
-const readOwnerPidNs: NonNullable<ProcessCwdCensusDeps["readOwnerPidNs"]> = (ownerPath) => {
+function readOwnerPidNs(ownerPath: string): ReturnType<NonNullable<ProcessCwdCensusDeps["readOwnerPidNs"]>> {
   const lock = readRunLock(ownerPath);
   if (lock.kind === "absent") return { kind: "absent" };
   if (lock.kind === "corrupt" || typeof lock.info.pidNs !== "string" || lock.info.pidNs.length === 0) return { kind: "namespaceless" };
   const { pidNs, containerId } = lock.info;
   return { kind: "namespace", pidNs, ...(typeof containerId === "string" && containerId ? { containerId } : {}) };
-};
+}
 
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   SweepDeps,
