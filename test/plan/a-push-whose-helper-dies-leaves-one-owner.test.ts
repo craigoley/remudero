@@ -107,11 +107,11 @@ exit 0
      * Run `push` with the helper ending around it at `stage`, and return what it answered once the helper is gone. The
      * hook for `during` and `after` holds origin's side of the push, so the helper's end lands exactly there.
      */
-    async losingTheHelper<T>(stage: Stage, helper: () => SpawnHelper, push: () => Promise<T>): Promise<T> {
+    async losingTheHelper<T>(stage: Stage, helper: () => SpawnHelper, push: () => T | Promise<T>): Promise<T> {
       if (stage === "before") writeFileSync(flag, "");
       if (stage === "during") writeFileSync(join(ctl, "hold-update"), "");
       if (stage === "after") writeFileSync(join(ctl, "hold-post"), "");
-      const lost = push();
+      const lost = Promise.resolve(push());
       if (stage === "before") return lost;
       await until(() => existsSync(join(ctl, `hold-${stage === "during" ? "update" : "post"}-entered`)), `origin held the push (${stage})`);
       const pid = helper().pid;
@@ -148,7 +148,7 @@ test("W1-T19180: a claim whose helper ends before, during or after its push has 
       const helper = w.install(startSpawnHelper({ source: dyingBeforePush(w.flag) }));
       const outcomeA = await w.losingTheHelper(stage, () => helper, () => a.reserver.attempt(CLAIM_TASK, a.anchor));
       assert.equal(outcomeA, "unreachable", `${stage}: a claim whose answer was lost is not created`);
-      assert.match(a.reserver.lastAttemptStderr() ?? "", /helper_died_in_flight/, `${stage}: the run is told why`);
+      assert.match(a.reserver.lastAttemptStderr?.() ?? "", /helper_died_in_flight/, `${stage}: the run is told why`);
       await w.finish(stage);
       rmSync(w.flag, { force: true });
 
