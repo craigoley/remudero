@@ -11,7 +11,7 @@ import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
-import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
+import { recyclePauseDetail, recycleStepAsideDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
 import { observeAgentWait, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
@@ -4630,7 +4630,7 @@ export async function runTask(
     // W1-T7807: the quiet-worker watchdog rides every REAL dispatch spawn (an injected spawn has no process tree to read).
     const watchedSpawn = watchDispatchSpawn(rawSpawn, {
       enabled: !opts.spawn, taskId, runId, ledgerPath, fallbackBoundMs: workerStallFallbackMs, spawnArgs: effectiveSpawnArgs, task, log,
-      provider: () => selectionAssignment?.selected.provider, recyclePending: opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)),
+      provider: () => selectionAssignment?.selected.provider, recyclePending: () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle),
       collectAfterBound: opts.atAgentWait,
     });
     return recordBenchmarkWorkerAttempt(() => providerProof.launch(() => watchedSpawn({
@@ -6589,12 +6589,15 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
+    // A build keeps working while the recycle still waits for a fix round or a review. A CI wait never asks this.
+    const recycleCallsBuildIn = () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle);
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
-    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
+    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen,
+      recyclePending: () => string | undefined = recycleCallsBuildIn): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
       // W1-T18536: a finished build goes on to its gate and push; sent back, it would only be started again to do nothing.
       const freshness = waitingOn === "worker" ? undefined : await opts.externalWaitFreshness?.();
-      const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
+      const recycle = freshness ? undefined : recyclePending();
       if (!freshness && !recycle) return undefined;
       let undeclared: readonly string[] = [];
       try {
@@ -7239,12 +7242,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
     const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
       const settled = new AbortController();
-      const pending = opts.externalWaitRecycle;
-      const recycle = recycleYieldSignal(config.root, { release: settled.signal, ...(pending ? { readDetail: () => pending() } : {}) });
+      const recycle = recycleYieldSignal(config.root, { release: settled.signal, readDetail: recycleCallsBuildIn });
       try {
         const result = await onPushedTree(() => gate(worktreePath, recycle));
         const stopped = recycle.aborted && result.kind === "unmeasured";
-        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true) : undefined;
+        // A stopped gate measured nothing, so the run hands off even when the recycle would now let it go on.
+        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true,
+          opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root))) : undefined;
         return yielded ? { yielded } : { result };
       } finally {
         settled.abort();
