@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, linkSync, openSync, readFileSync, rmSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { isMainModule } from './argv.mjs';
@@ -28,13 +28,33 @@ export function captureStepSync(file, args, { cwd, env = process.env, stdoutPath
   const config = { file, args, cwd, stdoutPath, stderrPath, resultPath, maxBytes, runtimeMs,
     trackParent, parentPid: trackParent ? process.pid : null, ...(heartbeat ? { heartbeat } : {}) };
   // A full verified file list can exceed Linux's single-argument limit even when
-  // the real child's many small arguments fit. Stdin avoids adding that extra limit.
-  const transport = spawnCapture(process.execPath, heartbeat ? ['--import', 'tsx', SCRIPT] : [SCRIPT], {
-    cwd, env: heartbeat ? { ...env, ...heartbeat.coverageEnvironment } : env,
-    input: JSON.stringify(config), encoding: 'utf8', maxBuffer: 1024 * 1024,
-    // Survive an outer group's KILL, but retain its pipes until this helper closes its reader.
-    ...(trackParent ? { detached: true, stdio: ['pipe', 'inherit', 'inherit'] } : {}),
-  });
+  // the real child's many small arguments fit. A private settings FILE, handed over as the helper's
+  // standard input, adds no argument limit and no pipe: a pipe write the helper never drains
+  // (it never reads, or dies before reading) can wait forever, a file read cannot.
+  const settingsPath = `${resultPath}.settings`;
+  let settingsFd;
+  let created = false;
+  let transport;
+  try {
+    // Opened once: the helper inherits this very descriptor, so nothing can swap the file between a write and a reopen.
+    settingsFd = openSync(settingsPath, 'wx+', 0o600);
+    created = true;
+    const settings = Buffer.from(JSON.stringify(config));
+    // Each write names its position, so the descriptor's own offset stays at 0 and the helper reads from the start.
+    for (let at = 0; at < settings.length;) at += writeSync(settingsFd, settings, at, settings.length - at, at);
+    transport = spawnCapture(process.execPath, heartbeat ? ['--import', 'tsx', SCRIPT] : [SCRIPT], {
+      cwd, env: heartbeat ? { ...env, ...heartbeat.coverageEnvironment } : env,
+      encoding: 'utf8', maxBuffer: 1024 * 1024,
+      // Survive an outer group's KILL, but retain its pipes until this helper closes its reader.
+      ...(trackParent ? { detached: true, stdio: [settingsFd, 'inherit', 'inherit'] } : { stdio: [settingsFd, 'pipe', 'pipe'] }),
+    });
+  } catch (cause) {
+    transport = { status: null, signal: null, error: cause };
+  } finally {
+    if (settingsFd !== undefined) closeSync(settingsFd);
+    // Only the file this call created is removed; a refused exclusive create leaves another owner's file alone.
+    if (created) rmSync(settingsPath, { force: true });
+  }
   let outcome;
   try {
     if (transport.status !== 0 || transport.signal || transport.error) {
