@@ -1361,25 +1361,45 @@ export async function saveBuildScopeRecovery(input: {
   return path;
 }
 
-/** Writes and cleans up companions through {@link scopeWorkFiles}, the same confined path the read took. */
+/** Writes and cleans up companions through {@link scopeWorkFiles}, the same confined path the read took.
+ *  W1-T19216: most builds ask for a file that main already holds. Its saved edit is measured against the saved commit's copy and
+ *  merged onto main's, as the committed files are, so a build is never thrown away because the file it asked for exists. A
+ *  companion the build itself created is still refused when main has gained that path since. */
 export async function restoreBuildScopeRecovery(
   saved: BuildScopeRecovery, worktreePath: string, git: (args: string[]) => string, io: ScopeWorkIo = scopeWorkIo,
 ): Promise<void> {
   const entries = saved.companions.map((c) => ({ path: c.path, data: c.bytes, mode: c.mode }));
-  const absent = entries.map(({ path }) => ({ path, data: null, mode: 0 }));
-  const existing = (await scopeWorkFiles(worktreePath, absent, false, io)).find((entry) => entry.data !== null);
-  if (existing) throw new Error(`recovery companion already exists: ${existing.path}`);
+  const before = await scopeWorkFiles(worktreePath, entries.map(({ path }) => ({ path, data: null, mode: 0 })), false, io);
+  const onMain = new Set(before.filter((entry) => entry.data !== null).map((entry) => entry.path));
+  const edited = entries.filter(({ path }) => onMain.has(path));
+  const created = entries.filter(({ path }) => !onMain.has(path));
+  for (const { path } of edited) {
+    if (git(["--literal-pathspecs", "ls-tree", "--name-only", saved.headSha, "--", path]).trim() === "") {
+      throw new Error(`recovery companion already exists: ${path}`);
+    }
+  }
+  const absent = created.map(({ path }) => ({ path, data: null, mode: 0 }));
   const patchPath = join(worktreePath, ".rmd-build-scope.patch");
-  try {
-    writeFileSync(patchPath, saved.patch);
+  const apply = () => {
     git(["apply", "--check", "--3way", patchPath]);
     git(["apply", "--3way", patchPath]);
-    await scopeWorkFiles(worktreePath, entries, true, io);
+  };
+  try {
+    if (edited.length > 0) {
+      const paths = edited.map(({ path }) => path);
+      await scopeWorkFiles(worktreePath, edited, true, io);
+      git(["--literal-pathspecs", "diff", "--binary", `--output=${patchPath}`, saved.headSha, "--", ...paths]);
+      git(["--literal-pathspecs", "checkout", "HEAD", "--", ...paths]);
+      apply();
+    }
+    writeFileSync(patchPath, saved.patch);
+    apply();
+    if (created.length > 0) await scopeWorkFiles(worktreePath, created, true, io);
     git(["reset", "--mixed", "HEAD"]);
   } catch (error) {
     git(["reset", "--hard", "HEAD"]);
     try {
-      await scopeWorkFiles(worktreePath, absent, true, io);
+      if (absent.length > 0) await scopeWorkFiles(worktreePath, absent, true, io);
     } catch (cleanup) {
       throw new AggregateError([error, cleanup], `scope recovery restore failed and its companion cleanup did not finish: ${String(cleanup)}`);
     }
