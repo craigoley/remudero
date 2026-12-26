@@ -15,6 +15,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import { after, test } from "node:test";
 import { childHeapPolicyArgs } from "#src/lib/daemon-memory-policy.js";
 import { childGardenPassSpawn, GARDEN_CHILD_NICENESS } from "#src/lib/garden-registry.js";
+import { DEFAULT_WALK_LIMITS, defaultListProcesses, type ProbeResult } from "#src/lib/host-memory-ledger.js";
 import type { LearnedReservation } from "#src/lib/host-memory-learning.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "#src/lib/installation-budget-start.js";
 import * as runChild from "#src/lib/run-child.js";
@@ -468,4 +469,30 @@ test("W1-T13968 criterion 3: with the real default seams, a fake spawn returning
   assert.equal(getPriority(), own, "the real os.setPriority was never pointed at this process");
   assert.equal(getPriority(process.pid), own);
   assert.deepEqual(fx.rows.filter((r) => r.step === DEGRADED), []);
+});
+
+test("a launched run child records its pid's start time, and a gone child records none", async () => {
+  const probeAs = (seen: ProbeResult) => ({ process: () => seen, generation: () => ({ containerId: "c", initStart: "i" }) });
+  const seams = () => prioritySeams().ports;
+
+  const alive = spawnFixture("start-alive");
+  const one = await launched(alive, { priority: seams(), probe: probeAs({ state: "alive", start: "proc:777" }) });
+  assert.equal(one.startTicks, "proc:777");
+
+  for (const [label, seen] of [["start-gone", { state: "gone" }], ["start-unreadable", { state: "unknown", reason: "fixture" }]] as const) {
+    const launch = await launched(spawnFixture(label), { priority: seams(), probe: probeAs(seen) });
+    assert.equal("startTicks" in launch, false, `${seen.state}: no start is recorded, never the string unknown`);
+  }
+
+  // The default probe against a real child: the same form the process listing emits.
+  const real = spawnFixture("start-real", () => {
+    const child = nodeSpawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+    live.push(child);
+    return child;
+  });
+  const two = await launched(real, { priority: seams() });
+  const listed = defaultListProcesses(DEFAULT_WALK_LIMITS).rows.find((row) => row.pid === two.pid);
+  assert.ok(listed, "setup: the child is listed");
+  assert.equal(two.startTicks, listed.start);
+  live.at(-1)!.kill("SIGKILL");
 });

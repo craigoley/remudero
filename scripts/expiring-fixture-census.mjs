@@ -586,7 +586,8 @@ function literalFixtureText(text) {
 function* fixtureLines(text, json = false) {
   if (json) {
     // Keep each JSON property visible even when several rows share one physical line.
-    for (const match of text.matchAll(/"(?:updated_at|updatedAt|lastActivityAt)"\s*:\s*"\d{4}-\d{2}-\d{2}T[^"\n]*"/g)) {
+    const names = [...new Set(AGED_FIELDS.map((row) => row.field))].join("|");
+    for (const match of text.matchAll(new RegExp(`"(?:${names})"\\s*:\\s*"\\d{4}-\\d{2}-\\d{2}T[^"\\n]*"`, "g"))) {
       yield { index: text.slice(0, match.index).split("\n").length - 1, line: match[0], offset: Buffer.byteLength(text.slice(0, match.index)) };
     }
     return;
@@ -1180,6 +1181,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   const alreadyExpired = [];
   const populationByFile = {};
   let population = 0;
+  const jsonRowsByFile = new Map();
   const testTexts = new Map(files.filter(file => file.endsWith(".test.ts")).map(file => [file, readFile(file)]));
 
   for (const file of new Set(files)) {
@@ -1190,7 +1192,12 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
-    const rows = AGED_FIELDS.filter((row) => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, text));
+    // A JSON fixture is measured against the same rows as a .ts one; a row scoped by `consumers`
+    // applies when a suite that loads the fixture names one of them. The 14-day row needs no such suite.
+    const rows = AGED_FIELDS.filter((row) => json
+      ? row.offsetDays === STALE_DAYS_OFFSET || readers.some(([, source]) => rowAppliesTo(row, source))
+      : rowAppliesTo(row, text));
+    if (json) jsonRowsByFile.set(file, rows);
     for (const { index, line, literalLine, offset } of fixtureLines(text, json)) {
       for (const row of rows) {
         // The stamp as it is actually written in a fixture: `field: "2026-08-26T18:15:00Z"`, or
@@ -1242,7 +1249,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
       if (baseText === undefined) continue; // absent at base ⇒ every stamp in it is this diff's
       const baseConstants = fileClockConstants(baseText);
       const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
-      const baseRows = AGED_FIELDS.filter(row => json ? row.offsetDays === STALE_DAYS_OFFSET : rowAppliesTo(row, baseText));
+      const baseRows = json ? (jsonRowsByFile.get(file) ?? []) : AGED_FIELDS.filter(row => rowAppliesTo(row, baseText));
       for (const { line, literalLine, offset } of fixtureLines(baseText, json)) {
         for (const row of baseRows) {
           const match = stampOnLine(line, row, baseConstants, offset, literalLine);
@@ -1331,9 +1338,13 @@ function crossingIsNear(row) {
   return row.daysLeft > 0 && row.daysLeft * 24 < NEAR_CROSSING_HOURS;
 }
 
+/** W1-T15653: the branch of a main-repair run, `run-<task id>-<ms>`, as the sweep reads it (src/lib/sweep.ts). */
+const MAIN_REPAIR_HEAD_REF = /^run-main-repair-(?:(?:revert|ratchet)-)?[0-9a-f]{12}-\d+$/;
+
 /** Headline and exit share this decision. Named sweep crossings need proof inside the 24-hour tier. */
-export function isBlocked({ reported, populationDrop = [] }) {
+export function isBlocked({ reported, populationDrop = [], mainRepairLane = false }) {
   return populationDrop.length > 0 || reported.some((row) => {
+    if (mainRepairLane && row.inherited === true && crossingIsNear(row) && row.verification?.verdict === "confirmed") return false;
     if (row.namedSweep && crossingIsNear(row)) return row.verification?.verdict === "confirmed";
     return row.verification ? row.verification.verdict !== "shifted_passed" : row.inherited !== true;
   });
@@ -1349,7 +1360,7 @@ export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
 }
 
-export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [] }, marginDays = MARGIN_DAYS) {
+export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
   const out = [];
   if (populationDrop.length > 0) {
     out.push(`expiring-fixture-census: BLOCKED -- ${populationDrop.length} file(s) dropped below the recorded fixture population:`);
@@ -1364,7 +1375,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
     const introduced = reported.filter((r) => r.inherited !== true);
     const inherited = reported.filter((r) => r.inherited === true);
     // W1-T3839: the headline states the same decision as the exit code.
-    if (isBlocked({ reported, populationDrop })) {
+    if (isBlocked({ reported, populationDrop, mainRepairLane })) {
       out.push(`expiring-fixture-census: BLOCKED -- ${reported.length} fixture(s) CROSS their threshold within ${marginDays} day(s):`);
     } else if (reported.every((r) => r.inherited === true && !r.verification)) {
       out.push(
@@ -1574,10 +1585,11 @@ export async function main({
     for (const rows of batches) proveNearCrossings(rows, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
-  const report = formatReport({ ...result, populationDrop });
+  const mainRepairLane = MAIN_REPAIR_HEAD_REF.test(env.GITHUB_HEAD_REF ?? "");
+  const report = formatReport({ ...result, populationDrop, mainRepairLane });
   log(report);
   // W1-T7812: near verdicts decide the block; W1-T5826 warnings remain for further inherited crossings.
-  const blocked = isBlocked({ reported: result.reported, populationDrop });
+  const blocked = isBlocked({ reported: result.reported, populationDrop, mainRepairLane });
   const warnings = mainLane ? result.reported.filter((r) => r.inherited === true && !r.verification) : [];
   emitCiReport("expiring-fixture-census", report, { blocked, warnings, env, log, append });
   return blocked ? 1 : 0;

@@ -535,6 +535,152 @@ function ownStaticCodeStart(map, lineLengths, start, end) {
 }
 
 /**
+ * One source file's lines as the collector writes them. A shard holds about half a million lines, so what was written is
+ * kept here in arrays: two closures on each line and a map entry for each write were most of the memory of packing one.
+ */
+class FileLines {
+  constructor(lines, report) {
+    this.source = lines.map((line) => line.src).join('');
+    this.lines = lines;
+    this.report = report;
+    this.ignored = new Set();
+    this.last = new Float64Array(lines.length);
+    this.writtenIn = new Uint32Array(lines.length);
+  }
+
+  /** The last count written to each line that any report wrote, as [index, count]. */
+  *writes(since = 1) {
+    for (let index = 0; index < this.last.length; index++) if (this.writtenIn[index] >= since) yield [index, this.last[index]];
+  }
+
+  get written() { return this.writes(); }
+
+  /** Put the counts that translating the current report wrote over `counts`. */
+  reportWritesOnto(counts) {
+    for (const [index, count] of this.writes(this.report.number)) if (index < counts.length) counts[index] = count;
+  }
+}
+
+/** One of Node's coverage lines, with each write of its count, and each mark that it is ignored, kept by its file. */
+class RecordedLine {
+  #file; #index; #count; #ignore;
+
+  constructor({ line, src, startOffset, endOffset, count, ignore }, file, index) {
+    this.line = line; this.src = src; this.startOffset = startOffset; this.endOffset = endOffset;
+    this.#file = file; this.#index = index; this.#count = count; this.#ignore = ignore;
+  }
+
+  get count() { return this.#count; }
+
+  set count(value) {
+    this.#count = value;
+    this.#file.last[this.#index] = value;
+    this.#file.writtenIn[this.#index] = this.#file.report.number;
+  }
+
+  get ignore() { return this.#ignore; }
+
+  set ignore(value) {
+    this.#ignore = value;
+    if (value === true) this.#file.ignored.add(this.#index);
+  }
+}
+
+const FIRST_MAPPING = Object.getOwnPropertySymbols(SourceMap.prototype).find(({ description }) => description === 'kMappings');
+
+/**
+ * Pinned Node's `mapCoverageWithSourceMap` for many reports of the same sources, with each place worked out once.
+ *
+ * Every process that loads a module reports the same source map again: five sixths of the bytes of a shard's reports are
+ * maps, and nearly all are repeats. Node decodes each one and searches it twice for each range. Where a range lies in the
+ * source depends only on the map and on the source text the collector read first, so both are kept here: a map is decoded
+ * for the first range that needs it, and a range that another process also reported is looked up. The counts, their order
+ * and every line write are Node's own. `coverage` is one collector, and the answers hold for that collector only.
+ */
+export function keptTranslation(coverage) {
+  const known = new Map();
+  const placesOf = (url, { data, lineLengths }) => {
+    let kept = known.get(url);
+    if (!kept) { kept = []; known.set(url, kept); }
+    const sources = JSON.stringify([data.sources, data.sections, lineLengths]);
+    let entry = kept.find((one) => one.mappings === data.mappings && one.sources === sources);
+    if (!entry) { entry = { mappings: data.mappings, sources, ranges: new Map(), map: undefined, starts: undefined }; kept.push(entry); }
+    return entry;
+  };
+  /** Where one generated range lies in its source, or null where Node skips it. */
+  const placeRange = (entry, { data, lineLengths }, url, startOffset, endOffset) => {
+    if (!entry.map) {
+      entry.map = new SourceMap(data, { lineLengths });
+      let offset = 0;
+      entry.starts = lineLengths.map((length) => { const start = offset; offset += length + 1; return start; });
+    }
+    const { map, starts } = entry;
+    // The first and last generated line the range touches: Node's mapRangeToLines, without the counts it writes on them.
+    let first = -1, last = -1;
+    for (let low = 0, high = starts.length; low <= high;) {
+      const mid = Math.floor((low + high) / 2);
+      const start = starts[mid], end = start + lineLengths[mid] + 1;
+      if (startOffset >= start && startOffset <= end) {
+        for (let line = mid; endOffset > starts[line]; line++) { if (first < 0) first = line; last = line; }
+        break;
+      } else if (startOffset >= end) low = mid + 1;
+      else high = mid - 1;
+    }
+    if (first < 0) throw new Error(`${url} has a range ${startOffset}-${endOffset} outside its generated text`);
+    let from = map.findEntry(first, Math.max(0, startOffset - starts[first]));
+    const to = map.findEntry(last, endOffset - starts[last] - 1);
+    if (!from.originalSource && to.originalSource && first === 0 && startOffset === 0) {
+      const [, , originalSource, originalLine, originalColumn] = map[FIRST_MAPPING][0];
+      from = { originalSource, originalLine, originalColumn };
+    }
+    if (!from.originalSource || from.originalSource !== to.originalSource) return null;
+    const lines = coverage.getLines(from.originalSource);
+    if (!lines) throw new Error(`the source map of ${url} names ${from.originalSource}, whose text could not be read`);
+    const start = coverage.entryToOffset(from, lines);
+    const end = coverage.entryToOffset(to, lines) + 1;
+    return { source: from.originalSource, unplaced: start < 0 || end < 1, start, end, firstLine: from.originalLine, lastLine: to.originalLine, lines };
+  };
+  return ({ result, 'source-map-cache': cache }) => {
+    if (!cache) return result;
+    const translated = new Map();
+    for (const script of result) {
+      const { url, functions } = script;
+      if (coverage.shouldSkipFileCoverage(url) || cache[url] == null) { translated.set(url, script); continue; }
+      const cached = cache[url];
+      const { data } = cached;
+      if (!data) throw new Error(`the source map of ${url} is corrupt`);
+      for (const [index, source] of data.sources.entries()) {
+        const text = data.sourcesContent?.[index];
+        if (text != null) coverage.getLines(source, text);
+        coverage.markTypeScriptOnlyLines(source, text);
+      }
+      const entry = placesOf(url, cached);
+      for (const { ranges, functionName, isBlockCoverage } of functions) {
+        if (ranges == null) continue;
+        let newUrl;
+        const newRanges = [];
+        for (const { startOffset, endOffset, count } of ranges) {
+          const key = startOffset * 2 ** 26 + endOffset;
+          let place = entry.ranges.get(key);
+          if (place === undefined) { place = placeRange(entry, cached, url, startOffset, endOffset); entry.ranges.set(key, place); }
+          if (place === null) continue;
+          newUrl ??= place.source;
+          if (place.unplaced) continue;
+          for (let line = place.firstLine; line <= place.lastLine; line++) place.lines[line].count = count;
+          newRanges.push({ startOffset: place.start, endOffset: place.end, count });
+        }
+        if (!newUrl) continue;
+        let newScript = translated.get(newUrl);
+        if (!newScript) { newScript = { url: newUrl, functions: [] }; }
+        newScript.functions.push({ functionName, ranges: newRanges, isBlockCoverage });
+        translated.set(newUrl, newScript);
+      }
+    }
+    return [...translated.values()];
+  };
+}
+
+/**
  * W1-T9481 — A LINE ANY SINGLE PROCESS RAN IS NEVER MERGED DOWN TO ZERO. A file a tsx test loads
  * (CJS-transformed, source-mapped) and a plain-node child loads natively reaches the merge in two
  * shapes. mergeCoverage joins only functions whose name and first range match, so both lists are
@@ -548,48 +694,25 @@ function recordLineState(coverage, firstTexts = new Map()) {
   const lineState = new Map();
   const ownTexts = {};
   const staticStarts = new Map();
-  let reportWrites;
+  let translate;
+  const report = { number: 0 };
   const getLines = coverage.getLines.bind(coverage);
   coverage.getLines = (url, source) => {
     const lines = getLines(url, firstTexts.get(url) ?? source);
     if (lines && !lineState.has(url)) {
       if (firstTexts.has(url)) ownTexts[url] = source;
-      const written = new Map();
-      const ignored = new Set();
-      lineState.set(url, { source: lines.map(line => line.src).join(''), written, ignored, lines });
-      lines.forEach((line, index) => {
-        let count = line.count;
-        let ignore = line.ignore;
-        Object.defineProperty(line, 'count', {
-          configurable: true, enumerable: true,
-          get: () => count,
-          set: (value) => {
-            count = value;
-            written.set(index, value);
-            if (reportWrites) {
-              let writes = reportWrites.get(url);
-              if (!writes) { writes = new Map(); reportWrites.set(url, writes); }
-              writes.set(index, value);
-            }
-          },
-        });
-        Object.defineProperty(line, 'ignore', {
-          configurable: true, enumerable: true,
-          get: () => ignore,
-          set: (value) => { ignore = value; if (value === true) ignored.add(index); },
-        });
-      });
+      const file = new FileLines(lines, report);
+      lineState.set(url, file);
+      // In place: Node keeps this array and reads every later line from it.
+      for (let index = 0; index < lines.length; index++) lines[index] = new RecordedLine(lines[index], file, index);
     }
     return lines;
   };
+  translate = keptTranslation(coverage);
   /** Translate one report, keeping the line writes that translation made for it alone. */
-  const mapReport = (report) => {
-    reportWrites = new Map();
-    try {
-      return { result: coverage.mapCoverageWithSourceMap(withoutCompilerStaticBlocks(report, staticStarts)), writes: reportWrites };
-    } finally {
-      reportWrites = undefined;
-    }
+  const mapReport = (raw) => {
+    report.number++;
+    return { result: translate(withoutCompilerStaticBlocks(raw, staticStarts)), writes: { onto: (url, counts) => lineState.get(url)?.reportWritesOnto(counts) } };
   };
   return { lineState, ownTexts, mapReport };
 }
@@ -652,7 +775,7 @@ function processLineHitCollector(linesFor, skip) {
       const { starts, ends } = lineOffsets;
       const counts = new Float64Array(lines.length);
       for (let index = 0; index < lines.length; index++) counts[index] = starts[index] === ends[index] ? 1 : 0;
-      for (const [index, count] of writes?.get(script.url) ?? []) if (index < counts.length) counts[index] = count;
+      writes?.onto(script.url, counts);
       for (const fn of script.functions ?? []) for (const range of fn?.ranges ?? []) writeRangeOnLines(range, starts, ends, counts);
       let best = hits.get(script.url);
       if (!best) { best = []; hits.set(script.url, best); }

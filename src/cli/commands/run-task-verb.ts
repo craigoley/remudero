@@ -81,7 +81,7 @@ import { appendLedger, TASK_RECORD_ABSENT_STEP } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
-import { benchmarkNonDispatchSpawn, callerOwnsBenchmarkReceipt, type BenchmarkStackEvidence, dispatchTaskShape, fixLaneBenchmarkWork, type BenchmarkWorkInput } from "../../lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, callerOwnsBenchmarkReceipt, type BenchmarkStackEvidence, dispatchTaskShape, fixLaneBenchmarkWork, taskRecordBenchmarkWork, type BenchmarkWorkInput } from "../../lib/benchmark-run.js";
 import { type RepairReceiptContext } from "../../lib/repair-cost-evidence.js";
 import { type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
@@ -321,7 +321,7 @@ export interface RunTaskCommandHost {
   readonly captureWorktreeSnapshotViaGit: (worktreePath: string) => WorktreeSnapshot | undefined;
   readonly ghUpdateBranch: (owner: string, repo: string, prNumber: number, exec?: typeof execFileSync, via?: string, record?: BranchUpdateRecorder, expectedHeadSha?: string) => { ok: boolean; error?: string };
   readonly fixBranchClaimKey: (owner: string, repo: string, branch: string) => string;
-  readonly redBaseRefreshFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: GhApiFetcher) => RedBaseRefreshFacts;
+  readonly redBaseRefreshFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: (args: string[]) => unknown) => Promise<RedBaseRefreshFacts>;
   readonly fixRebaseMergeFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: GhApiFetcher) => FixRebaseMergeFacts;
   readonly reclaimAbandonedWorker: (info: { runId: string; taskId: string; elapsedMs: number }, deps?: {
     listCandidates?: typeof defaultListCandidates;
@@ -1322,9 +1322,7 @@ export const IMPLEMENT_WAIT_TARGET_CONTRACT = [
   "- A wait on a background test run waits on the RUNNER'S EXIT (the process, or the `[exited with code N]` marker in its output), never on a reporter-specific line such as `duration_ms`.",
 ].join("\n");
 
-export const RUN_BRANCH_FILED_FORM = "run-<taskId>-<epochMs>";
-
-export const RUN_BRANCH_UNFILED_FORM = "run-unfiled-<epochMs>";
+export { RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM } from "../../lib/head-shapes.js";
 
 export const WORKER_ACTIVITY_LEDGER_STEP = "worker.activity";
 
@@ -6590,8 +6588,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
-      if (parsed.tools.length === 0) return worker;
-      const paths = parsed.tools.filter(isPapercutRepositoryPath);
+      if (parsed.papercuts.length === 0) return worker;
+      const paths = parsed.papercuts.map((papercut) => papercut.tool).filter(isPapercutRepositoryPath);
       const identifyTool = paths.length === 0
         ? (knownTools ??= host.papercutTool(installRoot))
         : host.papercutTool(installRoot, await readReportedToolPaths(paths));
@@ -6599,9 +6597,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         taskClass, provider: worker.provider ?? implementMount.provider ?? "claude",
       });
       for (const row of papercuts.rows) {
-        if (countedPapercuts.has(row.tool_fingerprint)) continue;
+        // Once per run for each tool and symptom, so a second, different problem with one tool still counts.
+        const counted = `${row.tool_fingerprint}:${row.symptom}`;
+        if (countedPapercuts.has(counted)) continue;
         log(WORKER_PAPERCUT_STEP, row);
-        countedPapercuts.add(row.tool_fingerprint);
+        countedPapercuts.add(counted);
       }
       return worker;
     };
@@ -8686,7 +8686,8 @@ export async function maybeRunImplementSelfCheck(input: {
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
         prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha, proofEvidencePath }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
-        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId, excludeProviders: preference.excludeProviders }), bound, timeoutMs);
+        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId,
+        work: taskRecordBenchmarkWork(input.task), excludeProviders: preference.excludeProviders }), bound, timeoutMs);
       reviewerFields = selfCheckReviewerFields(preference, result.worker);
       return result.transcript;
     },
