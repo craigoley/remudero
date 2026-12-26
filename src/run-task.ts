@@ -2802,6 +2802,7 @@ export function buildSweepEffects(
   | "fixOwnerReclaimableAtHold"
   | "readLiveState"
   | "terminalFixStandDown"
+  | "readyTerminalFixHistory"
   | "readRedBaseRefreshFacts"
   | "readOpenEscalations"
   | "depReview"
