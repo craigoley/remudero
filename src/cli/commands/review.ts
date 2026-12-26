@@ -26,7 +26,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
+import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, mergeTargetFromPrUrl, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { opsPublicUnmetReason, readReviewEvidenceRecord, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
@@ -67,6 +67,7 @@ import {
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
+import { riskJudgmentHold } from "../../lib/risk-judgment-gate.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
@@ -586,6 +587,30 @@ function armWithdrawalReason(verdict: Pick<ReviewVerdict, "state" | "capped" | "
   return decision.arm ? undefined : decision.reason;
 }
 
+const STANDING_ARM_STEPS = ["automerge.armed", "verdict", "risk_judge.decision", "risk_judge.escalated", "automerge.risk_override_observed",
+  "automerge.capped_override_granted"];
+
+/** W1-T19072: GitHub keeps an auto-merge through a push, so an arm taken at an earlier head merges a new head the moment
+ *  this pass is posted. Why that arm must go first, or undefined: no earlier arm, or the risk judge let this head go.
+ *  A ledger that cannot be read answers neither question, so it withdraws; the sweep arms the head again. */
+async function standingArmRiskHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
+  injected?: () => ReadonlyArray<Record<string, unknown>>): Promise<string | undefined> {
+  const prNumber = mergeTargetFromPrUrl(ctx.prUrl)?.prNumber;
+  if (verdict.state !== "success" || prNumber === undefined) return undefined;
+  let lines: ReadonlyArray<Record<string, unknown>>;
+  try {
+    lines = injected?.() ?? await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false, step: STANDING_ARM_STEPS,
+      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha });
+  } catch (error) {
+    const reason = `the ledger could not be read for an earlier arm: ${String((error as Error)?.message ?? error)}`;
+    return reason;
+  }
+  if (!lines.some((row) => row.step === "automerge.armed" && row.outcome === "armed" && row.pr_url === ctx.prUrl &&
+      row.head_sha !== ctx.headSha)) return undefined;
+  return riskJudgmentHold(lines, { prNumber, prUrl: ctx.prUrl, headSha: ctx.headSha },
+    cappedOverrideFromLedger([...lines], ctx.taskId, ctx.headSha, ctx.prUrl) !== undefined);
+}
+
 /** W1-T1056: ledger the withdrawal outcome. A failed withdrawal can leave the arm live. */
 function logArmWithdrawal(ctx: ArmWithdrawalCtx, refusal: string, outcome: DisarmOutcome | void): void {
   ctx.log(disarmOutcomeWithdrawn(outcome) ? "automerge.disarmed" : "automerge.disarm_skipped", {
@@ -605,11 +630,11 @@ export async function withdrawArmIfVerdictRefusesAsync(
     disarm?: (prUrl: string) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
   } = {},
 ): Promise<{ withdrawn: boolean; outcome?: DisarmOutcome | void }> {
-  // Only a capped verdict reads the ledger (its operator override), and that read is awaited.
+  // Only a capped verdict reads its operator override here; a pass reads its earlier arm below. Both reads are awaited.
   const rows = !verdict.capped ? [] : deps.ledgerLines?.() ??
     await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false,
       step: ["automerge.capped_override_granted"], where: (row) => row.head_sha === ctx.headSha });
-  const refusal = armWithdrawalReason(verdict, ctx, () => rows);
+  const refusal = armWithdrawalReason(verdict, ctx, () => rows) ?? await standingArmRiskHold(verdict, ctx, deps.ledgerLines);
   if (refusal === undefined) return { withdrawn: false };
   const renewToken = deps.renewToken ?? (() => renewReviewPublisherToken({ force: true }));
   const outcome = await (deps.disarm ?? ((prUrl: string) => disarmAutoMergeAsync(prUrl, realArmDepsAsync(), { renewToken })))(ctx.prUrl);
