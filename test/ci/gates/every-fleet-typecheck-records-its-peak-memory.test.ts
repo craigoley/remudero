@@ -111,11 +111,11 @@ test("W1-T14143 criterion 1 — bwrap's tool loop records both successful and fa
       assert.ok(request.args?.includes("--unshare-net"));
       const result = { exitCode: 0, signal: null, stdout: "Files: 83\nFiles rechecked: 4\n",
         stderr: '\nrmd-typecheck-observation:{"peak":123456}\n', via: "helper" as const, sync_ms: 0 };
-      if (calls === 2) return { ...result, exitCode: 2, stdout: "Files rechecked: 0\n", stderr: "compiler red\n" };
       writeFileSync(join(workerHome, TYPECHECK_BUILDINFO_NAME), JSON.stringify({
         version: JSON.parse(readFileSync(join(dir, "node_modules/typescript/package.json"), "utf8")).version,
-        fileNames: ["a.ts"], fileInfos: ["hash"],
+        fileNames: ["a.ts"], fileInfos: ["hash"], options: { strict: calls === 2 },
       }));
+      if (calls === 2) return { ...result, exitCode: 2, stdout: "Files rechecked: 0\n", stderr: "compiler red\n" };
       return result;
     },
   });
@@ -133,8 +133,9 @@ test("W1-T14143 criterion 1 — bwrap's tool loop records both successful and fa
     },
   }, { root: dir, dailyCapUsd: 1, workerProviders: { enabled: ["openweight"], openweightEndpoint: "https://example.test/" } } as Config,
   { model: "gpt-oss-120b", effort: "low" });
-  assert.deepEqual(peaks(dir).map(row => [row.task_id, row.entry, row.warm, row.peak_rss_bytes, row.rechecked_files, row.changed_files]), [
-    ["HARNESS", "bwrap", false, 123456, 4, undefined], ["HARNESS", "bwrap", true, "unknown", 0, 0],
+  assert.deepEqual(peaks(dir).map(row => [row.task_id, row.entry, row.warm, row.peak_rss_bytes, row.rechecked_files, row.changed_files, row.reuse_lost]), [
+    ["HARNESS", "bwrap", false, 123456, 4, undefined, undefined],
+    ["HARNESS", "bwrap", true, "unknown", 0, 0, "settings:strict"],
   ]);
 });
 

@@ -395,22 +395,26 @@ export function prepareWorktreeTypecheck(root: string): { args: string[]; buildI
   return { args: typecheckArgs(buildInfo), buildInfo, seed: seedFromCanonical(root, buildInfo) };
 }
 
-interface SavedResult { settings: Map<string, string>; hashes: Map<string, string>; globals: Set<string> }
+interface SavedResult { settings: Map<string, string>; hashes: Map<string, string>; globals: Set<string>; uses: Map<string, string[]> }
 
 /** A buildinfo's settings and files, by their real places; undefined when there is none to read. */
 function savedResult(buildInfo: string): SavedResult | undefined {
   try {
     const info = JSON.parse(readFileSync(buildInfo, "utf8")) as {
       fileNames: string[]; fileInfos: Array<string | { version: string; affectsGlobalScope?: boolean }>; options?: Record<string, unknown>;
+      referencedMap?: Array<[number, number]>; fileIdsList?: number[][];
     };
+    const names = info.fileNames.map((name) => /^\.\.?\/|^\//.test(name) ? resolve(dirname(buildInfo), name) : name);
     const hashes = new Map<string, string>(), globals = new Set<string>();
     info.fileInfos.forEach((file, i) => {
-      const spelled = info.fileNames[i]!, name = /^\.\.?\/|^\//.test(spelled) ? resolve(dirname(buildInfo), spelled) : spelled;
+      const name = names[i]!;
       hashes.set(name, typeof file === "string" ? file : file.version);
       if (typeof file !== "string" && file.affectsGlobalScope) globals.add(name);
     });
+    // Ids in a buildinfo count from 1.
+    const uses = new Map((info.referencedMap ?? []).map(([file, list]) => [names[file - 1]!, info.fileIdsList![list - 1]!.map((id) => names[id - 1]!)]));
     const settings = Object.entries(info.options ?? {}).filter(([key]) => key !== "tsBuildInfoFile");
-    return { settings: new Map(settings.map(([key, value]) => [key, JSON.stringify(value)])), hashes, globals };
+    return { settings: new Map(settings.map(([key, value]) => [key, JSON.stringify(value)])), hashes, globals, uses };
   } catch (error) {
     // No saved result, or not one: a cold check has nothing to lose. Only an unreadable file is worth a word.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write(`typecheck: reuse not measured: ${String(error).slice(0, 200)}\n`);
@@ -437,9 +441,13 @@ export function watchTypecheckReuse(buildInfo: string | undefined): () => Typech
       .find((key) => before.settings.get(key) !== after.settings.get(key));
     const differs = (file: string): boolean => before.hashes.get(file) !== after.hashes.get(file);
     const global = [...before.globals, ...after.globals].find(differs);
-    // The same file of a package at another place or with other text; one that no source uses any more is no loss.
-    const kept = new Set([...after.hashes.keys()].map(inPackages));
-    const packaged = [...before.hashes.keys()].find((file) => differs(file) && inPackages(file) !== undefined && kept.has(inPackages(file)));
+    // An unchanged file that now uses another package file, by its text or its place, is checked again for that alone.
+    // One that no unchanged file used or uses came or went with a changed source, and is no loss.
+    const packaged = [...after.hashes.keys()].filter((file) => !differs(file))
+      .flatMap((file) => {
+        const was = before.uses.get(file) ?? [], is = after.uses.get(file) ?? [];
+        return [...is.filter((used) => differs(used) || !was.includes(used)), ...was.filter((used) => !is.includes(used))];
+      }).find((used) => inPackages(used) !== undefined);
     const lost = setting !== undefined ? `settings:${setting.slice(0, 40)}`
       : global !== undefined ? `globals:${reuseLabel(global)}`
         : packaged !== undefined ? `packages:${reuseLabel(packaged)}` : undefined;

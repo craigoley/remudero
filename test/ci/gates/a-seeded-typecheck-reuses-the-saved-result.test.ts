@@ -153,6 +153,22 @@ test("W1-T19055 criterion 3: other types or another version of a package are che
   assert.equal(imported.row.reuse_lost, "packages:rmd-lib");
 });
 
+test("W1-T19055 criterion 5: a package that moved its declarations is named, and one that a changed source dropped is not", (t) => {
+  const { lane } = layout(t, "own");
+  rmSync(join(lane, "node_modules/rmd-lib/index.d.ts"));
+  write(lane, {
+    "node_modules/rmd-lib/package.json": '{"name":"rmd-lib","version":"2.0.0","type":"module","exports":{".":{"types":"./types/main.d.ts"}}}',
+    "node_modules/rmd-lib/types/main.d.ts": "export declare const depth: number;\n",
+  });
+  const moved = check(t, lane);
+  assert.deepEqual([moved.status, moved.row.changed_files, moved.row.reuse_lost], [0, 0, "packages:rmd-lib"]);
+  write(lane, Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`test/t${i}.ts`, testFile(i).replace(/^import .*rmd-lib.*$/m, "const depth = 1;")])));
+  const dropped = check(t, lane);
+  assert.deepEqual([dropped.status, dropped.row.reuse_lost], [0, undefined]);
+  assert.equal(dropped.row.warm, true);
+  assert.ok(dropped.row.changed_files! > 0);
+});
+
 test("W1-T19055 criterion 3: another TypeScript version starts from nothing", (t) => {
   const { lane } = layout(t, "own"), own = join(lane, "node_modules", "typescript");
   rmSync(own);
