@@ -15,6 +15,7 @@ import { renderInboxPollSummary, type InboxPollSummary } from "./inbox.js";
 import type { RundownLine } from "./drain.js";
 import { renderGateFireRates, summarizeGateFireRates, type GateFireRateSummary } from "./gate-fire-rate.js";
 import { flagAnomalousLedgerWriters, topLedgerWriters, type LedgerWriterFlag } from "./ledger.js";
+import { isOwnRiskRuling, RISK_STOP_LABEL_STEP, riskStopWeekLine } from "./risk-judge-week.js";
 import type { LastSeenStore } from "./last-seen.js";
 import {
   decideMeasurementCadence,
@@ -1366,15 +1367,16 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
   if (!due.fire) return { lines: [], measured: false };
   const sinceIso = fixedClock(now.getTime() - TOKEN_WASTE_INTERVAL_MINUTES * 60 * 1000).iso();
   const sessionIds = new Set<string>();
+  const isRiskRow = (row: LedgerLine): boolean => row.step === RISK_STOP_LABEL_STEP || isOwnRiskRuling(row);
   const read = readDigestWindow(ledgerPath, sinceIso, {
     keep: (row) => {
       noteLedgeredSessions(row, sessionIds); // from every row, retaining only the id
-      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP;
+      return row.step === "run.start" || row.step === "fix.done" || row.step === REVIEW_VERDICT_SETTLED_STEP || isRiskRow(row);
     },
   });
   const runs = new Map<string, TokenWasteRun>();
   for (const row of [...read.lines].reverse()) {
-    if (typeof row.run_id !== "string") continue;
+    if (isRiskRow(row) || typeof row.run_id !== "string") continue;
     const runId = row.run_id;
     if (row.step === "fix.done") {
       const worktreeDir = typeof row.worktree_path === "string" && row.worktree_path !== "" ? row.worktree_path : null;
@@ -1389,6 +1391,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
     }
   }
   if (runs.size === 0 && sessionIds.size === 0) return { lines: [], measured: false };
+  const riskLine = riskStopWeekLine(read.lines.filter(isRiskRow), sinceIso); // W1-T19187
   const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds });
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
   return {
@@ -1396,6 +1399,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
       renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
+      ...(riskLine === undefined ? [] : [riskLine]),
     ],
     measured: true,
   };
