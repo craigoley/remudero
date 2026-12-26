@@ -269,3 +269,9 @@ test("hosted tooling registration still refuses a newly unregistered executable 
     assert.equal(gaps.includes(path), false);
   }
 });
+
+test("hosted suites: the script that judges the suites is recorded as part of a gate, and its list of red suites is not", () => {
+  const [script, list] = ["scripts/nearby-suites.mjs", "scripts/recent-red-suites.json"];
+  assert.deepEqual(detectInstrumentEntanglement([script, list]).instrumentPaths, [script]);
+  assert.deepEqual([script in INSTRUMENT_SURFACE_EXCLUSIONS, list in INSTRUMENT_SURFACE_EXCLUSIONS], [false, true]);
+});

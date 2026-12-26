@@ -251,6 +251,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
+import { importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
@@ -907,7 +908,6 @@ import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, 
 // default step can never independently derive a second notion of "which suites reach a changed src module".
 import {
   affectedSelectionOrFullAsync,
-  buildAffectedSuitesGraph,
   readAffectedSuitesInput,
   readAffectedSuitesInputAsync,
   selectAffectedSuites,
@@ -2700,47 +2700,6 @@ export function buildBaseReproductionProbe(
   };
 }
 
-/** W1-T8396 — the lines of a tree that can name a module: an import, a re-export, a require, or a repo
- *  path literal. One `git grep` per tree instead of a read per file. POSIX ERE: no `\s` here. */
-const MODULE_EDGE_LINE = "(from[[:space:]]*['\"]|import[[:space:]]*\\(|import[[:space:]]+['\"]|require[[:space:]]*\\(|['\"`](src|scripts|bin|test)/)";
-const CLOSURE_ROOTS = ["src", "scripts", "bin", "test"];
-
-/** W1-T8396 — each test file's import closure over `revs`, unioned: the affected-suites graph built from
- *  the edge lines of each tree. A multi-line import's `} from "x"` line is re-read as an import. A test on
- *  no tree has no entry — an unknown closure, never an empty one. */
-async function importClosureAt(
-  gitText: (args: string[]) => Promise<string>, revs: readonly string[], testFiles: readonly string[],
-): Promise<Map<string, Set<string>>> {
-  const closure = new Map<string, Set<string>>();
-  for (const rev of revs) {
-    const paths = (await gitText(["ls-tree", "-r", "--name-only", rev, "--", ...CLOSURE_ROOTS])).split("\n").filter(Boolean);
-    const edges = await gitText(["grep", "-I", "-E", MODULE_EDGE_LINE, rev, "--", ...CLOSURE_ROOTS]);
-    const files = new Map<string, string>();
-    for (const line of edges.split("\n")) {
-      const rest = line.startsWith(`${rev}:`) ? line.slice(rev.length + 1) : undefined;
-      const at = rest?.indexOf(":") ?? -1;
-      if (rest === undefined || at < 0) continue;
-      const text = rest.slice(at + 1);
-      const reread = [...text.matchAll(/\bfrom\s*["']([^"']+)["']/g)].map((m) => `import "${m[1]}";`).join("\n");
-      files.set(rest.slice(0, at), `${files.get(rest.slice(0, at)) ?? ""}${text}\n${reread}\n`);
-    }
-    const { dependencies } = buildAffectedSuitesGraph(files, paths);
-    const known = new Set(paths);
-    for (const test of testFiles.filter((file) => known.has(file))) {
-      const visited = new Set<string>();
-      const queue = [test];
-      while (queue.length > 0) {
-        const file = queue.shift()!;
-        if (visited.has(file)) continue;
-        visited.add(file);
-        queue.push(...(dependencies.get(file) ?? []));
-      }
-      closure.set(test, new Set([...(closure.get(test) ?? []), ...visited]));
-    }
-  }
-  return closure;
-}
-
 /** W1-T8396 — the production {@link ImportClosureRead} against `repoDir`: the failing tests' import closure
  *  over main's and the head's trees, fetching the head only when the checkout lacks it. A read that fails
  *  is logged and unknown, never an empty closure. */
@@ -2750,7 +2709,7 @@ export function buildImportClosureRead(repoDir: string, log: (step: string, extr
     try {
       const present = await gitText(["cat-file", "-e", `${pr.headSha}^{commit}`]).then(() => true, () => false);
       if (!present) await gitText(["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`]);
-      return await importClosureAt(gitText, [mainSha, pr.headSha], testFiles);
+      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles);
     } catch (error) {
       log("refresh.clearance.closure_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: boundedBaseProbeReason(error) });
       return undefined;
@@ -18892,8 +18851,11 @@ function spawnReviewPlanLint(argv: string[], options: { cwd: string; signal?: Ab
 export function planLintOutcomeFromOutput(code: number, lines: string[], mergeBase: string, hasShardDir: boolean): PlanLintOutcome {
   const summary = lines.map((l) => /rmd lint-plan: (\d+) task\(s\) checked/.exec(l)).find((m) => m !== null);
   if (code === 2 || !summary) {
-    const said = lines.find((l) => l.startsWith("### rmd lint-plan:")) ?? `lint-plan exited ${code} with no summary`;
-    return { ran: false, reason: said.replace(/^### rmd lint-plan: /, "") };
+    const named = lines.find((l) => l.startsWith("### rmd lint-plan:"));
+    const reason = (named ?? `lint-plan exited ${code} with no summary`).replace(/^### rmd lint-plan: /, "");
+    // W1-T15550: `refused` marks a child that ran and turned its input down by name; see {@link filedPlanRefusal}.
+    const outcome = { ran: false as const, reason, ...(code === 2 && named !== undefined ? { refused: true as const } : {}) };
+    return outcome;
   }
   const violations: string[] = [];
   let taskId = "";
@@ -35052,6 +35014,8 @@ async function triageCommandLocked(
       ]),
     });
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(await (opts.lintPlanForReviewFn ?? lintPlanForReview)(
+      worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }), reservedIds);
     const loop = await runRelintLoop<{ decision: ReturnType<typeof decideTriage>; changedFiles: string[] }>({
       lane: "triage",
       filedIds: reservedIds,
@@ -35100,9 +35064,7 @@ async function triageCommandLocked(
           changedFiles.every(file => previous.changedFiles.includes(file))
           ? { decision: { ...previous.decision, files: changedFiles }, changedFiles }
           : { decision, changedFiles };
-        changedTaskLint = result.decision.action === "propose"
-          ? await (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath })
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("triage.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35168,9 +35130,7 @@ async function triageCommandLocked(
       removeLane();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint,
-      () => (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removeLane();
@@ -45323,6 +45283,17 @@ async function unlintedFilingRefusal(
     stop: "plan-lint-retried", checks: [...new Set(violations.map((v) => v.check))], violations: violations.map((v) => v.message),
   });
   return relintRefusalMessage(lane, filedIds, violations, 1, "exhausted");
+}
+
+/**
+ * W1-T15550: a lint child that refused the plan by name, about a filed id, judged the filing. It is a `plan-load`
+ * violation the worker can redraft, not an unavailable linter. Every other `ran: false` is returned unchanged.
+ */
+function filedPlanRefusal(outcome: PlanLintOutcome, filedIds: readonly string[]): PlanLintOutcome {
+  if (outcome.ran || !("refused" in outcome)) return outcome;
+  const id = filedIds.find((filed) => new RegExp(`\\b${filed}(?!\\d)`).test(outcome.reason));
+  if (id === undefined) return outcome;
+  return { ran: true, label: "lint-plan refused the filed plan", checked: 0, violations: [`${id} [plan-load] ${outcome.reason}`] };
 }
 
 /** W1-T11254: feed the review's changed-task lint back into a lane only for ids it reserved. */

@@ -138,15 +138,24 @@ export interface ReviewTreeResidentPorts {
   readFile: (path: string) => string;
 }
 
+/** W1-T15712: a review's process as recorded at launch. A pid alone never identifies it (ADR 0007 section 4). */
+export interface ReviewTreeRoot {
+  pid: number;
+  startTicks?: string;
+}
+
 /**
  * W1-T15116: each launched review child's live tree RSS, read from the pid its launch returned (run-child.ts
- * spawnReview): the child and every descendant in the /proc listing, VmRSS summed. A pid not yet in the listing is
- * absent from the result, so its review keeps its learned peak charged. A member that cannot be read adds nothing,
- * which can only understate RSS and so overstate the charge. `undefined` only when /proc could not be listed at all.
+ * spawnReview): the child and every descendant in the /proc listing, VmRSS summed. A root is read only while the
+ * listing's start for its pid equals the recorded one (W1-T15712). A pid not yet in the listing, a reused one, or one
+ * with no recorded start is absent from the result, so its review keeps its learned peak charged. A member that cannot
+ * be read adds nothing, which can only understate RSS and so overstate the charge. `undefined` only when /proc could
+ * not be listed at all.
  */
-export function readReviewTreeResidents(pids: readonly number[], overrides: Partial<ReviewTreeResidentPorts> = {}):
+export function readReviewTreeResidents(roots: readonly ReviewTreeRoot[], overrides: Partial<ReviewTreeResidentPorts> = {}):
   { pid: number; mib: number }[] | undefined {
-  if (pids.length === 0) return [];
+  const recorded = new Map(roots.flatMap(({ pid, startTicks }) => startTicks === undefined ? [] : [[pid, startTicks] as const]));
+  if (recorded.size === 0) return [];
   const listProcesses = overrides.listProcesses ?? (() => defaultListProcesses(DEFAULT_WALK_LIMITS));
   const readFile = overrides.readFile ?? ((path: string) => readFileSync(path, "utf8"));
   let listing: ProcessListing;
@@ -158,11 +167,10 @@ export function readReviewTreeResidents(pids: readonly number[], overrides: Part
   }
   const rows = new Map(listing.rows.map((row) => [row.pid, row]));
   const out: { pid: number; mib: number }[] = [];
-  for (const pid of new Set(pids)) {
-    const root = rows.get(pid);
-    if (root === undefined) continue;
+  for (const [pid, start] of recorded) {
+    if (rows.get(pid)?.start !== start) continue;
     let kb = 0;
-    for (const member of treeMembers([{ pid, start: root.start }], listing)) {
+    for (const member of treeMembers([{ pid, start }], listing)) {
       try {
         kb += Number(/^VmRSS:\s+(\d+)/m.exec(readFile(`/proc/${member}/status`))?.[1] ?? 0);
       } catch (error) {
