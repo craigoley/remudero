@@ -1,7 +1,8 @@
 /**
- * W1-T14006: `spawn.routed`, `github.pace.loop_wait` and `worker.tool_lineage` wrote one ledger row per call, and
- * nothing reads them (measured over 7 days to 2026-12-26: about 181,000, 200 and 37,000 rows a day). Each is now one
- * summary row per daemon tick or per worker run, with each call's line in a side file no ledger reader opens.
+ * W1-T14006: `spawn.routed`, `github.pace.loop_wait` and `worker.tool_lineage` wrote one ledger row per call
+ * (measured over 7 days to 2026-12-26: about 181,000, 200 and 37,000 rows a day). Each is now one summary row per
+ * daemon tick or per worker run, with each call's line in a side file no ledger reader opens. No reader decides on
+ * them by name; a reader of every step, such as the operator activity feed, now lists the summaries in their place.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
@@ -148,7 +149,7 @@ test("W1-T14006 criterion 1: spawn.routed and pacing waits are one summary row p
   assert.equal(of(rows, "spawn.routed").length, 1);
 });
 
-test("W1-T14006 criterion 2: a worker run writes one tool-lineage summary row, and a delivery failure is still recorded", (t) => {
+test("W1-T14006 criterion 2: a worker run writes one tool-lineage summary row, keeps its error rows, and records a delivery failure", (t) => {
   const drive = (root: string) => {
     const lineage = createWorkerToolLineage({ provider: "claude", root, runId: "run-1", taskId: "task-1" });
     lineage.observe({ type: "assistant", message: { id: "turn", content: [
@@ -164,8 +165,12 @@ test("W1-T14006 criterion 2: a worker run writes one tool-lineage summary row, a
   const root = temp(t, "telemetry-lineage");
   const { lineage, shadow } = drive(root);
   const ledger = jsonLines(join(root, "state", "ledger.ndjson"));
-  assert.deepEqual(ledger.map((row) => row.step), ["worker.tool_lineage_summary", "worker.tool_lineage_shadow"]);
-  const summary = ledger[0]!.tool_lineage_summary;
+  // Of six receipts, only the error result and the unfinished call write their own rows.
+  assert.deepEqual(ledger.map((row) => row.step),
+    ["worker.tool_lineage", "worker.tool_lineage", "worker.tool_lineage_summary", "worker.tool_lineage_shadow"]);
+  assert.deepEqual(ledger.slice(0, 2).map((row) => [row.tool_lineage.state, row.tool_lineage.result, row.tool_lineage.reason]),
+    [["joined", "error", undefined], ["unfinished", "unknown", "stream-ended"]]);
+  const summary = ledger[2]!.tool_lineage_summary;
   assert.equal(summary.streamId, lineage.streamId);
   assert.equal(summary.receipts, 6);
   assert.deepEqual(summary.tools, [
@@ -178,7 +183,10 @@ test("W1-T14006 criterion 2: a worker run writes one tool-lineage summary row, a
   assert.equal(shadow?.delivery, "written");
   const receipts = jsonLines(join(root, "state", summary.detail_file));
   assert.equal(receipts.length, 6);
-  assert.ok(receipts.every((line) => line.tool_lineage.streamId === lineage.streamId && line.run_id === ledger[0]!.run_id));
+  assert.ok(receipts.every((line) => line.tool_lineage.streamId === lineage.streamId && line.run_id === ledger[2]!.run_id));
+  assert.deepEqual(ledger.slice(0, 2).map((row) => row.tool_lineage),
+    receipts.map((line) => line.tool_lineage).filter((r) => r.result === "error" || r.reason !== undefined),
+    "an error row carries the receipt unchanged");
 
   // The side file cannot be written: the failure is on both rows, and nothing throws.
   const blocked = temp(t, "telemetry-blocked");
@@ -188,8 +196,10 @@ test("W1-T14006 criterion 2: a worker run writes one tool-lineage summary row, a
   assert.equal(failed.shadow?.delivery, "failed");
   assert.equal(failed.lineage.delivery.state, "failed");
   const failedRows = jsonLines(join(blocked, "state", "ledger.ndjson"));
-  assert.equal(failedRows[0]!.tool_lineage_summary.delivery, "failed");
-  assert.equal(failedRows[0]!.tool_lineage_summary.detail_file, null);
+  assert.equal(failedRows.filter((row) => row.step === "worker.tool_lineage").length, 2, "the error rows are still written");
+  const failedSummary = failedRows.find((row) => row.step === "worker.tool_lineage_summary")!.tool_lineage_summary;
+  assert.equal(failedSummary.delivery, "failed");
+  assert.equal(failedSummary.detail_file, null);
 
   // A side file at its bound keeps nothing more: a short delivery, counted on the row.
   const full = temp(t, "telemetry-full");
@@ -199,7 +209,8 @@ test("W1-T14006 criterion 2: a worker run writes one tool-lineage summary row, a
   writeFileSync(path, "");
   truncateSync(path, TELEMETRY_DETAIL_DAY_BOUND_BYTES);
   assert.equal(drive(full).lineage.delivery.state, "failed");
-  assert.equal(jsonLines(join(full, "state", "ledger.ndjson"))[0]!.tool_lineage_summary.detail_dropped, 6);
+  assert.equal(jsonLines(join(full, "state", "ledger.ndjson"))
+    .find((row) => row.step === "worker.tool_lineage_summary")!.tool_lineage_summary.detail_dropped, 6);
 
   // The ledger cannot be written: finish still returns, naming the failed delivery.
   const noLedger = temp(t, "telemetry-no-ledger");
@@ -238,7 +249,7 @@ test("W1-T14006 criterion 3: per-call detail is a side file outside the ledger, 
   const named: Array<[string, unknown, number]> = [
     ["spawn.routed_summary", of(rows, "spawn.routed_summary")[0]?.detail_file, 1],
     ["github.pace.loop_wait_summary", of(rows, "github.pace.loop_wait_summary")[0]?.detail_file, 1],
-    ["worker.tool_lineage_summary", ledger[0]?.tool_lineage_summary.detail_file, 2],
+    ["worker.tool_lineage_summary", ledger.find((row) => row.step === "worker.tool_lineage_summary")?.tool_lineage_summary.detail_file, 2],
   ];
   for (const [step, file, lines] of named) {
     assert.match(String(file), /^telemetry\/[a-z-]+\.\d{4}-\d{2}-\d{2}\.ndjson$/, step);

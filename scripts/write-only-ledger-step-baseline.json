@@ -1428,6 +1428,7 @@
     "github.delivery": "W1-T14881: GitHub's own record of each webhook delivery's status and duration; it is the evidence for webhook timeouts, and only its own pass reads it back (W1-T14979, to redeliver failed ones).",
     "github.delivery.read_failed": "W1-T14881: a diagnostic that a delivery-log pass could not read a page; the next pass rereads from the same cursor, so nothing re-reads the row.",
     "github.delivery.redelivered": "W1-T14979: the record that a failed delivery was redelivered once; only its own pass reads it back, to never redeliver twice.",
+    "github.pace.loop_wait_summary": "W1-T14006: one tick's pacing waits counted by call site and lock, for a person asking what paced the loop; each wait is in the side file and nothing decides on either.",
     "github_app.token_refresh_late": "W1-T14537: a diagnostic that a scheduled App token refresh ran after the token it replaced had expired, with how late; it changes no refresh or credential decision.",
     "github_evidence.staged": "W1-T17177: records which pull request reads the dispatch ran for a report task and how many were answered, so a report's evidence can be audited; the prompt block is the worker's input and nothing reads this receipt.",
     "github_evidence.unavailable": "W1-T17177: records why none of a report task's pull request reads was answered; the worker is told in its prompt and nothing reads this receipt.",
@@ -1552,6 +1553,7 @@
     "session_draft.filed": "W1-T17902: says which feedback entry became which task, for the operator; the entry itself holds the answer and the next pass reads that, not this row.",
     "session_draft.refused": "W1-T17902: says which session draft was refused and why, for the operator; the entry's draft_outcome tells the session, and nothing decides on this row.",
     "session_draft.waiting": "W1-T17902: names why a session draft is not filed yet, for the operator; the feedback entry itself stays new, and the next pass reads that entry, not this row.",
+    "spawn.routed_summary": "W1-T14006: one tick's child spawns counted by route and command with their loop ms, for a person pricing the daemon's spawns; nothing decides on it.",
     "sre_lane.declined": "W1-T14032: the audit row for a rejected incident the filing passed over, written once per new count; the pass decides from sre-lane-declined.json and nothing reads this row.",
     "sre_lane.dispositions_unread": "W1-T17899: why a hand review's pull request dispositions could not be read. The intervention row's own cause already says pull-request-disposition-unread, which readers use; this row keeps the error.",
     "sre_lane.unresolved_cleared": "W1-T14611: the marker that the SRE lane started again and closed that page; only its own escalation pair in escalation-catalogue.ts reads it, so a closed page is not closed twice.",
@@ -1599,6 +1601,7 @@
     "worker.flight_signal.error": "W1-T4049: a diagnostic that a live flight-signal predicate threw; the stream loop carries on, so nothing re-reads the row.",
     "worker.output_abandoned": "W1-T18569: names a run whose exited worker left its output open, and how long the wait was; the run ends by itself, so an operator reads the row and no code decides on it.",
     "worker.tool_lineage_shadow": "W1-T11114: one fixed-schema shadow summary per worker closure of bounded tool-error episodes, for the flywheel and retro to price a later remedy; nothing decides on it and no scheduler, retry or policy reads it yet.",
+    "worker.tool_lineage_summary": "W1-T14006: one worker run's tool receipts counted by tool, state and result, for a person or retro reading that run; nothing decides on it.",
     "worker.untracked_memory_over_bound": "W1-T17834: names a process no tracked tree holds that passed the memory bound, for the operator to judge; it is never signalled and no code decides on the row.",
     "worktree.node_modules_skipped": "W1-T15903: an audit row that a product lane's worktree got no node_modules link because its target checkout has none (never core's tree); the worktree on disk is the state, and nothing decides on the row."
   }

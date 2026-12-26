@@ -1170,7 +1170,8 @@ const SEED_ROWS: readonly SeedRow[] = [
     step: "worker.tool_lineage_summary",
     meaning:
       "One worker run's tool receipts, written when its stream closes: per tool the receipts by state and the joined calls " +
-      "by result, the admissions, the reasons and the `streamId`. Each receipt is in `detail_file` under the state directory. " +
+      "by result, the admissions, the reasons and the `streamId`. Each receipt is in `detail_file` under the state directory; " +
+      "one with an error result or a reason also wrote its own `worker.tool_lineage` row. " +
       "`delivery` is `failed` when a receipt could not be kept. Nothing decides on the row.",
     writer: ["WorkerToolLineage"],
     outcomes: ["stream-ended", "interrupted"],

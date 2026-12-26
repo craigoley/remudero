@@ -352,7 +352,8 @@ export class WorkerToolLineage {
     }
   }
 
-  /** W1-T14006: tallies one receipt for the run's summary row and appends its line to the side file. */
+  /** W1-T14006: tallies one receipt for the run's summary row and appends its line to the side file. A receipt with
+   *  an error result or a reason (a refusal to join, an unfinished call) also keeps its own `worker.tool_lineage` row. */
   private keep(receipt: WorkerToolReceipt): void {
     const { stateDir, run_id, task_id } = this.ledger!;
     this.tally.receipts++;
@@ -366,11 +367,18 @@ export class WorkerToolLineage {
     if (receipt.reason !== undefined) bump(this.tally.reasons, receipt.reason);
     assertLedgerPathNotLive(this.ledger!.path); // The ledger append's own refusal of a test run's live write.
     const ts = systemClock.iso();
-    const written = appendTelemetryDetail(stateDir, "worker-tool-lineage", [{ ts, run_id, task_id, tool_lineage: receipt }], ts);
-    this.tally.detailFile = written.detail_file;
-    if (written.detail_dropped !== undefined) {
-      this.tally.dropped += written.detail_dropped;
-      this.delivery = { state: "failed", reason: "sink-short-write" };
+    try {
+      const written = appendTelemetryDetail(stateDir, "worker-tool-lineage", [{ ts, run_id, task_id, tool_lineage: receipt }], ts);
+      this.tally.detailFile = written.detail_file;
+      if (written.detail_dropped !== undefined) {
+        this.tally.dropped += written.detail_dropped;
+        this.delivery = { state: "failed", reason: "sink-short-write" };
+      }
+    } finally {
+      // Written whatever became of the side file, so a lost detail line never costs the evidence of an error.
+      if (receipt.result === "error" || receipt.reason !== undefined) {
+        this.append({ step: "worker.tool_lineage", tool_lineage: receipt });
+      }
     }
   }
 
