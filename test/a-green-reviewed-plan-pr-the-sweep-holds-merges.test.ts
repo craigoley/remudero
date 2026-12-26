@@ -63,8 +63,7 @@ function remoteFacts(mergeableState: string, behindBy = 0) {
   const said: string[] = [];
   const seams = {
     headSha: () => HEAD,
-    // The risk judge has let this head go: a core merge waits for its ruling (W1-T19157).
-    ledgerLines: () => [REVIEW_PASSED, { step: "risk_judge.decision", pr_number: 10141, head_sha: HEAD, action: "proceed" }],
+    ledgerLines: () => [REVIEW_PASSED],
     armAuto: () => void calls.push("armAuto"),
     mergeDirect: () => void calls.push("mergeDirect"),
     disableAuto: () => {},

@@ -122,8 +122,6 @@ function harness(t: TestContext, refusal: string, rollup: RollupCheckEntry[] | u
   };
   appendLedger(ledgerPath, { step: "review.posted", run_id: "review", task_id: TASK, head_sha: HEAD,
     state: "success", capped: false, plan_only: false, proof_exec: ["executed_pass"] });
-  // The risk judge has let this head go: a core merge waits for its ruling (W1-T19157).
-  appendLedger(ledgerPath, { step: "risk_judge.decision", run_id: "judge", task_id: "RISK", pr_number: 8620, head_sha: HEAD, action: "proceed" });
   const pass = (view = pr(), overrides: Partial<SweepDeps> = {}) =>
     withLiveWritesAllowed(() => runSweep([view], { ...deps, ...overrides }));
   const rows = (step: string) => readLedgerLines(ledgerPath).filter(row => row.step === step);

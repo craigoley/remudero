@@ -1859,10 +1859,11 @@ risk:
     value: true
     origin: "net-new"
   # W1-T19157: the judge also rules on this repository's pull requests that no fleet run handed off (opened by hand, by a
-  # session or by Dependabot). "block": such a pull request merges only once its exact head has a ruling, and a stop holds it.
-  # "record": the ruling is only logged (risk_judge.recorded) and holds nothing. A fleet pull request is held in either mode.
+  # session or by Dependabot). "record": the ruling is asked for after the merge, logged (risk_judge.recorded) and holds nothing.
+  # "block": such a pull request merges only once its exact head has a ruling, and a stop holds it. The operator chose "record" on
+  # 2026-12-26, so that no such pull request ever waits. A fleet pull request is held in either mode.
   pullRequestsOutsideRuns:
-    value: "block"
+    value: "record"
     origin: "net-new"
 
 # THE DAEMON'S HEAP GROWTH AND MEMORY-PRESSURE SHARES, read at daemon entry by

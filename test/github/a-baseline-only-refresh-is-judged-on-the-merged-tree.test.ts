@@ -115,9 +115,6 @@ function world(t: TestContext, options: WorldOptions = {}): World {
   // A PASS posted for this exact head, as the review lane records it.
   appendFileSync(ledgerPath, `${JSON.stringify({ ts: new Date().toISOString(), step: "review.posted", run_id: "review", task_id: TASK,
     pr_url: PR_URL, head_sha: headSha, state: "success", capped: false, plan_only: false, proof_exec: ["executed_pass"] })}\n`);
-  // The risk judge has let this head go: a core merge waits for its ruling (W1-T19157).
-  appendFileSync(ledgerPath, `${JSON.stringify({ ts: new Date().toISOString(), step: "risk_judge.decision", run_id: "judge", task_id: "RISK",
-    pr_number: PR, head_sha: headSha, action: "proceed" })}\n`);
 
   const changed = (from: string, to: string) => origin.git("diff", "--name-only", "--no-renames", from, to).split("\n").filter(Boolean)
     .map((filename) => ({ sha: "c".repeat(40), filename, status: "modified", additions: 1, deletions: 1, changes: 2, patch: "@@ -1 +1 @@\n-a\n+b" }));

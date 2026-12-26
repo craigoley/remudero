@@ -18,7 +18,6 @@ import { readLedgerLines } from "#src/lib/status.js";
 import { awaitHandedOffHeadJudgments, closedPrFacts, closedPrFromRef, handedOffHeadJudgmentPool, recordMergedRulings, riskJudgeHandedOffHead,
   runPrTerminalReconcile, runSweep, type ClosedPrFact, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { depReviewCommand } from "#test/helpers/run-task-test.js";
-import { resolveOwnerRepoAt } from "#src/lib/owner-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -81,17 +80,16 @@ test("W1-T19157 criterion 1: a pull request no run handed off does not merge on 
   const f = fleet(t, "block", LOW);
   assert.equal(f.arm(OPEN).outcome, "risk-refused");
   assert.deepEqual(f.merged, []);
-  // The default is what production runs on: this checkout's own repository, and a policy that says nothing.
+  // The default holds nothing: a policy that says nothing, or one that cannot be read, never makes such a merge wait.
   const self = () => ({ owner: "CraigOley", repo: "remudero" });
-  assert.equal(outsideRunMode(URL, "a-person", self, () => parseRiskPolicy(undefined).pullRequestsOutsideRuns), "block");
+  assert.equal(outsideRunMode(URL, "a-person", self, () => parseRiskPolicy(undefined).pullRequestsOutsideRuns), "record");
   assert.equal(parseRiskPolicy({ pullRequestsOutsideRuns: { value: "record" } }).pullRequestsOutsideRuns, "record");
   for (const bad of [{ value: "off" }, { value: true }, "record", null]) {
     assert.throws(() => parseRiskPolicy({ pullRequestsOutsideRuns: bad }), /must be "block" or "record"/);
   }
-  // Neither an origin nor a policy that cannot be read lets a head go.
   const errors = t.mock.method(console, "error", () => {});
-  assert.equal(outsideRunMode(URL, "a-person", () => { throw new Error("no origin"); }), "block");
-  assert.equal(outsideRunMode(URL, "a-person", self, () => { throw new Error("no policy"); }), "block");
+  assert.equal(outsideRunMode(URL, "a-person", () => { throw new Error("no origin"); }), undefined);
+  assert.equal(outsideRunMode(URL, "a-person", self, () => { throw new Error("no policy"); }), undefined);
   assert.equal(errors.mock.callCount(), 2);
 });
 
@@ -185,11 +183,12 @@ test("W1-T19157 criterion 5: in record mode the ruling is logged and holds nothi
   await fleetPr.sweep();
   assert.deepEqual([fleetPr.merged, fleetPr.steps().includes("risk_judge.escalated")], [[], true]);
 
-  // A stop made while the setting was `block` holds its own head, and no later one once the setting is `record`.
+  // A stop made while the setting was `block` holds nothing once the setting is `record`.
   const earlier: Row = { step: "risk_judge.decision", action: "escalate", pr_number: N, head_sha: HEAD, handoff: OPENED_OUTSIDE_A_RUN };
   assert.equal(riskJudgmentAtHead([earlier], { prNumber: N, prUrl: URL, headSha: NEXT }, () => "record").state, "not-covered");
   assert.equal(riskJudgmentAtHead([earlier], { prNumber: N, prUrl: URL, headSha: NEXT }, () => "block").state, "unjudged");
-  assert.equal(riskJudgmentAtHead([earlier], { prNumber: N, prUrl: URL, headSha: HEAD }, () => "record").state, "unjudged");
+  assert.equal(riskJudgmentAtHead([earlier], { prNumber: N, prUrl: URL, headSha: HEAD }, () => "record").state, "not-covered");
+  assert.equal(riskJudgmentAtHead([earlier], { prNumber: N, prUrl: URL, headSha: HEAD }, () => "block").state, "unjudged");
 });
 
 test("W1-T19157 criterion 6: a stopped pull request that merges is logged once as changed or unchanged", (t: TestContext) => {
@@ -231,12 +230,13 @@ test("W1-T19157: a plan or feedback pull request the fleet App opened merges as 
   assert.equal(outsideRunMode(URL, "remudero-fleet[bot]", self, () => "block"), undefined);
   // GitHub's own author decides, never a branch name; one that was not read is not taken for the App.
   for (const other of ["a-person", "remudero-fleet", "dependabot[bot]", undefined]) assert.equal(outsideRunMode(URL, other, self, () => "block"), "block");
-  const url = `https://github.com/${resolveOwnerRepoAt(REPO_ROOT).owner}/${resolveOwnerRepoAt(REPO_ROOT).repo}/pull/${N}`;
-  const read = (login: string) => readOutsideRunModeAsync(url, async () => ({ user: { login }, head: { sha: HEAD } }));
+  const blocks = (prUrl: string, login: string | undefined) => outsideRunMode(prUrl, login, self, () => "block");
+  const read = (login: string) => readOutsideRunModeAsync(URL, async () => ({ user: { login }, head: { sha: HEAD } }), blocks);
   assert.deepEqual([await read("remudero-fleet[bot]"), await read("a-person")], [undefined, "block"]);
-  assert.equal(await readOutsideRunModeAsync("https://github.com/someone/else/pull/7", async () => { throw new Error("no read is needed"); }), undefined);
+  assert.equal(await readOutsideRunModeAsync("https://github.com/someone/else/pull/7", async () => { throw new Error("no read is needed"); }, blocks), undefined);
+  assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("no read is needed"); }, () => "record"), "record");
   t.mock.method(console, "error", () => {});
-  assert.equal(await readOutsideRunModeAsync(url, async () => { throw new Error("HTTP 502"); }), "block");
+  assert.equal(await readOutsideRunModeAsync(URL, async () => { throw new Error("HTTP 502"); }, blocks), "block");
   assert.deepEqual(closedPrFacts([{ number: N, url: URL, state: "MERGED", headRefOid: HEAD, authorLogin: "a-person", headRefName: "run-W1-T19157-1", body: "" }], new Map(), new Set()),
     [{ prUrl: URL, prNumber: N, state: "merged", headSha: HEAD, authorLogin: "a-person", taskId: "W1-T19157" }]);
 });
@@ -255,11 +255,11 @@ test("W1-T19157 criterion 7: invariant:other-repositories-merge-as-before — th
 
 test("the setting is read from the checkout's own policy file, again after it changes", (t: TestContext) => {
   const policy = readFileSync(join(REPO_ROOT, "plan", "policy.yaml"), "utf8");
-  assert.match(policy, /\n {2}pullRequestsOutsideRuns:\n {4}value: "block"\n/);
+  assert.match(policy, /\n {2}pullRequestsOutsideRuns:\n {4}value: "record"\n/);
   const path = join(ownedFixtureDir(t, "outside-run-policy").dir, "policy.yaml");
   writeFileSync(path, policy);
-  assert.equal(policyModeOf(path), "block");
-  writeFileSync(path, policy.replace(/(pullRequestsOutsideRuns:\n {4}value: )"block"/, '$1"record"'));
-  utimesSync(path, new Date(NOW), new Date(NOW + 5_000));
   assert.equal(policyModeOf(path), "record");
+  writeFileSync(path, policy.replace(/(pullRequestsOutsideRuns:\n {4}value: )"record"/, '$1"block"'));
+  utimesSync(path, new Date(NOW), new Date(NOW + 5_000));
+  assert.equal(policyModeOf(path), "block");
 });

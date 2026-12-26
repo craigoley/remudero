@@ -22317,7 +22317,9 @@ export function handedOffHeadAwaitingJudgment(
 async function headAwaitingJudgment(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "authorLogin">,
   lines: ReadonlyArray<Record<string, unknown>>, outsideRuns: SweepDeps["outsideRunMode"]): Promise<string | undefined> {
   if (outsideRuns === undefined || riskJudgmentAtHead(lines, pr).state !== "not-covered") return handedOffHeadAwaitingJudgment(pr, lines);
-  return await outsideRuns(pr) === "block" ? OPENED_OUTSIDE_A_RUN : undefined;
+  const mode = await outsideRuns(pr);
+  const judged = riskJudgmentAtHead(lines, pr, () => mode);
+  return judged.state === "unjudged" ? judged.handoff : undefined;
 }
 
 /** PRIMARY CONTROL (W1-T5523): handed-off-head risk judgments in flight at once, process-wide. A

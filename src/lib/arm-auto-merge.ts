@@ -508,20 +508,22 @@ function* headShaSteps(prUrl: string, fetch: RestReader): Steps<string> {
 }
 
 /** W1-T19157 — {@link outsideRunMode} for a caller that holds only the PR's url: the author is read off the same REST row as
- *  the head. A read that fails answers `block`, so the merge waits and the next attempt reads again. */
-function* outsideRunModeSteps(prUrl: string, fetch: RestReader): Steps<OutsideRunMode | undefined> {
-  if (outsideRunMode(prUrl, undefined) === undefined) return undefined;
+ *  the head, and only where policy says `block`. A read that fails there makes the merge wait, and the next attempt reads again. */
+function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof outsideRunMode): Steps<OutsideRunMode | undefined> {
+  const unread = modeOf(prUrl, undefined);
+  if (unread !== "block") return unread;
   try {
     const row = (yield* step(() => fetch(headShaRestArgs(prUrl)))) as RestPullRow;
-    return outsideRunMode(prUrl, row.user?.login);
+    return modeOf(prUrl, row.user?.login);
   } catch (error) {
     console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for the risk judge`);
     return "block";
   }
 }
 
-export function readOutsideRunModeAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args)): Promise<OutsideRunMode | undefined> {
-  return runStepsAsync(outsideRunModeSteps(prUrl, fetch));
+export function readOutsideRunModeAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
+  modeOf: typeof outsideRunMode = outsideRunMode): Promise<OutsideRunMode | undefined> {
+  return runStepsAsync(outsideRunModeSteps(prUrl, fetch, modeOf));
 }
 
 // ── W1-T1255: the REST direct-merge write — moved here wholesale (its only caller was and is
@@ -804,7 +806,7 @@ export function realArmDeps(
     contributorAdmission: (prUrl, head) => runStepsSync(armAdmissionSteps(prUrl, head, loadConfigImpl,
       (path) => readAdmissionRest(path, runGh))),
     shadowInstance: (prUrl) => runningInstanceIsShadow(prUrl, loadConfigImpl, ownTree),
-    // No lane arms through this synchronous port, so it reads no author: whoever opened the PR, its merge waits for a ruling.
+    // No lane arms through this synchronous port, so it reads no author and treats every PR as one opened by hand.
     outsideRunMode: (prUrl) => outsideRunMode(prUrl, undefined),
     [REAL_ARM_DEPS_MARKER]: true,
     headSha: (prUrl) => readHeadShaRest(prUrl),

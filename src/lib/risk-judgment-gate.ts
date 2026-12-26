@@ -5,8 +5,9 @@
  * one head, took main in, passed its review at the new head and merged with nobody asking again. One rule for both.
  *
  * It covers the pull requests a run handed off and those with a risk row of their own, in every repository. In the
- * repository this code comes from, it also covers one that a person, a session or Dependabot opened (W1-T19157), unless
- * policy says that those rulings are only recorded. The fleet App's own plan and feedback pull requests stay outside.
+ * repository this code comes from, it also covers one that a person, a session or Dependabot opened (W1-T19157), but only
+ * while policy says `block`. By default those rulings are recorded and hold nothing. The fleet App's own plan and feedback
+ * pull requests stay outside.
  *
  * A go-ahead holds for a later head that only took main in. Main moves during most waits for a ruling, so asking again at
  * every refresh kept a passed pull request waiting: #24340 was let go three times on 2026-12-26 with one unchanged diff.
@@ -53,7 +54,7 @@ export function policyModeOf(path: string): OutsideRunMode | undefined {
 
 /** W1-T19157 — what a ruling does to a pull request no run handed off, or undefined where the judge is not asked. It is asked
  *  in the repository this code comes from, about any author but the fleet App, as policy `risk.pullRequestsOutsideRuns` says.
- *  An author, an origin or a policy that is not known answers `block`: a merge that waits is safe, one that skips is not. */
+ *  An origin or a policy that can't be read answers undefined: only a policy that says `block` makes such a merge wait. */
 export function outsideRunMode(
   prUrl: string,
   authorLogin: string | undefined,
@@ -65,10 +66,10 @@ export function outsideRunMode(
   try {
     const own = self(target.split("/")[0]!);
     if (!target.toLowerCase().startsWith(`${own.owner}/${own.repo}#`.toLowerCase())) return undefined;
-    return policy() ?? "block";
+    return policy() ?? "record";
   } catch (error) {
-    console.error(`### rmd: the risk judge's rule for ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for a ruling`);
-    return "block";
+    console.error(`### rmd: the risk judge's rule for ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — nobody asks the judge about it, and its merge does not wait`);
+    return undefined;
   }
 }
 
@@ -88,22 +89,24 @@ function changeAt(lines: Iterable<Row>, prUrl: string, headSha: string): string 
 /** The judge's newest word on this head. A ruling whose judge was unavailable is no ruling, and a stop whose issue was
  *  never filed (the run ended between the two rows) is asked again, since nobody was told of it. A head with no word of
  *  its own takes the pull request's newest one when that is a go-ahead for the same change; a stop is never taken over.
- *  `outsideRuns` is {@link outsideRunMode}'s answer for this pull request, asked only where no other row decides. */
+ *  `outsideRuns` is {@link outsideRunMode}'s answer for this pull request, asked only where no row of a run decides. */
 export function riskJudgmentAtHead(lines: ReadonlyArray<Row>, head: RiskGateHead,
   outsideRuns?: () => OutsideRunMode | undefined): RiskJudgmentAtHead {
   let handoff: string | undefined;
   let judgedElsewhere: string | undefined;
   let letGoAt: string | undefined;
   let ruling: RiskJudgmentAtHead | undefined;
+  let mode: OutsideRunMode | undefined;
   for (const line of lines) {
     if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === head.prUrl) {
       handoff = typeof line.reason === "string" ? line.reason : "handed_off";
     }
     const decided = line.step === "risk_judge.decision" && line.availability !== "unavailable";
     if (line.pr_number !== head.prNumber || (!decided && line.step !== "risk_judge.escalated")) continue;
+    // A ruling on a PR no run handed off counts only while policy says `block`, so a change to `record` frees every one of them.
+    if (line.handoff === OPENED_OUTSIDE_A_RUN && (mode ??= outsideRuns?.()) !== "block") continue;
     if (line.head_sha !== head.headSha) {
-      // A ruling on an older head of a PR no run handed off covers the next head only as far as policy still says so.
-      if (line.handoff !== OPENED_OUTSIDE_A_RUN) judgedElsewhere = JUDGED_AT_ANOTHER_HEAD;
+      judgedElsewhere = line.handoff === OPENED_OUTSIDE_A_RUN ? OPENED_OUTSIDE_A_RUN : JUDGED_AT_ANOTHER_HEAD;
       letGoAt = decided && line.action === "proceed" && typeof line.head_sha === "string" ? line.head_sha : undefined;
     } else if (!decided) {
       ruling = { state: "stopped", ...(typeof line.issue_url === "string" ? { issueUrl: line.issue_url } : {}) };
