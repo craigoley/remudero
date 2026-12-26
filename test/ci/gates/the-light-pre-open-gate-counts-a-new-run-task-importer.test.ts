@@ -164,7 +164,7 @@ test("the importer refusal names the shared helper for a function the task runne
   assert.ok(remedy.includes(helper), remedy);
 
   // Following it passes at the ceiling that refused the direct import.
-  const seed = { [helperPath]: `export * from "../../src/${RUNNER}.js";\n` };
+  const seed = { [helperPath]: `export * from "#src/${RUNNER}.js";\n` };
   assert.equal(counts(t, branch(t, { [NEW]: importer() }, { seed }).dir).status, 1);
   const repaired = counts(t, branch(t, { [NEW]: importer(helper) }, { seed }).dir);
   assert.equal(repaired.status, 0, repaired.stderr);
