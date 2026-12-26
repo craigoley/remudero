@@ -297,3 +297,43 @@ test("extracted review lint preserves outcomes and production caller behavior", 
   const real = await runReviewPlanLint(undefined, repo.dir, undefined);
   assert.equal(real.ran, true, JSON.stringify(real));
 });
+
+test("extracted review lint skips monolith-filing when a relocated plan dir keeps shards but plan/tasks.d is absent", async (t) => {
+  const repo = gitRepo({ scope: t });
+  mkdirSync(join(repo.dir, "plan"), { recursive: true });
+  mkdirSync(join(repo.dir, "roadmap", "tasks.d"), { recursive: true });
+  mkdirSync(join(repo.dir, ".remudero"), { recursive: true });
+  writeFileSync(join(repo.dir, ".remudero", "layout.json"), JSON.stringify({ planDir: "roadmap" }));
+  writeFileSync(join(repo.dir, "roadmap", "tasks.d", ".keep"), "");
+  writeFileSync(join(repo.dir, "plan", "tasks.yaml"), "[]\n");
+  repo.git("add", ".");
+  repo.git("commit", "--quiet", "-m", "chore(plan): base");
+  const base = repo.git("rev-parse", "HEAD");
+  repo.addRemote("origin", repo.dir);
+  repo.git("update-ref", "refs/remotes/origin/main", base);
+  const body = `- id: T1
+  title: "the footer names its revision"
+  repo: fixture
+  type: implement
+  verify: auto
+  principles: {tdd: strict}
+  budget_usd: 5
+  risk: low
+  origin: fixture
+  files: [src/footer.ts, test/footer.test.ts]
+  status: queued
+  rationale: "Readers need to identify the running revision."
+  acceptance:
+    - claim: "the footer names its revision"
+      proof: "unit test: the footer names its revision"
+  falsifier: "The footer already names its revision."
+`;
+  writeFileSync(join(repo.dir, "plan", "tasks.yaml"), body);
+  repo.git("add", ".");
+  repo.git("commit", "--quiet", "-m", "chore(plan): monolith filing");
+  const result = await lintPlanForReview(repo.dir, () => base);
+  assert.equal(result.ran, true, JSON.stringify(result));
+  if (!result.ran) return;
+  assert.deepEqual(result.violations.filter((v) => v.includes(" [monolith-filing] ")), []);
+  assert.match(result.skipped ?? "", /monolith-filing skipped, no plan\/tasks\.d/);
+});
