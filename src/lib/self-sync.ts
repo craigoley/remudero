@@ -220,7 +220,7 @@ export function checkCliFreshness(
     if (detached) {
       detachedOriginSha = readDetachedOriginMain(git);
     } else {
-      fetchOriginRetryingRefLock(git, undefined, undefined, "main");
+      fetchOriginRetryingRefLock(git, undefined, undefined, "main-no-cleanup");
     }
   } catch (err) {
     return { status: "degraded", reason: `git fetch origin failed in ${repoDir}: ${String(err)}` };
