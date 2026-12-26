@@ -200,6 +200,7 @@ import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
 import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { cpuHistory, runCpuWaste } from "./lib/cpu-waste.js";
 import { gitMemoryHistory, memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
@@ -1661,6 +1662,8 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
+import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
+import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
 import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
@@ -3032,6 +3035,8 @@ export function handedOffHeadRiskJudge(
     const spend = riskJudgeSpendCollector();
     let viewRead: Promise<RiskJudgeChangeView> | undefined;
     const readViewOnce = (): Promise<RiskJudgeChangeView> => (viewRead ??= (async () => readChangeView(pr.prUrl))());
+    let ruledOn: string | undefined;
+    const headFiles = pullRequestHeadFiles(pr.prUrl, pr.headSha);
     return {
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
@@ -3055,6 +3060,8 @@ export function handedOffHeadRiskJudge(
         },
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
+        headFiles,
+        captureInput: () => (ruledOn === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOn)),
         computedFacts: async () => riskJudgeComputedFacts({
           view: await readViewOnce(),
           dependsOn: task?.depends_on ?? [],
@@ -3076,7 +3083,7 @@ export function handedOffHeadRiskJudge(
             if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             return result;
           };
-          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log })(judged);
+          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log, onRuled: (prompt) => { ruledOn = prompt; } })(judged);
         },
         escalate: (verdict, action) =>
           escalateImpl(
@@ -27922,6 +27929,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
               ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
           ]),
         });
+        await runCpuWaste({ stateDir, log, ...cpuHistory(gitMemoryHistory(repoRoot, async () => []), { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), github: ghJsonAsync }) });
       };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
@@ -28283,13 +28291,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
   }
 }
 
-/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. */
+/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. The CPU
+ *  shares it measures are kept in `stateDir`. */
 export function daemonGardenPassSpawn(
   log: (step: string, extra?: Record<string, unknown>) => void,
   injected?: GardenPassSpawn,
   childOpts: Parameters<typeof childGardenPassSpawn>[0] = {},
+  stateDir?: string,
 ): GardenPassSpawn {
-  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }));
+  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }), { stateDir, log });
 }
 
 export function registeredGardenDueProbe(name: RegisteredGardenName, ctx: GardenBuildContext): () => boolean | Promise<boolean> {
