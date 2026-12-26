@@ -64,7 +64,13 @@ const MAIN_THREAD_STEP = DAEMON_LOOP_STALL_STEPS.cpu!;
 const BOOT_STEP = "daemon.boot";
 const SPAWNED_STEP = "run_child.spawned";
 const SERVE_STEP = "serve.cpu_budget";
-const READ_STEPS = [MAIN_THREAD_STEP, CONTAINER_CPU_STEP, SERVE_STEP, RUN_CHILD_CPU_STEP, GARDEN_PASS_STEP, BOOT_STEP, SPAWNED_STEP];
+/** The rows that say which commit a program runs from then on. A child runs the engine it was started with, which can be newer than
+ *  the daemon's, and serve's hours are counted by its supervisor, which can be older than the serve it started. */
+const COMMIT_ROWS: Record<string, readonly [runner: keyof Running, field: string]> = {
+  [BOOT_STEP]: ["daemon", "head_sha"], [SPAWNED_STEP]: ["child", "engine_sha"],
+  "serve.supervisor_start": ["supervisor", "sha"], "serve.supervisor_ready": ["serve", "sha"], "serve.handoff_done": ["serve", "toSha"],
+};
+const READ_STEPS = [MAIN_THREAD_STEP, CONTAINER_CPU_STEP, SERVE_STEP, RUN_CHILD_CPU_STEP, GARDEN_PASS_STEP, ...Object.keys(COMMIT_ROWS)];
 /** Container lines that a kind of their own already splits. */
 const SPLIT_ELSEWHERE = /^(?:daemon|run-child\.mjs|rmd garden)$/;
 
@@ -78,15 +84,19 @@ export interface CpuKindDay {
   parts: Record<string, number>;
   /** The most that a part missing from {@link parts}, or listed in only some rows, can have cost beyond what is counted. */
   unseen: number;
+  /** The commits whose work was measured, in the order they came. */
+  shas: string[];
+  /** The commits of the program that measured it, when that is another one. */
+  countedBy?: string[];
 }
 export interface CpuDay {
   day: string;
   /** Run children started that day: the load it carried. */
   load: number;
   kinds: Record<string, CpuKindDay>;
-  /** The commits that the daemon and its children ran, in the order they came. */
-  shas: string[];
 }
+/** The commit that each program runs, as far as the rows have told. */
+export type Running = Partial<Record<"daemon" | "child" | "serve" | "supervisor", string>>;
 interface Level { value: number; spread: number; day: string }
 export interface CpuFinding {
   reason: "dearer" | "more-often" | "steady";
@@ -99,10 +109,10 @@ export interface CpuFinding {
   /** Cores it costs the host: the rise alone, or for `steady` the whole. */
   cores: number;
   day: string;
-  /** The last commit of the newest day under the level, and the newest of the finding's day. */
+  /** The last commit that this kind ran on the newest day under the level, and the newest of the finding's day. */
   commits?: string;
 }
-interface CpuState { through?: string; days: CpuDay[]; best: Record<string, Level> }
+interface CpuState { through?: string; days: CpuDay[]; best: Record<string, Level>; running?: Running }
 
 export interface CpuWastePorts {
   stateDir: string;
@@ -123,12 +133,14 @@ export interface OpenWork {
 }
 
 /** A file such as the CLI is named by many open tasks, so work counts as under way on a part only when its text is about CPU too. */
-const ABOUT_CPU = /\bCPU\b|^perf[(:!]/m;
+const ABOUT_CPU = /\bcpu\b|^perf[(:!]/im;
+/** The same word for `git log --grep`, whose patterns know no \b. */
+const CPU_WORD = "(^|[^A-Za-z0-9_])[Cc][Pp][Uu]([^A-Za-z0-9_]|$)";
 
 /** What the memory loop's history reads of a checkout whose origin/main is current. */
 export interface CommitHistory {
   changed: (from: string, to: string, by: { files: readonly string[] }) => Promise<boolean>;
-  cut: (since: string, files: readonly string[]) => Promise<string | undefined>;
+  cut: (since: string, files: readonly string[], about: string) => Promise<string | undefined>;
 }
 
 /** Both history ports. A failed read is thrown, so a pass that could not look says so. */
@@ -137,7 +149,7 @@ export function cpuHistory(git: CommitHistory, { repo, tasks, github }: OpenWork
     changed: (from, to, files) => git.changed(from, to, { files }),
     underWay: async (_finding, files, since) => {
       if (files.length === 0) return undefined; // A program or a garden names no file to look for.
-      const cut = await git.cut(since, files);
+      const cut = await git.cut(since, files, CPU_WORD);
       if (cut !== undefined) return cut;
       const touches = (named: readonly string[] | undefined): boolean => named?.some((file) => files.includes(file)) === true;
       const task = (await tasks()).find((open) => touches(open.files) && ABOUT_CPU.test([open.title, open.rationale, open.design].join("\n")));
@@ -164,25 +176,34 @@ function quantile(values: readonly number[], share: number): number {
 }
 const round = (value: number): number => Math.round(value * 100) / 100;
 
-/** Folds a stream of rows into days and keeps no row, so a week's read costs no more heap than a day's. */
-export async function foldCpuDays(rows: AsyncIterable<Row>, fromDay: string, throughDay: string): Promise<CpuDay[]> {
-  interface Sum { unit: Unit; units: number; rows: number; scale: number; parts: Map<string, number>; unseen: number }
+const addOnce = (shas: string[], sha: string | undefined): void => void (sha !== undefined && !shas.includes(sha) && shas.push(sha));
+
+/** Folds a stream of rows into days and keeps no row, so a week's read costs no more heap than a day's. `running` says what ran
+ *  before the first row, and is left at what ran after the last. */
+export async function foldCpuDays(rows: AsyncIterable<Row>, fromDay: string, throughDay: string, running: Running = {}): Promise<CpuDay[]> {
+  interface Sum { unit: Unit; units: number; rows: number; scale: number; parts: Map<string, number>; unseen: number; shas: string[]; countedBy: string[] }
+  const engines = new Map<unknown, string>();
   const drafts = new Map<string, { day: CpuDay; sums: Map<string, Sum> }>();
   let bootedAt = -Infinity;
   for await (const row of rows) {
     const at = Date.parse(String(row.ts));
     if (!Number.isFinite(at)) continue;
     if (row.step === BOOT_STEP) bootedAt = at;
+    const [runner, field] = COMMIT_ROWS[String(row.step)] ?? [];
+    if (runner !== undefined && typeof row[field!] === "string") running[runner] = row[field!] as string;
+    if (row.step === SPAWNED_STEP && running.child !== undefined) engines.set(row.child_pid, running.child);
     const day = dayOf(at);
     if (day < fromDay || day > throughDay) continue;
-    const draft = drafts.get(day) ?? { day: { day, load: 0, kinds: {}, shas: [] }, sums: new Map<string, Sum>() };
+    const draft = drafts.get(day) ?? { day: { day, load: 0, kinds: {} }, sums: new Map<string, Sum>() };
     drafts.set(day, draft);
-    const add = (kind: string, unit: Unit, units: number, total: number, parts: Array<[string, number]>, unseen: number, scale = 1): void => {
-      const sum = draft.sums.get(kind) ?? { unit, units: 0, rows: 0, scale, parts: new Map<string, number>(), unseen: 0 };
+    const add = (kind: string, unit: Unit, units: number, total: number, parts: Array<[string, number]>, unseen: number, sha = running.daemon, scale = 1): void => {
+      const sum = draft.sums.get(kind) ?? { unit, units: 0, rows: 0, scale, parts: new Map<string, number>(), unseen: 0, shas: [], countedBy: [] };
       draft.sums.set(kind, sum);
       sum.units += units;
       sum.rows += 1;
       sum.unseen += unseen;
+      addOnce(sum.shas, sha);
+      if (kind === "serve") addOnce(sum.countedBy, running.supervisor);
       for (const [part, ms] of [[TOTAL_PART, total] as [string, number], ...parts]) sum.parts.set(part, (sum.parts.get(part) ?? 0) + ms);
     };
     const files = (frames: number): [Array<[string, number]>, number] => {
@@ -191,10 +212,8 @@ export async function foldCpuDays(rows: AsyncIterable<Row>, fromDay: string, thr
     };
     // A daemon's first half hour is a start, not its work, so a day of many restarts would read as a dear one.
     const settled = at - bootedAt >= THREAD_USE_ROW_MS * 1.5;
-    if (row.step === SPAWNED_STEP || row.step === BOOT_STEP) {
-      if (row.step === SPAWNED_STEP) draft.day.load += 1;
-      const sha = row.step === SPAWNED_STEP ? row.engine_sha : row.boot_head_sha;
-      if (typeof sha === "string" && sha !== "" && !draft.day.shas.includes(sha)) draft.day.shas.push(sha);
+    if (row.step === SPAWNED_STEP) {
+      draft.day.load += 1;
     } else if (row.step === MAIN_THREAD_STEP) {
       const window = num(row.profiled_ms), busy = num(row.busy_ms);
       if (settled && window && busy !== undefined) add("daemon", "hour", window / HOUR_MS, busy, ...files(THREAD_USE_FRAMES));
@@ -208,23 +227,23 @@ export async function foldCpuDays(rows: AsyncIterable<Row>, fromDay: string, thr
       // A start ends the processes that did the hour's work, so its row books nearly all of the hour to "children".
       if (cores === undefined || hours === 0 || num(row.boot_ms)) continue;
       add("serve", "hour", hours, cores * hours * HOUR_MS, list(row.threads).map((t): [string, number] => [`thread: ${String(t.name)}`, (num(t.cores) ?? 0) * hours * HOUR_MS]),
-        SERVE_THREAD_FLOOR_CORES * hours * HOUR_MS);
+        SERVE_THREAD_FLOOR_CORES * hours * HOUR_MS, running.serve);
     } else if (row.step === RUN_CHILD_CPU_STEP) {
       const own = num(row.cpu_ms), started = num(row.children_cpu_ms) ?? 0;
       if (own === undefined) continue;
       const [parts, unseen] = files(RUN_CHILD_CPU_FRAMES);
-      add(`child: ${String(row.kind)}`, "child", 1, own + started, [...parts, ["programs it started", started]], unseen, RUN_CHILD_CPU_ONE_IN);
+      add(`child: ${String(row.kind)}`, "child", 1, own + started, [...parts, ["programs it started", started]], unseen, engines.get(row.actor_pid) ?? running.child, RUN_CHILD_CPU_ONE_IN);
     } else if (row.step === GARDEN_PASS_STEP) {
       const own = num(row.cpuMs), started = num(row.descendantCpuMs) ?? 0;
       if (own !== undefined) add(`garden: ${String(row.name)}`, "pass", 1, own + started, [["its own process", own], ["programs it started", started]], 0);
     }
   }
   return [...drafts.values()].sort((a, b) => a.day.day < b.day.day ? -1 : 1).map(({ day, sums }) => {
-    for (const [kind, { unit, units, rows: count, scale, parts, unseen }] of [...sums].sort(([a], [b]) => a < b ? -1 : 1)) {
+    for (const [kind, { unit, units, rows: count, scale, parts, unseen, shas, countedBy }] of [...sums].sort(([a], [b]) => a < b ? -1 : 1)) {
       if ((unit === "hour" ? units : count) < MIN_UNITS[unit]) continue;
       const kept = [...parts].sort((a, b) => b[1] - a[1]);
       day.kinds[kind] = { unit, runs: unit === "hour" ? 24 : count * scale, unseen: round(Math.max(unseen, kept[PARTS_KEPT]?.[1] ?? 0) / units),
-        parts: Object.fromEntries(kept.slice(0, PARTS_KEPT).map(([part, ms]) => [part, round(ms / units)])) };
+        parts: Object.fromEntries(kept.slice(0, PARTS_KEPT).map(([part, ms]) => [part, round(ms / units)])), shas, ...(countedBy.length > 0 ? { countedBy } : {}) };
     }
     return day;
   });
@@ -287,7 +306,7 @@ export function cpuGrowth({ days, best }: Pick<CpuState, "days" | "best">): CpuF
     const series = (part: string): Reading[] => seriesOf(days, kind, part);
     const finding = (reason: "dearer" | "more-often", part: string, level: number): CpuFinding => {
       const now = series(part).at(-1)!.least, rise = now - level;
-      const under = series(part).slice(0, -2).findLast((r) => r.least <= level)?.day.shas.at(-1), to = today.shas.at(-1);
+      const under = series(part).slice(0, -2).findLast((r) => r.least <= level)?.day.kinds[kind]!.shas.at(-1), to = held.shas.at(-1);
       return { reason, kind, part, unit: held.unit, now, level: round(level), day: today.day,
         cores: rise * (reason === "dearer" ? held.runs : held.parts[TOTAL_PART]!) / DAY_MS,
         ...(under !== undefined && to !== undefined ? { commits: `${under}..${to}` } : {}) };
@@ -359,7 +378,7 @@ async function forgetOldCounts(state: CpuState, changed: CpuWastePorts["changed"
   const forgotten: string[] = [];
   for (const kind of new Set(state.days.flatMap((day) => Object.keys(day.kinds)))) {
     const measured = state.days.filter((day) => day.kinds[kind]);
-    const ran = measured.flatMap(({ day, shas }) => shas.map((sha) => ({ day, sha })));
+    const ran = measured.flatMap(({ day, kinds }) => (kinds[kind]!.countedBy ?? kinds[kind]!.shas).map((sha) => ({ day, sha })));
     const files = countedBy(kind);
     let last: string | undefined;
     if (ran.length === 0 || !await differs(ran[0]!.sha, ran.at(-1)!.sha, files)) continue;
@@ -385,16 +404,18 @@ async function pass(ports: CpuWastePorts): Promise<void> {
   if (state.through !== undefined && state.through >= through) return;
   const firstDay = Math.max(startOf(through) - (BACKFILL_DAYS - 1) * DAY_MS, state.through === undefined ? 0 : startOf(state.through) + DAY_MS);
   const unread: string[] = [];
+  const running: Running = { ...state.running };
   // An hour earlier, for the boot that a day's first rows belong to.
-  const days = await foldCpuDays((ports.rows ?? ledgerRows)(ports.stateDir, iso(firstDay - HOUR_MS), (file) => void unread.push(file)), dayOf(firstDay), through);
+  const days = await foldCpuDays((ports.rows ?? ledgerRows)(ports.stateDir, iso(firstDay - HOUR_MS), (file) => void unread.push(file)), dayOf(firstDay), through, running);
   if (unread.length > 0) return ports.log("cpu_waste.declined", { reason: "ledger read incomplete", unread: unread.length, failed: true });
   for (const day of days) {
     state.days = [...state.days, day].slice(-KEEP_DAYS);
     keepBestWeeks(state);
-    ports.log("cpu_waste.day", { ...day, shas: day.shas.length });
+    ports.log("cpu_waste.day", { ...day });
   }
   const recounted = await forgetOldCounts(state, ports.changed);
   state.through = through;
+  state.running = running;
   writeAtomic(path, JSON.stringify(state) + "\n");
   const today = days.at(-1);
   if (today?.day !== through) return; // Nothing ran on the newest day.
@@ -403,7 +424,8 @@ async function pass(ports: CpuWastePorts): Promise<void> {
   const steady = steadyCpu(state.days);
   const free = async (finding: CpuFinding): Promise<boolean> => {
     const files = /^(?:src|scripts)\//.test(finding.part) ? [finding.part] : [];
-    const by = today.shas[0] === undefined ? "a day whose rows name no commit" : await ports.underWay(finding, files, today.shas[0]);
+    const since = today.kinds[finding.kind]!.shas[0];
+    const by = since === undefined ? "a day whose rows name no commit" : await ports.underWay(finding, files, since);
     if (by !== undefined) held.push(`${describe(finding)}, held by ${by}`);
     return by === undefined;
   };

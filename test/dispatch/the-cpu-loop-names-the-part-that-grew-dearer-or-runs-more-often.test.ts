@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { cpuHistory, runCpuWaste, SERVE_THREAD_FLOOR_CORES, type CpuDay, type CpuWastePorts } from "#src/lib/cpu-waste.js";
+import { cpuHistory, foldCpuDays, runCpuWaste, SERVE_THREAD_FLOOR_CORES, type CpuDay, type CpuWastePorts } from "#src/lib/cpu-waste.js";
+import { daemonBoot } from "#src/lib/daemon.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
 import { gitMemoryHistory, MEMORY_WASTE_OFF } from "#src/lib/memory-waste.js";
 import { SERVE_CPU_BUDGET_THREAD_FLOOR_CORES } from "#src/lib/serve-supervisor.js";
@@ -17,7 +18,7 @@ const LANDING = "src/lib/feedback-landing.ts";
 const LEDGER = "src/lib/ledger-union.ts";
 
 /** One day of the fleet: seconds of the daemon's main thread an hour by function, and the runs and passes it started. */
-interface Day { daemon?: Record<string, number>; load?: number; triage?: number; triageMs?: number; garden?: number; container?: Record<string, number>; serve?: number; sha?: string; bootEvery?: number }
+interface Day { daemon?: Record<string, number>; load?: number; triage?: number; triageMs?: number; garden?: number; container?: Record<string, number>; serve?: number; bootEvery?: number }
 const NORMAL = { [`sweep ${LANDING}`]: 300, [`parse ${LEDGER}`]: 600 };
 
 function fleet(t: TestContext) {
@@ -37,14 +38,17 @@ function fleet(t: TestContext) {
     },
   };
   const add = ({ daemon = NORMAL, load = 80, triage = 16, triageMs = 30_000, garden = 60_000, container = { "daemon / daemon": 900, "builds / test file": 1500 },
-    serve = 0.2, sha = `sha${days}`, bootEvery = 24 }: Day = {}): void => {
+    serve = 0.2, bootEvery = 24 }: Day = {}): void => {
     const start = FIRST + days * DAY;
     const row = (ms: number, step: string, fields: Row): void => void rows.push({ ts: new Date(start + ms).toISOString(), step, ...fields });
     const frames = (seconds: Record<string, number>, share: number): Row[] => Object.entries(seconds).sort((a, b) => b[1] - a[1])
       .map(([name, s]) => ({ function: name.split(" ")[0], url: name.split(" ")[1], line: 1, self_ms: s * 1_000 * share }));
     const total = (seconds: Record<string, number>): number => Object.values(seconds).reduce((sum, s) => sum + s, 0) * 1_000;
+    // The daemon, the engine of its children and serve each run a commit of their own, and serve's supervisor stays up.
+    if (days === 0) row(0, "serve.supervisor_start", { sha: "sup0" });
+    row(1, "serve.handoff_done", { fromSha: `srv${days - 1}`, toSha: `srv${days}` });
     for (let hour = 0; hour < 24; hour++) {
-      if (hour % bootEvery === 0) row(hour * HOUR, "daemon.boot", { boot_head_sha: sha });
+      if (hour % bootEvery === 0) row(hour * HOUR, "daemon.boot", { head_sha: `sha${days}` });
       const started = bootEvery < 24 && hour % bootEvery === 0;
       row(hour * HOUR + 2, "serve.cpu_budget", { steady_cores: serve * (started ? 2 : 1), window_ms: HOUR, boot_ms: started ? 60_000 : 0,
         threads: [started ? { name: "children", cores: serve * 5 } : { name: "read-model", cores: serve / 2 }] });
@@ -55,8 +59,8 @@ function fleet(t: TestContext) {
           lines: Object.entries(container).map(([name, s]) => ({ work: name.split(" / ")[0], program: name.split(" / ")[1], cpu_ms: s * 500 })), omitted_lines: 0 });
       }
     }
-    for (let i = 0; i < load; i++) row(i * DAY / load + 5, "run_child.spawned", { engine_sha: sha });
-    for (let i = 0; i < triage; i++) row(i * DAY / triage + 6, "run_child.main_thread_cpu", { kind: "triage", cpu_ms: triageMs, children_cpu_ms: 0, top_callers: [{ function: "read", url: LEDGER, self_ms: triageMs }] });
+    for (let i = 0; i < load; i++) row(i * DAY / load + 5, "run_child.spawned", { engine_sha: `eng${days}`, child_pid: i });
+    for (let i = 0; i < triage; i++) row(i * DAY / triage + 6, "run_child.main_thread_cpu", { actor_pid: i, kind: "triage", cpu_ms: triageMs, children_cpu_ms: 0, top_callers: [{ function: "read", url: LEDGER, self_ms: triageMs }] });
     row(DAY - HOUR, "garden.pass", { name: "judge", cpuMs: garden, descendantCpuMs: 0 });
     rows.sort((a, b) => String(a.ts) < String(b.ts) ? -1 : 1);
     days += 1;
@@ -77,7 +81,7 @@ test("W1-T19182: a source file that costs more on two days running is named with
   assert.deepEqual(grown(await next(dear)), [`daemon: ${LANDING} is dearer, 300.0 s to 900.0 s each hour, 0.17 cores, sha7..sha9`]);
   const day = steps("cpu_waste.day").at(-1) as unknown as CpuDay;
   assert.equal(day.load, 80);
-  assert.deepEqual(day.kinds.daemon, { unit: "hour", runs: 24, unseen: 0, parts: { total: 1_500_000, [LANDING]: 900_000, [LEDGER]: 600_000 } });
+  assert.deepEqual(day.kinds.daemon, { unit: "hour", runs: 24, unseen: 0, shas: ["sha9"], parts: { total: 1_500_000, [LANDING]: 900_000, [LEDGER]: 600_000 } });
   assert.deepEqual(Object.keys(day.kinds), ["child: triage", "container", "daemon", "garden: judge", "serve"]);
 });
 
@@ -118,7 +122,7 @@ test("W1-T19182: more children at the same cost are named as more runs, and a bu
   const busy = { load: 240, triage: 90, daemon: { [`sweep ${LANDING}`]: 900, [`parse ${LEDGER}`]: 1800 } };
   await next(busy);
   const found = await next(busy);
-  assert.deepEqual(grown(found), ["child: triage runs more often: 128 to 720 a day, 0.21 cores, sha7..sha9"]);
+  assert.deepEqual(grown(found), ["child: triage runs more often: 128 to 720 a day, 0.21 cores, eng7..eng9"]);
   assert.ok((found.not_findings as string[]).some((note) => /ledger-union\.ts is dearer.*no more than the day's work grew/.test(note)));
 });
 
@@ -140,8 +144,8 @@ test("W1-T19182: a garden pass and a serve thread are judged like any other work
   assert.deepEqual(grown(await next({ garden: 2_060_000 })), []);
   const dear = { garden: 3_600_000, serve: 0.5 };
   await next(dear);
-  assert.deepEqual(grown(await next(dear)).map((line) => line.split(", sha")[0]), ["serve: thread: read-model is dearer, 378.0 s to 900.0 s each hour, 0.14 cores",
-    "garden: judge: its own process is dearer, 60.0 s to 3600.0 s each pass, 0.04 cores"]);
+  assert.deepEqual(grown(await next(dear)), ["serve: thread: read-model is dearer, 378.0 s to 900.0 s each hour, 0.14 cores, srv9..srv11",
+    "garden: judge: its own process is dearer, 60.0 s to 3600.0 s each pass, 0.04 cores, sha7..sha11"]);
 });
 
 test("W1-T19182: a start is left out, so a day of many restarts is no dear day", async (t) => {
@@ -155,13 +159,50 @@ test("W1-T19182: a start is left out, so a day of many restarts is no dear day",
 });
 
 test("W1-T19182: days counted by older code are forgotten for that kind alone", async (t) => {
+  /** The code that counts changed between the seventh and the eighth commit of one program. */
+  const changedIn = (program: string, file: string) => async (from: string, to: string, files: readonly string[]): Promise<boolean> =>
+    files.includes(file) && from.startsWith(program) && Number(from.slice(3)) < 8 && Number(to.slice(3)) >= 8;
+  const profiler = "src/lib/loop-stall-profiler.ts";
   const { control, next, settle } = fleet(t);
   await settle();
-  // The daemon of the ninth day is the first whose profile names functions another way.
-  control.changed = async (from, to, files) => files.includes("src/lib/loop-stall-profiler.ts") && !files.includes("src/lib/run-child-cpu.ts") && Number(from.slice(3)) < 8 && Number(to.slice(3)) >= 8;
+  control.changed = changedIn("sha", profiler);
   const dear = { daemon: { ...NORMAL, [`sweep ${LANDING}`]: 900 }, garden: 9_600_000 };
   assert.deepEqual((await next(dear)).recounted, ["daemon to 2026-12-08"]);
   assert.deepEqual(grown(await next(dear)).map((line) => line.split(" is dearer")[0]), ["garden: judge: its own process"]);
+  // The children's engine moved first: the daemon's days were still counted as before.
+  const other = fleet(t);
+  await other.settle();
+  other.control.changed = changedIn("eng", profiler);
+  assert.deepEqual((await other.next()).recounted, ["child: triage to 2026-12-08"]);
+  // A newer serve does not count itself: its supervisor does, and that one still runs its old commit.
+  other.control.changed = changedIn("srv", "src/lib/serve-supervisor.ts");
+  assert.deepEqual((await other.next()).recounted, []);
+});
+
+test("W1-T19182: each kind of work names the commit that ran it, from the rows the programs write", async () => {
+  const at = (minute: number): string => new Date(FIRST + minute * 60_000).toISOString();
+  const boot: Row[] = [];
+  await daemonBoot((step, extra = {}) => void boot.push({ ts: at(0), step, ...extra }), { PATH: "/usr/bin:/bin", HOME: "/home/op", RMD_SPAWN_HELPER: "off" },
+    undefined, undefined, undefined, undefined, undefined, false, undefined, "dddd");
+  const child = (minute: number, actor_pid: number): Row => ({ ts: at(minute), step: "run_child.main_thread_cpu", kind: "triage", actor_pid, cpu_ms: 1, children_cpu_ms: 0, top_callers: [] });
+  const hour = (h: number): Row[] => [{ ts: at(h * 60 + 50), step: "daemon.main_thread_cpu", profiled_ms: HOUR, busy_ms: 1, top_callers: [] },
+    { ts: at(h * 60 + 51), step: "serve.cpu_budget", steady_cores: 0.2, window_ms: HOUR, boot_ms: 0, threads: [] }];
+  const running = { supervisor: "ssss", serve: "aaaa" };
+  const [day] = await foldCpuDays((async function* () {
+    yield* boot;
+    yield { ts: at(1), step: "run_child.spawned", engine_sha: "e111", child_pid: 1 };
+    yield { ts: at(2), step: "run_child.spawned", engine_sha: "e222", child_pid: 2 };
+    // Started before the engine moved, and ended after it.
+    for (let i = 0; i < 10; i++) yield child(3 + i, 1);
+    for (let h = 0; h < 6; h++) {
+      yield* hour(h);
+      if (h === 2) yield { ts: at(h * 60 + 55), step: "serve.handoff_done", fromSha: "aaaa", toSha: "bbbb" };
+    }
+  })(), "2026-12-01", "2026-12-01", running);
+  assert.deepEqual(Object.fromEntries(Object.entries(day!.kinds).map(([kind, { shas, countedBy }]) => [kind, { shas, countedBy }])), {
+    "child: triage": { shas: ["e111"], countedBy: undefined }, daemon: { shas: ["dddd"], countedBy: undefined }, serve: { shas: ["aaaa", "bbbb"], countedBy: ["ssss"] },
+  });
+  assert.deepEqual(running, { supervisor: "ssss", serve: "bbbb", daemon: "dddd", child: "e222" });
 });
 
 test("W1-T19182: a day is judged once, and a ledger that was not read whole, a running pass or the off switch judges nothing", async (t) => {
@@ -209,13 +250,17 @@ test("W1-T19182: a landed cut, an open CPU task or an open CPU pull request on t
   };
   const first = commit("a.ts", "feat: a");
   const second = commit("b.ts", "perf: b costs less");
+  commit("e.ts", "fix: reduce CPU use");
+  commit("f.ts", "fix(f): spend less cpu on f");
+  commit("g.ts", "fix: hold 40 MiB less");
   const calls: string[] = [];
   const asked = (path: string): boolean => calls.some((call) => call.includes(path));
   const { changed, underWay } = cpuHistory(gitMemoryHistory(repo.dir, async () => []), { repo: "o/r",
-    tasks: async () => [{ id: "W1-T1", title: "Rename a", files: ["a.ts"] }, { id: "W1-T2", title: "Less CPU in c", files: ["c.ts"] }, { id: "W1-T3", title: "CPU, no files" }],
+    tasks: async () => [{ id: "W1-T1", title: "Rename a", files: ["a.ts"] }, { id: "W1-T2", title: "Less CPU in c", files: ["c.ts"] }, { id: "W1-T3", title: "CPU, no files" },
+      { id: "W1-T4", title: "reduce cpu use", files: ["h.ts"] }],
     github: async (args) => {
       calls.push(args[1]!);
-      return args[1]!.includes("/files") ? [{ filename: "d.ts" }] : [{ number: 7, title: "fix: words", body: null }, { number: 8, title: "perf(x): d", body: "" }];
+      return args[1]!.includes("/files") ? [{ filename: args[1]!.includes("/9/") ? "i.ts" : "d.ts" }] : [{ number: 7, title: "fix: words", body: null }, { number: 8, title: "perf(x): d", body: "" }, { number: 9, title: "fix: i", body: "Reduces cpu use" }];
     } });
   const ask = (file: string, since = first) => underWay({ reason: "dearer", kind: "daemon", part: file, unit: "hour", now: 1, level: 0, cores: 1, day: "" }, file === "" ? [] : [file], since);
   assert.equal(await changed(first, second, ["b.ts"]), true);
@@ -223,8 +268,13 @@ test("W1-T19182: a landed cut, an open CPU task or an open CPU pull request on t
   assert.equal(await ask(""), undefined);
   assert.equal(await ask("b.ts"), "perf: b costs less");
   assert.equal(await ask("c.ts"), "W1-T2");
+  assert.equal(await ask("e.ts"), "fix: reduce CPU use");
+  assert.equal(await ask("f.ts"), "fix(f): spend less cpu on f");
+  assert.equal(await ask("h.ts"), "W1-T4");
   assert.equal(calls.length, 0);
   assert.equal(await ask("d.ts"), "#8");
+  assert.equal(await ask("i.ts"), "#9");
+  assert.equal(await ask("g.ts"), undefined, "a cut of memory is no cut of CPU");
   assert.equal(await ask("a.ts"), undefined);
   assert.ok(asked("/8/files"));
   assert.ok(!asked("/7/files"));
