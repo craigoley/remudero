@@ -7,6 +7,7 @@ import { readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:f
 import { join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
+import { readValidatedRotationDigest } from "#src/lib/ledger-union.js";
 import { postedLiveReviewOf, readShadowPairRows } from "#src/lib/review-shadow-pairs.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -42,7 +43,7 @@ test("shadow pair read criterion 2: a kept review.posted row holds only the fiel
   const full = {
     ts: "2026-12-05T01:00:00.000Z", run_id: "r1", task_id: "REVIEW", step: "review.posted", state: "failure",
     pr_url: "https://github.com/o/r/pull/9", head_sha: "abc", review_attempt_id: "att-1", body: "x".repeat(20_000),
-    evaluator_provenance: { provider: "codex", requestedModel: "m-1", servedModel: "m-1-served", promptDigest: "d".repeat(64) },
+    evaluator_provenance: { provider: "codex", requestedModel: "m-1", routedModel: "m-1-routed", servedModel: "m-1-served", promptDigest: "d".repeat(64) },
     decision_verdict: { criteria: [{ claim: "c1", met: false, reason: "r".repeat(5_000), proof_exec: "executed_fail" }], reasons: ["why"] },
   };
   const fx = writeLedger([{ ...full, head_sha: "live" }], { rotations: [{ at: "2026-12-05T00:30:00.000Z", gz: true, rows: [full] }] });
@@ -50,11 +51,30 @@ test("shadow pair read criterion 2: a kept review.posted row holds only the fiel
     const rows = await readShadowPairRows(fx.dir);
     const expected = (head: string) => ({
       ts: full.ts, step: "review.posted", state: "failure", pr_url: full.pr_url, head_sha: head, review_attempt_id: "att-1",
-      evaluator_provenance: { provider: "codex", requestedModel: "m-1", servedModel: "m-1-served" }, decision_verdict: { criteria: [{ claim: "c1", met: false }] },
+      // The expected provenance line: every model field the pairing reads, and not the prompt digest.
+      evaluator_provenance: { provider: "codex", requestedModel: "m-1", routedModel: "m-1-routed", servedModel: "m-1-served" }, decision_verdict: { criteria: [{ claim: "c1", met: false }] },
     });
     assert.deepEqual(rows.sort((a, b) => String(a.head_sha).localeCompare(String(b.head_sha))), [expected("abc"), expected("live")]);
     assert.ok(postedLiveReviewOf(full) !== undefined, "positive control: the full row is a pairable live review");
     assert.deepEqual(rows.map((row) => postedLiveReviewOf(row)), [postedLiveReviewOf(full), postedLiveReviewOf({ ...full, head_sha: "live" })]);
+  } finally {
+    rmSync(fx.dir, { recursive: true, force: true });
+  }
+});
+
+test("provenance matches checkpoint after update", async () => {
+  const row = { ...posted("archived"), evaluator_provenance: { provider: "codex", requestedModel: "m-1", routedModel: "m-1-routed", servedModel: "m-1-served", promptDigest: "d".repeat(64) } };
+  const expected = { provider: "codex", requestedModel: "m-1", routedModel: "m-1-routed", servedModel: "m-1-served" };
+  const fx = writeLedger([], { rotations: [{ at: "2026-12-04T08:30:00.000Z", gz: true, rows: [row] }] });
+  try {
+    const rows = await readShadowPairRows(fx.dir);
+    assert.deepEqual(rows.map((r) => r.evaluator_provenance), [expected]);
+    const [archive] = readdirSync(fx.dir).filter((name) => name.endsWith(".gz"));
+    const stat = statSync(join(fx.dir, archive!));
+    const checkpoint = await readValidatedRotationDigest(join(fx.dir, "cache", "rotation-digests", "review-shadow-pairs", `${archive}.json`),
+      { holder: "review-shadow-pairs", archive: archive!, key: `${stat.size}:${stat.mtimeMs}`, reducerVersion: "3" });
+    assert.ok(checkpoint.kind === "hit", `the rotation's checkpoint is readable, got ${checkpoint.kind}`);
+    assert.deepEqual(checkpoint.read.rows.map((r) => (r as Record<string, unknown>).evaluator_provenance), [expected]);
   } finally {
     rmSync(fx.dir, { recursive: true, force: true });
   }
