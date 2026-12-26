@@ -1814,6 +1814,8 @@ export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => b
   /** W1-T18194: a due restart is deferred, so the pass starts no draft batch that would hold it longer. */
   restartWaiting?: () => boolean;
   conflictGarden?: SweepConflictGarden;
+  /** W1-T19108: the bound this full pass runs under, learned or policy, so an exit that waits for the pass waits by it. */
+  boundMs?: number;
 };
 
 /** One pending "run this task now" kick. `repo` is set for a repo-scoped marker (W1-T429) and absent for a
@@ -2353,6 +2355,8 @@ export interface DaemonDeps {
   plainBackfill?: PlainBackfillDeps;
   /** W1-T8950: writes a recommended decision for each operator inbox item, on its own timer beside the plain backfill. */
   recommendationBackfill?: RecommendationBackfill;
+  /** W1-T19207: stores one short written summary a day of what merged here, on its own timer. Absent in tests that do not exercise it. */
+  changesSummary?: (intervalMs: number) => { stop: () => void; isBusy: () => boolean };
   /** W1-T4089: files and folds the fleet's own findings, on its own timer beside the main loop. */
   fleetLane?: FleetLaneDeps<number | Promise<number>>;
   /** W1-T9097: the lane governor's mode, memory reading and CPU count (lib/lane-governor.ts). Absent, the real ports over
@@ -3104,6 +3108,26 @@ function opsCatalogShadowRow(
     void error;
     return refused("comparison_failed");
   }
+}
+
+/** W1-T15840: a refused schedule holds no filing age, yet its filing snapshot still dates tasks. Observation only: pick
+ *  waits and starvation rows read these times; ordering, the expedite yield included, never does. */
+export interface DispatchObservationContext extends DispatchValueContext {
+  readonly observationFiledAtByTaskId?: ReadonlyMap<string, number>;
+}
+
+/** {@link dispatchReadySince}, plus the later of an observation-only filing time and the last dependency's merge. */
+function observedReadySince(
+  eligible: readonly Task[], context: DispatchObservationContext | undefined, nowMs: number,
+  mergedAtById: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const readySince = dispatchReadySince(eligible, context, nowMs, mergedAtById);
+  for (const task of eligible) {
+    const filedAt = context?.observationFiledAtByTaskId?.get(task.id);
+    if (filedAt === undefined) continue;
+    readySince.set(task.id, Math.max(filedAt, ...task.depends_on.map(dep => mergedAtById.get(dep) ?? -Infinity)));
+  }
+  return readySince;
 }
 
 export function dispatchPickPayload(
@@ -4320,7 +4344,10 @@ function startInFlightTicker(
             const last = sweepRetrigger.state.lastRunAtMs;
             const trigger = eventWakePending ? "github-event" : "interval";
             if (eventWakePending || last === undefined || nowMs - last >= sweepRetrigger.intervalMs) {
-              const halt = deps.checkStop?.() ?? deps.checkPause?.();
+              // W1-T19108: a prepared exit waits only for the pass it found running. One started after that was cut off by the
+              // exit: 6 of the 7 daemon.sweep.failed rows of 2026-12-19..26. The wake stays pending; the successor passes at boot.
+              const halt = deps.checkStop?.() ?? deps.checkPause?.() ??
+                (sweepRetrigger.exitPrepared?.() ? "a decided restart waits for no new full pass" : undefined);
               if (halt) {
                 log("daemon.sweep.retrigger_held", { phase: owner.phase, detail: halt, trigger });
               } else if (sweepRetrigger.slot.busy()) {
@@ -4461,6 +4488,8 @@ interface SweepRetrigger {
   latchedAdmission?: () => RestartAdmission | undefined;
   recycleWaitAdmission?: () => RestartAdmission;
   restartDecided?: () => boolean;
+  /** W1-T19108: true from the moment a restart's exit is prepared until it is withdrawn. */
+  exitPrepared?: () => boolean;
 }
 
 /** Share the pass gate across iteration, freshness exit and in-flight retrigger to prevent drift (W1-T1272). Pass a continuation that rereads STOP/PAUSE;
@@ -4538,6 +4567,7 @@ async function runGatedSweep(
       return reason;
     };
     continueReviewAdmissions.workerAdmissionHold = workerAdmissionHold;
+    continueReviewAdmissions.boundMs = bound.boundMs;
     if (!recyclePause) continueReviewAdmissions.conflictGarden = liveness?.conflictGarden;
     continueReviewAdmissions.restartWaiting = () => liveness?.restartWaiting === true;
     let endedEarly = false;
@@ -5583,7 +5613,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     if (unit !== undefined) return `running:${unit.kind}`;
     if (inboxDraftBatchesInFlight() > 0) return "running:inbox-draft";
     const busy = { "pr-action": prActionPumpRef, "improvement-action": improvementActionPumpRef, "plain-backfill": plainBackfill,
-      "recommendation-backfill": recommendationBackfill, "inbox-responder": inboxResponder };
+      "recommendation-backfill": recommendationBackfill, "changes-summary": changesSummary, "inbox-responder": inboxResponder };
     const pump = Object.entries(busy).find(([, ref]) => ref?.isBusy())?.[0];
     return pump && `running:${pump}`;
   };
@@ -5752,6 +5782,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     latchedAdmission: () => latchedAdmission(),
     recycleWaitAdmission: () => recycleWait(),
     restartDecided: () => sweepStopsForRestart(),
+    exitPrepared: () => preparedFreshnessExit !== undefined,
     slot: {
       busy: () => backgroundSweep !== undefined || sweepLiveness.inFlight,
       adopt: (started) => {
@@ -6186,6 +6217,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   const pickWaits = dispatchPickWaits(bootReads.live, SWEEP_BOUND_WINDOW);
   const readySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
     dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
+  const observedReadySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
+    observedReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
   const captureExpediteFrontier = (plan: Plan, opts: NextRunnableOpts, limit: number) => {
     const lanes = opts.expediteLanes ?? (opts.inFlight?.length ?? 0) + limit;
     if (!previousStartExpedited || lanes > 1 || limit <= 0) return captureDispatchFrontier(plan, opts);
@@ -6204,7 +6237,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     occupied: readonly Task[], context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
     const bound = starvationWaitBound(pickWaits);
-    const readySinceById = readySinceFor([...eligible, ...picked], context, nowMs);
+    const readySinceById = observedReadySinceFor([...eligible, ...picked], context, nowMs);
     for (const task of picked) {
       const readySince = readySinceById.get(task.id);
       const wait = readySince === undefined ? NaN : nowMs - readySince;
@@ -6236,7 +6269,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     const nowMs = daemonClock.now();
     const filtered = { ...declined, [RETIRED_STILL_OPEN_REASON]: retiredStillOpenIds(current.tasks) };
     for (const row of observeDispatchFrontier({ eligible, picked, filtered, context, nowMs,
-      readySinceById: readySinceFor(eligible, context, nowMs), lastRowDayByReason: frontierSummaryDays })) {
+      readySinceById: observedReadySinceFor(eligible, context, nowMs), lastRowDayByReason: frontierSummaryDays })) {
       frontierSummaryDays.set(row.reason, utcDayOf(nowMs));
       log(DISPATCH_FRONTIER_SUMMARY_STEP, { ...row });
     }
@@ -6755,6 +6788,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   // W1-T4087: its own timer, so a main loop busy for many minutes never delays a plain message.
   const plainBackfill = deps.plainBackfill ? startPlainBackfill(deps.plainBackfill, pollIntervalMs, log) : undefined;
   const recommendationBackfill = deps.recommendationBackfill ? startRecommendationBackfill(deps.recommendationBackfill, pollIntervalMs, log) : undefined;
+  const changesSummary = deps.changesSummary?.(pollIntervalMs);
   // W1-T4089: the fleet's own findings, filed at the pace the fleet merges work.
   const fleetLaneDeps = deps.fleetLane;
   const fleetLane = fleetLaneDeps ? startFleetLane(() => triageFleetLaneAsync(fleetLaneDeps), pollIntervalMs, log) : undefined;
@@ -6800,7 +6834,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     try { if (pauseReview.clock) await stopPauseReviewClock(report); }
     catch (reason) { /* Retained in the cleanup AggregateError, after every other stop is attempted. */ failures.push(reason); }
     for (const stop of [
-      () => postedPassLaneRef.stop(), () => prActionPumpRef.stop(), () => improvementActionPumpRef.stop(), () => plainBackfill?.stop(), () => recommendationBackfill?.stop(), () => fleetLane?.stop(),
+      () => postedPassLaneRef.stop(), () => prActionPumpRef.stop(), () => improvementActionPumpRef.stop(), () => plainBackfill?.stop(), () => recommendationBackfill?.stop(), () => changesSummary?.stop(), () => fleetLane?.stop(),
       () => inboxResponder?.stop(), () => gardenerRef.stop(), () => uninstallReviewLaneTransition(),
     ]) {
       try { stop(); }
@@ -10862,6 +10896,10 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         ...(release.provider ? { provider: release.provider, recovered_task_id: release.recoveredTaskId, recovered_step: release.recoveredStep } : {}),
       });
     }
+    // W1-T19216: a finished build whose files were granted, or whose refused proof was corrected, already won its lane once. It
+    // goes on ahead of fresh starts, as a yielded build does; at its ordinary place six such builds had waited 5 to 24 hours.
+    const resumeFirst = (): Set<string> => new Set([...resumableHandoffs.keys(), ...[...independentBlockReleasesThisPass]
+      .filter(([, release]) => release.evidence === "scope_granted" || release.evidence === "proof_corrected").map(([taskId]) => taskId)]);
     let terminalPreDispatchRefusalRevisions: ReadonlyMap<string, string> = new Map();
     try {
       terminalPreDispatchRefusalRevisions = tickTiming.probe("readTerminalPreDispatchRefusalRevisions", () =>
@@ -10984,7 +11022,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       inputAnswer: deps.taskInputAnswer,
       isOpenPr: deps.isOpenPr,
       // A run the harness yielded before its PR is walked ahead of fresh starts, so a yield never costs its queue place.
-      resumableTaskIds: new Set(resumableHandoffs.keys()),
+      resumableTaskIds: resumeFirst(),
       // A parked blocker is excluded before the open-PR check, so the existing idle census names it
       // as `continued-this-pass`. Its descendants remain excluded independently by `unmet-deps`.
       excludeIds: new Set([
@@ -12046,7 +12084,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
             dispatchValueContext: timing.probe("buildDispatchValueContext", () => deps.buildDispatchValueContext?.(snapshot.plan, snapshot.isMerged)),
             machineShare: machineShareFor(snapshot.plan, tickMachineShareRows, phaseStarts),
             // Re-read at each refill: a lane that settled since the tick began may have written or spent a receipt.
-            resumableTaskIds: new Set(resumableHandoffs.keys()),
+            resumableTaskIds: resumeFirst(),
             excludeIds: new Set([...(refillDispatchOpts.excludeIds ?? []), ...pendingMergedCredit, ...passIds,
               ...[...refillProposals].map((proposal) => proposal.id)]),
             // W1-T8502: pack the pool disjoint from the occupied lanes too, so a head they block cannot crowd out the rest.

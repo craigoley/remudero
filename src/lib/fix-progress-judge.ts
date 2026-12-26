@@ -525,6 +525,10 @@ export function buildFixProgressInput(facts: {
         reviewerFailures: failuresOfDispatch(row) };
       rounds.push(round);
       if (id) byId.set(id, round);
+    } else if (row.step === "fix.scope_amendment" && row.outcome === "amendment_merged") {
+      // W1-T19218: an ops amendment gets this row and no pr.terminal row, often after the next round was dispatched.
+      const number = Number(row.amendmentNumber ?? row.amendment_number);
+      for (const round of rounds) if (round.scopeAmendment?.number === number) round.scopeAmendment = { number, state: "merged" };
     } else if (row.step === "fix.scope_amendment") {
       const round = rounds.at(-1);
       if (!round) continue;

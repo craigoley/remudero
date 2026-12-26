@@ -161,8 +161,8 @@ export interface ScoutSources {
   plan: () => PlanInventory;
   /** The ops catalog, where the scout's records are filed. Absent: the configured plan destination's; undefined when there is none. */
   opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
-  /** Task id → the instant its merge reached main, for merges since the given instant. */
-  mergedTasks: (sinceIso: string) => ReadonlyMap<string, number>;
+  /** Task id → the instant its merge reached main, for merges since the given instant. `credited` holds the tasks whose plan record says merged. */
+  mergedTasks: (sinceIso: string, credited: ReadonlySet<string>) => ReadonlyMap<string, number>;
   mergedLastDay: () => number;
   /** Steps a gardener's own scorecard already prices: covered by definition. */
   pricedSteps: () => ReadonlySet<string>;
@@ -627,7 +627,8 @@ const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: numbe
 export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const nowMs = sources.clock.now();
   const plan = sources.plan();
-  const merged = sources.mergedTasks(iso(nowMs - Math.max(SCOUT_MERGED_COVERAGE_MS, 4 * SCOUT_SURVIVAL_WINDOW_MS)));
+  const merged = sources.mergedTasks(iso(nowMs - Math.max(SCOUT_MERGED_COVERAGE_MS, 4 * SCOUT_SURVIVAL_WINDOW_MS)),
+    new Set(plan.all.flatMap((t) => (t.status === "merged" ? [t.id] : []))));
   const symptoms = scoutSymptoms(withoutScoutWaits(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS))), nowMs, sources.fileExists).map((s) => {
     if (s.files.length > 0) return s;
     const files = scoutInvestigatedWriters(sources, plan, merged, s.step);
@@ -797,8 +798,16 @@ export async function readSettledRecords(repoRoot: string, paths: readonly strin
   return new Set(held.filter((path) => !changed.has(path)));
 }
 
-/** Tasks that reached main in `sinceIso..`, by their `Remudero-Task:` trailer, with the instant they merged. */
-export function readMergedTasks(repoRoot: string, sinceIso: string): Map<string, number> {
+/** A squash title that ends with the task it built and its pull request. A revert quotes the title it undoes, so it never matches. */
+const TITLED_MERGE = /\(([A-Z][A-Z0-9]*-T\d+)\) \(#\d+\)$/;
+
+/**
+ * Tasks that reached main in `sinceIso..`, with the instant they merged: by their `Remudero-Task:` trailer, and for a
+ * `credited` task without one by a title that ends with its id, on a commit that changed a path outside `plan/`.
+ * OBSERVED 2026-12-26: 57 builds merged in 7 days with the trailer in the pull request's text alone, and the scout
+ * filed again what one of them had fixed.
+ */
+export function readMergedTasks(repoRoot: string, sinceIso: string, credited: ReadonlySet<string> = new Set()): Map<string, number> {
   const git = (args: string[]) => hostWorktreeGit(repoRoot, args, { maxBuffer: 64 * 1024 * 1024 });
   let ref = "HEAD";
   try {
@@ -808,8 +817,10 @@ export function readMergedTasks(repoRoot: string, sinceIso: string): Map<string,
     // origin/main is absent here (a fresh clone or a fixture repo): the scout reads HEAD's history instead.
   }
   let stdout: string;
+  let titles = "";
   try {
     stdout = git(["log", ref, `--since=${sinceIso}`, "--grep=^Remudero-Task:", "--format=%x01%cI%n%B"]);
+    if (credited.size > 0) titles = git(["log", ref, `--since=${sinceIso}`, "--format=%cI %s", "--", ".", ":(exclude)plan"]);
   } catch (error) {
     throw new Error(`scout gardener: git log ${ref} failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -823,7 +834,13 @@ export function readMergedTasks(repoRoot: string, sinceIso: string): Map<string,
       if (!merged.has(id) || at < merged.get(id)!) merged.set(id, at);
     }
   }
-  return merged;
+  const titled = new Map<string, number>();
+  for (const line of titles.split("\n")) {
+    const id = TITLED_MERGE.exec(line)?.[1];
+    // Newest first, so the last one written is the oldest.
+    if (id !== undefined && credited.has(id) && !merged.has(id)) titled.set(id, Date.parse(line.slice(0, line.indexOf(" "))));
+  }
+  return new Map([...merged, ...titled]);
 }
 
 export function scoutGardenSpec(
@@ -844,7 +861,7 @@ export function scoutGardenSpec(
       if (planDestinationRepository(deps.stateDir).outcome !== "off") throw new Error("scout gardener: the ops catalog is configured, so the plan needs its awaited read");
       return planInventory(deps.repoRoot, deps.stateDir);
     },
-    mergedTasks: (since) => readMergedTasks(deps.repoRoot, since),
+    mergedTasks: (since, credited) => readMergedTasks(deps.repoRoot, since, credited),
     mergedLastDay: () => readMainHistory(deps.repoRoot, iso(clock.now() - 24 * 3_600_000)).filter((c) => /\(#\d+\)$/.test(c.subject)).length,
     pricedSteps: () => new Set(CI_FRICTION_LEDGER_STEPS),
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),
