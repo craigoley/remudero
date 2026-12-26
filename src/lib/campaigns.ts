@@ -29,6 +29,23 @@ const selector = z.strictObject({
   repos: z.array(repoName).optional(),
 });
 
+const delta = <M extends string, D extends string>(metric: M, direction: D) =>
+  z.strictObject({ metric: z.literal(metric), direction: z.literal(direction) });
+
+/** The §3A measurable delta: a closed set of metrics, each accepted only with its own direction. */
+const formula = z
+  .array(
+    z.discriminatedUnion("metric", [
+      delta("coverage", "up"),
+      delta("mutation-score", "up"),
+      delta("cyclomatic-complexity", "down"),
+      delta("duplication", "down"),
+      delta("new-cves", "zero"),
+      delta("fitness-violations", "zero"),
+    ]),
+  )
+  .min(1);
+
 const campaignRecord = z.strictObject({
   id: z.string().regex(/^[a-z0-9][a-z0-9-]*$/, "campaign id: lower-case letters, digits and hyphens"),
   spec: text,
@@ -37,6 +54,7 @@ const campaignRecord = z.strictObject({
   selector,
   /** `owner/repo` entries that never receive a shard, however the selector reads. */
   optOut: z.array(repoName).default([]),
+  formula: formula.optional(),
 });
 
 export type CampaignSelector = z.infer<typeof selector>;
