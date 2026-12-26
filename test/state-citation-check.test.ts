@@ -45,6 +45,7 @@ import { test } from "node:test";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "state-citation-check.mjs");
+const mod = await import(pathToFileURL(SCRIPT).href);
 
 /** Never write a literal `state/<name>.md` substring into this file's own source -- see the file
  *  header. Every fixture path is built through here instead. */
@@ -242,7 +243,6 @@ test("state-citation: the real repo, scanned for real with its own checked-in ba
 
 // ── the pure pieces, driven directly ─────────────────────────────────────────────────────────
 
-const mod = await import(pathToFileURL(SCRIPT).href);
 
 test("W1-T1263: scanCitations never even extracts a runtime state/ path with no .md suffix", () => {
   const root = mkFixtureRepo();

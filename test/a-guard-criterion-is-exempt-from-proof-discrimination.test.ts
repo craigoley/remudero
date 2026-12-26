@@ -24,6 +24,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = join(ROOT, "scripts", "proof-discrimination-gate.mjs");
+const { parseAcceptanceBlock } = await import("#src/lib/review.js");
 
 type Criterion = { claim?: string; proof?: string; satisfied_by?: string; kind?: string };
 type ProofResult = { status: number | null; stdout: string; stderr?: string; error?: string };
@@ -126,7 +127,6 @@ test("a task whose every criterion is a guard is not refused by this gate", () =
 // An ops-catalog task has no core plan record, so the gate reads the PR body (Actions holds no ops credential).
 // The body now carries the record's `kind: guard`; remudero-review refuses one the record does not declare.
 const bodyGate = gate as unknown as typeof gate & { BODY_CRITERIA_SOURCE: string };
-const { parseAcceptanceBlock } = await import("#src/lib/review.js");
 
 function runBody(body: string, headRefName: string) {
   const sink = logs();
