@@ -177,6 +177,14 @@ export function recordIngestMark(db: ReadModelDb, lease: ReadModelLease, now: nu
 }
 
 /**
+ * The window's facts, step by step through `fact_step(step, ts_ms)`: no index starts with the time, so a plain range on it
+ * read the whole table for each window. `step` is never null, so every fact of the window is in exactly one step's range.
+ */
+const FACTS_IN_WINDOW = `WITH RECURSIVE steps(step) AS (SELECT min(step) FROM fact
+    UNION ALL SELECT (SELECT min(step) FROM fact WHERE step > steps.step) FROM steps WHERE steps.step IS NOT NULL)
+  SELECT f.seq, f.ts, f.step, f.task_id, f.run_id, f.body FROM steps CROSS JOIN fact f ON f.step = steps.step AND f.ts_ms BETWEEN ? AND ?`;
+
+/**
  * How many leading bytes of a file's (decompressed) text the mark covers. A checkpoint under the
  * file's own name covers its offset (live, or an archive stopped mid-file) or all of it (an archive
  * of the same size); an archive the mark never named is covered up to the live checkpoint's offset
@@ -361,7 +369,7 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
   }
   const matched = new Set<string>();
   const factCorrupt: number[] = [];
-  const facts = db.prepare("SELECT seq, ts, step, task_id, run_id, body FROM fact WHERE ts_ms BETWEEN ? AND ?").iterate(window.t0, window.t1);
+  const facts = db.prepare(FACTS_IN_WINDOW).iterate(window.t0, window.t1);
   for (const row of facts) {
     const body = String(row.body);
     const id = ledgerLineIdentity(body);
@@ -372,6 +380,7 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
     if (exact) matched.add(key);
     else if (!lost.has(key) && !unsettled.has(key)) factCorrupt.push(Number(row.seq));
   }
+  factCorrupt.sort((a, b) => a - b);
   const factMissing = [...wantFacts.keys()].filter((key) => !matched.has(key));
   const settled = [...lines].filter(([key]) => !quarantined.has(key) && !unsettled.has(key));
   const projected = compareProjections(db, window, settled, new Set([...lost, ...unsettled]), opts.projections ?? LEDGER_ROW_PROJECTIONS);
@@ -392,11 +401,16 @@ function canonicalRow(row: Record<string, unknown>): string {
   return JSON.stringify(Object.keys(row).sort().map((k) => [k, typeof row[k] === "bigint" ? String(row[k]) : row[k]]));
 }
 
-function applyProjections(db: ReadModelDb, projections: readonly LedgerRowProjection[], lines: ReadonlyArray<readonly [string, string]>): void {
+function applyProjections(db: ReadModelDb, projections: readonly LedgerRowProjection[], lines: ReadonlyArray<readonly [string, string]>,
+  before: (p: LedgerRowProjection, row: Record<string, unknown> | undefined) => void = () => {}): void {
   for (const [, line] of lines) {
     let parsed: { row?: Record<string, unknown> } | undefined;
     const parse = (): Record<string, unknown> | undefined => (parsed ??= { row: parseLine(line) }).row;
-    for (const p of projections) if (p.markers.some((marker) => line.includes(marker))) p.apply(db, line, ledgerLineIdentity(line), parse);
+    for (const p of projections) {
+      if (!p.markers.some((marker) => line.includes(marker))) continue;
+      before(p, p.rowKeys && parse());
+      p.apply(db, line, ledgerLineIdentity(line), parse);
+    }
   }
   for (const p of projections) p.settle?.(db);
 }
@@ -411,11 +425,15 @@ function parseLine(line: string): Record<string, unknown> | undefined {
   }
 }
 
+/** Every other cell of the row that holds a named table's greatest `seq`; no task or run has this name. */
+const SEQ_STAND_IN = "(the greatest seq)";
+
 /**
  * Recomputes each row projection over the window's lines in a scratch database, with the projector's
  * own `apply`, and compares it with the store. A table keyed on `(ts_ms, h)` is compared row for row
  * inside the window; any other table (an aggregate such as a heartbeat, or one its projection settles) is seeded with the stored rows
- * first, so drift means the window's lines would still move it.
+ * first, so drift means the window's lines would still move it. Of a table in the projection's `rowKeys` only the rows
+ * those lines name are copied, just before the replay reaches them: it can move no other, so no other could differ.
  */
 function compareProjections(
   db: ReadModelDb,
@@ -432,6 +450,7 @@ function compareProjections(
   const scratch = openScratchReadModel();
   try {
     const windowed = new Map<string, boolean>();
+    const namedRows = new Map<LedgerRowProjection, Array<(row: Record<string, unknown>) => void>>();
     for (const p of built) {
       scratch.exec(p.ddl);
       for (const table of p.tables) {
@@ -445,14 +464,35 @@ function compareProjections(
         const values = `VALUES(${columns.map(() => "?").join(", ")})`;
         const insert = scratch.prepare(`INSERT OR REPLACE INTO ${table}(${list}) ${values}`);
         const keep = scratch.prepare(`INSERT INTO ${ORACLE_STORED_PREFIX}${table}(${list}) ${values}`);
-        for (const row of db.prepare(`SELECT ${list} FROM ${table}`, { bigInts: true }).iterate()) {
-          const cells = columns.map((c) => row[c]!);
-          insert.run(...cells);
-          keep.run(...cells);
+        const copier = (where: string): ((...args: Array<string | number>) => void) => {
+          const read = db.prepare(`SELECT ${list} FROM ${table}${where}`, { bigInts: true });
+          return (...args) => {
+            for (const row of read.iterate(...args)) {
+              const cells = columns.map((c) => row[c]!);
+              insert.run(...cells);
+              keep.run(...cells);
+            }
+          };
+        };
+        const keys = p.rowKeys?.[table];
+        if (keys === undefined) {
+          copier("")();
+          continue;
         }
+        // The replay numbers a row that it moves after the greatest `seq`, so both sides get a stand-in that holds that number.
+        const greatest = columns.includes("seq") ? db.prepare(`SELECT max(seq) AS seq FROM ${table}`, { bigInts: true }).get()?.seq : null;
+        if (greatest != null) for (const side of [insert, keep]) side.run(...columns.map((c) => c === "seq" ? greatest : SEQ_STAND_IN));
+        const copy = copier(` WHERE ${keys.map((key) => `${key} = ?`).join(" AND ")}`), copied = new Set<string>();
+        namedRows.set(p, [...(namedRows.get(p) ?? []), (row) => {
+          const key = keys.map((name) => row[name]).filter((value) => typeof value === "string" || typeof value === "number");
+          const id = JSON.stringify(key);
+          if (key.length < keys.length || copied.has(id)) return;
+          copied.add(id);
+          copy(...key);
+        }]);
       }
     }
-    applyProjections(scratch, built, lines);
+    applyProjections(scratch, built, lines, (p, row) => { if (row) for (const copyNamed of namedRows.get(p) ?? []) copyNamed(row); });
     for (const [table, keyed] of windowed) {
       if (!keyed) {
         const list = tableColumns(scratch, table).join(", ");

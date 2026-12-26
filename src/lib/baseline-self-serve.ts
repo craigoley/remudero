@@ -185,12 +185,9 @@ export function judgeWriteOnlyBaselineEdit(input: {
 export type SelfServeGit = (args: string[], input?: string) => Promise<string>;
 
 
-/** The gate's own scanner, loaded only when a round adds a row: it pulls in a parser the fix loop otherwise never needs. */
-export async function ratchetEmittedSteps(sources: { path: string; text: string }[]): Promise<ReadonlyMap<string, unknown>> {
-  // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
-  const ratchet = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
-  return (ratchet.scanLedgerSteps as (s: { path: string; text: string }[]) => { emitted: ReadonlyMap<string, unknown> })(sources).emitted;
-}
+/** Finds the steps `sources` emit, as the gate's own scanner does. The caller brings it (`ratchetEmittedSteps`, which scans on
+ *  a worker thread), since parsing every module takes seconds and most callers run on the daemon's loop. */
+export type LedgerStepScanner = (sources: { path: string; text: string }[]) => Promise<ReadonlySet<string> | ReadonlyMap<string, unknown>>;
 
 /** The push refusal a refused edit becomes, in the census-refusal shape: the ledger stays offered to the next strike. */
 export interface SelfServeRefusal {
@@ -241,7 +238,7 @@ export async function judgeSelfServeRound(git: SelfServeGit, input: {
   nextHead: string;
   declaredFiles: readonly string[];
   baseRef?: string;
-  scan?: (sources: { path: string; text: string }[]) => Promise<ReadonlySet<string> | ReadonlyMap<string, unknown>>;
+  scan: LedgerStepScanner;
 }): Promise<SelfServeRoundOutcome> {
   const watched = SELF_SERVE_BASELINES.map((row) => row.path).filter((path) => !input.declaredFiles.includes(path));
   if (watched.length === 0 || input.priorHead === input.nextHead) return { kind: "untouched" };
@@ -264,9 +261,8 @@ export async function judgeSelfServeRound(git: SelfServeGit, input: {
     const steps = recordOnlyStepsToCheck(before, after, main) ?? [];
     const presence = new Map<string, StepPresence>();
     if (steps.length > 0) {
-      const scan = input.scan ?? ratchetEmittedSteps;
-      const atHead = await scan(await readSrcAt(git, input.nextHead));
-      const atBase = await scan(await readSrcAt(git, base));
+      const atHead = await input.scan(await readSrcAt(git, input.nextHead));
+      const atBase = await input.scan(await readSrcAt(git, base));
       for (const step of steps) presence.set(step, { atHead: atHead.has(step), atBase: atBase.has(step) });
     }
     verdict = judgeWriteOnlyBaselineEdit({ before, after, main, presence });

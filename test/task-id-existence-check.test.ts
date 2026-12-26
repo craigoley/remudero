@@ -31,6 +31,7 @@ import { test } from "node:test";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, "..");
+const mod = await import(pathToFileURL(join(REPO_ROOT, "scripts", "task-id-existence-check.mjs")).href);
 const SCRIPT = join(REPO_ROOT, "scripts", "task-id-existence-check.mjs");
 
 const GIT_ENV = {
@@ -275,7 +276,6 @@ test("task-id-existence: an unconditional ci job runs the check on every pull re
 // the parent run's, and the happy path never takes them anyway. These call the same module's
 // exported functions directly. One test per arm rather than one "malformed input throws" case,
 // which would pass while the rest stayed dead.
-const mod = await import(pathToFileURL(join(REPO_ROOT, "scripts", "task-id-existence-check.mjs")).href);
 
 function scratch(): string {
   return mkdtempSync(join(tmpdir(), "rmd-task-id-existence-arms-"));

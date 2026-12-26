@@ -22,6 +22,9 @@
 # #24314) are credited by the discrepancy list but absent from the join's exclusions; thirteen ships are on pre-marker runs.
 # R144: the join excludes 18 handed_off runs and leaves handed_off x10, failed x2 and incomplete x6 unnamed. W1-T16476 #24336
 # (12:39Z) and W1-T16306 #24346 are credited by the discrepancy list but not excluded, though #24343 and #24344 (12:59Z) are.
+# R145: the join excludes 14 `handed_off` runs and leaves `handed_off`x12, `failed`x3 and `incomplete`x8 unnamed. All 14
+# unexcluded ships are on runs begun before the 11:41:56Z marker, yet two pre-marker runs (W1-T16646 -45s, W1-T16306 -15s)
+# are excluded while W1-T16683, W1-T16634 and W1-T19112 (-44s/-45s) are not, so run start does not define the join either.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open
