@@ -14,6 +14,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { systemClock } from "./clock.js";
 import { loadConfig, type Config, type WorkerProviderId } from "./config.js";
 import { headRepositoryRefusal } from "./open-prs-rest.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
@@ -191,23 +192,21 @@ export const AZURE_POST_TARGET: RemotePostTarget = {
  *  the caller passes never reaches (W1-T16623). */
 export type ReviewerLane = { available: true; creditsOnly?: boolean; unread?: string } | { available: false; reason: string };
 
-export interface ReviewerLaneDeps {
-  config?: () => Config;
-  codex?: typeof readCodexCapacity;
-  claude?: typeof readClaudeProviderCapacity;
-}
+/** The router's own capacity reader for one subscription. */
+const subscriptionCapacity = (provider: WorkerProviderId, config: Config, reservePercent: number) =>
+  provider === "codex" ? readCodexCapacity(config, { reservePercent }) : readClaudeProviderCapacity(config);
 
 /** The real lane reader: the router's own enabled providers, capacity readers and admission test. */
-export async function hostReviewerLane(provider: WorkerProviderId, deps: ReviewerLaneDeps = {}): Promise<ReviewerLane> {
-  const config = (deps.config ?? loadConfig)();
+export async function hostReviewerLane(provider: WorkerProviderId, readConfig: () => Config = loadConfig,
+  readCapacity: typeof subscriptionCapacity = subscriptionCapacity): Promise<ReviewerLane> {
+  const config = readConfig();
   const { routableProviders, reservePercent } = resolveProviderRoutingPolicy(config.root, config);
   const subscriptions: readonly string[] = routableProviders.filter((id) => id !== "cash");
   if (!subscriptions.includes(provider)) return { available: false, reason: `${provider} is not enabled for routing on this host` };
   // With one subscription the router has no auction to lose.
   if (subscriptions.length === 1) return { available: true };
-  const capacity = provider === "codex" ? await (deps.codex ?? readCodexCapacity)(config, { reservePercent })
-    : await (deps.claude ?? readClaudeProviderCapacity)(config);
-  const verdict = providerEligibility(capacity, reservePercent, workerHeadroomTiming(Date.now()));
+  const capacity = await readCapacity(provider, config, reservePercent);
+  const verdict = providerEligibility(capacity, reservePercent, workerHeadroomTiming(systemClock.now()));
   if (verdict.eligible) return { available: true, ...(verdict.lane === undefined ? {} : { creditsOnly: true }) };
   const why = `${provider} is ${verdict.reason}${capacity.detail === undefined ? "" : ` (${capacity.detail})`}`;
   // The runner's process does not hold the review's Claude token, so an unread Claude window says nothing about the review.
@@ -249,7 +248,7 @@ export async function chooseReviewer(input: {
   const preferred: WorkerProviderId = writer === "claude" ? "codex" : "claude";
   let lane: ReviewerLane;
   try {
-    lane = await (input.lane ?? hostReviewerLane)(preferred);
+    lane = await (input.lane ?? ((id) => hostReviewerLane(id)))(preferred);
   } catch (error) {
     // Unknown is not unavailable: the exclusion is never a pin, so the router still falls back by itself.
     lane = { available: true, unread: `${preferred} availability unread: ${String((error as Error)?.message ?? error).slice(0, 300)}` };

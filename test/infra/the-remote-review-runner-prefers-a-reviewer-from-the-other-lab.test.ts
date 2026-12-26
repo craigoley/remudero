@@ -98,12 +98,19 @@ test("W1-T16029 the host lane reader answers from the enabled providers and each
     ({ provider, readable: true, windows: [{ name: "weekly", usedPercent }] }) as unknown as ProviderCapacity;
   const unreadable = (provider: WorkerProviderId): ProviderCapacity => ({ provider, readable: false, windows: [], detail: "no sign-in" });
   const both = host("claude", "codex");
-  assert.deepEqual(await hostReviewerLane("codex", { config: host("claude") }), { available: false, reason: "codex is not enabled for routing on this host" });
-  assert.deepEqual(await hostReviewerLane("claude", { config: host("claude") }), { available: true });
-  assert.deepEqual(await hostReviewerLane("codex", { config: both, codex: async () => window("codex", 10) }), { available: true });
-  assert.deepEqual(await hostReviewerLane("codex", { config: both, codex: async () => window("codex", 100) }), { available: false, reason: "codex is below-reserve" });
-  assert.deepEqual(await hostReviewerLane("codex", { config: both, codex: async () => ({ ...window("codex", 100), credits: { hasCredits: true, unlimited: true, balance: null } }) }),
+  const reads = (capacity: ProviderCapacity) => async () => capacity;
+  assert.deepEqual(await hostReviewerLane("codex", host("claude")), { available: false, reason: "codex is not enabled for routing on this host" });
+  assert.deepEqual(await hostReviewerLane("claude", host("claude")), { available: true });
+  assert.deepEqual(await hostReviewerLane("codex", both, reads(window("codex", 10))), { available: true });
+  assert.deepEqual(await hostReviewerLane("codex", both, reads(window("codex", 100))), { available: false, reason: "codex is below-reserve" });
+  assert.deepEqual(await hostReviewerLane("codex", both, reads({ ...window("codex", 100), credits: { hasCredits: true, unlimited: true, balance: null } })),
     { available: true, creditsOnly: true });
-  assert.deepEqual(await hostReviewerLane("codex", { config: both, codex: async () => unreadable("codex") }), { available: false, reason: "codex is unreadable (no sign-in)" });
-  assert.deepEqual(await hostReviewerLane("claude", { config: both, claude: async () => unreadable("claude") }), { available: true, unread: "claude is unreadable (no sign-in)" });
+  assert.deepEqual(await hostReviewerLane("codex", both, reads(unreadable("codex"))), { available: false, reason: "codex is unreadable (no sign-in)" });
+  assert.deepEqual(await hostReviewerLane("claude", both, reads(unreadable("claude"))), { available: true, unread: "claude is unreadable (no sign-in)" });
+});
+
+test("W1-T16029 the default capacity reader reports a codex executable that is not there", async () => {
+  const config = () => ({ root: "/nonexistent-w1-t16029", workerProviders: { enabled: ["claude", "codex"], codexBin: "/nonexistent/codex" } }) as unknown as Config;
+  assert.deepEqual(await hostReviewerLane("codex", config),
+    { available: false, reason: "codex is unreadable (Codex executable is absent or not executable: /nonexistent/codex)" });
 });
