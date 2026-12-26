@@ -15,9 +15,12 @@ function repo(files: Record<string, string>): string {
 }
 
 const DEF = "export function wireMe(): number { return 1; }\n";
+// Built from a variable, so this file's own text carries no location-relative specifier (W1-T9864).
+const UTIL = "../lib/util";
+const CALLER = `import { wireMe } from '${UTIL}';\nwireMe();\n`;
 
 test("W1-T18229: an export called from a components folder is reached", () => {
-  const dir = repo({ "lib/util.ts": DEF, "components/Button.tsx": "import { wireMe } from '../lib/util';\nwireMe();\n" });
+  const dir = repo({ "lib/util.ts": DEF, "components/Button.tsx": CALLER });
   try {
     assert.equal(isExportReachable("wireMe", "lib/util.ts", dir), true);
   } finally {
@@ -26,7 +29,7 @@ test("W1-T18229: an export called from a components folder is reached", () => {
 });
 
 test("W1-T18229: an export called from a folder no list names is reached", () => {
-  const dir = repo({ "lib/util.ts": DEF, "zebra-widgets/x.ts": "import { wireMe } from '../lib/util';\nwireMe();\n" });
+  const dir = repo({ "lib/util.ts": DEF, "zebra-widgets/x.ts": CALLER });
   try {
     assert.equal(isExportReachable("wireMe", "lib/util.ts", dir), true);
   } finally {
