@@ -66,10 +66,14 @@ function inspect(root: string, map: SubsystemMap = placementSubsystemMap()): Pla
     .filter((path) => isTestFile(path) && existsSync(join(root, path)))
     .sort();
   const atBase = new Set(git(root, "ls-tree", "-r", "-z", "--name-only", base, "--", "test").filter(isTestFile));
-  const added = inspected.filter((path) => !atBase.has(path));
+  // `git diff --diff-filter=A` does not list a rename, so a renamed test is not a new flat one.
+  const renames = git(root, "diff", "--name-status", "-z", "--find-renames", "--diff-filter=R", base, "--", "test");
+  const renamed = new Set(renames.filter((_, i) => i % 3 === 2 && atBase.has(renames[i - 1]!)));
   const unmapped = (path: string): boolean => !isFlat(path) && !mapped(dirname(path).slice("test/".length), map);
-  const legacy = added.filter((path) => (isFlat(path) || unmapped(path)) && namedByPlanAt(root, base, path));
-  const refused = added.filter((path) => !legacy.includes(path));
+  // A rename into a folder outside the map is still judged: the folder is what is refused there.
+  const judged = inspected.filter((path) => !atBase.has(path) && (isFlat(path) ? !renamed.has(path) : unmapped(path)));
+  const legacy = judged.filter((path) => namedByPlanAt(root, base, path));
+  const refused = judged.filter((path) => !legacy.includes(path));
   return {
     inspected,
     listed,
@@ -77,7 +81,7 @@ function inspect(root: string, map: SubsystemMap = placementSubsystemMap()): Pla
     flatAtBase: [...atBase].filter(isFlat).length,
     legacy,
     newFlat: refused.filter(isFlat),
-    newUnmapped: refused.filter(unmapped),
+    newUnmapped: refused.filter((path) => !isFlat(path)),
     unmappedDebt: [...new Set([...atBase].filter(unmapped).map((path) => dirname(path)))].sort(),
     ruleNamed: inspected.filter((path) => dirname(path).split("/").slice(1).some((segment) => RULE_SUITE_NAME_RE.test(segment))),
   };
@@ -123,7 +127,8 @@ function fixtureRepo(): GitRepo {
   return repo;
 }
 
-function write(repo: GitRepo, path: string, text = "// fixture\n"): void {
+/** Each file holds its own path by default, so git pairs only a moved file with its old name. */
+function write(repo: GitRepo, path: string, text = `// ${path}\n`): void {
   mkdirSync(dirname(join(repo.dir, path)), { recursive: true });
   writeFileSync(join(repo.dir, path), text);
 }
@@ -140,6 +145,10 @@ test("W1-T9876: a new flat test is refused", (t) => {
   assert.deepEqual(inspect(repo.dir).newFlat, ["test/planted.test.ts"], "refused before it is committed");
   commit(repo);
   assert.match(newFlatViolations(inspect(repo.dir)).join("\n"), /test\/planted\.test\.ts is a new test directly under test\//);
+
+  repo.git("mv", "test/one.test.ts", "test/renamed.test.ts");
+  commit(repo);
+  assert.deepEqual(inspect(repo.dir).newFlat, ["test/planted.test.ts"], "a renamed flat test is not a new one");
 
   const live = inspect(REPO_ROOT);
   printDebt(t, live);
@@ -197,6 +206,10 @@ test("W1-T9876: a folder outside the map or named like a rule suite is refused",
   ]);
   assert.deepEqual(placement.ruleNamed, ["test/census-x/planted.test.ts"]);
   assert.equal(folderViolations(placement).length, 4);
+
+  repo.git("mv", "test/two.test.ts", "test/census-x/moved.test.ts");
+  commit(repo);
+  assert.ok(inspect(repo.dir).newUnmapped.includes("test/census-x/moved.test.ts"), "a move does not admit a folder");
 
   assert.deepEqual(folderViolations(inspect(REPO_ROOT)), []);
 });
