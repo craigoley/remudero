@@ -171,7 +171,6 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   runInTree: 1,
   runNpmScriptViaSpawn: 1,
   runPrewarmChannelsSync: 1,
-  runReview: 1,
   runTaskBody: 2,
   serviceGit: 1,
   sleepSync: 3,
