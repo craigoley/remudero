@@ -47,6 +47,26 @@ test("W1-T19148: repeat.sweep-check-requeue-error no longer recurs", async () =>
   assert.deepEqual(errors, []);
 });
 
+test("W1-T19148: a single cancelled job also waits while its run is in flight, and is sent once the run ends", async () => {
+  const rollup = (status: string, conclusion?: string): RollupCheckEntry[] => [
+    { name: "ci-shard (1/2)", jobId: "101", workflowRunId: 900, status: "COMPLETED", conclusion: "CANCELLED" },
+    { name: "upload", jobId: "103", workflowRunId: 900, status, conclusion },
+  ];
+  let jobPosts = 0;
+  const deps = {
+    ledgerPath: "/dev/null/w1-t19148", runId: "SWEEP-W1-T19148", log: () => {}, appendLine: () => {},
+    requeueCheck: () => { jobPosts++; return true; },
+    rerunRunFailedJobs: () => assert.fail("one cancelled job never takes the grouped path"),
+  } as unknown as SweepDeps;
+  const pass = (entries: RollupCheckEntry[]) =>
+    requeueCheckJobs(deps, pr, [{ check: { name: "ci-shard (1/2)", jobId: "101" }, deferral: undefined }], entries, new Set());
+
+  assert.deepEqual((await pass(rollup("IN_PROGRESS"))).map((r) => r.kind), ["held"]);
+  assert.equal(jobPosts, 0, "GitHub refuses a job re-run while its run is active");
+  assert.deepEqual((await pass(rollup("COMPLETED", "SUCCESS"))).map((r) => r.kind), ["dispatched"]);
+  assert.equal(jobPosts, 1);
+});
+
 test("W1-T19148: the symptom is still recorded when its failure occurs", () => {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t19148-ledger-`));
   const ledgerPath = join(dir, "ledger.ndjson");
