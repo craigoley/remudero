@@ -430,7 +430,7 @@ import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, 
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
-import { liveRepeatPorts } from "./lib/scout-repeats.js";
+import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
@@ -902,7 +902,10 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
 import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, ratchetEmittedSteps, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
-import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, SCOPED_COVERAGE_SUITE_CEILING } from "./lib/coverage-narrow.js";
+import {
+  COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
+  SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,
+} from "./lib/coverage-narrow.js";
 // W1-T4108 — the same suite selector CI's shadow selector and `--coverage`'s report-only step
 // already share (affectedSuitesStep, lib/ci-parity.ts), reused here so the new scoped-coverage
 // default step can never independently derive a second notion of "which suites reach a changed src module".
@@ -1178,7 +1181,7 @@ import {
   writeFeedbackDocketMarker,
   type FeedbackDocket,
 } from "./lib/feedback-docket.js";
-import { headroomPolicyFromCurve, parseUsage, readUsagePreferringSdk, sdkProbeSnapshot, usageOutputShape, type UsageProbeStage, type UsageSnapshot } from "./lib/headroom.js";
+import { headroomPolicyFromCurve, parseUsage, readUsagePreferringSdk, SDK_WEEKLY_ONLY_REASON, sdkProbeSnapshot, usageOutputShape, type UsageProbeStage, type UsageSnapshot } from "./lib/headroom.js";
 import {
   aggregateCitationEvidence,
   assertArchitectAboveWorker,
@@ -1260,7 +1263,9 @@ import {
   runAutomatedRetroSubprocess,
 } from "./lib/retro-subprocess.js";
 import { regenerateOrientation } from "./lib/orientation.js";
-import { childEntryArgv, childEntrySpawnedRow, CHILD_ENTRY_SPAWNED_STEP, type ChildEntryStoreOptions } from "./lib/child-entry-argv.js";
+import { lintPlanForReview, planLintOutcomeFromOutput } from "./lib/plan-lint-review.js";
+export { lintPlanForReview, planLintOutcomeFromOutput };
+import { type ChildEntryStoreOptions } from "./lib/child-entry-argv.js";
 import {
   checkProofLaunchArgv,
   defaultProofRunner,
@@ -1348,7 +1353,7 @@ import {
 } from "./lib/verify-human-judge.js";
 import { withWhyMeJudgmentInput } from "./lib/inbox-why-me.js";
 import { readPersistedInbox } from "./lib/fleet-lane.js";
-import { EMPTY_RELEASE_AUDIT_STATE, releaseAutomatedShard, runReleaseAudit, type ReleaseAuditState } from "./lib/verify-human-release.js";
+import { EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, releaseAutomatedShard, runReleaseAudit, type ReleaseAuditState } from "./lib/verify-human-release.js";
 import { censusHandRuns } from "./lib/hand-run-census.js";
 import { gunzipSync } from "node:zlib";
 import { getHeapStatistics } from "node:v8";
@@ -1456,7 +1461,7 @@ import {
 import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
@@ -10889,55 +10894,72 @@ export async function coveragePrecheck(wt: string, ports: CoveragePrecheckPorts 
   if (!changed.some((f) => COVERAGE_SRC_FILE.test(f))) {
     return { outcome: "covered", reason: "no changed src file for diff-coverage to prove", suites: 0 };
   }
-  // W1-T9483: the diff's own test files and the direct importers of its changed src files run FIRST (lib/coverage-narrow.ts).
-  // An unreadable listing is no narrow pass, never a verdict: the reach passes then decide exactly as they always did.
-  let narrow: string[] = [];
-  let narrowUnreadable = "";
-  try {
-    narrow = await (ports.narrow ?? coverageNarrowSuites)(wt, changed);
-  } catch (e) {
-    narrowUnreadable = ` (the narrow suite listing was unreadable: ${reasonOf(e)})`;
-  }
-  let selection: AffectedSelection;
   let manifest: { thresholdMs: number; files: Record<string, number> };
   try {
-    // W1-T7744: the default selection awaits its git and diff-class listing children (14.9 s held, 2026-10-10).
-    selection = await (ports.select ?? ((w, c) => affectedSelectionOrFullAsync(c, () => readAffectedSuitesInputAsync(w, c))))(wt, changed);
     manifest = (ports.manifest ?? ((w) => loadManifest(join(w, DEFAULT_MANIFEST_RELATIVE_PATH))))(wt);
   } catch (e) {
     return { outcome: "unavailable", reason: `could not derive the affected-suite scope: ${reasonOf(e)}` };
   }
   const run = ports.run ?? ((w: string, suites: string[], timeoutMs: number) => realCoverageRun(w, suites, timeoutMs, ports.maxOutputBytes ?? COVERAGE_RUN_MAX_BUFFER));
-  const tiers = tierFiles(selection.suites, manifest) as { fast: string[]; slow: string[] };
-  const passes = [tiers.fast.length > 0 ? tiers.fast : tiers.slow];
-  if (tiers.fast.length > 0 && tiers.slow.length > 0) passes.push([...tiers.fast, ...tiers.slow]);
   const boundOf = (suites: string[]) => {
     const predictedMs = suites.reduce((sum, f) => sum + (weightedDurationMs(f, manifest) as number), 0);
-    return { predictedMs, boundMs: Math.max(manifest.thresholdMs, Math.ceil(predictedMs * (DURATION_STALENESS_FACTOR as number))) };
+    return { predictedMs, boundMs: scopedCoverageBoundMs(predictedMs, DURATION_STALENESS_FACTOR as number, manifest.thresholdMs) };
   };
   const maxOutput = ports.maxOutputBytes ?? COVERAGE_RUN_MAX_BUFFER;
   let base: Promise<CoverageBase> | undefined;
+  const rerunOnce = async (suites: string[], at: "head" | "merge-base"): Promise<SuiteRerun> => {
+    const { boundMs } = boundOf(suites);
+    if (ports.rerun !== undefined) return ports.rerun(wt, suites, at, boundMs);
+    if (at === "head") return { boundMs, r: await sandboxedCoverageNode(wt, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
+    const tree = await (base ??= cutCoverageBase(wt));
+    if (tree.reason !== undefined) return { boundMs, r: { status: null, output: "", timedOut: false, spawnError: tree.reason } };
+    if (suites.some((s) => !existsSync(join(tree.dir, s)))) return { absent: true };
+    return { boundMs, r: await sandboxedCoverageNode(tree.dir, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
+  };
+  // The same failing suite can be asked about by the diff's own run and by a wider one: one answer serves both.
+  const reruns = new Map<string, Promise<SuiteRerun>>();
+  const judge: Pick<CoverageJudgement, "ceiling" | "bounded" | "rerun"> = {
+    ceiling: PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING,
+    bounded: async (suites) => {
+      const { predictedMs, boundMs } = boundOf(suites);
+      return { predictedMs, boundMs, r: await run(wt, suites, boundMs) };
+    },
+    // W1-T16405: the build's own push attributes a failure too; only the fix push refuses on it (coverageVerdictRefuses).
+    rerun: site !== COVERAGE_FIX_PUSH_SITE && site !== COVERAGE_BUILD_PUSH_SITE ? undefined : (suites, at) => {
+      const key = [at, ...suites].join("\n");
+      const answer = reruns.get(key) ?? rerunOnce(suites, at);
+      reruns.set(key, answer);
+      return answer;
+    },
+  };
   try {
+    const own = await judgeOwnSuites(changed, wt, judge);
+    if ("verdict" in own) return own.verdict;
+    // W1-T9483: then the direct importers of the changed src files join them (lib/coverage-narrow.ts). An unreadable
+    // listing is no narrow pass, never a verdict: the reach passes then decide exactly as they always did.
+    let narrow: string[] = [];
+    let narrowUnreadable = "";
+    try {
+      narrow = await (ports.narrow ?? coverageNarrowSuites)(wt, changed);
+    } catch (e) {
+      narrowUnreadable = ` (the narrow suite listing was unreadable: ${reasonOf(e)})`;
+    }
+    let selection: AffectedSelection;
+    try {
+      // W1-T7744: the default selection awaits its git and diff-class listing children (14.9 s held, 2026-10-10).
+      selection = await (ports.select ?? ((w, c) => affectedSelectionOrFullAsync(c, () => readAffectedSuitesInputAsync(w, c))))(wt, changed);
+    } catch (e) {
+      return { outcome: "unavailable", reason: `could not derive the affected-suite scope: ${reasonOf(e)}` };
+    }
+    const tiers = tierFiles(selection.suites, manifest) as { fast: string[]; slow: string[] };
+    const passes = [tiers.fast.length > 0 ? tiers.fast : tiers.slow];
+    if (tiers.fast.length > 0 && tiers.slow.length > 0) passes.push([...tiers.fast, ...tiers.slow]);
     return await judgeCoverage({
-      narrow, narrowUnreadable, selection, passes, ceiling: PREFLIGHT_SCOPED_COVERAGE_SUITE_CEILING,
-      bounded: async (suites) => {
-        const { predictedMs, boundMs } = boundOf(suites);
-        return { predictedMs, boundMs, r: await run(wt, suites, boundMs) };
-      },
+      ...judge, narrow, narrowUnreadable, selection, passes, own: own.ran,
       head: () => (ports.head ?? ((w) => hostWorktreeGitAsync(w, ["rev-parse", "HEAD"]).then((t) => t.trim())))(wt),
       isUncovered: (output) => COVERAGE_UNCOVERED_HEADLINE.test(output),
       refusalText: coverageRefusalText,
       isMissingSf: (output) => COVERAGE_MISSING_SF.test(output),
-      // W1-T16405: the build's own push attributes a failure too; only the fix push refuses on it (coverageVerdictRefuses).
-      rerun: site !== COVERAGE_FIX_PUSH_SITE && site !== COVERAGE_BUILD_PUSH_SITE ? undefined : async (suites, at) => {
-        const { boundMs } = boundOf(suites);
-        if (ports.rerun !== undefined) return ports.rerun(wt, suites, at, boundMs);
-        if (at === "head") return { boundMs, r: await sandboxedCoverageNode(wt, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
-        const tree = await (base ??= cutCoverageBase(wt));
-        if (tree.reason !== undefined) return { boundMs, r: { status: null, output: "", timedOut: false, spawnError: tree.reason } };
-        if (suites.some((s) => !existsSync(join(tree.dir, s)))) return { absent: true };
-        return { boundMs, r: await sandboxedCoverageNode(tree.dir, [...COVERAGE_RETRY_ARGS, ...suites], boundMs, maxOutput) };
-      },
     });
   } finally {
     if (base !== undefined) await releaseCoverageBase(wt, await base);
@@ -18755,127 +18777,13 @@ export function lintScopeMergeBase(
   }
 }
 
-/**
- * W1-T4423 — THE LINT A PLAN-ONLY PASS NAMES, RUN BY THE REVIEW ITSELF. A consumer repo's CI has no lint-plan job, so remudero-site #133 merged PORTAL-T27
- * with two violations under a status claiming lint-plan had gated it. This runs `lint-plan:fast`'s selection, {@link lintPlanCommand} offline over the
- * tasks the PR changed against its merge base, on the TARGET repo's plan at the PR head. Git preparation and the lint child are awaited so the daemon loop
- * stays available. A missing summary reads as "could not run", never as clean.
- */
-export async function lintPlanForReview(
-  headCheckoutDir: string | undefined,
-  git: (cwd: string, args: string[]) => string | Promise<string> = (cwd, args) => hostWorktreeGitAsync(cwd, args, { timeout: 120_000 }),
-  run: (argv: string[], options: { cwd: string; signal?: AbortSignal }) => Promise<CensusChildResult> = spawnReviewPlanLint,
-  options: { signal?: AbortSignal; log?: (step: string, extra?: Record<string, unknown>) => void; codeRoot?: string } = {},
+/** W1-T15548: the review-time plan lint lives in lib/plan-lint-review.ts; the plan and triage lanes reach it through here. */
+export function runReviewPlanLint(
+  lint: typeof lintPlanForReview | undefined,
+  worktreePath: string,
+  view: { worktreePath: string } | undefined,
 ): Promise<PlanLintOutcome> {
-  if (!headCheckoutDir) return { ran: false, reason: "no PR-head checkout" };
-  try {
-    // A stale origin/main moves the merge base back and widens the changed-task scope onto other filings.
-    await git(headCheckoutDir, ["fetch", "--quiet", "--no-tags", "origin", "main"]);
-  } catch (e) {
-    console.error(`### lint-plan for review: origin/main not refreshed (${String((e as Error).message).split("\n")[0]})`);
-  }
-  let mergeBase: string;
-  try {
-    mergeBase = (await git(headCheckoutDir, ["merge-base", "origin/main", "HEAD"])).trim();
-  } catch (e) {
-    return { ran: false, reason: `no merge base: ${String((e as Error).message).split("\n")[0]}` };
-  }
-  try {
-    if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
-    // W1-T16975: the child is THIS harness's run-task, never the invoking checkout's. repoRoot is the git toplevel of
-    // the cwd, so from a product checkout (W1-T12517) it named a missing <product>/src/run-task.ts: exit 1, no summary.
-    const harnessRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-    const launch = childEntryArgv(harnessRoot, "run-task", "src/run-task.ts", ["lint-plan", "--plan",
-      join(headCheckoutDir, "plan", "tasks.yaml"), "--base", mergeBase, "--offline", "--repo-root", headCheckoutDir,
-      ...(options.codeRoot === undefined ? [] : ["--code-root", options.codeRoot])],
-      undefined, { log: options.log });
-    options.log?.(CHILD_ENTRY_SPAWNED_STEP, childEntrySpawnedRow("run-task", "lint-plan", launch));
-    const result = await run(launch.argv, { cwd: harnessRoot, signal: options.signal });
-    if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
-    if (result.error) return { ran: false, reason: `lint-plan could not start: ${result.error.message}` };
-    if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
-    if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
-    const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
-    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
-    return outcome.ran ? outcome : planLintUnreadable(outcome, result, options.log);
-  } catch (e) {
-    return { ran: false, reason: `lint-plan threw: ${String((e as Error).message).split("\n")[0]}` };
-  }
-}
-
-/** W1-T11225: the ledger step that keeps what a lint child printed when it finished with no summary. */
-const PLAN_LINT_UNREADABLE_STEP = "review.plan_lint_unreadable";
-const PLAN_LINT_PRINTED_MAX = 160;
-
-/**
- * W1-T11225 — A "COULD NOT RUN" LINT VERDICT CARRIES ITS OWN CAUSE. The child's output was captured and then discarded,
- * so "lint-plan exited 1 with no summary" (wreckterra#6, remudero-site#359) named no cause anyone could read. Ledger the
- * redacted, bounded tail under its own step, and end the reason with the last line the child printed, even when that line
- * is the `### rmd lint-plan:` line the reason was read from. A child that printed nothing keeps its reason unchanged.
- */
-function planLintUnreadable(
-  outcome: Extract<PlanLintOutcome, { ran: false }>,
-  result: CensusChildResult,
-  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
-): PlanLintOutcome {
-  const tail = formatTail(result.stdout, result.stderr, 20, 2000);
-  log?.(PLAN_LINT_UNREADABLE_STEP, { exit_status: result.status, signal: result.signal ?? null, reason: outcome.reason, tail });
-  const last = tail.split("\n").filter((line) => line.trim() !== "").at(-1);
-  if (last === undefined) return outcome;
-  const printed = last.length > PLAN_LINT_PRINTED_MAX ? `${last.slice(0, PLAN_LINT_PRINTED_MAX - 1)}…` : last;
-  return { ...outcome, reason: `${outcome.reason}; it printed: ${printed}` };
-}
-
-/** The lint leads its own process group, so cancellation reaches its Git descendants too. No new timeout. */
-function spawnReviewPlanLint(argv: string[], options: { cwd: string; signal?: AbortSignal }): Promise<CensusChildResult> {
-  return new Promise((resolveChild) => {
-    const child = spawn(process.execPath, argv, { cwd: options.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, RMD_SELF_SYNC_DONE: "1" } });
-    let stdout = "", stderr = "";
-    let error: Error | undefined;
-    child.stdout.setEncoding("utf8").on("data", (text: string) => { stdout += text; });
-    child.stderr.setEncoding("utf8").on("data", (text: string) => { stderr += text; });
-    child.once("error", (cause: Error) => { error = cause; });
-    child.once("close", (status, signal) => {
-      options.signal?.removeEventListener("abort", abort);
-      resolveChild({ status, signal, stdout, stderr, ...(error ? { error } : {}) });
-    });
-    const abort = (): void => { if (child.pid !== undefined) killProcessGroup(child.pid); };
-    options.signal?.addEventListener("abort", abort, { once: true });
-    if (options.signal?.aborted) abort();
-  });
-}
-
-/** W1-T4423: read {@link lintPlanCommand}'s printed report back into violations. `monolith-filing` is dropped for a
- *  repo that keeps no `plan/tasks.d/`: the shard convention is core's, and such a repo can only file in the monolith. */
-export function planLintOutcomeFromOutput(code: number, lines: string[], mergeBase: string, hasShardDir: boolean): PlanLintOutcome {
-  const summary = lines.map((l) => /rmd lint-plan: (\d+) task\(s\) checked/.exec(l)).find((m) => m !== null);
-  if (code === 2 || !summary) {
-    const named = lines.find((l) => l.startsWith("### rmd lint-plan:"));
-    const reason = (named ?? `lint-plan exited ${code} with no summary`).replace(/^### rmd lint-plan: /, "");
-    // W1-T15550: `refused` marks a child that ran and turned its input down by name; see {@link filedPlanRefusal}.
-    const outcome = { ran: false as const, reason, ...(code === 2 && named !== undefined ? { refused: true as const } : {}) };
-    return outcome;
-  }
-  const violations: string[] = [];
-  let taskId = "";
-  for (const line of lines) {
-    const header = /^✗ (\S+): \d+ violation\(s\)/.exec(line);
-    const row = /^ {4}\[([^\]]+)\] (.*)$/.exec(line);
-    if (header) taskId = header[1];
-    else if (line.startsWith("✗ ")) violations.push(line.slice(2)); // plan/policy.yaml, which names no task
-    else if (row) violations.push(`${taskId} [${row[1]}] ${row[2]}`);
-  }
-  const kept = hasShardDir ? violations : violations.filter((v) => !v.includes(" [monolith-filing] "));
-  if (code === 1 && violations.length === 0) kept.push("lint-plan exited 1 with no violation it could name");
-  const dropped = violations.length - kept.length;
-  return {
-    ran: true,
-    label: `lint-plan changed-task pass (offline) vs merge base ${mergeBase.slice(0, 12)}`,
-    checked: Number(summary[1]),
-    violations: kept,
-    ...(dropped > 0 ? { skipped: `${dropped} monolith-filing skipped, no plan/tasks.d` } : {}),
-  };
+  return (lint ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath });
 }
 
 /** W1-T12171: the plan monolith at `monolithRel` under `root` and its `tasks.d` shards, keyed by path under `root`. */
@@ -21774,7 +21682,8 @@ export async function defaultVerifyHumanCadenceResult(
     // W1-T4083: measure the release judge over the board's week of rotations, remembering what older
     // rotations showed in a state file, so a judge that never escalates is caught.
     const auditStatePath = join(config.root, "state", "verify-human-release-audit.json");
-    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath) as unknown as Record<string, unknown>[], {
+    noteMeasurementCadencePhase("release_audit");
+    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine }) as unknown as Record<string, unknown>[], {
       appendRow: (row) => appendLedger(ledgerPath, row as LedgerLine),
       stageProposal: (proposal) => void stageInboxProposalOnce(registryPath, proposal),
       runId,
@@ -21981,21 +21890,27 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       // hold, so a failure costs one skipped period rather than an unbounded immediate retry.
       if (deps.recordFire !== false) recordMeasurementCadenceFire(measurementCadenceMarkerPath(root), cadenceClock.date(), 24 * 60 * 60 * 1000);
       const coverageRunId = `MEASUREMENT-CADENCE-${cadenceClock.now()}`;
+      noteMeasurementCadencePhase("routing_experiment_results");
       await recordRoutingExperimentResults({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
+      noteMeasurementCadencePhase("model_trial_results");
       await recordModelTrialResults({ stateDir: join(root, "state"), nowMs: cadenceClock.now(), trials: deps.modelTrials,
         // W1-T17917: a running trial that can never decide files its own fix through the incident lane.
         onResult: (trial, result, earlier) => {
           for (const fault of modelTrialFaults(trial, result, earlier)) appendLedger(ledgerPathFor(config), invariantFindingLedgerLine(fault, cadenceClock.now()));
         } });
       // W1-T14146: the same provider choice, estimated from the auction's logged probabilities over all routed traffic.
+      noteMeasurementCadencePhase("routing_policy_estimates");
       await recordRoutingPolicyEstimates({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
+      noteMeasurementCadencePhase("cost_export");
       await reconcileNewestCostExport(config, cadenceClock);
+      noteMeasurementCadencePhase("verify_human");
       const verifyHumanRunId = `VERIFY-HUMAN-CADENCE-${cadenceClock.iso()}`;
       // `repoRoot`, NOT `root` (which is `config.root`, the state volume) — see this function's own
       // parameter doc. The sibling `coverageImprovement` below already passes `repoRoot`.
       const verifyHuman = await (deps.verifyHumanCadenceResult ?? defaultVerifyHumanCadenceResult)(
         repoRoot, configFor(), verifyHumanRunId, cadenceClock,
       );
+      noteMeasurementCadencePhase("successor_watch");
       const successorRunId = `MODEL-SUCCESSOR-CADENCE-${cadenceClock.now()}`;
       const successorLedgerPath = ledgerPathFor(configFor());
       const successorAlerts = policyFor().values.measurementCadence.escalate
@@ -22015,6 +21930,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         } as LedgerLine),
         alert: successorAlerts && buildSuccessorAlertHandler(successorAlerts),
       });
+      noteMeasurementCadencePhase("bakeoff");
       const bakeoffConfig = configFor();
       const bakeoffMounts = loadMounts(mountsPath(repoRoot));
       const baseMount = bakeoffMounts.synthesis.inbox_draft;
@@ -22039,6 +21955,7 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       // cadence fire, and land through the scratch-index bridge rather than dirtying this daemon
       // checkout. A failed landing throws so the cadence records an error and retries later; it
       // must never report a successful reconciliation on an unlanded PR.
+      noteMeasurementCadencePhase("plan_reconcile_input");
       const planReconcile = await buildPlanReconcileProductionInput({
         checkoutRoot: repoRoot, stateDir: join(root, "state"),
         log: (step, extra = {}) => appendLedger(successorLedgerPath, { run_id: coverageRunId, step, ...extra } as LedgerLine),
@@ -22104,12 +22021,16 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         },
       });
       // W1-T9695: the plan-reconcile landing the report started; a refused one throws and the cadence records it.
+      noteMeasurementCadencePhase("plan_reconcile_landing");
       await planReconcile?.settled();
+      noteMeasurementCadencePhase("risk_replay");
       await growPrivateRiskReplayAtMeasurement(config, cadenceClock, repoRoot);
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
+      noteMeasurementCadencePhase("reviewer_calibration");
       await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
       // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
+      noteMeasurementCadencePhase("shadow_pairs");
       await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
       return { ...report, successorWatch: successorWatchReading };
     });
@@ -24022,7 +23943,8 @@ export function ledgerUsageProbeFailure(config: Config, stage: UsageProbeFailure
     appendLedger(ledgerPathFor(config), {
       run_id: "USAGE-PROBE",
       task_id: "DAEMON",
-      step: "usage.probe_failed",
+      // W1-T19098: the SDK's weekly-only answer is a handled reading; the CLI's keeps its row (W1-T12153).
+      step: stage === "weekly-only" && reason === SDK_WEEKLY_ONLY_REASON ? "usage.weekly_only" : "usage.probe_failed",
       stage,
       reason: reason.slice(0, USAGE_PROBE_REASON_MAX),
       ...(shape !== undefined ? { shape: shape.slice(0, USAGE_PROBE_REASON_MAX) } : {}),
@@ -35014,8 +34936,8 @@ async function triageCommandLocked(
       ]),
     });
     let changedTaskLint: PlanLintOutcome | undefined;
-    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(await (opts.lintPlanForReviewFn ?? lintPlanForReview)(
-      worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }), reservedIds);
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
+      await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
     const loop = await runRelintLoop<{ decision: ReturnType<typeof decideTriage>; changedFiles: string[] }>({
       lane: "triage",
       filedIds: reservedIds,
@@ -35790,6 +35712,8 @@ export async function planCommand(
     // same way unless the linter itself is in the loop. `decidePlanArchitect` is UNCHANGED.
     let worker!: WorkerResult;
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
+      await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
     const loop = await runRelintLoop({
       lane: "plan",
       filedIds: reservedIds,
@@ -35819,9 +35743,7 @@ export async function planCommand(
         });
         const changed = worktreeChangedFiles(worktreePath);
         const result = { decision: decidePlanArchitect({ verdict: parsePlanVerdict(workerTranscript(worker)), changedFiles: changed }), changedFiles: changed };
-        changedTaskLint = result.decision.action === "propose"
-          ? await (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath })
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("plan.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35877,9 +35799,7 @@ export async function planCommand(
       removePlanWorktree();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint,
-      () => (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removePlanWorktree();
@@ -37681,8 +37601,8 @@ export function priorVerifyHumanVerdicts(rows: readonly Record<string, unknown>[
  *  and policy. The risk judge is built on first use, as {@link productionVerifyHumanRelease}'s is. */
 /**
  * W1-T10371: the operator's four mechanical rulings' ports, wired from the ledger union and the gardeners' own windows. A symptom has a reader only for the
- * families whose history the ledger holds: a scout record's own step (rows across {@link SCOUT_WINDOW_MS}) and a ci-friction record's cause key (rounds
- * across {@link CI_FRICTION_HALF_LIFE_MS}). Every other family reads as undefined, which the rules treat as undecided, so it keeps the judge path it had. A
+ * families whose history the ledger holds: a scout record's own step (rows across {@link SCOUT_WINDOW_MS}) or its repeated cause ({@link repeatReading}),
+ * and a ci-friction record's cause key (rounds across {@link CI_FRICTION_HALF_LIFE_MS}). Every other family reads as undefined, which the rules treat as undecided, so it keeps the judge path it had. A
  * release goes through {@link approveParkedTask}, whose every guard stands. W1-T12838: each reading names its corpus span ({@link ledgerCorpusSpan});
  * activity is {@link unionTaskActivity}.
  */
@@ -37700,7 +37620,7 @@ export function productionMechanicalPort(opts: {
   return {
     read: (tasks) => {
       const nowMs = clock.now();
-      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
+      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((step) => isRepeatCause(step) ? REPEATS_READ_STEP : step))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
       let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
@@ -37718,6 +37638,7 @@ export function productionMechanicalPort(opts: {
               scoutRows = withoutScoutWaits(read.rows);
             }
             const step = origin.slice("scout:".length);
+            if (isRepeatCause(step)) return repeatReading(scoutRows, step, nowMs, SCOUT_WINDOW_MS);
             const filing = filingEvidenceOf(task, SCOUT_WINDOW_MS);
             return { ...countStepRows(scoutRows, step, nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
           }
@@ -43590,7 +43511,6 @@ import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
 } from "./lib/run-child-mode.js";
 import { isModuleLoadError, type RunChildSpecOptions } from "./lib/run-child-contract.js";
-import { formatTail } from "./lib/proofExecutor.js";
 import { retroPrompt as renderRetroPrompt } from "./lib/retro-prompt.js";
 import { type BoardReviewItemsIo, type ClassifiedOpenPrView, type EscalationIntake, MAX_RETAINED_REMEDY_LINES, type PlanFilingClassificationEvent, type PlanFilingClassificationSource, RETAINED_REMEDY_HEADER, REVIEW_CTX, type RollupCheck, type StrikeRegime, type TickReadOptions, attachPostedGateIds, buildCreditCandidates, buildEscalationReconcileCandidates, buildEscalationReconcileCandidatesAsync, buildOpenPrViewsAsync, createTickReadProducer, creditIsReconcilable, defaultBoardReviewItems, fetchCiFailures, fetchCiFailuresAsync, mergeLogEvidenceByRoot, openPrViewSteps, openPrsWithPostedIdsSteps, readQuestionsNdjson, remedyGeneratorNamedInLog, syncBoardReviewOpenPrs } from "./lib/tick-read-worker.js";
 export { hashInstallInputs, installHashMarkerPath };

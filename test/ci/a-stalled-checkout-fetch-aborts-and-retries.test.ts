@@ -18,7 +18,7 @@ type Step = { id?: string; uses?: string; env?: Record<string, string>; with?: R
 type Workflow = { jobs: Record<string, { steps?: Step[] }> };
 
 const CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1";
-const LANES = ["ci", "coverage-ratchet"] as const;
+const LANES = ["ci", "coverage-ratchet", "test-slow-shard"] as const;
 const checkoutOf = (job: string) => {
   const doc = parseYaml(readFileSync(join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8")) as Workflow;
   // W1-T13825 added a retry checkout after this one; the bounded first checkout carries id "checkout".
@@ -28,7 +28,7 @@ const checkoutOf = (job: string) => {
   return steps[0]!;
 };
 
-test("W1-T13321 criterion 1: both shard lanes' checkout steps set the low-speed abort in their step env", () => {
+test("W1-T13321 criterion 1: every shard lane's checkout steps set the low-speed abort in their step env", () => {
   for (const job of LANES) {
     const step = checkoutOf(job);
     assert.deepEqual(step.env, { GIT_HTTP_LOW_SPEED_LIMIT: "1000", GIT_HTTP_LOW_SPEED_TIME: "120" }, job);
@@ -36,7 +36,7 @@ test("W1-T13321 criterion 1: both shard lanes' checkout steps set the low-speed 
   }
 });
 
-test("W1-T13321 criterion 2: invariant fetch-unchanged, both checkouts keep the full fetch and the pinned action", () => {
+test("W1-T13321 criterion 2: invariant fetch-unchanged, every checkout keeps the full fetch and the pinned action", () => {
   for (const job of LANES) {
     const step = checkoutOf(job);
     assert.equal(step.uses, CHECKOUT, `${job} keeps the pinned actions/checkout sha`);

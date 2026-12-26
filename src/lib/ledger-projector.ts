@@ -38,9 +38,12 @@ export const DIR_GATE_SETTLE_MS = 2_000;
 export const DIR_GATE_RELIST_MS = 60_000;
 /** The fewest lines a tick's first transaction applies, so a collapsed rate estimate still moves a backlog. */
 export const MIN_TRANSACTION_LINES = 64;
-/** The fact set's version: a step added to {@link isFactStep} bumps it, so an existing store replays the ledger.
+/** The fact set's version: a change to what a fact holds bumps it, so an existing store replays the ledger. A step added to
+ * {@link isFactStep} needs no bump: {@link addedFactSteps} dates it and the oracle's rolling heal fills in its older rows.
  * 4: the primary shadow notice's delivered selection binding. */
 export const FACT_SET_VERSION = 4;
+/** Meta key: each named fact step, and since when this store keeps it (0: since the store was built). */
+const FACT_STEPS_META = "fact_steps";
 /** How many of the newest rows of any step the activity ring keeps (Phase 4 design, `workstreams`). */
 export const ACTIVITY_RING_ROWS = 500;
 const FINGERPRINT_BYTES = 4_096;
@@ -95,12 +98,26 @@ export function openProjectorReadModel(stateDir: string, instance: string, clock
  *  Written only when the state changes, so it adds a row per transition, never one per worker event. */
 const WORKER_STATE_STEP = "worker.state";
 
+const NAMED_FACT_STEPS: ReadonlySet<string> = new Set([...DECISION_RELEVANT_LEDGER_STEPS, ...RENDER_RELEVANT_LEDGER_STEPS,
+  ...MODEL_ATTRIBUTION_LEDGER_STEPS, "worker.assignment", WORKER_STATE_STEP, EXTERNAL_EFFECT_RECONCILED_STEP]);
+
 /** The steps the fact store keeps (design §3.5 `FACT_STEPS`); every other row is identity-only. */
 export function isFactStep(step: string): boolean {
-  return DECISION_RELEVANT_LEDGER_STEPS.has(step) || RENDER_RELEVANT_LEDGER_STEPS.has(step)
-    || MODEL_ATTRIBUTION_LEDGER_STEPS.has(step) || step === "worker.assignment" || step === WORKER_STATE_STEP
-    || step === EXTERNAL_EFFECT_RECONCILED_STEP
-    || step.startsWith("panel.");
+  return NAMED_FACT_STEPS.has(step) || step.startsWith("panel.");
+}
+
+function storedFactSteps(db: ReadModelDb): Record<string, number> | undefined {
+  const stored = db.meta(FACT_STEPS_META);
+  return stored == null ? undefined : JSON.parse(stored) as Record<string, number>;
+}
+
+/**
+ * The fact steps this store began to keep after it was built, each with the instant it did. An older row of such a step was
+ * read as identity-only, so its fact is missing by design, not lost. Without the date, 16 of the 17 read-model pages from
+ * 2026-11-30 to 2026-12-26 were this: each named only steps that had joined the set in the 15 hours before.
+ */
+export function addedFactSteps(db: ReadModelDb): ReadonlyMap<string, number> {
+  return new Map(Object.entries(storedFactSteps(db) ?? {}).filter(([, since]) => since > 0));
 }
 
 /** A row's numeric spend field: the day's spend sums every run's first costed row, of whatever step it is. */
@@ -543,6 +560,12 @@ export function createLedgerProjector(opts: LedgerProjectorOptions): LedgerProje
         }
         for (const p of stale) db.prepare("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(`projection:${p.name}`, String(p.version));
       });
+    }
+    // A store just emptied re-reads every row, and one that never dated its steps cannot tell which are new: both start at 0.
+    const known = stale.length > 0 ? undefined : storedFactSteps(db);
+    const steps = JSON.stringify(Object.fromEntries([...NAMED_FACT_STEPS].sort().map((step) => [step, known ? known[step] ?? clock.now() : 0])));
+    if (steps !== db.meta(FACT_STEPS_META)) {
+      withWriteTransaction(db, lease, () => db.prepare("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(FACT_STEPS_META, steps));
     }
     if (!factAliasReady(db)) {
       withWriteTransaction(db, lease, () => {

@@ -381,6 +381,66 @@ test("a plain run directory still measures exactly as before", (t) => {
     [[10], [20], undefined]);
 });
 
+const unattributedLine = (unattributed: number, ledgered: number) =>
+  `  unattributed: ${unattributed} of ${ledgered} ledgered session(s) matched no transcript directory (spend unknown, not zero)`;
+
+test("an unattributed session is counted in the weekly digest", (t) => {
+  const text = weeklyText(t, { "-srv-worktrees-run-W1-T1-100": 10 }, [
+    { step: "run.start", run_id: "W1-T1-100", task_id: "W1-T1", task_class: "src" },
+    { step: "implement.done", run_id: "W1-T1-100", session_id: "session" }, // its transcript is session.jsonl
+    { step: "triage.synthesized", run_id: "TRIAGE-1", session_id: "lost" }, // a lane with no run.start
+    { step: "triage.filed", run_id: "TRIAGE-1", session_id: "lost" }, // one session, counted once
+    { step: "recon.done", run_id: "W1-T1-100", session_id: "" }, // no session was opened
+    { step: "fleet.pause", run_id: "FLEET-1", task_id: "FLEET", session_id: "host-42" }, // a pause owner, not a worker
+  ]);
+  assert.match(text, / {2}src: 1 run\(s\) measured, 0 unmeasured /);
+  assert.ok(text.split("\n").includes(unattributedLine(1, 2)), text);
+});
+
+test("an unattributed session is never omitted from the report", (t) => {
+  // No run of the week is listed at all: the section still renders, with the count.
+  const text = weeklyText(t, {}, [
+    { step: "triage.synthesized", session_id: "no-run-id" },
+    { step: "review.reviewer", run_id: "review-PR1-1", session_ids: ["listed-only", null] },
+  ]);
+  assert.match(text, /token waste by task class, week since /);
+  assert.ok(text.split("\n").includes(unattributedLine(2, 2)), text);
+
+  const store = tmp(t);
+  writeTranscript(store, "-tmp-rmd-review-aBc123-checkout", "twice", 10);
+  writeTranscript(store, "-tmp-rmd-review-dEf456-checkout", "twice", 10);
+  writeTranscript(store, "-srv-worktrees-run-R-1", "capped", 10);
+  const runs = [
+    { runId: "review-PR1-2", taskClass: "review", reviewSessionIds: ["twice"] }, // ambiguous snapshot
+    { runId: "R-1", taskClass: "src" },
+  ];
+  const ledgeredSessionIds = new Set(["twice", "capped"]);
+  const capped = reportTokenWaste(runs, { transcriptsDir: store, maxBytes: 1, ledgeredSessionIds });
+  assert.deepEqual(capped.sessions, { ledgered: 2, unattributed: 1 }, "a matched run past the cap is unmeasured only");
+  const absent = reportTokenWaste(runs, { transcriptsDir: join(store, "absent"), ledgeredSessionIds });
+  assert.deepEqual(absent.sessions, { ledgered: 2, unattributed: 2 });
+});
+
+test("each existing unmeasured reason still renders verbatim", (t) => {
+  const store = tmp(t);
+  mkdirSync(join(store, "-w-run-R-1"));
+  writeFileSync(join(store, "-w-run-R-1", "empty.jsonl"), jsonl([result("r1", "text")]));
+  mkdirSync(join(store, "-w-run-R-2", "dir.jsonl"), { recursive: true }); // reading it fails
+  writeTranscript(store, "-w-run-R-4", "big", 10);
+  const ledgeredSessionIds = new Set(["lost"]);
+  const render = (runs: Parameters<typeof reportTokenWaste>[0], opts: { transcriptsDir?: string; maxBytes?: number } = {}) =>
+    renderTokenWasteReport(reportTokenWaste(runs, { transcriptsDir: store, ledgeredSessionIds, ...opts }));
+  const src = (runId: string) => ({ runId, taskClass: "src" });
+  const line = (reason: string) => [`  src: unmeasured, 1 run(s) (${reason})`, unattributedLine(1, 1)];
+
+  assert.deepEqual(render([src("R-1")]), line("transcript carries no per-turn usage"));
+  assert.deepEqual(render([src("R-2")]), line("transcript unreadable"));
+  assert.deepEqual(render([src("R-3")]), line("no transcript"));
+  assert.deepEqual(render([src("R-4")], { maxBytes: 1 }), line("past the transcript byte cap"));
+  assert.deepEqual(render([src("R-1")], { transcriptsDir: join(store, "absent") }), line("transcript store unreadable"));
+  assert.deepEqual(render([{ ...src("R-5"), worktreeDir: null }]), line("no recorded worktree directory"));
+});
+
 // W1-T16518: the transcript byte budget. Each transcript is one jsonl of a known size.
 function budgetStore(t: TestContext, sizes: Record<string, number>): { store: string; bytes: Record<string, number> } {
   const store = tmp(t);

@@ -25,6 +25,10 @@
 # W1-T18733, W1-T15925 and W1-T15944 among them, all seven of which shipped). No discharge is claimed; the falsifier does not match.
 # R142: seven research items across six tasks (W1-T18736 x2, W1-T18740, W1-T18309, W1-T18311, W1-T16009, W1-T18202) ask for the
 # ledger rows, TAP output or fixture path their filing cited, which only an authorized ops session or the private catalog holds.
+# R143: five recons (W1-T18291, W1-T16528, W1-T19106, W1-T16535, W1-T16637) each ask a later rung to read their own task
+# record from the private ops catalog, saying the scope and acceptance criteria were not in the worktree.
+# R144: six recons (W1-T16644, W1-T15885, W1-T15624, W1-T16683, W1-T16476, W1-T16358) ask a later rung to fetch their own
+# record from the private ops catalog; none could scope its task from the worktree.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

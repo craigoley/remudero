@@ -1774,7 +1774,9 @@ derived_links_snapshot() {
     DERIVED_LINKS="$DERIVED_LINKS$SCAN_OUT"; DERIVED_LINKS_DENIED="$DERIVED_LINKS_DENIED$SCAN_DENIED"
   done < <({ printf '%s' "$DERIVED_LISTED"
              printf '%s\n' "$WORKTREE_ROOTS" "$LIVE_CHECKOUTS" "$PROTECTED_WORKTREE_ROOTS" | tr ':' '\n'
-             for root in "$CLEAN_HOME"/*/.claude/worktrees; do printf '%s\n' "$root"; done; } |
+             for root in "$CLEAN_HOME"/*/.claude/worktrees; do printf '%s\n' "$root"; done
+             # W1-T16476: the fleet links a derived node_modules from scratch folders under tmpdir (fix preflight, merge probe).
+             expand_roots "$TMP_ROOTS"; } |
            sed 's#/*$##' | awk 'NF' | LC_ALL=C sort -u)
 }
 # INVARIANT doubt-keeps-the-dependencies: what a derived tree must pass before anything in it is taken.

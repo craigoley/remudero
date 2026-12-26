@@ -344,7 +344,7 @@ test("W1-T4797: a precheck that cannot run pushes anyway and ledgers why", async
     const prechecks = rows(run.ledger, "push.coverage_precheck");
     assert.equal(prechecks.length, 1);
     assert.equal(prechecks[0]!.outcome, "unavailable");
-    assert.match(String(prechecks[0]!.reason), /timed out over its 5000ms bound/);
+    assert.match(String(prechecks[0]!.reason), /timed out over its 200000ms bound/);
   } finally {
     fx.cleanup();
   }
@@ -373,7 +373,10 @@ test("W1-T4797: the bound is the manifest's own measured duration for the suites
   const widened = scriptedPorts([ran(1, missing), ran(0, "diff-coverage: OK")], Object.keys(files), files);
   assert.equal((await coveragePrecheck("/w", widened.ports)).outcome, "covered");
   assert.deepEqual(widened.calls.map((c) => c.suites), [["test/fast.test.ts", "test/also.test.ts"], ["test/fast.test.ts", "test/also.test.ts", "test/slow.test.ts"]]);
-  assert.deepEqual(widened.calls.map((c) => c.timeoutMs), [6000, 24000], "twice the measured sum of exactly the suites that pass runs");
+  assert.deepEqual(widened.calls.map((c) => c.timeoutMs), [200_000, 200_000], "never less than the suite ceiling's own time");
+  const long = scriptedPorts([ran(0, "diff-coverage: OK")], ["test/slow.test.ts"], { "test/slow.test.ts": 150_000 });
+  await coveragePrecheck("/w", long.ports);
+  assert.deepEqual(long.calls.map((c) => c.timeoutMs), [300_000], "twice the measured time when that is longer");
 
   const stillMissing = scriptedPorts([ran(1, missing), ran(1, missing)], Object.keys(files), files);
   const r = await coveragePrecheck("/w", stillMissing.ports);

@@ -264,3 +264,76 @@ test("review lint reports a real child start error", async (t) => {
     assert.match(result.ran ? "" : result.reason, /lint-plan could not start:.*ENOENT/);
   } finally { childProcess.spawn = realSpawn; syncBuiltinESMExports(); }
 });
+
+test("extracted review lint launches its real offline child and returns the changed-task outcome", async (t) => {
+  const { repo, base } = fixture(t);
+  const extracted = await import("#src/lib/plan-lint-review.js");
+  const rows: string[] = [];
+  const result = await extracted.lintPlanForReview(repo.dir, () => base, undefined, { log: (step) => rows.push(step) });
+  assert.equal(result.ran, true, JSON.stringify(result));
+  if (!result.ran) return;
+  assert.equal(result.checked, 1);
+  assert.equal(result.label, `lint-plan changed-task pass (offline) vs merge base ${base.slice(0, 12)}`);
+  assert.ok(rows.includes("child_entry.spawned"));
+});
+
+test("extracted review lint preserves outcomes and production caller behavior", async (t) => {
+  const { repo, base } = fixture(t);
+  const extracted = await import("#src/lib/plan-lint-review.js");
+  assert.equal(lintPlanForReview, extracted.lintPlanForReview);
+  assert.equal(planLintOutcomeFromOutput, extracted.planLintOutcomeFromOutput);
+  assert.deepEqual(await extracted.lintPlanForReview(undefined), { ran: false, reason: "no PR-head checkout" });
+  const monolith = ["rmd lint-plan: 1 task(s) checked", "✗ T1: 1 violation(s)", "    [monolith-filing] filed in the monolith"];
+  assert.deepEqual(extracted.planLintOutcomeFromOutput(1, monolith, base, false), {
+    ran: true, label: `lint-plan changed-task pass (offline) vs merge base ${base.slice(0, 12)}`, checked: 1,
+    violations: [], skipped: "1 monolith-filing skipped, no plan/tasks.d" });
+  // The production caller: the plan and triage lanes pass the code root through the seam, or run the real helper.
+  const { runReviewPlanLint } = await import("#src/run-task.js");
+  const seen: unknown[][] = [];
+  const fake = (async (...args: unknown[]) => { seen.push(args); return { ran: false, reason: "seam" }; }) as typeof lintPlanForReview;
+  assert.deepEqual(await runReviewPlanLint(fake, repo.dir, { worktreePath: "/code" }), { ran: false, reason: "seam" });
+  await runReviewPlanLint(fake, repo.dir, undefined);
+  assert.deepEqual(seen, [[repo.dir, undefined, undefined, { codeRoot: "/code" }], [repo.dir, undefined, undefined, {}]]);
+  const real = await runReviewPlanLint(undefined, repo.dir, undefined);
+  assert.equal(real.ran, true, JSON.stringify(real));
+});
+
+test("extracted review lint skips monolith-filing when a relocated plan dir keeps shards but plan/tasks.d is absent", async (t) => {
+  const repo = gitRepo({ scope: t });
+  mkdirSync(join(repo.dir, "plan"), { recursive: true });
+  mkdirSync(join(repo.dir, "roadmap", "tasks.d"), { recursive: true });
+  mkdirSync(join(repo.dir, ".remudero"), { recursive: true });
+  writeFileSync(join(repo.dir, ".remudero", "layout.json"), JSON.stringify({ planDir: "roadmap" }));
+  writeFileSync(join(repo.dir, "roadmap", "tasks.d", ".keep"), "");
+  writeFileSync(join(repo.dir, "plan", "tasks.yaml"), "[]\n");
+  repo.git("add", ".");
+  repo.git("commit", "--quiet", "-m", "chore(plan): base");
+  const base = repo.git("rev-parse", "HEAD");
+  repo.addRemote("origin", repo.dir);
+  repo.git("update-ref", "refs/remotes/origin/main", base);
+  const body = `- id: T1
+  title: "the footer names its revision"
+  repo: fixture
+  type: implement
+  verify: auto
+  principles: {tdd: strict}
+  budget_usd: 5
+  risk: low
+  origin: fixture
+  files: [src/footer.ts, test/footer.test.ts]
+  status: queued
+  rationale: "Readers need to identify the running revision."
+  acceptance:
+    - claim: "the footer names its revision"
+      proof: "unit test: the footer names its revision"
+  falsifier: "The footer already names its revision."
+`;
+  writeFileSync(join(repo.dir, "plan", "tasks.yaml"), body);
+  repo.git("add", ".");
+  repo.git("commit", "--quiet", "-m", "chore(plan): monolith filing");
+  const result = await lintPlanForReview(repo.dir, () => base);
+  assert.equal(result.ran, true, JSON.stringify(result));
+  if (!result.ran) return;
+  assert.deepEqual(result.violations.filter((v) => v.includes(" [monolith-filing] ")), []);
+  assert.match(result.skipped ?? "", /monolith-filing skipped, no plan\/tasks\.d/);
+});

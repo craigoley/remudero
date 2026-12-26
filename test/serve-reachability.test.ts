@@ -32,26 +32,12 @@ import {
   type ServeDeps,
 } from "#src/lib/serve.js";
 import type { Plan, Task } from "#src/lib/plan.js";
-import { type GitHub, type PrRef } from "#src/lib/status.js";
-import type { TraceGithub, TracePrView } from "#src/lib/trace.js";
 import type { IssueCloser } from "#src/lib/panel-actions.js";
 import type { RatifyCliGateway } from "#src/lib/panel-graph.js";
+import { fakeGitHub, fakeTraceGitHub } from "#test/helpers/fake-github.js";
 
 function planOf(tasks: Task[]): Plan {
   return { tasks, byId: new Map(tasks.map((t) => [t.id, t])) };
-}
-
-function fakeGitHub(): GitHub {
-  return {
-    prByRef: () => null,
-    findMergedByTrailer: () => null,
-    headRefName: () => undefined,
-    prBody: () => undefined,
-  };
-}
-
-function fakeTraceGithub(): TraceGithub {
-  return { prView: () => null };
 }
 
 function fakeIssueCloser(): IssueCloser {
@@ -91,7 +77,7 @@ function depsFor(root: string, over: Partial<ServeDeps> = {}): ServeDeps {
   const planPath = writePlan(root);
   return {
     board: { plan: planOf([]), ledgerPath, github: fakeGitHub() },
-    panelGraph: { root, planPath, ledgerPath, github: fakeTraceGithub(), statusGithub: fakeGitHub(), ratify: fakeRatifyGateway() },
+    panelGraph: { root, planPath, ledgerPath, github: fakeTraceGitHub(), statusGithub: fakeGitHub(), ratify: fakeRatifyGateway() },
     ledgerPath,
     issues: fakeIssueCloser(),
     fleetControlRoot: root,
