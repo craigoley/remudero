@@ -7,12 +7,19 @@
  * free memory and free disk each cover what a review was MEASURED to cost here. With nothing in flight one review
  * always starts, so a cost can be learned. An unread reading or an unlearned cost starts nothing beside a review
  * already running. A review started since the last load reading is charged against the headroom it has not yet shown.
+ *
+ * W1-T16029: each review asks for a reviewer from the other lab than the pull request's writer, as `rmd review` does.
  */
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
+import { loadConfig, type Config, type WorkerProviderId } from "./config.js";
 import { headRepositoryRefusal } from "./open-prs-rest.js";
+import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import { CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference } from "./review-cross-lab.js";
+import { providerEligibility, readCodexCapacity } from "./worker-provider.js";
+import { readClaudeProviderCapacity, workerHeadroomTiming } from "./worker.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 
 export interface HostCapacityReading {
@@ -180,6 +187,79 @@ export const AZURE_POST_TARGET: RemotePostTarget = {
   containerRmd: ["./bin/rmd"],
 };
 
+/** Whether this host can serve a reviewer on one provider. `creditsOnly`: only on prepaid credits, which an exclusion
+ *  the caller passes never reaches (W1-T16623). */
+export type ReviewerLane = { available: true; creditsOnly?: boolean; unread?: string } | { available: false; reason: string };
+
+export interface ReviewerLaneDeps {
+  config?: () => Config;
+  codex?: typeof readCodexCapacity;
+  claude?: typeof readClaudeProviderCapacity;
+}
+
+/** The real lane reader: the router's own enabled providers, capacity readers and admission test. */
+export async function hostReviewerLane(provider: WorkerProviderId, deps: ReviewerLaneDeps = {}): Promise<ReviewerLane> {
+  const config = (deps.config ?? loadConfig)();
+  const { routableProviders, reservePercent } = resolveProviderRoutingPolicy(config.root, config);
+  const subscriptions: readonly string[] = routableProviders.filter((id) => id !== "cash");
+  if (!subscriptions.includes(provider)) return { available: false, reason: `${provider} is not enabled for routing on this host` };
+  // With one subscription the router has no auction to lose.
+  if (subscriptions.length === 1) return { available: true };
+  const capacity = provider === "codex" ? await (deps.codex ?? readCodexCapacity)(config, { reservePercent })
+    : await (deps.claude ?? readClaudeProviderCapacity)(config);
+  const verdict = providerEligibility(capacity, reservePercent, workerHeadroomTiming(Date.now()));
+  if (verdict.eligible) return { available: true, ...(verdict.lane === undefined ? {} : { creditsOnly: true }) };
+  const why = `${provider} is ${verdict.reason}${capacity.detail === undefined ? "" : ` (${capacity.detail})`}`;
+  // The runner's process does not hold the review's Claude token, so an unread Claude window says nothing about the review.
+  return provider === "claude" && verdict.reason === "unreadable" ? { available: true, unread: why } : { available: false, reason: why };
+}
+
+/** The `Co-authored-by` values of the PR's own commits (merges left out), read with the host's gh login. */
+async function prCoAuthors(candidate: ReviewCandidate, run: RunCommand): Promise<{ coAuthors: string[] } | { coAuthors: undefined; unread: string }> {
+  const commits = await run("gh", ["api", "--paginate", `repos/${candidate.owner}/${candidate.repo}/pulls/${candidate.number}/commits?per_page=100`,
+    "--jq", ".[] | select((.parents | length) < 2) | .commit.message | @json"]);
+  if (commits.code !== 0) return { coAuthors: undefined, unread: commits.stderr.trim().slice(0, 300) };
+  try {
+    // Only a message's last paragraph holds trailers.
+    const trailers = commits.stdout.split("\n").filter((line) => line.trim() !== "")
+      .map((line) => (JSON.parse(line) as string).trim().split(/\n\s*\n/).at(-1)!);
+    return { coAuthors: trailers.flatMap((block) => [...block.matchAll(/^co-authored-by:\s*(.+)$/gim)].map((match) => match[1]!.trim())) };
+  } catch (error) {
+    // An answer that is not commit messages names no writer; the review still runs.
+    return { coAuthors: undefined, unread: String((error as Error)?.message ?? error).slice(0, 300) };
+  }
+}
+
+/** W1-T16029: the exclusion one review passes, by the preference `rmd review` uses. An unavailable preferred lane uses
+ *  the other one at once: no candidate waits. No known writer passes nothing, and `rmd review` decides. */
+export async function chooseReviewer(input: {
+  candidate: ReviewCandidate;
+  run: RunCommand;
+  lane?: (provider: WorkerProviderId) => Promise<ReviewerLane>;
+}): Promise<{ excludeProviders: WorkerProviderId[]; row: Record<string, unknown> }> {
+  const { candidate } = input;
+  const read = await prCoAuthors(candidate, input.run);
+  const preference = crossLabReviewerPreference({ exactHead: { state: "unknown", reason: "no-exact-claim" }, prClaims: [],
+    coAuthors: read.coAuthors, callerExclusion: undefined });
+  const row = { pr_url: `https://github.com/${candidate.owner}/${candidate.repo}/pull/${candidate.number}`, head_sha: candidate.headSha,
+    author_labs: preference.authorLabs, sources: preference.sources, exclude_providers: preference.excludeProviders,
+    reason: preference.reason, ...("unread" in read ? { co_authors_unread: read.unread } : {}) };
+  const writer = preference.excludeProviders[0];
+  if (writer === undefined) return { excludeProviders: [], row: { ...row, reviewer_exclude_providers: [] } };
+  const preferred: WorkerProviderId = writer === "claude" ? "codex" : "claude";
+  let lane: ReviewerLane;
+  try {
+    lane = await (input.lane ?? hostReviewerLane)(preferred);
+  } catch (error) {
+    // Unknown is not unavailable: the exclusion is never a pin, so the router still falls back by itself.
+    lane = { available: true, unread: `${preferred} availability unread: ${String((error as Error)?.message ?? error).slice(0, 300)}` };
+  }
+  const excludeProviders = !lane.available ? [preferred] : lane.creditsOnly ? [] : [writer];
+  return { excludeProviders, row: { ...row, reviewer_exclude_providers: excludeProviders, reviewer: lane.available ? preferred : writer,
+    ...(!lane.available ? { fallback_reason: lane.reason } : {}),
+    ...(lane.available && lane.unread !== undefined ? { availability_unread: lane.unread } : {}) } };
+}
+
 /** One review: judge here with --record-only, ship the record, post it where the App key lives. The token file is read
  *  into the child's environment only; it is never logged or passed as an argument. */
 export async function reviewOnce(input: {
@@ -190,6 +270,8 @@ export async function reviewOnce(input: {
   target: RemotePostTarget;
   env: NodeJS.ProcessEnv;
   claudeTokenFile?: string;
+  /** The providers {@link chooseReviewer} steers this review away from. */
+  excludeProviders?: readonly WorkerProviderId[];
   run?: RunCommand;
   readToken?: (path: string) => string;
   /** Names this attempt's spool record, so a retry never addresses a file an earlier attempt left. Random when not given. */
@@ -203,7 +285,8 @@ export async function reviewOnce(input: {
   const env: NodeJS.ProcessEnv = { ...input.env };
   if (input.claudeTokenFile !== undefined) env.CLAUDE_CODE_OAUTH_TOKEN = (input.readToken ?? ((p) => readFileSync(p, "utf8")))(input.claudeTokenFile).trim();
   const review = await run("/usr/bin/time", ["-l", ...input.rmd, "review", String(candidate.number), "--repo", `${candidate.owner}/${candidate.repo}`,
-    "--record-only", record], { cwd: input.cwd, env });
+    "--record-only", record, ...(input.excludeProviders?.length ? ["--exclude-providers", input.excludeProviders.join(",")] : [])],
+    { cwd: input.cwd, env });
   const usage = parseTimeUsage(review.stderr);
   if (review.code === 2) return { outcome: "withheld", review, usage };
   if (review.code !== 0) return { outcome: "unrecorded", review, usage };
@@ -269,6 +352,8 @@ export interface RemoteReviewRunnerConfig {
   run: RunCommand;
   /** Git into `checkout`; the hardened leaf ({@link checkoutGit}) when not given. */
   git?: CheckoutGit;
+  /** Whether a preferred reviewer's lane can serve; {@link hostReviewerLane} when not given. */
+  lane?: (provider: WorkerProviderId) => Promise<ReviewerLane>;
   log: (step: string, extra?: Record<string, unknown>) => void;
   nowMs: () => number;
 }
@@ -321,8 +406,11 @@ export async function remoteReviewTick(state: RemoteReviewRunnerState, config: R
     for (const other of state.inFlight.values()) other.peakInFlight = Math.max(other.peakInFlight, state.inFlight.size);
     startedSinceReading += 1;
     log("remote_review.started", { pr: key, why: verdict.why, in_flight: state.inFlight.size, ...reading });
-    started.push(reviewOnce({ candidate, rmd: config.rmd, cwd: config.checkout, localSpoolDir: config.localSpoolDir, target: config.target,
-      env: config.env, claudeTokenFile: config.claudeTokenFile, run: config.run }).then((result) => {
+    started.push(chooseReviewer({ candidate, run: config.run, lane: config.lane }).then(({ excludeProviders, row }) => {
+      log(CROSS_LAB_REVIEWER_STEP, row);
+      return reviewOnce({ candidate, rmd: config.rmd, cwd: config.checkout, localSpoolDir: config.localSpoolDir, target: config.target,
+        env: config.env, claudeTokenFile: config.claudeTokenFile, excludeProviders, run: config.run });
+    }).then((result) => {
       const usage = result.usage;
       if (usage !== undefined) {
         const diskMib = finite(entry.startDiskMib) && finite(entry.minDiskMib) ? Math.max(0, entry.startDiskMib - entry.minDiskMib) / entry.peakInFlight : 0;
