@@ -83,12 +83,21 @@ test("W1-T19159 criterion 1: no read of the window's facts goes through the whol
 });
 
 test("W1-T19159 criterion 2: of the task and run tables only the rows that the window's lines name are copied", (t) => {
-  const { db, rows } = store(t), seen = watched(db);
-  assert.deepEqual(drift(seen.db, rows).projectionMissing, []);
+  const { db, rows } = store(t);
   assert.ok(Number(db.prepare("SELECT count(*) AS n FROM run_activity").get()!.n) > 400, "the store holds runs that the window does not name");
-  for (const [table, most] of [["task_activity", 3], ["task_activity_sweep", 1], ["run_activity", 4], ["run_worker", 3]] as const) {
-    const copied = [...seen.read].filter(([sql]) => new RegExp(`\\bFROM ${table}\\b`).test(sql)).reduce((sum, [, n]) => sum + n, 0);
-    assert.ok(copied > 0 && copied <= most, `${table}: ${copied} rows were read`);
+  // The second window ends before the latest run, whose number the replay still has to go on from.
+  const before: OracleWindow = { t0: T0, t1: T0 + 2500 };
+  assert.equal(db.prepare("SELECT run_id FROM run_activity ORDER BY seq DESC LIMIT 1").get()!.run_id, "r2");
+  for (const [window, named] of [
+    [WINDOW, { task_activity: 3, task_activity_sweep: 1, run_activity: 3, run_worker: 2 }],
+    [before, { task_activity: 1, task_activity_sweep: 0, run_activity: 1, run_worker: 1 }],
+  ] as const) {
+    const seen = watched(db);
+    assert.deepEqual(drift(seen.db, rows, window).projectionMissing, []);
+    for (const [table, count] of Object.entries(named)) {
+      const copied = [...seen.read].filter(([sql]) => new RegExp(`\\bFROM ${table}\\b`).test(sql)).reduce((sum, [, n]) => sum + n, 0);
+      assert.equal(copied, count, `${table}: ${copied} rows were copied`);
+    }
   }
 });
 

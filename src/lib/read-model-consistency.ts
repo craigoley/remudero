@@ -425,6 +425,9 @@ function parseLine(line: string): Record<string, unknown> | undefined {
   }
 }
 
+/** Every other cell of the row that holds a named table's greatest `seq`; no task or run has this name. */
+const SEQ_STAND_IN = "(the greatest seq)";
+
 /**
  * Recomputes each row projection over the window's lines in a scratch database, with the projector's
  * own `apply`, and compares it with the store. A table keyed on `(ts_ms, h)` is compared row for row
@@ -476,8 +479,9 @@ function compareProjections(
           copier("")();
           continue;
         }
-        // A row that the replay moves is numbered after the greatest `seq`, so that row is copied too.
-        if (columns.includes("seq")) copier(` WHERE seq = (SELECT max(seq) FROM ${table})`)();
+        // The replay numbers a row that it moves after the greatest `seq`, so both sides get a stand-in that holds that number.
+        const greatest = columns.includes("seq") ? db.prepare(`SELECT max(seq) AS seq FROM ${table}`, { bigInts: true }).get()?.seq : null;
+        if (greatest != null) for (const side of [insert, keep]) side.run(...columns.map((c) => c === "seq" ? greatest : SEQ_STAND_IN));
         const copy = copier(` WHERE ${keys.map((key) => `${key} = ?`).join(" AND ")}`), copied = new Set<string>();
         namedRows.set(p, [...(namedRows.get(p) ?? []), (row) => {
           const key = keys.map((name) => row[name]).filter((value) => typeof value === "string" || typeof value === "number");

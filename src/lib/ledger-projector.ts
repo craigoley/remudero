@@ -154,7 +154,7 @@ export interface LedgerRowProjection {
   apply(db: ReadModelDb, line: string, id: { ts: string; tsMs: number; h: bigint }, parse: () => Record<string, unknown> | undefined): void;
   /**
    * For a table of which `apply` reads and writes no row but the one that its line names: the key columns, which are also
-   * the line's own fields. The oracle then copies only the named rows (read-model-consistency.ts). `seq` may be read as well.
+   * the line's own fields. The oracle then copies only the named rows (read-model-consistency.ts). The greatest `seq` may be read as well.
    */
   rowKeys?: Readonly<Record<string, readonly string[]>>;
   /** Runs once per transaction after its rows are applied, before its checkpoint. */
