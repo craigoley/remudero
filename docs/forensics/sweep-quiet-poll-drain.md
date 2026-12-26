@@ -41,9 +41,10 @@ In the five-suite floor below, the restart and views-timing loops wait 20 quiet 
 | Restart and boot | 13 of 15 | 20 | 4 | 24 s |
 | Last-good list | 5 of 6 | 5 | 0 | 10 s |
 | No-scope tick views | 6 of 6 | 11 | 8 | 38 s |
+| Light-pass time attribution | 2 of 3 | 2 | 0 | 4 s |
 | **Total, five suites** | **27 of 40** | **39** | **12** | **77 s** |
 
-The light-pass time-attribution suite is the sixth poll suite. Its two cleanup polls each take the 2 s minimum, so it adds 4 s and sits outside the five-suite total above.
+The attribution row is the sixth poll suite. Its two cleanup polls each take the 2 s minimum, and its third named test uses no shim.
 
 Restart runs five fixtures in the missing/old generation test, two in the idle/drain test, three in the scope-guard test, and two in the failed-source test. Its four explicit polls cover the own refill, two generation transitions, and the first shim before a head change. No-scope runs two fixtures in the scope test and five in the stale/missing-generation test. Its eight explicit polls comprise one refill check, two generation transitions, four timing scopes, and one list/check/status refill check.
 
@@ -101,6 +102,6 @@ All six poll fixtures and the sixth sweep file that sets the key use zero. Acros
 
 None exists for this teardown at the inspected revision. The hook promise can settle with the refill controller still scheduled or running. The controller's `refillRunning` flag is local. The last-good-list reader can return a fallback while its private own-read promise keeps running. An empty shim event window sees neither pending producer. [Refill scheduling](../../src/lib/sweep.ts#L40160) [Private list read and fallback](../../src/lib/light-pass-open-pr-list.ts#L97)
 
-`drainInFlightReviews` is a bounded exit operation that closes refill intake by default and snapshots reviews already in flight. A refill view read can already be running before it registers a review. The exit drain can also suppress the refill whose reads the restart and no-scope tests assert. An empty review count or transport snapshot at one instant leaves future launches unaccounted for. [Exit drain, contract anchor; the `drainInFlightReviews` definition is at L25492](../../src/lib/sweep.ts#L25469) [Read before refill admission](../../src/lib/sweep.ts#L40132)
+`drainInFlightReviews` is a bounded exit operation that closes refill intake by default and snapshots reviews already in flight. A refill view read can already be running before it registers a review. The exit drain can also suppress the refill whose reads the restart and no-scope tests assert. An empty review count or transport snapshot at one instant leaves future launches unaccounted for. [Exit drain](../../src/lib/sweep.ts#L25492) [Read before refill admission](../../src/lib/sweep.ts#L40132)
 
 The replacement requires a fixture-scoped idle signal that covers scheduled and active refill chains, own-view reads surviving a fallback, and queued and running transport work. It must resolve with the shim still installed and with every producer that could launch another call finished.
