@@ -404,6 +404,43 @@ test("W1-T19064: a line that holds no aged field is never matched against a fiel
   assert.deepEqual(perField, []);
 });
 
+/** One file for each way to write a date that the census counts, and two ways that it has never counted. */
+const DATE_FORMS: Record<string, [string, number]> = {
+  "test/literal.test.ts": ['updated_at: "2026-11-14T16:41:24.000Z",', 1],
+  "test/json-in-a-string.test.ts": [String.raw`const row = "{\"updated_at\":\"2026-11-14T16:41:24.000Z\"}";`, 1],
+  "test/key-before-a-comment.test.ts": ['const pr = { updated_at /* when */: "2026-11-14T16:41:24.000Z" };', 1],
+  "test/constant.test.ts": ['const AT = "2026-11-14T16:41:24.000Z";\nconst pr = { updated_at: AT };', 1],
+  "test/template.test.ts": ["const AT = `2026-11-14T16:41:24.000Z`;\nconst pr = { updated_at: `${AT}` };", 1],
+  "test/arithmetic.test.ts": ['const NOW = Date.parse("2026-11-14T16:41:24.000Z");\nconst pr = { updated_at: new Date(NOW - 60_000).toISOString() };', 1],
+  "test/get-time.test.ts": ['const NOW = new Date("2026-11-14T16:41:24.000Z").getTime();\nconst pr = { updated_at: new Date(NOW).toISOString() };', 1],
+  "test/escaped-digit.test.ts": [String.raw`const AT = "\x32026-11-14T16:41:24.000Z";` + "\nconst pr = { updated_at: AT };", 1],
+  "test/escaped-dash.test.ts": [String.raw`const AT = "2026\-11-14T16:41:24.000Z";` + "\nconst pr = { updated_at: AT };", 1],
+  "test/only-in-a-comment.test.ts": ['// updated_at: "2026-11-14T16:41:24.000Z"', 0],
+  "test/utc-numbers.test.ts": ["const NOW = Date.UTC(2026, 10, 14);\nconst pr = { updated_at: new Date(NOW).toISOString() };", 0],
+  "test/epoch.test.ts": ["const NOW = 1_794_674_484_000;\nconst pr = { updated_at: new Date(NOW).toISOString() };", 0],
+};
+
+test("W1-T19214: every way to write a date is counted as before", () => {
+  const files = Object.fromEntries(Object.entries(DATE_FORMS).map(([file, [text]]) => [file, text]));
+  const counted = Object.fromEntries(Object.entries(DATE_FORMS).filter(([, [, count]]) => count > 0).map(([file, [, count]]) => [file, count]));
+  assert.deepEqual(censusExpiringFixtures(tree(files)).populationByFile, counted);
+  const json = "test/fixtures/rows.json";
+  assert.deepEqual(censusExpiringFixtures(tree({ [json]: '[{"updated_at":"2026-11-14T16:41:24.000Z"},{"updated_at":"2026-11-15T16:41:24.000Z"}]' })).populationByFile, { [json]: 2 });
+});
+
+test("W1-T19214: a file that holds no date is not taken apart", (t) => {
+  const taken = new Set<string>();
+  const split = String.prototype.split;
+  t.mock.method(String.prototype, "split", function (this: string, ...args: Parameters<typeof split>) {
+    const name = /const (\w+File) =/.exec(this)?.[1];
+    if (name !== undefined) taken.add(name);
+    return split.apply(this, args);
+  });
+  const files = { "test/plain.test.ts": "const plainFile = { updated_at: NOW };", "test/dated.test.ts": 'const datedFile = { updated_at: "2026-11-14T16:41:24.000Z" };' };
+  assert.equal(censusExpiringFixtures(tree(files)).population, 1);
+  assert.deepEqual([...taken], ["datedFile"]);
+});
+
 test("W1-T15287: the 2026-11-14 STAMP fixture reports a crossing on 2026-11-28 in test/expiring-fixture-census.test.ts", () => {
   const reply = ["const github = async () => ({", "  data: [{ number: 12702, updated_at: STAMP }],", "});"];
   const declaration = 'const STAMP = "2026-11-14T16:41:24.000Z"';
