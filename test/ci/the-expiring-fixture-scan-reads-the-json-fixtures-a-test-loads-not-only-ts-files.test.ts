@@ -7,6 +7,7 @@ import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // @source-text-subject — the census under test reads fixture TEXT; every tree here is synthetic.
+// @census-reads: none — every tree this suite scans is one it wrote.
 // `scripts/**` sits outside tsconfig's `include`, so the .mjs is loaded through a dynamic specifier.
 type Row = { file: string; line: number; field: string; stamp: string; daysLeft: number };
 type Census = {
