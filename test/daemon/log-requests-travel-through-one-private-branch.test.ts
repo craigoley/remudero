@@ -381,6 +381,63 @@ test("W1-T18374 criterion 4: invariant:one-low-priority-read: reads never overla
   assert.deepEqual(await tick(), { state: "closed", answered: ["b-week", "c-month"], refused: [] });
 });
 
+/** A daemon whose long read ends when the test says so, and whose looks beside it are counted by `sleep`. */
+function longRead(w: ReturnType<typeof world>, beside: (look: number) => Promise<void>, over: Partial<LogRequestPorts> = {}) {
+  let end = (): void => {};
+  let looks = 0;
+  const live = { long: 0, short: 0, most: [0, 0] };
+  const tick = w.daemon({
+    sleep: async () => { await beside(++looks); if (looks === 4) { end(); await new Promise((resolve) => setImmediate(resolve)); } },
+    run: async (texts) => {
+      w.ran.push([...texts]);
+      const kind = texts.some((text) => w.at.ms - Date.parse(sinceOf(text)) > 2 * 86_400_000 + LOG_REQUEST_POLL_MS) ? "long" : "short";
+      live[kind]++;
+      live.most = [Math.max(live.most[0]!, live.long), Math.max(live.most[1]!, live.short)];
+      await (kind === "long" ? new Promise<void>((resolve) => { end = resolve; setTimeout(resolve, 2_000); }) : new Promise((resolve) => setImmediate(resolve)));
+      live[kind]--;
+      return answerAll(texts);
+    },
+    ...over,
+  });
+  return { tick, live };
+}
+
+test("W1-T19006: a short request that arrives during a long read is answered before that read ends", async () => {
+  const w = world();
+  await w.put(windows(w, { "a-week": 6 }));
+  // Two restarts cut the long read off before, so it now runs for the last time: a look beside it must not close it as cut off.
+  for (const attempts of [1, 2]) {
+    void w.daemon({ run: () => new Promise(() => {}) })();
+    while (w.seen("a-week")?.attempts !== attempts) await new Promise((resolve) => setImmediate(resolve));
+  }
+  const during: unknown[] = [];
+  const { tick, live } = longRead(w, async (look) => {
+    if (look === 1) await w.put(windows(w, { "b-day": 1, "c-day": 1, "d-month": 30 }));
+    if (look === 3) during.push(w.gh.file("answers/b-day.md") !== undefined, w.gh.file("answers/a-week.md") !== undefined, w.seen("a-week")!.attempts, w.seen("d-month"));
+  });
+  assert.deepEqual(await tick(), { state: "closed", answered: ["a-week"], refused: [] });
+  assert.deepEqual(during, [true, false, LOG_REQUEST_ATTEMPTS, null], "the short one is answered, the long one still runs, and a second long one has not started");
+  assert.deepEqual(live.most, [1, 1], "at most one read of each kind at a time");
+  assert.deepEqual(w.ran.map((read) => read.length), [1, 2]);
+  assert.deepEqual(await w.daemon()(), { state: "closed", answered: ["d-month"], refused: [] });
+});
+
+test("W1-T19006: a short read beside a long one still waits for its own memory, and a failed look leaves the long read alone", async () => {
+  const w = world();
+  await w.put(windows(w, { "a-week": 6 }));
+  const free = { bytes: LOG_REQUEST_START_BYTES };
+  const api = w.gh.api;
+  let broken = false;
+  const { tick } = longRead(w, async (look) => {
+    if (look === 1) { free.bytes = LOG_REQUEST_LIGHT_START_BYTES - 1; await w.put(windows(w, { "b-day": 1 })); }
+    if (look === 2) assert.equal(w.seen("b-day")!.state, "waiting for memory");
+    broken = look === 3;
+  }, { headroom: () => free.bytes, api: async (args, body) => { if (broken) throw new Error("read ECONNRESET"); return api(args, body); } });
+  assert.deepEqual(await tick(), { state: "closed", answered: ["a-week"], refused: [] });
+  assert.deepEqual(w.rows.filter((r) => r.step === LOG_REQUEST_PASS_FAILED_STEP).map((r) => [r.error, r.phase]), [["read ECONNRESET", "beside"]]);
+  assert.equal(w.ran.length, 1);
+});
+
 test("W1-T18444 criterion 1: a daemon that finds nothing to answer writes a row at its first look and then every hour", async () => {
   const w = world();
   const tick = w.daemon();

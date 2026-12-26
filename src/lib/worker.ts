@@ -62,7 +62,7 @@ import { retireUnlinkedDependencyTrees, retireUnlinkedDependencyTreesAfterReuse,
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
 import { performance } from "node:perf_hooks";
-import { createSdkMcpServer, query, tool, type Options, type PermissionMode, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, tool, type HookCallbackMatcher, type Options, type PermissionMode, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { detectUsageLimitRefusal } from "./classify.js";
 import {
@@ -1316,6 +1316,8 @@ export interface SpawnWorkerArgs {
    * `bypassPermissions` (claude-code#20946), whereas a disallowed tool is never presented to the model at all. Default
    * UNRESTRICTED for the caller (W1-T2591); the claude.ai account-connector denies are merged in on every spawn (W1-T9489). */
   disallowedTools?: readonly string[];
+  /** W1-T15434: worktree directories `Write` is limited to on a Claude spawn; absent adds no limit. */
+  writeScope?: readonly string[];
   /** Models whose drafts already failed this proposal's lint; context fit still applies first. */
   avoidModels?: readonly string[];
   prompt: string;
@@ -1605,14 +1607,15 @@ export type GenericRouteLane = keyof typeof GENERIC_ROUTE_TOOL_BOUNDS;
 
 /** PRIMARY CONTROL (W1-T3616, W1-T1266; test/bound-kind-declared.test.ts): missing lanes inherit
  * unrestricted tools. Derive bounds from lane prompts: recon and diagnose need read-only git,
- * retro edits one existing plan file before commit, and alert_fix needs fix tools plus commit and push.
+ * retro edits one existing plan file and creates proposal records, and alert_fix needs fix tools plus commit and push.
  * "ROUTE NOTHING HERE". W1-T3656 pairs Claude Bash with openweight RunCheck (W1-T3615, W1-T3617,
  * W1-T3572) so shell-less command lanes can still run. TRAP: openWeightTools throws on Bash.
  * The guard must still redden if Claude loses Bash. */
 export const DISPATCH_LANE_TOOL_BOUNDS = {
   recon: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
   diagnose: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
-  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
+  // W1-T15434: Claude `Write` is path-limited by DISPATCH_LANE_WRITE_SCOPES. The cash adapter enforces no such limit, so it gets none.
+  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
   // Acceptance reviewer (runReview, run-task.ts), added after W1-T3726. Claude mirrors SPECIALIST_TOOLS;
   // test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts pins it without a cyclic specialist-panel.ts import.
   // OPENWEIGHT_CHECKS covers read-only git/checks; harness ProofExecContext.exec (lib/review.ts) owns proofs.
@@ -1740,6 +1743,51 @@ export function implementToolBound(
 }
 
 export type DispatchLane = keyof typeof DISPATCH_LANE_TOOL_BOUNDS;
+
+/** W1-T15434: the worktree directories a lane's `Write` is limited to. A lane absent here gets no write scope. */
+export const DISPATCH_LANE_WRITE_SCOPES: Partial<Record<DispatchLane, readonly string[]>> = { retro: ["plan/proposals.d"] };
+
+/** The spawn fields that carry a lane's write scope; empty for every other lane. */
+export function dispatchLaneWriteFields(lane: DispatchLane): { writeScope?: readonly string[] } {
+  const writeScope = DISPATCH_LANE_WRITE_SCOPES[lane];
+  return writeScope === undefined ? {} : { writeScope };
+}
+
+/** Why `Write` may not touch `candidate`, or undefined when it resolves strictly inside a scoped directory of `cwd`.
+ *  Symlinks are resolved first, and anything that cannot be resolved is refused. */
+export function writeScopeRefusal(cwd: string, writeScope: readonly string[], candidate: unknown): string | undefined {
+  const refusal = `Write is limited to ${writeScope.map((dir) => `${dir}/`).join(", ")} in this worktree (W1-T15434); ` +
+    "change an existing file elsewhere with Edit";
+  if (typeof candidate !== "string" || candidate === "" || candidate.split(sep).includes("..")) return refusal;
+  try {
+    const root = fs.realpathSync(cwd);
+    let existing = resolve(root, candidate);
+    const missing: string[] = [];
+    while (fs.lstatSync(existing, { throwIfNoEntry: false }) === undefined) {
+      missing.unshift(basename(existing));
+      existing = dirname(existing);
+    }
+    const target = join(fs.realpathSync(existing), ...missing);
+    return writeScope.some((dir) => target.startsWith(join(root, dir) + sep)) ? undefined : refusal;
+  } catch (error) {
+    // Fails closed: an unresolvable path is refused, and the refusal names why.
+    return `${refusal}: ${String(error)}`;
+  }
+}
+
+/** The SDK `PreToolUse` gate for a write scope. A hook denial holds under `bypassPermissions`. */
+function writeScopeHook(cwd: string, writeScope: readonly string[]): HookCallbackMatcher {
+  return {
+    matcher: "Write",
+    hooks: [async (input) => {
+      if (input.hook_event_name !== "PreToolUse" || input.tool_name !== "Write") return {};
+      const reason = writeScopeRefusal(cwd, writeScope, (input.tool_input as { file_path?: unknown } | undefined)?.file_path);
+      return reason === undefined ? {} : {
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
+      };
+    }],
+  };
+}
 
 /** W1-T3726: offer a blocked auction the lane's cash surface; undefined keeps it subscription-only.
  * TRAP: fallback reads args.cashTools ?? args.tools. Only implement supplied cashTools; recon/diagnose
@@ -3973,6 +4021,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (typeof args.maxTurns === "number") options.maxTurns = args.maxTurns;
     if (typeof args.maxBudgetUsd === "number") options.maxBudgetUsd = args.maxBudgetUsd;
     if (args.tools) options.tools = args.tools;
+    if (args.writeScope) options.hooks = { PreToolUse: [writeScopeHook(args.cwd, args.writeScope)] };
     if (args.ruleLookup) {
       if (args.tools === undefined) throw new Error("rule lookup requires a declared tool bound");
       if (!args.tools.includes(WORKER_RULE_TOOL_NAME)) options.tools = [...args.tools, WORKER_RULE_TOOL_NAME];

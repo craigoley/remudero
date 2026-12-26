@@ -3210,6 +3210,12 @@ const REGISTRY_CENSUS_SUITES: readonly KnownCensusSuite[] = [
     walks: ["src/run-task.ts"],
   },
   {
+    // Every COMMANDS verb must map to a console route or a stated cli-only reason (`classifyVerbs`).
+    job: "console-parity-ratchet",
+    testFile: "test/console-parity-ratchet.test.ts",
+    walks: ["src/run-task.ts"],
+  },
+  {
     // `expectedTopLevelKeys` pins the section set, `NET_NEW` the fields with no source literal to
     // lift from. A new policy row moves both.
     job: "policy-surface-census",
