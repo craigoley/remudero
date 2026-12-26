@@ -49,6 +49,10 @@ test("a repeated cause is retired as stopped only when every daemon answered for
   const unproven: Record<string, Record<string, unknown>[]> = {
     "nobody answered": [{ step: REPEATS_READ_STEP, ts: iso(NOW - DAY), day: dayOf(1), through_hour: 24, instance: "core", answered: false }],
     "the scout began to ask two days ago": [answer("core", 2, 0), answer("core", 1, 0), answer("core", 0, 0, 6)],
+    "one daemon missed a day in the middle": [...week("core", () => 0), ...week("site", () => 0).filter((row) => row.day !== dayOf(4))],
+    "one day in the middle was never answered to its end": [...week("core", () => 0).filter((row) => row.day !== dayOf(4)), answer("core", 4, 0, 18)],
+    "one answer in the middle was incomplete": week("core", () => 0).map((row) => row.day === dayOf(4) ? { ...row, incomplete: true } : row),
+    "one daemon's answers could not be read": [...week("core", () => 0), { step: REPEATS_READ_STEP, ts: iso(NOW - DAY), day: dayOf(1), through_hour: 24, instance: "site", answered: false }],
     "one daemon stopped answering": [...week("core", () => 0), ...week("site", () => 0).filter((row) => row.day !== dayOf(0) && row.day !== dayOf(1))],
   };
   for (const [why, rows] of Object.entries(unproven)) assert.equal(ruled(reading(t, rows)), undefined, why);

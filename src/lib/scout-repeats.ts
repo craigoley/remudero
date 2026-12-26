@@ -192,6 +192,19 @@ export const repeatRows = (rows: readonly Row[]): Row[] => latestDays(rows).flat
 /** The end of the hours that an answer covers. */
 const coveredUntil = (row: Row): number => Date.parse(String(row.day)) + Number(row.through_hour) * HOUR_MS;
 
+/** The hours up to its newest answer that one daemon answered for without a gap. An incomplete answer may leave a cause out. */
+function unbrokenSpan(days: readonly Row[]): { from: number; through: number } | undefined {
+  const newestFirst = days.filter((day) => day.incomplete !== true).sort((a, b) => coveredUntil(b) - coveredUntil(a));
+  if (newestFirst.length === 0) return undefined;
+  let from = coveredUntil(newestFirst[0]!);
+  const through = from;
+  for (const day of newestFirst) {
+    if (coveredUntil(day) !== from) break;
+    from = Date.parse(String(day.day));
+  }
+  return { from, through };
+}
+
 /**
  * How often a repeated cause was seen, for the judge that rules on its record. The cause is a name that no ledger row has.
  * OBSERVED 2026-12-26: the judge counted rows under that name, read 0, and retired both such records as stopped while one
@@ -199,13 +212,15 @@ const coveredUntil = (row: Row): number => Date.parse(String(row.day)) + Number(
  * compares with a count of an ordinary step's rows. A zero says something only for the hours every daemon answered for.
  */
 export function repeatReading(rows: readonly Row[], cause: string, nowMs: number, windowMs: number): SymptomReading {
-  const days = latestDays(rows.filter((row) => Date.parse(String(row.ts)) >= nowMs - windowMs));
+  const inWindow = rows.filter((row) => row.step === REPEATS_READ_STEP && Date.parse(String(row.ts)) >= nowMs - windowMs);
+  const days = latestDays(inWindow);
   const seen = days.map((day) => ({ day, rows: endingsOf(day).filter((e) => isRepeated(e) && repeatCause(e.step, e.ending) === cause)
     .reduce((sum, e) => sum + e.rows, 0) })).filter((d) => d.rows > 0);
-  const daemons = [...new Set(days.map((day) => String(day.instance)))].map((instance) => days.filter((day) => String(day.instance) === instance));
-  // With no answer at all the span is empty, so nobody can take the zero for a cause that stopped.
-  const from = daemons.length === 0 ? nowMs : Math.max(...daemons.map((own) => Math.min(...own.map((day) => Date.parse(String(day.day))))));
-  const through = Math.min(nowMs, ...daemons.map((own) => Math.max(...own.map(coveredUntil))));
+  // With no answer that can be read, from one daemon or from all, the span is empty, so its zero is not a stop.
+  const spans = [...new Set(inWindow.map((row) => String(row.instance)))].map((instance) =>
+    unbrokenSpan(days.filter((day) => String(day.instance) === instance)) ?? { from: nowMs, through: nowMs });
+  const from = spans.length === 0 ? nowMs : Math.max(...spans.map((span) => span.from));
+  const through = Math.min(nowMs, ...spans.map((span) => span.through));
   return { count: seen.reduce((sum, d) => sum + d.rows, 0), windowMs, corpus: { from: iso(from), through: iso(through) },
     ...(seen.length > 0 ? { lastSeen: iso(Math.max(...seen.map((d) => coveredUntil(d.day)))) } : {}) };
 }
