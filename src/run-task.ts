@@ -24088,7 +24088,8 @@ export function ledgerUsageProbeFailure(config: Config, stage: UsageProbeFailure
     appendLedger(ledgerPathFor(config), {
       run_id: "USAGE-PROBE",
       task_id: "DAEMON",
-      step: "usage.probe_failed",
+      // W1-T19098: a weekly-only answer is a reading the governor decides on, not a failed probe.
+      step: stage === "weekly-only" ? "usage.weekly_only" : "usage.probe_failed",
       stage,
       reason: reason.slice(0, USAGE_PROBE_REASON_MAX),
       ...(shape !== undefined ? { shape: shape.slice(0, USAGE_PROBE_REASON_MAX) } : {}),
