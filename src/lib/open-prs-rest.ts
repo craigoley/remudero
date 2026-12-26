@@ -801,6 +801,21 @@ export interface BoardFetchResult {
   closedFloor?: string;
   /** Which halves this call actually walked — see {@link BoardFetchHalf}. */
   half: BoardFetchHalf;
+  /** W1-T16358: present only when the caller passed a wanted set — the wanted ids a MERGED row in the
+   *  rows this walk read settled. A wanted id absent here is unsettled, never "uncredited": an
+   *  early-settled walk did not read the rest of the history. */
+  settledIds?: string[];
+  /** W1-T16358: the cold closed walk stopped at the page that settled every wanted id, so `truncated`
+   *  is true and the history past that page was not read. */
+  settledEarly?: true;
+}
+
+/** W1-T16358: whether a MERGED board row settles task `taskId` — head ref `run-<id>-…` or a body
+ *  line that is exactly `Remudero-Task: <id>`. */
+function settlesTask(pr: BoardPrRest, taskId: string): boolean {
+  if (pr.state !== "MERGED") return false;
+  if (pr.headRefName.startsWith(`run-${taskId}-`)) return true;
+  return pr.body.split("\n").some((line) => line.replace(/\r$/, "") === `Remudero-Task: ${taskId}`);
 }
 
 /** W1-T2323: separable fetches, shared index. Default "both" preserves the original walk.
@@ -818,8 +833,9 @@ export function fetchBoardPrsRest(
   fetch: GhApiFetcher,
   known?: ReadonlyMap<number, BoardPrRest>,
   half: BoardFetchHalf = "both",
+  wanted?: ReadonlySet<string>,
 ): BoardFetchResult {
-  const walk = boardPrsWalk(owner, repo, known, half);
+  const walk = boardPrsWalk(owner, repo, known, half, wanted);
   for (let step = walk.next(); ; step = walk.next(fetch(step.value))) if (step.done) return step.value;
 }
 
@@ -830,8 +846,9 @@ export async function fetchBoardPrsRestAsync(
   fetch: (args: string[]) => Promise<unknown>,
   known?: ReadonlyMap<number, BoardPrRest>,
   half: BoardFetchHalf = "both",
+  wanted?: ReadonlySet<string>,
 ): Promise<BoardFetchResult> {
-  const walk = boardPrsWalk(owner, repo, known, half);
+  const walk = boardPrsWalk(owner, repo, known, half, wanted);
   for (let step = walk.next(); ; step = walk.next(await fetch(step.value))) if (step.done) return step.value;
 }
 
@@ -840,6 +857,7 @@ function* boardPrsWalk(
   repo: string,
   known: ReadonlyMap<number, BoardPrRest> | undefined,
   half: BoardFetchHalf,
+  wanted?: ReadonlySet<string>,
 ): Generator<string[], BoardFetchResult, unknown> {
   const mode: "full" | "delta" = known && known.size > 0 ? "delta" : "full";
   const perPage = mode === "delta" ? BOARD_DELTA_PAGE_SIZE : BOARD_FULL_PAGE_SIZE;
@@ -850,7 +868,15 @@ function* boardPrsWalk(
   let truncated = false;
   let closedFloor: string | undefined;
   const wantOpen = half !== "closed";
-  const wantClosed = half !== "open";
+  // W1-T16358: the early stop applies to a COLD closed walk only — a delta walk's rows are not the whole history.
+  const settling = wanted !== undefined && mode === "full";
+  const wantClosed = half !== "open" && !(settling && wanted.size === 0);
+  const settled = new Set<string>();
+  let settledEarly = false;
+  if (settling && wanted.size === 0 && half !== "open") {
+    truncated = true;
+    settledEarly = true;
+  }
 
   // Hot half. Paginated rather than assuming one page: a repo holding >100 open PRs must not
   // silently drop the tail.
@@ -879,15 +905,30 @@ function* boardPrsWalk(
       }
       const pr = mapBoardPr(row);
       out.set(pr.number, pr);
+      if (settling) for (const id of wanted) if (!settled.has(id) && settlesTask(pr, id)) settled.add(id);
     }
     if (reachedKnown || rows.length < perPage) break;
+    if (settling && settled.size === wanted.size) {
+      truncated = true;
+      settledEarly = true;
+      break;
+    }
     if (page === BOARD_MAX_PAGES) {
       truncated = true;
       closedFloor = rows[rows.length - 1]!.updated_at;
     }
   }
 
-  return { rows: [...out.values()], calls, mode, truncated, half, ...(closedFloor === undefined ? {} : { closedFloor }) };
+  return {
+    rows: [...out.values()],
+    calls,
+    mode,
+    truncated,
+    half,
+    ...(closedFloor === undefined ? {} : { closedFloor }),
+    ...(settling ? { settledIds: [...settled] } : {}),
+    ...(settledEarly ? { settledEarly: true as const } : {}),
+  };
 }
 
 /** Labelled-issue delta for fetchAllIssues (lib/status.ts, W1-T2222).
