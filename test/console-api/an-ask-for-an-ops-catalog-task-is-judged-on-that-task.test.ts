@@ -3,14 +3,16 @@
 // asks on the public plan alone, so neither the release retirement nor the draft-free release could see the task.
 // 70 of the 141 task ids in the Waiting folder were ops-only.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
+import type { OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
 import { askTaskPlan, buildInboxVerbActions, classifyAllProposalsMemo, classifyAllProposalsSliced, projectInboxPlan, readAskTaskPlan,
   type PanelGraphDeps } from "#src/lib/panel-graph.js";
 import type { Plan, Task } from "#src/lib/plan.js";
-import type { BoardCatalogContext } from "#src/lib/serve-plan-reload.js";
+import { readBoardCatalogs, type BoardCatalogContext } from "#src/lib/serve-plan-reload.js";
 import { catalogTasksForVerb } from "#src/lib/verb-task-lookup.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
@@ -233,13 +235,43 @@ function inboxHost(t: TestContext) {
   const root = makeTempDir("rmd-inbox-one-read");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, "state");
+  mkdirSync(state, { recursive: true });
   mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(state, "plan-destination.json"), JSON.stringify({ repository: "fixture/public", kinds: [] }));
   writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
   writeFileSync(join(root, "plan", "tasks.d", `${HELD_PUBLIC}.yaml`), JSON.stringify([{ id: HELD_PUBLIC, title: "public", repo: "public",
     type: "implement", status: "queued", needs_input: { question: "public question", asked_at: "2026-01-01T00:00:00Z" } }]));
   assert.equal(writeDaemonTargetRecord(state, { owner: "fixture", repo: "public", isSelf: false, checkoutRoot: root }).written, true);
   updateProposalRegistry(join(state, "inbox-proposals.json"), () => [ask(`verify-human:${HELD_OPS}`)]);
   return { root, config: { root, claudeBin: process.execPath } as never, ledger: join(state, "ledger.ndjson") };
+}
+
+function invalidDependencyOpsApi(calls: string[]): OpsCatalogApi {
+  const repository = "fixture/public", prefix = `repos/${repository}`;
+  const taskText = `- id: ${HELD_OPS}\n  title: ops question\n  repo: remudero\n  type: implement\n  depends_on: [W1-T999999]\n  verify: human\n  status: queued\n  needs_input:\n    question: ops question\n    asked_at: 2026-01-01T00:00:00Z\n`;
+  const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength(taskText)}\0`).update(taskText).digest("hex");
+  const emptySha = createHash("sha1").update("blob 3\0[]\n").digest("hex");
+  const blob = { path: `${HELD_OPS}.yaml`, sha: blobSha, type: "blob", mode: "100644" };
+  const planTreeSha = "d".repeat(40), tasksTreeSha = "e".repeat(40), rootTreeSha = "f".repeat(40);
+  const commitSha = "b".repeat(40);
+  const responses = new Map<string, unknown>([
+    [prefix, { id: 42, full_name: repository, default_branch: "main" }],
+    [`${prefix}/git/ref/heads/main`, { object: { type: "commit", sha: commitSha } }],
+    [`${prefix}/git/commits/${commitSha}`, { sha: commitSha, tree: { sha: rootTreeSha } }],
+    [`${prefix}/git/trees/${rootTreeSha}`, { sha: rootTreeSha, truncated: false, tree: [{ path: "plan", sha: planTreeSha, type: "tree", mode: "040000" }] }],
+    [`${prefix}/git/trees/${planTreeSha}`, { sha: planTreeSha, truncated: false, tree: [
+      { path: "tasks.yaml", sha: emptySha, type: "blob", mode: "100644" },
+      { path: "tasks.d", sha: tasksTreeSha, type: "tree", mode: "040000" },
+    ] }],
+    [`${prefix}/git/trees/${tasksTreeSha}`, { sha: tasksTreeSha, truncated: false, tree: [blob] }],
+    [`${prefix}/git/blobs/${emptySha}`, { sha: emptySha, encoding: "base64", size: 3, content: Buffer.from("[]\n").toString("base64") }],
+    [`${prefix}/git/blobs/${blobSha}`, { sha: blobSha, encoding: "base64", size: Buffer.byteLength(taskText), content: Buffer.from(taskText).toString("base64") }],
+  ]);
+  return async path => {
+    calls.push(path);
+    assert.ok(responses.has(path), `unexpected ops catalog request ${path}`);
+    return responses.get(path);
+  };
 }
 
 async function runInbox(t: TestContext, read: (calls: number) => BoardCatalogContext | undefined) {
@@ -264,6 +296,31 @@ test("W1-T15970 criterion 1: rmd inbox reads the ops catalog once across task li
   assert.equal(run.calls, 1, "the listing and the ask's classification share one catalog read");
   assert.ok(run.output.includes(`  ${HELD_OPS}: ops question`), "the ops task is still listed");
   assert.equal(run.state, "ready", "and the ask naming it is judged on that ops task");
+
+  // Drive the real composition producer: a valid ops shard with an absent dependency is read, then refused.
+  // Listing still projects the already-read ops task, while classification keeps the catalog unreadable.
+  const host = inboxHost(t);
+  const producerCalls: string[] = [];
+  const produced = await readBoardCatalogs(() => corePlan, join(host.root, "state"), invalidDependencyOpsApi(producerCalls));
+  assert.equal(produced?.outcome, "unreadable");
+  assert.equal(produced?.reason, "invalid_cross_catalog_dependency");
+  assert.deepEqual(produced?.opsPlan?.tasks.map(task => task.id), [HELD_OPS], "the real producer retains the successfully read ops plan");
+  const apiCalls: string[] = [];
+  const api = invalidDependencyOpsApi(apiCalls);
+  const lines: string[] = [];
+  const log = t.mock.method(console, "log", (line: string) => lines.push(String(line)));
+  try {
+    const status = await inboxCommand(["--dry-run"], { config: host.config, github: fakeGitHub(), opsCatalogApi: api });
+    assert.equal(status, 0);
+    assert.equal(apiCalls.filter(path => path === "repos/fixture/public").length, 1,
+      `composition refusal must not cause the listing to start a second catalog snapshot: ${apiCalls.join(", ")}`);
+    assert.ok(lines.join("\n").includes(`  ${HELD_OPS}: ops question`), `the ops task is still listed after composition refusal: ${lines.join(" | ")}`);
+    const rows = readFileSync(host.ledger, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+    const classified = rows.filter(row => row.step === "inbox.classified" && row.proposal_id === `verify-human:${HELD_OPS}`);
+    assert.notEqual(classified.at(-1)?.state, "ready", "a refused catalog is not used to classify the ask");
+  } finally {
+    log.mock.restore();
+  }
 });
 
 test("W1-T15970: composition refusals keep the already-read ops tasks for listing", async () => {
