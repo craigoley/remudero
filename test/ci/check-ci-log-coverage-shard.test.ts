@@ -13,10 +13,8 @@ import { branch, fixture, prUrl, taskId } from "#test/helpers/fix-preflight-roun
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
 
-const { callsHelperWalker, censusSuiteFiles } = (await import("#scripts/diff-class.mjs")) as {
-  callsHelperWalker: (content: string, testDir: string, root: string, areas: Set<string>) => boolean;
-  censusSuiteFiles: (changedFiles: string[]) => string[];
-};
+// @ts-expect-error diff-class is an executable .mjs module outside tsconfig.
+import { callsHelperWalker, censusSuiteFiles } from "#scripts/diff-class.mjs";
 
 const SPAWN_CENSUS = "test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts";
 const SERVE_CENSUS = "test/no-serve-route-path-reaches-a-synchronous-spawn.test.ts";
