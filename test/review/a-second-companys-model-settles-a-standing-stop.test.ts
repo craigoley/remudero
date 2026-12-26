@@ -132,9 +132,11 @@ test("W1-T19179 criterion 3: a fault without a place is asked for once more and 
 });
 
 test("W1-T19179 criterion 3: part of a line that the head holds is a place, so a fault copied short still holds the merge", async (t) => {
-  const h = harness(t, stopped(1), [REAL.replace("while (true) retry();", "(true) retry()")]);
-  await h.pass(1);
-  assert.deepEqual([h.asked.length, labels(h)[0]![0], h.armed], [1, "confirmed", []]);
+  for (const copied of ["(true) retry()", "}"]) {
+    const h = harness(t, stopped(1), [REAL.replace("  while (true) retry();", copied)]);
+    await h.pass(1);
+    assert.deepEqual([h.asked.length, labels(h)[0]![0], h.armed], [1, "confirmed", []], copied);
+  }
 });
 
 test("W1-T19179 criterion 4: after two rebuilds a machine's task is dropped, and its pull request closes once the record says so", async (t) => {

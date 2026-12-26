@@ -123,10 +123,16 @@ function renderChange(view: RiskJudgeChangeView): string {
   ].join("\n");
 }
 
-/** Of a standing stop, part of a line is a place too: a real fault must not let the merge through over how it was copied. */
+/** Of a standing stop, part of a line is a place too, and so is a whole line as short as `return;`: a real fault must not let
+ *  the merge through over how it was copied. */
 function partOf(source: string | undefined, quote: string): number | undefined {
-  if (source === undefined || quote.replace(/\s/g, "").length < 8) return undefined;
-  const at = source.indexOf(quote);
+  const wanted = quote.trim();
+  if (source === undefined || wanted === "") return undefined;
+  if (wanted.replace(/\s/g, "").length < 8) {
+    const at = source.split("\n").findIndex((line) => line.trim() === wanted);
+    return at < 0 ? undefined : at + 1;
+  }
+  const at = source.indexOf(wanted);
   return at < 0 ? undefined : source.slice(0, at).split("\n").length;
 }
 
