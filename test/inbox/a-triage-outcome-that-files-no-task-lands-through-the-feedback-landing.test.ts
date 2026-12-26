@@ -252,9 +252,9 @@ test("W1-T12198 criterion 2: a propose outcome still opens its own pull request 
       writeFileSync(join(cwd, "plan", "tasks.d", `${id}-fixture.yaml`), [
         `- id: ${id}`, `  title: "a task filed for feedback#${f.feedbackId}"`, "  repo: remudero", "  origin: architect",
         "  depends_on: []", "  type: implement", "  design: |", "    NO-INVARIANTS: synthetic lint fixture with no inherited behavior to preserve", "  verify: auto", "  status: queued", "  attempts: 0",
-        "  files: [test/filed-fixture.test.ts]",
+        "  files: [test/infra/filed-fixture.test.ts]",
         "  acceptance:", '    - claim: "the thing holds"',
-        '      proof: "grep: the filed line in test/filed-fixture.test.ts"', "",
+        '      proof: "grep: the filed line in test/infra/filed-fixture.test.ts"', "",
       ].join("\n"));
       return `PROPOSED: file ${id} for feedback#${f.feedbackId}`;
     });

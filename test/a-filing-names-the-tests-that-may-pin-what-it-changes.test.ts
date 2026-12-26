@@ -54,8 +54,8 @@ function taskYaml(id: string, o: { design: string; files?: string[]; note?: stri
     '  origin: "W1-T14230 test fixture"',
     `  design: ${JSON.stringify(`NO-INVARIANTS: synthetic lint fixture with no inherited behavior to preserve. ${o.design}`)}`,
     ...(o.note === undefined ? [] : [`  note: ${JSON.stringify(o.note)}`]),
-    `  files: [${(o.files ?? ["src/lib/a.ts", "test/new.test.ts"]).join(", ")}]`,
-    "  acceptance:", '    - claim: "something is proven"', '      proof: "unit test: test/new.test.ts"', "",
+    `  files: [${(o.files ?? ["src/lib/a.ts", "test/infra/new.test.ts"]).join(", ")}]`,
+    "  acceptance:", '    - claim: "something is proven"', '      proof: "unit test: test/infra/new.test.ts"', "",
   ].join("\n");
 }
 

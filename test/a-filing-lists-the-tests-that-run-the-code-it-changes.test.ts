@@ -56,14 +56,14 @@ function tree(hubs: number): Record<string, string> {
   return files;
 }
 
-function record(id: string, design: string, files = ["src/lib/a.ts", "test/new.test.ts"]): string {
+function record(id: string, design: string, files = ["src/lib/a.ts", "test/infra/new.test.ts"]): string {
   return [
     `- id: ${id}`, `  title: "impact map fixture ${id}"`, "  repo: remudero", "  depends_on: []",
     "  type: implement", "  verify: human", "  risk: high", "  status: queued",
     '  origin: "W1-T14512 test fixture"',
     `  design: ${JSON.stringify(`NO-INVARIANTS: synthetic lint fixture with no inherited behavior to preserve. ${design}`)}`,
     `  files: [${files.join(", ")}]`,
-    "  acceptance:", '    - claim: "something is proven"', '      proof: "unit test: test/new.test.ts"', "",
+    "  acceptance:", '    - claim: "something is proven"', '      proof: "unit test: test/infra/new.test.ts"', "",
   ].join("\n");
 }
 

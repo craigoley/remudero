@@ -1744,6 +1744,14 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed, readHead }) => changed.some((p) => p.endsWith(".test.ts") && readHead?.(p)?.includes("await"))
       && readHead?.("test/rules/no-top-level-await-follows-a-registered-test.test.ts") != null,
     remedy: "move the await above the file's first test" },
+  // W1-T9876: a test file the diff adds or moves can land outside the mapped folders; so can an edit of the map or the suite.
+  { testFile: "test/rules/every-test-sits-in-a-mapped-folder.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead, readBase }) => changed.some((p) => [
+      "scripts/test-placement/subsystem-map.json", "test/rules/every-test-sits-in-a-mapped-folder.test.ts",
+    ].includes(p) || (p.startsWith("test/") && p.endsWith(".test.ts") && readBase?.(p) == null))
+      && readHead?.("test/rules/every-test-sits-in-a-mapped-folder.test.ts") != null,
+    remedy: "put the new test in the folder `rmd test-place` prints" },
   // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
   { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     // A fixture tree that never had the suite starts no child.

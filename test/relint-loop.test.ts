@@ -67,10 +67,10 @@ const CLEAN_TASK = (id: string): string =>
     "  verify: auto",
     "  status: queued",
     "  attempts: 0",
-    "  files: [test/filed-fixture.test.ts]",
+    "  files: [test/infra/filed-fixture.test.ts]",
     "  acceptance:",
     '    - claim: "the thing holds"',
-    '      proof: "grep: the filed line in test/filed-fixture.test.ts"',
+    '      proof: "grep: the filed line in test/infra/filed-fixture.test.ts"',
     "",
   ].join("\n");
 
@@ -88,7 +88,7 @@ const DIRTY_TASK = (id: string): string =>
     "  verify: auto",
     "  status: queued",
     "  attempts: 0",
-    "  files: [test/relint-loop.test.ts]",
+    "  files: [test/infra/relint-loop.test.ts]",
     "  acceptance:",
     '    - claim: "the thing holds"',
     '      proof: "the existing suite passes unchanged and the behaviour is correct"',
@@ -783,19 +783,19 @@ test("lintPlanForReview runs its real offline child against changed tasks", asyn
       "  verify: auto",
       "  status: queued",
       "  attempts: 0",
-      "  files: [test/relint-loop.test.ts]",
+      "  files: [test/infra/relint-loop.test.ts]",
       "  acceptance:",
       '    - claim: "the new fixture line distinguishes the head from base"',
       "      kind: guard",
-      '      proof: "grep: const relint_real_child_fixture_discriminates_head in test/relint-loop.test.ts"',
+      '      proof: "grep: const relint_real_child_fixture_discriminates_head in test/infra/relint-loop.test.ts"',
       "",
     ].join("\n");
     writeFileSync(join(shardDir, `${taskId}-fixture.yaml`), fixture);
-    mkdirSync(join(repoDir, "test"), { recursive: true });
-    writeFileSync(join(repoDir, "test", "relint-loop.test.ts"), `const ${marker} = true;\n`);
-    const proofHit = execFileSync("grep", ["-arn", "--", `const ${marker}`, "test/relint-loop.test.ts"], { cwd: repoDir, encoding: "utf8" });
+    mkdirSync(join(repoDir, "test", "infra"), { recursive: true });
+    writeFileSync(join(repoDir, "test", "infra", "relint-loop.test.ts"), `const ${marker} = true;\n`);
+    const proofHit = execFileSync("grep", ["-arn", "--", `const ${marker}`, "test/infra/relint-loop.test.ts"], { cwd: repoDir, encoding: "utf8" });
     assert.match(proofHit, /relint_real_child_fixture_discriminates_head/);
-    execFileSync("git", ["-C", repoDir, "add", "plan/tasks.d", "test/relint-loop.test.ts"], { encoding: "utf8", env: GIT_ENV });
+    execFileSync("git", ["-C", repoDir, "add", "plan/tasks.d", "test/infra/relint-loop.test.ts"], { encoding: "utf8", env: GIT_ENV });
     execFileSync("git", ["-C", repoDir, "commit", "--quiet", "-m", "test: add a clean changed-task fixture"], {
       encoding: "utf8",
       env: GIT_ENV,
@@ -829,10 +829,10 @@ const T16967_TASK = (id: string): string => [
   "  verify: auto",
   "  status: queued",
   "  attempts: 0",
-  "  files: [test/relint-loop.test.ts]",
+  "  files: [test/infra/relint-loop.test.ts]",
   "  acceptance:",
   '    - claim: "the thing holds"',
-  '      proof: "unit test: test/relint-loop.test.ts"',
+  '      proof: "unit test: test/infra/relint-loop.test.ts"',
   "",
 ].join("\n");
 

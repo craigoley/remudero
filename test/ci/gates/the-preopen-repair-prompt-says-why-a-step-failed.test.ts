@@ -58,7 +58,7 @@ function refusedLintStep(t: TestContext, warned: number): Step {
     "- id: ZZ-T1", '  title: "lint fixture"', "  repo: remudero", "  depends_on: []", "  type: implement", "  verify: auto", "  priority: 1",
     "  risk: low", "  status: queued", "  attempts: 0", "  budget_usd: 1", '  origin: "test-fixture:preopen-lint"', "  files: [docs/held.md]",
     "  design: |", "    NO-INVARIANTS: synthetic lint fixture with no inherited behavior to preserve", "  acceptance:",
-    '    - claim: "the proof is outside the declared files"', '      proof: "unit test: test/absent.test.ts"',
+    '    - claim: "the proof is outside the declared files"', '      proof: "unit test: test/infra/absent.test.ts"',
     ...phrases.flatMap((i) => [`    - claim: "wrapped phrase ${i}"`, `      proof: "grep: phrase${i} starts here${i} in docs/held.md"`]), "",
   ].join("\n"));
   repo.git("add", "-A");
