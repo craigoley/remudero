@@ -57,18 +57,15 @@ function weekOf(ts: unknown): string | undefined {
   return day.toISOString().slice(0, 10);
 }
 
-/**
- * Whether a row is the judge's own ruling on a change, which always names the head it was made on. The judge also rules on
- * plan records that a machine filed, and that row has no head. A second opinion lifts a stop with a row that names itself.
- */
-export const isOwnRiskRuling = (row: Row): boolean =>
-  RULING_STEPS.has(row.step) && typeof row.head_sha === "string" && row.decided_by === undefined;
+/** Whether a row is the judge's own ruling. A second opinion lifts a stop with a row of the same step that names itself. */
+export const isOwnRiskRuling = (row: Row): boolean => RULING_STEPS.has(row.step) && row.decided_by === undefined;
 
 /** Read one row, or leave it: every other row is ignored. */
 export function foldRiskStopRow(fold: RiskStopFold, row: Row): void {
   const week = weekOf(row.ts);
   if (week === undefined) return;
-  if (isOwnRiskRuling(row) && row.availability !== "unavailable") {
+  // A ruling on a change names the head it was made on. One on a plan record that a machine filed has no head, and stops no change.
+  if (isOwnRiskRuling(row) && typeof row.head_sha === "string" && row.availability !== "unavailable") {
     const counts = fold.rulings.get(week) ?? { rulings: 0, stops: 0 };
     counts.rulings++;
     if (row.action === "escalate") counts.stops++;
