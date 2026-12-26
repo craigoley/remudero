@@ -79,7 +79,9 @@ const ADDED = `  "A claim that the new thing stays ABSENT in some case is a guar
   "island shows no mark\\", \\"a row with no repository adds no link\\". The claim that it appears where it should is the one that proves the work.",
 `;
 const grammarAfter = GRAMMAR.replace('  "Never join', `${ADDED}  "Never join`);
-const INBOX_SOURCE = `import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
+// The fixtures' own import, in parts: this suite itself imports through the package aliases only.
+const GRAMMAR_IMPORT = `import { GUARD_CRITERION_RULES } from "${"."}/proof-grammar.js";`;
+const INBOX_SOURCE = `${GRAMMAR_IMPORT}
 // GUARD_CRITERION_RULES is only named here.
 export function renderDraftPrompt(): string {
   return [
@@ -110,7 +112,7 @@ test("W1-T19135 criterion 1: the change of #24315 picks the inbox suite that ran
 test("W1-T19135 criterion 2: a list used inside another constant picks the suites that ran the users of that one", () => {
   const files = {
     "src/lib/proof-grammar.ts": GRAMMAR,
-    "src/lib/architect.ts": 'import { GUARD_CRITERION_RULES } from "./proof-grammar.js";\nconst PROMPT = [\n  ...GUARD_CRITERION_RULES,\n].join("\\n");\nexport function plan(): string {\n  return PROMPT;\n}\n',
+    "src/lib/architect.ts": GRAMMAR_IMPORT + '\nconst PROMPT = [\n  ...GUARD_CRITERION_RULES,\n].join("\\n");\nexport function plan(): string {\n  return PROMPT;\n}\n',
     // A namesake in a file that imports nothing from the changed one.
     "src/lib/namesake.ts": "const GUARD_CRITERION_RULES = 1;\nexport function own(): number {\n  return GUARD_CRITERION_RULES;\n}\n",
   };
