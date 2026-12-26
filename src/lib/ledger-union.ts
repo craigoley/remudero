@@ -2363,6 +2363,22 @@ function firstKey(row: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/** The rows of `added` that a whole read would keep after `kept`, its deduplicated rows before them. */
+function newRowsAfter(kept: ReadonlyArray<Record<string, unknown>>, added: ReadonlyArray<Record<string, unknown>>): Array<Record<string, unknown>> {
+  if (added.some((row) => LEDGER_LINE_FINGERPRINT in row)) {
+    const fingerprintOf = (row: Record<string, unknown>): unknown => row[LEDGER_LINE_FINGERPRINT];
+    const asked = new Set(added.map(fingerprintOf));
+    const held = new Set(kept.map(fingerprintOf).filter((fingerprint) => asked.has(fingerprint)));
+    return added.filter((row) => !held.has(fingerprintOf(row)) && held.add(fingerprintOf(row)));
+  }
+  // A replay has its original's `ts`, so no other kept row is written out to be compared.
+  const tsOf = ({ ts }: Record<string, unknown>): string | undefined => typeof ts === "string" ? ts : undefined;
+  const times = new Set(added.map(tsOf));
+  const seen = createLedgerLineSeen();
+  for (const row of kept) if (times.has(tsOf(row))) seen.add(row);
+  return added.filter((row) => seen.add(row));
+}
+
 function createLedgerLineSeen(): { has: (line: string) => boolean; add: (sighting: LedgerSighting) => boolean } {
   const byTs = new Map<string, LedgerSighting[]>();
   const untimed = new Set<string>();
@@ -2883,6 +2899,16 @@ function incrementalReadSize(read: LedgerRotationRecords, texts: KeptTexts, pack
 /** What a Set takes for one string beside the string itself. */
 const PACKED_KEY_BYTES = 24;
 
+/** What a whole read would answer after `prior` when the live file only gained `added`: the live file is read last, so its new
+ *  rows go at the end. A long history is then not filtered and compared again for each row the ledger gains. */
+function answerGrownBy(prior: LedgerUnionRecordRead, added: LedgerRotationRecords, wanted: (row: Record<string, unknown>) => boolean): LedgerUnionRecordRead {
+  const rows = [...prior.rows, ...newRowsAfter(prior.rows, added.rows.filter(wanted))];
+  const result = { ...prior, rows: bookedRecordRead(rows, { entries: rows.length, bytes: 0 }), torn: prior.torn + added.torn };
+  Object.defineProperty(result, "tornLines", { value: [...(prior.tornLines ?? []), ...added.tornLines], enumerable: false });
+  Object.freeze(result.rows);
+  return result;
+}
+
 /** Shared by incremental reads, rotation preloads, and their snapshots. */
 export function incrementalLedgerDigestVersion(version: string, steps: readonly string[], rawPattern?: RegExp): string {
   const pattern = rawPattern === undefined ? "" : `:${rawPattern.source}/${rawPattern.flags}`;
@@ -3116,7 +3142,7 @@ export function createIncrementalLedgerUnion(
       pass.parsedLines += torn;
       return { rows, torn, tornLines };
     };
-    let liveDelta: { rescanned: boolean; added: number; fragment: number } | undefined;
+    let liveDelta: { rescanned: boolean; added: LedgerRotationRecords; fragment: number } | undefined;
     /** Reads what the live file gained; its rows are opened only when the answer is put together. */
     const liveRecords = (path: string): (() => LedgerRotationRecords) => {
       const stat = statSync(path);
@@ -3158,7 +3184,7 @@ export function createIncrementalLedgerUnion(
         size: partSize(whole, base?.size) };
       // A final line with no newline yet is read, exactly as a whole-file read reads it, but never committed.
       const fragment = askedOf(scan(body.subarray(complete.length)));
-      liveDelta = { rescanned: base === undefined, added: added.rows.length + added.torn, fragment: fragment.rows.length + fragment.torn };
+      liveDelta = { rescanned: base === undefined, added, fragment: fragment.rows.length + fragment.torn };
       const committedRows = () => pieces.length === 0 ? read : { ...read, rows: pieces.flatMap((piece) => given(piece).rows) };
       if (fragment.rows.length === 0 && fragment.torn === 0) return committedRows;
       extraSizes.push(partSize(fragment, undefined, true));
@@ -3178,10 +3204,16 @@ export function createIncrementalLedgerUnion(
       } catch (thrown) {
         liveAhead = { error: thrown };
       }
-      if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.added === 0 && liveDelta.fragment === 0) {
-        state.last = { ...prior, signature };
-        measureSizes();
-        return finish(prior.result);
+      if ("read" in liveAhead && liveDelta !== undefined && !liveDelta.rescanned && liveDelta.fragment === 0) {
+        const { added } = liveDelta;
+        const unchanged = added.rows.length + added.torn === 0;
+        if (unchanged || opts.packBy === undefined) {
+          const result = unchanged ? prior.result : answerGrownBy(prior.result, added, (row) => recordMatchesFilters(row, { step }, undefined));
+          state.last = { ...prior, signature, result };
+          measureSizes();
+          if (!unchanged) states.set(stateKey, state);
+          return finish(result);
+        }
       }
     }
     let liveInResult = false;
