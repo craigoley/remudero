@@ -538,6 +538,9 @@ export interface CiFrictionRound {
   prUrl?: string;
   /** W1-T13525: the head the round's fix dispatch repaired, keying its pull request's own-diff read. Not enumerable on a ledger round, so a round compares and serializes as it did. */
   headSha?: string;
+  /** Actions job ids and the PR URL named by the ledger for this round. Both are non-enumerable. */
+  jobIds?: readonly string[];
+  auditPrUrl?: string;
   /** The checks contributing to this round's cause, before matrix legs collapse. */
   coverageShards?: readonly CiCoverageShardObservation[];
   /** W1-T18543: the red check families this round was dispatched to repair, whatever cause it is priced under. Not enumerable, like `headSha`. */
@@ -1069,8 +1072,8 @@ export interface CiFailureEvidence {
 }
 
 /** The `ci_failures` entry a `fix.dispatch` row ledgers for one failing check. */
-export function ciFailureLedgerEntry(f: { name: string; logTail: string; tailSource?: string }): {
-  check: string; signature: string | null; tests: string[]; excerpt: string | null; tail_source: string | null;
+export function ciFailureLedgerEntry(f: { name: string; logTail: string; tailSource?: string; jobId?: string }): {
+  check: string; signature: string | null; tests: string[]; excerpt: string | null; tail_source: string | null; job_id?: string;
 } {
   return {
     check: f.name,
@@ -1078,6 +1081,7 @@ export function ciFailureLedgerEntry(f: { name: string; logTail: string; tailSou
     tests: testRunnerFailures(f.logTail),
     excerpt: ciFailureExcerpt(f.logTail) ?? null,
     tail_source: f.tailSource ?? null,
+    ...(f.jobId === undefined ? {} : { job_id: f.jobId }),
   };
 }
 
@@ -1310,6 +1314,8 @@ interface RoundBoundary {
   /** The pull request the round's head belongs to, for a run that logged no `pr.opened`. */
   pr?: number;
   prUrl?: string;
+  auditPrUrl?: string;
+  jobIds?: string[];
   headSha?: string;
   evidence?: CiFailureEvidence[];
 }
@@ -1368,7 +1374,12 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
         : "";
       const conflicted = Array.isArray(r.conflicted_files) ? (r.conflicted_files as unknown[]).filter((f) => typeof f === "string").slice(0, 3).join(", ") : "";
       const detail = [`${String(r.mode)} round`, named, conflicted ? `conflicted: ${conflicted}` : ""].filter(Boolean).join(" — ");
-      const boundary: RoundBoundary = { ts: r.ts, detail, round, cause: causeFromDispatchMode(r.mode), split, dispatchedChecks: split?.flatMap((s) => s.checks), elapsed, pr: typeof r.head_sha === "string" ? prByHead.get(r.head_sha) : undefined, prUrl: typeof r.head_sha === "string" ? urlByHead.get(r.head_sha) : undefined, headSha: typeof r.head_sha === "string" ? r.head_sha : undefined, evidence: failureEvidenceOf(r) };
+      const jobIds = Array.isArray(r.ci_failures)
+        ? (r.ci_failures as Array<{ job_id?: unknown } | null>).map(f => f?.job_id)
+          .filter((id): id is string => typeof id === "string" && /^[1-9]\d*$/.test(id))
+        : undefined;
+      const boundary: RoundBoundary = { ts: r.ts, detail, round, cause: causeFromDispatchMode(r.mode), split, dispatchedChecks: split?.flatMap((s) => s.checks), elapsed, pr: typeof r.head_sha === "string" ? prByHead.get(r.head_sha) : undefined, prUrl: typeof r.head_sha === "string" ? urlByHead.get(r.head_sha) : undefined, headSha: typeof r.head_sha === "string" ? r.head_sha : undefined, evidence: failureEvidenceOf(r),
+        jobIds, auditPrUrl: typeof r.pr_url === "string" && prNumberFromUrl(r.pr_url) !== undefined ? r.pr_url : undefined };
       list.push(boundary);
       byRun.set(r.run_id, list);
       const key = roundKey(r);
@@ -1400,6 +1411,7 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
       if (pr !== undefined && minutes !== undefined) {
         const causes = boundary.split ?? [{ cause: boundary.cause, checks: [] as string[] }];
         const prUrl = urlByRun.get(runId) ?? boundary.prUrl;
+        const auditPrUrl = urlByRun.get(runId) ?? boundary.auditPrUrl;
         // A `test.flake_retry` row whose retry ALSO failed names the titles a round's own log may not have carried.
         const retryEvidence = retriesByPrHead.get(`${pr}@${String(boundary.headSha)}`);
         const titles = retryEvidence?.failedTitles ?? [];
@@ -1413,6 +1425,8 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
             ...(evidence.length > 0 && prUrl !== undefined ? { prUrl } : {}) };
           // W1-T13525: the head only keys the diff read, so it is not enumerable: a round's compared and serialized shape stays as it was.
           if (boundary.headSha !== undefined) Object.defineProperty(round, "headSha", { value: boundary.headSha, enumerable: false });
+          if (boundary.jobIds?.length) Object.defineProperty(round, "jobIds", { value: boundary.jobIds, enumerable: false });
+          if (auditPrUrl !== undefined) Object.defineProperty(round, "auditPrUrl", { value: auditPrUrl, enumerable: false });
           const repairedChecks = [...new Set((boundary.split ? checks : boundary.dispatchedChecks ?? []).map(ciCheckFamily))];
           if (repairedChecks.length > 0) Object.defineProperty(round, "repairedChecks", { value: repairedChecks, enumerable: false });
           const coverageShards = coverageShardObservations(checks, evidence, retryEvidence?.shards);

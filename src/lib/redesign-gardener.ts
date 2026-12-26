@@ -492,6 +492,15 @@ const OPERATOR_INPUT_ASK = [
   "and say in the reason what a person must decide.",
 ];
 
+const PREMISE_GONE_ASK = [
+  "",
+  "PREMISE GONE: a worker refused a criterion as premise-rotted: what the task sets out to change is not there, or main",
+  "already has it. A reworded proof or a new test does not bring the premise back, and an amendment of those alone is",
+  "refused, because the next build would meet the same refusal.",
+  "Answer RETIRE when main already does the work or the claims are overtaken. Answer amend only when the claims still have",
+  "work to do at another place: add the source file that holds it to files_add. Otherwise answer GRILL and say what is gone.",
+];
+
 /** The step names to choose from, whole, so the Architect copies a name instead of building or recalling one. */
 async function ledgerStepMenu(sources: RedesignSources): Promise<string> {
   try {
@@ -547,6 +556,7 @@ export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): str
     "WHY IT IS HELD:",
     ...candidate.evidence.map((e) => `- ${e}`),
     ...(candidate.evidence.some((e) => e.includes(NEW_FINDINGS_MARKER)) ? THREAT_MODEL_ASK : []),
+    ...(premiseGone(candidate.text) ? PREMISE_GONE_ASK : []),
     ...(awaitsOperatorInput(candidate.text) ? [...OPERATOR_INPUT_ASK, "", stepMenu] : []),
   ].join("\n");
 }
@@ -680,6 +690,17 @@ export function statedPreconditionRefusal(shardText: string, task: Task, edit: R
   if (changes || !awaitsOperatorInput(shardText)) return undefined;
   return "a worker refused this task as needs-operator-input, and the amendment changes no file, no proof and no ledger row: stating the " +
     "missing input does not supply it, so the next build would be refused again. Answer GRILL when a person must decide";
+}
+
+const premiseGone = (shardText: string): boolean => liveRefusalClasses(shardText).has("premise-rotted");
+
+/** When a worker found nothing left to build, a reworded proof or a new test releases the hold without giving the next
+ *  build any work. OBSERVED 2026-12-26: six records were amended that way, and none of them merged. */
+export function gonePremiseRefusal(shardText: string, task: Task, edit: RedesignEdit): string | undefined {
+  const newPlace = edit.filesAdd.some((path) => !path.startsWith("test/") && !(task.files ?? []).includes(path));
+  if (newPlace || evidenceGrows(task, edit) || !premiseGone(shardText)) return undefined;
+  return "a worker refused this task as premise-rotted, and the amendment adds no source file and no ledger row: a reworded proof or a " +
+    "new test does not bring the premise back, so the next build would be refused again. Answer RETIRE or GRILL";
 }
 
 /** The edited shard text, or why the edit cannot be applied to this shard's text safely. */
@@ -957,7 +978,7 @@ export function redesignQuestion(candidate: RedesignCandidate, outcome: string, 
       { label: "retire-record", detail: `retire ${candidate.id} (closed or withdrawn) if main already satisfies it or the claims are overtaken` },
       { label: "leave-held", detail: "leave the record as it is; it stays held from dispatch" },
     ],
-    recommendation: "amend-record",
+    recommendation: premiseGone(candidate.text) ? "retire-record" : "amend-record",
     headDedup: "independent",
     consequence: `${candidate.id} stays held from dispatch and nothing else moves it: the Architect asks about this evidence once.`,
   };
@@ -1004,7 +1025,8 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
           }
         }
         const dryRun = applyRedesignEdit(candidate.text, candidate.shard, edit, candidate.signature, "0000-00-00");
-        return await ledgerEvidenceRefusal(task, edit, sources) ?? statedPreconditionRefusal(candidate.text, task, edit) ?? redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget,
+        return await ledgerEvidenceRefusal(task, edit, sources) ?? statedPreconditionRefusal(candidate.text, task, edit) ??
+          gonePremiseRefusal(candidate.text, task, edit) ?? redesignEditRefusal(task, edit, sources.pathKind, sources.readTarget,
           { heads: candidate.heldHeads ?? [], resolves: (proof, head) => holds.get(JSON.stringify([proof, head])) }) ??
           ("refused" in dryRun ? dryRun.refused : sources.landingRefusal(candidate.shard, dryRun.text, pinnedBase));
       };

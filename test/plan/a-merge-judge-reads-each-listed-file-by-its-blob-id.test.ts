@@ -93,11 +93,13 @@ function byPath(dir: string): PlanSafetyGit {
 }
 
 const read = (run: PlanSafetyGit) => runStepsSync(readMergedRatchetInputsSteps(TARGET, rest, run));
-/** What the judge is handed, less its two reader functions, which close over `blobs`. */
+/** What the judge is handed, with each path's text on the two trees in place of the readers and the bytes behind them. */
 const comparable = (run: PlanSafetyGit) => {
   const input = read(run);
   if (!("blobs" in input) || input.blobs === undefined) assert.fail(`the read gave no texts: ${JSON.stringify(input)}`);
-  return { ...input, blobs: input.blobs, readMerged: undefined, readMain: undefined };
+  const paths = [...input.blobs.main.keys(), ...input.blobs.printed.flatMap((batch) => batch.paths)];
+  const main = new Map(paths.map((path) => [path, input.readMain(path)]));
+  return { ...input, blobs: undefined, main, merged: new Map(paths.map((path) => [path, input.readMerged(path)])), readMerged: undefined, readMain: undefined };
 };
 const askedById = (lines: string[]) => lines.filter((l) => /^[0-9a-f]{40,64} /.test(l));
 
@@ -117,8 +119,7 @@ test("W1-T17828 criterion 2: the texts and the judgement equal the ones read by 
   const { run, lines } = recording(local.dir);
   const byId = comparable(run);
   assert.ok(askedById(lines).length >= LISTED.length, "control: this read asked by id");
-  const main = byId.blobs.main;
-  for (const path of LISTED) assert.equal(main.get(path), START[path], path);
+  for (const path of LISTED) assert.equal(byId.main.get(path), START[path], path);
   assert.deepEqual(byId, comparable(byPath(local.dir)));
   assert.deepEqual(judgeMergedRatchets(read(run)), judgeMergedRatchets(read(byPath(local.dir))));
 });

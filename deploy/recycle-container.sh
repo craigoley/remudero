@@ -780,6 +780,9 @@ EOF
   case "$image_ref" in */*:*) : ;; *) recycle_reason "recycle-container: REFUSING -- image must be a registry/name:tag reference for instance '${INSTANCE_NAME}'." >&2; exit 2 ;; esac
   case "$state_dir" in /*) : ;; *) recycle_reason "recycle-container: REFUSING -- state_dir must be absolute for instance '${INSTANCE_NAME}'." >&2; exit 2 ;; esac
   case "$claude_dir" in /*) : ;; *) recycle_reason "recycle-container: REFUSING -- claude_dir must be absolute for instance '${INSTANCE_NAME}'." >&2; exit 2 ;; esac
+  # W1-T16420: the claude mount is unconditional, so an absent claude_dir would be created by Docker as root. Refuse
+  # here, ahead of every pull, pause, drain, stop and rm, so a refused recycle leaves the running daemon untouched.
+  [ -d "$claude_dir" ] || { recycle_reason "recycle-container: REFUSING -- claude_dir ${claude_dir} for instance '${INSTANCE_NAME}' is not an existing directory; run install-host-units.sh --install --instance ${INSTANCE_NAME} to create it. Nothing was stopped, paused or removed." >&2; exit 2; }
   case "$codex_dir" in /*) : ;; *) recycle_reason "recycle-container: REFUSING -- codex_dir must be absolute for instance '${INSTANCE_NAME}'." >&2; exit 2 ;; esac
   case "$container_config_dir" in /*) : ;; *) recycle_reason "recycle-container: REFUSING -- container_config_dir must be absolute for instance '${INSTANCE_NAME}'." >&2; exit 2 ;; esac
   image_without_tag="${image_ref%:*}"

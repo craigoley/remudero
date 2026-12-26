@@ -3421,6 +3421,11 @@ function enclosingTopLevelSymbol(lines: readonly string[], hitLine: number): str
   return undefined;
 }
 
+/** Runs git in the checkout whose names are searched. */
+function gitAt(repoRoot: string, spawn: PreflightSpawn, args: string[]): ReturnType<PreflightSpawn> {
+  return spawn("git", args, { cwd: repoRoot });
+}
+
 /** The names one `git grep` may look for together: a match of one can never hide a match of another. git's `-w` ends a
  *  word at `$`, so a name holding one can overlap a plain name and is looked for alone. */
 const PLAIN_NAME = /^\w+$/;
@@ -3428,7 +3433,7 @@ const PLAIN_NAME = /^\w+$/;
 /** One `git grep -w -F` over `under`, for one name or for several. */
 function searchTree(mode: string, names: readonly string[], under: string, repoRoot: string, spawn: PreflightSpawn): ReturnType<PreflightSpawn> {
   const patterns = names.length === 1 ? ["--", names[0]!] : names.flatMap((name) => ["-e", name]);
-  return spawn("git", ["grep", mode, "-w", "-F", ...patterns, "--", under], { cwd: repoRoot });
+  return gitAt(repoRoot, spawn, ["grep", mode, "-w", "-F", ...patterns, "--", under]);
 }
 
 /** Every occurrence in `text` of a name of `names`, as git's `-w` finds it. */
@@ -3439,17 +3444,68 @@ function namesIn(text: string, names: ReadonlySet<string>): Set<string> {
 }
 
 /**
+ * From this many names on, one pass over the tracked files replaces the joined `git grep`: git tries every name on every
+ * line. Measured on 60 real changes and their callers, a joined search takes 0.1 to 0.7 CPU s for up to 27 names and then
+ * climbs with common names, to 15 s for 200. One pass takes 2 s for test/ and src/ together, whatever the number.
+ */
+export const ONE_PASS_FROM_NAMES = 25;
+
+/** The files of one directory with their texts, for a search of `names` plain names; `undefined` when the caller is to ask git. */
+type TreeTexts = (under: "src/" | "test/", names: number) => readonly [string, string][] | undefined;
+
+/**
+ * Each tracked file under src/ and test/ with its text, as `git grep` reads the working tree: no link, no deleted file and
+ * no binary one (a NUL in the first 8,000 bytes). One sweep lists the files once and reads a directory once: for {@link ONE_PASS_FROM_NAMES} names, and then also for fewer, since
+ * its texts are at hand. When git or a file did not answer, git is asked instead.
+ */
+function treeTexts(repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): TreeTexts {
+  let listed: { paths: string[] | undefined } | undefined;
+  const list = (): string[] | undefined => {
+    const res = gitAt(repoRoot, spawn, ["ls-files", "-s", "-z", "--", "src/", "test/"]);
+    if (res.status !== 0) return undefined;
+    // An unmerged file is listed once for each side.
+    return [...new Set((res.stdout ?? "").split("\0").filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1)))];
+  };
+  const read = (under: string): [string, string][] | undefined => {
+    listed ??= { paths: list() };
+    if (listed.paths === undefined) return undefined;
+    const texts: [string, string][] = [];
+    for (const path of listed.paths) {
+      if (!path.startsWith(under)) continue;
+      try {
+        const text = readFile(path);
+        if (!text.slice(0, 8_000).includes("\0")) texts.push([path, text]);
+      } catch (error) {
+        // A deleted file names nothing, as for git. For any other failure the caller asks git, which reports it.
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      }
+    }
+    return texts;
+  };
+  const kept = new Map<string, ReturnType<typeof read>>();
+  return (under, names) => {
+    if (!kept.has(under) && names >= ONE_PASS_FROM_NAMES) kept.set(under, read(under));
+    return kept.get(under);
+  };
+}
+
+/**
  * The files under test/ that name each of `names`: `git grep -l -w -F <name> -- test/`, the mandated one-hop sweep.
  * Two or more plain names are looked for by ONE child, because each child reads the whole tree: a change to 86 symbols
  * used to take 294 of them. A `git grep` matching nothing exits 1 — git's documented "no match" — and reads as no
  * suites, never thrown. A joined sweep that did not end that way is asked again name by name, so a child cut off by
- * its output bound never reads as a shorter list.
+ * its output bound never reads as a shorter list. From {@link ONE_PASS_FROM_NAMES} plain names on, one pass replaces it.
  */
-function suitesNaming(names: readonly string[], repoRoot: string, spawn: PreflightSpawn): Map<string, Set<string>> {
+function suitesNaming(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, tree: TreeTexts): Map<string, Set<string>> {
   const suites = new Map<string, Set<string>>(names.map((name) => [name, new Set()]));
   let alone = [...suites.keys()];
   const plain = alone.filter((name) => PLAIN_NAME.test(name));
-  if (plain.length > 1) {
+  const texts = tree("test/", plain.length);
+  if (texts) {
+    const wanted = new Set(plain);
+    for (const [path, text] of texts) for (const name of namesIn(text, wanted)) suites.get(name)!.add(path);
+    alone = alone.filter((name) => !wanted.has(name));
+  } else if (plain.length > 1) {
     const res = searchTree("-o", plain, "test/", repoRoot, spawn);
     if (res.status === 0 || res.status === 1) {
       for (const hit of (res.stdout ?? "").split("\n")) {
@@ -3467,17 +3523,22 @@ function suitesNaming(names: readonly string[], repoRoot: string, spawn: Preflig
 }
 
 /** Each hit of `git grep -n -w -F` for `names` under src/, by name. Joined and asked again as {@link suitesNaming} is. */
-function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightSpawn): Map<string, string[]> {
+function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, tree: TreeTexts): Map<string, string[]> {
   const hits = new Map<string, string[]>(names.map((name) => [name, []]));
   let alone = [...hits.keys()];
   const plain = new Set(alone.filter((name) => PLAIN_NAME.test(name)));
-  if (plain.size > 1) {
+  const keep = (hit: string): void => {
+    const content = SRC_HIT.exec(hit)?.[3];
+    if (content !== undefined) for (const name of namesIn(content, plain)) hits.get(name)!.push(hit);
+  };
+  const texts = tree("src/", plain.size);
+  if (texts) {
+    for (const [path, text] of texts) text.split("\n").forEach((line, at) => { if (line !== "") keep(`${path}:${at + 1}:${line}`); });
+    alone = alone.filter((name) => !plain.has(name));
+  } else if (plain.size > 1) {
     const res = searchTree("-n", [...plain], "src/", repoRoot, spawn);
     if (res.status === 0 || res.status === 1) {
-      for (const hit of (res.stdout ?? "").split("\n").filter(Boolean)) {
-        const content = SRC_HIT.exec(hit)?.[3];
-        if (content !== undefined) for (const name of namesIn(content, plain)) hits.get(name)!.push(hit);
-      }
+      for (const hit of (res.stdout ?? "").split("\n").filter(Boolean)) keep(hit);
       alone = alone.filter((name) => !plain.has(name));
     }
   }
@@ -3556,10 +3617,11 @@ export function callerReachableSuites(
     }
     return read.get(path);
   };
-  const hits = srcHitsOf(changedSymbols, repoRoot, spawn);
+  const tree = treeTexts(repoRoot, spawn, readFile);
+  const hits = srcHitsOf(changedSymbols, repoRoot, spawn, tree);
   const callersOf = new Map([...hits].map(([symbol, found]) => [symbol, srcCallersOf(symbol, found, linesOf)]));
-  const direct = suitesNaming(changedSymbols, repoRoot, spawn);
-  const named = new Map([...suitesNaming([...callersOf.values()].flat().filter((name) => !direct.has(name)), repoRoot, spawn), ...direct]);
+  const direct = suitesNaming(changedSymbols, repoRoot, spawn, tree);
+  const named = new Map([...suitesNaming([...callersOf.values()].flat().filter((name) => !direct.has(name)), repoRoot, spawn, tree), ...direct]);
   for (const symbol of changedSymbols) {
     const callers = callersOf.get(symbol)!;
     const suites = new Set([symbol, ...callers].flatMap((name) => [...named.get(name)!]));

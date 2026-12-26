@@ -76,27 +76,22 @@ export function glanceSpendScanCount(): number {
  * `sessionSpendUsd` is unconditionally `null` (see {@link GlanceSpend}).
  * W1-T14632: given `dayRows` (today's rows across every rotation, readLedgerDayRows), `spendTodayUsd` is
  * {@link deriveDayCostUsd} over them instead; W1-T14650: given `weekRows` (the week's, readLedgerWeekRows),
- * `spendWeekUsd` is {@link deriveWeekCostUsd} over them. Every other figure is still over `lines`.
+ * `spendWeekUsd` is {@link deriveWeekCostUsd} over them. The day rows also carry the day's merges.
  */
 export function computeGlanceSpend(lines: ReadonlyArray<Record<string, unknown>>, now: number,
   dayRows?: ReadonlyArray<Record<string, unknown>>, weekRows?: ReadonlyArray<Record<string, unknown>>): GlanceSpend {
   const spend = glanceSpendOverLines(lines, now);
   // W1-T14632/W1-T14650: the day's and the week's rows from every rotation of their window, when the caller read
   // them; the memo over `lines` is unchanged.
-  if (dayRows !== undefined) spend.spendTodayUsd = deriveDayCostUsd(dayRows, now);
+  if (dayRows !== undefined) {
+    spend.spendTodayUsd = deriveDayCostUsd(dayRows, now);
+    spend.mergedToday = mergedDuringDay(dayRows, utcDayWindowMs(now));
+  }
   if (weekRows !== undefined) spend.spendWeekUsd = deriveWeekCostUsd(weekRows, now);
   return spend;
 }
 
-function glanceSpendOverLines(lines: ReadonlyArray<Record<string, unknown>>, now: number): GlanceSpend {
-  const [dayStart, dayEnd] = utcDayWindowMs(now);
-  const [weekStart] = utcWeekWindowMs(now);
-  const generation = ledgerGenerationOf(lines);
-  const held = generation === undefined ? undefined : glanceSpendMemo.get(lines);
-  if (held && held.generation === generation && held.dayStart === dayStart && held.weekStart === weekStart) {
-    return { ...held.spend };
-  }
-  glanceSpendScans++;
+function mergedDuringDay(lines: ReadonlyArray<Record<string, unknown>>, [dayStart, dayEnd]: readonly [number, number]): number {
   let mergedToday = 0;
   for (const line of lines) {
     if (line.step !== "verdict" || line.verdict !== "merged") continue;
@@ -105,8 +100,21 @@ function glanceSpendOverLines(lines: ReadonlyArray<Record<string, unknown>>, now
     if (!Number.isFinite(parsed) || parsed < dayStart || parsed >= dayEnd) continue;
     mergedToday += 1;
   }
+  return mergedToday;
+}
+
+function glanceSpendOverLines(lines: ReadonlyArray<Record<string, unknown>>, now: number): GlanceSpend {
+  const day = utcDayWindowMs(now);
+  const [dayStart] = day;
+  const [weekStart] = utcWeekWindowMs(now);
+  const generation = ledgerGenerationOf(lines);
+  const held = generation === undefined ? undefined : glanceSpendMemo.get(lines);
+  if (held && held.generation === generation && held.dayStart === dayStart && held.weekStart === weekStart) {
+    return { ...held.spend };
+  }
+  glanceSpendScans++;
   const spend: GlanceSpend = {
-    mergedToday,
+    mergedToday: mergedDuringDay(lines, day),
     channel: "fleet",
     spendTodayUsd: deriveDayCostUsd(lines, now),
     spendWeekUsd: deriveWeekCostUsd(lines, now),

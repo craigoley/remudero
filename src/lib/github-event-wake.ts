@@ -826,6 +826,7 @@ export function createGitHubEventWakeHandler(opts: GithubEventWakeOptions): Rout
     writeMarker: opts.writeMarker ?? writeSweepWakeMarkerAtomicAsync,
     clock: clockFromDateFn(opts.now),
     log,
+    surface: "route",
     ...(counters ? { count: (kind: GithubDeliveryCount, event: string | undefined, action: string | undefined) => countWake(counters, kind, event, action) } : {}),
   };
   const onCheckRunCompleted = opts.onCheckRunCompleted;
