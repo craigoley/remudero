@@ -1,6 +1,7 @@
-// W1-T15972 criterion 2: a review the reviewer failed on its acceptance criteria still reaches the fix rung through the
-// ordinary runTask entry point (runTaskBody), in reviewer-unmet mode carrying the unmet criteria. The run is driven for
-// real against a local origin with a green-CI `gh` shim; only the reviewer's verdict and the workers are injected.
+// W1-T15972: the ordinary runTask entry point (runTaskBody) reaches the fix rung from BOTH blocks. A required check that is red
+// reaches it in ci-log mode carrying the failing check, with no review run first (criterion 1); a review that failed the
+// acceptance criteria on green CI reaches it in reviewer-unmet mode carrying the unmet criteria (criterion 2). The run is driven
+// for real against a local origin with a `gh` shim; only the reviewer's verdict and the workers are injected.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -86,13 +87,16 @@ const BLOCKED_REVIEW = {
   reviewerOutcome: "success",
 };
 
-test("W1-T15972 criterion 2: reviewer-unmet fixes continue through the existing runTaskBody dispatch path", async (t) => {
+type CiConclusion = "success" | "failure";
+
+/** Drives the real runTask through recon and implement to PR 601, with every check `ciConclusion`, and records each
+ *  fix worker's spawn together with how many reviews had run when it spawned. */
+async function drive(t: { mock: { method: (o: object, k: string, f: () => number) => unknown } }, ciConclusion: CiConclusion) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}unmet-fix-root-`));
   const origin = gitRepo({ bare: true, kind: "unmet-fix-origin" });
   const seed = gitRepo({ cloneFrom: origin.dir, kind: "unmet-fix-seed" });
   const fixedTs = 1790700000000;
   const branch = `run-${TASK_ID}-${fixedTs}`;
-  // CI is GREEN on the judged head, so the run reaches the review and the review alone is what blocks it.
   const gh = ghShim(
     [
       { when: "--json headRefName", stdout: JSON.stringify({ headRefName: branch, headRefOid: PR_HEAD, body: "" }) },
@@ -100,7 +104,7 @@ test("W1-T15972 criterion 2: reviewer-unmet fixes continue through the existing 
       { when: "--json body", stdout: JSON.stringify({ body: "" }) },
       { when: "--json files", stdout: JSON.stringify({ files: [{ path: "src/lib/daemon.ts" }] }) },
       { when: "pulls/601/", stdout: "[]" },
-      { when: "check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: "success" }] }) },
+      { when: "check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "completed", conclusion: ciConclusion }] }) },
       { when: "/status", stdout: JSON.stringify({ statuses: [] }) },
       { when: "pulls/601", stdout: JSON.stringify({ state: "open", merged: false, head: { sha: PR_HEAD } }) },
       { when: "issue create", stdout: "https://github.com/acme/remudero/issues/601" },
@@ -130,12 +134,15 @@ test("W1-T15972 criterion 2: reviewer-unmet fixes continue through the existing 
     execFileSync("git", ["-C", local, "config", "user.name", "remudero test fixture"]);
 
     const fixCalls: SpawnWorkerArgs[] = [];
+    const reviewsAtFix: number[] = [];
+    let reviews = 0;
     let calls = 0;
     const spawn: typeof spawnWorker = async (args) => {
       calls += 1;
       if (calls === 1) return workerResult({ text: "RECON REPORT\nOBSERVED: fixture\n" });
       if (String(args.prompt).startsWith("You are a FIX worker")) {
         fixCalls.push(args);
+        reviewsAtFix.push(reviews);
         return workerResult({ sessionId: `fix-session-${fixCalls.length}`, text: "REPORT\nfix applied\n" });
       }
       return workerResult({ text: `REPORT\nPR_URL: ${PR_URL}\n` });
@@ -152,16 +159,15 @@ test("W1-T15972 criterion 2: reviewer-unmet fixes continue through the existing 
         spawn,
         containmentExec: holdingContainmentExec,
         isolationExec: cleanIsolationExec,
-        runReview: async () => BLOCKED_REVIEW,
+        runReview: async () => {
+          reviews += 1;
+          return BLOCKED_REVIEW;
+        },
       }),
     ).catch(() => undefined);
 
     const ledger = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
-    assert.ok(fixCalls.length >= 1, `the blocked review reaches the fix rung; steps=${JSON.stringify(ledger.map((r) => r.step))}`);
-    const prompt = String(fixCalls[0]!.prompt);
-    assert.match(prompt, /MODE: reviewer-unmet/, "the dispatch is the reviewer-unmet mode");
-    assert.doesNotMatch(prompt, /MODE: ci-log/, "a green-CI blocked review is never a ci-log dispatch");
-    assert.ok(prompt.includes(UNMET.claim) && prompt.includes(UNMET.reason), "the fix worker is handed the unmet criterion and the reviewer's reason");
+    return { fixCalls, reviewsAtFix, ledger };
   } finally {
     process.env.PATH = savedPath;
     if (savedHooksDir === undefined) delete process.env.RMD_HARNESS_HOOKS_DIR;
@@ -171,4 +177,25 @@ test("W1-T15972 criterion 2: reviewer-unmet fixes continue through the existing 
     seed.cleanup();
     rmSync(root, { recursive: true, force: true });
   }
+}
+
+test("W1-T15972 criterion 1: a CI-red PR reaches the ordinary fix dispatch in runTaskBody", async (t) => {
+  const run = await drive(t, "failure");
+  assert.ok(run.fixCalls.length >= 1, `a red required check reaches the fix rung; steps=${JSON.stringify(run.ledger.map((r) => r.step))}`);
+  const prompt = String(run.fixCalls[0]!.prompt);
+  assert.match(prompt, /MODE: ci-log/, "the dispatch is the ci-log mode");
+  assert.match(prompt, /check: ci\b/, "the fix worker is handed the failing check's own evidence");
+  assert.doesNotMatch(prompt, /MODE: reviewer-unmet/, "a red check is never a reviewer-unmet dispatch");
+  assert.equal(run.reviewsAtFix[0], 0, "no review runs before the first ci-log strike: a fresh review only runs once checks are green");
+});
+
+test("W1-T15972 criterion 2: reviewer-unmet fixes continue through the existing runTaskBody dispatch path", async (t) => {
+  // CI is GREEN on the judged head, so the run reaches the review and the review alone is what blocks it.
+  const run = await drive(t, "success");
+  assert.ok(run.fixCalls.length >= 1, `the blocked review reaches the fix rung; steps=${JSON.stringify(run.ledger.map((r) => r.step))}`);
+  const prompt = String(run.fixCalls[0]!.prompt);
+  assert.match(prompt, /MODE: reviewer-unmet/, "the dispatch is the reviewer-unmet mode");
+  assert.doesNotMatch(prompt, /MODE: ci-log/, "a green-CI blocked review is never a ci-log dispatch");
+  assert.ok(prompt.includes(UNMET.claim) && prompt.includes(UNMET.reason), "the fix worker is handed the unmet criterion and the reviewer's reason");
+  assert.equal(run.reviewsAtFix[0], 1, "the reviewer ran first, and its failing verdict is what dispatched the fix");
 });
