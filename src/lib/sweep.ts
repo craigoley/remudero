@@ -32325,13 +32325,20 @@ async function runSweepPinned(
         from_head: pr.headRefName, head_sha: pr.headSha };
       const otherReds = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
         .filter(name => name !== "head-identity-gate" && name !== "ci-gate");
+      // W1-T19149: a standing hold is recorded once per PR, head and reason, not once per sweep pass.
+      const recordHold = (reason: string): void => {
+        if (!readLedger(deps.ledgerPath).some(r => r.step === "pr.identity_trailer.refused" && r.from_pr === pr.prNumber &&
+          r.head_sha === pr.headSha && r.reason === reason)) {
+          appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason });
+        }
+      };
       const acceptanceGate = "acceptance-author-gate";
       const pairedRed = otherReds.length > 0 && otherReds.every(name => name === acceptanceGate) &&
         derived.blocker === "own-red" && disposition === "blocked-fixable" && deps.repairMetadata !== undefined &&
         (pr.ciFailures ?? []).every(f => f.outsidePrRange !== true && (f.sha === undefined || f.sha === pr.headSha)) &&
         metadataOnlyRed({ ...pr, redRequiredChecks: otherReds, ciFailures: pr.ciFailures?.filter(f => f.name === acceptanceGate) }) !== undefined;
       if ((otherReds.length && !pairedRed) || pr.reviewState === "failure") {
-        if (!deps.dryRun) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: "other reds present" });
+        if (!deps.dryRun) recordHold("other reds present");
       } else {
         const key = `${pr.prUrl}@${pr.headSha}`;
         let trailered = false;
@@ -32379,7 +32386,7 @@ async function runSweepPinned(
               } else if (plan.action !== "trailer") {
                 trailerReason = plan.reason;
                 waitForGate = !pairedRed;
-                appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: plan.reason });
+                recordHold(plan.reason);
               } else if (liveAcceptanceRed) {
                 const job = pr.ciFailures?.find(f => f.name === acceptanceGate)?.jobId ?? null;
                 if (priorEdit) {
@@ -32394,7 +32401,7 @@ async function runSweepPinned(
                   trailerReason = repair.repaired ? `${repair.reason}; awaiting the edited body gate verdict before repairing head identity`
                     : `acceptance body repair did not take: ${repair.reason}`;
                 }
-                if (!waitForGate) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: trailerReason });
+                if (!waitForGate) recordHold(trailerReason);
               } else {
                 if (await ports.readHead(pr) !== pr.headSha) throw new Error("head moved before identity commit");
                 const started = history.findLast(r => r.step === "pr.identity_trailer.started" && sameHead(r));
