@@ -182,6 +182,8 @@ const FIGURES = {
     cell.assigned - cell.verifiedOutcomes],
 } as const;
 type Figure = keyof typeof FIGURES;
+/** One harmless figure in this many is hidden too, so that a hidden figure doesn't prove a small count. */
+const DECOY_ONE_IN = 5;
 const small = (value: number) => value > 0 && value < SITE_MIN_CELL;
 const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
 
@@ -190,7 +192,8 @@ const sum = (values: readonly number[]) => values.reduce((total, value) => total
  * rows from those totals leaves `left`, the sums over the hidden rows and the rows the note leaves out. Each
  * hidden count then lies between what the other rows can't hold and what its own row can (the Frechet bounds,
  * exact for a table with known margins), and that range must span at least the site's minimum cell. A sum of
- * zero says nothing small. The rows left out are one more row, protected when their sum is itself small.
+ * zero says nothing small. The rows left out are one more row; with no row hidden, the totals give their sum away,
+ * so it must not be small. Every input here is one the reader could have too, so the answer tells them nothing.
  */
 function hiddenCountsStayUnknown(hidden: readonly ModelCell[], leftOut: readonly ModelCell[], figure: Figure): boolean {
   const counts = FIGURES[figure];
@@ -200,22 +203,26 @@ function hiddenCountsStayUnknown(hidden: readonly ModelCell[], leftOut: readonly
   const assignedLeft = sum([...hidden, ...leftOut].map((cell) => cell.assigned));
   const wideEnough = (assigned: number, i: number) =>
     Math.min(assigned, left[i]!) - Math.max(0, left[i]! - (assignedLeft - assigned)) >= SITE_MIN_CELL;
-  return left.every((total, i) => total === 0 || hidden.every((cell) => wideEnough(cell.assigned, i)))
-    && sums(leftOut).every((value, i) => !small(value) || wideEnough(sum(leftOut.map((cell) => cell.assigned)), i));
+  if (hidden.length === 0) return !left.some(small);
+  const margins = [...hidden.map((cell) => cell.assigned), sum(leftOut.map((cell) => cell.assigned))].filter((margin) => margin > 0);
+  return left.every((total, i) => total === 0 || margins.every((margin) => wideEnough(margin, i)));
 }
 
 /**
  * Choose what one model's rows show (W1-T19181). First the rows: when the assignments the note leaves out would
  * themselves be a small count, the smallest row joins them. Then each figure: hide it where one of its counts is
- * small, and go on hiding it in the next smallest row until no hidden count can be worked out. When a figure is
- * hidden in every row, the note says nothing about it, so there is nothing left to hide.
+ * small and in a keyed one in five of the others, then go on in the next smallest row until no hidden count can be
+ * worked out. The keyed ones matter because this rule is public: without them a hidden figure would prove a small
+ * count, and two that add up to 18 would both be 9. With them, any set of hidden rows can come from any counts that
+ * fit the totals. When a figure is hidden in every row, the note says nothing about it, so nothing is left to hide.
  */
-function suppressModel(candidates: readonly ModelCell[], leftOut: readonly ModelCell[]): { rows: ModelFieldNoteRow[]; dropped: number } {
+function suppressModel(candidates: readonly ModelCell[], leftOut: readonly ModelCell[],
+  decoy: (figure: Figure, taskClass: string) => boolean): { rows: ModelFieldNoteRow[]; dropped: number } {
   const bySize = [...candidates].sort((a, b) => a.assigned - b.assigned || a.taskClass.localeCompare(b.taskClass));
   const out = [...leftOut];
   while (bySize.length > 0 && small(sum(out.map((cell) => cell.assigned)))) out.push(bySize.shift()!);
   const hiddenIn = (figure: Figure): Set<ModelCell> => {
-    const hidden = new Set(bySize.filter((cell) => FIGURES[figure](cell).some(small)));
+    const hidden = new Set(bySize.filter((cell) => FIGURES[figure](cell).some(small) || decoy(figure, cell.taskClass)));
     for (const next of bySize) {
       if (hiddenCountsStayUnknown([...hidden], out, figure)) break;
       hidden.add(next);
@@ -351,9 +358,12 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
   }
   const kept = new Set(eligible);
   const publishable: ModelFieldNoteRow[] = [];
+  // Keyed by the window's first day, so exporting the same window again hides the same figures.
+  const decoyFor = (modelId: string) => (figure: Figure, taskClass: string) => createHmac("sha256", salt)
+    .update(JSON.stringify(["decoy", windowStartMs, modelId, taskClass, figure])).digest().readUInt32BE(0) % DECOY_ONE_IN === 0;
   for (const modelId of new Set(eligible.map((cell) => cell.modelId))) {
     const { rows, dropped } = suppressModel(eligible.filter((cell) => cell.modelId === modelId),
-      [...totals.values()].filter((cell) => cell.modelId === modelId && !kept.has(cell)));
+      [...totals.values()].filter((cell) => cell.modelId === modelId && !kept.has(cell)), decoyFor(modelId));
     publishable.push(...rows);
     for (let i = 0; i < dropped; i++) withhold("left-out-assignments-small");
   }

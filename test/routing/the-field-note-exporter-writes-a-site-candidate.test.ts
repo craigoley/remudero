@@ -144,9 +144,12 @@ const CONSENT: FieldTrialsConsent = { version: "field-trials-consent-v1", repos:
   { repo: "craigoley/remudero-console", rights: "aggregate-opt-in", receipt: "owner-2026-10-27-craig-oley" },
 ] };
 const NO_WINDOWS: FieldNoteWindows = { version: "field-note-windows-v1", windows: [] };
+/** A salt that happens to hide no harmless figure in the hand-written cells below, so they can state what they expect. */
+const NO_DECOY_SALT = "no-decoy-984";
+const useNoDecoySalt = (outDir: string) => writeFileSync(join(outDir, "field-trials-pseudonym-salt"), NO_DECOY_SALT);
 const candidateOf = (snapshot: FieldNoteSnapshot, overrides: Partial<Parameters<typeof buildModelFieldNoteCandidate>[0]> = {}) =>
   buildModelFieldNoteCandidate({ snapshot, consent: CONSENT, registry: PINNED_SITE_CONSENT_REGISTRY, windows: NO_WINDOWS,
-    salt: "salt-one", nowIso: DAY(4, 7), ...overrides });
+    salt: NO_DECOY_SALT, nowIso: DAY(4, 7), ...overrides });
 const tempDir = (name: string) => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}field-note-${name}-`));
 const reviewed = (note: ModelFieldNoteCandidate["note"], at: string) => ({ ...note, reviewedBy: "owner", reviewedAt: at, publishedAt: at });
 
@@ -381,6 +384,39 @@ test("W1-T19181 criterion 2: a hidden small count can't be worked out from the n
   assert.notEqual(digestOf("salt-one"), digestOf("salt-two"), "the public digest is keyed, so guesses can't be tested against it");
 });
 
+test("W1-T19181 criterion 3: a hidden figure doesn't prove a small count, even to a reader who knows the rule", () => {
+  const servedOf = (rows: NoteRow[]) => JSON.stringify(rows.map((row) => [row.modelId, row.taskClass, row.assigned, row.servedObserved]));
+  const cell = (assigned: number, served: number): Counts => ({ assigned, served, call: 0, outcomes: 0, successes: 0 });
+  const noteWith = (table: Table, salt: string) => { const result = candidateOf(madeUpSnapshot(table), { salt });
+    return result.state === "candidate" ? result.candidate.note.rows : []; };
+  /** Whether the note `rows` could also have come from `table`, for some secret the reader doesn't have. */
+  const couldComeFrom = (rows: NoteRow[], table: Table) => Array.from({ length: 4000 }, (_, i) => `guess-${i}`)
+    .some((salt) => servedOf(noteWith(table, salt)) === servedOf(rows));
+  // The reader knows each class's assignments and the model's served total, and the note hides docs and test.
+  const nines: Table = { "model-a": { src: cell(20, 20), docs: cell(30, 9), test: cell(40, 9) } };
+  const rows = Array.from({ length: 200 }, (_, i) => noteWith(nines, `real-${i}`)).find((note) =>
+    note.map((row) => row.servedObserved).join() === ",,20")!;
+  assert.ok(rows, "two small counts that add up to 18, beside a figure that is shown");
+  for (const docs of [0, 1, 9, 10, 18]) {
+    assert.ok(couldComeFrom(rows, { "model-a": { src: cell(20, 20), docs: cell(30, docs), test: cell(40, 18 - docs) } }),
+      `docs could be ${docs}, so nobody can conclude that both are 9`);
+  }
+  // Rows the note leaves out hold part of the total, and one row shows its figure.
+  const lowVolume = (docs: number): Table => ({ "model-a": { src: cell(30, 30), docs: cell(20, docs), a: cell(10, 5 - Math.floor(docs / 2)),
+    b: cell(10, 5 - Math.ceil(docs / 2)) } });
+  const beside = Array.from({ length: 200 }, (_, i) => noteWith(lowVolume(3), `real-${i}`)).find((note) =>
+    note.map((row) => row.servedObserved).join() === "30,")!;
+  for (const docs of [0, 1, 9, 10]) assert.ok(couldComeFrom(beside, lowVolume(docs)), `docs could be ${docs}`);
+
+  // The choice is fixed for a note, follows the secret, and never stands in for the needed hiding.
+  const harmless: Table = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`model-${i}`, { src: cell(60, 30) }]));
+  assert.deepEqual(noteWith(harmless, "one"), noteWith(harmless, "one"), "building the same note again hides the same figures");
+  const hiddenShare = add(Array.from({ length: 250 }, (_, i) => noteWith(harmless, `salt-${i}`).filter((row) => row.servedObserved === null).length)) / 2000;
+  assert.ok(hiddenShare > 0.15 && hiddenShare < 0.25, `about one harmless figure in five is hidden: ${hiddenShare}`);
+  assert.ok(Array.from({ length: 50 }, (_, i) => noteWith(nines, `salt-${i}`)).every((note) =>
+    note.filter((row) => row.taskClass !== "src").every((row) => row.servedObserved === null)), "a small count is hidden under every secret");
+});
+
 test("W1-T10831: only the verified outcome join can populate verified field-note counts", async () => {
   const specs: Spec[] = ["open", "unaccepted", "mismatched", "stale"].map((verified) => ({ model: `model-${verified}`,
     day: 1, n: 20, call: "served", verified: verified as Verification }));
@@ -486,6 +522,7 @@ test("W1-T10831: the field note honours the consent receipts and carries no priv
   try {
     const outDir = join(root, "ft");
     mkdirSync(outDir, { recursive: true });
+    useNoDecoySalt(outDir);
     writeFileSync(join(outDir, "field-trials-flow-v1.json"), JSON.stringify(snapshot));
     const out = join(root, "candidate.json");
     const lines: string[] = [];
@@ -525,6 +562,7 @@ test("W1-T10831: consecutive field-note windows never overlap", async () => {
   try {
     const outDir = join(root, "ft");
     mkdirSync(outDir, { recursive: true });
+    useNoDecoySalt(outDir);
     writeFileSync(join(root, "consent.json"), JSON.stringify(CONSENT));
     const out = join(root, "candidate.json");
     const lines: string[] = [];
