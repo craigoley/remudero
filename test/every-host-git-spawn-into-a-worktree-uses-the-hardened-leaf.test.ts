@@ -12,11 +12,12 @@
  *      fails naming that file; converting one fails until its exception is lowered, so the list stays
  *      exact and only ever shrinks.
  *
- *   3. THE WIDENED RATCHET (W1-T6123) — the two shapes (2) cannot see, counted per file against
+ *   3. THE WIDENED RATCHET (W1-T6123) — the shapes (2) cannot see, counted per file against
  *      WIDENED_SITE_EXCEPTIONS: a `"-C", <any expression>` argv found by POSITION, not by variable
  *      name, and a `"git"` call with no `-C` that addresses its tree another way
  *      ({@link CWD_OPTION_GIT_SPAWN}): a `cwd` option, or a helper/injected seam that binds the tree
- *      out of sight (the `run("git", …)` shape). Sites (2) already counts are not counted again.
+ *      out of sight (the `run("git", …)` shape), or a routed `{ file: "git", … }` descriptor.
+ *      Sites (2) already counts are not counted again.
  *
  * The walk is the filesystem under src/, so a file not yet committed is counted too.
  */
@@ -27,7 +28,7 @@ import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { maskLiterals, stripComments } from "#src/lib/test-impact-map.js";
 // @ts-ignore the executable .mjs module has no declaration file.
-import { CWD_OPTION_GIT_SPAWN as SHARED_CWD_OPTION_GIT_SPAWN, NOT_A_SPAWN, POSITIONAL_C } from "#scripts/lib/git-spawn-shapes.mjs";
+import { CWD_OPTION_GIT_SPAWN as SHARED_CWD_OPTION_GIT_SPAWN, NOT_A_SPAWN, POSITIONAL_C, ROUTED_GIT_DESCRIPTOR } from "#scripts/lib/git-spawn-shapes.mjs";
 
 const REPO = fileURLToPath(new URL("..", import.meta.url));
 
@@ -180,7 +181,10 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   "src/lib/install-root.ts": { count: 4, reason: "CHECKOUT: inspect/provisionInstallRoot clone and read the install root (-C path)" },
   "src/lib/learnings.ts": { count: 2, reason: "CHECKOUT: defaultGitBlobReader/defaultChurnCommitReader read the managed checkout" },
   "src/lib/machine-filing-judge.ts": { count: 1, reason: "CHECKOUT: mainRecords reads origin/main at the repo root" },
-  "src/lib/measurement-cadence.ts": { count: 4, reason: "CHECKOUT: adoption-date and cadence git log reads of the checkout (cwd: checkoutDir/cwd)" },
+  "src/lib/measurement-cadence.ts": {
+    count: 5,
+    reason: "CHECKOUT: adoption-date and cadence git log reads of the checkout (cwd: checkoutDir/cwd); adoptionRepositoryIdentity's common-dir descriptor uses pinWorktreeGit and hostWorktreeGitEnv in its existing capture route",
+  },
   "src/lib/merge-probe.ts": { count: 2, reason: "CHECKOUT + NOT GIT: defaultMergeProbeGit runs in the probe's own clone; mergedHeadTypechecks's -C is tar -x" },
   "src/lib/now-view.ts": { count: 2, reason: "CHECKOUT: gitPlanBehind reads the plan checkout (-C dir)" },
   "src/lib/object-reaper.ts": { count: 5, reason: "CHECKOUT: the object reaper's reads and gc of the managed checkout (-C repoDir/dir)" },
@@ -324,7 +328,7 @@ export const CWD_OPTION_GIT_SPAWN: RegExp = SHARED_CWD_OPTION_GIT_SPAWN;
 
 
 export interface WidenedGitSite {
-  readonly kind: "-C argv" | "cwd option" | "helper";
+  readonly kind: "-C argv" | "cwd option" | "helper" | "routed descriptor";
   /** Offset into the comment-free text. */
   readonly at: number;
   /** The enclosing top-level function, when one is found. */
@@ -378,7 +382,8 @@ function enclosingFunction(code: string, at: number): string | undefined {
 
 /**
  * Every git site W1-T6106's named count cannot see in `text`: each `-C` argv by position whose target
- * is not one of WORKTREE_TARGET's spellings, and each {@link CWD_OPTION_GIT_SPAWN} call without a `-C`.
+ * is not one of WORKTREE_TARGET's spellings, and each {@link CWD_OPTION_GIT_SPAWN} call or routed git
+ * descriptor without a `-C`.
  */
 export function widenedGitSites(text: string): WidenedGitSite[] {
   const code = stripComments(text);
@@ -403,6 +408,26 @@ export function widenedGitSites(text: string): WidenedGitSite[] {
     if ([...args.matchAll(/(["'`])-C\1/g)].some((c) => isStringToken(args, maskedArgs, c.index, 4))) continue;
     const kind = /[{,]\s*cwd\s*[:,}]/.test(maskedArgs) ? "cwd option" : primitives.has(callee) ? undefined : "helper";
     if (kind) sites.push({ kind, at: m.index, fn: enclosingFunction(code, m.index) });
+  }
+  for (const m of code.matchAll(ROUTED_GIT_DESCRIPTOR)) {
+    const quote = m.index + m[0].indexOf(m[1]!);
+    if (masked.slice(m.index, quote) !== code.slice(m.index, quote) || !isStringToken(code, masked, quote, 5)) continue;
+    // Find the containing object even when file follows nested args/options fields.
+    let open = m.index;
+    let depth = 0;
+    for (; open >= 0; open -= 1) {
+      if (masked[open] === "}") depth += 1;
+      else if (masked[open] === "{") {
+        if (depth === 0) break;
+        depth -= 1;
+      }
+    }
+    if (open < 0) continue;
+    const end = closeOf(masked, open);
+    const args = code.slice(open, end);
+    const maskedArgs = masked.slice(open, end);
+    if ([...args.matchAll(/(["'`])-C\1/g)].some((c) => isStringToken(args, maskedArgs, c.index, 4))) continue;
+    sites.push({ kind: "routed descriptor", at: m.index, fn: enclosingFunction(code, m.index) });
   }
   return sites.sort((a, b) => a.at - b.at);
 }
