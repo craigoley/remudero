@@ -35,7 +35,7 @@ import { diffCoverageTargets } from "./diff-coverage-targets.js";
 import { execFileSync } from "node:child_process";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale } from "./fs-race-safe.js";
-import { readBoundedProcessCwdCensus } from "./process-cwd-census.js";
+import { readBoundedProcessCwdCensus, type ProcessCwdCensusDeps } from "./process-cwd-census.js";
 import { HOST_GIT_CONFIG, hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 import { CONFLICT_GARDEN_ESCALATED, CONFLICT_GARDEN_JUDGED, type ConflictGardenPorts } from "./conflict-gardener.js";
 import { CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_VERIFIED, CONFLICT_GARDEN_WINDOW_MS } from "./conflict-gardener-governor.js";
@@ -365,6 +365,7 @@ import {
   cashFallbackRefusal,
   capStderrExcerpt,
   listRegisteredWorktrees,
+  readRunLock,
   removeRunLock,
   renderWorkerSettings,
   STDERR_EXCERPT_CAP,
@@ -3304,6 +3305,17 @@ function productPlanReviewSweep(deps: BuildSweepEffectsDeps, readJson: NonNullab
   };
 }
 
+/** W1-T15614: the fix owner's sibling run lock, read through the run-lock reader, as the namespace the process cwd census
+ *  compares with its own. An absent lock is `absent`; a corrupt lock, or one with no namespace, is `namespaceless`, so
+ *  the census keeps its answer for it and only a lock naming a foreign namespace turns the census `unknown`. */
+function readOwnerPidNs(ownerPath: string): ReturnType<NonNullable<ProcessCwdCensusDeps["readOwnerPidNs"]>> {
+  const lock = readRunLock(ownerPath);
+  if (lock.kind === "absent") return { kind: "absent" };
+  if (lock.kind === "corrupt" || typeof lock.info.pidNs !== "string" || lock.info.pidNs.length === 0) return { kind: "namespaceless" };
+  const { pidNs, containerId } = lock.info;
+  return { kind: "namespace", pidNs, ...(typeof containerId === "string" && containerId ? { containerId } : {}) };
+}
+
 export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   SweepDeps,
   | "readerAgreement"
@@ -5235,7 +5247,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
         if (!claimClear) return false;
         try {
-          return ownerProcessCwdCensusImpl(ownerPath).state === "clear";
+          return ownerProcessCwdCensusImpl(ownerPath, { readOwnerPidNs }).state === "clear";
         } catch (error) {
           log("sweep.fix.owner_process_probe_unreadable", { pr_number: pr.prNumber,
             head_sha: pr.headSha, worktree_path: ownerPath, reason: String(error) });
@@ -5265,7 +5277,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             else log("sweep.fix.owner_claim_probe_unreadable", { pr_number: pr.prNumber,
               head_sha: pr.headSha, worktree_path: ownerPath, reason: String(error) });
           }
-          if (claimClear && ownerProcessCwdCensusImpl(ownerPath).state === "clear") return true;
+          if (claimClear && ownerProcessCwdCensusImpl(ownerPath, { readOwnerPidNs }).state === "clear") return true;
         }
         // This probe answers whether the recorded owner still owns the checkout. A stale or
         // unreadable history can block recovery, but cannot keep a cleared claim/process cause held.
