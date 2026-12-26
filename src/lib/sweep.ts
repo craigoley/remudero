@@ -10276,6 +10276,13 @@ export const DEFAULT_SWEEP_POLICY: SweepPolicy = {
     "conflict": { kind: "BACKSTOP", minutes: 30 },
     "own-red": { kind: "BACKSTOP", minutes: 45 },
     "awaiting-review": { kind: "BACKSTOP", minutes: 30 },
+    // W1-T12840: each at or above the p95 of its cleared episodes on the core ledger, 2026-12-12 to 2026-12-26. A class with
+    // fewer than 20 takes the p95 of every class together (115.8 minutes, 8889 episodes), as blockerDeadlineMs does.
+    "review-failed": { kind: "BACKSTOP", minutes: 170 }, // p95 167.5 over 373 episodes
+    "base-red": { kind: "BACKSTOP", minutes: 95 }, // p95 91.4 over 42 episodes
+    "stale-reviewer-withheld": { kind: "BACKSTOP", minutes: 120 }, // p95 69.1 over 5 episodes: pooled
+    "held-draft": { kind: "BACKSTOP", minutes: 120 }, // p95 0.4 over 1 episode: pooled
+    "operator-hold": { kind: "BACKSTOP", minutes: 120 }, // no episode cleared: pooled
   },
   staleDays: POLICY_SWEEP.staleDays,
   strikeCap: POLICY_SWEEP.strikeCap,
