@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { opsReviewRecord, writeOpsReviewRecordAndLog } from "#src/cli/commands/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
@@ -10,7 +11,7 @@ import { readLedgerLines } from "#src/lib/status.js";
 const roots: string[] = [];
 after(() => { for (const root of roots) rmSync(root, { recursive: true, force: true }); });
 function fixture() {
-  const root = mkdtempSync(join(tmpdir(), "w18309-record-write-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w18309-record-write-`));
   roots.push(root);
   const headSha = "ab".repeat(20);
   const record = opsReviewRecord({ taskId: "W1-T18309", prUrl: "https://github.com/fixture/repo/pull/12", headSha,
@@ -18,7 +19,7 @@ function fixture() {
   return { root, headSha, record, target: { owner: "fixture", repo: "repo", prNumber: 12, headSha } };
 }
 
-test("W1-T18309 criterion 1: review.record_write_failed no longer recurs", async () => {
+test("W1-T18309: review.record_write_failed no longer recurs", async () => {
   const f = fixture();
   const outcomes = await Promise.all(Array.from({ length: 32 }, () =>
     Promise.resolve(writeOpsReviewRecordAndLog(f.root, f.target, f.record, () => assert.fail("successful writes do not log a failure")))));
@@ -27,7 +28,7 @@ test("W1-T18309 criterion 1: review.record_write_failed no longer recurs", async
     "concurrent writers all publish the same head record");
 });
 
-test("W1-T18309 criterion 2: the symptom is still recorded when its failure occurs", () => {
+test("W1-T18309: the symptom is still recorded when its failure occurs", () => {
   const f = fixture();
   mkdirSync(join(f.root, "review-records"));
   writeFileSync(join(f.root, "review-records", "fixture"), "blocks directory creation");
