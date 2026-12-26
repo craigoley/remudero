@@ -8,6 +8,7 @@
  */
 import { rm, writeFile } from "node:fs/promises";
 
+import { withReceiptWork, type BenchmarkTaskWork } from "./benchmark-run.js";
 import { CHECK_PROOF_EXIT } from "./check-proof.js";
 import { systemClock, type Clock } from "./clock.js";
 import type { Config, WorkerProviderId } from "./config.js";
@@ -211,7 +212,7 @@ function selfCheckProofLines(path: string | undefined): string[] {
 }
 
 export interface FixSelfCheckPromptInput {
-  task: { id: string; acceptance?: AcceptanceCriterion[] } & ReviewTaskNarrativeInput;
+  task: { id: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: string } & ReviewTaskNarrativeInput;
   prUrl: string;
   owner: string;
   repo: string;
@@ -326,6 +327,8 @@ export interface FixSelfCheckRunArgs {
   budgetUsd?: number;
   runId: string;
   taskId: string;
+  /** The checked task's class and risk, which the check's assignment receipt records as a posted review's does. */
+  work: BenchmarkTaskWork;
   /** Providers to skip while another is eligible: the writer's, so another lab judges. */
   excludeProviders?: readonly WorkerProviderId[];
 }
@@ -336,14 +339,14 @@ export interface FixSelfCheckRunResult { transcript: string; worker?: WorkerResu
 export async function runFixSelfCheckWith(
   spawn: (args: SpawnWorkerArgs) => Promise<WorkerResult>, args: FixSelfCheckRunArgs,
 ): Promise<FixSelfCheckRunResult> {
-  const worker = await spawn({
+  const worker = await spawn(withReceiptWork({
     cwd: args.worktreePath, permissionMode: "bypassPermissions", settingsFile: args.settingsFile,
     model: args.mount.model, mountProvider: args.mount.provider, effort: args.mount.effort, maxTurns: args.mount.maxTurns,
     ...(args.excludeProviders?.length ? { excludeProviders: args.excludeProviders } : {}),
     maxBudgetUsd: args.budgetUsd, config: args.config,
     tools: SPECIALIST_TOOLS, sandboxIntent: "disposable-review", ...cashDivertSpawnFields("review"),
     runId: args.runId, taskId: args.taskId, signal: args.signal, prompt: args.prompt,
-  });
+  }, args.work));
   return { transcript: workerTranscript(worker), worker };
 }
 

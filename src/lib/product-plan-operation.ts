@@ -106,8 +106,8 @@ export interface ProductPlanAssociation { taskId: string; origin: string; pullRe
 export interface ProductPlanReceipt { head: string; reviewedHead: string; merge: string; url: string; review: "native-status" | "github-approval" }
 export type ProductPlanRefusal = "plan_not_approved" | "task_stale" | "budget_exceeded" | "provider_unreadable";
 export type ProductPlanVerdict =
-  | { ok: true; value: { receipt?: ProductPlanReceipt; association?: ProductPlanAssociation }; code?: never }
-  | { ok: false; code: ProductPlanRefusal; value?: never };
+  | { ok: true; value: { receipt?: ProductPlanReceipt; association?: ProductPlanAssociation }; code?: never; reason?: never }
+  | { ok: false; code: ProductPlanRefusal; value?: never; reason?: string };
 
 export interface ProductPlanVerification {
   product: Pick<StoredProduct, "id" | "brief" | "repository" | "stageEvidence">;
@@ -150,11 +150,31 @@ const associationRecorded = (product: ProductPlanVerification["product"], planEv
     (want.merge === undefined || has(`Association merge ${want.merge}`, `${base}/commit/${want.merge}`));
 };
 
+const planFilesSchema = z.array(z.object({ filename: z.string(), status: z.string().optional() }));
+const sliceTasksSchema = z.array(z.object({ id: z.string(), depends_on: z.array(z.string()).optional(), design: z.string().optional() }));
+const CORE_SLICE_LINE = /^[ \t]*Core slice:[ \t]*\S/m;
+
+/**
+ * W1-T14599: why the tasks a plan pull request adds are refused, or `undefined`. Its first free task (the lowest id that
+ * waits on no other added task) must name a core slice. A plan that only rewrites tasks adds none and is not judged.
+ */
+async function coreSliceRefusal(files: z.infer<typeof planFilesSchema>, read: (path: string) => Promise<string>): Promise<string | undefined> {
+  const added: z.infer<typeof sliceTasksSchema> = [];
+  for (const file of files) {
+    if (file.status === "added" && isPlanTaskFile(file.filename)) added.push(...sliceTasksSchema.parse(parseYaml(await read(file.filename))));
+  }
+  const ids = new Set(added.map((task) => task.id));
+  const [first] = added.filter((task) => (task.depends_on ?? []).every((id) => !ids.has(id))).sort((a, b) => a.id.localeCompare(b.id, "en", { numeric: true }));
+  return first === undefined || CORE_SLICE_LINE.test(first.design ?? "") ? undefined
+    : `first free task ${first.id} names no core slice; add a "Core slice:" line to its design`;
+}
+
 /**
  * The ONE plan rule both {@link ProductCaseService} and `ProductBuildService.start` apply. With a pull request it reads
  * GitHub through the bounded default transport and requires: the PR merged into the verified repository's default branch;
  * the native contract (a trusted `remudero-review` success at the exact head, resolved through its poster, on a plan-only PR); no standing CHANGES_REQUESTED review or human hold; one task content at the reviewed
- * head, the merge and the current target head; the complete approved brief in its design. Always: the task's origin is this
+ * head, the merge and the current target head; the complete approved brief in its design; when first recorded, a core slice
+ * in the first free task the pull request adds ({@link coreSliceRefusal}). Always: the task's origin is this
  * plan's, or an explicit recorded association; its budget fits the product's resource envelope. Nothing is waived: foreign,
  * stale, missing or ambiguous receipts refuse, and an unreadable source is never read as "approved".
  */
@@ -181,7 +201,7 @@ export async function verifyProductPlanEvidence(input: ProductPlanVerification):
       for (const review of reviews) if (review.user && ["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state)) latest.set(review.user.login, review);
       if (reviews.length >= 100 || pull.number !== input.pullRequest || !pull.merged_at || !pull.merge_commit_sha || pull.base.repo.id !== repo.id ||
         pull.base.ref !== repo.defaultBranch || [...latest.values()].some((review) => review.state === "CHANGES_REQUESTED")) return refuse("plan_not_approved");
-      const files = z.array(z.object({ filename: z.string() })).parse(JSON.parse(await api(`${slug}/pulls/${input.pullRequest}/files?per_page=100`)));
+      const files = planFilesSchema.parse(JSON.parse(await api(`${slug}/pulls/${input.pullRequest}/files?per_page=100`)));
       // Manual approval can withdraw a human hold; it never substitutes for the filed native plan protocol.
       const { readReviewStatusEntry, resolveReviewProvenance, REVIEWER_IDENTITY_ENV } = await import("./review.js");
       const trusted = productPlanTrustedReviewer(input.trustedReviewer, process.env[REVIEWER_IDENTITY_ENV]);
@@ -202,6 +222,10 @@ export async function verifyProductPlanEvidence(input: ProductPlanVerification):
       const [now, reviewed, merged] = [await read(input.targetHead), await read(pull.head.sha), await read(pull.merge_commit_sha)];
       if (!now || !reviewed || !merged || digest(now) !== digest(reviewed) || digest(now) !== digest(merged) ||
         !now.design.includes(productCasePlanText(input.product.brief))) return refuse("plan_not_approved");
+      // Judged once, at the first record: an admission never re-judges a plan that is already recorded.
+      const reason = input.purpose === "record"
+        ? await coreSliceRefusal(files, (path) => api(`${slug}/contents/${path}?ref=${pull.head.sha}`, true)) : undefined;
+      if (reason !== undefined) return { ok: false, code: "plan_not_approved", reason };
       current = now;
       receipt = { head: input.targetHead, reviewedHead: pull.head.sha, merge: pull.merge_commit_sha, url: `https://github.com/${repo.owner}/${repo.name}/pull/${input.pullRequest}`, review };
     }
@@ -755,8 +779,11 @@ export class ProductPlanOperationService {
     const seen = selectedEvidence ?? await this.readEvidence(paths, record);
     // The evidence read yields (up to its bound): an objective edit may commit meanwhile, so settle against the revision read AFTER it.
     product = this.readProduct(actor, input.productId);
+    const sliceNote = await this.proposalSliceNote(product, this.observeWith(record, product, head, seen));
+    // That review yields too, so the product is read again before it is settled.
+    product = this.readProduct(actor, input.productId);
     const observation = this.observeWith(record, product, head, seen);
-    product = this.settle(actor, product, observation);
+    product = this.settle(actor, product, observation, sliceNote);
     // Observation only: whatever the report does, the operation, its state and its journal are already decided above.
     return { observation: { ...observation, requirementCoverage: await this.coverage(record, product, observation) }, replayed };
   }
@@ -858,6 +885,28 @@ export class ProductPlanOperationService {
     return { mapping: { state: "available", head, snapshotDigest: digest([...proofs.entries()]), reportDigest: digest(body) }, entries };
   }
 
+  /**
+   * W1-T14599: the same core-slice review, read once when the open proposal is first settled, so its reason is on the
+   * product while the plan can still be redrafted. An unreadable proposal says so; the record step asks again.
+   */
+  private async proposalSliceNote(product: StoredProduct, observation: ProductPlanObservation): Promise<string | undefined> {
+    const number = /\/pull\/(\d+)$/.exec(observation.proposal ?? "")?.[1];
+    const settled = `pplan-op:${observation.operationId.slice(0, 32)}:proposed`;
+    if (observation.state !== "proposed" || number === undefined || product.stageEvidence.some((item) => item.id === settled)) return undefined;
+    const text = this.options.text ?? ghTextAsync;
+    const slug = `repos/${observation.repository.owner}/${observation.repository.name}`;
+    const api = (path: string, raw = false) => text(["api", path, ...(raw ? ["-H", "Accept: application/vnd.github.raw+json"] : [])], { maxBuffer: 1024 * 1024, timeout: 20_000 });
+    try {
+      const pull = z.object({ head: z.object({ sha: z.string().regex(sha) }) }).parse(JSON.parse(await api(`${slug}/pulls/${number}`)));
+      const files = planFilesSchema.parse(JSON.parse(await api(`${slug}/pulls/${number}/files?per_page=100`)));
+      const reason = await coreSliceRefusal(files, (path) => api(`${slug}/contents/${path}?ref=${pull.head.sha}`, true));
+      return reason === undefined ? undefined : `Plan refused: ${reason}`;
+    } catch (error) {
+      // Not "the plan passed": the product says the review did not run.
+      void error; return "Core slice not checked: the plan proposal was unreadable";
+    }
+  }
+
   private bind(paths: Paths, journal: Journal, requestKey: string, entry: { operationId: string; payloadDigest: string }): Journal {
     const next = { ...journal, requests: { ...journal.requests, [requestKey]: entry } };
     this.commit(paths, next);
@@ -875,6 +924,10 @@ export class ProductPlanOperationService {
       "rewrite existing tasks it changes, and name in your PROPOSED summary any task it makes obsolete (never delete one):",
       ...steer.map((note) => listItem(`${note.value} (${note.at})`))].join("\n");
     const parts = [direction, productCasePlanText(product.brief), constraints ? `Constraints:\n${constraints}` : "",
+      "Core experience first: make the first dependency-free task a playable vertical slice of the approved brief's core " +
+      "experience (for a game: one match that can be won or lost), and give it the lowest task id. In every task's design, " +
+      "write one line that starts `Core slice:` and states which part of that experience the task adds. A plan whose first " +
+      "dependency-free new task has no such line is refused.",
       `Resource envelope: budgetUsd=${envelope.budgetUsd} maxConcurrentBuilds=${envelope.maxConcurrentBuilds} existingSetupOnly=${envelope.existingSetupOnly}`,
       `Task origin: ${productPlanOrigin(product.id, planEvidenceId)}`, `Operation: ${operationId}`].filter(Boolean);
     const items = productPlanCoverageInventory(product.brief);
@@ -1122,22 +1175,23 @@ export class ProductPlanOperationService {
   }
 
   /** Terminal fates become the product's own supported stage evidence, once each. */
-  private settle(actor: string, product: StoredProduct, observation: ProductPlanObservation): StoredProduct {
+  private settle(actor: string, product: StoredProduct, observation: ProductPlanObservation, note?: string): StoredProduct {
     if (product.objectiveRevision !== observation.objectiveRevision || digest(productCasePlanText(product.brief)) !== observation.briefDigest) return product;
     const base = `pplan-op:${observation.operationId.slice(0, 32)}`;
     const terminal = observation.state === "proposed" ? { id: `${base}:proposed`, outcome: "proposed" as const, url: observation.proposal! }
       : observation.state === "refused" ? { id: `${base}:refused`, outcome: "failed" as const, url: undefined } : undefined;
     if (!terminal || product.stageEvidence.some((item) => item.id === terminal.id)) return product;
-    return this.append(actor, product, { id: terminal.id, outcome: terminal.outcome, repository: observation.repository, url: terminal.url });
+    return this.append(actor, product, { id: terminal.id, outcome: terminal.outcome, repository: observation.repository, url: terminal.url, note });
   }
 
-  private append(actor: string, product: StoredProduct, item: { id: string; outcome: "queued" | "proposed" | "failed"; repository: { owner: string; name: string }; url?: string }): StoredProduct {
+  private append(actor: string, product: StoredProduct, item: { id: string; outcome: "queued" | "proposed" | "failed"; repository: { owner: string; name: string }; url?: string; note?: string }): StoredProduct {
     if (product.stageEvidence.some((known) => known.id === item.id)) return product;
     const saved = this.store.transition(actor, {
       version: "product-intent-v1", requestId: `pplan_${digest(`${product.id}:${item.id}`).slice(0, 48)}`, id: product.id,
       expectedRevision: product.revision, expectedObjectiveRevision: product.objectiveRevision,
       stageEvidence: [{ id: item.id, stage: "plan", outcome: item.outcome, objectiveRevision: product.objectiveRevision, observedAt: this.clock.iso(),
-        references: [{ label: item.url === undefined ? "Target repository" : "Plan proposal", url: item.url ?? `https://github.com/${item.repository.owner}/${item.repository.name}` }] }],
+        references: [{ label: item.url === undefined ? "Target repository" : "Plan proposal", url: item.url ?? `https://github.com/${item.repository.owner}/${item.repository.name}` },
+          ...(item.note === undefined || item.url === undefined ? [] : [{ label: item.note.slice(0, 120), url: item.url }])] }],
     });
     if (!saved.ok) throw new Fault(saved.code);
     return this.readProduct(actor, product.id);
