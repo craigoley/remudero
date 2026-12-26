@@ -15,6 +15,7 @@ import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { PlanOpsRead } from "#src/lib/plan-gardener.js";
+import { readLedgerLines } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   GENERIC_ROUTE_TOOL_BOUNDS, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME,
@@ -494,8 +495,6 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
   });
 });
 
-const ledgerRows = (path: string) => readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
-
 test("tool-symptom criterion 1: a reported symptom from the list reaches its ledger row", async t => {
   const f = await fixture(t);
   assert.ok(compaction.PAPERCUT_SYMPTOMS.length > 1);
@@ -504,13 +503,13 @@ test("tool-symptom criterion 1: a reported symptom from the list reaches its led
   for (const symptom of compaction.PAPERCUT_SYMPTOMS) {
     assert.ok(compaction.PAPERCUT_REPORT_CONTRACT.includes(symptom), `the contract offers ${symptom}`);
     assert.deepEqual(f.logReport(`run-${symptom}`, reported("git", symptom)), { recorded: 1, refused: 0 });
-    const row = ledgerRows(f.ledger).at(-1);
+    const row = readLedgerLines(f.ledger).at(-1)!;
     assert.equal(row.symptom, symptom);
     assert.equal(row.tool, "git");
   }
   const lines = "REPORT\nPAPERCUT: tool=git | symptom=crashed\nPAPERCUT: tool=git | Symptom = Too-Slow | tried=x";
   assert.deepEqual(f.logReport("run-both", lines), { recorded: 2, refused: 0 });
-  assert.deepEqual(ledgerRows(f.ledger).slice(-2).map(row => row.symptom), ["crashed", "too-slow"]);
+  assert.deepEqual(readLedgerLines(f.ledger).slice(-2).map(row => row.symptom), ["crashed", "too-slow"]);
 });
 
 test("tool-symptom criterion 2: two runs with one symptom file a task that names it", async t => {
@@ -574,7 +573,7 @@ test("tool-symptom criterion 4: invariant: symptom text outside the list never l
   f.after(DAY);
   const outside = ["private-word", "crashed at /private-dir/token", "crashed, private-word", "", "constructor", "CRASHED!"];
   for (const [index, symptom] of outside.entries()) f.logReport(`run-${index}`, reported("git", symptom));
-  const rows = ledgerRows(f.ledger).filter(row => row.step === f.WORKER_PAPERCUT_STEP);
+  const rows = readLedgerLines(f.ledger).filter(row => row.step === f.WORKER_PAPERCUT_STEP);
   assert.deepEqual(rows.map(row => row.symptom), outside.map(() => "unlisted"));
   assert.doesNotMatch(readFileSync(f.ledger, "utf8"), /private|token|constructor|CRASHED/);
   f.after(7 * DAY);
