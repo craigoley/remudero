@@ -14,7 +14,9 @@ import { briefCause } from "./flow-remedy-gardener.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { GARDENER_RUNTIME_FILE, parseGardenerRuntime } from "./gardener-runtime.js";
+import { measurementRunEscalation, measurementRunFault, readMeasurementRunHistory, type MeasurementRunReading } from "./measurement-run-health.js";
 import { planDestinationRepository } from "./plan-destination.js";
+import { loadPolicy, policyPath } from "./policy.js";
 import { loadRetroAttemptRecord, type RetroAttemptRecord } from "./retro.js";
 
 /**
@@ -252,6 +254,8 @@ export interface GardenerOverseerPorts {
   effectReading?: (pr: TrackedGardenerPr & { mergedAt: string }, rows: readonly Row[]) => EffectReading | undefined;
   /** W1-T17949: the retro's saved attempt record; `undefined` when none is readable. */
   retroAttempt?: () => Pick<RetroAttemptRecord, "retroAttemptAt" | "streak"> | undefined;
+  /** W1-T19132: how the measurement runs ended; `undefined` when their state file is absent or unreadable. */
+  measurementRuns?: () => MeasurementRunReading | undefined;
   /** When the gardener's own state file last changed (ms); an idle pass still touches it. */
   stateMtime?: (name: string) => number | undefined;
   /** W1-T8866: closes an issue with a citing comment (escalate.ts's gateway); absent, a recovery closes nothing. */
@@ -297,6 +301,8 @@ export interface OverseerState {
   stalledEscalated?: Record<string, string>;
   /** W1-T12834: each failing check blocking the filings of several gardens, by check, until a quiet day clears it. */
   filingClasses?: Record<string, FilingClassEpisode>;
+  /** W1-T19132: the one open finding about measurement runs that do not finish, and the lost runs it last told. */
+  measurementRun?: { since: string; runs: number; issueUrl: string | null };
   lastScorecardAt?: string;
   nextVerdictSequence?: number;
   pendingTelemetry?: Array<{ step: string; extra: Record<string, unknown> }>;
@@ -360,6 +366,8 @@ function readOverseerState(path: string): OverseerState {
     (parsed.filingClasses !== undefined && (!isRecord(parsed.filingClasses) || Object.values(parsed.filingClasses).some((c) => !isRecord(c) ||
       !isDate(c.since) || !isDate(c.blockedAt) || !Array.isArray(c.gardens) || c.gardens.some((g: unknown) => typeof g !== "string") ||
       (c.issueUrl !== null && typeof c.issueUrl !== "string")))) ||
+    (parsed.measurementRun !== undefined && (!isRecord(parsed.measurementRun) || !isDate(parsed.measurementRun.since) ||
+      !isCount(parsed.measurementRun.runs) || (parsed.measurementRun.issueUrl !== null && typeof parsed.measurementRun.issueUrl !== "string"))) ||
     (parsed.pendingTelemetry !== undefined && (!Array.isArray(parsed.pendingTelemetry) || parsed.pendingTelemetry.some((t: unknown) => !isRecord(t) || typeof t.step !== "string" || !isRecord(t.extra)))) ||
     Object.values(parsed.prs).some((p) => !isRecord(p) || typeof p.gardener !== "string" || typeof p.actionClass !== "string" ||
       typeof p.url !== "string" || !isDate(p.openedAt) || (p.info !== undefined &&
@@ -944,6 +952,29 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     recordTelemetry(`${OVERSEER_NAME}.filing_class_blocked`, { check, gardens, refusals: c.refusals, first_refusal_at: since, issue_url: issueUrl });
   }
 
+  // W1-T19132: the measurement run is no garden, so nothing here can heal it: one finding, told again when another run is
+  // lost (the escalation's own dedup keeps that on the open issue), closed by the first run that finishes.
+  const measured = deps.measurementRuns?.();
+  const fault = measured && measurementRunFault(measured, nowMs);
+  const held = state.measurementRun;
+  if (fault && (held === undefined || held.issueUrl === null || fault.runs > held.runs)) {
+    const issueUrl = deps.escalate?.(measurementRunEscalation(fault)) || held?.issueUrl || null;
+    state.measurementRun = { since: held?.since ?? clock.iso(), runs: fault.runs, issueUrl };
+  } else if (measured && !fault && held !== undefined && (held.issueUrl === null || (deps.closeIssue && !closedThisPass))) {
+    try {
+      if (held.issueUrl !== null) {
+        closedThisPass = true;
+        deps.closeIssue!(held.issueUrl, `${measured.enabled ? `A measurement run finished at ${measured.lastFinishedAt}` : "The measurement runs are switched off"}. ` +
+          "Closing automatically; a relapse opens its own issue.");
+      }
+      delete state.measurementRun;
+      deps.log(`${OVERSEER_NAME}.cleared`, { gardener: "measurement-run", kind: "failure", issue_url: held.issueUrl,
+        recovered_at: measured.lastFinishedAt ?? null, delivered: held.issueUrl !== null });
+    } catch (error) {
+      deps.log(`${OVERSEER_NAME}.clear_failed`, { task: "measurement-run", issue_url: held.issueUrl, error: String((error as Error)?.message ?? error) });
+    }
+  }
+
   // LIVENESS — notice, then heal, then escalate once per episode.
   for (const name of names) {
     const list = events.get(legacyName(name)) ?? [];
@@ -1193,6 +1224,7 @@ export function productionGardenerOverseerPorts(opts: {
   registeredGardenNames?: GardenerOverseerPorts["registeredGardenNames"];
 }): GardenerOverseerPorts {
   const clock = opts.clock ?? systemClock;
+  const checkout = opts.repoRoot;
   // Read lazily and once per pass: only a merged ci-friction filing awaiting its verdict needs them.
   let remedies: CiFrictionRemedyTask[] | undefined;
   let rounds: RemedyRound[] | undefined;
@@ -1282,6 +1314,12 @@ export function productionGardenerOverseerPorts(opts: {
       return held.rows;
     },
     retroAttempt: () => loadRetroAttemptRecord(join(opts.stateDir, RETRO_ATTEMPT_FILE)),
+    measurementRuns: () => {
+      const history = readMeasurementRunHistory(opts.stateDir);
+      if (history === undefined) return undefined;
+      const { enabled, minIntervalMinutes } = loadPolicy(policyPath(checkout)).values.measurementCadence;
+      return { ...history, enabled, minIntervalMinutes };
+    },
     prInfo: (url) => {
       const named = GITHUB_PR_URL.exec(url);
       if (!named) return undefined;

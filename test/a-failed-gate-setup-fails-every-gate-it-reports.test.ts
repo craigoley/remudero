@@ -36,7 +36,7 @@ function resolve(template: string, facts: Record<string, string>): string {
 }
 
 /** Runs the reporter with the given step outcomes; returns each posted check run's conclusion and title. */
-function report(outcomes: Record<string, string>, setupOutcomes?: string | null): Map<string, { conclusion: string; title: string }> {
+function report(outcomes: Record<string, string>, setupOutcomes?: string | null): Map<string, { conclusion: string; title: string; summary: string | undefined }> {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t5858-`));
   mkdirSync(join(dir, "bin"));
   writeFileSync(join(dir, "bin", "node"), '#!/usr/bin/env bash\necho "$2"\n', { mode: 0o755 });
@@ -62,13 +62,13 @@ function report(outcomes: Record<string, string>, setupOutcomes?: string | null)
     env: { PATH: `${join(dir, "bin")}:${gh.dir}:${process.env.PATH}`, HOME: dir, GITHUB_REPOSITORY: "o/r", ...env },
   });
   assert.equal(r.status, 0, r.stderr);
-  const posts = new Map<string, { conclusion: string; title: string }>();
+  const posts = new Map<string, { conclusion: string; title: string; summary: string | undefined }>();
   for (const call of gh.calls().filter((c) => c.includes("/check-runs"))) {
     const name = /-f name=(\S+)/.exec(call)?.[1];
     const conclusion = /-f conclusion=(\S+)/.exec(call)?.[1];
     const title = /-f output\[title\]=(.*?) -f output\[summary\]/.exec(call)?.[1];
     assert.ok(name && conclusion && title !== undefined, `unparsed post: ${call}`);
-    posts.set(name, { conclusion, title });
+    posts.set(name, { conclusion, title, summary: /-f output\[summary\]=(.*?) -f details_url=/.exec(call)?.[1] });
   }
   return posts;
 }
@@ -144,4 +144,21 @@ test("W1-T5858: with setup green, a fast-laned skipped gate still posts success 
   assert.equal(red.get("lint-plan")?.conclusion, "failure");
   assert.equal(red.get("leak-grep")?.conclusion, "success");
   assert.doesNotMatch(red.get("leak-grep")!.title, /setup did not succeed/);
+});
+
+// OBSERVED 2026-12-26 (run 51953166305): the runner cancelled light-gates while it checked out the code, and all 16 gates
+// were posted as failures at that head, although none had run.
+test("a setup that the runner cancelled posts every gate as cancelled, in the words that the sweep reads", () => {
+  const cancelled = { checkout: "cancelled", "setup-node": "skipped", classify: "skipped", install: "skipped" };
+  const posts = report(gates("skipped", cancelled));
+  const reported = [...reporter.run!.matchAll(/^\s*report "([^"]+)"/gm)].map((m) => m[1]!);
+  assert.deepEqual([...posts.keys()].sort(), [...new Set(reported)].sort(), "every report line posted once");
+  for (const [name, post] of posts) {
+    assert.equal(post.conclusion, "cancelled", `${name}: no gate ran, so none passed and none failed`);
+    assert.match(post.title, /^Cancelled: setup \(checkout=cancelled setup-node=skipped/, name);
+    assert.equal(post.summary, `W1-T4399: reported by this job's ${name} step(s) (outcome(s): cancelled)`);
+  }
+  for (const install of ["failure", ""]) {
+    for (const [name, post] of report(gates("skipped", { ...cancelled, install }))) assert.equal(post.conclusion, "failure", `${name}: install=${install}`);
+  }
 });

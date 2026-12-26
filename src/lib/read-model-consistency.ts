@@ -8,7 +8,8 @@
  *   reports agreement.
  * - Drift the projector owns (a missing identity, a missing or corrupted fact) is rechecked, then
  *   healed by rebuilding the window's rows from the ledger, then escalated if it survives the
- *   rebuild or recurs after an earlier one.
+ *   rebuild or recurs after an earlier one. Older rows of a step that has just joined the fact set are
+ *   filled in the same way, but never count as a recurrence.
  * - A row the projector holds but the ledger lost is never "fixed": it is the first evidence of a
  *   real ledger loss (the rotation rename sliver, or a power loss), so it escalates (risk 4).
  */
@@ -20,7 +21,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { LEDGER_ROW_PROJECTIONS, isFactRow, isFactStep, ledgerLineIdentity, type LedgerRowProjection } from "./ledger-projector.js";
+import { LEDGER_ROW_PROJECTIONS, addedFactSteps, isFactRow, isFactStep, ledgerLineIdentity, type LedgerRowProjection } from "./ledger-projector.js";
 import { ledgerRotationEntries, readLedgerUnionRecordsSync, realLedgerFs, rotationStampIso, type LedgerGrepFsDeps } from "./ledger-union.js";
 import { openScratchReadModel, withWriteTransaction, type ReadModelDb, type ReadModelLease } from "./read-model-db.js";
 
@@ -784,6 +785,9 @@ function runOnce(opts: ConsistencyCheckOptions): ConsistencyRun {
     outcome = clean(c) ? "transient" : "drift";
   }
   const past = history(opts.db);
+  const added = addedFactSteps(opts.db);
+  /** Facts the store never kept, because their step joined the fact set after their row was read: filled in, not drift. */
+  const filledIn = c.factMissing.filter((key) => c.ids.get(key)!.tsMs < (added.get(factColumns(c.lines.get(key)!, factStep)!.step) ?? 0)).length;
   const lostFp = c.ledgerLost.length > 0 ? lostFingerprint(c.ledgerLost) : null;
   if (outcome === "drift" && lostFp !== null) {
     if (past.some((row) => row.lostFp === lostFp)) outcome = "ledger_lost_known";
@@ -794,7 +798,7 @@ function runOnce(opts: ConsistencyCheckOptions): ConsistencyRun {
     outcome = "healed";
     const after = compare();
     if (projectionDrift(after) > 0) reasons.push(`${projectionDrift(after)} projection mismatch(es) survived a rebuild of the window`);
-    else if (healRecurs(past, window, started)) reasons.push("the projection drifted again within 24 h of an earlier self-heal");
+    else if (projectionDrift(c) > filledIn && healRecurs(past, window, started)) reasons.push("the projection drifted again within 24 h of an earlier self-heal");
   }
   if (reasons.length > 0) outcome = "escalated";
   const sample = [...c.missing, ...c.ledgerLost, ...c.factMissing].slice(0, SAMPLE_LIMIT).map((key) => c.lines.get(key) ?? `seen ${key}`)
@@ -820,7 +824,7 @@ function runOnce(opts: ConsistencyCheckOptions): ConsistencyRun {
       for (const name of spans.keys()) if (!listed.has(name)) drop.run(name);
       opts.db.prepare(`INSERT INTO consistency_run(at_ms, t0, t1, outcome, ledger_rows, missing, ledger_lost, fact_missing, fact_corrupt, healed, lost_fp)
         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(started, window.t0, window.t1, outcome, c.ledgerRows, c.missing.length,
-        c.ledgerLost.length, c.factMissing.length, c.factCorrupt.length, healedRows, escalatedFp);
+        c.ledgerLost.length, c.factMissing.length, c.factCorrupt.length, Math.max(0, healedRows - filledIn), escalatedFp);
     });
   }
   run.elapsedMs = clock.now() - started;

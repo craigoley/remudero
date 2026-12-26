@@ -148,7 +148,7 @@ test("W1-T7742: every minting gardener files with the async-minted id while the 
   await fileConsumerVia(async () => ({ ...f.ws, land: async (landing) => f.ws.land(landing), dispose: async () => f.ws.dispose() }), mint, f.deps.log)({ host: "azure", device: "root", consumer: "worktrees", origin: "host-resource:azure:worktrees", attribution: { consumer: "worktrees", growthKbPerHour: 800000, share: 0.8, spanHours: 72, points: 144, janitorPasses: 12 } });
   assert.match(readFileSync(join(f.root, f.landings.at(-1)!.paths[0]!), "utf8"), /W1-T9007/);
 
-  const flow = await runFlowGardener(f.deps, { mintTaskId: mint, readLedger: () => ({ ok: true, rows: flowRegressionRows(), unread: [] }), readCi: async () => undefined, planTasks: () => [] });
+  const flow = await runFlowGardener(f.deps, { mintTaskId: mint, readLedger: () => ({ ok: true, rows: flowRegressionRows(), unread: [] }), readCi: async () => ({ minutes: 1, doneMs: 0 }), planTasks: () => [] });
   assert.equal(flow.filed.length, 1);
   assert.match(readFileSync(join(f.root, f.landings.at(-1)!.paths[0]!), "utf8"), /W1-T9008/);
   assert.equal(branches.length, expected.length);
@@ -215,7 +215,7 @@ test("W1-T7742: a flow mint timeout retries on the next pass with the same input
       return "W1-T9001";
     },
   });
-  const sources = { mintTaskId: mint, readLedger: () => ({ ok: true as const, rows: flowRegressionRows(), unread: [] }), readCi: async () => undefined, planTasks: () => [] };
+  const sources = { mintTaskId: mint, readLedger: () => ({ ok: true as const, rows: flowRegressionRows(), unread: [] }), readCi: async () => ({ minutes: 1, doneMs: 0 }), planTasks: () => [] };
   const first = await runFlowGardener(f.deps, sources);
   assert.deepEqual(first.filed, []);
   assert.equal(f.landings.length, 0);

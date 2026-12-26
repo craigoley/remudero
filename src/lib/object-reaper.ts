@@ -360,6 +360,21 @@ const LEFTOVER_OWNER_PROCESS = /(^|[\s/])git\s(.*\s)?(gc|maintenance|repack|prun
 /** Where each mounting instance advertises its start beside a shared store (git ignores the directory). */
 export const BOOT_RECEIPT_DIR = "rmd-boot-receipts";
 
+/** W1-T19161: the ids of this instance's removed containers, one per line, beside its maintenance state. deploy/recycle-container.sh adds a
+ *  line only after `docker rm` succeeded, so a listed container has no process left. */
+export const REMOVED_CONTAINERS_FILE = "removed-containers";
+
+/** Whether the receipt named `host` is from a container listed as removed. A list that cannot be read proves no container gone. */
+export function removedContainerCheck(stateDir: string): (host: string) => boolean {
+  let ids: string[] = [];
+  try {
+    ids = (readFileIfExists(join(stateDir, REMOVED_CONTAINERS_FILE)) ?? "").split("\n").filter((id) => /^[0-9a-f]{64}$/.test(id));
+  } catch (error) {
+    void error; // Every fresh receipt then keeps counting, and the kept reason names the start that held the file.
+  }
+  return (host) => /^[0-9a-f]{12,64}$/.test(host) && ids.some((id) => id.startsWith(host));
+}
+
 /** One leftover the owner-gone reclaim left in place. `owner: "live"` is PROVEN (a live gc.pid, or a live git
  *  process naming this store), so the lock is a deferral; `"unproven"` is only "could not prove it gone". */
 export interface KeptLeftover {
@@ -512,8 +527,10 @@ export function writeBootReceipt(gitDir: string, host: string, now: number, read
   writeFileSync(join(dir, host), JSON.stringify({ boot: ownBootMs(now, readStart) }) + "\n");
 }
 
-/** The earliest start among this instance and every OTHER instance whose receipt was refreshed within `freshMs`. THROWS when unreadable. */
-export function bootEvidenceFor(gitDir: string, opts: { now: number; host: string; freshMs: number; readStart?: () => number | undefined }): number {
+/** The earliest start among this instance and every OTHER instance whose receipt was refreshed within `freshMs`. THROWS when unreadable.
+ *  W1-T19161: the receipt of a container `removed` proves gone does not count, however fresh it is. */
+export function bootEvidenceFor(gitDir: string, opts: { now: number; host: string; freshMs: number; readStart?: () => number | undefined;
+  removed?: (host: string) => boolean }): number {
   let earliest = ownBootMs(opts.now, opts.readStart);
   const dir = join(gitDir, BOOT_RECEIPT_DIR);
   let names: string[] = [];
@@ -523,7 +540,7 @@ export function bootEvidenceFor(gitDir: string, opts: { now: number; host: strin
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
   for (const name of names) {
-    if (name === opts.host) continue;
+    if (name === opts.host || opts.removed?.(name) === true) continue;
     // one open handle: the freshness and the content come from the same file, never a path tested and then reused
     const fd = openSync(join(dir, name), "r");
     let text: string;
@@ -555,7 +572,7 @@ export function readProcessStartMs(deps: Parameters<typeof readNamespaceBootMs>[
 let processStartCache: number | undefined;
 
 /** W1-T19022: {@link bootEvidenceFor} with this daemon process's start, less the margin, as this instance's own. THROWS when unreadable. */
-function maintenanceLockBound(gitDir: string, opts: { now: number; host: string; freshMs: number }, readDaemonStart?: () => number | undefined): number {
+function maintenanceLockBound(gitDir: string, opts: Parameters<typeof bootEvidenceFor>[1], readDaemonStart?: () => number | undefined): number {
   const start = (readDaemonStart ?? (() => (processStartCache ??= readProcessStartMs())))();
   if (start === undefined) throw new Error("the start of this process is unreadable");
   return bootEvidenceFor(gitDir, { ...opts, readStart: () => start - DAEMON_START_MARGIN_MS });
@@ -1234,7 +1251,7 @@ export async function runRepositoryMaintenance(
       try { writeBootReceipt(gitDir, host, started, deps.readStart); }
       catch (error) { receiptError = String((error as Error)?.message ?? error); /* carried on every row as boot_receipt_error */ }
     }
-    const evidence = { now: started, host, freshMs: 2 * policy.intervalMs };
+    const evidence = { now: started, host, freshMs: 2 * policy.intervalMs, removed: removedContainerCheck(dirname(statePath)) };
     leftovers = await reclaimOwnerGoneLeftovers(repo, { clock, listProcesses: deps.listProcesses, hostname: () => host,
       bootMs: deps.bootMs ?? ((dir) => bootEvidenceFor(dir, { ...evidence, readStart: deps.readStart })),
       lockBoundMs: deps.bootMs ? undefined : (dir) => maintenanceLockBound(dir, evidence, deps.readDaemonStart) });

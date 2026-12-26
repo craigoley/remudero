@@ -1,5 +1,5 @@
 /**
- * W1-T18063 — the log request form: a project thread asks one of nine fixed questions about an instance's ledger, and
+ * W1-T18063 — the log request form: a project thread asks one of ten fixed questions about an instance's ledger, and
  * gets counts and numbers back, never rows.
  *
  * This module is the form itself: what a request may say, the streamed fold that answers it, and the page it renders.
@@ -8,12 +8,14 @@
  *
  * INVARIANT no-free-text: a request names steps, fields and exact values. It holds no code, pattern, path or shell. An
  * answer holds text only from {@link LOG_REQUEST_TEXT_FIELDS}, and `reason` and `error` only as a counted class. The names
- * that `loop_blockers` and `main_thread_cpu` print pass {@link frameName} and {@link framePlace} first.
+ * that `loop_blockers` and `main_thread_cpu` print pass {@link frameName} and {@link framePlace} first, and those of
+ * `container_cpu` {@link printable}.
  */
 import { createHash } from "node:crypto";
 import { isBuiltin } from "node:module";
 import { automationRedactionViolation } from "./automation-action.js";
 import { fixedClock } from "./clock.js";
+import { CONTAINER_CPU_LINES, CONTAINER_CPU_STEP, ENDED_CHILDREN } from "./container-cpu-census.js";
 import { RmdError } from "./errors.js";
 import { reasonClass } from "./flow-remedy-gardener.js";
 import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
@@ -22,7 +24,7 @@ import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } fro
 
 type Row = Record<string, unknown>;
 
-export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu"] as const;
+export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu"] as const;
 export type LogRequestForm = (typeof LOG_REQUEST_FORMS)[number];
 
 /** Each text field a request may name, and the row keys that carry it. `reason` and `error` answer as classes only. */
@@ -83,7 +85,7 @@ export const REPEAT_SUCCESS_VERDICTS: ReadonlySet<string> = new Set(["merged", "
 export const REPEAT_COLUMNS = ["step", "ending", "rows", "subjects", "most", "subject"] as const;
 /** Rows of one table an answer prints; the answer always names how many it left out. */
 export const LOG_REQUEST_TABLE_ROWS = 200;
-/** Rows of each ranking of the `loop_blockers` and `main_thread_cpu` forms. */
+/** Rows of each ranking of the `loop_blockers`, `main_thread_cpu` and `container_cpu` forms. */
 const LOOP_BLOCKER_TABLE_ROWS = 25;
 /** BACKSTOP: the different frames one ranking holds in memory. Later ones share one line, so their time is still counted. */
 export const LOOP_BLOCKER_FRAMES = 5_000;
@@ -167,12 +169,12 @@ function selection(value: Row, name: string, fixedSteps?: readonly string[]): Lo
 }
 
 const KEYS_BY_FORM: Record<LogRequestForm, readonly string[]> = {
-  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [],
+  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [],
 };
 /** The forms that always read the same steps, so a request names none. */
 const FIXED_STEPS: Partial<Record<LogRequestForm, readonly string[]>> = {
   repeats: Object.keys(REPEAT_LIMITS), loop_blockers: [DAEMON_LOOP_STALL_STEPS.profile, RUNTIME_LOOP_STALL_PROFILE_STEP],
-  main_thread_cpu: [DAEMON_LOOP_STALL_STEPS.cpu!],
+  main_thread_cpu: [DAEMON_LOOP_STALL_STEPS.cpu!], container_cpu: [CONTAINER_CPU_STEP],
 };
 
 /** Reads one request file. Anything the form does not name is refused with the reason, never ignored. */
@@ -665,6 +667,54 @@ function mainThreadCpuFold(): Fold {
   };
 }
 
+/** What the processes of the daemon's container used its CPU for, from the census rows. */
+function containerCpuFold(): Fold {
+  const rankings = { "Work": new Map<string, number>(), "Programs": new Map<string, number>(), "Programs of each work": new Map<string, number>() };
+  const columns = { "Work": ["work"], "Programs": ["program"], "Programs of each work": ["work", "program"] };
+  const totals = [0, 0, 0, 0];
+  let rows = 0;
+  let unusable = 0;
+  const ms = (value: unknown): number => {
+    // A container's cores add up, so a long window can hold more than a day of CPU; only a number is asked of it here.
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
+    unusable++;
+    return 0;
+  };
+  const name = (value: unknown): string => (typeof value === "string" ? printable(value) : "(withheld)");
+  return {
+    add(row) {
+      rows++;
+      [row.window_ms, row.container_ms, row.attributed_ms, row.omitted_ms].forEach((value, i) => { totals[i]! += ms(value); });
+      for (const value of Array.isArray(row.lines) ? row.lines as unknown[] : []) {
+        const line = isObject(value) ? value : {};
+        const [work, program, used] = [name(line.work), name(line.program), ms(line.cpu_ms)];
+        for (const [title, names] of [["Work", [work]], ["Programs", [program]], ["Programs of each work", [work, program]]] as const) {
+          const held = rankings[title];
+          let key = JSON.stringify(names);
+          if (!held.has(key) && held.size >= LOOP_BLOCKER_FRAMES) key = JSON.stringify(names.map(() => "(other)"));
+          held.set(detached(key), (held.get(key) ?? 0) + used);
+        }
+      }
+    },
+    result() {
+      if (rows === 0) return { facts: ["No CPU census row is recorded in this window. The first one comes about half an hour after a boot."], tables: [] };
+      const [windowMs, containerMs, attributedMs, omittedMs] = totals as [number, number, number, number];
+      const share = (used: number): string => (attributedMs === 0 ? "-" : `${(100 * used / attributedMs).toFixed(1)}%`);
+      const cores = (used: number): string => (windowMs === 0 ? "-" : (used / windowMs).toFixed(2));
+      return {
+        facts: [`Each row keeps only its ${CONTAINER_CPU_LINES} costliest lines, so every time in a ranking is a lower bound`,
+          `"${ENDED_CHILDREN}" is the time of a program's children that no listing saw, or saw only before their last seconds`,
+          `Times that were missing or unusable, counted as 0: ${unusable}`],
+        tables: [table("CPU of the container, in seconds", ["rows", "window", "container", "attributed", "not in a ranking", "cores in use"],
+          [[String(rows), ...[windowMs, containerMs, attributedMs, omittedMs].map(seconds), cores(containerMs)]]),
+        ...Object.entries(rankings).map(([title, held]) => table(title, [...columns[title as keyof typeof columns], "seconds", "share of attributed", "cores"],
+          [...held].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([key, used]) => [...JSON.parse(key) as string[], seconds(used), share(used), cores(used)]),
+          LOOP_BLOCKER_TABLE_ROWS))],
+      };
+    },
+  };
+}
+
 /** What blocked the event loops of the daemon and of serve, from the profile that each stall leaves. */
 function loopBlockersFold(): Fold {
   const loops = new Map<string, { stalls: number; longest: number; ms: number[] }>();
@@ -745,7 +795,7 @@ function requestWindow(request: LogRequest): LogRequestWindow {
 }
 
 function requestFold(request: LogRequest): RequestFold {
-  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: mainThreadCpuFold }[request.form](request);
+  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: mainThreadCpuFold, container_cpu: containerCpuFold }[request.form](request);
   const { untilMs: endMs } = requestWindow(request);
   let rows = 0;
   let replayed = 0;
@@ -826,6 +876,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | repeats | how often one task or pull request ended the same way without success and which error steps came back all day (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | loop_blockers | how long the event loops of the daemon and of serve were blocked, and which functions held them longest (its steps are fixed, so it takes no \`steps\`; ask for one loop with \`"where": {"step": "${DAEMON_LOOP_STALL_STEPS.profile}"}\`) | none |
 | main_thread_cpu | what the daemon's main thread spends its CPU on, and which functions make the garbage it collects (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
+| container_cpu | which work and which programs use the CPU of the daemon's container, from the daemon itself to its reviews, tests and git (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 
 Example:
 
