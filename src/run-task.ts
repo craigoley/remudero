@@ -901,7 +901,8 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
-import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, ratchetEmittedSteps, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
+import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
+import { ratchetEmittedSteps } from "./lib/merged-ratchet-worker.js";
 import {
   COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
   SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,
@@ -21683,14 +21684,17 @@ export async function defaultVerifyHumanCadenceResult(
     // rotations showed in a state file, so a judge that never escalates is caught.
     const auditStatePath = join(config.root, "state", "verify-human-release-audit.json");
     noteMeasurementCadencePhase("release_audit");
-    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine }) as unknown as Record<string, unknown>[], {
+    let unreadArchives = 0;
+    const auditRows = readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine, onUnreadArchive: () => { unreadArchives += 1; } });
+    const audit = runReleaseAudit(auditRows as unknown as Record<string, unknown>[], {
+      unreadArchives,
       appendRow: (row) => appendLedger(ledgerPath, row as LedgerLine),
       stageProposal: (proposal) => void stageInboxProposalOnce(registryPath, proposal),
       runId,
       readState: () => readReleaseAuditState(auditStatePath),
       writeState: (state) => writeAtomic(auditStatePath, JSON.stringify(state)),
     });
-    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind) } };
+    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind), unreadArchives } };
   } catch (e) {
     return {
       parked: 0,
@@ -37680,7 +37684,7 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
       // Per-judgment receipts precede parse retries; symbol-only identity preserves router inputs.
       const identity = { runId: `machine-judge-${nextLaneEpochMs()}`, taskId: input.planContext.taskId ?? "RISK-JUDGE" };
       const spawn = opts.spawn ?? ledgeredNonDispatchSpawn("risk-judge");
-      const record = (result: WorkerResult | undefined, assignmentId: string | undefined): void => {
+      const record = (result: WorkerResult | undefined, assignmentId: string | undefined, refused = false): void => {
         try {
           let resources: ReturnType<typeof benchmarkWorkerAttemptResources> | undefined;
           try { if (result) resources = benchmarkWorkerAttemptResources(result); }
@@ -37691,7 +37695,7 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
           opts.log("machine_judge.attempt_spend", {
             run_id: identity.runId, task_id: identity.taskId,
             ...attemptAssignmentJoin(assignmentId, result === undefined),
-            attempt_state: result ? "result" : assignmentId ? "failed" : "not-started",
+            attempt_state: result ? "result" : assignmentId && !refused ? "failed" : "not-started",
             accounting_source: "worker-result-estimate-not-invoice",
             provider: result?.provider === "claude" || result?.provider === "codex" || result?.provider === "cash" ? result.provider : "unknown",
             billing_mode,
@@ -37706,10 +37710,10 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
           let assignmentId: string | undefined;
           const recorded = new Set<string>();
           const recordedResults = new WeakSet<WorkerResult>();
-          const recordAttempt = (result: WorkerResult | undefined, id: string | undefined): void => {
+          const recordAttempt = (result: WorkerResult | undefined, id: string | undefined, refused = false): void => {
             // A fallback observer and final return can carry the same result object without IDs.
             if (result !== undefined && recordedResults.has(result) || id !== undefined && recorded.has(id)) return;
-            record(result, id);
+            record(result, id, refused);
             if (result !== undefined) recordedResults.add(result);
             if (id !== undefined) recorded.add(id);
           };
@@ -37726,7 +37730,8 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
             recordAttempt(result, result.selectionAssignmentId ?? assignmentId);
             return result;
           } catch (error) {
-            recordAttempt(undefined, assignmentId);
+            // W1-T15721: a refused start is not-started even when an assignment was observed, never failed.
+            recordAttempt(undefined, assignmentId, error instanceof WorkerNotStartedError);
             throw error;
           }
         } })(input);
@@ -37863,7 +37868,14 @@ export function productionVerifyHumanRelease(
     }
   });
   const riskJudge = (input: RiskJudgeInput): Promise<RiskJudgeVerdict> => {
-    judge ??= realRiskJudge({ mount: resolveRiskJudgeRoleMount(loadMounts(mountsPath(checkoutRoot))), cwd: checkoutRoot, settingsFile: join(checkoutRoot, "settings", "worker.json"), spawn: options.spawn ?? ledgeredNonDispatchSpawn("risk-judge"),
+    const rawSpawn = options.spawn ?? ledgeredNonDispatchSpawn("risk-judge");
+    // W1-T15721: a refused start gave no answer; throwing keeps it unavailable instead of a malformed judge answer.
+    const spawn: typeof spawnWorker = async (args) => {
+      const result = await rawSpawn(args);
+      if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+      return result;
+    };
+    judge ??= realRiskJudge({ mount: resolveRiskJudgeRoleMount(loadMounts(mountsPath(checkoutRoot))), cwd: checkoutRoot, settingsFile: join(checkoutRoot, "settings", "worker.json"), spawn,
       shadowLog: (step, fields) => appendLedger(ledgerPath, { run_id: runId, task_id: runId, step, ...fields }) });
     return judge(input);
   };
