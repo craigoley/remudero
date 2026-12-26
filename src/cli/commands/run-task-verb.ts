@@ -2652,6 +2652,24 @@ function workerVisibleRecordPath(
   return rel;
 }
 
+export type UnresolvedTaskRecordReason = "no_record" | "escapes_tree" | "absent_in_worktree";
+
+/**
+ * W1-T16535: why a dispatch's task record is not readable in the worker's own tree, or `undefined` when it is.
+ * `noRecord` is "taskRecordPath found nothing"; `visiblePath` is that record re-anchored by
+ * {@link workerVisibleRecordPath} (undefined when it escapes the tree). The path returned is tree-relative.
+ */
+export function unresolvedTaskRecord(
+  worktreePath: string,
+  noRecord: boolean,
+  visiblePath: string | undefined,
+): { reason: UnresolvedTaskRecordReason; path?: string } | undefined {
+  if (noRecord) return { reason: "no_record" };
+  if (visiblePath === undefined) return { reason: "escapes_tree" };
+  if (taskRecordInBase(worktreePath, visiblePath) === "present") return undefined;
+  return { reason: "absent_in_worktree", path: visiblePath };
+}
+
 /** Record notice for callers that only have a worker-visible path and optional criteria. */
 function taskRecordContextLine(
   taskId: string,
@@ -6185,6 +6203,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const operatorNotesBlock = [renderOperatorNotes(operatorNotes), renderTaskInputAnswer(task, task.needs_input ? taskInputAnswerWithLedger(repoRoot, ledgerPath)(task.id) : undefined)]
       .filter((part) => part !== "").join("\n");
     log("operator_notes.injected", { count: operatorNotes.length });
+    // W1-T16535: a record that resolved to nothing is COUNTED here, once per dispatch, and never refused on.
+    // An ops record travels inline and has no file, so it is not "unresolved".
+    const unresolvedRecord = opsTaskContract
+      ? undefined
+      : unresolvedTaskRecord(worktreePath, plannerRecord === undefined, plannerRecordPath);
+    if (unresolvedRecord) {
+      log("task_record.unresolved", { task: taskId, reason: unresolvedRecord.reason, ...(unresolvedRecord.path ? { path: unresolvedRecord.path } : {}) });
+    }
     const { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
     const reconRecordContext = reconRecordContract
