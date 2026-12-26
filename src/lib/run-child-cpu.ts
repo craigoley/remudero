@@ -1,0 +1,111 @@
+/**
+ * lib/run-child-cpu.ts — one run child in {@link RUN_CHILD_CPU_ONE_IN} says what its main thread spent its CPU on.
+ *
+ * WHY: OBSERVED 2026-12-26, in the first `daemon.container_cpu` row of core: run children and the processes they started used
+ * 1.1 of the container's 5.0 cores, more than the daemon's own process. 30 children started in that half hour, so each cost
+ * about a minute of CPU, and no row said on what. The daemon has had such a row since W1-T19097.
+ *
+ * V8's sampling profiler runs in the child from its start, before the run path loads, to its end. A long child closes a
+ * profile and opens the next every {@link RUN_CHILD_PROFILE_MS}, so its samples stay bounded. Each closed one is folded as
+ * the daemon's are, and the child writes one row as it ends. A child that is killed leaves none.
+ *
+ * It only measures: no failure here reaches the run. A child whose profiler fails still writes its CPU times, with the reason.
+ */
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { Session } from "node:inspector/promises";
+
+import { systemClock } from "./clock.js";
+import { descendantCpuMsFromStat } from "./garden-child-cpu.js";
+import { bundleModuleAt, bundleSourceModules, foldStallChunk, foldThreadUse, LOOP_STALL_FORWARDING_FRAMES, summarizeThreadUse,
+  type BundleSourceModules, type ThreadUse } from "./loop-stall-profiler.js";
+
+export const RUN_CHILD_CPU_STEP = "run_child.main_thread_cpu";
+/** Core starts some 1,400 run children a day and a row holds a few KB, so one in eight adds about 1 MB a day to the ledger. */
+export const RUN_CHILD_CPU_ONE_IN = 8;
+/** The functions each ranking of a row names. */
+export const RUN_CHILD_CPU_FRAMES = 12;
+/** The interval the daemon's profiler samples at. */
+const SAMPLING_INTERVAL_US = 10_000;
+/** 60,000 samples, about 2 MB. A new profile walks the heap, so a shorter period costs more. */
+export const RUN_CHILD_PROFILE_MS = 600_000;
+
+/** True for the runs that are profiled. The run id decides, so one run is judged the same wherever it is asked. */
+export function profilesRunChild(runId: string): boolean {
+  return createHash("sha256").update(runId).digest().readUInt32BE(0) % RUN_CHILD_CPU_ONE_IN === 0;
+}
+
+export interface RunChildCpuPorts {
+  session?: () => Pick<Session, "connect" | "disconnect" | "post">;
+  readText?: (path: string | URL) => string;
+  profileMs?: number;
+}
+
+/** Names the module of this repository a bundled frame ran in. A bundle that cannot be read names none, and `unreadable` says so. */
+function bundleModules(readText: (path: string | URL) => string, unreadable: (error: unknown) => void): (url: string, line: number) => string | undefined {
+  const bundles = new Map<string, BundleSourceModules>();
+  return (url, line) => {
+    if (!url.startsWith("file:") || !url.includes("/dist/")) return undefined;
+    let index = bundles.get(url);
+    if (index === undefined) {
+      try {
+        index = bundleSourceModules(readText(new URL(url)));
+      } catch (error) {
+        unreadable(error);
+        index = { lines: [], paths: [] };
+      }
+      bundles.set(url, index);
+    }
+    return bundleModuleAt(index, line);
+  };
+}
+
+/** Runs `work` with this thread's CPU profiled, then hands the row's fields to `write`. Returns, or throws, what `work` does. */
+export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields: Record<string, unknown>) => void, ports: RunChildCpuPorts = {}): Promise<T> {
+  const readText = ports.readText ?? ((path) => readFileSync(path, "utf8"));
+  const startedAt = systemClock.now();
+  let failed: string | undefined;
+  const fail = (error: unknown): void => { failed ??= String((error as Error)?.message ?? error).slice(0, 200); };
+  const sourceOf = bundleModules(readText, fail);
+  let session: ReturnType<NonNullable<RunChildCpuPorts["session"]>> | undefined;
+  let use: ThreadUse | undefined;
+  const close = async (reopen: boolean): Promise<void> => {
+    if (session === undefined) return;
+    try {
+      // Both are sent before either answer is awaited, so nothing the child does falls between two profiles.
+      const [{ profile }] = await Promise.all([session.post("Profiler.stop"), ...(reopen ? [session.post("Profiler.start")] : [])] as const);
+      use = foldThreadUse(use, profile, LOOP_STALL_FORWARDING_FRAMES, foldStallChunk, sourceOf);
+    } catch (error) {
+      fail(error);
+    }
+  };
+  try {
+    session = (ports.session ?? (() => new Session()))();
+    session.connect();
+    await session.post("Profiler.enable");
+    await session.post("Profiler.setSamplingInterval", { interval: SAMPLING_INTERVAL_US });
+    await session.post("Profiler.start");
+  } catch (error) {
+    fail(error);
+    session = undefined;
+  }
+  const rotation = setInterval(() => void close(true), ports.profileMs ?? RUN_CHILD_PROFILE_MS);
+  rotation.unref();
+  try {
+    return await work();
+  } finally {
+    clearInterval(rotation);
+    await close(false);
+    try {
+      session?.disconnect();
+      const own = process.cpuUsage();
+      const children = descendantCpuMsFromStat(readText("/proc/self/stat"));
+      write({ wall_ms: systemClock.now() - startedAt, cpu_ms: Math.round((own.user + own.system) / 1_000),
+        ...(children === undefined ? {} : { children_cpu_ms: children }), ...(failed === undefined ? {} : { profile_failed: failed }),
+        ...(use === undefined ? {} : summarizeThreadUse(use, RUN_CHILD_CPU_FRAMES)) });
+    } catch (error) {
+      // Carried, not erased: the child's stderr names a row it could not write, and the run's own result still stands.
+      process.stderr.write(`run-child: the CPU row could not be written: ${String(error)}\n`);
+    }
+  }
+}
