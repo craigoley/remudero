@@ -338,7 +338,7 @@ export interface Task {
 export interface ReplacedPin { path: string; value: string }
 
 /** The valid `replaces_pinned` entries; one whose path or value is not a non-empty string is dropped. */
-function readReplacedPins(raw: unknown): ReplacedPin[] | undefined {
+export function readReplacedPins(raw: unknown): ReplacedPin[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   return raw.flatMap((entry): ReplacedPin[] => {
     if (typeof entry !== "object" || entry === null) return [];

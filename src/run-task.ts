@@ -36,6 +36,7 @@ import {
   PROOF_REPAIR_FIX_MODE,
   type FixDeps,
   type FixOutcome,
+  type PinRequestJudgePorts,
 } from "./cli/commands/fix.js";
 export { DEFAULT_FIX_RETRIGGER_CAP, CI_LOG_LINE_PREFIX_RE, CI_LOG_BANNER_RE, CI_LOG_BARE_TIMESTAMP_RE, CI_LOG_DIAGNOSTIC_RE, PROOF_REPAIR_FIX_MODE_RULES, PROOF_REPAIR_FIX_MODE };
 export type { FixRoundLanding, GeneratorFixResult, FixRungGateRemedyScopeDeadlock, FixRebaseFacts, FixRebaseDecision, FixDeps, FixOutcome };
@@ -8731,6 +8732,14 @@ async function requestFixScopeAmendment(
     // A shard can be refused before the writer reaches its own cleanup block.
     if (existsSync(checkout)) ports.worktreeRemove(ports.repoDir, checkout);
   }
+}
+
+/** The machine-filing judge, asked by a repair about replaced expected values: the same mount, prompt and confidence bar. */
+export function buildPinRequestJudge(config: Config, publicRepo: { owner: string; repo: string },
+  log: (step: string, extra?: Record<string, unknown>) => void, spawn?: typeof spawnWorker): PinRequestJudgePorts {
+  const ports = productionMachineFilingJudgePorts({ repoRoot, stateDir: join(config.root, "state"), worktreesRoot: join(config.root, "worktrees"),
+    owner: publicRepo.owner, repo: publicRepo.repo, log, ...(spawn ? { spawn } : {}) });
+  return { judge: ports.riskJudge, confidenceThreshold: () => ports.riskPolicy!().confidenceThreshold };
 }
 
 function buildOpsScopeAmendmentIo(
@@ -45963,6 +45972,7 @@ export function fixCommandHost(): FixCommandHost {
     get buildProofAmendmentGitOps() { return buildProofAmendmentGitOps; },
     get buildProofAmendmentWritePorts() { return buildProofAmendmentWritePorts; },
     get buildOpsScopeAmendmentIo() { return buildOpsScopeAmendmentIo; },
+    get buildPinRequestJudge() { return buildPinRequestJudge; },
     get requestFixScopeAmendment() { return requestFixScopeAmendment; },
     get buildSweepEffects() { return buildSweepEffects; },
     get checkFixCensusSnapshotAsync() { return checkFixCensusSnapshotAsync; },
