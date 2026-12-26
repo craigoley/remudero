@@ -71,8 +71,9 @@ const TEMPLATE_TEXT_RUN = /[^\\`$]+/y;
  *  Conservative mode is opt-in: unknown lexical contexts throw into the selector's existing full fallback.
  *  Default output retains the legacy heuristic, including its known regex-context limitations. */
 function scanSource(content: string, mask: boolean, keepLines: boolean, conservative: boolean): string {
-  const literal = (text: string) => (mask && text.length > 1 ? text[0] + text.slice(1, -1).replace(/[^\n]/g, " ") + text.slice(-1) : text);
-  const blank = (text: string) => (mask ? text.replace(/[^\n]/g, " ") : text);
+  const blanks = (text: string) => text.replace(/[^\n]+/g, (run) => " ".repeat(run.length));
+  const literal = (text: string) => (mask && text.length > 1 ? text[0] + blanks(text.slice(1, -1)) + text.slice(-1) : text);
+  const blank = (text: string) => (mask ? blanks(text) : text);
   let out = "";
   let last = "";
   const n = content.length;

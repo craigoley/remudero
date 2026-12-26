@@ -208,7 +208,7 @@ function conservativeMask(source: string): string {
   }
 }
 
-test("W1-T19090 criterion 1: each hard case gives exactly the output recorded from the scan that copied one character at a time", () => {
+test("each hard case gives exactly the output recorded from the scan that copied one character at a time", () => {
   for (const { name, source, comments, lines, masked, conservative } of RECORDED) {
     assert.equal(stripComments(source), comments, `${name}: comments`);
     assert.equal(stripComments(source, { keepLines: true }), lines, `${name}: comments with lines kept`);
@@ -217,16 +217,39 @@ test("W1-T19090 criterion 1: each hard case gives exactly the output recorded fr
   }
 });
 
-test("W1-T19090 criterion 2: a text of 3.6 million characters is scanned in a heap of 64 MiB, which one string node per character overflows", () => {
+/** One string node of 32 bytes for each of these characters needs three times the heap that the child gets. */
+const CHARACTERS = 6_000_000;
+
+/** Scan `source`, repeated to 6 million characters, in a child with a heap of 64 MiB, and count the repeats whose output is `expected`. */
+function repeatsRight(source: string, expected: string, options: { conservative?: boolean }): { repeats: number; right: number } {
+  const repeats = Math.ceil(CHARACTERS / source.length);
   const program = `
-    const { maskLiterals, stripComments } = await import(${JSON.stringify(`${REPO_ROOT}/src/lib/test-impact-map.ts`)});
-    const lines = "export const total = (values: readonly number[]) => values.reduce((sum, value) => sum + value, 0); // note\\n" +
-      "const text = \`sum of the values is \${total([1, 2, 3])} in this report\`;\\n";
-    const text = lines.repeat(20000);
-    console.log(text.length, maskLiterals(stripComments(text)).length);`;
+    const { maskLiterals } = await import(${JSON.stringify(`${REPO_ROOT}/src/lib/test-impact-map.ts`)});
+    const masked = maskLiterals(${JSON.stringify(source)}.repeat(${repeats}), ${JSON.stringify(options)});
+    const expected = ${JSON.stringify(expected)};
+    let right = 0;
+    while (masked.startsWith(expected, right * expected.length)) right += 1;
+    console.log(right * expected.length === masked.length ? right : -1);`;
   const out = execFileSync(process.execPath,
     ["--max-old-space-size=64", "--import", "tsx", "--input-type=module", "-e", program],
     { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const [read, written] = out.trim().split(" ").map(Number);
-  assert.ok(read! > 3_500_000 && written! > 3_300_000, out);
+  return { repeats, right: Number(out) };
+}
+
+/** The recorded cases that end where they began, so their output repeats with them. */
+const WHOLE = ["code, a string and a comment", "nested templates", "a multi-line template", "comments inside strings",
+  "strings inside comments", "a division between strings", "CRLF lines"].map((name) => RECORDED.find((row) => row.name === name)!);
+/** Indented code with template text between the cases, as in a real file. Neither scan changes the code; both blank the text. */
+const between = (text: string) => `${" ".repeat(600)}const describedTotal = describeTotalOfValues\n;\nreport = \`${text}\`\n;\n`;
+const joined = (field: "source" | "masked" | "conservative") => WHOLE.map((row) =>
+  `${row[field]}\n;\n${between(field === "source" ? "the sum of the values ".repeat(60) : " ".repeat(1320))}`).join("");
+
+test("W1-T19090 criterion 1: the recorded output of the hard cases holds over 6 million characters in a heap of 64 MiB", () => {
+  const { repeats, right } = repeatsRight(joined("source"), joined("masked"), {});
+  assert.equal(right, repeats);
+});
+
+test("W1-T19090 criterion 2: the conservative scan gives its recorded output over 6 million characters in the same heap", () => {
+  const { repeats, right } = repeatsRight(joined("source"), joined("conservative"), { conservative: true });
+  assert.equal(right, repeats);
 });
