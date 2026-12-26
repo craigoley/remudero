@@ -1034,7 +1034,7 @@ export function createNativeTargetRepository(root: string, owner: string, repo: 
     isCircuitTripped: (id: string) => detailFor(id).state === "tripped",
     isIndeterminate: (id: string) => detailFor(id).state === "indeterminate",
     breakerDetail: (id: string) => ({ ...detailFor(id) }),
-    isLifetimeCapExceeded: (id: string) => hasRepeatedTaskAttributableLifetimeDispatches(current().lines, id),
+    isLifetimeCapExceeded: (id: string) => hasRepeatedTaskAttributableLifetimeDispatches(current().lines, id, current().index),
   } satisfies Partial<DrainDeps>;
   return {
     persistCredit: (task: Plan["tasks"][number], pr: { number: number; url: string }, files: readonly string[] | undefined) => {
