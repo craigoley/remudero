@@ -69,7 +69,7 @@ function checkout(t: TestContext, repo: string, tools = ["tsc", "vitest", "vite"
 }
 
 test("W1-T15818: an owner/repo with no profile row resolves unavailable", (t) => {
-  for (const [owner, repo] of [["craigoley", "unregistered"], ["someone", "remudero-console"], ["craigoley", "oley-arcade"]]) {
+  for (const [owner, repo] of [["craigoley", "unregistered"], ["someone", "remudero-console"], ["someone", "oley-arcade"]]) {
     const result = resolveProjectPreflight(checkout(t, repo!, undefined, owner));
     assert.equal(result.kind, "unavailable");
     assert.match(result.kind === "unavailable" ? result.reason : "", new RegExp(`unregistered quality profile: ${owner}/${repo}`));
@@ -156,6 +156,31 @@ test("W1-T15818: SUITE_REGISTRY entries are read from the profile file", (t) => 
     args: ["run", "--config", "checks.config.ts", "checks/a.test.ts"],
     named: { owner: "someone", repo: "added" },
   });
+});
+
+test("oley-arcade has a reviewed target-profiles row with its suite root", () => {
+  const rows = targetProfiles().filter((row) => row.owner === "craigoley" && row.repo === "oley-arcade");
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0]!.suiteRoots, [{ root: "tests/", runner: "vitest" }]);
+  // Beside the suite root: the consumer preflight W1-T18748 requires, the same lint and test v0-word-archipelago runs.
+  assert.deepEqual(rows[0]!.preflight, {
+    kind: "consumer",
+    scripts: { lint: "eslint", test: "vitest run" },
+    scriptArgs: { test: ["--", "--maxWorkers=1"] },
+    ciCommands: { lint: "pnpm lint", test: "pnpm test" },
+    checks: [],
+    run: ["lint", "test"],
+    tools: ["eslint", "vitest"],
+  });
+});
+
+test("an oley-arcade unit-test proof runs under its own suite", () => {
+  const arcade = { owner: "craigoley", repo: "oley-arcade" };
+  const proof = parseWhitelistedProof("unit test: tests/game-picker.test.tsx", arcade);
+  assert.ok(proof, "the proof is not refused");
+  assert.match(JSON.stringify(proof), /vitest/);
+  assert.match(JSON.stringify(proof), /tests\/game-picker\.test\.tsx/);
+  assert.equal(parseWhitelistedProof("unit test: tests/game-picker.test.tsx", { owner: "craigoley", repo: "unregistered" }), null);
 });
 
 test("W1-T15818: a profile file that names an undeclared script or repeats a row is refused", () => {
