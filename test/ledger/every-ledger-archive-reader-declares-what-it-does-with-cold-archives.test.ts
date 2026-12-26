@@ -62,15 +62,16 @@ test("W1-T16506 a stale or unexplained cold declaration fails the census", (t) =
 });
 
 test("the census counts a default seam and a renamed reader, and not a mention", (t) => {
+  const relativeLedgerModule = ["", "lib", "ledger-union.js"].join("/");
   const root = tree(t, {
     "src/seam.ts": "export function seam(read = readLedgerUnionRecordsSync) {\n  return read;\n}\n",
-    "src/renamed.ts": 'import { ledgerRowsFor as rows } from "./lib/ledger-union.js";\nexport const x = rows;\n',
+    "src/renamed.ts": `import { ledgerRowsFor as rows } from ${JSON.stringify(relativeLedgerModule)};\nexport const x = rows;\n`,
     "src/lib/ledger-union.ts": "export function openLedgerUnion() {}\n",
     "src/mentions.ts": [
-      'import { openLedgerUnion } from "./lib/ledger-union.js";',
+      `import { openLedgerUnion } from ${JSON.stringify(relativeLedgerModule)};`,
       "import {",
       "  resolveLedgerUnion,",
-      '} from "./lib/ledger-union.js";',
+      `} from ${JSON.stringify(relativeLedgerModule)};`,
       "/** openLedgerUnion( in a doc comment */",
       'export const words = ["ledgerRotationEntries(", \'auditLedgerUnion(\', `ledgerRowsFor(`];',
       "export const shape = /openLedgerUnion\\(/; // resolveLedgerUnion(",
