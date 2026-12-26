@@ -30390,7 +30390,7 @@ async function runSweepPinned(
     if (probe === undefined) return `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${files.join(", ")}`;
     const overruled = ciContradictedProbeFiles([...ledgerLines, { ...probe, step: "sweep.base_reproduction" }]);
     if (probe.verdict !== "reproduced" || files.every((file) => overruled.has(file))) return undefined;
-    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, pr_url: pr.prUrl,
+    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
       head_sha: pr.headSha, step: PLAN_REPAIR_STEP, signature: "base-red", action: "wait", check_name: check, cause: "main-red",
       main_sha: mainTipSha });
     planRepairHistory.add(`${head}@base-red-wait`);
