@@ -46,7 +46,10 @@ exit $status
 `);
   chmodSync(wrapped, 0o755);
   if (moment === "during") {
-    writeFileSync(join(bare, "hooks", "update"), `#!/bin/sh\n[ -e '${file("reached")}' ] && exit 0\n${wait("reached")}\n`);
+    writeFileSync(join(bare, "hooks", "update"), `#!/bin/sh
+[ -e '${file("reached")}' ] && exit 0
+${wait("reached")}
+`);
     chmodSync(join(bare, "hooks", "update"), 0o755);
   }
   const until = async (name: string): Promise<void> => {
@@ -100,7 +103,7 @@ test("W1-T19180: an id whose helper ends before, during or after its push goes t
     const o = origin(t, moment);
     const said = await loseTheAnswer(o, () => reserveTaskIdBlockRemoteAsync(9001, 1, reserver(o, o.git)));
     assert.ok(said instanceof Error);
-    assert.match(said.message, /UNKNOWN push failure while reserving W1-T9001[\s\S]*helper_died_in_flight/);
+    assert.match(said.message, /UNKNOWN push failure while reserving W1-T9001.*helper_died_in_flight/s);
     const held = at(o, ID);
     assert.equal(held === undefined, moment === "before");
     const next = (await reserveTaskIdBlockRemoteAsync(9001, 1, reserver(o))).handles[0]!;
@@ -124,5 +127,5 @@ test("W1-T19180: a push whose helper ended is not started a second time", async 
   const o = origin(t, "during"), lost = claimer(o, o.git);
   const mine = await lost.mintAnchor();
   await loseTheAnswer(o, () => lost.attempt(TASK, mine));
-  assert.equal(readFileSync(o.file("pushes"), "utf8"), "push\n");
+  assert.equal(readFileSync(o.file("pushes"), "utf8").trim(), "push");
 });
