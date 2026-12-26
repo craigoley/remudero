@@ -7,6 +7,8 @@
 # R127: wt-sbx-26 asks for a reviewed harness sandbox profile so fast preflight can run for wipe-test subjects;
 # wt-sbx-25/26 stood down on open needs-human escalations (remudero-ops #4085, #4130). W1-T13723, a read-only
 # session, asks for a write-enabled one to save its deliverable docs/forensics/inbox-recommendation-refused.md.
+# R141: W1-T17715 and W1-T15570 each ask a later reader to correct wording in their own PR body (W1-T17715's
+# model.successor.refused naming; W1-T15570's 'still grows with plan size' line).
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open
