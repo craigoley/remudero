@@ -42299,10 +42299,10 @@ function newPrTerminalLiveCursor(identity = ""): PrTerminalLiveCursor {
 
 function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Record<string, unknown>>): void {
   for (const row of rows) {
+    if (row.step === RISK_STOP_OUTCOME_STEP) cursor.riskStopSettled.add(String(row.pull_request));
     const key = prUrlKey(row.pr_url);
     if (key === undefined) continue;
-    if (row.step === RISK_STOP_OUTCOME_STEP) cursor.riskStopSettled.add(key);
-    else if (isOutsideRunStop(row)) cursor.riskStops.set(key, (cursor.riskStops.get(key) ?? new Set()).add(String(row.head_sha)));
+    if (isOutsideRunStop(row)) cursor.riskStops.set(key, (cursor.riskStops.get(key) ?? new Set()).add(String(row.head_sha)));
     const seq = cursor.seq++;
     if (row.step === PR_TERMINAL_STEP) {
       cursor.terminalSeq.set(key, seq);
@@ -42443,7 +42443,7 @@ function logRiskStopOutcomes(cursor: PrTerminalLiveCursor, lookup: (prUrl: strin
     if (cursor.riskStopSettled.has(key)) continue;
     const fact = lookup(cursor.named.get(key)!);
     if (fact?.state !== "merged" || fact.headSha === undefined || prUrlKey(fact.prUrl) !== key) continue;
-    (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: RISK_STOP_OUTCOME_STEP, pr_url: fact.prUrl,
+    (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: RISK_STOP_OUTCOME_STEP, pull_request: key,
       pr_number: fact.prNumber, outcome: stops.has(fact.headSha) ? "unchanged" : "changed", merged_head_sha: fact.headSha, stopped_head_shas: [...stops] });
     cursor.riskStopSettled.add(key);
   }
