@@ -493,6 +493,19 @@ function retireGraphFacts(): void {
   graphFactsNow = new Map();
 }
 
+/** W1-T19059: the parse cache as plain data, by root then by {@link textKey}. A thread that ends hands it to the next one. */
+export type GraphFactsData = Array<[root: string, facts: Array<[key: string, facts: FileGraphFacts]>]>;
+
+/** W1-T19059: what the last build used. The walks are left out: only a selection asks for them, and it finds them again. */
+export function graphFactsData(): GraphFactsData {
+  return [...graphFactsBefore].map(([root, facts]) => [root, [...facts].map(([key, { specs, named, runsOrReads }]) => [key, { specs, named, runsOrReads }])]);
+}
+
+/** W1-T19059: takes {@link graphFactsData} of an earlier thread as the build before this thread's first one. */
+export function restoreGraphFacts(data: GraphFactsData): void {
+  graphFactsBefore = new Map(data.map(([root, facts]) => [root, new Map(facts)]));
+}
+
 /** The candidate files a resolved base path may name, TS's `.js` → `.ts` included. */
 function resolveBase(base: string, known: ReadonlySet<string>): string | undefined {
   const stem = base.replace(/\.(?:js|mjs|cjs)$/, "");

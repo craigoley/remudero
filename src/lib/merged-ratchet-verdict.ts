@@ -246,6 +246,9 @@ export function mergedRatchetReaders(blobs: MergedRatchetBlobs): Pick<TreeInputs
   return { readMerged: reader(blobs.merged), readMain: reader(blobs.main) };
 }
 
+/** The fixture-copy census's facts by text, as countFixtureCopiesInTexts asks for them. */
+export interface FixtureCopyFacts { get(text: string): unknown; set(text: string, facts: unknown): unknown }
+
 /** What the merge-tree read hands the judge: the two trees as readers, or why it could not. */
 export type MergedRatchetInputs =
   | {
@@ -267,6 +270,8 @@ export type MergedRatchetInputs =
       reachUnread?: string;
       /** W1-T13326: the blobs behind the two readers, as plain data a worker thread can be sent. */
       blobs?: MergedRatchetBlobs;
+      /** W1-T19059: what earlier judgements found in each test file's text. Absent: this judgement keeps its own. */
+      copyFacts?: FixtureCopyFacts;
     }
   | { upToDate: true; mainSha: string; headSha: string }
   | { error: string; mainSha?: string; headSha?: string };
@@ -419,7 +424,7 @@ function fixtureCopyRows(input: TreeInputs): GateResult {
   const texts = populationTexts(input, "test", isFixtureCopyPath);
   if ("reason" in texts) return texts;
   // W1-T18525: one map for both trees, which hold the same text for every file the merge leaves alone.
-  const known = new Map();
+  const known = (input.copyFacts ?? new Map()) as Map<unknown, never>;
   const count = (m: Map<string, string>) => countFixtureCopiesInTexts([...m].map(([p, t]) => [p.slice("test/".length), t]), known) as Record<string, number>;
   const fields = (FIXTURE_COPY_SIGNATURES as string[]).map((s): [string, string] => [s, s]);
   return recordedFieldRows("fixture-copy", FIXTURE_COPY_BASELINE, input, fields, count(texts.merged), count(texts.main));
