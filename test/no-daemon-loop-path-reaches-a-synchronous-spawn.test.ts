@@ -540,11 +540,22 @@ function syncSpawnCalls(fn: Fn): number {
   return (fn.body.match(SYNC_SPAWN_CALL) ?? []).length + (fn.body.match(SYNC_SPAWN_VALUE) ?? []).length - defines;
 }
 
+const countsByBody = new WeakMap<(fn: Fn) => number, Map<string, number>>();
+/** `count(fn)`, worked out once per body: every counter here reads the body alone, and the censuses walk the same tree
+ *  many times over. A counter built for one tree is its own key, so what it answered never reaches another. */
+function counted(count: (fn: Fn) => number, fn: Fn): number {
+  let counts = countsByBody.get(count);
+  if (counts === undefined) countsByBody.set(count, counts = new Map());
+  let n = counts.get(fn.body);
+  if (n === undefined) counts.set(fn.body, n = count(fn));
+  return n;
+}
+
 /** Synchronous-spawn calls per function NAME (same-named functions in different files sum). */
 function population(fns: Fn[], count: (fn: Fn) => number = syncSpawnCalls): Map<string, number> {
   const pop = new Map<string, number>();
   for (const f of fns) {
-    const n = count(f);
+    const n = counted(count, f);
     if (n > 0) pop.set(f.name, (pop.get(f.name) ?? 0) + n);
   }
   return pop;
@@ -630,13 +641,13 @@ const LEDGER_SCAN_CENSUS: Census = { count: syncScanCalls, table: "SYNC_LEDGER_S
  *  as readFlowLedger. Derive this from the same bodies, so bounding its read also retires its callers'
  *  rows. One wrapper layer: arbitrary transitive callers are reach, not additional reader wrappers. */
 function wholeCorpusCounter(fns: Fn[]): (fn: Fn) => number {
-  const wrappers = new Set(fns.filter((f) => wholeCorpusCalls(f) > 0 && !Object.hasOwn(WHOLE_CORPUS_READERS, f.name)).map((f) => f.name));
+  const wrappers = new Set(fns.filter((f) => counted(wholeCorpusCalls, f) > 0 && !Object.hasOwn(WHOLE_CORPUS_READERS, f.name)).map((f) => f.name));
   if (wrappers.size === 0) return wholeCorpusCalls;
   const calls = new RegExp(`\\b(?:${[...wrappers].map((name) => name.replace(/\$/g, "\\$")).join("|")})\\s*\\(`, "g");
   return (fn) => {
     const body = codeOnly(fn.body);
     const defines = [...body.matchAll(calls)].filter((m) => !/^(?:export\s+)?(?:async\s+)?function\s*$/.test(body.slice(0, m.index)));
-    return wholeCorpusCalls(fn) + defines.length;
+    return counted(wholeCorpusCalls, fn) + defines.length;
   };
 }
 
@@ -738,6 +749,52 @@ test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts â€
   // A function the loop does NOT reach may spawn freely (CLI-only).
   const offLoop = [...fns, { name: "someCliOnlyVerb", file: "x", body: 'function someCliOnlyVerb() { execSync("x"); }' }];
   assert.deepEqual(refusals(offLoop, SYNC_SPAWN_LOOP_BASELINE), []);
+});
+
+test("W1-T19064: a planted call is refused in every form the rules accept, though each body is read once", () => {
+  const plant = (fns: Fn[], text: string): Fn[] => fns.map((f) => (f.name === "sweepLandingSteps" ? { ...f, body: `${f.body}\n${text}` } : f));
+  const fns = loopCensusFunctions();
+  const before = refusals(fns, SYNC_SPAWN_LOOP_BASELINE);
+  assert.deepEqual(before, []);
+  const spawns = {
+    "one line": '  execFileSync("git", ["fetch"]);',
+    "across lines": '  execFileSync(\n    "git",\n    ["fetch"],\n  );',
+    "handed over, across lines": "  const exec\n    =\n    execFileSync;",
+    "handed over, wide spacing": "  f(  a,   spawnSync  );",
+    "inside a template": '  const s = `${execFileSync("git", ["log"])}`;',
+  };
+  for (const [form, text] of Object.entries(spawns)) {
+    const named = refusals(plant(fns, text), SYNC_SPAWN_LOOP_BASELINE);
+    assert.equal(named.length, 1, form);
+    assert.match(named[0]!, /^sweepLandingSteps makes 1 synchronous spawn call\(s\) and is reachable/, form);
+  }
+  assert.deepEqual(refusals(fns, SYNC_SPAWN_LOOP_BASELINE), before, "a planted body leaves nothing behind for the tree it was not in");
+
+  // The ledger scans read a body with its text blanked: a call on either side of any text it blanks is still counted.
+  const scans = {
+    "wide spacing, across lines": "  readLedgerLines\n    (path);",
+    "after a string that holds a comment mark": '  const u = "https://x"; readLedgerLines(path);',
+    "after a string that holds a quote": `  const q = 'it\\'s "so"'; readLedgerLines(path);`,
+    "after a comment that holds a quote": "  /* don't { */ readLedgerLines(path); // it's",
+    "after a regular expression that holds a quote": '  x.replace(/["`{]/g, ""); readLedgerLines(path);',
+    "after a division": "  const r = a / b; const s = c / d; readLedgerLines(path);",
+    "inside a template, past its own braces": "  const s = `a ${[1].map(() => { return { n: `${1}` }; })} ${readLedgerLines(path).length} b`;",
+    "after a template": "  const s = `} ${a} {`; if (s) { readLedgerLines(path); }",
+  };
+  for (const [form, body] of Object.entries(scans)) {
+    assert.equal(syncScanCalls({ name: "x", file: "x", body }), 1, form);
+    assert.equal(population([{ name: "x", file: "x", body }], syncScanCalls).get("x"), 1, form);
+  }
+  // Text is still not code, in the same places.
+  for (const body of ['  const s = "readLedgerLines(path)";', "  const s = `readLedgerLines(path) ${a}`;", "  // readLedgerLines(path)", "  /* {\n readLedgerLines(path) } */"]) {
+    assert.equal(syncScanCalls({ name: "x", file: "x", body }), 0, body);
+  }
+
+  // The walk reads each body's names once: a caller planted in one copy of a body reaches only through that copy.
+  const walk = (body: string) => loopReachable([{ name: "seed", file: "a", body }, { name: "far", file: "b", body: "leaf();" }, { name: "leaf", file: "c", body: "" }], "seed");
+  assert.deepEqual([...walk("near();")], ["seed"]);
+  assert.deepEqual([...walk("near();\nfar\n  ();")].sort(), ["far", "leaf", "seed"]);
+  assert.deepEqual([...walk("near();")], ["seed"]);
 });
 
 test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts â€” a count below its row fails and names the row to lower", () => {
