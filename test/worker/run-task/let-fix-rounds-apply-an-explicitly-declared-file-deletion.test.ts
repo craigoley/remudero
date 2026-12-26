@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
+import { renderFixPrompt } from "#src/lib/prompt-render.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { harnessCommitForShellLessWorker } from "#test/helpers/run-task-commit-seam.js";
 
@@ -79,4 +80,11 @@ test("W1-T15954: a report outside a fix round (no PR task, no round head) delete
     declaredPaths: ["README.md"], log: () => {}, say: () => {},
   }, { ahead: () => 1 });
   assert.equal(existsSync(join(repo, "README.md")), true);
+});
+
+test("W1-T15954: renderFixPrompt tells a shell-less fix round how to request a scoped deletion", () => {
+  const prompt = renderFixPrompt({ task: { id: "W1-T15954", title: "delete a file", files: ["src/old.ts"] },
+    round: 1, branch: "run-W1-T15954-1", evidence: { ciFailures: [] }, harnessCommits: true });
+  assert.match(prompt, /To delete a file, you cannot run rm: report one anchored `DELETE_FILE: <repo-relative path>` line per file\./);
+  assert.match(prompt, /The harness deletes it before committing, only for a path inside this round's declared files; any other path refuses the commit\./);
 });
