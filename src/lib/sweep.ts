@@ -28790,7 +28790,40 @@ async function runSweepPinned(
   // Alias-bound call site (W1-T2393): the bare `readLedgerLines` regex cannot match a name-bound
   // call, so this marker is documentary only — the enforced corpus and the regex are unchanged. ledger-read-intent: live — this fold reads the live file only, never rotations.
   const readLedger = deps.readLedger ?? readLiveLedgerRows;
-  const appendLine = deps.appendLine ?? appendLedger;
+  // W1-T15563: a source can close while the remedy awaits its reservation. Check at filing, before the
+  // held file enters the landing queue, and carry that decision onto the remedy's own filing row.
+  const terminalRebuilds = new Map<string, string>();
+  const parkedHost = deps.parkedPr;
+  if (parkedHost && deps.readLiveState) deps.parkedPr = {
+    ...parkedHost,
+    landTaskFiles: async (files, target) => {
+      const filing = [] as typeof files[number][];
+      for (const file of files) {
+        const rebuild = file.newFile ? heldRebuildsOfTaskText(file.content)[0] : undefined;
+        const source = rebuild && openPrs.find(pr => pr.prUrl === rebuild.prUrl);
+        const live = source && await readLiveBeforeRefresh(deps.readLiveState, source);
+        const state = live?.ok ? live.state?.toUpperCase() : undefined;
+        if (!rebuild || (state !== "CLOSED" && state !== "MERGED")) {
+          filing.push(file);
+          continue;
+        }
+        const doc = parseDocument(file.content);
+        doc.deleteIn([0, "needs_input"]);
+        filing.push({ ...file, content: doc.toString({ lineWidth: 0 }) });
+        terminalRebuilds.set(rebuild.id, state);
+      }
+      return parkedHost.landTaskFiles(filing, target);
+    },
+  };
+  const appendLine: NonNullable<SweepDeps["appendLine"]> = (path, row) => {
+    const state = row.step === PARKED_PR_REMEDY_STEP && row.outcome === "taken"
+      ? terminalRebuilds.get(String(row.held_task_id)) : undefined;
+    (deps.appendLine ?? appendLedger)(path, state === undefined ? row : {
+      ...row, source_pr_state: state, needs_input_dropped: true,
+      reason: `${String(row.reason)}; source pull request ${state === "CLOSED" ? "closed unmerged" : "merged"} before filing, ` +
+        "so the rebuild carries no needs_input question",
+    });
+  };
   const now = deps.now ? deps.now() : Date.now();
   const repairDemandMark = repairMemoryDemandMark(); // W1-T9706: what this pass did not refuse again, it clears at its end.
   const log = deps.log ?? (() => {});
