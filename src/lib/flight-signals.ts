@@ -164,7 +164,11 @@ function stableStringify(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(obj[k])}`).join(",")}}`;
 }
 
-/** A tool call's identity for repetition detection: name + stable-stringified input. */
+/** A tool call's identity for repetition detection: name + stable-stringified input.
+ *
+ * LEDGER CONTRACT: the digest is lowercase-hex sha256 of `name`, one NUL byte, then the key-sorted JSON of `input`.
+ * worker.ts's `toolCallFingerprint` HMACs that digest (of the canonicalised input) under a per-process key and ledgers
+ * 16 hex characters of the result. test/nul-escape-equivalence.test.ts pins the digests; do not re-derive them. */
 export function hashToolCall(call: TurnToolCall): string {
   return createHash("sha256").update(`${call.name}\0${stableStringify(call.input)}`).digest("hex");
 }

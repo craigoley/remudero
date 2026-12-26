@@ -770,6 +770,8 @@ export interface ReadModelTickerOptions {
   integrityCheck?: (request: IntegrityRequest, done: (result: IntegrityResult) => void) => void;
   /** Projects nothing: attaches to the stores the projector thread holds, takes its states from `observe`, and builds view bodies only. */
   viewsOnly?: boolean;
+  /** View workers can build while another thread initializes the shadow counter store. */
+  allowInitializingShadowCounters?: boolean;
   readers?: ReadModelViewReaders;
   lane?: "fast" | "heavy";
   restoreCosts?: boolean;
@@ -2339,6 +2341,24 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   const demanded = (unit: ViewUnit): boolean => unit.view.demand !== true || !opts.demand || opts.demand.keys(unit.view.name).length > 0;
   /** W1-T13536: a view thread asks on every pass; the counter store is re-read at most once per refresh interval. */
   const storedReadiness = storedShadowReadinessReader(clock);
+  let shadowReadError: string | undefined;
+  function readViewReadiness(home: ReadModelDb, now: number): ShadowReadiness[] | undefined {
+    if (comparator?.db === home && slots[0]?.lease !== undefined) return comparator.shadow.readiness();
+    try {
+      const readiness = storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined);
+      shadowReadError = undefined;
+      return readiness;
+    } catch (error) {
+      if (!opts.allowInitializingShadowCounters || !(error instanceof Error)) throw error;
+      const message = error.message;
+      // The first save exposes the file before the schema commits, then commits the migrated counters separately.
+      const missingMeta = message === "no such table: meta" && (error as NodeJS.ErrnoException).code === "ERR_SQLITE_ERROR";
+      if (!missingMeta && message !== "shadow counter migration is not committed") throw error;
+      if (shadowReadError !== message) log("view.shadow_failed", { phase: "readiness", error: message });
+      shadowReadError = message;
+      return undefined;
+    }
+  }
   const dueUnits = (now: number): ViewUnit[] => units.filter((unit) => owns(unit) && built(unit.view.name) && !unit.stopped && unit.dueAt <= now && demanded(unit)).sort((a, b) => a.dueAt - b.dueAt);
 
   /**
@@ -2350,8 +2370,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     seedUnitCosts();
     sweepDemand();
     const home = slots[0]?.db;
-    const shadow = home ? comparator?.db === home && slots[0]?.lease !== undefined ? comparator.shadow.readiness()
-      : storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined) : undefined;
+    const shadow = home ? readViewReadiness(home, now) : undefined;
     const ctx: ReadModelViewContext = { now, switches, ...(home ? { sourceStore: home, committed: (view: string, key: string) => committedBody(home, view, key) } : {}), instances: slots.map((slot) => ({ state: slot.state, ...(slot.db ? { db: slot.db } : {}), ...(slot.lease ? { lease: slot.lease } : {}) })), ...(shadow ? { shadow } : {}) };
     const generation = slots.reduce((sum, slot) => sum + slot.state.generation, 0);
     // W1-T12270: a unit stopped while its view could stop resumes, at its stretch, once its view no longer may.
@@ -2765,6 +2784,7 @@ export function runReadModelViewWorker(
     const demand = createDemandBook({ clock });
     ticker = createReadModelTicker({
       stateDir: data.stateDir, instances: data.instances, tickMs: data.tickMs, clock, holder: data.holder, post, viewsOnly: true, oracle: "off", demand, ...(data.lane ? { lane: data.lane } : {}), ...(data.restoreCosts === false ? { restoreCosts: false } : {}),
+      allowInitializingShadowCounters: true,
       views: [...readModelLaneViews(data, clock, log, demand, catalogs), ...extra],
     });
     ticker.start();

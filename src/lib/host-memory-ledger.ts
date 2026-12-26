@@ -109,6 +109,8 @@ export interface ProcessRow {
   pid: number;
   parent: number;
   start: string;
+  /** The process's CPU so far in clock ticks: its own, and that of the ended children it waited for. */
+  cpu?: { own: number; waited: number };
 }
 
 export interface ProcessListing {
@@ -260,13 +262,16 @@ function recordError(deps: HostMemoryLedgerOptions, op: string, error: unknown):
   }
 }
 
-/** Parse `/proc/<pid>/stat`: parent, start time, and whether the process is a zombie (terminated). */
-export function parseProcStat(raw: string): { parent: number; start: string; zombie: boolean } | undefined {
+/** Parse `/proc/<pid>/stat`: parent, start time, CPU times, and whether the process is a zombie (terminated). */
+export function parseProcStat(raw: string): { parent: number; start: string; zombie: boolean; cpu?: ProcessRow["cpu"] } | undefined {
   const close = raw.lastIndexOf(") ");
   if (close < 0) return undefined;
   const fields = raw.slice(close + 2).trim().split(/\s+/);
   if (!/^[0-9]+$/.test(fields[1] ?? "") || !/^[0-9]+$/.test(fields[19] ?? "")) return undefined;
-  return { parent: Number(fields[1]), start: `proc:${fields[19]}`, zombie: fields[0] === "Z" };
+  // proc(5) fields 14 to 17: utime, stime, cutime and cstime. fields[0] is field 3.
+  const [utime, stime, cutime, cstime] = fields.slice(11, 15).map(Number);
+  const cpu = { own: utime! + stime!, waited: cutime! + cstime! };
+  return { parent: Number(fields[1]), start: `proc:${fields[19]}`, zombie: fields[0] === "Z", ...(Number.isFinite(cpu.own + cpu.waited) ? { cpu } : {}) };
 }
 
 function errnoOf(error: unknown): string | undefined {
@@ -328,7 +333,7 @@ export function defaultListProcesses(
     try {
       const stat = parseProcStat(readStat(`/proc/${name}/stat`));
       if (!stat) return { rows, complete: false, reason: `process ${name} stat unreadable` };
-      if (!stat.zombie) rows.push({ pid: Number(name), parent: stat.parent, start: stat.start });
+      if (!stat.zombie) rows.push({ pid: Number(name), parent: stat.parent, start: stat.start, ...(stat.cpu ? { cpu: stat.cpu } : {}) });
     } catch (error) {
       // Two errors prove a harmless process-exit race: ENOENT, the process ended before its file was opened, and ESRCH, it
       // ended between the open and the read (W1-T18604). EACCES, I/O errors, etc. make the listing incomplete; they must
@@ -684,11 +689,24 @@ export function adoptMemoryReservation(
   }
 }
 
-/** Walk the listing for descendants of every live recorded identity, adding each new one as (pid, start). */
-function walkDescendants(entry: MemoryReservationEntry, listing: ProcessListing): ProcessIdentity[] {
-  const live = new Map(listing.rows.map((row) => [row.pid, row]));
+/** One listing by pid and by parent, built once for a sweep and read for each of its entries. */
+interface ProcessTable {
+  live: Map<number, ProcessRow>;
+  children: Map<number, ProcessRow[]>;
+}
+
+function processTable(listing: ProcessListing): ProcessTable {
   const children = new Map<number, ProcessRow[]>();
-  for (const row of listing.rows) children.set(row.parent, [...(children.get(row.parent) ?? []), row]);
+  for (const row of listing.rows) {
+    const siblings = children.get(row.parent);
+    if (siblings) siblings.push(row);
+    else children.set(row.parent, [row]);
+  }
+  return { live: new Map(listing.rows.map((row) => [row.pid, row])), children };
+}
+
+/** Walk the listing for descendants of every live recorded identity, adding each new one as (pid, start). */
+function walkDescendants(entry: MemoryReservationEntry, { live, children }: ProcessTable): ProcessIdentity[] {
   const known = new Set(entry.tree.map(keyOf));
   const queue = entry.tree.filter((identity) => live.get(identity.pid)?.start === identity.start).map((identity) => identity.pid);
   const added: ProcessIdentity[] = [];
@@ -703,6 +721,18 @@ function walkDescendants(entry: MemoryReservationEntry, listing: ProcessListing)
     }
   }
   return added;
+}
+
+/**
+ * The recorded tree without the processes that have ended. A worker starts thousands of short programs in an hour, and
+ * each one kept was merged, probed and written back at every heartbeat. An identity that ended never comes back, so it
+ * holds no memory, has no child left to find, and changes no release. Dropped only when the listing does not show it AND
+ * its own probe says it is gone, the proof a release needs. A ROOT stays: the budget sees that one tree lies inside
+ * another by finding its root there (residentsOf), and children can outlive the root.
+ */
+function withoutEnded(ctx: Context, tree: readonly ProcessIdentity[], roots: ReadonlySet<string>, { live }: ProcessTable): ProcessIdentity[] {
+  return tree.filter((identity) => live.get(identity.pid)?.start === identity.start || roots.has(keyOf(identity)) ||
+    identityState(ctx, identity) !== "gone");
 }
 
 type Verdict = { release: SweepResult["released"][number]["rule"] } | { keep: MemoryReservationEntry };
@@ -734,7 +764,8 @@ function procTick(start: string): number | undefined {
  * closed); an entry whose own root start is not one gets undefined, and is never released by this rule.
  */
 function orphansSince(
-  entry: MemoryReservationEntry, listing: ProcessListing, live: readonly MemoryReservationEntry[], sweeperPid: number,
+  entry: MemoryReservationEntry, listing: ProcessListing, { live: listed, children }: ProcessTable,
+  live: readonly MemoryReservationEntry[], sweeperPid: number,
 ): ProcessIdentity[] | undefined {
   const ticks = entry.roots.map((root) => procTick(root.start));
   if (ticks.length === 0 || ticks.some((tick) => tick === undefined)) return undefined;
@@ -746,9 +777,6 @@ function orphansSince(
   }
   // The entry's own recorded processes are known, wherever they hang now.
   for (const identity of entry.tree) held.add(keyOf(identity));
-  const children = new Map<number, ProcessRow[]>();
-  for (const row of listing.rows) children.set(row.parent, [...(children.get(row.parent) ?? []), row]);
-  const listed = new Set(listing.rows.map((row) => row.pid));
   // Parent 0 is the kernel's own: the reaper and a process entered from outside the container, never a lost descendant.
   const queue = listing.rows.filter((row) => row.parent === REAPER_PID || (row.parent !== 0 && !listed.has(row.parent))).filter((row) => {
     // The sweeping daemon itself: after a restart in place it hangs under the reaper, younger than the work it took over.
@@ -786,12 +814,12 @@ function carriedHoldCause(entry: MemoryReservationEntry): MemoryReservationEntry
  *  W1-T18604: with work still running, the same proof ends the HOLD: no process the missed walk could have lost is alive,
  *  so the recorded tree is the whole tree again. While such a process lives, or can't be ruled out, the entry stays held. */
 function judgeAfterGap(
-  ctx: Context, entry: MemoryReservationEntry, walked: MemoryReservationEntry, listing: ProcessListing,
+  ctx: Context, entry: MemoryReservationEntry, walked: MemoryReservationEntry, listing: ProcessListing, table: ProcessTable,
   live: readonly MemoryReservationEntry[], sweeperPid: number,
 ): Verdict {
   const cause = carriedHoldCause(entry);
   const hold: MemoryReservationEntry = { ...walked, holdReason: INCOMPLETE_WALK_HOLD, ...(cause ? { holdCause: cause } : {}) };
-  const orphans = orphansSince(walked, listing, live, sweeperPid);
+  const orphans = orphansSince(walked, listing, table, live, sweeperPid);
   if (orphans === undefined) return { keep: hold };
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   // While the work runs its tree is judged by the walk alone, as an entry never held is.
@@ -802,7 +830,8 @@ function judgeAfterGap(
 }
 
 function judgeOwned(
-  ctx: Context, entry: MemoryReservationEntry, listing: ProcessListing, live: readonly MemoryReservationEntry[], sweeperPid: number,
+  ctx: Context, entry: MemoryReservationEntry, listing: ProcessListing, table: ProcessTable, live: readonly MemoryReservationEntry[],
+  roots: ReadonlySet<string>, sweeperPid: number,
 ): Verdict {
   const nowIso = ctx.clock.iso();
   // Once ancestry was missed, a later complete /proc snapshot cannot reconstruct descendants
@@ -810,7 +839,7 @@ function judgeOwned(
   // the incomplete snapshot happened before occupancy ended, until a complete listing shows no
   // reparented process that could be one of them (judgeAfterGap).
   const hadIncompleteWalk = entry.walk?.complete === false || entry.holdReason?.startsWith(INCOMPLETE_WALK_HOLD) === true;
-  const tree = union(entry.tree, walkDescendants(entry, listing));
+  const tree = withoutEnded(ctx, union(entry.tree, walkDescendants(entry, table)), roots, table);
   const walked: MemoryReservationEntry = {
     ...entry,
     tree,
@@ -826,7 +855,7 @@ function judgeOwned(
     const holdCause = carried ?? { at: nowIso, reason: listing.reason ?? "incomplete" };
     return { keep: { ...walked, holdReason: INCOMPLETE_WALK_HOLD, holdCause } };
   }
-  if (entry.roots.length > 0 && hadIncompleteWalk) return judgeAfterGap(ctx, entry, walked, listing, live, sweeperPid);
+  if (entry.roots.length > 0 && hadIncompleteWalk) return judgeAfterGap(ctx, entry, walked, listing, table, live, sweeperPid);
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   if (!occupancyOver) return { keep: walked };
   if (entry.roots.length === 0) return { release: "never-spawned" };
@@ -1006,6 +1035,9 @@ function sweepWith(ctx: Context, deps: HostMemoryLedgerOptions): SweepResult {
   const unreadable = listed.unreadable;
   const owned = live.filter(({ entry }) => sameGeneration(entry.generation, ctx.generation));
   const listing = owned.length > 0 ? ctx.listProcesses(ctx.limits) : { rows: [], complete: true };
+  const table = processTable(listing);
+  const ownedEntries = owned.map(({ entry }) => entry);
+  const roots = new Set(live.flatMap(({ entry }) => entry.roots.map(keyOf)));
   const released: SweepResult["released"] = [];
   const remaining: typeof live = [];
   for (const item of live) {
@@ -1021,7 +1053,7 @@ function sweepWith(ctx: Context, deps: HostMemoryLedgerOptions): SweepResult {
         }
         continue;
       }
-      const verdict = judgeOwned(ctx, entry, listing, owned.map((own) => own.entry), deps.ownerPid ?? process.pid);
+      const verdict = judgeOwned(ctx, entry, listing, table, ownedEntries, roots, deps.ownerPid ?? process.pid);
       if ("release" in verdict) {
         if (mayRelease) {
           ctx.remove(path);

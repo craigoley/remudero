@@ -426,7 +426,7 @@ test("the real /proc seams bind a live child and release only after it exits", {
 });
 
 test("process identity and instance parsing", () => {
-  assert.deepEqual(parseProcStat("42 (a) b) S 7 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0"), { parent: 7, start: "proc:98765", zombie: false });
+  assert.deepEqual(parseProcStat("42 (a) b) S 7 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0"), { parent: 7, start: "proc:98765", zombie: false, cpu: { own: 0, waited: 0 } });
   assert.equal(parseProcStat("42 (x) Z 7 42 42 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0")?.zombie, true);
   assert.equal(parseProcStat("garbage"), undefined);
   const mountinfo = "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n36 1 8:1 /rmd/state-core /home/node/Remudero rw - ext4 /dev/sda1 rw";
@@ -489,7 +489,7 @@ test("a process walk rejects malformed stats and excludes zombies from live rows
   });
   assert.deepEqual(defaultListProcesses(limits, fixedClock(0), (path) => processStat(path.includes("/43/") ? "Z" : "S"),
     () => ["self", "42", "43"]), {
-    rows: [{ pid: 42, parent: 7, start: "proc:98765" }], complete: true,
+    rows: [{ pid: 42, parent: 7, start: "proc:98765", cpu: { own: 0, waited: 0 } }], complete: true,
   });
 });
 

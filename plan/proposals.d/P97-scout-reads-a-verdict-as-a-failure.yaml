@@ -14,6 +14,8 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading):
 # a declared set of verdict steps the scout never files. Its identifier is a proposed name, so a remedy shipped
 # under another name must update this record.
+# R144: W1-T19109 asks how the scout should treat a symptom made of guard refusals, filed at least three times; W1-T19103's
+# recon asks why merged W1-T13107 went unseen; W1-T19112 asks whether W1-T9937 and W1-T5177 already cover its symptom.
 id: P97
 title: 'The scout reads a failure from a step name substring, so a step recording a correct verdict is filed as an uncovered symptom'
 status: open

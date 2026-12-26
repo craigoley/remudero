@@ -20,6 +20,7 @@ import { clockFromMillisFn, type Clock } from "./clock.js";
 import { slug } from "./feedback-docket.js";
 import { logRequestBranch } from "./log-request-answers.js";
 import { REPEAT_COLUMNS, REPEAT_ERROR_LIMIT, REPEAT_LIMITS } from "./log-request.js";
+import type { SymptomReading } from "./mechanical-rulings.js";
 import { privateRecordsDestination, registryInstanceNames, type EscalationRegistryRead } from "./plan-destination.js";
 import { ghMirrorApi, type GhJsonCall, type MirrorApi } from "./review-reasons-mirror.js";
 
@@ -187,6 +188,42 @@ export function repeatFaults(rows: readonly Row[]): RepeatFault[] {
 /** The same answers as one row per daemon's day a cause was repeated, named by the cause, so survival counts them like any step. */
 export const repeatRows = (rows: readonly Row[]): Row[] => latestDays(rows).flatMap((row) =>
   [...new Set(endingsOf(row).filter(isRepeated).map((e) => repeatCause(e.step, e.ending)))].map((step) => ({ ts: row.ts, step })));
+
+/** The end of the hours that an answer covers. */
+const coveredUntil = (row: Row): number => Date.parse(String(row.day)) + Number(row.through_hour) * HOUR_MS;
+
+/** The hours up to its newest answer that one daemon answered for without a gap. An incomplete answer may leave a cause out. */
+function unbrokenSpan(days: readonly Row[]): { from: number; through: number } | undefined {
+  const newestFirst = days.filter((day) => day.incomplete !== true).sort((a, b) => coveredUntil(b) - coveredUntil(a));
+  if (newestFirst.length === 0) return undefined;
+  let from = coveredUntil(newestFirst[0]!);
+  const through = from;
+  for (const day of newestFirst) {
+    if (coveredUntil(day) !== from) break;
+    from = Date.parse(String(day.day));
+  }
+  return { from, through };
+}
+
+/**
+ * How often a repeated cause was seen, for the judge that rules on its record. The cause is a name that no ledger row has.
+ * OBSERVED 2026-12-26: the judge counted rows under that name, read 0, and retired both such records as stopped while one
+ * error landed 103 times that day. The count is of the rows behind the cause on the days that reached its limit, so it
+ * compares with a count of an ordinary step's rows. A zero says something only for the hours every daemon answered for.
+ */
+export function repeatReading(rows: readonly Row[], cause: string, nowMs: number, windowMs: number): SymptomReading {
+  const inWindow = rows.filter((row) => row.step === REPEATS_READ_STEP && Date.parse(String(row.ts)) >= nowMs - windowMs);
+  const days = latestDays(inWindow);
+  const seen = days.map((day) => ({ day, rows: endingsOf(day).filter((e) => isRepeated(e) && repeatCause(e.step, e.ending) === cause)
+    .reduce((sum, e) => sum + e.rows, 0) })).filter((d) => d.rows > 0);
+  // With no answer that can be read, from one daemon or from all, the span is empty, so its zero is not a stop.
+  const spans = [...new Set(inWindow.map((row) => String(row.instance)))].map((instance) =>
+    unbrokenSpan(days.filter((day) => String(day.instance) === instance)) ?? { from: nowMs, through: nowMs });
+  const from = spans.length === 0 ? nowMs : Math.max(...spans.map((span) => span.from));
+  const through = Math.min(nowMs, ...spans.map((span) => span.through));
+  return { count: seen.reduce((sum, d) => sum + d.rows, 0), windowMs, corpus: { from: iso(from), through: iso(through) },
+    ...(seen.length > 0 ? { lastSeen: iso(Math.max(...seen.map((d) => coveredUntil(d.day)))) } : {}) };
+}
 
 /** The longest run of plain words in an ending: what the code that writes it, and a task about it, would hold. */
 export const repeatPhrase = (ending: string): string => ending.split(/: |[<>]/).map((part) => part.trim()).sort((a, b) => b.length - a.length)[0]!;

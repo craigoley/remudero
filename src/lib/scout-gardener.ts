@@ -594,6 +594,9 @@ function withRepeatRows(ledger: ScoutSources["ledger"]): ScoutSources["ledger"] 
   };
 }
 
+/** How long a merged task covers an error step that its text only mentions: a day, in which the daemons take up the fix. */
+const MENTION_COVERAGE_MS = 24 * 3_600_000;
+
 /** The open and recently merged tasks that name a repeated ending in their title or rationale, or were filed for it. */
 function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: ReadonlyMap<string, number>, nowMs: number): string[] {
   const open = new Set(plan.open.map((t) => t.id));
@@ -605,7 +608,14 @@ function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: Readonl
     const text = `${t.title}\n${t.rationale ?? ""}`.replace(/\s+/g, " ").toLowerCase();
     return words.every((word) => text.includes(word));
   };
-  return plan.all.filter((t) => (open.has(t.id) || (merged.get(t.id) ?? -Infinity) >= nowMs - SCOUT_MERGED_COVERAGE_MS) &&
+  // An error step lands all day, so a day after a merge its rows tell whether that task was about them. A task may only
+  // report a step as an example. OBSERVED 2026-12-26: the record that taught the scout to file such steps named one that
+  // still landed 3,361 times a day on one daemon, and so kept it from being filed.
+  const covers = (t: Task): boolean => {
+    const about = t.origin === scoutOrigin(fault.cause) || t.title.toLowerCase().includes(fault.step.toLowerCase());
+    return (merged.get(t.id) ?? -Infinity) >= nowMs - (isAttemptEnd(fault.step) || about ? SCOUT_MERGED_COVERAGE_MS : MENTION_COVERAGE_MS);
+  };
+  return plan.all.filter((t) => (open.has(t.id) || covers(t)) &&
     (t.origin === scoutOrigin(fault.cause) || names(t))).map((t) => t.id);
 }
 
