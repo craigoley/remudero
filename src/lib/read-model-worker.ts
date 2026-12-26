@@ -770,6 +770,8 @@ export interface ReadModelTickerOptions {
   integrityCheck?: (request: IntegrityRequest, done: (result: IntegrityResult) => void) => void;
   /** Projects nothing: attaches to the stores the projector thread holds, takes its states from `observe`, and builds view bodies only. */
   viewsOnly?: boolean;
+  /** View workers can build while another thread initializes the shadow counter store. */
+  allowInitializingShadowCounters?: boolean;
   readers?: ReadModelViewReaders;
   lane?: "fast" | "heavy";
   restoreCosts?: boolean;
@@ -2347,10 +2349,11 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       shadowReadError = undefined;
       return readiness;
     } catch (error) {
-      if (!viewsOnly) throw error;
-      // The first shadow save exposes the SQLite file before its migration commits. Keep building with
-      // readiness unavailable until the store can be read, so this pass cannot report an unverified view as ready.
-      const message = String((error as Error)?.message ?? error);
+      if (!opts.allowInitializingShadowCounters || !(error instanceof Error)) throw error;
+      const message = error.message;
+      // The first save exposes the file before the schema commits, then commits the migrated counters separately.
+      const missingMeta = message === "no such table: meta" && (error as NodeJS.ErrnoException).code === "ERR_SQLITE_ERROR";
+      if (!missingMeta && message !== "shadow counter migration is not committed") throw error;
       if (shadowReadError !== message) log("view.shadow_failed", { phase: "readiness", error: message });
       shadowReadError = message;
       return undefined;
@@ -2781,6 +2784,7 @@ export function runReadModelViewWorker(
     const demand = createDemandBook({ clock });
     ticker = createReadModelTicker({
       stateDir: data.stateDir, instances: data.instances, tickMs: data.tickMs, clock, holder: data.holder, post, viewsOnly: true, oracle: "off", demand, ...(data.lane ? { lane: data.lane } : {}), ...(data.restoreCosts === false ? { restoreCosts: false } : {}),
+      allowInitializingShadowCounters: true,
       views: [...readModelLaneViews(data, clock, log, demand, catalogs), ...extra],
     });
     ticker.start();
