@@ -28,6 +28,7 @@ import type { Plan, Task } from "./lib/plan.js";
 import { createProbeVerdictCache, PROBE_VERDICTS_FD, readSharedProbeVerdicts, type ProbeVerdictCache } from "./lib/probe-verdicts.js";
 import { DETACHED_WORK_CAPABILITY, HOSTED_DETACHED_WORK_KINDS, readWorkSpec, type DetachedWorkKind, type DetachedWorkSpec } from "./lib/run-child.js";
 import { forgetRunChildAllocator } from "./lib/run-child-allocator.js";
+import { profilesRunChild, RUN_CHILD_CPU_STEP, withRunChildCpu } from "./lib/run-child-cpu.js";
 import { withRunChildReservation } from "./lib/run-child-reservation.js";
 import type { RunResult } from "./lib/run-result.js";
 import {
@@ -414,7 +415,12 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
       status("failed", "credentials", {}, { class: "spawn_infra_blocked", reasonClass: "spawn_infra_blocked", message: `credential startup failed: ${String(error)}` });
       return 1;
     }
-    if (!probeMode) return await runTaskInChild(spec.value);
+    if (!probeMode) {
+      if (!profilesRunChild(runId)) return await runTaskInChild(spec.value);
+      const work = readWorkSpec(dir);
+      return await withRunChildCpu(() => runTaskInChild(spec.value), (fields) => appendLedger(ledgerPathFor(loadConfig()),
+        { run_id: runId, task_id: spec.value.taskId, step: RUN_CHILD_CPU_STEP, kind: typeof work === "object" ? work.kind : "build", ...fields }));
+    }
     status("starting", "load", {});
     const loadStart = clock();
     const loaded = await (deps.loadRunPath ?? defaultLoadRunPath)() as { runDetachedWork?: RunChildDetachedWork } | undefined;

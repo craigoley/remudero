@@ -21,10 +21,11 @@ import { reasonClass } from "./flow-remedy-gardener.js";
 import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
+import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
 
 type Row = Record<string, unknown>;
 
-export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu"] as const;
+export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu", "run_child_cpu"] as const;
 export type LogRequestForm = (typeof LOG_REQUEST_FORMS)[number];
 
 /** Each text field a request may name, and the row keys that carry it. `reason` and `error` answer as classes only. */
@@ -85,7 +86,7 @@ export const REPEAT_SUCCESS_VERDICTS: ReadonlySet<string> = new Set(["merged", "
 export const REPEAT_COLUMNS = ["step", "ending", "rows", "subjects", "most", "subject"] as const;
 /** Rows of one table an answer prints; the answer always names how many it left out. */
 export const LOG_REQUEST_TABLE_ROWS = 200;
-/** Rows of each ranking of the `loop_blockers`, `main_thread_cpu` and `container_cpu` forms. */
+/** Rows of each ranking of the `loop_blockers`, `main_thread_cpu`, `container_cpu` and `run_child_cpu` forms. */
 const LOOP_BLOCKER_TABLE_ROWS = 25;
 /** BACKSTOP: the different frames one ranking holds in memory. Later ones share one line, so their time is still counted. */
 export const LOOP_BLOCKER_FRAMES = 5_000;
@@ -169,12 +170,12 @@ function selection(value: Row, name: string, fixedSteps?: readonly string[]): Lo
 }
 
 const KEYS_BY_FORM: Record<LogRequestForm, readonly string[]> = {
-  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [],
+  count: ["per"], count_by: ["by"], numbers: ["field", "by"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [], run_child_cpu: [],
 };
 /** The forms that always read the same steps, so a request names none. */
 const FIXED_STEPS: Partial<Record<LogRequestForm, readonly string[]>> = {
   repeats: Object.keys(REPEAT_LIMITS), loop_blockers: [DAEMON_LOOP_STALL_STEPS.profile, RUNTIME_LOOP_STALL_PROFILE_STEP],
-  main_thread_cpu: [DAEMON_LOOP_STALL_STEPS.cpu!], container_cpu: [CONTAINER_CPU_STEP],
+  main_thread_cpu: [DAEMON_LOOP_STALL_STEPS.cpu!], container_cpu: [CONTAINER_CPU_STEP], run_child_cpu: [RUN_CHILD_CPU_STEP],
 };
 
 /** Reads one request file. Anything the form does not name is refused with the reason, never ignored. */
@@ -631,8 +632,8 @@ const usableMs = (value: unknown): number | undefined => (typeof value === "numb
 /** The times of one CPU row that add up, by column. */
 const CPU_TIMES = { profiled: "profiled_ms", busy: "busy_ms", "collecting garbage": "gc_ms", "native code": "native_ms", unread: "unread_ms" } as const;
 
-/** W1-T19097: what the daemon's main thread spends its CPU on, stalls and all, from the rows its stall profiler writes. */
-function mainThreadCpuFold(): Fold {
+/** W1-T19097: what a main thread spends its CPU on, stalls and all, from the rows its profiler writes. */
+function mainThreadCpuFold({ empty, frames }: { empty: string; frames: number }): Fold {
   const callers = new FrameRanking("top_callers", "self_ms");
   const inclusive = new FrameRanking("top_inclusive", "total_ms", true);
   const garbage = new FrameRanking("gc_callers", "self_ms");
@@ -651,10 +652,10 @@ function mainThreadCpuFold(): Fold {
       for (const ranking of [callers, inclusive, garbage]) ranking.add(row, cpuMs);
     },
     result() {
-      if (rows === 0) return { facts: ["No CPU row is recorded in this window. The first one comes about half an hour after a boot."], tables: [] };
+      if (rows === 0) return { facts: [empty], tables: [] };
       const busyMs = (): number => totals[1]!;
       return {
-        facts: [`Each row keeps only its ${THREAD_USE_FRAMES} costliest functions, so every time in a ranking is a lower bound`,
+        facts: [`Each row keeps only its ${frames} costliest functions, so every time in a ranking is a lower bound`,
           `Times that were missing or unusable, counted as 0: ${unusable}`,
           "Garbage collection is booked to the code that ran just before it, which over many samples is the code that makes the garbage",
           "Time in sync children counts as busy, though the thread only waits for them", `Code outside this repository, its packages and Node reads "${OTHER_CODE}"`],
@@ -663,6 +664,30 @@ function mainThreadCpuFold(): Fold {
           ...inclusive.tables("Functions with everything they called", busyMs, CPU_COLUMNS),
           ...garbage.tables("Functions that ran when garbage was collected", busyMs, CPU_COLUMNS)],
       };
+    },
+  };
+}
+
+const daemonThreadCpuFold = (): Fold => mainThreadCpuFold({ frames: THREAD_USE_FRAMES,
+  empty: "No CPU row is recorded in this window. The first one comes about half an hour after a boot." });
+
+/** What run children spent their CPU on: each kind's totals, then the rankings of their main threads. */
+function runChildCpuFold(): Fold {
+  const kinds = new Map<string, number[]>();
+  const thread = mainThreadCpuFold({ empty: "No run child has written a CPU row in this window. One child in eight writes one, as it ends.", frames: RUN_CHILD_CPU_FRAMES });
+  return {
+    add(row, ms) {
+      const kind = word(row, "kind") ?? "(none)";
+      const sums = kinds.get(kind) ?? [0, 0, 0, 0];
+      sums[0]!++;
+      ["wall_ms", "cpu_ms", "children_cpu_ms"].forEach((field, i) => { sums[i + 1]! += usableMs(row[field]) ?? 0; });
+      kinds.set(kind, sums);
+      thread.add(row, ms);
+    },
+    result() {
+      const { facts, tables } = thread.result();
+      const rows = [...kinds].sort((a, b) => b[1][2]! + b[1][3]! - a[1][2]! - a[1][3]!).map(([kind, [n, ...times]]) => [kind, String(n), ...times.map(seconds)]);
+      return { facts, tables: rows.length === 0 ? tables : [table("Run children by kind, in seconds", ["kind", "children", "wall", "own CPU", "CPU of programs they waited for"], rows, LOOP_BLOCKER_TABLE_ROWS), ...tables] };
     },
   };
 }
@@ -795,7 +820,7 @@ function requestWindow(request: LogRequest): LogRequestWindow {
 }
 
 function requestFold(request: LogRequest): RequestFold {
-  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: mainThreadCpuFold, container_cpu: containerCpuFold }[request.form](request);
+  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: daemonThreadCpuFold, container_cpu: containerCpuFold, run_child_cpu: runChildCpuFold }[request.form](request);
   const { untilMs: endMs } = requestWindow(request);
   let rows = 0;
   let replayed = 0;
@@ -877,6 +902,7 @@ Every request has \`instance\` (such as \`core\`, \`console\` or \`site\`; each 
 | loop_blockers | how long the event loops of the daemon and of serve were blocked, and which functions held them longest (its steps are fixed, so it takes no \`steps\`; ask for one loop with \`"where": {"step": "${DAEMON_LOOP_STALL_STEPS.profile}"}\`) | none |
 | main_thread_cpu | what the daemon's main thread spends its CPU on, and which functions make the garbage it collects (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | container_cpu | which work and which programs use the CPU of the daemon's container, from the daemon itself to its reviews, tests and git (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
+| run_child_cpu | what the processes that run builds, fixes and reviews spend their CPU on, by kind and by function; one in eight reports (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 
 Example:
 
