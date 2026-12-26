@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { retroPrompt } from "#src/lib/retro-prompt.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+// @source-text-subject: the paths the retro run declares are a literal inside its command, which no import reaches.
 const source = readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8");
 /** Both prompts a worker can get: with its own shell, and for a surface that has none. */
 const prompts = [false, true].map((shellLess) => retroPrompt("GATHER", "CALIBRATION", "RETRO-1", shellLess));
