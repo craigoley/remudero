@@ -5,19 +5,20 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
 import { runDaemon } from "#src/lib/daemon.js";
 import { requestStop, stopDetail } from "#src/lib/fleet-control.js";
 import { loadPlan } from "#src/lib/plan.js";
 import {
-  ghMirrorApi, liveReviewReasonsMirrorPorts, mirroredReviewsOf, mirrorReviewReasons, renderHeadRecord, REVIEW_REASONS_BRANCH, REVIEW_REASONS_MIRROR_FAILED_STEP,
+  ghMirrorApi, liveReviewReasonsMirrorPorts, mirroredReviewsOf, mirrorReviewReasons, readReviewReasonsRows, renderHeadRecord, REVIEW_REASONS_BRANCH, REVIEW_REASONS_MIRROR_FAILED_STEP,
   REVIEW_REASONS_MIRRORED_STEP, reviewReasonsPath, type MirrorApi, type ReviewReasonsMirrorPorts,
 } from "#src/lib/review-reasons-mirror.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { fakeGitDataGitHub } from "#test/helpers/fake-github.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 type Row = Record<string, unknown>;
 
@@ -48,7 +49,7 @@ function opsRemote(o: { private?: boolean; visibility?: string; failOn?: RegExp 
 function ports(rows: Row[], api: MirrorApi, destination: ReturnType<ReviewReasonsMirrorPorts["destination"]> = { owner: "acme", repo: "remudero-ops" }) {
   const logged: Row[] = [];
   const p: ReviewReasonsMirrorPorts = {
-    readRows: () => [...rows, ...logged], destination: () => destination, api,
+    readRows: () => [...rows, ...logged], readWholeReviews: async () => rows, destination: () => destination, api,
     log: (row) => logged.push({ ...row, ts: String(row.at) }), clock: fixedClock(Date.parse("2026-12-01T10:00:00Z")),
   };
   return { ports: p, logged };
@@ -281,4 +282,72 @@ test("W1-T15465 criterion 3: invariant:mirror-changes-nothing — no status, com
     const without = (steps: string[]) => steps.filter((s) => s !== REVIEW_REASONS_MIRROR_FAILED_STEP);
     assert.deepEqual(without(thrown.steps).filter((s) => !s.startsWith("daemon.cycle")), without(off.steps).filter((s) => !s.startsWith("daemon.cycle")));
   });
+});
+
+/** The record the live reader renders for these rows, read back from a real ledger file. */
+const liveRecord = (t: TestContext, rows: Row[]): string =>
+  renderHeadRecord(mirroredReviewsOf(readReviewReasonsRows(writeLedger(rows, { scope: t }).dir)));
+
+test("W1-T18044: a review that failed outside its criteria records what failed it, and a pass records no failure", (t) => {
+  const met = { criteria: [{ claim: "the flake is fixed", met: true, proof_exec: "executed_pass", reason: "" }] };
+  const reason = "remudero-review: FAIL — weakened-test-bound test/a.test.ts:38 timeout 120000 -> 300000 with no measured reason";
+  const failed = { ...posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), decision_verdict: met,
+    failure_class: "weakened_test_bound", failure_reason: reason };
+  const record = liveRecord(t, [failed]);
+  assert.ok(record.includes(`- Verdict: failure\n- Failed on: weakened_test_bound\n\n\`\`\`text\n${reason}\n\`\`\`\n`), record);
+  assert.equal(record.includes("- Met: false"), false, "no criterion is unmet, so only the new lines say why");
+
+  const unnamed = liveRecord(t, [{ ...failed, failure_class: undefined }]);
+  assert.ok(unnamed.includes("- Failed on: unrecorded"), "a reason with no class is still shown");
+  const passed = liveRecord(t, [posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a2", state: "success" })]);
+  assert.equal(passed.includes("Failed on"), false);
+});
+
+test("W1-T18044: a failed review's record says how many findings the full review holds and where", (t) => {
+  const review = { ...posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), review_record_path: "/state/review-records/SECRET-PATH.json",
+    finding_verified_count: 1, finding_unverified_count: 1 };
+  const record = liveRecord(t, [review]);
+  assert.ok(record.includes(`\n2 findings: see plan/review-findings/pr-41/${HEAD}.md\n`), record);
+  assert.equal(record.includes("SECRET"), false, "the host path stays on the host");
+  assert.ok(liveRecord(t, [{ ...review, finding_unverified_count: 0 }]).includes("\n1 finding: see "));
+
+  for (const [why, row] of [
+    ["a pass has no page", { ...review, state: "success" }],
+    ["a review of a task filed elsewhere has no page", { ...review, review_record_path: undefined }],
+    ["a row that counted no findings claims no count", { ...review, finding_verified_count: undefined }],
+  ] as const) assert.equal(liveRecord(t, [row]).includes("review-findings"), false, why);
+});
+
+test("W1-T18044: a failed review that an older digest holds without its reason is mirrored with it", async () => {
+  const reason = "remudero-review: FAIL — weakened-test-bound test/a.test.ts:38";
+  const whole = { ...posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), failure_class: "weakened_test_bound", failure_reason: reason,
+    review_record_path: "/state/review-records/a.json", finding_verified_count: 2, finding_unverified_count: 0 };
+  const { failure_class: _c, failure_reason: _r, review_record_path: _p, finding_verified_count: _v, finding_unverified_count: _u, ...digested } = whole;
+  const remote = opsRemote();
+  const { ports: p, logged } = ports([digested], remote.api);
+  const asked: number[][] = [];
+  const old = { ...p, readWholeReviews: async (prs: readonly number[]) => { asked.push([...prs]); return [whole]; } };
+
+  const broken = await mirrorReviewReasons({ ...old, readWholeReviews: async () => { throw new Error("archive unreadable"); } });
+  assert.equal(broken.state, "failed");
+  assert.match(String(logged.at(-1)?.error), /could not be read in full: archive unreadable/);
+  assert.equal(remote.refs.size, 0, "no record is pushed without its reason");
+
+  assert.equal((await mirrorReviewReasons(old)).state, "mirrored");
+  assert.deepEqual(asked, [[41]]);
+  const record = remote.file(reviewReasonsPath(41, HEAD))!;
+  assert.ok(record.includes(reason) && record.includes("\n2 findings: see "), record);
+
+  const complete = ports([whole, posted({ ts: "2026-12-01T09:05:00.000Z", attempt: "a2", state: "success", head: HEAD2 })], opsRemote().api);
+  const spared = await mirrorReviewReasons({ ...complete.ports, readWholeReviews: async () => assert.fail("a complete row or a pass needs no second read") });
+  assert.equal(spared.state, "mirrored");
+});
+
+test("W1-T18044: the live port reads a whole review back from an archive", async (t) => {
+  const { dir } = writeLedger([], { scope: t });
+  const row = { ...posted({ ts: "2026-12-01T09:00:00.000Z", attempt: "a1" }), failure_reason: "archived reason" };
+  writeFileSync(join(dir, "ledger.2026-12-02T00-00-00-000Z.ndjson"), `${JSON.stringify(row)}\n`);
+  const live = liveReviewReasonsMirrorPorts(dir, { gh: async () => ({}), clock: fixedClock(0), log: () => {} });
+  assert.deepEqual((await live.readWholeReviews([41])).map((r) => r.failure_reason), ["archived reason"]);
+  assert.deepEqual(await live.readWholeReviews([42]), []);
 });
