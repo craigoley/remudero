@@ -23847,7 +23847,7 @@ async function retroCommand(
         }
         const resumed = expected.mode === "resumed" && expected.reason === "same-provider";
         const freshWriter = worker.provider === "codex" && expected.mode === "fresh-handoff" &&
-          expected.reason === "provider-fresh-only";
+          expected.reason === "codex-writer-fresh-only";
         if (!worker.sessionId || !repaired.sessionId ||
             worker.sessionId.trim() === "" || repaired.sessionId.trim() === "" ||
             (resumed ? repaired.sessionId !== worker.sessionId : !freshWriter || repaired.sessionId === worker.sessionId)) {
