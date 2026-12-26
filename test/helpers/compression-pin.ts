@@ -9,7 +9,8 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect, isDeepStrictEqual } from "node:util";
@@ -100,6 +101,34 @@ export function compressionPinBase(sourcePath: string, testUrl: string, root = R
     gitOutput(realRoot, ["diff", "-U0", "--no-color", "--no-ext-diff", base, "--", sourcePath]));
   assert.deepEqual(cut, [], `${sourcePath}: these comments now stop in mid-sentence; rewrite each as a whole sentence or restore it`);
   return before;
+}
+
+/**
+ * W1-T19119: the pins this branch adds or changes that fail once main holds them, with what each printed. A pin passes on the
+ * pull request that adds it and only then meets main, where {@link compressionPinBase} answers `undefined`: #24256 asserted
+ * a base there and turned main red. Each pin runs in a clone whose origin/main is already this branch's HEAD.
+ */
+export function pinsThatFailOnceLanded(root = REPO_ROOT): Array<{ pin: string; said: string }> {
+  const base = gitOutput(root, ["merge-base", "origin/main", "HEAD"]).trim();
+  const pins = gitOutput(root, ["diff", "--name-only", "--diff-filter=AM", `${base}...HEAD`, "--", "test"]).split("\n")
+    .filter((path) => /(?:^|\/)compress-[^/]*\.test\.ts$/.test(path));
+  if (pins.length === 0) return [];
+  const dir = mkdtempSync(join(tmpdir(), "rmd-landed-pin-"));
+  try {
+    const landed = join(dir, "landed"), head = gitOutput(root, ["rev-parse", "HEAD"]).trim();
+    gitOutput(root, ["clone", "--quiet", "--shared", "--no-checkout", root, landed]);
+    gitOutput(landed, ["checkout", "--quiet", "--detach", head]);
+    gitOutput(landed, ["update-ref", "refs/remotes/origin/main", head]);
+    const modules = join(root, "node_modules");
+    if (existsSync(modules)) symlinkSync(realpathSync(modules), join(landed, "node_modules"), "dir");
+    const { NODE_TEST_CONTEXT: _context, NODE_V8_COVERAGE: _coverage, ...env } = process.env;
+    return pins.flatMap((pin) => {
+      const run = spawnSync(process.execPath, ["--import", "tsx", "--test", "--test-reporter=tap", pin], { cwd: landed, encoding: "utf8", env, maxBuffer: 16 * 1024 * 1024 });
+      return run.status === 0 && /^# pass [1-9]/m.test(run.stdout) ? [] : [{ pin, said: `${run.error ?? ""}${run.stdout}${run.stderr}` }];
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 const CONTEXT = 10;
