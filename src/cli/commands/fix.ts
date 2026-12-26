@@ -6195,9 +6195,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment merge" };
       }
     }
-    const olderTests = pinTrialOpen() ? testsOnMain(baseReproductionFiles(currentCiFailures ?? [])) : [];
-    outdatedTests = olderTests.filter((file) =>
+    const passOnMain = !pinTrialOpen() ? [] : baseReproductionFiles(currentCiFailures ?? []).filter((file) =>
       standingClearProbe(roundLedger, { prNumber: prNumber!, headSha: priorHeadSha }, [file])?.files[0]?.outcome === "passes");
+    outdatedTests = passOnMain.length === 0 ? [] : testsOnMain(passOnMain);
     const priorUnmetClaims = new Set(unmet.map((c) => c.claim));
     // W1-T2328: ci-log evidence this round targets, snapshotted before the strike, the ci-log twin of
     // `priorHeadSha`/`priorUnmetClaims`. Undefined otherwise, which {@link detectCiLogVerdictUnchanged} abstains on;
