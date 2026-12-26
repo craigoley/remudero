@@ -11465,7 +11465,8 @@ export function deferredRequeueTarget(rollup: RollupCheckEntry[] | undefined, na
   };
 }
 
-type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string };
+type DeferredJobRequeue = Extract<JobRequeueOutcome, { kind: "deferred" }>;
+type CheckJobRequeue = { kind: JobRequeueOutcome["kind"] | "held"; note?: string; escalate?: string; refused?: DeferredJobRequeue };
 type RequeueCheck = CancelledRequiredCheck | CiFailure;
 
 /** W1-T5920 — a previously deferred requeue's gate: it waits for its run (a pass blind to it holds, W1-T5953), re-resolves
@@ -11500,10 +11501,15 @@ async function postCheckJobRequeue(deps: SweepDeps, pr: OpenPrView, check: Reque
   const row = requeueRow(deps, pr, check);
   append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields, ...(check.jobId ? { job_id: check.jobId } : {}) });
   const outcome = jobRequeueOutcome(deps.requeueCheck ? await deps.requeueCheck(pr, check) : false);
-  if (outcome.kind !== "deferred") return { kind: outcome.kind };
-  append(deps.ledgerPath, { ...row, pr_url: pr.prUrl, step: CHECK_REQUEUE_DEFERRED_STEP, job_id: check.jobId, refusal: outcome.refusal,
-    outcome: "deferred", error: outcome.error });
-  return { kind: "deferred", note: `"${check.name}" requeue deferred (${outcome.refusal})` };
+  return outcome.kind === "deferred" ? deferCheckRequeue(deps, pr, check, outcome) : { kind: outcome.kind };
+}
+
+/** One check's deferral row for a refusal GitHub gave: its own POST's, or that of an earlier job of the same run. */
+function deferCheckRequeue(deps: SweepDeps, pr: OpenPrView, check: RequeueCheck, refused: DeferredJobRequeue,
+  extra: Record<string, unknown> = {}): CheckJobRequeue {
+  (deps.appendLine ?? appendLedger)(deps.ledgerPath, { ...requeueRow(deps, pr, check), step: CHECK_REQUEUE_DEFERRED_STEP,
+    job_id: check.jobId, refusal: refused.refusal, outcome: "deferred", error: refused.error, ...extra });
+  return { kind: "deferred", note: `"${check.name}" requeue deferred (${refused.refusal})`, refused };
 }
 
 /** W1-T5920 — one job requeue for runSweep: {@link deferredRequeueGate}, then {@link postCheckJobRequeue}. */
@@ -11553,11 +11559,18 @@ export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, a
     REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunAttempt(c) === attempt).map((c) => c.name ?? c.context ?? ""));
 }
 
+/** True when `name` is red only as a consequence of the jobs in `names`: `ci-gate`, or the matrix aggregator of a shard among them.
+ *  A shard red in its own right is itself a failed job outside `names`, so it still keeps its run from a whole re-run. */
+function failsBecauseOf(name: string, names: ReadonlySet<string>): boolean {
+  return name === CI_GATE_CHECK_NAME ||
+    CI_MATRIX_AGGREGATORS.some((a) => a.aggregator === name && [...names].some((n) => a.constituent.test(n)));
+}
+
 /**
- * W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt is re-run by
- * one `rerun-failed-jobs` request (`rerunRunFailedJobs`), which re-runs no green job; each check's bounding row is written first, and a refusal is one deferral per
- * check. Other groups use each check's own job, and once one restarts the run later checks of it are HELD (no POST, no deferral row) for the next pass. `restarted`
- * carries `${headSha}@${runId}` across the pass's loops. Results align with `targets`.
+ * W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt, its
+ * aggregators' consequent reds aside ({@link failsBecauseOf}), is re-run by one `rerun-failed-jobs` request (`rerunRunFailedJobs`), which re-runs no green job; each
+ * check's bounding row is written first, and a refusal is one deferral per check. Other groups use each check's own job: once one restarts the run later checks of it
+ * are HELD (no POST, no deferral row) for the next pass, and once GitHub refuses one the rest take that answer as their own deferral, unsent. `restarted` carries `${headSha}@${runId}` across the pass's loops. Results align with `targets`.
  */
 export async function requeueCheckJobs(
   deps: SweepDeps,
@@ -11583,7 +11596,8 @@ export async function requeueCheckJobs(
     const runKey = runId === undefined ? undefined : `${pr.headSha}@${runId}`;
     const names = new Set(group.map((g) => g.check.name));
     const failed = runId === undefined || !rollup ? undefined : failedJobNamesOfRun(rollup, runId, attempt);
-    const everyFailedJob = failed !== undefined && failed.size === names.size && [...failed].every((n) => names.has(n));
+    const everyFailedJob = failed !== undefined && [...names].every((n) => failed.has(n)) &&
+      [...failed].every((n) => names.has(n) || failsBecauseOf(n, names));
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
       for (const { check, fields } of group) {
         append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
@@ -11600,13 +11614,20 @@ export async function requeueCheckJobs(
       }
       continue;
     }
+    let refusal: DeferredJobRequeue | undefined;
     for (const { index, check, fields } of group) {
       if (runKey !== undefined && restarted.has(runKey)) {
         results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, restarted this pass` };
         continue;
       }
-      results[index] = await postCheckJobRequeue(deps, pr, check, fields);
-      if (results[index]!.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+      if (refusal !== undefined) {
+        results[index] = deferCheckRequeue(deps, pr, check, refusal, { workflow_run_id: runId, refused_with: group[0]!.check.name });
+        continue;
+      }
+      const posted = await postCheckJobRequeue(deps, pr, check, fields);
+      results[index] = posted;
+      if (posted.kind === "dispatched" && runKey !== undefined) restarted.add(runKey);
+      refusal = posted.refused;
     }
   }
   return results;
