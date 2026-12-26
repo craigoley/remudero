@@ -516,7 +516,7 @@ function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof o
     const row = (yield* step(() => fetch(headShaRestArgs(prUrl)))) as RestPullRow;
     return modeOf(prUrl, row.user?.login);
   } catch (error) {
-    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for the risk judge`);
+    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for the risk judge`.replace(/[\r\n]+/g, " "));
     return "block";
   }
 }
@@ -526,7 +526,7 @@ export async function readPrAuthorAsync(prUrl: string, fetch: (args: string[]) =
   try {
     return mapRestPr((await fetch(headShaRestArgs(prUrl))) as RestPullRow).authorLogin;
   } catch (error) {
-    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its ruling waits for the next pass`);
+    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its ruling waits for the next pass`.replace(/[\r\n]+/g, " "));
     return undefined;
   }
 }
