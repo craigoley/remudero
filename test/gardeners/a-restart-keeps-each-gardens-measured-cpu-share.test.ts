@@ -9,13 +9,13 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  cpuShareGardenPassSpawn, GARDEN_CPU_SHARES_FAILED_STEP, GARDEN_CPU_SHARES_FILE, type GardenPassOutcome, type GardenPassSpawn,
+  cpuShareGardenPassSpawn, GARDEN_CPU_SHARES_FILE, type GardenPassOutcome, type GardenPassSpawn,
 } from "#src/lib/garden-registry.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
-import { daemonGardenPassSpawn } from "#src/run-task.js";
+import { daemonGardenPassSpawn } from "#test/helpers/run-task-test.js";
 
 const LOADED = { cores: 8, load1: 45 };
-type Row = { step: string; stage?: unknown };
+type Row = { step: string; reason?: unknown };
 
 function stateDirectory(t: TestContext): string {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}garden-shares-`));
@@ -91,7 +91,7 @@ test("shares that cannot be read are named in a row and charge every garden as u
   writeFileSync(join(stateDir, GARDEN_CPU_SHARES_FILE), "{ torn");
   const lane = daemon(stateDir);
   assert.deepEqual(await startedTogether(lane), ["ci-friction", "selector-shadow"]);
-  assert.deepEqual(lane.rows.map((row) => [row.step, row.stage]), [[GARDEN_CPU_SHARES_FAILED_STEP, "read"]]);
+  assert.deepEqual(lane.rows.map((row) => [row.step, row.reason]), [["garden.telemetry_failed", "cpu-shares-unreadable"]]);
 });
 
 test("a saved entry that is no garden's share is left out", async (t) => {
@@ -106,7 +106,7 @@ test("a share that cannot be saved is named in a row and the lane keeps running"
   mkdirSync(join(stateDir, GARDEN_CPU_SHARES_FILE, "taken"), { recursive: true });
   const lane = daemon(stateDir, 0.05);
   assert.equal(await lane.run("plan", [], { stopped: false }), 0);
-  await until(() => lane.rows.some((row) => row.stage === "write"));
+  await until(() => lane.rows.some((row) => row.reason === "cpu-shares-write-failed"));
   assert.equal(await lane.run("test", [], { stopped: false }), 0);
 });
 

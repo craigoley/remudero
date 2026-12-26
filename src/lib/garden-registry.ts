@@ -241,7 +241,6 @@ export const UNMEASURED_GARDEN_CPU_SHARE = 0.5;
  *  unmeasured again. MEASURED 2026-12-26: after a restart, two passes that used about 0.05 of a core each were charged half
  *  a core each, and fourteen gardens waited 18 minutes behind them on a loaded host. */
 export const GARDEN_CPU_SHARES_FILE = "garden-cpu-shares.json";
-export const GARDEN_CPU_SHARES_FAILED_STEP = "garden.cpu_shares_failed";
 
 /** The shares an earlier daemon saved. A missing file is a first boot; an unreadable one is logged, and both charge every
  *  garden as unmeasured. An entry that names no garden, or holds no share, is left out. */
@@ -252,7 +251,7 @@ function savedGardenCpuShares(path: string, log: (step: string, extra?: Record<s
       if (isRegisteredGardenName(name) && typeof share === "number" && Number.isFinite(share) && share >= 0) shares.set(name, share);
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(GARDEN_CPU_SHARES_FAILED_STEP, { stage: "read", error: String((error as Error)?.message ?? error) });
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") log("garden.telemetry_failed", { reason: "cpu-shares-unreadable", error: String((error as Error)?.message ?? error) });
   }
   return shares;
 }
@@ -294,7 +293,7 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
   /** One write at a time, so an older set of shares never replaces a newer one. */
   const save = (path: string): void => {
     saving = saving.then(() => writeAtomicAsync(path, JSON.stringify(Object.fromEntries(shares)) + "\n"))
-      .catch((error: unknown) => log(GARDEN_CPU_SHARES_FAILED_STEP, { stage: "write", error: String((error as Error)?.message ?? error) }));
+      .catch((error: unknown) => log("garden.telemetry_failed", { reason: "cpu-shares-write-failed", error: String((error as Error)?.message ?? error) }));
   };
   const running = new Set<{ share: number }>();
   const runningShare = (): number => [...running].reduce((sum, pass) => sum + pass.share, 0);
