@@ -11,6 +11,8 @@
 # R139: the mutation gate now prints NO POSITIVE CONTROL and says no ratchet verdict has ever been recorded, after R137's
 # 5 runs and R138's 1. A count that reads 5, 1, 0 over three cycles while calling itself lifetime is a window. G-17's retro lane
 # drops from 1 row ($2.03) to 0 as its window start moves ~4 hours.
+# R140: the mutation gate prints 1 recorded run (304 killed / 39 survived) again after R139's none, so its lifetime count
+# reads 5, 1, 0, 1 over four cycles. G-17's window moved to 12-23T18:46Z -> 12-25T23:29Z and triage reappears at 4 rows.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
 status: open
