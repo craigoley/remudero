@@ -13,7 +13,7 @@ import type { Plan, Task } from "#src/lib/plan.js";
 import type { BoardCatalogContext } from "#src/lib/serve-plan-reload.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
-import { inboxCommand } from "#src/run-task.js";
+import { inboxCommand } from "#test/helpers/run-task-test.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 
 const PUBLIC = "W1-T1";
