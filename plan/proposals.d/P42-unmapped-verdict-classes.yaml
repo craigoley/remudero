@@ -13,6 +13,10 @@
 # handed_off verdicts are mostly merged work. The join and the discrepancy list read different run populations (DR-5).
 # R140: the merge-state join excludes 22 handed_off runs and leaves 8 unmapped beside incomplete x5; no gather section
 # names one member of either. No blocked_* verdict was recorded this cycle.
+# R141: the merge-state join excludes 12 handed_off runs, exactly the owners of the twelve new ships (dispatched 23:14:57Z-23:15:16Z),
+# and leaves 13 unmapped while the discrepancy list credits twelve gate-side merges on earlier runs; incomplete x10 and failed x2 are unnamed.
+# R142: the merge-state join excludes 12 handed_off runs and leaves 5 unmapped, while gate-side merges are credited on fourteen
+# more runs begun before the 00:45Z marker, which the join never reads; incomplete x15, failed x4 and no_pr x2 are unnamed.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

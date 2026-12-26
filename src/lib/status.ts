@@ -219,7 +219,7 @@ const BOARD_GH_SERVER_RETRY_DELAY_MS = 250;
 function isTransientGhServerFailure(err: unknown): boolean {
   const e = err as { message?: unknown; stderr?: unknown } | null;
   const detail = `${String(e?.stderr ?? "")}\n${String(e?.message ?? "")}`;
-  return /\bHTTP\s+(?:502|503|504)\b/i.test(detail);
+  return /\bHTTP\s+(?:500|502|503|504)\b/i.test(detail);
 }
 
 /** Retry only an individual, idempotent board API page; persistent errors still reach the gateway catch. */
@@ -1104,6 +1104,8 @@ export function readLedgerUnionBounded(
     rotationRecords?: LedgerRotationHook;
     /** W1-T9981: parses only the raw lines this accepts, live and rotated alike; omitted, every line is parsed. */
     keep?: (line: string) => boolean;
+    /** W1-T19031: receives each archive whose read failed; the answer keeps the rows of the others, as without it. */
+    onUnreadArchive?: (path: string) => void;
   } = {},
 ): LedgerLines {
   const ledgerFs = opts.ledgerFs ?? realLedgerFs;
@@ -1126,6 +1128,7 @@ export function readLedgerUnionBounded(
     },
     statusLedgerUnionFsDeps(ledgerFs, opts),
   );
+  for (const archive of read.unread) opts.onUnreadArchive?.(archive);
   return withReadMeta(read.rows, (live.torn ?? 0) + read.torn, live.present);
 }
 
@@ -3544,6 +3547,11 @@ export const INDEPENDENT_BLOCK_BASE_BACKOFF_MS = 60 * 60 * 1000;
 /** The stops that release on a back-off plus new evidence. Data a build could not fetch arrives as a merge or a changed
  *  record, and until this list named that stop nothing could start such a task again. */
 const LATCH_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr", EXTERNAL_DATA_VERDICT]);
+/** W1-T18880: how long a `failed`/`no_pr` latch waits with no merge and no changed record before the clock alone re-offers
+ *  its task; each further failure in a row doubles it, counted from the block. */
+export const INDEPENDENT_BLOCK_QUIET_WAIT_MS = 24 * 60 * 60 * 1000;
+/** W1-T18880: the verdicts a quiet wait may release. A stop for data a build could not fetch keeps waiting for evidence. */
+const QUIET_RELEASING_VERDICTS: ReadonlySet<string> = new Set(["failed", "no_pr"]);
 /** W1-T7533: the ledger step a writer records once per released latch, keyed by `blocking_run_id`. */
 export const INDEPENDENT_BLOCK_RELEASED_STEP = "dispatch.independent_block_released";
 
@@ -3553,8 +3561,9 @@ export interface IndependentBlockRelease {
   blockingRunId: string;
   blockedAt: string;
   /** W1-T18537, `scope_granted`: the record now declares every file that the stopped build asked for.
-   *  W1-T18774, `proof_corrected`: the record no longer holds the proof that kept the finished build from opening. */
-  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted" | "proof_corrected";
+   *  W1-T18774, `proof_corrected`: the record no longer holds the proof that kept the finished build from opening.
+   *  W1-T18880, `waited_alone`: no merge and no changed record came, and the quiet wait ended. */
+  evidence: "main_moved" | "contract_revised" | "provider_recovered" | "scope_granted" | "proof_corrected" | "waited_alone";
   /** For `main_moved`: the first merge credit (any task) dated after the block. */
   mergedTaskId?: string;
   mergedAt?: string;
@@ -3565,7 +3574,7 @@ export interface IndependentBlockRelease {
   recoveredStep?: string;
   /** Consecutive `failed`/`no_pr` latches on this task, this one included. */
   latchCount: number;
-  /** The back-off served: the base doubled for each earlier consecutive latch. */
+  /** The back-off served: the base doubled for each earlier consecutive latch; for `waited_alone`, the quiet wait. */
   backoffMs: number;
   /** A {@link INDEPENDENT_BLOCK_RELEASED_STEP} row already names this blocking run, so it is not re-ledgered. */
   receiptRecorded: boolean;
@@ -3711,6 +3720,8 @@ export function isIdenticalPrOpenRefusal(
  * (`record`): it is checked again, not built again. A record that still holds that proof keeps the wait.
  * W1-T8676: a `failed` latch from a worker error releases at once when the same provider later ends a worker
  * call clean, for any task: the task did nothing wrong, and that row is the evidence the provider is back.
+ * W1-T18880: a `failed`/`no_pr` latch that neither of those freed is offered again once 24 h, doubled for each earlier failure in
+ * a row, have passed since the block (`waited_alone`); until then `retryAtMs` names that time. An identical refusal never is.
  * W1-T17685: when the latched run's PR open was refused exactly as the task's previous refused one, a merge is no evidence
  * and only a revised contract releases it. A run handed off before it opened a PR keeps the streak. */
 export function independentFailureLatch(
@@ -3928,6 +3939,15 @@ export function independentFailureLatch(
       const merge = hold === undefined ? firstMergeAfter(lines, failureLatch.ms, index) : undefined;
       if (merge) {
         return { blocked: false, release: { ...served, evidence: "main_moved", mergedTaskId: merge.taskId, mergedAt: merge.ts } };
+      }
+      // W1-T18880: nothing changed, so only the clock can end the hold; an identical refusal gets neither release nor retry time,
+      // and neither does a harness commit refusal still standing (W1-T17841: time alone does not release it).
+      if (hold === undefined && harnessRefusalRun === undefined && typeof failureLatch.verdict === "string" && QUIET_RELEASING_VERDICTS.has(failureLatch.verdict)) {
+        const quietMs = INDEPENDENT_BLOCK_QUIET_WAIT_MS * 2 ** (latchCount - 1);
+        if (now - failureLatch.ms >= quietMs) {
+          return { blocked: false, release: { ...served, backoffMs: quietMs, evidence: "waited_alone" } };
+        }
+        retryAtMs = failureLatch.ms + quietMs;
       }
     } else retryAtMs = failureLatch.ms + backoffMs;
   }

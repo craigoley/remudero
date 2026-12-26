@@ -15,14 +15,16 @@ import { hostedPreopenGateRun } from "#src/cli/commands/run-task-verb.js";
 import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
-  HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
+  HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_JOB, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
   findSecretInNewCommits, hostedGateLedgerFields, hostedGateTarget, leakGrepPatterns, startHostedGate, type HostedGatePorts,
 } from "#src/lib/preopen-gate-hosted.js";
-import { classifyHostedGate, preopenGateLedgerFields, runPreopenGate, type GateRun, type PreopenGateOptions, type PreopenGateResult } from "#src/lib/preopen-gate.js";
+import { HOSTED_LIMITS } from "#src/lib/nearby-suites.js";
+import { hostedGateStanding } from "#src/lib/preopen-gate-health.js";
+import { classifyHostedGate, PREOPEN_GATE_STEP, preopenGateLedgerFields, runPreopenGate, type GateRun, type PreopenGateOptions, type PreopenGateResult } from "#src/lib/preopen-gate.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import {
-  failedAt, HEAD, HOST_FAIL, HOST_PASS, hostedWorld, KEY, NOW, OTHER_HEAD, passed, storedZip, TARGET, zipOf, type Files, type World,
+  at, failedAt, HEAD, HOST_FAIL, HOST_PASS, hostedWorld, KEY, NOW, OTHER_HEAD, passed, storedZip, TARGET, zipOf, type Files, type World,
 } from "#test/helpers/hosted-gate-world.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -54,7 +56,7 @@ test("W1-T17962 criterion 1: one gate row carries the hosted verdict, its queue 
   assert.deepEqual(Object.fromEntries(Object.entries(row).filter(([key]) => key.startsWith("hosted_"))), {
     hosted_outcome: "answered", hosted_gate_id: gateId(), hosted_head: HEAD, hosted_run_id: 7,
     hosted_result: "pass", hosted_failed: [], hosted_host_result: "pass", hosted_agrees: true,
-    hosted_gate_ms: 90_000, hosted_queue_ms: 12_000, hosted_run_ms: 120_000, hosted_ref: "deleted", hosted_held_ms: 0,
+    hosted_gate_ms: 90_000, hosted_queue_ms: 12_000, hosted_run_ms: 120_000, hosted_total_ms: 132_000, hosted_ref: "deleted", hosted_held_ms: 0,
   });
   assert.match(gateId(), /^\d{13}-[0-9a-f]{12}$/, "the id the workflow's own check admits");
 });
@@ -127,7 +129,26 @@ for (const host of [HOST_PASS, HOST_FAIL]) {
 test("W1-T17962 criterion 2: an unfinished run is named on the row, and is looked at once and never waited for", async () => {
   const { row, events } = await gateBeside({ run: { status: "in_progress" } });
   assert.equal(row.hosted_run_id, 7);
-  assert.deepEqual(events.filter((event) => event.startsWith("read ")), [`read workflows/${HOSTED_GATE_WORKFLOW}/runs`]);
+  assert.deepEqual(events.filter((event) => event.startsWith("read ")), [`read workflows/${HOSTED_GATE_WORKFLOW}/runs`, "read runs/7/jobs"]);
+});
+
+test("hosted gate: the light gate's answer is taken while the run's suites go on, with the light gate's own times", async () => {
+  const suite = (n: number, fields: Record<string, unknown>) => ({ name: `preopen-suites-hosted (${n}/3)`, status: "completed", started_at: at(20), completed_at: at(300), ...fields });
+  const suiteJobs = [suite(1, {}), suite(2, { status: "in_progress", completed_at: null })];
+  const times = (row: Record<string, unknown>) => [row.hosted_outcome, row.hosted_result, row.hosted_queue_ms, row.hosted_run_ms, row.hosted_total_ms];
+  const going = await gateBeside({ run: { status: "in_progress" }, job: { status: "completed", completed_at: at(132) }, suiteJobs });
+  assert.deepEqual(times(going.row), ["answered", "pass", 12_000, 120_000, undefined], "a run that goes on has no total yet");
+  assert.equal(hostedGateStanding([{ ts: at(0), step: PREOPEN_GATE_STEP, ...going.row }], NOW).waitMs, 132_000, "the next build waits no longer than the light gate takes");
+  const ended = await gateBeside({ suiteJobs: [suite(1, {}), suite(2, { completed_at: at(310) })] });
+  assert.deepEqual(times(ended.row), ["answered", "pass", 12_000, 120_000, 310_000]);
+  for (const world of [
+    { suiteJobs, run: { status: "in_progress" } },
+    { suiteJobs: [suite(1, {})], run: { status: "in_progress" }, job: { name: "another job", status: "completed" } },
+    { suiteJobs, run: { status: "in_progress" }, job: { status: "completed", completed_at: at(132) }, artifact: { name: `${HOSTED_GATE_EVENT}-another` } },
+  ] satisfies World[]) {
+    const { row } = await gateBeside(world);
+    assert.deepEqual([row.hosted_outcome, row.hosted_reason], ["unfinished", "the run is in_progress"], "the light gate still runs, or its artifact is not listed yet");
+  }
 });
 
 test("W1-T17962 criterion 2: a read or a deletion that does not end is given up at the limit", async () => {
@@ -366,11 +387,11 @@ test("W1-T17962 criterion 5: the build's own ports push, list and delete the ref
   assert.ok((await run.readZip(["api", "repos/acme/core/actions/artifacts/9/zip"])).equals(zip), "a binary body survives the transport byte for byte");
 });
 
-interface Step { uses?: string; run?: string; if?: string; with?: Record<string, unknown>; "continue-on-error"?: boolean; "timeout-minutes"?: number }
+interface Step { id?: string; uses?: string; run?: string; if?: string; with?: Record<string, unknown>; "continue-on-error"?: boolean; "timeout-minutes"?: number }
 
 test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret and saves no cache", () => {
   const text = readFileSync(join(REPO_ROOT, ".github/workflows", HOSTED_GATE_WORKFLOW), "utf8");
-  const workflow = parse(text) as { "run-name": string; on: unknown; permissions: unknown; jobs: Record<string, { permissions?: unknown; "timeout-minutes": number; if: string; steps: Step[] }> };
+  const workflow = parse(text) as { "run-name": string; on: unknown; permissions: unknown; jobs: Record<string, { name: string; strategy: { "fail-fast": boolean; matrix: { include: Array<{ part: string; check: string }> } }; permissions?: unknown; "timeout-minutes": number; if: string; steps: Step[] }> };
   assert.deepEqual(workflow.permissions, { contents: "read" });
   assert.deepEqual(workflow.on, { repository_dispatch: { types: [HOSTED_GATE_EVENT] } }, "nothing but the harness's own event starts it");
   assert.equal(workflow["run-name"], `${HOSTED_GATE_EVENT} \${{ github.event.client_payload.gate_id }}`, "the name the harness finds the run by");
@@ -395,6 +416,26 @@ test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret
   for (const script of scripts) assert.doesNotMatch(script, /\$\{\{/, "the payload reaches a script through the environment only");
   assert.match(scripts[0]!, /\[\[ "\$GATE_ID" =~ \^\[0-9\]\{13\}-\[0-9a-f\]\{12\}\$ \]\]/);
   assert.match(scripts[0]!, /\[\[ "\$HEAD_SHA" =~ \^\[0-9a-f\]\{40\}\$ \]\]/);
+  // One part is the light gate, found by its job's name. The others never run its steps, nor it theirs.
+  assert.deepEqual([job.name, job.strategy["fail-fast"]], ["${{ matrix.check }}", false]);
+  assert.deepEqual(job.strategy.matrix.include.map(({ part, check }) => [part, check]), [
+    ["gate", HOSTED_GATE_JOB], ...["1/3", "2/3", "3/3"].map((part) => [part, `preopen-suites-hosted (${part})`]),
+  ], "a harness that reads the first job reads the gate's");
+  const only = (condition: string) => job.steps.filter((step) => step.if?.includes(`matrix.part ${condition} 'gate'`)).map((step) => step.id);
+  assert.deepEqual([only("=="), only("!=")], [["gate", "collect"], ["plan", "suites", "report"]]);
+  const suites = job.steps.find((step) => step.id === "suites")!.run!;
+  const [before, after] = suites.split("node --import tsx scripts/nearby-suites.mjs");
+  assert.match(before!, /::stop-commands::\$stop/);
+  assert.match(before!, /as_nobody=\(sudo -u nobody env -i /);
+  assert.match(after!, /-- "\$\{as_nobody\[@\]\}"\) \|\| code=\$\?\n/, "the suites run as nobody, and a red one leaves the step green");
+  assert.equal(suites.match(/^ *(?!sudo |"\$\{as_nobody)\S.*\b(npm|git)\b.*$/m), null, "nothing of the head runs as the runner's own user");
+  assert.deepEqual(uses.filter((step) => step.uses!.startsWith("actions/upload-artifact@")).map((step) => step.with?.name), [
+    `${HOSTED_GATE_EVENT}-\${{ github.event.client_payload.gate_id }}`, `${HOSTED_GATE_EVENT}-\${{ github.event.client_payload.gate_id }}-suites-\${{ strategy.job-index }}`,
+  ]);
+  for (const step of [scripts.find((script) => script.includes("receipt.json"))!, job.steps.find((step) => step.id === "report")!.run!]) {
+    assert.match(step, /! -L "\$file" \] && \[ "\$\(stat -c %s "\$file"\)" -le 1048576 \]/, "no link and no large file is uploaded");
+  }
+  assert.ok(job.steps.find((step) => step.id === "suites")!["timeout-minutes"]! * 60_000 > HOSTED_LIMITS.endMs, "a part ends by itself, and writes its report");
   // The run belongs to main's newest commit, so a red step would read as a red main.
   for (const step of job.steps) assert.equal(step["continue-on-error"], true);
   for (const step of job.steps.slice(1)) assert.match(step.if ?? "", /steps\.\w+\.outcome == 'success'/, "no step runs past a failed one");

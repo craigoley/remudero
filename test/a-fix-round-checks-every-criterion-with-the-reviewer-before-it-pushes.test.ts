@@ -135,6 +135,8 @@ async function strike(opts: {
     testTheater: false, summary: state === "failure" ? "unmet: the parser rejects a torn row" : "met", floorDegraded: false,
     capped: false, keywordOnly: false, planOnly: false, headSha: base, reviewerOutcome: state });
   const host: FixCommandHost = { ...fixCommandHost(), ...(opts.wired === false ? { runFixSelfCheck: undefined } : {
+    // W1-T18907 records proofs before the check; its own suite covers that, so no proof child starts here.
+    runSelfCheckProof: async () => { throw new Error("not run in this suite"); },
     runFixSelfCheck: async (args: FixSelfCheckRunArgs): Promise<FixSelfCheckRunResult> => {
       rig.events.push(`self-check ${args.commitSha}`);
       rig.checks.push(args);

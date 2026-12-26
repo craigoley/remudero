@@ -125,8 +125,8 @@ test("W1-T7533: a failed latch re-offers its task after main moves and the back-
 });
 
 test("W1-T7533: an unchanged base or an unexpired doubled back-off keeps the latch", () => {
-  // No merge on main and an unchanged contract: a retry would meet the same failure, at any age.
-  const unchanged = project(failedRun(0, "r1"), 1000 * HOUR);
+  // No merge on main and an unchanged contract: only the quiet wait (W1-T18880, a day) re-offers it, never the back-off.
+  const unchanged = project(failedRun(0, "r1"), 20 * HOUR);
   assert.equal(unchanged.independentFailureBlocked, true);
   assert.equal(unchanged.status, "blocked");
   assert.equal(unchanged.independentBlockRelease, undefined);

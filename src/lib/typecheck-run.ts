@@ -54,6 +54,7 @@ import {
   typecheckArgs,
   typecheckEnv,
   typecheckPeakBytes,
+  watchTypecheckReuse,
   worktreeBuildInfoPath,
   WORKTREE_LOCK_BEAT_MS,
   WORKTREE_LOCK_MISSED_BEATS,
@@ -377,11 +378,11 @@ function runHeldTypecheck(
     try {
       for (const pass of prepared.passes) {
         held?.beat();
-        const at = observations.push(undefined) - 1;
+        const at = observations.push(undefined) - 1, reuse = watchTypecheckReuse(pass.buildInfo);
         const res = (opts.spawn ?? (inParts ? captureSpawn : inheritSpawn))(
           join(root, "node_modules", ".bin", "tsc"), [...pass.args, ...tight, ...extraArgs], root, typecheckEnv(process.env), held?.path,
         );
-        observations[at] = res.observation;
+        observations[at] = { ...res.observation, reuse: reuse() };
         if (res.stdout) process.stdout.write(newDiagnostics(seen, res.stdout));
         if (res.error) {
           log(`typecheck: could not run tsc: ${res.error.message}`);

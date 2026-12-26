@@ -832,7 +832,7 @@ export function buildSweepEffects(
     },
     depReviewCommandImpl: (pr, rest) => depReviewCommand(pr, rest, { root: repoRoot, landingStateRoot: feedbackLandingStateRoot }),
     dispatchFixPreflightStandDownImpl: dispatchFixPreflightStandDown,
-    ghLiveStateImpl: ghLiveStateAsync,
+    ghLiveStateImpl: (prUrl: string) => ghLiveStateAsync(prUrl, true),
     fixRungTaskForImpl: fixRungTaskFor,
     resolveTaskContractAtHeadImpl: resolveFixRungTaskContractAtHeadAsync,
     ...(taskContractAdvanceAtHead === undefined ? {} : {
