@@ -430,7 +430,7 @@ import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, 
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
-import { liveRepeatPorts } from "./lib/scout-repeats.js";
+import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
 import { loadTestManifestProbe, refreshTestManifestProposalAsync, testGardenSpec, testManifestProposalPath, type TestProposalFeed } from "./lib/test-gardener.js";
@@ -35712,6 +35712,8 @@ export async function planCommand(
     // same way unless the linter itself is in the loop. `decidePlanArchitect` is UNCHANGED.
     let worker!: WorkerResult;
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
+      await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
     const loop = await runRelintLoop({
       lane: "plan",
       filedIds: reservedIds,
@@ -35741,9 +35743,7 @@ export async function planCommand(
         });
         const changed = worktreeChangedFiles(worktreePath);
         const result = { decision: decidePlanArchitect({ verdict: parsePlanVerdict(workerTranscript(worker)), changedFiles: changed }), changedFiles: changed };
-        changedTaskLint = result.decision.action === "propose"
-          ? await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view)
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("plan.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35799,9 +35799,7 @@ export async function planCommand(
       removePlanWorktree();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint,
-      () => runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removePlanWorktree();
@@ -37603,8 +37601,8 @@ export function priorVerifyHumanVerdicts(rows: readonly Record<string, unknown>[
  *  and policy. The risk judge is built on first use, as {@link productionVerifyHumanRelease}'s is. */
 /**
  * W1-T10371: the operator's four mechanical rulings' ports, wired from the ledger union and the gardeners' own windows. A symptom has a reader only for the
- * families whose history the ledger holds: a scout record's own step (rows across {@link SCOUT_WINDOW_MS}) and a ci-friction record's cause key (rounds
- * across {@link CI_FRICTION_HALF_LIFE_MS}). Every other family reads as undefined, which the rules treat as undecided, so it keeps the judge path it had. A
+ * families whose history the ledger holds: a scout record's own step (rows across {@link SCOUT_WINDOW_MS}) or its repeated cause ({@link repeatReading}),
+ * and a ci-friction record's cause key (rounds across {@link CI_FRICTION_HALF_LIFE_MS}). Every other family reads as undefined, which the rules treat as undecided, so it keeps the judge path it had. A
  * release goes through {@link approveParkedTask}, whose every guard stands. W1-T12838: each reading names its corpus span ({@link ledgerCorpusSpan});
  * activity is {@link unionTaskActivity}.
  */
@@ -37622,7 +37620,7 @@ export function productionMechanicalPort(opts: {
   return {
     read: (tasks) => {
       const nowMs = clock.now();
-      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
+      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((step) => isRepeatCause(step) ? REPEATS_READ_STEP : step))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
       let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
@@ -37640,6 +37638,7 @@ export function productionMechanicalPort(opts: {
               scoutRows = withoutScoutWaits(read.rows);
             }
             const step = origin.slice("scout:".length);
+            if (isRepeatCause(step)) return repeatReading(scoutRows, step, nowMs, SCOUT_WINDOW_MS);
             const filing = filingEvidenceOf(task, SCOUT_WINDOW_MS);
             return { ...countStepRows(scoutRows, step, nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
           }

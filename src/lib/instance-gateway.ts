@@ -18,7 +18,7 @@
  * `deploy/serve-container.sh` makes from the registry's `state_dir`. Its checkout (and plan) is
  * `repos/<repo>`, where the daemon clones every repo it manages (`join(config.root, "repos", repo)`).
  */
-import { accessSync, constants, readFileSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { observeSelectedRegistry, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
 import { access, readdir, stat } from "node:fs/promises";
@@ -27,7 +27,7 @@ import { coldAnalyticsSnapshot, createAnalyticsSnapshotCache, type AnalyticsSnap
 import { buildRecentRoute, buildStatusRoute, STALE_SOURCE_HEADER, type BoardDeps } from "./board.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { escalate, escalationDestinationAt, escalationIssueRepositories, escalationTaskId, ghIssueGateway, ghIssueGatewayAsync, issueUrlRepository, NEEDS_HUMAN_LABEL, operatorNotifyLogins, type AsyncIssueGateway, type IssueGateway } from "./escalate.js";
-import { createLivenessRowReader, evaluateFleetLiveness, livenessEscalation, livenessTaskId, readLivenessRows, recoveredSweepAtMs, type InstanceLiveness, type LivenessInstance, type ReadLastRows } from "./fleet-liveness.js";
+import { createLivenessRowReader, evaluateFleetLiveness, livenessEscalation, livenessTaskId, LivenessLedgerUnreadableError, readLivenessRows, recoveredSweepAtMs, type InstanceLiveness, type LivenessInstance, type ReadLastRows } from "./fleet-liveness.js";
 import { ghExec } from "./github-transport.js";
 import { appendLedger } from "./ledger.js";
 import { parseInstanceRegistry, type RegistryInstance } from "./instance-registry.js";
@@ -585,10 +585,34 @@ function settleRecoveredPage(judged: InstanceLiveness, nowMs: number, pages: Liv
   pages.closing.set(name, attempt);
 }
 
+/** The folder beside the gateway's ledger that names each instance whose ledger it has read, so a restart still knows. */
+const INSTANCES_READ_DIR = "fleet-instances-read";
+const readMarker = (instance: LivenessInstance, ledgerPath: string): string => join(dirname(ledgerPath), INSTANCES_READ_DIR, instance.name);
+
+function rememberRead(instance: LivenessInstance, ledgerPath: string): void {
+  const marker = readMarker(instance, ledgerPath);
+  try {
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, "", { flag: "a" });
+  } catch (error) {
+    void error; // Reason: the liveness judgement never depends on this memory, and the next tick tries again.
+  }
+}
+
+/**
+ * True when this host has no folder for the instance and its ledger was never read here: only an install creates the
+ * folder. OBSERVED 2026-12-25: a project registered before its install wrote 1,438 `fleet.instance_unreadable` rows in one
+ * day. The read model already says that such a project is not installed. An instance that was read before is at fault.
+ */
+function notInstalledHere(instance: LivenessInstance, ledgerPath: string): boolean {
+  return !existsSync(dirname(instance.stateDir)) && !existsSync(readMarker(instance, ledgerPath));
+}
+
 /**
  * One judgement of every watched instance. A DOWN instance escalates ONCE — `down` remembers it
  * across ticks, and escalate()'s open-issue dedup covers a gateway restart. Coming back up ledgers
- * `fleet.instance_recovered`. An unreadable ledger is logged and judged nothing. With `pages` (W1-T17725), an instance
+ * `fleet.instance_recovered`. An unreadable ledger is logged and judged nothing, but one that is absent because its
+ * instance is not installed ({@link notInstalledHere}) is no fault and is not logged. With `pages` (W1-T17725), an instance
  * that sweeps again has its page closed, also one an earlier gateway opened.
  */
 export function checkInstanceLiveness(
@@ -600,9 +624,12 @@ export function checkInstanceLiveness(
   const unreadable = new Set<string>();
   const guardedRead: ReadLastRows = (instance, sinceMs) => {
     try {
-      return read(instance, sinceMs);
+      const rows = read(instance, sinceMs);
+      rememberRead(instance, deps.ledgerPath);
+      return rows;
     } catch (error) {
       unreadable.add(instance.name);
+      if (error instanceof LivenessLedgerUnreadableError && notInstalledHere(instance, deps.ledgerPath)) return [];
       deps.log?.("fleet.instance_unreadable", { instance: instance.name, reason: String((error as Error).message ?? error) });
       return [];
     }
