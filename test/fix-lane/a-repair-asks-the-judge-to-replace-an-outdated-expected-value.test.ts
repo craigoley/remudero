@@ -49,7 +49,7 @@ const record = `- id: ${taskId}
 `;
 const olderText = (value: number, extra = "") => `import assert from "node:assert/strict";
 import { test } from "node:test";
-import { value } from "../src/declared.js";
+import { value } from "#src/declared.js";
 test("the value", () => {
   assert.equal(value, ${value});
   assert.ok(value > 0);${extra}
