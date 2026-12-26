@@ -179,9 +179,12 @@ test("W1-T15284: full test-tree population matches the comment-aware baseline", 
     thresholdDays: THRESHOLD,
   });
   assert.ok(result.population > 50, "positive control: the census sees the test corpus");
-  assert.deepEqual(result.populationByFile, RECORDED_POPULATION_BY_FILE);
-  assert.equal(result.population, Object.values(RECORDED_POPULATION_BY_FILE).reduce((sum, count) => sum + count, 0));
-  assert.deepEqual(refusePopulationDrop(result.populationByFile), []);
+  // The ledger ratchets one way. A change that adds a dated fixture needs no edit here: an exact match would turn main
+  // red whenever two such changes merged (11 raised a count between 2026-12-24 and 2026-12-26).
+  assert.deepEqual(refusePopulationDrop(result.populationByFile), [], "no file counts fewer stamps than recorded");
+  assert.ok(Object.keys(RECORDED_POPULATION_BY_FILE).length > 300, "the ledger covers the corpus, not a sample of it");
+  const added = "test/zz-new-dated-fixture.test.ts";
+  assert.deepEqual(refusePopulationDrop({ ...result.populationByFile, [added]: 1 }), [], "a new dated fixture is not refused");
 });
 
 
