@@ -407,7 +407,7 @@ export function riskCasePrompt(location: SettledCorpusLocation, inputDigest: str
 }
 
 /** Settle every case the rows allow, keep those whose prompt is held, and drop captured prompts that no case will use. */
-export function updateRiskCases(location: SettledCorpusLocation, rows: Iterable<Readonly<Record<string, unknown>>>, nowMs: number): {
+export function updateRiskCases(location: SettledCorpusLocation, rows: readonly Readonly<Record<string, unknown>>[], nowMs: number): {
   cases: RiskCase[]; withoutPrompt: number; twins: number; pruned: number;
 } {
   const directory = openCorpusDirectory(location, true)!;

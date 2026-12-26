@@ -28,6 +28,12 @@ const ruling = (n: number, action: string, more: Record<string, unknown> = {}) =
   step: "risk_judge.decision", ts: iso(NOW - 9 * DAY), pr_url: url(n), pr_number: n, head_sha: head(n), action, input_digest: digest(n), ...more,
 });
 const mergedAt = (n: number, ms: number) => ({ step: "pr.terminal", pr_url: url(n), pr_number: n, state: "merged", merged_at: iso(ms) });
+/** What a task run writes for its own pull request: only `pr.opened` holds the address, and the prompt is named by the shadow pair. */
+const taskRun = (n: number, action = "proceed", captured = digest(n)) => [
+  { step: "risk_judge.decision", ts: iso(NOW - 9 * DAY), run_id: `RUN-${n}`, pr_number: n, head_sha: head(n), action },
+  { step: "shadow_judge.paired", run_id: `RUN-${n}`, surface: "risk", decision_key: `W1-T${n}:${head(n)}`, primary_decision: "low", input_digest: captured },
+  { step: "pr.opened", run_id: `RUN-${n}`, pr_url: url(n) },
+];
 const old = NOW - HEALTHY_AFTER_MS - DAY;
 
 /** A real judge prompt over a change with one place for each kind of fault. */
@@ -106,9 +112,13 @@ test("W1-T19186 criterion 2: a change is healthy only after a week on main with 
     { step: "shadow_judge.paired", surface: "risk", decision_key: `W1-T1:${head(9)}`, primary_decision: "low", input_digest: digest(90) },
     ruling(10, "proceed", { step: "risk_judge.recorded" }), mergedAt(10, old),
     { step: "risk_judge.decision", action: "proceed" },
+    ...taskRun(11), mergedAt(11, old),
+    // A run's own stop counts against every head of its pull request, and a number that is not the run's own links nothing.
+    ruling(12, "proceed", { head_sha: head(120) }), ...taskRun(12, "escalate"), mergedAt(12, old),
+    ...taskRun(13).map((row) => ("pr_number" in row ? { ...row, pr_number: 99 } : row)), mergedAt(13, old),
   ], NOW);
   assert.deepEqual(cases.map((c) => [c.kind, c.pullRequest]).sort(), [
-    ["healthy", "acme/app#1"], ["healthy", "acme/app#10"], ["healthy", "acme/app#8"], ["healthy", "acme/app#9"],
+    ["healthy", "acme/app#1"], ["healthy", "acme/app#10"], ["healthy", "acme/app#11"], ["healthy", "acme/app#8"], ["healthy", "acme/app#9"],
   ]);
   assert.equal(cases.find((c) => c.pullRequest === "acme/app#9")?.inputDigest, digest(90));
 
@@ -196,16 +206,17 @@ test("W1-T19186 criterion 6: the measurement run grows the cases and reports cou
   const config = { root } as Config;
   const captured = captureSettledRiskInput({ stateDir, repoRoot }, prompt())!;
   const ledger = ledgerPathFor(config);
-  writeFileSync(ledger, [label(1, "false_alarm", { input_digest: captured }), label(2, "confirmed", { input_digest: captured })]
+  writeFileSync(ledger, [label(1, "false_alarm", { input_digest: captured }), label(2, "confirmed", { input_digest: captured }),
+    ...taskRun(3, "proceed", captured), mergedAt(3, old)]
     .map((row) => JSON.stringify(row) + "\n").join(""));
   await growPrivateRiskReplayAtMeasurement(config, clockFromMillisFn(() => NOW), repoRoot);
   const row = readFileSync(ledger, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
     .find((line) => line.step === "judge_replay.corpus_grown");
   assert.equal(row?.status, "measured");
-  assert.deepEqual(row?.risk_cases, { confirmed: 1, false_alarm: 1, healthy: 0, planted_twins: 0, without_prompt: 0, prompts_pruned: 0 });
+  assert.deepEqual(row?.risk_cases, { confirmed: 1, false_alarm: 1, healthy: 1, planted_twins: 5, without_prompt: 0, prompts_pruned: 0 });
   assert.doesNotMatch(JSON.stringify(row), /acme|Read the settings/);
   const cases: RiskCase[] = readRiskCases({ stateDir, repoRoot });
-  assert.deepEqual(cases.map((c) => c.inputDigest), [captured, captured]);
+  assert.deepEqual(cases.map((c) => c.inputDigest), [captured, captured, captured]);
   assert.equal(createHash("sha256").update(riskCasePrompt({ stateDir, repoRoot }, captured)!).digest("hex"), captured);
 });
 

@@ -21,7 +21,7 @@ import { VERDICT_OUTCOME_STEP } from "./verdict-calibration.js";
 type Row = Readonly<Record<string, unknown>>;
 
 export const RISK_CASE_STEPS = [
-  "risk_judge.stop_checked", "risk_judge.decision", "risk_judge.recorded", "shadow_judge.paired", PR_TERMINAL_STEP, VERDICT_OUTCOME_STEP,
+  "risk_judge.stop_checked", "risk_judge.decision", "risk_judge.recorded", "shadow_judge.paired", "pr.opened", PR_TERMINAL_STEP, VERDICT_OUTCOME_STEP,
 ] as const;
 
 export type RiskCaseKind = "confirmed" | "false_alarm" | "healthy";
@@ -93,8 +93,22 @@ function labelledCase(row: Row): RiskCase | undefined {
 /** The head a shadow pair judged: its key ends in it (`<task>:<head>`). */
 const shadowHead = (row: Row): string | undefined => text(row.decision_key)?.split(":").at(-1);
 
+/**
+ * The pull request of a ruling. The sweep's row links it. A task run's row holds its number only, and the sweep does not
+ * rule again on a head the run ruled on, so the run's own `pr.opened` row gives the link.
+ */
+function ruledPullRequest(row: Row, openedBy: ReadonlyMap<unknown, string>): string | undefined {
+  const opened = openedBy.get(row.run_id);
+  return prUrlKey(row.pr_url) ?? (opened?.endsWith(`#${String(row.pr_number)}`) === true ? opened : undefined);
+}
+
 /** Every case that `known` and the ledger rows settle, by pull request. */
-export function growRiskCases(known: readonly RiskCase[], rows: Iterable<Row>, nowMs: number): RiskCase[] {
+export function growRiskCases(known: readonly RiskCase[], rows: readonly Row[], nowMs: number): RiskCase[] {
+  const openedBy = new Map<unknown, string>();
+  for (const row of rows) {
+    const opened = row.step === "pr.opened" && text(row.run_id) !== undefined ? prUrlKey(row.pr_url) : undefined;
+    if (opened !== undefined) openedBy.set(row.run_id, opened);
+  }
   const cases = new Map(known.map((item) => [item.pullRequest, item]));
   const pullRequestOf = new Map<string, string>();
   const letGo = new Map<string, string>();
@@ -112,10 +126,9 @@ export function growRiskCases(known: readonly RiskCase[], rows: Iterable<Row>, n
       const item = labelledCase(row);
       if (item !== undefined) add(item);
     } else if (row.step === "risk_judge.decision" || row.step === "risk_judge.recorded") {
-      const key = prUrlKey(row.pr_url);
+      const key = ruledPullRequest(row, openedBy);
       if (head === undefined) continue;
       if (row.action === "escalate" && row.availability !== "unavailable") stopped.add(key ?? head);
-      // A run's own row names no pull request; the sweep's row of the same head does.
       if (key === undefined) continue;
       pullRequestOf.set(head, key);
       // A go-ahead of the second opinion is not the judge's own ruling, and it names no prompt.
