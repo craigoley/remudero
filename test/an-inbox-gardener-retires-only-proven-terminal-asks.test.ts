@@ -83,7 +83,10 @@ async function fixture(t: T, count = 1, native = false) {
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: JSON.stringify(input) });
     return { status: res.status, body: await res.json() as any };
   };
-  return { ...w, scope, ids, mergedIds, ports, run, store, source, githubCalls, restore, mismatch: (value: boolean) => { mismatchQualifier = value; }, onRestoreAdmit: (hook?: () => void) => { restoreAdmitHook = hook; }, advance: () => { now += 1000; }, now: () => now };
+  // The snapshot is stamped with the real time, so the gardener's fixed clock follows each refresh. A clock left at the
+  // fixture's start reads a refresh made more than 100 ms later as one from the future, and the pass retires nothing.
+  const refresh = async () => { const published = await w.refresh(); now = Math.max(now, Date.now()); return published; };
+  return { ...w, refresh, scope, ids, mergedIds, ports, run, store, source, githubCalls, restore, mismatch: (value: boolean) => { mismatchQualifier = value; }, onRestoreAdmit: (hook?: () => void) => { restoreAdmitHook = hook; }, advance: () => { now += 1000; }, now: () => now };
 }
 
 test("inbox fixture cleanup closes its servers even when directory removal fails", () => {
