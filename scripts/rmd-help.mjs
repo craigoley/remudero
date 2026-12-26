@@ -30,8 +30,8 @@ if (commands.length === 0) {
 }
 
 const footer =
-  "An UNKNOWN command, or an unrecognized argument to a command, prints this usage and exits\n" +
-  "NON-ZERO, spawning nothing — the control surface never falls through to a drain on bad input.\n" +
+  "An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.\n" +
+  "Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.\n" +
   "\n" +
   "A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT\n" +
   "can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a\n" +

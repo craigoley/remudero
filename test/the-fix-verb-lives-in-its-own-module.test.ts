@@ -71,7 +71,7 @@ for (const { rest, unexpected } of [
 
     assert.equal(code, 2);
     assert.deepEqual(error.mock.calls.map((call) => call.arguments), [
-      [`rmd fix: unexpected argument '${unexpected}' — see \`rmd --help\`\n${usage}`],
+      [`rmd fix: unexpected argument '${unexpected}' — see \`rmd fix --help\`\n${usage}`],
     ]);
     assert.equal(fetch.mock.callCount(), 0);
     assert.equal(route.mock.callCount(), 0);
