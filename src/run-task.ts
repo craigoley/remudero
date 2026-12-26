@@ -35712,6 +35712,8 @@ export async function planCommand(
     // same way unless the linter itself is in the loop. `decidePlanArchitect` is UNCHANGED.
     let worker!: WorkerResult;
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
+      await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
     const loop = await runRelintLoop({
       lane: "plan",
       filedIds: reservedIds,
@@ -35741,9 +35743,7 @@ export async function planCommand(
         });
         const changed = worktreeChangedFiles(worktreePath);
         const result = { decision: decidePlanArchitect({ verdict: parsePlanVerdict(workerTranscript(worker)), changedFiles: changed }), changedFiles: changed };
-        changedTaskLint = result.decision.action === "propose"
-          ? await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view)
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("plan.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35799,9 +35799,7 @@ export async function planCommand(
       removePlanWorktree();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint,
-      () => runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removePlanWorktree();
