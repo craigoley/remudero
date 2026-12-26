@@ -21683,14 +21683,17 @@ export async function defaultVerifyHumanCadenceResult(
     // rotations showed in a state file, so a judge that never escalates is caught.
     const auditStatePath = join(config.root, "state", "verify-human-release-audit.json");
     noteMeasurementCadencePhase("release_audit");
-    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine }) as unknown as Record<string, unknown>[], {
+    let unreadArchives = 0;
+    const auditRows = readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine, onUnreadArchive: () => { unreadArchives += 1; } });
+    const audit = runReleaseAudit(auditRows as unknown as Record<string, unknown>[], {
+      unreadArchives,
       appendRow: (row) => appendLedger(ledgerPath, row as LedgerLine),
       stageProposal: (proposal) => void stageInboxProposalOnce(registryPath, proposal),
       runId,
       readState: () => readReleaseAuditState(auditStatePath),
       writeState: (state) => writeAtomic(auditStatePath, JSON.stringify(state)),
     });
-    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind) } };
+    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind), unreadArchives } };
   } catch (e) {
     return {
       parked: 0,
