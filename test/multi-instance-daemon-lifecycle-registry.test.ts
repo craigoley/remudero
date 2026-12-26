@@ -35,7 +35,9 @@ function makeFixture(): Fixture {
   const calls = join(root, "calls.tsv");
   const coreState = join(root, "core-state");
   const siteState = join(root, "site-state");
-  for (const dir of [bin, unitDir, join(coreState, "state"), join(siteState, "state")]) {
+  // W1-T16420: a recycle refuses an instance whose claude_dir is absent.
+  const claudeDir = join(root, "claude");
+  for (const dir of [bin, unitDir, claudeDir, join(coreState, "state"), join(siteState, "state")]) {
     mkdirSync(dir, { recursive: true });
   }
   writeFileSync(join(coreState, "state", "ledger.ndjson"), "{}\n");
@@ -62,7 +64,7 @@ function makeFixture(): Fixture {
       "    gh_app_id: 1",
       "    gh_app_installation_id: 2",
       "    gh_app_private_key_path: /home/node/.claude/rmd-app.pem",
-      "    claude_dir: /home/node/.claude",
+      `    claude_dir: ${claudeDir}`,
       "    codex_dir: /home/node/.codex",
       "    container_config_dir: /home/node/.config/remudero-container",
       "  site:",
@@ -80,7 +82,7 @@ function makeFixture(): Fixture {
       "    gh_app_id: 1",
       "    gh_app_installation_id: 2",
       "    gh_app_private_key_path: /home/node/.claude/rmd-app.pem",
-      "    claude_dir: /home/node/.claude",
+      `    claude_dir: ${claudeDir}`,
       "    codex_dir: /home/node/.codex",
       "    container_config_dir: /home/node/.config/remudero-container",
       "",
