@@ -17,7 +17,7 @@ const PORTS: OpsFilingPorts = { parseFilingDates: filingDatesFromPlanHistory, gi
 const ENV = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
 
 /** An origin ops repo, a clone of it taken before its second commit, and that second commit. */
-function staleClone(t: TestContext): { clone: string; commit: string } {
+function laggingOpsSetup(t: TestContext): { clone: string; commit: string } {
   const origin = gitRepo({ scope: t, kind: "ops-origin" });
   const file = (id: string) => {
     mkdirSync(join(origin.dir, "plan", "tasks.d"), { recursive: true });
@@ -33,14 +33,14 @@ function staleClone(t: TestContext): { clone: string; commit: string } {
 }
 
 test("W1-T18291: dispatch.cost_of_delay.ops_filing_refused no longer recurs", async (t) => {
-  const { clone, commit } = staleClone(t);
+  const { clone, commit } = laggingOpsSetup(t);
   const answer = await readOpsFilingHistory(clone, commit, PORTS);
   assert.equal(answer.kind, "ready");
   assert.ok(answer.kind === "ready" && answer.filedAtByTaskId.has("W1-T18302"), "the late commit's task is dated");
 });
 
 test("W1-T18291: the symptom is still recorded when its failure occurs", async (t) => {
-  const { clone } = staleClone(t);
+  const { clone } = laggingOpsSetup(t);
   const absent = "0123456789abcdef0123456789abcdef01234567";
   const logged: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const reader = catalogFilingReader({
