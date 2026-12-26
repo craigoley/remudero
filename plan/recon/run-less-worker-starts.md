@@ -64,6 +64,13 @@ injected.
 | `src/lib/model-adoption-gardener.ts:494` | `model-adoption` | adds a `model-adoption-probe-` receipt identity |
 | `src/spike.ts:89`, `:117`, `:148`, `:192`, `:232` | `spike` | the `npm run spike` script |
 | `src/lib/judge-shadow.ts:178` | the primary judge's lane | relays a judge's run-less arguments to its shadow |
+| `src/lib/worker.ts:3314` | the originating caller's lane | `spawnWorker` calls itself: fallback to another provider after a blocked auction |
+| `src/lib/worker.ts:3624` | the originating caller's lane | `spawnWorker` calls itself: subscription retry of a refused cash draft |
+| `src/lib/worker.ts:3693` | the originating caller's lane | `spawnWorker` calls itself: ordinary cash deferral |
+| `src/lib/worker.ts:3842` | the originating caller's lane | `spawnWorker` calls itself: cash fallback after a refused Sonnet deployment |
+
+The four `src/lib/worker.ts` calls spread the arguments they were given and add no `runId`, so a
+run-less start stays run-less through them.
 
 Several of these reach `spawnWorker` through `benchmarkNonDispatchSpawn`
 (`src/lib/benchmark-run.ts`), which adds a lane and no `runId`.
@@ -115,6 +122,10 @@ their count is given once and the split is not supplied.
 | `src/run-task.ts:40334`, `:35849`, `:41734` | 0 | 0 each | 0 | 0 |
 | `onboard-recon`, `typed-judgment`, `head-rehome`, `flight-judge`, `specialist`, `ruling-judge` | 0 | 0 each | 0 | 0 |
 | `feedback-judge`, `serve-feedback`, `inbox-response`, `inbox-gardener`, `model-adoption`, `spike` | 0 | 0 each | 0 | 0 |
+| `src/lib/worker.ts:3314`, `:3624`, `:3693`, `:3842` | not supplied | not supplied | not supplied | not supplied |
+
+The self-calls' rows are not supplied separately: a receipt row names the lane of the wrapper
+outside `spawnWorker`, so their starts are inside the originating caller's counts above.
 
 The rows with a `<lane>-…` stand-in run id total 9,536 attempts. Receipt identities add 1,409
 (176 + 890 + 278 + 64 + 1).
@@ -135,15 +146,29 @@ groups by run id merges them.
 
 | Reader that joins or groups on `run_id` | What a stand-in does there |
 |---|---|
+| `src/lib/usage-telemetry.ts:437` | finds the run's earlier `worker.assignment` and counts assignments per run |
+| `src/lib/usage-telemetry.ts:355` | does the same for runs whose assignment carries routing markers |
+| `src/lib/usage-telemetry.ts:372` | joins a `verdict` to a marked run; stand-ins have none, so the run gets no outcome |
 | `src/lib/repo-dashboard-route.ts:293`, `:339` | drops other cost rows of a run that has a `worker.attempt` |
 | `src/lib/work-integrity.ts:168`, `:250` | groups assignments by run to attribute later rows |
 | `src/lib/analytics-timeseries.ts:202`, `src/lib/analytics-route.ts:1018` | enters the assigned-run set; consulted for `verdict` rows only, which stand-ins lack |
-| `src/lib/cash-trial.ts:192`, `:212` | counts the assignment; finds no `verdict` or `pr.merged`, so no run, PR or merge |
+| `src/lib/analytics-route.ts:1362`, `:1364` | looks up the `run.start` class, risk and type; none, so the type reads `unknown` |
+| `src/lib/cash-trial.ts:192`, `:212`, `:260` | counts the assignment; finds no `verdict` or `pr.merged`, so no run, PR or merge |
+| `src/lib/field-trials-cohorts.ts:92` | requires an assignment and its attempt to carry the same run id; `<lane>-<assignmentId>` does |
+| `src/lib/field-trials-flow.ts:866`, `:982` | counts distinct run ids as retries, and keys guardrail rounds by host, task and run |
+| `src/lib/benchmark-verified-outcome.ts:131` | looks the run up in the task's case file; a lane name is not a plan task |
 | `src/lib/benchmark-cohort.ts:1023` | counts each stand-in as a run (`runsWithId`, `eventsPerRun`) |
+| `src/lib/quiet-worker-watchdog.ts:75` | pairs `worker.state` rows with assignments by run |
+| `src/lib/gardener-spend.ts:104` | puts the run id in a duplicate-row signature for gardener rows |
+| `src/lib/flow-snapshot.ts:240` | puts the run id in an event's de-duplication key |
+| `src/lib/ledger-projector.ts:260` | keeps the newest time per task and run; the task is the lane name |
 | `src/lib/evidence-coverage-gardener.ts:176` | joins to `run.start`; never matches |
 | `src/lib/task-case-file.ts:224`, `:313` | keeps only rows owned by a plan task's run, which a stand-in is not |
 | `src/lib/cost-anomaly.ts:406` | groups by run, then skips groups with no `run.start` |
 | `src/lib/benchmark-run.ts:1083` (`unreceiptedAssignments`) | is asked for real run ids only, so this orphan path does not receipt a run-less worker |
+
+This list comes from a text search of `src` for run id uses in files that read worker rows. A
+reader that takes the id through a renamed field could be missing from it.
 
 ### Receipt identities
 
