@@ -12,7 +12,8 @@
  * was certified as proof the implementation changed. THE ONE PROOF SHAPE THE JUDGE COULD NOT ACTUALLY
  * EVALUATE WAS THE ONE IT GRADED MOST CONFIDENTLY.
  *
- * WHAT CLOSES IT. `buildBaseProofDir` now copies the diff's ADDED/CHANGED `test/**` files from the
+ * WHAT CLOSES IT. `buildBaseProofDir` now copies the diff's ADDED ONLY `test/**` files (never M/D/R/C,
+ * as check-proof.ts enforces with `--diff-filter=A`) from the
  * head checkout into the base worktree, at the same repo-relative paths, before handing the dir
  * back — so the SAME proof that just passed on the head can genuinely be RE-RUN at the base. The
  * classifier's own ternary (and the R-11 `baseIsCheckout` guard) are UNCHANGED; only the tree it
