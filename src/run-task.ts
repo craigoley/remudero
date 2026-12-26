@@ -153,7 +153,7 @@ export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
 import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW } from "./lib/daemon.js";
+import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 import { settleRunChildBacklog } from "./lib/run-child.js";
@@ -210,7 +210,7 @@ import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type B
 import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapabilityReplays,
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
-import { fixRoundClaimId } from "./lib/sweep.js";
+import { fixRoundClaimId, mergedRiskStops, type ClosedPrFact } from "./lib/sweep.js";
 import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
@@ -413,6 +413,7 @@ import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGarden
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
+import { sampleChildCpu } from "./lib/run-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
@@ -1634,7 +1635,6 @@ import {
   filingDatesFromPlanHistory,
   planSeed,
   sortRowsByJson,
-  type DispatchValueContext,
   type CostOfDelaySnapshot,
   type OperatorHoldState,
 } from "./lib/dispatch-value.js";
@@ -1646,6 +1646,7 @@ import {
   DEFAULT_RISK_POLICY,
   readRiskPolicy,
   realRiskJudge,
+  RISK_JUDGE_TOOLS,
   resolveRiskJudgeMount,
   resolveRiskJudgeRoleMount,
   riskJudgeDiffInputBudget,
@@ -1660,6 +1661,9 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
+import { outsideRunMode } from "./lib/risk-judgment-gate.js";
+import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
+import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
 import { evaluateRiskJudgeDisposition } from "./lib/risk-judge-eval.js";
@@ -2956,6 +2960,54 @@ export function codeScanningJudgeDeps(
       ghExec(["pr", "comment", pr.prUrl, "--repo", `${owner}/${repo}`, "--body", body], { stdio: "pipe" });
     },
   };
+}
+
+const riskStopChecks = newRiskStopCheckLane();
+
+/**
+ * W1-T19073 — check one stopped, merged pull request against main, beside the pass: the change over GitHub, main's text from the
+ * code checkout, the filing judge's mount (its answer files work, as that judge's does) and the feedback queue. Without a
+ * `spawn` of its own a test starts nothing.
+ */
+export function checkMergedRiskStops(
+  closed: Iterable<ClosedPrFact>, config: Config, ledgerPath: string, runId: string,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<RiskStopCheckPorts & RiskStopFiling>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+): void {
+  if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+  const github = over.github ?? ghJsonAsync;
+  startRiskStopCheck(mergedRiskStops(closed, ledgerPath, over.clock), {
+    covers: (prUrl) => outsideRunMode(prUrl, undefined) !== undefined,
+    mainHoldsMerge: async (prUrl) => {
+      const merge = ((await github(headShaRestArgs(prUrl))) as { merge_commit_sha?: unknown }).merge_commit_sha;
+      if (typeof merge !== "string") throw new Error("GitHub names no merge commit");
+      return (await hostWorktreeGitAsync(repoRoot, ["branch", "--remotes", "--list", "origin/main", "--contains", merge])).trim() !== "";
+    },
+    settle: (stop, signal) => {
+      const mounts = loadMounts(mountsPath(repoRoot));
+      const mount = mounts.machine_filing_judge ?? resolveRiskJudgeRoleMount(mounts);
+      const install = resolveInstallRoot(config);
+      const settingsFile = renderWorkerSettings({ templatePath: join(install, "settings", "worker.json"), hooksDir: join(install, "hooks"),
+        outPath: join(config.root, "tmp", `risk-stop-check-settings-${runId}.json`) });
+      const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+      const main = originMainReader(repoRoot);
+      let spent = 0;
+      return settleRiskStop(stop, {
+        view: (prUrl) => changeViewAsync(prUrl, github),
+        main: { read: main.read, commit: main.commit! },
+        ask: async (prompt) => {
+          const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
+            maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, signal });
+          if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+          spent += result.costUsd ?? 0;
+          return result.text;
+        },
+        ports: liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath))),
+        log, spentUsd: () => spent, judgeModel: mount.model, ...over.ports,
+      });
+    },
+    ...over.ports,
+  }, over.lane ?? riskStopChecks, over.clock);
 }
 
 /**
@@ -25280,7 +25332,7 @@ export function dispatchValueContextForSelection(
   // W1-T14643: the release and answer state this lane's dispatch consults, so the censored tier-wait sample
   // holds back exactly the records dispatch holds back.
   holds?: OperatorHoldState,
-): DispatchValueContext | undefined {
+): DispatchObservationContext | undefined {
   const union = readLedger(stateDir, {
     step: [...DISPATCH_VALUE_LEDGER_STEPS, "dispatch.cost_of_delay.fallback", "dispatch.cost_of_delay.ready", "dispatch.refused_already_merged"],
     refuseIncomplete: true,
@@ -25329,7 +25381,9 @@ export function dispatchValueContextForSelection(
     ? buildDispatchValueContext(plan.tasks, evidence, openIds, nowMs, true, seed, filing.snapshot, holds) : filing;
   if (scheduled.kind === "refused") {
     fallback(scheduled.reasons, seed);
-    return Object.freeze({ ...calibrated.context, costOfDelayFallback: true });
+    return Object.freeze({ ...calibrated.context, costOfDelayFallback: true,
+      ...(filing.kind === "ready" ? { observationFiledAtByTaskId: filing.snapshot.filedAtByTaskId } : {}),
+    });
   }
   // W1-T7534: an open task the filing history cannot date is left unscored, never a whole-queue fallback;
   // the ready row names those ids once per plan tree so the gap stays visible.
@@ -28404,7 +28458,9 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
   const opsCatalog = opsCache ? await keptDestinationOpsCatalog(join(config.root, "state")) : undefined;
   const ctx: GardenBuildContext = { config, repoRoot: source.repoRoot ?? repoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate,
     ...(opsCatalog ? { opsCatalog } : {}) };
-  return await runRegisteredGardenPass(name, rest.slice(2), { ...ctx, ...gardenTargetContext(name, repoFlag, self, config.root, planFlag) });
+  return await sampleChildCpu({ run_id: runId, task_id: "DAEMON", kind: `garden ${name}` },
+    () => runRegisteredGardenPass(name, rest.slice(2), { ...ctx, ...gardenTargetContext(name, repoFlag, self, config.root, planFlag) }),
+    (row) => appendLedger(ledgerPath, row));
 }
 
 export function sweepPrTerminalRung(github: Pick<GitHub, "prByRef">, ledgerPath: string, runId: string, // W1-T5318
@@ -45250,7 +45306,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     sweepPostFixReverification,
     updatedForWorkflowFromLedger,
     runOneShotSweep,
-    handedOffHeadRiskJudge,
+    handedOffHeadRiskJudge, checkMergedRiskStops,
     codeScanningJudgeDeps,
     sweepEscalationReconcile,
     sweepEscalationTriage,
