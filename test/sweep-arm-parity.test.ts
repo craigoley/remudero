@@ -310,14 +310,18 @@ test("W1-T970: a risk-judge escalation blocks arming for that head", async () =>
 });
 
 test("W1-T970: a new head clears the risk-judge refusal", async () => {
-  const deps = fakeDeps([riskEscalatedLine(), postedLine({ head_sha: OTHER_HEAD, capped: false, proof_exec: ["executed_pass"], pr_url: greenPr().prUrl })]);
-  // The SAME PR, but pushed to a NEW head — the refusal was keyed to the OLD head only.
+  const judged: string[] = [];
+  const deps = fakeDeps([riskEscalatedLine(), postedLine({ head_sha: OTHER_HEAD, capped: false, proof_exec: ["executed_pass"], pr_url: greenPr().prUrl })], {
+    judgeHandedOffHead: async (pr) => { judged.push(pr.headSha); return { action: "proceed", reason: "the new head is narrow" }; },
+  });
+  // The SAME PR, but pushed to a NEW head — the refusal was keyed to the OLD head only. W1-T19072: the judge rules on the new one first.
   const summary = await runSweep([greenPr({ headSha: OTHER_HEAD })], deps);
   assert.deepEqual(
     deps.armed.map((p) => p.prNumber),
     [800],
     "a new head genuinely deserves a fresh judgement — it must not inherit a stale head's refusal",
   );
+  assert.deepEqual(judged, [OTHER_HEAD], "the fresh judgement is really made, once, before the arm");
   assert.equal(summary.actions[0].acted, true);
 });
 
