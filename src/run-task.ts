@@ -15156,13 +15156,18 @@ export function censusMembershipCommand(
 
   const root = deps.repoRoot ?? repoRoot;
   let changed: readonly string[];
+  let uncommitted = 0;
   if (deps.changedPaths) {
     changed = deps.changedPaths;
   } else {
     try {
-      changed = execFileSync("git", ["-C", root, "diff", "--name-only", `${base}...HEAD`], { encoding: "utf8" })
+      const committed = execFileSync("git", ["-C", root, "diff", "--name-only", `${base}...HEAD`], { encoding: "utf8" })
         .split("\n")
         .filter(Boolean);
+      // Builders ask before they commit. Read from commits alone, such a change was told that it joins no census.
+      const pending = uncommittedPaths(root);
+      uncommitted = pending.length;
+      changed = [...new Set([...committed, ...pending])];
     } catch (e) {
       // A diff that could not be READ is not a diff with no files — the naked zero forbidden.
       console.error(
@@ -15211,7 +15216,7 @@ export function censusMembershipCommand(
     }
     return 0;
   }
-  console.log(`rmd census-membership — ${changed.length} changed path(s) against ${base}`);
+  console.log(`rmd census-membership — ${changed.length} changed path(s) against ${base}${uncommitted > 0 ? `, ${uncommitted} of them not committed` : ""}`);
   const joining = report.entries.filter((e) => e.suites.length > 0);
   if (joining.length === 0 && censusReaders.length === 0) {
     // A MEASURED ABSENCE, not a bare zero: say which corpus was read (P48).
