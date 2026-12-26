@@ -220,7 +220,7 @@ import {
 // Pure shared gate; dispatch-governor.ts explains why drain.ts cannot share it from here (W1-T342).
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
 import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
-import type { DrainedQueue, DrainedQueueReport } from "./product-plan-operation.js";
+import type { DrainedQueue, DrainedQueueReport, OpenPullRequests } from "./product-plan-operation.js";
 import { assertRunnable, retirementHoldsOrigin, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
 import { resolveReleases, closedUnmergedRunBranchRefs, hasClosedRecordStatus, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
@@ -2088,8 +2088,8 @@ export interface DaemonDeps {
   independentFailureRetryAtMs?: (taskId: string) => number | undefined;
   /** Complete, readable target-repo PR board count; undefined or throw means unknown, never empty. */
   confirmedOpenPrCount?: () => number | undefined;
-  /** The titles of that board's open pull requests, so a plan does not ask for work already in progress. */
-  openPrTitles?: () => readonly string[];
+  /** That board's open pull requests and the tasks they add, so a plan does not ask for work already in progress. */
+  openPrTitles?: OpenPullRequests;
   buildDispatchValueContext?: (plan: Plan, isMerged: MergedSet) => DispatchValueContext | undefined;
   /** W1-T3216 — the ledger's RAW lines, for {@link resolveReleasedIds}: a console KICK for an
    *  operator-released `verify: human` task must be admitted here too, or the release works from
@@ -5853,7 +5853,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       if (deps.confirmedOpenPrCount?.() === undefined || deps.pendingKicks?.().length || deps.pendingPrActions?.().length) return { hold: false };
       if (planned.tasks.some((task) => deps.isCreditIndeterminate?.(task.id))) return { hold: false };
       const merged = planned.tasks.filter((task) => isMerged(task.id)).map(({ id, title }) => ({ id, title }));
-      const { hold, repeat, dueAtMs, ...row } = await deps.drainedQueuePlan!({ merged, openPrTitles: deps.openPrTitles?.() ?? [], admissionHold });
+      const { hold, repeat, dueAtMs, ...row } = await deps.drainedQueuePlan!({ merged, openPrTitles: deps.openPrTitles, admissionHold });
       if (repeat) drainedQueueSignature = JSON.stringify(row);
       else logDrainedQueue(row);
       return { hold, ...(dueAtMs !== undefined ? { dueAtMs } : {}) };
@@ -10055,7 +10055,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     lastProductNotesAtMs = daemonClock.now();
     try {
       productNotesReport = await deps.planProductNotes!({
-        openPrTitles: deps.openPrTitles?.() ?? [], inPlan: (id) => plan.byId.has(id), isMerged: productNotesMerged,
+        openPrTitles: deps.openPrTitles, inPlan: (id) => plan.byId.has(id), isMerged: productNotesMerged,
         // W1-T18997: retired in the plan, and no task that replaces it is still to land.
         isWithdrawn: (id) => { const task = plan.byId.get(id); return task?.retirement !== undefined && !retirementHoldsOrigin(task, productNotesMerged); },
         admissionHold: () => {
