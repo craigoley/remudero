@@ -11,6 +11,26 @@ import { deriveDayCostUsd, deriveWeekCostUsd, utcDayWindowMs, utcWeekWindowMs } 
 
 const NOW = Date.parse("2026-07-29T18:00:00.000Z"); // a Wednesday
 
+test("W1-T18758 criterion 1: a merge in a rotation cut today counts in mergedToday when the day rows are given", () => {
+  const merge = { step: "verdict", verdict: "merged", ts: new Date(NOW).toISOString() };
+  assert.equal(computeGlanceSpend([], NOW).mergedToday, 0);
+  assert.equal(computeGlanceSpend([], NOW, [merge]).mergedToday, 1);
+  assert.equal(computeGlanceSpend([merge], NOW, []).mergedToday, 0);
+});
+
+test("W1-T18758 criterion 3: invariant:glance-merged-without-day-rows-unchanged, the line-only mergedToday is unchanged", () => {
+  const merge = { step: "verdict", verdict: "merged", ts: new Date(NOW).toISOString() };
+  const other = { ...merge, verdict: "no_pr" };
+  assert.equal(computeGlanceSpend([merge, other], NOW).mergedToday, 1);
+});
+
+test("W1-T18758 criterion 4: invariant:glance-merged-window-is-the-utc-day, yesterday's merge counts nowhere in mergedToday", () => {
+  const [start, end] = utcDayWindowMs(NOW);
+  const rows = [start - 1, end].map(ts => ({ step: "verdict", verdict: "merged", ts: new Date(ts).toISOString() }));
+  assert.equal(computeGlanceSpend(rows, NOW).mergedToday, 0);
+  assert.equal(computeGlanceSpend([], NOW, rows).mergedToday, 0);
+});
+
 test("W1-T159: deriveWeekCostUsd sums ledgered cost from the start of the current UTC week (Monday 00:00) through now, per-run like deriveDayCostUsd", () => {
   const lines = [
     // Monday of THIS week (2026-07-27), well before "now" (Wednesday) -- inside the window.

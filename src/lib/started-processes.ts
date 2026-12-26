@@ -8,6 +8,8 @@ import { installedSpawnHelper } from "./spawn-helper.js";
 const NOT_WORK: ReadonlySet<string> = new Set(["git", "gh", "esbuild"]);
 /** A command whose first argument is its program. */
 const RUNTIMES: ReadonlySet<string> = new Set(["node", "bash", "sh"]);
+/** Node's options whose value is a file it loads before the program. */
+const PRELOADS: ReadonlySet<string> = new Set(["--import", "--require", "-r", "--loader", "--experimental-loader"]);
 
 export interface StartedProcessPorts {
   platform?: NodeJS.Platform;
@@ -22,7 +24,7 @@ export interface StartedProcessPorts {
 export function startedProcessName(args: readonly string[]): string {
   const program = basename(args[0] ?? "");
   if (!RUNTIMES.has(program)) return program || "unknown";
-  const at = args.findIndex((arg, i) => i > 0 && !/^(?:-|file:)/.test(arg) && (/\.(?:m?js|c?ts|sh)$/.test(arg) || basename(arg) === "rmd"));
+  const at = args.findIndex((arg, i) => i > 0 && !/^(?:-|file:)/.test(arg) && !PRELOADS.has(args[i - 1]!) && (/\.(?:m?js|c?ts|sh)$/.test(arg) || basename(arg) === "rmd"));
   if (at < 0) return program;
   const name = basename(args[at]!);
   const verb = args.slice(at + 1).find((arg) => arg !== "--main-entry-source" && !arg.startsWith("{"));

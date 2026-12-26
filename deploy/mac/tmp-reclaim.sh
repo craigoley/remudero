@@ -621,17 +621,28 @@ prune_tsx_cache() {
   fi
 }
 
+# The keep rule for the compile cache in the slot folder: every kept name but the built-in one of that folder.
+slot_cache_keep_risk() {
+  local keep_name lifted=0 others=()
+  for keep_name in "${KEEP_NAMES[@]}"; do
+    if [ "$lifted" = 0 ] && [ "$keep_name" = rmd-test-slots ]; then lifted=1; else others+=("$keep_name"); fi
+  done
+  KEEP_NAMES=("${others[@]}") # its caller reads this in a subshell, so the list itself is unchanged
+  kept_name_risk "$1"
+}
+
 prune_node_compile_cache() {
-  local dir="$1" resolved mode why
+  local dir="$1" keep_check="${2:-kept_name_risk}" resolved mode why
   [ -d "$dir" ] && [ ! -L "$dir" ] || return 0
-  if why=$(kept_name_risk "$dir"); then report_risk "$why" "$dir"; return 0; fi
+  if why=$("$keep_check" "$dir"); then report_risk "$why" "$dir"; return 0; fi
   if [ ! -f "$SEED_GUARD_DIR/cache-reclaim.py" ] || ! command -v python3 >/dev/null 2>&1; then
     report_risk 'Node compile-cache helper unavailable; no generic fallback' "$dir"; return 0
   fi
   resolved=$(cd "$dir" 2>/dev/null && pwd -P) || { report_risk 'Node cache path unavailable' "$dir"; return 0; }
   mode=()
   [ "$APPLY" != 1 ] || mode=(--apply)
-  if ! python3 "$SEED_GUARD_DIR/cache-reclaim.py" --node-compile-cache "$resolved" "${mode[@]+"${mode[@]}"}"; then
+  # W1-T19174: from its own folder. Run from a parent of the cache, the helper counts its own command as a user of it.
+  if ! (cd "$SEED_GUARD_DIR" && python3 "$SEED_GUARD_DIR/cache-reclaim.py" --node-compile-cache "$resolved" "${mode[@]+"${mode[@]}"}"); then
     report_risk 'Node compile-cache cleanup refused or removal verification unavailable' "$dir"
   fi
 }
@@ -873,6 +884,11 @@ for p in ./* ./.[!.]*; do
 done
 fi
 discover_tsx_caches
+# W1-T19174: test runs that hold a slot write their compile cache beside the slot records (src/lib/test-slot.ts). The records
+# stay, whatever their age; this one child is trimmed like any other compile cache.
+if [ "$TSX_ONLY" = 0 ] && [ -d "$ROOT_REAL/rmd-test-slots" ] && [ ! -L "$ROOT_REAL/rmd-test-slots" ]; then
+  prune_node_compile_cache "$ROOT_REAL/rmd-test-slots/node-compile-cache" slot_cache_keep_risk
+fi
 TMP_REAL=$(cd "$TSX_TMP_ROOT" 2>/dev/null && pwd -P)
 if [ -n "$TMP_REAL" ] && [ "$TMP_REAL" != "$ROOT_REAL" ]; then
   for p in "$TMP_REAL"/tsx-*; do

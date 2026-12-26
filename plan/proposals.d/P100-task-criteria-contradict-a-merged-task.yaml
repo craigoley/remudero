@@ -1,0 +1,16 @@
+# P100 — minted by R146 (RETRO-1798315879118). Highest prior id was P99 across the records and the MASTER-PLAN index.
+# A filed task's acceptance criterion contradicts a criterion an earlier, already-merged task still enforces, and
+# nothing checks that at filing. A fix round finds the conflict only after review, then asks an operator to pick one.
+# R146 evidence (three tasks, one cycle): W1-T16383's fix rounds on #24436 find its no-incident invariant conflicts with
+# W1-T16293 criterion 4; W1-T15974's round on #24437 asks to reconcile its self-only invariant with W1-T13689's managed
+# ci-friction requirement; W1-T15962's round on #24414 asks whether criterion 1 should reverse W1-T14968 criterion 2
+# and W1-T15273.
+# Distinct from P46 (a premise moves between filing and dispatch): these conflicts already existed when the task was
+# filed. Distinct from P81 (a record's falsifier and criteria have different readers): here two records disagree.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading).
+# Its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P100
+title: 'A filed task''s criterion contradicts one a merged task still enforces, and only a fix round finds it'
+status: open
+falsifier: 'grep: criterionConflict in src/lib/task-linter.ts'
+source: 'R146 mint; DEBT (30)'

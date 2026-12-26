@@ -661,7 +661,11 @@ export const BOARD_ROW_PASSING_READS: ReadonlyArray<Pick<BoardRetentionRule, "re
   {
     reader: "derivePrQueue (board.ts): what ends the wait", fields: ["head_sha", "run_id", "review_attempt_id", "pr_number"],
     steps: ["fix.dispatch", "review.posted", "review.stood_down", "review.post_refused", "review.replay_input", "review.skipped_closed_lifecycle",
-      "review.run_threw", "review.capped_pass_held", "review.dispatch_hold_held"],
+      "review.run_threw", "review.capped_pass_held", "review.dispatch_hold_held", "review.lane_aborted"],
+  },
+  {
+    reader: "derivePrQueue (board.ts): a successful reclaim ends this PR head's wait",
+    steps: ["review.in_process_reclaimed"], fields: ["pr_number", "head_sha", "outcome"],
   },
 ];
 

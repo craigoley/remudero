@@ -15322,6 +15322,21 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
     return { posted: true, ...(publisherEvidence ? { publisherEvidence } : {}) };
 }
 
+/** A removal the filesystem refused (read-only mount, append-only or unwritable directory). Node's `rm` message
+ *  starts with the code, then a colon or a comma. */
+const PROTECTED_REMOVAL_ERROR = /^(?:EACCES|EPERM|EROFS)\b/;
+
+function reportCleanupRefusal(leftover: string, recordPath: string, cleanupError: string): string {
+  return `cleanup refused: the leftover ${leftover} was not removed (${cleanupError}); ` +
+    `any earlier decision at ${recordPath} was left in place`;
+}
+
+/** W1-T15922: the cleanup refusal for a failed review-record write whose staging file `stage` could not be removed, or
+ *  undefined when the removal failed for a reason other than protection. It only reports: nothing is touched. */
+export function failedRecordCleanupRefusal(recordPath: string, stage: string, stageError: string): string | undefined {
+  return PROTECTED_REMOVAL_ERROR.test(stageError) ? reportCleanupRefusal(stage, recordPath, stageError) : undefined;
+}
+
 const REVIEW_OUTBOX_VERSION = 1;
 
 export interface ReviewOutboxEntry {

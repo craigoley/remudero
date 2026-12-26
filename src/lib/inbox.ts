@@ -3605,7 +3605,9 @@ export function gitGrepAnchorTrueAsync(
   const result = pending ?? grep();
   if (grouped && pending === undefined) batches!.set(groupKey, result);
   return result.then(
-    (text) => grouped ? text.split("\n").slice(0, -1).some((line) => line.includes(anchor.pattern)) : text === "matched",
+    // A batchable pattern holds no line break, so a match in the text is a match in one of its lines. Splitting the text
+    // for each anchor held core's loop 72 s in 30 min (2026-12-26).
+    (text) => grouped ? text !== "" && text.includes(anchor.pattern) : text === "matched",
     (err: unknown) => {
       if (err instanceof AnchorGrepTimeoutError) throw new AnchorGrepTimeoutError(anchor, timeoutMs);
       throw err;

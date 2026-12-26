@@ -968,15 +968,24 @@ test("W1-T13875: a nonzero child exit preserves an opened proposal across resume
 
 test("W1-T13875: invariant:bounded-read — an evidence read past its bound answers unknown and releases the journal", { timeout: 25_000 }, async (t) => {
   const f = fixture(t);
-  const evidence = reader(() => "never");
-  const service = f.service({ readLedgerLines: evidence.read, ledgerReadBoundMs: 200 });
-  const first = await ok(service.execute(actor, f.command()));
+  // The bound also covers the work before the read, so on a busy machine it can pass before the read starts. That try
+  // shows nothing about an expired read: try again with twice the bound.
+  const expiredRead = async (answer: (bound: number) => string[] | "never") => {
+    for (let bound = 200; ; bound *= 2) {
+      const evidence = reader(() => answer(bound));
+      const settled = await ok(f.service({ readLedgerLines: evidence.read, ledgerReadBoundMs: bound }).execute(actor, f.command()));
+      if (evidence.reads.length > 0 || bound >= 3_200) {
+        assert.equal(evidence.reads.length, 1, "the attempt started its read and hit the bound");
+        return settled;
+      }
+    }
+  };
+  const first = await expiredRead(() => "never");
   assert.equal(first.observation.state, "unknown", "an in-flight hand-off cannot turn a timeout into pending");
   assert.equal(first.observation.proposal, undefined);
   f.target.inspection.head = MOVED;
-  const afterMove = await ok(service.execute(actor, f.command()));
+  const afterMove = await expiredRead(() => "never");
   assert.equal(afterMove.observation.state, "unknown", "a moved target cannot override a timeout");
-  assert.equal(evidence.reads.length, 2, "each attempt hit the bound");
   const key = createHash("sha256").update(actor).digest("hex");
   acquireInflightLock(join(f.journalDirectory, "locks"), key, { run_id: "after-ledger-timeout" }).release();
 
@@ -1025,16 +1034,12 @@ test("W1-T13875: invariant:bounded-read — an evidence read past its bound answ
     t.mock.timers.reset();
   }
 
-  const lateBound = 200;
-  const block = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, lateBound * 2);
-  const delayedProposal = reader(() => { block(); return proposalLines(f, first.observation.operationId); });
-  const late = await ok(f.service({ readLedgerLines: delayedProposal.read, ledgerReadBoundMs: lateBound }).execute(actor, f.command()));
-  assert.equal(delayedProposal.reads.length, 1);
+  const blockPast = (bound: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, bound * 2);
+  const late = await expiredRead((bound) => { blockPast(bound); return proposalLines(f, first.observation.operationId); });
   assert.equal(late.observation.state, "unknown");
   assert.equal(late.observation.proposal, undefined);
-  const lateFailure = reader(() => { block(); throw new Error("late reader failure"); });
-  assert.equal((await ok(f.service({ readLedgerLines: lateFailure.read, ledgerReadBoundMs: lateBound }).execute(actor, f.command()))).observation.state, "unknown");
-  assert.equal(lateFailure.reads.length, 1);
+  const lateFailure = await expiredRead((bound) => { blockPast(bound); throw new Error("late reader failure"); });
+  assert.equal(lateFailure.observation.state, "unknown");
   const earlyFailure = reader(() => { throw new Error("early reader failure"); });
   assert.equal(await refused(f.service({ readLedgerLines: earlyFailure.read }).execute(actor, f.command())), "unavailable");
   acquireInflightLock(join(f.journalDirectory, "locks"), key, { run_id: "after-late-evidence" }).release();

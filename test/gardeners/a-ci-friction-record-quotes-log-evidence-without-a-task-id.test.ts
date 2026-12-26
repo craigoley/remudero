@@ -99,6 +99,46 @@ function roundRecords(ciFailure: Record<string, unknown>, reason: string): Ledge
   ] as unknown as LedgerRecord[];
 }
 
+test("W1-T18878 criterion 1: a failing check's ledger entry names the job it failed in", () => {
+  const failure = { name: "coverage-shard (3/8)", logTail: TAP_LOG, tailSource: "log", jobId: "12345678901" };
+  assert.equal(ciFailureLedgerEntry(failure).job_id, failure.jobId);
+});
+
+test("W1-T18878 criterion 2: a priced round carries the job ids and PR URL its dispatch row ledgered", () => {
+  const [opened, dispatch] = roundRecords({ check: "coverage-shard (3/8)", job_id: "12345678901" }, KEY);
+  const [runRound] = ciFrictionRoundsFromLedger([opened!, dispatch!]);
+  assert.deepEqual(runRound?.jobIds, ["12345678901"]);
+  assert.equal(runRound?.auditPrUrl, PR_URL);
+
+  const otherUrl = "https://github.com/craigoley/remudero/pull/21737";
+  const sweepRound = { ...dispatch!, run_id: "DAEMON-ci-friction", elapsed_ms: 60_000, pr_url: otherUrl, head_sha: "b".repeat(40),
+    ci_failures: [{ check: "coverage-shard (7/8)", job_id: "12345678902" }, { check: "ci-gate", job_id: "legacy" }] };
+  const fromBoth = ciFrictionRoundsFromLedger([opened!, dispatch!, sweepRound]);
+  const split = fromBoth.filter(round => round.pr === 21737);
+  assert.equal(split.length, 2);
+  for (const round of split) {
+    assert.deepEqual(round.jobIds, ["12345678902"]);
+    assert.equal(round.auditPrUrl, otherUrl);
+  }
+});
+
+test("W1-T18878 criterion 3: a failing check that names no job ledgers the same keys as before", () => {
+  const entry = ciFailureLedgerEntry({ name: "ci-gate", logTail: "" });
+  assert.deepEqual(entry, { check: "ci-gate", signature: null, tests: [], excerpt: null, tail_source: null });
+  assert.equal(Object.hasOwn(entry, "job_id"), false);
+});
+
+test("W1-T18878 criterion 4: a round's enumerable shape is unchanged by its job ids and PR URL", () => {
+  const [historical] = ciFrictionRoundsFromLedger(roundRecords({ check: "coverage" }, KEY));
+  const [identified] = ciFrictionRoundsFromLedger(roundRecords({ check: "coverage", job_id: "12345678901" }, KEY));
+  assert.ok(historical && identified);
+  assert.equal(historical.jobIds, undefined);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(identified, "jobIds"), false);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(identified, "auditPrUrl"), false);
+  assert.deepEqual(identified, historical);
+  assert.equal(JSON.stringify(identified), JSON.stringify(historical));
+});
+
 function draftOf(records: readonly LedgerRecord[], rung = 1, prior?: CiFrictionDraft["prior"]): CiFrictionDraft {
   const rounds = ciFrictionRoundsFromLedger(records);
   const price = priceCiFrictionCauses(rounds).find((p) => p.cause.kind === "fix_refusal");

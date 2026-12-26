@@ -25,9 +25,11 @@ export interface PlanRevisionStore {
  *  W1-T14712: `keepsUnseenDependency` reaches every merge, so a target's store keeps what its boot read keeps. */
 export function createPlanRevisionStore(
   opts: { retainLatest?: boolean; strict?: boolean; yamlLogLevel?: DocumentOptions["logLevel"]; dependencyMode?: "preserve-external";
-    keepsUnseenDependency?: KeepsUnseenDependency; verify?: VerifyReading } = {},
+    keepsUnseenDependency?: KeepsUnseenDependency; verify?: VerifyReading;
+    /** The name a process's plan parse store keeps this store's parses under: one per plan and parse mode. */
+    keptAs?: string } = {},
 ): PlanRevisionStore {
-  const blobCache = new PlanBlobCache();
+  const blobCache = new PlanBlobCache(opts.keptAs);
   // Bind the mode to this store, never an individual revision or the shared blob cache.
   const dependencyMode = opts.dependencyMode;
   const held = new Map<string, WeakRef<Plan>>();
