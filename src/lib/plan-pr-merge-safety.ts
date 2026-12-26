@@ -12,7 +12,7 @@
  * {@link PLAN_PR_REFRESH_BOUND} times, then escalate to the operator.
  */
 import { spawnSync } from "node:child_process";
-import { readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { isOwnFileRefreshRow } from "./ledger-carry.js";
@@ -335,6 +335,18 @@ export function planSafetyGitSync(cwd: string): PlanSafetyGit {
 /** The most stdout one call keeps, as execFile's `maxBuffer` held it on the pipe. */
 const STDOUT_CAP_BYTES = 1 << 26;
 
+/** The whole of `path`, or a throw when it holds more than `cap` bytes. One descriptor, so the size is the read file's own. */
+function readWithin(path: string, cap: number): string {
+  const fd = openSync(path, "r");
+  try {
+    // Node's reason, kept beside git's own words, as execFile's maxBuffer reported it.
+    if (fstatSync(fd).size > cap) throw new Error("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+    return readFileSync(fd, "utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
 /**
  * GIT'S STDIN AND STDOUT ARE FILES, NOT PIPES THE DAEMON LOOP MUST SERVICE. On 2026-11-05 the merged
  * plan's batch read (4,915 shards, ~29 MB of stdout) takes 0.3 s on the host, yet #16943 and #16945 refused as
@@ -356,9 +368,7 @@ export function planSafetyGitAsync(cwd: string): PlanSafetyGit {
       const ended = await runRouted({ file: "git", args, cwd, files: { in: input, out }, timeoutMs: GIT_CALL_MS });
       said = ended.stderr;
       if (ended.error !== undefined) throw new Error(`spawn git ${ended.error}`);
-      // Node's reason, kept beside git's own words, as execFile's maxBuffer reported it.
-      if (statSync(out).size > STDOUT_CAP_BYTES) throw new Error("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
-      const stdout = readFileSync(out, "utf8");
+      const stdout = readWithin(out, STDOUT_CAP_BYTES);
       // a child killed at its bound is a kill, even when it trapped the signal and exited 0.
       if (ended.timedOut) return { status: null, stdout, signal: ended.signal ?? "SIGTERM", stderr: stderrTail(said) };
       return { status: ended.exitCode, stdout, signal: ended.signal, stderr: stderrTail(said) };
