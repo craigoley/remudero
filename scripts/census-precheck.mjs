@@ -1626,6 +1626,9 @@ function childCoverageFindings(text) {
   return [...defects.map((finding) => `delete:${finding.expr}`), ...suspects.map((finding) => `strip:${finding.ident}`)];
 }
 
+/** Where a suite gets a function src/run-task.ts itself defines: the helper re-exports it, and only a suite's own import counts. */
+export const RUN_TASK_TEST_HELPER = "#test/helpers/run-task-test.js";
+
 /** W1-T5692: these slower censuses join the same child when changed source adds a literal. */
 export const PRECHECK_TRIGGERED_SUITES = [
   { testFile: "test/ledger-rotation.test.ts",
@@ -1680,7 +1683,8 @@ export const PRECHECK_TRIGGERED_SUITES = [
       (typeof input.readHead === "function" && typeof input.readBase === "function" &&
         input.changed.some((p) => /^(?:src|scripts|bin|test)\/.+\.(?:ts|mts|mjs|js|cjs)$/.test(p) &&
           input.readHead(p) === null && input.readBase(p) !== null)),
-    remedy: "import the module the suite tests rather than src/run-task.ts; a recorded reach count can only fall, so the ceiling is never the repair" },
+    remedy: `import the module the suite tests rather than src/run-task.ts, or ${RUN_TASK_TEST_HELPER} when src/run-task.ts defines the function; ` +
+      "a recorded reach count can only fall, so the ceiling is never the repair" },
   { testFile: "test/node-24-runtime-compatibility.test.ts",
     gateRegex: NODE24_RUNTIME_RE,
     recognizer: "scripts/census-precheck.mjs", ownFiles: ["test/node-24-runtime-compatibility.test.ts"], script: "census:node24-runtime", trigger: node24RuntimeTrigger,
@@ -2975,7 +2979,8 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
     const without = importerCount - gained.length + dropped.length;
     if (!caused(importerCount, ceiling, without, mainBaseline === null ? ceiling : reachCeiling(mainBaseline, "on main"))) return none;
     return { unmeasured: null, violations: [`affected-reach: importerCount ${importerCount} > ceiling ${ceiling}: this branch makes ` +
-      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it; ` +
+      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it, or, when that module is ` +
+      `src/run-task.ts itself, from ${RUN_TASK_TEST_HELPER}; ` +
       "the ceiling can only fall, so raising it is never the repair"] };
   } catch (e) {
     return { violations: [], unmeasured: String(e?.message ?? e) };
