@@ -3000,7 +3000,7 @@ export function checkMergedRiskStops(
           return result.text;
         },
         ports: liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath))),
-        log, spentUsd: () => spent, ...over.ports,
+        log, spentUsd: () => spent, judgeModel: mount.model, ...over.ports,
       });
     },
     ...over.ports,

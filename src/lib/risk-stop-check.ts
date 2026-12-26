@@ -173,19 +173,21 @@ export interface RiskStopFiling extends RiskStopJudge {
   ports: Pick<ReviewFollowUpFilingPorts, "read" | "stage">;
   log: (step: string, extra?: Record<string, unknown>) => void;
   spentUsd: () => number;
+  judgeModel: string;
 }
 
 /** Check one stop, file its fault once, then write its label. The label comes last: a filing that failed is tried again. */
 export async function settleRiskStop(stop: MergedRiskStop, deps: RiskStopFiling): Promise<RiskStopVerdict> {
   const verdict = await checkRiskStop(stop, deps);
+  const mainSha = await deps.main.commit();
   let entry: string | undefined;
   if (verdict.label === "confirmed") {
     entry = riskStopEntryId(stop, verdict.faults[0]!);
-    if (deps.ports.read(entry) === undefined) await deps.ports.stage(entry, riskStopEntry(stop, verdict, await deps.main.commit()));
+    if (deps.ports.read(entry) === undefined) await deps.ports.stage(entry, riskStopEntry(stop, verdict, mainSha));
   }
   deps.log(RISK_STOP_CHECKED_STEP, {
-    pull_request: stop.key, pr_number: stop.prNumber, head_sha: stop.headSha, label: verdict.label, asks: verdict.asks,
-    reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), ...(entry === undefined ? {} : { feedback_id: entry }),
+    pull_request: stop.key, pr_number: stop.prNumber, head_sha: stop.headSha, label: verdict.label, decided_by: "main_check",
+    judge_model: deps.judgeModel, evidence_sha: mainSha, findings: stop.findings, asks: verdict.asks, reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), ...(entry === undefined ? {} : { feedback_id: entry }),
     cost_usd: deps.spentUsd(),
   });
   return verdict;

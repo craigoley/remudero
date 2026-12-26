@@ -73,6 +73,7 @@ test("W1-T19073 criterion 1: a stop whose fault main still holds becomes one fix
   const [[id, raw]] = [...f.entries] as [[string, string]];
   assert.match(raw, /src\/a\.ts:2: it retries for good[\s\S]*finding: the retry never ends/);
   assert.deepEqual([f.labels[0]!.step, f.labels[0]!.label, f.labels[0]!.feedback_id, f.labels[0]!.cost_usd], ["risk_judge.stop_checked", "confirmed", id, 0.02]);
+  assert.deepEqual([f.labels[0]!.decided_by, f.labels[0]!.evidence_sha, f.labels[0]!.findings, f.labels[0]!.places], ["main_check", MAIN, ["the retry never ends"], ["src/a.ts:2"]]);
 
   await f.pass([merged(1), merged(2)]);
   assert.deepEqual(f.labels.map((row) => [row.pr_number, row.label]), [[1, "confirmed"], [2, "confirmed"]]);
