@@ -221,8 +221,10 @@ test("selected real serve CLI forwards loaded opt-in but environment alone never
         assert.ok(!(await response.text()).includes("selected-material-sentinel"));
         const rows = (): Array<Record<string, unknown>> => readFileSync(join(root, "state", "ledger.ndjson"), "utf8")
           .split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
-        for (let n = 0; n < (enabled ? 100 : 10) && !rows().some(row => row.step === "instance_registry.consumer_shadow_observed"); n++) await sleep(20);
-        const receipt = rows().find(row => row.step === "instance_registry.consumer_shadow_observed" && row.action === "serve-registry");
+        // Other consumers write receipts too, in any order: wait for the one judged below, not for the first to appear.
+        const served = () => rows().find(row => row.step === "instance_registry.consumer_shadow_observed" && row.action === "serve-registry");
+        for (let n = 0; n < (enabled ? 1500 : 10) && served() === undefined; n++) await sleep(20);
+        const receipt = served();
         if (!enabled) assert.equal(receipt, undefined, "ambient selection must never activate the feature");
         else {
           assert.ok(receipt, "the actual CLI loaded config must reach production composition");
