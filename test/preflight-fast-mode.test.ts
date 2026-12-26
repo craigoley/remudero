@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
 
 import type { PreflightSpawn } from "#src/lib/commit-message.js";
-import { FAST_GATE_STEPS, runPreflightFast } from "#src/lib/ci-parity.js";
+import { FAST_GATE_STEPS, FAST_PROFILES, SANDBOX_REPOSITORY, fastProfileFor, runPreflightFast } from "#src/lib/ci-parity.js";
 import { preflightCommand } from "#src/run-task.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { finishJudgedRun } from "#test/helpers/judged-pool-run.js";
 
 // ── W1-T373: `rmd preflight --fast` — the deterministic npm-script gates, nothing else ──────
@@ -266,4 +269,80 @@ test("runPreflightFast: a script that IS defined and genuinely fails is reported
   assert.equal(claimsStep.ok, false);
   assert.match(claimsStep.detail, /claims: FAIL/);
   assert.doesNotMatch(claimsStep.detail, /SCRIPT MISSING/);
+});
+
+// ── W1-T15966: the sandbox's registered fast profile ────────────────────────────────────────
+
+/** The sandbox as it is: scripts/*.mjs and no package.json, tsconfig.json or node_modules. */
+function sandboxFastFixture(t: TestContext) {
+  const f = gitRepo({ kind: "sandbox-fast", scope: t });
+  f.addRemote("origin", "https://github.com/craigoley/remudero-sandbox.git");
+  mkdirSync(join(f.dir, "scripts/lib"), { recursive: true });
+  writeFileSync(join(f.dir, "scripts/ci-gate-from-contract.mjs"), "export {};\n");
+  writeFileSync(join(f.dir, "scripts/lib/argv.mjs"), "export {};\n");
+  return f;
+}
+
+test("W1-T15966 criterion 1: runPreflightFast selects and runs the registered sandbox quality profile", async (t) => {
+  const f = sandboxFastFixture(t);
+  const { spawn, calls } = recordingSpawn();
+  // Direct: the explicit identity selects the profile.
+  const direct = runPreflightFast(f.dir, { spawn, repository: SANDBOX_REPOSITORY });
+  assert.deepEqual(direct.steps.map((s) => s.name), ["sandbox-scripts-syntax"]);
+  assert.equal(direct.ok, true, direct.steps.map((s) => s.detail).join("\n"));
+  assert.match(direct.steps[0]!.detail, /PASS — node --check over 2 scripts/);
+  assert.deepEqual(calls.map((c) => c.args), [["--check", "scripts/ci-gate-from-contract.mjs"], ["--check", "scripts/lib/argv.mjs"]]);
+  assert.deepEqual(fastProfileFor(SANDBOX_REPOSITORY)?.steps.map((s) => s.job), ["sandbox-scripts-syntax"]);
+
+  // Production path: preflightCommand resolves the identity from the checkout's origin and hands it to runPreflightFast.
+  const seen = recordingSpawn();
+  const lines: string[] = [];
+  const log = console.log;
+  console.log = (...a: unknown[]) => { lines.push(a.join(" ")); };
+  let code: number;
+  try {
+    code = await preflightCommand(["--summary-file", join(f.dir, "summary.json")], { projectRoot: f.dir, spawn: seen.spawn, projectTestSlot: { memoryHeadroom: () => undefined } });
+  } finally { console.log = log; }
+  assert.equal(code, 0, lines.join("\n"));
+  assert.ok(lines.some((l) => l.startsWith("sandbox-scripts-syntax: PASS")), lines.join("\n"));
+  assert.ok(seen.calls.some((c) => c.args[0] === "--check" && c.args[1] === "scripts/lib/argv.mjs"));
+
+  // A script node cannot parse fails the step, and --no-fast declines it.
+  const bad = recordingSpawn({ "scripts/lib/argv.mjs": { status: 1, stderr: "SyntaxError" } });
+  const failed = runPreflightFast(f.dir, { spawn: bad.spawn, repository: SANDBOX_REPOSITORY });
+  assert.equal(failed.ok, false);
+  assert.match(failed.steps[0]!.detail, /1 of 2 scripts failed node --check[\s\S]*SyntaxError/);
+});
+
+test("W1-T15966 criterion 2: the sandbox quality profile omits checks unavailable in sandbox worktrees", (t) => {
+  const f = sandboxFastFixture(t);
+  const { spawn, calls } = recordingSpawn();
+  // No package.json exists here: core's selection would throw reading it, the sandbox's never reads it.
+  const result = runPreflightFast(f.dir, { spawn, repository: SANDBOX_REPOSITORY });
+  assert.equal(result.ok, true);
+  const coreJobs = new Set(FAST_GATE_STEPS.map((s) => s.job));
+  assert.deepEqual(result.steps.filter((s) => coreJobs.has(s.name)), []);
+  assert.equal(calls.some((c) => c.file === "npm" || c.args.includes("tsc")), false, "no npm script or toolchain is invoked");
+  assert.equal(calls.some((c) => c.args.some((a) => /list-rule-suites|census-precheck/.test(a))), false);
+  assert.throws(() => runPreflightFast(f.dir, { spawn }), /package\.json/, "without the identity the core selection still needs package.json");
+
+  // A sandbox with no scripts/ directory has nothing to parse and still passes.
+  const empty = gitRepo({ kind: "sandbox-fast-empty", scope: t });
+  const none = runPreflightFast(empty.dir, { spawn, repository: SANDBOX_REPOSITORY });
+  assert.equal(none.ok, true);
+  assert.match(none.steps[0]!.detail, /SKIPPED — no scripts\/ directory/);
+});
+
+test("W1-T15966 criterion 3: registering the sandbox quality profile preserves existing harness and consumer selections", () => {
+  assert.deepEqual(FAST_PROFILES.map((p) => p.repository), [SANDBOX_REPOSITORY]);
+  for (const repository of ["craigoley/remudero", "craigoley/remudero-ops", "craigoley/remudero-console", "craigoley/wreckterra", "someone/remudero-sandbox", undefined]) {
+    assert.equal(fastProfileFor(repository), undefined, `${repository} keeps its existing selection`);
+  }
+  const bare = recordingSpawn();
+  const harness = recordingSpawn();
+  const without = runPreflightFast(REPO_ROOT, { spawn: bare.spawn, packageJsonText: REAL_PACKAGE_JSON });
+  const named = runPreflightFast(REPO_ROOT, { spawn: harness.spawn, packageJsonText: REAL_PACKAGE_JSON, repository: "craigoley/remudero" });
+  assert.deepEqual(named.steps.map((s) => s.name), without.steps.map((s) => s.name));
+  assert.deepEqual(harness.calls.map((c) => [c.file, ...c.args]), bare.calls.map((c) => [c.file, ...c.args]));
+  assert.ok(without.steps.length >= FAST_GATE_STEPS.length - 1);
 });

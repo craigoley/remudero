@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readdirSync, truncateSync, writeFileSync } from
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, test } from "node:test";
-import { boardSnapshotPath, createBoardSnapshotCache, instanceBoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
+import { boardClosedCollectionPath, boardSnapshotPath, createBoardSnapshotCache, instanceBoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
 import { mapBoardPr } from "#src/lib/open-prs-rest.js";
 import { buildBatchedGithub } from "#src/lib/status.js";
 import { ghShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
@@ -150,17 +150,18 @@ test("W1-T12893 criterion 2: the seeded closed half equals a full walk's half fo
 });
 
 test("W1-T12893 criterion 3: a refused snapshot gives the full walk, and the reason is logged once", () => {
-  const cases: Array<[string, (path: string) => void, string]> = [
-    ["missing", () => {}, "missing"],
+  const cases: Array<[string, (path: string, root: string) => void, string]> = [
+    // W1-T19113: the collection receipt outlived its data file, so a snapshot was lost.
+    ["missing", (_path, root) => writeFileSync(boardClosedCollectionPath(root, OWNER, REPO), "{}\n"), "missing"],
     ["unreadable", (path) => writeFileSync(path, "not json\n"), "invalid_json"],
     ["oversized", (path) => { writeFileSync(path, ""); truncateSync(path, 129 * 1024 * 1024); }, "oversized"],
     ["other schema", (path) => writeFileSync(path, snapshotText(`${OWNER}/${REPO}`, 2)), "future_version"],
     ["other repository", (path) => writeFileSync(path, snapshotText("someone/else", 1)), "wrong_repository"],
   ];
   for (const [label, write, reason] of cases) {
-    const { snapshot } = makeInstance();
+    const { root, snapshot } = makeInstance();
     mkdirSync(dirname(snapshot), { recursive: true });
-    write(snapshot);
+    write(snapshot, root);
     const rows = history(120);
     const shim = useShim(rows);
     let clock = 1_000_000;
