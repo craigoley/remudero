@@ -18,6 +18,7 @@ import {
 } from "./ledger-path.js";
 import { NEVER_ROTATE_FILENAME } from "./log-rotation.js";
 import { LEDGER_COLD_DIRNAME, noteLedgerColdReach, readLedgerColdIndex, type LedgerColdExcluded, type LedgerColdIndexRead } from "./ledger-cold-index.js";
+import { LINE_SEARCH_PIECE_BYTES, lineNeedles, linesHolding, streamLinesHolding } from "./ledger-line-search.js";
 import {
   LEDGER_KEY_MANIFEST_HOLDER,
   LEDGER_KEY_MANIFEST_VERSION,
@@ -681,9 +682,11 @@ function storeCoversSteps(store: LedgerRotationLineStore, want: LedgerUnionOptio
   return wanted.length > 0 && wanted.every((step) => store.steps.includes(step));
 }
 
+const stepNeedlesOf = (want: string | readonly string[]): string[] => (typeof want === "string" ? [want] : want).map((step) => JSON.stringify(step));
+
 function rawLineStepFilter(want: LedgerUnionOptions["step"]): ((line: string) => boolean) | undefined {
   if (want === undefined) return undefined;
-  const needles = (typeof want === "string" ? [want] : want).map((step) => JSON.stringify(step));
+  const needles = stepNeedlesOf(want);
   return (line) => {
     if (!needles.some((needle) => line.includes(needle))) return false;
     try {
@@ -961,7 +964,11 @@ export async function* openLedgerUnion(
   const minimumTs = sinceMs(opts);
   const stepNeedles = lineStore !== undefined ? lineStore.steps.map((step) => JSON.stringify(step))
     : opts.step === undefined || opts.onMalformedRow !== undefined ? undefined
-    : (typeof opts.step === "string" ? [opts.step] : opts.step).map((step) => JSON.stringify(step));
+    : stepNeedlesOf(opts.step);
+  // A line holding none of these can neither be yielded nor (with no malformed-row audit) be reported, so a file is
+  // searched for them and its other lines are never decoded. A bound on row size must see every row.
+  const wantedLines = stepNeedles === undefined || opts.exactDedupe !== undefined || opts.onOversizedRow !== undefined ? undefined
+    : lineNeedles([...stepNeedles, ...(opts.stepEnds ?? []).map((end) => `${end}"`)]);
 
   const replayedInsideWindow = (step: string, line: string): boolean => {
     const limit = opts.dedupeWindowPerStep;
@@ -1062,8 +1069,9 @@ export async function* openLedgerUnion(
         const decoded: AsyncIterable<Buffer> = gunzip
           ? countedBytes(input as AsyncIterable<Buffer>, (bytes) => { decompressedBytes += bytes; })
           : input as AsyncIterable<Buffer>;
-        lines = ndjsonLines(skip > 0 ? skipBytes(decoded, skip) : decoded,
-          opts.exactDedupe?.maxRowBytes ?? Infinity, exact?.rowLimitError,
+        const bytes = skip > 0 ? skipBytes(decoded, skip) : decoded;
+        lines = wantedLines !== undefined ? streamLinesHolding(bytes, wantedLines, gunzip && ((count) => { rowOrdinal += count; }))
+          : ndjsonLines(bytes, opts.exactDedupe?.maxRowBytes ?? Infinity, exact?.rowLimitError,
           opts.onOversizedRow && (() => {
             rowOrdinal += 1;
             opts.onOversizedRow!({ path: entry.path, form: entry.path === livePath ? "live" : entry.form, rowOrdinal });
@@ -1071,7 +1079,7 @@ export async function* openLedgerUnion(
       }
       for await (const raw of lines) {
         opts.signal?.throwIfAborted();
-        rowOrdinal += 1;
+        if (wantedLines === undefined || stored !== undefined) rowOrdinal += 1;
         if (pendingLiveBad) {
           opts.onMalformedRow?.(pendingLiveBad);
           pendingLiveBad = undefined;
@@ -1374,6 +1382,9 @@ export function rotationWindowExcludedThroughMs(stateDir: string, windowMs: numb
  *  accumulated into `rawLines` one buffer (or one slice of one) at a time. */
 function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawLines: string[]; scan: (buf: Buffer, start?: number, maxLines?: number) => number; checkpoint: () => () => void } {
   const stepFilter = rawLineStepFilter(opts.step);
+  // A kept line passes every filter given, so one that names no wanted step need not be decoded. Only a global or sticky
+  // pattern must see every line: it starts each test where its last match ended.
+  const wantedLines = opts.step === undefined || opts.pattern?.global || opts.pattern?.sticky ? undefined : lineNeedles(stepNeedlesOf(opts.step));
   const seen = new Set<string>();
   const rawLines: string[] = [];
   const kept = { bytes: 0 };
@@ -1383,25 +1394,29 @@ function rawLineCollector(opts: LedgerUnionRawReadOptions, site: string): { rawL
   // lines and +5,470 MB for the authority table (919 files, 3.84 GB; ~13.7 GB over four callers against an 8 GB
   // heap cap: the daemon's abort). The driver is the per-file string plus array, not what is kept; scanning holds
   // one decompressed buffer at a time. `buf.toString("utf8", start, end)` already yields an owned string.
+  const take = (line: string): void => {
+    if (!line || (opts.pattern && !opts.pattern.test(line)) || (stepFilter && !stepFilter(line)) || (opts.keep && !opts.keep(line))) return;
+    if (opts.dedupe !== false) {
+      if (seen.has(line)) return;
+      seen.add(line);
+    }
+    rawLines.push(line);
+    kept.bytes += line.length;
+  };
   const scan = (buf: Buffer, start = 0, maxLines = Number.POSITIVE_INFINITY): number => {
+    if (wantedLines !== undefined) {
+      // A search costs by the byte, not by the line, so a bounded call takes one piece of the buffer.
+      const cut = Number.isFinite(maxLines) ? buf.indexOf(0x0a, Math.min(start + LINE_SEARCH_PIECE_BYTES, buf.length)) : -1;
+      const end = cut < 0 ? buf.length : cut + 1;
+      for (const line of linesHolding(buf.subarray(0, end), wantedLines, start)) take(line.trim());
+      return end;
+    }
     let lines = 0;
     while (start < buf.length && lines < maxLines) {
       let end = buf.indexOf(0x0a, start);
       if (end === -1) end = buf.length;
       lines += 1;
-      if (end > start) {
-        const line = buf.toString("utf8", start, end).trim();
-        if (line && (!opts.pattern || opts.pattern.test(line)) && (!stepFilter || stepFilter(line)) && (!opts.keep || opts.keep(line))) {
-          if (opts.dedupe === false) {
-            rawLines.push(line);
-            kept.bytes += line.length;
-          } else if (!seen.has(line)) {
-            seen.add(line);
-            rawLines.push(line);
-            kept.bytes += line.length;
-          }
-        }
-      }
+      if (end > start) take(buf.toString("utf8", start, end).trim());
       start = end + 1;
     }
     return start;
