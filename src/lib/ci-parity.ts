@@ -3439,17 +3439,50 @@ function namesIn(text: string, names: ReadonlySet<string>): Set<string> {
 }
 
 /**
+ * From this many names on, one pass over the tracked files replaces the joined `git grep`: git tries every name on every
+ * line. Measured on 60 real changes and their callers, a joined search takes 0.1 to 0.7 CPU s for up to 27 names and then
+ * climbs with common names, to 15 s for 200. One pass takes 2 s for test/ and src/ together, whatever the number.
+ */
+export const ONE_PASS_FROM_NAMES = 25;
+
+/**
+ * Each tracked file under `under` with its text, as `git grep` reads the working tree: no link, no deleted file and no
+ * binary one (a NUL in the first 8,000 bytes). `undefined` when git or a file did not answer; the caller then asks git.
+ */
+function trackedTexts(under: string, repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): [string, string][] | undefined {
+  const res = spawn("git", ["ls-files", "-s", "-z", "--", under], { cwd: repoRoot });
+  if (res.status !== 0) return undefined;
+  const paths = new Set((res.stdout ?? "").split("\0").filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
+  const texts: [string, string][] = [];
+  for (const path of paths) {
+    try {
+      const text = readFile(path);
+      if (!text.slice(0, 8_000).includes("\0")) texts.push([path, text]);
+    } catch (error) {
+      // A deleted file names nothing, as for git. For any other failure the caller asks git, which reports it.
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+    }
+  }
+  return texts;
+}
+
+/**
  * The files under test/ that name each of `names`: `git grep -l -w -F <name> -- test/`, the mandated one-hop sweep.
  * Two or more plain names are looked for by ONE child, because each child reads the whole tree: a change to 86 symbols
  * used to take 294 of them. A `git grep` matching nothing exits 1 — git's documented "no match" — and reads as no
  * suites, never thrown. A joined sweep that did not end that way is asked again name by name, so a child cut off by
- * its output bound never reads as a shorter list.
+ * its output bound never reads as a shorter list. From {@link ONE_PASS_FROM_NAMES} plain names on, one pass replaces it.
  */
-function suitesNaming(names: readonly string[], repoRoot: string, spawn: PreflightSpawn): Map<string, Set<string>> {
+function suitesNaming(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): Map<string, Set<string>> {
   const suites = new Map<string, Set<string>>(names.map((name) => [name, new Set()]));
   let alone = [...suites.keys()];
   const plain = alone.filter((name) => PLAIN_NAME.test(name));
-  if (plain.length > 1) {
+  const texts = plain.length >= ONE_PASS_FROM_NAMES ? trackedTexts("test/", repoRoot, spawn, readFile) : undefined;
+  if (texts) {
+    const wanted = new Set(plain);
+    for (const [path, text] of texts) for (const name of namesIn(text, wanted)) suites.get(name)!.add(path);
+    alone = alone.filter((name) => !wanted.has(name));
+  } else if (plain.length > 1) {
     const res = searchTree("-o", plain, "test/", repoRoot, spawn);
     if (res.status === 0 || res.status === 1) {
       for (const hit of (res.stdout ?? "").split("\n")) {
@@ -3467,17 +3500,22 @@ function suitesNaming(names: readonly string[], repoRoot: string, spawn: Preflig
 }
 
 /** Each hit of `git grep -n -w -F` for `names` under src/, by name. Joined and asked again as {@link suitesNaming} is. */
-function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightSpawn): Map<string, string[]> {
+function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): Map<string, string[]> {
   const hits = new Map<string, string[]>(names.map((name) => [name, []]));
   let alone = [...hits.keys()];
   const plain = new Set(alone.filter((name) => PLAIN_NAME.test(name)));
-  if (plain.size > 1) {
+  const keep = (hit: string): void => {
+    const content = SRC_HIT.exec(hit)?.[3];
+    if (content !== undefined) for (const name of namesIn(content, plain)) hits.get(name)!.push(hit);
+  };
+  const texts = plain.size >= ONE_PASS_FROM_NAMES ? trackedTexts("src/", repoRoot, spawn, readFile) : undefined;
+  if (texts) {
+    for (const [path, text] of texts) text.split("\n").forEach((line, at) => { if (line !== "") keep(`${path}:${at + 1}:${line}`); });
+    alone = alone.filter((name) => !plain.has(name));
+  } else if (plain.size > 1) {
     const res = searchTree("-n", [...plain], "src/", repoRoot, spawn);
     if (res.status === 0 || res.status === 1) {
-      for (const hit of (res.stdout ?? "").split("\n").filter(Boolean)) {
-        const content = SRC_HIT.exec(hit)?.[3];
-        if (content !== undefined) for (const name of namesIn(content, plain)) hits.get(name)!.push(hit);
-      }
+      for (const hit of (res.stdout ?? "").split("\n").filter(Boolean)) keep(hit);
       alone = alone.filter((name) => !plain.has(name));
     }
   }
@@ -3556,10 +3594,10 @@ export function callerReachableSuites(
     }
     return read.get(path);
   };
-  const hits = srcHitsOf(changedSymbols, repoRoot, spawn);
+  const hits = srcHitsOf(changedSymbols, repoRoot, spawn, readFile);
   const callersOf = new Map([...hits].map(([symbol, found]) => [symbol, srcCallersOf(symbol, found, linesOf)]));
-  const direct = suitesNaming(changedSymbols, repoRoot, spawn);
-  const named = new Map([...suitesNaming([...callersOf.values()].flat().filter((name) => !direct.has(name)), repoRoot, spawn), ...direct]);
+  const direct = suitesNaming(changedSymbols, repoRoot, spawn, readFile);
+  const named = new Map([...suitesNaming([...callersOf.values()].flat().filter((name) => !direct.has(name)), repoRoot, spawn, readFile), ...direct]);
   for (const symbol of changedSymbols) {
     const callers = callersOf.get(symbol)!;
     const suites = new Set([symbol, ...callers].flatMap((name) => [...named.get(name)!]));

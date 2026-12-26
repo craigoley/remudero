@@ -1,10 +1,10 @@
 // A caller sweep used to start one `git grep` over the whole tree for each changed symbol and each caller: a change to 86
 // symbols took 294 of them, on every CI shard. Two or more names are now looked for together, with the same answer.
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { callerReachableSuites } from "#src/lib/ci-parity.js";
+import { callerReachableSuites, ONE_PASS_FROM_NAMES } from "#src/lib/ci-parity.js";
 import { defaultPreflightSpawn, type PreflightSpawn } from "#src/lib/commit-message.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -29,7 +29,7 @@ function repo(t: TestContext) {
   git("add", ".");
   const searches: string[][] = [];
   const spawn: PreflightSpawn = (file, args, opts) => { searches.push(args); return defaultPreflightSpawn(file, args, opts); };
-  return { root, searches, spawn };
+  return { root, git, searches, spawn };
 }
 
 const EXPECTED = [
@@ -58,4 +58,54 @@ test("a joined search that was cut off is asked again name by name", (t) => {
   };
   assert.deepEqual(callerReachableSuites(SYMBOLS, root, cutOff).entries, EXPECTED);
   assert.ok(searches.some((args) => args.includes("-e")), "positive control: a joined search ran");
+});
+
+// git tries each name on each line, so a joined search for 200 names took 15 CPU s, and one for the 1,007 names of a change to
+// the CLI file was still running after four CPU minutes. From ONE_PASS_FROM_NAMES names on, the tracked files are read once instead.
+
+/** Adds what a pass over files can get wrong. */
+function addAwkwardFiles({ root, git }: ReturnType<typeof repo>): void {
+  writeFileSync(join(root, "test/binary.test.ts"), "first();\n\0\n");
+  writeFileSync(join(root, "test/late-nul.test.ts"), `${"// filler\n".repeat(1_000)}first();\0\n`);
+  writeFileSync(join(root, "test/deleted.test.ts"), "first();\n");
+  writeFileSync(join(root, "test/words.test.ts"), "first$(); _first(); first_(); éthirdé; third\r\n");
+  writeFileSync(join(root, "src/lib/crlf.ts"), "export function windows(): number {\r\n  return first();\r\n}\r\n");
+  symlinkSync("first.test.ts", join(root, "test/link.test.ts"));
+  git("add", ".");
+  rmSync(join(root, "test/deleted.test.ts"));
+  writeFileSync(join(root, "test/untracked.test.ts"), "first();\n");
+}
+/** Names enough for one pass; the added ones match nothing. */
+const MANY = [...SYMBOLS, ...Array.from({ length: ONE_PASS_FROM_NAMES }, (_, i) => `absent${i}`)];
+const kinds = (searches: readonly string[][]): string[] => searches.map((args) => `${args[0]} ${args.at(-1)}`);
+const refusing = (inner: PreflightSpawn): PreflightSpawn => (file, args, opts) =>
+  args[0] === "ls-files" ? { status: 128, stdout: "", stderr: "fatal" } : inner(file, args, opts);
+
+test("W1-T19202: a sweep for many names reads the tree once", (t) => {
+  const { root, searches, spawn } = repo(t);
+  const report = callerReachableSuites(MANY, root, spawn);
+  assert.deepEqual(report.entries.slice(0, SYMBOLS.length), EXPECTED);
+  // The name with a dollar sign is still asked alone, and the few callers are still searched for together.
+  assert.deepEqual(kinds(searches), ["ls-files src/", "grep src/", "ls-files test/", "grep test/", "grep test/"]);
+  assert.ok(searches.every((args) => !args.includes("absent0")), "no plain name of the many is searched for with git");
+});
+
+test("W1-T19202: one pass finds what the joined search finds", (t) => {
+  const made = repo(t), { root, searches, spawn } = made;
+  addAwkwardFiles(made);
+  const joined = callerReachableSuites(MANY, root, refusing(spawn));
+  assert.ok(searches.some((args) => args.includes("absent0")), "positive control: git searched for all names");
+  assert.deepEqual(callerReachableSuites(MANY, root, spawn), joined);
+  assert.deepEqual(joined.entries[0]!.suites.filter((path) => /binary|late|deleted|words|link|untracked/.test(path)), ["test/late-nul.test.ts", "test/words.test.ts"]);
+});
+
+test("W1-T19202: a pass that cannot read the tree asks git grep", (t) => {
+  const { root, searches, spawn } = repo(t);
+  const locked = (path: string): string => {
+    if (path === "test/both.test.ts") throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+    return TREE[path]!;
+  };
+  assert.deepEqual(callerReachableSuites(MANY, root, spawn, locked).entries.slice(0, SYMBOLS.length), EXPECTED);
+  assert.ok(searches.some((args) => args[1] === "-o" && args.includes("absent0")), "the unreadable half was asked of git");
+  assert.deepEqual(callerReachableSuites(MANY, root, refusing(spawn)).entries.slice(0, SYMBOLS.length), EXPECTED);
 });
