@@ -33,6 +33,8 @@ ratify gateway's.
 | `reviewOwnerOrphaned` | `src/lib/review.ts` `reviewOwnerOrphaned`: `defaultIsPidAlive(claim.ownerPid)` | decision | No | It checks the host and a silence window first. A foreign host is never orphaned. For its own pid it uses the in-process live-run set. Otherwise it is a bare `kill(pid, 0)` and never reads `ownerStartedAt`. A reused pid keeps an orphaned claim "alive". Its sibling `assessPendingReviewOwner` in the same file passes `ownerStartedAt` to `isHolderStale` and so meets the rule. |
 | `ratify.cli_started` writer | `src/lib/panel-graph.ts` (spawn handoff, `record("ratify.cli_started", { pid: child.pid, ... })`) | identity-write | No | It stores the bare pid as the child's identity. It adds no start ticks and no container generation, so every reader above can only ask "is this pid alive". |
 | Plan operation correlation | `src/lib/product-plan-operation.ts` `correlateLedger` and `processAlive` (used for `ratify.cli_started` pid) | decision | No | `processAlive` is a bare `kill(pid, 0)`. The `correlateLedger` comment says the pid is a liveness hint, never the correlation key, and the correlation is by operation id. Still, the "live" or "failed" verdict at the end of the operation record rests on a bare pid. |
+| In-flight run listing | `src/lib/report-commands.ts` `liveInflightRuns` (read by `rmd peek` and the run-task report paths) | decision | No | The pid comes from the lock a run writes at `src/cli/commands/run-task-verb.ts` (`acquireInflightLock`). The lock records `host` and `startedAt`, but this reader passes only `info.pid` to a bare `isPidAlive`, with no host check and no `startedAt` comparison. A reused pid lists a dead run as live. No container generation or start ticks are read. |
+| In-flight run listing with host check | `src/lib/report-commands.ts` (the probe function that fills `live` and `unverifiable`, calling `isPidAlive(info.pid)`) | decision | No | It checks the host first, and a foreign host is named unverifiable, not live. For its own host it is a bare `isPidAlive(info.pid)` and ignores `startedAt`. A reused pid on this host reads as live. |
 | Measurement-cadence child | `src/lib/measurement-cadence.ts` `measurementCadenceChildAlive` | decision | No | ADR 0007 A.4 names this reader as the one that does not survive pid reuse. It is still a bare `kill(pid, 0)` (an EPERM answer counts as alive). |
 | Admission owner | `src/lib/benchmark-aa-readiness.ts` `ownerProvablyDead` | decision | No | It checks the host, then bare `kill(pid, 0)`. It treats only ESRCH as dead. It is conservative in the "alive" direction, so reuse delays a reclaim and does not cause a wrong one. |
 | Parked-PR claim holder | `src/lib/parked-pr-remedy.ts` `holderAlive` | decision | No | A claim file's pid and a bare `kill(pid, 0)`. The claim holder is a remedy process, not a run child. It is listed because the pid comes from a stored row. Reuse keeps a dead claim held. |
@@ -46,15 +48,14 @@ ratify gateway's.
   `worker-home.ts`, `status.ts` and `worker.ts` (`worktreeLockIsPidAlive`).
 - `defaultProbe` in `src/lib/host-memory-ledger.ts` reads `/proc/<pid>/stat` and returns the start ticks. It is the
   ADR's other precedent and the only reader in this list that reads field 22.
-- Callers of `isHolderStale` that pass no `startedAt` (for example `run-task.ts` claims and `report-commands.ts` live-run
-  listings, which call `isPidAlive(info.pid)` directly) fall back to the pid-only rung 2 and carry the same gap as the rows above.
-  They read an inflight lock a run writes itself, not a ledger row. They were not individually measured in this pass.
+- Other callers of `isHolderStale` that pass no `startedAt` fall back to the pid-only rung 2 and carry the same gap as the
+  rows above. They read a lock a run writes itself, not a ledger row. They were not individually measured in this pass.
 
 ## Summary
 
 - **log-only:** `retroDurationWatch` (retro rows).
 - **identity-write:** the `ratify.cli_started` writer in `panel-graph.ts`.
-- **decision:** the handoff check in `fleet-lane.ts`, `reviewOwnerOrphaned`, the plan-operation check, the
+- **decision:** the handoff check in `fleet-lane.ts`, `reviewOwnerOrphaned`, the two `report-commands.ts` in-flight listings, the plan-operation check, the
   measurement-cadence check and the three lock or claim probes.
 - None of the bare-pid readers reads start ticks or a container generation. The one write they depend on
   (`ratify.cli_started`) does not record either, so a fix has to start at the writer.
