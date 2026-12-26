@@ -17,7 +17,7 @@ import { Session } from "node:inspector/promises";
 
 import { systemClock } from "./clock.js";
 import { descendantCpuMsFromStat } from "./garden-child-cpu.js";
-import { bundleModuleAt, bundleSourceModules, foldStallChunk, foldThreadUse, LOOP_STALL_FORWARDING_FRAMES, summarizeThreadUse,
+import { bundleFunctionNames, bundleModuleAt, bundleSourceModules, foldStallChunk, foldThreadUse, LOOP_STALL_FORWARDING_FRAMES, summarizeThreadUse,
   type BundleSourceModules, type ThreadUse } from "./loop-stall-profiler.js";
 
 export const RUN_CHILD_CPU_STEP = "run_child.main_thread_cpu";
@@ -41,23 +41,32 @@ export interface RunChildCpuPorts {
   profileMs?: number;
 }
 
-/** Names the module of this repository a bundled frame ran in. A bundle that cannot be read names none, and `unreadable` says so. */
-function bundleModules(readText: (path: string | URL) => string, unreadable: (error: unknown) => void): (url: string, line: number) => string | undefined {
-  const bundles = new Map<string, BundleSourceModules>();
-  return (url, line) => {
+/** Names the module and the function of a bundled frame. A bundle that cannot be read names none, and `unreadable` says so. */
+function bundleSources(readText: (path: string | URL) => string, unreadable: (error: unknown) => void): {
+  sourceOf: (url: string, line: number) => string | undefined; nameOf: (url: string, line: number, column: number) => string | undefined } {
+  const bundles = new Map<string, { modules: BundleSourceModules; names: Map<string, string> }>();
+  const bundleOf = (url: string) => {
     if (!url.startsWith("file:") || !url.includes("/dist/")) return undefined;
     let index = bundles.get(url);
     if (index === undefined) {
       try {
-        index = bundleSourceModules(readText(new URL(url)));
+        const text = readText(new URL(url));
+        index = { modules: bundleSourceModules(text), names: bundleFunctionNames(text) };
       } catch (error) {
         // Carried: the row's `profile_failed` names it, and frames keep their bundle's address.
         unreadable(error);
-        index = { lines: [], paths: [] };
+        index = { modules: { lines: [], paths: [] }, names: new Map() };
       }
       bundles.set(url, index);
     }
-    return bundleModuleAt(index, line);
+    return index;
+  };
+  return {
+    sourceOf: (url, line) => {
+      const index = bundleOf(url);
+      return index && bundleModuleAt(index.modules, line);
+    },
+    nameOf: (url, line, column) => bundleOf(url)?.names.get(`${line}:${column}`),
   };
 }
 
@@ -67,7 +76,7 @@ export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields:
   const startedAt = systemClock.now();
   let failed: string | undefined;
   const fail = (error: unknown): void => { failed ??= String((error as Error)?.message ?? error).slice(0, 200); };
-  const sourceOf = bundleModules(readText, fail);
+  const { sourceOf, nameOf } = bundleSources(readText, fail);
   let session: ReturnType<NonNullable<RunChildCpuPorts["session"]>> | undefined;
   let use: ThreadUse | undefined;
   const close = async (reopen: boolean): Promise<void> => {
@@ -75,7 +84,7 @@ export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields:
     try {
       // Both are sent before either answer is awaited, so nothing the child does falls between two profiles.
       const [{ profile }] = await Promise.all([session.post("Profiler.stop"), ...(reopen ? [session.post("Profiler.start")] : [])] as const);
-      use = foldThreadUse(use, profile, LOOP_STALL_FORWARDING_FRAMES, foldStallChunk, sourceOf);
+      use = foldThreadUse(use, profile, LOOP_STALL_FORWARDING_FRAMES, foldStallChunk, sourceOf, nameOf);
     } catch (error) {
       // Carried: the row's `profile_failed` names it, and the profiles closed before it still count.
       fail(error);
