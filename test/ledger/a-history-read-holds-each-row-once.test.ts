@@ -78,8 +78,9 @@ test("W1-T19184: a read that returns the whole log holds each row once, also aft
   before = gc();
   const read = await readLedgerUnionRecords(dir, { step: "worker.assignment" });
 
-  assert.deepEqual(opened.filter((file) => file === name(1)), [name(1)], "an archive read whole is not opened again");
-  assert.equal(opened.at(-2), name(4), "fixture: the read started over and read the merged archive");
+  const archives = opened.filter((file) => file !== "ledger.ndjson");
+  assert.equal(archives.at(-1), name(4), "fixture: the read started over and read the merged archive");
+  assert.deepEqual(archives, [1, 2, 3, 4].map(name), "no archive is opened twice, not even across the two passes");
   assert.equal(read.length, ROWS);
   read.forEach((got, seq) => assert.deepEqual(got, row(seq)));
   t.diagnostic(`held ${mib(held)} of ${mib(bytes)}`);
