@@ -37,7 +37,7 @@ import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
   droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, riskGateRowTest, settledLapRow,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, riskGateRowTest, riskOutcomeRowTest, settledLapRow,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -1039,6 +1039,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T970/W1-T5403: sweep.ts's `riskRefused` set and `handedOffHeadAwaitingJudgment` read these.
   "risk_judge.escalated",
   "risk_judge.decision",
+  "risk_judge.recorded",
+  "risk_judge.stop_outcome",
   // W1-T186: `priorActionsFromLedger` counts these to enforce ABSENT_REPUSH_CAP.
   "sweep.absent_repush",
   // `escalatePostReviewStall` (run-task.ts) episode key; archived, it pages every sweep tick.
@@ -2347,6 +2349,7 @@ function rotateLedgerLocked(
   // ── PASS 4: newest MAX_RETAINED_LINES_PER_STEP per step (review.posted: REVIEW_POSTED_RETAINED_ROWS);
   // sweep.disposed, health, deploy, render and refused remedy rows have their own bounds. ──────
   const gateNeeds = riskGateRowTest(candidates);
+  const outcomeNeeds = riskOutcomeRowTest(candidates, nowMs);
   const byStep = new Map<string, ParsedLedgerLine[]>();
   const refusedRemedies: ParsedLedgerLine[] = [];
   const capped: ParsedLedgerLine[] = [];
@@ -2357,7 +2360,8 @@ function rotateLedgerLocked(
       continue;
     }
     // W1-T17015: no newest-N cap; carry prunes it at merge or close. W1-T19072: nor on what the merge gate reads of an open PR.
-    if (p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json))) {
+    // W1-T19157: nor on a stop whose outcome is not written yet.
+    if (p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json) || outcomeNeeds(p.json))) {
       capped.push(p);
       continue;
     }
@@ -2452,7 +2456,7 @@ function rotateLedgerLocked(
     const opsHoldsByBoot = new Map(keptCandidates.filter(p => p.step === OPS_CATALOG_HOLD_STEP).map(p => [p.json?.run_id, p]));
     const sheddable = keptCandidates.filter((p) => p.step !== OPS_CATALOG_HOLD_STEP && p.step !== "correction.provenance" &&
       !(p.step === "sweep.disposed" && p.json?.repeat_escalated === true) &&
-      !(p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json)))); // W1-T17015, W1-T19072: never shed for an open PR.
+      !(p.json !== undefined && (isOpenPrReceiptRow(p.json) || gateNeeds(p.json) || outcomeNeeds(p.json)))); // W1-T17015, W1-T19072: never shed for an open PR.
     const byAge = sheddable.sort((a, b) => (a.tsMs ?? 0) - (b.tsMs ?? 0));
     const stillKept = new Set(keptCandidates);
     for (const victim of byAge) {

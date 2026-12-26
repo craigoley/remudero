@@ -2817,6 +2817,7 @@ export function buildSweepEffects(
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
   | "withdrawUnreviewedAutoMerge"
+  | "outsideRunMode"
   | "requeueCheck"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
@@ -12419,7 +12420,11 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     // `post-review`, and the shared review lane refuses `dependabot/` heads by name. So an arm
     // that did not take leaves the PR green, unobjected-to and permanently unmerged, with nothing
     // to rescue it — the one silent failure in this repo that no other surface reports.
-    if (!armOutcomeArmed(armOutcome)) {
+    // W1-T19157: a head the risk judge has not ruled on is not stuck. The sweep asks the judge, then arms this head again;
+    // a stop files the judge's own issue.
+    if (armOutcome === "risk-refused") {
+      console.log(`dep-review: the merge waits for the risk judge's ruling on this head: ${view.url}`);
+    } else if (!armOutcomeArmed(armOutcome)) {
       const stuck = buildDepReviewArmUnreachableEscalation({
         prUrl: view.url,
         prNumber: view.number,

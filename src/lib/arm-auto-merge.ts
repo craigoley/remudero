@@ -38,7 +38,8 @@ import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { resolveInstallRoot } from "./install-root.js";
-import { riskJudgmentHold } from "./risk-judgment-gate.js";
+import { outsideRunMode, riskJudgmentAtHead, riskJudgmentHold } from "./risk-judgment-gate.js";
+import type { OutsideRunMode } from "./risk-judge.js";
 import { ownFilesHoldFor, timesPassedOver, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
@@ -506,6 +507,35 @@ function* headShaSteps(prUrl: string, fetch: RestReader): Steps<string> {
   return sha;
 }
 
+/** W1-T19157 — {@link outsideRunMode} for a caller that holds only the PR's url: the author is read off the same REST row as
+ *  the head, and only where policy says `block`. A read that fails there makes the merge wait, and the next attempt reads again. */
+function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof outsideRunMode): Steps<OutsideRunMode | undefined> {
+  const unread = modeOf(prUrl, undefined);
+  if (unread !== "block") return unread;
+  try {
+    const row = (yield* step(() => fetch(headShaRestArgs(prUrl)))) as RestPullRow;
+    return modeOf(prUrl, row.user?.login);
+  } catch (error) {
+    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for the risk judge`);
+    return "block";
+  }
+}
+
+/** W1-T19157 — who opened `prUrl`, off its REST row; undefined, and said so, when the row cannot be read. */
+export async function readPrAuthorAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args)): Promise<string | undefined> {
+  try {
+    return mapRestPr((await fetch(headShaRestArgs(prUrl))) as RestPullRow).authorLogin;
+  } catch (error) {
+    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its ruling waits for the next pass`);
+    return undefined;
+  }
+}
+
+export function readOutsideRunModeAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
+  modeOf: typeof outsideRunMode = outsideRunMode): Promise<OutsideRunMode | undefined> {
+  return runStepsAsync(outsideRunModeSteps(prUrl, fetch, modeOf));
+}
+
 // ── W1-T1255: the REST direct-merge write — moved here wholesale (its only caller was and is
 // realArmDeps().mergeDirect) ─────────────────────────────────────────────────────────────────
 
@@ -682,6 +712,9 @@ export interface ArmDeps<A extends boolean = false> {
    *  a shadow instance arms and merges nothing, so every arm path refuses (`shadow-refused`) before its first
    *  gh call. Absent keeps every arm path byte-for-byte; {@link realArmDeps} reads the registry. */
   shadowInstance?: (prUrl: string) => MaybeAsync<boolean, A>;
+  /** W1-T19157 — OPTIONAL. What the risk judge's ruling does to a PR no run handed off. `block` refuses the arm of a head
+   *  it has not ruled on; anything else, or absent, holds only the PRs a run handed off. */
+  outsideRunMode?: (prUrl: string) => MaybeAsync<OutsideRunMode | undefined, A>;
   /** W1-T2347 — see {@link REAL_ARM_DEPS_MARKER}'s own doc. Optional and never set by a fixture. */
   [REAL_ARM_DEPS_MARKER]?: true;
   /** The PR's live head sha — read over REST, never `gh --json`. */
@@ -783,6 +816,8 @@ export function realArmDeps(
     contributorAdmission: (prUrl, head) => runStepsSync(armAdmissionSteps(prUrl, head, loadConfigImpl,
       (path) => readAdmissionRest(path, runGh))),
     shadowInstance: (prUrl) => runningInstanceIsShadow(prUrl, loadConfigImpl, ownTree),
+    // No lane arms through this synchronous port, so it reads no author and treats every PR as one opened by hand.
+    outsideRunMode: (prUrl) => outsideRunMode(prUrl, undefined),
     [REAL_ARM_DEPS_MARKER]: true,
     headSha: (prUrl) => readHeadShaRest(prUrl),
     ledgerLines: () => {
@@ -892,6 +927,7 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
   return {
     ...shared,
     contributorAdmission: (prUrl, head) => runStepsAsync(armAdmissionSteps(prUrl, head, loadConfigImpl, readAdmissionRestAsync)),
+    outsideRunMode: (prUrl) => readOutsideRunModeAsync(prUrl),
     headSha: (prUrl, opts) => runStepsAsync(headShaSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, opts))),
     // Read right after a write that may have merged the PR, so never a cached answer or a read already under way.
     isMerged: (prUrl) => runStepsAsync(isMergedSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }))),
@@ -1500,7 +1536,7 @@ export async function armAutoMergeDetailedAsync(
 function* armDetailedSteps(
   prUrl: string,
   taskId: string | undefined,
-  deps: Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "say"> & Parameters<typeof attemptArmSteps>[1],
+  deps: Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "say" | "outsideRunMode"> & Parameters<typeof attemptArmSteps>[1],
   isDraft?: boolean,
 ): Steps<ArmAttemptResult> {
   // W1-T13698: before the head read, so a shadow instance spends no gh call on an arm it will refuse.
@@ -1533,8 +1569,12 @@ function* armDetailedSteps(
   // W1-T19072: asked here, where the review lane's arm and the sweep's meet, so neither merges a head the judge stopped
   // or has not ruled on. An unreadable ledger holds no review row either, so it never gets this far.
   const prNumber = prNumberFromRef(prUrl);
-  const riskHold = prNumber === undefined ? undefined : riskJudgmentHold(ledgerLines, { prNumber, prUrl, headSha },
-    cappedOverrideFromLedger(ledgerLines, taskId, headSha, prUrl) !== undefined);
+  const head = prNumber === undefined ? undefined : { prNumber, prUrl, headSha };
+  // W1-T19157: the author is read only where no row of the judge or of a run decides.
+  const outsideRuns = head !== undefined && deps.outsideRunMode !== undefined && riskJudgmentAtHead(ledgerLines, head).state === "not-covered"
+    ? yield* step(() => deps.outsideRunMode!(prUrl)) : undefined;
+  const riskHold = head === undefined ? undefined : riskJudgmentHold(ledgerLines, head,
+    cappedOverrideFromLedger(ledgerLines, taskId, headSha, prUrl) !== undefined, () => outsideRuns);
   if (riskHold !== undefined) {
     deps.say(`automerge.risk_refused (W1-T19072): ${riskHold} — arming withheld: ${prUrl}`);
     return { outcome: "risk-refused", error: riskHold };
