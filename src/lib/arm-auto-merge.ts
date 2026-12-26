@@ -66,6 +66,7 @@ import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "./status.js";
 import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { appendLedger } from "./ledger.js";
+import { SQUASH_TASK_LINE_STEP, squashTaskLine } from "./squash-task-line.js";
 import {
   SHARED_COMMITS_DETAIL_PREFIX,
   sharedCommitsGuardSteps,
@@ -542,9 +543,9 @@ export function readOutsideRunModeAsync(prUrl: string, fetch: (args: string[]) =
 /** W1-T1255: the argv for GitHub's own MERGE endpoint — the REST/core-budget twin of
  *  `gh pr merge --squash`, which is GraphQL. See run-task.ts's own `ghUpdateBranchArgv`, whose
  *  shape this copies deliberately: same `gh api --method PUT` mechanism, different endpoint. */
-export function ghMergePrArgv(owner: string, repo: string, prNumber: number, expectedHead?: string): string[] {
+export function ghMergePrArgv(owner: string, repo: string, prNumber: number, expectedHead?: string, message?: string): string[] {
   return ["api", "--method", "PUT", `repos/${owner}/${repo}/pulls/${prNumber}/merge`, "-f", "merge_method=squash",
-    ...(expectedHead ? ["-f", `sha=${expectedHead}`] : [])];
+    ...(expectedHead ? ["-f", `sha=${expectedHead}`] : []), ...(message ? ["-f", `commit_message=${message}`] : [])];
 }
 
 /** W1-T1255: resolve the three REST path components out of a PR URL, or `undefined` when the URL
@@ -582,7 +583,20 @@ export function mergeDirectViaRest(
 
 const execFilePromise = promisify(execFile);
 
-/** W1-T5284 — {@link mergeDirectViaRest} with the write awaited, for {@link realArmDepsAsync}. */
+/** W1-T19223: how a direct merge reads and records its squash text. Left out under the test runner, where a suite that
+ *  fakes the write alone would otherwise read a real pull request; the reader's own suite injects it. */
+export interface SquashTextPort {
+  read: (args: string[]) => Promise<unknown>;
+  record: (row: { task_id: string; step: string } & Record<string, unknown>) => void;
+}
+export const squashTextPort = (env: NodeJS.ProcessEnv = process.env, load: typeof loadConfig = loadConfig): SquashTextPort | undefined => isTestRunner(env) ? undefined : {
+  read: (args) => ghJsonAsync(args, undefined, undefined, { fresh: true }),
+  record: (row) => appendLedger(ledgerPathFor(load()), { run_id: "squash-task-line", ...row }),
+};
+
+/** W1-T5284 — {@link mergeDirectViaRest} with the write awaited, for {@link realArmDepsAsync}. W1-T19223: it also adds the
+ *  `Remudero-Task:` line that the branch's commits lack; see {@link squashTaskLine}. The synchronous twin merges as before,
+ *  because no production lane reaches it (W1-T14902). */
 export async function mergeDirectViaRestAsync(
   prUrl: string,
   exec: (file: string, args: string[], opts: { encoding: "utf8" }) => Promise<unknown> = execFilePromise,
@@ -590,16 +604,26 @@ export async function mergeDirectViaRestAsync(
   expectedHead?: string,
   qualification?: SelectedModeQualification,
   beforeWrite: () => void = () => { throw new Error("direct merge requires an operator-hold write guard"); },
+  text: SquashTextPort | undefined = squashTextPort(),
 ): Promise<void> {
   const target = mergeTargetFromPrUrl(prUrl);
   if (!target) {
     throw new Error(`W1-T1255: cannot resolve owner/repo/number from ${prUrl} — refusing to merge blind`);
   }
-  const head = await securityMergeHeadAsync(prUrl, securityRead, expectedHead);
+  const reading = securityMergeHeadAsync(prUrl, securityRead, expectedHead).then((secured) => secured ?? expectedHead);
+  const [head, line] = await Promise.all([reading, text && squashTaskLine(target, reading, text.read)]);
   await observeSelectedMode(qualification, "direct-merge", () => {
     beforeWrite();
-    return exec("gh", ghMergePrArgv(target.owner, target.repo, target.prNumber, head ?? expectedHead), { encoding: "utf8" });
+    return exec("gh", ghMergePrArgv(target.owner, target.repo, target.prNumber, head, line?.outcome === "added" ? line.message : undefined), { encoding: "utf8" });
   }, prUrl);
+  if (text === undefined || line === undefined || line.outcome === "not_needed") return;
+  try {
+    text.record({ step: SQUASH_TASK_LINE_STEP, task_id: line.taskId ?? `PR-${target.prNumber}`, repo: `${target.owner}/${target.repo}`, pr_number: target.prNumber,
+      outcome: line.outcome, ...(line.outcome === "left_out" ? { reason: line.reason } : {}) });
+  } catch (error) {
+    // Reason: the merge has happened, and a missing row must not report it as failed.
+    console.error(`${SQUASH_TASK_LINE_STEP}: the row for ${prUrl} was not written: ${String((error as Error)?.message ?? error)}`);
+  }
 }
 
 /**
