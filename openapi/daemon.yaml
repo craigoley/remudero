@@ -9780,7 +9780,7 @@ components:
             $ref: "#/components/schemas/ProviderRoutingWindowStatus"
         reason:
           type: string
-          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve]
+          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve, divergence-incident]
 
     CodexModelDecisionStatus:
       type: object
@@ -9807,7 +9807,7 @@ components:
           type: string
         preferenceBypass:
           type: string
-          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve, not-visible]
+          enum: [unmapped, unsupported-effort, quota-unreadable, below-reserve, not-visible, divergence-incident]
 
     ProviderRoutingProviderStatus:
       type: object
@@ -12351,6 +12351,134 @@ components:
                   instance: {type: string}
                   results:
                     $ref: "#/components/schemas/ExternalActionResultsEnvelope"
+
+    ChangesView:
+      type: object
+      description: >
+        GET /v1/views/changes[?day=&instance=] (docs/views.md, src/lib/changes-view.ts; W1-T19199): what merged in each
+        repository over the last days, sorted by rule from the saved closed pull requests. Merged only: it does not say
+        whether a change is live. Built in the read-model view thread, with no GitHub or ledger read.
+      required: [view, version, generatedAt, asOf, stale, sources, data]
+      properties:
+        view: {type: string, enum: [changes]}
+        version: {type: integer, enum: [1]}
+        generatedAt: {type: string, format: date-time}
+        asOf: {type: [string, "null"]}
+        stale: {type: boolean}
+        sources:
+          type: array
+          description: One `github:<instance>` source per repository; its asOf is when its closed list was last seen.
+          items:
+            $ref: "#/components/schemas/ViewSource"
+        data:
+          oneOf:
+            - $ref: "#/components/schemas/ChangesOverview"
+            - $ref: "#/components/schemas/ChangesDay"
+
+    ChangesOverview:
+      type: object
+      description: The body with no query, one entry per instance that names a repository and a board root.
+      required: [from, repositories]
+      properties:
+        from: {type: string, format: date-time, description: The first instant kept, a UTC midnight seven days before today.}
+        repositories:
+          type: array
+          items:
+            oneOf:
+              - type: object
+                required: [instance, repository, state, hours, plain, repairs, unchecked]
+                properties:
+                  instance: {type: string}
+                  repository: {type: string}
+                  state: {type: string, enum: [ok]}
+                  hours:
+                    type: array
+                    description: One entry per UTC hour with a merge, newest first.
+                    items:
+                      type: object
+                      required: [hour, kinds]
+                      properties:
+                        hour: {type: string, pattern: "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}$"}
+                        kinds:
+                          type: object
+                          properties:
+                            change: {type: integer, minimum: 1}
+                            upkeep: {type: integer, minimum: 1}
+                            plan: {type: integer, minimum: 1}
+                            dependencies: {type: integer, minimum: 1}
+                        areas:
+                          type: object
+                          description: Changes of kind `change` per scope that a title names.
+                          additionalProperties: {type: integer, minimum: 1}
+                        noArea: {type: integer, minimum: 1, description: Changes of kind `change` whose title names no scope.}
+                  plain:
+                    type: array
+                    description: Changes whose title reads without knowing the code, newest first, at most 4 per half UTC day, one per area first.
+                    items:
+                      type: object
+                      required: [number, plainTitle, mergedAt]
+                      properties:
+                        number: {type: integer, minimum: 1}
+                        plainTitle: {type: string, maxLength: 90}
+                        area: {type: string}
+                        mergedAt: {type: string, format: date-time}
+                  repairs:
+                    type: array
+                    description: Merges that by their own account repair or take back an earlier pull request, newest first.
+                    maxItems: 12
+                    items:
+                      $ref: "#/components/schemas/ChangeRow"
+                  unchecked:
+                    type: array
+                    maxItems: 12
+                    items:
+                      $ref: "#/components/schemas/ChangeRow"
+              - type: object
+                required: [instance, repository, state, reason]
+                properties:
+                  instance: {type: string}
+                  repository: {type: string}
+                  state: {type: string, enum: [unavailable]}
+                  reason: {type: string}
+
+    ChangesDay:
+      type: object
+      description: Every merge of one repository in one UTC day, newest first.
+      required: [instance, repository, day, changes]
+      properties:
+        instance: {type: string}
+        repository: {type: string}
+        day: {type: string, format: date}
+        changes:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChangeRow"
+
+    ChangeRow:
+      type: object
+      required: [number, title, kind, mergedAt]
+      properties:
+        number: {type: integer, minimum: 1}
+        title: {type: string}
+        kind: {type: string, enum: [change, upkeep, plan, dependencies]}
+        area: {type: string}
+        taskId: {type: string}
+        mergedAt: {type: string, format: date-time}
+        author: {type: string}
+        plainTitle: {type: string, maxLength: 90, description: The title's readable part; absent when it holds a code name or was cut too short.}
+        repairs: {type: integer, minimum: 1, description: The earlier pull request of this repository that this one names as the cause of what it fixes or takes back.}
+        summary:
+          type: object
+          description: Quoted from the pull request, its opening sentences (`text`) or its first acceptance claim (`promise`).
+          required: [from, text]
+          properties:
+            from: {type: string, enum: [text, promise]}
+            text: {type: string, maxLength: 240}
+        unchecked:
+          type: array
+          description: The author's own sentences that say something was not checked.
+          maxItems: 2
+          items: {type: string, maxLength: 240}
 
     AgentView:
       type: object
@@ -22490,6 +22618,58 @@ paths:
                   view: {type: string}
                   reason: {type: string}
                   retryMs: {type: integer}
+
+  /v1/views/changes:
+    get:
+      summary: What merged in each repository over the last days.
+      description: >
+        W1-T19199: with no query, the overview of every repository; with `day` and `instance`, every merge of one repository
+        in one UTC day. Sorted by rule from the saved closed pull requests, with no GitHub read. Any other query answers
+        400. Served with no switch entry. Served bodies follow the shared view ETag and 304 rules.
+      security:
+        - bearerRead: []
+      parameters:
+        - name: day
+          in: query
+          required: false
+          description: A UTC day, given together with `instance`.
+          schema: {type: string, format: date}
+        - name: instance
+          in: query
+          required: false
+          schema: {type: string}
+        - name: If-None-Match
+          in: header
+          required: false
+          schema: {type: string}
+      responses:
+        "200":
+          description: The overview or one day. A repository whose saved list cannot be read says so with its reason.
+          headers:
+            ETag:
+              description: The shared weak view ETag over version, stale and data.
+              schema: {type: string}
+            Cache-Control:
+              schema: {type: string, enum: [no-cache]}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangesView"
+        "304":
+          description: If-None-Match matched the view ETag; no body.
+          headers:
+            ETag:
+              schema: {type: string}
+            Cache-Control:
+              schema: {type: string, enum: [no-cache]}
+        "400":
+          $ref: "#/components/responses/InvalidRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: The view has no body yet (`view_not_ready`), or no merge is kept for that repository and day (`no_changes`).
 
   /v1/views/inbox-threads:
     get:

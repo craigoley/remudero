@@ -54,7 +54,7 @@ function merge(landed: Files): Extract<MergedRatchetInputs, { changed: string[] 
   const blobs = {
     merged: new Map(read.map((path) => [path, landed[path] ?? MAIN[path] ?? null])),
     main: new Map(read.map((path) => [path, MAIN[path] ?? null])),
-    sameOnBoth: new Set<string>(),
+    printed: [],
   };
   const code = files.filter((path) => path.endsWith(".ts"));
   return { mainSha: "m", headSha: "h", changed: landing, landing, measuredFiles: [], populationFiles: code, reachFiles: code, blobs, ...mergedRatchetReaders(blobs) };

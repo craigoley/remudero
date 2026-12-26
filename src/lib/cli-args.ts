@@ -28,7 +28,7 @@ export function unknownArgError(
       i++; // skip its value
       continue;
     }
-    return `rmd ${command}: unexpected argument '${tok}' — see \`rmd --help\``;
+    return `rmd ${command}: unexpected argument '${tok}' — see \`rmd ${command.split(" ")[0]} --help\``;
   }
   return null;
 }

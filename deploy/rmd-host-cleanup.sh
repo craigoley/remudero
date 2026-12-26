@@ -98,7 +98,9 @@
 #                               7, 0 = off; the Mac's preserve-retire uses the same 7)
 #   RMD_CLEANUP_CLAUDE_FLEET_STORE  the fleet's shared Claude store (default ~/.claude/fleet-auth/claude)
 #   RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS  files under that store's projects/ idle this many days
-#                               (mtime and ctime) and not open are deleted (default 7, 0 = off; W1-T16297)
+#                               (mtime and ctime) and not open are deleted (default 7, 0 = off; W1-T16297).
+#                               The same window removes leftover .claude.json.tmp.<pid>.<hex> files directly
+#                               under the store root (W1-T16391).
 #   RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT  W1-T15017: when set, the fleet's Claude transcripts are ARCHIVED
 #                               there instead of deleted (unset = the deletion above). Refused, with nothing moved,
 #                               when its disk is the state disk, the scratch disk, or a store's own disk. Each
@@ -3989,6 +3991,43 @@ sweep_claude_fleet_transcripts() {
   if [ "$claimed" = 1 ]; then exec 6<&-; fi
 }
 
+# W1-T16391: the Claude CLI writes .claude.json through .claude.json.tmp.<pid>.<hex> (or <milliseconds>) and
+# renames it; an interrupted write leaves the temp in the store root for good. Only that shape, directly under
+# the root, is removed. The window and the open, mount and fail-closed rules are the transcript sweep's.
+CLAUDE_FLEET_CONTAINER_STORE=/home/node/.claude/fleet-auth/claude
+sweep_claude_fleet_store_temps() {
+  local summary_class=claude-fleet-store-temps summary_path=""
+  local store="${CLAUDE_FLEET_STORE%/}" real f name identity idle bytes window temps=()
+  local shape='^\.claude\.json\.tmp\.[0-9]+\.[0-9a-f]{12,}$'
+  [ "$CLAUDE_FLEET_TRANSCRIPT_DAYS" -gt 0 ] || return 0
+  [ -d "$store" ] && [ ! -L "$store" ] || return 0
+  while IFS= read -r -d '' f; do temps+=("$f"); done \
+    < <($FIND_CMD -P "$store" -xdev -maxdepth 1 -type f -name '.claude.json.tmp.*' -print0 2>/dev/null)
+  [ "${#temps[@]}" -gt 0 ] || return 0
+  summary_path="$store"
+  snapshot_docker
+  if [ "$DOCKER_OK" != 1 ]; then log "KEEP $store: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return; fi
+  snapshot_open
+  if [ "$OPEN_OK" != 1 ]; then log "KEEP $store: $OPEN_FAILURE (fail closed)"; return; fi
+  real="$(cd -P -- "$store" 2>&1 && pwd -P)" || { log "KEEP $store: store path unreadable: read=$real (fail closed)"; return; }
+  window=$(( CLAUDE_FLEET_TRANSCRIPT_DAYS * 1440 ))
+  for f in "${temps[@]}"; do
+    summary_path="$f"; name="${f##*/}"
+    [[ "$name" =~ $shape ]] || { log "KEEP $f: not the CLI's temp name shape"; continue; }
+    identity="$(container_path_identity "$f")" || { log "KEEP $f: temp file identity unreadable: read=$identity (unknown)"; continue; }
+    case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
+    if is_open "$f" || is_open "$real/$name" || is_open "$CLAUDE_FLEET_CONTAINER_STORE/$name"; then
+      log "KEEP $f: held open by a process"; continue
+    fi
+    idle="$($FIND_CMD -P "$f" -maxdepth 0 -mmin "+$window" -cmin "+$window" -print 2>/dev/null)" ||
+      { log "KEEP $f: activity probe failed (unknown)"; continue; }
+    [ -n "$idle" ] || { log "KEEP $f: modified or changed within ${CLAUDE_FLEET_TRANSCRIPT_DAYS} days"; continue; }
+    bytes="$(du_bytes "$f")"
+    log "REMOVE $f: leftover claude.json temp idle ${CLAUDE_FLEET_TRANSCRIPT_DAYS} days"
+    act rm -f -- "$f" && tally "claude-fleet-store-temps $store" "$bytes"
+  done
+}
+
 # Agent scratch roots (~/rmd-work): operators leave notes, logs, probe scripts and copied trees as
 # immediate children. A Git-holding child is the worktree sweep's to judge; any other child goes once
 # everything in it is idle and nothing holds it, unless it holds state, keys or coordination files.
@@ -4457,6 +4496,7 @@ if [ "$ONLY_TMP" != 1 ]; then
   sweep_codex_sessions
   # Its own class and reclaim-total line, timed inside this window: the phase list is pinned elsewhere.
   sweep_claude_fleet_transcripts
+  sweep_claude_fleet_store_temps
   phase agent-scratch
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"
