@@ -152,7 +152,8 @@ function fixture(t: TestContext, over: { verdict?: RiskJudgeVerdict | Error; pro
 
 test("pin request criterion 1: an approved request amends the record and saves the repair without a second worker turn", async (t) => {
   const f = fixture(t);
-  assert.equal((await f.round()).reason, "awaiting scope amendment merge", JSON.stringify(f.rows, null, 1));
+  const asked = await f.round();
+  assert.deepEqual([asked.reason, asked.strikes], ["awaiting scope amendment merge", 0], JSON.stringify(f.rows, null, 1));
   assert.equal(f.asked.length, 1);
   assert.equal(f.prompts.length, 1, "the worker is not told to restore the assertion");
   const pin = { path: older, value: "assert.equal(value, 1)" };
@@ -160,7 +161,7 @@ test("pin request criterion 1: an approved request amends the record and saves t
   const [amended] = parseTasksFromYaml(f.inputs[0]!.content, recordPath);
   assert.deepEqual([amended!.files, amended!.replaces_pinned], [[declared, older], [pin]]);
   assert.match(f.inputs[0]!.content, /files: # what the build may change/, "the rest of the record keeps its bytes");
-  assert.deepEqual(f.refusals(), [], "no strike is spent on the refusal");
+  assert.deepEqual(f.refusals(), []);
 
   // The amendment merges and the catalog holds it: the same head takes up the saved edit and it lands.
   f.repo.git("reset", "--hard", f.head);
@@ -177,12 +178,13 @@ test("pin request criterion 1: an approved request amends the record and saves t
 });
 
 test("pin request criterion 2: without the judge's yes the refusal stands as before, and the same request is not judged twice", async (t) => {
-  for (const [verdict, outcome] of [
+  const cases: [RiskJudgeVerdict | Error, string][] = [
     [{ verdict: "high", confidence: 0.9, reasons: ["the old value may catch a defect"] }, "refused"],
     [{ ...low, confidence: 0.5 }, "refused"],
     [{ verdict: "high", availability: "unavailable", confidence: 0, reasons: ["no model"] }, "unavailable"],
     [new Error("no judge"), "unavailable"],
-  ] as const) {
+  ];
+  for (const [verdict, outcome] of cases) {
     const f = fixture(t, { verdict });
     await f.round();
     assert.deepEqual(f.rulings().map((row) => row.outcome), [outcome]);
@@ -245,6 +247,12 @@ test("pin request criterion 4: a change that anything else refuses too asks for 
   assert.deepEqual(pins, [{ path: older, value: OLD.slice(0, -1) }]);
   assert.equal(seen.length, 3);
   assert.equal(await pinsThatAdmit(async () => undefined), undefined, "a change nothing refuses needs no pin");
+  let asks = 0;
+  assert.equal(await pinsThatAdmit(async (_replaced, refused) => {
+    assert.ok(++asks < 9, "it ends when a shorter entry does not exempt the longer assertion");
+    refused.push({ path: older, value: OLD }, { path: older, value: OLD.slice(0, -1) });
+    return "refused";
+  }), undefined);
 });
 
 test("pin request criterion 5: the judge reads the operator's rule, the task, the exact assertions and the repair's own diff", async (t) => {
@@ -294,7 +302,7 @@ test("pin request criterion 7: the amendment adds the entries below files and ke
   const amend = (files: string, over: { pins?: ReplacedPin[] } = {}) => {
     const written: string[] = [], bodies: string[] = [], keys: string[] = [];
     const deps: ProofAmendmentWritePorts = {
-      repoDir: "/fixture", findShard: () => ({ path: recordPath, text: `- id: ${taskId}\n${files}  acceptance: []\n` }),
+      repoDir: "/fixture", findShard: () => ({ path: recordPath, text: files.startsWith("- ") ? files : `- id: ${taskId}\n${files}  acceptance: []\n` }),
       worktreeAdd: () => {}, worktreeRemove: () => {}, writeFile: (_path, text) => { written.push(text); }, gitAdd: () => {}, gitCommit: () => "amendment-sha",
       gitPush: () => {}, probeExisting: () => undefined, createPr: ({ body }) => { bodies.push(body); return { prUrl: "u", prNumber: 9 }; },
       worktreePathFor: () => "/amendment", lookupIdentity: () => undefined, recordIdentity: (key) => { keys.push(key); }, updateBranch: () => ({ ok: true }),
@@ -318,4 +326,6 @@ test("pin request criterion 7: the amendment adds the entries below files and ke
   assert.equal(same.outcome.kind === "refused" && same.outcome.reason, "already-declared");
   const odd = amend(`  files: [src/a.ts]\n  replaces_pinned: [{path: ${held.path}, value: "30"}]\n`);
   assert.equal(odd.outcome.kind === "refused" && odd.outcome.reason, "shard-drifted", "a list it cannot extend in place is left alone");
+  const inline = amend(`- {id: ${taskId}, files: [src/a.ts, ${older}], acceptance: []}\n`);
+  assert.equal(inline.outcome.kind === "refused" && inline.outcome.reason, "shard-drifted", "a record that would then read differently is left alone");
 });

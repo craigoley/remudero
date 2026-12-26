@@ -844,6 +844,17 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["taken", "skipped"],
   },
   {
+    // The one-week trial that lets a repair replace an older test's outdated expected value (fix-pin-request.ts).
+    step: "fix.pin_request",
+    meaning:
+      "A fix round changed expected values of older tests that its pull request broke, and `replaces_pinned` holds each " +
+      "assertion the filing judge was asked about. \"approved\" amends the task record; \"refused\" (the judge said no), " +
+      "\"unavailable\" (it could not answer), \"ineligible\" (the judge was not asked) and \"failed\" leave the refusal of the " +
+      "round's change as it was. `reason` says why.",
+    writer: ["requestReplacedPins"],
+    outcomes: ["approved", "refused", "unavailable", "ineligible", "failed"],
+  },
+  {
     // W1-T12709: an open pull request is never parked on a needs-human escalation.
     step: "parked_pr.remedy",
     meaning:

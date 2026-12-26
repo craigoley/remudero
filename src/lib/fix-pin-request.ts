@@ -40,7 +40,10 @@ export async function pinsThatAdmit(
     const fresh = refused.filter((one) => !pins.some((pin) => pin.path === one.path && pin.value === one.value));
     if (fresh.length === 0) return undefined;
     const all = [...pins, ...fresh];
-    pins = all.filter((one) => !all.some((other) => other.value !== one.value && replacedPinHeld(one.path, one.value, other)));
+    const next = all.filter((one) => !all.some((other) => other.value !== one.value && replacedPinHeld(one.path, one.value, other)));
+    // A shorter text that does not exempt the longer one would be asked for again without end.
+    if (next.every((one) => pins.includes(one))) return undefined;
+    pins = next;
   }
 }
 
