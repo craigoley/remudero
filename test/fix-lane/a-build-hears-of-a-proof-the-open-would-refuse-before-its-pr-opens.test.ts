@@ -21,7 +21,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 /** Only a repository with a registered test suite runs a `unit test:` proof. */
 const TARGET = { owner: "craigoley", repo: "remudero" };
 const MAIN = {
-  ".gitignore": "node_modules\n", "package.json": '{"type":"module","imports":{"#src/*":"./src/*"}}\n', "test/setup/tmp-hygiene.ts": "export {};\n",
+  "package.json": '{"type":"module","imports":{"#src/*":"./src/*"}}\n', "test/setup/tmp-hygiene.ts": "export {};\n",
   "src/parse.ts": "export const parse = (row: string): string => row;\n",
 };
 const suite = (title: string, body: string) =>
@@ -41,10 +41,11 @@ const commit = (repo: GitRepo, files: Record<string, string>) => {
 /** A build's linked worktree: `built` is committed on its branch, above an `origin/main` that holds {@link MAIN}. */
 function build(t: TestContext, built: Record<string, string>): GitRepo {
   const main = gitRepo({ scope: t, kind: "w1t19172" });
+  // The packages link is committed, so the base checkout has it too: on Linux a proof's sandbox mounts only its own checkout's link.
+  symlinkSync(join(REPO_ROOT, "node_modules"), join(main.dir, "node_modules"));
   commit(main, MAIN);
   main.git("update-ref", "refs/remotes/origin/main", "HEAD");
   const tree = main.addWorktree(join(ownedFixtureDir(t, "w1t19172-tree").dir, "wt"), "run-W1-T9-1");
-  symlinkSync(join(REPO_ROOT, "node_modules"), join(tree.dir, "node_modules"));
   commit(tree, built);
   return tree;
 }
@@ -65,12 +66,6 @@ async function selfCheck(tree: GitRepo, acceptance: AcceptanceCriterion[], repai
 }
 
 test("W1-T19172 criterion 1: a proof that also passes on main goes back to the builder although the reviewer passed it", async (t) => {
-  // check-proof checks the base out under TMPDIR and installs nothing for a package without a lockfile, so packages stand above it.
-  const tmp = ownedFixtureDir(t, "w1t19172-tmp").dir;
-  symlinkSync(join(REPO_ROOT, "node_modules"), join(tmp, "node_modules"));
-  const before = process.env.TMPDIR;
-  process.env.TMPDIR = tmp;
-  t.after(() => { if (before === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = before; });
   const title = '"a torn row is refused"';
   const tree = build(t, { "src/parse.ts": 'export const parse = (row: string): string => { if (row === "") throw new Error("torn"); return row; };\n',
     "test/parse/parse.test.ts": suite(title, 'assert.equal(parse("a"), "a");') });
