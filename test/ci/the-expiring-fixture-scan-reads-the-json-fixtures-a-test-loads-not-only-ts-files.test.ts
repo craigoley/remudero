@@ -6,7 +6,6 @@ import { join as joinPath } from "node:path";
 
 // @source-text-subject — the census under test reads fixture TEXT; every tree here is synthetic.
 // @census-reads: none — every tree this suite scans is one it wrote.
-// `scripts/**` sits outside tsconfig's `include`, so the .mjs is loaded untyped.
 type Row = { file: string; line: number; field: string; stamp: string; daysLeft: number };
 type Census = {
   population: number;
@@ -20,6 +19,7 @@ const {
   listJsonFixtureFiles,
   main,
   refusePopulationDrop,
+  // @ts-expect-error The JavaScript census is outside the TypeScript project.
 } = (await import("#scripts/expiring-fixture-census.mjs")) as {
   censusExpiringFixtures: (o: {
     files: string[];
