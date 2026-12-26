@@ -28,10 +28,32 @@ const PART_PEAK_BYTES = 2 * 1024 ** 3;
 const PREMAPPED_FILE = /^coverage-premapped-(\d+)-(\d{13})\.json$/;
 const PREMAPPED_PIECE = /^coverage-(?:premapped|lines|mapped|hits)-/;
 const PREMAPPED_FORMAT = 'rmd-v8-coverage-premapped-v1';
+// A premapped corpus splits its records into this many buckets by source file, so a merge worker reads only its own.
+const BUCKET_COUNT = 16;
+const BUCKET_CHUNK_BYTES = 8 * 1024 ** 2;
+// Above the peak of one merge worker (0.4 GB on 2.7 GB of shards, 2026-12-26), and the input that is worth starting one for.
+const MERGE_PEAK_BYTES = 1024 ** 3;
+const MERGE_WORKER_INPUT_BYTES = 32 * 1024 ** 2;
 // W1-T6108: test/setup/tmp-hygiene.ts's record of which suite spawned the child reports beside it.
 const CHILD_RECORD_FILE = /^rmd-v8-children-\d+-\d{13}\.json$/;
 const CHILD_RECORD_FORMAT = 'rmd-v8-child-suites-v1';
 const digest = source => createHash('sha256').update(source).digest('hex');
+
+/** The bucket of `url`'s records. It follows the file path, because hits are kept by path and `a.ts?x=1` has the path of `a.ts`. */
+function bucketFinder(bucketCount) {
+  const known = new Map();
+  return (url) => {
+    let bucket = known.get(url);
+    if (bucket !== undefined) return bucket;
+    let path = url;
+    try {
+      path = fileURLToPath(url);
+    } catch { /* A source map can name a source that is no file. No report names one, so its text stays under any stable key. */ }
+    bucket = createHash('sha256').update(path).digest().readUInt32BE() % bucketCount;
+    known.set(url, bucket);
+    return bucket;
+  };
+}
 
 function fileBytes(file) {
   const descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -186,22 +208,25 @@ export function missingSourceMessage(key, seen = { shards: new Set(), functions:
     `write {"type":"module"} into its directory's package.json.`;
 }
 
-/** Union line-hit evidence from independently generated shard LCOV. Node's serial raw-range merge
- *  can zero a line hit present in one shard; max per (SF, line) is the set union for line coverage,
- *  while branch/function totals remain sourced from the raw range merge. */
-export function mergeShardLineHits(summary, lcovTexts, definePlanters = []) {
+/** The path a source file has in a report of `workingDirectory`. */
+function sourceKey(workingDirectory, sourceFile) {
+  return relative(workingDirectory, resolve(workingDirectory, sourceFile)).split(sep).join('/');
+}
+
+/** The highest hit count of each line in the shards' own LCOV, and where each covered source was seen. It needs no merge,
+ *  so it is read while the workers merge. */
+function readShardLineHits(lcovTexts, workingDirectory = process.cwd()) {
   if (!Array.isArray(lcovTexts) || lcovTexts.length === 0) throw new Error('at least one shard lcov is required');
   const shardHits = new Map();
   /** key -> { shards, functions } for every source a shard reports a positive line hit on, so a refusal names them. */
   const positive = new Map();
-  const sourceKey = sourceFile => relative(summary.workingDirectory, resolve(summary.workingDirectory, sourceFile)).split(sep).join('/');
   for (const [shard, text] of lcovTexts.entries()) {
     if (typeof text !== 'string' || text.length === 0) throw new Error(`coverage shard ${shard + 1} has empty lcov`);
     const records = parseLcovRecords(text);
     if (records.length === 0) throw new Error(`coverage shard ${shard + 1} lcov has no source records`);
     for (const record of records) {
       if (!record.sourceFile) throw new Error(`coverage shard ${shard + 1} has an empty SF record`);
-      const key = sourceKey(record.sourceFile);
+      const key = sourceKey(workingDirectory, record.sourceFile);
       let lines = shardHits.get(key);
       if (!lines) { lines = new Map(); shardHits.set(key, lines); }
       for (const { line, hits } of record.da) {
@@ -218,12 +243,22 @@ export function mergeShardLineHits(summary, lcovTexts, definePlanters = []) {
       }
     }
   }
+  return { shardCount: lcovTexts.length, shardHits, positive };
+}
 
+/** Union line-hit evidence from independently generated shard LCOV. Node's serial raw-range merge
+ *  can zero a line hit present in one shard; max per (SF, line) is the set union for line coverage,
+ *  while branch/function totals remain sourced from the raw range merge. */
+export function mergeShardLineHits(summary, lcovTexts, definePlanters = []) {
+  return raiseShardLineHits(summary, readShardLineHits(lcovTexts, summary.workingDirectory), definePlanters);
+}
+
+function raiseShardLineHits(summary, { shardCount, shardHits, positive }, definePlanters) {
   const aggregate = new Map();
   let rescuedLines = 0;
   let rescuedHits = 0;
   for (const file of summary.files) {
-    const key = sourceKey(relative(summary.workingDirectory, file.path));
+    const key = sourceKey(summary.workingDirectory, file.path);
     aggregate.set(key, file);
     const shardLines = shardHits.get(key);
     if (!shardLines) continue;
@@ -255,7 +290,7 @@ export function mergeShardLineHits(summary, lcovTexts, definePlanters = []) {
   summary.totals.coveredLineCount = summary.files.reduce((sum, file) => sum + file.coveredLineCount, 0);
   summary.totals.coveredLinePercent = summary.totals.totalLineCount === 0 ? 100 :
     (summary.totals.coveredLineCount / summary.totals.totalLineCount) * 100;
-  return { shardCount: lcovTexts.length, rescuedLines, rescuedHits };
+  return { shardCount, rescuedLines, rescuedHits };
 }
 
 function readCoverageBytes(file, limit = Infinity) {
@@ -369,7 +404,9 @@ function verifiedChunkReader(file, manifest, format, piecePattern, stem, groups,
     if (chunk?.file !== name || !Number.isSafeInteger(chunk.bytes) || chunk.bytes < 1 || chunk.bytes > manifest.maxChunkBytes ||
         !Number.isSafeInteger(chunk.entries) || chunk.entries < 1 || !/^[a-f0-9]{64}$/.test(chunk.sha256) ||
         (encoded && !validCoverageChunkEncoding(chunk, manifest.maxChunkBytes)) ||
-        (!encoded && chunk.encoding !== undefined)) {
+        (!encoded && chunk.encoding !== undefined) ||
+        (manifest.bucketCount === undefined ? chunk.bucket !== undefined
+          : !Number.isSafeInteger(chunk.bucket) || chunk.bucket < 0 || chunk.bucket >= manifest.bucketCount)) {
       throw new Error(`${file} has unsafe or invalid chunk metadata`);
     }
     expected.add(name);
@@ -382,11 +419,13 @@ function verifiedChunkReader(file, manifest, format, piecePattern, stem, groups,
     if (!encoded && digest(data) !== chunk.sha256) throw new Error(`${path} has a coverage chunk checksum mismatch`);
     const source = encoded ? decodeCoverageChunk(data, chunk, manifest.maxChunkBytes) : data.toString('utf8');
     const parsed = JSON.parse(source);
-    if (parsed?.format !== format || !Array.isArray(parsed[key]) || parsed[key].length !== chunk.entries) {
+    const placed = key === 'reports' && chunk.bucket !== undefined;
+    if (parsed?.format !== format || !Array.isArray(parsed[key]) || parsed[key].length !== chunk.entries ||
+        (placed && (!Array.isArray(parsed.places) || parsed.places.length !== chunk.entries))) {
       throw new Error(`${path} has invalid coverage chunk contents`);
     }
     bytes.inputBytes += data.length;
-    return parsed[key];
+    return placed ? parsed.reports.map((scripts, index) => ({ scripts, place: parsed.places[index] })) : parsed[key];
   };
 }
 
@@ -806,28 +845,36 @@ function atomicCoverageFile(path, source) {
 }
 
 /** Bounded, checksummed chunk files of one JSON array (`key`), shared by the compact corpus and the
- *  premapped corpus so both carry the same size, order and integrity guarantees. */
+ *  premapped corpus so both carry the same size, order and integrity guarantees. A premapped entry goes to a chunk of its
+ *  own `bucket`; a report entry also keeps its `place`: the report's number, then where each of its scripts stood. */
 function chunkWriter(outputDirectory, stem, format, kind, key, maxChunkBytes) {
   const header = `{"format":${JSON.stringify(format)},"${key}":[`;
+  const emptyBytes = Buffer.byteLength(header) + 2;
   const chunks = [];
-  let pending = [], size = Buffer.byteLength(header) + 2;
-  const flush = () => {
-    if (!pending.length) return;
-    const source = `${header}${pending.join(',')}]}`;
+  const open = new Map();
+  const flush = (bucket) => {
+    const { pending, places } = open.get(bucket);
+    open.delete(bucket);
+    const source = `${header}${pending.join(',')}]${places.length > 0 ? `,"places":[${places.join(',')}]` : ''}}`;
     const encoded = format === CORPUS_FORMAT ? encodeCoverageChunk(source) : undefined;
     const data = encoded?.data ?? Buffer.from(source);
     const suffix = encoded?.encoding === 'gzip' ? '.json.gz' : '.json';
     const file = `coverage-${kind}-${stem}-${String(chunks.length).padStart(8, '0')}${suffix}`;
     atomicCoverageFile(join(outputDirectory, file), data);
     const codec = encoded ? { encoding: encoded.encoding, decodedBytes: encoded.decodedBytes } : {};
-    chunks.push({ file, bytes: data.length, sha256: encoded?.sha256 ?? digest(data), entries: pending.length, ...codec });
-    pending = []; size = Buffer.byteLength(header) + 2;
+    chunks.push({ file, bytes: data.length, sha256: encoded?.sha256 ?? digest(data), entries: pending.length, ...codec, ...(bucket === undefined ? {} : { bucket }) });
   };
-  return { chunks, flush, add: source => {
-    const bytes = Buffer.byteLength(source);
-    if (Buffer.byteLength(header) + bytes + 2 > maxChunkBytes) throw new Error(`single coverage ${key} entry exceeds ${maxChunkBytes} byte bound`);
-    if (size + bytes + (pending.length ? 1 : 0) > maxChunkBytes) flush();
-    size += bytes + (pending.length ? 1 : 0); pending.push(source);
+  return { chunks, flush: () => { for (const bucket of [...open.keys()].sort((a, b) => a - b)) flush(bucket); }, add: (source, bucket, place) => {
+    const bytes = Buffer.byteLength(source) + (place === undefined ? 0 : place.length + 1);
+    const empty = emptyBytes + (place === undefined ? 0 : ',"places":[]'.length);
+    if (empty + bytes > maxChunkBytes) throw new Error(`single coverage ${key} entry exceeds ${maxChunkBytes} byte bound`);
+    const wanted = bucket === undefined ? maxChunkBytes : Math.min(maxChunkBytes, BUCKET_CHUNK_BYTES);
+    if (open.has(bucket) && open.get(bucket).size + bytes + 1 > wanted) flush(bucket);
+    let chunk = open.get(bucket);
+    if (!chunk) { chunk = { pending: [], places: [], size: empty - 1 }; open.set(bucket, chunk); }
+    chunk.size += bytes + 1;
+    chunk.pending.push(source);
+    if (place !== undefined) chunk.places.push(place);
   } };
 }
 
@@ -856,13 +903,14 @@ export function writeCompactCoverageDirectories(directories, outputDirectory, { 
 /** Write a premapped corpus's line and hit records beside its report chunks, then the manifest naming them all. */
 function finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, definePlanters, reportChunks, lineState, hitRecords) {
   const lines = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'lines', 'lines', maxChunkBytes);
-  for (const [url, { source, written, ignored }] of lineState) lines.add(JSON.stringify({ url, source, written: [...written], ignored: [...ignored] }));
+  const bucketOf = bucketFinder(BUCKET_COUNT);
+  for (const [url, { source, written, ignored }] of lineState) lines.add(JSON.stringify({ url, source, written: [...written], ignored: [...ignored] }), bucketOf(url));
   lines.flush();
   const hits = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'hits', 'hits', maxChunkBytes);
-  for (const record of hitRecords) hits.add(JSON.stringify(record));
+  for (const record of hitRecords) hits.add(JSON.stringify(record), bucketOf(record.url));
   hits.flush();
   const manifest = {
-    format: PREMAPPED_FORMAT, maxChunkBytes, ...counts, definePlanters: [...definePlanters].sort((a, b) => String(a).localeCompare(String(b))),
+    format: PREMAPPED_FORMAT, maxChunkBytes, bucketCount: BUCKET_COUNT, ...counts, definePlanters: [...definePlanters].sort((a, b) => String(a).localeCompare(String(b))),
     lineFileCount: lineState.size, hitFileCount: hitRecords.length, lineChunks: lines.chunks, reportChunks, hitChunks: hits.chunks,
   };
   const source = JSON.stringify(manifest);
@@ -883,9 +931,10 @@ function finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, def
  * Node 24 also sets `ignore` on TypeScript type-only lines, so that write is recorded too.
  * The range merge (`mergeCoverage`) is NOT pre-applied: it is order-sensitive and not associative,
  * so folding a shard locally could reorder or drop ranges. The aggregator merges the translated
- * reports in exactly the order it would have produced them itself.
+ * reports in exactly the order it would have produced them itself. That order counts per file only, so each report is
+ * split by the file its scripts belong to, and {@link mergeCoverageInWorkers} merges the buckets side by side.
  */
-export function writePremappedCoverageDirectories(directories, outputDirectory, { maxChunkBytes = CHUNK_BYTES, chosen, firstTexts } = {}) {
+export function writePremappedCoverageDirectories(directories, outputDirectory, { maxChunkBytes = CHUNK_BYTES, chosen, firstReport = 0, firstTexts } = {}) {
   if (directories.length === 0) throw new Error('at least one raw coverage directory is required');
   assertPinnedNodeVersion();
   if (!Number.isSafeInteger(maxChunkBytes) || maxChunkBytes < 1024 || maxChunkBytes > CHUNK_BYTES) throw new Error('invalid coverage chunk byte bound');
@@ -904,6 +953,8 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
     const mapped = chunkWriter(outputDirectory, stem, PREMAPPED_FORMAT, 'mapped', 'reports', maxChunkBytes);
     const bytes = { rawFileCount: 0, inputBytes: 0, droppedRepeatInstances: 0 };
     let reportCount = 0;
+    let scriptCount = 0;
+    const bucketOf = bucketFinder(BUCKET_COUNT);
     const definePlanters = new Set();
     for (const report of coverageReports(directories, bytes, notingDefinePlanters(definePlanters), chosen)) {
       processHits.addShapes(report.result ?? []);
@@ -912,14 +963,22 @@ export function writePremappedCoverageDirectories(directories, outputDirectory, 
       // it is dropped here rather than shipped; translation itself never touches such a script.
       const result = translated.filter((script) => !mapper.shouldSkipFileCoverage(script.url));
       if (result.length === 0) continue;
-      mapped.add(JSON.stringify(result));
+      const split = new Map();
+      for (const [at, script] of result.entries()) {
+        const bucket = bucketOf(script.url);
+        if (!split.has(bucket)) split.set(bucket, { place: [firstReport + bytes.rawFileCount - 1], scripts: [] });
+        split.get(bucket).place.push(at);
+        split.get(bucket).scripts.push(script);
+      }
+      for (const [bucket, { place, scripts }] of split) mapped.add(JSON.stringify(scripts), bucket, JSON.stringify(place));
+      scriptCount += result.length;
       processHits.addReport(result, writes);
       reportCount++;
     }
     // One part of a shard may hold only reports the merge skips; the fold refuses a shard where every part does.
     if (reportCount === 0 && !chosen) throw new Error('raw coverage premapping produced no source records');
     mapped.flush();
-    const counts = { rawFileCount: bytes.rawFileCount, reportCount, droppedRepeatInstances: bytes.droppedRepeatInstances, ...(chosen ? { ownTexts } : {}) };
+    const counts = { rawFileCount: bytes.rawFileCount, reportCount, scriptCount, droppedRepeatInstances: bytes.droppedRepeatInstances, ...(chosen ? { ownTexts } : {}) };
     return finishPremappedCorpus(outputDirectory, stem, maxChunkBytes, counts, definePlanters, mapped.chunks, lineState, processHits.records());
   } finally { closeSync(fd); unlinkSync(lock); }
 }
@@ -949,12 +1008,12 @@ function contiguousRuns(files, parts) {
   return runs;
 }
 
-/** The files one part translates. The parent's listing must still be the directory's, or the parts would not add up. */
+/** The files one part translates, and the number of the first. The parent's listing must still be the directory's, or the parts would not add up. */
 function chosenRun(directories, spec) {
   const [start, end, total] = spec.split(':').map(Number);
   const files = rawReportFiles(directories);
   if (files?.length !== total) throw new Error(`the raw coverage listing changed: ${total} file(s) expected, ${files?.length ?? 'a bundle'} found`);
-  return new Set(files.slice(start, end));
+  return { chosen: new Set(files.slice(start, end)), firstReport: start };
 }
 
 /**
@@ -1052,13 +1111,14 @@ export async function writePremappedCoverageInParts(directories, outputDirectory
     const read = partDirectories.map(readPremappedPart);
     const { lineState, hitRecords } = foldPremappedParts(read, firstTexts);
     const sum = (key) => read.reduce((total, { manifest }) => total + manifest[key], 0);
-    const counts = { rawFileCount: sum('rawFileCount'), reportCount: sum('reportCount'), droppedRepeatInstances: sum('droppedRepeatInstances') };
+    const counts = { rawFileCount: sum('rawFileCount'), reportCount: sum('reportCount'), scriptCount: sum('scriptCount'), droppedRepeatInstances: sum('droppedRepeatInstances') };
     if (counts.reportCount === 0) throw new Error('no part kept a report');
     mkdirSync(outputDirectory, { recursive: true });
     if (readdirSync(outputDirectory).length > 0) throw new Error(`${outputDirectory} is not empty`);
     const stem = `${process.pid}-${Date.now()}`;
     const reportChunks = [];
-    for (const { directory, manifest } of read) for (const chunk of manifest.reportChunks) {
+    const made = read.flatMap(({ directory, manifest }) => manifest.reportChunks.map((chunk) => ({ directory, chunk })));
+    for (const { directory, chunk } of made.sort((a, b) => a.chunk.bucket - b.chunk.bucket)) {
       const file = `coverage-mapped-${stem}-${String(reportChunks.length).padStart(8, '0')}.json`;
       renameSync(join(directory, chunk.file), join(outputDirectory, file));
       reportChunks.push({ ...chunk, file });
@@ -1090,11 +1150,9 @@ function premappedManifestIn(directory) {
   return join(directory, manifests[0].name);
 }
 
-/** Replay one shard's recorded translation effects onto `collector`, then yield its translated
- *  reports in their recorded order for the caller to range-merge. */
-function* premappedReports(file, collector, bytes, onHitRecord, onDefinePlanters = () => {}) {
+/** A premapped shard's validated manifest and the bytes it holds. */
+function premappedManifest(file) {
   const source = readCoverageSource(file, CHUNK_BYTES);
-  bytes.inputBytes += Buffer.byteLength(source);
   const manifest = JSON.parse(source);
   if (manifest?.format !== PREMAPPED_FORMAT || !Number.isSafeInteger(manifest.maxChunkBytes) ||
       manifest.maxChunkBytes < 1024 || manifest.maxChunkBytes > CHUNK_BYTES ||
@@ -1102,6 +1160,8 @@ function* premappedReports(file, collector, bytes, onHitRecord, onDefinePlanters
       !Number.isSafeInteger(manifest.rawFileCount) || manifest.rawFileCount < manifest.reportCount ||
       !Number.isSafeInteger(manifest.lineFileCount) || manifest.lineFileCount < 0 ||
       !Number.isSafeInteger(manifest.hitFileCount) || manifest.hitFileCount < 0 ||
+      (manifest.bucketCount !== undefined && (!Number.isSafeInteger(manifest.bucketCount) || manifest.bucketCount < 1 ||
+        !Number.isSafeInteger(manifest.scriptCount) || manifest.scriptCount < manifest.reportCount)) ||
       !Array.isArray(manifest.lineChunks) || !Array.isArray(manifest.reportChunks) || !Array.isArray(manifest.hitChunks)) {
     throw new Error(`${file} has an invalid premapped coverage manifest`);
   }
@@ -1109,21 +1169,43 @@ function* premappedReports(file, collector, bytes, onHitRecord, onDefinePlanters
       (!Array.isArray(manifest.definePlanters) || manifest.definePlanters.some((suite) => suite !== null && typeof suite !== 'string'))) {
     throw new Error(`${file} has an invalid definePlanters list`);
   }
-  onDefinePlanters(manifest.definePlanters ?? []);
-  addRecordedDrops(manifest, bytes, file);
+  return { manifest, bytes: Buffer.byteLength(source) };
+}
+
+/** Refuse a shard whose buckets, read together, do not hold every record its manifest counts. */
+function assertWholeShard(file, manifest, read) {
+  if (read.hits !== manifest.hitFileCount) throw new Error(`${file} has a process line-hit record count mismatch`);
+  if (read.lines !== manifest.lineFileCount) throw new Error(`${file} has a premapped line-record count mismatch`);
+  if (read.reports !== manifest.reportCount) throw new Error(`${file} has a process-report count mismatch`);
+  if (manifest.bucketCount !== undefined && read.scripts !== manifest.scriptCount) throw new Error(`${file} has a process-script count mismatch`);
+}
+
+/** Whether `place` puts `scripts` in one report of the shard, after the bucket's `last` one. */
+function validPlace(place, scripts, last, rawFileCount) {
+  return Array.isArray(place) && place.length === scripts.length + 1 && place.length > 1 && place.every((n) => Number.isSafeInteger(n) && n >= 0) &&
+    place[0] > last && place[0] < rawFileCount && place.every((n, index) => index < 2 || n > place[index - 1]);
+}
+
+/** Replay one shard's recorded translation effects onto `collector`, then yield its translated reports for the caller to
+ *  range-merge: a bucket's reports in their recorded order. `buckets` limits the read to those, and `read` counts it. */
+function* premappedReports(file, manifest, collector, bytes, onHitRecord, read, buckets) {
   const readChunk = verifiedChunkReader(file, manifest, PREMAPPED_FORMAT, PREMAPPED_PIECE, PREMAPPED_FILE.exec(basename(file)),
     [['lines', manifest.lineChunks], ['mapped', manifest.reportChunks], ['hits', manifest.hitChunks]], bytes);
-  let hitFiles = 0;
-  for (const chunk of manifest.hitChunks) for (const record of readChunk(chunk, 'hits')) {
+  const bucketOf = bucketFinder(manifest.bucketCount);
+  const wanted = (chunks) => chunks.filter(({ bucket }) => !buckets || buckets.has(bucket));
+  const checkBucket = ({ bucket }, url) => {
+    if (bucket !== undefined && bucketOf(url) !== bucket) throw new Error(`${file} holds a record of ${url} in the wrong bucket`);
+  };
+  for (const chunk of wanted(manifest.hitChunks)) for (const record of readChunk(chunk, 'hits')) {
     onHitRecord(record, file);
-    hitFiles++;
+    checkBucket(chunk, record.url);
+    read.hits++;
   }
-  if (hitFiles !== manifest.hitFileCount) throw new Error(`${file} has a process line-hit record count mismatch`);
-  let lineFiles = 0;
-  for (const chunk of manifest.lineChunks) for (const entry of readChunk(chunk, 'lines')) {
+  for (const chunk of wanted(manifest.lineChunks)) for (const entry of readChunk(chunk, 'lines')) {
     if (typeof entry?.url !== 'string' || typeof entry.source !== 'string' || !Array.isArray(entry.written) || !Array.isArray(entry.ignored)) {
       throw new Error(`${file} contains an invalid premapped line record`);
     }
+    checkBucket(chunk, entry.url);
     const lines = collector.getLines(entry.url, entry.source);
     for (const index of entry.ignored) {
       if (!Number.isSafeInteger(index) || !lines?.[index]) throw new Error(`${file} ignores a line outside ${entry.url}`);
@@ -1135,25 +1217,30 @@ function* premappedReports(file, collector, bytes, onHitRecord, onDefinePlanters
       }
       lines[write[0]].count = write[1];
     }
-    lineFiles++;
+    read.lines++;
   }
-  if (lineFiles !== manifest.lineFileCount) throw new Error(`${file} has a premapped line-record count mismatch`);
-  let count = 0;
-  for (const chunk of manifest.reportChunks) for (const report of readChunk(chunk, 'reports')) {
-    if (!Array.isArray(report)) throw new Error(`${file} contains an invalid premapped process report`);
-    count++;
-    yield report;
+  const last = new Map();
+  for (const chunk of wanted(manifest.reportChunks)) for (const entry of readChunk(chunk, 'reports')) {
+    const { scripts, place } = chunk.bucket === undefined ? { scripts: entry } : entry;
+    if (!Array.isArray(scripts) || (chunk.bucket !== undefined && !validPlace(place, scripts, last.get(chunk.bucket) ?? -1, manifest.rawFileCount))) {
+      throw new Error(`${file} contains an invalid premapped process report`);
+    }
+    for (const { url } of scripts) checkBucket(chunk, url);
+    // Every report has a first script, so counting those counts the reports, whichever buckets they fall in.
+    if (!place || place[1] === 0) read.reports++;
+    read.scripts += scripts.length;
+    if (place) last.set(chunk.bucket, place[0]);
+    yield { result: scripts, place };
   }
-  if (count !== manifest.reportCount) throw new Error(`${file} has a process-report count mismatch`);
-  bytes.rawFileCount += manifest.rawFileCount;
 }
 
 /**
  * Branch IDs vary across shards: feed retained reports, in order, to pinned Node's source mapper
  * and range merger before it assigns LCOV indexes. Only its directory reader changes, so repeated
- * source maps need no disk expansion; Node still owns mapping and summary algorithms.
+ * source maps need no disk expansion; Node still owns mapping and summary algorithms. `buckets` limits the merge to
+ * those of premapped shards, and `read` then says what each shard held of them.
  */
-export function mergeRawCoverageDirectories(directories, { processLines = false } = {}) {
+export function mergeRawCoverageDirectories(directories, { processLines = false, buckets } = {}) {
   if (directories.length === 0) throw new Error('at least one raw coverage directory is required');
   assertPinnedNodeVersion();
   const TestCoverage = loadTestCoverage();
@@ -1165,6 +1252,10 @@ export function mergeRawCoverageDirectories(directories, { processLines = false 
   const shapes = new Map();
   /** W1-T16378: per shard directory, the suites (null: none named) whose reports planted a `<define:...>` source. */
   const definePlanters = directories.map(() => new Set());
+  const read = directories.map(() => ({ hits: 0, lines: 0, reports: 0, scripts: 0 }));
+  /** Where each merged URL was first seen: directory, report, script. One process keeps its files in this order. */
+  const firstSeen = new Map();
+  let filePlaces;
   const onHitRecord = (record, file) => foldProcessLineHits(record, processHits, shapes, file);
   collector.getCoverageFromDirectory = () => {
     const premappedManifests = directories.map(premappedManifestIn);
@@ -1173,10 +1264,22 @@ export function mergeRawCoverageDirectories(directories, { processLines = false 
     const reader = newCoverage();
     const merged = new Map();
     for (const [index, directory] of directories.entries()) {
+      let count = 0;
+      const merge = (result, [report, ...at] = [count++]) => {
+        for (const [script, { url }] of result.entries()) if (!firstSeen.has(url)) firstSeen.set(url, [index, report, at[script] ?? script]);
+        collector.mergeCoverage(merged, result);
+      };
       const premapped = premappedManifests[index];
       if (premapped) {
-        const onDefinePlanters = (list) => { for (const suite of list) definePlanters[index].add(suite); };
-        for (const report of premappedReports(premapped, collector, bytes, onHitRecord, onDefinePlanters)) collector.mergeCoverage(merged, report);
+        const { manifest, bytes: manifestBytes } = premappedManifest(premapped);
+        for (const suite of manifest.definePlanters ?? []) definePlanters[index].add(suite);
+        addRecordedDrops(manifest, bytes, premapped);
+        for (const { result, place } of premappedReports(premapped, manifest, collector, bytes, onHitRecord, read[index], buckets)) merge(result, place);
+        if (!buckets) {
+          assertWholeShard(premapped, manifest, read[index]);
+          bytes.inputBytes += manifestBytes;
+        }
+        bytes.rawFileCount += manifest.rawFileCount;
         continue;
       }
       const rawHits = processLineHitCollector((url) => lineState.get(url)?.lines ?? reader.getLines(url), (url) => collector.shouldSkipFileCoverage(url));
@@ -1184,18 +1287,106 @@ export function mergeRawCoverageDirectories(directories, { processLines = false 
         rawHits.addShapes(report.result ?? []);
         const { result, writes } = mapReport(report);
         rawHits.addReport(result, writes);
-        collector.mergeCoverage(merged, result);
+        merge(result);
       }
       for (const record of rawHits.records()) onHitRecord(record, directory);
     }
-    return [...merged.values()];
+    const scripts = [...merged.values()].sort((a, b) => comparePlaces(firstSeen.get(a.url), firstSeen.get(b.url)));
+    if (buckets) filePlaces = scripts.filter(({ url }) => collector.getLines(url)).map(({ url }) => ({ path: fileURLToPath(url), place: firstSeen.get(url) }));
+    return scripts;
   };
   const summary = collector.summary();
-  if (summary.files.length === 0) throw new Error('raw coverage merge produced no source records');
+  if (summary.files.length === 0 && !buckets) throw new Error('raw coverage merge produced no source records');
   const processLineHitsRescued = raiseProcessLineHits(summary, processHits);
   if (processLines) keepProcessLines(summary, processHits);
   const mixedShapeFiles = [...shapes.values()].filter((extents) => extents.size > 1).length;
-  return { ...bytes, summary, stagingBytes: 0, peakBytes: bytes.inputBytes, stagingDir: 'none', processLineHitsRescued, mixedShapeFiles, definePlanters };
+  return { ...bytes, summary, stagingBytes: 0, peakBytes: bytes.inputBytes, stagingDir: 'none', processLineHitsRescued, mixedShapeFiles, definePlanters,
+    ...(buckets ? { read, places: filePlaces.sort(byPath).map(({ place }) => place) } : {}) };
+}
+
+const comparePlaces = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+/** The order of Node's own summary. The sort is stable, so files that compare equal stay as they were first seen. */
+const byPath = (a, b) => a.path.localeCompare(b.path);
+
+/** How many workers merge at once: one per core, as many as the free memory holds, and none for input too small to gain. */
+export function mergeWorkerCount(inputBytes, cores = availableParallelism(), freeBytes = freemem()) {
+  return Math.max(1, Math.min(cores, Math.floor(freeBytes / MERGE_PEAK_BYTES), Math.floor(inputBytes / MERGE_WORKER_INPUT_BYTES)));
+}
+
+/** The buckets of `shards` dealt to at most `workers` workers, the largest first and each to the least loaded one. */
+function bucketsPerWorker(shards, workers) {
+  const sizes = new Map();
+  for (const { manifest } of shards) for (const { bucket, bytes } of [...manifest.lineChunks, ...manifest.reportChunks, ...manifest.hitChunks]) {
+    sizes.set(bucket, (sizes.get(bucket) ?? 0) + bytes);
+  }
+  const count = workers ?? mergeWorkerCount([...sizes.values()].reduce((sum, size) => sum + size, 0));
+  const loads = Array.from({ length: Math.min(count, sizes.size) }, () => ({ size: 0, buckets: [] }));
+  for (const [bucket, size] of [...sizes].sort((a, b) => b[1] - a[1])) {
+    const load = loads.reduce((least, next) => next.size < least.size ? next : least);
+    load.size += size;
+    load.buckets.push(bucket);
+  }
+  return loads.map(({ buckets }) => buckets);
+}
+
+/**
+ * THE SAME MERGE, ON EVERY CORE. Pinned Node keeps merged scripts by URL and its line state by URL, and its summary reads
+ * one script at a time, so no file's figures depend on another file. Each worker merges some buckets of every shard, in
+ * shard and report order, and the files are put back in the order of the single pass.
+ * INVARIANT: every record a manifest counts is merged once, or nothing is. When a worker fails, or the shards are not all
+ * split into the same buckets, {@link mergeRawCoverageDirectories} answers, or refuses, in one pass.
+ */
+export async function mergeCoverageInWorkers(directories, { processLines = false, workers } = {}) {
+  let reason;
+  try {
+    const { shards, dealt } = splitMerge(directories, workers);
+    if (dealt.length > 1) {
+      const settled = await Promise.allSettled(dealt.map((buckets) => promisify(execFile)(process.execPath, [
+        ...process.execArgv, fileURLToPath(import.meta.url), '--merge-buckets', buckets.join(), ...(processLines ? ['--process-lines'] : []), ...directories,
+      ], { maxBuffer: Infinity })));
+      const failed = settled.find(({ status }) => status === 'rejected');
+      if (failed) throw new Error(`a merge worker failed: ${String(failed.reason.stderr || failed.reason.message).trim().split('\n').at(-1)}`);
+      return { ...joinMergedBuckets(shards, settled.map(({ value }) => JSON.parse(value.stdout))), workers: dealt.length };
+    }
+  } catch (error) {
+    reason = error.message;
+  }
+  return { ...mergeRawCoverageDirectories(directories, { processLines }), workers: 1, ...(reason ? { singlePassReason: reason } : {}) };
+}
+
+/** The premapped shards and each worker's buckets: no worker when a directory holds something else, or other buckets. */
+function splitMerge(directories, workers) {
+  const files = directories.map(premappedManifestIn);
+  const shards = files.every(Boolean) ? files.map((file) => ({ file, ...premappedManifest(file) })) : [];
+  const counts = new Set(shards.map(({ manifest }) => manifest.bucketCount));
+  return { shards, dealt: counts.size === 1 && !counts.has(undefined) ? bucketsPerWorker(shards, workers) : [] };
+}
+
+/** One result, as the single pass returns it, from what each worker made of its buckets. */
+function joinMergedBuckets(shards, merged) {
+  for (const [index, { file, manifest }] of shards.entries()) {
+    const sum = (key) => merged.reduce((total, { read }) => total + read[index][key], 0);
+    assertWholeShard(file, manifest, { hits: sum('hits'), lines: sum('lines'), reports: sum('reports'), scripts: sum('scripts') });
+  }
+  const empty = newTestCoverage(loadTestCoverage(), { cwd: process.cwd(), excludeGlobs: [], includeGlobs: undefined, sourceMaps: false });
+  empty.getCoverageFromDirectory = () => [];
+  const summary = empty.summary();
+  summary.files = merged.flatMap(({ summary: { files }, places }) => files.map((file, index) => ({ file, place: places[index] })))
+    .sort((a, b) => comparePlaces(a.place, b.place)).map(({ file }) => file).sort(byPath);
+  const { totals } = summary;
+  for (const kind of ['Line', 'Branch', 'Function']) {
+    const [total, covered] = [`total${kind}Count`, `covered${kind}Count`];
+    for (const file of summary.files) { totals[total] += file[total]; totals[covered] += file[covered]; }
+    totals[`covered${kind}Percent`] = totals[total] === 0 ? 100 : (totals[covered] / totals[total]) * 100;
+  }
+  const add = (read) => merged.reduce((total, one) => total + read(one), 0);
+  const inputBytes = add((one) => one.inputBytes) + shards.reduce((total, { bytes }) => total + bytes, 0);
+  return {
+    rawFileCount: shards.reduce((total, { manifest }) => total + manifest.rawFileCount, 0), inputBytes,
+    droppedRepeatInstances: merged[0].droppedRepeatInstances, summary, stagingBytes: 0, peakBytes: inputBytes, stagingDir: 'none',
+    processLineHitsRescued: { lines: add((one) => one.processLineHitsRescued.lines), files: add((one) => one.processLineHitsRescued.files) },
+    mixedShapeFiles: add((one) => one.mixedShapeFiles), definePlanters: shards.map(({ manifest }) => new Set(manifest.definePlanters)),
+  };
 }
 
 // W1-T4436: refuse a merge whose shard-directory count differs from ci.yml's `--shard-count`.
@@ -1248,6 +1439,8 @@ export async function main(argv) {
       'premap-parts': { type: 'string' },
       'premap-run': { type: 'string' },
       'premap-texts': { type: 'string' },
+      'merge-workers': { type: 'string' },
+      'merge-buckets': { type: 'string' },
       'impact-map': { type: 'string' },
       sha: { type: 'string' },
       'source-root': { type: 'string' },
@@ -1258,7 +1451,7 @@ export async function main(argv) {
   });
   const lineLcovFiles = values['line-lcov'] === undefined ? [] :
     Array.isArray(values['line-lcov']) ? values['line-lcov'] : [values['line-lcov']];
-  if ([values.output, values['compact-output'], values['premap-output'], values['impact-map']].filter(Boolean).length !== 1) {
+  if ([values.output, values['compact-output'], values['premap-output'], values['impact-map'], values['merge-buckets']].filter(Boolean).length !== 1) {
     throw new Error('exactly one of --output, --compact-output or --premap-output is required, or --impact-map alone');
   }
   if (lineLcovFiles.length > 0 && (!values.output || lineLcovFiles.length !== positionals.length)) {
@@ -1273,13 +1466,16 @@ export async function main(argv) {
         `${r.orphanReports} orphan report(s) -> ${values['impact-map']} (${r.spawnCredited} suite(s) credited with a child's report; ` +
         `${r.placed} function span(s) placed on ${r.maps} source map(s))`,
     );
+  } else if (values['merge-buckets']) {
+    const buckets = new Set(values['merge-buckets'].split(',').map(Number));
+    process.stdout.write(JSON.stringify(mergeRawCoverageDirectories(positionals, { processLines: values['process-lines'], buckets })));
   } else if (values['premap-output']) {
     const run = values['premap-run'];
     const { rawFileCount, reportCount, lineFileCount, hitFileCount, output, premappedBytes, droppedRepeatInstances, parts = 1, singlePassReason } =
       run === undefined
         ? await writePremappedCoverageInParts(positionals, values['premap-output'], values['premap-parts'] === undefined ? {} : { parts: Number(values['premap-parts']) })
         : writePremappedCoverageDirectories(positionals, values['premap-output'], {
-            chosen: chosenRun(positionals, run), firstTexts: new Map(JSON.parse(readFileSync(values['premap-texts'], 'utf8'))),
+            ...chosenRun(positionals, run), firstTexts: new Map(JSON.parse(readFileSync(values['premap-texts'], 'utf8'))),
           });
     if (singlePassReason) console.error(`coverage-merge-ratchet: premapped in one pass: ${singlePassReason}`);
     console.log(
@@ -1298,16 +1494,23 @@ export async function main(argv) {
         `rawBytes=${rawBytes} compactBytes=${compactBytes} peakBytes=${rawBytes + compactBytes} droppedRepeatInstances=${droppedRepeatInstances} -> ${output}`,
     );
   } else {
-    const { rawFileCount, summary, inputBytes, stagingBytes, peakBytes, stagingDir, droppedRepeatInstances, processLineHitsRescued, mixedShapeFiles, definePlanters } =
-      mergeRawCoverageDirectories(positionals, { processLines: values['process-lines'] });
-    const lineUnion = lineLcovFiles.length === 0 ? undefined :
-      mergeShardLineHits(summary, lineLcovFiles.map((file) => readFileSync(file, 'utf8')), definePlanters);
+    // The workers start first and leave this process idle, so it reads the shards' own LCOV meanwhile.
+    const [merged, shardLines] = await Promise.allSettled([
+      mergeCoverageInWorkers(positionals, {
+        processLines: values['process-lines'], ...(values['merge-workers'] === undefined ? {} : { workers: Number(values['merge-workers']) }),
+      }),
+      (async () => lineLcovFiles.length === 0 ? undefined : readShardLineHits(lineLcovFiles.map((file) => readFileSync(file, 'utf8'))))(),
+    ]);
+    for (const { status, reason } of [merged, shardLines]) if (status === 'rejected') throw reason;
+    const { rawFileCount, summary, inputBytes, stagingBytes, peakBytes, stagingDir, droppedRepeatInstances, processLineHitsRescued, mixedShapeFiles, definePlanters, workers, singlePassReason } = merged.value;
+    if (singlePassReason) console.error(`coverage-merge-ratchet: merged in one pass: ${singlePassReason}`);
+    const lineUnion = shardLines.value && raiseShardLineHits(summary, shardLines.value, definePlanters);
     writeFileSync(values.output, renderCoverageSummary(summary));
     console.log(
       `coverage-merge-ratchet: ${positionals.length} raw shard(s), ${rawFileCount} V8 file(s), ` +
         `${summary.files.length} source record(s), inputBytes=${inputBytes} stagingBytes=${stagingBytes} ` +
         `peakBytes=${peakBytes} stagingDir=${stagingDir} droppedRepeatInstances=${droppedRepeatInstances}` +
-        ` processLineHitsRescued=${processLineHitsRescued.lines}/${processLineHitsRescued.files} mixedShapeFiles=${mixedShapeFiles}` +
+        ` processLineHitsRescued=${processLineHitsRescued.lines}/${processLineHitsRescued.files} mixedShapeFiles=${mixedShapeFiles} workers=${workers}` +
         (lineUnion ? ` lineHitsRescued=${lineUnion.rescuedLines}/${lineUnion.rescuedHits} across ${lineUnion.shardCount} shard LCOV(s)` : '') +
         ` -> ${values.output}`,
     );

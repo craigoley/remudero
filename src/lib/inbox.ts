@@ -36,7 +36,7 @@ import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filin
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
+import { EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { placeTest } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
@@ -2160,6 +2160,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     `A \`type: implement\` task whose result shows in ledger rows says so with \`${AFTER_CHECK_FORM}\`: \`step\` alone names rows that`,
     "should become rarer; with `appears_when`, `step` names rows the new behaviour writes and `appears_when` the rows that show it had a chance to run.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
+    ...EXISTING_TEST_SCOPE_RULES,
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a `kind: guard` criterion's.",
     ...GUARD_CRITERION_RULES,
