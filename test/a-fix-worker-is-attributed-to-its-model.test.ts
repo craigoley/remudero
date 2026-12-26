@@ -80,16 +80,6 @@ function issues(): IssueGateway {
 
 type Row = { step: string } & Record<string, unknown>;
 
-/** A fixture checkout the preflight can typecheck: without both of these it records `skipped` before the port is asked. */
-function typecheckableCheckout(): string {
-  const repo = gitRepo({ kind: "fix-worktree" });
-  writeFileSync(join(repo.dir, "tsconfig.json"), "{}\n");
-  mkdirSync(join(repo.dir, "node_modules"));
-  repo.git("add", "tsconfig.json");
-  repo.git("commit", "--quiet", "-m", "chore: tsconfig");
-  return repo.dir;
-}
-
 /** One fix rung under the daemon's run id, every seam recorded. `raw` is the worker the rung spawns. */
 function fixRung(opts: {
   raw: (args: SpawnWorkerArgs) => Promise<WorkerResult>;
@@ -104,13 +94,19 @@ function fixRung(opts: {
     return opts.raw(args);
   };
   const config = { root } as Config;
+  // The preflight records `skipped`, never asking the typecheck port, unless the checkout has both of these.
+  const tree = gitRepo({ kind: "fix-worktree" });
+  writeFileSync(join(tree.dir, "tsconfig.json"), "{}\n");
+  mkdirSync(join(tree.dir, "node_modules"));
+  tree.git("add", "tsconfig.json");
+  tree.git("commit", "--quiet", "-m", "chore: tsconfig");
   const run = {
     taskId: "W1-T4613X",
     runId: "DAEMON-4613",
     task: { id: "W1-T4613X", title: "the fix lands", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/4613",
     branch: "run-W1-T4613X-1",
-    worktreePath: typecheckableCheckout(),
+    worktreePath: tree.dir,
     initialSessionId: "initial-session",
     mount: MOUNT,
     settingsFile: join(root, "settings.json"),
