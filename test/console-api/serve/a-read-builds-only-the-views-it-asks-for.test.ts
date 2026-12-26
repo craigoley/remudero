@@ -25,7 +25,7 @@ async function until(done: () => boolean, what: string): Promise<void> {
 
 /** The fast lane hands over the units it remembers as slow, answers which saved boards are old, and says `echo` back once it has
  *  read everything sent before it. The heavy lane finishes a build of each unit it is handed. */
-const lane = (old: Unit[]): string => `import { parentPort, workerData } from "node:worker_threads";
+const lane = (old: Unit[], units: Unit[]): string => `import { parentPort, workerData } from "node:worker_threads";
 const alive = setInterval(() => {}, 1000), lane = workerData.lane;
 const say = (extra) => parentPort.postMessage({ type: "log", step: "fixture", extra: { lane, ...extra } });
 const unit = ([view, instance]) => ({ view, ...(instance ? { instance } : {}) });
@@ -34,7 +34,7 @@ parentPort.on("message", (msg) => {
   if (msg.type === "stop") { clearInterval(alive); return parentPort.close(); }
   if (msg.type === "old_saves") return parentPort.postMessage({ type: "old_saves", units: ${JSON.stringify(old.map(([view, instance]) => ({ view, instance })))} });
   if (msg.type === "want" && lane === "fast" && msg.view === "remembered") return move(["incidents"], { restoredCost: true });
-  if (msg.type === "want" && lane === "fast" && msg.view === "unnamed") return move(["host"], { restoredCost: true });
+  if (msg.type === "want" && lane === "fast" && msg.view === "unnamed") return move(["operator-agent-rows"], { restoredCost: true });
   if (msg.type === "want" && lane === "fast" && msg.view === "measured") return move(["actions"], {});
   if (msg.type === "read" && msg.path.startsWith("/echo")) return say({ echo: msg.path });
   if (msg.type === "shadow") return say({ compared: msg.request.view, requests: msg.request.requests });
@@ -45,15 +45,15 @@ parentPort.on("message", (msg) => {
   say({ built: msg.view, instance: msg.instance });
 });
 if (lane === "fast") {
-  for (const each of ${JSON.stringify(UNITS)}) move(each, { restoredCost: true });
+  for (const each of ${JSON.stringify(units)}) move(each, { restoredCost: true });
   say({ started: true });
 }
 `;
 
 /** The two lanes just after a start, on a hand-set clock, with every unit handed over and nobody reading yet. */
-async function started(t: TestCtx, name: string, old: Unit[] = []) {
+async function started(t: TestCtx, name: string, old: Unit[] = [], units: Unit[] = UNITS) {
   const dir = readModelFixtureDir(t, name).dir;
-  writeFileSync(join(dir, "lane.mjs"), lane(old));
+  writeFileSync(join(dir, "lane.mjs"), lane(old, units));
   let ms = Date.parse("2026-12-26T12:00:00.000Z"), echoes = 0;
   const clock: Clock = { now: () => ms, date: () => new Date(ms), iso: () => new Date(ms).toISOString() };
   let watch = (): void => assert.fail("the lane watch is not scheduled");
@@ -145,24 +145,36 @@ test("W1-T19222 criterion 3: a read of a path that needs no large view leaves th
   assert.deepEqual(s.built(), ["now@core", "now@site", "workstreams", "agent@core"]);
 });
 
-test("W1-T19222: a view that a route reads without naming it is built while the heavy lane runs, and starts no lane by itself", async (t) => {
-  const moved = async (s: Awaited<ReturnType<typeof started>>) => {
-    s.lanes.want("unnamed", "");
-    await until(() => s.said("read_model.view_lane_moved").length === UNITS.length + 1, "the move was heard");
+test("W1-T19222: a view that a route reads without naming it is built for that route's reads alone", async (t) => {
+  const units: Unit[] = [...UNITS, ["operator-agent-rows"], ["instances"], ["host"]];
+  const s = await started(t, "asks-unnamed", [], units);
+  for (const path of ["/v1/operator-agentless/x", "/v1/registry/x"]) assert.deepEqual(s.lanes.read(path), { woke: "none" }, path);
+  s.lanes.read("/v1/views/now?instance=core");
+  await s.settled();
+  assert.deepEqual(s.built(), ["now@core"], "another page's read hands over none of them");
+  assert.equal(s.said("read_model.view_lane_restarted")[0]!.handed, 1);
+  for (const [path, view] of [["/v1/operator-agent/emergency/status", "operator-agent-rows"], ["/v1/i/site/registry", "instances"], ["/v1/views/host", "host"]] as const) {
+    s.lanes.read(path);
     await s.settled();
-  };
-  const before = await started(t, "unnamed-before");
-  await moved(before);
-  before.lanes.read("/v1/views/repositories");
-  assert.equal(before.threads(), 0, "it wakes nothing");
-  before.lanes.read("/v1/views/now?instance=core");
-  await before.settled();
-  assert.deepEqual(before.built(), ["now@core", "host"]);
+    assert.equal(s.built().at(-1), view, path);
+  }
+  assert.equal(s.built().length, 4);
 
-  const after = await started(t, "unnamed-after");
-  after.lanes.read("/v1/views/now?instance=core");
-  await moved(after);
-  assert.deepEqual(after.built(), ["now@core", "host"], "a running lane is handed it at once");
+  const alone = await started(t, "asks-unnamed-first", [], units);
+  assert.deepEqual(alone.lanes.read("/v1/operator-agent/proposals"), { woke: "restarted" }, "its own read starts an ended lane");
+  await alone.settled();
+  assert.deepEqual(alone.built(), ["operator-agent-rows"]);
+
+  // The fast lane hands the view over while the heavy lane runs for its route, or for another page.
+  for (const [name, path, want] of [["for-it", "/v1/operator-agent/proposals", ["workstreams", "operator-agent-rows"]], ["for-another", "/v1/views/now?instance=core", ["workstreams", "now@core"]]] as const) {
+    const after = await started(t, `asks-unnamed-${name}`);
+    after.lanes.read("/v1/views/workstreams");
+    after.lanes.read(path);
+    after.lanes.want("unnamed", "");
+    await until(() => after.said("read_model.view_lane_moved").length === UNITS.length + 1, "the move was heard");
+    await after.settled();
+    assert.deepEqual(after.built(), want, name);
+  }
 });
 
 test("W1-T19222 criterion 4: a view that is still being compared gets its hourly comparison while the lane runs for other views", async (t) => {

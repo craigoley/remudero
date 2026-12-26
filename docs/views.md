@@ -307,8 +307,8 @@ answers from memory. Schema: `InboxView` in `openapi/daemon.yaml`.
   Until then the last committed body answers and says that it was carried across the start. That first read writes
   `read_model.view_lane_restarted` with `reason: "first read since the start"`.
 - A read hands the lane only the views its page needs (W1-T19222): `/v1/i/<x>/views/now` needs that project's board, the badge needs
-  every project's. A path that needs none of them does not start it. A running lane also builds the views that a route reads
-  without naming them (`READ_MODEL_UNNAMED_VIEW_READS`). A view no read asked for keeps its last body, as while
+  every project's. A path that needs none of them does not start it. Two views are also read by routes that do not name them:
+  `/v1/registry` needs `instances`, and `/v1/operator-agent/...` needs `operator-agent-rows`. A view no read asked for keeps its last body, as while
   the lane is ended, until a read asks for it. When a read starts the lane for fewer units than it owns (`units`),
   `read_model.view_lane_restarted` names how many in `handed`.
 - Two things run without a read ten minutes after such a start, when the old generation is gone. One is the first comparison. The

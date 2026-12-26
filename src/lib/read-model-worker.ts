@@ -273,10 +273,13 @@ const READ_MODEL_LEGACY_VIEW_READS: Readonly<Record<string, string>> = { "/v1/st
  */
 const READ_MODEL_INSTANCE_VIEW_READS: Readonly<Record<string, string>> = { "/v1/escalation/threads": NOW_VIEW_NAME };
 /**
- * W1-T19222: views whose bodies a route reads that names no view: the operator agent, serve.ts's instance registry and its host
- * snapshot. No read's path asks for them, so a heavy lane that runs for other views holds them too.
+ * W1-T19222: routes that answer from a view's body and whose path does not name it: `/v1/registry`, and each read of the operator
+ * agent. The heavy lane builds such a view only for its own routes. {@link viewsReadBy} leaves them out, so their pace stays as it is.
  */
-const READ_MODEL_UNNAMED_VIEW_READS: ReadonlySet<string> = new Set([OPERATOR_AGENT_ROWS_VIEW, INSTANCES_VIEW_NAME, HOST_VIEW_NAME]);
+const readsUnnamedView = (path: string, view: string): boolean => {
+  const route = path.split("?")[0]!.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
+  return view === INSTANCES_VIEW_NAME ? route === "/v1/registry" : view === OPERATOR_AGENT_ROWS_VIEW && route.startsWith("/v1/operator-agent/");
+};
 /** Work outstanding without a commit for this long is stalled; serve watches silent workers too. */
 export const READ_MODEL_STALL_MS = 60_000;
 /**
@@ -2942,15 +2945,15 @@ export function threadViews(opts: {
   /** Whether a read of `path` needs the unit. A read of one project's copy of a view needs that project's unit alone. */
   const pathNeedsUnit = (path: string, id: string): boolean => {
     const { view, instance } = unitOf(id);
+    if (readsUnnamedView(path, view)) return true;
     if (!viewsReadBy(path, [view], undefined, coreName).includes(view)) return false;
     const scope = readScopeOf(path, coreName);
     return scope.direct !== view || scope.instance === undefined || instance === undefined || scope.instance === instance;
   };
-  const readUnnamed = (id: string): boolean => READ_MODEL_UNNAMED_VIEW_READS.has(unitOf(id).view);
-  const askedUnit = (id: string): boolean => [...askedPaths].some((path) => pathNeedsUnit(path, id)) || (heavy.worker !== undefined && readUnnamed(id));
+  const askedUnit = (id: string): boolean => [...askedPaths].some((path) => pathNeedsUnit(path, id));
   let lexicon: Set<string> | undefined;
   /** Whether `path` reads any view at all; most routes of serve read none, and are not kept. */
-  const pathReadsView = (path: string): boolean =>
+  const pathReadsView = (path: string): boolean => [INSTANCES_VIEW_NAME, OPERATOR_AGENT_ROWS_VIEW].some((view) => readsUnnamedView(path, view)) ||
     viewsReadBy(path, [...(lexicon ??= readModelViewLexicon(opts.data.instances)), ...[...heavyUnits].map((id) => unitOf(id).view)], undefined, coreName).length > 0;
   const reclaim = (lane: Lane, reason: "exit" | "respawn"): void => {
     const survivor = other(lane);
@@ -3174,8 +3177,8 @@ export function threadViews(opts: {
     readSinceStart = true;
     if (closed || !pathReadsView(path)) return { woke: "none" };
     askedPaths.add(path);
-    if (![...heavyUnits].some((id) => pathNeedsUnit(path, id))) return { woke: "none" };
-    const needed = [...heavyUnits].filter((id) => pathNeedsUnit(path, id) || readUnnamed(id));
+    const needed = [...heavyUnits].filter((id) => pathNeedsUnit(path, id));
+    if (needed.length === 0) return { woke: "none" };
     const first = !wokenByRead;
     wokenByRead = true;
     if (heavy.idle) {
