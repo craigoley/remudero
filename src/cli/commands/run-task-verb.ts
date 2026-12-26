@@ -5490,6 +5490,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let restoredReconcile: { mainSha: string; paths: string[] } | undefined;
   let reopenedRefusedBuild = false;
   let reconcilePrompt = "";
+  let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
   let provisionedInstallHash: string | undefined;
   /** Relink `node_modules` to the tree this checkout's own lockfile keys, when `package.json`/`package-lock.json` moved since
@@ -6131,6 +6132,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
                 `${harnessOwnsGit ? "; the harness completes the merge commit." : ", stage them and complete the merge commit."}\n`;
             }
           }
+          modePrompt = `\nMode: FINISHING prior work. Your worktree already holds this task's earlier work, restored at ${restored.headSha}. ` +
+            "Read what it changed first, then finish what is left.\n";
           reprovisionInstallIfDrifted("checkpoint_restored");
         }
       } catch (error) {
@@ -6505,7 +6508,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
       SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
     ].join("\n");
-    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${modePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
