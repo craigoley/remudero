@@ -188,9 +188,11 @@ export function replacedPinHeld(path: string, statement: string, pin: ReplacedPi
 export interface AssertionDropVerdict { dropped: string[]; unmatched: ReplacedPin[] }
 
 /** Every assertion the round's start and origin/main both hold that the round's tree no longer holds, outside the
- *  PR's own acceptance-proof tests and the pinned values the task replaces. */
+ *  PR's own acceptance-proof tests and the pinned values the task replaces. Each one is also added to `refused`, as the
+ *  entry that would exempt it. */
 export function assertionDropVerdict(
   files: readonly AssertionDropFile[], proofs: readonly string[] = [], replaced: readonly ReplacedPin[] = [],
+  refused: ReplacedPin[] = [],
 ): AssertionDropVerdict {
   const dropped: string[] = [];
   const matched = new Set<ReplacedPin>();
@@ -203,7 +205,10 @@ export function assertionDropVerdict(
     for (const statement of assertionStatements(file.start)) {
       if (!onMain.has(statement) || remaining.has(statement) || exempt.has(statement)) continue;
       const pins = replaced.filter((pin) => replacedPinHeld(file.path, statement, pin));
-      if (pins.length === 0) dropped.push(`${file.path}: "${statement}"`);
+      if (pins.length === 0) {
+        dropped.push(`${file.path}: "${statement}"`);
+        refused.push({ path: file.path, value: statement });
+      }
       for (const pin of pins) matched.add(pin);
     }
   }
@@ -230,10 +235,12 @@ const ORIGIN_MAIN = "refs/remotes/origin/main";
 
 /**
  * The refusal for the round from `base` to `head` (the committed HEAD) or to the worktree, or undefined. Only test
- * files are read. A worktree without origin/main holds no main-held assertion, so nothing is refused there.
+ * files are read. A worktree without origin/main holds no main-held assertion, so nothing is refused there. Each refused
+ * assertion is also added to `refused`.
  */
 export async function readAssertionDropRefusal(
   worktree: string, base: string, head?: "HEAD", proofs: readonly string[] = [], replaced: readonly ReplacedPin[] = [],
+  refused: ReplacedPin[] = [],
 ): Promise<string | undefined> {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(base)) return undefined;
   const run = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
@@ -252,7 +259,7 @@ export async function readAssertionDropRefusal(
         : await readFile(join(worktree, path), "utf8").then((text) => text, () => undefined /* deliberate: the round deleted it */);
       files.push({ path, start: await blob(base, path), main: await blob(ORIGIN_MAIN, path), after });
     }
-    const { dropped, unmatched } = assertionDropVerdict(files, proofs, replaced);
+    const { dropped, unmatched } = assertionDropVerdict(files, proofs, replaced, refused);
     return assertionDropRefusal(dropped, unmatched);
   } catch (error) {
     // A worktree that became unreadable during a worker run is handled by the existing scope and push guards.
