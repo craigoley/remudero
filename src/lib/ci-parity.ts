@@ -3421,6 +3421,11 @@ function enclosingTopLevelSymbol(lines: readonly string[], hitLine: number): str
   return undefined;
 }
 
+/** Runs git in the checkout whose names are searched. */
+function gitAt(repoRoot: string, spawn: PreflightSpawn, args: string[]): ReturnType<PreflightSpawn> {
+  return spawn("git", args, { cwd: repoRoot });
+}
+
 /** The names one `git grep` may look for together: a match of one can never hide a match of another. git's `-w` ends a
  *  word at `$`, so a name holding one can overlap a plain name and is looked for alone. */
 const PLAIN_NAME = /^\w+$/;
@@ -3428,7 +3433,7 @@ const PLAIN_NAME = /^\w+$/;
 /** One `git grep -w -F` over `under`, for one name or for several. */
 function searchTree(mode: string, names: readonly string[], under: string, repoRoot: string, spawn: PreflightSpawn): ReturnType<PreflightSpawn> {
   const patterns = names.length === 1 ? ["--", names[0]!] : names.flatMap((name) => ["-e", name]);
-  return spawn("git", ["grep", mode, "-w", "-F", ...patterns, "--", under], { cwd: repoRoot });
+  return gitAt(repoRoot, spawn, ["grep", mode, "-w", "-F", ...patterns, "--", under]);
 }
 
 /** Every occurrence in `text` of a name of `names`, as git's `-w` finds it. */
@@ -3450,7 +3455,7 @@ export const ONE_PASS_FROM_NAMES = 25;
  * binary one (a NUL in the first 8,000 bytes). `undefined` when git or a file did not answer; the caller then asks git.
  */
 function trackedTexts(under: string, repoRoot: string, spawn: PreflightSpawn, readFile: (path: string) => string): [string, string][] | undefined {
-  const res = spawn("git", ["ls-files", "-s", "-z", "--", under], { cwd: repoRoot });
+  const res = gitAt(repoRoot, spawn, ["ls-files", "-s", "-z", "--", under]);
   if (res.status !== 0) return undefined;
   const paths = new Set((res.stdout ?? "").split("\0").filter((entry) => entry.startsWith("100")).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
   const texts: [string, string][] = [];
