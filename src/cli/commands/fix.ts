@@ -290,9 +290,7 @@ type FixRoundPaths = { own: string[]; tests: string[]; fromMain: number; merged?
 
 /**
  * W1-T17260: split a round's changed paths into those it must answer for and those main brought. A conflict round's merge
- * of main puts everything main landed in the diff. Kept: paths that differ from main or that the PR had edited, and paths
- * main changed that the merge leaves unlike main (resolving to the PR side can lose main's edit). `tests` are the PR's own
- * suites, run against the old main only. No merge, or a merge of something not on origin/main, keeps every path.
+ * of main puts everything main landed in the diff.
  */
 export async function fixRoundOwnPaths(
   git: (args: string[]) => Promise<string>, start: string, head: string, changed: readonly string[],
@@ -940,7 +938,6 @@ function deriveChangesetClaimUpdate(body: string, diffFiles: string[]): string |
 
   // The detector reads comma-separated paths, so in `exactly two files: src/x.ts and src/y.ts` it stops before `and`
   // and a splice would leave a fourth path. Refuse when `and` introduces a path-shaped token (`.` or `/`).
-  // Prose such as `exactly 3 files and 2 directories` is unaffected.
   const afterClaim = body.slice(firstIdx + claim.length);
   if (/^\s*(?:,\s*)?and\s+\S*[./]\S*/i.test(afterClaim)) return undefined;
 
@@ -1123,8 +1120,7 @@ function reportSubstituteStandDownReason(
 }
 
 // Generator-backed gate fixes (W1-T2551). The check log names the generator and package.json confirms the pairing;
-// running it before dispatch saves a strike. The conflict rung has its own path-to-generator table
-// (`REGENERABLE_ARTIFACT_GENERATORS`, W1-T2548).
+// running it before dispatch saves a strike.
 
 /**
  * Resolve a script or its `:check` alias when package.json declares both. A check-only script such as
@@ -2427,8 +2423,7 @@ async function routeFix(
   }
   if (disposition === "blocked-fixable") {
     // W1-T100: the same evidence-shape selection as runSweep, off `isBlockedCi`: a failing review carries the unmet
-    // set, a blocked_ci PR carries ci-log evidence. W1-T2236: `actionableGateFailures` rides the review branch, the
-    // single-form remedy `DISPOSITION_RULES`' `blocked-fixable` row requires (W1-T923), so dispatch keeps it.
+    // set, a blocked_ci PR carries ci-log evidence.
     const dispatch = await deps.dispatchFix(
       pr,
       { ...(progressDecision ? { progressDecision, progressJudge: deps.fixProgressJudge,
@@ -3432,9 +3427,7 @@ const FIX_RUNG_PUBLIC_OPTION_DETAILS: ReadonlyMap<string, string> = new Map([
 
 /**
  * W1-T14135: the scope amendment a round at `headSha` must settle before spending a worker. A row at that head
- * wins, else the newest ancestor-head row, since later commits move the head. Not pending: closed unmerged, or at
- * a later head already taken: paths in the head's contract, or (ops record, read as current) a later
- * `amendment_merged` row.
+ * wins, else the newest ancestor-head row, since later commits move the head.
  */
 export async function pendingScopeAmendmentFor(
   roundLedger: ReadonlyArray<Record<string, unknown>>, taskId: string, prNumber: number | undefined, headSha: string,
@@ -4214,8 +4207,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let roundRemedyExecution: CiRemedyExecution | undefined;
   let roundCommentContext: { site: string; priorHead: string | undefined; redChecks: string[]; remedy: CiRemedyExecution | undefined } | undefined;
   // W1-T11170, operator-approved scope widening: a session-head round may push only its merge commit on the exact
-  // PR head, after validating the branch claim and re-reading session ownership. The push adapter calls this right
-  // before `git push`, after its merged-tree and coverage checks.
+  // PR head, after validating the branch claim and re-reading session ownership.
   const ownedSessionPushGuard = opts.ownedConflictPushGuard === undefined ? undefined : {
     prHeadSha: opts.ownedConflictPushGuard.prHeadSha,
     verifyOwnership: async (): Promise<string | undefined> => {
@@ -4506,8 +4498,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
   };
   // `applies-to: fix` skills, with the implement lane's tree, budget and seeded withholding, so fix effectiveness has
-  // a randomized control. W1-T14137: one assignment per task (opts.taskId, never the pass-wide run id), so strikes,
-  // runs and the implement run agree while tasks of one pass draw independently.
+  // a randomized control.
   const stagedRetirements = typeof opts.config.root === "string"
     ? stagedSkillRetirements(join(opts.config.root, "state", "inbox-proposals.json")) : new Set<string>();
   const fixSkillSelection = observeSkillSelection(
@@ -4622,8 +4613,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const claimLost = branchClaimLost();
     if (claimLost) return claimLost;
     // Read stand-down facts fresh before a strike: terminal (W1-T177), foreign head (W1-T296, escalates), superseded
-    // check or dirty merge (W1-T1278), unchanged tree (W1-T1284). The gate key follows evidence precedence (conflict,
-    // CI log, review) and omits base and rollup, so a changed failing check stays distinct.
+    // check or dirty merge (W1-T1278), unchanged tree (W1-T1284).
     const gateKey =
       currentMergeConflict !== undefined
         ? `merge-conflict:${JSON.stringify((conflictedFilePaths(currentMergeConflict) ?? []).sort())}`
@@ -4729,8 +4719,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       opts.birthWorktreeSnapshot ? { round: strikes + retriggers + 1, branch: opts.branch, currentWorktreePath: opts.worktreePath, birthSnapshot: opts.birthWorktreeSnapshot, currentSnapshot: currentTreeSnapshot, registeredWorktrees } : undefined,
       // W1-T2799: the sixth source: has a human already been asked about this state? The probe key is the false-block
       // escalation's `EscalationDedupKey`, as `escalate()` uses, so probe and producer agree. `summary` carries
-      // `opts.prUrl` because `extractPrRef` scrapes the PR from text. Without `listOpen` nothing is found and strikes
-      // still spend.
+      // `opts.prUrl` because `extractPrRef` scrapes the PR from text.
       deps.issues.listOpen
         ? {
             headSha: holdHeadSha,
@@ -4872,8 +4861,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
 
     // W1-T10339: reuse a handoff only while its inputs stand; an amended contract or edited taskless PR body at the
-    // same head gets a real round, and rows without those fields keep head-only reuse. CI red after a conflict push
-    // can still name the held head, so the equal-head case needs rows rotated into archives.
+    // same head gets a real round, and rows without those fields keep head-only reuse.
     const priorDesign = holdRows.find((row) =>
       row.step === "fix.needs_design" && row.task_id === opts.taskId && row.head_sha === holdHeadSha &&
       !(typeof row.contract_revision === "string" && row.contract_revision !== currentContractRevision) &&
@@ -4892,8 +4880,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       let issueUrl = typeof escalated?.issue_url === "string" ? escalated.issue_url : undefined;
       let deliveryError: { error: string } | undefined;
       // W1-T13046 invariant no-design-issue: the sweep closed this PR and head for a held rebuild, so the held task
-      // carries the hold to the inbox and no needs-human issue opens. W1-T16227: only a taken close-and-rebuild files
-      // that task; a split follow-up is queued and fix-on-pr is another round.
+      // carries the hold to the inbox and no needs-human issue opens.
       const remedied = prNumber !== undefined && roundLedger.some((row) => row.step === PARKED_PR_REMEDY_STEP &&
         row.pr_number === prNumber && (row.head_sha === priorHeadSha || row.head_sha === holdHeadSha) &&
         row.remedy === "close-and-rebuild" && row.outcome === "taken");
@@ -4989,8 +4976,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           refresh: decision.refresh,
         });
         // W1-T8396: an exact-path match shows main touched the red's files, not that merging clears it; a test still
-        // failing on a trial merge is the PR's own. Matched paths count here, so rule 3's path test never refuses, while
-        // the history read below demands a clearing trial merge on a repeat.
+        // failing on a trial merge is the PR's own.
         const refreshTestFiles = baseReproductionFiles(currentCiFailures);
         const refreshChecks = [...new Set(currentCiFailures.map((failure) => failure.name))];
         let refreshMainSha: string | undefined;
@@ -5226,9 +5212,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
 
     // Repair acceptance-author-gate metadata before any commit or strike (W1-T2272). The CI evidence must name that
-    // exact gate: a broader check spent the only strike in test/fix-dedup-seed.test.ts. Body-coverage is separate
-    // (W1-T307, W1-T1254). Tracked tasks' trailer bypasses this; healthy, unreadable or nonrepairable bodies fall
-    // through.
+    // exact gate: a broader check spent the only strike in test/fix-dedup-seed.test.ts.
     if (
       currentMergeConflict === undefined &&
       noReviewYet &&
@@ -5254,8 +5238,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // reaches `updatePrBody`. Parse the candidate body, not `liveBody`, with `acceptanceAuthorTimeCheck`'s parser.
       const repairedCriteria = repair !== undefined ? parseAcceptanceBlock(repair.repairedBody) : [];
       // No `?? execGrepProofInWorktree(...)` fallback: this dep is optional like `readCiRollup`. Without `execProof`,
-      // `diagnoseUnrunnableProofs` checks parse shape only and never falsely refuses. Production wires the real
-      // executor, like `fetchPrBody: fetchPrBodyViaGh`.
+      // `diagnoseUnrunnableProofs` checks parse shape only and never falsely refuses.
       const proofExecDeps = { execProof: deps.execAcceptanceGateRepairProof };
       const repairSafeToPush = repair === undefined || repairedProofsAreSafeToPush(repairedCriteria, proofExecDeps);
       if (repair && !repairSafeToPush) {
@@ -5278,7 +5261,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           await writeBody(opts.prUrl, repair.repairedBody);
           // A body repair counts as an attempt: the same `fix.dispatch` step `priorStrikesFor` reads, tagged
           // `mode: "body-repair"`. No worker or commit; the head is unmoved (`updatePrBody` is `gh pr edit --body`).
-          // Never recorded against `unmet_count` or task criteria.
           strikes = attempt;
           // W1-T2306: tag the strike with its verdict regime (the W1-T199 computation). Omitting `verdict_regime` reads as
           // "keyword_only" in `strikeRegimeOf`, so `priorStrikesFor`'s amnesty erased body-repair strikes.
@@ -5307,8 +5289,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
 
     // A defined empty CI failure list stands down before the next strike (W1-T1282, #2641/issues/2653). Rollup and
-    // miner read different inputs; an absent or throwing miner leaves detail unknown, so fail open. Rechecked every
-    // CI-log round, ledgered without `fix.dispatch`.
+    // miner read different inputs; an absent or throwing miner leaves detail unknown, so fail open.
     if (noReviewYet && currentCiFailures !== undefined) currentCiFailures = dropDerivativeAggregateCiFailure(currentCiFailures);
     if (currentMergeConflict === undefined && noReviewYet && currentCiFailures !== undefined && currentCiFailures.length === 0 &&
         !checksRead.waited && checksRead.state === "pending") {
@@ -5467,8 +5448,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
 
     // Check scope overrun after an earlier strike pushes (W1-T1227), from GitHub's live diff, before green CI and
-    // review. No reader skips; an unreadable diff stands down; a confirmed overrun escalates. Remedy paths come from
-    // CI failures (W1-T2653), shared with the prompt via FAST_GATE_STEPS.
+    // review.
     const logNamedPaths = ciLogNamedSourcePaths(currentCiFailures ?? [], opts.worktreePath);
     const logNamedMain = mainOwnedPaths(opts.worktreePath, logNamedPaths.map((file) => file.path));
     if (logNamedMain.owned.length > 0 || logNamedMain.outcome === "unreadable") {
@@ -5648,10 +5628,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T297 (Standing rule 25, instrument changes ride alone), W1-T2436 (the missing producer): a diff mixing a
     // measurement-instrument path (ratchet/coverage script, baseline, workflow wiring, mutation scope) with src/
     // (ReviewVerdict.instrumentEntangled) cannot be fixed by adding code to this PR; it must be split or reverted.
-    // `outOfDiffBlockerFor` (W1-T1095) finds no prerequisite because none exists, and a mechanical partition cannot
-    // author one (both hand repairs needed new code), so dispatch a worker to build it. If that cannot go green,
-    // escalate once, never retry. Zero strikes. Rule 25 was withdrawn as a refusal: only positively tagged current
-    // verdicts carry `advisory`; older evidence keeps this route.
     if (review.instrumentEntangled && review.instrumentEntanglementPolicy !== "advisory") {
       const paths = review.instrumentEntanglementPaths;
       const instrumentPaths = paths?.instrumentPaths ?? [];
@@ -5707,8 +5683,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       };
 
       // W1-T2436: ledger memory of an already-dispatched prerequisite (see `priorPrerequisitePrFor`): a fresh review
-      // says `instrumentEntangled` forever, so never dispatch a second. Read once, reused for
-      // `parkOrResumeOnPrerequisite`.
+      // says `instrumentEntangled` forever, so never dispatch a second.
       const ledgerLines = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
       let prerequisitePr = priorPrerequisitePrFor(ledgerLines, opts.prUrl);
 
@@ -5878,8 +5853,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : undefined;
 
     // After a strike, stand down when the failed review has no raw unmet criteria and no gate remedy (W1-T2236,
-    // like W1-T1282's CI guard). A holdout-only failure keeps raw unmet (W1-T166). Round one still dispatches
-    // (W1-T487, test/escalation-evidence-floor.test.ts).
+    // like W1-T1282's CI guard).
     if (
       currentMergeConflict === undefined &&
       !noReviewYet &&
@@ -5912,8 +5886,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
 
     // W1-T10661: a body-coverage verdict says the report omitted proof keywords, not that the diff needs a worker.
-    // Rebuild the Acceptance block from the judged visible criteria and re-review the same head. Acts only when a
-    // criterion or proof is absent from the body.
     if (!bodyCoverageSelfHealAttempted && currentMergeConflict === undefined && !noReviewYet) {
       const evidence: FixEvidence = { review: { unmetCriteria: rawUnmet, summary: review.summary } };
       const criteria = bodyCoverageSelfHealCriteria(evidence, visibleCriteria(review.criteria));
@@ -6041,8 +6013,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const round: "resume" | "fresh" = attempt === 1 ? "resume" : "fresh";
     // W1-T168: snapshot the dispatch target (head sha and unmet claims) before `review` is reassigned, so
     // `detectReviewFalseBlock` can tell a byte-identical re-block from progress; keyed on the worker-visible set
-    // (W1-T166). A CI timeout can leave merge mode on, so a conflict round targets the gate-observed head, used for
-    // its dispatch and completion rows too.
+    // (W1-T166).
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
     let roundLedger: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
@@ -6233,8 +6204,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         : noReviewYet
         ? // W1-T226: `?? []` — `currentCiFailures` can be `undefined` here (no
           // With `deps.fetchCiFailures` absent or throwing under `noReviewYet`, checks are known non-green without detail.
-          // `FIX_MODE_RULES`' ci-log row keys on `ciFailures !== undefined`, so pass a real (possibly empty) array, else a
-          // review mode is picked; the "fetchCiFailures is optional" test locks this.
           { ciFailures: ciFailurePromptEvidence(currentCiFailures ?? []), constraint: progressConstraint(),
             ...(sameHeadUnmet.length > 0 ? { review: { unmetCriteria: sameHeadUnmet,
               summary: reviewSummaryFromLedger(roundLedger, opts.taskId, opts.prUrl, priorHeadSha) ?? "",
@@ -6420,8 +6389,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           ...unfiledGrantedFiles,
         ])];
     // An empty filed scope can still admit a new test or registered artifact; the harness stages only those and
-    // reports the rest as undeclared. Proof-repair can also end in a PROOF_AMENDMENT. Emitted at first assembly even
-    // with zero selection, as the implement lane does.
+    // reports the rest as undeclared.
     if (!fixSkillSelectionLogged) deps.log("skills.selection", fixSkillSelection.observation);
     fixSkillSelectionLogged = true;
     ledgerEvidenceBlock ??= await prepareLedgerEvidenceBlock(opts.task,
@@ -6581,8 +6549,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ...(outcome === "green" ? { rounds_to_green: fixLearningsRoundsToGreen(
           [...(repairHistory?.ok ? repairHistory.rows : []), ...roundLedger, ...roundRows], opts.taskId) } : {}) });
     // Plan-filing refusal and recycle yield end before push and CI wait. A shell-less worker pushed nothing; a
-    // git-holding one pushed nothing only if the remote still names the start head, else unresolved. Never adds a CI
-    // wait.
+    // git-holding one pushed nothing only if the remote still names the start head, else unresolved.
     const recordEarlyFixLearningsOutcome = async (): Promise<void> => {
       if (fixHarnessOwnsGit) {
         recordFixLearningsOutcome("no_push");
@@ -6831,8 +6798,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       recordFixLearningsOutcome("no_push");
       // No subprocess, nothing billed: an INFRA $0 line, never `fix.dispatch` (the only step `priorStrikesFor` counts),
-      // separating "task expensive" from "host broken" (W1-T127 iii). The refusal propagates unchanged; daemon.ts's
-      // `isSpawnInfraBlocked` decides.
+      // separating "task expensive" from "host broken" (W1-T127 iii).
       deps.log("fix.spawn_infra_blocked", {
         attempt,
         reason: e.message,
@@ -6852,8 +6818,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const workerSavedEdits = editsAfterWorker !== undefined && editsAfterWorker !== editsBeforeWorker;
 
     // W1-T5999: a worker killed by a signal that left no edits or commits is not a refusal: no
-    // `fix.dispatch`/`fix.commit_refused`, so `fixRoundTally` counts nothing (as W1-T2402). One that left work is
-    // committed by the harness (W1-T4283, #8973).
+    // `fix.dispatch`/`fix.commit_refused`, so `fixRoundTally` counts nothing (as W1-T2402).
     if (fixWorkerEndedBySignal(fixResult) && !(deps.worktreeHasUncommittedChanges ?? host.worktreeHasUncommittedChanges)(opts.worktreePath) &&
       (roundStartSha === undefined || (deps.commitsAhead ?? host.commitsAhead)(opts.worktreePath, roundStartSha) === 0)) {
       if (recheck) await recheck.refresh(roundId);
@@ -7036,8 +7001,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
       ownRows = fixHarnessOwnsGit && !proofRepairRound ? await ownVerbRows() : [];
       // W1-T15884: a path the scope amendment merged for this round already admits is the amended contract's, whether or not
-      // the catalog was readable; only a path it does not admit is a new refusal. A request naming only merged paths keeps
-      // its own route (merged-scope-admitted), so the split applies only to a mixed one.
+      // the catalog was readable; only a path it does not admit is a new refusal.
       const mergedAdmitted = outcome?.kind === "NEEDS_SCOPE" && verifiedScopePaths.length > 0
         ? outcome.paths.filter(path => verifiedScopePaths.includes(path) &&
           changedPathsOutsideDeclaredFiles([path], roundDeclaredFiles()).length === 0 && (roundDeclaredFiles()?.length ?? 0) > 0) : [];
@@ -7106,8 +7070,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (retryRefusal) harnessCommitRefusalReason = retryRefusal.text;
     const censusRetryFields = censusRetry === undefined ? {} : { census_retry: censusRetry };
     // Scope requests surviving catalog and attribution checks may use saved edits the commit path permits; other
-    // paths need an exact grant in the verified amendment. Paths main already declares are in scope, so restored
-    // saved edits land before any retry.
+    // paths need an exact grant in the verified amendment.
     const declaredAfterRecovery = fixAction.kind === "scope-declared" && verifiedScopePaths.length > 0;
     const repairPaths = fixAction.kind === "scope-needed" || (fixAction.kind === "scope-declared" && declaredAfterRecovery)
       ? fixAction.paths : undefined;
@@ -7142,14 +7105,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       derivedCommit: outcome?.kind === "FIXED" ? roundDerivedCommit() : undefined });
     // W1-T4450: edits with no COMMIT_MESSAGE line are not discarded. W1-T5325: a writer that cannot resume
     // (codex/cash) gets a subject derived from the failing check on the first attempt, never a re-ask that could lose
-    // the round; a worker-authored line wins. A resumable writer is asked once in session (W1-T4052). W1-T5565:
-    // legacy results without a provider keep the re-ask.
+    // the round; a worker-authored line wins.
     const derivedFirst = fixHarnessOwnsGit && (fixResult.provider ?? fixArgs.mountProvider) !== undefined && fixLeftEdits()
       ? roundDerivedCommit()
       : undefined;
     // W1-T16028: a NEEDS_SCOPE naming only instrument paths is this round's repair when its edit removes exactly the
-    // STALE writeOnly entries. Commit to a private candidate, judge it (instrumentScopeForRound), install only if
-    // admitted; else escalate.
+    // STALE writeOnly entries.
     let staleRemoval: { head?: string; blocked: string[] } | undefined;
     if (!retryRefusal && !scopeRepair && fixAction.kind === "scope-needed" && fixAction.paths.length > 0 &&
         fixAction.paths.every(isUngrantableInstrumentPath) && fixAction.paths.some(isSelfServeBaseline) &&
@@ -7473,8 +7434,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (pushedHeadSha === roundStartHeadSha || (pushedHeadSha === undefined &&
           (landing === undefined || (!landing.landed && (landing.outcome === "refused" || landing.outcome === "not_on_remote"))))) {
         // W1-T14138: when the worker owns git, no harness landing is no evidence of no push (NEEDS_DESIGN / NEEDS_SCOPE /
-        // FLAKE can follow its own push). Classify no_push only if the head is still the start head; else unresolved until
-        // CI is attributed.
+        // FLAKE can follow its own push).
         if (!fixHarnessOwnsGit && expectedHeadShaForPush !== roundStartHeadSha) {
           if (expectedHeadShaForPush === undefined) {
             deps.log("fix.evidence_head_unread", { round_id: roundId, head_sha: priorHeadSha,
@@ -8613,8 +8573,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (host.ciGateState(ci) !== "green") {
       deps.log("fix.ci_not_green", { strike: strikes, ci: host.ciGateState(ci), sha: ciGateSha(ci) });
       // W1-T138 (the #303/#305/#292/#315 fix): no review ran for this push either, so the next strike must target what
-      // is red now, not this strike's review prompt. Refresh failing checks best-effort; `noReviewYet` fixes the mode
-      // even without them.
+      // is red now, not this strike's review prompt.
       noReviewYet = true;
       pushedRedAwaitsMainCheck = host.ciGateState(ci) === "red";
       if (resumed?.failure === "check") {
@@ -8642,8 +8601,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (host.ciGateState(ci) === "red" && (currentCiFailures?.length ?? 0) > 0) leaveMergeMode("rung.ci_red", ciGateSha(ci));
 
       // W1-T2328 site: did this push move the CI finding set? Compare `priorCiFailures` with the refreshed evidence (see
-      // `detectCiLogVerdictUnchanged`); only ci-log rounds have it. Like `detectReviewFalseBlock`: no further strike,
-      // escalate with the evidence.
+      // `detectCiLogVerdictUnchanged`); only ci-log rounds have it.
       if (priorCiFailures !== undefined) {
         const ciFalseBlockReason = detectCiLogVerdictUnchanged({
           priorFailures: priorCiFailures,
@@ -8795,9 +8753,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
     // W1-T3434: the parent-owned capped-proof amendment. The worker only proposes (Standing rule 15; prompt-render.ts
-    // `proof-discrimination` block). Entries are validated against observed state (byte-identical claim, parses,
-    // discriminates head from base, not the plan shard), and a ledger key prevents a second amendment PR. A throw only
-    // logs; the capped verdict stands and CAPPED will not arm.
+    // `proof-discrimination` block).
     if (fixMode === "proof-discrimination" && proofDiscrimination) {
       const { amendProofs, repairBodyProofs } = fixProofActions(transcript, priorHeadSha);
       // NOT `reviewReport`: for this mode it was just overwritten with the live PR BODY (above) —
@@ -8849,8 +8805,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       });
     }
     // W1-T13958: an ops task's `sourcePath` labels an ops blob the core checkout lacks, so the follow-up reader would
-    // throw cannot-evaluate over the real verdict. Drop it on every path (sweep and `rmd fix` wire no
-    // `resolveTaskContractAtHead`), keyed on the ops label ops-catalog-source.ts gives `Task.sourcePath`.
+    // throw cannot-evaluate over the real verdict.
     reviewTask = withoutOpsCatalogSource(reviewTask);
     review = await deps.runReview({
       owner: opts.reviewBase.owner,
@@ -9078,8 +9033,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // forever; the clarification rung (W1-T78) upgrades this route when it lands.
   const unmet = review.criteria.filter((c) => !c.met);
   // `noReviewYet` (W1-T100, W1-T138): no review ran for the final push, so name the failing checks
-  // (`currentCiFailures`), not stale unmet criteria. W1-T106: `currentMergeConflict` is the dirty-state twin,
-  // checked first (mutually exclusive).
+  // (`currentCiFailures`), not stale unmet criteria.
   const stillConflicted = currentMergeConflict !== undefined;
   const issueUrl = await escalateForTask(
     {
