@@ -45,7 +45,7 @@ async function profiled(t: TestContext): Promise<{ bundle: string; profile: CpuP
   mkdirSync(join(dir, "src", "lib"), { recursive: true });
   writeFileSync(join(dir, "src", "lib", "reader.ts"), SOURCE);
   const bundle = join(dir, "dist", "child-entries", "run-task.mjs");
-  buildSync({ stdin: { contents: 'export { run } from "./src/lib/reader.ts";', resolveDir: dir, sourcefile: "entry.ts" }, absWorkingDir: dir,
+  buildSync({ entryPoints: [join(dir, "src", "lib", "reader.ts")], absWorkingDir: dir,
     bundle: true, keepNames: true, format: "esm", platform: "node", outfile: bundle });
   // On another thread: a profiler session resets the coverage of the thread it profiles.
   const worker = new Worker(`
