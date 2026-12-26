@@ -431,17 +431,6 @@ export function isOwnerReaction(r: EscalationIssueReaction, ownerLogin: string):
   return operatorRefusal(r, undefined, r.authorLogin.toLowerCase() === ownerLogin.toLowerCase()) === undefined;
 }
 
-/** W1-T16077: the old reader answered a reaction with its own `+1`, under a login that can read as the operator's. So a
- *  `+1` at or after its first recorded reaction answer, or one with no readable time, is attributed to nobody. */
-function isUnattributedAcknowledgement(reaction: EscalationIssueReaction, legacyAnswerAt: number | undefined): boolean {
-  if (reaction.content !== "+1" || legacyAnswerAt === undefined) return false;
-  const createdAt = Date.parse(reaction.createdAt ?? "");
-  return !Number.isFinite(createdAt) || createdAt >= legacyAnswerAt;
-}
-
-/** Refusals read only for their origin ({@link observeRefusal} drops them), so each origin is ledgered once. */
-const LEDGERED_ONCE_REASONS: ReadonlySet<unknown> = new Set(["bot", "fleet-authored", "fleet-acknowledgement-unattributed"]);
-
 /** The option labels an issue's own `## Options` section names, in the exact form {@link
  *  "./escalate.js".renderIssueBody} rendered them (`- **label** — detail`). */
 function parseOptionLabels(issueBody: string): string[] {
@@ -646,8 +635,8 @@ function captureCorrection(feedback: Pick<PanelGraphDeps, "root" | "inboxRoot">,
 export interface EscalationAnswerResult {
   /** New repository-owner replies landed in `plan/questions.ndjson` this pass. */
   accepted: number;
-  /** Comments seen this pass whose author was not the repository owner (or was a bot) — counted,
-   *  never read into a prompt. */
+  /** Comments seen this pass whose author was not the repository owner (or was a bot), and +1 reactions refused as
+   *  unattributed fleet acknowledgements — counted, never read into a prompt. */
   ignored: number;
   /** Reads that FAILED this pass (the issue list, or one issue's comments) — kept apart from
    *  "nothing new", which is `accepted: 0` with this at 0. */
@@ -766,6 +755,9 @@ export const ESCALATION_ANSWER_HISTORY_SLICE: EscalationTriageSlice = {
   steps: ["escalation_answer.ignored", "escalation_answer.refusal_alarm", "panel.question_answered"],
   project: projectRefusalHistoryRow, version: "2",
 };
+
+/** W1-T19176: refusals no decision reads, so each origin is ledgered once. */
+const LEDGERED_ONCE_REASONS = new Set<unknown>(["bot", "fleet-authored", "fleet-acknowledgement-unattributed"]);
 
 /**
  * A {@link LEDGERED_ONCE_REASONS} refusal is read only for its origin ({@link rememberBotIgnored}); {@link observeRefusal}
@@ -966,11 +958,19 @@ export async function readEscalationAnswers(
       }
       const adminReactions = new Set<EscalationIssueReaction>();
       const legacyAnswerAt = legacyReactionAnswers.get(`${taskId}:${issue.number}`);
+      // W1-T19176: the old writer posted +1 after recording a reaction answer and kept neither its id nor its author,
+      // so a +1 from then on may be the fleet's own, under any human login it once ran as.
+      // Sole-vote harm of refusing it: 0, measured 2026-12-26 (docs/forensics/reaction-provenance.md).
+      const isUnattributedAcknowledgement = (reaction: EscalationIssueReaction): boolean => {
+        if (reaction.content !== "+1" || legacyAnswerAt === undefined) return false;
+        const createdAt = Date.parse(reaction.createdAt ?? "");
+        return !Number.isFinite(createdAt) || createdAt >= legacyAnswerAt;
+      };
       if (gateway.operatorLogins === undefined && gateway.isRepoAdmin) {
         for (const reaction of reactions) {
           if (reactionRefusal(reaction) !== "not-owner" || !reaction.authorLogin ||
               !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
-          if (isUnattributedAcknowledgement(reaction, legacyAnswerAt)) continue; // no admin authority, no permission read
+          if (isUnattributedAcknowledgement(reaction)) continue; // no permission read, no admin authority
           try {
             if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) === true) adminReactions.add(reaction);
           } catch (error) {
@@ -1058,14 +1058,22 @@ export async function readEscalationAnswers(
           acceptedAnswers.push({ origin, text: answer, namesOption, reaction: true });
           continue;
         }
-        // W1-T16077: the owner path's half of the admin loop's refusal above; a configured list keeps its own authority.
-        if (gateway.operatorLogins === undefined && isUnattributedAcknowledgement(reaction, legacyAnswerAt)) {
+        // Every login that could answer here: the owner, and (W1-T19176, operator ruling 2026-12-26) each listed operator.
+        if (isUnattributedAcknowledgement(reaction)) {
           ignored++;
           if (botIgnored.has(origin)) continue;
           rememberBotIgnored(botIgnored, origin);
-          writeLedger(deps.ledgerPath, { run_id: runId, task_id: taskId, step: "escalation_answer.ignored", origin,
-            author_login: reaction.authorLogin, author_type: reaction.authorType, issue_url: issue.url, pass_id: passId,
-            reason: "fleet-acknowledgement-unattributed" });
+          writeLedger(deps.ledgerPath, {
+            run_id: runId,
+            task_id: taskId,
+            step: "escalation_answer.ignored",
+            origin,
+            author_login: reaction.authorLogin,
+            author_type: reaction.authorType,
+            issue_url: issue.url,
+            pass_id: passId,
+            reason: "fleet-acknowledgement-unattributed",
+          });
           continue;
         }
         await landAnswer(taskId, origin, answer, reaction.authorLogin, reaction.sourceSubject, {}, authority, "eyes");
