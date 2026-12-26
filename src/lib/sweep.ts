@@ -11612,6 +11612,18 @@ export async function requeueCheckJobs(
     const everyFailedJob = failed !== undefined && [...names].every((n) => failed.has(n)) &&
       [...failed].every((n) => names.has(n) || failsBecauseOf(n, names));
     if (group.length >= 2 && everyFailedJob && deps.rerunRunFailedJobs && !restarted.has(runKey!)) {
+      // A cancelled check can sit beside a still-running job in the same workflow. GitHub refuses
+      // rerun-failed-jobs while that run is active; wait for the run to settle instead of POSTing
+      // the same doomed request on every daemon pass. The deferred retry path already applies this
+      // guard after a refusal; the first grouped attempt needs it too.
+      const runInFlight = rollup!.some((entry) => rollupRunId(entry) === runId &&
+        (entry.status ?? "COMPLETED") !== "COMPLETED");
+      if (runInFlight) {
+        for (const { index, check } of group) {
+          results[index] = { kind: "held", note: `"${check.name}" waits on run ${runId}, still in flight` };
+        }
+        continue;
+      }
       for (const { check, fields } of group) {
         append(deps.ledgerPath, { ...requeueRow(deps, pr, check), pr_url: pr.prUrl, step: CHECK_REQUEUE_STEP, ...fields,
           ...(check.jobId ? { job_id: check.jobId } : {}), workflow_run_id: runId, rerun_scope: "run-failed-jobs" });
