@@ -2768,7 +2768,7 @@ export function withWorkerPidReport<A extends unknown[], R extends { pid: number
 export interface WorkerContinuationReceipt {
   mode: "resumed" | "fresh-handoff";
   reason: "same-provider" | "provider-changed" | "origin-unavailable" | "provider-fresh-only" | "session-unavailable"
-    | "private-registry-fresh-only";
+    | "private-registry-fresh-only" | "codex-writer-fresh-only";
   from?: WorkerProviderId;
   to: WorkerProviderId;
 }
@@ -2815,7 +2815,7 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
     receipt: { mode: "fresh-handoff",
       reason: !args.resumeSessionId ? "session-unavailable" : from === undefined ? "origin-unavailable"
         : from !== to ? "provider-changed" : privateFreshOnly && (to === "claude" || codexReadOnly(args))
-          ? "private-registry-fresh-only" : "provider-fresh-only",
+          ? "private-registry-fresh-only" : to === "codex" ? "codex-writer-fresh-only" : "provider-fresh-only",
       ...(from === undefined ? {} : { from }), to } };
 }
 
