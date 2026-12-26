@@ -35,7 +35,7 @@ function fixture(heldAtFiling = false) {
   writeFileSync(join(repo.dir, "work.txt"), "first\n");
   repo.git("commit", "-qam", "land first part");
   writeFileSync(join(repo.dir, "work.txt"), "first\nsecond\n");
-  repo.git("commit", "-qam", "land second part");
+  repo.git("commit", "-qam", "land second part (W1-T1)");
   const commit = repo.git("rev-parse", "HEAD");
   repo.git("commit", "-q", "--allow-empty", "-m", "unrelated later change");
   const proposals: Array<{ paths: string[]; title: string; body: string }> = [];
@@ -123,7 +123,7 @@ test("a merge records the commit that brought all proofs onto main", () => {
   repo.git("commit", "-qam", "complete work on a branch");
   const branchCommit = repo.git("rev-parse", "HEAD");
   repo.git("checkout", "-q", "main");
-  repo.git("merge", "-q", "--no-ff", "-m", "land work on main", "work-branch");
+  repo.git("merge", "-q", "--no-ff", "-m", "land work on main (W1-T1)", "work-branch");
   const mergeCommit = repo.git("rev-parse", "HEAD");
   const inv = planInventory(repo.dir, deps.stateDir);
   inv.open[0]!.acceptance!.push({ claim: "third part", proof: "grep: third in work.txt" });
@@ -138,7 +138,7 @@ test("a regression records the commit that restored all proofs", () => {
   repo.git("commit", "-qam", "regress work");
   assert.deepEqual(retirementCandidates(planInventory(repo.dir, deps.stateDir), repo.dir), []);
   writeFileSync(join(repo.dir, "work.txt"), "first\nsecond\n");
-  repo.git("commit", "-qam", "restore work");
+  repo.git("commit", "-qam", "restore work (W1-T1)");
   const restored = repo.git("rev-parse", "HEAD");
   repo.git("commit", "-q", "--allow-empty", "-m", "later change");
   const actions = retirementCandidates(planInventory(repo.dir, deps.stateDir), repo.dir);
