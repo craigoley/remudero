@@ -58,6 +58,22 @@ export function maskLiterals(content: string, opts: { conservative?: boolean } =
   return scanSource(content, true, false, opts.conservative === true);
 }
 
+/** Runs no rule below looks at, each taken in one step: a step per character is what coverage counts, and it made this
+ *  scan nine times slower there. `{` and `}` matter only inside a template's substitution. */
+const PLAIN_CODE = /[^/'"`]+/y;
+const PLAIN_SUBSTITUTION_CODE = /[^/'"`{}]+/y;
+const PLAIN_TEMPLATE_TEXT = /[^\\`$]+/y;
+const PLAIN_STRING_TEXT = { "'": /[^'\\\n]+/y, '"': /[^"\\\n]+/y };
+let steps = 0;
+/** The steps every scan in this process has taken, so a test can see that a run costs one. */
+export const scanSteps = (): number => steps;
+
+/** Where the run of `kind` that starts at `at` ends; `at` itself when none does. */
+function runEnd(kind: RegExp, content: string, at: number): number {
+  kind.lastIndex = at;
+  return kind.test(content) ? kind.lastIndex : at;
+}
+
 /** `scanSource` walks CODE; a template literal's text is a literal, but each `${...}` substitution inside
  *  it is code again (W1-T6158) — nested strings, templates, comments, regexes and braces are scanned until
  *  the matching `}`, so a backtick inside a substitution cannot close the outer template.
@@ -80,6 +96,13 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
       text = "";
     };
     while (i < n) {
+      steps += 1;
+      const plain = runEnd(PLAIN_TEMPLATE_TEXT, content, i);
+      if (plain > i) {
+        text += content.slice(i, plain);
+        i = plain;
+        continue;
+      }
       const d = content[i]!;
       if (d === "\\") {
         text += content.slice(i, i + 2);
@@ -119,10 +142,23 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
     const scopes: { fn: boolean; generator?: boolean; arrow?: number; object: boolean }[] = [];
     const unknown = () => new Error(`lexical context unknown at line ${content.slice(0, i).split("\n").length} after ${last}`);
     while (i < n) {
+      steps += 1;
+      if (!conservative) {
+        const plain = runEnd(untilBrace ? PLAIN_SUBSTITUTION_CODE : PLAIN_CODE, content, i);
+        if (plain > i) {
+          let at = plain - 1;
+          while (at >= i && /\s/.test(content[at]!)) at -= 1;
+          if (at >= i) last = content[at]!;
+          out += content.slice(i, plain);
+          i = plain;
+          continue;
+        }
+      }
       const c = content[i]!;
       const next = content[i + 1];
       if (c === "/" && next === "/") {
-        while (i < n && (conservative ? !/[\r\n\u2028\u2029]/.test(content[i]!) : content[i] !== "\n")) i += 1;
+        if (conservative) while (i < n && !/[\r\n\u2028\u2029]/.test(content[i]!)) i += 1;
+        else i = content.indexOf("\n", i) < 0 ? n : content.indexOf("\n", i);
         continue;
       }
       if (c === "/" && next === "*") {
@@ -209,11 +245,7 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
       }
       if (c === '"' || c === "'") {
         let j = i + 1;
-        while (j < n && content[j] !== c) {
-          if (content[j] === "\\") j += 1;
-          else if (content[j] === "\n") break;
-          j += 1;
-        }
+        while ((j = runEnd(PLAIN_STRING_TEXT[c], content, j)) < n && content[j] === "\\") j += 2;
         out += literal(content.slice(i, j + 1));
         if (returnType) returnType.operand = false;
         i = j + 1;
