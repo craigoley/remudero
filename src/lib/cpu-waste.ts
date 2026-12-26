@@ -73,6 +73,8 @@ const COMMIT_ROWS: Record<string, readonly [runner: keyof Running, field: string
 const READ_STEPS = [MAIN_THREAD_STEP, CONTAINER_CPU_STEP, SERVE_STEP, RUN_CHILD_CPU_STEP, GARDEN_PASS_STEP, ...Object.keys(COMMIT_ROWS)];
 /** Container lines that a kind of their own already splits. */
 const SPLIT_ELSEWHERE = /^(?:daemon|run-child\.mjs|rmd garden)$/;
+/** Children that write a run child's row and are counted elsewhere: each garden pass by its own row, a measurement by the container's. */
+const NO_RUN_CHILD = /^(?:garden .*|measurement)$/;
 
 type Row = Record<string, unknown>;
 type Unit = keyof typeof MIN_UNITS;
@@ -230,7 +232,7 @@ export async function foldCpuDays(rows: AsyncIterable<Row>, fromDay: string, thr
         SERVE_THREAD_FLOOR_CORES * hours * HOUR_MS, running.serve);
     } else if (row.step === RUN_CHILD_CPU_STEP) {
       const own = num(row.cpu_ms), started = num(row.children_cpu_ms) ?? 0;
-      if (own === undefined) continue;
+      if (own === undefined || NO_RUN_CHILD.test(String(row.kind))) continue;
       const [parts, unseen] = files(RUN_CHILD_CPU_FRAMES);
       add(`child: ${String(row.kind)}`, "child", 1, own + started, [...parts, ["programs it started", started]], unseen, engines.get(row.actor_pid) ?? running.child, RUN_CHILD_CPU_ONE_IN);
     } else if (row.step === GARDEN_PASS_STEP) {

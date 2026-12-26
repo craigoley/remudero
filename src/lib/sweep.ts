@@ -7752,6 +7752,8 @@ export interface WithheldAttempt {
   provider: WorkerProviderId | undefined;
   routedModel: string | undefined;
   cause: string;
+  /** The stop label from this run's reviewer row, when the row recorded one. */
+  stoppedBy?: string;
 }
 
 /** W1-T13945 — the withheld attempts at one head and review input since its last terminal verdict, with the routing
@@ -21558,12 +21560,13 @@ export function withheldEvaluatorsForInput(
   const reviewerRow = (runId: unknown): Record<string, unknown> | undefined =>
     lines.findLast((row) => row.step === "review.reviewer" && row.run_id === runId);
   const attempts: WithheldAttempt[] = rows.map((row) => {
-    const reviewer = isWorkerProviderId(row.provider) ? undefined : reviewerRow(row.run_id);
-    const provider = isWorkerProviderId(row.provider) ? row.provider
-      : isWorkerProviderId(reviewer?.provider) ? reviewer.provider : undefined;
+    const reviewer = reviewerRow(row.run_id);
+    const namedProvider = isWorkerProviderId(row.provider) ? row.provider : undefined;
+    const provider = namedProvider ?? (isWorkerProviderId(reviewer?.provider) ? reviewer.provider : undefined);
     const model = typeof row.routed_model === "string" ? row.routed_model
-      : typeof reviewer?.routed_model === "string" ? reviewer.routed_model : undefined;
-    return { runId: String(row.run_id), provider, routedModel: model, cause: String(row.reason ?? "withheld verdict") };
+      : namedProvider === undefined && typeof reviewer?.routed_model === "string" ? reviewer.routed_model : undefined;
+    return { runId: String(row.run_id), provider, routedModel: model, cause: String(row.reason ?? "withheld verdict"),
+      ...(typeof reviewer?.stopped_by === "string" ? { stoppedBy: reviewer.stopped_by } : {}) };
   });
   const latest = attempts.at(-1);
   const latestReviewer = latest === undefined ? undefined : reviewerRow(latest.runId);
@@ -21582,9 +21585,9 @@ export function withheldEvaluatorsForInput(
 }
 
 /** W1-T13945 — where a repeated withheld verdict at this input stands. One attempt is rung 1 (undefined here: re-admitted
- *  exactly as before). Two or more withheld attempts re-run on another provider (rung 2) until no eligible evaluator is
- *  left: every provider the latest routing found eligible has withheld, or the latest attempt's exclusion found no
- *  alternative (rung 4, a hold). An unknown eligible set never holds on its own. No fixed attempt count decides. */
+ *  exactly as before). Two or more withheld attempts re-run on another provider (rung 2). The input holds (rung 4)
+ *  when every eligible provider has withheld without a clock-bound stop or the latest exclusion found no alternative.
+ *  An unknown eligible set never holds on its own. No fixed attempt count decides. */
 export function reviewWithheldLadder(
   pr: Pick<OpenPrView, "prUrl" | "headSha" | "reviewInputDigest" | "reviewPendingOwnerGone">,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -21604,8 +21607,9 @@ export function reviewWithheldLadder(
   const withheld = withheldEvaluatorsForInput(pr, lines);
   if (withheld.attempts.length < 2) return undefined;
   const tried = [...new Set(withheld.attempts.map((attempt) => attempt.provider).filter((p): p is WorkerProviderId => p !== undefined))];
+  const evaluated = new Set(withheld.attempts.filter(attempt => attempt.stoppedBy !== "clock-bound").map(attempt => attempt.provider));
   const exhausted = withheld.exclusionUnhonoured ||
-    (withheld.eligible !== undefined && withheld.eligible.every((provider) => tried.includes(provider)));
+    (withheld.eligible !== undefined && withheld.eligible.every((provider) => evaluated.has(provider)));
   if (!exhausted && tried.length === 0) return undefined;
   // PR-21708: an input whose every withheld attempt was a duration-tail stop never holds. The next review of the same
   // input doubles its own tail bound (and arms none at the clock bound), so re-admitting it converges on a verdict.

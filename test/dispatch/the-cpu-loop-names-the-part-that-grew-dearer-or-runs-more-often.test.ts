@@ -62,6 +62,8 @@ function fleet(t: TestContext) {
     for (let i = 0; i < load; i++) row(i * DAY / load + 5, "run_child.spawned", { engine_sha: `eng${days}`, child_pid: i });
     for (let i = 0; i < triage; i++) row(i * DAY / triage + 6, "run_child.main_thread_cpu", { actor_pid: i, kind: "triage", cpu_ms: triageMs, children_cpu_ms: 0, top_callers: [{ function: "read", url: LEDGER, self_ms: triageMs }] });
     row(DAY - HOUR, "garden.pass", { name: "judge", cpuMs: garden, descendantCpuMs: 0 });
+    // A garden pass and a measurement write a run child's row too. Both are counted elsewhere, so neither is a kind here.
+    for (const kind of ["garden judge", "measurement"]) for (let i = 0; i < 20; i++) row(i * HOUR + 7, "run_child.main_thread_cpu", { kind, cpu_ms: garden, children_cpu_ms: 0, top_callers: [] });
     rows.sort((a, b) => String(a.ts) < String(b.ts) ? -1 : 1);
     days += 1;
   };
