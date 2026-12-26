@@ -1258,15 +1258,24 @@ export function parseRunChildMode(sweep: unknown): RunChildMode {
   return found;
 }
 
-/** `sweep.runChild.mode` from the policy at `path` (default: this installation's). A missing or unparseable file throws. */
+/** W1-T19137: the last policy text a mode was read from, and that mode. Only a text that gave a mode is kept. */
+let lastRunChildMode: { readonly text: string; readonly mode: RunChildMode } | undefined;
+
+/** `sweep.runChild.mode` from the policy at `path` (default: this installation's). A missing or unparseable file throws.
+ *  INVARIANT run-child-mode-follows-the-file (W1-T19137): every call reads the file; an unchanged text is not parsed again. */
 export function loadRunChildMode(path: string = installPolicyPath()): RunChildMode {
+  let text: string;
   let raw: unknown;
   try {
-    raw = parseYaml(readFileSync(path, "utf8"));
+    text = readFileSync(path, "utf8");
+    if (text === lastRunChildMode?.text) return lastRunChildMode.mode;
+    raw = parseYaml(text);
   } catch (err) {
     throw new PolicyError(`policy.yaml is not valid YAML (${path}): ${String(err)}`);
   }
-  return parseRunChildMode(isPlainObject(raw) ? raw.sweep : undefined);
+  const mode = parseRunChildMode(isPlainObject(raw) ? raw.sweep : undefined);
+  lastRunChildMode = { text, mode };
+  return mode;
 }
 
 // ── sweep.laneGovernor.mode (W1-T9097, ADR 0007 C) ──────────────────────────────────────────

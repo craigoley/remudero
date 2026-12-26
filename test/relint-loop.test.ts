@@ -1061,3 +1061,45 @@ test("TRIAGE LANE: an unavailable plan linter records its reason", async () => {
   assert.deepEqual(rest, [], "one row per attempt");
   assert.equal(run.ledger.find((row) => row.step === "triage.relint_refused")?.stop, "plan-lint-unavailable");
 });
+
+// ── W1-T19134: the plan lane reads such a refusal the same way ───────────────────────────────────────────────
+
+/** The outcome lintPlanForReview gives for a child that ran and turned the plan down by name. */
+function refusedBy(reason: string): PlanLintOutcome {
+  const outcome = { ran: false as const, reason, refused: true as const };
+  return outcome;
+}
+const PENDING_REFUSAL = (id: string): string => `${id}: task ${id}: invalid status 'pending'`;
+
+test("W1-T19134 criterion 1: a plan-lane load refusal naming a reserved id is redrafted, not recorded as unavailable", async () => {
+  const { ledger, workerCalls } = await runT16967Lane("plan", (id) => [refusedBy(PENDING_REFUSAL(id)), LINT_CLEAN]);
+  assert.equal(workerCalls, 2, "the refusal goes back to the worker for one redraft");
+  assert.deepEqual(ledger.filter((row) => row.step === "plan.relint_plan_lint_unavailable"), []);
+  const relints = ledger.filter((row) => row.step === "plan.relint");
+  assert.equal(relints.length, 1);
+  assert.match(String((relints[0].violations as string[])[0]), /invalid status 'pending'/, "the redraft names the refusal");
+  assert.equal(ledger.filter((row) => row.step === "plan.relint_refused").length, 0, "the redraft converges");
+});
+
+test("W1-T19134 criterion 2: a plan-lane rerun that refuses a filed record by name is not recorded as plan-lint-unavailable", async () => {
+  const { ledger, lintCalls } = await runT16967Lane("plan", (id) => [LINT_UNAVAILABLE, refusedBy(PENDING_REFUSAL(id))]);
+  assert.equal(lintCalls, 2);
+  const refused = ledger.filter((row) => row.step === "plan.relint_refused");
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].stop, "plan-lint-retried");
+  assert.deepEqual(refused[0].checks, ["plan-load"]);
+  assert.match(String((refused[0].violations as string[])[0]), /invalid status 'pending'/);
+  assert.equal(ledger.filter((row) => row.step === "pr.opened").length, 0, "no pull request is opened");
+});
+
+test("W1-T19134 criterion 3: a plan-lane lint that could not run is still recorded as unavailable with its reason", async () => {
+  // Refused by name, but about the harness's own arguments rather than a filed task.
+  const unresolved = refusedBy("cannot resolve --base 0000000");
+  for (const outcome of [LINT_UNAVAILABLE, unresolved]) {
+    const { ledger, workerCalls } = await runT16967Lane("plan", () => [outcome]);
+    assert.equal(workerCalls, 1, "nothing to redraft");
+    assert.deepEqual(ledger.filter((row) => row.step === "plan.relint_plan_lint_unavailable").map((row) => row.reason),
+      [(outcome as { reason: string }).reason]);
+    assert.equal(ledger.find((row) => row.step === "plan.relint_refused")?.stop, "plan-lint-unavailable");
+  }
+});

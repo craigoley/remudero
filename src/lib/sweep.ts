@@ -38011,7 +38011,7 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
   deps: Pick<SweepDeps, "ledgerPath" | "runId" | "updateBranch" | "mergeQueue" | "readActionsStatusSummary" |
     "readPrFileSource" | "behindMainByPr" | "baseChangedFilesByPr" | "inFlightTaskIds" | "now" | "readLedger" |
     "appendLine" | "dryRun" | "readBranchProtectionStrict" | "refreshJudge" | "log" | "readLiveState" | "fixRoundHoldsBranch" |
-    "readReviewEvidenceRecord">,
+    "readReviewEvidenceRecord" | "readCommitParents" | "waitForUpdatedHead">,
   policy: SweepPolicy = DEFAULT_SWEEP_POLICY,
   timing?: LightPassPreReviewTiming,
   postedPassReadMaxMs?: number,
@@ -38107,9 +38107,13 @@ export async function runLightPassReadyRefresh( // W1-T7214: W1-T6022's ready-ov
     appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.attempted" });
     try {
       let error: string | undefined;
-      const update = () => updateBranch(chosen, (text) => { error = text; });
-      const outcome = await (timing ? timing.measure("ready_update", update) : update());
-      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...refreshRefusalFields(error) });
+      const update = async () => {
+        const outcome = await updateBranch(chosen, (text) => { error = text; });
+        const head = outcome === "updated" ? await confirmedUpdateHead(deps, byNumber.get(chosen.prNumber)!, chosen.headSha) : {};
+        return { outcome, head };
+      };
+      const { outcome, head } = await (timing ? timing.measure("ready_update", update) : update());
+      appendLine(deps.ledgerPath, { ...row, step: `sweep.update_branch.${outcome}`, ...head, ...refreshRefusalFields(error) });
     } catch (e) {
       const error = updateBranchErrorText(e);
       appendLine(deps.ledgerPath, { ...row, step: "sweep.update_branch.error", ...refreshRefusalFields(error) });
