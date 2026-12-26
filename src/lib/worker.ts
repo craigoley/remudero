@@ -4625,7 +4625,7 @@ export class WorkerStateTracker {
 
 // ── W1-T4049: flight signals on the live stream ─────────────────────────────────────────────
 // The two flight-signals predicates whose input the observer did not carry — repetition (name + input) and the error loop
-// (fingerprinted text) — evaluated AS TURNS ARRIVE over a bounded window, never at run end. Stall is deliberately not wired:
+// (fingerprinted text) — evaluated AS TURNS ARRIVE over a bounded window, never at run end. Stall is deliberately not wired; a trip is only ledgered.
 
 /** The ledger `step` a flight-signal trip rides: at most once per run per predicate, never a halt. */
 export const FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP = "worker.flight_signal.tripped";
