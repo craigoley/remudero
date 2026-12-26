@@ -251,6 +251,7 @@ import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
 import { BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
+import { importClosureAt } from "./lib/import-closure.js";
 import { assembleAdaptiveQueueFlow, createFixRoundUnionReader, readDaemonHeadroomFraction, type FixRoundReader } from "./lib/adaptive-wip.js";
 import { admittedFixTestPaths } from "./lib/fix-test-scope.js";
 import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapplyPorts } from "./lib/fix-round-reapply.js";
@@ -907,7 +908,6 @@ import { COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, 
 // default step can never independently derive a second notion of "which suites reach a changed src module".
 import {
   affectedSelectionOrFullAsync,
-  buildAffectedSuitesGraph,
   readAffectedSuitesInput,
   readAffectedSuitesInputAsync,
   selectAffectedSuites,
@@ -1260,7 +1260,9 @@ import {
   runAutomatedRetroSubprocess,
 } from "./lib/retro-subprocess.js";
 import { regenerateOrientation } from "./lib/orientation.js";
-import { childEntryArgv, childEntrySpawnedRow, CHILD_ENTRY_SPAWNED_STEP, type ChildEntryStoreOptions } from "./lib/child-entry-argv.js";
+import { lintPlanForReview, planLintOutcomeFromOutput } from "./lib/plan-lint-review.js";
+export { lintPlanForReview, planLintOutcomeFromOutput };
+import { type ChildEntryStoreOptions } from "./lib/child-entry-argv.js";
 import {
   checkProofLaunchArgv,
   defaultProofRunner,
@@ -2700,47 +2702,6 @@ export function buildBaseReproductionProbe(
   };
 }
 
-/** W1-T8396 — the lines of a tree that can name a module: an import, a re-export, a require, or a repo
- *  path literal. One `git grep` per tree instead of a read per file. POSIX ERE: no `\s` here. */
-const MODULE_EDGE_LINE = "(from[[:space:]]*['\"]|import[[:space:]]*\\(|import[[:space:]]+['\"]|require[[:space:]]*\\(|['\"`](src|scripts|bin|test)/)";
-const CLOSURE_ROOTS = ["src", "scripts", "bin", "test"];
-
-/** W1-T8396 — each test file's import closure over `revs`, unioned: the affected-suites graph built from
- *  the edge lines of each tree. A multi-line import's `} from "x"` line is re-read as an import. A test on
- *  no tree has no entry — an unknown closure, never an empty one. */
-async function importClosureAt(
-  gitText: (args: string[]) => Promise<string>, revs: readonly string[], testFiles: readonly string[],
-): Promise<Map<string, Set<string>>> {
-  const closure = new Map<string, Set<string>>();
-  for (const rev of revs) {
-    const paths = (await gitText(["ls-tree", "-r", "--name-only", rev, "--", ...CLOSURE_ROOTS])).split("\n").filter(Boolean);
-    const edges = await gitText(["grep", "-I", "-E", MODULE_EDGE_LINE, rev, "--", ...CLOSURE_ROOTS]);
-    const files = new Map<string, string>();
-    for (const line of edges.split("\n")) {
-      const rest = line.startsWith(`${rev}:`) ? line.slice(rev.length + 1) : undefined;
-      const at = rest?.indexOf(":") ?? -1;
-      if (rest === undefined || at < 0) continue;
-      const text = rest.slice(at + 1);
-      const reread = [...text.matchAll(/\bfrom\s*["']([^"']+)["']/g)].map((m) => `import "${m[1]}";`).join("\n");
-      files.set(rest.slice(0, at), `${files.get(rest.slice(0, at)) ?? ""}${text}\n${reread}\n`);
-    }
-    const { dependencies } = buildAffectedSuitesGraph(files, paths);
-    const known = new Set(paths);
-    for (const test of testFiles.filter((file) => known.has(file))) {
-      const visited = new Set<string>();
-      const queue = [test];
-      while (queue.length > 0) {
-        const file = queue.shift()!;
-        if (visited.has(file)) continue;
-        visited.add(file);
-        queue.push(...(dependencies.get(file) ?? []));
-      }
-      closure.set(test, new Set([...(closure.get(test) ?? []), ...visited]));
-    }
-  }
-  return closure;
-}
-
 /** W1-T8396 — the production {@link ImportClosureRead} against `repoDir`: the failing tests' import closure
  *  over main's and the head's trees, fetching the head only when the checkout lacks it. A read that fails
  *  is logged and unknown, never an empty closure. */
@@ -2750,7 +2711,7 @@ export function buildImportClosureRead(repoDir: string, log: (step: string, extr
     try {
       const present = await gitText(["cat-file", "-e", `${pr.headSha}^{commit}`]).then(() => true, () => false);
       if (!present) await gitText(["fetch", "--no-tags", "origin", `+refs/pull/${pr.prNumber}/head`]);
-      return await importClosureAt(gitText, [mainSha, pr.headSha], testFiles);
+      return await importClosureAt(repoDir, gitText, [mainSha, pr.headSha], testFiles);
     } catch (error) {
       log("refresh.clearance.closure_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: boundedBaseProbeReason(error) });
       return undefined;
@@ -18796,124 +18757,13 @@ export function lintScopeMergeBase(
   }
 }
 
-/**
- * W1-T4423 — THE LINT A PLAN-ONLY PASS NAMES, RUN BY THE REVIEW ITSELF. A consumer repo's CI has no lint-plan job, so remudero-site #133 merged PORTAL-T27
- * with two violations under a status claiming lint-plan had gated it. This runs `lint-plan:fast`'s selection, {@link lintPlanCommand} offline over the
- * tasks the PR changed against its merge base, on the TARGET repo's plan at the PR head. Git preparation and the lint child are awaited so the daemon loop
- * stays available. A missing summary reads as "could not run", never as clean.
- */
-export async function lintPlanForReview(
-  headCheckoutDir: string | undefined,
-  git: (cwd: string, args: string[]) => string | Promise<string> = (cwd, args) => hostWorktreeGitAsync(cwd, args, { timeout: 120_000 }),
-  run: (argv: string[], options: { cwd: string; signal?: AbortSignal }) => Promise<CensusChildResult> = spawnReviewPlanLint,
-  options: { signal?: AbortSignal; log?: (step: string, extra?: Record<string, unknown>) => void; codeRoot?: string } = {},
+/** W1-T15548: the review-time plan lint lives in lib/plan-lint-review.ts; the plan and triage lanes reach it through here. */
+export function runReviewPlanLint(
+  lint: typeof lintPlanForReview | undefined,
+  worktreePath: string,
+  view: { worktreePath: string } | undefined,
 ): Promise<PlanLintOutcome> {
-  if (!headCheckoutDir) return { ran: false, reason: "no PR-head checkout" };
-  try {
-    // A stale origin/main moves the merge base back and widens the changed-task scope onto other filings.
-    await git(headCheckoutDir, ["fetch", "--quiet", "--no-tags", "origin", "main"]);
-  } catch (e) {
-    console.error(`### lint-plan for review: origin/main not refreshed (${String((e as Error).message).split("\n")[0]})`);
-  }
-  let mergeBase: string;
-  try {
-    mergeBase = (await git(headCheckoutDir, ["merge-base", "origin/main", "HEAD"])).trim();
-  } catch (e) {
-    return { ran: false, reason: `no merge base: ${String((e as Error).message).split("\n")[0]}` };
-  }
-  try {
-    if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
-    // W1-T16975: the child is THIS harness's run-task, never the invoking checkout's. repoRoot is the git toplevel of
-    // the cwd, so from a product checkout (W1-T12517) it named a missing <product>/src/run-task.ts: exit 1, no summary.
-    const harnessRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-    const launch = childEntryArgv(harnessRoot, "run-task", "src/run-task.ts", ["lint-plan", "--plan",
-      join(headCheckoutDir, "plan", "tasks.yaml"), "--base", mergeBase, "--offline", "--repo-root", headCheckoutDir,
-      ...(options.codeRoot === undefined ? [] : ["--code-root", options.codeRoot])],
-      undefined, { log: options.log });
-    options.log?.(CHILD_ENTRY_SPAWNED_STEP, childEntrySpawnedRow("run-task", "lint-plan", launch));
-    const result = await run(launch.argv, { cwd: harnessRoot, signal: options.signal });
-    if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
-    if (result.error) return { ran: false, reason: `lint-plan could not start: ${result.error.message}` };
-    if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
-    if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
-    const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
-    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
-    return outcome.ran ? outcome : planLintUnreadable(outcome, result, options.log);
-  } catch (e) {
-    return { ran: false, reason: `lint-plan threw: ${String((e as Error).message).split("\n")[0]}` };
-  }
-}
-
-/** W1-T11225: the ledger step that keeps what a lint child printed when it finished with no summary. */
-const PLAN_LINT_UNREADABLE_STEP = "review.plan_lint_unreadable";
-const PLAN_LINT_PRINTED_MAX = 160;
-
-/**
- * W1-T11225 — A "COULD NOT RUN" LINT VERDICT CARRIES ITS OWN CAUSE. The child's output was captured and then discarded,
- * so "lint-plan exited 1 with no summary" (wreckterra#6, remudero-site#359) named no cause anyone could read. Ledger the
- * redacted, bounded tail under its own step, and end the reason with the last line the child printed, even when that line
- * is the `### rmd lint-plan:` line the reason was read from. A child that printed nothing keeps its reason unchanged.
- */
-function planLintUnreadable(
-  outcome: Extract<PlanLintOutcome, { ran: false }>,
-  result: CensusChildResult,
-  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
-): PlanLintOutcome {
-  const tail = formatTail(result.stdout, result.stderr, 20, 2000);
-  log?.(PLAN_LINT_UNREADABLE_STEP, { exit_status: result.status, signal: result.signal ?? null, reason: outcome.reason, tail });
-  const last = tail.split("\n").filter((line) => line.trim() !== "").at(-1);
-  if (last === undefined) return outcome;
-  const printed = last.length > PLAN_LINT_PRINTED_MAX ? `${last.slice(0, PLAN_LINT_PRINTED_MAX - 1)}…` : last;
-  return { ...outcome, reason: `${outcome.reason}; it printed: ${printed}` };
-}
-
-/** The lint leads its own process group, so cancellation reaches its Git descendants too. No new timeout. */
-function spawnReviewPlanLint(argv: string[], options: { cwd: string; signal?: AbortSignal }): Promise<CensusChildResult> {
-  return new Promise((resolveChild) => {
-    const child = spawn(process.execPath, argv, { cwd: options.cwd, detached: true, stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, RMD_SELF_SYNC_DONE: "1" } });
-    let stdout = "", stderr = "";
-    let error: Error | undefined;
-    child.stdout.setEncoding("utf8").on("data", (text: string) => { stdout += text; });
-    child.stderr.setEncoding("utf8").on("data", (text: string) => { stderr += text; });
-    child.once("error", (cause: Error) => { error = cause; });
-    child.once("close", (status, signal) => {
-      options.signal?.removeEventListener("abort", abort);
-      resolveChild({ status, signal, stdout, stderr, ...(error ? { error } : {}) });
-    });
-    const abort = (): void => { if (child.pid !== undefined) killProcessGroup(child.pid); };
-    options.signal?.addEventListener("abort", abort, { once: true });
-    if (options.signal?.aborted) abort();
-  });
-}
-
-/** W1-T4423: read {@link lintPlanCommand}'s printed report back into violations. `monolith-filing` is dropped for a
- *  repo that keeps no `plan/tasks.d/`: the shard convention is core's, and such a repo can only file in the monolith. */
-export function planLintOutcomeFromOutput(code: number, lines: string[], mergeBase: string, hasShardDir: boolean): PlanLintOutcome {
-  const summary = lines.map((l) => /rmd lint-plan: (\d+) task\(s\) checked/.exec(l)).find((m) => m !== null);
-  if (code === 2 || !summary) {
-    const said = lines.find((l) => l.startsWith("### rmd lint-plan:")) ?? `lint-plan exited ${code} with no summary`;
-    return { ran: false, reason: said.replace(/^### rmd lint-plan: /, "") };
-  }
-  const violations: string[] = [];
-  let taskId = "";
-  for (const line of lines) {
-    const header = /^✗ (\S+): \d+ violation\(s\)/.exec(line);
-    const row = /^ {4}\[([^\]]+)\] (.*)$/.exec(line);
-    if (header) taskId = header[1];
-    else if (line.startsWith("✗ ")) violations.push(line.slice(2)); // plan/policy.yaml, which names no task
-    else if (row) violations.push(`${taskId} [${row[1]}] ${row[2]}`);
-  }
-  const kept = hasShardDir ? violations : violations.filter((v) => !v.includes(" [monolith-filing] "));
-  if (code === 1 && violations.length === 0) kept.push("lint-plan exited 1 with no violation it could name");
-  const dropped = violations.length - kept.length;
-  return {
-    ran: true,
-    label: `lint-plan changed-task pass (offline) vs merge base ${mergeBase.slice(0, 12)}`,
-    checked: Number(summary[1]),
-    violations: kept,
-    ...(dropped > 0 ? { skipped: `${dropped} monolith-filing skipped, no plan/tasks.d` } : {}),
-  };
+  return (lint ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath });
 }
 
 /** W1-T12171: the plan monolith at `monolithRel` under `root` and its `tasks.d` shards, keyed by path under `root`. */
@@ -35052,6 +34902,8 @@ async function triageCommandLocked(
       ]),
     });
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
+      await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
     const loop = await runRelintLoop<{ decision: ReturnType<typeof decideTriage>; changedFiles: string[] }>({
       lane: "triage",
       filedIds: reservedIds,
@@ -35100,9 +34952,7 @@ async function triageCommandLocked(
           changedFiles.every(file => previous.changedFiles.includes(file))
           ? { decision: { ...previous.decision, files: changedFiles }, changedFiles }
           : { decision, changedFiles };
-        changedTaskLint = result.decision.action === "propose"
-          ? await (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath })
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("triage.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35168,9 +35018,7 @@ async function triageCommandLocked(
       removeLane();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint,
-      () => (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("triage", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removeLane();
@@ -35860,7 +35708,7 @@ export async function planCommand(
         const changed = worktreeChangedFiles(worktreePath);
         const result = { decision: decidePlanArchitect({ verdict: parsePlanVerdict(workerTranscript(worker)), changedFiles: changed }), changedFiles: changed };
         changedTaskLint = result.decision.action === "propose"
-          ? await (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath })
+          ? await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view)
           : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("plan.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
@@ -35918,7 +35766,7 @@ export async function planCommand(
       return 1;
     }
     const unlinted = await unlintedFilingRefusal("plan", changedTaskLint,
-      () => (opts.lintPlanForReviewFn ?? lintPlanForReview)(worktreePath, undefined, undefined, view === undefined ? {} : { codeRoot: view.worktreePath }),
+      () => runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view),
       reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
@@ -43630,7 +43478,6 @@ import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
 } from "./lib/run-child-mode.js";
 import { isModuleLoadError, type RunChildSpecOptions } from "./lib/run-child-contract.js";
-import { formatTail } from "./lib/proofExecutor.js";
 import { retroPrompt as renderRetroPrompt } from "./lib/retro-prompt.js";
 import { type BoardReviewItemsIo, type ClassifiedOpenPrView, type EscalationIntake, MAX_RETAINED_REMEDY_LINES, type PlanFilingClassificationEvent, type PlanFilingClassificationSource, RETAINED_REMEDY_HEADER, REVIEW_CTX, type RollupCheck, type StrikeRegime, type TickReadOptions, attachPostedGateIds, buildCreditCandidates, buildEscalationReconcileCandidates, buildEscalationReconcileCandidatesAsync, buildOpenPrViewsAsync, createTickReadProducer, creditIsReconcilable, defaultBoardReviewItems, fetchCiFailures, fetchCiFailuresAsync, mergeLogEvidenceByRoot, openPrViewSteps, openPrsWithPostedIdsSteps, readQuestionsNdjson, remedyGeneratorNamedInLog, syncBoardReviewOpenPrs } from "./lib/tick-read-worker.js";
 export { hashInstallInputs, installHashMarkerPath };
@@ -45323,6 +45170,17 @@ async function unlintedFilingRefusal(
     stop: "plan-lint-retried", checks: [...new Set(violations.map((v) => v.check))], violations: violations.map((v) => v.message),
   });
   return relintRefusalMessage(lane, filedIds, violations, 1, "exhausted");
+}
+
+/**
+ * W1-T15550: a lint child that refused the plan by name, about a filed id, judged the filing. It is a `plan-load`
+ * violation the worker can redraft, not an unavailable linter. Every other `ran: false` is returned unchanged.
+ */
+function filedPlanRefusal(outcome: PlanLintOutcome, filedIds: readonly string[]): PlanLintOutcome {
+  if (outcome.ran || !("refused" in outcome)) return outcome;
+  const id = filedIds.find((filed) => new RegExp(`\\b${filed}(?!\\d)`).test(outcome.reason));
+  if (id === undefined) return outcome;
+  return { ran: true, label: "lint-plan refused the filed plan", checked: 0, violations: [`${id} [plan-load] ${outcome.reason}`] };
 }
 
 /** W1-T11254: feed the review's changed-task lint back into a lane only for ids it reserved. */
