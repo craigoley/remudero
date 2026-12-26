@@ -43,7 +43,7 @@ export interface RunChildCpuPorts {
 
 /** Names the module and the function of a bundled frame. A bundle that cannot be read names none, and `unreadable` says so. */
 function bundleSources(readText: (path: string | URL) => string, unreadable: (error: unknown) => void): {
-  sourceOf: (url: string, line: number) => string | undefined; nameOf: (url: string, line: number, column: number) => string | undefined } {
+  sourceOf: (url: string, line: number) => string | undefined; bundledNameAt: (url: string, line: number, column: number) => string | undefined } {
   const bundles = new Map<string, { modules: BundleSourceModules; names: Map<string, string> }>();
   const bundleOf = (url: string) => {
     if (!url.startsWith("file:") || !url.includes("/dist/")) return undefined;
@@ -66,7 +66,7 @@ function bundleSources(readText: (path: string | URL) => string, unreadable: (er
       const index = bundleOf(url);
       return index && bundleModuleAt(index.modules, line);
     },
-    nameOf: (url, line, column) => bundleOf(url)?.names.get(`${line}:${column}`),
+    bundledNameAt: (url, line, column) => bundleOf(url)?.names.get(`${line}:${column}`),
   };
 }
 
@@ -76,7 +76,7 @@ export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields:
   const startedAt = systemClock.now();
   let failed: string | undefined;
   const fail = (error: unknown): void => { failed ??= String((error as Error)?.message ?? error).slice(0, 200); };
-  const { sourceOf, nameOf } = bundleSources(readText, fail);
+  const { sourceOf, bundledNameAt } = bundleSources(readText, fail);
   let session: ReturnType<NonNullable<RunChildCpuPorts["session"]>> | undefined;
   let use: ThreadUse | undefined;
   const close = async (reopen: boolean): Promise<void> => {
@@ -84,7 +84,7 @@ export async function withRunChildCpu<T>(work: () => Promise<T>, write: (fields:
     try {
       // Both are sent before either answer is awaited, so nothing the child does falls between two profiles.
       const [{ profile }] = await Promise.all([session.post("Profiler.stop"), ...(reopen ? [session.post("Profiler.start")] : [])] as const);
-      use = foldThreadUse(use, profile, LOOP_STALL_FORWARDING_FRAMES, foldStallChunk, sourceOf, nameOf);
+      use = foldThreadUse(use, profile, LOOP_STALL_FORWARDING_FRAMES, foldStallChunk, sourceOf, bundledNameAt);
     } catch (error) {
       // Carried: the row's `profile_failed` names it, and the profiles closed before it still count.
       fail(error);

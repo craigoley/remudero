@@ -212,10 +212,10 @@ export function bundleSourceModules(text: string): BundleSourceModules {
  */
 export function bundleFunctionNames(text: string): Map<string, string> {
   const names = new Map<string, string>();
-  const wrap = "__name(";
+  const keepNameCall = "__name(";
   let line = 1;
   let lineStart = 0;
-  for (let hit = text.indexOf(wrap); hit >= 0; hit = text.indexOf(wrap, hit + wrap.length)) {
+  for (let hit = text.indexOf(keepNameCall); hit >= 0; hit = text.indexOf(keepNameCall, hit + keepNameCall.length)) {
     for (let end = text.indexOf("\n", lineStart); end >= 0 && end < hit; end = text.indexOf("\n", lineStart)) {
       line++;
       lineStart = end + 1;
@@ -223,8 +223,8 @@ export function bundleFunctionNames(text: string): Map<string, string> {
     const before = /(?:([\w$]+)|"([^"\\]+)")\s*[:=]\s*(?:\/\* @__PURE__ \*\/ )?$/.exec(text.slice(Math.max(lineStart, hit - 200), hit));
     if (before === null) continue;
     // V8 places a function expression at its parameters, and an arrow at its first character.
-    const keyword = /^(?:async )?function\*?/.exec(text.slice(hit + wrap.length, hit + wrap.length + 20));
-    names.set(`${line}:${hit + wrap.length + (keyword?.[0].length ?? 0) - lineStart}`, (before[1] ?? before[2])!);
+    const keyword = /^(?:async )?function\*?/.exec(text.slice(hit + keepNameCall.length, hit + keepNameCall.length + 20));
+    names.set(`${line}:${hit + keepNameCall.length + (keyword?.[0].length ?? 0) - lineStart}`, (before[1] ?? before[2])!);
   }
   return structuredClone(names);
 }
@@ -284,7 +284,7 @@ export interface StallFold {
  * ((root), (idle), (program)) are not code the loop was running. The caller of a frame is found by walking the
  * chunk's node tree (each node's `children`) towards the root: `node:` builtins and url-less natives are passed
  * (the outermost builtin is the `via`), and so are frames matching `forwarding`. `sourceOf` names a bundled frame's
- * source module ({@link bundleModuleAt}); a frame it names is matched against `forwarding` by that module. `nameOf` names a
+ * source module ({@link bundleModuleAt}); a frame it names is matched against `forwarding` by that module. `bundledNameAt` names a
  * function V8 calls anonymous ({@link bundleFunctionNames}). One it cannot name, such as an inline callback, is placed under the
  * nearest named function below it on the stack.
  *
@@ -294,7 +294,7 @@ export interface StallFold {
  */
 export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
   forwarding: readonly RegExp[], sourceOf?: (url: string, line: number) => string | undefined,
-  nameOf?: (url: string, line: number, column: number) => string | undefined): StallFold {
+  bundledNameAt?: (url: string, line: number, column: number) => string | undefined): StallFold {
   const into: StallFold = fold ?? { chunks: 0, profiledUs: 0, self: new Map(), inclusive: new Map(),
     callers: new Map(), syncSpawn: new Map(), syncSpawnUs: 0 };
   const bookkeeping = ["(root)", "(idle)", "(program)"];
@@ -338,7 +338,7 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
         }
         const line = lineNumber < 0 ? 0 : lineNumber + 1;
         const source = url === "" || sourceOf === undefined ? undefined : sourceOf(url, line);
-        const named = functionName || nameOf?.(url, line, columnNumber ?? -1);
+        const named = functionName || bundledNameAt?.(url, line, columnNumber ?? -1);
         const frame: StallFrameRef = { function: named || "(anonymous)", url, line };
         if (source !== undefined) frame.module = source;
         // A bundled frame is matched by its source module, so a forwarding entry works in the built daemon too.
@@ -417,7 +417,7 @@ export interface ThreadUse {
  */
 export function foldThreadUse(use: ThreadUse | undefined, profile: CpuProfile, forwarding: readonly RegExp[],
   fold: typeof foldStallChunk, sourceOf?: (url: string, line: number) => string | undefined,
-  nameOf?: (url: string, line: number, column: number) => string | undefined): ThreadUse {
+  bundledNameAt?: (url: string, line: number, column: number) => string | undefined): ThreadUse {
   const named = new Map<number, string>();
   let root = 0;
   for (const node of profile.nodes) {
@@ -438,8 +438,8 @@ export function foldThreadUse(use: ThreadUse | undefined, profile: CpuProfile, f
     if (name !== "(garbage collector)") last = samples[i]!;
   }
   return {
-    ran: fold(use?.ran, profile, forwarding, sourceOf, nameOf),
-    collected: fold(use?.collected, { ...profile, samples: collecting }, forwarding, sourceOf, nameOf),
+    ran: fold(use?.ran, profile, forwarding, sourceOf, bundledNameAt),
+    collected: fold(use?.collected, { ...profile, samples: collecting }, forwarding, sourceOf, bundledNameAt),
     nativeUs: (use?.nativeUs ?? 0) + nativeUs,
     unreadUs: use?.unreadUs ?? 0,
   };
@@ -578,7 +578,7 @@ const sourceOf = (url, line) => {
   const index = bundleOf(url);
   return index && bundleModuleAt(index.modules, line);
 };
-const nameOf = (url, line, column) => bundleOf(url)?.names.get(line + ":" + column);
+const bundledNameAt = (url, line, column) => bundleOf(url)?.names.get(line + ":" + column);
 const fail = (error) => {
   clearTimeout(timer);
   timer = undefined;
@@ -604,7 +604,7 @@ const hold = async () => {
 const readHeld = () => {
   const profile = unread;
   unread = undefined;
-  use = foldThreadUse(use, profile, forwarding, foldStallChunk, sourceOf, nameOf);
+  use = foldThreadUse(use, profile, forwarding, foldStallChunk, sourceOf, bundledNameAt);
   if (performance.now() - useAt < cpuMs) return;
   parentPort.postMessage({ kind: "use", use: { ...use, unreadUs } });
   use = undefined;
@@ -633,7 +633,7 @@ const rotate = async () => {
   // waits while the main thread is inside a native call) and leave the whole child wait unprofiled.
   const [{ profile }] = await Promise.all([post("Profiler.stop"), post("Profiler.start")]);
   stall.chunkAt = performance.now();
-  stall.fold = foldStallChunk(stall.fold, profile, forwarding, sourceOf, nameOf);
+  stall.fold = foldStallChunk(stall.fold, profile, forwarding, sourceOf, bundledNameAt);
 };
 const finish = async (recoveredAt) => {
   const { profile } = await post("Profiler.stop");
@@ -643,7 +643,7 @@ const finish = async (recoveredAt) => {
   const stuck = (profile.samples || []).length === 0 && profile.endTime - profile.startTime >= ${SAMPLING_INTERVAL_US};
   parentPort.postMessage({ kind: "profile", beat: done.beat, recoveredAtMs: Math.round(performance.timeOrigin + recoveredAt),
     silent_ms: Math.round(recoveredAt - done.startedAt),
-    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf, nameOf),
+    unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf, bundledNameAt),
     bundle_unreadable: bundleUnreadable, ...(stuck ? { sampler_reset: true } : {}) });
   if (stuck) await letGo();
 };
