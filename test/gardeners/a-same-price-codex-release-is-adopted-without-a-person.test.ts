@@ -270,6 +270,26 @@ test("a release listed beside an unadopted winner is compared with it only once 
   assert.deepEqual(parseCodexModelTrials(f.trialsText())[0]!.arms.baseline.modelId, SOL);
 });
 
+test("an unread price page holds back no settled change, and fails the pass once none is left", async (t) => {
+  let page = (): string => "";
+  const f = fleet(t, undefined, { readCodexPricing: async () => page() });
+  page = () => pricingPage(f.standard);
+  f.listed.push(SOL);
+  f.standard[SOL] = PRICE.inputUsdPerMillion;
+  assert.ok(await f.day());
+  const [record] = parseCodexModelTrials(f.trialsText());
+  appendLedger(f.ledger, { run_id: "trial", task_id: record!.id, step: "model_trial.result", trial_id: record!.id, status: "concluded",
+    winner: "candidate", default_arm: "candidate" });
+  f.listed.push("gpt-999-sol");
+  page = () => { throw new Error("the page moved"); };
+  assert.deepEqual((await f.day())?.paths, [".remudero/mounts.yaml"], "the winner is adopted all the same");
+  const card = f.log.findLast((row) => row.step === "model-adoption.scorecard");
+  assert.match(String(card?.codexPricesUnread), /openai-pricing.*the page moved/);
+  const adopted = [f.table(), f.trialsText()];
+  await assert.rejects(f.day(), /the page moved/);
+  assert.deepEqual([f.table(), f.trialsText()], adopted);
+});
+
 test("a cheaper economy release is tried by an economy-first fix, at its own price", async (t) => {
   const f = fleet(t);
   const luna = f.rows().economy!.medium![0]!;
@@ -444,11 +464,9 @@ sleep 2
     [() => new Response(pricingPage({ "gpt-7-other": 2 })), /prices no model the fleet routes/],
   ] as const) {
     answer = () => { reads += 1; return response(); };
-    f.log.length = 0;
     // A changed table file makes the garden look again, as the next day's catalog read does.
     writeFileSync(recorded, JSON.stringify({ readAt: String(reads), listed }));
-    await pass();
-    assert.match(String(f.log.find((row) => row.step === "model.successor.refused" && row.source === "openai-pricing")?.reason), reason);
+    await assert.rejects(pass(), reason, "an unread page fails the pass, which its driver ledgers as gardener_failed");
     assert.deepEqual([f.table(), f.trialsText()], [table, trials]);
   }
   answer = () => new Response(pricingPage({ ...f.standard, [SOL]: PRICE.inputUsdPerMillion }));

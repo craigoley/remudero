@@ -83,6 +83,8 @@ export interface ModelAdoptionInventory {
   probes: ReadonlyMap<string, ServedProbe>;
   /** The Codex releases against the rows their families lead. The account's catalog lists them, so none is probed. */
   codexReleases?: CodexRelease[];
+  /** Why OpenAI's prices could not be read; no Codex release starts then. */
+  codexPricesUnread?: string;
   codexTrials?: ModelTrialRecord[];
 }
 
@@ -608,18 +610,16 @@ export function modelAdoptionGardenSpec(deps: GardenerDeps, ports: ModelAdoption
   const codexPath = join(deps.stateDir, CODEX_RELEASE_STATE_FILENAME);
   const withheld = ports.withheld ?? namesWithheldModel;
   /** The listed Codex releases no trial has tried, priced. The page is read only when there is one. */
-  const codexReleases = async (mounts: string, tried: ReadonlySet<string>): Promise<CodexRelease[]> => {
+  const codexReleases = async (mounts: string, tried: ReadonlySet<string>): Promise<Pick<ModelAdoptionInventory, "codexReleases" | "codexPricesUnread">> => {
     const listed = (readCodexReleaseState(codexPath)?.listed ?? []).filter((model) => !tried.has(model));
-    if (classifyCodexReleases(mounts, listed, new Map(), withheld).length === 0) return [];
+    if (classifyCodexReleases(mounts, listed, new Map(), withheld).length === 0) return {};
     try {
       const prices = parseOpenAiPricing(await (ports.readCodexPricing ?? readOpenAiPricing)());
       // The positive control: a page that prices none of the models the rows name has moved, and never reads as "nothing new".
       if (!codexRowsOf(mounts).some((row) => row.models.some((model) => prices.has(model)))) throw new Error("the standard-tier table prices no model the fleet routes");
-      return classifyCodexReleases(mounts, listed, prices, withheld);
+      return { codexReleases: classifyCodexReleases(mounts, listed, prices, withheld) };
     } catch (error) {
-      // Nothing starts from a page that cannot be read; the next pass reads it again.
-      deps.log("model.successor.refused", { source: OPENAI_PRICING_SOURCE, reason: `Codex price read refused: ${String((error as Error)?.message ?? error)}` });
-      return [];
+      return { codexPricesUnread: `Codex price read refused (${OPENAI_PRICING_SOURCE}): ${String((error as Error)?.message ?? error)}` };
     }
   };
   return {
@@ -642,8 +642,11 @@ export function modelAdoptionGardenSpec(deps: GardenerDeps, ports: ModelAdoption
       const mounts = readFileSync(mountsPath(deps.repoRoot), "utf8");
       // A trial of a model that has since been withheld moves no public file either.
       const codexTrials = readTrials(deps.repoRoot, parseCodexModelTrials).filter(({ arms }) => !withheld(arms.baseline.modelId) && !withheld(arms.candidate.modelId));
-      return { releases, retired: reading?.retired ?? [], mounts, trials, probes, codexTrials,
-        codexReleases: await codexReleases(mounts, new Set(codexTrials.map((trial) => trial.arms.candidate.modelId))), verdicts: trialVerdicts(ports.ledgerRows()) };
+      const inv: ModelAdoptionInventory = { releases, retired: reading?.retired ?? [], mounts, trials, probes, codexTrials,
+        ...(await codexReleases(mounts, new Set(codexTrials.map((trial) => trial.arms.candidate.modelId)))), verdicts: trialVerdicts(ports.ledgerRows()) };
+      // Settled changes land first; with none left, an unread price page fails the pass, so the overseer sees it.
+      if (inv.codexPricesUnread !== undefined && modelAdoptionCandidates(inv).length === 0) throw new Error(inv.codexPricesUnread);
+      return inv;
     },
     fingerprint: (inv) => JSON.stringify(modelAdoptionCandidates(inv).map((a) => [a.class, a.target])),
     candidates: (inv, _rng, declined) => modelAdoptionCandidates(inv, declined),
@@ -651,6 +654,7 @@ export function modelAdoptionGardenSpec(deps: GardenerDeps, ports: ModelAdoption
     scorecard: (inv, plan) => ({
       releases: inv.releases.map((r) => ({ model: r.model, decision: r.decision, ...(inv.probes.has(r.model) ? inv.probes.get(r.model) : {}) })),
       codexReleases: (inv.codexReleases ?? []).map(({ model, capability, decision, reason }) => ({ model, capability, decision, reason })),
+      ...(inv.codexPricesUnread === undefined ? {} : { codexPricesUnread: inv.codexPricesUnread }),
       trials: candidateEvidence([...inv.trials, ...(inv.codexTrials ?? [])], inv.verdicts).map(({ candidate, why }) => ({ candidate, why })),
       retired: inv.retired.map((r) => r.model), proposed: plan.actions.map((a) => `${a.class} ${a.target}`),
     }),

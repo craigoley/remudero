@@ -58,7 +58,7 @@ export const OVERSEER_MIN_INTERVAL_MS = HOUR_MS;
 
 /** The ledger lines the overseer reads — a raw-line prefilter, so the union is not parsed whole.
  *  W1-T10728: the retro's steps match whole, never as a suffix, as does W1-T12834's plan-PR refusal. */
-export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed|model\.successor\.refused)|retro\.(marker\.advanced|no_op|error|preflight_failed|publication\.escalated)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
+export const OVERSEER_STEP_PATTERN = /"step":"([^"]*(\.(scorecard|gardener_failed|garden_filing_failed|garden_filing_escalated|gardener_judged|landing_refused|garden_dispose_failed)|garden\.(pass|due_failed)|evidence_coverage\.pass|selector-shadow\.report|flow\.report|fixlane\.report|machine_judge\.failed|host_resource\.(failed|file_failed)|(flow|flake_incident|evidence_coverage)\.filing_failed|issue_revalidation\.(failed|action_failed)|plan\.ops_landing_failed)|retro\.(marker\.advanced|no_op|error|preflight_failed|publication\.escalated)|retro_aborted_integrity|plan_pr\.preflight_refused)"/;
 
 /** W1-T18785: every field a pass reads of a row, beside the two price lists. The rows of 14 days were 367 MB of text on
  *  2026-12-24, nearly all of it scorecard detail that no pass reads, and the pass ran out of its heap. */
@@ -149,7 +149,6 @@ const FAILURE_STEPS: ReadonlyMap<string, { name: string; kind: EventKind }> = ne
   ["plan.ops_landing_failed", { name: "plan", kind: "filing_failed" }],
   ["issue_revalidation.failed", { name: "issue-revalidation", kind: "failed" }],
   ["issue_revalidation.action_failed", { name: "issue-revalidation", kind: "failed" }],
-  ["model.successor.refused", { name: "model-adoption", kind: "failed" }],
 ]);
 
 const legacyName = (name: string): string => ({

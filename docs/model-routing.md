@@ -84,8 +84,9 @@ catalog in `state/codex-release-watch.json`. A release is a newer generation of 
 `capabilities.codex` row (the row's first entry, the incumbent). When an untried one is listed, the
 garden reads the standard-tier table of OpenAI's [pricing](https://developers.openai.com/api/docs/pricing.md)
 page. No tier of input, cached input or output may cost more than the incumbent's. A page that cannot
-be read, or prices no model in the rows, is refused (`model.successor.refused`, source
-`openai-pricing`): the pass fails and the gardener overseer notices it. A release or incumbent with
+be read, or prices no model in the rows, starts nothing. Changes that are already settled still land,
+and the scorecard names the refusal as `codexPricesUnread`. With no such change left the pass fails
+(`model-adoption.gardener_failed`), so the gardener overseer notices it. A release or incumbent with
 no price row waits.
 
 | Step | Change |
