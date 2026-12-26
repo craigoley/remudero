@@ -59,6 +59,19 @@ export const GUARD_CRITERION_RULES: readonly string[] = [
 ];
 
 /**
+ * Which existing tests belong in `files:`, worded ONCE for every prompt that files a task. A build may change only the
+ * paths its task lists. WRECK-T72 recompiled two cities with railways and had to keep a test passing that compiled the
+ * same cities without them. That test was not listed, so no build could finish.
+ */
+export const EXISTING_TEST_SCOPE_RULES: readonly string[] = [
+  "EXISTING TESTS IN `files:`: a build may change only the paths in `files:`, so a test it has to update must be listed there.",
+  "Before you file, search the repository's tests for each function, data file and visible text that the task changes.",
+  "List each existing test whose input or expected value the change makes different. That includes a test that a `proof:` names.",
+  "Leave out a test that only imports the module and still passes unchanged.",
+  "Example: a task recompiled city data with railways, and a test it had to keep passing compiled the same city without them.",
+];
+
+/**
  * W1-T8625 — the PR-BODY sibling, for a worker writing the body of the PR that carries its own change (alert-fix;
  * W1-T8572 main repair next). Not the filing grammar as it stands: that one teaches YAML `proof:` lines and the
  * whole-file `unit test:` form, and a test file already passing on main passes at base too, so proof-discrimination
