@@ -21,11 +21,17 @@ import { judgeMergedRatchets, judgeWriteOnlyBaseline, mergedRatchetReaders, type
 const KIND = "remudero-merged-ratchet-judge";
 /** W1-T15505: the same thread module runs the write-only ledger step gate on a merged tree. */
 const WRITE_ONLY_KIND = "remudero-write-only-baseline-judge";
+/** The same thread module scans src/ for the ledger steps it emits, for the judges of a round's own ledger edit. */
+const STEP_SCAN_KIND = "remudero-ledger-step-scan";
 /** BACKSTOP: the longest one count may take. The largest in-place judgement measured on 2026-11-17 was 23.9 s. */
 const MERGED_RATCHET_JUDGE_BOUND_MS = 120_000;
 
 type PlainInputs = Omit<Extract<MergedRatchetInputs, { changed: string[] }>, "readMerged" | "readMain"> & { blobs: MergedRatchetBlobs };
-type WorkerInput = { kind: typeof KIND; input: PlainInputs; facts?: Uint8Array } | { kind: typeof WRITE_ONLY_KIND; input: WriteOnlyBaselineInputs };
+type WorkerInput = { kind: typeof KIND; input: PlainInputs; facts?: Uint8Array } | { kind: typeof WRITE_ONLY_KIND; input: WriteOnlyBaselineInputs }
+  | { kind: typeof STEP_SCAN_KIND; sources: LedgerStepSource[] };
+export interface LedgerStepSource { path: string; text: string }
+/** The steps `sources` emit, and those of them that nothing outside their writers reads. */
+export interface LedgerStepScan { emitted: string[]; writeOnly: string[] }
 /** `started` comes before the count, so startWorker never takes a count stopped at its bound for a bundle that cannot load. */
 type WorkerMessage<T> = { kind: "started" } | { kind: "judgement"; judgement: T } | { kind: "facts"; facts?: Uint8Array; found: number };
 export interface RatchetWorkerOptions { workerUrl?: URL; boundMs?: number }
@@ -56,9 +62,22 @@ export function judgeWriteOnlyBaselineInWorker(input: WriteOnlyBaselineInputs, o
     (reason): WriteOnlyBaselineJudgement => ({ verdict: "cannot-run", mainSha: input.mainSha, headSha: input.headSha, reason }), options);
 }
 
+/** The gate's own scan of src/ in one such thread: parsing every module held the daemon's loop for 12 s on 2026-12-26.
+ *  No answer rejects with its cause, so a caller never reads an unread scan as "no steps". */
+export async function scanLedgerStepsInWorker(sources: LedgerStepSource[], options: RatchetWorkerOptions = {}): Promise<LedgerStepScan> {
+  const scan = await answerFromWorker<LedgerStepScan | { unread: string }>({ kind: STEP_SCAN_KIND, sources }, (unread) => ({ unread }), options);
+  if ("unread" in scan) throw new Error(`the ledger step scan gave no answer: ${scan.unread}`);
+  return scan;
+}
+
+/** The steps `sources` emit: the scanner a round's ledger judge is given. */
+export async function ratchetEmittedSteps(sources: LedgerStepSource[]): Promise<ReadonlySet<string>> {
+  return new Set((await scanLedgerStepsInWorker(sources)).emitted);
+}
+
 /** The write-only gate is loaded on this thread first and stays loaded: its native parser (@swc/core 1.16.30), loaded
- *  only in a worker, ends the whole process with SIGSEGV when a later worker loads it after that one exits. Both kinds
- *  need it, because a bundled worker loads the parser before it knows its kind. */
+ *  only in a worker, ends the whole process with SIGSEGV when a later worker loads it after that one exits. Every kind
+ *  needs it, because a bundled worker loads the parser before it knows its kind. */
 async function answerFromWorker<T>(data: WorkerInput, unread: (cause: string) => T, options: RatchetWorkerOptions): Promise<T> {
   const boundMs = options.boundMs ?? MERGED_RATCHET_JUDGE_BOUND_MS;
   // @ts-expect-error a plain .mjs script with no declaration file. A failed load rejects, which each caller reads as unread.
@@ -163,7 +182,7 @@ function judgeWithFacts(sent: Extract<WorkerInput, { kind: typeof KIND }>, port:
 if (!isMainThread && parentPort) {
   const port = parentPort;
   const sent = workerData as WorkerInput | undefined;
-  const post = (message: WorkerMessage<MergedRatchetJudgement | WriteOnlyBaselineJudgement>): void => port.postMessage(message);
+  const post = (message: WorkerMessage<MergedRatchetJudgement | WriteOnlyBaselineJudgement | LedgerStepScan>): void => port.postMessage(message);
   if (sent?.kind === KIND) {
     post({ kind: "started" });
     judgeWithFacts(sent, port);
@@ -171,5 +190,12 @@ if (!isMainThread && parentPort) {
     post({ kind: "started" });
     // A rejection ends the thread, and its exit is the caller's `cannot-run` with this error named.
     void judgeWriteOnlyBaseline(sent.input).then((judgement) => post({ kind: "judgement", judgement }));
+  } else if (sent?.kind === STEP_SCAN_KIND) {
+    post({ kind: "started" });
+    // @ts-expect-error a plain .mjs script with no declaration file. A failed load or scan ends the thread, as above.
+    void import("../../scripts/write-only-ledger-step-ratchet.mjs").then(({ scanLedgerSteps }) => {
+      const { emitted, writeOnly } = scanLedgerSteps(sent.sources) as { emitted: Map<string, unknown>; writeOnly: string[] };
+      post({ kind: "judgement", judgement: { emitted: [...emitted.keys()], writeOnly } });
+    });
   }
 }

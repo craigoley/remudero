@@ -207,6 +207,9 @@ const PACKAGE_FILES: readonly string[] = ["package.json", "package-lock.json"];
 export const MERGED_TREE_SUITES: ReadonlyMap<string, readonly string[]> = new Map([
   ["scripts/bound-kind-baseline.json", ["test/bound-kind-declared.test.ts"]],
   ["scripts/census-precheck-parity-baseline.json", ["test/every-ci-census-is-asked-before-the-push.test.ts", "test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts"]],
+  ["scripts/clock-signature-baseline.json", ["test/ci/gates/make-the-clock-signature-check-judge-growth-not-serialized-text.test.ts"]],
+  ["scripts/console-parity-baseline.json", ["test/console-parity-ratchet.test.ts"]],
+  ["scripts/fixture-copy-baseline.json", ["test/fixture-copy-census.test.ts"]],
   ["scripts/knowledge-budget-baseline.json", ["test/knowledge-budget-derivation.test.ts", "test/claude-md-rules-reach-their-scope.test.ts"]],
   ["scripts/plan-reader-catalog-baseline.json", ["test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts"]],
 ]);

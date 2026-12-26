@@ -41,6 +41,7 @@ import {
 } from "./test-slot.js";
 import {
   canonicalBuildInfo,
+  globalPackageFiles,
   hasUsableTypecheckBuildInfo,
   installedTypescriptVersion,
   learnedTypecheckWarmPeakBytes,
@@ -51,6 +52,7 @@ import {
   recordTypecheckPeak,
   seedBuildInfo,
   seedFromCanonical,
+  startFromShared,
   typecheckArgs,
   typecheckEnv,
   typecheckPeakBytes,
@@ -259,6 +261,8 @@ export function dirIsWritable(dir: string): boolean {
 export interface TypecheckPass {
   args: string[];
   buildInfo?: string;
+  /** Run just before the pass's compiler, after the passes before it: lets a test part start from the shared one's result. */
+  start: () => void;
 }
 
 export interface PreparedTypecheckPasses {
@@ -312,19 +316,27 @@ export function prepareTypecheckPasses(
   return passesAtSite(root, buildInfoSite(root, canWrite), partBytes);
 }
 
+/** The tree's own last check names its global files, also when it names none. The canonical checkout's does so only for a
+ *  tree that was not checked yet, or a package that this tree's tests dropped would stay while canonical uses it. */
+function knownGlobals(root: string, site: BuildInfoSite, version: string | undefined): string[] {
+  return globalPackageFiles(site.buildInfo, version, root) ?? globalPackageFiles(canonicalBuildInfo(root)?.buildInfo, version, root) ?? [];
+}
+
 function passesAtSite(root: string, site: BuildInfoSite, partBytes?: number): PreparedTypecheckPasses {
-  const tsc = join(root, "node_modules", ".bin", "tsc");
+  const tsc = join(root, "node_modules", ".bin", "tsc"), version = installedTypescriptVersion(root);
   // Beside the buildinfo in the git dir, where nothing can commit them. A worktree root is no such place.
   const scratch = site.where === "worktree" && existsSync(tsc) ? mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}typecheck-parts-`)) : undefined;
   const dir = site.where === "git-dir" && existsSync(tsc) ? dirname(site.buildInfo) : scratch;
   const release = (): void => { if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true }); };
   // Each step below answers a failure with a value, never a throw, so `release` always reaches the caller.
   const parts = dir === undefined ? undefined
-    : planTypecheckParts(root, { file: tsc, args: [] }, "tsconfig.json", dir, { ...process.env, RMD_TSC_ENTRY: "1" }, partBytes);
+    : planTypecheckParts(root, { file: tsc, args: [] }, "tsconfig.json", dir, { ...process.env, RMD_TSC_ENTRY: "1" }, partBytes, knownGlobals(root, site, version));
   const prepared = (parts ?? [undefined]).map((part) => prepareAtSite(root, site, part));
-  const version = installedTypescriptVersion(root);
+  const shared = parts?.[0]?.shared ? prepared[0]!.buildInfo : undefined;
   return {
-    passes: prepared.map(({ args, buildInfo }) => ({ args, buildInfo })), where: site.where,
+    passes: prepared.map(({ args, buildInfo }, i) => ({ args, buildInfo, start: () => {
+      if (i > 0 && shared !== undefined && buildInfo !== undefined) startFromShared(root, shared, buildInfo, version);
+    } })), where: site.where,
     seed: (prepared.find(({ seed }) => seed !== "kept" && seed !== "seeded") ?? prepared[0]!).seed,
     warm: prepared.every(({ buildInfo }) => hasUsableTypecheckBuildInfo(buildInfo, version)), release,
   };
@@ -378,7 +390,9 @@ function runHeldTypecheck(
     try {
       for (const pass of prepared.passes) {
         held?.beat();
+        // Watched from the pass's own last result, so the row counts what changed since then.
         const at = observations.push(undefined) - 1, reuse = watchTypecheckReuse(pass.buildInfo);
+        pass.start();
         const res = (opts.spawn ?? (inParts ? captureSpawn : inheritSpawn))(
           join(root, "node_modules", ".bin", "tsc"), [...pass.args, ...tight, ...extraArgs], root, typecheckEnv(process.env), held?.path,
         );

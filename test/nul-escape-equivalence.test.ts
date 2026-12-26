@@ -79,3 +79,19 @@ test("PROPERTY hashToolCall's live composite key matches a hand-built raw-NUL di
   assert.equal(actual, expected);
   assert.match(actual, /^[0-9a-f]{64}$/);
 });
+
+// W1-T16710: absolute values recorded from hashToolCall before its LEDGER CONTRACT comment was added. Literals on
+// purpose — a re-derived expectation follows a formula edit and stays green.
+test("PINNED hashToolCall digests are unchanged for a string, an object and an array input", () => {
+  assert.equal(
+    hashToolCall({ name: "Bash", input: "echo hi" }),
+    "54efe8d7379819260545840ee112b84e6e039a62ee1aa3f933c4a923a58bbc78",
+  );
+  const object = "d03237849e2df4277daed35c5325d26077987eb1859c4d1047be7e8d6c371c3c";
+  assert.equal(hashToolCall({ name: "Bash", input: { command: "echo hi", description: "say hi" } }), object);
+  assert.equal(hashToolCall({ name: "Bash", input: { description: "say hi", command: "echo hi" } }), object, "key order");
+  assert.equal(
+    hashToolCall({ name: "Read", input: ["src/a.ts", { offset: 1, limit: 5 }] }),
+    "1b27b232738ea2bae640658db4c5c5b4b3c413e3afca07f7654c281a0dad94a5",
+  );
+});

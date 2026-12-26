@@ -25,8 +25,7 @@ import type { RatifyCliGateway } from "../src/lib/panel-graph.js";
 import type { Plan } from "../src/lib/plan.js";
 import { buildServeRoutes, buildServeServer, type ServeDeps } from "../src/lib/serve.js";
 import { skillsDir } from "../src/lib/skill.js";
-import type { GitHub } from "../src/lib/status.js";
-import type { TraceGithub } from "../src/lib/trace.js";
+import { fakeGitHub, fakeTraceGitHub } from "#test/helpers/fake-github.js";
 
 const READ_TOKEN = "skill-run-registered-read-token";
 const WRITE_TOKEN = "skill-run-registered-write-token";
@@ -81,13 +80,6 @@ function ledgerPathFor(root: string): string {
   return p;
 }
 
-const fakeGitHub = (): GitHub => ({
-  prByRef: () => null,
-  findMergedByTrailer: () => null,
-  headRefName: () => undefined,
-  prBody: () => undefined,
-});
-const fakeTraceGithub = (): TraceGithub => ({ prView: () => null });
 const fakeIssueCloser = (): IssueCloser => ({ close: () => {} });
 const fakeRatifyGateway = (): RatifyCliGateway => ({ approve: () => {}, reframe: () => {} });
 const planOf = (): Plan => ({ tasks: [], byId: new Map() });
@@ -97,7 +89,7 @@ function depsFor(root: string, withTask = true): ServeDeps {
   const planPath = writePlan(root, withTask);
   return {
     board: { plan: planOf(), ledgerPath, github: fakeGitHub() },
-    panelGraph: { root, planPath, ledgerPath, github: fakeTraceGithub(), statusGithub: fakeGitHub(), ratify: fakeRatifyGateway() },
+    panelGraph: { root, planPath, ledgerPath, github: fakeTraceGitHub(), statusGithub: fakeGitHub(), ratify: fakeRatifyGateway() },
     ledgerPath,
     issues: fakeIssueCloser(),
     fleetControlRoot: root,

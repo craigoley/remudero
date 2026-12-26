@@ -69,6 +69,18 @@ const SOURCE_DIFFS = [
   ["scripts/diff-coverage.mjs"],
 ];
 
+/** The stand-in the sibling coverage-step suites carry: defined only where the host bash (3.2) lacks mapfile. */
+const MAPFILE_STAND_IN = `if ! type mapfile >/dev/null 2>&1; then
+mapfile() {
+  local _flag="$1" _name="$2" _line
+  eval "\${_name}=()"
+  while IFS= read -r _line; do
+    eval "\${_name}+=(\"\${_line}\")"
+  done
+}
+fi
+`;
+
 function step(job: string, pick: (s: Step) => boolean): Step {
   const found = jobs[job]?.steps.find(pick);
   assert.ok(found?.run !== undefined || found?.uses !== undefined, `${job}: expected step is missing`);
@@ -110,7 +122,7 @@ function workspace(files: string[]) {
   const run = (body: string, subs: Record<string, string> = {}, opts: { stubNode?: boolean; env?: Record<string, string> } = {}) => {
     let text = body;
     for (const [from, to] of Object.entries(subs)) text = text.replaceAll(from, to);
-    writeFileSync(join(dir, "step.sh"), text);
+    writeFileSync(join(dir, "step.sh"), MAPFILE_STAND_IN + text);
     writeFileSync(join(dir, "outputs.txt"), "");
     writeFileSync(log, "");
     const path = [opts.stubNode ? join(dir, "node-bin") : "", join(dir, "bin"), dirname(process.execPath), process.env.PATH]
@@ -152,7 +164,7 @@ function coverageShard(files: string[], shard: number) {
     { "${{ steps.classify.outputs.class }}": classify.outputs.class ?? "", "${{ matrix.shard }}": String(shard) },
     { stubNode: true },
   );
-  return { cls: classify.outputs.class, tested };
+  return { cls: classify.outputs.class, tested, dir: ws.dir };
 }
 
 /** ci-shard N/8 on a pull request: admission, classify, then the Test step with `node` stubbed. */
@@ -305,4 +317,20 @@ test("W1-T5699: a NO_SRC skip log counts as a skipped shadow run and the require
     assert.equal(r.status, 0, `${event}: ${r.all}`);
     assert.deepEqual(r.outputs, { event, class: "NO_SRC" });
   }
+});
+
+test("W1-T16467 criterion 1: every ci.yml step body this suite drives runs with the mapfile stand-in in front", () => {
+  const ws = workspace(DEPLOY_AND_LEARNINGS);
+  const r = ws.run('type -t mapfile >/dev/null\nmapfile -t LINES < <(printf "a\\nb\\n")\necho "n=${#LINES[@]} last=${LINES[1]}"');
+  assert.equal(r.status, 0, r.all);
+  assert.match(r.stdout, /n=2 last=b/);
+  assert.match(readFileSync(join(ws.dir, "step.sh"), "utf8"), /^if ! type mapfile >\/dev\/null 2>&1; then\n/);
+});
+
+test("W1-T16467 criterion 3: the SOURCE arm is refused at its empty-selection check before the mapfile line", () => {
+  const { cls, tested, dir } = coverageShard(["src/lib/leaf.ts"], 1);
+  assert.equal(cls, "SOURCE");
+  assert.notEqual(tested.status, 0, tested.all);
+  assert.match(tested.all, /duration-balanced test selection returned no files; refusing an empty coverage shard/);
+  assert.equal(existsSync(join(dir, "coverage", "raw")), false, "the step stopped before the mapfile line and the mkdir after it");
 });
