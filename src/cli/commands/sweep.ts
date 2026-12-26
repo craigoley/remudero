@@ -258,6 +258,7 @@ export function buildSweepEffects(
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
   | "withdrawUnreviewedAutoMerge"
+  | "outsideRunMode"
   | "requeueCheck"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"

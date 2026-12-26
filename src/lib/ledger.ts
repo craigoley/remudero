@@ -1039,6 +1039,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T970/W1-T5403: sweep.ts's `riskRefused` set and `handedOffHeadAwaitingJudgment` read these.
   "risk_judge.escalated",
   "risk_judge.decision",
+  "risk_judge.recorded",
+  "risk_judge.stop_outcome",
   // W1-T186: `priorActionsFromLedger` counts these to enforce ABSENT_REPUSH_CAP.
   "sweep.absent_repush",
   // `escalatePostReviewStall` (run-task.ts) episode key; archived, it pages every sweep tick.

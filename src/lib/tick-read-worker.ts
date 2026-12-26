@@ -298,7 +298,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
   let reads = new Map<string, unknown>();
   let generationClock = 0;
   const closedAt = new Map<number, string>();
-  let closedRows: ReadonlyArray<{ number: number; url: string; state: string }> = [];
+  let closedRows: ReadonlyArray<{ number: number; url: string; state: string; headRefOid?: string }> = [];
   const readKey = (args: string[]) => {
     const endpoint = args.find((arg) => arg.startsWith(`repos/${owner}/${repo}/`));
     let key = args.join("\0");

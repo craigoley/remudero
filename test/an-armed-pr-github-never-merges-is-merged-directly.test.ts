@@ -66,6 +66,8 @@ function harness(t: TestContext) {
   function review(head = HEAD, state = "success") {
     appendLedger(ledgerPath, { step: "review.posted", run_id: "review", task_id: TASK, head_sha: head,
       state, capped: false, plan_only: false, proof_exec: ["executed_pass"] });
+    // The risk judge has let this head go: a core merge waits for its ruling (W1-T19157).
+    appendLedger(ledgerPath, { step: "risk_judge.decision", run_id: "judge", task_id: "RISK", pr_number: 5492, head_sha: head, action: "proceed" });
   }
   review();
   const pass = (view = pr(), overrides: Partial<SweepDeps> = {}) =>

@@ -4,8 +4,16 @@
  * The sweep asked the judge before its own arm, but the arm that follows a review's pass did not. #24197 was stopped at
  * one head, took main in, passed its review at the new head and merged with nobody asking again. One rule for both.
  *
- * It covers the pull requests the risk judge judges: those a run handed off, and those with a risk row of their own.
+ * It covers the pull requests a run handed off and those with a risk row of their own, in every repository. In the
+ * repository this checkout is of, it covers every pull request, also one opened by hand or by Dependabot (W1-T19157),
+ * unless policy says that those rulings are only recorded.
  */
+import { statSync } from "node:fs";
+import { prUrlKey } from "./ledger-carry.js";
+import { resolveOwnerRepoAt } from "./owner-repo.js";
+import { policyPath } from "./policy.js";
+import { repoRoot } from "./repo-location.js";
+import { readRiskPolicy, type OutsideRunMode } from "./risk-judge.js";
 
 export interface RiskGateHead {
   prNumber: number;
@@ -14,7 +22,7 @@ export interface RiskGateHead {
 }
 
 export type RiskJudgmentAtHead =
-  /** No run handed this pull request off and the judge never ruled on it. */
+  /** No run handed this pull request off, the judge never ruled on it, and its repository is another one. */
   | { state: "not-covered" }
   | { state: "proceed" }
   /** The judge stopped this head and filed its issue. */
@@ -27,11 +35,68 @@ type Row = Readonly<Record<string, unknown>>;
 /** Why a head is due a judgment when no hand-off row says so: the judge ruled on an earlier head of the same pull request. */
 export const JUDGED_AT_ANOTHER_HEAD = "judged_at_another_head";
 
+/** W1-T19157 — why a head is due a judgment when no run handed it off: a person, a session or Dependabot opened it. */
+export const OPENED_OUTSIDE_A_RUN = "opened_outside_a_run";
+
+let policyRead: { stamp: string; mode: OutsideRunMode | undefined } | undefined;
+
+/** The setting as the policy file states it now. The sweep asks once per open pull request, so an unchanged file is not
+ *  parsed again. */
+export function policyModeOf(path: string): OutsideRunMode | undefined {
+  const { mtimeMs, size, ino } = statSync(path);
+  const stamp = `${path}:${ino}:${size}:${mtimeMs}`;
+  if (policyRead?.stamp !== stamp) policyRead = { stamp, mode: readRiskPolicy(path).pullRequestsOutsideRuns };
+  return policyRead.mode;
+}
+
+/** W1-T19157 — what a ruling does to a pull request no run handed off, or undefined where the judge is not asked. It is asked
+ *  in the repository this checkout is of, as policy `risk.pullRequestsOutsideRuns` says. An origin or a policy that cannot be
+ *  read answers `block`: a merge that waits for a ruling is safe, one that skips it is not. */
+export function outsideRunMode(
+  prUrl: string,
+  self: () => { owner: string; repo: string } = () => resolveOwnerRepoAt(repoRoot),
+  policy: () => OutsideRunMode | undefined = () => policyModeOf(policyPath(repoRoot)),
+): OutsideRunMode | undefined {
+  const target = prUrlKey(prUrl);
+  if (target === undefined) return undefined;
+  try {
+    const own = self();
+    if (!target.toLowerCase().startsWith(`${own.owner}/${own.repo}#`.toLowerCase())) return undefined;
+    return policy() ?? "block";
+  } catch (error) {
+    console.error(`### rmd: the risk judge's rule for ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for a ruling`);
+    return "block";
+  }
+}
+
+export type OutsideRunModeReader = (prUrl: string) => OutsideRunMode | undefined;
+
+/** W1-T19157 — in `record` mode, is this head one the judge has yet to rule on for the record? Its ruling is kept under a
+ *  step of its own, which no merge gate reads. */
+export function outsideRunHeadToRecord(lines: ReadonlyArray<Row>, head: RiskGateHead, mode: OutsideRunModeReader | undefined): boolean {
+  return riskJudgmentAtHead(lines, head).state === "not-covered" && mode?.(head.prUrl) === "record" &&
+    !lines.some((line) => line.step === RISK_RECORDED_STEP && line.pr_number === head.prNumber && line.head_sha === head.headSha);
+}
+
+export const RISK_RECORDED_STEP = "risk_judge.recorded";
+
+/** W1-T19157 — one row per stopped pull request that no run handed off and that has merged: did it merge as the judge
+ *  stopped it (`unchanged`), or at another head (`changed`)? The share of unchanged merges is the judge's false-alarm rate. */
+export const RISK_STOP_OUTCOME_STEP = "risk_judge.stop_outcome";
+
+/** Is this row a stop, or a stop kept for the record, of a pull request no run handed off? */
+export function isOutsideRunStop(row: Row): boolean {
+  return (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) && row.action === "escalate" &&
+    row.availability !== "unavailable" && row.handoff === OPENED_OUTSIDE_A_RUN;
+}
+
 /** The judge's newest word on this head. A ruling whose judge was unavailable is no ruling, and a stop whose issue was
- *  never filed (the run ended between the two rows) is asked again, since nobody was told of it. */
-export function riskJudgmentAtHead(lines: Iterable<Row>, head: RiskGateHead): RiskJudgmentAtHead {
+ *  never filed (the run ended between the two rows) is asked again, since nobody was told of it. `outsideRuns` is
+ *  {@link outsideRunMode} on every production path: the arm's real deps, the sweep's effects and the review post. */
+export function riskJudgmentAtHead(lines: Iterable<Row>, head: RiskGateHead,
+  outsideRuns?: OutsideRunModeReader): RiskJudgmentAtHead {
   let handoff: string | undefined;
-  let judgedElsewhere = false;
+  let judgedElsewhere: string | undefined;
   let ruling: RiskJudgmentAtHead | undefined;
   for (const line of lines) {
     if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === head.prUrl) {
@@ -40,7 +105,8 @@ export function riskJudgmentAtHead(lines: Iterable<Row>, head: RiskGateHead): Ri
     const decided = line.step === "risk_judge.decision" && line.availability !== "unavailable";
     if (line.pr_number !== head.prNumber || (!decided && line.step !== "risk_judge.escalated")) continue;
     if (line.head_sha !== head.headSha) {
-      judgedElsewhere = true;
+      // A ruling on an older head of a PR no run handed off covers the next head only as far as policy still says so.
+      if (line.handoff !== OPENED_OUTSIDE_A_RUN) judgedElsewhere = JUDGED_AT_ANOTHER_HEAD;
     } else if (!decided) {
       ruling = { state: "stopped", ...(typeof line.issue_url === "string" ? { issueUrl: line.issue_url } : {}) };
     } else {
@@ -49,13 +115,15 @@ export function riskJudgmentAtHead(lines: Iterable<Row>, head: RiskGateHead): Ri
   }
   if (ruling !== undefined) return ruling;
   if (handoff !== undefined) return { state: "unjudged", handoff };
-  return judgedElsewhere ? { state: "unjudged", handoff: JUDGED_AT_ANOTHER_HEAD } : { state: "not-covered" };
+  if (judgedElsewhere !== undefined) return { state: "unjudged", handoff: judgedElsewhere };
+  return outsideRuns?.(head.prUrl) === "block" ? { state: "unjudged", handoff: OPENED_OUTSIDE_A_RUN } : { state: "not-covered" };
 }
 
 /** Why the merge of this head waits for the risk judge or for a person; `undefined` when it does not. `overridden` says
  *  that a person released this exact head by a capped override; their hand arm is read here from its own row. */
-export function riskJudgmentHold(lines: ReadonlyArray<Row>, head: RiskGateHead, overridden: boolean): string | undefined {
-  const judged = riskJudgmentAtHead(lines, head);
+export function riskJudgmentHold(lines: ReadonlyArray<Row>, head: RiskGateHead, overridden: boolean,
+  outsideRuns?: OutsideRunModeReader): string | undefined {
+  const judged = riskJudgmentAtHead(lines, head, outsideRuns);
   if (judged.state === "not-covered" || judged.state === "proceed" || overridden) return undefined;
   if (lines.some((line) => line.step === "automerge.risk_override_observed" && line.pr_number === head.prNumber &&
       line.head_sha === head.headSha)) return undefined;

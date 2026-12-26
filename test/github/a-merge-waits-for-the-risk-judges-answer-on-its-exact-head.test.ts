@@ -103,7 +103,8 @@ test("W1-T19072 criterion 5: an arm GitHub kept from an earlier head is withdraw
     const disarmed: string[] = [];
     await withdrawArmIfVerdictRefusesAsync({ state, capped: false, planOnly: false },
       { prUrl: URL, taskId: TASK, headSha: NEXT, ledgerPath: "/unused/ledger.ndjson", log: () => {} },
-      { ledgerLines: () => { if (rows instanceof Error) throw rows; return rows; }, disarm: (url) => { disarmed.push(url); } });
+      { ledgerLines: () => { if (rows instanceof Error) throw rows; return rows; }, disarm: (url) => { disarmed.push(url); },
+        outsideRunMode: () => undefined }); // a repository where the judge rules only on the fleet's own runs (W1-T19157)
     return disarmed;
   };
   assert.deepEqual(await withdraw([handedOff, ruled(STOPPED, "proceed"), armed]), [URL]);

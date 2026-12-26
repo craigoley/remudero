@@ -67,7 +67,7 @@ import {
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
-import { riskJudgmentHold } from "../../lib/risk-judgment-gate.js";
+import { outsideRunMode, riskJudgmentHold, type OutsideRunModeReader } from "../../lib/risk-judgment-gate.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
@@ -595,7 +595,7 @@ const RISK_HOLD_STEPS = ["verdict", "risk_judge.decision", "risk_judge.escalated
  *  ledger row whether an arm stands: the run's own arm row names no pull request, and GitHub answers a needless
  *  withdrawal with "not armed". A ledger that cannot be read withdraws too; the sweep arms the head again. */
 async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
-  injected?: () => ReadonlyArray<Record<string, unknown>>): Promise<string | undefined> {
+  injected?: () => ReadonlyArray<Record<string, unknown>>, outsideRuns: OutsideRunModeReader = (prUrl) => outsideRunMode(prUrl)): Promise<string | undefined> {
   const prNumber = mergeTargetFromPrUrl(ctx.prUrl)?.prNumber;
   if (verdict.state !== "success" || prNumber === undefined) return undefined;
   let lines: ReadonlyArray<Record<string, unknown>>;
@@ -607,7 +607,7 @@ async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmW
     return reason;
   }
   return riskJudgmentHold(lines, { prNumber, prUrl: ctx.prUrl, headSha: ctx.headSha },
-    cappedOverrideFromLedger([...lines], ctx.taskId, ctx.headSha, ctx.prUrl) !== undefined);
+    cappedOverrideFromLedger([...lines], ctx.taskId, ctx.headSha, ctx.prUrl) !== undefined, outsideRuns);
 }
 
 /** W1-T1056: ledger the withdrawal outcome. A failed withdrawal can leave the arm live. */
@@ -627,13 +627,14 @@ export async function withdrawArmIfVerdictRefusesAsync(
   ctx: Parameters<typeof withdrawArmIfVerdictRefuses>[1],
   deps: Omit<NonNullable<Parameters<typeof withdrawArmIfVerdictRefuses>[2]>, "disarm"> & DisarmRenewal & {
     disarm?: (prUrl: string) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
+    outsideRunMode?: OutsideRunModeReader;
   } = {},
 ): Promise<{ withdrawn: boolean; outcome?: DisarmOutcome | void }> {
   // Only a capped verdict reads its operator override here; a pass reads the risk judge's ruling below. Both reads are awaited.
   const rows = !verdict.capped ? [] : deps.ledgerLines?.() ??
     await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false,
       step: ["automerge.capped_override_granted"], where: (row) => row.head_sha === ctx.headSha });
-  const refusal = armWithdrawalReason(verdict, ctx, () => rows) ?? await unjudgedPassHold(verdict, ctx, deps.ledgerLines);
+  const refusal = armWithdrawalReason(verdict, ctx, () => rows) ?? await unjudgedPassHold(verdict, ctx, deps.ledgerLines, deps.outsideRunMode);
   if (refusal === undefined) return { withdrawn: false };
   const renewToken = deps.renewToken ?? (() => renewReviewPublisherToken({ force: true }));
   const outcome = await (deps.disarm ?? ((prUrl: string) => disarmAutoMergeAsync(prUrl, realArmDepsAsync(), { renewToken })))(ctx.prUrl);

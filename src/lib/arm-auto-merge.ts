@@ -38,7 +38,7 @@ import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { resolveInstallRoot } from "./install-root.js";
-import { riskJudgmentHold } from "./risk-judgment-gate.js";
+import { outsideRunMode, riskJudgmentHold, type OutsideRunModeReader } from "./risk-judgment-gate.js";
 import { ownFilesHoldFor, timesPassedOver, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
@@ -682,6 +682,9 @@ export interface ArmDeps<A extends boolean = false> {
    *  a shadow instance arms and merges nothing, so every arm path refuses (`shadow-refused`) before its first
    *  gh call. Absent keeps every arm path byte-for-byte; {@link realArmDeps} reads the registry. */
   shadowInstance?: (prUrl: string) => MaybeAsync<boolean, A>;
+  /** W1-T19157 — OPTIONAL. What the risk judge's ruling does to a PR no run handed off. `block` refuses the arm of a head
+   *  it has not ruled on, whoever opened the PR; anything else, or absent, holds only the PRs a run handed off. */
+  outsideRunMode?: OutsideRunModeReader;
   /** W1-T2347 — see {@link REAL_ARM_DEPS_MARKER}'s own doc. Optional and never set by a fixture. */
   [REAL_ARM_DEPS_MARKER]?: true;
   /** The PR's live head sha — read over REST, never `gh --json`. */
@@ -783,6 +786,7 @@ export function realArmDeps(
     contributorAdmission: (prUrl, head) => runStepsSync(armAdmissionSteps(prUrl, head, loadConfigImpl,
       (path) => readAdmissionRest(path, runGh))),
     shadowInstance: (prUrl) => runningInstanceIsShadow(prUrl, loadConfigImpl, ownTree),
+    outsideRunMode: (prUrl) => outsideRunMode(prUrl),
     [REAL_ARM_DEPS_MARKER]: true,
     headSha: (prUrl) => readHeadShaRest(prUrl),
     ledgerLines: () => {
@@ -1500,7 +1504,7 @@ export async function armAutoMergeDetailedAsync(
 function* armDetailedSteps(
   prUrl: string,
   taskId: string | undefined,
-  deps: Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "say"> & Parameters<typeof attemptArmSteps>[1],
+  deps: Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "say" | "outsideRunMode"> & Parameters<typeof attemptArmSteps>[1],
   isDraft?: boolean,
 ): Steps<ArmAttemptResult> {
   // W1-T13698: before the head read, so a shadow instance spends no gh call on an arm it will refuse.
@@ -1534,7 +1538,7 @@ function* armDetailedSteps(
   // or has not ruled on. An unreadable ledger holds no review row either, so it never gets this far.
   const prNumber = prNumberFromRef(prUrl);
   const riskHold = prNumber === undefined ? undefined : riskJudgmentHold(ledgerLines, { prNumber, prUrl, headSha },
-    cappedOverrideFromLedger(ledgerLines, taskId, headSha, prUrl) !== undefined);
+    cappedOverrideFromLedger(ledgerLines, taskId, headSha, prUrl) !== undefined, deps.outsideRunMode);
   if (riskHold !== undefined) {
     deps.say(`automerge.risk_refused (W1-T19072): ${riskHold} — arming withheld: ${prUrl}`);
     return { outcome: "risk-refused", error: riskHold };
