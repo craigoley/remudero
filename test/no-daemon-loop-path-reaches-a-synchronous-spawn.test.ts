@@ -234,7 +234,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
   runPrewarmChannelsSync: 1,
-  runReview: 1,
   runSuiteShifted: 1,
   runTaskBody: 2,
   serviceGit: 1,
