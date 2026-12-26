@@ -333,6 +333,12 @@ test("a post-answer owner +1 is refused as an unattributed fleet acknowledgement
 
 test("a post-answer admin +1 lands no answer on either path", async () => {
   // The admin login takes the repository-admin path; the owner login, also an admin, takes the owner path.
+  // Control: before the anchor the same two logins do land here, so both paths are open in this fixture.
+  const open = answeredIssue(1108, [vote(2, ADMIN_LOGIN, "+1", BEFORE_ANCHOR), vote(3, OWNER_LOGIN, "+1", BEFORE_ANCHOR)]);
+  await open.pass();
+  assert.deepEqual(open.rows("panel.question_answered").map((r) => [r.author_login, r.authority]),
+    [[ADMIN_LOGIN, "repository-admin"], [OWNER_LOGIN, "repository-owner"]]);
+
   const f = answeredIssue(1103, [vote(2, ADMIN_LOGIN, "+1", AFTER_ANCHOR), vote(3, OWNER_LOGIN, "+1", ANCHOR_SECOND)]);
   assert.equal((await f.pass()).accepted, 0);
   assert.deepEqual(f.landed(), []);
