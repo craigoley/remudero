@@ -122,6 +122,11 @@ test("a self-check row names the provider that judged, and null when none was re
   const failed = await buildCheck(["claude"], { runner: async () => { throw new Error("no reviewer"); } });
   assert.equal(failed.outcome?.state, "unavailable");
   assert.deepEqual(failed.rows.map(reviewerRow), [{ ...claudeWrote, reviewer_provider: null }]);
+  // A repair turn that could not start writes a row of its own, and nobody judged in it.
+  const stranded = await buildCheck(["claude"], { runner: async () => ({ transcript: FAIL, worker: worker(FAIL, "codex") }),
+    continueWorker: async () => { throw new Error("no provider capacity"); } });
+  assert.deepEqual(stranded.rows.map((row) => row.phase), [undefined, "continuation"]);
+  assert.deepEqual(stranded.rows.map(reviewerRow), [{ ...claudeWrote, reviewer_provider: "codex" }, { ...claudeWrote, reviewer_provider: null }]);
 });
 
 test("a self-check adds no exclusion for an unknown, cash or mixed writer, or for a mount that pins its reviewer", async () => {

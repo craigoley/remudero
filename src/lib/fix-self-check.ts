@@ -300,7 +300,8 @@ export async function runImplementSelfCheck(input: {
     try {
       spawned = await input.continueWorker(implementSelfCheckUnclearedLines(headSha, decision.workerItems));
     } catch (error) {
-      input.log("implement.self_check", { ...row, state: "unavailable", phase: "continuation",
+      const who = input.reviewerFields?.(); // the check's own row above names its judge; nobody judged this turn
+      input.log("implement.self_check", { ...row, ...(who && { ...who, reviewer_provider: null }), state: "unavailable", phase: "continuation",
         reason: String((error as Error)?.message ?? error).slice(0, 500) });
       return { state: "unavailable", checks: attempt, continuations };
     }
