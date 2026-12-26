@@ -214,3 +214,46 @@ test("W1-T15819: the campaign progress projection reports each repo's state", ()
   assert.deepEqual(filedOnly.repos[0], { repo: "acme/site", state: "filed" });
   assert.equal(filedOnly.counts["would-file"], 2);
 });
+
+/** The §3A metrics, each with its one direction. */
+const DELTAS = [
+  ["coverage", "up"], ["mutation-score", "up"], ["cyclomatic-complexity", "down"],
+  ["duplication", "down"], ["new-cves", "zero"], ["fitness-violations", "zero"],
+].map(([metric, direction]) => ({ metric, direction }));
+
+test("a campaign formula naming a metric outside the closed set throws", () => {
+  assert.deepEqual(spec({ formula: DELTAS }).formula, DELTAS, "the whole closed set parses");
+  for (const metric of ["bundle-size", "Coverage", ""]) {
+    assert.throws(() => spec({ formula: [{ metric, direction: "up" }] }), /metric/, metric);
+    assert.throws(() => spec({ formula: [...DELTAS, { metric, direction: "up" }] }), /metric/, metric);
+  }
+});
+
+test("a campaign formula pairs each metric only with its fixed direction", () => {
+  for (const { metric, direction } of DELTAS) {
+    assert.deepEqual(spec({ formula: [{ metric, direction }] }).formula, [{ metric, direction }]);
+    for (const other of ["up", "down", "zero"].filter((d) => d !== direction)) {
+      assert.throws(() => spec({ formula: [{ metric, direction: other }] }), /direction/, `${metric} ${other}`);
+    }
+    assert.throws(() => spec({ formula: [{ metric }] }), /direction/, `${metric} without a direction`);
+    assert.throws(() => spec({ formula: [{ metric, direction, target: 1 }] }), /target/, `${metric} with an extra key`);
+  }
+});
+
+test("an empty campaign formula is refused", () => {
+  // Refused for being empty, not because the record has no such key.
+  assert.throws(() => spec({ formula: [] }), /"too_small"[^}]*"formula"/);
+  assert.throws(() => spec({ formula: null }), /"expected": "array"/);
+  const w = world();
+  try {
+    const path = campaignFile(w.root, "coverage-raise.yaml", { ...spec(), formula: [] });
+    assert.throws(() => loadCampaigns(w.root), (error: Error) => error.message.includes(path) && /too_small/.test(error.message));
+  } finally { w.dispose(); }
+});
+
+test("a campaign record without a formula parses as before", () => {
+  const input = { id: "raise-2", spec: "Raise coverage.", acceptance: "Coverage stays up.", selector: {} };
+  const parsed = parseCampaign(input);
+  assert.deepEqual(parsed, { ...input, optOut: [] });
+  assert.equal("formula" in parsed, false, "no formula key is added");
+});

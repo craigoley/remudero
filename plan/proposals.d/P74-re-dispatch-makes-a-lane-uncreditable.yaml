@@ -22,6 +22,8 @@
 # W1-T18959, W1-T18961, W1-T18971) are refused for PRs a later sibling run owns, each merged and credited to that sibling.
 # R141: R140's RETRO run is refused against #18670; six task runs (W1-T18297, W1-T18961, W1-T15940, W1-T19027, W1-T18310,
 # W1-T15837) are refused for PRs a later sibling owns, all merged. Eleven new ships are priced on <=2 turns on the owning run alone.
+# R143: R142's RETRO run is refused against #18670; W1-T15572, W1-T18736 and W1-T19123 each have one run refused and a
+# sibling run credited for the same PR (#24213, #24239, #24314); W1-T18305, W1-T18225 and W1-T15691 are refused only.
 id: P74
 title: 'A routinely re-dispatched lane is uncreditable by re-dispatch, not by a constant key'
 status: open
