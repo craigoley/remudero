@@ -20,6 +20,7 @@ import { USER_HZ } from "./garden-child-cpu.js";
 import type { ProcessRow } from "./host-memory-ledger.js";
 import type { LedgerLine } from "./ledger.js";
 import { THREAD_USE_ROW_MS } from "./loop-stall-profiler.js";
+import { gitCommandName } from "./spawn-helper.js";
 import { startedProcessName } from "./started-processes.js";
 
 export const CONTAINER_CPU_STEP = "daemon.container_cpu";
@@ -29,6 +30,8 @@ export const ENDED_CHILDREN = "(ended children)";
 export const CONTAINER_CPU_LINES = 40;
 /** BACKSTOP: the different lines held between two rows; past it a new line's time goes to `(other)`. */
 const HELD_LINES_MAX = 2_000;
+/** The name of a relay. The time of the short children it started is its `(ended children)` line. */
+const RELAY_PROGRAM = "spawn helper";
 const CGROUP_CPU_STAT = "/sys/fs/cgroup/cpu.stat";
 
 export interface ContainerCpuLine { work: string; program: string; cpu_ms: number }
@@ -51,11 +54,7 @@ export function cpuProgramName(args: readonly string[]): string {
   if (/^node(?:js)?$/.test(basename(args[0] ?? "")) && testAt > 0 && (scriptAt < 0 || testAt < scriptAt)) return "node --test";
   if (/\.test\.[cm]?[jt]sx?$/.test(name)) return "test file";
   if (/^node(?:js)?$/.test(name)) return args.some((arg) => /^(?:-e|--eval|-p|--print)$/.test(arg)) ? "node -e" : "node";
-  if (name !== "git") return name;
-  // `-c` and `-C` are git's only options here that take the next argument.
-  let at = 1;
-  while (at < args.length && args[at]!.startsWith("-")) at += /^-[cC]$/.test(args[at]!) ? 2 : 1;
-  return /^[a-z][a-z-]*$/.test(args[at] ?? "") ? `git ${args[at]}` : name;
+  return name === "git" ? gitCommandName(args.slice(1)) : name;
 }
 
 interface Held { pid: number; parent: number; own: number; waited: number; credit: number; program: string }
@@ -88,8 +87,9 @@ export function createContainerCpuCensus(ports: ContainerCpuPorts): (rows: reado
     lines.set(key, (lines.get(key) ?? 0) + ticks);
   };
 
-  const programOf = (pid: number): string => {
+  const programOf = (pid: number, relays: ReadonlySet<number>): string => {
     if (pid === ports.selfPid) return "daemon";
+    if (relays.has(pid)) return RELAY_PROGRAM;
     try {
       return cpuProgramName(ports.readFile(`/proc/${pid}/cmdline`).split("\0").filter((arg) => arg !== ""));
     } catch (error) {
@@ -116,13 +116,14 @@ export function createContainerCpuCensus(ports: ContainerCpuPorts): (rows: reado
 
   const observe = (rows: readonly ProcessRow[], workOf: ReadonlyMap<number, string>): void => {
     const now = ports.clock.now();
+    const relays = ports.relays();
     const before = held;
     const next = new Map<string, Held>();
     const live = new Map<number, Held>();
     for (const { pid, parent, start, cpu } of rows) {
       if (cpu === undefined) continue;
       const known = before?.get(`${pid}:${start}`);
-      const entry = { pid, parent, own: cpu.own, waited: cpu.waited, credit: known?.credit ?? 0, program: known?.program ?? programOf(pid) };
+      const entry = { pid, parent, own: cpu.own, waited: cpu.waited, credit: known?.credit ?? 0, program: known?.program ?? programOf(pid, relays) };
       next.set(`${pid}:${start}`, entry);
       live.set(pid, entry);
     }
@@ -143,7 +144,6 @@ export function createContainerCpuCensus(ports: ContainerCpuPorts): (rows: reado
       const heir = above === undefined ? undefined : live.get(above);
       if (heir) heir.credit += entry.own + entry.waited + entry.credit;
     }
-    const relays = ports.relays();
     const workFor = (entry: Held): string => {
       if (entry.pid === ports.selfPid) return "daemon";
       const seen = new Set<number>();
