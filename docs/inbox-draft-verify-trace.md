@@ -10,7 +10,8 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
 
 1. `inboxDraftPrompt` is the prompt-side writer of the inbox draft's verification policy:
    `src/lib/inbox.ts:2034` instructs the Architect to emit `verify: auto`, except for a task
-   declaring a `.github/workflows/` path (`src/lib/inbox.ts:2036`). Its worked example writes
+   declaring a `.github/workflows/` path (`src/lib/inbox.ts:2123-2124`; the earlier anchor
+   `src/lib/inbox.ts:2098` now holds the retracted-rounds text, not this exception). Its worked example writes
    `verify: auto` at `src/lib/inbox.ts:1978`. The material producer of the fragment is the
    drafting model's answer: `runDraftRung` builds this prompt at `src/lib/inbox.ts:3127` and
    parses the worker transcript at `src/lib/inbox.ts:3106`. The prompt directs the value;
@@ -58,10 +59,15 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
    (`src/lib/task-linter.ts:3712`, `src/lib/task-linter.ts:3717`). Readiness uses the
    same promotion with the base-task comparison (`src/lib/inbox.ts:1368`).
 8. Separately, `lintDraftedFragment` blocks ordinary `verify: human` as
-   `draft-human-ask-repeated` (`src/lib/inbox.ts:2946`). Its exception is
-   `declaresWorkflowPath`: a declared file, trimmed and with a leading `./` removed,
-   starts with `.github/workflows/` (`src/lib/inbox.ts:2901`). This exception permits
-   human verification; it does not itself rewrite the value.
+   `draft-human-ask-repeated`. Its exception is the workflow-path predicate `workflowPaths`,
+   defined at `src/lib/task-linter.ts:1642`: a file's trimmed path, with a leading `./`
+   removed, starts with `.github/workflows/`. `src/lib/inbox.ts:18` imports it. The exception
+   is the test at `src/lib/inbox.ts:3055` (verify human with `workflowPaths(task).length === 0`
+   is blocked), with its message at :3056-3060. The earlier anchor `src/lib/inbox.ts:3029`
+   now holds the `parseTasksFromYaml` call, and the inbox-local `declaresWorkflowPath` no
+   longer exists. This exception permits human verification; it does not itself rewrite the
+   value. `test/inbox/inbox-reuses-the-workflowpaths-export-from-drain-without-an-import-cycle.test.ts`
+   pins this: it asserts inbox keeps no local copy of the predicate.
 9. The current draft path can actually rewrite verification. `runDraftRung` calls
    `lintDraftedFragmentWithRepair` with autofix enabled unless explicitly false
    (`src/lib/inbox.ts:3115`). The wrapper lints, repairs, applies ratification repair,
@@ -72,6 +78,11 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
    checks can also change it to `human` (`src/lib/draft-repair.ts:361`). The guard
    requires a scalar with a source range, so this repair does not insert a missing key.
    An ordinary valid `human` value is not automatically changed by these branches.
+   `src/lib/draft-repair.ts:223` holds a separate `declaresWorkflowPath` copy. It is a duplicate,
+   not inbox's predicate: its body matches `workflowPaths`, but it is not imported from
+   task-linter. It is used at `src/lib/draft-repair.ts:250` (the `declarableProofPaths` filter),
+   at :400 (the workflow flag) and at :402 (the shard-shape verify rewrite). The ruling-verify
+   and rule15-filing human branch is at :403.
 
 ## Cache, approval and the written shard
 
