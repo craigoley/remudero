@@ -11,9 +11,8 @@
  * Anything else, or an unreadable input: refresh, up to
  * {@link PLAN_PR_REFRESH_BOUND} times, then escalate to the operator.
  */
-import { spawn, spawnSync } from "node:child_process";
-import { closeSync, fstatSync, openSync, readSync, rmSync, writeFileSync } from "node:fs";
-import { boundChildByLoopTime } from "./loop-bounded-child.js";
+import { spawnSync } from "node:child_process";
+import { closeSync, fstatSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { isOwnFileRefreshRow } from "./ledger-carry.js";
@@ -21,6 +20,7 @@ import { step, type Steps } from "./git-push.js";
 import { singlePrRestArgs } from "./open-prs-rest.js";
 import { mergePlanBlobsQuarantiningDuplicates, parseBlobBatch, PlanBlobCache } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { runRouted } from "./spawn-helper.js";
 import { makeTempDir } from "./tmp.js";
 
 /** BACKSTOP: plan_pr_behind refreshes one PR may take before it is escalated instead. The safe
@@ -335,44 +335,16 @@ export function planSafetyGitSync(cwd: string): PlanSafetyGit {
 /** The most stdout one call keeps, as execFile's `maxBuffer` held it on the pipe. */
 const STDOUT_CAP_BYTES = 1 << 26;
 
-/** One call's stdin and stdout as files, unlinked once open: git reads and writes them without the loop. */
-interface GitCallFiles {
-  stdin: number | "ignore";
-  stdout: number;
-  /** A second descriptor on the stdout file, with its own offset, for reading what git wrote. */
-  readBack: number;
-}
-
-function openGitCallFiles(stdin: string | undefined): GitCallFiles {
-  const dir = makeTempDir("plan-safety-git");
-  const opened: number[] = [];
+/** The whole of `path`, or a throw when it holds more than `cap` bytes. One descriptor, so the size is the read file's own. */
+function readWithin(path: string, cap: number): string {
+  const fd = openSync(path, "r");
   try {
-    if (stdin !== undefined) writeFileSync(join(dir, "in"), stdin);
-    const input = stdin === undefined ? "ignore" : openSync(join(dir, "in"), "r");
-    if (input !== "ignore") opened.push(input);
-    const stdout = openSync(join(dir, "out"), "w");
-    opened.push(stdout);
-    const readBack = openSync(join(dir, "out"), "r");
-    return { stdin: input, stdout, readBack };
-  } catch (e) {
-    for (const fd of opened) closeSync(fd);
-    throw e;
+    // Node's reason, kept beside git's own words, as execFile's maxBuffer reported it.
+    if (fstatSync(fd).size > cap) throw new Error("ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
+    return readFileSync(fd, "utf8");
   } finally {
-    // the open descriptors keep both files; only this exact dir goes.
-    rmSync(dir, { recursive: true, force: true });
+    closeSync(fd);
   }
-}
-
-function readBackAll(fd: number): Buffer {
-  const size = fstatSync(fd).size;
-  const out = Buffer.alloc(Math.min(size, STDOUT_CAP_BYTES));
-  let at = 0;
-  while (at < out.length) {
-    const n = readSync(fd, out, at, out.length - at, at);
-    if (n === 0) break;
-    at += n;
-  }
-  return out.subarray(0, at);
 }
 
 /**
@@ -381,64 +353,31 @@ function readBackAll(fd: number): Buffer {
  * "git cat-file --batch exited null, killed by SIGTERM (its bound)" while core's loop was held for 60-90 s at a
  * time. Through a pipe, git blocks once ~64 KB sits unread, so a held loop stalled git itself, and since W1-T11368
  * a held loop no longer re-arms the bound forever. With files, git finishes on its own time: the bound now measures
- * git's work, not the loop's.
+ * git's work, not the loop's. What git wrote is read in ONE turn, where an awaited read takes a turn per 512 KB. The spawn
+ * helper starts git, so the fork copies the helper's memory map and not the daemon's.
  */
 export function planSafetyGitAsync(cwd: string): PlanSafetyGit {
-  return (args, stdin) =>
-    new Promise((resolve) => {
-      let files: GitCallFiles;
-      try {
-        files = openGitCallFiles(stdin);
-      } catch (e) {
-        resolve({ status: null, stdout: "", signal: null, stderr: stderrTail(String((e as Error)?.message ?? e)) });
-        return;
-      }
-      const { readBack } = files;
-      let stderr = "";
-      let settled = false;
-      const settle = (res: PlanSafetyGitResult): void => {
-        if (settled) return;
-        settled = true;
-        closeSync(readBack);
-        resolve(res);
-      };
-      let child: ReturnType<typeof spawn>;
-      try {
-        child = spawn("git", [...args], { cwd, stdio: [files.stdin, files.stdout, "pipe"] });
-      } catch (e) {
-        settle({ status: null, stdout: "", signal: null, stderr: stderrTail(String((e as Error)?.message ?? e)) });
-        return;
-      } finally {
-        // the child holds its own copies.
-        if (files.stdin !== "ignore") closeSync(files.stdin);
-        closeSync(files.stdout);
-      }
-      const bound = boundChildByLoopTime(child, GIT_CALL_MS);
-      child.stderr?.setEncoding("utf8");
-      child.stderr?.on("data", (chunk: string) => void (stderr += chunk));
-      child.on("error", (e) => {
-        bound.cancel();
-        settle({ status: null, stdout: "", signal: null, stderr: stderrTail(`${stderr}\n${String(e?.message ?? e)}`) });
-      });
-      child.on("close", (code, signal) => {
-        bound.cancel();
-        let stdout: string;
-        try {
-          if (fstatSync(readBack).size > STDOUT_CAP_BYTES) {
-            // Node's reason, kept beside git's own words, as execFile's maxBuffer reported it.
-            settle({ status: null, stdout: "", signal: null, stderr: stderrTail(`${stderr}\nERR_CHILD_PROCESS_STDIO_MAXBUFFER`) });
-            return;
-          }
-          stdout = readBackAll(readBack).toString("utf8");
-        } catch (e) {
-          settle({ status: null, stdout: "", signal: null, stderr: stderrTail(`${stderr}\n${String((e as Error)?.message ?? e)}`) });
-          return;
-        }
-        // a child killed at its bound is a kill, even when it trapped the signal and exited 0.
-        if (bound.timedOut) settle({ status: null, stdout, signal: signal ?? "SIGTERM", stderr: stderrTail(stderr) });
-        else settle({ status: code, stdout, signal: signal ?? null, stderr: stderrTail(stderr) });
-      });
-    });
+  return async (args, stdin) => {
+    let dir: string | undefined;
+    let said = "";
+    try {
+      dir = makeTempDir("plan-safety-git");
+      const out = join(dir, "out");
+      const input = stdin === undefined ? undefined : join(dir, "in");
+      if (input !== undefined) writeFileSync(input, stdin!);
+      const ended = await runRouted({ file: "git", args, cwd, files: { in: input, out }, timeoutMs: GIT_CALL_MS });
+      said = ended.stderr;
+      if (ended.error !== undefined) throw new Error(`spawn git ${ended.error}`);
+      const stdout = readWithin(out, STDOUT_CAP_BYTES);
+      // a child killed at its bound is a kill, even when it trapped the signal and exited 0.
+      if (ended.timedOut) return { status: null, stdout, signal: ended.signal ?? "SIGTERM", stderr: stderrTail(said) };
+      return { status: ended.exitCode, stdout, signal: ended.signal, stderr: stderrTail(said) };
+    } catch (e) {
+      return { status: null, stdout: "", signal: null, stderr: stderrTail(`${said}\n${String((e as Error)?.message ?? e)}`) };
+    } finally {
+      if (dir !== undefined) rmSync(dir, { recursive: true, force: true });
+    }
+  };
 }
 
 /** Both lists a compare names (a rename counts its old path); `undefined` without a files array. */
