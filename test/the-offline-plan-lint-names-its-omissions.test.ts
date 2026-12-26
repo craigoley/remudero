@@ -51,7 +51,8 @@ function warmTransformCache(coverage: boolean): string {
     env: { HOME: root, TMPDIR: root, PATH: process.env.PATH ?? "", LANG: "C", TZ: "UTC",
       // Node forwards its coverage directory if the child environment omits the key.
       NODE_V8_COVERAGE: coverage ? join(root, "coverage") : "" },
-    timeout: 60_000,
+    // Preparation, not the timed child: a loaded host took 61 seconds here on 2026-12-26, and 60 failed the whole file.
+    timeout: 240_000,
   });
   const cache = tsxCachePath(root);
   assert.ok(readdirSync(cache).length > 0, "the shared transform cache holds the compiled program");
