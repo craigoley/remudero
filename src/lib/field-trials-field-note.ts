@@ -9,9 +9,10 @@
  * stamps a review; the owner's merge of the site's import PR is the review.
  *
  * DISCLOSURE is the SITE's rule, pinned here, not core's SMALL_CELL_MIN: a row needs at least twice
- * the site's minimum cell of assignments, and each count and its complement is 0 or at least that
- * cell. A failing row is withheld and counted; more rows than the site admits keep a deterministic
- * subset. CONSENT needs both a live core receipt and an active aggregate-public entry in the pinned
+ * the site's minimum cell of assignments, and each count it shows, like that count's complement, is 0
+ * or at least that cell. A row short of assignments is withheld and counted. A figure that fails is
+ * hidden and its row stays (W1-T19181); see `suppressModel` for the figures hidden to protect another.
+ * More rows than the site admits keep a deterministic subset. CONSENT needs both a live core receipt and an active aggregate-public entry in the pinned
  * site registry revision. No host, instance, task, assignment, account, path or prompt enters the
  * note; source labels in the envelope are salted pseudonyms. Falsifier:
  * test/routing/the-field-note-exporter-writes-a-site-candidate.test.ts.
@@ -88,9 +89,11 @@ export interface ModelFieldNoteRow {
   modelId: string;
   taskClass: string;
   assigned: number;
-  servedObserved: number;
-  callOutcomeObserved: number;
+  /** Null when the figure is hidden, for its own small count or to protect another row's. */
+  servedObserved: number | null;
+  callOutcomeObserved: number | null;
   verified: { state: "unavailable"; reason: "no-verified-outcome-join" }
+    | { state: "hidden" }
     | { state: "observed"; outcomes: number; successes: number };
 }
 
@@ -169,22 +172,64 @@ function msIso(ms: number): string {
   return fixedClock(ms).iso();
 }
 
-/** The site's publishableCount: a positive small subgroup, or a small complement, is never shown. */
-export function sitePublishableCount(value: number, denominator: number, minCell: number = SITE_MIN_CELL): boolean {
-  return (value === 0 || value >= minCell) && (denominator - value === 0 || denominator - value >= minCell);
+type ModelCell = { modelId: string; taskClass: string } & AdoptionSelectedCell;
+
+/** The three figures of a row, each as the counts it splits the row's assignments into. */
+const FIGURES = {
+  served: (cell: AdoptionSelectedCell) => [cell.servedKnown, cell.assigned - cell.servedKnown],
+  callOutcome: (cell: AdoptionSelectedCell) => [cell.callOutcomeKnown, cell.assigned - cell.callOutcomeKnown],
+  verified: (cell: AdoptionSelectedCell) => [cell.verifiedSuccesses, cell.verifiedOutcomes - cell.verifiedSuccesses,
+    cell.assigned - cell.verifiedOutcomes],
+} as const;
+type Figure = keyof typeof FIGURES;
+const small = (value: number) => value > 0 && value < SITE_MIN_CELL;
+const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
+
+/**
+ * Whether a reader who knows the model's exact totals still can't narrow a hidden count down. Taking the shown
+ * rows from those totals leaves `left`, the sums over the hidden rows and the rows the note leaves out. Each
+ * hidden count then lies between what the other rows can't hold and what its own row can (the Frechet bounds,
+ * exact for a table with known margins), and that range must span at least the site's minimum cell. A sum of
+ * zero says nothing small. The rows left out are one more row, protected when their sum is itself small.
+ */
+function hiddenCountsStayUnknown(hidden: readonly ModelCell[], leftOut: readonly ModelCell[], figure: Figure): boolean {
+  const counts = FIGURES[figure];
+  const sums = (cells: readonly ModelCell[]) => cells.map(counts).reduce<number[]>((total, parts) =>
+    parts.map((value, i) => value + (total[i] ?? 0)), []);
+  const left = sums([...hidden, ...leftOut]);
+  const assignedLeft = sum([...hidden, ...leftOut].map((cell) => cell.assigned));
+  const wideEnough = (assigned: number, i: number) =>
+    Math.min(assigned, left[i]!) - Math.max(0, left[i]! - (assignedLeft - assigned)) >= SITE_MIN_CELL;
+  return left.every((total, i) => total === 0 || hidden.every((cell) => wideEnough(cell.assigned, i)))
+    && sums(leftOut).every((value, i) => !small(value) || wideEnough(sum(leftOut.map((cell) => cell.assigned)), i));
 }
 
-/** Why a row fails the site's disclosure rule, or null when it may be shown. */
-export function siteRowDisclosure(row: Pick<ModelFieldNoteRow, "assigned" | "servedObserved" | "callOutcomeObserved" | "verified">,
-  minCell: number = SITE_MIN_CELL): string | null {
-  if (row.assigned < minCell * 2) return "assigned-below-twice-min-cell";
-  if (!sitePublishableCount(row.servedObserved, row.assigned, minCell)) return "served-observed-or-complement-small";
-  if (!sitePublishableCount(row.callOutcomeObserved, row.assigned, minCell)) return "call-outcome-or-complement-small";
-  if (row.verified.state === "observed") {
-    if (!sitePublishableCount(row.verified.outcomes, row.assigned, minCell)) return "verified-outcomes-or-complement-small";
-    if (!sitePublishableCount(row.verified.successes, row.verified.outcomes, minCell)) return "verified-successes-or-complement-small";
-  }
-  return null;
+/**
+ * Choose what one model's rows show (W1-T19181). First the rows: when the assignments the note leaves out would
+ * themselves be a small count, the smallest row joins them. Then each figure: hide it where one of its counts is
+ * small, and go on hiding it in the next smallest row until no hidden count can be worked out. When a figure is
+ * hidden in every row, the note says nothing about it, so there is nothing left to hide.
+ */
+function suppressModel(candidates: readonly ModelCell[], leftOut: readonly ModelCell[]): { rows: ModelFieldNoteRow[]; dropped: number } {
+  const bySize = [...candidates].sort((a, b) => a.assigned - b.assigned || a.taskClass.localeCompare(b.taskClass));
+  const out = [...leftOut];
+  while (bySize.length > 0 && small(sum(out.map((cell) => cell.assigned)))) out.push(bySize.shift()!);
+  const hiddenIn = (figure: Figure): Set<ModelCell> => {
+    const hidden = new Set(bySize.filter((cell) => FIGURES[figure](cell).some(small)));
+    for (const next of bySize) {
+      if (hiddenCountsStayUnknown([...hidden], out, figure)) break;
+      hidden.add(next);
+    }
+    return hidden;
+  };
+  const [served, callOutcome, verified] = [hiddenIn("served"), hiddenIn("callOutcome"), hiddenIn("verified")];
+  const rows = bySize.map((cell): ModelFieldNoteRow => ({ modelId: cell.modelId, taskClass: cell.taskClass, assigned: cell.assigned,
+    servedObserved: served.has(cell) ? null : cell.servedKnown,
+    callOutcomeObserved: callOutcome.has(cell) ? null : cell.callOutcomeKnown,
+    verified: verified.has(cell) ? { state: "hidden" } : cell.verifiedOutcomes > 0
+      ? { state: "observed", outcomes: cell.verifiedOutcomes, successes: cell.verifiedSuccesses }
+      : { state: "unavailable", reason: "no-verified-outcome-join" } }));
+  return { rows, dropped: candidates.length - bySize.length };
 }
 
 export function parseSiteConsentRegistry(value: unknown): SiteConsentRegistry | string {
@@ -276,7 +321,7 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
     .some((cell) => cell.verifiedOutcomes === undefined || cell.verifiedSuccesses === undefined))) {
     return { state: "refused", reason: "snapshot-predates-verified-outcome-cross-tab" };
   }
-  const totals = new Map<string, { modelId: string; taskClass: string } & AdoptionSelectedCell>();
+  const totals = new Map<string, ModelCell>();
   const reasons: Record<string, number> = {};
   const withhold = (reason: string) => { reasons[reason] = (reasons[reason] ?? 0) + 1; };
   for (const { taskClass, partition } of inWindow) {
@@ -293,31 +338,34 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
       totals.set(id, total);
     }
   }
-  const gapRows: ModelFieldNoteCandidate["servedModelGap"]["rows"] = [];
-  const publishable: ModelFieldNoteRow[] = [];
-  for (const total of [...totals.values()].sort((a, b) => a.modelId.localeCompare(b.modelId) || a.taskClass.localeCompare(b.taskClass))) {
-    if (!SITE_SAFE_ID_RE.test(total.modelId)) { withhold("model-id-not-site-safe"); continue; }
-    if (total.taskClass === "unknown" || !SITE_SAFE_ID_RE.test(total.taskClass)) { withhold("task-class-unknown-or-unsafe"); continue; }
-    const row: ModelFieldNoteRow = { modelId: total.modelId, taskClass: total.taskClass, assigned: total.assigned,
-      servedObserved: total.servedKnown, callOutcomeObserved: total.callOutcomeKnown,
-      verified: total.verifiedOutcomes > 0
-        ? { state: "observed", outcomes: total.verifiedOutcomes, successes: total.verifiedSuccesses }
-        : { state: "unavailable", reason: "no-verified-outcome-join" } };
-    const failure = siteRowDisclosure(row);
-    if (failure !== null) { withhold(failure); continue; }
-    publishable.push(row);
-  }
   // Deterministic: the largest cells first, ties by model then task class.
-  publishable.sort((a, b) => b.assigned - a.assigned || a.modelId.localeCompare(b.modelId) || a.taskClass.localeCompare(b.taskClass));
-  const overLimit = publishable.splice(SITE_ROW_LIMIT).length;
-  if (overLimit > 0) reasons["row-limit"] = overLimit;
+  const largestFirst = (a: Pick<ModelCell, "assigned" | "modelId" | "taskClass">, b: typeof a) =>
+    b.assigned - a.assigned || a.modelId.localeCompare(b.modelId) || a.taskClass.localeCompare(b.taskClass);
+  const eligible: ModelCell[] = [];
+  for (const total of [...totals.values()].sort(largestFirst)) {
+    if (!SITE_SAFE_ID_RE.test(total.modelId)) withhold("model-id-not-site-safe");
+    else if (total.taskClass === "unknown" || !SITE_SAFE_ID_RE.test(total.taskClass)) withhold("task-class-unknown-or-unsafe");
+    else if (total.assigned < SITE_MIN_CELL * 2) withhold("assigned-below-twice-min-cell");
+    else if (eligible.length === SITE_ROW_LIMIT) withhold("row-limit");
+    else eligible.push(total);
+  }
+  const kept = new Set(eligible);
+  const publishable: ModelFieldNoteRow[] = [];
+  for (const modelId of new Set(eligible.map((cell) => cell.modelId))) {
+    const { rows, dropped } = suppressModel(eligible.filter((cell) => cell.modelId === modelId),
+      [...totals.values()].filter((cell) => cell.modelId === modelId && !kept.has(cell)));
+    publishable.push(...rows);
+    for (let i = 0; i < dropped; i++) withhold("left-out-assignments-small");
+  }
+  publishable.sort(largestFirst);
   const withheld = { cells: Object.values(reasons).reduce((sum, n) => sum + n, 0), reasons, sources: withheldSources };
   if (publishable.length === 0) return { state: "withheld", reason: "no-publishable-row", withheld };
-  for (const row of publishable) gapRows.push({ modelId: row.modelId, taskClass: row.taskClass, assigned: row.assigned,
-    servedObserved: row.servedObserved, servedUnknown: row.assigned - row.servedObserved });
+  const gapRows = publishable.flatMap(({ modelId, taskClass, assigned, servedObserved }) => servedObserved === null ? []
+    : [{ modelId, taskClass, assigned, servedObserved, servedUnknown: assigned - servedObserved }]);
   const windowStart = msIso(windowStartMs);
   const windowEnd = msIso(windowEndMs);
-  const sourceDigest = sha256(inWindow.map((entry) => `${entry.key}\n${entry.partition.inputHash}`).sort().join("\n"));
+  // Keyed: the digest covers the hidden counts too, and an open hash would let a reader test guesses against it.
+  const sourceDigest = createHmac("sha256", salt).update(inWindow.map((entry) => `${entry.key}\n${entry.partition.inputHash}`).sort().join("\n")).digest("hex");
   const sourceRepos = [...new Set(included.values())].sort();
   const body: ModelFieldNoteBody = { schema: MODEL_FIELD_NOTE_SCHEMA, releaseId: "", status: "published",
     publicationScope: "public-opt-in", evidence: "observational", windowStart, windowEnd, asOf: msIso(Date.parse(snapshot.asOf)),
@@ -326,8 +374,8 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
   const candidate: ModelFieldNoteCandidate = { version: FIELD_NOTE_CANDIDATE_VERSION, state: "candidate-unreviewed",
     createdAt: msIso(Date.parse(nowIso)), snapshotAsOf: body.asOf,
     disclosure: { minCell: SITE_MIN_CELL, minAssigned: SITE_MIN_CELL * 2, rowLimit: SITE_ROW_LIMIT }, sources, withheld,
-    servedModelGap: { assigned: gapRows.reduce((sum, row) => sum + row.assigned, 0),
-      servedObserved: gapRows.reduce((sum, row) => sum + row.servedObserved, 0), rows: gapRows }, note: body };
+    servedModelGap: { assigned: sum(gapRows.map((row) => row.assigned)),
+      servedObserved: sum(gapRows.map((row) => row.servedObserved)), rows: gapRows }, note: body };
   const strings = candidateStrings(candidate);
   if (snapshot.privateKeys.some((key) => key.length >= 6 && strings.some((value) => value.includes(key)))) {
     return { state: "refused", reason: "private-join-key-in-candidate" };
