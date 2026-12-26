@@ -63,8 +63,11 @@ function install(modules: string): void {
   });
 }
 
-/** The canonical checkout, already checked in parts, and a new worktree of it deeper in the file system. */
-function layout(t: TestContext, modules: "linked" | "own" = "linked") {
+/**
+ * The canonical checkout, already checked in parts, and a new worktree of it deeper in the file system.
+ * `place`: whether the worktree's path sorts after the canonical one or before it, which {@link saved} depends on.
+ */
+function layout(t: TestContext, modules: "linked" | "own" = "linked", place: "after" | "before" = "after") {
   const repo = gitRepo({ kind: "typecheck-reuse" });
   t.after(() => repo.cleanup());
   const canonical = realpathSync(repo.dir);
@@ -72,7 +75,7 @@ function layout(t: TestContext, modules: "linked" | "own" = "linked") {
   write(canonical, FILES);
   // Twice, as a checkout in use: the first check finds the packages' global files that the shared part then loads too.
   for (let i = 0; i < 2; i += 1) assert.equal(check(t, canonical).status, 0);
-  const home = realpathSync(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}typecheck-reuse-`)));
+  const home = realpathSync(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}typecheck-${place === "after" ? "worktree" : "lane"}-`)));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   mkdirSync(join(home, "worktrees"));
   const lane = repo.addWorktree(join(home, "worktrees", "lane"), "lane").dir;
@@ -86,9 +89,16 @@ const errorLines = (text: string): string[] => text.split("\n").filter((line) =>
 const whole = (dir: string): string[] =>
   errorLines(spawnSync(join(dir, "node_modules", ".bin", "tsc"), ["-p", "tsconfig.json", "--noEmit"], { cwd: dir, encoding: "utf8" }).stdout);
 
-/** A saved result without the order of its package.json lists, which tsc sorts by path. */
+/**
+ * What tsc reuses of a saved result: its files, hashes, settings and diagnostics.
+ *
+ * Without the order of its package.json lists: tsc sorts them by path, so it writes the result again, unchanged
+ * otherwise, for a worktree whose path sorts before the canonical one. Without `root`, the files the part was started
+ * with: tsc brings that list up to date only when it writes, so the seed may still hold the one of the check before.
+ */
 function saved(buildInfo: string): string {
-  const info = JSON.parse(readFileSync(buildInfo, "utf8")) as { packageJsons?: string[]; missingPackageJsons?: string[] };
+  const info = JSON.parse(readFileSync(buildInfo, "utf8")) as { packageJsons?: string[]; missingPackageJsons?: string[]; root?: unknown };
+  delete info.root;
   info.packageJsons?.sort();
   info.missingPackageJsons?.sort();
   return JSON.stringify(info);
@@ -110,9 +120,10 @@ function check(t: TestContext, dir: string) {
   return { status, errors: errorLines(out.join("")), row: rows.at(-1)! };
 }
 
-for (const modules of ["linked", "own"] as const) {
-  test(`W1-T19055 criterion 1: a new worktree with ${modules} dependencies keeps every part of the saved result`, (t) => {
-    const { lane } = layout(t, modules);
+for (const [modules, place] of [["linked", "after"], ["linked", "before"], ["own", "after"]] as const) {
+  const where = place === "after" ? "" : ", also where its path sorts before the canonical checkout's";
+  test(`W1-T19055 criterion 1: a new worktree with ${modules} dependencies keeps every part of the saved result${where}`, (t) => {
+    const { lane } = layout(t, modules, place);
     const prepared = prepareTypecheckPasses(lane, undefined, PART);
     prepared.release();
     assert.deepEqual([prepared.seed, prepared.warm], ["seeded", true]);
