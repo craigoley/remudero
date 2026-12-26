@@ -79,6 +79,34 @@ in each six-hour read bucket, and the trial starts once the CLI update lands. A 
 reaches this garden. To stop one step, create `state/MODEL-ADOPTION_OFF-<step>`; to decline one change,
 close its PR.
 
+**A same-price Codex release takes the same steps.** The successor watch records the Codex account's
+catalog in `state/codex-release-watch.json`. A release is a newer generation of a family that leads a
+`capabilities.codex` row (the row's first entry, the incumbent). When an untried one is listed, the
+garden reads the standard-tier table of OpenAI's [pricing](https://developers.openai.com/api/docs/pricing.md)
+page. No tier of input, cached input or output may cost more than the incumbent's. Each listed release
+is compared on its own, so a dearer or unpriced one does not hold back an older one that qualifies.
+The newest that qualifies is tried first, one trial at a time against an incumbent. A page that cannot
+be read, or prices no model in the rows, starts nothing. Changes that are already settled still land,
+and the scorecard names the refusal as `codexPricesUnread`. With no such change left the pass fails
+(`model-adoption.gardener_failed`), so the gardener overseer notices it. A release or incumbent with
+no price row waits.
+
+| Step | Change |
+| --- | --- |
+| `start-trial` | the release goes second in every row its family leads, and one record under `codex_trials` in `.remudero/model-trials.json` keeps both prices |
+| `adopt` | the release moves to the head of those rows, and older models trail |
+| `roll-back` | the incumbent returns to the head |
+| `prune` | a release that lost its trial leaves the rows, and its record stays with `closed: true` |
+
+The trial is registered under the first capability the family leads that prefers Codex. It covers
+every row that lists both models and is led by one of them: the router sets the task's arm ahead of the
+row on each Codex build and fix, which also stands the Sol and Terra trials aside for that call. An
+operator's console preference or `workerProviders.codexModel(s)` outranks it. The arm's notional cost
+uses the registered price, because a new release has no price row in the code. Claude-side readers
+(sealed builds, review pairs, the public trial page) read `trials` only. A withheld model and a
+human-gated family are never a release. A model only Azure lists is not one either, and no cash row
+changes: deploying on Azure is still an operator step.
+
 **2026-10-07 Haiku 5.5 switch.** Claude subscription economy aliases resolve to
 `claude-haiku-5-5`, with Haiku 4.5 retained as the same-capability health fallback. Cash economy
 retains OSS 120B, nano and both Luna generations ahead of Haiku; balanced and frontier ordering
@@ -199,20 +227,21 @@ economy rows, and Terra was phased out:
   reserve or unreadable (`capabilities.provider_preference` in `.remudero/mounts.yaml`). Before
   this, the auction split frontier work by headroom alone, and 84 of 127 Opus-requested runs went
   to `gpt-5.6-sol`.
-- Codex economy work leads with `gpt-6-luna` when Spark is unavailable; `gpt-5.6-luna` trails as
-  a fallback. Terra is in no Codex row. The original balanced Luna policy was superseded above.
+- Codex economy rows put Spark first at low and high effort, with `gpt-6-luna` next. The
+  medium-effort row puts Luna first. The original balanced Luna policy was superseded above.
 - Every assignment an automatic auction decided under that preference records
   `routing.capabilityPreference`; a Sol fallback also records `routing.preferenceBypass`.
-- The cash (Azure) ladder is unchanged: GPT-6 models reach the Codex subscription before Azure.
+- GPT-6 models reach the Codex subscription before the pay-per-token cash (Azure) ladder.
 - `gpt-6-astra` is visible on the account (and is its default) but is not routed.
 
-The earlier decision follows. Codex balanced work preferred `gpt-5.6-luna`, then `gpt-5.6-terra`.
-Frontier work still preferred Sol. The cash provider keeps its own ordered deployments because that ordering is based on
-measured task shapes, context limits, and per-request receipts rather than subscription capacity.
+**W1-T4081 follow-up: retired models are historical evidence only.** The shipped mount ranks,
+capabilities, Codex rows and default fallbacks, and cash request tables exclude `gpt-5.6-luna`
+and `gpt-5.6-terra`. The Azure rank entries use `gpt-6-luna` and `gpt-6.1-terra`.
 
-The earlier Luna-first balanced policy was a subscription-capacity experiment. Its task mix and
-terminal receipts remain useful when comparing the new balanced ladder. Neither a subscription
-assignment nor an API list price is an invoice for this fleet.
+The earlier Luna-first balanced experiment preferred `gpt-5.6-luna`, then `gpt-5.6-terra`.
+Historical assignments, ledger entries, telemetry and experiment receipts keep their original
+model IDs so results can still be compared with the current ladder. Cash deployment ordering
+continues to use measured task shapes, context limits, and per-request receipts.
 
 ## What is measured
 

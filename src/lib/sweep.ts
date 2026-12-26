@@ -25053,6 +25053,16 @@ export async function abandonDetachedSweepAction(descriptor: DetachedSweepAction
  *  pass that comes back before the verdict waits again instead of queueing the same probe twice. */
 const baseProbesInFlight = new Map<string, Promise<unknown>>();
 const baseProbeFlightKey = (mainSha: string, files: readonly string[]) => `${mainSha}\n${[...files].sort().join("\n")}`;
+/** The detached probe each head started and has not seen settle, keyed by {@link baseProbeHeadKey}. Its row will answer the
+ *  head even at a later main ({@link standingClearProbe}), and all probes share one host queue, so a main that moves must
+ *  not queue a second one behind it. */
+const baseProbeOfHead = new Map<string, { mainSha: string; files: readonly string[]; work: Promise<unknown> }>();
+const baseProbeHeadKey = (pr: Pick<OpenPrView, "prUrl" | "headSha">) => `${pr.prUrl}@${pr.headSha}`;
+/** The main an unsettled probe of this head runs at, when it covers every file; undefined when a probe must be started. */
+const baseProbeRunningAt = (pr: Pick<OpenPrView, "prUrl" | "headSha">, files: readonly string[]): string | undefined => {
+  const running = baseProbeOfHead.get(baseProbeHeadKey(pr));
+  return running !== undefined && files.every((file) => running.files.includes(file)) ? running.mainSha : undefined;
+};
 /** The stand-down a light pass writes while its pull request's base-reproduction probe runs detached. */
 export const BASE_PROBE_RUNNING_REASON = "base reproduction running";
 
@@ -28780,7 +28790,40 @@ async function runSweepPinned(
   // Alias-bound call site (W1-T2393): the bare `readLedgerLines` regex cannot match a name-bound
   // call, so this marker is documentary only — the enforced corpus and the regex are unchanged. ledger-read-intent: live — this fold reads the live file only, never rotations.
   const readLedger = deps.readLedger ?? readLiveLedgerRows;
-  const appendLine = deps.appendLine ?? appendLedger;
+  // W1-T15563: a source can close while the remedy awaits its reservation. Check at filing, before the
+  // held file enters the landing queue, and carry that decision onto the remedy's own filing row.
+  const terminalRebuilds = new Map<string, string>();
+  const parkedHost = deps.parkedPr;
+  if (parkedHost && deps.readLiveState) deps.parkedPr = {
+    ...parkedHost,
+    landTaskFiles: async (files, target) => {
+      const filing = [] as typeof files[number][];
+      for (const file of files) {
+        const rebuild = file.newFile ? heldRebuildsOfTaskText(file.content)[0] : undefined;
+        const source = rebuild && openPrs.find(pr => pr.prUrl === rebuild.prUrl);
+        const live = source && await readLiveBeforeRefresh(deps.readLiveState, source);
+        const state = live?.ok ? live.state?.toUpperCase() : undefined;
+        if (!rebuild || (state !== "CLOSED" && state !== "MERGED")) {
+          filing.push(file);
+          continue;
+        }
+        const doc = parseDocument(file.content);
+        doc.deleteIn([0, "needs_input"]);
+        filing.push({ ...file, content: doc.toString({ lineWidth: 0 }) });
+        terminalRebuilds.set(rebuild.id, state);
+      }
+      return parkedHost.landTaskFiles(filing, target);
+    },
+  };
+  const appendLine: NonNullable<SweepDeps["appendLine"]> = (path, row) => {
+    const state = row.step === PARKED_PR_REMEDY_STEP && row.outcome === "taken"
+      ? terminalRebuilds.get(String(row.held_task_id)) : undefined;
+    (deps.appendLine ?? appendLedger)(path, state === undefined ? row : {
+      ...row, source_pr_state: state, needs_input_dropped: true,
+      reason: `${String(row.reason)}; source pull request ${state === "CLOSED" ? "closed unmerged" : "merged"} before filing, ` +
+        "so the rebuild carries no needs_input question",
+    });
+  };
   const now = deps.now ? deps.now() : Date.now();
   const repairDemandMark = repairMemoryDemandMark(); // W1-T9706: what this pass did not refuse again, it clears at its end.
   const log = deps.log ?? (() => {});
@@ -29846,7 +29889,12 @@ async function runSweepPinned(
         });
         baseProbesInFlight.set(flightKey, work);
         const settledWork = work;
-        void settledWork.then(() => { if (baseProbesInFlight.get(flightKey) === settledWork) baseProbesInFlight.delete(flightKey); });
+        const headKey = baseProbeHeadKey(pr);
+        baseProbeOfHead.set(headKey, { mainSha, files: [...reproductionFiles], work: settledWork });
+        void settledWork.then(() => {
+          if (baseProbesInFlight.get(flightKey) === settledWork) baseProbesInFlight.delete(flightKey);
+          if (baseProbeOfHead.get(headKey)?.work === settledWork) baseProbeOfHead.delete(headKey);
+        });
         detachSweepAction(settledWork, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
       }
       // Not a time bound: a probe the host already answered (a cached file) settles before the next macrotask, and this
@@ -35171,12 +35219,16 @@ async function runSweepPinned(
                 const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
                   ? standingClearProbe(reproductionHistory, pr, reproductionFiles) : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
+                // Main moved while this head's probe runs: wait for that answer. One that does not stand is asked again after it.
+                const runningAt = standing === undefined && reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                  ? baseProbeRunningAt(pr, reproductionFiles) : undefined;
+                const awaitsEarlierMain = runningAt !== undefined && runningAt !== mainTipSha;
                 const row = standing !== undefined
                   ? { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, head_sha: pr.headSha, ...standing }
-                  : await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
+                  : awaitsEarlierMain ? undefined : await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
                 if (row === undefined) {
                   acted = false;
-                  const reason = `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
+                  const reason = `${BASE_PROBE_RUNNING_REASON} at main ${awaitsEarlierMain ? runningAt : mainTipSha}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
                   if (!standDownForPriorRound(roundHold, reason)) standDownReason = reason;
                   break;
                 }
