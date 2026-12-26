@@ -9,9 +9,10 @@ import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 
-import { ciLearningMergedOriginsAsync, LANDING_BRANCH, sweepFeedbackLandingAsync } from "#src/lib/feedback-landing.js";
+import { ciLearningMergedOriginsAsync, LANDING_BRANCH, landTaskFilesAsync, sweepFeedbackLandingAsync, taskFilesLandingBranchAsync } from "#src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { HELPER_SOURCE, installSpawnHelper, startSpawnHelper, type SpawnHelper } from "#src/lib/spawn-helper.js";
+import { formatReservationAnchorMessage, taskIdReservationRef } from "#src/lib/task-id-reservation.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -170,4 +171,36 @@ test("W1-T19139: git gets the same environment and arguments from the helper as 
   assert.equal(readFileSync(seen, "utf8"), direct);
   assert.deepEqual(rows.map((row) => [row.step, row.via, row.command]), [["spawn.routed", "helper", "git"]]);
   assert.equal(JSON.stringify(rows).includes("sentinel-value"), false);
+});
+
+test("W1-T19139: a task file that a landing refuses gives its id back through a direct git, never through the helper", async (t) => {
+  const f = fixture("landing-release");
+  const root = gitRepo({ cloneFrom: f.origin.dir, kind: "landing-release-files" });
+  const stateRoot = makeTempDir("landing-release-state");
+  const target = { owner: "o", repo: "r" };
+  const id = "W1-T90003";
+  const rows: Row[] = [];
+  const log = (step: string, extra: Record<string, unknown> = {}): void => { rows.push({ ...extra, step }); };
+  const branch = await taskFilesLandingBranchAsync(target);
+  const tree = root.git("hash-object", "-w", "-t", "tree", "/dev/null").trim();
+  const anchor = root.git("commit-tree", tree, "-m", formatReservationAnchorMessage({ branch, startedAt: "2026-12-26T00:00:00Z" })).trim();
+  root.git("push", "--quiet", "origin", `${anchor}:${taskIdReservationRef(id)}`);
+  const reserved = (): string => f.origin.git("for-each-ref", "--format=%(objectname)", taskIdReservationRef(id)).trim();
+  assert.equal(reserved(), anchor);
+
+  const asked = join(stateRoot, "asked");
+  install(t, [], patched("let child;", `require("node:fs").appendFileSync(${JSON.stringify(asked)}, req.args.join(" ") + "\\n");`));
+  const relPath = `plan/tasks.d/${id}-fixture.yaml`;
+  const content = `- id: ${id}\n  repo: r\n  status: queued\n  attempts: 0\n  origin: "fixture:${id}"\n`;
+  const result = await withLiveWritesAllowed(() => landTaskFilesAsync(root.dir,
+    [{ relPath, content, newFile: true, claim: `the task ${id} is filed`, proof: `grep: id: ${id} in ${relPath}` }], {
+      stateRoot, targetRepository: target, log, gh: () => "[]",
+      planPrPreflight: async () => ({ ok: false, failures: [{ check: "proof-discrimination", firstLine: "fixture refusal" }], unreadable: [] }),
+    }));
+
+  assert.deepEqual(result.refused.map((row) => [row.path, row.id_release]), [[relPath, "released"]], JSON.stringify({ result, rows }));
+  assert.equal(reserved(), "", "the id is free again");
+  const through = readFileSync(asked, "utf8").split("\n");
+  assert.ok(through.some((line) => line.includes("fetch")), "the control: the landing's own git went through the helper");
+  assert.deepEqual(through.filter((line) => line.includes("refs/rmd-id")), []);
 });

@@ -416,10 +416,10 @@ const answerLost = (e: unknown): boolean => (e as { code?: unknown })?.code === 
  *  W1-T19139: the daemon's spawn helper starts it, so the loop pays a pipe write and not a copy of its own page tables.
  *  INVARIANT a-lost-push-is-never-repeated: a push whose answer was lost fails, and the next pass reads the remote
  *  first. Any other landing command can run twice, so it is asked again. */
-function defaultGitAsync(root: string): GitExecAsync {
+function defaultGitAsync(root: string, exec: typeof execFileRouted = execFileRouted): GitExecAsync {
   return async (args, opts) => {
     const start = async (argv: string[]) =>
-      (await execFileRouted("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+      (await exec("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
     const run = (argv: string[]) => start(argv).catch((e: unknown) => {
       if (!answerLost(e) || argv === args && args[0] === "push") throw e;
       return start(argv);
@@ -3768,13 +3768,15 @@ async function releaseSetAsideTaskIdAsync(
 export async function landTaskFilesAsync(root: string, inputs: readonly TaskFileInput[], opts: LandTaskFilesOpts): Promise<TaskFilesLandingResult> {
   const { planPrPreflight, ...landOpts } = opts;
   const preflight = planPrPreflight ?? ((sha, pr) => planPrPreflightAtCommitAsync(root, sha, pr, { log: opts.log }));
-  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts) }), preflight);
+  // W1-T19139: a reservation's own git keeps its direct start; only the landing's git goes through the helper.
+  const reservationDefaultGitAsync = landOpts.gitAsync ?? (landOpts.git ? undefined : defaultGitAsync(root, execFileAsync));
+  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts), reservationDefaultGitAsync }), preflight);
 }
 
 function* taskFilesLandingSteps(
   root: string,
   inputs: readonly TaskFileInput[],
-  opts: Omit<LandTaskFilesOpts, "planPrPreflight">,
+  opts: Omit<LandTaskFilesOpts, "planPrPreflight"> & { reservationDefaultGitAsync?: GitExecAsync },
 ): PreflightSteps<TaskFilesLandingResult> {
   const result: TaskFilesLandingResult = { landed: [], waiting: [], refused: [], setAside: [], pushed: false };
   const { stateRoot } = opts;
@@ -3802,7 +3804,7 @@ function* taskFilesLandingSteps(
       f.repository === undefined ? !isPlanDestination : f.repository === repository);
     // W1-T13169: the reservations are in the public repository. A landing into the plan destination reads them
     // only through the git its caller gives for that repository; its own git would ask the destination.
-    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : opts.gitAsync!);
+    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : opts.reservationDefaultGitAsync ?? opts.gitAsync!);
     scratchDir = mkdtempSync(join(tmpdir(), `rmd-${kind.branch}-`));
     const scratch = scratchDir;
     const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
