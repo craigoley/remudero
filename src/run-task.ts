@@ -14572,10 +14572,10 @@ function* reapBranchesSteps(
   const claimedTaskIds = "ids" in claims ? claims.ids : undefined;
   const hygieneNowMs = (opts.clock ?? systemClock).now();
   const attemptNames = new Set(classifyWipeTestAttemptRefs({ branches: facts, pairRows: [] }).map((a) => a.name));
-  const attemptArm = opts.ledgerPath && rest.includes("--archive-stale") && attemptNames.size > 0
+  const dispositionArm = opts.ledgerPath && rest.includes("--archive-stale") && attemptNames.size > 0
     ? readBranchReapArm(checkoutRoot, "armWipeTestAttemptDisposition") : false;
-  if (typeof attemptArm === "object") printError(`rmd reap-branches: wipe-test disposition staying in shadow: ${attemptArm.unreadable}`);
-  const disposeAttempts = attemptArm === true;
+  if (typeof dispositionArm === "object") printError(`rmd reap-branches: wipe-test disposition staying in shadow: ${dispositionArm.unreadable}`);
+  const disposeAttempts = dispositionArm === true;
   const staleHolds = planStaleHoldArchive({ facts: disposeAttempts ? facts.filter((f) => !attemptNames.has(f.name)) : facts, reasons: plan.reasons, tips: remoteTips, liveShaByName: liveHeads,
     nowMs: hygieneNowMs, claimedTaskIds, runTaskByBranch,
     ...(creditReadSucceeded ? { creditedTaskIds } : {}) });
