@@ -4,18 +4,21 @@
 // named. Now it runs on every managed target over THAT repository, never above shadow, with its pacing record and
 // verdict history keyed by the repository. Every other garden stays self-only.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
+import { FLOW_REPORT_FILE, FLOW_STATE_FILE, flowPassDue } from "#src/lib/flow-gardener.js";
 import {
-  GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled, registeredGardenTargetArgs, REGISTERED_GARDEN_NAMES,
+  flowGardenPass, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled, registeredGardenTargetArgs, REGISTERED_GARDEN_NAMES,
 } from "#src/lib/garden-registry.js";
 import {
   ISSUE_REVALIDATION_VERDICT_STEP, productionIssueRevalidationPorts, runIssueRevalidationGarden, type IssueRevalidationPolicy,
 } from "#src/lib/issue-revalidation-garden.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { ownedFixtureDir, type FixtureScope } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // The daemon and garden-child wiring tests (they import run-task.ts) live in
@@ -26,7 +29,7 @@ const at = (hours: number) => new Date(NOW + hours * 3_600_000).toISOString();
 const ACT: IssueRevalidationPolicy = { mode: "act", maxClosesPerPass: 5 };
 const consumer = { owner: "acme", repo: "consumer", isSelf: false };
 
-test("a managed repo runs the issue garden in shadow: per-target gardens are enabled off self, naming the target", () => {
+test("a managed repo runs the issue and flow gardens in shadow: both are enabled off self and name the target", () => {
   for (const name of REGISTERED_GARDEN_NAMES) {
     assert.equal(registeredGardenEnabled(name, false, {}), ["flow", "issue-revalidation", "ci-friction"].includes(name), name);
     if (name !== "inbox") assert.equal(registeredGardenEnabled(name, true, {}), true, `${name} still runs on self`);
@@ -76,4 +79,82 @@ test("a managed repo runs the issue garden in shadow: it reads the target's issu
   assert.equal(verdict.issue_url, url("consumer", 7));
   assert.equal(verdict.verdict, "resolved");
   assert.equal(verdict.acted, false);
+});
+
+// W1-T15974: the flow garden joins issue-revalidation as a per-target garden. The daemon and child wiring (which import
+// run-task.ts) are proven in test/a-gardener-pass-never-runs-on-the-daemon-loop.test.ts.
+const flowNow = Date.parse("2026-11-23T12:00:00Z");
+const flowAt = (minutesAgo: number) => new Date(flowNow - minutesAgo * 60_000).toISOString();
+
+function flowFixture(t: FixtureScope) {
+  const { dir: root } = ownedFixtureDir(t, "managed-flow-shadow");
+  const stateDir = join(root, "state");
+  const events: Array<{ step: string; fields: Record<string, unknown> }> = [];
+  const readJson = async (args: string[]) => {
+    if (args[1] !== "graphql") return { workflow_runs: [] };
+    const empty = { issueCount: 0, pageInfo: { hasNextPage: false }, nodes: [] };
+    const nodes = [{ number: 7, createdAt: flowAt(180), updatedAt: flowAt(20), headRefOid: "open-head", headRefName: "operator-fix",
+      mergeable: "MERGEABLE", commits: { nodes: [{ commit: { oid: "open-head", statusCheckRollup: { state: "FAILURE" } } }] } }];
+    return { data: { repository: { pullRequests: { totalCount: 1, pageInfo: { hasNextPage: false }, nodes } }, created: empty, closed: empty } };
+  };
+  return { root, stateDir, events, readJson, clock: fixedClock(flowNow),
+    log: (step: string, extra: Record<string, unknown> = {}) => { events.push({ step, fields: extra }); } };
+}
+
+test("a managed repo runs the issue and flow gardens in shadow: the flow pass files nothing and keys its state by repository", async (t) => {
+  const h = flowFixture(t);
+  writeLedger([], { dir: h.stateDir });
+  let mints = 0, workspaces = 0;
+  const pass = flowGardenPass({ stateDir: h.stateDir, repoRoot: h.root, clock: h.clock, log: h.log,
+    openWorkspace: () => { workspaces++; throw new Error("shadow opened a workspace"); } },
+  "acme", "consumer", () => { mints++; throw new Error("shadow minted a task id"); }, { shadow: true, readJson: h.readJson });
+  const keyed = join(h.stateDir, "flow-gardener", encodeURIComponent("acme/consumer"));
+
+  assert.equal(pass.due(), true);
+  await pass();
+  assert.deepEqual([mints, workspaces], [0, 0]);
+  assert.equal(h.events.filter((e) => e.step === "flow.regression_filed").length, 0);
+  assert.ok(h.events.some((e) => e.step === "flow.would_file"), "the candidate is ledgered, not filed");
+  assert.ok(h.events.every((e) => e.fields.repository === "acme/consumer"), "every row names the repository");
+  assert.equal(existsSync(join(keyed, FLOW_STATE_FILE)), true, "the state file is keyed by the repository");
+  assert.equal(existsSync(join(keyed, FLOW_REPORT_FILE)), true, "the report file is keyed by the repository");
+  assert.equal(existsSync(join(h.stateDir, FLOW_STATE_FILE)), false, "the self state file is untouched");
+  assert.equal(existsSync(join(h.stateDir, FLOW_REPORT_FILE)), false, "the self report file is untouched");
+  assert.equal(pass.due(), false);
+  assert.equal(flowPassDue(h.stateDir, h.clock, "acme/consumer"), false);
+  assert.equal(flowPassDue(h.stateDir, h.clock, "acme/other"), true, "another repository's probe is its own");
+  assert.equal(flowPassDue(h.stateDir, h.clock), true, "the self probe is its own");
+});
+
+test("a managed repo runs the issue and flow gardens in shadow: the self flow pass keeps its argv, files and filing", async (t) => {
+  const h = flowFixture(t);
+  writeLedger([], { dir: h.stateDir });
+  mkdirSync(join(h.root, "plan"));
+  writeFileSync(join(h.root, "plan", "tasks.yaml"), "[]\n");
+  mkdirSync(join(h.root, "src", "lib"), { recursive: true });
+  writeFileSync(join(h.root, "src", "lib", "sweep.ts"), "// fixture\n");
+  const filed: string[] = [], mints: string[] = [];
+  const pass = flowGardenPass({ stateDir: h.stateDir, repoRoot: h.root, clock: h.clock, log: h.log,
+    openWorkspace: () => ({ root: h.root, branch: "flow-garden-1",
+      land: ({ paths }) => { filed.push(...paths); return "https://github.com/acme/remudero/pull/900"; }, dispose: () => {} }),
+  }, "acme", "remudero", (branch) => { mints.push(branch); return "W1-T9801"; }, { readJson: h.readJson });
+
+  assert.deepEqual(registeredGardenTargetArgs("flow", { owner: "acme", repo: "remudero", isSelf: true, planPath: "plan/tasks.yaml" }), []);
+  await pass();
+  assert.deepEqual(mints, ["flow-garden-1"]);
+  assert.equal(filed.length, 1, "the self pass still files its repair");
+  assert.ok(h.events.some((e) => e.step === "flow.regression_filed"));
+  assert.ok(h.events.every((e) => !Object.hasOwn(e.fields, "repository")), "self rows carry no repository");
+  assert.match(readFileSync(join(h.stateDir, FLOW_REPORT_FILE), "utf8"), /#7 \| red/);
+  assert.equal(existsSync(join(h.stateDir, FLOW_STATE_FILE)), true);
+  assert.equal(existsSync(join(h.stateDir, "flow-gardener")), false, "no repository-keyed directory on self");
+});
+
+test("a managed repo runs the issue and flow gardens in shadow: every other garden stays self-only", () => {
+  const perTarget = new Set(["flow", "issue-revalidation", "ci-friction"]);
+  for (const name of REGISTERED_GARDEN_NAMES) {
+    if (perTarget.has(name)) continue;
+    assert.equal(registeredGardenEnabled(name, false, {}), false, `${name} is disabled off self`);
+    assert.deepEqual(registeredGardenTargetArgs(name, { ...consumer, planPath: "plan/tasks.yaml" }), [], `${name} gets no target arguments`);
+  }
 });

@@ -663,7 +663,7 @@ test("a managed repo runs the issue garden in shadow: the garden child's --repo 
   assert.deepEqual(gardenTargetContext("plan", "acme/consumer", self, "/cfg"), {}, "a self-only garden never reads a target");
 });
 
-test("a managed repo runs the issue garden in shadow: the daemon on a non-self target spawns only that pass, with --repo", async (t) => {
+test("a managed repo runs the issue and flow gardens in shadow: the daemon spawns both passes with the target argv", async (t) => {
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}managed-garden-home-`));
   const root = join(home, "Remudero");
   mkdirSync(join(home, ".config", "remudero"), { recursive: true });
@@ -738,7 +738,7 @@ test("a managed repo runs the issue garden in shadow: the daemon's garden child 
 
 // W1-T13592 review (07:10Z): an env gate no deploy file set made gardenTargetContext("flow", <managed repo>) return
 // {}, so the garden child read self and wrote no tagged row. These run the child's own entry with no env injected.
-test("W1-T13592 criterion 2: the flow garden child's --repo builds over the managed target with no env opt-in", () => {
+test("a managed repo runs the issue and flow gardens in shadow: the flow child builds over the target and its checkout", () => {
   const self = { owner: "craigoley", repo: "remudero" };
   assert.deepEqual(gardenTargetContext("flow", "acme/consumer", self, "/cfg"),
     { owner: "acme", repo: "consumer", isSelf: false, targetRoot: join("/cfg", "repos", "consumer") });
