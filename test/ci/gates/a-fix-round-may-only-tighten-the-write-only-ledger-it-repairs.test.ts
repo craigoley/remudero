@@ -176,10 +176,10 @@ function worker(text: string): WorkerResult {
   };
 }
 
-async function fixRound(t: TestContext, edits: string[], later?: { red: CiFailure; source: string }) {
+async function fixRound(t: TestContext, edits: string[], later?: { red: CiFailure; source: string },
+  failures: CiFailure[] = [{ name: "comment-load-ratchet", logTail: `${GATE}: BLOCKED — 1 unrecorded, 1 stale` }]) {
   const { repo, head, write } = twoCommitPr(t);
   const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
-  const failures: CiFailure[] = [{ name: "comment-load-ratchet", logTail: `${GATE}: BLOCKED — 1 unrecorded, 1 stale` }];
   const prompts: string[] = [];
   const pushed: string[] = [];
   const rows: Array<{ step: string } & Record<string, unknown>> = [];
@@ -253,4 +253,37 @@ test("a loosening never leaves the worktree, and the next strike is told why wit
   assert.match(prompts[1]!, /SELF-SERVE BASELINE/);
   assert.equal(pushed.length, 1, "only the repaired round is pushed");
   assert.equal(outcome.outcome, "fixed");
+});
+
+// W1-T19169: the ratchet passes with a stale recordOnly row and only reports it; a suite refuses the row, so the red is a
+// test shard's. The excerpt is the one core pull request 24380's coverage-shard (16/24) printed on 2026-12-26.
+const SHARD = "coverage-shard (16/24)";
+const STALE_ROW_LOG = `not ok 1 - every recordOnly row is still unread\n  error: ${BASELINE_PATH} lists c.main_row, which src/ now reads`;
+
+test("W1-T19169 criterion 1: a coverage shard whose log names the ledger offers it", () => {
+  assert.deepEqual(selfServeBaselinesForFailures([{ name: SHARD, logTail: STALE_ROW_LOG }]), [{ path: BASELINE_PATH, job: GATE }]);
+});
+
+test("W1-T19169 criterion 2: a round red only on a coverage shard removes the stale record-only row and pushes", async (t) => {
+  const { outcome, prompts, pushed, rows } = await fixRound(t, [ledger(["a.gone", "b.kept"], {})], undefined, [{ name: SHARD, logTail: STALE_ROW_LOG }]);
+  assert.match(prompts[0]!, /SELF-SERVE BASELINE/);
+  assert.deepEqual(rows.filter((row) => row.step === "fix.stood_down").map((row) => row.site), []);
+  assert.equal(pushed.length, 1);
+  assert.equal(outcome.outcome, "fixed");
+  assert.deepEqual(rows.find((row) => row.step === "fix.baseline_self_served")?.removed_record_only, ["c.main_row"]);
+});
+
+test("W1-T19169 criterion 3: a coverage shard that does not name the ledger offers nothing", () => {
+  for (const logTail of [undefined, "", `not ok 1 - ${GATE} reads its own scan`, "not ok 1 - test/a.test.ts"]) {
+    assert.deepEqual(selfServeBaselinesForFailures([{ name: SHARD, logTail }]), [], String(logTail));
+  }
+  assert.deepEqual(selfServeBaselinesForFailures([{ name: "coverage-ratchet", logTail: STALE_ROW_LOG }]), [], "only a shard runs the suites");
+});
+
+test("W1-T19169 criterion 4: a loosening is still refused when a coverage shard offered the ledger", async (t) => {
+  const loosened = ledger(["a.gone", "b.kept", "d.new_step"], { "c.main_row": "nothing reads it" });
+  const { prompts, pushed, rows } = await fixRound(t, [loosened, ledger(["a.gone", "b.kept"], {})], undefined, [{ name: SHARD, logTail: STALE_ROW_LOG }]);
+  assert.deepEqual(rows.find((row) => row.step === "fix.push_refused")?.censuses, ["self-serve-baseline"]);
+  assert.match(prompts[1]!, /adds d\.new_step to "writeOnly"/);
+  assert.equal(pushed.length, 1, "only the repaired round is pushed");
 });

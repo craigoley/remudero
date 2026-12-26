@@ -47,13 +47,17 @@ export function isSelfServeBaseline(path: string): boolean {
   return SELF_SERVE_BASELINES.some((row) => row.path === path);
 }
 
+/** A shard of the hosted test run, whose red can come from any suite. */
+const TEST_SHARD_CHECK = /^coverage-shard\b/;
+
 /** The self-serve ledgers a red check makes reachable this round. A failure whose log names other gates and not this
- *  one offers nothing; an empty log offers it, because the push-time judge decides what the edit may be. */
+ *  one offers nothing; an empty log offers it, because the push-time judge decides what the edit may be. W1-T19169: a
+ *  test shard runs the suite that refuses a stale row, so it offers the ledger only when its log names the file. */
 export function selfServeBaselinesForFailures(failures: readonly { name: string; logTail?: string }[]): RemedyFileForGate[] {
   const out: RemedyFileForGate[] = [];
   for (const row of SELF_SERVE_BASELINES) {
-    const named = failures.some((failure) => row.checks.includes(failure.name) &&
-      ((failure.logTail ?? "").trim() === "" || (failure.logTail ?? "").includes(row.gate) || (failure.logTail ?? "").includes(row.path)));
+    const named = failures.some(({ name, logTail = "" }) => (row.checks.includes(name) &&
+      (logTail.trim() === "" || logTail.includes(row.gate))) || ((row.checks.includes(name) || TEST_SHARD_CHECK.test(name)) && logTail.includes(row.path)));
     if (named) out.push({ path: row.path, job: row.gate });
   }
   return out;
