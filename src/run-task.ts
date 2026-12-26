@@ -421,7 +421,7 @@ import { issueRevalidationJudgeText, issueTaskId, loadIssueRevalidationPolicy, p
 import { reconcileManagedImprovementEffects } from "./lib/opportunity-outcomes.js";
 import { classifyGardenerStep, productionGardenerOverseerPorts, runGardenerOverseer } from "./lib/gardener-overseer.js";
 import { cliInvocationTarget } from "./lib/operator-interventions.js";
-import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
+import { assertOpsCheckoutAtPin, landOpsPlanTaskFiles, opsPlanLandingPreflight, PLAN_STATE_AGREEMENT_STEP, planGardenSpec, planStateAgreementGarden, productionPlanGardenOps, readOpsRecordsAtPin, type ProductionPlanGardenOpsOptions } from "./lib/plan-gardener.js";
 import { readOpsCheckoutAtMain, readOpsCheckoutAtMainSync } from "./lib/ops-checkout-at-main.js";
 import { productionBacklogGarden } from "./lib/backlog-gardener.js";
 import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSources } from "./lib/queue-judge-gardener.js";
@@ -18494,7 +18494,8 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
   };
   const target = context.destination, pin = context.commit, ops = context.opsPlan;
   if (context.outcome !== "ok" || !target || !pin || !ops || ops.tasks.length === 0) return { ...publicInput, catalogOutcome: context.outcome };
-  const sources = new Map<string, string>(), taskPaths = new Map<string, string>();
+  const taskPaths = new Map<string, string>();
+  let sources: Map<string, string>;
   try {
     // The checkout may lag the API-pinned default branch: the shared plan-landing helper fetches without switching
     // its branch and proceeds only when the fetched main is the same commit as the read snapshot.
@@ -18502,9 +18503,9 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
     for (const task of ops.tasks) {
       const source = task.sourcePath;
       if (!source || !/^(?:tasks\.yaml|tasks\.d\/[^/]+\.ya?ml)$/.test(source)) throw new Error("ops-status-source-unbound");
-      const path = `plan/${source}`; taskPaths.set(task.id, path);
-      if (!sources.has(path)) sources.set(path, await hostWorktreeGitAsync(target.checkoutDir, ["show", `${pin}:${path}`]));
+      taskPaths.set(task.id, `plan/${source}`);
     }
+    sources = await readOpsRecordsAtPin(target.checkoutDir, pin, taskPaths.values());
   } catch (error) {
     // The public group remains valid; catalogOutcome carries the private failure without adding ops rows.
     void error; reportUnknown("unreadable"); return { ...publicInput, catalogOutcome: "unreadable" };
