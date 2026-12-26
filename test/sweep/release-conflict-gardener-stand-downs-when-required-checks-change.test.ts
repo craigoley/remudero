@@ -80,3 +80,9 @@ test("W1-T15617 criterion 3: a conflict gardener keeps the stand-down held when 
   const skips = await gardenSkips(t, basePr({ checksState: "red", redRequiredChecks: ["coverage-ratchet"] }), read);
   assert.ok(skips.includes(SWEEP_ACTED), `the unchanged inputs keep the hold: ${JSON.stringify(skips)}`);
 });
+
+test("W1-T15617 criterion 1: a conflict gardener releases the held seed when checksState changes from red to pending on a rerun", async t => {
+  const read = { read_checks_state: "red", read_red_checks: ["coverage-ratchet"] };
+  const skips = await gardenSkips(t, basePr({ checksState: "pending", redRequiredChecks: ["coverage-ratchet"] }), read);
+  assert.ok(!skips.includes(SWEEP_ACTED), `a same-head rerun moved checksState and released the seed: ${JSON.stringify(skips)}`);
+});

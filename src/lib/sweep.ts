@@ -23720,6 +23720,8 @@ export interface FixRungInputs {
   headSha: string; contractRevision?: string; bodySha256?: string;
   /** W1-T14871: the rollup state and red checks an empty-CI-evidence stand-down read; a hold releases once either moves. */
   checksState?: string; redChecks?: readonly string[];
+  /** W1-T15617: release on ANY move of the recorded rollup state, not only pending to settled (the conflict gardener's read). */
+  anyChecksStateChange?: boolean;
 }
 
 /** The non-conflict rung defers a dirty PR to the existing conflict repair route. */
@@ -23760,6 +23762,8 @@ export function fixRungInputsUnchanged(row: Record<string, unknown>, current: Fi
   // W1-T14871: a stand-down taken while CI was still pending is released once it settles, and one that recorded its
   // red checks is released when the red checks differ. A row without these fields keeps today's hold.
   if (row.read_checks_state === "pending" && current.checksState !== undefined && current.checksState !== "pending") return false;
+  if (current.anyChecksStateChange === true && typeof row.read_checks_state === "string" && current.checksState !== undefined &&
+      row.read_checks_state !== current.checksState) return false;
   if (Array.isArray(row.read_red_checks) && current.redChecks !== undefined) {
     const recorded = [...new Set(row.read_red_checks.map(String))].sort();
     const now = [...new Set(current.redChecks)].sort();
@@ -37317,7 +37321,7 @@ async function runSweepPinned(
       const seed = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
         contractRevision: pr.taskId ? deps.readTaskContractRevision?.(pr.taskId) : undefined,
         bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body),
-        checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [] });
+        checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [], anyChecksStateChange: true });
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
         ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),
