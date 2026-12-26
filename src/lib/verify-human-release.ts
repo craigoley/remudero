@@ -285,7 +285,8 @@ export function runReleaseAudit(
     unread_archives: hooks.unreadArchives,
     coverage: hooks.unreadArchives > 0 ? "incomplete" : "complete",
   });
-  // An alert still stands on what was read, but its reader must know that more may lie in the unread part.
+  // A new alert still stands on what was read, but its reader must know that more may lie in the unread part. An alert that
+  // is already open keeps the text of the audit that raised it; the row above says how complete each later audit is.
   const gap = hooks.unreadArchives > 0 ? ` This count is incomplete: ${hooks.unreadArchives} ledger archive(s) of the week could not be read.` : "";
   for (const alert of audit.alerts) {
     hooks.stageProposal({ id: `verify-human-release-audit-${alert.kind}`, summary: alert.detail + gap, evidenceAnchors: [] });
