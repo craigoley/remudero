@@ -12,7 +12,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { buildStandingBrief, type StandingBrief } from "./standing-briefs.js";
 import { EXTERNAL_SOURCE_CLASSES, type ExternalSourceClass } from "./untrusted-envelope.js";
 import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
-import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { HOST_GIT_MAX_BUFFER, hostWorktreeGitAsync } from "./worktree-git.js";
 import { systemClock } from "./clock.js";
 
 /**
@@ -41,7 +41,7 @@ const AUTONOMY_SRC = "learnings#standing-rule-8";
  * Invariant: equals scripts/knowledge-budget-baseline.json's `capChars` — raise it there.
  * FALSIFIER: test/knowledge-budget-derivation.test.ts's drift test.
  */
-export const DEFAULT_KNOWLEDGE_BUDGET_CHARS = 8148;
+export const DEFAULT_KNOWLEDGE_BUDGET_CHARS = 13207;
 
 // Why: contradiction detection narrows recency-overwrite rather than replacing it — docs/forensics/learnings.md#lifecycle (W1-T88/P14).
 /**
@@ -749,6 +749,7 @@ export type GitBlobReader = (repoDir: string, rev: string, path: string) => Buff
 function defaultGitBlobReader(repoDir: string, rev: string, path: string): Buffer {
   const output = execFileSync("git", ["-C", repoDir, "cat-file", "blob", `${rev}:${path}`], {
     encoding: "buffer",
+    maxBuffer: HOST_GIT_MAX_BUFFER,
     stdio: ["ignore", "pipe", "pipe"],
   });
   return Buffer.isBuffer(output) ? output : Buffer.from(output);
@@ -2488,8 +2489,9 @@ export function renderDoctrinePreamble(): string {
 /** Render only the task-matched facts (Tier 1, W1-T19/W1-T33), with no doctrine lines. VOLATILE:
  *  the corpus grows every retro, so callers place this LAST in a rendered prompt (cache-aware
  *  ordering, W1-T35), never ahead of {@link renderDoctrinePreamble}. "" when nothing matched. */
-export function renderMatchedLearnings(selected: LearningEntry[], notes?: ReadonlyMap<string, string>): string {
-  return selected.map((entry) => renderLearningLine(entry, notes?.get(entry.id))).join("\n");
+export function renderMatchedLearnings(selected: LearningEntry[], notes?: ReadonlyMap<string, string> | Record<string, number>): string {
+  return selected.map((entry) => renderLearningLine(entry, notes && "get" in notes && typeof notes.get === "function"
+    ? notes.get(entry.id) : notes ? renderFreshnessNote(entry.id, notes as Record<string, number>) : undefined)).join("\n");
 }
 
 export interface LearningSourceChangeSummary {

@@ -85,6 +85,15 @@ export function measureReach(files, aliases) {
 
 /** @param {ReadonlyMap<string, string>} files @returns {string[]} */
 export function unreadableImports(files) {
+  return unreadableImportSites(files).map((found) => found.site);
+}
+
+/**
+ * Each unreadable import() or require() with its `site` (path:line, for the message) and its `key` (path, call and the
+ * specifier's own text), so an inherited call is matched by what it imports, wherever an edit moves its line.
+ * @param {ReadonlyMap<string, string>} files @returns {Array<{ site: string; key: string }>}
+ */
+export function unreadableImportSites(files) {
   // Keep the native parser out of the counts-only and merge-time callers of measureReach.
   const { parseSync } = createRequire(import.meta.url)("@swc/core");
   const sites = [];
@@ -101,7 +110,10 @@ export function unreadableImports(files) {
         if ((dynamic || require) && (specifier?.spread || specifier?.expression.type !== "StringLiteral")) {
           // SWC spans start at 1 and count UTF-8 bytes.
           const line = bytes.subarray(0, callee.span.start - 1).toString().split(/\r\n|[\n\r\u2028\u2029]/).length;
-          sites.push(`${path}:${line} ${dynamic ? "import" : "require"}()`);
+          const call = `${dynamic ? "import" : "require"}()`;
+          const span = specifier?.expression?.span;
+          const text = span === undefined ? "" : bytes.subarray(span.start - 1, span.end - 1).toString().replace(/\s+/g, " ");
+          sites.push({ site: `${path}:${line} ${call}`, key: `${path} ${call} ${specifier?.spread ? "..." : ""}${text}` });
         }
       }
       for (const child of Object.values(node)) visit(child);

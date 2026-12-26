@@ -12,7 +12,9 @@
  *      While that step holds the gate, the read-only stall observer may report an in-flight move;
  *   4. the mover's dry run at those heads (`movePlanTask` without --apply): WAIT, HELD, UNKNOWN or nothing to move
  *      stands down. A dry-run answer is kept until a ref of either repository moves, so a quiet pair of mains
- *      costs no repeated catalog read; an UNKNOWN answer is never kept;
+ *      costs no repeated catalog read; an UNKNOWN answer is never kept. W1-T18481: a "nothing to move" answer that
+ *      names what it rests on is kept until one of those things changes, since either repository moves some ref about
+ *      once a minute and each dry run reads both whole catalogs;
  *   5. a converging step (REMOVE, ROLLBACK, RESTORE) runs even while the pick gates below are closed, so a
  *      stranded transient is repaired as soon as it can be. A new pick (COPY) also needs the daemon's ops dispatch
  *      unheld and the ops catalog read the claim path uses answering `ok`;
@@ -30,6 +32,7 @@ import { createHash } from "node:crypto";
 import { execFileRouted } from "./spawn-helper.js";
 import { ghJsonAsync } from "./github-transport.js";
 import { gitReservationRunnerAsync } from "./task-id-reservation.js";
+import type { AnswerRestsOn } from "./plan-task-migration.js";
 
 export const PLAN_TASK_MOVE_ACTION = "plan-task-move";
 export const PLAN_MOVE_STAND_DOWN = "plan.move.stand_down";
@@ -67,7 +70,9 @@ export type PlanTaskMoveFlag = { outcome: "off" } | { outcome: "on"; repository:
 export interface PlanTaskMoveSwitch { move: PlanTaskMoveFlag; dispatch: PlanTaskMoveFlag }
 export interface OpsTarget { repository: string; checkoutDir: string }
 /** Both mains as one tick pins them; `key` changes whenever any ref of either repository moves. */
-export interface MovePin { ops: OpsTarget; publicRepository: string; publicCommit: string; opsCommit: string; key: string }
+export interface MovePin { ops: OpsTarget; publicRepository: string; publicCommit: string; opsCommit: string; key: string;
+  /** W1-T18481: the names of the public refs this pin was read from. */
+  publicRefs?: ReadonlySet<string> }
 export interface MoveRun { status: number; out: Json }
 export type MoverPull = { state: "OPEN" } | { state: "CLOSED" } | { state: "MERGED"; mergeCommit: string };
 /** W1-T16038: what a completed stall observation saw: the epoch ms the earliest in-flight move crosses its bound. */
@@ -92,10 +97,23 @@ export interface PlanTaskMovePorts {
   observeStalls?(pin: MovePin): Promise<StallObservation>;
   /** A direct read of one pull request (never a search), so one just opened is never missed. */
   readPull(pin: MovePin, side: Side, number: number): Promise<MoverPull>;
+  /** W1-T18481: does a kept "nothing to move" answer still hold at this pin? Absent: any moved ref ends the answer. */
+  stillHolds?(settled: SettledAnswer, pin: MovePin): Promise<boolean>;
   /** Is `commit` on the pinned main of that side? */
   onMain(pin: MovePin, side: Side, commit: string): Promise<boolean>;
   /** W1-T14448: the live ledger's lines, read once when a janitor is created, to seed the step it waits on. */
   readLedgerLines?: () => readonly string[];
+}
+
+/** W1-T18481: a kept "nothing to move" answer: both commits it was last found to hold at, and what it rests on. */
+export interface SettledAnswer { publicCommit: string; opsCommit: string; restsOn: AnswerRestsOn }
+
+/** What the mover said its answer rests on, or undefined when it said nothing usable: then any moved ref ends it. */
+function restsOnOf(out: Json): AnswerRestsOn | undefined {
+  const value = out.restsOn as Json | undefined;
+  if (value === null || typeof value !== "object") return undefined;
+  const lists = [value.publicPaths, value.opsPaths, value.owners, value.reservations];
+  return lists.every(list => Array.isArray(list) && list.every(item => typeof item === "string")) ? value as unknown as AnswerRestsOn : undefined;
 }
 
 /** What a janitor keeps between ticks in one daemon process. */
@@ -104,10 +122,12 @@ export interface PlanTaskMoveMemory {
   /** Ticks the held stand-down reason has answered; the row that replaces it names them as previous_ticks. */
   standDownTicks?: number;
   lastStep?: { side: Side; number: number };
+  /** W1-T15569: the task ids the preview carries during apply, then those carried by `lastStep`. */
+  activeIds?: readonly string[];
   /** W1-T16038: the last completed stall observation while `lastStep` holds the gate: the pin it read and the crossing
    *  it saw ahead. The run that opened the step observed too, so this survives into every tick the step holds. */
   stallObserved?: { key: string; dueAtMs: number | undefined };
-  answer?: { key: string; run: MoveRun };
+  answer?: { key: string; run: MoveRun; settled?: SettledAnswer };
   /** W1-T14536: the tick in flight: the phase it is in, set before each awaited port, and when it started; cleared
    *  when it settles. The daemon's plan.move.tick_in_flight row names the phase. */
   inFlight?: { phase: PlanTaskMovePhase; startedAtMs?: number };
@@ -121,6 +141,8 @@ export interface PlanTaskMoveTickInputs {
   log: (step: string, fields: Json) => void;
   /** W1-T14536: the daemon clock's reading as it starts this tick; the in-flight row's age counts from it. */
   startedAtMs?: number;
+  /** Publish before apply can change either catalog, and again when the tick settles. */
+  publishActiveIds?: (ids: readonly string[]) => void;
 }
 export type PlanTaskMoveTickOutcome = { outcome: "off" } | { outcome: "stand_down"; reason: string; detail?: string }
   | { outcome: "step"; step: string };
@@ -137,17 +159,41 @@ const failureOf = (error: unknown): string => error instanceof Error ? (/^[\w.-]
  *  that row decides: the janitor applies a step only after its last one landed or closed, so a newest row with applied
  *  false leaves nothing pending. An unparsable newest row, or one naming no side and pull request, seeds nothing. */
 export function lastStepFromLedger(lines: readonly string[]): { side: Side; number: number } | undefined {
+  const row = newestStepRow(lines);
+  return row === undefined ? undefined : openedStep(row);
+}
+
+/** The newest plan.move.janitor_step row, or undefined when there is none or the newest one is unparsable. */
+function newestStepRow(lines: readonly string[]): Json | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!lines[i]!.includes(PLAN_MOVE_JANITOR_STEP)) continue;
     let row: unknown;
     try { row = JSON.parse(lines[i]!); }
     catch (error) { void error; return undefined; /* The newest row is unreadable: no seed, never an older row. */ }
     if (row === null || typeof row !== "object" || (row as Json).step !== PLAN_MOVE_JANITOR_STEP) continue;
-    const { applied, side, pull_request: number } = row as Json;
-    const opened = applied === true && (side === "public" || side === "ops") && Number.isSafeInteger(number) && (number as number) > 0;
-    return opened ? { side, number: number as number } : undefined;
+    return row as Json;
   }
   return undefined;
+}
+
+/** The step a janitor_step row opened: a row with applied false, or naming no side and pull request, opened none. */
+function openedStep(row: Json): { side: Side; number: number } | undefined {
+  const { applied, side, pull_request: number } = row;
+  const opened = applied === true && (side === "public" || side === "ops") && Number.isSafeInteger(number) && (number as number) > 0;
+  return opened ? { side, number: number as number } : undefined;
+}
+
+/** W1-T15569: the task ids a step's answer or row names: its `ids` batch, else its one `id` (`task_ids` / `task_id` on a row). */
+function carriedIds(source: Json, many: string, one: string): readonly string[] {
+  const list = source[many];
+  if (Array.isArray(list)) return list.map(String);
+  return typeof source[one] === "string" ? [source[one] as string] : [];
+}
+
+/** W1-T15569: the task ids the step the newest row opened carries; none when that row opened no step. */
+export function lastStepIdsFromLedger(lines: readonly string[]): readonly string[] {
+  const row = newestStepRow(lines);
+  return row === undefined || openedStep(row) === undefined ? [] : carriedIds(row, "task_ids", "task_id");
 }
 
 /** A janitor for one daemon process. Given a ledger reader, it resumes the wait on the step the last process opened
@@ -158,7 +204,7 @@ export function createPlanTaskMover(ports: PlanTaskMovePorts): PlanTaskMover {
   try { lines = ports.readLedgerLines?.() ?? []; }
   catch (error) { void error; /* An unreadable ledger seeds nothing; the mover's own WAIT still reads GitHub. */ }
   const last = lastStepFromLedger(lines);
-  if (last) memory.lastStep = last;
+  if (last) { memory.lastStep = last; memory.activeIds = lastStepIdsFromLedger(lines); }
   return { ports, memory };
 }
 
@@ -222,14 +268,24 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
         return standDown(last.state, last.detail);
       }
       memory.lastStep = undefined;
+      memory.activeIds = undefined;
       memory.stallObserved = undefined;
       memory.answer = undefined;
+    }
+    const kept = memory.answer;
+    if (kept?.settled && kept.key !== pin.key && ports.stillHolds) {
+      let holds = false;
+      try { holds = await ports.stillHolds(kept.settled, pin); }
+      catch (error) { void error; /* An unread change is a change: the dry run below reads everything again. */ }
+      if (holds) memory.answer = { ...kept, key: pin.key, settled: { ...kept.settled, publicCommit: pin.publicCommit, opsCommit: pin.opsCommit } };
     }
     let dry = memory.answer?.key === pin.key ? memory.answer.run : undefined;
     if (dry === undefined) {
       enter("dry_run");
       dry = await ports.move(pin, false);
-      memory.answer = KEPT.has(String(dry.out.step)) ? { key: pin.key, run: dry } : undefined;
+      const restsOn = dry.out.step === "none" || dry.out.step === "complete" ? restsOnOf(dry.out) : undefined;
+      memory.answer = KEPT.has(String(dry.out.step)) ? { key: pin.key, run: dry,
+        ...(restsOn ? { settled: { publicCommit: pin.publicCommit, opsCommit: pin.opsCommit, restsOn } } : {}) } : undefined;
     }
     const step = text(dry.out.step) ?? "unknown";
     if (step === "wait") return standDown("mover_pull_request_open");
@@ -245,11 +301,14 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     memory.answer = undefined;
     memory.standDown = undefined;
     enter("apply");
+    memory.activeIds = carriedIds(dry.out, "ids", "id");
+    inputs.publishActiveIds?.(memory.activeIds);
     const ran = await ports.move(pin, true);
     const repository = text(ran.out.repository);
     const opened = ran.out.applied === true && typeof ran.out.pullRequest === "number" && repository !== undefined;
     if (opened) {
       memory.lastStep = { side: repository === pin.publicRepository ? "public" : "ops", number: ran.out.pullRequest as number };
+      memory.activeIds = carriedIds(ran.out, "ids", "id");
       // W1-T16038: the applying run observed at this pin before it opened the step; its answer is the first record.
       const observed = stallObservationOf(ran.out);
       memory.stallObserved = observed === undefined ? undefined : { key: pin.key, dueAtMs: observed.dueAtMs };
@@ -265,6 +324,8 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     const failed = failureOf(error);
     return standDown("tick_failed", failed);
   } finally {
+    if (memory.lastStep === undefined) memory.activeIds = undefined;
+    inputs.publishActiveIds?.(planTaskMoveActiveIds(mover));
     if (memory.inFlight === inFlight) memory.inFlight = undefined;
   }
 }
@@ -273,6 +334,11 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
  *  settles. It only reads the tick's memory. */
 export function planTaskMoveTickPhase(mover: PlanTaskMover): PlanTaskMovePhase | undefined {
   return mover.memory.inFlight?.phase;
+}
+
+/** W1-T15569: the task ids being applied or carried by the open step; cleared when the step settles. */
+export function planTaskMoveActiveIds(mover: PlanTaskMover): readonly string[] {
+  return mover.memory.activeIds ?? [];
 }
 
 /** The daemon's ops catalog feed, read for its outcome only: the private plan never reaches the janitor. */
@@ -322,6 +388,12 @@ function lastLine(stdout: string): Json {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Json : { reason: "answer_not_an_object" };
 }
 
+/** W1-T18481: can this ops catalog patch give the mover work? Only when a record leaves (a removed id line) or a moved
+ *  record comes, goes or changes (its moved_from line). A record filed or revised in ops alone never does. */
+export function opsPatchCanFree(patch: string): boolean {
+  return /^-(?!--).*\bid["']?\s*:/m.test(patch) || /^[+-].*\bmoved_from["']?\s*:/m.test(patch);
+}
+
 /** The host's ports: bounded git reads off the loop, GitHub's REST pull read, and the verb in its own process. */
 export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
   const git = host.git ?? ((root: string) => gitReservationRunnerAsync(root));
@@ -368,7 +440,17 @@ export function planTaskMovePorts(host: PlanTaskMoveHost): PlanTaskMovePorts {
       // The public side only: the gate reads the code root's origin/main. The ops side writes no ref.
       await advancePublicTrackingRef(git(host.publicRoot), pub.commit, pub.listing);
       const key = createHash("sha256").update(pub.listing).update("\0").update(opsHead.listing).digest("hex");
-      return { ops, publicRepository: host.publicRepository, publicCommit: pub.commit, opsCommit: opsHead.commit, key };
+      return { ops, publicRepository: host.publicRepository, publicCommit: pub.commit, opsCommit: opsHead.commit, key,
+        publicRefs: new Set(pub.listing.split("\n").map(line => line.slice(line.indexOf("\t") + 1))) };
+    },
+    stillHolds: async ({ publicCommit, opsCommit, restsOn }, pin) => {
+      const refs = pin.publicRefs;
+      if (!refs || restsOn.owners.some(ref => !refs.has(ref)) || restsOn.reservations.some(ref => refs.has(ref))) return false;
+      const plan = await git(host.publicRoot)(["diff", "--quiet", "--no-ext-diff", publicCommit, pin.publicCommit, "--", ...restsOn.publicPaths]);
+      if (plan.status !== 0) return false;
+      const patch = await git(pin.ops.checkoutDir)(["diff", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "-U0",
+        opsCommit, pin.opsCommit, "--", ...restsOn.opsPaths]);
+      return patch.status === 0 && !opsPatchCanFree(patch.stdout);
     },
     move: async (pin, apply) => await runVerb(pin, apply ? ["--apply"] : []),
     // W1-T16038: the observation parses both catalogs, so it runs in its own process like a step, never on the daemon

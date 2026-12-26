@@ -9,13 +9,14 @@
 // THE CENSUS IS STATIC AND CONSERVATIVE: a file is admitted only when its source is READABLE and
 // matches none of the {@link POOL_REFUSALS}. Anything the census cannot read is refused, never
 // admitted — a false refusal costs one process start, a false admission costs a cross-file leak.
+// It follows the test helpers a file imports: a helper that writes process.env writes it for the pool too.
 //
 // Plain .mjs on purpose: ci runs scripts/test-tier-manifest.mjs under plain node, with no tsx.
 
-import { appendFileSync, globSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, globSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
-import { join, resolve } from "node:path";
+import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** The node flag that makes `node --test` run every file in the runner's own process. */
@@ -67,11 +68,16 @@ export const POOL_REFUSALS = [
     pattern:
       /\bprocess\s*\.\s*(?:on|once|off|addListener|prependListener|prependOnceListener|removeListener|removeAllListeners|setUncaughtExceptionCaptureCallback|setSourceMapsEnabled|umask|exit|abort|kill|emitWarning)\s*\(/,
   },
+  // W1-T17707: these two failed only when pooled, in 22 of the 28 ci-shards that took ~30 minutes instead of ~8 on
+  // 12 green main runs of 2026-12-21. V8 flags are the whole process's, and so are the heap and stack state they read.
+  { name: "V8 flags", pattern: /\bsetFlagsFromString\b/ },
+  { name: "vm context", pattern: /\brunIn(?:New|This)?Context\s*\(/ },
   {
     // runDaemon's in-flight ticker is process-wide. Keep the integration that also drives the
     // worker-heap book in its own test process so the full suite cannot inherit or contend for it.
     name: "daemon heartbeat worker-heap integration",
-    pattern: /(?=[\s\S]*\brunDaemon\s*\()(?=[\s\S]*\bworkerHeapReadings\s*\()/,
+    // Anchored: unanchored, a source without both words was rescanned from every character (up to 2 s a file).
+    pattern: /^(?=[\s\S]*\brunDaemon\s*\()(?=[\s\S]*\bworkerHeapReadings\s*\()/,
   },
 ];
 
@@ -87,15 +93,65 @@ export function censusSource(source) {
   return { admitted: reasons.length === 0, reasons };
 }
 
-/** Read `file` under `root` and judge it. A read error is a refusal, never an admission. */
-export function censusFile(file, { root = ".", readFile = (path) => readFileSync(path, "utf8") } = {}) {
+/** The refusals a helper passes on to every test file that imports it: what it does to the process outlives its own call. */
+const HELPER_REFUSALS = POOL_REFUSALS.filter(({ name }) =>
+  ["process.env write", "process.chdir", "global or prototype assignment", "module mock", "timer fake", "V8 flags"].includes(name));
+
+const IMPORT_SPECIFIER = /(?:\bfrom|\bimport)\s*\(?\s*["']([^"'\n]+)["']/g;
+
+/** The files under test/ that `source` (the text of `file`) imports, by `#test/` alias or relative path. */
+function testImports(file, source) {
+  const found = [];
+  for (const [, specifier] of source.matchAll(IMPORT_SPECIFIER)) {
+    const path = specifier.startsWith("#test/") ? posix.join("test", specifier.slice("#test/".length))
+      : specifier.startsWith(".") ? posix.join(posix.dirname(file), specifier) : "";
+    if (path.startsWith("test/") && /\.[cm]?[jt]s$/.test(path)) found.push(path.replace(/\.js$/, ".ts"));
+  }
+  return found;
+}
+
+/** Why the helpers `source` imports, directly or through another helper, keep `file` out of the pool.
+ *  `helpers` holds what each helper was read as, so a shard reads each one once. */
+function helperReasons(file, source, readHelper, helpers) {
+  const reasons = [];
+  const seen = new Set([file]);
+  const queue = testImports(file, source);
+  while (queue.length > 0) {
+    const helper = queue.pop();
+    if (seen.has(helper)) continue;
+    seen.add(helper);
+    if (!helpers.has(helper)) {
+      try {
+        const text = readHelper(helper);
+        helpers.set(helper, {
+          reasons: HELPER_REFUSALS.filter(({ pattern }) => pattern.test(text)).map(({ name }) => `${name} in ${helper}`),
+          imports: testImports(helper, text),
+        });
+      } catch (error) {
+        // A path that does not exist is an import written inside a fixture string: a real one would fail the file itself.
+        const absent = error?.code === "ENOENT";
+        helpers.set(helper, { reasons: absent ? [] : [`unreadable helper ${helper}: ${error?.message ?? error}`], imports: [] });
+      }
+    }
+    const read = helpers.get(helper);
+    reasons.push(...read.reasons);
+    queue.push(...read.imports);
+  }
+  return reasons;
+}
+
+/** Read `file` under `root` and judge it with the test helpers it imports. A read error is a refusal, never an admission. */
+export function censusFile(file, { root = ".", readFile = (path) => readFileSync(path, "utf8"), helpers = new Map() } = {}) {
   let source;
   try {
     source = readFile(join(root, file));
   } catch (error) {
     return { admitted: false, reasons: [`unreadable: ${error && error.message ? error.message : String(error)}`] };
   }
-  return censusSource(source);
+  const own = censusSource(source);
+  if (!own.admitted) return own;
+  const reasons = helperReasons(file, source, (helper) => readFile(join(root, helper)), helpers);
+  return { admitted: reasons.length === 0, reasons };
 }
 
 /**
@@ -108,13 +164,14 @@ export function partitionPool(files, { fast, root = ".", readFile } = {}) {
   const pooled = [];
   const isolated = [];
   const refusals = {};
+  const helpers = new Map();
   for (const file of files) {
     if (!fastSet.has(file)) {
       isolated.push(file);
       refusals[file] = ["not in the fast tier"];
       continue;
     }
-    const verdict = censusFile(file, { root, readFile });
+    const verdict = censusFile(file, { root, readFile, helpers });
     if (verdict.admitted) pooled.push(file);
     else {
       isolated.push(file);
@@ -148,20 +205,44 @@ export function partitionPool(files, { fast, root = ".", readFile } = {}) {
  * the budget cannot fit, ends location at once: the leak is reported not isolated, with the files the
  * search had narrowed to, and the shard's final status is returned unchanged.
  *
- * @returns {{ status: number, poolDefect: null | { leaker: string | null, victim: string | null, stopped?: true, narrowed?: string[] } }}
+ * A PASSED shard given {@link LEAK_HANDOFF_ENV} does not search at all: it hands the search to another
+ * job ({@link handOffLeakSearch}) and returns, so its result is never held by a diagnostic.
+ *
+ * W1-T18318: `deadlineMs` bounds the WHOLE shard. Each run gets what is left of it and names, through
+ * `onCut`, the files it did not finish; no later run starts. A cut shard has status 1 and `unreported`.
+ *
+ * @returns {{ status: number, poolDefect: null | { leaker: string | null, victim: string | null, stopped?: true, narrowed?: string[], handedOff?: true }, unreported?: string[] }}
  */
-export function runShardWithPool(files, { fast, root = ".", readFile, run, log = (line) => console.error(line), now = Date.now, env = process.env }) {
+export function runShardWithPool(files, { fast, root = ".", readFile, run: spawnRun, log = (line) => console.error(line), now = Date.now, env = process.env, deadlineMs }) {
+  const deadlineAt = deadlineMs === undefined ? undefined : now() + deadlineMs;
+  let unreported;
+  const run = (subset, opts) => {
+    if (deadlineAt === undefined || opts.role === "locate") return spawnRun(subset, opts);
+    const leftMs = Math.ceil(deadlineAt - now());
+    let unfinished = subset;
+    const status = leftMs > 0
+      ? spawnRun(subset, { ...opts, deadlineMs: leftMs, onCut: (names) => { unfinished = names; } })
+      : RUN_PAST_DEADLINE;
+    if (status !== RUN_PAST_DEADLINE) return status;
+    unreported = [...(unreported ?? []), ...unfinished];
+    return 1;
+  };
   const { pooled, isolated } = partitionPool(files, { fast, root, readFile });
-  if (pooled.length < 2) return { status: run(files, { pool: false, role: "rest" }), poolDefect: null };
+  if (pooled.length < 2) {
+    const only = run(files, { pool: false, role: "rest" });
+    return { status: only, poolDefect: null, ...(unreported ? { unreported } : {}) };
+  }
 
   let status = 0;
   let leaked = false;
   const poolStarted = now();
   const poolStatus = run(pooled, { pool: true, role: "pool" });
   const poolMs = Math.max(1, now() - poolStarted);
+  if (unreported) return { status: 1, poolDefect: null, unreported: [...unreported, ...isolated] };
   if (poolStatus !== 0) {
     log(`pure-test-pool: the pool of ${pooled.length} file(s) failed (status ${poolStatus}); re-running them isolated once.`);
     const again = run(pooled, { pool: false, role: "rerun" });
+    if (unreported) return { status: 1, poolDefect: null, unreported: [...unreported, ...isolated] };
     if (again !== 0) {
       status = again;
       log("pure-test-pool: the pooled files also fail isolated — a test failure, not a pool defect.");
@@ -175,48 +256,83 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run, log =
   }
   let poolDefect = null;
   if (leaked) {
+    if (status === 0 && handOffLeakSearch(pooled, { poolMs, env, log })) {
+      return { status, poolDefect: { leaker: null, victim: null, handedOff: true } };
+    }
     log(`pure-test-pool: every pooled file passes isolated; locating the leak among ${pooled.length} file(s) (shard status ${status} is already final).`);
-    const cancelAtMs = jobCancelAtMs(env);
-    const seconds = (ms) => Math.round(ms / 1000);
-    let probes = 0;
-    let probeMsTotal = 0;
-    poolDefect = locateLeak(pooled, (subset) => {
-      const ending = `${subset.length} file(s) ending ${subset.at(-1)}`;
-      const averageMs = probes > 0 ? probeMsTotal / probes : poolMs;
-      const leftMs = cancelAtMs === undefined ? Infinity : cancelAtMs - now();
-      const deadlineMs = Math.min(poolMs, leftMs - averageMs);
-      if (deadlineMs < averageMs) {
-        log(
-          `pure-test-pool: locate probe ${probes + 1} NOT STARTED (${ending}): the job has ${seconds(leftMs)}s left, ` +
-            `and a probe needs ~${seconds(averageMs)}s plus as much again for the job to finish — location stops.`,
-        );
-        return null;
-      }
-      probes += 1;
-      const started = now();
-      const probeStatus = run(subset, { pool: true, quiet: true, role: "locate", deadlineMs: Math.ceil(deadlineMs) });
-      probeMsTotal += now() - started;
-      if (probeStatus === RUN_PAST_DEADLINE) {
-        log(
-          `pure-test-pool: locate probe ${probes} HUNG (${ending}): killed at its ${seconds(deadlineMs)}s deadline ` +
-            `(the full pool run took ${seconds(poolMs)}s) — location stops.`,
-        );
-        return null;
-      }
-      log(`pure-test-pool: locate probe ${probes}: ${ending} -> status ${probeStatus}`);
-      return probeStatus;
-    });
-    const narrowed = poolDefect.narrowed
-      ? `; location stopped, the leak lies among these ${poolDefect.narrowed.length} file(s): ${poolDefect.narrowed.join(" ")}`
-      : "";
-    log(
-      `pure-test-pool: POOL DEFECT — every pooled file passes isolated but the pool failed; ` +
-        `leaking file: ${poolDefect.leaker ?? "not isolated to one file"}` +
-        (poolDefect.victim ? ` (first failing alongside it: ${poolDefect.victim})` : "") +
-        ` after ${probes} probe(s)${narrowed}. Add the leak to the census in scripts/pure-test-pool.mjs.`,
-    );
+    const cancelAtMs = Math.min(jobCancelAtMs(env) ?? Infinity, deadlineAt ?? Infinity);
+    poolDefect = searchLeak(pooled, { poolMs, run, log, now, cancelAtMs: cancelAtMs === Infinity ? undefined : cancelAtMs });
   }
-  return { status, poolDefect };
+  return { status, poolDefect, ...(unreported ? { unreported } : {}) };
+}
+
+/** Where a PASSED shard writes its leak search for the job that runs it later (.github/workflows/pool-leak-search.yml). */
+export const LEAK_HANDOFF_ENV = "RMD_POOL_LEAK_HANDOFF";
+
+/**
+ * Write the search a passed shard still owes to {@link LEAK_HANDOFF_ENV}, so its result is reported now
+ * and not after up to ~18 minutes of probes (2026-12-21 #23087: 4/8 and 8/8 were held 19 and 18 minutes).
+ * Returns false when no path is set or the write fails: the caller then searches in place, so a search
+ * is never dropped. A FAILED shard always searches in place — its log is what the fix lane reads.
+ */
+export function handOffLeakSearch(pooled, { poolMs, env = process.env, log }) {
+  const path = env[LEAK_HANDOFF_ENV];
+  if (!path) return false;
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ version: 1, poolMs, pooled })}\n`);
+  } catch (error) {
+    log(`pure-test-pool: the leak search could not be handed off (${error.message}); it runs here.`);
+    return false;
+  }
+  log(
+    `pure-test-pool: every pooled file passes isolated; this shard passed, so its result is reported now and ` +
+      `the leak search among ${pooled.length} file(s) is handed to ${path}.`,
+  );
+  return true;
+}
+
+/** Search `pooled` for the leaking file under the bounds {@link runShardWithPool} states, and log the POOL DEFECT line. */
+export function searchLeak(pooled, { poolMs, run, log, now = Date.now, cancelAtMs }) {
+  const seconds = (ms) => Math.round(ms / 1000);
+  let probes = 0;
+  let probeMsTotal = 0;
+  const poolDefect = locateLeak(pooled, (subset) => {
+    const ending = `${subset.length} file(s) ending ${subset.at(-1)}`;
+    const averageMs = probes > 0 ? probeMsTotal / probes : poolMs;
+    const leftMs = cancelAtMs === undefined ? Infinity : cancelAtMs - now();
+    const deadlineMs = Math.min(poolMs, leftMs - averageMs);
+    if (deadlineMs < averageMs) {
+      log(
+        `pure-test-pool: locate probe ${probes + 1} NOT STARTED (${ending}): the job has ${seconds(leftMs)}s left, ` +
+          `and a probe needs ~${seconds(averageMs)}s plus as much again for the job to finish — location stops.`,
+      );
+      return null;
+    }
+    probes += 1;
+    const started = now();
+    const probeStatus = run(subset, { pool: true, quiet: true, role: "locate", deadlineMs: Math.ceil(deadlineMs) });
+    probeMsTotal += now() - started;
+    if (probeStatus === RUN_PAST_DEADLINE) {
+      log(
+        `pure-test-pool: locate probe ${probes} HUNG (${ending}): killed at its ${seconds(deadlineMs)}s deadline ` +
+          `(the full pool run took ${seconds(poolMs)}s) — location stops.`,
+      );
+      return null;
+    }
+    log(`pure-test-pool: locate probe ${probes}: ${ending} -> status ${probeStatus}`);
+    return probeStatus;
+  });
+  const narrowed = poolDefect.narrowed
+    ? `; location stopped, the leak lies among these ${poolDefect.narrowed.length} file(s): ${poolDefect.narrowed.join(" ")}`
+    : "";
+  log(
+    `pure-test-pool: POOL DEFECT — every pooled file passes isolated but the pool failed; ` +
+      `leaking file: ${poolDefect.leaker ?? "not isolated to one file"}` +
+      (poolDefect.victim ? ` (first failing alongside it: ${poolDefect.victim})` : "") +
+      ` after ${probes} probe(s)${narrowed}. Add the leak to the census in scripts/pure-test-pool.mjs.`,
+  );
+  return poolDefect;
 }
 
 /**
@@ -303,6 +419,9 @@ export function jobCancelAtMs(env = process.env) {
 export const POOL_RUN_MARKER_ENV = "RMD_POOL_RUN_MARKER";
 
 const MARKER_MODULE = fileURLToPath(new URL("./pool-run-marker.mjs", import.meta.url));
+/** Puts the modules' shared state back between the files of one process (scripts/pool-state-resets.mjs). */
+const STATE_RESETS_MODULE = new URL("./pool-state-resets.mjs", import.meta.url).href;
+const CHECKOUT = fileURLToPath(new URL("..", import.meta.url)).replace(/[\\/]$/, "");
 const TALLY_REPORTER = fileURLToPath(new URL("./pool-run-tally.mjs", import.meta.url));
 
 /** The extra `node --test` arguments and env one judged run needs, and how to read what it left. */
@@ -481,21 +600,51 @@ export function unreportedFilesIn(output) {
   return [...files].filter(Boolean);
 }
 
-/** Keep each attempt's selection and summaries even if the final tally never gets written. */
+/** Keep each attempt's selection and summaries even if the final tally never gets written.
+ *  A pool gives no file its own summary, so there each top-level test leaves its file and result. */
 export async function* recordTestFileSummaries(source, path) {
+  const pooled = process.execArgv.includes(POOL_ISOLATION_FLAG);
   appendFileSync(path, `${JSON.stringify(process.argv.slice(1))}\n`);
   for await (const event of source) {
     if (event.type === "test:summary" && typeof event.data.file === "string") {
       appendFileSync(path, `${JSON.stringify(event.data.file)}\n`);
+    } else if (pooled && event.data?.nesting === 0 && (event.type === "test:enqueue" || event.type === "test:complete")) {
+      const { testId: id, file, details } = event.data;
+      appendFileSync(path, `${JSON.stringify({ id, file, passed: details?.passed === true })}\n`);
     }
     yield event;
   }
+}
+
+/** The pooled files whose every top-level test passed. The pool enqueues all its tests, in file order, before
+ *  it runs one. A test a helper created names the helper, so it counts for the files on both sides of it. */
+function passedPooledFiles(tests, selection, root) {
+  const given = new Set(selection.map((file) => realOrResolved(resolve(root, file))));
+  const seen = new Set();
+  const open = new Set();
+  let previous;
+  let orphanOpen = false;
+  for (const { file, passed } of tests.values()) {
+    const own = typeof file === "string" ? realOrResolved(resolve(root, file)) : undefined;
+    if (!given.has(own)) {
+      if (passed) continue;
+      orphanOpen = true;
+      open.add(previous);
+      continue;
+    }
+    seen.add(own);
+    if (!passed || orphanOpen) open.add(own);
+    orphanOpen = false;
+    previous = own;
+  }
+  return [...seen].filter((file) => !open.has(file));
 }
 
 export function unfinishedTestFiles(files, path, root) {
   const text = readFileSync(path, "utf8");
   let selection = files;
   const finished = new Set();
+  const pooledTests = new Map();
   // A kill can cut short the retry's selection record. Keep the earlier evidence until a
   // complete record establishes that another attempt has begun.
   for (const line of text.split("\n").slice(0, -1)) {
@@ -503,11 +652,27 @@ export function unfinishedTestFiles(files, path, root) {
     if (Array.isArray(record)) {
       selection = record;
       finished.clear();
+    } else if (typeof record === "object") {
+      pooledTests.set(record.id, record);
     } else {
       finished.add(realOrResolved(resolve(root, record)));
     }
   }
+  for (const file of passedPooledFiles(pooledTests, selection, root)) finished.add(file);
   return selection.filter((file) => !finished.has(realOrResolved(resolve(root, file))));
+}
+
+/** Every live process of the ended run `group` in `ps` output: its process group, and each descendant of
+ *  one, because a test's child may have moved to a group of its own. */
+function survivorsOf(group, psOutput) {
+  const rows = psOutput.split("\n").map((line) => /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line)).filter(Boolean)
+    .map(([, pgid, pid, ppid, stat, args]) => ({ pgid: Number(pgid), pid: Number(pid), ppid: Number(ppid), stat, args }));
+  const ours = new Set(rows.filter(({ pgid }) => pgid === group).map(({ pid }) => pid));
+  for (let before = -1; before !== ours.size;) {
+    before = ours.size;
+    for (const { pid, ppid } of rows) if (ours.has(ppid)) ours.add(pid);
+  }
+  return rows.filter(({ pid, stat }) => ours.has(pid) && !stat.startsWith("Z"));
 }
 
 /** Keep the inherited output streaming. With a deadline, isolate the runner's process group
@@ -517,20 +682,20 @@ export function spawnWithinTestDeadline(spawn, args, options, { deadlineMs, pool
   const detached = !pool && process.platform !== "win32";
   const result = spawn(process.execPath, args, { ...options, timeout: deadlineMs, killSignal: "SIGKILL", ...(detached ? { detached } : {}) });
   if (detached && result.error?.code === "ETIMEDOUT" && result.pid > 0) {
+    let moved = [];
     try {
-      const members = spawn("ps", ["-ww", "-g", String(result.pid), "-o", "pgid=,pid=,stat=,args="], { encoding: "utf8" });
-      for (const line of (members.stdout ?? "").trim().split("\n")) {
-        const member = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-        if (member && Number(member[1]) === result.pid && !member[3].startsWith("Z")) {
-          log(`test-judge: ending descendant ${member[2]}: ${member[4]}`);
-        }
-      }
+      const listed = spawn("ps", ["-ww", "-e", "-o", "pgid=,pid=,ppid=,stat=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+      const survivors = survivorsOf(result.pid, listed.stdout ?? "");
+      for (const { pid, args: command } of survivors) log(`test-judge: ending descendant ${pid}: ${command}`);
+      moved = survivors.filter(({ pgid }) => pgid !== result.pid);
     } finally {
-      try {
-        process.kill(-result.pid, "SIGKILL");
-      } catch (error) {
-        // The descendants may have exited on their own while ps was running.
-        if (error.code !== "ESRCH") throw error;
+      for (const target of [-result.pid, ...moved.map(({ pid }) => pid)]) {
+        try {
+          process.kill(target, "SIGKILL");
+        } catch (error) {
+          // The descendants may have exited on their own while ps was running.
+          if (error.code !== "ESRCH") log(`test-judge: could not end ${target}: ${error.code}`);
+        }
       }
     }
   }
@@ -545,12 +710,17 @@ export function spawnWithinTestDeadline(spawn, args, options, { deadlineMs, pool
  */
 export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, role, prefix = "pure-test-pool", log = (line) => console.error(line), env = process.env, deadlineMs }) {
   const judged = prepareJudgedRun({ files, root: cwd });
+  // The resets put THIS checkout's TypeScript modules back: they load only in its own pools, which all load tsx.
+  // A pool of another folder's files (a test's fixture) shares none of those modules.
+  const resets = pool && args.includes("tsx") && resolve(cwd) === CHECKOUT ? ["--import", STATE_RESETS_MODULE] : [];
   try {
-    const result = spawnWithinTestDeadline(spawn, [...args, ...judged.args, ...files], {
+    const result = spawnWithinTestDeadline(spawn, [...args, ...resets, ...judged.args, ...files], {
       cwd,
       stdio: quiet ? "ignore" : "inherit",
-      env: { ...env, ...judged.env },
-    }, { deadlineMs, pool, log });
+      // A test that drives runShardWithPool itself must never write this shard's handoff.
+      env: { ...env, ...judged.env, [LEAK_HANDOFF_ENV]: undefined },
+      // A quiet pool is a leak probe: one process, left in its caller's group.
+    }, { deadlineMs, pool: pool && quiet, log });
     const pastDeadline = deadlineMs > 0 && result.error?.code === "ETIMEDOUT";
     if (pastDeadline && !pool) return RUN_PAST_DEADLINE;
     const status = result.status ?? (result.signal ? 1 : 0);

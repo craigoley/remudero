@@ -44,6 +44,8 @@ export const GENERATION_MESSAGES = {
   githubDelivery: "rmd.github_delivery",
   /** W1-T14986: generation -> supervisor, the hook config the listener answers with. */
   githubHookConfig: "rmd.github_hook_config",
+  /** W1-T17589: supervisor -> active generation, the hour ran over serve's CPU budget; profile your threads. */
+  threadProfile: "rmd.thread_profile",
 } as const;
 
 export interface GenerationMessage {
@@ -137,6 +139,13 @@ export function onSwapProbeRequest(channel: GenerationChannel, probe: (request: 
     const { trigger, generation, sha, fromSha } = message;
     if (typeof trigger !== "string" || !SWAP_PROBE_TRIGGERS.includes(trigger) || typeof generation !== "number" || typeof sha !== "string") return;
     probe({ trigger: trigger as SwapProbeTrigger, generation, sha, ...(typeof fromSha === "string" ? { fromSha } : {}) });
+  });
+}
+
+/** W1-T17589: the supervisor's ask to profile this generation's threads (and its read-model child's). */
+export function onThreadProfileRequest(channel: GenerationChannel, profile: (reason: string) => void): void {
+  channel.onMessage((message) => {
+    if (message.type === GENERATION_MESSAGES.threadProfile) profile(message.reason ?? "over_budget");
   });
 }
 
@@ -264,6 +273,11 @@ export function readModelWarmProbe(readModel: Pick<ReadModelWorkerHandle, "bodie
   };
 }
 
+/** The requests that came in on the private socket. */
+const supervisorRequests = new WeakSet<IncomingMessage>();
+/** W1-T18973: whether the supervisor asked, over the private socket. Its smoke GETs test a route; nobody looks at the answer. */
+export const isSupervisorRequest = (req: IncomingMessage): boolean => supervisorRequests.has(req);
+
 /**
  * The private listener: `/v1/ready` answers here and nowhere else; every other request is handed to
  * the real server's own listeners, so the supervisor's smoke GETs exercise the routes a client will.
@@ -275,6 +289,7 @@ export async function listenReadiness(server: Server, socketPath: string, probes
   const privateServer = createServer((req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? "/", "http://localhost");
     if (url.pathname !== SERVE_READY_PATH) {
+      supervisorRequests.add(req);
       if (readToken && !req.headers.authorization) req.headers.authorization = `Bearer ${readToken}`;
       for (const listener of server.listeners("request") as Array<(a: IncomingMessage, b: ServerResponse) => void>) listener(req, res);
       return;

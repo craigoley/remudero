@@ -1,10 +1,10 @@
 import { existsSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { isAbsolute, join, posix } from "node:path";
 import { isMap, isScalar, isSeq, parseDocument, type Scalar, type YAMLMap } from "yaml";
 import { breMetacharsIn } from "./bre-metachars.js";
 import { isPlacedTestPath, type Task } from "./plan.js";
 import { grepProofTargetNamesNoFile, parseWhitelistedProof, type GrepProofTargetReader } from "./review.js";
-import { designCreatedPaths, filesCoverPath, rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
+import { designCreatedPaths, filesCoverPath, proofScopeViolations, rule15FilingViolation, rulingVerifyViolation } from "./task-linter.js";
 
 /** While `state/DRAFT_AUTOFIX_OFF` exists the draft rung lints a drafted fragment as it came from the model, so every
  *  blocking violation spends a redraft as it did before the repair existed. */
@@ -35,7 +35,7 @@ export interface DraftRepair {
 export const AUTOFIXABLE_DRAFT_CHECKS: ReadonlySet<string> = new Set([
   "draft-placeholder-title", "draft-path-missing", "draft-test-unplaced", "shard-shape", "ruling-verify", "rule15-filing",
   "proof-dialect", "proof-resolvability", "proof-grep-safety", "draft-directory-grep", "grep-proof-bare-identifier",
-  "created-path-undeclared",
+  "created-path-undeclared", "proof-scope",
 ]);
 
 /** The checks a `grep:` proof with no file target, or with `^`/`$` anchors, raises; {@link repairedGrepProof} fixes them. */
@@ -224,6 +224,35 @@ function declaresWorkflowPath(files: readonly string[]): boolean {
   return files.some((f) => f.trim().replace(/^\.\//, "").startsWith(".github/workflows/"));
 }
 
+function stringsOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+}
+
+/** Folders a checkout holds on disk that no commit's tree does: git's own, and the linked dependencies. */
+const OUTSIDE_THE_TREE = /(?:^|\/)(?:\.git|node_modules)(?:\/|$)/i;
+
+/** The undeclared files this task's proofs name that `files:` may declare: the path proof-scope itself reports, criterion
+ *  by criterion, kept only when it is a plain repo-relative path to a file the checkout holds. An absent path is never
+ *  declared (W1-T9307), nor one that leaves the repository, nor a workflow file: the fleet cannot push one, so dispatch
+ *  parks a task that declares it (W1-T5351), and that is its author's choice. */
+function declarableProofPaths(target: Record<string, unknown>, facts: Pick<DraftRepairFacts, "pathExists" | "pathIsDirectory">): string[] {
+  const files = stringsOf(target["files"]);
+  const criteria = Array.isArray(target["acceptance"]) ? target["acceptance"] as unknown[] : [];
+  const paths: string[] = [];
+  for (const criterion of criteria) {
+    if (typeof criterion !== "object" || criterion === null) continue;
+    const { proof, satisfied_by } = criterion as Record<string, unknown>;
+    if (typeof proof !== "string") continue;
+    // The claim is left out, so no text but the lint's own can stand before the path it names.
+    const task = { files: [...files, ...paths], verify: target["verify"], acceptance: [{ claim: "", proof, satisfied_by }] } as unknown as Task;
+    const path = /^criterion 1 \(""\) proof names "(.+?)", which is OUTSIDE /.exec(proofScopeViolations(task)[0]?.message ?? "")?.[1];
+    if (path === undefined || path.includes("..") || path.includes("\\") || isAbsolute(path) || posix.normalize(path) !== path
+      || path.endsWith("/") || OUTSIDE_THE_TREE.test(path) || declaresWorkflowPath([path])) continue;
+    if (facts.pathExists(path) && facts.pathIsDirectory?.(path) !== true) paths.push(path);
+  }
+  return paths;
+}
+
 function stringOf(node: YAMLMap, key: string): string | undefined {
   const value: unknown = node.get(key);
   return typeof value === "string" ? value : undefined;
@@ -250,6 +279,8 @@ function pathPattern(path: string): RegExp {
  *   target and anchor fixes of {@link repairedGrepProof}, the two most common causes of a redraft (2026-11-28..12-04).
  * - `created-path-undeclared`: each path a design line `CREATES: <path>` names that no `files:` entry covers is appended to
  *   `files:` (W1-T16628); a path holding `..` or absolute is never added.
+ * - `proof-scope`: each file a proof names outside `files:` is appended to it, the lint's own remedy, only when the
+ *   checkout holds that file (W1-T17561). It runs last, so every other fixer reads `files:` as the task declared it.
  * Bytes outside the edited scalars are kept. A result that does not re-parse to exactly the intended change comes back
  * as the original fragment with nothing repaired.
  */
@@ -285,11 +316,28 @@ export function repairDraftedFragment(
     return true;
   };
 
+  /** Append paths to a task's non-empty `files:` list, in its own block or flow style. */
+  const appendFiles = (node: YAMLMap, target: Record<string, unknown>, added: readonly string[]): boolean => {
+    const filesNode = node.get("files", true);
+    const filesTarget = target["files"];
+    const last = isSeq(filesNode) ? filesNode.items.at(-1) : undefined;
+    if (added.length === 0 || !isSeq(filesNode) || !Array.isArray(filesTarget) || !isScalar(last) || !last.range) return false;
+    const lineStart = fragmentYaml.lastIndexOf("\n", last.range[0] - 1) + 1;
+    const bullet = /^[ \t]*-[ \t]+$/.exec(fragmentYaml.slice(lineStart, last.range[0]));
+    if (filesNode.flow !== true && bullet === null) return false;
+    const lineEnd = fragmentYaml.indexOf("\n", last.range[1]);
+    const text = (path: string) => (/^[\w.][\w@+./-]*$/.test(path) ? path : JSON.stringify(path));
+    if (filesNode.flow === true) inserts.push({ at: last.range[1], text: added.map((p) => `, ${text(p)}`).join("") });
+    else inserts.push({ at: lineEnd < 0 ? fragmentYaml.length : lineEnd, text: added.map((p) => `\n${bullet![0]}${text(p)}`).join("") });
+    filesTarget.push(...added);
+    return true;
+  };
+
   for (const [index, node] of document.contents.items.entries()) {
     const target = intended[index] as Record<string, unknown> | undefined;
     if (!isMap(node) || typeof target !== "object" || target === null) continue;
     const id = stringOf(node, "id") ?? "";
-    const files = (target["files"] as unknown[] | undefined)?.filter((f): f is string => typeof f === "string") ?? [];
+    const files = stringsOf(target["files"]);
     let title = stringOf(node, "title") ?? "";
 
     const titleNode = node.get("title", true);
@@ -333,28 +381,16 @@ export function repairDraftedFragment(
 
     // A path the design says the task CREATES is a path it touches, so `files:` declares it (W1-T16628).
     if (checks.has("created-path-undeclared") && typeof target["design"] === "string") {
-      const filesNode = node.get("files", true);
-      const filesTarget = target["files"];
-      const last = isSeq(filesNode) ? filesNode.items.at(-1) : undefined;
-      if (isSeq(filesNode) && Array.isArray(filesTarget) && isScalar(last) && last.range) {
-        const declared = filesTarget.filter((f): f is string => typeof f === "string");
-        const added: string[] = [];
-        for (const created of designCreatedPaths(target["design"])) {
-          const path = created.replace(/^\.\//, "");
-          if (path.includes("..") || isAbsolute(path) || filesCoverPath([...declared, ...added], path)) continue;
-          added.push(path);
-        }
-        const lineStart = fragmentYaml.lastIndexOf("\n", last.range[0] - 1) + 1;
-        const bullet = /^[ \t]*-[ \t]+$/.exec(fragmentYaml.slice(lineStart, last.range[0]));
-        if (added.length > 0 && (filesNode.flow === true || bullet !== null)) {
-          const lineEnd = fragmentYaml.indexOf("\n", last.range[1]);
-          const text = (path: string) => (/^[\w.][\w@+./-]*$/.test(path) ? path : JSON.stringify(path));
-          if (filesNode.flow === true) inserts.push({ at: last.range[1], text: added.map((p) => `, ${text(p)}`).join("") });
-          else inserts.push({ at: lineEnd < 0 ? fragmentYaml.length : lineEnd, text: added.map((p) => `\n${bullet![0]}${text(p)}`).join("") });
-          filesTarget.push(...added);
-          files.push(...added);
-          repaired.push(`created-path:${id}`);
-        }
+      const declared = stringsOf(target["files"]);
+      const added: string[] = [];
+      for (const created of designCreatedPaths(target["design"])) {
+        const path = created.replace(/^\.\//, "");
+        if (path.includes("..") || isAbsolute(path) || filesCoverPath([...declared, ...added], path)) continue;
+        added.push(path);
+      }
+      if (appendFiles(node, target, added)) {
+        files.push(...added);
+        repaired.push(`created-path:${id}`);
       }
     }
 
@@ -395,12 +431,17 @@ export function repairDraftedFragment(
         for (const fix of fixed) repaired.push(`${fix}:${id}`);
       }
     }
+
+    if (checks.has("proof-scope") && appendFiles(node, target, declarableProofPaths(target, facts))) {
+      repaired.push(`proof-scope:${id}`);
+    }
   }
 
   if (edits.size === 0 && inserts.length === 0) return unchanged;
   const operations = [
     ...[...edits].map(([node, edit]) => ({ start: node.range![0], end: node.range![1], text: edit.text })),
-    ...inserts.map(({ at, text }) => ({ start: at, end: at, text })),
+    // Applied from the end back, so of two inserts at one offset the later goes in first and lands after the earlier.
+    ...[...inserts].reverse().map(({ at, text }) => ({ start: at, end: at, text })),
   ].sort((a, b) => b.start - a.start);
   let out = fragmentYaml;
   for (const op of operations) out = out.slice(0, op.start) + op.text + out.slice(op.end);

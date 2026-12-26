@@ -39,6 +39,7 @@ import { projectionAgesWithTheClock } from "./board.js";
 import { systemClock, type Clock } from "./clock.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
+import { BOARD_RESUME_SAVE_ROWS, readBoardResume, savedBoardCode, writeBoardResume } from "./board-resume.js";
 import { factAliasReady, runWorkerRow } from "./ledger-projector.js";
 import type { Plan, Task } from "./plan.js";
 import { withWriteTransaction, type ReadModelDb, type ReadModelLease, type ReadModelStatement } from "./read-model-db.js";
@@ -441,6 +442,9 @@ export interface BoardProjectionOptions {
   deriveFromRows?: boolean;
   /** Each ingest's fresh fact rows, in the order read: a feed that takes each row once (the now view's recent feed). */
   onIngest?: (rows: ReadonlyArray<Row>) => void;
+  /** W1-T18574: resume the fold a former projection of this store saved, and save this one's. `extra` is what the
+   *  caller folded from `onIngest` beside it; `code` is the text of the code that made it. Omitted ⇒ always read in full. */
+  resume?: { code: string; save(): unknown; load(extra: unknown): void };
   /** W1-T9718: the slices one oracle rotation audits in turn; {@link BOARD_ORACLE_SLICES} when omitted. */
   oracleSlices?: number;
   /** W1-T9716: the task-bucket cache's bound in body bytes; {@link BOARD_TASK_CACHE_BYTES} when omitted, 0 turns it off. */
@@ -532,6 +536,8 @@ export interface BoardProjection {
    * length of each kept row's source text (a fact row's ledger body; a stand-in's source columns).
    */
   size(): { rows: number; keptBytes: number };
+  /** W1-T18574: saves the fold for the next projection of this store, unless it is saved already or a first load is under way. */
+  save(): void;
   /** Derives with no reuse, diffs it against the held board, and heals every mismatch. */
   oracle(): BoardOracleResult;
 }
@@ -600,13 +606,14 @@ function actedHold(row: Row): boolean {
 }
 
 const windowRules = (window: BoardRetentionWindow, reader: string): BoardRetentionRule[] => [
-  // A stand-in is the first row of its run's window when the run's fact rows all fall before it; the day is inside its
-  // week, so the week's rule keeps the day's too.
+  // A worker's stand-in is the first row of its run's window when the run's fact rows all fall before it; the day is inside
+  // its week, so the week's rule keeps the day's too. A `run_activity` stand-in is held by no rule here (W1-T18931): it
+  // carries no cost and is its run's newest row, so it neither adds a cost nor comes before the row that does.
   { reader: `${reader}: each run's first row in the window`, steps: "*", fields: ["run_id", "ts"], kind: "first", window, key: (row, f) => (f.standIn ? undefined : runKey(row)) },
   { reader: `${reader}: each run's first verdict in the window`, steps: ["verdict"], fields: ["run_id", "ts", "cost_usd", "task_id"], kind: "first", window, key: (row) => (row.step === "verdict" ? runKey(row) : undefined) },
   { reader: `${reader}: each run's first costed row in the window`, steps: "*", fields: ["run_id", "ts", "cost_usd", "task_id"], kind: "first", window, key: (row, f) => (!f.standIn && typeof row.cost_usd === "number" ? runKey(row) : undefined) },
   ...(window === "iso-week" ? [{
-    reader: `${reader}: the stand-ins in the window`, steps: [BOARD_RUN_ACTIVITY_STEP, WORKER_ACTIVITY_STAND_IN_STEP], fields: ["run_id", "ts", "cost_usd", "task_id"], kind: "all" as const, window,
+    reader: `${reader}: the workers' stand-ins in the window`, steps: [WORKER_ACTIVITY_STAND_IN_STEP], fields: ["run_id", "ts", "cost_usd", "task_id"], kind: "all" as const, window,
     key: (row: Row, f: BoardRowFacts) => (f.standIn && runKey(row) ? "stand-in" : undefined),
   }] : []),
 ];
@@ -643,6 +650,44 @@ export const BOARD_ROW_RETENTION: readonly BoardRetentionRule[] = [
 /** Fields a reader tests on every row before it looks at the step: `nowActions` and `automergeHoldFromLedger` scope by
  *  `pr_number` first. A read of one names no step's payload, so the census does not count it. */
 export const BOARD_ROW_PROBE_FIELDS: ReadonlySet<string> = new Set(["pr_number"]);
+
+/**
+ * W1-T18931: fields a reader reads off a row that no rule holds for it: it sees the row only while another reader's rule
+ * keeps it. Declared so the cut below leaves them. `derivePrQueue` shows a fix that waits on a review this way.
+ */
+export const BOARD_ROW_PASSING_READS: ReadonlyArray<Pick<BoardRetentionRule, "reader" | "fields"> & { readonly steps: readonly string[] }> = [
+  { reader: "derivePrQueue (board.ts): a fix round that waits on a review", steps: ["sweep.fix_deferred_review_in_flight"], fields: ["pr_number", "head", "review_run"] },
+  { reader: "derivePrQueue (board.ts): the review run an attempt names", steps: ["review.provider_provenance"], fields: ["review_attempt_id", "run_id"] },
+  {
+    reader: "derivePrQueue (board.ts): what ends the wait", fields: ["head_sha", "run_id", "review_attempt_id", "pr_number"],
+    steps: ["fix.dispatch", "review.posted", "review.stood_down", "review.post_refused", "review.replay_input", "review.skipped_closed_lifecycle",
+      "review.run_threw", "review.capped_pass_held", "review.dispatch_hold_held"],
+  },
+];
+
+/** The fields every kept row keeps: those a reader tests before it looks at the step, and those of the rules over "*". */
+const FIELDS_OF_EVERY_STEP: readonly string[] = [
+  "step", ...BOARD_ROW_PROBE_FIELDS, ...BOARD_ROW_RETENTION.flatMap((rule) => (rule.steps === "*" ? rule.fields : [])),
+];
+
+/** W1-T18931: the fields the now view's readers may read off a row of `step`: what is declared over that step. */
+export function boardRowFields(step: unknown): ReadonlySet<string> {
+  const declared = [...BOARD_ROW_RETENTION, ...BOARD_ROW_PASSING_READS].filter((read) => read.steps !== "*" && read.steps.includes(step as string));
+  return new Set([...FIELDS_OF_EVERY_STEP, ...declared.flatMap((read) => read.fields)]);
+}
+
+/**
+ * W1-T18931: `row` with its readers' fields only, in the row's own key order; `row` itself when it has no other. The fact
+ * store keeps the whole row, and every derive reads it there. OBSERVED 2026-12-24 on core: 186,361 kept rows took 226 MiB
+ * in each view thread, and most of their text was in fields no reader reads.
+ */
+export function readerRow(row: Row, fields: ReadonlySet<string> = boardRowFields(row.step)): Row {
+  const keys = Object.keys(row);
+  if (keys.every((key) => fields.has(key))) return row;
+  const cut: Row = {};
+  for (const key of keys) if (fields.has(key)) setOwnProperty(cut, key, row[key]);
+  return cut;
+}
 
 function windowStartOf(window: BoardRetentionWindow, row: Row): number | undefined {
   if (typeof row.ts !== "string") return undefined;
@@ -843,6 +888,78 @@ function extendPlanOnly(sets: PlanOnlySets, more: readonly StepRow[]): PlanOnlyS
   return { filing, reviewed, rows: sets.rows + more.length, bytes };
 }
 
+type Held1 = { row: Row; ord: Ord; window?: number };
+type RuleRows = {
+  one: Map<string, Held1>;
+  all: Map<string, { window?: number; rows: Set<Row> }>;
+  runs: Map<string, { anchor?: Held1; members: Held1[] }>;
+};
+interface KeptRow { ord: Ord; bytes: number; holds: number; standIn?: { key: string; worker: boolean } }
+
+/** W1-T18574: everything the ingest carries from row to row, as one graph, so a row held twice is one row again. */
+interface BoardFold {
+  rows: Row[];
+  rowTsMs: number[];
+  kept: Map<Row, KeptRow>;
+  /** Each of `rows`' {@link SWEEP_REPEATS} judgements. */
+  repeats: Array<boolean | undefined>;
+  rules: RuleRows[];
+  numbers: {
+    ins: number; lastSeq: number; keptBytes: number; crossCount: number; crossSeq: number; filingCount: number; filingSeq: number;
+    activitySeq: number; workerSeq: number; latestTsMs: number; latestParsedTsMs?: number; readerNowMs?: number;
+  };
+  crossSteps: Map<string, { count: number; seq: number }>;
+  filingUrls: Set<string>;
+  taskCount: Map<string, number>;
+  taskSeq: Map<string, number>;
+  lastRunStartMs: Map<string, number>;
+  activityRows: Map<string, Row>;
+  workerRows: Map<string, Row>;
+  taskActivitySeq: Map<string, number>;
+  taskWorkerSeq: Map<string, number>;
+  lastDisposition: Map<number, { ord: Ord; disposition: unknown }>;
+  extra: unknown;
+}
+
+/** W1-T18574: what decides which rows a board keeps. A saved fold is resumed only by the same text, so a changed rule
+ *  reads every row again by itself; the test over this list names a helper that the ingest uses and the list lacks. */
+export function boardFoldCode(): string {
+  const parts: unknown[] = [
+    createBoardProjection, boardDirtForRow, withoutUnreadFields, readerRow, boardRowFields, internRowStrings, ordCompare, taskKey, prKey, runKey, isHold, isMerge, actedHold,
+    windowRules, windowStartOf, currentWindowStart, digestWith, runWorkerRow, utcDayWindowMs, utcWeekWindowMs, setOwnProperty,
+    HOLD_ENGAGED, HOLD_RELEASED, BOARD_RUN_ACTIVITY_STEP, WORKER_ACTIVITY_STAND_IN_STEP, BOARD_INTERN_MAX_CHARS, BOARD_PROJECTION_VERSION, ALL_RULES, DIGEST_MOD, PLAN_ONLY_REVIEW_MARKER_STEP,
+    [...RUN_SPEND_STEPS], [...PLAN_ONLY_STEPS], [...BOARD_CROSS_TASK_STEPS], [...BOARD_UNREAD_STEPS], [...BOARD_ROW_UNREAD_FIELDS], [...BOARD_ROW_PROBE_FIELDS], FIELDS_OF_EVERY_STEP, BOARD_ROW_PASSING_READS,
+    ...BOARD_ROW_RETENTION.flatMap((rule) => [rule.reader, rule.steps, rule.fields, rule.kind, rule.window ?? "", rule.key]),
+    process.versions.v8,
+  ];
+  return sha1(parts.map((part) => (typeof part === "function" ? withoutBundleNumbers(String(part)) : JSON.stringify(part))).join("\n"));
+}
+
+/** Each numbered word, name or not, in the source of a saved board's code. A test holds this list to that source. */
+export const NUMBERED_IN_SOURCE: ReadonlySet<string> = new Set(["T00", "f0", "sha1", "utf8"]);
+/** A name with a number at its end; not a property's name or an escape, which a bundle leaves alone. */
+export const NUMBERED_WORD = /(?<![\w$.\\])([A-Za-z_$][\w$]*?)\d+(?![\w$])/g;
+
+/** W1-T18969: code without the numbers a bundle adds to names that collide across its modules. OBSERVED 2026-12-25: an
+ *  unrelated module's new `digest` turned this file's `digest6` into `digest7`, and core's board was read in full again.
+ *  A number of the source itself is kept, because its word is in {@link NUMBERED_IN_SOURCE}. So this takes back exactly what
+ *  the bundle added, and any change of the source still changes the text. */
+export function withoutBundleNumbers(code: string): string {
+  return code.replace(NUMBERED_WORD, (word, name: string) => {
+    for (let end = word.length; end > name.length; end--) if (NUMBERED_IN_SOURCE.has(word.slice(0, end))) return word.slice(0, end);
+    return name;
+  });
+}
+
+/** The code a saved fold may be resumed by: this file's, and that of what is saved with it. */
+const resumableCode = (extra: string): string => sha1(`${boardFoldCode()}\n${withoutBundleNumbers(extra)}`);
+
+/** W1-T18973: whether other code saved the board in `db`, so that the next board here reads every fact again. */
+export function savedBoardIsOld(db: ReadModelDb, extra: string): boolean {
+  const saved = savedBoardCode(db);
+  return saved !== undefined && saved !== resumableCode(extra);
+}
+
 export function createBoardProjection(opts: BoardProjectionOptions): BoardProjection {
   const { db, lease } = opts;
   const clock = opts.clock ?? systemClock;
@@ -921,7 +1038,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   const rows: Row[] = [sentinel];
   const rowTsMs: number[] = [Number.NEGATIVE_INFINITY];
   /** Each kept row's order, its source-text length, and how many rules hold it (W1-T9436). */
-  const kept = new Map<Row, { ord: Ord; bytes: number; holds: number; standIn?: { key: string; worker: boolean } }>();
+  const kept = new Map<Row, KeptRow>();
   /** Rows every holder released since the last compaction; `rows` drops them at the end of the ingest. */
   const dropped = new Set<Row>();
   let ins = 0;
@@ -964,13 +1081,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   /** Per PR, the newest `sweep.disposed` row's order and disposition: the repeat judgement's state. */
   const lastDisposition = new Map<number, { ord: Ord; disposition: unknown }>();
   /** Per rule, the rows it holds by key; per windowed rule, the window each key belongs to. */
-  type Held1 = { row: Row; ord: Ord; window?: number };
-  const ruleState = BOARD_ROW_RETENTION.map((rule) => ({
-    rule,
-    one: new Map<string, Held1>(),
-    all: new Map<string, { window?: number; rows: Set<Row> }>(),
-    runs: new Map<string, { anchor?: Held1; members: Held1[] }>(),
-  }));
+  const ruleState = BOARD_ROW_RETENTION.map((rule): RuleRows & { rule: BoardRetentionRule } => ({ rule, one: new Map(), all: new Map(), runs: new Map() }));
   /** The readers' "now": each windowed rule keeps from its day or week. Set by the first update, and never moved back. */
   let readerNowMs: number | undefined;
   const retainFrom = (): number => readerNowMs ?? clock.now();
@@ -1027,6 +1138,9 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     const ms = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
     if (Number.isFinite(ms) && (latestParsedTsMs === undefined || ms > latestParsedTsMs)) latestParsedTsMs = ms;
   };
+
+  const fieldsByStep = new Map<unknown, ReadonlySet<string>>();
+  const fieldsOf = (step: unknown): ReadonlySet<string> => fieldsByStep.get(step) ?? fieldsByStep.set(step, boardRowFields(step)).get(step)!;
 
   function release(row: Row): void {
     const k = kept.get(row);
@@ -1162,8 +1276,9 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     return repeat;
   }
 
-  /** Offers a run's stand-in; true when a rule keeps it. */
-  function standIn(standing: Map<string, Row>, key: string, row: Row, tsMs: number, bytes: number): boolean {
+  /** Offers a run's stand-in, cut to its readers' fields as a fact row is; true when a rule keeps it. */
+  function standIn(standing: Map<string, Row>, key: string, whole: Row, tsMs: number, bytes: number): boolean {
+    const row = keepAll ? whole : readerRow(whole, fieldsOf(whole.step));
     noteParsedTs(row.ts);
     latestTsMs = Math.max(latestTsMs, tsMs);
     const ord: Ord = [tsMs, ++ins];
@@ -1288,11 +1403,13 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       }
       const ord: Ord = [tsMs, ++ins];
       const repeat = keepAll ? false : sweepRepeatOf(row, ord);
-      if (offer(row, ord, { standIn: false, repeat }) > 0) {
-        if (keepAll) kept.set(row, { ord, bytes: 0, holds: 1 });
-        else if (row.step === "sweep.disposed" && typeof row.pr_number === "number") SWEEP_REPEATS.set(row, repeat);
+      // The kept row is the readers' cut of it (W1-T18931); every other use below and above takes the whole row.
+      const keptRow = keepAll ? row : readerRow(row, fieldsOf(row.step));
+      if (offer(keptRow, ord, { standIn: false, repeat }) > 0) {
+        if (keepAll) kept.set(keptRow, { ord, bytes: 0, holds: 1 });
+        else if (row.step === "sweep.disposed" && typeof row.pr_number === "number") SWEEP_REPEATS.set(keptRow, repeat);
         if (bulk) outOfOrder ||= tsMs < rowTsMs[rows.length - 1]!;
-        place(row, tsMs, body.length, bulk);
+        place(keptRow, tsMs, body.length, bulk);
       }
       if (boardDirtForRow(row, rules).all) noteCrossRow(row, seq);
       const named = boardDirtForRow(row, { alias: rules.alias, crossTask: false });
@@ -1337,6 +1454,74 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     compact();
     if (activity || workers || fresh > 0) pending = true;
     return { fresh, caughtUp };
+  }
+
+  /** W1-T18574: the code this fold may be resumed by; undefined when this projection neither saves nor resumes. */
+  const foldCode = opts.resume && lease && !keepAll ? resumableCode(opts.resume.code) : undefined;
+  let resumeTried = foldCode === undefined;
+  let savedThrough = 0;
+
+  function saveFold(): void {
+    if (foldCode === undefined || bulkOpen || lastSeq === 0 || lastSeq === savedThrough) return;
+    const startedAt = clock.now();
+    const fold: BoardFold = {
+      rows, rowTsMs, kept, repeats: rows.map((row) => SWEEP_REPEATS.get(row)), rules: ruleState.map(({ one, all, runs }) => ({ one, all, runs })),
+      numbers: { ins, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs },
+      crossSteps, filingUrls, taskCount, taskSeq, lastRunStartMs, activityRows, workerRows, taskActivitySeq, taskWorkerSeq, lastDisposition,
+      extra: opts.resume!.save(),
+    };
+    try {
+      const bytes = writeBoardResume(db, lease!, foldCode, lastSeq, fold);
+      savedThrough = lastSeq;
+      log("read_model.board_saved", { through: lastSeq, rows: rows.length - 1, bytes, ms: clock.now() - startedAt });
+    } catch (error) {
+      // The board on screen does not depend on this: the next one reads more rows, and the row says why.
+      log("read_model.board_save_failed", { through: lastSeq, error: (error as Error).message });
+    }
+  }
+
+  /** Takes over the saved fold before the first row is read; without a usable one the first load reads in full, as before. */
+  function resumeFold(): void {
+    resumeTried = true;
+    const startedAt = clock.now();
+    const read = readBoardResume(db, foldCode!);
+    if (!read.ok) return log("read_model.board_not_resumed", { reason: read.reason, ...(read.error ? { error: read.error } : {}) });
+    const fold = read.state as BoardFold;
+    for (const [at, row] of fold.rows.entries()) {
+      if (at === 0) {
+        Object.assign(sentinel, row);
+        rowTsMs[0] = fold.rowTsMs[0]!;
+        continue;
+      }
+      rows.push(row);
+      rowTsMs.push(fold.rowTsMs[at]!);
+      if (fold.repeats[at] !== undefined) SWEEP_REPEATS.set(row, fold.repeats[at]!);
+      if (strings) {
+        internRowStrings(row, strings);
+        countStrings(row, 1);
+      }
+    }
+    const into = <K, V>(to: Map<K, V>, from: Map<K, V>): void => { for (const [k, v] of from) to.set(k, v); };
+    into(kept, fold.kept);
+    for (const [at, { one, all, runs }] of fold.rules.entries()) Object.assign(ruleState[at]!, { one, all, runs });
+    ({ ins, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs } = fold.numbers);
+    into(crossSteps, fold.crossSteps);
+    for (const url of fold.filingUrls) filingUrls.add(url);
+    into(taskCount, fold.taskCount);
+    into(taskSeq, fold.taskSeq);
+    into(lastRunStartMs, fold.lastRunStartMs);
+    into(activityRows, fold.activityRows);
+    into(workerRows, fold.workerRows);
+    into(taskActivitySeq, fold.taskActivitySeq);
+    into(taskWorkerSeq, fold.taskWorkerSeq);
+    into(lastDisposition, fold.lastDisposition);
+    opts.resume!.load(fold.extra);
+    // The run tables are read past their saved seqs from here on, so a later run row asks the store.
+    bulkNewestFactMs = undefined;
+    savedThrough = lastSeq;
+    pending = true;
+    touched();
+    log("read_model.board_resumed", { through: lastSeq, rows: rows.length - 1, ms: clock.now() - startedAt });
   }
 
   const parse = (body: unknown): Row => withoutUnreadFields(JSON.parse(String(body)) as Row);
@@ -2001,6 +2186,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     update(options = {}): BoardUpdate {
       const startedAt = clock.now();
       const readers = options.readerNowMs ?? startedAt;
+      if (!resumeTried) resumeFold();
       if (!keepAll && (readerNowMs === undefined || readers > readerNowMs)) {
         readerNowMs = readers;
         releasePastWindows();
@@ -2080,9 +2266,11 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
         crossTotals = { rows: crossTotals.rows + crossRows, rederived: crossTotals.rederived + crossMoved, reused: crossTotals.reused + plan.tasks.length - crossMoved };
       }
       if (oracleDue) result.oracle = oracleWith(plan, credit, overrides, stampOf);
+      const audited = clock.now();
+      if (savedThrough === 0 || lastSeq - savedThrough >= BOARD_RESUME_SAVE_ROWS) saveFold();
       result.elapsedMs = clock.now() - startedAt;
       result.phases = { ingest: ingestedAt - startedAt, derive: derivedAt - ingestedAt, persist: persistedAt - derivedAt,
-        ...(oracleDue ? { oracle: clock.now() - persistedAt } : {}) };
+        ...(oracleDue ? { oracle: audited - persistedAt } : {}) };
       return result;
     },
     projections: () => new Map([...held].map(([id, h]) => [id, h.projection])),
@@ -2091,6 +2279,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     internedStrings: () => strings?.size ?? 0,
     size: () => ({ rows: rows.length - 1, keptBytes }),
     creditRead: () => lastCredit,
+    save: saveFold,
     oracle(): BoardOracleResult {
       ingest(Number.POSITIVE_INFINITY);
       const { plan, credit, overrides, stampOf } = inputs();

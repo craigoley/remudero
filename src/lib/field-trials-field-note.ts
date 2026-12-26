@@ -18,16 +18,41 @@
  */
 import { createHash, createHmac } from "node:crypto";
 import { fixedClock } from "./clock.js";
+import { rotationStampIso } from "./ledger-union.js";
+import { namesWithheldModel } from "./withheld-models.js";
 
 /** Counts per selected model; outcome availability is independent of failure attribution. */
 export interface AdoptionSelectedCell { assigned: number; servedKnown: number; callOutcomeKnown: number;
   verifiedOutcomes: number; verifiedSuccesses: number }
 
+/** Why a read is partial when it met more used lines than one JavaScript Set can hold (16,777,216). */
+export const LEDGER_LINES_FULL_REASON = "ledger-source-line-limit";
+/** Why a source has no ledger here at all: it was never read, so nothing is claimed for it. */
+export const LEDGER_NOT_PROVIDED_REASON = "ledger-not-provided-on-this-host";
+
+/** What a source's ledger read says about its own completeness. */
+export interface SourceLedgerCoverage { state: "observed" | "observed-partial" | "unavailable"; reason: string | null; unreadSources: number;
+  unreadArchives?: readonly string[]; newestTs: string | null }
+
+/**
+ * W1-T18886: the instant from which a source's rows are not all there, or null when every row since `fromMs` was read.
+ * A quiet source is complete however old its newest row is: only an unread file, a full Set or a failed read ends one.
+ * An unread archive cut before `fromMs` holds nothing newer, so it does not count.
+ */
+export function sourceEndsAt(ledger: SourceLedgerCoverage | undefined, fromMs: number): number | null {
+  if (ledger === undefined) return null;
+  if (ledger.state === "unavailable") return fromMs;
+  const cuts = (ledger.unreadArchives ?? []).map((name) => Date.parse(rotationStampIso(name) ?? "")).filter((at) => !(at < fromMs));
+  const unnamed = ledger.unreadSources > (ledger.unreadArchives?.length ?? 0);
+  if (cuts.length === 0 && !unnamed && ledger.reason !== LEDGER_LINES_FULL_REASON) return null;
+  return Math.max(fromMs, Math.min(ledger.newestTs === null ? fromMs : Date.parse(ledger.newestTs), ...cuts.filter(Number.isFinite)));
+}
+
 /** Snapshot projection consumed by the exporter; the snapshot producer depends on this contract. */
 export interface FieldNoteSnapshot {
   asOf: string;
   state: "observed" | "observed-partial" | "unavailable";
-  provenance: { sources: { label: string; repo: string }[] };
+  provenance: { sources: { label: string; repo: string; ledger?: SourceLedgerCoverage }[] };
   families: { adoption: Record<string, { inputHash: string; cells: { bySelected: Record<string, AdoptionSelectedCell> } }> };
   privateKeys: string[];
 }
@@ -126,6 +151,8 @@ export interface ModelFieldNoteInput {
   windows: FieldNoteWindows;
   salt: string;
   nowIso: string;
+  /** A model whose vendor has not released its results never becomes a row (lib/withheld-models.ts). */
+  withheldModel?: (model: string) => boolean;
 }
 
 const DAY_MS = 86_400_000;
@@ -216,7 +243,8 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
     const siteRepo = siteRepoOf(source.repo);
     const site = siteEntries.get(siteRepo);
     const reason = grant === undefined ? "no-aggregate-consent"
-      : site?.state !== "active" || site.scope !== "aggregate-public" ? "not-active-in-site-registry" : null;
+      : site?.state !== "active" || site.scope !== "aggregate-public" ? "not-active-in-site-registry"
+      : source.ledger?.reason === LEDGER_NOT_PROVIDED_REASON ? LEDGER_NOT_PROVIDED_REASON : null;
     if (reason !== null) { withheldSources.push({ source: pseudonym(source.label), reason }); continue; }
     included.set(source.label, siteRepo);
     const receiptHash = sha256(grant!.receipt);
@@ -238,6 +266,11 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
   const windowStartMs = priorEnd ?? firstDay;
   if (windowStartMs === undefined) return { state: "withheld", reason: "no-observed-assignment-day" };
   if (windowStartMs >= windowEndMs) return { state: "withheld", reason: "no-new-whole-utc-day" };
+  // W1-T18886: a window is published once and never reopened, so it waits until every source it names was read to its end.
+  if (snapshot.provenance.sources.some((source) => included.has(source.label)
+    && (sourceEndsAt(source.ledger, windowStartMs) ?? windowEndMs) < windowEndMs)) {
+    return { state: "withheld", reason: "source-incomplete-in-window" };
+  }
   const inWindow = partitions.filter((entry) => entry.dayMs >= windowStartMs && entry.dayMs < windowEndMs);
   if (inWindow.some(({ partition }) => Object.values(partition.cells.bySelected)
     .some((cell) => cell.verifiedOutcomes === undefined || cell.verifiedSuccesses === undefined))) {
@@ -248,6 +281,7 @@ export function buildModelFieldNoteCandidate(input: ModelFieldNoteInput): ModelF
   const withhold = (reason: string) => { reasons[reason] = (reasons[reason] ?? 0) + 1; };
   for (const { taskClass, partition } of inWindow) {
     for (const [modelId, cell] of Object.entries(partition.cells.bySelected)) {
+      if ((input.withheldModel ?? namesWithheldModel)(modelId)) continue;
       const id = JSON.stringify([modelId, taskClass]);
       const total = totals.get(id) ?? { modelId, taskClass, assigned: 0, servedKnown: 0, callOutcomeKnown: 0,
         verifiedOutcomes: 0, verifiedSuccesses: 0 };

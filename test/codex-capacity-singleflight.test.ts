@@ -26,7 +26,7 @@ type FakeIo = { stdout: PassThrough; stderr: PassThrough; proc: EventEmitter };
 
 const MODELS = [
   { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", isDefault: true, defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
-  { id: "gpt-5.6-terra", displayName: "GPT-5.6-Terra", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
   { id: "gpt-5.3-codex-spark", displayName: "GPT-5.3-Codex-Spark", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
 ];
 
@@ -43,7 +43,7 @@ const CAPABILITIES: CapabilityLadder = {
   claude: { haiku: "economy", sonnet: "balanced", opus: "frontier" },
   codex: {
     economy: { low: ["gpt-5.3-codex-spark"], medium: ["gpt-5.3-codex-spark"], high: ["gpt-5.3-codex-spark"] },
-    balanced: { low: ["gpt-5.6-terra"], medium: ["gpt-5.6-terra"], high: ["gpt-5.6-terra"] },
+    balanced: { low: ["gpt-6.2-sol"], medium: ["gpt-6.2-sol"], high: ["gpt-6.2-sol"] },
     frontier: { low: ["gpt-5.6-sol"], medium: ["gpt-5.6-sol"], high: ["gpt-5.6-sol"] },
   },
 };
@@ -115,7 +115,7 @@ test("three concurrent ordinary cold reads share one app-server while preserving
     [economy, balanced, frontier].map((reading) => [reading.model, reading.effort]),
     [
       ["gpt-5.3-codex-spark", "low"],
-      ["gpt-5.6-terra", "medium"],
+      ["gpt-6.2-sol", "medium"],
       ["gpt-5.6-sol", "high"],
     ],
   );
@@ -148,7 +148,7 @@ test("W1-T3435 criterion 1: a stalled primary is recovered by one fresh hedge an
     [economy, balanced, frontier].map((reading) => [reading.readable, reading.model, reading.effort]),
     [
       [true, "gpt-5.3-codex-spark", "low"],
-      [true, "gpt-5.6-terra", "medium"],
+      [true, "gpt-6.2-sol", "medium"],
       [true, "gpt-5.6-sol", "high"],
     ],
   );
@@ -192,11 +192,17 @@ test("a stalled primary whose setup consumes the hedge interval still starts the
 });
 
 test("W1-T3435 criterion 2: a prompt success or terminal failure starts no hedge", async () => {
+  // W1-T17618: timeoutMs 20 left a 12ms hedge delay; a loaded runner that took longer than that to
+  // deliver the prompt reply started a legitimate hedge and the spawn counts read 2. 200ms (hedge
+  // 120ms) leaves the margin the property test below enforces. Measured reason for 20->200: the
+  // hedge delay is 0.6 x timeoutMs (12ms -> 120ms), the old margin was 12ms, and the pinning test
+  // below shows a reply landing past that delay spawns a second child (2 spawns, not 1). The bound
+  // is not weakened: both assertions still require exactly 1 spawn and 1 kill.
   clearCodexCapacityCache();
   let successSpawns = 0;
   let successKills = 0;
   const successful = await readCodexCapacity(config("/tmp/codex-hedge-prompt-success"), {
-    timeoutMs: 20,
+    timeoutMs: 200,
     capabilities: CAPABILITIES,
     spawn: () => {
       successSpawns += 1;
@@ -211,7 +217,7 @@ test("W1-T3435 criterion 2: a prompt success or terminal failure starts no hedge
   let terminalSpawns = 0;
   let terminalKills = 0;
   const terminal = await readCodexCapacity(config("/tmp/codex-hedge-terminal-no-fanout"), {
-    timeoutMs: 20,
+    timeoutMs: 200,
     capabilities: CAPABILITIES,
     spawn: () => {
       terminalSpawns += 1;
@@ -225,6 +231,41 @@ test("W1-T3435 criterion 2: a prompt success or terminal failure starts no hedge
   assert.match(terminal.detail ?? "", /rate refused/);
   assert.equal(terminalSpawns, 1);
   assert.equal(terminalKills, 1);
+});
+
+test("W1-T17618 pins the cause of the intermittent failure", async () => {
+  // Force the failing order deterministically: the injected clock says the hedge delay elapsed
+  // before the primary's reply was delivered, which is what a slow runner does to a 12ms hedge.
+  clearCodexCapacityCache();
+  let now = 1_000;
+  let spawns = 0;
+  const lateReply = await readCodexCapacity(config("/tmp/codex-hedge-late-reply"), {
+    timeoutMs: 200,
+    capabilities: CAPABILITIES,
+    now: () => now,
+    spawn: () => {
+      spawns += 1;
+      if (spawns === 1) now += 150; // beyond the 120ms hedge delay, before any reply is delivered
+      return successfulServer(() => undefined) as never;
+    },
+  });
+  assert.equal(lateReply.readable, true);
+  assert.equal(spawns, 2, "a primary whose reply lands after the hedge delay legitimately starts a hedge");
+
+  // The same exchange on an unstalled clock starts none, so only the timing margin differs.
+  clearCodexCapacityCache();
+  let promptSpawns = 0;
+  const prompt = await readCodexCapacity(config("/tmp/codex-hedge-prompt-reply"), {
+    timeoutMs: 200,
+    capabilities: CAPABILITIES,
+    now: () => 1_000,
+    spawn: () => {
+      promptSpawns += 1;
+      return successfulServer(() => undefined) as never;
+    },
+  });
+  assert.equal(prompt.readable, true);
+  assert.equal(promptSpawns, 1);
 });
 
 test("W1-T3435 criterion 3: two bounded hedged exchanges fail closed and enter the existing failure backoff", async () => {
@@ -618,7 +659,7 @@ async function realCapacityExchangeDuringBlockedLoop(initializeReplyDelayMs: num
       { id: 2, method: "account/rateLimits/read" }, { id: 3, method: "model/list" },
     ], "the real child observed both protocol requests after release and before the parent resumed");
     assert.equal(result.readable, true, result.detail);
-    assert.equal(result.model, "gpt-5.6-terra");
+    assert.equal(result.model, "gpt-6.2-sol");
   } finally {
     await pending?.catch(() => undefined);
     rmSync(root, { recursive: true, force: true });

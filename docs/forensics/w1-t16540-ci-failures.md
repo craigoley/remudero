@@ -90,4 +90,38 @@ Coverage is bounded to the three occurrences recorded in the ops task. The
 retained Actions job logs supplied all three signatures. The host ledger,
 including its live and rotated forms, was outside this session's read scope,
 so the filing event and any observations outside the catalog's recorded set
-remain unverified.
+were unverified when the sections above were written. The next section records
+the filing row from a later ledger extract.
+
+## filed row and final run conclusions:
+
+A daemon-supplied ledger extract for W1-T18757 contains one `flake_incident.filed` row
+with `task_id` `W1-T16540`, stamped `2026-12-10T19:02:11.936Z`. The extract selected that
+step for rows naming W1-T16540 from 2026-12-03T19:57:25.710Z (inclusive) to
+2026-12-24T19:57:25.710Z (exclusive). Its coverage summary reports one live and 300 gzip
+sources read, with no unread archives. This verifies the filing event. It does not establish
+that there were no other occurrences of the failure.
+
+| Field | Recorded value |
+| --- | --- |
+| `origin` | `flake-incident:test/capability-inspection-cli.test.ts#real command reports missing, malformed and oversized files without upstream error text` |
+| `pr_url` | `https://github.com/craigoley/remudero-ops/pull/3745` |
+| `prs` | `[21635, 21648, 21650]` |
+| `run_ids` | `[47211411237, 47213387040, 47213502211]` |
+| `recovered` | 3 |
+| `also_failed` | 0 |
+| `also_failed_prs` | 0 |
+
+The row's `prs` and `run_ids` hold the same three PRs and three runs as the CI table above,
+and `recovered` matches its three retry recoveries. The one difference is order: the two
+arrays cannot be paired by position. Their first entries are #21635 and 47211411237, while
+the table pairs that run with #21648.
+
+The GitHub Actions API, read on 2026-12-24, reported each run and its shard job as
+`completed` at attempt 1, with the following results.
+
+| Affected PR | Workflow run | Run final conclusion | Shard 13/16 job final conclusion |
+| --- | --- | --- | --- |
+| #21648 | 47211411237 | `success` | `success` |
+| #21635 | 47213387040 | `success` | `success` |
+| #21650 | 47213502211 | `success` | `success` |

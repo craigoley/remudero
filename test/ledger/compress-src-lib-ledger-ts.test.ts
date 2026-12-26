@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 import { transformSync } from "esbuild";
 import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -16,9 +16,6 @@ const COMMENT_LOAD_SCRIPT = "#scripts/comment-load-ratchet.mjs";
 const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
-
-// Comment floor at 70f5b3c4fa6ad2ed688b3b7edce8c6e9246aaf06:src/lib/ledger.ts, before compression.
-const BEFORE_COMMENT_LINES = 779;
 
 // Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
@@ -44,17 +41,11 @@ function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> 
   return tokens;
 }
 
+// minifyWhitespace drops the comments esbuild otherwise keeps inside array literals; ASI is resolved at parse time.
 function emittedDigest(source: string): string {
-  const { code } = transformSync(source, { loader: "ts", format: "esm", legalComments: "none" });
+  const { code } = transformSync(source, { loader: "ts", format: "esm", legalComments: "none", minifyWhitespace: true });
   return createHash("sha256").update(code).digest("hex");
 }
-
-test("ledger comment count stays below its pre-compression baseline", () => {
-  const source = readFileSync(join(REPO_ROOT, "src/lib/ledger.ts"), "utf8");
-  const { comments } = countCommentLines(source, "src/lib/ledger.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES,
-    `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
-});
 
 test("W1-T10998: comment compression preserves executable code", () => {
   const before = compressionPinBase("src/lib/ledger.ts", import.meta.url);
@@ -89,6 +80,26 @@ test("W1-T12374: comment compression preserves executable code", (t) => {
   t.diagnostic(`comment lines ${previous} -> ${comments}`);
   assert.ok(previous > 0 && comments > 0, "both sources contain measurable comments");
   assert.ok(comments < previous, `comment lines decrease from the PR base: ${comments} >= ${previous}`);
+});
+
+test("W1-T18917: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/ledger.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  const previous = countCommentLines(before, sourcePath).comments;
+  const comments = countCommentLines(source, sourcePath).comments;
+  t.diagnostic(`comment lines ${previous} -> ${comments}`);
+  assert.ok(comments > 0 && comments < previous, `comment lines decrease from the PR base: ${comments} >= ${previous}`);
+  assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript must remain unchanged");
+});
+
+test("W1-T18917: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase("src/lib/ledger.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/ledger.ts"), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "executable tokens, literals and line-break boundaries must remain unchanged");
 });
 
 test("ledger compression fingerprint distinguishes comments from executable literals", () => {

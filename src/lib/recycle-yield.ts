@@ -4,8 +4,10 @@
  * drain is not held by work the sweep resumes after any restart. Read through fleet-control's own PAUSE
  * reader (`pauseDetail`), never a second parser; any other PAUSE reason still means hold.
  */
-import { isRecyclePauseDetail, pauseDetail } from "./fleet-control.js";
+import { isRecyclePauseDetail, pauseDetail, pauseFilePath } from "./fleet-control.js";
 import { readFileSync, unlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { systemClock, type Clock } from "./clock.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import type { RetroAttemptRecord } from "./retro.js";
 
@@ -13,6 +15,30 @@ import type { RetroAttemptRecord } from "./retro.js";
 export function recyclePauseDetail(root: string, readDetail: (root: string) => string | undefined = pauseDetail): string | undefined {
   const detail = readDetail(root);
   return isRecyclePauseDetail(detail) ? detail : undefined;
+}
+
+/**
+ * Whether the recycle that wrote this PAUSE says, in its own file beside it, that it still waits for a fix round or a live
+ * review (`let_builds_stay` in deploy/recycle-container.sh). A build that steps aside then only leaves its lane empty.
+ */
+export function recycleLetsBuildsStay(root: string, clock: Clock = systemClock): boolean {
+  try {
+    const pausePath = pauseFilePath(root);
+    const stay = JSON.parse(readFileSync(join(dirname(pausePath), "recycle-builds-stay.json"), "utf8")) as Record<string, unknown>;
+    const pause = JSON.parse(readFileSync(pausePath, "utf8")) as Record<string, unknown>;
+    return pause.phase === "waiting" && typeof stay.requestedAt === "string" && stay.requestedAt === pause.requestedAt &&
+      typeof stay.pid === "number" && stay.pid === pause.pid && typeof stay.until === "number" && clock.now() < stay.until * 1000;
+  } catch {
+    return false; // No file, or none that can be read: builds step aside at once, as they do for any recycle PAUSE.
+  }
+}
+
+/** The PAUSE detail when a BUILD should step aside for a container recycle now. `pending` is the run's own recycle reader. */
+export function recycleStepAsideDetail(
+  root: string, pending: () => string | undefined = () => recyclePauseDetail(root), clock: Clock = systemClock,
+): string | undefined {
+  const detail = pending();
+  return detail !== undefined && recycleLetsBuildsStay(root, clock) ? undefined : detail;
 }
 
 /**
@@ -56,9 +82,9 @@ const recorded = new WeakSet<AbortSignal>();
  * its reason, on the first poll after {@link recyclePauseDetail} reads a container-recycle PAUSE. No PAUSE, and any
  * other PAUSE reason (an operator's `rmd pause`), never abort it. It stops polling once aborted or released.
  *
- * WHY A LANE-LESS RUN AND NOTHING ELSE. The recycle's drain waits for a lane-less worker for as long as it lives, and
- * the retro, which gates nothing, held whole recycles to their refusal. Lane-holding implement work, fix rounds and
- * review workers keep their own handling: nothing here is wired to them.
+ * WHY A LANE-LESS RUN. The recycle's drain waits for a lane-less worker for as long as it lives, and
+ * the retro, which gates nothing, held whole recycles to their refusal. W1-T17788 adds one lane-holding reader: a build,
+ * only while its pre-open gate runs. W1-T18712 adds a trial's pair, whose sealed copies are lane-less too. Workers, fix rounds and reviews keep their own handling.
  */
 export function recycleYieldSignal(root: string, opts: RecycleYieldSignalOptions = {}): AbortSignal {
   const controller = new AbortController();
@@ -169,4 +195,17 @@ export function undoRetroAttempt(claim: RetroAttemptClaim, save: (path: string, 
   }
   save(claim.path, claim.prior);
   return "restored";
+}
+
+/** W1-T18445: work a retro queues for after it has ended, so that nothing optional delays its writing. */
+export type AfterRetroWork = (() => Promise<void>)[];
+
+/** Run a finished retro's queued work and return the retro's own exit `code`. Work left when the retro, or an earlier
+ *  piece, yielded to a container recycle is skipped: the recycle waits for this process, and the next retro queues it again. */
+export async function runAfterRetro(code: number, queued: AfterRetroWork, signal: AbortSignal | undefined): Promise<number> {
+  for (const work of queued) {
+    if (recycleYieldDetail(signal) !== undefined) break;
+    await work();
+  }
+  return code;
 }

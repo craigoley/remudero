@@ -21,6 +21,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
 import { loopReachable, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
+import { directLoopBoundedSites, LOOP_CHILD_REMEDY } from "#test/helpers/loop-child-remedy.js";
 
 /** Loop-reachable functions that still arm a wall-clock bound on an async child, with their count. EMPTY since
  *  W1-T9651: every site routes through src/lib/loop-bounded-child.ts. A new name is refused. */
@@ -62,7 +63,8 @@ const SYNC_PRIMITIVE = "(?:execFileSync|spawnSync|execSync|ghExecFile|ghExec)";
  *  as a seam default shadows the async name), and every call to the loop-bounded helpers, whose `timeout` is a
  *  loop-available budget. */
 function withoutSyncOrBoundedCalls(body: string): string {
-  const shadowed = [...body.matchAll(new RegExp(`([A-Za-z_$][\\w$]*)\\s*(?::\\s*typeof\\s+[\\w$]+\\s*)?=\\s*${SYNC_PRIMITIVE}(?![\\w$])`, "g"))].map((m) => m[1]!);
+  // The pattern ends in a primitive's name, and it is slow on a body that holds none.
+  const shadowed = !new RegExp(SYNC_PRIMITIVE).test(body) ? [] : [...body.matchAll(new RegExp(`([A-Za-z_$][\\w$]*)\\s*(?::\\s*typeof\\s+[\\w$]+\\s*)?=\\s*${SYNC_PRIMITIVE}(?![\\w$])`, "g"))].map((m) => m[1]!);
   const names = ["execFileSync", "spawnSync", "execSync", "execFileLoopBounded", "execFileRouted", "boundChildByLoopTime", ...shadowed];
   const call = new RegExp(`(?<![\\w$])(?:${names.join("|")})\\(`, "g");
   const spans: Array<[number, number]> = [];
@@ -80,6 +82,8 @@ function withoutSyncOrBoundedCalls(body: string): string {
 /** Local names a body binds to an async child primitive: a seam defaulting to one (`execAsync = execFileAsync`) or
  *  typed as one (`execAsync: typeof execFileAsync`). A call through the seam starts that child in production. */
 function seamsOver(body: string, childNames: readonly string[]): string[] {
+  // Both patterns hold one of the names as it is written, and the first is slow on a body that holds none.
+  if (!childNames.some((name) => body.includes(name))) return [];
   const named = childNames.join("|");
   const seam = new RegExp(`([A-Za-z_$][\\w$]*)\\s*\\??\\s*(?::\\s*typeof\\s+(?:${named})(?![\\w$])|(?::[^=,()]*)?=\\s*(?:${named})(?![\\w$(]))`, "g");
   // A multi-line parameter whose function type holds parens and commas: `exec: (cmd: string, …) => … = execFilePromise as never,`.
@@ -129,6 +133,16 @@ function wallClockChildArms(fn: Fn, childNames: readonly string[]): number {
   return options + kills + aborts;
 }
 
+const armsByBody = new Map<string, number>();
+/** {@link wallClockChildArms} of a function under its file's own names, counted once per file and body: each planted
+ *  case changes one body, and the census reads the whole tree again. */
+function armsIn(fn: Fn, childNames: readonly string[]): number {
+  const key = `${fn.file}\0${fn.body}`;
+  let arms = armsByBody.get(key);
+  if (arms === undefined) armsByBody.set(key, arms = wallClockChildArms(fn, childNames));
+  return arms;
+}
+
 /** Wall-clock child bounds per function NAME (same-named functions in different files sum). */
 function population(fns: Fn[]): Map<string, number> {
   const namesByFile = new Map<string, string[]>();
@@ -140,7 +154,7 @@ function population(fns: Fn[]): Map<string, number> {
       names = existsSync(url) ? asyncChildNames(readFileSync(url, "utf8")) : asyncChildNames("");
       namesByFile.set(f.file, names);
     }
-    const n = wallClockChildArms(f, names);
+    const n = armsIn(f, names);
     if (n > 0) pop.set(f.name, (pop.get(f.name) ?? 0) + n);
   }
   return pop;
@@ -160,9 +174,9 @@ function refusals(fns: Fn[], baseline: Readonly<Record<string, number>>): string
     const count = reach.has(name) ? pop.get(name) ?? 0 : 0;
     const row = Object.hasOwn(baseline, name) ? baseline[name]! : undefined;
     if (row === undefined) {
-      out.push(`${name} arms ${count} wall-clock bound(s) on an async child and is reachable from the daemon loop (daemonCommand) — bound it with execFileLoopBounded or boundChildByLoopTime (src/lib/loop-bounded-child.ts)`);
+      out.push(`${name} arms ${count} wall-clock bound(s) on an async child and is reachable from the daemon loop (daemonCommand) — ${LOOP_CHILD_REMEDY}`);
     } else if (count > row) {
-      out.push(`${name} arms ${count} wall-clock bound(s) on an async child, above its WALL_CLOCK_CHILD_LOOP_BASELINE row of ${row} — bound it with src/lib/loop-bounded-child.ts`);
+      out.push(`${name} arms ${count} wall-clock bound(s) on an async child, above its WALL_CLOCK_CHILD_LOOP_BASELINE row of ${row} — ${LOOP_CHILD_REMEDY}`);
     } else if (count < row) {
       out.push(count === 0
         ? `${name} arms 0 wall-clock bound(s) < row ${row} — delete the \`${name}\` row from WALL_CLOCK_CHILD_LOOP_BASELINE (${BASELINE_FILE}) in this PR`
@@ -211,6 +225,7 @@ test("W1-T9651: the census names a daemon-reachable async child call that arms a
   for (const body of [
     '  await execFileLoopBounded("git", ["status"], { encoding: "utf8", timeout: 1000 });',
     '  const c = spawn("git", ["fetch"]); boundChildByLoopTime(c, 1000);',
+    '  await execFileRouted("git", ["status"], { encoding: "utf8", timeout: 1000 });',
   ]) {
     assert.equal(wallClockChildArms({ name: "x", file: "x", body }, ["execFile", "spawn", "fork"]), 0, body);
   }
@@ -232,6 +247,46 @@ test("W1-T9651: the census names a daemon-reachable async child call that arms a
   // A function the loop does NOT reach may arm one (CLI-only).
   const offLoop = [...fns, { name: "someCliOnlyVerb", file: "x", body: 'function someCliOnlyVerb() { execFile("x", [], { timeout: 1 }, cb); }' }];
   assert.deepEqual(refusals(offLoop, WALL_CLOCK_CHILD_LOOP_BASELINE), []);
+});
+
+test("W1-T19064: a wall-clock bound is counted in every form the rule accepts, though a body without the name skips the slow patterns", () => {
+  const names = asyncChildNames('import { execFile, spawn as spawnChild } from "node:child_process";\nconst run = promisify(execFile);\n');
+  const forms = {
+    "one line": '  execFile("git", [], { timeout: 1 }, cb);',
+    "across lines": '  execFile(\n    "git",\n    [],\n    {\n      timeout\n        : 1,\n    },\n    cb,\n  );',
+    "wide spacing": '  execFile(  "git",  [],  {  timeout  :  1  },  cb);',
+    "shorthand option": '  execFile("git", [], { timeout }, cb);',
+    "an import alias": '  spawnChild("git", [], { timeout: 1 });',
+    "a seam by type": '  function g(exec: typeof execFile) { return exec("git", [], { timeout: 1 }); }',
+    "a seam by type, across lines": '  function g(\n    exec\n      :\n      typeof   execFile,\n  ) { return exec("git", [], { timeout: 1 }); }',
+    "a seam by default": '  function g(exec=run) { return exec("git", [], { timeout: 1 }); }',
+    "a seam by default, across lines": '  function g(\n    exec: Exec\n      =\n      run,\n  ) { return exec("git", [], { timeout: 1 }); }',
+    "a seam whose type holds brackets": '  function g(\n    exec: (a: string, b: string[]) => Promise<void>   =   run as never,\n  ) { return exec("git", [], { timeout: 1 }); }',
+    "a timed kill": '  const c = spawnChild("git", []);\n  setTimeout(\n    () => c.kill(),\n    1,\n  );',
+    "a timed abort": '  const stop = new AbortController();\n  setTimeout(() => stop.abort(), 1);\n  execFile("git", [], {\n    signal:   stop.signal,\n  }, cb);',
+    "beside a sync seam that shadows another name": '  function g(sync = execFileSync) { sync("git", [], { timeout: 1 }); execFile("git", [], { timeout: 1 }, cb); }',
+  };
+  for (const [form, body] of Object.entries(forms)) {
+    assert.equal(wallClockChildArms({ name: "x", file: "x", body }, names), 1, form);
+  }
+  // A shadowed name stays uncounted in the same forms: the skip must not lose the seam that makes the call a sync one.
+  for (const body of [
+    '  function g(execFile=execFileSync) { return execFile("git", [], { timeout: 1 }); }',
+    '  function g(\n    execFile: typeof execFileSync\n      =\n      execFileSync,\n  ) { return execFile("git", [], { timeout: 1 }); }',
+  ]) {
+    assert.equal(wallClockChildArms({ name: "x", file: "x", body }, names), 0, body);
+  }
+
+  // Beside today's tree, which the census has already read: each planted form is the only refusal.
+  const fns = topLevelFunctions({ objectLiterals: true });
+  assert.deepEqual(refusals(fns, WALL_CLOCK_CHILD_LOOP_BASELINE), []);
+  for (const form of ["across lines", "a seam by type, across lines", "a timed abort"] as const) {
+    const planted = fns.map((f) => (f.name === "sweepLandingSteps" ? { ...f, body: `${f.body}\n${forms[form]}` } : f));
+    const named = refusals(planted, WALL_CLOCK_CHILD_LOOP_BASELINE);
+    assert.equal(named.length, 1, form);
+    assert.match(named[0]!, /^sweepLandingSteps arms 1 wall-clock bound/, form);
+  }
+  assert.deepEqual(refusals(fns, WALL_CLOCK_CHILD_LOOP_BASELINE), [], "a planted body leaves nothing behind for the tree it was not in");
 });
 
 test("a row above its real count is refused and names the row to delete", () => {
@@ -295,4 +350,42 @@ test("W1-T9703: the census names an AbortController-plus-timer kill of a daemon-
   ]) {
     assert.equal(wallClockChildArms({ name: "x", file: "x", body }, childNames), 0, body);
   }
+});
+
+/** The W1-T9651 control's planted call, appended to sweepLandingSteps (a function the daemon loop reaches). */
+const PLANTED_TIMEOUT_CALL = '  execFile("git", ["status"], { timeout: 1000 }, cb);';
+
+function plantInSweep(fns: Fn[], line: string): Fn[] {
+  return fns.map((f) => (f.name === "sweepLandingSteps" ? { ...f, body: f.body + "\n" + line } : f));
+}
+
+test("W1-T17489 criterion 1: a planted daemon-reachable execFile timeout is refused with execFileRouted (src/lib/spawn-helper.ts) named as the remedy", () => {
+  const fns = topLevelFunctions({ objectLiterals: true });
+  const named = refusals(plantInSweep(fns, PLANTED_TIMEOUT_CALL), WALL_CLOCK_CHILD_LOOP_BASELINE);
+  assert.equal(named.length, 1, named.join("\n"));
+  assert.match(named[0]!, /^sweepLandingSteps arms 1 wall-clock bound\(s\) on an async child and is reachable from the daemon loop/);
+  assert.ok(named[0]!.includes("route it through execFileRouted (src/lib/spawn-helper.ts)"), `the refusal names the spawn helper first: ${named[0]}`);
+  assert.ok(named[0]!.endsWith(LOOP_CHILD_REMEDY), `the refusal ends with the shared remedy: ${named[0]}`);
+  // The count-above-row refusal names the same remedy.
+  const above = refusals(plantInSweep(fns, PLANTED_TIMEOUT_CALL), { sweepLandingSteps: 0 });
+  assert.equal(above.length, 1, above.join("\n"));
+  assert.match(above[0]!, /above its WALL_CLOCK_CHILD_LOOP_BASELINE row of 0 — route it through execFileRouted \(src\/lib\/spawn-helper\.ts\)/);
+});
+
+test("W1-T17489 criterion 2: census-remedies-agree — the first remedy named arms 0 wall-clock bounds and leaves no direct site, while execFileLoopBounded is a direct site", () => {
+  const first = /^route it through (\w+) \(/.exec(LOOP_CHILD_REMEDY)?.[1];
+  assert.equal(first, "execFileRouted", "the remedy names the spawn helper's routed call first");
+  const childNames = ["execFile", "spawn", "fork"];
+
+  // The planted site rewritten to the first named remedy: no wall-clock bound, and no direct loop-bounded site.
+  const routed = PLANTED_TIMEOUT_CALL.replace(/^ {2}execFile\(("git", \["status"\], \{ timeout: 1000 \}), cb\);$/, `  await ${first}($1);`);
+  assert.equal(routed, '  await execFileRouted("git", ["status"], { timeout: 1000 });');
+  assert.equal(wallClockChildArms({ name: "sweepLandingSteps", file: "src/lib/new-caller.ts", body: routed }, childNames), 0, routed);
+  assert.deepEqual(directLoopBoundedSites("src/lib/new-caller.ts", routed), [], "the W1-T11369 detector finds no direct site in the routed call");
+  const fns = topLevelFunctions({ objectLiterals: true });
+  assert.deepEqual(refusals(plantInSweep(fns, routed), WALL_CLOCK_CHILD_LOOP_BASELINE), [], "the routed call is accepted by the wall-clock census");
+
+  // The same site rewritten to execFileLoopBounded: the W1-T11369 detector catches exactly that line.
+  const direct = routed.replace(first, "execFileLoopBounded");
+  assert.deepEqual(directLoopBoundedSites("src/lib/new-caller.ts", direct), [{ file: "src/lib/new-caller.ts", line: 1 }]);
 });

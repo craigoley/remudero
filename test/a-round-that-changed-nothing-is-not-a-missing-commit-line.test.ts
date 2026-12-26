@@ -136,8 +136,14 @@ test("W1-T14489 criterion 2: a fix round with no edits and no commit line is ref
     for (const provider of ["codex", undefined] as const) {
       const { rows, messages } = await fixRound(t, { report, edits: false, provider });
       const refused = rows.filter((row) => row.step === "fix.commit_refused");
-      assert.ok(refused.length >= 1, `${report}: the round is refused`);
-      for (const row of refused) assert.equal(row.reason, CHANGED_NOTHING, report);
+      if (report === NO_LINE_REPORT) {
+        assert.ok(refused.length >= 1, `${report}: the round is refused`);
+        for (const row of refused) assert.equal(row.reason, CHANGED_NOTHING, report);
+      } else {
+        // W1-T17615: an all-test NEEDS_SCOPE with admitted tests is told to edit them, never committed empty.
+        assert.ok(rows.some((row) => row.step === "fix.scope_amendment" && row.outcome === "tests-admitted"), report);
+        assert.equal(refused.some((row) => row.reason === CHANGED_NOTHING), false, report);
+      }
       assert.equal(rows.some((row) => row.step === "fix.commit_line_requested"), false, report);
       assert.equal(rows.some((row) => row.step === "implement.harness_commit"), false, report);
       assert.equal(messages.length, 0, report);

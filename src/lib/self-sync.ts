@@ -89,7 +89,7 @@ export function asyncGit(repoDir: string, options: { maxBuffer?: number } = {}):
 
 const inFlightFreshnessFetches = new Map<string, Promise<void>>();
 
-function fetchFreshnessMain(repoDir: string, deps: SelfSyncDeps, options: { maxBuffer?: number } = {}): Promise<void> {
+function fetchFreshnessMain(repoDir: string, deps: Pick<SelfSyncDeps, "gitAsync" | "fetchTimeoutMs">, options: { maxBuffer?: number } = {}): Promise<void> {
   const fetchMain = () => fetchOriginRetryingRefLockAsync(deps.gitAsync ?? asyncGit(repoDir, options), undefined, undefined, deps.fetchTimeoutMs, "main");
   if (deps.gitAsync) return fetchMain();
   const key = resolve(repoDir);
@@ -863,7 +863,7 @@ export function daemonFreshnessFromService(svc: ServiceFreshness) {
 }
 
 export type ReviewerCodeFreshness =
-  | ({ status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" } & RecentFetchMark)
+  | ({ status: "fresh"; codeSha: string; originMainSha: string; advance: "none" | "immaterial" | "kept-pass" } & RecentFetchMark)
   | ({ status: "stale"; codeSha: string; originMainSha: string; changedPaths?: string[]; diffUnreadable?: string } & RecentFetchMark)
   | { status: "unreadable"; reason: string; hostGap?: "cwd-missing" };
 
@@ -873,6 +873,9 @@ export interface ReviewerCodeFreshnessOptions {
   resolveHeadSha?: () => string;
   git?: GitRunner;
   gitAsync?: AsyncGitRunner;
+  /** W1-T17931: the code this process loaded. The reading then judges it, never the checkout's HEAD, which can move under
+   *  a running daemon. Present but not a full sha is unreadable; absent keeps the checkout reading. */
+  loadedCodeSha?: string | null;
 }
 
 const REVIEWER_GIT_MAX_BUFFER = 256 * 1024 * 1024; // run-task.ts > 1 MiB
@@ -1012,6 +1015,13 @@ function reviewerCodeAnswerWithoutGit(codeSha: unknown, originMainSha: string): 
   return undefined;
 }
 
+/** W1-T17884: a delivered pass stands until the pull request's own code changes, so a later reviewer-code change never
+ *  withdraws it. It keeps naming the code that judged it. A failure, or code that cannot be read, keeps today's answer. */
+export function keptPassReviewerCode(state: unknown, code: ReviewerCodeFreshness): ReviewerCodeFreshness {
+  return state === "success" && code.status === "stale"
+    ? { status: "fresh", codeSha: code.codeSha, originMainSha: code.originMainSha, advance: "kept-pass" } : code;
+}
+
 /** W1-T11847: judges recorded reviewer-code shas against one main reading per judge, one result per sha. */
 export function reviewerCodeJudge(
   readMain: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>,
@@ -1095,14 +1105,15 @@ async function checkGuardedReviewerCodeFreshnessAsync(repoDir: string, deps: Rev
     return { status: "unreadable", reason: `git fetch origin failed in ${repoDir}: ${String(error)}` };
   }
   return runStepsAsync(guardedReviewerAfterFetchSteps(repoDir, reviewerGitOffLoop(repoDir, deps),
-    (codeSha, originMainSha) => reviewerMainAdvanceOffLoop(repoDir, deps, codeSha, originMainSha)));
+    (codeSha, originMainSha) => reviewerMainAdvanceOffLoop(repoDir, deps, codeSha, originMainSha), deps.loadedCodeSha ?? undefined));
 }
 
-function* guardedReviewerAfterFetchSteps(repoDir: string, git: ReviewerGitRead, advance: ReviewerAdvanceRead): Steps<ReviewerCodeFreshness> {
+function* guardedReviewerAfterFetchSteps(repoDir: string, git: ReviewerGitRead, advance: ReviewerAdvanceRead,
+  loadedCodeSha?: string): Steps<ReviewerCodeFreshness> {
   let codeSha: string;
   let originMainSha: string;
   try {
-    codeSha = (yield* step(() => git(["rev-parse", "HEAD"]))).trim();
+    codeSha = loadedCodeSha ?? (yield* step(() => git(["rev-parse", "HEAD"]))).trim();
     originMainSha = (yield* step(() => git(["rev-parse", "origin/main"]))).trim();
   } catch (error) {
     return { status: "unreadable", reason: `could not resolve HEAD/origin/main in ${repoDir}: ${String(error)}` };
@@ -1127,6 +1138,8 @@ export const REVIEW_MATERIAL_ADVANCE_PATHS = [
   // src/run-task.ts's imports, so a change to it still runs the review replay suite in CI.
   // runReview's call path; a reviewer only counts the hunks REVIEW_PATH_SYMBOLS_IN_RUN_TASK reaches
   "src/run-task.ts",
+  // W1-T16982: where runReview and reviewCommand live since W1-T9339; counted by hunk from its own roots, as above
+  "src/cli/commands/review.ts",
   // criteria come from the plan; a loader change can change what is judged
   "src/lib/plan.ts",
   // the proof dialect the review and the linter share
@@ -1183,7 +1196,18 @@ export const REVIEW_TREE_PLACEMENT_SYMBOLS_IN_RUN_TASK = [
   "UnprovenFreshTreeError",
 ] as const;
 
-const RUN_TASK_PATH = "src/run-task.ts";
+/** W1-T16982: a listed file whose advance counts only when a hunk meets the code its own roots reach. */
+interface HunkJudgedFile { path: string; roots: readonly string[]; placement: readonly string[]; rootMayBeImported: boolean }
+
+const RUN_TASK_FILE: HunkJudgedFile = {
+  path: "src/run-task.ts", roots: REVIEW_PATH_SYMBOLS_IN_RUN_TASK, placement: REVIEW_TREE_PLACEMENT_SYMBOLS_IN_RUN_TASK, rootMayBeImported: true,
+};
+/** An import that only names a root is not its declaration: the review code has moved again, so the advance is material. */
+const REVIEW_COMMAND_FILE: HunkJudgedFile = {
+  path: "src/cli/commands/review.ts", roots: ["runReview", "reviewCommand"], placement: [], rootMayBeImported: false,
+};
+const HUNK_JUDGED_FILES: readonly HunkJudgedFile[] = [RUN_TASK_FILE, REVIEW_COMMAND_FILE];
+
 const DECLARATION = String.raw`^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:const\s+enum|function\*?|class|interface|type|enum|const|let|var)`;
 const UNIT_START = new RegExp(String.raw`(?:${DECLARATION}|^import|^export\s*[{*])(?=[\s{*(]|$)`);
 const UNIT_NAME = new RegExp(String.raw`${DECLARATION}\s*([A-Za-z_$][\w$]*)`);
@@ -1419,25 +1443,27 @@ function importBindings(text: string): string[] | undefined {
 interface ReviewPathScan { code: Array<[number, number]>; imports: Array<[number, number]>; used: Set<string>; bindings: string[] | undefined }
 
 export function reviewPathSpans(source: string): { spans: Array<[number, number]> } | { unreadable: string } {
-  const scan = scanReviewPath(source);
+  const scan = scanReviewPath(source, RUN_TASK_FILE);
   return "unreadable" in scan ? scan : { spans: [...scan.code, ...scan.imports] };
 }
 
-function scanReviewPath(source: string): ReviewPathScan | { unreadable: string } {
+function scanReviewPath(source: string, file: HunkJudgedFile): ReviewPathScan | { unreadable: string } {
   const units = topLevelUnits(source);
   if (!units) return { unreadable: "could not scan it to its end" };
   const unnamed = units.find((unit) => !unit.names);
   if (unnamed) return { unreadable: `could not name the top-level declaration at line ${unnamed.start}` };
   const byName = new Map<string, TopLevelUnit[]>();
   for (const unit of units) for (const name of unit.names!) byName.set(name, [...(byName.get(name) ?? []), unit]);
-  const missing = REVIEW_PATH_SYMBOLS_IN_RUN_TASK.find((root) => !byName.has(root));
+  const rootUnits = file.rootMayBeImported ? units : units.filter((unit) => !unit.imports);
+  const declared = new Set(rootUnits.flatMap((unit) => unit.names!));
+  const missing = file.roots.find((root) => !declared.has(root));
   if (missing) return { unreadable: `review path symbol ${missing} not found` };
   const reached = new Set<TopLevelUnit>();
   // W1-T14152: the walk passes through a tree-placement unit. Its own lines and the names it uses never count, but
   // the code it calls is still walked, so a helper such as makeTreeRunnable stays on the review path.
-  const placement = new Set<string>(REVIEW_TREE_PLACEMENT_SYMBOLS_IN_RUN_TASK);
+  const placement = new Set<string>(file.placement);
   const passed = new Set<TopLevelUnit>();
-  const queue = REVIEW_PATH_SYMBOLS_IN_RUN_TASK.flatMap((root) => byName.get(root)!);
+  const queue = file.roots.flatMap((root) => byName.get(root)!);
   for (let unit = queue.pop(); unit; unit = queue.pop()) {
     if (reached.has(unit) || passed.has(unit)) continue;
     (!unit.imports && unit.names!.some((name) => placement.has(name)) ? passed : reached).add(unit);
@@ -1478,21 +1504,22 @@ export function runTaskAdvanceTouchesReviewPath(
   codeSha: string,
   originMainSha: string,
 ): { touchesReviewPath: boolean; reason: string } {
-  return runStepsSync(runTaskAdvanceTouchesReviewPathSteps(git, codeSha, originMainSha));
+  return runStepsSync(advanceTouchesReviewPathSteps(git, RUN_TASK_FILE, codeSha, originMainSha));
 }
 
-function* runTaskAdvanceTouchesReviewPathSteps(
+function* advanceTouchesReviewPathSteps(
   git: ReviewerGitRead,
+  file: HunkJudgedFile,
   codeSha: string,
   originMainSha: string,
 ): Steps<{ touchesReviewPath: boolean; reason: string }> {
   let diff: string;
   const sides: Array<ReviewPathScan | { unreadable: string }> = [];
   try {
-    diff = yield* step(() => git(["diff", "-U0", `${codeSha}..${originMainSha}`, "--", RUN_TASK_PATH]));
-    for (const sha of [codeSha, originMainSha]) sides.push(scanReviewPath(yield* step(() => git(["show", `${sha}:${RUN_TASK_PATH}`]))));
+    diff = yield* step(() => git(["diff", "-U0", `${codeSha}..${originMainSha}`, "--", file.path]));
+    for (const sha of [codeSha, originMainSha]) sides.push(scanReviewPath(yield* step(() => git(["show", `${sha}:${file.path}`])), file));
   } catch (error) {
-    return { touchesReviewPath: true, reason: `could not read the ${RUN_TASK_PATH} advance: ${String(error)}` };
+    return { touchesReviewPath: true, reason: `could not read the ${file.path} advance: ${String(error)}` };
   }
   const blind = sides.find((side) => "unreadable" in side) as { unreadable: string } | undefined;
   if (blind) return { touchesReviewPath: true, reason: blind.unreadable };
@@ -1501,7 +1528,7 @@ function* runTaskAdvanceTouchesReviewPathSteps(
   const oldSpans = importsMatter ? [...before.code, ...before.imports] : before.code;
   const newSpans = importsMatter ? [...after.code, ...after.imports] : after.code;
   const headers = diff.split("\n").filter((line) => line.startsWith("@@"));
-  if (headers.length === 0) return { touchesReviewPath: true, reason: `no ${RUN_TASK_PATH} hunks to classify` };
+  if (headers.length === 0) return { touchesReviewPath: true, reason: `no ${file.path} hunks to classify` };
   const meets = (spans: Array<[number, number]>, start: number, count: number) =>
     count > 0 && spans.some(([from, to]) => start <= to && start + count - 1 >= from);
   for (const header of headers) {
@@ -1512,7 +1539,7 @@ function* runTaskAdvanceTouchesReviewPathSteps(
       return { touchesReviewPath: true, reason: `hunk ${header} meets the review path` };
     }
   }
-  return { touchesReviewPath: false, reason: `${headers.length} ${RUN_TASK_PATH} hunk(s) avoid the review path` };
+  return { touchesReviewPath: false, reason: `${headers.length} ${file.path} hunk(s) avoid the review path` };
 }
 
 function* reviewAdvanceIsMaterialAtSteps(
@@ -1526,9 +1553,13 @@ function* reviewAdvanceIsMaterialAtSteps(
   for (const path of changedPaths!) {
     if (reviewAdvanceIsMaterial([path]) && !(yield* commentOnlyChangeSteps(git, path.trim(), codeSha, originMainSha))) counted.push(path);
   }
-  if (changedPaths!.length > 0 && counted.length === 0) return false;
-  if (counted.some((path) => path.trim() !== RUN_TASK_PATH)) return true;
-  return (yield* runTaskAdvanceTouchesReviewPathSteps(git, codeSha, originMainSha)).touchesReviewPath;
+  if (counted.length === 0) return changedPaths!.length === 0; // an advance that names no path is unreadable, so material
+  const judged = counted.map((path) => HUNK_JUDGED_FILES.find((file) => file.path === path.trim()));
+  if (judged.includes(undefined)) return true;
+  for (const file of judged) {
+    if ((yield* advanceTouchesReviewPathSteps(git, file!, codeSha, originMainSha)).touchesReviewPath) return true;
+  }
+  return false;
 }
 
 /** W1-T12824: a .ts path whose blobs at both shas have equal code tokens. A blob that cannot be read is a code change. */
@@ -1598,14 +1629,19 @@ export async function checkReviewerCodeFreshnessAsync(
   env: NodeJS.ProcessEnv | Record<string, string | undefined>,
   deps: ReviewerCodeFreshnessOptions = {},
 ): Promise<ReviewerCodeFreshness> {
+  const loaded = deps.loadedCodeSha;
+  if (loaded !== undefined && !isFullReviewerCodeSha(loaded)) {
+    return { status: "unreadable", reason: "the sha of the reviewer code this process loaded is unreadable" };
+  }
   const service = await (deps.checkServiceFreshnessAsync ?? checkServiceFreshnessAsync)(repoDir, env, {
     ...(deps.gitAsync ? { gitAsync: deps.gitAsync } : {}),
+    ...(loaded === undefined ? {} : { loadedCodeSha: loaded }),
     recentFetchFallback: true,
   });
   return nameVanishedCheckout(
     await reviewerFreshnessFromService(service, env, () => checkGuardedReviewerCodeFreshnessAsync(repoDir, deps), async (assessed) => {
       // W1-T13335: the head read and the advance reads are awaited.
-      const resolveHeadSha = deps.resolveHeadSha ?? (() => asyncGit(repoDir)(["rev-parse", "HEAD"]));
+      const resolveHeadSha = loaded === undefined ? deps.resolveHeadSha ?? (() => asyncGit(repoDir)(["rev-parse", "HEAD"])) : () => loaded;
       return withFetchSource(assessed, await runStepsAsync(assessedReviewerFreshnessSteps(assessed, resolveHeadSha,
         (...advance) => reviewerMainAdvanceOffLoop(repoDir, deps, ...advance))));
     }),

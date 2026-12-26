@@ -262,6 +262,93 @@ test("W1-T3272: a fixture about to cross its threshold is reported, and the repo
   assert.match(report, /sweep\.staleDays/, "and the threshold that judges it is named");
 });
 
+test("W1-T15287: a named string-constant stamp is measured like a literal one in test/expiring-fixture-census.test.ts", () => {
+  const stamp = at(-10 * DAY);
+  for (const field of ["updated_at", "lastActivityAt"]) {
+    const use = `const reply = () => ({ ${field}: STAMP });`;
+    const shapes = {
+      "declared above": [`const STAMP = "${stamp}";`, use],
+      "declared below the function that reads it": [use, `const STAMP = "${stamp}";`],
+      "exported, declared below": [use, `export const STAMP = "${stamp}";`],
+      "as const": [`const STAMP = "${stamp}" as const;`, use],
+      "asserted at the use": [`const STAMP = "${stamp}";`, `const reply = { ${field}: STAMP as string };`],
+    };
+    for (const [shape, lines] of Object.entries(shapes)) {
+      const named = censusExpiringFixtures(tree({ "test/a.test.ts": lines.join("\n") }));
+      const line = lines.findIndex((text) => text.includes(`${field}:`)) + 1;
+      assert.deepEqual(named.reported.map((r) => [r.line, r.expiresAt]), [[line, NOW + 4 * DAY]], `${field}, ${shape}`);
+      assert.match(formatReport(named), /goes red 2026-09-13/, `${field}, ${shape}`);
+    }
+  }
+});
+
+test("W1-T19064: a stamp is found in every form the census accepts, though a line without the field is skipped", () => {
+  const stamp = at(-13 * DAY);
+  const forms = {
+    "plain": [`lastActivityAt: "${stamp}",`],
+    "wide spacing": [`lastActivityAt  :   "${stamp}"  ,`],
+    "a quoted name": [`"lastActivityAt": "${stamp}",`],
+    "a name in single quotes": [`'lastActivityAt': '${stamp}',`],
+    "packed": [`{lastActivityAt:"${stamp}"}`],
+    "escaped inside a string": [`const body = "{\\"lastActivityAt\\": \\"${stamp}\\"}";`],
+    "among other fields on one line": [`{ number: 1, title: "x", lastActivityAt: "${stamp}", draft: false }`],
+    "a named constant": [`const STAMP = "${stamp}";`, "const pr = { 'lastActivityAt' : STAMP };"],
+    "a template of a constant": [`const STAMP = "${stamp}";`, "const pr = { lastActivityAt: `${STAMP}` };"],
+    "between lines that hold no field": ["const other = {", `  lastActivityAt: "${stamp}",`, "};"],
+  };
+  for (const [form, lines] of Object.entries(forms)) {
+    const result = censusExpiringFixtures(tree({ "test/a.test.ts": lines.join("\n") }));
+    assert.deepEqual(result.reported.map((r) => r.line), [lines.findIndex((line) => line.includes("lastActivityAt")) + 1], form);
+  }
+});
+
+test("W1-T19064: a line that holds no aged field is never matched against a field's pattern", (t) => {
+  const compiled: string[] = [];
+  const matchAll = String.prototype.matchAll;
+  t.mock.method(String.prototype, "matchAll", function (this: string, pattern: RegExp) {
+    if (this.includes("ordinary")) compiled.push(pattern.source);
+    return matchAll.call(this, pattern);
+  });
+  const quiet = censusExpiringFixtures(tree({ "test/a.test.ts": "const ordinary = 1;\nconst ordinaryToo = 2;\n" }));
+  assert.equal(quiet.population, 0);
+  const perField = compiled.filter((source) => AGED_FIELDS.some((row) => source.includes(row.field)));
+  assert.deepEqual(perField, []);
+});
+
+test("W1-T15287: the 2026-11-14 STAMP fixture reports a crossing on 2026-11-28 in test/expiring-fixture-census.test.ts", () => {
+  const reply = ["const github = async () => ({", "  data: [{ number: 12702, updated_at: STAMP }],", "});"];
+  const declaration = 'const STAMP = "2026-11-14T16:41:24.000Z"';
+  // The pinned W1-T12702 shape, then the same fixture with its constant asserted or moved below the mock.
+  for (const lines of [[`${declaration};`, ...reply], [`${declaration} as const;`, ...reply], [...reply, `${declaration};`]]) {
+    const result = censusExpiringFixtures({
+      ...tree({ "test/a.test.ts": lines.join("\n") }),
+      now: Date.parse("2026-11-22T16:41:24.000Z"),
+    });
+    assert.deepEqual(result.reported.map((r) => r.expiresAt), [Date.parse("2026-11-28T16:41:24.000Z")], lines.join("\n"));
+    assert.match(formatReport(result), /vs sweep\.staleDays/);
+    assert.match(formatReport(result), /goes red 2026-11-28/);
+  }
+});
+
+test("W1-T15287: literal and derived stamps report unchanged dates in test/expiring-fixture-census.test.ts", () => {
+  const stamp = at(-10 * DAY);
+  const result = censusExpiringFixtures(tree({ "test/a.test.ts": [
+    `const STAMP = "${stamp}";`,
+    `const T0 = Date.parse("${stamp}");`,
+    `const literal = { lastActivityAt: "${stamp}" };`,
+    "const derived = { lastActivityAt: new Date(T0).toISOString() };",
+    "const named = { lastActivityAt: STAMP };",
+    "const asserted = () => ({ lastActivityAt: LATER });",
+    `const LATER = "${at(-9 * DAY)}" as const;`,
+  ].join("\n") }));
+  assert.deepEqual(result.reported.map((r) => [r.line, r.expiresAt]), [
+    [3, NOW + 4 * DAY],
+    [4, NOW + 4 * DAY],
+    [5, NOW + 4 * DAY],
+    [6, NOW + 5 * DAY],
+  ]);
+});
+
 test("W1-T3272: the margin fires BEFORE the boundary, not at it — a check that reddens the same hour as the suite has bought nothing", () => {
   const soon = censusExpiringFixtures(tree({ "test/a.test.ts": `lastActivityAt: "${at(-(THRESHOLD - 1) * DAY)}",` }));
   assert.equal(soon.reported.length, 1, `${MARGIN_DAYS}-day margin must catch a fixture one day out`);
@@ -346,7 +433,8 @@ test("W1-T3272: main reads the real test-file population and sweep staleDays pol
   });
 
   assert.equal(code, 0, "fresh fixtures should let the CLI pass");
-  // W1-T3388 added a THIRD seam call: the base-ref probe behind attribution. It is pinned here
+  // W1-T3388 added a THIRD seam call: the base-ref probe behind attribution. W1-T18320 added the
+  // fourth: the commit where this branch left that base. Both are pinned here
   // rather than exempted, because this test's subject is that `main` reaches the world ONLY through
   // the injected seam — and the probe honours that, which is the property worth keeping. The
   // follow-on `git show <base>:<file>` is absent because it runs per REPORTED file and this fixture
@@ -355,6 +443,7 @@ test("W1-T3272: main reads the real test-file population and sweep staleDays pol
     "git ls-files test/*.test.ts",
     "node --import tsx -e import {loadDefaultPolicy} from './src/lib/policy.ts'; console.log(JSON.stringify(loadDefaultPolicy().values.sweep));",
     "git rev-parse --verify origin/main^{commit}",
+    "git merge-base origin/main HEAD",
   ]);
   assert.match(output.join("\n"), /OK -- 1 fixture stamp/);
 });
@@ -941,4 +1030,82 @@ test("W1-T14578: the census bound is unchanged", () => {
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+const CONTRACT_JSON_FIXTURE = "contracts/automation-flow-v1-fixtures.json";
+const JSON_FIXTURE_ISO_CLASSIFICATIONS = new Set(["threshold-live", "exempt-by-design", "inert"]);
+
+interface JsonFixtureIsoRow {
+  file: string;
+  count: number;
+  classification: string;
+  evidence: string[];
+}
+
+function readJsonFixtureIsoManifest(): JsonFixtureIsoRow[] {
+  return JSON.parse(readFileSync(joinPath(PROJECT_ROOT, "scripts/json-fixture-iso-classification.json"), "utf8"));
+}
+
+function readTrackedJsonFixtureIsoCounts(): Map<string, number> {
+  const paths = execFileSync("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], {
+    cwd: PROJECT_ROOT,
+    encoding: "utf8",
+  }).split("\0").filter(Boolean);
+  const counts = new Map<string, number>();
+  for (const file of paths) {
+    const text = readFileSync(joinPath(PROJECT_ROOT, file), "utf8");
+    const count = text.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g)?.length ?? 0;
+    if (count > 0) counts.set(file, count);
+  }
+  return counts;
+}
+
+function assertJsonFixtureIsoManifest(rows: readonly JsonFixtureIsoRow[], liveCounts: ReadonlyMap<string, number>): void {
+  const classified = new Set<string>();
+  for (const { file, count, classification } of rows) {
+    assert.ok(JSON_FIXTURE_ISO_CLASSIFICATIONS.has(classification), `${file}: unknown classification ${classification}`);
+    const liveCount = liveCounts.get(file) ?? 0;
+    assert.ok(liveCount === count, `${file}: found ${liveCount} ISO stamps, manifest records ${count}`);
+    assert.ok(liveCount > 0, `${file}: manifest row has no tracked ISO stamps`);
+    assert.ok(!classified.has(file), `${file}: duplicate manifest row`);
+    classified.add(file);
+  }
+  const missing = [...liveCounts.keys()].filter((file) => !classified.has(file));
+  assert.ok(missing.length === 0, `Missing ISO classification for ${missing.join(", ")}`);
+}
+
+test("W1-T17394 criterion 1: an ISO-bearing tracked JSON file with no manifest row fails the test", () => {
+  const rows = readJsonFixtureIsoManifest().filter(({ file }) => file !== CONTRACT_JSON_FIXTURE);
+  const counts = readTrackedJsonFixtureIsoCounts();
+  assert.throws(() => assertJsonFixtureIsoManifest(rows, counts), {
+    message: `Missing ISO classification for ${CONTRACT_JSON_FIXTURE}`,
+  });
+});
+
+test("W1-T17394 criterion 2: a row whose recorded count differs from the live count fails the test", () => {
+  const counts = readTrackedJsonFixtureIsoCounts();
+  const liveCount = counts.get(CONTRACT_JSON_FIXTURE);
+  assert.ok(liveCount !== undefined, `Expected to find ISO stamps in ${CONTRACT_JSON_FIXTURE}`);
+  const rows = readJsonFixtureIsoManifest().map((row) => row.file === CONTRACT_JSON_FIXTURE
+    ? { ...row, count: liveCount + 1 }
+    : row);
+  assert.throws(() => assertJsonFixtureIsoManifest(rows, counts), {
+    message: `${CONTRACT_JSON_FIXTURE}: found ${liveCount} ISO stamps, manifest records ${liveCount + 1}`,
+  });
+});
+
+test("W1-T17394 criterion 3: the population read finds contracts/automation-flow-v1-fixtures.json", () => {
+  const counts = readTrackedJsonFixtureIsoCounts();
+  assert.ok(counts.has(CONTRACT_JSON_FIXTURE), `Expected to find ISO stamps in ${CONTRACT_JSON_FIXTURE}`);
+  assertJsonFixtureIsoManifest(readJsonFixtureIsoManifest(), counts);
+});
+
+test("W1-T17394 criterion 4: an unknown classification value fails the test", () => {
+  const rows = readJsonFixtureIsoManifest().map((row) => row.file === CONTRACT_JSON_FIXTURE
+    ? { ...row, classification: "unknown" }
+    : row);
+  const counts = readTrackedJsonFixtureIsoCounts();
+  assert.throws(() => assertJsonFixtureIsoManifest(rows, counts), {
+    message: `${CONTRACT_JSON_FIXTURE}: unknown classification unknown`,
+  });
 });

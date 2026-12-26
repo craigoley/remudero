@@ -16,10 +16,10 @@ const T0 = Date.parse("2026-10-20T00:00:00Z");
 type Row = Record<string, unknown>;
 const row = (step: string, at: number, extra: Row = {}): Row => ({ step, ts: new Date(at).toISOString(), ...extra });
 
-const RETRO_OUTCOMES = ["retro.synthesized", "retro.no_op", "retro.error", "retro_aborted_integrity"];
+const RETRO_OUTCOMES = ["retro.marker.advanced", "retro.no_op", "retro.error", "retro.preflight_failed", "retro.publication.escalated", "retro_aborted_integrity"];
 /** Retro rows that are neither a pass nor a failure of this rule, plus look-alikes the prefilter must not take. */
-const NOT_RETRO_OUTCOMES = ["retro.skipped_open_pr", "retro.skipped_in_flight", "retro.preflight_failed", "retro_triggered",
-  "retro.publication.escalated", "lane.retro.error", "retro.error.detail"];
+const NOT_RETRO_OUTCOMES = ["retro.synthesized", "retro.skipped_open_pr", "retro.skipped_in_flight", "retro_triggered",
+  "lane.retro.error", "retro.error.detail", "retro.marker.advanced.detail"];
 
 /** An overseer fed through its `readRows` port, whose escalation ledger is the rows it logged itself. */
 function harness() {
@@ -44,7 +44,7 @@ function harness() {
 test("W1-T10728: a retro that errors on every fire opens a failure episode and escalates once after the heal", () => {
   const h = harness();
   try {
-    h.rows.push(row("retro.synthesized", T0 - 5 * DAY), row("retro.error", T0 - 2 * DAY, { error: "no PR opened" }));
+    h.rows.push(row("retro.marker.advanced", T0 - 5 * DAY), row("retro.error", T0 - 2 * DAY, { error: "no PR opened" }));
     h.pass(T0);
     assert.deepEqual(h.events("noticed").map(r => [r.gardener, r.kind, r.failures, r.last_error]),
       [["retro", "failure", 1, "no PR opened"]], "tier 1: the failed fire is noticed");
@@ -63,8 +63,8 @@ test("W1-T10728: a retro that errors on every fire opens a failure episode and e
     const escalation = h.escalations[0]!;
     assert.equal(escalation.taskId, "retro-gardener-liveness");
     assert.equal(escalation.summary, "the retro is unhealthy: its passes have failed 2 times in a row");
-    assert.match(escalation.detail, /`retro\.error` and `retro_aborted_integrity` rows carry the failures/);
-    assert.match(escalation.detail, /`retro\.synthesized` and `retro\.no_op` rows the passes/);
+    assert.match(escalation.detail, /`retro\.error`, `retro\.preflight_failed` and `retro_aborted_integrity` rows carry the failures/);
+    assert.match(escalation.detail, /`retro\.marker\.advanced` and `retro\.no_op` rows the passes/);
     assert.match(escalation.detail, /nothing was cleared/);
     assert.ok(escalation.detail.includes(integrity), "the latest error is the integrity gate's own reason");
     assert.doesNotMatch(escalation.detail, /gardener_failed|\.scorecard|lastCheap/);
@@ -81,7 +81,7 @@ test("W1-T10728: a retro that errors on every fire opens a failure episode and e
 });
 
 test("W1-T10728: a retro pass closes the failure episode", () => {
-  for (const passStep of ["retro.synthesized", "retro.no_op"]) {
+  for (const passStep of ["retro.marker.advanced", "retro.no_op"]) {
     const h = harness();
     try {
       h.rows.push(row("retro.error", T0 - 3 * HOUR, { error: "retro PR is NOT plan-only" }));
@@ -113,7 +113,7 @@ test("W1-T10728: a quiet retro opens no silence episode", () => {
     const now = T0 + 12 * DAY;
     // Six daily passes, the last five days ago: for a gardener that is a silence of five cadences.
     for (let i = 0; i < 6; i++) {
-      h.rows.push(row("retro.synthesized", now - (10 - i) * DAY), row("daily.scorecard", now - (10 - i) * DAY));
+      h.rows.push(row("retro.marker.advanced", now - (10 - i) * DAY), row("daily.scorecard", now - (10 - i) * DAY));
     }
     // A skip and a preflight failure are neither a pass nor a failure of this rule.
     h.rows.push(row("retro.skipped_open_pr", now - 2 * DAY), row("retro.skipped_in_flight", now - DAY),
@@ -126,7 +126,7 @@ test("W1-T10728: a quiet retro opens no silence episode", () => {
   } finally { rmSync(h.dir, { recursive: true, force: true }); }
 });
 
-test("W1-T10728: the production ledger filter keeps exactly the retro's four outcome rows", () => {
+test("W1-T10728: the production ledger filter keeps exactly the retro's outcome rows", () => {
   for (const step of RETRO_OUTCOMES) assert.match(JSON.stringify(row(step, T0)), OVERSEER_STEP_PATTERN, step);
   for (const step of NOT_RETRO_OUTCOMES) assert.doesNotMatch(JSON.stringify(row(step, T0)), OVERSEER_STEP_PATTERN, step);
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}overseer-retro-filter-`));

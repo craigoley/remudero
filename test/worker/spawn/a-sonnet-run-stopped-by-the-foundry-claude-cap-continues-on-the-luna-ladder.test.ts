@@ -6,9 +6,13 @@ import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
 import { spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "#src/lib/worker.js";
 import {
-  clearOpenWeightAbsence, openWeightAllowancePath, OpenWeightAllowanceExhaustedError, reserveOpenWeightBudget,
+  clearOpenWeightAbsence, foundryClaudeLadder, openWeightAllowancePath, OpenWeightAllowanceExhaustedError, reserveOpenWeightBudget,
 } from "#src/lib/worker-provider.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
+
+/** The Foundry deployment a sonnet spawn from this checkout starts on: the committed table picks it, so it moves with the lead. */
+const SONNET = foundryClaudeLadder("sonnet", "balanced", loadMounts(mountsPath(REPO_ROOT)).capabilities)[0]!;
 
 function cashResult(model: string, over: Partial<WorkerResult> = {}): WorkerResult {
   return { sessionId: "s", costUsd: 0.25, numTurns: 1, text: "ok", blocks: [], stderr: "", subtype: "success",
@@ -49,9 +53,9 @@ async function drive(limit: "fleet" | "foundry-claude", billed = true) {
 
 test("W1-T10384: a sonnet run stopped by the foundry claude cap continues on the luna ladder", async () => {
   const { returned, models, attempts } = await drive("foundry-claude");
-  assert.equal(models[0], "claude-sonnet-5-5");
+  assert.equal(models[0], SONNET);
   assert.equal(models.length, 2, "exactly one re-entry, never a loop");
-  assert.notEqual(models[1], "claude-sonnet-5-5", "the second spawn is on the Luna ladder, not Sonnet");
+  assert.notEqual(models[1], SONNET, "the second spawn is on the Luna ladder, not Sonnet");
   assert.equal(returned.isError, false);
   assert.equal(returned.routedModel, models[1]);
   assert.deepEqual(attempts, ["cash-sonnet-refused"]);
@@ -59,13 +63,13 @@ test("W1-T10384: a sonnet run stopped by the foundry claude cap continues on the
 
 test("W1-T10384: a fleet cap refusal does not re-enter cash", async () => {
   const { returned, models, attempts } = await drive("fleet");
-  assert.deepEqual(models, ["claude-sonnet-5-5"], "no cash path has room, so there is no second spawn");
+  assert.deepEqual(models, [SONNET], "no cash path has room, so there is no second spawn");
   assert.equal(returned.isError, true);
   assert.equal(returned.cashAllowanceLimit, "fleet");
   assert.deepEqual(attempts, []);
   // An unbilled fleet refusal (nothing settled) is the arm the legacy zero-spend rule would have re-entered.
   const unbilled = await drive("fleet", false);
-  assert.deepEqual(unbilled.models, ["claude-sonnet-5-5"], "an unbilled fleet refusal does not re-enter either");
+  assert.deepEqual(unbilled.models, [SONNET], "an unbilled fleet refusal does not re-enter either");
   assert.equal(unbilled.returned.isError, true);
   assert.equal(unbilled.returned.cashAllowanceLimit, "fleet");
   assert.deepEqual(unbilled.attempts, []);

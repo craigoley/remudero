@@ -30,6 +30,44 @@ export function missingExportGaps(output: string): MissingExportGap[] | undefine
   return gaps.length > 0 ? gaps : undefined;
 }
 
+/** The modules a proof run's output says node could not find, each with its importer, or `undefined` when the output
+ *  carries none, or carries ANY other error alongside them. A missing package names no path and never matches. */
+function missingModules(output: string): { importer: string; module: string }[] | undefined {
+  const found: { importer: string; module: string }[] = [];
+  for (const line of output.split("\n")) {
+    if (!/^#?\s*[A-Za-z]*Error(?:\s*\[[A-Z_]+\])?:\s/.test(line)) continue;
+    const m = /Error \[ERR_MODULE_NOT_FOUND\]: Cannot find module '(\/[^']+)' imported from (\/\S+)\s*$/.exec(line);
+    if (!m) return undefined;
+    found.push({ module: m[1]!, importer: m[2]! });
+  }
+  return found.length > 0 ? found : undefined;
+}
+
+/** Whether no spelling of `repoPath` exists under `root`. An unreadable or escaped path is unknown, never absent. */
+async function moduleAbsent(root: string, repoPath: string): Promise<boolean> {
+  for (const candidate of sourceCandidates(repoPath)) {
+    if ((await readConfinedFile(root, candidate)).state !== "absent") return false;
+  }
+  return true;
+}
+
+/** W1-T18404: the note for a base run whose every load error is a module this diff ADDS: absent at the base, present at
+ *  the head, and both it and its importer inside the base checkout. Anything else stays unproven. */
+async function baseLacksPrAddedModules(output: string, canonicalBase: string, baseCwd: string, headCwd: string): Promise<string | undefined> {
+  const missing = missingModules(output);
+  if (missing === undefined) return undefined;
+  const named = new Set<string>();
+  for (const { importer, module } of missing) {
+    const [importerRel, moduleRel] = [relative(canonicalBase, importer), relative(canonicalBase, module)];
+    if ([importerRel, moduleRel].some(path => path.startsWith("..") || isAbsolute(path) || path.split("/").includes("node_modules"))) return undefined;
+    if (!await moduleAbsent(baseCwd, moduleRel)) return undefined;
+    const head = await readModule(headCwd, moduleRel);
+    if (head === undefined) return undefined;
+    named.add(head.path);
+  }
+  return `base lacks module(s) ${[...named].join(", ")} that the PR adds — the test cannot link there, a genuine miss`;
+}
+
 function sourceCandidates(path: string): string[] {
   if (path.endsWith(".js")) return [path.slice(0, -3) + ".ts", path.slice(0, -3) + ".tsx", path];
   if (path.endsWith(".mjs")) return [path.slice(0, -4) + ".mts", path];
@@ -98,9 +136,9 @@ function declaresExport(text: string, name: string): boolean {
 }
 
 /** The reason a base-side proof run that could not LOAD is nonetheless a genuine miss, or `undefined`. True only when
- *  every failure is a missing named export whose module exists at the base WITHOUT that export (and with no
+ *  every failure is a module the diff adds ({@link baseLacksPrAddedModules}) or a missing named export whose module exists at the base WITHOUT that export (and with no
  *  `export *` that could supply it) and exports it at the head: the base simply lacks code this diff adds. Anything
- *  unproven — an escaped path, unreadable module, wildcard re-export, or anything other than an unchanged
+ *  unproven — a missing package, an escaped path, unreadable module, wildcard re-export, or anything other than an unchanged
  *  unconditional local subpath binding in the nearest package scope — stays undefined, so
  *  the caller keeps its fail-closed base_unknown. */
 export async function baseLacksPrAddedExports(output: string, baseCwd: string, headCwd: string): Promise<string | undefined> {
@@ -108,7 +146,7 @@ export async function baseLacksPrAddedExports(output: string, baseCwd: string, h
   // Node prints canonical importer paths even when the trusted checkout root is an alias.
   const canonicalBase = realpathSync(baseCwd);
   const gaps = missingExportGaps(output);
-  if (gaps === undefined) return undefined;
+  if (gaps === undefined) return await baseLacksPrAddedModules(output, canonicalBase, baseCwd, headCwd);
   const named: string[] = [];
   for (const gap of gaps) {
     if (!isAbsolute(gap.importer)) return undefined;

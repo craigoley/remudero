@@ -1,0 +1,21 @@
+# P94 — minted by R129 (RETRO-1798069911395). Highest prior id was P93 across the records and the MASTER-PLAN index.
+# Read out of band (DR-4): sixteen implement runs between 2026-12-22T23:56Z and 12-23T02:40Z ended `failed` on
+# `refusing a Codex spawn with no model: the account default would run unreviewed` (src/lib/worker-provider.ts).
+# They covered ten task ids; W1-T16707 and W1-T18039 were refused three times each, and W1-T17511 and W1-T17668 twice.
+# The refusal is correct: it fails closed on a host or mount condition that every task dispatched to that lane would hit.
+# The defect is what happens next. Each refusal is charged to its task as `failed`, which is the census's whole `failed`
+# class this cycle and is unmapped by MAST. Dispatch then keeps feeding the refusing lane, with nothing that pauses it
+# or names the lane-wide cause. Distinct from P52, where the guard blocked on its own non-execution and a retry could
+# pass: here the refusal is deterministic, so a retry cannot pass until the host changes. Distinct from P77, where
+# the remedy needs an authority no worker holds: here no task-level remedy exists at all.
+# W1-T17864 (#23440, model tables found when the config root holds only state) merged 2026-12-23T14:16Z and is the
+# nearest writer change; nothing ties it to the storm, so no repair is claimed (DR-18(i)).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R139: wt-sbx-33 reports that craigoley/remudero-sandbox has no registered quality profile, so project preflight fails
+# for every task in that repository; two wt-sbx-33 recons hit it.
+id: P94
+title: 'A refusal every task would hit is charged to each task as failed, and dispatch keeps feeding the refusing lane'
+status: open
+falsifier: 'grep: laneRefusalBreaker in src/lib/sweep.ts'
+source: 'R129 mint; DEBT (24)'

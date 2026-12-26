@@ -571,6 +571,9 @@ export interface GhBrokerCredentialOptions {
   clearTimer?: (timer: { unref?: () => void }) => void;
 }
 
+/** The login of the last successful lookup, in the broker's own directory. */
+export const GH_BROKER_LOGIN = "login";
+
 export class GhReadBroker {
   readonly dir: string;
   readonly counts: GhReadBrokerCounts = {
@@ -600,6 +603,8 @@ export class GhReadBroker {
   private seq = 0;
   private loginPromise: Promise<string> | undefined;
   private loginKnown: string | undefined;
+  /** W1-T18391: until when GitHub's rate limit refused the login lookup; the first read after it looks the login up again. */
+  private loginHoldUntilMs: number | undefined;
   /** W1-T10302: the shared pacer for this login, when its directory exists and is usable. */
   private sharedPace: GhSharedPace | undefined;
   private sharedScope = "account (no shared pace directory looked for yet)";
@@ -770,11 +775,69 @@ export class GhReadBroker {
   login(): Promise<string> {
     const credential = this.credential([]);
     if (credential.kind === "app") return Promise.resolve(`app:${credential.reference}`);
-    this.loginPromise ??= this.exec(["api", "user", "--jq", ".login"], {}).then((r) => {
-      this.loginKnown = (r.exitCode === 0 ? r.stdout.trim() : "") || "unknown";
-      return this.loginKnown;
-    });
+    if (this.loginHoldUntilMs !== undefined && this.now() >= this.loginHoldUntilMs) {
+      const before = this.loginKnown;
+      this.loginHoldUntilMs = undefined;
+      this.loginPromise = this.lookUpLogin().catch((err: unknown) => {
+        if (before === undefined || before === "unknown") throw err; // still starting: no login, so serve refuses
+        // The broker already serves: a repeat that threw is asked again, as a refused one is.
+        this.loginHoldUntilMs = this.now() + DEFAULT_GH_REFUSAL_BACKOFF_FLOOR_MS;
+        return (this.loginKnown = "unknown");
+      }).then((login) => {
+        if (login !== before) {
+          this.sharedPace = undefined; // another login has its own shared pace directory
+          this.sharedRetryAtMs = 0;
+        }
+        return login;
+      });
+    }
+    this.loginPromise ??= this.lookUpLogin();
     return this.loginPromise;
+  }
+
+  /** One lookup. A rate limit refusal says nothing about the token, so it answers the login this broker last recorded, and
+   *  holds the limiter as a refused read does. Any other answer without a login is no identity, whatever is recorded. */
+  private async lookUpLogin(): Promise<string> {
+    const r = await this.exec(["api", "user", "--jq", ".login"], {});
+    const login = r.exitCode === 0 ? r.stdout.trim() : "";
+    if (login) {
+      this.recordLogin(login);
+      return (this.loginKnown = login);
+    }
+    const { headers } = splitGhHeaderBlock(r.stdout);
+    const refused = r.exitCode === 0 ? "ok"
+      : this.pacer("core").record(this.now(), { headers, stderr: r.stderr, status: httpStatus(headers), exitCode: r.exitCode });
+    if (refused !== "primary" && refused !== "secondary") return (this.loginKnown = "unknown");
+    this.loginHoldUntilMs = this.pacer("core").holdUntilMs;
+    this.loginKnown = this.recordedLogin() ?? "unknown";
+    this.log({ event: "login-refused", kind: refused, recorded: this.loginKnown !== "unknown", hold_ms: this.loginHoldUntilMs - this.now() });
+    return this.loginKnown;
+  }
+
+  private recordLogin(login: string): void {
+    const path = join(this.dir, GH_BROKER_LOGIN);
+    try {
+      writeFileSync(`${path}.tmp`, `${login}\n`, { mode: 0o600 });
+      renameSync(`${path}.tmp`, path);
+    } catch {
+      // Only a start under a rate limit reads it; without it that start waits the limit out.
+    }
+  }
+
+  private recordedLogin(): string | undefined {
+    try {
+      const login = readFileSync(join(this.dir, GH_BROKER_LOGIN), "utf8").trim();
+      return isGhPaceLogin(login) ? login : undefined;
+    } catch {
+      return undefined; // absent or unreadable: no login is recorded
+    }
+  }
+
+  /** Sleeps out a rate limit that refused the login lookup; false when none is in force. */
+  async waitOutLoginHold(): Promise<boolean> {
+    if (this.loginHoldUntilMs === undefined) return false;
+    await this.sleep(Math.max(0, this.loginHoldUntilMs - this.now()));
+    return true;
   }
 
   /** The shared pacer, or `undefined` while this broker paces per account (the scope says why). */
@@ -813,7 +876,8 @@ export class GhReadBroker {
     if (!f) return;
     const pacer = this.pacer(limiter);
     pacer.gapMs = f.gapMs;
-    pacer.holdUntilMs = f.holdUntilMs;
+    // The shared state may not know a refusal that only this broker's login lookup saw.
+    pacer.holdUntilMs = limiter === "core" ? Math.max(f.holdUntilMs, this.loginHoldUntilMs ?? 0) : f.holdUntilMs;
     pacer.lastStartMs = f.lastStartMs ?? Number.NEGATIVE_INFINITY;
     pacer.secondaryRefusals = f.secondaryRefusals;
     pacer.primary = f.primary ?? undefined;
@@ -1511,6 +1575,9 @@ export async function serveGhReadBroker(opts: {
   let login: string;
   try {
     login = await broker.login();
+    // W1-T18391: refused by the rate limit with no login recorded. An exit here is a restart, one more request and one more
+    // refusal every few seconds; this process waits instead, with no socket and no heartbeat, then asks once more.
+    while (login === "unknown" && await broker.waitOutLoginHold()) login = await broker.login();
   } catch (err) {
     // A lookup that threw is no identity either; its reason rides into the refusal. A GitHub login
     // holds no space, so "unknown (" names no account.
@@ -1647,6 +1714,7 @@ src/lib/producer-identity.ts
 src/lib/short-path-root.ts
 src/lib/spawn-helper.ts
 src/lib/state-backup-engine-links.ts
+src/lib/thread-names.ts
 src/lib/worker-containment.ts
 src/lib/worktree-git.ts
 `;

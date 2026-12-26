@@ -77,12 +77,16 @@ function world(t: TestContext) {
     release: (id: string) => void released.push(id),
     releaseAsync: async (id: string) => void released.push(id),
   }) as GardenTaskIdMinter;
-  const gh = { open: [] as Array<{ url: string }>, creates: [] as string[], state: new Map<string, string>() };
+  const gh = { open: [] as Array<{ url: string }>, creates: [] as string[], state: new Map<string, string>(), heads: new Map<string, string>() };
   const landingGh = (args: string[]): string => {
+    if (args[0] === "pr" && args[1] === "list" && args.includes("closed")) {
+      return JSON.stringify(gh.creates.filter((url) => gh.state.get(url) === "CLOSED").map((url) => ({ url, state: "CLOSED", headRefOid: gh.heads.get(url) })));
+    }
     if (args[0] === "pr" && args[1] === "list") return JSON.stringify(gh.open);
     if (args[0] === "pr" && args[1] === "create") {
       const url = `https://github.com/acme/remudero/pull/${9000 + gh.creates.length + 1}`;
       gh.creates.push(url);
+      gh.heads.set(url, origin.git("rev-parse", `refs/heads/${args[args.indexOf("--head") + 1]}`));
       gh.open = [{ url }];
       return url;
     }

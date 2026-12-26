@@ -55,7 +55,7 @@ test("W1-T10917: current Inbox qualification refuses incomplete and uncommitted 
   const complete = { policy, generation: policy, snapshotKey, scope, pages: [page] };
   let population: typeof complete | undefined;
   let sourceError = false;
-  const shadow = createViewShadow({ clock, store, log() {}, evidence: () => ({ legacyAsOfMs: clock.now(), viewAsOfMs: clock.now(), named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 }), qualifications: { inbox: policy },
+  const shadow = createViewShadow({ clock, store, log() {}, evidence: () => ({ legacyAsOfMs: clock.now(), viewAsOfMs: clock.now(), named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 }), qualifications: { inbox: policy },
     ...{ populationViews: ["inbox"], populations: () => { if (sourceError) throw new Error("unreadable producer metadata"); return { inbox: population }; } },
   });
   const current = () => shadow.readiness().find(row => row.view === "inbox")!;

@@ -93,7 +93,7 @@ test("deploy revival applies the current build resource policy to the actual Doc
   assert.match(result.stdout, /resource policy from .*daemon-install\/deploy\/resource-policy\.sh/);
   // W1-T11130: on the 15988 MiB host the formula (15988 - 2048 - 5632 - 2048 - 2304 = 3956) is below core's
   // own 8192 floor, so the host is overcommitted and core, with no running container to keep from, keeps it.
-  assert.match(result.stdout, /memory ceiling 8192 MiB \(\+4096 MiB swap\), memory\.max 8192 MiB kept = its own peak 8192 \(floor, nothing learned\)/);
+  assert.match(result.stdout, /memory ceiling 8192 MiB \(\+8192 MiB swap\), memory\.max 8192 MiB kept = its own peak 8192 \(floor, nothing learned\)/);
 });
 
 test("deploy revival uses the installed policy when the checkout is absent", (t) => {
@@ -121,7 +121,7 @@ test("deploy revival preserves the policy's explicit unreadable-memory outcome",
   const result = f.run();
   assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
   assertPolicyApplied(f.args(), expectedPolicy(f.env, "remudero-daemon"));
-  assert.deepEqual(policyArgs(f.args()), ["--cpu-shares=512"]);
+  assert.deepEqual(policyArgs(f.args()), ["--cpu-shares=2800"]);
   assert.match(result.stdout, /NO memory ceiling.*MemTotal unreadable/);
 });
 

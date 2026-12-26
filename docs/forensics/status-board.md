@@ -2,12 +2,20 @@
 
 The measured forensics, incidents and design arguments that were removed from `src/lib/status-board.ts` when its comments were compacted to the plain-language standard.
 
-Each section below carries the removed block VERBATIM, under a heading naming the symbol it
-explained, and the code keeps a one-line `Why:` pointer wherever the history mattered. Nothing
-here was rewritten: this is the original text, so a reader chasing a bound or an incident reads
-what the author of that bound actually wrote.
+The archived sections carry the removed blocks verbatim. Their line numbers refer to
+`src/lib/status-board.ts` at the merge base of the compaction PR.
 
-Line numbers are positions in `src/lib/status-board.ts` at the merge base of the compaction PR.
+## buildStatusBoard production caller
+
+The `rmd status` registration in `src/run-task.ts` calls `statusCommand` without a builder
+override. `statusCommand` in `src/lib/report-commands.ts` therefore selects and awaits
+`buildStatusBoardAsync` in `src/lib/status-board.ts` as its production path. Both branches of
+`buildStatusBoardAsync` call `buildStatusBoard`. Tests also call the synchronous builder directly
+or supply it through `statusCommand`'s `deps.buildStatusBoard` test seam.
+
+The `symbol-no-caller` adoption finding is a false positive for production reachability. The
+scan looks for a direct call through an import in another production file, so it misses the
+same-file wrapper call. The status-board implementation needs no code change.
 
 ## File header — the module's own doctrine
 

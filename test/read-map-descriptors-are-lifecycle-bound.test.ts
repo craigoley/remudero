@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { buildReadMap, readMapProblem, readReadMap, readReadRecords, selectAffectedSuites } from "../src/lib/affected-suites.js";
+import { buildReadMap, readMapPathProblem, readMapProblem, readReadMap, readReadRecords, selectAffectedSuites } from "../src/lib/affected-suites.js";
 import { installReadMap, recordFileName } from "./setup/read-map.js";
 
 const bytes = Buffer.from("descriptor control\n");
@@ -48,7 +48,8 @@ test("pre-existing numeric and FileHandle descriptors cannot become trusted empt
     assert.equal(map.recorder.snapshot().unknownDescriptors, true);
     const merged = buildReadMap([map.recorder.snapshot()], { sha: "a".repeat(40) });
     const input = { map: merged, drift: { distance: 0, changedSinceMap: [] } };
-    assert.match(readMapProblem(input)!, /descriptor coverage is incomplete/);
+    assert.equal(readMapProblem(input), undefined, "the refusal is of one path, not of the map");
+    assert.match(readMapPathProblem(merged, "input.json")!, /descriptor coverage is incomplete .*input\.json/);
     const selection = selectAffectedSuites(["input.json"], { files: new Map([[suite, "export {};\n"]]), pathReaders: [], readMap: input });
     assert.equal(selection.fullRun, true);
   } finally { fs.closeSync(fd); await handle.close(); map.restore(); rmSync(root, { recursive: true, force: true }); }
@@ -102,7 +103,8 @@ test("legacy or malformed descriptor coverage is not a qualified map", () => {
   const old = { format: "rmd-read-map-v1", sha: "a".repeat(40), suites: [suite], reads: {}, listed: {} };
   assert.match(readReadMap("fixture", () => JSON.stringify(old)).problem!, /is not a rmd-read-map-v2/);
   const merged = buildReadMap([{ suite, reads: [], listed: [] }], { sha: "a".repeat(40) });
-  assert.match(readMapProblem({ map: merged, drift: { distance: 0, changedSinceMap: [] } })!, /descriptor coverage is incomplete/);
+  assert.deepEqual(merged.unknownDescriptorSuites, [suite]);
+  assert.match(readMapPathProblem(merged, "package.json")!, /descriptor coverage is incomplete/);
 });
 
 test("unknown descriptors propagate through map union to a named full-run fallback", () => {
@@ -110,12 +112,19 @@ test("unknown descriptors propagate through map union to a named full-run fallba
     { suite, reads: [], listed: [], unknownDescriptors: false },
     { suite, reads: [], listed: [], unknownDescriptors: true },
   ], { sha: "a".repeat(40) });
-  const selection = selectAffectedSuites(["deploy/descriptor.json"], {
-    files: new Map([[suite, "export {};\n"]]), pathReaders: [],
+  const change = (path: string, text: string) => selectAffectedSuites([path], {
+    files: new Map([[suite, text]]), pathReaders: [],
     readMap: { map: merged, drift: { distance: 0, changedSinceMap: [] } },
   });
-  assert.equal(selection.fullRun, true);
-  assert.match(selection.readMapFallback!, /descriptor coverage is incomplete/);
+  for (const path of ["descriptor.json", "deploy/.tool/descriptor.json"]) {
+    const selection = change(path, "export {};\n");
+    assert.equal(selection.fullRun, true, path);
+    assert.match(selection.readMapFallback!, /descriptor coverage is incomplete/);
+  }
+  // A path no child tool reads unnamed is narrowed, and the unknown suite is kept because it names the path.
+  const named = change("deploy/descriptor.json", 'run("deploy/descriptor.json");\n');
+  assert.equal(named.fullRun, false);
+  assert.deepEqual(named.suites, [suite]);
 });
 
 test("a refused native open preserves its error and read bytes after restoration use original APIs", async () => {

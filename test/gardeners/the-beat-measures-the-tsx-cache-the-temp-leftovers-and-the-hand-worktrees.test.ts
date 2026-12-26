@@ -31,7 +31,7 @@ function measure(opts: { missing?: boolean; missingScratch?: boolean; duplicateT
     if (!opts.missing) {
       for (const root of roots) {
         if (opts.missingScratch && root === "scratch-tmp") continue;
-        for (const name of ["tsx-1000", "tsx-2000"])
+        for (const name of ["tsx-1000", "tsx-2000", "tsx-cache-1000"])
           selected.tsx_cache.push(seed(`${root}/${name}`));
         for (const name of ["rmd-one", "remudero-two"])
           selected.tmp_leftovers.push(seed(`${root}/${name}`));
@@ -41,6 +41,7 @@ function measure(opts: { missing?: boolean; missingScratch?: boolean; duplicateT
         const coverage = seed(`${root}/rmd-c-coverage`);
         if (root === (opts.duplicateTmp ? "system-tmp" : "account-tmp")) sizes.coverage = nativeKb(coverage);
         seed(`${root}/tsx-owner`);
+        seed(`${root}/tsx-cache-owner`);
         seed(`${root}/unrelated/tsx-3000`);
         seed(`${root}/unrelated/rmd-nested`);
         writeFileSync(join(dir, root, "tsx-4000"), Buffer.alloc(32768, 1));
@@ -138,10 +139,10 @@ test("W1-T12258 criterion 1: tsx directories under all three temp roots are summ
   for (const duplicateTmp of [false, true]) {
     const { beat, sizes, walks } = measure({ duplicateTmp });
     assert.equal(beat.consumer_tsx_cache_kb, String(sizes.tsx_cache));
-    const paths = walks.filter(path => /\/tsx-[0-9]/.test(path));
-    assert.equal(paths.length, duplicateTmp ? 4 : 6);
+    const paths = walks.filter(path => /\/tsx-(?:cache-)?[0-9]/.test(path));
+    assert.equal(paths.length, duplicateTmp ? 6 : 9);
     assert.equal(new Set(paths).size, paths.length);
-    assert.ok(!walks.some(path => path.includes("tsx-owner") || path.includes("tsx-4000") || path.includes("unrelated/")));
+    assert.ok(!walks.some(path => path.includes("tsx-owner") || path.includes("tsx-cache-owner") || path.includes("tsx-4000") || path.includes("unrelated/")));
   }
 });
 

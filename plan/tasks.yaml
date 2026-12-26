@@ -103,10 +103,17 @@
     own Now tab will consume, fb-1784770111145-cf7c24), and none of the three incidents above was surfaced by
     the console — it has no LIVENESS or LATCHES pane at all."
   design: |
-    ONE READ MODEL, TWO RENDERERS. A new `src/lib/status-board.ts` returns a plain data object; the text
-    renderer and `--json` both project THAT — no second derivation, so the console can never disagree with the
-    terminal (the W1-T262 one-coherent-story discipline, applied to a new surface). The CLI verb `rmd status
-    [--json]` in run-task.ts is a thin call site.
+    NO-INVARIANTS: This closed record's reference correction changes no runtime behavior, output buckets,
+    receipts, defaults, error/unknown paths or public side effects; the existing status implementation is unchanged.
+    EXTENDS: src/lib/status-board.ts — the existing StatusBoardModel read model, built by
+    buildStatusBoardAsync / buildStatusBoard and projected by renderStatusBoardText or `--json`.
+    ONE READ MODEL, TWO RENDERERS. Both project THAT — no second derivation, so the console can never disagree
+    with the terminal (the W1-T262 one-coherent-story discipline). The existing `rmd status [--json]` entry
+    in src/run-task.ts calls statusCommand in src/lib/report-commands.ts, defaulting to buildStatusBoardAsync.
+    READERS: readLedgerUnionBounded in src/lib/status.ts supplies the board's live-plus-rotated ledger rows;
+    buildStatusBoard's satisfied predicate seeks daemon.summary, daemon.headroom.degraded and dispatch.indeterminate.
+    src/lib/ledger-steps.ts defines the step registry through LEDGER_STEPS and meaningOfStep;
+    src/lib/sweep.ts separately reads live ledger rows through readLedgerLines.
     LOCAL TRUTH ONLY, OFFLINE-SAFE. This half reads the filesystem + the ledger + process liveness; it makes
     no blocking network call and MUST exit 0 with the daemon down and the network off. Where a fact cannot be
     resolved (origin/main unfetchable, a pid unreadable) the model carries an explicit UNKNOWN and the text
@@ -3712,7 +3719,11 @@
   origin: architect
   plan_refs: ["§4A", "§5C"]
   files: [.github/workflows/ci-gate.yml]
-  status: queued
+  # Retired on the operator's word, 2026-12-23. This task asked for a person's review of every pull request that
+  # touches gate config. Two checks now guard those files without one: gate-monotonic (W1-T3519) refuses a required
+  # gate's demotion, and baseline-monotonic a lowered baseline, unless a fresh rationale names its review.
+  status: blocked
+  retirement: withdrawn
   attempts: 0
   note: "OPERATOR RIDER, 2026-07-21, recorded verbatim and BINDING: 'T1-AC1 must NOT be implemented as blanket
     required-PR-reviews (that puts a human approval on every autonomous merge - reverting the system's thesis).
@@ -9611,42 +9622,56 @@
   note: "Alert backlog triage 2026-07-16: code-scanning alerts #15/#16 (both HIGH). The race is live today only in narrow windows, but WS-2 concurrency widens every window — fix before N-concurrent, not after."
 
 - id: W1-T68
-  title: "Kill the unused-local class — enable noUnusedLocals/noUnusedParameters + clear the CodeQL backlog instances"
+  title: "No file under src/ declares an unused local, and a test keeps it that way"
   repo: remudero
   depends_on: [W1-T1B]
+  priority: 6.5  # after W1-T18217, which is priority 1
   type: implement
-  verify: human
-  queue_note: "parked from auto-dispatch per operator ruling 2026-07-24 — verify:human is the dispatch gate (drain.ts:112); kick by id when prioritized."
+  verify: auto  # operator 2026-12-23: narrowed to src/ and released
   principles: {tdd: encouraged}
   budget_usd: 100.00
-  rationale: "Seven note/warning CodeQL alerts (#17-#23) are one janitorial class: unused locals in worker.ts:2/:194, drain-lock.ts:1, inflight-lock.ts:1, two test files, plus a dead assignment at spike.ts:262. Per-instance patches are the reactive anti-pattern; tsconfig currently has NO noUnusedLocals, so nothing prevents recurrence. The class-level fix is the compiler flag — CI's typecheck then owns the class forever."
+  rationale: |
+    REWRITTEN 2026-12-23 on the operator's word. The 2026-07-16 record listed 7 files and asked for noUnusedLocals and
+    noUnusedParameters in tsconfig.json. MEASURED at 9cffcaa32 with TypeScript 7.1.2: both flags report 506 findings, 70 in src/ and
+    436 in test/. noUnusedLocals alone reports 57 in 37 files of src/.
+    W1-T18217 removes the ones CodeQL reports and leaves the lasting check to this task. 14 findings in 13 files are outside its list.
   design: |
-    Enable noUnusedLocals + noUnusedParameters in tsconfig.json, fix EVERYTHING the compiler then flags
-    (which is a superset of the 6 unused-local alerts — that is the point), and remove the dead assignment
-    at spike.ts:262 (TS does not flag assigned-but-never-read; handle that one by hand). spike.ts is the
-    frozen WS-0 record — touch ONLY the flagged line; git history preserves the original. Underscore-prefix
-    is acceptable ONLY where a parameter is required by an interface signature; otherwise delete.
+    CREATES: test/ci/no-source-file-declares-an-unused-local.test.ts
+    INVARIANT export-surface-unchanged: every listed module exports the same names and declared types as on origin/main.
+    Delete the unused local bindings that noUnusedLocals reports in the listed files. When a deleted binding's initializer has an
+    effect, keep the expression as a statement. Do not rename, do not underscore-prefix, and do not touch parameters.
+    The new test compiles every src/**/*.ts file with noUnusedLocals set in memory, by the withEntryProject pattern of
+    test/ci/the-two-entry-files-declare-no-unused-local.test.ts. Do not edit tsconfig.json: it also covers test/, which is out of scope.
+    Measure again on origin/main first. If W1-T18217 has not merged, its files still have findings: stop and report that. If another file outside the list has a finding by then, name it in the PR body and clean it too.
   acceptance:
-    - claim: "noUnusedLocals and noUnusedParameters are on, and typecheck is green"
-      proof: "grep: noUnusedLocals in tsconfig.json"
-    - claim: "the six flagged unused-local sites and the spike.ts:262 dead assignment are gone"
-      proof: "unit test: typecheck passes with noUnusedLocals and noUnusedParameters enabled"
+    - claim: "No file under src/ declares an unused local under the compiler's unused-local check"
+      proof: "unit test: W1-T68 criterion 1: no file under src declares an unused local under noUnusedLocals"
+    - claim: "The check reports an unused import that is planted in a source file"
+      proof: "unit test: W1-T68 criterion 2: the check reports an unused import planted in a source file"
+    - claim: "invariant:export-surface-unchanged — every listed module exports the same names and declared types as its origin/main version"
+      proof: "unit test: W1-T68 criterion 3: the export surface of each listed module matches origin/main"
+      kind: guard
   risk: high
+  band_meaning: span
   origin: feedback#fb-1784732687221-3be743
   plan_refs: ["§5"]
-  files: [tsconfig.json, src/spike.ts, src/lib/worker.ts, src/lib/drain-lock.ts, src/lib/inflight-lock.ts, test/learnings-injection-w1t6.test.ts, test/drain-lock.test.ts]
+  files:
+    - src/cli/commands/sweep.ts
+    - src/lib/commit-message.ts
+    - src/lib/composition-root.ts
+    - src/lib/config.ts
+    - src/lib/model-canary-retention-schedule.ts
+    - src/lib/model-canary-runner.ts
+    - src/lib/panel-actions.ts
+    - src/lib/plan-gardener.ts
+    - src/lib/report-commands.ts
+    - src/lib/review.ts
+    - src/lib/risk-judge-eval.ts
+    - src/lib/source-size-followup.ts
+    - src/lib/tick-read-worker.ts
+    - test/ci/no-source-file-declares-an-unused-local.test.ts
   status: queued
   attempts: 0
-  note: "Alert backlog triage 2026-07-16: code-scanning alerts #17-#23. ONE concern (one defect class) despite the
-    file spread — the files: list is the alert inventory, not a multi-subsystem scope.
-    Regraded medium->high 2026-07-24 per Rule 19 (origin: feedback#fb-1784732687221-3be743; originally
-    origin: architect). The sizing check counts modules mechanically (task-linter.ts subsystemsOf), so this
-    janitorial flag-flip's 6-module inventory reads as 6 subsystems and rmd lint-plan flags [sizing] — which the
-    fail-closed pre-dispatch guard turns into verdict=blocked_illformed the instant the drain selects this
-    UNDISPATCHED task ('no runs yet'). Decomposing a single noUnusedLocals flip into per-file tasks is the wrong
-    direction (it fragments one concern), so the Rule 19 exemption is a recorded regrade to risk:high, following
-    the W1-T180 precedent ('graded UP... after rmd lint-plan flagged the span under Rule 19. Recorded as a regrade
-    rather than a workaround'). NOTE: a grep-prose-proof finding on this task is tracked separately."
 
 # Ratifies P16 (captured #101): deriveStatus rung (c) credits a merged PR off a punctuation-loose body
 # search with no line-anchor and no ownership check — the READ side that gates DISPATCH (third consumer of
@@ -13626,7 +13651,19 @@
     it pre-dispatch. Rewritten to the pure-path form, which lint-passes AND executes the whole file, plus one grep
     proof for the literal-removal invariant. The per-criterion detail the old proof sentences carried is preserved
     verbatim in each `claim` above and in `design` — the proof names the OBSERVABLE, the claim states what it must
-    show."
+    show.
+
+    RETIRED (completed read-only diagnosis): the base re-run timeout is the head's policy proofTimeoutMs,
+    not a separate value, and ci-parity.ts holds none.
+
+    (BaseRerunSharesHeadProofTimeout) The base re-run is bounded by the same policy field as the head
+    (executeCliProof reads checkProofTimeoutMs for both sides), so no separate base timeout exists to tune.
+
+    (CiParityHoldsNoBaseRerunTimeout) ci-parity.ts holds no base re-run timeout because it runs no proof,
+    so the research's named file is not where this timeout lives.
+
+    (BaseTimeoutDegradesToCouldNotExecute) A base re-run that hits the timeout degrades to COULD NOT EXECUTE
+    and never reads as discrimination."
 
 - id: W1-T256
   title: "blocked_review fix rung heals body-coverage blocks — the re-review judges the FRESH PR BODY the worker was told to substantiate, not its own chat text (the #754 stall)"

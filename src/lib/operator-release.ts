@@ -1,9 +1,13 @@
 import { createHash } from "node:crypto";
 import { readFileIfExists } from "./fs-race-safe.js";
+import { enterKeptRead } from "./kept-reads.js";
 
 /** Missing history is empty; unreadable history must reach the release authority as an error. */
 export function readReleaseLedgerLines(path: string): readonly string[] {
-  return (readFileIfExists(path) ?? "").split("\n").filter(Boolean);
+  const text = readFileIfExists(path) ?? "";
+  const lines = text.split("\n").filter(Boolean);
+  // One line cut from a text keeps the whole text.
+  return enterKeptRead("live-read", lines, { entries: lines.length, bytes: text.length });
 }
 
 type ReleaseContract = { id: string; sourcePath?: unknown; attempts?: unknown; catalog?: unknown; moved_from?: unknown;

@@ -139,8 +139,9 @@ test("a stalled escalated PR whose original reason is unreadable still escalates
   assert.equal(absent.escalations.length, 1);
   const reason = absent.escalations[0].reason;
   assert.doesNotMatch(reason, /unknown signature/);
-  assert.match(reason, /DIAGNOSIS: already escalated \(reason unreadable: no escalation of this PR at head bd1bee9 is in the ledger\); this pass: fix strike repeated the identical unmet criteria/);
-  assert.equal(absent.rows("pr.stuck")[0].original_escalation, "unreadable");
+  assert.match(reason, /DIAGNOSIS: the fix lane's own hold, not yet escalated: no escalation of this PR at head bd1bee9 is in the ledger; this pass: fix strike repeated the identical unmet criteria/);
+  assert.doesNotMatch(reason, /already escalated/);
+  assert.equal(absent.rows("pr.stuck")[0].original_escalation, "none");
   // The escalation's row is there but carries no sentence.
   const blank = scene(judgedAtHead().map(row => ({ ...row, reason: undefined, stand_down_reason: undefined })));
   await lightPass([stalled], blank.deps);
@@ -152,7 +153,8 @@ test("a stalled escalated PR whose original reason is unreadable still escalates
   const moved = scene(judgedAtHead().map(row => ({ ...row, head_sha: "0123456789abcdef0123456789abcdef01234567" })));
   await lightPass([stalled], moved.deps);
   assert.equal(moved.escalations.length, 1);
-  assert.match(moved.escalations[0].reason, /already escalated \(reason unreadable/);
+  assert.match(moved.escalations[0].reason, /not yet escalated: no escalation of this PR at head bd1bee9/);
+  assert.doesNotMatch(moved.escalations[0].reason, /already escalated/);
 });
 
 test("every other stalled blocker escalates exactly as before", async () => {

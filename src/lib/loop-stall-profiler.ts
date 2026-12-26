@@ -6,7 +6,18 @@
  * watchdog runs in a worker thread. The main loop bumps a shared heartbeat counter each turn. When it has
  * been still past the onset (W1-T12753), the worker opens `inspector.Session.connectToMainThread()` and starts V8's
  * sampling profiler. The inspector reaches a busy main thread through an interrupt, so the profile samples
- * the stall itself. It stops when the heartbeat moves again; at most one profile runs at a time.
+ * the stall itself. It stops when the heartbeat moves again; at most one stall is profiled at a time.
+ *
+ * THE RECORDER MUST NOT LENGTHEN THE STALL (W1-T17770): V8 walks the main thread's whole heap to start a profile when
+ * no other one is open, about 1.2 s per GB, inside the stall being recorded. So the first stall of a boot also opens
+ * a HELD profile, and the sampler then STAYS ON between stalls: every later start finds it open and skips the walk.
+ * The held profile is replaced every {@link LOOP_STALL_HELD_PROFILE_MS}, the new one opened before the old one closes,
+ * so its samples stay bounded and no walk returns. That goes on inside a stall, which can outlast the period: only a
+ * single native call that holds the main thread delays it, as it delays every inspector command. Nothing reads it.
+ *
+ * A STUCK SAMPLER IS LET GO (W1-T17892): V8's sampler thread can find a sample ordered after a code event it never got.
+ * It then spins on that sample, a whole core, and every later profile is empty. It ends only when no profile is open,
+ * so a stall whose last chunk came back without one sample closes the held profile too. The next stall opens both anew.
  *
  * THE BOUND IS DERIVED, NOT PICKED ({@link loopStallBoundMs}): the daemon's interval plus a quantile of the
  * lags it has observed in this process. Before the daemon's first tick there is no bound and no watchdog.
@@ -87,10 +98,11 @@ export const LOOP_STALL_HEARTBEATS_PER_INTERVAL = 4;
 export const LOOP_STALL_PROFILE_ONSET_MS = 1_000;
 /** W1-T12753: heartbeats per onset, so an ordinary gap between two beats is never read as a stall. */
 const HEARTBEATS_PER_ONSET = 4;
-/** Samples one profile chunk aims at, so a long bound samples more coarsely and a chunk stays one size. */
-export const LOOP_STALL_SAMPLES_PER_CHUNK = 10_000;
-/** V8's default sampling interval. The profiler never samples finer than this. */
-const MIN_SAMPLING_INTERVAL_US = 1000;
+/** W1-T17770: one interval for the boot, since V8 refuses a new one while a profile is open. The sampler runs between
+ *  stalls too: an idle loop pays 0.006 cores at 10 ms and 0.042 at V8's own 1 ms, and a 1 s chunk still has 100 samples. */
+const SAMPLING_INTERVAL_US = 10_000;
+/** W1-T17770: how long one held profile collects before the next replaces it: about 6,000 samples. */
+export const LOOP_STALL_HELD_PROFILE_MS = 60_000;
 /** How many heartbeats the main thread remembers, to find the one that closed a profiled stall. */
 const BEATS_KEPT = 64;
 
@@ -98,8 +110,7 @@ const BEATS_KEPT = 64;
 const BEAT = 0;
 const BOUND = 1;
 const PERIOD = 2;
-const SAMPLING_US = 3;
-const ONSET = 4;
+const ONSET = 3;
 
 /** THE BOUND: the daemon's interval plus the {@link LOOP_STALL_LAG_QUANTILE} quantile of the observed lags. */
 export function loopStallBoundMs(intervalMs: number, lagsMs: readonly number[]): number {
@@ -398,12 +409,16 @@ export const LOOP_STALL_WATCHDOG_SOURCE = `
 const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads");
 const inspector = process.getBuiltinModule("node:inspector");
 const shared = new Int32Array(workerData.shared);
+const heldMs = workerData.heldMs;
 let session;
 let timer;
 let attached = false;
 let enabled = false;
 let busy = false;
 let stall;
+let held = 0;
+let holding = false;
+let heldAt = 0;
 let lastBeat = Atomics.load(shared, ${BEAT});
 let lastChangeAt = performance.now();
 const forwarding = [${LOOP_STALL_FORWARDING_FRAMES.join(", ")}];
@@ -439,10 +454,32 @@ const fail = (error) => {
 const post = (method, params) => new Promise((resolve, reject) =>
   session.post(method, params || {}, (error, result) => (error ? reject(error) : resolve(result))));
 const run = (step) => { busy = true; step().then(() => { busy = false; }, fail); };
+// W1-T17770: Profiler.start opens only one profile per session, so the held one is a console profile of the same session.
+const title = (n) => "'rmd-loop-stall-held-" + n + "'";
+const evaluate = async (expression) => {
+  const { exceptionDetails } = await post("Runtime.evaluate", { expression });
+  if (exceptionDetails) throw new Error("held profile: " + exceptionDetails.text);
+};
+const hold = async () => {
+  const close = holding ? "console.profileEnd(" + title(held) + ");" : "";
+  held += 1;
+  await evaluate("console.profile(" + title(held) + ");" + close);
+  holding = true;
+  heldAt = performance.now();
+};
+// W1-T17892: called with no stall profile open, so this closes the last one and V8 ends its sampler thread.
+const letGo = async () => {
+  holding = false;
+  await evaluate("console.profileEnd(" + title(held) + ");");
+};
 const begin = async (beat, now) => {
   stall = { beat, startedAt: lastChangeAt, chunkAt: now, fold: undefined, unprofiledMs: 0 };
-  if (!enabled) { await post("Profiler.enable"); enabled = true; }
-  await post("Profiler.setSamplingInterval", { interval: Atomics.load(shared, ${SAMPLING_US}) });
+  if (!enabled) {
+    await post("Profiler.enable");
+    await post("Profiler.setSamplingInterval", { interval: ${SAMPLING_INTERVAL_US} });
+    enabled = true;
+  }
+  if (!holding) await hold();
   await post("Profiler.start");
   stall.unprofiledMs = performance.now() - stall.startedAt;
 };
@@ -458,10 +495,13 @@ const finish = async (recoveredAt) => {
   const { profile } = await post("Profiler.stop");
   const done = stall;
   stall = undefined;
+  // A chunk shorter than one interval may hold no sample from a healthy sampler, so it says nothing.
+  const stuck = (profile.samples || []).length === 0 && profile.endTime - profile.startTime >= ${SAMPLING_INTERVAL_US};
   parentPort.postMessage({ kind: "profile", beat: done.beat, recoveredAtMs: Math.round(performance.timeOrigin + recoveredAt),
     silent_ms: Math.round(recoveredAt - done.startedAt),
     unprofiled_ms: Math.round(done.unprofiledMs), fold: foldStallChunk(done.fold, profile, forwarding, sourceOf),
-    bundle_unreadable: bundleUnreadable });
+    bundle_unreadable: bundleUnreadable, ...(stuck ? { sampler_reset: true } : {}) });
+  if (stuck) await letGo();
 };
 const tick = () => {
   timer = setTimeout(tick, Math.max(1, Atomics.load(shared, ${PERIOD})));
@@ -472,11 +512,13 @@ const tick = () => {
     lastBeat = beat;
     lastChangeAt = now;
     if (stall) run(() => finish(now));
+    else if (holding && now - heldAt >= heldMs) run(hold);
     return;
   }
   const bound = Atomics.load(shared, ${BOUND});
   const onset = Atomics.load(shared, ${ONSET});
   if (!stall && onset > 0 && now - lastChangeAt > onset) run(() => begin(beat, now));
+  else if (stall && now - heldAt >= heldMs) run(hold);
   else if (stall && now - stall.chunkAt >= bound) run(rotate);
 };
 tick();
@@ -511,7 +553,7 @@ export interface LoopStallProfilerOptions {
   /** Numeric-only fallback when takeSyncSpawn is absent: one heartbeat's share of W1-T7745's window. */
   takeSyncSpawnMs?: () => number;
   /** Seam: start the watchdog from its source. Defaults to an eval worker that does not hold the process open. */
-  spawn?: (source: string, workerData: { shared: SharedArrayBuffer }) => Worker;
+  spawn?: (source: string, workerData: { shared: SharedArrayBuffer; heldMs: number }) => Worker;
 }
 
 export interface LoopStallProfiler {
@@ -533,12 +575,14 @@ interface ProfileMessage {
   fold: StallFold;
   /** Why the bundle these frames ran in could not be read, so they carry no {@link StallFrameRef.module}. */
   bundle_unreadable?: string;
+  /** W1-T17892: the sampler returned no sample for a whole chunk, so every profile was closed to end its thread. */
+  sampler_reset?: true;
 }
 type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | ProfileMessage;
 
 export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): LoopStallProfiler {
   const steps = options.steps ?? DAEMON_LOOP_STALL_STEPS;
-  const shared = new Int32Array(new SharedArrayBuffer(5 * Int32Array.BYTES_PER_ELEMENT));
+  const shared = new Int32Array(new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT));
   const lags: number[] = [];
   const beats = new Map<number, { lagMs: number; recoveredAtMs: number; syncSpawnMs: number; syncSpawn?: LagIntervalReading }>();
   let intervalMs: number | undefined;
@@ -605,6 +649,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       bound_ms: Atomics.load(shared, BOUND),
       unprofiled_ms: message.unprofiled_ms,
       ...(message.bundle_unreadable === undefined ? {} : { bundle_unreadable: message.bundle_unreadable }),
+      ...(message.sampler_reset === undefined ? {} : { sampler_reset: true }),
       ...summary,
     }, closing?.recoveredAtMs ?? message.recoveredAtMs);
   };
@@ -612,9 +657,10 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
     lastBeatAtMs = performance.now();
     heartbeat = setTimeout(beat, period());
     heartbeat.unref();
-    const held = options.spawn?.(LOOP_STALL_WATCHDOG_SOURCE, { shared: shared.buffer as SharedArrayBuffer })
+    const workerData = { shared: shared.buffer as SharedArrayBuffer, heldMs: LOOP_STALL_HELD_PROFILE_MS };
+    const held = options.spawn?.(LOOP_STALL_WATCHDOG_SOURCE, workerData)
       ?? new Worker(LOOP_STALL_WATCHDOG_SOURCE,
-        { eval: true, name: threadName("loopStallWatchdog"), execArgv: [], workerData: { shared: shared.buffer }, env: SHARE_ENV });
+        { eval: true, name: threadName("loopStallWatchdog"), execArgv: [], workerData, env: SHARE_ENV });
     worker = held;
     held.on("message", (message: WatchdogMessage) => {
       if (worker !== held) return;
@@ -645,8 +691,6 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       Atomics.store(shared, ONSET, Math.min(bound, LOOP_STALL_PROFILE_ONSET_MS));
       Atomics.store(shared, PERIOD, Math.max(1, Math.round(Math.min(intervalMs / LOOP_STALL_HEARTBEATS_PER_INTERVAL,
         LOOP_STALL_PROFILE_ONSET_MS / HEARTBEATS_PER_ONSET))));
-      Atomics.store(shared, SAMPLING_US,
-        Math.max(MIN_SAMPLING_INTERVAL_US, Math.round((bound * 1000) / LOOP_STALL_SAMPLES_PER_CHUNK)));
       if (worker === undefined) {
         try {
           start();

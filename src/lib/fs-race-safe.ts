@@ -724,12 +724,17 @@ export function writeAtomic(
     return true;
   } catch (error) {
     // Lifted from writeSweepWakeMarkerAtomic, the one copy that had it. The cleanup's own
-    // failure is swallowed (the temp may never have been created) so the ORIGINAL error is
-    // what propagates; losing that would be a regression for that caller.
+    // failure never replaces the ORIGINAL error (losing that would be a regression for that
+    // caller). With `force: true` a stage that was never created removes cleanly, so a throw here
+    // means a stage that may still be on disk: it is named on the rethrown error as `stage`, with
+    // that removal's message as `stageError`. A stage that was removed is never named.
     try {
       io.rmSync?.(tmpPath, { force: true });
-    } catch {
-      // preserve the original error
+    } catch (removeError) {
+      // Not erased: the removal failure rides on the rethrown error as stage/stageError below.
+      if (typeof error === "object" && error !== null && Object.isExtensible(error)) {
+        Object.assign(error, { stage: tmpPath, stageError: String((removeError as Error)?.message ?? removeError) });
+      }
     }
     throw error;
   }

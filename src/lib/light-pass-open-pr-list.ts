@@ -8,9 +8,12 @@
  * becomes the next pass's list. A pass on a last good list reads every head at act time, stands a PR
  * down when that read fails, and names the list's head on every direct merge.
  */
+import { dirname } from "node:path";
 import { armAutoMergeDetailedAsync, assertOperatorMergeUnheld, mergeDirectViaRestAsync, realArmDepsAsync } from "./arm-auto-merge.js";
-import type { Clock } from "./clock.js";
+import { fixedClock, type Clock } from "./clock.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS } from "./github-transport.js";
+import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
+import { ledgerRowsFor } from "./ledger-union.js";
 import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { classifyGhFailure, readLedgerLines } from "./status.js";
 import type { BuildSweepEffectsDeps, OpenPrView, SweepDeps } from "./sweep.js";
@@ -27,6 +30,9 @@ export type LightPassViewsFallbackReason = "rate_limited" | "read_failed" | "slo
 export type LightPassViewsRead<V> =
   | { fallback: false; source: LightPassViewsSource; views: V[]; readStartedAtMs: number }
   | { fallback: true; source: LightPassViewsSource; views: V[]; reason: LightPassViewsFallbackReason; readStartedAtMs: number };
+
+/** The last good list, taken by choice: no read was asked for, so no reason and no fallback row. */
+export interface LightPassLastGoodRead<V> { fallback: true; source: LightPassViewsSource; views: V[]; readStartedAtMs: number }
 
 /** `viewReadAtMs[i]` is when `views[i]` was last fully read; `fullyReadCount` counts the views the list's own read read fully. */
 interface LastGoodList<V> { views: V[]; viewReadAtMs: number[]; fullyReadCount: number; readStartedAtMs: number; source: LightPassViewsSource }
@@ -54,7 +60,9 @@ export function createLightPassOpenPrList<V>(opts: {
   /** W1-T13237: without it every view counts as fully read and the list is stored whole. */
   completeness?: LightPassViewCompleteness<V>;
 }): { read(served: ServedViews<V> | undefined, own: () => Promise<V[]>, rule?: { boot?: boolean },
-  onSource?: (source: LightPassViewsSource) => void): Promise<LightPassViewsRead<V>> } {
+  onSource?: (source: LightPassViewsSource) => void): Promise<LightPassViewsRead<V>>;
+  /** W1-T18792: the last good list when it is within its age limit and holds a view `holds` accepts; it reads nothing. */
+  lastGoodHolding(holds: (view: V) => boolean): LightPassLastGoodRead<V> | undefined } {
   let lastGood: LastGoodList<V> | undefined;
   let inFlight: { promise: Promise<V[]>; readStartedAtMs: number } | undefined;
   /**
@@ -109,11 +117,19 @@ export function createLightPassOpenPrList<V>(opts: {
       ...(error === undefined ? {} : { error: String((error as Error)?.message ?? error) }),
     });
   };
+  const viewsWithinAge = (list: LastGoodList<V>): V[] =>
+    list.views.filter((_v, i) => opts.clock.now() - (list.viewReadAtMs[i] ?? 0) <= opts.maxAgeMs);
   const fallback = (list: LastGoodList<V>, reason: LightPassViewsFallbackReason, error?: unknown): LightPassViewsRead<V> => {
     record(reason, error);
-    return { fallback: true, source: list.source, views: structuredClone(list.views.filter((_v, i) => opts.clock.now() - (list.viewReadAtMs[i] ?? 0) <= opts.maxAgeMs)), reason, readStartedAtMs: list.readStartedAtMs };
+    return { fallback: true, source: list.source, views: structuredClone(viewsWithinAge(list)), reason, readStartedAtMs: list.readStartedAtMs };
   };
   return {
+    lastGoodHolding(holds) {
+      const list = usable();
+      const views = list === undefined ? [] : viewsWithinAge(list);
+      return list === undefined || !views.some(holds) ? undefined
+        : { fallback: true, source: list.source, views: structuredClone(views), readStartedAtMs: list.readStartedAtMs };
+    },
     async read(served, own, rule, onSource) {
       const servedReadStartedAtMs = served?.servedReadStartedAtMs ?? opts.clock.now();
       // W1-T13709: a served list whose read started before the last good list's is older than it; the pass
@@ -148,6 +164,17 @@ export function createLightPassOpenPrList<V>(opts: {
   };
 }
 
+/** The list without PRs whose merge the ledger holds: a merged PR never reopens. The read's start is not the list's age,
+ *  because the GitHub broker can answer it from its cache, so the ledger is read from the oldest list a pass may use.
+ *  An unread ledger file only leaves a PR in the list, where the act-time reads still guard it. */
+export async function withoutMergedPrs<V extends { prNumber: number; prUrl: string }>(views: V[], ledgerPath: string, readStartedAtMs: number): Promise<V[]> {
+  if (views.length === 0) return views;
+  const { rows } = await ledgerRowsFor(dirname(ledgerPath), { steps: [PR_TERMINAL_STEP, "verdict.merged", "verdict"],
+    prNumbers: views.map((view) => view.prNumber), since: fixedClock(readStartedAtMs - LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS).iso() });
+  const merged = new Set(rows.filter(isMergedLedgerRow).map((row) => prUrlKey(row.pr_url)));
+  return views.filter((view) => !merged.has(prUrlKey(view.prUrl) ?? ""));
+}
+
 /** A pass on a last good list: every direct merge names the list's head as `expectedHead`, so GitHub refuses a moved head. */
 export function mergeAtListHead(listHeads: ReadonlyMap<number, string>, ledgerPath: string): Pick<BuildSweepEffectsDeps, "armImpl"> {
   return {
@@ -167,7 +194,7 @@ export function mergeAtListHead(listHeads: ReadonlyMap<number, string>, ledgerPa
 /** A pass on a last good list: a PR whose act-time head cannot be read stands down instead of acting on the old list. */
 export function headReadOrStandDown(read: SweepDeps["readLiveState"] | undefined): NonNullable<SweepDeps["readLiveStateAtAct"]> {
   return async (pr: OpenPrView) => {
-    const live = await read?.(pr);
+    const live = await read?.(pr, true);
     if (live?.ok !== true || live.headSha === undefined) {
       throw new Error(`act-time head of PR #${pr.prNumber} is unreadable on the last good open-PR list — standing down`);
     }

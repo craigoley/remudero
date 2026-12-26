@@ -48,8 +48,19 @@ export { execFileLoopBounded } from "./loop-bounded-child.js";
 const HARNESS_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 /** The hooks a host git call may run: the harness's copy, holding only the W1-T4614 assignment
- *  trailer step. Never the worktree's tracked hooks/. */
+ *  trailer step and the W1-T18479 secret scan of a push. Never the worktree's tracked hooks/. */
 export const HOST_HOOKS_DIR = join(HARNESS_ROOT, "hooks", "host");
+
+/** W1-T18479: a push that does not go through this leaf, with the host hooks in place of its checkout's own. */
+export function scannedPushArgs(args: readonly string[]): string[] {
+  return ["-c", `core.hooksPath=${HOST_HOOKS_DIR}`, ...args];
+}
+
+/** W1-T18479: what to run before `args`, so that a push whose checkout keeps its own hooks is scanned too: the same push
+ *  as a dry run, which sends nothing and does run the host's pre-push hook. Undefined for any other command. */
+export function secretScanArgs(args: readonly string[]): string[] | undefined {
+  return args[0] === "push" ? scannedPushArgs([args[0], "--dry-run", ...args.slice(1)]) : undefined;
+}
 
 /** The harness's own copy of the repo gates (`hooks/pre-push`), which the push leaf runs itself.
  *  `RMD_HARNESS_HOOKS_DIR` replaces it for a fixture; it is daemon environment, never worker input. */
@@ -426,11 +437,16 @@ export function hardenedGitArgs(args: readonly string[]): string[] {
   return sub !== undefined && DIFF_SUBCOMMANDS.has(sub) ? [sub, "--no-ext-diff", "--no-textconv", ...rest] : [...args];
 }
 
+/** BACKSTOP: what a host git call may print when its caller names no limit. Node's own default is 1 MiB, which plan/tasks.yaml and
+ *  the remote's ref list both outgrew: each read then failed for good, although git had answered. */
+export const HOST_GIT_MAX_BUFFER = 1 << 26;
+
 export interface HostWorktreeGitOptions {
   /** Extra variables (GIT_INDEX_FILE, GIT_OPTIONAL_LOCKS…); the pin and the overrides win over them. */
   env?: NodeJS.ProcessEnv;
   /** `pipe` (default) returns stdout; `inherit-stdout` streams it; `ignore` discards both streams. */
   stdio?: "pipe" | "inherit-stdout" | "ignore";
+  /** Default {@link HOST_GIT_MAX_BUFFER}. */
   maxBuffer?: number;
   input?: string;
   /** Kills the call past this many milliseconds, as `execFileSync`'s own `timeout` does. */
@@ -456,7 +472,7 @@ function spawnOptions(pin: PinnedWorktreeGit, opts: HostWorktreeGitOptions, over
     encoding: opts.encoding ?? ("utf8" as const),
     env: hostWorktreeGitEnv(pin, opts.env, process.env, overrides),
     stdio,
-    ...(opts.maxBuffer === undefined ? {} : { maxBuffer: opts.maxBuffer }),
+    maxBuffer: opts.maxBuffer ?? HOST_GIT_MAX_BUFFER,
     ...(opts.input === undefined ? {} : { input: opts.input }),
     ...(opts.timeout === undefined ? {} : { timeout: opts.timeout }),
     ...(opts.killSignal === undefined ? {} : { killSignal: opts.killSignal }),
@@ -542,7 +558,7 @@ function groupedGit(pin: PinnedWorktreeGit, args: readonly string[], opts: HostW
     const bound = timeout > 0 ? boundChildByLoopTime({ kill }, timeout, { killSignal: opts.killSignal }) : undefined;
     const abort = () => { kill("SIGKILL"); };
     opts.signal?.addEventListener("abort", abort, { once: true });
-    const maxBuffer = opts.maxBuffer ?? 1024 * 1024;
+    const maxBuffer = opts.maxBuffer ?? HOST_GIT_MAX_BUFFER;
     const collect = (stream: "stdout" | "stderr"): Buffer[] => {
       const chunks: Buffer[] = [];
       let size = 0;

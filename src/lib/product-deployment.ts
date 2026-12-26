@@ -83,11 +83,14 @@ export interface ProductDeploymentProvider {
   create(config: VercelConfig, spec: { name: string; repository: { owner: string; name: string } }): Promise<void>;
   deployments?(config: VercelConfig, project: string): Promise<VercelDeployment[]>;
 }
+/** How Vercel marks a build that `ignoreCommand` skipped: the page its errorLink names (read from its API, 2026-12-25). */
+const IGNORED_BUILD = "#ignored-build-step";
 const vercelDeploymentSchema = z.object({
   id: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/), projectId, ownerId: teamId,
   readyState: z.string().min(1).max(80), target: z.enum(["production", "preview"]).nullable(), createdAt: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   gitSource: z.object({ type: z.literal("github"), repoId: z.union([repositoryId, z.string().regex(/^\d{1,16}$/).transform(Number)]).pipe(repositoryId),
     sha: z.string().regex(/^[a-f0-9]{40}$/) }),
+  errorLink: z.string().max(2048).optional(),
   url: z.string().min(1).max(253).refine(value => /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i.test(value) && value.includes(".")),
 });
 export type VercelDeployment = z.infer<typeof vercelDeploymentSchema>;
@@ -169,6 +172,8 @@ export function vercelDeploymentProvider(env: NodeJS.ProcessEnv = process.env, f
       for (const item of list.deployments) {
         const deployment = vercelDeploymentSchema.parse(await json(`/v13/deployments/${encodeURIComponent(item.uid)}?withGitRepoInfo=true`));
         if (deployment.id !== item.uid) throw new Error("deployment detail identity mismatch");
+        // A build that the project's own rule skipped deployed nothing, and the deployment before it stays live.
+        if (deployment.readyState === "CANCELED" && deployment.errorLink?.endsWith(IGNORED_BUILD)) continue;
         deployments.push(deployment);
       }
       return deployments;

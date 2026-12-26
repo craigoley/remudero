@@ -79,8 +79,8 @@ test("W1-T14841 criterion 4: stale pool figures replay the model once", async (t
 test("W1-T14841 criterion 3: the ci and fix-progress judges shadow auto", () => {
   const fallback = { provider: "cash", deployment: "DeepSeek-V4-Flash" };
   assert.deepEqual(MOUNTS.ci_judge?.shadow, { provider: "auto", deployment: "auto", fallback });
-  // W1-T15904: the fix-progress pool leaves decision-1 out.
-  assert.deepEqual(MOUNTS.fix_progress_judge?.shadow, { provider: "auto", deployment: "auto", fallback, exclude: ["systemone-eastus2"] });
+  // W1-T15904 left decision-1 out of the fix-progress pool; W1-T17480 took decision-1 out of the config, so nothing is left out.
+  assert.deepEqual(MOUNTS.fix_progress_judge?.shadow, { provider: "auto", deployment: "auto", fallback });
   const roles = judgeShadowAutoRoles(MOUNTS);
   assert.ok(roles.includes("ci-judge") && roles.includes("fix-progress"));
 });
@@ -89,8 +89,9 @@ test("W1-T14841 criterion 6: the risk judge shadows on decision-1", () => {
   const risk = MOUNTS.risk_judge!;
   assert.equal(risk.shadow?.provider, "decisions");
   assert.ok(risk.shadow?.provider === "decisions");
-  assert.equal(risk.shadow.candidate.name, "systemone-eastus2");
-  assert.equal(risk.shadow.deployment, "decision-1");
+  // W1-T17480: Microsoft retires Decision-1 on 2027-02-04, so the risk shadow moved to its successor, Decision-1.1.
+  assert.equal(risk.shadow.candidate.name, "systemone-1-1-eastus2");
+  assert.equal(risk.shadow.deployment, "decision-1-1");
   assert.deepEqual({ model: risk.model, effort: risk.effort, maxTurns: risk.maxTurns, contextBudget: risk.contextBudget, provider: risk.provider },
     { model: "haiku", effort: "low", maxTurns: 400, contextBudget: 60000, provider: undefined }, "only the shadow changed");
 });
@@ -129,7 +130,7 @@ test("W1-T14841: shadow_fallback is read only beside shadow: auto and never name
   for (const bad of ["shadow_fallback: gpt-oss-120b", "shadow: gpt-oss-120b, shadow_fallback: Kimi-K2.6", "shadow: auto, shadow_fallback: auto"]) {
     assert.throws(() => validateMounts(withCi(bad)), /'shadow_fallback'/, bad);
   }
-  const decided = validateMounts(withCi("shadow: auto, shadow_fallback: systemone-eastus2"));
+  const decided = validateMounts(withCi("shadow: auto, shadow_fallback: systemone-1-1-eastus2"));
   assert.equal(decided.ci_judge?.shadow?.provider === "auto" ? decided.ci_judge.shadow.fallback?.provider : undefined, "decisions",
     "a decision model may be the fallback");
 });

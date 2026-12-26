@@ -6,6 +6,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { spentRepairTurn } from "#test/helpers/spent-repair-turn.js";
 
 const NOW = Date.now();
 const URL = "https://github.com/craigoley/remudero/pull/19400";
@@ -14,14 +15,15 @@ const CODE = "c".repeat(40);
 const MAIN = "e".repeat(40);
 const DIGEST = "v2:t13535";
 
-async function run(over: Partial<OpenPrView>) {
+async function run(over: Partial<OpenPrView>, state: "success" | "failure" = "success") {
   const ledgerPath = join(makeTempDir("t13535-sweep"), "ledger.ndjson");
   appendLedger(ledgerPath, {
     ts: new Date(NOW - 3_600_000).toISOString(), run_id: "review-original", task_id: "W1-T90535", step: "review.posted",
-    state: "success", pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
+    state, pr_url: URL, head_sha: HEAD, review_input_digest: DIGEST, reviewer_code_sha: CODE,
   });
+  if (state === "failure") appendLedger(ledgerPath, spentRepairTurn({ run_id: "review-original", task_id: "W1-T90535", head_sha: HEAD }, 19400));
   const pr: OpenPrView = {
-    prNumber: 19400, prUrl: URL, taskId: "W1-T90535", headSha: HEAD, reviewInputDigest: DIGEST, reviewState: "success",
+    prNumber: 19400, prUrl: URL, taskId: "W1-T90535", headSha: HEAD, reviewInputDigest: DIGEST, reviewState: state,
     checksState: "pending", redRequiredChecks: ["unit"], unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
     lastActivityAt: new Date(NOW - 3_600_000).toISOString(), ...over,
   };
@@ -51,7 +53,8 @@ test("W1-T13535: flow-own-red-reviewer-code-sha-is-materially-behind-origin-main
 });
 
 test("W1-T13535: flow-own-red-reviewer-code-sha-is-materially-behind-origin-main leaves other blockers held", async () => {
-  const { row, posts } = await run({ redRequiredChecks: [], checksState: "green" });
+  const { row, posts } = await run({ redRequiredChecks: [], checksState: "green",
+    unmetCriteria: [{ claim: "the change works", proof: "grep: t in src/x.ts", met: false, reason: "not shown", proof_exec: "executed_fail" }] }, "failure");
   assert.equal(row?.disposition, "post-review", JSON.stringify(row));
   assert.match(String(row?.reason), /materially behind origin\/main/, JSON.stringify(row));
   assert.deepEqual(posts, [HEAD], "a head with no red check keeps its requeued review");

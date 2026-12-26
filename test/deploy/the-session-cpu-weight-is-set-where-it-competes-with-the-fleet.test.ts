@@ -63,15 +63,15 @@ test("W1-T12060 criterion 1: user.slice gets the persisted and live session CPU 
   assert.equal(existsSync(fx.cpu), false, "check mode must leave the tree untouched");
   assert.deepEqual(missing.calls, []);
   const first = fx.run();
-  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=30"]);
+  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=15"]);
   assert.equal(statSync(fx.cpu).mode & 0o777, 0o644);
   assert.equal(readFileSync(fx.memory, "utf8"), legacy, "an upgrade preserves the existing memory policy");
   assert.ok(first.calls.includes("show user.slice -p CPUWeight --value"));
-  const apply = "set-property --runtime user.slice CPUWeight=30";
+  const apply = "set-property --runtime user.slice CPUWeight=15";
   assert.ok(first.calls.includes(apply), first.calls.join("\n"));
   assert.ok(first.calls.indexOf("daemon-reload") < first.calls.indexOf(apply));
   const before = statSync(fx.cpu).mtimeMs;
-  const repeat = fx.run([], { RMD_TEST_LIVE_CPU: "30" });
+  const repeat = fx.run([], { RMD_TEST_LIVE_CPU: "15" });
   assert.equal(statSync(fx.cpu).mtimeMs, before);
   assert.ok(!repeat.calls.some(call => call.startsWith("set-property")));
   assert.ok(!repeat.calls.includes("daemon-reload"));
@@ -82,33 +82,34 @@ test("W1-T12060 criterion 1: user.slice gets the persisted and live session CPU 
   writeFileSync(fx.cpu, "[Slice]\nCPUWeight=100\n");
   assert.equal(fx.run(["--check"]).status, 1);
   fx.run();
-  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=30"]);
+  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=15"]);
 });
 
 test("W1-T12060 criterion 2: the policy names user.slice and its configured CPU weight", (t) => {
   const fx = fixture(t);
-  for (const weight of ["30", "20"]) {
+  // W1-T13977 criterion 2: user.slice carries the weight derived from the configured baseline (30 -> 15, 20 -> 11).
+  for (const [weight, derived] of [["30", "15"], ["20", "11"]] as const) {
     const result = spawnSync("bash", ["-c", '. "$1"; resource_policy_session_slice; printf "%s\\n" "$RP_SESSION_NOTE"',
       "policy", join(REPO_ROOT, "deploy/resource-policy.sh")], {
       cwd: REPO_ROOT, encoding: "utf8", env: { ...fx.env, RMD_SESSION_CPU_WEIGHT: weight },
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.ok(result.stdout.includes(`CPUWeight ${weight} on user.slice`), result.stdout);
+    assert.ok(result.stdout.includes(`CPUWeight ${weight} on the UID slice`), result.stdout);
     const installed = fx.run([], { RMD_SESSION_CPU_WEIGHT: weight });
-    assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", `CPUWeight=${weight}`]);
-    assert.ok(installed.calls.includes(`set-property --runtime user.slice CPUWeight=${weight}`));
+    assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", `CPUWeight=${derived}`]);
+    assert.ok(installed.calls.includes(`set-property --runtime user.slice CPUWeight=${derived}`));
     assert.ok(installed.stdout.includes(`user.slice CPUWeight`), installed.stdout);
   }
   const defaults = spawnSync("bash", ["-c", 'unset RMD_SESSION_CPU_WEIGHT; . "$1"; resource_policy_session_slice; printf "%s\\n" "$RP_SESSION_NOTE"',
     "policy", join(REPO_ROOT, "deploy/resource-policy.sh")], { cwd: REPO_ROOT, encoding: "utf8", env: fx.env });
   assert.equal(defaults.status, 0, defaults.stderr);
-  assert.ok(defaults.stdout.includes("CPUWeight 30 on user.slice"), defaults.stdout);
+  assert.ok(defaults.stdout.includes("CPUWeight 30 on the UID slice"), defaults.stdout);
 });
 
 test("W1-T12060 criterion 3: the UID slice keeps its memory sizing and runtime fallback", (t) => {
   const fx = fixture(t);
   const result = fx.run([], { RMD_TEST_LIVE_HIGH: "infinity" });
-  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=30"]);
+  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=15"]);
   assert.deepEqual(directives(readFileSync(fx.memory, "utf8")), ["[Slice]", "CPUWeight=30", "MemoryHigh=6G"]);
   assert.ok(result.calls.includes("set-property --runtime user-1000.slice MemoryHigh=6144M CPUWeight=30"));
   assert.ok(!result.calls.some(call => call.includes("user.slice MemoryHigh")));
@@ -120,22 +121,22 @@ test("W1-T12060 criterion 3: the UID slice keeps its memory sizing and runtime f
 test("session CPU weight remains available when MemTotal or the service UID is unknown", (t) => {
   const fx = fixture(t);
   const result = fx.run([], { RMD_MEMINFO_PATH: join(fx.root, "absent"), RMD_SERVICE_UID: "unknown" });
-  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=30"]);
+  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=15"]);
   assert.equal(existsSync(fx.memory), false);
-  assert.ok(result.calls.includes("set-property --runtime user.slice CPUWeight=30"));
+  assert.ok(result.calls.includes("set-property --runtime user.slice CPUWeight=15"));
 });
 
 test("session CPU weight reports a failed runtime application and keeps the reboot drop-in", (t) => {
   const fx = fixture(t);
   const result = fx.run([], { RMD_TEST_SET_FAIL: "1" });
-  assert.ok(result.calls.includes("set-property --runtime user.slice CPUWeight=30"));
-  assert.match(result.stderr, /WARNING user\.slice CPUWeight reads 100, not 30/);
-  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=30"]);
+  assert.ok(result.calls.includes("set-property --runtime user.slice CPUWeight=15"));
+  assert.match(result.stderr, /WARNING user\.slice CPUWeight reads 100, not 15/);
+  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=15"]);
 });
 
 test("session CPU weight renders without invoking systemd in a temporary unit tree", (t) => {
   const fx = fixture(t);
   fx.run([], { RMD_SYSTEMCTL_CMD: "" });
-  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=30"]);
+  assert.deepEqual(directives(readFileSync(fx.cpu, "utf8")), ["[Slice]", "CPUWeight=15"]);
   assert.equal(readFileSync(join(fx.root, "systemctl-calls"), "utf8"), "");
 });

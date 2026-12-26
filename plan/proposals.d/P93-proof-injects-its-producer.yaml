@@ -11,6 +11,11 @@
 # R128: W1-T14479's proof injects `deps.taskLookup` and a `stateDir`; in production `instanceStateDir()` is
 # undefined on the hosted runner, so the ops-catalog read is off and the PR-body fallback always runs. The reviewer
 # downgraded the passing proof semantically. This is the record's third member and its second cycle.
+# R139: failed-review mining's `wiring` reason recurs on two tasks. W1-T15806's test injects a shared archive reader while
+# the hosted-recheck child builds its runner without one (PRODUCER src/lib/sweep.ts:postReview). W1-T18731's test asserts that
+# retroRunFailedFields copies fields from a constructed error, while the run_failed row's cause in src/run-task.ts is untouched.
+# R140: wiring recurs on W1-T15449 (tests hand policyForCapability the learned and risk values the live worker.ts caller
+# never passes; refreshLearnedReviewers has no production caller) and W1-T18880 (proof tests deriveStatus, not daemon selection).
 id: P93
 title: 'A proof that injects its producer''s output passes on a path the production producer never feeds'
 status: open

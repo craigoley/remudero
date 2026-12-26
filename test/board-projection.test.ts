@@ -57,7 +57,7 @@ interface Rig {
   projector: LedgerProjector;
   clock: Clock & { set(ms: number): void };
   append(...rows: Array<Record<string, unknown>>): void;
-  board(opts?: { plan?: () => Plan; rules?: Partial<BoardDirtRules>; github?: GitHub; lease?: boolean; oracleSlices?: number }): BoardProjection;
+  board(opts?: { plan?: () => Plan; rules?: Partial<BoardDirtRules>; github?: GitHub; lease?: boolean; oracleSlices?: number; keepEveryRow?: boolean }): BoardProjection;
 }
 
 function rig(t: TestCtx, flushTransactions = flushReadModelTransactions): Rig {
@@ -88,6 +88,7 @@ function rig(t: TestCtx, flushTransactions = flushReadModelTransactions): Rig {
       readPlan: opts.plan ?? (() => defaultPlan), github: opts.github ?? fakeGithub(), githubGeneration: () => "g1",
       readCreditStore: () => ({}), readCreditOverrideFile: () => "", ...(opts.rules ? { rules: opts.rules } : {}),
       ...(opts.oracleSlices === undefined ? {} : { oracleSlices: opts.oracleSlices }),
+      ...(opts.keepEveryRow ? { keepEveryRow: true } : {}),
     }),
   };
 }
@@ -309,7 +310,7 @@ test("full-history results tag legacy_horizon diffs", (t) => {
   legacy.set("W1-T2", { ...legacy.get("W1-T2")!, needsHuman: true });
   const diffs = classifyBoardShadowDiffs(board.projections(), legacy, board.rows(), horizon);
   assert.deepEqual(diffs, [
-    { taskId: "W1-T1", fields: ["independentFailureBlocked", "status"], classification: "legacy_horizon" },
+    { taskId: "W1-T1", fields: ["independentFailureBlocked", "independentFailureRetryAtMs", "status"], classification: "legacy_horizon" },
     { taskId: "W1-T2", fields: ["needsHuman"], classification: "bug" },
   ]);
 });
@@ -563,7 +564,10 @@ test("a run's worker rows stand as one row carrying the model it now asks for un
   r.append({ step: "worker.activity", task_id: "W1-T1", run_id: "r1", event_kind: "working" }, { step: "worker.assignment", task_id: "W1-T1", run_id: "r1" });
   later(r);
   board.update();
-  assert.deepEqual(standing(board), ["r1:opus"], "one row per run, kept past a newer fact row, each field its newest value");
+  assert.deepEqual(standing(board), ["r1:undefined"], "one row per run, kept past a newer fact row, with its readers' fields only (W1-T18931)");
+  const every = r.board({ rules: { clock: false }, keepEveryRow: true });
+  every.update();
+  assert.deepEqual(standing(every), ["r1:opus"], "before that cut, each field has its newest value");
   assert.equal(model(board), "opus");
   r.clock.set(T0 + 180_000);
   r.append({ step: "run.start", task_id: "W1-T1", run_id: "r2", mount: { model: "haiku" } });

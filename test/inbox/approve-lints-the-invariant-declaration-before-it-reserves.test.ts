@@ -28,7 +28,7 @@ const NO_INVARIANTS = "    NO-INVARIANTS: the fixture drafts one new task only; 
 /** One drafted implement task whose design holds `declaration` (or no design line at all when empty). */
 function draft(declaration: string, slug = "keeps-the-reader"): string {
   const proof = declaration.includes("INVARIANT ")
-    ? [`    - claim: "invariant:${slug} the reader still returns the same rows"`, '      proof: "unit test: the reader still returns the same rows"']
+    ? [`    - claim: "invariant:${slug} the reader still returns the same rows"`, '      proof: "unit test: the reader still returns the same rows"', "      kind: guard"]
     : [];
   return [
     "- id: NEW-1",

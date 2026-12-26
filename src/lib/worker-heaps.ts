@@ -18,6 +18,7 @@ import diagnosticsChannel from "node:diagnostics_channel";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
+import { getHeapStatistics } from "node:v8";
 import type { Worker } from "node:worker_threads";
 import { systemClock, type Clock } from "./clock.js";
 import { rawCallSites } from "./raw-call-sites.js";
@@ -100,6 +101,23 @@ export interface ThreadHeapsAnswer {
   id: number;
   readings: WorkerHeapReading[];
 }
+
+/**
+ * W1-T18664: a child process of serve, as the `serve.memory` row names it. Its memory is not in serve's own rss, so it
+ * is never a holder. The resident sizes come from `/proc`, so a child too busy to answer still has them; `heaps` are
+ * its main heap and each of its threads', as it answered. What could not be read is named in `error`, never a zero.
+ */
+export interface ChildProcessMemory {
+  name: string;
+  pid: number;
+  rss_bytes?: number;
+  peak_rss_bytes?: number;
+  swap_bytes?: number;
+  heaps?: WorkerHeapReading[];
+  error?: string;
+}
+/** The name of a child's own main thread among its `heaps`. */
+export const MAIN_THREAD_HEAP = "worker-heap:main";
 
 /** The slice of a `node:worker_threads` Worker a heap read needs. */
 export type WorkerThread = Pick<Worker, "threadId" | "getHeapStatistics" | "once">;
@@ -247,32 +265,44 @@ const nestedHeapReaders = new WeakMap<WorkerThread, (timeoutMs: number, unanswer
  * for an answer, which it settles. Every request releases its resolver on answer, timeout or post failure.
  */
 export function askNestedThreadHeaps(thread: WorkerThread & Pick<Worker, "postMessage">): (msg: unknown) => boolean {
+  const asker = threadHeapsAsker((request) => thread.postMessage(request));
+  nestedHeapReaders.set(thread, async (timeoutMs, unanswered) => (await asker.ask(timeoutMs)) ?? unanswered);
+  return asker.settle;
+}
+
+/** The asking half alone, for whatever `post` reaches: a thread, or (W1-T18664) a child process. `ask` is undefined when nobody answered in time. */
+export function threadHeapsAsker(post: (request: { type: typeof THREAD_HEAPS_REQUEST; id: number; timeoutMs: number }) => void): {
+  ask(timeoutMs: number): Promise<WorkerHeapReading[] | undefined>;
+  settle(msg: unknown): boolean;
+} {
   const waiting = new Map<number, (readings: WorkerHeapReading[]) => void>();
   let asked = 0;
-  nestedHeapReaders.set(thread, async (timeoutMs, unanswered) => {
-    const id = ++asked;
-    try {
-      return await within(() => new Promise<WorkerHeapReading[]>((resolve) => {
-        waiting.set(id, resolve);
-        thread.postMessage({ type: THREAD_HEAPS_REQUEST, id, timeoutMs });
-      }), timeoutMs, unanswered);
-    } finally {
-      waiting.delete(id);
-    }
-  });
-  return (msg) => {
-    const answer = msg as Partial<ThreadHeapsAnswer> | undefined;
-    if (answer?.type !== THREAD_HEAPS_ANSWER || answer.id === undefined) return false;
-    waiting.get(answer.id)?.(answer.readings ?? []);
-    waiting.delete(answer.id);
-    return true;
+  return {
+    ask: async (timeoutMs) => {
+      const id = ++asked;
+      try {
+        return await within<WorkerHeapReading[] | undefined>(() => new Promise<WorkerHeapReading[]>((resolve) => {
+          waiting.set(id, resolve);
+          post({ type: THREAD_HEAPS_REQUEST, id, timeoutMs });
+        }), timeoutMs, undefined);
+      } finally {
+        waiting.delete(id);
+      }
+    },
+    settle: (msg) => {
+      const answer = msg as Partial<ThreadHeapsAnswer> | undefined;
+      if (answer?.type !== THREAD_HEAPS_ANSWER || answer.id === undefined) return false;
+      waiting.get(answer.id)?.(answer.readings ?? []);
+      waiting.delete(answer.id);
+      return true;
+    },
   };
 }
 
 /**
  * The spawned side: answers a {@link THREAD_HEAPS_REQUEST} with `book`'s heaps, read in half the
  * asker's budget so a stuck grandchild is named by this answer, not lost to the asker's timeout.
- * `holds` names what a thread it spawned holds (W1-T9403). True when `msg` was one.
+ * `holds` names what a thread it spawned holds (W1-T9403); `own` adds this thread's own heap. True when `msg` was one.
  */
 export function answerThreadHeaps(
   port: { postMessage(value: unknown): void },
@@ -280,12 +310,55 @@ export function answerThreadHeaps(
   book: Pick<ReturnType<typeof trackWorkerThreads>, "live"> = workerThreads(),
   holds?: ThreadHoldsReader,
   clock: Clock = systemClock,
+  own?: () => WorkerHeapReading,
 ): boolean {
   const request = msg as { type?: unknown; id?: number; timeoutMs?: number } | undefined;
   if (request?.type !== THREAD_HEAPS_REQUEST) return false;
   const timeoutMs = Math.floor((request.timeoutMs ?? WORKER_HEAP_TIMEOUT_MS) / 2);
-  void readWorkerHeaps(book.live(), timeoutMs, holds, clock).then((readings) => port.postMessage({ type: THREAD_HEAPS_ANSWER, id: request.id, readings }));
+  void readWorkerHeaps(book.live(), timeoutMs, holds, clock).then((readings) => port.postMessage({ type: THREAD_HEAPS_ANSWER, id: request.id, readings: own ? [own(), ...readings] : readings }));
   return true;
+}
+
+/** This thread's own heap, as one more reading: a child process answers with it, since no parent can read it. */
+export function ownHeapReading(): WorkerHeapReading {
+  const heap = getHeapStatistics();
+  return { name: MAIN_THREAD_HEAP, kind: "worker-heap", entries: 1, bytes: heap.total_heap_size + heap.external_memory, used_bytes: heap.used_heap_size + heap.external_memory };
+}
+
+const PROC_FIELDS = { rss_bytes: "VmRSS", peak_rss_bytes: "VmHWM", swap_bytes: "VmSwap" } as const;
+
+/**
+ * W1-T18664: one child process's memory. `ask` posts it a {@link THREAD_HEAPS_REQUEST}; {@link threadHeapsAsker}
+ * settles the answer. The ask waits at most `timeoutMs`, and either one failing leaves the other's figures.
+ */
+export async function readChildProcessMemory(
+  child: { name: string; pid: number; ask: (timeoutMs: number) => Promise<WorkerHeapReading[] | undefined> },
+  opts: { timeoutMs?: number; readStatus?: (pid: number) => string } = {},
+): Promise<ChildProcessMemory> {
+  const timeoutMs = opts.timeoutMs ?? WORKER_HEAP_TIMEOUT_MS;
+  const memory: ChildProcessMemory = { name: child.name, pid: child.pid };
+  const errors: string[] = [];
+  try {
+    const heaps = await child.ask(timeoutMs);
+    if (heaps) memory.heaps = heaps;
+    else errors.push(`no thread heaps within ${timeoutMs}ms`);
+  } catch (e) {
+    // deliberate: the row names this failure in `error` and keeps the resident sizes read below.
+    errors.push(`thread heaps unread: ${String((e as Error)?.message ?? e)}`);
+  }
+  try {
+    const status = (opts.readStatus ?? ((pid) => readFileSync(`/proc/${pid}/status`, "utf8")))(child.pid);
+    for (const [field, label] of Object.entries(PROC_FIELDS)) {
+      const kb = new RegExp(`^${label}:\\s+(\\d+) kB$`, "m").exec(status)?.[1];
+      if (kb === undefined) errors.push(`${label} absent`);
+      else memory[field as keyof typeof PROC_FIELDS] = Number(kb) * 1024;
+    }
+  } catch (e) {
+    // deliberate: the row names this failure in `error` and keeps the heaps the child answered.
+    errors.push(`status unread: ${String((e as Error)?.message ?? e)}`);
+  }
+  if (errors.length > 0) memory.error = errors.join("; ");
+  return memory;
 }
 
 /** What `thread` says of the threads it spawned; one that does not answer in time is named unsized, never read as none. */

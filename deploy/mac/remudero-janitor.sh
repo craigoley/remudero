@@ -1974,6 +1974,179 @@ finally:
 PYTHON
   )
 fi
+# End only account-owned, twice-observed orphan ssh clients whose output has no reader.
+end_orphaned_ssh_clients() {
+  if [ "${REMUDERO_JANITOR_ORPHAN_SSH_OS:-$OS_NAME}" != Darwin ]; then
+    log "INFO orphaned ssh clients: Darwin only"; return
+  fi
+  local decisions action message
+  if ! decisions=$(python3 - "$USER_HOME" "$APPLY" <<'PYTHON'
+import os, re, shlex, shutil, subprocess, sys, tempfile, time
+
+home, apply = sys.argv[1:]
+ps = os.environ.get('REMUDERO_JANITOR_ORPHAN_SSH_PS', 'ps')
+lsof = os.environ.get('REMUDERO_JANITOR_ORPHAN_SSH_LSOF', 'lsof')
+kill = os.environ.get('REMUDERO_JANITOR_ORPHAN_SSH_KILL', 'kill')
+hosts = os.environ.get('REMUDERO_JANITOR_FLEET_SSH_HOSTS', 'remudero').split()
+columns = 'pid=,ppid=,uid=,lstart=,etime=,command='
+state = os.path.join(home, '.local/state/remudero/janitor-orphan-ssh.tsv')
+
+def row(action, message):
+    print(action + '\t' + message.replace('\n', ' ').replace('\r', ' ').replace('\t', ' '))
+
+def run(args):
+    return subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+
+def client(line):
+    fields = line.split(None, 9)
+    if len(fields) != 10 or not all(x.isdigit() for x in fields[:3]): return None
+    pid, parent, uid = map(int, fields[:3])
+    if pid <= 1 or parent != 1 or uid != os.getuid(): return None
+    lexer = shlex.shlex(fields[9], posix=True); lexer.whitespace_split = True; lexer.commenters = ''
+    words = []; offsets = []
+    try:
+        while True:
+            word = lexer.get_token()
+            if word is None: break
+            words.append(word); offsets.append(lexer.instream.tell())
+    except ValueError: return None
+    original_count = len(words)
+    if not words or os.path.basename(words.pop(0)) != 'ssh': return None
+    # Consume ssh's options without mistaking an option's argument for its host.
+    while words and words[0].startswith('-'):
+        option = words.pop(0)
+        if option == '--': break
+        flags = option[1:]
+        if not flags: return None
+        for at, flag in enumerate(flags):
+            if flag in 'BbcDEeFIiJLlmOoPpQRSWw':
+                if at == len(flags)-1:
+                    if not words: return None
+                    words.pop(0)
+                break
+            if flag not in '46AaCfGgKkMNnqsTtVvXxYy': return None
+    if not words: return None
+    host = words.pop(0).rsplit('@', 1)[-1]
+    if host not in hosts: return None
+    while words and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]): words.pop(0)
+    start = ' '.join(fields[3:8])
+    head = fields[9][offsets[original_count-len(words)-1]:].lstrip()[:80]
+    detail = f'pid={pid} age={fields[8]} host={host} command={head}'
+    return pid, start, detail
+
+def output_verdict(pid):
+    if not shutil.which(lsof): return 'fd probe unavailable (no lsof)'
+    # cwd proves the process was inspected even when BOTH output fds are closed.
+    probe = run([lsof, '-nP', '-a', '-p', str(pid), '-d', 'cwd,1,2', '-FpfdDtn'])
+    if probe.returncode or probe.stderr: return 'fd probe failed'
+    records = {}; current = None; process_seen = False
+    for line in probe.stdout.splitlines():
+        if line == f'p{pid}' and not process_seen:
+            process_seen = True
+        elif line.startswith('f') and process_seen:
+            current = line[1:]
+            if current not in ('cwd', '1', '2') or current in records: return 'fd probe unknown'
+            records[current] = {}
+        elif line[:1] in ('d', 'D', 't', 'n') and current is not None:
+            if line[0] in records[current]: return 'fd probe unknown'
+            records[current][line[0]] = line[1:]
+        else: return 'fd probe unknown'
+    if not process_seen or not records: return 'fd probe unknown'
+    if 'cwd' in records and (records['cwd'].get('t') != 'DIR' or not records['cwd'].get('n', '').startswith('/')):
+        return 'fd probe unknown'
+    for fd in ('1', '2'):
+        if fd not in records: continue  # closed, in an otherwise successful process probe
+        item = records[fd]; kind = item.get('t'); name = item.get('n', '')
+        if kind == 'CHR' and name == '/dev/null': continue
+        if kind == 'REG' and os.path.isfile(name): return f'fd {fd} regular file'
+        if kind == 'CHR' and name.startswith('/dev/') and os.path.exists(name): return f'fd {fd} live tty/device'
+        if kind == 'PIPE' and re.fullmatch(r'0x[0-9a-fA-F]+', item.get('d', '')):
+            if re.fullmatch(r'->0x[0-9a-fA-F]+(?:, cnt=[0-9]+)?', name): return f'fd {fd} pipe reader'
+            if re.fullmatch(r'(?:, cnt=[0-9]+)?', name): continue
+        return f'fd {fd} probe unknown'
+    return None
+
+def still_same(pid, start):
+    try: probe = run([ps, '-ww', '-p', str(pid), '-o', columns])
+    except (OSError, subprocess.TimeoutExpired): return False
+    if probe.returncode or probe.stderr: return False
+    lines = probe.stdout.splitlines()
+    found = client(lines[0]) if len(lines) == 1 else None
+    return found is not None and found[:2] == (pid, start)
+
+def signal_client(pid, signal):
+    try: return run([kill, signal, str(pid)]).returncode == 0
+    except (OSError, subprocess.TimeoutExpired): return False
+
+def pass_once():
+    grace = int(os.environ.get('REMUDERO_JANITOR_ORPHAN_SSH_GRACE_S', '10'))
+    if grace < 0: raise ValueError('negative grace')
+    if os.path.islink(state):
+        row('keep', 'KEEP orphaned ssh clients: state is a symlink'); return
+    try: snapshot = run([ps, '-axww', '-o', columns])  # argv only; never an environment
+    except (OSError, subprocess.TimeoutExpired): snapshot = None
+    if snapshot is None or snapshot.returncode or snapshot.stderr:
+        try: os.unlink(state)  # an unknown pass cannot carry a previous observation forward
+        except FileNotFoundError: pass
+        row('keep', 'KEEP orphaned ssh clients: ps snapshot failed'); return
+    old = set()
+    if os.path.exists(state):
+        with open(state) as saved:
+            old = {tuple(line.rstrip('\n').split('\t')) for line in saved}
+    eligible = []; decisions = []; seen = set()
+    for line in snapshot.stdout.splitlines():
+        found = client(line)
+        if found is None or found[0] in seen: continue
+        pid, start, detail = found; seen.add(pid)
+        try: reason = output_verdict(pid)
+        except (OSError, subprocess.TimeoutExpired): reason = 'fd probe unavailable/timeout'
+        if reason:
+            decisions.append(('keep', f'KEEP orphaned ssh {detail}; {reason}'))
+        else:
+            eligible.append(found)
+    # Commit the new observation before sending any signals. Only consecutive candidates survive.
+    os.makedirs(os.path.dirname(state), mode=0o700, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', dir=os.path.dirname(state), delete=False) as saved:
+            temp = saved.name
+            for pid, start, _ in eligible: saved.write(f'{pid}\t{start}\n')
+        os.replace(temp, state); temp = None
+    finally:
+        if temp is not None: os.unlink(temp)
+    for action, message in decisions: row(action, message)
+    stopping = []
+    for pid, start, detail in eligible:
+        if apply != '1' or (str(pid), start) not in old:
+            row('planned', f'WOULD-STOP orphaned ssh {detail}; dry run or first observation'); continue
+        if not still_same(pid, start):
+            row('keep', f'KEEP orphaned ssh {detail}; identity changed/unverified'); continue
+        if not signal_client(pid, '-TERM'):
+            row('keep', f'KEEP orphaned ssh {detail}; SIGTERM failed'); continue
+        stopping.append((pid, start, detail))
+    if stopping: time.sleep(grace)
+    for pid, start, detail in stopping:
+        outcome = 'SIGTERM sent'
+        if still_same(pid, start):
+            outcome += '; SIGKILL sent' if signal_client(pid, '-KILL') else '; SIGKILL failed'
+        row('stop', f'STOP orphaned ssh {detail}; {outcome}')
+
+try:
+    pass_once()
+except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+    row('keep', f'KEEP orphaned ssh clients: probe/state failed ({type(error).__name__}, errno={getattr(error, "errno", None)})')
+PYTHON
+  ); then
+    log "KEEP orphaned ssh clients: python probe unavailable"; return
+  fi
+  while IFS=$'\t' read -r action message; do
+    [ -n "$action" ] || continue
+    rmd_decision_record "$DECISION_LOG" "$message" "$action" orphaned_ssh_client || exit 2
+    printf '%s %s\n' "$(date '+%Y-%m-%dT%H:%M:%S')" "$message" | tee -a "$LOG"
+  done <<< "$decisions"
+}
+end_orphaned_ssh_clients
+
 # Refresh this install folder from origin/main after the pass (tmp-reclaim.sh owns the steps).
 if [ -f "$tsx_helper" ]; then
   refresh_mode=--dry-run; [ "$APPLY" = 1 ] && refresh_mode=--apply

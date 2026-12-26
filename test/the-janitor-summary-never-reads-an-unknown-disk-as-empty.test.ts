@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { fixture, run, type Fixture } from "./helpers/host-cleanup-fixture.js";
+import { fixture, run, SCRIPT, type Fixture } from "./helpers/host-cleanup-fixture.js";
 
 const PROOF = "test/the-janitor-summary-never-reads-an-unknown-disk-as-empty.test.ts";
 
@@ -82,4 +83,55 @@ test(`${PROOF}: three-digit percent and fifteen-digit free marks remain valid`, 
   assert.equal(r.status, 0, r.stderr + r.stdout);
   assert.equal(r.stderr, "");
   assert.match(r.stdout, /mark 100%\/000000000000001K/);
+});
+
+// The janitor's own accumulation and report functions, driven directly: a cohort this size would take
+// thousands of real removal candidates. A DEBUG trap counts the shell commands they run, which measures
+// rescanning without a clock.
+const COHORT = `
+set -uo pipefail
+eval "$(sed -n '/^SUMMARY_KEYS=/,/^# W1-T14401/p' "$1")"
+log() { printf '%s\\n' "$*"; }
+DRY_RUN=1 DERIVED_REPORT=0 n=$2 kept=$3 commands=0
+set -T
+trap 'commands=$(( commands + 1 ))' DEBUG
+for (( k=0; k<n; k++ )); do tally "sweep /cohort/$(( k % (n / 2) ))" 1048576 "/cohort/entry-$k"; done
+tally "sweep /cohort/0" 1048576 /cohort/entry-0
+tally $'sweep /odd%0A\\nname' 5 $'/odd\\tpath\\nentry'
+DERIVED_REPORT=1; tally "sweep /cohort/0" 7 /cohort/report-only; DERIVED_REPORT=0
+summary_keep_path sweep "$kept"
+print_tallies
+print_class_summary
+trap - DEBUG
+echo "COMMANDS $commands"
+`;
+
+test("deploy janitor aggregates a large dry-run reclaim cohort without rescanning prior rows", () => {
+  const fx = fixture();
+  const kept = join(fx.scratch, "kept\twith\na tab and newline");
+  mkdirSync(kept);
+  writeFileSync(join(kept, "data"), "kept");
+  const du = spawnSync("du", ["-skx", "--", kept], { encoding: "utf8" });
+  const keptBytes = Number(du.stdout.split("\t")[0]) * 1024;
+
+  const commands = [500, 1000].map(n => {
+    const r = spawnSync("bash", ["-c", COHORT, "cohort", SCRIPT, String(n), kept], { encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, "");
+    const totals = Array.from({ length: n / 2 }, (_, key) => {
+      const entries = key === 0 ? 3 : 2;
+      return `rmd-host-cleanup: reclaim-total sweep /cohort/${key}: would reclaim ${entries} MB (${entries * 1048576} bytes) in ${entries} entries`;
+    });
+    const end = r.stdout.indexOf("\nCOMMANDS ");
+    assert.equal(r.stdout.slice(0, end), [
+      ...totals,
+      "rmd-host-cleanup: reclaim-total sweep /odd%0A\nname: would reclaim 0 MB (5 bytes) in 1 entries",
+      "rmd-host-cleanup: reclaim-total sweep /cohort/0: would reclaim 0 MB (7 bytes) in 1 entries",
+      // entry-0 seen twice counts once here; the report-only tally frees nothing.
+      `SUMMARY class=sweep bytes_freed=${n * 1048576 + 5} bytes_kept=${keptBytes} refused=0 kept_bytes_observed=${keptBytes} kept_size_unknown=0 freed_bytes_observed=${n * 1048576 + 5} freed_size_unknown=0 mode=dry-run`,
+    ].join("\n"));
+    return Number(r.stdout.slice(end).trim().split(" ")[1]);
+  });
+  // Twice the cohort costs about twice the commands; rescanning prior rows costs about four times.
+  assert.ok(commands[1]! < commands[0]! * 2.5, `commands for 500 and 1000 entries: ${commands.join(", ")}`);
 });

@@ -7,6 +7,8 @@
  * renders text and picks the recommended option, and decides nothing else.
  */
 
+import { sanitizeReplayText } from "./console-feedback.js";
+
 /** What this module reads of one fix-rung strike (sweep.ts `StrikeAttempt`). */
 export interface AskStrike {
   unmetCount: number;
@@ -21,6 +23,8 @@ export interface AskPrState {
   checksState: "green" | "red" | "pending" | "none";
   reviewState: "success" | "failure" | "pending" | "none";
   unmetCriteria: ReadonlyArray<{ claim: string }>;
+  /** The failing review's own one-line reason, when its row carries one. */
+  reviewSummary?: string;
   redRequiredChecks?: readonly string[];
   pendingRequiredChecks?: readonly string[];
 }
@@ -67,6 +71,21 @@ export function renderAskProgress(strikes: readonly AskStrike[], remedies: reado
     `${taken === undefined ? "" : `; ${taken}`}.`;
 }
 
+/** BACKSTOP: a review's status line has 140 characters, so this cuts only a longer row; the page stays short. */
+export const REVIEW_REASON_MAX = 300;
+
+/**
+ * W1-T18695 — a review that failed before it judged a criterion has its reason only in its summary, and the ask then said
+ * no more than "0 criteria unmet". The reason can repeat text from a pull request by someone outside, so it is one quoted
+ * code span on one line, cut to length: no marker, link, mention or field that a reader of issue bodies would act on.
+ */
+export function quoteReviewReason(summary: string | undefined): string | undefined {
+  const text = sanitizeReplayText((summary ?? "").replace(/^(?:remudero-review:\s*)?FAIL\s*—\s*/, ""), Number.MAX_SAFE_INTEGER)
+    .replace(/`/g, "'").replace(/</g, "‹").replace(/>/g, "›").replace(/\b[a-z][a-z0-9+.-]*:\/\//gi, "");
+  if (text === "") return undefined;
+  return `\`${text.length > REVIEW_REASON_MAX ? `${text.slice(0, REVIEW_REASON_MAX - 1)}…` : text}\``;
+}
+
 export function renderAskVerification(pr: AskPrState): string {
   const checks =
     pr.checksState === "green" ? "required checks are green"
@@ -78,7 +97,9 @@ export function renderAskVerification(pr: AskPrState): string {
       : pr.reviewState === "failure" ? `the review failed with ${plural(pr.unmetCriteria.length, "criterion", "criteria")} unmet`
         : pr.reviewState === "pending" ? "the review is still running"
           : "no review has run";
-  return `Verification at head ${short(pr.headSha)}: ${checks}, and ${review}.`;
+  const reason = pr.reviewState === "failure" && pr.unmetCriteria.length === 0 ? quoteReviewReason(pr.reviewSummary) : undefined;
+  return `Verification at head ${short(pr.headSha)}: ${checks}, and ${review}.` +
+    `${reason === undefined ? "" : ` The review gave this reason: ${reason}`}`;
 }
 
 /**

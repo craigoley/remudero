@@ -188,7 +188,8 @@ function buildFromBuffer(buf: Buffer): LedgerKeyManifest {
   return builder.done();
 }
 
-async function buildStreamed(entry: LedgerManifestEntry): Promise<LedgerKeyManifest> {
+/** The keys of one ledger file, streamed. It stores nothing, so it also serves the live file. */
+export async function streamLedgerKeyManifest(entry: LedgerManifestEntry): Promise<LedgerKeyManifest> {
   const builder = new ManifestBuilder();
   const source = createReadStream(entry.path);
   const gunzip = entry.form === "gzip" ? createGunzip() : undefined;
@@ -324,7 +325,7 @@ export async function readLedgerKeyManifest(
   if (cached.kind === "hit") return cached;
   let manifest: LedgerKeyManifest;
   try {
-    manifest = await buildStreamed(entry);
+    manifest = await streamLedgerKeyManifest(entry);
   } catch (error) {
     return { kind: "unbuildable", error: (error as NodeJS.ErrnoException).code ?? (error as Error).name };
   }

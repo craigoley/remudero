@@ -45,8 +45,13 @@
     harness check. Swept origin/main plan/tasks.d and every open PR head's plan tree for fixCensusSnapshotSteps,
     census_check and the reach-suite path: no shard covers it.
   design: |
-    1. In `fixCensusSnapshotSteps`, a child killed by its bound (a `signal`, or the bound's timeout `error`) is a
-       TIMEOUT. It sets `unmeasured` to a line naming the child and its bound, for example
+    NO-INVARIANTS: this record is merged and only its wording changes; the kept behaviour, that a census child that runs and
+       fails still refuses, is acceptance claim 3.
+    1. In `fixCensusSnapshotSteps`, a child killed by its bound is a TIMEOUT only when its result carries the
+       bound's timeout error: `LoopBoundedChildTimeout` on the async runner or an error with code `ETIMEDOUT` on
+       the sync runner, as checked by `timedOut()`. a bare signal is not a timeout: without a timeout error, a
+       precheck or reach-suite signal refuses as NOT MEASURED through `unavailable()`, so the round's commit is
+       refused. It sets `unmeasured` to a line naming the child and its bound, for example
        "census-precheck: not measured — scripts/census-precheck.mjs timed out at <derived bound> s (SIGTERM); CI and pre-push still
        measure". It never sets `refusal`. (The bound's value is the derived `controllerTimeBoundMs`, see item 6.)
     2. A precheck timeout does not stop the reach suite from running; the reach suite's own result is judged alone. A
@@ -62,10 +67,14 @@
        structuralGitFree) times the fixed 120 s `childTimeBoundMs`, which scripts/census-precheck.mjs pins as
        CENSUS_SUITE_CHILD_TIME_BOUND_MS. The reach suite child is bounded by the fixed 120 s `childTimeBoundMs`. A budget
        that is not that shape refuses as "controller budget UNKNOWN", never as a timeout.
-    8. The consumer is src/cli/commands/fix.ts: the fix rung's `censusCheck` (from `host.checkFixCensusSnapshotAsync`, about
-       line 4310) is the value the round's `harnessCommit` closure reads, and only its `refusal` stops the commit. A
-       timeout reaches that closure as `unmeasured` alone, so fix.ts needs no refusal logic change beyond keeping that
-       split; the declared file is here because the commit gate lives there.
+    8. The consumer is src/cli/commands/fix.ts: the fix rung's `censusCheck` binding is at `src/cli/commands/fix.ts:5622`
+       in the task's filed citation; at this HEAD, the binding is `const censusCheck = await checkRoundCensus()` at
+       `src/cli/commands/fix.ts:6558`. The round's `harnessCommit` closure reads it at
+       `src/cli/commands/fix.ts:5670` in the task's filed citation; at this HEAD the read is at
+       `src/cli/commands/fix.ts:6629` (`renameRefusal ?? censusCheck?.refusal?.text`). Only its `refusal` stops the
+       commit. The inherited-census call at `src/cli/commands/fix.ts:5192` in the task's filed citation is a pre-check
+       and does not gate the commit; at this HEAD that call is at `src/cli/commands/fix.ts:6077`. A timeout reaches
+       the closure as unmeasured alone.
     7. Timeout treatment now: a timeout on either child is NOT MEASURED, not a refusal, per the OPERATOR RULING of
        2026-10-21 (not measured, not grown). The fix prompt (src/lib/prompt-render.ts) says "NOT MEASURED is not a passing verdict; hosted CI remains required." That keeps a timeout off the refusal path while still leaving it a non-pass. Keeping this ruling or changing it is the operator's decision at review; this amendment records the current treatment and does not make that call.
   acceptance:

@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `review`, field `cost`.
 
-  Coverage: 664/943 joined worker calls (70.4%) in the trailing 7-day window;
+  Coverage: 1667/3046 joined worker calls (54.7%) in the trailing 7-day window;
   trailing baseline 90.2% — below it by more than 10.0%.
 
   First seen: 2026-09-28T05:55:37.084Z.
@@ -17,6 +17,22 @@ raw: >-
 
   Evidence coverage reopened 2026-12-13T13:36:44.764Z: 70.4% (664/943); window
   2026-12-06T13:36:44.764Z through 2026-12-13T13:36:44.764Z; overrides accepted
+  closed by https://github.com/craigoley/remudero/pull/11574.
+
+  Evidence coverage reopened 2026-12-25T02:30:00.981Z: 53.8% (1367/2540); window
+  2026-12-18T02:30:00.981Z through 2026-12-25T02:30:00.981Z; overrides rejected
+  closed by https://github.com/craigoley/remudero/pull/11574.
+
+  Evidence coverage reopened 2026-12-25T10:25:38.400Z: 54.0% (1417/2622); window
+  2026-12-18T10:25:38.400Z through 2026-12-25T10:25:38.400Z; overrides rejected
+  closed by https://github.com/craigoley/remudero/pull/11574.
+
+  Evidence coverage reopened 2026-12-25T20:02:31.253Z: 54.2% (1544/2851); window
+  2026-12-18T20:02:31.253Z through 2026-12-25T20:02:31.253Z; overrides rejected
+  closed by https://github.com/craigoley/remudero/pull/11574.
+
+  Evidence coverage reopened 2026-12-26T03:26:02.112Z: 54.7% (1667/3046); window
+  2026-12-19T03:26:02.112Z through 2026-12-26T03:26:02.112Z; overrides rejected
   closed by https://github.com/craigoley/remudero/pull/11574.
 attachments: []
 origin: cli
@@ -43,81 +59,26 @@ expansion: null
 submission_key: null
 thread_id: null
 answered_by: null
-evidence_coverage_last_reopened: "70.4"
+evidence_coverage_last_reopened: "54.7"
 evidence_coverage_revision:
-  version: 1
-  mainSha: 3267da153a2d06684745c7b895058a02b8da7454
-  expectedRecord: >
-    id: evidence-coverage-review-cost
-
-    ts: 2026-10-08T23:05:42.551Z
-
-    raw: >-
-      Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
-      `review`, field `cost`.
-
-      Coverage: 312/968 joined worker calls (32.2%) in the trailing 7-day window;
-      below the field's 90.0% floor — a chronic gap no baseline excuses.
-
-      First seen: 2026-09-28T05:55:37.084Z.
-
-
-      This follow-up never gates a PR or blocks work. Restore the field at the
-      lane's ledger write site (src/lib/benchmark-evidence.ts names what each field
-      reads), or record why this lane legitimately lacks it. The evidence-coverage
-      gardener updates this entry in place while the gap persists.
-    attachments: []
-
-    origin: cli
-
-    status: accepted
-
-    reply_to: null
-
-    proposal_pr: https://github.com/craigoley/remudero/pull/11574
-
-    summary:
-      headline: Decide whether review-lane cost evidence is missing or unnecessary
-      what_happened: Cost evidence appears on 312 of 968 joined review worker calls
-        (32.2%) in the past seven days, below the 90% floor. The gap has persisted
-        since September 28, 2026, and does not block PRs or work.
-      decision: Restore cost evidence at the review lane’s ledger write site, or
-        document why this lane legitimately lacks it.
-      options:
-        - label: Restore evidence
-          consequence: Add cost evidence to review-lane ledger writes; coverage can
-            recover as new calls are recorded.
-          intent: approve
-        - label: Record an exception
-          consequence: Document why review calls legitimately lack cost evidence; the
-            gardener will update this entry while the gap persists.
-          intent: reframe
-    expansion: null
-
-    submission_key: null
-
-    thread_id: null
-
-    answered_by: null
+  version: 2
+  mainSha: 422f6061c7ba7dd670478a82c35830886ebfc7e1
+  expectedRecordSha256: db4b0291a96601561d8091c95398aca32afc7b94c34b04f55a92f053d0434aae
   expectedPlan:
-    plan/tasks.yaml: 4f7b11c7c694a482e077db0e692abc5874cf6611
-    plan/tasks.d: 399497473d2a7ca669a49c60507dd5434bc3a391
+    plan/tasks.yaml: 0510406147c58366354550a959db9e758ae12618
+    plan/tasks.d: 11cb72345556164154ebfd665f15b9b159a57092
   measurement:
     lane: review
     field: cost
-    observed: 664
-    denominator: 943
+    observed: 1667
+    denominator: 3046
     floor: 0.9
     baseline: 0.9015247776365947
-    at: 2026-12-13T13:36:44.764Z
-    since: 2026-12-06T13:36:44.764Z
-    line: "Coverage: 664/943 joined worker calls (70.4%) in the trailing 7-day
+    at: 2026-12-26T03:26:02.112Z
+    since: 2026-12-19T03:26:02.112Z
+    line: "Coverage: 1667/3046 joined worker calls (54.7%) in the trailing 7-day
       window; trailing baseline 90.2% — below it by more than 10.0%."
   closure:
     eligible: true
-    reason: complete task PR evidence
-    completePlan: true
-    tasks:
-      - id: W1-T9626
-        state: closed
+    reason: rejected with a measured gap
     pr: https://github.com/craigoley/remudero/pull/11574

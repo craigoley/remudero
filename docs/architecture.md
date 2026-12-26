@@ -69,7 +69,8 @@ Two more structural guarantees worth knowing up front:
   on any change of the probe's inputs — never assumed** —
   `src/lib/containment.ts` spawns a worker and confirms the sandbox actually
   denies an out-of-tree write; `src/lib/isolation.ts` confirms the worker
-  inherited no operator shell state. A process reuses a passing proof only
+  inherited no operator shell state. A daemon and the builds it starts reuse a passing proof,
+  which the daemon keeps in memory and serves to them on a pipe (`src/lib/probe-verdicts.ts`), only
   while every input the probes read — image build sha, harness revision,
   rendered worker settings, hook content, CLI version, provider — is
   unchanged (`probeVerdictKey` in `src/run-task.ts`), and ledgers each reuse

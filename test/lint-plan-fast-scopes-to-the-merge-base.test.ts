@@ -142,7 +142,7 @@ const invariantRecord = (id: string, note: string, design?: string): string =>
     `  note: "${note}"`,
     ...(design === undefined ? [] : [`  design: ${JSON.stringify(design)}`]),
     "  acceptance:",
-    '    - claim: "invariant:keep-a — a stays"', '      proof: "unit test: test/w1-t11746-fixture.test.ts"',
+    '    - claim: "invariant:keep-a — a stays"', '      proof: "unit test: test/w1-t11746-fixture.test.ts"', "      kind: guard",
     "",
   ].join("\n");
 
@@ -240,7 +240,7 @@ test("W1-T12832 criterion 1: a metadata-only edit to an undeclared task filed be
 
 test("W1-T12832 criterion 2: a new task and a task with edited design or acceptance text still declare", async () => {
   const dep = scopeRecord("ZZ-Dep");
-  const ids = ["ZZ-Design", "ZZ-NewDesign", "ZZ-Claim", "ZZ-Proof", "ZZ-Added", "ZZ-Removed"];
+  const ids = ["ZZ-Design", "ZZ-NewDesign", "ZZ-Claim", "ZZ-Added", "ZZ-Removed"];
   const two: Array<[string, string]> = [...SCOPE_CRITERIA, ["a second thing holds", `unit test: ${SCOPE_FIXTURE_TESTS[1]}`]];
   const repo = scopePlanDiff(
     [dep, scopeRecord("ZZ-Meta", { design: SCOPE_PROSE }), scopeRecord("ZZ-Design", { design: SCOPE_PROSE }), scopeRecord("ZZ-NewDesign"), scopeRecord("ZZ-Claim"),
@@ -263,7 +263,8 @@ test("W1-T12832 criterion 2: a new task and a task with edited design or accepta
     assert.ok(invariantRefusedFor(got.text, id), `${id} authored contract text without a declaration and must be refused:\n${got.text}`);
     assert.ok(got.out.some((l) => l.startsWith(`✗ ${id}:`)), got.text);
   }
-  // The narrowing reaches only the record whose design and acceptance are identical to the base.
+  // The narrowing reaches the record whose design and claims are identical to the base; re-pointing a proof promises nothing new.
+  assert.ok(!invariantRefusedFor(got.text, "ZZ-Proof"), got.text);
   assert.ok(!invariantRefusedFor(got.text, "ZZ-Meta"), got.text);
   assert.ok(!got.out.some((l) => l.startsWith("✗ ZZ-Meta:")), got.text);
 });

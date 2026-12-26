@@ -16,7 +16,8 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const FEEDBACK_ID = "fb-triage-relint-verdict";
-const CORE_PROOF = "unit test: test/relint-loop.test.ts";
+// W1-T17655: the proof names a suite in files:, since a filed shard's self-lint blocks proof-scope as its gate does.
+const CORE_PROOF = "unit test: test/triage.test.ts";
 
 function taskYaml(id: string, status: string, proof = CORE_PROOF, repo = "remudero"): string {
   return [
@@ -29,7 +30,7 @@ function taskYaml(id: string, status: string, proof = CORE_PROOF, repo = "remude
     "  verify: auto",
     `  status: ${status}`,
     "  attempts: 0",
-    "  files: [src/lib/triage.ts]",
+    "  files: [src/lib/triage.ts, test/triage.test.ts]",
     // W1-T14737: a filed task declares its invariants, as review demands of every new task.
     "  design: |",
     "    NO-INVARIANTS: a fixture repair with no prior behavior to keep",

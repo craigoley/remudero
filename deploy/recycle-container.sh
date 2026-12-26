@@ -306,75 +306,44 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 
 # recycle-container — replace the running remudero-daemon container with a freshly pulled image.
 #
-# WHY THIS EXISTS. Until now the recycle was seven steps that lived only in chat, and skipping any
-# ONE of them took the fleet down TWICE in one day:
-#   - A recycle that did not clear `state/drain.lock` left it holding a dead container's pid/host.
-#     Every boot of the replacement printed "a drain/daemon is already running", exited 1 (not the
-#     freshness code, 75), and spent docker's `--restart=on-failure:5` budget to `count=5 exited`.
-#     A human had to read the lock, confirm the container was gone, and delete it by hand.
-#   - A SECOND recycle, run without pausing first, found three workers mid-run. Killing them would
-#     have lost the work and stranded their `state/inflight/*.lock` files.
-#   - A `docker pull` failed with "authentication required" and the recycle SILENTLY relaunched the
-#     cached image under the same tag — the operator believed he had the new build and did not.
+# The refusals are the deliverable. Each closes an outage caused by doing these steps by hand:
+#   1. No credential at all -> refuse before touching anything. GH_TOKEN exists only in the running
+#      container's environment and is never written to disk (see deploy/entrypoint.sh), so only an
+#      operator could restore it. App auth also satisfies this check: its two ids are carried across
+#      and its private key is a file on this host, so both outlive the container.
+#   2. Workers still running past a bounded wait -> refuse, and remove the pause on the way out. A
+#      refusal that leaves the fleet paused is a second outage. Killing the workers would lose their
+#      work and strand their `state/inflight/*.lock` files.
+#   3. `docker pull` non-zero -> refuse, and never fall through to a start. On 2026-08-18 a pull failed
+#      with "authentication required" and the recycle silently relaunched the cached image.
+#   4. The started container's image id does not match the digest just pulled -> report a failed recycle.
+#      A container that started is not proof that it started on this image.
 #
-# So THE REFUSALS BELOW ARE THE DELIVERABLE, not the happy path. Four of them, each closing one of
-# the failures above:
-#   1. NO CREDENTIAL AT ALL -> REFUSE BEFORE TOUCHING ANYTHING. A captured GH_TOKEN exists only in
-#      the running container's environment (`-e GH_TOKEN=...`, never written to disk — see
-#      deploy/entrypoint.sh) and is unrecoverable afterwards without an operator, so this is the
-#      FIRST check in the file, ahead of even the pull. IT IS SATISFIED BY APP AUTH INSTEAD: two
-#      ids carried across plus a private-key FILE on this host outlive the container entirely, so
-#      when those are present there is nothing to lose and no token is asked for.
-#   2. WORKERS STILL RUNNING PAST A BOUNDED WAIT -> REFUSE, AND REMOVE THE PAUSE ON THE WAY OUT. A
-#      refusal that leaves the fleet paused forever is a second outage on top of the first.
-#   3. `docker pull` NON-ZERO -> REFUSE. NEVER FALL THROUGH TO A START. This is the exact 2026-08-18
-#      incident: a failed pull must never be followed by `docker run` on whatever is already cached.
-#   4. THE STARTED CONTAINER'S IMAGE ID DOES NOT MATCH THE DIGEST JUST PULLED -> report it as a
-#      FAILED RECYCLE, not a successful one. A container that started is not proof it started on the
-#      image this run just obtained.
+# The order is load-bearing. The token is captured before `docker rm`, because it cannot be recovered
+# after. The pause goes on before the wait, or the wait watches a fleet still admitting work. The pause
+# comes off before the start: it is a file on the shared bind mount, so the new container would obey it.
 #
-# THE ORDER IS LOAD-BEARING, and each constraint has a different reason (see the numbered sections
-# below): the token must be captured before `docker rm` because it cannot be recovered after; the
-# pause must go on before the wait, or the wait watches a fleet still admitting work; and it must
-# come OFF before the start, because the new container reads the SAME bind mount and would
-# otherwise come up paused — the marker is a file in shared state, not process state.
+# Never run this from inside the image. `deploy/Dockerfile` copies the whole repo into `/app`, so this
+# file is there incidentally, but a recycle cannot outlive the `docker rm` of its own container. Section 1
+# refuses that case.
 #
-# NEVER RUN THIS FROM INSIDE THE IMAGE. `deploy/Dockerfile` COPYs the whole repo into `/app`, so
-# this file lands inside the container like every other tracked path — that copy is incidental and
-# must never be the invocation path. A recycle executed inside the container it removes cannot
-# outlive `docker rm`; this file is not baked to a `PATH` location (unlike `deploy/entrypoint.sh`,
-# the one script that IS), and section 1 below refuses outright if it ever finds itself running
-# inside one.
+# `drain.lock` is printed, never judged or deleted (section 2). TRAP: left behind by a removed container,
+# it made every boot of the replacement exit 1 until docker's restart budget read `count=5 exited`.
+# Only `isHolderStale`'s container branch (src/lib/fs-race-safe.ts, W1-T978) can judge that lock, and it
+# answers only inside a container, so a host script leaves it to a human or to the daemon's next boot.
 #
-# THE LOCK IS PRINTED, NEVER DECIDED (section 2). Every lock under `state/` that would block a boot
-# is displayed in full — holder pid, host, startedAt — and this script does not delete it. That is
-# not a temporary gap waiting on more code: `isHolderStale`'s container branch (src/lib/fs-race-safe.ts,
-# W1-T978) answers "was this an earlier container of THIS cell" only from INSIDE a container
-# (`defaultInContainer` reads `/.dockerenv`, which is absent on the host by construction) — so a
-# host-side script can never safely make THAT judgement, on this sha or any future one. `drain.lock`
-# still defers to it exactly as before: printed, never judged, left for a human or the daemon's own
-# next boot.
+# `state/inflight/*.lock` is different (W1-T2556), because this recycle is what produces the next boot.
+# The wait in section 5 moves such a lock aside, never deletes it, when docker states that the container
+# named by its `host` is absent or not running. W1-T6597 adds one case under a STALLED verdict: a lock held
+# by the drain.lock holder pid itself, proven frozen by the ledger. The later cases are stated beside their
+# code. Every other lock is only read and reported.
 #
-# `state/inflight/*.lock` IS DIFFERENT (W1-T2556), because a recycle IS the thing that produces the
-# next boot: waiting out this script's own bound and refusing on a lock whose container is provably
-# gone strands the fleet on the far side of the only remedy that could clear it. So the wait below
-# (section 5) makes ONE narrow, positive exception — never a staleness judgement, a fact `docker
-# inspect` states outright — and reclaims (moves aside, never deletes) an inflight lock whose `host`
-# is BOTH container-id-shaped and reported by docker as absent or not running. W1-T6597 adds one
-# more, only under a STALLED verdict: a lock held by the drain.lock holder pid itself, PROVEN frozen
-# by the ledger. Every other lock, under any name, is still only ever read and reported.
+# This is plain bash and docker, like deploy/verify-image.sh and deploy/host-update.sh. The host may have no
+# node, no rmd and no checkout. An `rmd` verb cannot fill this role: every verb runs `checkCliFreshness`
+# (src/lib/self-sync.ts), which fast-forwards the very checkout that the daemon bind-mounts.
 #
-# PLAIN BASH AND DOCKER, deliberately — the same discipline as deploy/verify-image.sh and
-# deploy/host-update.sh, this script's siblings. It runs on a host that may have no node, no rmd and
-# no checkout, and it must keep working when the thing it is inspecting is broken. An `rmd` verb
-# cannot fill this role: every verb runs `checkCliFreshness` (src/lib/self-sync.ts), which
-# fast-forwards THIS checkout before doing its own work — the very checkout the daemon bind-mounts
-# and the recycle is about to replace.
-#
-# WHAT THIS SCRIPT DELIBERATELY DOES NOT DO. It does not reclaim disk (`deploy/host-update.sh` owns
-# that, unchanged, run separately when disk is tight) and it does not run the full toolchain probe
-# (`deploy/verify-image.sh` owns that; run it after a successful recycle for the deeper check). This
-# file's only job is replacing the one named container safely, with the four refusals above.
+# Out of scope: a full disk clean-up (deploy/host-update.sh) and the full toolchain probe
+# (deploy/verify-image.sh, to run after a successful recycle).
 #
 # USAGE
 #   ./deploy/recycle-container.sh                  # recycle onto :latest
@@ -382,14 +351,14 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then return 0; fi
 #   ./deploy/recycle-container.sh --instance site   # derive target container/state/repo from a registry
 #   REGISTRY=... IMAGE=... ./deploy/recycle-container.sh     # retarget without editing this file
 #   RMD_STATE_DIR=/path ./deploy/recycle-container.sh        # if the bind mount is not ~/rmd-state
-#   RMD_RECYCLE_WAIT_S=300 ./deploy/recycle-container.sh      # widen the bounded wait for workers
+#   RMD_RECYCLE_WAIT_S=300 ./deploy/recycle-container.sh      # set the bounded wait for workers
 #   ./deploy/recycle-container.sh --first-boot                # RMD_STATE_DIR is a genuinely fresh
 #                                                               # host with no checkout yet (W1-T2555)
 #   RMD_GIT_AUTHOR_NAME=... RMD_GIT_AUTHOR_EMAIL=... ./deploy/recycle-container.sh --instance site \
 #     --commission-git-author   # W1-T6160: replace that target's Git author explicitly, then verify it
 #
-#   OVER SSH, RUN IT DETACHED (W1-T5281) — the wait can last up to RMD_RECYCLE_WAIT_S, longer than a
-#   session reliably survives, and a dropped session HUPs the script mid-recycle:
+#   Over SSH, run it detached (W1-T5281): the wait can outlast the session, and a dropped session HUPs the
+#   script mid-recycle:
 #     setsid nohup ./deploy/recycle-container.sh --instance core > ~/recycle-$(date -u +%Y%m%dT%H%MZ).log 2>&1 < /dev/null &
 #   A signal before the old container is stopped removes this run's own PAUSE and exits non-zero; one
 #   after `docker stop` leaves PAUSE engaged, because no replacement is running yet.
@@ -426,32 +395,19 @@ if [ -n "$registry_shadow_session" ]; then
 fi
 
 # ── BASH 3.2 PORTABILITY (W1-T3595) ─────────────────────────────────────────────────────────────
-# The macOS worker host's `/bin/bash` is 3.2 (Apple has shipped nothing newer since the GPLv3
-# relicense), which rejects `readarray`/`mapfile` outright ("command not found") and rejects
-# `declare -A` outright ("invalid option") — both are Bash-4-only. A shebang change is not a fix:
-# this file already uses `#!/usr/bin/env bash`, and that resolves to the same Bash 3.2 on that
-# host. So every line array this script built with `readarray -t NAME < <(cmd)` below is now filled
-# by an equivalent `while IFS= read -r line || [ -n "${line}" ]; do NAME+=("${line}"); done <
-# <(cmd)` loop instead — the trailing `|| [ -n "${line}" ]` keeps a final, unterminated line (one
-# with no trailing newline) exactly as `readarray -t` would have kept it. And the two name/value
-# maps this script used to hold in `declare -A` (CAPTURED, CAPTURED_SOURCE) are emulated below with
-# per-key indirect variables instead — see `CAPTURED_set`/`CAPTURED_get` where CAPTURED used to be
-# declared. Both replacements use only ordinary indexed arrays, `printf -v` (Bash 3.1+) and `${!var}`
-# indirection (Bash 2+), all portable to Bash 3.2, and neither changes an empty-value or
-# duplicate-key outcome: a value that was empty before is still stored (and read back) as empty, and
-# setting the same key twice still overwrites rather than appending, exactly like an associative
-# array would.
+# The macOS worker host's bash is 3.2, which has no `readarray`, `mapfile` or `declare -A`. This file's
+# `#!/usr/bin/env bash` resolves to that same bash, so a shebang change is not a fix.
+#   - Line arrays are filled by `while IFS= read -r line || [ -n "${line}" ]` loops. The `||` arm keeps a
+#     final line that has no trailing newline, as `readarray -t` would.
+#   - The CAPTURED and CAPTURED_SOURCE maps are per-key indirect variables, set through `CAPTURED_set` and
+#     read through `CAPTURED_get`. An empty value stays empty, and a repeated key overwrites.
 
 # ── THE DECLARED RUNTIME VARIABLE NAMES — ONE LIST, READ HERE AND BY host-update.sh (W1-T1069) ──
-# `deploy/runtime-env-vars.sh` is the single source of truth for which environment variable NAMES
-# the daemon container carries at runtime; see that file's header for the full rationale. Sourced,
-# not retyped: before it existed, this script's `docker run` and host-update.sh's
-# `--print-daemon-run` each named the runtime variables by hand and drifted apart — a recycle would
-# have silently dropped four of the six the day GH_APP_* was added. The inline fallback array below
-# fires ONLY when this script has been copied away from its sibling (a test fixture does this on
-# purpose, to drive a single script in isolation); test/recycle-container.test.ts asserts this
-# fallback, host-update.sh's own fallback, and deploy/runtime-env-vars.sh's real array never
-# disagree, so the fallback cannot silently go stale either.
+# `deploy/runtime-env-vars.sh` is the one source for the variable names the daemon container carries.
+# TRAP: this script and host-update.sh's `--print-daemon-run` once named them by hand and drifted, and a
+# recycle would have dropped four of the six. The inline array below is used only when this script is
+# copied away from its sibling, as test fixtures do. FALSIFIER: test/recycle-container.test.ts asserts
+# that both fallbacks and the real array agree.
 RMD_DAEMON_RUNTIME_ENV_VARS=(GH_TOKEN RMD_RESTART_THROTTLE_S RMD_FRESHNESS_RESTART_MAX GH_APP_ID GH_APP_INSTALLATION_ID GH_APP_PRIVATE_KEY_PATH RMD_GIT_AUTHOR_NAME RMD_GIT_AUTHOR_EMAIL NODE_OPTIONS RMD_OPENWEIGHT_API_KEY RMD_CASH_EASTUS_API_KEY RMD_FOUNDRY_CLAUDE_ENDPOINT RMD_FOUNDRY_CLAUDE_API_KEY RMD_INSTANCE_REGISTRY RMD_INSTANCE_REGISTRY_DIGEST RMD_INSTANCE_REGISTRY_FILE_BINDING RMD_SPAWN_HELPER)
 RMD_DERIVED_RUNTIME_ENV_VARS=(RMD_READ_MODEL_DB_DIR RMD_WORKER_HOME_DIR RMD_TEST_SLOT_DIR)
 RUNTIME_ENV_VARS_FILE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)/runtime-env-vars.sh" || true
@@ -574,6 +530,8 @@ RECYCLE_OUTCOME=aborted
 RECYCLE_FINAL_REASON=""
 RECYCLE_BLOCKERS_JSON=""
 RECYCLE_WAITED_S=0
+RECYCLE_BUILDS_KEPT_S=0
+RECYCLE_IN_FLIGHT_JSON=""
 RECYCLE_HOST_LOCK_WAIT_JSON=""
 RECYCLE_IMAGE_HOLD_ID=""
 recycle_reason() {
@@ -608,6 +566,8 @@ record_recycle_ended() {
     RECYCLE_OUTCOME=aborted
     reason="recycle-container: exited with status $status after starting the replacement"
   fi
+  # W1-T18505: what the wait's last poll still counted, so a recycle ended by a signal names it as well.
+  [ "$RECYCLE_OUTCOME" = replaced ] || blockers="${blockers}${RECYCLE_IN_FLIGHT_JSON:+,${RECYCLE_IN_FLIGHT_JSON}}"
   if [ "$RECYCLE_OUTCOME" = refused ] && [ -n "$RECYCLE_BLOCKERS_JSON" ]; then
     blockers="${blockers},\"blockers\":$RECYCLE_BLOCKERS_JSON"
   fi
@@ -615,9 +575,9 @@ record_recycle_ended() {
   smoke_at=null smoke_s=null
   case "${SMOKE_AT:-}" in before_pause|after_wait) smoke_at="\"${SMOKE_AT}\"" ;; esac
   case "${SMOKE_S:-}" in ''|*[!0-9]*) ;; *) smoke_s="${SMOKE_S}" ;; esac
-  printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.ended","lane":"deploy","outcome":"%s","rc":%s,"reason":%s,"wait_s":%s,"wait_source":%s,"waited_s":%s,"phase":%s,"smoke_at":%s,"smoke_s":%s%s}\n' \
+  printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.ended","lane":"deploy","outcome":"%s","rc":%s,"reason":%s,"wait_s":%s,"wait_source":%s,"waited_s":%s,"builds_kept_s":%s,"phase":%s,"smoke_at":%s,"smoke_s":%s%s}\n' \
     "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "$RECYCLE_OUTCOME" "$status" \
-    "$(recycle_json_string "$reason")" "$wait_s" "$(recycle_json_string "$wait_source")" "$RECYCLE_WAITED_S" \
+    "$(recycle_json_string "$reason")" "$wait_s" "$(recycle_json_string "$wait_source")" "$RECYCLE_WAITED_S" "$RECYCLE_BUILDS_KEPT_S" \
     "$(recycle_json_string "$RECYCLE_PHASE")" "$smoke_at" "$smoke_s" "$blockers" \
     >> "$ledger" 2>/dev/null || true
 }
@@ -645,10 +605,9 @@ recycle_phase() {
 }
 
 # ── W1-T6160: EXPLICIT GIT AUTHOR COMMISSIONING — ONE NAMED TARGET, VERIFIED, WITH A RECEIPT ──────
-# An ordinary recycle keeps a non-empty outgoing RMD_GIT_AUTHOR_* over a shell export (W1-T3454), so
-# only this explicit mode may replace it: the pair comes from THIS shell (never argv), is preflighted
-# before any lifecycle step, rides the graceful replacement, and is verified as the effective author.
-# Every exit prints one receipt (target, operation, outcome, phase) — never an author value.
+# An ordinary recycle keeps a non-empty outgoing RMD_GIT_AUTHOR_* over a shell export (W1-T3454). Only
+# this explicit mode may replace it, with a pair from this shell's environment, never argv. Every exit
+# prints one receipt (target, operation, outcome, phase) and never an author value.
 COMMISSION_GIT_AUTHOR=0
 for arg in "$@"; do
   case "${arg}" in --commission-git-author) COMMISSION_GIT_AUTHOR=1 ;; esac
@@ -737,9 +696,8 @@ read_instance_registry() {
   ' "$registry_file"
 }
 
-# W1-T3596: the DECLARED instance names, for the no-instance refusal below. Same grammar as
-# `read_instance_registry` above — a name is a 2-space-indented key — so the two cannot disagree
-# about what counts as an instance.
+# W1-T3596: the declared instance names, for the no-instance refusal below. It uses the same grammar as
+# `read_instance_registry` above, a 2-space-indented key, so the two agree on what an instance is.
 list_instance_names() {
   awk '
     { sub(/[[:space:]]+#.*/, "") }
@@ -793,6 +751,8 @@ if [ -n "$INSTANCE_NAME" ]; then
       service_user|service_name|watchdog_service_name|watchdog_timer_name|launcher_path|revival_log) : ;;
       # W1-T4227: the fleet registry's project layer, read by `rmd serve`'s GET /v1/registry.
       project|github_repo|retired|primary) : ;;
+      # W1-T18239: where the instance's daemon files its escalations (src/lib/plan-destination.ts); no host step reads it.
+      escalation_repository) : ;;
       *) recycle_reason "recycle-container: REFUSING -- unknown field '${key}' in instance '${INSTANCE_NAME}'." >&2; exit 2 ;;
     esac
   done <<EOF
@@ -827,20 +787,11 @@ EOF
   RMD_CONTAINER_CONFIG_DIR="$container_config_dir"
   RMD_DAEMON_REPO="$repo"
 else
-  # W1-T3596: WITH A REGISTRY PRESENT, AN UNSCOPED RECYCLE IS A WRONG-TARGET HAZARD, NOT A DEFAULT.
-  # The legacy path below resolves CONTAINER_NAME `remudero-daemon`, STATE_DIR `${HOME}/rmd-state`
-  # and DAEMON_REPO `remudero`. With site and console daemons live, an operator meaning either of
-  # them would have recycled CORE — and against `rmd-state`, which is not even core's own state dir
-  # (it runs on `rmd-state2`). So once instances are declared, name one.
-  #
-  # DELIBERATELY SCOPED TO "REGISTRY PRESENT AND NON-EMPTY": an absent or instance-less registry
-  # leaves the legacy default byte-for-byte, so an older checkout and the pre-registry host are
-  # both unaffected. This refuses a choice the operator did not make; it does not remove a path.
-  # AND ONLY WHEN THE TARGET WOULD COME FROM THE BARE DEFAULT. An explicit RMD_STATE_DIR is itself
-  # a named target — the operator HAS said which state directory to act on, just not via a registry
-  # name — and refusing it would break every caller that scopes by environment instead of by flag
-  # (test/a-lock-whose-container-is-gone-is-reclaimed-not-waited-on.test.ts is five such calls).
-  # The hazard this refuses is the UNNAMED default, not the absence of a flag.
+  # W1-T3596: with a registry present, an unscoped recycle is refused. The bare defaults resolve to
+  # `remudero-daemon` and `${HOME}/rmd-state`, so an operator who meant the site or console daemon would
+  # recycle core, and against a state directory that is not even core's.
+  # An absent or empty registry keeps the legacy default. An explicit RMD_STATE_DIR also passes, because
+  # it already names a target (test/a-lock-whose-container-is-gone-is-reclaimed-not-waited-on.test.ts).
   _unscoped_registry="${RMD_INSTANCE_REGISTRY:-$DEFAULT_INSTANCE_REGISTRY}"
   if [ -r "$_unscoped_registry" ] && [ -z "${RMD_STATE_DIR:-}" ]; then
     _declared="$(list_instance_names "$_unscoped_registry" | tr '\n' ' ')"
@@ -859,9 +810,8 @@ record_recycle_invocation
 # The HOST side of the state bind mount — same derivation and same default as deploy/host-update.sh,
 # so the two scripts agree on where the fleet's locks and control flags actually live.
 STATE_DIR="${RMD_STATE_DIR:-${HOME:-/root}/rmd-state}"
-# W1-T2555: HOW STATE_DIR WAS RESOLVED, NAMED — every refusal below that mentions STATE_DIR says
-# both the resolved path AND whether it came from an explicit RMD_STATE_DIR or the bare default, so
-# an operator reading the refusal never has to re-derive it by hand.
+# W1-T2555: how STATE_DIR was resolved. Every refusal that mentions STATE_DIR also says whether it came
+# from an explicit RMD_STATE_DIR or from the bare default.
 if [ -n "${RMD_STATE_DIR:-}" ]; then
   STATE_DIR_RESOLUTION="RMD_STATE_DIR=${RMD_STATE_DIR}"
 else
@@ -894,10 +844,9 @@ if [ -d "${CODEX_DIR}" ]; then
 else
   echo "recycle-container: NOTE — no Codex home at ${CODEX_DIR}; recycling without a Codex mount"
 fi
-# Provider policy and container-valid executable paths belong to the container, not to the host
-# CLI's ordinary ~/.config/remudero/config.json. Keep this source separate and conditional: asking
-# Docker to bind a missing source would create an empty root-owned directory on the host and turn a
-# backwards-compatible Claude-only recycle into a partially commissioned dual-provider one.
+# Provider policy and container-valid executable paths belong to the container, not to the host CLI's
+# own ~/.config/remudero/config.json. The mount is conditional: docker would create a missing source as
+# an empty root-owned directory, and half-commission a Claude-only host as a dual-provider one.
 CONTAINER_CONFIG_DIR="${RMD_CONTAINER_CONFIG_DIR:-${HOME:-/root}/.config/remudero-container}"
 CONTAINER_CONFIG_MOUNT_DEST="/home/node/.config/remudero"
 CONTAINER_CONFIG_MOUNT_ARGS=()
@@ -911,9 +860,8 @@ SELECTED_REGISTRY_BROAD_MOUNT_ARGS=(-v "${STATE_DIR}:${STATE_MOUNT_DEST}" -v "${
 # Design constraint 3: the shadow refuses a private session inside any directory this launch mounts.
 { ! declare -F registry_shadow_mount_root >/dev/null 2>&1 || registry_shadow_mount_root "${STATE_DIR}" "${CRED_DIR}" "${CODEX_DIR}" "${CONTAINER_CONFIG_DIR}"; }
 
-# Resolve the reusable provider-runtime verifier before any lifecycle action. The PWD fallback is
-# load-bearing for a copied script (the mutation fixtures exercise that supported test shape); an
-# ordinary checkout always resolves the sibling first.
+# Resolve the provider-runtime verifier before any lifecycle action. The PWD fallback is load-bearing for
+# a copied script, which the mutation fixtures use; an ordinary checkout resolves the sibling first.
 RUNTIME_CONTRACT_FILE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)/container-runtime-contract.sh" || true
 if [ ! -x "${RUNTIME_CONTRACT_FILE:-}" ] && [ -x "${PWD}/deploy/container-runtime-contract.sh" ]; then
   RUNTIME_CONTRACT_FILE="${PWD}/deploy/container-runtime-contract.sh"
@@ -924,9 +872,8 @@ if [ ! -x "${RUNTIME_CONTRACT_FILE:-}" ]; then
   exit 1
 fi
 
-# The expectations are derived from the SAME pre-launch decisions that populate docker run. State
-# and Claude are unconditional. Codex and provider config are included only when their host source
-# existed and the corresponding mount argument was selected above.
+# The expectations come from the same pre-launch decisions that populate docker run. State and Claude are
+# unconditional; Codex and provider config are included only when their mount was selected above.
 RUNTIME_CONTRACT_EXPECT_ARGS=(
   --expect "${STATE_DIR}" "${STATE_MOUNT_DEST}" rw
   --expect "${CRED_DIR}" "${CRED_MOUNT_DEST}" rw
@@ -948,38 +895,55 @@ DAEMON_REPO="${RMD_DAEMON_REPO:-remudero}"
 DRAIN_LOCK="${STATE_DIR}/state/drain.lock"
 INFLIGHT_DIR="${STATE_DIR}/state/inflight"
 PAUSE_FILE="${STATE_DIR}/state/PAUSE"
-# W1-T4197: the recycle only ever removes a PAUSE it wrote itself. RECYCLE_PAUSE_BODY is the exact text
-# this run wrote (empty until it writes one), so ownership is "the file still holds that text" — an
-# operator hold that pre-dated the recycle, or replaced ours mid-run, never matches and is left alone.
+# W1-T4197: the recycle only removes a PAUSE it wrote itself. RECYCLE_PAUSE_BODY is the exact text this run
+# wrote, and is empty until it writes one. An operator hold never matches that text and is left alone.
 RECYCLE_PAUSE_REASON="container recycle (deploy/recycle-container.sh)"
 RECYCLE_PAUSE_BODY=""
 
-# How long to wait for in-flight workers before refusing, and how often to re-check while waiting.
-# Bounded deliberately: an unbounded wait is a hang with no visible cause, and the whole point of a
-# BOUNDED wait is that it can time out and refuse rather than block a recycle forever.
+# A build that steps aside while this run still waits for a fix round or a live review only leaves its lane empty. So
+# until then this file beside the PAUSE lets builds keep working (recycleStepAsideDetail in src/lib/recycle-yield.ts).
+# It names this run's PAUSE by requestedAt and pid, and ends by itself at the epoch second `until`, so a killed recycle
+# holds no build back. It is taken away once, for good: builds that were called in are not sent back to work.
+BUILDS_STAY_FILE="${STATE_DIR}/state/recycle-builds-stay.json"
+RECYCLE_PAUSE_REQUESTED_AT=""
+BUILDS_STAY_SINCE_S=""
+BUILDS_STAY_RENEWED_S=0
+BUILDS_STAY_UNTIL_S=0
+# Writes the file, to end in $1 seconds or when it did before, whichever is later. A failed write never stops the recycle.
+let_builds_stay() {
+  local now
+  now="$(date -u +%s)"
+  BUILDS_STAY_SINCE_S="${BUILDS_STAY_SINCE_S:-${now}}"
+  BUILDS_STAY_RENEWED_S="${now}"
+  [ "$((now + $1))" -le "${BUILDS_STAY_UNTIL_S}" ] || BUILDS_STAY_UNTIL_S=$((now + $1))
+  { printf '{"requestedAt":"%s","pid":%s,"until":%s}\n' "${RECYCLE_PAUSE_REQUESTED_AT}" "$$" "${BUILDS_STAY_UNTIL_S}" > "${BUILDS_STAY_FILE}.$$" &&
+    mv -f "${BUILDS_STAY_FILE}.$$" "${BUILDS_STAY_FILE}"; } 2>/dev/null || rm -f "${BUILDS_STAY_FILE}.$$" 2>/dev/null || true
+}
+# The next poll may be slower than the last one, so the file outlives two turns as long as the last, plus their sleeps.
+renew_builds_stay() {
+  local poll_s="${POLL_INTERVAL_S%%[!0-9]*}"
+  let_builds_stay $((2 * ($(date -u +%s) - BUILDS_STAY_RENEWED_S + 10#${poll_s:-0})))
+}
+call_builds_in() {
+  [ -n "${BUILDS_STAY_SINCE_S}" ] || return 0
+  RECYCLE_BUILDS_KEPT_S=$(($(date -u +%s) - BUILDS_STAY_SINCE_S))
+  BUILDS_STAY_SINCE_S=""
+  rm -f "${BUILDS_STAY_FILE}" "${BUILDS_STAY_FILE}.$$" 2>/dev/null || true
+}
+
+# How long to wait for in-flight workers before refusing, and how often to re-check while waiting. The
+# wait is bounded, so that it can refuse rather than hang a recycle with no visible cause.
 #
-# W1-T2598: DERIVED FROM THE SAME OBSERVED DISTRIBUTION AS `HUNG_WORKER_AGE_S` BELOW, NOT PICKED
-# SEPARATELY — the file already carried the correction for this constant, twenty lines below,
-# applied to a different one. Over the identical 115 `implement.done` rows carrying
-# `worker_duration_ms` (see HUNG_WORKER_AGE_S's own comment for the full provenance), a legitimate
-# implement runs 19.3 min median (1158s), 36.0 p90 (2160s), 46.7 p95 (2802s) and 98.5 max (5910s).
-# The PRIOR literal, 120, sat under even the fastest quartile of that population, so this wait
-# refused on HEALTHY, still-running implement work BY CONSTRUCTION — not because anything had
-# actually hung. MEASURED 2026-09-01, BOTH DIRECTIONS: at the 120 default the recycle refused on a
-# lane-holding worker that was healthy throughout; re-run with RMD_RECYCLE_WAIT_S=3000 it printed
-# "1 lane-holding + 0 lane-less worker(s) still in flight, waited 440s/3000s — polling" and then
-# converged on its own. 3000s clears p95 (2802s) with margin, stays short of the observed max
-# (5910s), and remains a full 2.4x under HUNG_WORKER_AGE_S (7200s) — so this widens ONLY how long a
-# HEALTHY run is waited for before refusing; it does not move what this script treats as hung, and
-# `RMD_RECYCLE_WAIT_S` still overrides it exactly as before.
+# W1-T8138: the deploy supervisor (deriveDrainWait in src/lib/deployer.ts) computes the wait from the lanes
+# in flight, passes it as RMD_RECYCLE_WAIT_S and ledgers `deploy.recycle_wait_derived`. The 3000s below is
+# the no-history fallback for a hand run, or for a supervisor with no run history. Every message that prints
+# the wait says which of the two it is.
 #
-# W1-T8138: THE SCRIPT NO LONGER OWNS A SIZED WAIT. The deploy supervisor (src/lib/deployer.ts,
-# deriveDrainWait) computes the wait from the lanes actually in flight — each lane's remaining time read
-# from the observed `implement.done` worker_duration_ms distribution, conditioned on that lane's age — and
-# passes it here as RMD_RECYCLE_WAIT_S, ledgering `deploy.recycle_wait_derived`. The 3000s below is what
-# remains when NO caller supplies one (an operator's hand run, or a supervisor with no run history to read):
-# it is the NO-HISTORY FALLBACK, sized once from the 115-row population above, and every message that
-# prints the wait says which of the two it is.
+# W1-T2598: the fallback is derived from the same population as `HUNG_WORKER_AGE_S` below. Over
+# 115 `implement.done` rows carrying `worker_duration_ms`, a legitimate implement runs
+# 19.3 min median (1158s), 36.0 p90 (2160s), 46.7 p95 (2802s) and 98.5 max (5910s). 3000s clears p95 and stays
+# well under HUNG_WORKER_AGE_S (7200s). TRAP: the earlier 120 sat under even the fastest quartile, so the
+# recycle refused by construction while nothing had hung.
 if [ -n "${RMD_RECYCLE_WAIT_S:-}" ]; then
   WAIT_SECONDS="${RMD_RECYCLE_WAIT_S}"
   WAIT_SOURCE="caller-supplied RMD_RECYCLE_WAIT_S"
@@ -988,21 +952,32 @@ else
   WAIT_SOURCE="no-history fallback (nothing supplied RMD_RECYCLE_WAIT_S)"
 fi
 POLL_INTERVAL_S="${RMD_RECYCLE_POLL_S:-5}"
+# W1-T18505: THE TICK'S END IS A SECOND LIMIT ON THE WAIT. OBSERVED 2026-12-23: a core recycle was still waiting when
+# systemd ended the watchdog unit at 75 min. An hour of draining was lost, and builds could start before the next one.
+# A caller whose own time is limited passes the epoch second it ends at in RMD_RECYCLE_ENDS_AT, and the wait
+# stops early enough to stop and replace the container before it. The reserve is the time a recycle needs outside its
+# wait, the same number as RECYCLE_REST_FALLBACK_S in src/lib/deployer.ts.
+RECYCLE_REST_S=760
+fit_wait_to_caller() {
+  local left
+  case "${RMD_RECYCLE_ENDS_AT:-}" in ''|*[!0-9]*) return 0 ;; esac
+  left=$((RMD_RECYCLE_ENDS_AT - $(date -u +%s) - RECYCLE_REST_S))
+  [ "${left}" -gt 0 ] || left=0
+  [ "${WAIT_SECONDS}" -gt "${left}" ] 2>/dev/null || return 0
+  WAIT_SOURCE="${WAIT_SOURCE}; ${WAIT_SECONDS}s cut to the ${left}s its caller has left"
+  WAIT_SECONDS="${left}"
+}
 
-# The distribution above, in the exact words a refusal below reuses — an operator reading a timeout
-# refusal sees the population the bound was sized against, not just a bare "waited Ns" they have to
-# take on faith.
+# The distribution above, in the words a timeout refusal prints, so an operator sees the population that
+# the bound was sized against.
 RECYCLE_WAIT_DISTRIBUTION_NOTE="115 implement.done rows carrying worker_duration_ms: 19.3 min median (1158s), 36.0 p90 (2160s), 46.7 p95 (2802s), 98.5 max (5910s)"
 
-# THE AGE ABOVE WHICH A LANE-LESS WORKER IS TREATED AS HUNG RATHER THAN BUSY (W1-T1046).
+# The age above which a lane-less worker is treated as hung rather than busy (W1-T1046).
 #
-# DERIVED FROM THE OBSERVED DISTRIBUTION, NOT PICKED. Over 115 `implement.done` rows carrying
-# `worker_duration_ms`, a legitimate implement runs 19.3 min median, 36.0 p90, 46.7 p95 and 98.5 max.
-# 7200s is 22% clear of the LARGEST run ever observed and roughly 3.3x p90, so ZERO of those 115
-# would have tripped it — checked directly, not inferred from the percentiles. The hang this closes
-# ran 149 minutes, comfortably past it. A number that would have killed a legitimate worker is a
-# worse bug than the deadlock it fixes, so the margin is deliberately lopsided: raise this rather
-# than lower it, and re-derive from `implement.done` before you do.
+# It is derived from the same 115 `implement.done` rows: 7200s is 22% clear of the longest run observed, so
+# none of them would have tripped it. The hang this closes ran 149 minutes. A number that kills a legitimate
+# worker is a worse bug than the deadlock it fixes, so raise this rather than lower it, and re-derive it from
+# `implement.done` first.
 HUNG_WORKER_AGE_S="${RMD_RECYCLE_HUNG_AGE_S:-7200}"
 
 # W1-T6597: THE VERDICT THAT TRIGGERED THIS RECYCLE, as the launcher's progress watchdog forwards it
@@ -1014,16 +989,13 @@ RECYCLE_VERDICT_STATE="${RECYCLE_VERDICT%% *}"
 STALL_BOUND_S="${RMD_RECYCLE_STALL_BOUND_S:-1800}"
 STALL_LEDGER_TAIL_LINES="${RMD_RECYCLE_STALL_LEDGER_LINES:-200000}"
 
-# Where the "what this recycle actually did" record goes. The ledger is append-only NDJSON that the
-# daemon already owns and every other post-hoc reconstruction reads, and it survives the container
-# this script is about to remove because it lives on the bind mount. One line, appended, never
-# rewritten — this script does not read it back and does not depend on it existing.
+# Where this recycle records what it did: one appended line in the daemon's own append-only ledger. It is on
+# the bind mount, so it survives the container. This script does not depend on the file existing.
 LEDGER_FILE="${STATE_DIR}/state/ledger.ndjson"
 
-# Docker control calls are outside the worker wait bound and can otherwise leave the fleet paused
-# forever after the old container is already dead. Keep the safe default conservative, but make the
-# bound explicit and operator-tunable for a host whose runtime needs longer; on timeout this helper
-# leaves PAUSE engaged because no replacement has started yet.
+# Docker control calls are outside the worker wait bound, and an unbounded one can leave the fleet paused
+# forever. A slow host can raise this limit. On timeout the helper leaves PAUSE engaged, because no
+# replacement has started yet.
 DOCKER_CONTROL_TIMEOUT_S="${RMD_RECYCLE_DOCKER_TIMEOUT_S:-120}"
 case "${DOCKER_CONTROL_TIMEOUT_S}" in
   ''|*[!0-9]*)
@@ -1058,13 +1030,14 @@ run_docker_control() {
   return "${child_status}"
 }
 
-# W1-T2555: THE OPERATOR'S OWN WORD THAT THIS IS A FRESH HOST, NEVER INFERRED. Defaults from the
-# env var so a fleet-automation caller can pass it without editing an argv list; --first-boot is the
-# same opt-in for an interactive operator. Either form is read identically below — see section 1.5.
+# W1-T2555: the operator's own word that this is a fresh host, never inferred. The env var and --first-boot
+# are the same opt-in. See section 1.5.
 FIRST_BOOT="${RMD_RECYCLE_FIRST_BOOT:-0}"
 
 # W1-T11454: an inherited selection re-runs this script with the same arguments, before anything is touched.
 RECYCLE_ORIGINAL_ARGS=("$@")
+# W1-T18400: a rollback starts an image that is already here. `:latest` is the image that just failed, so nothing is pulled.
+LOCAL_IMAGE_ID=""
 LEAVE_SELECTED_REGISTRY=0
 SELECTED_REGISTRY_LEAVING=0
 CLI_RETARGET=""
@@ -1075,6 +1048,7 @@ while [ $# -gt 0 ]; do
     --image)       IMAGE="${2:?--image needs a value}"; CLI_RETARGET="${CLI_RETARGET} --image"; shift 2 ;;
     --container)   CONTAINER_NAME="${2:?--container needs a value}"; CLI_RETARGET="${CLI_RETARGET} --container"; shift 2 ;;
     --instance)    shift 2 ;;
+    --local-image) LOCAL_IMAGE_ID="${2:?--local-image needs an image id}"; shift 2 ;;
     --first-boot)  FIRST_BOOT=1; shift ;;
     --leave-selected-registry) LEAVE_SELECTED_REGISTRY=1; shift ;;
     --commission-git-author) shift ;;
@@ -1092,12 +1066,9 @@ REF="${REGISTRY}.azurecr.io/${IMAGE}:${TAG}"
 echo "recycle-container: container ${CONTAINER_NAME}, target image ${REF}"
 
 # ── 1. NEVER RUN FROM INSIDE THE IMAGE ───────────────────────────────────────────────────────────
-# A recycle executed inside the container it is about to remove cannot outlive `docker rm` — this is
-# the same host-vs-image boundary deploy/verify-image.sh and deploy/host-update.sh both stand on.
-# The marker path is overridable (RMD_RECYCLE_DOCKERENV_PATH) for exactly one reason: this script's
-# own test suite may itself run inside a container (a sandboxed CI runner, for instance), where the
-# real /.dockerenv would trip this guard for a reason that has nothing to do with the script under
-# test. Unset, this is byte-for-byte the real check.
+# A recycle executed inside the container it is about to remove cannot outlive `docker rm`. The marker path
+# is overridable only because this script's own tests may run inside a container, where the real
+# /.dockerenv would trip the guard.
 DOCKERENV_PATH="${RMD_RECYCLE_DOCKERENV_PATH:-/.dockerenv}"
 if [ -f "${DOCKERENV_PATH}" ]; then
   recycle_reason "recycle-container: REFUSING — this is running INSIDE a container." >&2
@@ -1105,9 +1076,8 @@ if [ -f "${DOCKERENV_PATH}" ]; then
   echo "  image it is about to remove cannot outlive the 'docker rm' it would issue on itself." >&2
   exit 1
 fi
-# A test may override the marker while running inside a container. That override must resolve
-# `docker` to a temporary fixture stub. A missing stub once let a recycle fixture reach the live
-# Docker socket and replace the core daemon with the fixture's short-lived checkout.
+# A test that overrides the marker inside a container must also resolve `docker` to a fixture stub. A missing
+# stub once let a fixture reach the live Docker socket and replace the core daemon.
 if [ -f /.dockerenv ] && [ "${DOCKERENV_PATH}" != "/.dockerenv" ]; then
   DOCKER_BIN="$(command -v docker 2>/dev/null || true)"
   case "${DOCKER_BIN}" in
@@ -1117,32 +1087,23 @@ if [ -f /.dockerenv ] && [ "${DOCKERENV_PATH}" != "/.dockerenv" ]; then
 fi
 
 # ── 1.5. STATE_DIR MUST ALREADY BE A CHECKOUT — OR THE OPERATOR MUST SAY THIS IS A FIRST BOOT ───
-# W1-T2555: MEASURED 2026-09-01. STATE_DIR was never tested for existence, and `find` over a
-# directory that is not there correctly returns nothing — so the "no blocking locks" line below
-# printed the exact wording an idle fleet produces over a path that had never been opened, and
-# `docker run -v "${STATE_DIR}:${STATE_MOUNT_DEST}"` would then have had DOCKER ITSELF create that
-# empty directory and boot a daemon with no repo, no plan and no ledger. Only an unrelated
-# `docker rm` race stopped that mount from happening on the fleet that measured this.
+# W1-T2555 (2026-09-01): TRAP: over a STATE_DIR that does not exist, `find` returns nothing, so the lock
+# report reads like an idle fleet. `docker run -v` would then create the empty directory and boot a daemon
+# with no repo, no plan and no ledger.
 #
-# THE PREDICATE IS "is this a checkout", never "is this the path an operator meant" — a typo'd or
-# inherited-default STATE_DIR has neither of the two markers below; a genuine one always has both:
-#   - STATE_DIR/state/          — the directory every lock, pause file and ledger line in this
-#                                  script already reads and writes under STATE_DIR.
-#   - STATE_DIR/remudero/.git   — the checkout deploy/entrypoint.sh clones into
-#                                  ($CONFIG_ROOT/remudero, CONFIG_ROOT == this same STATE_DIR
-#                                  mounted at ${STATE_MOUNT_DEST}), literal and hardcoded there too.
+# The predicate is "is this a checkout". A genuine state directory has both of these markers:
+#   - STATE_DIR/state/          — holds every lock, pause file and ledger line this script uses.
+#   - STATE_DIR/remudero/.git   — the checkout deploy/entrypoint.sh clones into ($CONFIG_ROOT/remudero, where
+#                                  CONFIG_ROOT is this same STATE_DIR mounted at ${STATE_MOUNT_DEST}).
 #
-# THE FIRST-RUN CASE IS REAL: a genuinely fresh host has no state directory at all, and
-# entrypoint.sh's own clone is what creates the checkout inside it — so a blanket refusal would make
-# a first deploy impossible. FIRST_BOOT (RMD_RECYCLE_FIRST_BOOT=1 or --first-boot, above) is the
-# operator's explicit word that this run IS that first boot. It is NEVER inferred from the directory
-# being empty or absent — only this flag turns the refusal off.
+# A genuinely fresh host has neither, because entrypoint.sh's clone creates the checkout. FIRST_BOOT
+# (RMD_RECYCLE_FIRST_BOOT=1 or --first-boot) is the only thing that turns the refusal off. It is never
+# inferred from an empty or absent directory.
 #
-# W1-T9617 — A RECORDED SCRATCH CHECKOUT IS A RE-CLONE, NOT AN EMPTY STATE DIR. With the hot
-# checkouts on scratch (deploy/scratch-mounts.sh), the checkout this launch binds is DAEMON_CHECKOUT,
-# and a deallocate empties it; entrypoint.sh re-clones into the empty bind. So the repo marker also
-# holds when DAEMON_CHECKOUT has a .git, or is a scratch dir an earlier launch recorded in
-# <state-dir>/.scratch-mounts. The state/ marker is required exactly as before.
+# W1-T9617: a recorded scratch checkout is a re-clone, not an empty state dir. With the hot checkouts on
+# scratch (deploy/scratch-mounts.sh) this launch binds DAEMON_CHECKOUT, and a deallocate empties it. So the
+# repo marker also holds when DAEMON_CHECKOUT has a .git, or is a scratch dir an earlier launch recorded in
+# <state-dir>/.scratch-mounts. The state/ marker is still required.
 DAEMON_CHECKOUT="${STATE_DIR}/remudero"
 RECYCLE_OUTGOING_READS=""
 if [ -f "${SCRIPT_DIR:-}/scratch-mounts.sh" ]; then
@@ -1192,9 +1153,8 @@ fi
 record_recycle_invocation ready
 
 # ── 1.55. GIT AUTHOR COMMISSIONING PREFLIGHT (W1-T6160) — READ-ONLY, BEFORE ANYTHING IS TOUCHED ──
-# Everything below can pause, pull, stop, remove or start, so a wrong target (missing, repeated,
-# ambiguous in the registry, or disagreeing with the live container's mounts) or an unsound pair is
-# refused HERE. The refusal names WHICH input failed, never its value.
+# A wrong target (missing, repeated, ambiguous in the registry, or disagreeing with the live container's
+# mounts) or an unsound author pair is refused here. The refusal names which input failed, never its value.
 commission_refuse() {
   recycle_reason "recycle-container: REFUSING git author commissioning — $1" >&2
   echo "  NOTHING has been touched: no pause, pull, stop, removal or identity write." >&2
@@ -1275,43 +1235,21 @@ fi
 
 # ── 1.6. THE SHARED CHECKOUT deploy/entrypoint.sh WILL CHECK OUT MUST NOT BLOCK THAT CHECKOUT
 #        (W1-T2588) ─────────────────────────────────────────────────────────────────────────────
-# MEASURED 2026-09-01: this script itself never merges or checks out anything — it only STARTS a
-# container — but the container it starts immediately runs `deploy/entrypoint.sh`, whose
-# `checkout_target` does `git checkout --detach origin/main` against THIS SAME bind-mounted
-# checkout (`${STATE_DIR}/remudero`, the marker section 1.5 above already requires). That checkout
-# is shared with whatever else writes to it between recycles, so it is routinely dirty with real,
-# in-progress edits — not a mistake, just the normal state of a directory something else is using.
-# When a locally-modified TRACKED path also differs on origin/main, that in-container checkout
-# refuses with git's own "Your local changes to the following files would be overwritten by
-# merge" (git's checkout-vs-merge wording is the same collision, same remedy) and dies — but by
-# then THIS script has already pulled a new image, paused the fleet, waited out in-flight workers,
-# and stopped and removed the OLD container. The operator is left with the old container GONE and
-# the new one crash-looping on a checkout it can never complete, which is strictly worse than
-# refusing at the door.
+# The container started below runs `checkout_target` in deploy/entrypoint.sh, which does
+# `git checkout --detach origin/main` in this same bind-mounted checkout. Other processes write to that
+# checkout, so it is routinely dirty. TRAP: when a dirty tracked path also differs on origin/main, git refuses
+# ("Your local changes to the following files would be overwritten"), and by then the old container is gone and
+# the new one crash-loops. So this refuses before the pull, and names the blocking paths and the reversible
+# command that clears them.
 #
-# DESIGN (b) FROM THE TASK RECORD, NOT (a): "read the target ref directly" does not fit here — the
-# working tree that would be overwritten belongs to `checkout_target`, which runs INSIDE the
-# container this script is about to start, not to any git operation this script performs itself.
-# So this refuses early and loudly instead, naming the blocking paths and the exact reversible
-# command that clears them, before the pull/pause/stop/rm below ever run.
-#
-# SCOPED, NOT "any dirty path" — the same discipline W1-T446 established for
-# `checkCliFreshness`/`treeFfSafe` (src/lib/self-sync.ts, src/lib/deployer.ts): a locally dirty
-# path the incoming checkout would never touch is not a hazard, and refusing on it would block a
-# routine recycle for no reason. A dirty path only blocks here when it ALSO appears in
-# `git diff --name-only HEAD..origin/main` — the exact set `checkout_target`'s own checkout is
+# It is scoped, like `checkCliFreshness`/`treeFfSafe` (W1-T446; src/lib/self-sync.ts, src/lib/deployer.ts): a
+# dirty path blocks only when it is also in `git diff --name-only HEAD..origin/main`, the set the checkout is
 # about to write.
 #
-# READ-ONLY, ALWAYS. One `fetch` (moves only remote-tracking refs, exactly like every other fetch
-# in this codebase — never the working tree or a local branch), one `diff --name-only HEAD` (dirty
-# tracked paths), one `diff --name-only HEAD..origin/main` (the incoming set). Nothing here writes,
-# stashes, or deletes a single byte of whatever another lane left in this checkout.
+# It is read-only: one `fetch`, which moves only remote-tracking refs, and two `diff --name-only` calls.
 #
-# DEGRADES OPEN ON A FETCH FAILURE, deliberately, the same posture `checkCliFreshness` itself takes
-# (its own module doc: "a best-effort ... check ... degrades ... rather than refusing"): a host
-# with no network to origin right now is not proof the checkout is safe, but this script cannot
-# tell the difference between that and a git that is simply absent, and refusing on undecidable
-# input would turn a network hiccup into a self-inflicted outage this guard exists to prevent.
+# A failed fetch lets the recycle go on, as `checkCliFreshness` does. Refusing on input it cannot decide would
+# turn a network hiccup into the outage this guard exists to prevent.
 # W1-T9617: the checkout the replacement binds — on scratch when the hot checkouts moved it.
 DAEMON_TREE="${DAEMON_CHECKOUT}"
 DIRTY_TRACKED_PATHS=()
@@ -1360,11 +1298,9 @@ if [ -e "${DAEMON_TREE}/.git" ]; then
 fi
 
 # ── 2. EVERY BLOCKING LOCK IS PRINTED IN FULL — NEVER DELETED, NEVER JUDGED ─────────────────────
-# `state/drain.lock` and `state/inflight/*.lock` are read-only from here, always, regardless of what
-# happens later in this run. A host-side process cannot decide whether a lock naming a now-gone
-# container is stale (see the header note on isHolderStale/W1-T978), so the only honest thing this
-# script can do is show the operator exactly what is recorded and let a human, or the daemon's own
-# next boot, decide.
+# This section only reads `state/drain.lock` and `state/inflight/*.lock`. A host-side process cannot decide
+# whether a lock naming a now-gone container is stale (see the header on isHolderStale, W1-T978), so it shows
+# the operator exactly what is recorded.
 print_blocking_locks() {
   local any=0
   if [ -f "${DRAIN_LOCK}" ]; then
@@ -1391,32 +1327,24 @@ print_blocking_locks
 
 # ── 3. CAPTURE EVERY DECLARED RUNTIME VARIABLE — BEFORE TOUCHING ANYTHING, NOT MERELY BEFORE
 #      docker rm — AND REFUSE IF THE CONTAINER CARRIES ONE THIS RECYCLE DOES NOT DECLARE ─────────
-# `deploy/entrypoint.sh` reads GH_TOKEN from the ENVIRONMENT at call time and writes it nowhere on
-# disk, by design — so once the container that carries it is gone, an operator is the only way to
-# get it back. That applies to every name in RMD_DAEMON_RUNTIME_ENV_VARS, not GH_TOKEN alone (it
-# only ever named GH_TOKEN because GH_TOKEN was the only one that existed the day it was written —
-# see deploy/runtime-env-vars.sh). This is the FIRST check that can refuse, ahead of even the pull,
-# because a pull is reversible (re-run it) and a removed container's only copy of a runtime
-# variable is not.
+# `deploy/entrypoint.sh` reads GH_TOKEN from the environment and writes it nowhere on disk, so once its
+# container is gone only an operator can supply it again. The same holds for every name in
+# RMD_DAEMON_RUNTIME_ENV_VARS (deploy/runtime-env-vars.sh). This runs ahead of even the pull, because a pull
+# can be repeated and a removed container's only copy of a variable cannot.
 CONTAINER_EXISTS=0
-# W1-T3595: `declare -A CAPTURED=()` / `declare -A CAPTURED_SOURCE=()` were Bash-4-only — see the
-# BASH 3.2 PORTABILITY note near the top of this file. Every key ever stored here is one of the
-# fixed, already-validated identifiers in RMD_DAEMON_RUNTIME_ENV_VARS, so a per-key indirect
-# variable is exactly equivalent to an associative-array lookup by that key.
+# W1-T3595: per-key indirect variables stand in for `declare -A` (see BASH 3.2 PORTABILITY above). Every key
+# is one of the fixed, validated names in RMD_DAEMON_RUNTIME_ENV_VARS, so the two are equivalent.
 CAPTURED_set() { printf -v "CAPTURED__$1" '%s' "$2"; }
 CAPTURED_get() { local ref="CAPTURED__$1"; printf '%s' "${!ref-}"; }
-# W1-T2553: which source each captured value actually came from — "container", "shell" or
-# "neither". Exists so the refusal below can NAME what it consulted rather than assert it; the old
-# message claimed the shell had nothing without ever having read it.
+# W1-T2553: which source each captured value came from — "container", "shell" or "neither" — so the refusal
+# below can name what it consulted.
 CAPTURED_SOURCE_set() { printf -v "CAPTURED_SOURCE__$1" '%s' "$2"; }
 CAPTURED_SOURCE_get() { local ref="CAPTURED_SOURCE__$1"; printf '%s' "${!ref-}"; }
 
-# W1-T9500: RMD_INSTANCE_NAME is THIS script's own derived name, set from --instance at the
-# replacement `docker run` below and never captured: a container carrying it is one a recycle
-# named, not drift. It is not in deploy/runtime-env-vars.sh, whose lists are pass-through and
-# scratch-derived names. GLIBC_TUNABLES is the same kind (operator ruling 2026-10-19): the resource
-# policy's build args set it at every launch, so it is never captured and carrying it is not drift.
-# RMD_SERVE_API_URL is the same kind (W1-T16747): every replacement launch sets it from SERVE_API_URL.
+# W1-T9500: three names are set by this script at every launch, so they are never captured and a container that
+# carries one has not drifted: RMD_INSTANCE_NAME (from --instance), GLIBC_TUNABLES (from the resource policy's
+# build args, operator ruling 2026-10-19) and RMD_SERVE_API_URL (W1-T16747, from SERVE_API_URL). None of them is
+# in deploy/runtime-env-vars.sh, which lists pass-through and scratch-derived names.
 is_declared_runtime_var() {
   local needle="$1" candidate
   if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ "${SELECTED_REGISTRY_LEAVING}" = 1 ]; then
@@ -1436,9 +1364,8 @@ is_declared_runtime_var() {
 if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
   CONTAINER_EXISTS=1
 
-  # The container's full runtime env, one NAME=VALUE per line. The `{{println}}` form emits a
-  # trailing empty element (a real blind spot, named rather than assumed away — deploy/runtime-env-vars.sh
-  # and W1-T1069's rationale), dropped here by the blank-line filter.
+  # The container's full runtime env, one NAME=VALUE per line. The `{{println}}` form emits a trailing empty
+  # element (W1-T1069), which the blank-line filter drops.
   CONTAINER_ENV_RAW="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
   CONTAINER_ENV_LINES=()
   # Record only presence here; the selection path is consumed later only by the explicit leave path.
@@ -1448,10 +1375,9 @@ if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
     case "${line}" in RMD_SELECTED_INSTANCE_REGISTRY=*) SELECTED_REGISTRY_ENV_PRESENT=1 ;; esac
   done < <(printf '%s\n' "${CONTAINER_ENV_RAW}" | sed '/^$/d')
 
-  # The container's OWN image env — subtracted below to find what is genuinely runtime-set. Read via
-  # `.Image`, the id this container was created from. `.Config.Image` is a tag that any instance's
-  # pull re-points: after a Node base bump the first instance recycled, and every later one read
-  # the NEW image's NODE_VERSION against its own and refused (2026-10-07).
+  # The container's own image env, subtracted below to find what is genuinely runtime-set. TRAP: read it via
+  # `.Image`, the id this container was created from. `.Config.Image` is a tag that any instance's pull
+  # re-points, so after a Node base bump later recycles compared against the new image and refused (2026-10-07).
   IMAGE_ENV_LINES=()
   IMAGE_ENV_KNOWN=0
   CONTAINER_IMAGE_REF="$(docker inspect --format '{{.Image}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
@@ -1465,11 +1391,10 @@ if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
   fi
 
   # ── THE DRIFT CHECK: a runtime NAME this recycle does not declare REFUSES, and names it ────────
-  # Run this before selection-specific refusal paths so unrelated undeclared runtime state keeps its existing remedy.
-  # A variable is RUNTIME-SET when its NAME is absent from the image env, OR its VALUE differs from
-  # the image's own — a runtime value that SHADOWS an image name (e.g. `-e HOME=/other`) is still
-  # runtime-set even though the name matches, and a name-only diff would miss it. Comparing values
-  # never prints one. Skipped, not assumed clean, when the image env itself could not be read.
+  # It runs before the selection-specific refusals, so undeclared runtime state keeps its own remedy.
+  # A variable is runtime-set when its name is absent from the image env, or when its value differs from the
+  # image's own (for example `-e HOME=/other`). Comparing values never prints one. When the image env could not
+  # be read the check is skipped, not assumed clean.
   UNDECLARED_RUNTIME_VARS=""
   if [ "${IMAGE_ENV_KNOWN}" -eq 1 ]; then
     # Bash 3.2 treats even `array=()` as unbound under `set -u`; keep a legitimately empty
@@ -1479,8 +1404,7 @@ if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
       [ -n "${name}" ] || continue
       image_has_name=0
       image_value=""
-      # The image may deliberately declare no environment at all. The same Bash-3.2 nounset
-      # behavior applies here, so an empty image env must mean "no matching name", not abort.
+      # The image may declare no environment at all. Under the same Bash 3.2 rule, keep that "no matching name", not an abort.
       for iline in "${IMAGE_ENV_LINES[@]-}"; do
         case "${iline}" in
           "${name}="*) image_has_name=1; image_value="${iline#*=}" ;;
@@ -1595,21 +1519,13 @@ if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
     fi
   fi
 
-  # W1-T2553: FALL BACK TO THE SHELL WHEN THE CONTAINER'S VALUE IS EMPTY. This loop used to read
-  # ONLY the container, and the shell fallback lived in the `else` branch below — reachable solely
-  # when NO container exists. That was fine while containers were started carrying a token, and
-  # became a permanent deadlock the moment W1-T2311 began creating them with `-e GH_TOKEN=` EMPTY
-  # on purpose: `val` is then "" forever, the refusal below fires on every recycle after the first,
-  # and exporting GH_TOKEN in the shell — the one remedy the refusal itself recommends — cannot
-  # help, because nothing in this branch ever looks there. The same shape applies to every declared
-  # runtime variable, GH_APP_* included, which is why the fallback is per-NAME rather than special
-  # -cased to the token.
+  # W1-T2553: FALL BACK TO THE SHELL WHEN THE CONTAINER'S VALUE IS EMPTY. TRAP: W1-T2311 creates containers
+  # with `-e GH_TOKEN=` empty on purpose. When this loop read only the container, every later recycle refused,
+  # and exporting GH_TOKEN, the remedy the refusal itself names, could not help. The fallback is per name,
+  # because the same applies to every declared variable.
   #
-  # PRECEDENCE IS DELIBERATE AND UNCHANGED IN THE ONLY CASE THAT MATTERED BEFORE: a NON-EMPTY
-  # container value still wins, so a live container's own runtime value is never silently replaced
-  # by a stale shell export. The shell is consulted only where the container offers nothing.
-  # CAPTURED_SOURCE records which source each name actually came from, so the refusal below can
-  # name what it consulted instead of asserting it.
+  # A non-empty container value still wins, so a stale shell export never replaces a live container's value.
+  # CAPTURED_SOURCE records which source each name came from.
   for name in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}"; do
     if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ]; then
       case "${name}" in
@@ -1639,21 +1555,18 @@ if docker inspect "${CONTAINER_NAME}" >/dev/null 2>&1; then
     CAPTURED_set "${name}" "${val}"
   done
 else
-  # No container by this name yet (first-ever run on a fresh host) — the only place a declared
-  # runtime variable can come from is this shell's own environment.
+  # No container by this name yet (a fresh host), so this shell's environment is the only source.
   for name in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}"; do
     CAPTURED_set "${name}" "${!name-}"
     CAPTURED_SOURCE_set "${name}" "$([ -n "${!name-}" ] && echo shell || echo neither)"
   done
 fi
 
-# W1-T4198: THE REGISTRY'S APP IDENTITY AND HEAP SIZE ARE THE INSTANCE'S DECLARED CONFIGURATION, SO
-# THEY WIN OVER A CAPTURED VALUE. They were validated at parse time and then dropped, so a fresh
-# instance booted with no GitHub App identity and no heap ceiling until an operator typed them in.
-# Applied here, after the capture and before the App-auth probe below, so that probe and the
-# `docker run` both read the registry's value. A field the registry does not declare changes
-# nothing: the captured value (container, else shell) is carried exactly as before. NODE_OPTIONS
-# keeps every other flag the container carried and replaces only the heap flag.
+# W1-T4198: the registry's App identity and heap size are the instance's declared configuration, so they win
+# over a captured value. TRAP: they were once validated and then dropped, so a fresh instance booted with no
+# App identity and no heap ceiling. They are applied before the App-auth probe, so that probe and `docker run`
+# read the same values. A field the registry does not declare changes nothing, and NODE_OPTIONS keeps every
+# flag except the heap flag.
 if [ -n "${INSTANCE_NAME}" ]; then
   if [ -n "${gh_app_id}" ]; then CAPTURED_set GH_APP_ID "${gh_app_id}"; CAPTURED_SOURCE_set GH_APP_ID registry; fi
   if [ -n "${gh_app_installation_id}" ]; then CAPTURED_set GH_APP_INSTALLATION_ID "${gh_app_installation_id}"; CAPTURED_SOURCE_set GH_APP_INSTALLATION_ID registry; fi
@@ -1682,10 +1595,9 @@ if [ -f "${SCRIPT_DIR:-}/resource-policy.sh" ]; then
   CAPTURED_set NODE_OPTIONS "$(resource_policy_node_options "$(CAPTURED_get NODE_OPTIONS)")"
 fi
 
-# W1-T6160: THE ONE PLACE A SHELL AUTHOR SUPERSEDES THE OUTGOING CONTAINER'S. Only the explicit,
-# preflighted commissioning mode reaches this; without it the capture above keeps W1-T3454's
-# container-first precedence untouched. The pair rides the declared RMD_GIT_AUTHOR_* names, so the
-# replacement's own environment is what a later ordinary recycle captures and preserves.
+# W1-T6160: the one place a shell author supersedes the outgoing container's. Without the commissioning mode,
+# W1-T3454's container-first precedence stands. The pair uses the declared RMD_GIT_AUTHOR_* names, so a later
+# ordinary recycle captures and preserves it.
 if [ "${COMMISSION_GIT_AUTHOR}" = "1" ]; then
   CAPTURED_set RMD_GIT_AUTHOR_NAME "${COMMISSION_AUTHOR_NAME}"
   CAPTURED_SOURCE_set RMD_GIT_AUTHOR_NAME commission
@@ -1697,13 +1609,10 @@ fi
 CAPTURED_TOKEN="$(CAPTURED_get GH_TOKEN)"
 
 # ── 3.5. THE CASH CREDENTIAL MUST HAVE A DURABLE, SAFE HOST HOME ──────────────────────────────
-# W1-T3728: an outgoing container is not a credential store. The cash adapter needs a key after a
-# replacement, so take it from a host-only file rather than trusting a possibly absent (or stale)
-# container value. The requirement is conditional on the configuration which actually enables the
-# blocked-auction cash fallback: old Claude-only installations deliberately have no provider config
-# mount, and manufacturing a secret requirement for them would turn a backwards-compatible recycle
-# into an unrelated outage. A configured cash fallback, by contrast, always refuses before even an
-# image pull. The value never appears in output or a path mounted into the replacement container.
+# W1-T3728: the cash adapter's key is read from a host-only file, because the outgoing container's value may be
+# absent or stale. It is required only when the configuration enables the blocked-auction cash fallback, so a
+# Claude-only installation never needs it. With the fallback configured, a missing key refuses before the image
+# pull. The value never appears in output or in a path mounted into the replacement.
 CASH_KEY_REQUIRED=0
 CASH_CONFIG_PATH="${CONTAINER_CONFIG_DIR}/config.json"
 if [ -f "${CASH_CONFIG_PATH}" ]; then
@@ -1781,31 +1690,19 @@ fi
 echo "recycle-container: RMD_CASH_EASTUS_API_KEY captured from $(CAPTURED_SOURCE_get RMD_CASH_EASTUS_API_KEY) (name only)"
 
 # ── APP AUTH IS A DURABLE CREDENTIAL, SO THE GH_TOKEN REFUSAL DOES NOT APPLY TO IT ──────────────
-# The refusal below exists for exactly ONE reason, stated in its own text: GH_TOKEN lives only in
-# the outgoing container's environment and is never written to disk, so removing that container
-# without having captured it DESTROYS THE ONLY COPY. THAT PREMISE IS FALSE UNDER APP AUTH. There
-# the credential the daemon actually uses is MINTED, per boot, by `refreshInstallationToken`
-# (src/lib/github-app.ts) from three inputs that all OUTLIVE the container: two ids carried across
-# by the capture loop above, and a private key that is a FILE on the operator's host, bind-mounted
-# in below. Nothing is lost by removing the container, so the refusal has nothing left to protect.
+# The refusal below protects the only copy of GH_TOKEN, which lives in the outgoing container's environment.
+# Under App auth the daemon mints its credential per boot (`refreshInstallationToken`, src/lib/github-app.ts)
+# from three inputs that outlive the container: two ids from the capture above, and a private key file on the
+# host. Removing the container then loses nothing.
 #
-# LEFT UNFIXED IT DEMANDS A CREDENTIAL THE FLEET NO LONGER USES, AND THEN THROWS IT AWAY. W1-T2311
-# made the incoming container's GH_TOKEN deliberately EMPTY (`-e GH_TOKEN=`, see the RUN_ENV_ARGS
-# loop below), so every recycle after it captured empty from the container and refused — and the
-# value an operator typed to get past the refusal was DISCARDED by that same loop a hundred lines
-# later, never reaching the daemon. MEASURED 2026-09-01: the operator was pasting a live personal
-# token into a shell, repeatedly, for a variable whose only remaining use was satisfying this test.
-# That is the whole harm — a gate cannot be "merely redundant" when getting past it is what puts a
-# standing credential on a terminal.
+# TRAP: W1-T2311 forwards GH_TOKEN empty, so without this exemption every later recycle refused, and the token
+# an operator pasted to get past the refusal was then discarded. The refusal itself was what put a standing
+# credential on a terminal.
 #
-# THE PROBE IS THE KEY FILE ITSELF, NOT THE VARIABLE THAT NAMES IT. `GH_APP_PRIVATE_KEY_PATH` is a
-# CONTAINER path; from this shell the file is reachable only through the bind mount, so the path is
-# translated back to its host side before being tested. Testing the variable alone would accept a
-# path pointing at nothing and hand the next daemon an unmintable config — the silent
-# `{ armed: false }` return in `startInstallationTokenRefresh` — which is precisely the failure this
-# script exists to catch BEFORE the container is removed. A path under NEITHER bind mount cannot be
-# verified from here at all and is NOT accepted: fail closed, and name which of the three inputs was
-# missing rather than reporting a bare "no".
+# The probe is the key file itself, not the variable that names it. `GH_APP_PRIVATE_KEY_PATH` is a container
+# path, so it is translated to its host side and tested. The variable alone could point at nothing, and the next
+# daemon would silently return `{ armed: false }` from `startInstallationTokenRefresh`. A path under neither bind
+# mount cannot be verified, so it is not accepted, and the refusal names which of the three inputs was missing.
 app_auth_host_path() {
   # Translate a container-side path to its host side via the two bind mounts created below. Prints
   # NOTHING when the path lies under neither, which the caller treats as unverifiable.
@@ -1852,10 +1749,8 @@ elif [ -z "${APP_AUTH_MISSING}" ]; then
   echo "recycle-container:   GH_APP_ID and GH_APP_INSTALLATION_ID carried across; private key readable at ${APP_KEY_HOST}."
   echo "recycle-container:   The daemon mints its own installation token at boot (src/lib/github-app.ts)."
 else
-  # W1-T2553: NAME THE SOURCES ACTUALLY CONSULTED. The old wording asserted "and this shell has none
-  # either" from the container branch, which had never read the shell at all — an unfalsifiable
-  # claim in a refusal, and the reason an operator who DID export GH_TOKEN was told the export had
-  # not worked. Both sources are now genuinely read above, and this names each one's own result.
+  # W1-T2553: name the sources actually consulted, with each one's own result. The old wording claimed that the
+  # shell had no token without reading the shell.
   recycle_reason "recycle-container: REFUSING — no GH_TOKEN could be captured, and App auth is not usable either." >&2
   if [ "${CONTAINER_EXISTS}" -eq 1 ]; then
     echo "  Consulted ${CONTAINER_NAME}'s own environment: no GH_TOKEN (or empty)." >&2
@@ -1872,29 +1767,17 @@ else
 fi
 
 # ── W1-T2311: THE CAPTURE ABOVE IS READ, NEVER RE-BOOTED AS THE DAEMON'S OWN DEFAULT ────────────
-# MEASURED 2026-08-26: `docker inspect` (above) reports only the STATIC config a container was
-# started with — it never sees `refreshInstallationToken` (src/lib/github-app.ts) mutating
-# `process.env.GH_TOKEN` inside the running daemon. So no matter how many times a daemon
-# successfully refreshed onto an App-minted token, this capture always read back the ORIGINAL
-# boot-time personal token, and every past recycle re-booted the NEXT container on that same
-# standing PAT forever — the container's boot env carried the operator's own token as its
-# DEFAULT credential, not as a fallback. The capture and its refusal above are UNCHANGED: an
-# operator never silently loses the only copy of a token that is never written to disk. What
-# changes is what happens to it below — it is no longer forwarded into the new container's own
-# environment (see the RUN_ENV_ARGS loop), so the new daemon's default credential is no longer a
-# personal token (remedy (a); see src/lib/github-app.ts's own W1-T2311 decision record for why
-# remedy (b) — refusing rather than degrading — was not taken instead).
+# TRAP: `docker inspect` reports only the config a container was started with. It never sees
+# `refreshInstallationToken` (src/lib/github-app.ts) change `process.env.GH_TOKEN` inside the daemon. So the
+# capture always read the original personal token, and each recycle booted the next container on it. The capture
+# and its refusal stay, but the value is no longer forwarded (see the RUN_ENV_ARGS loop). The decision record in
+# src/lib/github-app.ts says why refusing rather than degrading was not chosen.
 #
-# THE OPERATOR READ PATH THIS DISPLACES, NAMED RATHER THAN LEFT IMPLICIT. An operator who needs a
-# working `gh`/`git` inside the recycled container no longer gets one baked into its boot
-# environment. Supply your OWN token per invocation instead — the fleet never holds it for you:
+# The operator read path this displaces: supply your own token per invocation, because the fleet never holds it:
 #   docker exec -e GH_TOKEN=<your own token> ${CONTAINER_NAME} gh ...
-# `docker exec -e` sets the variable for that one exec'd process only; it never touches the
-# container's own configured environment, so nothing is left standing for the next recycle to
-# re-capture and re-propagate. This is the operator read path for interactive debugging.
+# That sets the variable for the one exec'd process, so nothing is left for the next recycle to capture.
 
-# Names only, never values (same discipline as the line above) — the rest of the declared list that
-# actually had something to carry across this recycle.
+# Names only, never values: the rest of the declared list that had something to carry across this recycle.
 OTHER_CAPTURED_NAMES=""
 for name in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}"; do
   [ "${name}" = "GH_TOKEN" ] && continue
@@ -1907,15 +1790,11 @@ else
   echo "recycle-container: no other declared runtime variable had a value to carry"
 fi
 
-# The full docker-run `-e` argument list, built from the declared names rather than retyped —
-# EVERY declared name is passed (even when its captured value is empty), matching the shape
-# RMD_RESTART_THROTTLE_S already had before this change and never re-passing anything the image
-# itself already supplies (PATH, NODE_VERSION, ... are never in RMD_DAEMON_RUNTIME_ENV_VARS).
+# The full docker-run `-e` list, built from the declared names. Every declared name is passed, even when its
+# captured value is empty. Names the image supplies itself (PATH, NODE_VERSION, ...) are never in the list.
 #
-# GH_TOKEN IS THE ONE DECLARED NAME DELIBERATELY FORWARDED EMPTY (W1-T2311, see the note above).
-# The NAME stays declared — a future runtime value would still be caught by the drift check above
-# — but the VALUE just captured off the outgoing container is never handed to the incoming one, so
-# the new daemon's default credential is no longer a personal token.
+# GH_TOKEN IS THE ONE DECLARED NAME DELIBERATELY FORWARDED EMPTY (W1-T2311, see the note above). It stays
+# declared, so the drift check accepts a container that carries it.
 RUN_ENV_ARGS=()
 for name in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}"; do
   if [ "${name}" = "GH_TOKEN" ]; then
@@ -1941,29 +1820,21 @@ done
 COMMISSION_PHASE="pull"
 
 # ── 4. AUTHENTICATE, THEN PULL — A FAILURE HERE REFUSES AND NEVER STARTS ANYTHING ────────────────
-# THE 2026-08-18 INCIDENT THIS SECTION EXISTS TO CLOSE: a pull failed with "authentication required"
-# and the recycle went on to `docker run` anyway, silently relaunching whatever was already cached
-# under this tag. The operator believed he had the new build and did not. So a pull failure is fatal
-# here, full stop — nothing below this section may ever run after it.
-# 4.0. ONE IMAGE RECYCLE PER HOST AT A TIME — PULL THROUGH RECLAIM HOLDS A HOST-WIDE LOCK, TAKEN BEFORE
-# THE LOGIN AND THE PULL BELOW.
-# MEASURED 2026-10-10: core pulled `:latest` (23a2f27e) at 04:27:07Z and drained for 17 minutes. In
-# that window the site instance recycled twice (04:28, 04:38), and each site run's section-8
-# `docker image prune -af` removed core's freshly pulled image — no container referenced it yet. Core's
-# smoke then failed `No such image` at 04:44:42Z, and its PAUSE had held dispatch for nothing. The
-# instances share one host, one docker store and one tag, so the window from `docker pull` to the
-# reclaim is one critical section across ALL of them.
+# A pull failure is fatal: nothing below this section may run after it. On 2026-08-18 a failed pull was followed
+# by a `docker run` of the cached image, and the operator believed he had the new build.
 #
-# SO A SCOPED RECYCLE (`--instance`, the supervised path every declared instance takes) holds a
-# host-wide lock from before the pull until it exits. A second instance WAITS for it — before it pulls
-# and before it pauses anything, so waiting never holds dispatch — and refuses past a bounded wait,
-# naming the holder. Because the lock spans pull → smoke → swap → reclaim, no instance's prune can
-# ever run while another instance holds a pulled-but-unswapped image.
+# 4.0. One image recycle per host at a time. A host-wide lock is taken before the login and the pull.
+# TRAP (2026-10-10): the instances share one docker store and one tag. While core drained, the site instance
+# recycled twice, and its section-8 `docker image prune -af` removed core's pulled image, which no container
+# referenced yet. Core's smoke then failed with `No such image`, and its PAUSE had held dispatch for nothing.
 #
-# `mkdir`, NOT flock: atomic everywhere (bash 3.2, no util-linux needed), and the holder writes its
-# pid so a lock whose holder died is PROVABLY stale (`kill -0` on the same host, same user) and is
-# reclaimed with a printed line, never judged by age. Unscoped runs (first boot, manual one-offs)
-# take no lock, as before. RMD_RECYCLE_HOST_LOCK names the lock; setting it also opts an unscoped run in.
+# So a scoped recycle (`--instance`) takes the lock before the pull and keeps it until it exits, except during
+# the wait (section 5, W1-T12243). A second instance waits for the lock before it pulls or pauses anything, and
+# refuses past a bounded wait, naming the holder.
+#
+# The lock is a `mkdir`, not flock: it is atomic everywhere and works on bash 3.2 without util-linux. The holder
+# writes its pid, so a dead holder's lock is provably stale (`kill -0` on the same host) and is reclaimed with a
+# printed line, never by age. Unscoped runs take no lock unless RMD_RECYCLE_HOST_LOCK, which names it, is set.
 HOST_RECYCLE_LOCK=""
 if [ -n "${INSTANCE_NAME}" ] || [ -n "${RMD_RECYCLE_HOST_LOCK:-}" ]; then
   HOST_RECYCLE_LOCK="${RMD_RECYCLE_HOST_LOCK:-${HOME}/.local/state/remudero/recycle-container.lock}"
@@ -1983,14 +1854,19 @@ RECYCLE_TMPDIR="${TMPDIR:-/tmp}"
 PULL_LOG=""
 recycle_cleanup_tmp() {
   local exit_status=$?
-  record_recycle_ended "${exit_status}"
+  set +e
+  trap '' PIPE
+  call_builds_in
   # W1-T9409: an ERROR exit while nothing has been stopped takes this run's own PAUSE with it, as a
   # signal already does (W1-T5281). On 2026-10-14 a `set -e` abort (rc=2) in the wait left the PAUSE
   # holding core dispatch for ~2h45m. A no-op unless the file still holds the exact body this run wrote.
   if [ "${exit_status}" -ne 0 ] && [ "${RECYCLE_SIGNAL_PHASE:-}" = "waiting" ] && [ -n "${RECYCLE_PAUSE_BODY:-}" ] &&
      [ "$(cat "${PAUSE_FILE}" 2>/dev/null)" = "${RECYCLE_PAUSE_BODY}" ]; then
-    clear_own_pause "recycle-container: pause removed — the recycle exited ${exit_status} before stopping ${CONTAINER_NAME}, which is untouched and still running" >&2
+    # A caller that ignores SIGPIPE, as systemd makes its services do, turns a lost reader into this exit.
+    hand_over_own_pause >&2 ||
+      clear_own_pause "recycle-container: pause removed — the recycle exited ${exit_status} before stopping ${CONTAINER_NAME}, which is untouched and still running" >&2
   fi
+  record_recycle_ended "${exit_status}"
   [ -n "${PULL_LOG}" ] && rm -f "${PULL_LOG}"
   [ -n "${COMMISSION_PROBE_FILE}" ] && rm -f "${COMMISSION_PROBE_FILE}"
   # W1-T12243: the stopped container that held the pulled image for the wait goes on every exit.
@@ -2038,7 +1914,9 @@ if [ -n "${HOST_RECYCLE_LOCK}" ]; then
 fi
 recycle_phase registry_login
 
-if command -v az >/dev/null 2>&1; then
+if [ -n "${LOCAL_IMAGE_ID}" ]; then
+  echo "recycle-container: no registry login and no pull — starting the local image ${LOCAL_IMAGE_ID}"
+elif command -v az >/dev/null 2>&1; then
   echo "recycle-container: az acr login -n ${REGISTRY}"
   source "${SCRIPT_DIR}/acr-login.sh"
   if ! rmd_acr_login "${REGISTRY}"; then
@@ -2057,21 +1935,13 @@ recycle_phase pull
 RECYCLE_IMAGE_BEFORE="$(docker image inspect --format '{{.Id}}' "${REF}" 2>/dev/null || true)"
 
 # ── THE PULL LOG IS PER-INVOCATION, FOR THE SAME REASON deploy/host-update.sh's IS ──────────────
-# This script wrote a FIXED path, `/tmp/recycle-container-pull.log`, and then GREPPED THAT SAME
-# PATH for `authentication required|unauthorized|denied` to decide whether the pull failed on
-# credentials. `/tmp` on this host is sticky and world-writable with two real accounts, so the name
-# is attacker- and accident-reachable in three distinct ways: a pre-existing file owned by another
-# uid makes the `tee` fail outright (host-update.sh measured exactly that, `Permission denied`, on
-# 2026-09-04); a symlink at that name makes `tee` write THROUGH it; and a pre-seeded file merely
-# CONTAINING the word `denied` flips this script's verdict — the read side is the sharper half,
-# because it turns a scratch path into an input the script trusts.
+# The verdict on a failed pull is read back from this log. TRAP: with a fixed name in the world-writable `/tmp`,
+# another user's file makes `tee` fail, a symlink makes `tee` write through it, and a file that already contains
+# `denied` changes the verdict.
 #
-# `mktemp`, NOT A PID SUFFIX — a pid is reusable and defends against nothing someone pre-created;
-# mktemp creates the file ATOMICALLY and fails if it cannot, which is the property the fixed name
-# lacked. THE `rmd-` PREFIX IS LOAD-BEARING: src/lib/tmp.ts's sweepStaleTempDirs reaps only names
-# starting with it (W1-T2773), so a per-invocation name without it would trade a collision for a
-# fresh permanent leak. The trap is the primary cleanup; the prefix catches the run that dies
-# before it fires, and it is INSTALLED BEFORE the mktemp so a failed allocation still cleans up.
+# `mktemp` creates the file atomically or fails; a pid suffix is reusable and guards nothing. The `rmd-` prefix
+# is load-bearing: `sweepStaleTempDirs` (src/lib/tmp.ts, W1-T2773) reaps only names that start with it. The trap
+# is the primary clean-up, installed before the mktemp; the prefix covers a run that dies before it fires.
 if ! PULL_LOG="$(mktemp "${RECYCLE_TMPDIR%/}/rmd-recycle-container-pull-log.XXXXXX" 2>/dev/null)"; then
   recycle_reason "recycle-container: REFUSING — could not create a scratch pull log under ${RECYCLE_TMPDIR}." >&2
   echo "  Without it the credential-failure check below cannot run, and a pull that failed on auth" >&2
@@ -2079,11 +1949,11 @@ if ! PULL_LOG="$(mktemp "${RECYCLE_TMPDIR%/}/rmd-recycle-container-pull-log.XXXX
   exit 1
 fi
 
+if [ -z "${LOCAL_IMAGE_ID}" ]; then
 echo "recycle-container: docker pull ${REF}"
-# ${PIPESTATUS[0]}, NOT the pipeline's own status — the same trap deploy/host-update.sh guards
-# against: `docker pull | tee | sed` would report tee/sed's status, which is always 0, and a failed
-# pull would read as a success. `set +e` around the pipeline is required because `set -o pipefail`
-# would otherwise abort the script here, before PULL_RC is ever assigned.
+# Read ${PIPESTATUS[0]}, not the pipeline's own status. The pipeline reports the last command's status, so a
+# failed pull would read as a success. `set +e` is required because `set -o pipefail` would abort the script
+# before PULL_RC is assigned.
 set +e
 docker pull "${REF}" 2>&1 | tee "${PULL_LOG}" | sed 's/^/  /'
 PULL_RC="${PIPESTATUS[0]}"
@@ -2095,33 +1965,36 @@ if [ "${PULL_RC}" -ne 0 ] || grep -qiE 'authentication required|unauthorized|den
   echo "  failure of this exact kind silently relaunched the STALE cached image instead." >&2
   exit 1
 fi
-PULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${REF}" 2>/dev/null || true)"
+fi
+PULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${LOCAL_IMAGE_ID:-${REF}}" 2>/dev/null || true)"
+if [ -z "${PULLED_IMAGE_ID}" ] && [ -n "${LOCAL_IMAGE_ID}" ]; then
+  recycle_reason "recycle-container: REFUSING — the local image ${LOCAL_IMAGE_ID} is not on this host." >&2
+  echo "  ${CONTAINER_NAME} is untouched." >&2
+  exit 1
+fi
 if [ -z "${PULLED_IMAGE_ID}" ]; then
   recycle_reason "recycle-container: REFUSING — pulled ${REF} but could not read an image id back." >&2
   echo "  ${CONTAINER_NAME} is untouched." >&2
   exit 1
 fi
-echo "recycle-container: pulled image id ${PULLED_IMAGE_ID}"
+echo "recycle-container: $([ -n "${LOCAL_IMAGE_ID}" ] && echo local || echo pulled) image id ${PULLED_IMAGE_ID}"
 selected_registry_image "${PULLED_IMAGE_ID}"
 
 COMMISSION_PHASE="smoke"
 
 # ── 4.5. SMOKE A REAL WORKER ON THE PULLED IMAGE BEFORE ACCEPTING IT (W1-T5017) ─────────────────
-# CI fakes the worker query seam and verify-image.sh compares binary VERSIONS, so an SDK/CLI change
-# can pass both and still die at the first task dispatch. This starts ONE throwaway container on the
-# pulled image, runs ONE real worker query with a trivial prompt (src/lib/containment.ts
-# workerSmokeMain: a containment verdict plus clean termination, bounded in turns and spend, result
-# ledgered) and accepts the image only on exit 0.
+# CI fakes the worker query and verify-image.sh compares binary versions, so an SDK or CLI change can pass both
+# and die at the first dispatch. This starts one throwaway container on the pulled image and runs one real
+# worker query (workerSmokeMain in src/lib/containment.ts: a containment verdict plus clean termination, bounded
+# in turns and spend, with its result ledgered).
 #
-# IT RUNS HERE — AFTER THE PULL AND BEFORE THE PAUSE (W1-T12242) — SO THE ROLLBACK IS THE REFUSAL ITSELF.
-# The running container has not been touched and no pause exists yet: a failed smoke exits 1 and
-# leaves the fleet unpaused, on the image it was serving. Read 2026-11-10: the smoke ran 11 s after a
-# wait of 2,970 s, all of it under the pause. A smoke after section 6 would have to rebuild the old
-# container from a tag the pull just moved. The host recycle lock is held here, as in the wait.
+# It runs after the pull and before the pause (W1-T12242), so the refusal is the rollback: a failed smoke exits
+# 1 with the fleet unpaused, on the image it was serving. A smoke after section 6 would have to rebuild the old
+# container from a tag the pull has already moved. The host recycle lock is held here.
 #
-# `docker container run`, not `docker run`: the same command, spelled so this probe is never mistaken
-# for the daemon's own launch below. The verdict is the EXIT CODE (workerSmokeMain exits 0 only on
-# PASS); the printed `WORKER-SMOKE <PASS|FAIL> <reason>` line is the explanation. A hang is a failure.
+# It is spelled `docker container run` so the probe is never mistaken for the daemon's own launch below. The
+# verdict is the exit code, and the printed `WORKER-SMOKE <PASS|FAIL> <reason>` line explains it. A hang is a
+# failure.
 SMOKE_NAME="${CONTAINER_NAME}-worker-smoke"
 cleanup_leftover_smoke() {
   local phase="$1" smoke_id smoke_names smoke_state
@@ -2152,13 +2025,11 @@ EOF_SMOKE
   return 0
 }
 
-# W1-T4102: a build daemon's share of the host — a low CPU weight, a memory ceiling that leaves the
-# console backend's reserve free, and THIS container's memory.high (a soft ceiling sized from one host
-# budget by weight, never below its working set). The same policy file
-# serve-container.sh reads. Absent (an isolated fixture copy), the daemon launches exactly as before
-# and the log says so. Evaluated BEFORE the smoke so the smoke container carries the same arguments:
-# a runtime that refuses one (the memory.high annotation) refuses the recycle while the running
-# container is still untouched, not after it was removed.
+# W1-T4102: a build daemon's share of the host: a low CPU weight, a memory ceiling that leaves the console
+# backend's reserve free, and this container's memory.high, a soft ceiling that is never below its working set.
+# serve-container.sh reads the same policy file. When it is absent (an isolated fixture copy), the daemon
+# launches without it and the log says so. This is evaluated before the smoke, so a runtime that refuses an
+# argument refuses the recycle while the running container is still untouched.
 RESOURCE_POLICY_BUILD_ARGS=()
 RESOURCE_POLICY_HIGH_MIB=""
 if [ -f "${SCRIPT_DIR:-}/resource-policy.sh" ]; then
@@ -2254,6 +2125,51 @@ run_worker_smoke() {
   fi
   echo "recycle-container: worker smoke PASSED — ${SMOKE_LINE:-exit 0}"
 }
+# W1-T17898: can this image read the repository this instance serves? Five offline contracts
+# (src/lib/instance-repo-smoke.ts) run after a passing worker smoke, in a container with the same arguments. The
+# daemon serves core from its boot tree and any other repository from repos/<name> (src/cli/commands/daemon.ts).
+# A first boot, or a scratch disk emptied by a deallocate, has no checkout yet, so that is said, not refused.
+INSTANCE_REPO_BIND="repos" INSTANCE_REPO_SUB="/${DAEMON_REPO}"
+if [ "${DAEMON_REPO}" = "remudero" ]; then INSTANCE_REPO_BIND="remudero" INSTANCE_REPO_SUB=""; fi
+# Outside the state mount: docker would create a missing mount point under it on the host, owned by root.
+INSTANCE_REPO_DEST="/rmd-instance-repo"
+INSTANCE_REPO_ENTRY='import("./src/lib/instance-repo-smoke.ts").then((m) => process.exit(m.instanceRepoSmokeMain(...process.argv.slice(1))))'
+# Prints the checkout's host path. The scratch plan binds repos/ (and, by its own switch, the boot tree) from
+# another disk over the state mount, so <state dir>/repos/<name> can be absent while the daemon serves a full
+# checkout. What the running container binds wins, then the planned binds, then the state dir.
+instance_repo_host_dir() {
+  local want="${STATE_MOUNT_DEST}/${INSTANCE_REPO_BIND}" binds src dest found=""
+  binds="$(docker inspect --format '{{range .Mounts}}{{printf "%s\t%s\n" .Source .Destination}}{{end}}' "${CONTAINER_NAME}" 2>/dev/null)" ||
+    binds="$(if declare -F scratch_plan >/dev/null && scratch_plan "${STATE_DIR}" "${CONTAINER_NAME}"; then printf '%s\n' "${SCRATCH_BINDS}"; fi)" 2>/dev/null || binds=""
+  while IFS=$'\t' read -r src dest _; do
+    if [ "${dest}" = "${want}" ] && [ -n "${src}" ]; then found="${src%/}"; fi
+  done <<INSTANCE_REPO_BINDS
+${binds}
+INSTANCE_REPO_BINDS
+  printf '%s%s\n' "${found:-${STATE_DIR%/}/${INSTANCE_REPO_BIND}}" "${INSTANCE_REPO_SUB}"
+}
+run_instance_repo_smoke() {
+  local image="$1" out rc failed dir
+  dir="$(instance_repo_host_dir)"
+  if [ ! -e "${dir}/.git" ]; then
+    echo "recycle-container: instance repository smoke SKIPPED — ${dir} is not a git checkout yet"
+    return 0
+  fi
+  set +e
+  out="$("${SMOKE_TIMEOUT_CMD[@]+"${SMOKE_TIMEOUT_CMD[@]}"}" docker container run "${SMOKE_ARGS[@]}" \
+    -v "${dir}:${INSTANCE_REPO_DEST}:ro" -w /app "${image}" node --import tsx -e "${INSTANCE_REPO_ENTRY}" "${INSTANCE_REPO_DEST}" "${DAEMON_REPO}" 2>&1)"
+  rc=$?
+  set -e
+  if [ "${rc}" -ne 0 ]; then
+    docker container rm -f "${SMOKE_NAME}" >/dev/null 2>&1 || true
+    failed="$(printf '%s\n' "${out}" | sed -n 's/^INSTANCE-REPO-SMOKE FAIL \([a-z-]*\):.*/\1/p' | paste -sd, -)"
+    recycle_reason "recycle-container: REFUSING — ${image} FAILED the instance repository smoke (exit ${rc}) on ${DAEMON_REPO}: ${failed:-no contract named, so a hang, crash or timeout}." >&2
+    printf '%s\n' "${out}" | tail -n 20 | cut -c1-400 | sed 's/^/  smoke-output| /' >&2
+    echo "  ${CONTAINER_NAME} is untouched and STILL RUNNING on its current image — the replacement was NOT accepted." >&2
+    return 1
+  fi
+  echo "recycle-container: instance repository smoke PASSED on ${DAEMON_REPO} at ${dir}"
+}
 # W1-T12359: the smoke row holds the leftover clean-up and this smoke; the pause row starts after it.
 recycle_phase smoke "\"image_changed\":$([ "${RECYCLE_IMAGE_BEFORE}" = "${PULLED_IMAGE_ID}" ] && echo false || echo true)"
 if ! cleanup_leftover_smoke "before the smoke"; then
@@ -2261,7 +2177,7 @@ if ! cleanup_leftover_smoke "before the smoke"; then
   echo "  The fleet was not paused." >&2
   exit 1
 fi
-if ! run_worker_smoke before_pause "${PULLED_IMAGE_ID}"; then
+if ! run_worker_smoke before_pause "${PULLED_IMAGE_ID}" || ! run_instance_repo_smoke "${PULLED_IMAGE_ID}"; then
   record_recycle_phase smoke "$((SECONDS - RECYCLE_PHASE_AT_S))" '"smoke_at":"before_pause"'
   echo "  The fleet was not paused." >&2
   exit 1
@@ -2271,16 +2187,13 @@ recycle_phase pause '"smoke_at":"before_pause"'
 COMMISSION_PHASE="drain"
 
 # ── 5. PAUSE, THEN WAIT (BOUNDED) FOR IN-FLIGHT WORKERS ─────────────────────────────────────────
-# THE PAUSE MUST GO ON BEFORE THE WAIT, or the wait watches a fleet still admitting new work and can
-# never converge on zero. THE OTHER 2026-08-18 INCIDENT THIS CLOSES: a recycle run without pausing
-# first found three workers mid-run; killing them would have lost the work and stranded their
-# `state/inflight/*.lock` files. If the wait times out, THE PAUSE COMES OFF ON THE WAY OUT — a
-# refusal that leaves the fleet paused forever is a second outage stacked on the first.
-# W1-T4197: A PAUSE ALREADY ON DISK THAT THIS SCRIPT DID NOT WRITE IS THE OPERATOR'S HOLD, and it is left
-# exactly as found — never overwritten here and never removed below. Only a PAUSE naming this script (a
-# crashed earlier recycle's leftover) is superseded, as before. The recycle's own pause is one JSON
-# line whose `reason` names deploy/recycle-container.sh: that is what marks it as the recycle's, and what
-# the drain's pause-reason reader (W1-T5127) keys on, so the reason text must not change.
+# The pause goes on before the wait, or the wait watches a fleet still admitting work and never converges. If
+# the wait times out the pause comes off on the way out, because a refusal that leaves the fleet paused is a
+# second outage.
+# W1-T4197: a PAUSE on disk that this script did not write is the operator's hold. It is never overwritten here
+# and never removed below. Only a PAUSE that names this script (a crashed recycle's leftover) is superseded. The
+# recycle's own pause is one JSON line whose `reason` names deploy/recycle-container.sh. The drain's pause-reason
+# reader (W1-T5127) keys on that text, so it must not change.
 # Remove the PAUSE only if it is still the exact one this run wrote. $1 is the log line for a removal.
 clear_own_pause() {
   if [ -n "${RECYCLE_PAUSE_BODY}" ] && [ -f "${PAUSE_FILE}" ] && [ "$(cat "${PAUSE_FILE}" 2>/dev/null)" = "${RECYCLE_PAUSE_BODY}" ]; then
@@ -2291,30 +2204,46 @@ clear_own_pause() {
   fi
 }
 
-# W1-T5281: A RECYCLE THAT DIES BEFORE IT STOPS THE CONTAINER TAKES ITS PAUSE WITH IT. MEASURED
-# 2026-10-02: the 14:00Z core recycle, started over SSH, wrote this PAUSE at 14:00:56Z and was still in
-# the wait below when the session dropped at 14:26:55Z. The HUP killed it; the only trap was the EXIT
-# temp-file cleanup, so the PAUSE stayed and held every sweep — no review, no dispatch — until an
-# operator re-ran the recycle detached at 14:29Z. A refusal already takes the pause off on the way out
-# (section 5's timeout, the smoke's failure); a signal is one more way out of the same phase.
+# W1-T18505: a wait that ran out, or that a signal ended, hands its pause to the next tick's recycle, once.
+# Taking it off lets new work start, and the next recycle would wait for that from the beginning. So under a
+# caller that will run again (RMD_RECYCLE_HANDOVER=1) the PAUSE stays on in phase "handover", with the second
+# until which it holds. The next tick goes on from it (recycle_continue_handover in deploy/install-host-units.sh);
+# otherwise deploy/release-orphan-recycle-pause.sh releases it after that second. A recycle that already goes on
+# from a handover takes the PAUSE off, so work that never ends cannot hold the fleet for good.
+RECYCLE_HANDOVER_HOLD_S=900
+RECYCLE_FROM_HANDOVER=0
+hand_over_own_pause() {
+  local body
+  [ "${RMD_RECYCLE_HANDOVER:-}" = 1 ] && [ "${RECYCLE_FROM_HANDOVER}" = 0 ] || return 1
+  [ -n "${RECYCLE_PAUSE_BODY}" ] && [ "$(cat "${PAUSE_FILE}" 2>/dev/null)" = "${RECYCLE_PAUSE_BODY}" ] || return 1
+  body="${RECYCLE_PAUSE_BODY%\"phase\":\"waiting\"\}}"
+  [ "${body}" != "${RECYCLE_PAUSE_BODY}" ] || return 1
+  body="${body}\"phase\":\"handover\",\"handoverUntil\":$(($(date -u +%s) + RECYCLE_HANDOVER_HOLD_S))}"
+  printf '%s\n' "${body}" > "${PAUSE_FILE}.handover.$$" && mv -f "${PAUSE_FILE}.handover.$$" "${PAUSE_FILE}" || return 1
+  RECYCLE_IN_FLIGHT_JSON="${RECYCLE_IN_FLIGHT_JSON:+${RECYCLE_IN_FLIGHT_JSON},}\"pause\":\"handed_over\""
+  echo "recycle-container: pause kept for the next tick's recycle, for at most ${RECYCLE_HANDOVER_HOLD_S}s"
+}
+
+# W1-T5281: a recycle that dies before it stops the container takes its pause with it. TRAP (2026-10-02): an SSH
+# session dropped during the wait and the HUP killed the recycle. Its PAUSE stayed and held every review and
+# dispatch until an operator re-ran it.
 #
-# SO WHILE NOTHING HAS BEEN STOPPED, HUP/INT/TERM REMOVE THE PAUSE through clear_own_pause — the
-# W1-T4197 guard, so only the exact body this run wrote ever goes, never an operator's hold — and exit
-# non-zero with a line naming the signal. ONCE `docker stop` HAS BEEN ISSUED (section 6 flips the phase
-# just before it), a signal leaves PAUSE engaged: the old container may already be down and no
-# replacement is running, the same reason a failed or timed-out stop leaves it (run_docker_control).
-# These are SEPARATE traps from the EXIT one, and the handler leaves through `exit`, so
-# recycle_cleanup_tmp still runs exactly as before. Installed BEFORE the PAUSE is written, so no
-# signal can land between the write and the guard; clear_own_pause is a no-op until a body exists.
-# `set +e` first: over a dropped SSH session the terminal is gone and an `echo` can fail, which must
-# never abort the handler before the removal or the exit status.
+# While nothing has been stopped, HUP/INT/TERM remove the PAUSE through clear_own_pause, so an operator's hold is
+# never touched (W1-T4197), and exit non-zero with a line naming the signal. Section 6 flips the phase just
+# before `docker stop`. From then on a signal leaves PAUSE engaged, because the old container may be down with no
+# replacement running, as with a failed stop (run_docker_control).
+#
+# These traps are separate from the EXIT one, and the handler leaves through `exit`, so recycle_cleanup_tmp still
+# runs. They are installed before the PAUSE is written, so no signal can land between the write and the guard.
+# `set +e` comes first because an `echo` to a dropped terminal can fail, which must not abort the handler.
 RECYCLE_SIGNAL_PHASE="waiting"
 recycle_on_signal() {
   local sig="$1" status="$2"
   set +e
+  trap '' PIPE # W1-T18505: the caller that reads this output may be gone, and the pause and the row still have to be written.
   trap - HUP INT TERM
   if [ "${RECYCLE_SIGNAL_PHASE}" = "waiting" ]; then
-    clear_own_pause "recycle-container: pause removed — a recycle that dies before stopping ${CONTAINER_NAME} must not leave the fleet paused"
+    hand_over_own_pause || clear_own_pause "recycle-container: pause removed — a recycle that dies before stopping ${CONTAINER_NAME} must not leave the fleet paused"
     recycle_reason "recycle-container: ABORTED by SIG${sig} before ${CONTAINER_NAME} was stopped — it is untouched and still running. Re-run detached (nohup/setsid) if this was an SSH session." >&2
   else
     recycle_reason "recycle-container: ABORTED by SIG${sig} after docker stop ${CONTAINER_NAME} — PAUSE (if still on disk) is left engaged because no replacement is confirmed running; re-run the recycle to finish." >&2
@@ -2324,11 +2253,11 @@ recycle_on_signal() {
 trap 'recycle_on_signal HUP 129' HUP
 trap 'recycle_on_signal INT 130' INT
 trap 'recycle_on_signal TERM 143' TERM
+trap 'recycle_on_signal PIPE 141' PIPE
 
 mkdir -p "$(dirname "${PAUSE_FILE}")"
-# A human reason may mention this script while investigating it. Only the exact reason field
-# emitted by a prior recycle identifies a stale recycle PAUSE; an unreadable or differently
-# formatted file is conservatively left to its owner.
+# Only the exact reason field written by a prior recycle identifies a stale recycle PAUSE, because a human
+# reason may mention this script. An unreadable or differently formatted file is left to its owner.
 if [ -e "${PAUSE_FILE}" ] && ! grep -qF -- "\"reason\":\"${RECYCLE_PAUSE_REASON}\"" "${PAUSE_FILE}" 2>/dev/null; then
   echo "recycle-container: PAUSE already engaged by someone else — left in place, and never removed by this recycle"
 else
@@ -2351,35 +2280,34 @@ else
         echo "recycle-container: could not record live-writer refusal in ${LEDGER_FILE}" >&2
       exit 1
     fi
+    [ "$(orp_str_field "${EXISTING_RECYCLE_PAUSE}" phase)" != handover ] || RECYCLE_FROM_HANDOVER=1
   fi
   # W1-T9409: the body also names the container this run would stop, the writer's own start time and
   # its phase, so the watchdog tick (deploy/release-orphan-recycle-pause.sh) can PROVE a dead writer
   # stopped nothing — the one case no trap covers (SIGKILL). `reason` is unchanged: W1-T5127 and
   # W1-T5804 key on it. The start time is C-locale UTC, the exact form the release check re-reads.
   RECYCLE_PAUSE_CONTAINER_ID="$(docker inspect --format '{{.Id}}' "${CONTAINER_NAME}" 2>/dev/null | head -n 1 | tr -d '"\\' || true)"
-  RECYCLE_PAUSE_BODY="{\"reason\":\"${RECYCLE_PAUSE_REASON}\",\"requestedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\",\"pid\":$$,\"host\":\"$(hostname)\",\"container\":\"${RECYCLE_PAUSE_CONTAINER_ID}\",\"containerName\":\"${CONTAINER_NAME}\",\"writerStart\":\"${RECYCLE_WRITER_START}\",\"caller\":$(recycle_json_string "$RECYCLE_CALLER"),\"actor_evidence\":${RECYCLE_ACTOR_EVIDENCE},\"phase\":\"waiting\"}"
+  RECYCLE_PAUSE_REQUESTED_AT="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+  RECYCLE_PAUSE_BODY="{\"reason\":\"${RECYCLE_PAUSE_REASON}\",\"requestedAt\":\"${RECYCLE_PAUSE_REQUESTED_AT}\",\"pid\":$$,\"host\":\"$(hostname)\",\"container\":\"${RECYCLE_PAUSE_CONTAINER_ID}\",\"containerName\":\"${CONTAINER_NAME}\",\"writerStart\":\"${RECYCLE_WRITER_START}\",\"caller\":$(recycle_json_string "$RECYCLE_CALLER"),\"actor_evidence\":${RECYCLE_ACTOR_EVIDENCE},\"phase\":\"waiting\"}"
   registry_shadow_observe recycle "$INSTANCE_NAME" "${github_repo:-}" host "$STATE_DIR|$CONTAINER_NAME"
+  # Before the PAUSE: a build that read the PAUSE alone would step aside before the first poll has counted anything.
+  let_builds_stay "$((10#${DOCKER_CONTROL_TIMEOUT_S}))"
   printf '%s\n' "${RECYCLE_PAUSE_BODY}" > "${PAUSE_FILE}"
   echo "recycle-container: PAUSE engaged — new dispatch halts, in-flight work is allowed to finish"
 fi
 recycle_phase wait_for_workers
 
-# THE LOCK COUNT ALONE IS BLIND TO A WHOLE LANE, IN BOTH DIRECTIONS (W1-T1046).
+# The lock count alone misses a whole lane (W1-T1046).
 #
-# `state/inflight/*.lock` is taken by the DISPATCH lane only. The FIX RUNG runs inside the daemon's
-# own sweep, consumes no lane and takes no lock: its worker is spawned with a settings file at
-# `tmp/sweep-fix-settings-<task>-<epoch>.json` into a worktree named `sweep-<task>-<epoch>` (both
-# `src/run-task.ts`), and the ledger shows the same split — every `worker.state` row carries a
-# dispatch-lane run_id and none carries a sweep-shaped one, so a fix-rung worker is invisible to the
-# ledger too. A lock-only wait therefore reads ZERO while such a worker is mid-run and proceeds to
-# `docker rm` it, losing spend that was never recorded (a killed worker writes no `implement.done`).
-# The same blindness cannot EXPLAIN a hang either, which is how a hand-rolled variant of this script
-# that counted PROCESSES instead deadlocked for 1,420s against a worker that would never exit.
+# Only the dispatch lane takes `state/inflight/*.lock`. The fix rung runs inside the daemon's own sweep and takes
+# no lock: its worker uses `tmp/sweep-fix-settings-<task>-<epoch>.json` and a worktree named
+# `sweep-<task>-<epoch>` (src/run-task.ts), and no `worker.state` row names it. TRAP: a lock-only wait reads zero
+# while such a worker runs, and `docker rm` then loses spend that was never recorded. A process-only count fails
+# the other way: it once waited 1,420s for a worker that would never exit.
 #
-# SO BOTH SIGNALS ARE READ, AND THEY DECIDE DIFFERENT THINGS. Locks decide "a lane is occupied,
-# never proceed"; processes decide "something is running that holds no lane, is it busy or hung".
-# THE ASYMMETRY SETS THE DEFAULT: killing a live worker loses unrecorded spend, so anything this
-# cannot positively classify as hung is waited for and then REFUSED, exactly as before.
+# So both signals are read. A lock says that a lane is occupied, so never proceed. A process says that something
+# holds no lane and is either busy or hung. Anything not positively classified as hung is waited for and then
+# refused, because killing a live worker loses unrecorded spend.
 worker_lines() {
   # Keep the outermost matching ancestor, including across non-worker intermediaries. Its age
   # covers the whole invocation; the codex native child is part of its node wrapper's worker.
@@ -2422,68 +2350,43 @@ WORKER_ROOTS
 
 # ── W1-T2556: A LOCK NAMING A CONTAINER THAT NO LONGER EXISTS IS RECLAIMED, NOT WAITED ON ────────
 #
-# THIS SCRIPT IS THE THING THAT PRODUCES THE NEXT BOOT. The header above (section 2) says a
-# host-side script cannot judge a lock's staleness and defers to "the daemon's own next boot" —
-# true for `isHolderStale`'s container branch (src/lib/fs-race-safe.ts, W1-T978), which can only
-# run FROM INSIDE a container. But that deferral is unsound HERE: this recycle is what produces
-# the next boot, so a lock naming a container that is provably gone waits out the full bound,
-# refuses, and the fleet never reaches the boot that was supposed to clear it. MEASURED 2026-09-01:
-# `state/inflight/W1-T2525.lock` named `{"pid":57,"host":"8c8fc20029e2"}`; `docker ps -a` showed
-# `8c8fc20029e2` exited; the recycle refused twice and stayed down until an operator moved the file
-# by hand after reading the same id this script already had.
+# Section 2 leaves a lock's staleness to the daemon's next boot (`isHolderStale`, src/lib/fs-race-safe.ts,
+# W1-T978). That is unsound for the wait, because this recycle is what produces the next boot. TRAP (2026-09-01):
+# `state/inflight/W1-T2525.lock` named an exited container, so the recycle refused twice and the fleet stayed down
+# until an operator moved the file by hand.
 #
-# THE ASYMMETRY THIS PRESERVES: killing a LIVE worker loses unrecorded spend, so anything this
-# cannot POSITIVELY classify as dead is still waited for and then refused, exactly as before. What
-# changes is narrow and one-directional — a lock's `host` moves out of the blocking set ONLY when
-# BOTH of these hold:
-#   1. `host` is SHAPED like a docker container id — `looksLikeContainerId`'s own shape
-#      (src/lib/fs-race-safe.ts): 12 or 64 lowercase hex characters. A `host` that is not
-#      container-id-shaped at all (a hand-named box, a pre-containerisation fixture, a free-form
-#      string) is something docker was never going to recognise, so asking it proves nothing —
-#      that lock's host CANNOT BE RESOLVED and is left exactly as conservative as today.
-#   2. `docker inspect --format '{{.State.Running}}' "${host}"` gives a DEFINITIVE dead answer:
-#      either the command itself FAILS (docker has no such container — ABSENT), or it succeeds
-#      and prints exactly `false` (the container exists but is NOT RUNNING — the measured
-#      incident's exact shape, `docker ps -a` reporting `exited`). Anything else — the command
-#      succeeds and prints `true` (RUNNING), or prints something this script cannot parse as
-#      `true`/`false` — is read as "still alive or unknown" and left alone. A `docker` that is
-#      simply unavailable behaves the same as any other inspect failure on a container-shaped
-#      host: read as ABSENT (rare and no worse than today, since an unavailable `docker` would
-#      already fail every OTHER docker call this script makes).
+# A lock leaves the blocking set only when both of these hold:
+#   1. `host` has the shape of a docker container id, as in `looksLikeContainerId` (src/lib/fs-race-safe.ts): 12
+#      or 64 lowercase hex characters. Asking docker about any other host proves nothing, so that lock stays.
+#   2. `docker inspect --format '{{.State.Running}}' "${host}"` is definitively dead: it fails (the container is
+#      absent) or prints exactly `false` (it is not running). `true`, or any other output, reads as alive or
+#      unknown, and the lock stays. An unavailable `docker` also reads as absent, but it would already fail every
+#      other docker call here.
 #
-# PRINT BEFORE CLEARING, AND NEVER DELETE — the same standing discipline section 2 already applies
-# to every lock this script reads. A reclaimed lock is MOVED, never unlinked, into
-# `${INFLIGHT_DIR}/reclaimed/`, alongside a sibling `.reason` file recording exactly what docker
-# said and when — so a wrong judgement is recoverable and the evidence a lost run needs survives.
+# Print before clearing, and never delete. A reclaimed lock is moved into `${INFLIGHT_DIR}/reclaimed/` beside a
+# `.reason` file that records what docker said and when, so a wrong judgement is recoverable.
 INFLIGHT_CONTAINER_ID_RE='^[0-9a-f]{12}$|^[0-9a-f]{64}$'
 
 lock_host_field() {
-  # Same discipline as deploy/host-update.sh's `expiresAt` extraction: grep/cut, not jq — this
-  # script runs on a host that may have no node, no rmd and no jq. Empty output means unreadable,
-  # malformed, or simply carries no `host` key; every caller below treats that as "cannot resolve".
-  # `|| true` on the pipeline itself: under `set -o pipefail` a malformed lock with NO `host` key
-  # makes `grep` exit 1 (no match), which — unguarded — would abort the WHOLE SCRIPT via `set -e`
-  # the moment `host="$(lock_host_field ...)"` assigns a failed substitution, taking the conservative
-  # "leave it alone" path down with it. Guarded, a malformed lock reaches the empty-output check
-  # below exactly as intended, instead of killing the recycle outright.
+  # grep/cut, not jq, as in deploy/host-update.sh's `expiresAt` extraction: the host may have no node and no jq.
+  # Empty output means unreadable, malformed or no `host` key, and every caller treats it as "cannot resolve".
+  # `|| true` is load-bearing: without it, under `set -e` and `set -o pipefail`, a lock with no `host` key would
+  # abort the whole script at the assignment instead of being left alone.
   grep -ao '"host"[[:space:]]*:[[:space:]]*"[^"]*"' "$1" 2>/dev/null \
     | head -1 \
     | sed -E 's/.*"([^"]*)"[[:space:]]*$/\1/' || true
 }
 
 lock_started_at_field() {
-  # Same discipline as lock_host_field just above, for the same reason: grep/cut, not jq, and the
-  # pipeline is guarded with `|| true` so a lock with no `startedAt` key does not abort the whole
-  # script under `set -e` the moment its (failed) result is assigned.
+  # As in lock_host_field: grep/cut, and `|| true` so a lock with no `startedAt` key does not abort the script.
   grep -ao '"startedAt"[[:space:]]*:[[:space:]]*"[^"]*"' "$1" 2>/dev/null \
     | head -1 \
     | sed -E 's/.*"([^"]*)"[[:space:]]*$/\1/' || true
 }
 
 lock_pid_field() {
-  # Same discipline as lock_host_field and lock_started_at_field above: grep/cut, not jq. Unlike
-  # those two, `pid` is a bare JSON NUMBER (`{"pid":57,"host":"..."}`), never a quoted string, so
-  # there is no closing quote to anchor on — the match simply ends at the first non-digit.
+  # As in lock_host_field, except that `pid` is a bare JSON number (`{"pid":57,"host":"..."}`), so the match ends
+  # at the first non-digit rather than at a closing quote.
   grep -ao '"pid"[[:space:]]*:[[:space:]]*[0-9]*' "$1" 2>/dev/null \
     | head -1 \
     | sed -E 's/.*:[[:space:]]*([0-9]*)$/\1/' || true
@@ -2491,30 +2394,21 @@ lock_pid_field() {
 
 # ── W1-T3611: THE SECOND PROVABLE CASE — A DEAD PID INSIDE THE STILL-RUNNING TARGET CONTAINER ────
 #
-# W1-T2556 (just above) covers "the container this lock names is gone". It does not cover the
-# daemon PROCESS restarting IN PLACE while its SAME container keeps running — `docker inspect` on
-# `host` then answers `true`, so that branch never fires and an orphaned lock blocks every recycle
-# forever. Incident measured and detailed in this task's own plan record (W1-T3611).
+# The daemon process can restart in place while its container keeps running. `docker inspect` then answers `true`,
+# so W1-T2556 never fires and the orphaned lock blocks every recycle.
 #
-# BOTH of the following must hold — either alone is a staleness HEURISTIC, not a fact, and this
-# task's own falsifier catches it: host-match alone sweeps aside a live worker's lock; pid-absence
-# alone reclaims a FOREIGN container's lock on a collision that means nothing about the container
-# this recycle owns.
-#   1. `host` is the RUNNING TARGET container's OWN id — resolved via `docker inspect --format
-#      '{{.Id}}' "${CONTAINER_NAME}"`. A `host` naming any OTHER running container stays exactly as
-#      unresolved as before this task.
-#   2. `docker exec "${host}" sh -c '[ -e /proc/<pid> ]'` gives a DEFINITIVE dead answer — printed
-#      `ABSENT`, from the container's OWN kernel, for the pid the LOCK ITSELF names. Anything else
-#      (pid present, or the probe cannot run at all) is read as "still alive or unknown" and left
-#      alone — the same fail-closed direction W1-T2556 already takes on an unparsable inspect.
+# Both of these must hold. Host-match alone would move a live worker's lock, and pid-absence alone would reclaim
+# another container's lock on a pid collision.
+#   1. `host` is the running target container's own id, from `docker inspect --format '{{.Id}}'
+#      "${CONTAINER_NAME}"`. A `host` naming any other running container stays unresolved.
+#   2. `docker exec "${host}" sh -c '[ -e /proc/<pid> ]'` gives a definitive `ABSENT` for the pid the lock names.
+#      A present pid, or a probe that cannot run, reads as alive or unknown, and the lock stays.
 # ── W1-T12316: A LOCK THAT A PROCESS ON THIS SAME HOST WROTE ──────────────────────────────────────
 #
-# A host-level `rmd run-task` writes the host's own name as `host`, not a container id, so the
-# branch above skipped it. This script runs on that host and CAN test the pid. The verdict is
-# "dead" (no such process) or "used again" (alive, but started more than 2 s after the lock's
-# `startedAt`). Any other answer (alive with the lock's start time, no readable pid, a probe that
-# fails) leaves the lock in place, whatever its age. deploy/rmd-host-cleanup.sh carries the same
-# probe: it is installed as a copy and cannot source this file.
+# A host-level `rmd run-task` writes the host's own name as `host`, not a container id. This script runs on that
+# host and can test the pid. The verdict is "dead" (no such process) or "used again" (alive, but started more than
+# 2 s after the lock's `startedAt`). Any other answer leaves the lock in place, whatever its age.
+# deploy/rmd-host-cleanup.sh carries the same probe: it is installed as a copy and cannot source this file.
 inflight_host_identity() {
   local id
   id="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
@@ -2657,9 +2551,8 @@ reclaim_dead_inflight_locks() {
   [ -d "${INFLIGHT_DIR}" ] || return 0
   local f host verdict running pid probe target_id self_host identity
   self_host="$(hostname 2>/dev/null || true)"
-  # Resolved ONCE per sweep, not per lock — the RUNNING target container's own id never changes
-  # mid-sweep. Empty when `${CONTAINER_NAME}` cannot be resolved at all (e.g. no container yet on a
-  # first-ever run), which the branch below treats as "cannot judge" and leaves every lock alone.
+  # Resolved once per sweep, because the running target's id does not change mid-sweep. When it is empty the
+  # branch below cannot judge, and leaves every lock alone.
   target_id="$(docker inspect --format '{{.Id}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
   for f in "${INFLIGHT_DIR}"/*.lock; do
     [ -e "${f}" ] || continue
@@ -2701,21 +2594,18 @@ reclaim_dead_inflight_locks() {
 
 # ── W1-T6597: A STALLED RECYCLE RECLAIMS ONLY WHAT A FROZEN DAEMON HOLDS ─────────────────────────
 #
-# OBSERVED 2026-10-08: the core daemon (pid 110) wedged in a compute loop; the watchdog named it
-# STALLED and this script refused twice, after 3000s each, on "1 lane-holding and 1 lane-less" — the
-# lock was pid 110's own fix claim and the lane-less worker its own idle CI-JUDGE child. Both
-# reclaims above need a DEAD holder; pid 110 was alive and spinning, so only an operator got out.
+# TRAP (2026-10-08): the core daemon wedged in a compute loop. The STALLED recycle refused twice, on the daemon's
+# own fix claim and its own idle child. The reclaims above need a dead holder, and this one was alive.
 #
-# UNDER A STALLED VERDICT ONLY, AND ONLY ON PROOF — never on a lock's or a worker's age:
-#   (a) the lock's pid and host equal drain.lock's holder (the daemon process itself), and that
-#       host is this recycle's running target container;
-#   (b) that pid wrote no ledger row of any step, daemon.pulse included (W1-T5651), inside the
-#       last STALL_BOUND_S — read from a ledger tail that provably reaches back past the bound.
-# With both, the daemon's own inflight locks MOVE to inflight/reclaimed with a reason naming the
-# verdict and the holder's worktree, and its direct lane-less children stop counting as busy.
-# Worktrees, worker homes and logs are never touched. A failed clause is named and the wait below
-# runs exactly as without a verdict — but the proof is RE-EVALUATED on the drain wait's polls (see
-# evaluate_frozen_daemon_proof below); a lock naming any other pid is never touched.
+# This applies only under a STALLED verdict and only on proof, never on a lock's or a worker's age:
+#   (a) the lock's pid and host equal drain.lock's holder (the daemon process itself), and that host is this
+#       recycle's running target container;
+#   (b) that pid wrote no ledger row of any step, daemon.pulse included (W1-T5651), inside the last STALL_BOUND_S,
+#       read from a ledger tail that provably reaches back past the bound.
+# With both, the daemon's own inflight locks move to inflight/reclaimed with a reason naming the verdict and the
+# holder's worktree, and its direct lane-less children stop counting as busy. Worktrees, worker homes and logs are
+# never touched. A failed clause is named and the wait runs as usual, and the proof is re-evaluated on its polls
+# (see evaluate_frozen_daemon_proof below).
 FROZEN_DAEMON_CHILDREN=" "
 STALL_PROOF_FAILED=""
 STALL_PROOF_ROW_TS=""
@@ -2779,12 +2669,10 @@ HOLDER_WORKTREES_NOTE=""
 # The worktree(s) a lock's holder was using: checked out at the claimed branch for a
 # `fix-branch--<owner>--<repo>--<branch>` claim, or named `run-|sweep-<taskId>-*` for a task lock.
 #
-# W1-T9410: EVERY READ HERE IS BEST-EFFORT, as in lock_host_field. OBSERVED 2026-10-14: all six
-# worktree dirs on the host named a git admin dir that had been pruned, so `sed` on "${gitdir}/HEAD"
-# exited 2 (GNU; BSD exits 1), the unguarded assignment tripped `set -e`, and the STALLED recycle died
-# mid-reclaim with its lock unmoved and its PAUSE on disk. An unreadable `.git` file, or a gitdir with
-# no HEAD, now gives an empty ref: the worktree cannot match a fix-branch claim and is skipped there,
-# while a task lock still matches by the worktree's NAME, which needs no admin dir.
+# W1-T9410: every read here is best-effort, as in lock_host_field. TRAP (2026-10-14): the worktrees named a git
+# admin dir that had been pruned, so an unguarded `sed` on "${gitdir}/HEAD" tripped `set -e`, and the recycle died
+# mid-reclaim with its PAUSE on disk. An unreadable `.git` file or a missing HEAD now gives an empty ref. Such a
+# worktree cannot match a fix-branch claim, but a task lock still matches it by name.
 holder_worktrees() {
   local key d gitdir ref found=""
   key="$(basename "$1" .lock)"
@@ -2809,15 +2697,13 @@ holder_worktrees() {
   printf '%s' "${found}"
 }
 
-# Attribute only by cwd in a counted lock's worktree, never by the lock's pid: it may be the
-# daemon, whose other children (reviews included) still need to block independently.
-# W1-T14947: a review holds state/inflight/reviews/<id>.lock from its claim to its result, between and
-# after its reviewer worker attempts too. Print each such lock that a live review in the TARGET container
-# holds, one path per line. A lock written by another container (one an earlier recycle replaced, whose
-# pid number the new container may have reused), one whose pid is gone, and one the frozen-daemon proof
-# reclaimed print nothing and so never block the drain.
-# W1-T14947: the start time, in epoch seconds, of `pid` inside the target container, read from the container's own
-# /proc (its pids are not this host's). Prints nothing when it cannot be read.
+# Attribute only by cwd in a counted lock's worktree, never by the lock's pid: it may be the daemon, whose other
+# children (reviews included) still need to block independently.
+# W1-T14947: a review holds state/inflight/reviews/<id>.lock from its claim to its result, between and after its
+# reviewer attempts too. Print the path of each lock that a live review in the target container holds. A lock
+# written by another container, one whose pid is gone, and one the frozen-daemon proof reclaimed print nothing.
+# W1-T14947: the start time, in epoch seconds, of `pid` inside the target container, from the container's own
+# /proc, because its pids are not this host's. It prints nothing when that cannot be read.
 container_pid_start_epoch() {
   docker exec "${CONTAINER_NAME}" sh -c '
     b=$(awk "\$1 == \"btime\" { print \$2 }" /proc/stat 2>/dev/null)
@@ -2843,9 +2729,8 @@ live_review_locks() {
     # No readable target hostname or lock host means this run cannot tie the lock to the target: not counted.
     [ -n "${target_host}" ] && [ -n "${host}" ] && [ "${host}" = "${target_host}" ] || continue
     docker exec "${CONTAINER_NAME}" kill -0 "${pid}" >/dev/null 2>&1 || continue
-    # A process that started after the lock was written holds a reused pid, not this review (an in-place restart
-    # killed the review and left its lock): not counted. An unreadable start time keeps the lock counted, and the
-    # drain's own wait still bounds it.
+    # A process that started after the lock was written holds a reused pid, not this review, so it is not counted.
+    # An unreadable start time keeps the lock counted, and the drain's own wait still bounds it.
     lock_epoch="$(epoch_of_started_at "$(lock_started_at_field "${f}")")"
     start_epoch="$(container_pid_start_epoch "${pid}")"
     if printf '%s' "${lock_epoch}:${start_epoch}" | grep -Eq '^[0-9]+:[0-9]+$' && [ "$((start_epoch - lock_epoch))" -gt 2 ]; then
@@ -2856,10 +2741,9 @@ live_review_locks() {
   return 0
 }
 
-# A review can die after a previous drain refusal named its lock. Merely omitting that lock from
-# the next in-flight count is not enough: the supervisor also waits for the refused blocker file
-# to disappear. Move aside only when the target container itself proves the pid absent (or proves
-# it is a reused pid), and retain the original lock and reason for forensics.
+# A review can die after a drain refusal named its lock, and the supervisor waits for that file to disappear, so
+# leaving it out of the count is not enough. Move it aside only when the target container itself proves the pid
+# absent or reused, and keep the original lock and a reason.
 reclaim_dead_review_locks() {
   local f pid host target_host probe lock_epoch start_epoch identity
   [ -d "${INFLIGHT_DIR}/reviews" ] || return 0
@@ -2972,15 +2856,10 @@ CHILDREN
 }
 
 # ── W1-T2598: THE OLDEST IN-FLIGHT WORK THIS RUN ACTUALLY OBSERVED, NAMED IN A TIMEOUT REFUSAL ────
-# A refusal that says only "waited 3000s" makes the operator take the bound's sizing on faith. This
-# reads every blocking lock's own `startedAt` and every lane-less worker's own age (`ps -eo etimes`,
-# already read by worker_lines above) and returns the single oldest age observed, in seconds — the
-# wait that would have been JUST enough to cover the oldest thing this run actually saw, a fact
-# about THIS run rather than a property of the distribution above. Best-effort throughout: a lock
-# this shell cannot parse a `startedAt` out of, or a date implementation that cannot parse it, is
-# skipped rather than aborting the refusal it feeds. The fleet's Mac host has BSD date while the
-# Linux container host has GNU date, so try both dialects and never turn an unparseable timestamp
-# into a healthy-looking zero.
+# From every blocking lock's `startedAt` and every lane-less worker's age, return the oldest age in seconds: the
+# wait that would have covered everything this run saw. It is best-effort, so a lock or date it cannot parse is
+# skipped, never turned into a healthy-looking zero. The Mac host has BSD date and the Linux host has GNU date,
+# so both dialects are tried.
 epoch_of_started_at() {
   local iso="$1" out trimmed
   [ -n "${iso}" ] || return 0
@@ -3091,19 +2970,14 @@ WORKERS
 
 # ── THE FROZEN-DAEMON PROOF IS RE-EVALUATED ON THE DRAIN WAIT'S POLLS, NOT ONCE AT ITS START ──────
 #
-# OBSERVED 2026-10-10: the core daemon froze at 08:22:50Z with its main thread blocked in sync git.
-# The watchdog's STALLED recycle ran this proof ONCE, at 08:25:14Z — the daemon's newest row was then
-# 2.4 min old, so clause (b) failed, its own codex workers and claude-sdk child counted as busy, and
-# the script sat in the WAIT_SECONDS drain without asking again. While that oneshot is activating the
-# watchdog timer does not fire, so nothing else could notice the daemon stayed frozen.
+# TRAP (2026-10-10): a STALLED recycle ran this proof once, while the frozen daemon's newest row was still inside
+# the bound, and then sat in the wait without asking again. The watchdog timer does not fire during that wait, so
+# nothing else could notice.
 #
-# Each poll may now re-run the SAME proof, reclaim_frozen_daemon_holdings above, so a daemon that is
-# frozen at the start, freezes during the wait, or stays frozen is recognised once it has been silent
-# past STALL_BOUND_S. The cadence is ADAPTIVE, read from the evidence, never a new fixed cap:
-#   - clause (b) named the daemon's newest row: the answer cannot change until that row ages past the
-#     bound, so the next re-check is scheduled for exactly then (one tail read per bound, not per poll);
-#   - any other failed clause (no readable holder, a ledger tail that does not reach back): re-checked
-#     on a back-off that doubles from POLL_INTERVAL_S, so an unchanging answer costs ever less I/O.
+# Each poll may re-run reclaim_frozen_daemon_holdings, at a cadence read from the evidence:
+#   - clause (b) named the daemon's newest row: the answer cannot change until that row ages past STALL_BOUND_S, so
+#     the next check is scheduled for exactly then;
+#   - any other failed clause: checked on a back-off that doubles from POLL_INTERVAL_S.
 # Once proven, the holdings are reclaimed exactly once and the proof is not re-run.
 STALL_PROOF_HELD=""
 STALL_RECHECK_AT_S=0
@@ -3135,12 +3009,10 @@ evaluate_frozen_daemon_proof() {
 }
 
 # ── W1-T12243: THE WAIT DOES NOT HOLD THE HOST RECYCLE LOCK ─────────────────────────────────────
-# Read 2026-11-10: a core recycle held the lock for 3,150 s, nearly all of it in this wait, and the
-# other instances could not start a recycle in that time. `docker image prune -a` keeps an image that
-# any container uses, a stopped one too. So a stopped container made from the pulled image keeps it
-# through another recycle's prune or host-update's, and the lock is released for the wait. It is
-# taken again after the wait, before anything is stopped. If the container cannot be made, the lock
-# is held for the whole wait, as before, and recycle.ended says why.
+# Held through the wait, the lock kept the other instances from recycling for 3,150 s (read 2026-11-10).
+# `docker image prune -a` keeps an image that any container uses, a stopped one too. So a stopped container made
+# from the pulled image protects it, and the lock is released for the wait and taken again before anything is
+# stopped. If that container cannot be made, the lock is held for the whole wait and recycle.ended says why.
 RECYCLE_TARGET_ID=""
 if [ "${HOST_RECYCLE_LOCK_HELD}" = "1" ]; then
   lock_hold_note=""
@@ -3171,15 +3043,22 @@ if [ "${HOST_RECYCLE_LOCK_HELD}" = "1" ]; then
 fi
 
 evaluate_frozen_daemon_proof
+# W1-T18505: THE WAIT IS MEASURED BY THE CLOCK. Adding POLL_INTERVAL_S per poll left out the poll's own docker calls: on
+# 2026-12-23 a wait of over an hour counted 1,550s, so its 3000s limit lay beyond the end of the tick.
+fit_wait_to_caller
+wait_started_s="$(date -u +%s)"
 waited=0
 while :; do
   reclaim_dead_inflight_locks
   n=0
   counted_locks=""
+  fix_rounds=0
   for f in "${INFLIGHT_DIR}"/*.lock; do
     [ -e "${f}" ] || [ -L "${f}" ] || continue
     n=$((n + 1))
     counted_locks="${counted_locks}${f}"$'\n'
+    # By run id (FIX_CLAIM_RUN_ID in src/lib/deployer.ts), not by file name: a build that repairs its own PR takes the same file.
+    case "$(lock_run_id_field "${f}")" in *:fix-claim:[0-9]*:[0-9]*) fix_rounds=$((fix_rounds + 1)) ;; esac
   done
   # W1-T14947: a live review is in flight like a lane, so the same bounded wait covers it.
   review_locks="$(live_review_locks)"
@@ -3190,6 +3069,12 @@ while :; do
   done <<REVIEW_LOCKS
 ${review_locks}
 REVIEW_LOCKS
+  # Lane-less workers do not count here: a build may have started one, and the two would then wait for each other.
+  if [ -n "${BUILDS_STAY_SINCE_S}" ] && { [ "${fix_rounds}" -gt 0 ] || [ -n "${review_locks}" ]; }; then
+    renew_builds_stay
+  else
+    call_builds_in
+  fi
 
   # Lane-less workers, split by age. `busy` blocks the recycle exactly like a lock does; `hung` does
   # not, because it never will.
@@ -3222,9 +3107,8 @@ ${worker_snapshot}
 WORKERS
 
   if [ "${n}" -eq 0 ] && [ "${lane_less_busy}" -eq 0 ]; then
-    # PRINT BEFORE CLEARING, ALWAYS — the standing rule, and the only reason the forensics that
-    # produced this predicate were possible at all. A hung worker is reported in full BEFORE the
-    # container carrying it is removed, because afterwards its `/proc` is gone for good.
+    # Print before clearing, always. A hung worker is reported in full before its container is removed, because
+    # afterwards its `/proc` is gone for good.
     if [ -n "${lane_less_hung}" ]; then
       echo "recycle-container: proceeding PAST lane-less worker(s) judged hung (>= ${HUNG_WORKER_AGE_S}s, no inflight lock):" >&2
       printf '%s' "${lane_less_hung}" | while read -r hpid hage; do
@@ -3232,12 +3116,10 @@ WORKERS
         echo "  pid ${hpid}  age ${hage}s  predicate: fix-rung shape (sweep-fix-settings) AND age >= ${HUNG_WORKER_AGE_S}s AND zero inflight locks" >&2
         docker exec "${CONTAINER_NAME}" sh -c "tr '\\0' ' ' < /proc/${hpid}/cmdline 2>/dev/null; echo; readlink /proc/${hpid}/cwd 2>/dev/null" 2>/dev/null \
           | sed 's/^/    /' >&2 || true
-        # ONE LINE PER WORKER, appended. Nothing is cleaned here: the processes die with the
-        # container, and every mount-side leftover already has a daemon-side owner that fires on the
-        # next boot — `reapStaleWorktrees` (src/lib/worker.ts) for the `sweep-*` worktree,
-        # `sweepTmp` for `tmp/`, the worker-home sweep for `worker-home-*`. Duplicating them here
-        # would put a second, host-side deleter on paths a live container may still be using.
-        # `.git/config.lock` is W1-T1036's subject and is deliberately not touched.
+        # One line per worker, appended. Nothing is cleaned here: the processes die with the container, and the
+        # daemon's next boot owns every mount-side leftover (`reapStaleWorktrees` in src/lib/worker.ts for
+        # `sweep-*` worktrees, `sweepTmp` for `tmp/`, the worker-home sweep for `worker-home-*`). A second deleter
+        # here could remove paths a live container still uses. `.git/config.lock` belongs to W1-T1036.
         if [ -d "$(dirname "${LEDGER_FILE}")" ]; then
           printf '{"ts":"%s","run_id":"RECYCLE-%s","task_id":"RECYCLE","step":"recycle.hung_worker_passed","lane":"deploy","pid":%s,"age_s":%s,"age_bound_s":%s,"predicate":"fix-rung shape and over age bound and zero inflight locks","cleaned":"none — worktree/tmp/worker-home have daemon-side owners","host":"%s"}\n' \
             "$(date -u +%Y-%m-%dT%H:%M:%S.000Z)" "$$" "${hpid}" "${hage}" "${HUNG_WORKER_AGE_S}" "$(hostname)" >> "${LEDGER_FILE}" || true
@@ -3247,6 +3129,7 @@ WORKERS
     echo "recycle-container: no in-flight workers — safe to proceed"
     break
   fi
+  RECYCLE_IN_FLIGHT_JSON="\"lane_holding\":${n},\"lane_less\":${lane_less_busy}"
   if [ "${waited}" -ge "${WAIT_SECONDS}" ]; then
     OLDEST_AGE_S="$(oldest_inflight_age_s)"
     recycle_reason "recycle-container: REFUSING — ${n} lane-holding and ${lane_less_busy} lane-less worker(s) still in flight after ${WAIT_SECONDS}s." >&2
@@ -3281,18 +3164,17 @@ REVIEW_LOCKS
     fi
     echo "  ${CONTAINER_NAME} is untouched — killing it now would lose this work and strand these" >&2
     echo "  locks. Widen the wait with RMD_RECYCLE_WAIT_S, or re-run once these finish." >&2
-    clear_own_pause "recycle-container: pause removed — the refusal above must not leave the fleet paused" >&2
+    hand_over_own_pause >&2 || clear_own_pause "recycle-container: pause removed — the refusal above must not leave the fleet paused" >&2
     exit 1
   fi
   echo "recycle-container: ${n} lane-holding + ${lane_less_busy} lane-less worker(s) still in flight, waited ${waited}s/${WAIT_SECONDS}s — polling"
   sleep "${POLL_INTERVAL_S}"
-  waited=$((waited + POLL_INTERVAL_S))
+  waited=$(($(date -u +%s) - wait_started_s))
   RECYCLE_WAITED_S="$waited"
   evaluate_frozen_daemon_proof
 done
-# W1-T12243: take the host recycle lock again, with the same wait limit, before anything below can
-# stop, start or prune, and hold it to the end. Another recycle may have run in the wait, so the
-# PAUSE that held dispatch and the target container must still be the ones this run waited on.
+# W1-T12243: take the host recycle lock again, with the same wait limit, and hold it to the end. Another recycle
+# may have run in the wait, so the PAUSE and the target container must still be the ones this run waited on.
 if [ -n "${RECYCLE_TARGET_ID}" ] && [ "${HOST_RECYCLE_LOCK_HELD}" = "0" ]; then
   if ! rmd_take_host_recycle_lock "${HOST_RECYCLE_LOCK}" "${INSTANCE_NAME:-unscoped}" "${HOST_RECYCLE_LOCK_WAIT_S}" "${HOST_RECYCLE_LOCK_POLL_S}"; then
     recycle_reason "recycle-container: REFUSING — another image recycle (${RMD_HOST_RECYCLE_LOCK_HOLDER}) still holds the host recycle lock after the wait." >&2
@@ -3321,16 +3203,14 @@ if [ -n "${RECYCLE_TARGET_ID}" ] && [ "${HOST_RECYCLE_LOCK_HELD}" = "0" ]; then
 fi
 
 # ── 5.5. THE SMOKED IMAGE MUST STILL EXIST AFTER THE WAIT ───────────────────────────────────────
-# READ 2026-10-10 04:27–04:44Z: core pulled, then drained 17 min for a worker; meanwhile the site
-# instance recycled twice, moved the shared tag and ran section 8's `docker image prune -af`, which
-# removes EVERY image no container references. Core's pulled, now untagged image was reclaimed and
-# its smoke failed with docker's bare "No such image". So the smoked id is proven to still exist
-# after the wait: an image gone during the drain gets ONE re-pull of the same ref (whatever it now
-# resolves to) and a second smoke on that id before `docker stop`, or a refusal that names the cause.
+# TRAP (2026-10-10): during core's drain another instance's `docker image prune -af` removed core's pulled image,
+# which no container referenced, and the smoke failed with a bare "No such image". So an image that is gone after
+# the wait gets one re-pull of the same ref and a second smoke on the new id before `docker stop`, or a refusal
+# that names the cause.
 if ! docker image inspect "${PULLED_IMAGE_ID}" >/dev/null 2>&1; then
   echo "recycle-container: pulled image ${PULLED_IMAGE_ID} is gone after the wait; re-pulling ${REF} once" >&2
   REPULLED_IMAGE_ID=""
-  if docker pull "${REF}" >/dev/null 2>&1; then
+  if [ -z "${LOCAL_IMAGE_ID}" ] && docker pull "${REF}" >/dev/null 2>&1; then
     REPULLED_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${REF}" 2>/dev/null || true)"
   fi
   if [ -z "${REPULLED_IMAGE_ID}" ]; then
@@ -3344,7 +3224,8 @@ if ! docker image inspect "${PULLED_IMAGE_ID}" >/dev/null 2>&1; then
   echo "recycle-container: re-pulled image id ${PULLED_IMAGE_ID}"
   COMMISSION_PHASE="smoke"
   recycle_phase smoke
-  if ! cleanup_leftover_smoke "before the smoke" || ! run_worker_smoke after_wait "${PULLED_IMAGE_ID}"; then
+  if ! cleanup_leftover_smoke "before the smoke" || ! run_worker_smoke after_wait "${PULLED_IMAGE_ID}" ||
+    ! run_instance_repo_smoke "${PULLED_IMAGE_ID}"; then
     record_recycle_phase smoke "$((SECONDS - RECYCLE_PHASE_AT_S))" '"smoke_at":"after_wait"'
     clear_own_pause "recycle-container: pause removed — the refusal above must not leave the fleet paused" >&2
     exit 1
@@ -3383,14 +3264,11 @@ record_recycled_cadence_child() {
 }
 
 # ── 6. STOP + REMOVE THE OLD CONTAINER, CLEAR THE PAUSE, START THE NEW ONE ──────────────────────
-# `docker stop` (not `-f`/`kill`) sends SIGTERM first, giving the daemon's own signal handler a
-# chance to release the drain lock cleanly before this script ever removes the container — the
-# graceful half of the fix for the 2026-08-18 drain-lock incident; section 2 above is the honest
-# backstop for whatever that handler cannot reach.
+# `docker stop` (not `-f`/`kill`) sends SIGTERM first, so the daemon's own handler can release the drain lock.
+# Section 2 is the backstop for what that handler cannot reach.
 #
-# THE PAUSE MUST COME OFF BEFORE THE START, never after: the new container reads the SAME bind
-# mount, so a pause left in place would make it come up paused with no dispatch — this marker is a
-# file in shared state, not process state, and the new container has no memory of who set it.
+# The pause comes off before the start, never after: it is a file on the shared bind mount, so the new container
+# would come up paused with no dispatch.
 selected_registry_image "${PULLED_IMAGE_ID}"
 if [ "${CONTAINER_EXISTS}" -eq 1 ]; then
   # W1-T5281: from here a signal leaves PAUSE engaged — the stop may land even if this script does not.
@@ -3523,7 +3401,7 @@ elif [ "${SELECTED_REGISTRY_ACTIVE}" != 1 ] && declare -F rmd_launch_instance_na
 fi
 DOCKER_RUN_ARGS+=(-e "RMD_SERVE_API_URL=${SERVE_API_URL}")
 LAUNCH_IMAGE="${REF}"
-if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
+if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ -n "${LOCAL_IMAGE_ID}" ]; then LAUNCH_IMAGE="${PULLED_IMAGE_ID}"; fi
 DOCKER_RUN_ARGS+=("${LAUNCH_IMAGE}" ./bin/rmd daemon --repo "${DAEMON_REPO}" --allow-self-target)
 selected_registry_recheck
 selected_registry_mounts "${DOCKER_RUN_ARGS[@]}"
@@ -3541,10 +3419,8 @@ else
 fi
 
 # ── 7. PROVE IT — THE STARTED CONTAINER'S IMAGE MUST BE THE DIGEST JUST PULLED ──────────────────
-# `docker inspect --format '{{.Image}}'` against the id captured in section 4 is the only proof this
-# recycle actually took: a container that STARTED is not evidence it started on the image this run
-# just obtained. This is deploy/verify-image.sh's own rule applied to the running container rather
-# than a probe container: never report a verdict on an image you have not confirmed you just got.
+# `docker inspect --format '{{.Image}}'` against the id captured in section 4 is the only proof this recycle took.
+# A started container is not evidence of which image it started on. deploy/verify-image.sh applies the same rule.
 STARTED_IMAGE_ID="$(docker inspect --format '{{.Image}}' "${CONTAINER_NAME}" 2>/dev/null || true)"
 if [ -z "${STARTED_IMAGE_ID}" ] || [ "${STARTED_IMAGE_ID}" != "${PULLED_IMAGE_ID}" ]; then
   recycle_reason "recycle-container: FAILED RECYCLE — ${CONTAINER_NAME} is running image ${STARTED_IMAGE_ID:-<none>}," >&2
@@ -3564,10 +3440,9 @@ if [ -n "${RESOURCE_POLICY_HIGH_MIB}" ] && command -v resource_policy_probe_memo
 fi
 
 # ── 7.5. PROVE THE PROVIDER RUNTIME MOUNTS SELECTED BEFORE LAUNCH ──
-# Image identity is not runtime eligibility. Compare the running container with the exact state,
-# Claude and optional provider mounts selected above. The verifier prints no host source and reads
-# no credential or config content. A failure happens AFTER docker run by construction, so keep the
-# replacement alive for diagnosis; stopping or retrying here would destroy the evidence.
+# Compare the running container with the exact state, Claude and optional provider mounts selected above. The
+# verifier prints no host source and reads no credential or config content. A failure leaves the replacement
+# running for diagnosis, because stopping or retrying it would destroy the evidence.
 if RUNTIME_CONTRACT_VERDICT="$("${RUNTIME_CONTRACT_FILE}" --container "${CONTAINER_NAME}" "${RUNTIME_CONTRACT_EXPECT_ARGS[@]}")"; then
   echo "recycle-container: runtime contract healthy — ${RUNTIME_CONTRACT_VERDICT}"
 else
@@ -3699,52 +3574,31 @@ if command -v recycle_actions_run >/dev/null 2>&1; then
 fi
 
 # ── 8. RECLAIM THE IMAGE THIS RECYCLE REPLACED (W1-T2585) ───────────────────────────────────────
-# EVERY RECYCLE PULLED ~6GB AND REMOVED NOTHING. MEASURED 2026-09-01: docker images held 22.92G of
-# a 29G disk at 100% full; a manual prune reclaimed 4.549GB. The failure did not surface as a disk
-# alarm — the daemon exited 1, workers failed checkout, and deploy/verify-image.sh emitted three
-# confident and WRONG product diagnoses (W1-T2571 owns that misreporting). Nothing in the fleet
-# said "the disk is full".
+# Every recycle pulls about 6GB. TRAP (2026-09-01): with nothing removed, images filled the disk. The daemon exited
+# 1, workers failed checkout and deploy/verify-image.sh printed wrong diagnoses (W1-T2571), but nothing said that
+# the disk was full. deploy/host-update.sh also reclaims, in a full update and on its nightly `--reclaim-only` run,
+# but the recycle is the ordinary action after a merge, so it reclaims what it replaced itself.
 #
-# deploy/host-update.sh has reclaimed since 2026-08-08, and that is NOT this path: host-update is
-# the operator's full update run, while the recycle is the ordinary action after any merge to a
-# baked path. Its `--reclaim-only` mode exists so a reclaim can run on a schedule, but MEASURED
-# 2026-09-04 that flag is named by no workflow and no npm script — only by a COMMENT in
-# scripts/fleet-heartbeat.sh — so nothing reclaims between operator-initiated host-updates.
+# This must run here and nowhere earlier. Section 7 has just proven that the new container runs on
+# `PULLED_IMAGE_ID`, so that digest is referenced and the replaced image is not. Between `docker rm` and the new
+# start no container references the new image, and a prune there would delete it.
 #
-# ── WHY HERE, AND NOWHERE EARLIER IN THIS FILE ─────────────────────────────────────────────────
-# The one hard constraint is NEVER REMOVE AN IMAGE THAT IS IN USE: taking the running container's
-# image, or the digest this run just pulled, makes the host unrecoverable rather than merely full.
-# This position makes that safe BY CONSTRUCTION rather than by care. Section 7 above has just
-# proven the new container is running ON `PULLED_IMAGE_ID`, so that digest is referenced and cannot
-# be pruned; the image this recycle replaced is, by the same fact, referenced by nothing. Anywhere
-# earlier — in particular the window between `docker rm` and `docker run` — NO container references
-# the new image either, and a prune there would delete the image the recycle is about to start.
+# The guard is explicit rather than trusting `docker image prune -a`'s own "unreferenced" rule. The protected set
+# is computed first, from the containers themselves, and inspected again afterwards. A protected id that is gone
+# is reported as a failed reclaim.
 #
-# ── THE GUARD IS EXPLICIT, NOT `prune`'s DEFAULTS ──────────────────────────────────────────────
-# The rationale requires proving the protection rather than trusting `docker image prune -a`'s own
-# "unreferenced" rule. So the protected set is computed first, from the containers themselves, and
-# re-inspected afterwards: if any protected id is gone after the prune, that is reported as a
-# FAILED reclaim. A prune whose defaults ever changed would be caught by that check rather than by
-# an unrecoverable host.
+# A prune that matches nothing exits 0 and prints "Total reclaimed space: 0B", which reads like one that worked, so
+# the zero case is stated in words.
 #
-# ── AND A ZERO IS STATED, NEVER IMPLIED ────────────────────────────────────────────────────────
-# A prune that matches nothing exits 0 and prints "Total reclaimed space: 0B", which reads exactly
-# like one that worked. The reclaimed figure is echoed on its own line either way, and the zero
-# case says so in words.
+# Volumes are never pruned, as in host-update.sh. `docker container prune` is not run either, because an exited
+# ad-hoc worker cannot be told from junk here (W1-T2725).
 #
-# Volumes are never pruned — same rule host-update.sh states, and there is no flag here to enable
-# it. `docker container prune` is NOT run either: it removes STOPPED containers, and an ad-hoc
-# worker that has exited is indistinguishable from junk from here (the W1-T2725 reasoning).
-#
-# ── EXCEPT THIS RECYCLE'S OWN LEFTOVER SMOKE (W1-T5706) ────────────────────────────────────────
-# READ 2026-10-04: two Created `*-worker-smoke` containers held 4.0 GB images each, and the reclaim
-# read 0B every time. Section 5.5's smoke runs with `--rm` and is removed only on its failure path,
-# so one left in Created state outlives the run and pins its image through the protected set. That
-# ONE name is ours by construction, so a non-running container named EXACTLY `${SMOKE_NAME}` is
-# removed before the protected set is read. `--filter name=` is a substring match, hence the exact
-# re-check; `rm` has no `-f`, so docker itself refuses a running one. No other name is ever removed.
-# And when the prune still frees nothing, every image held ONLY by stopped containers is named with
-# its unique bytes and its pinning containers — for the operator to judge, never removed from here.
+# The one exception is this recycle's own leftover smoke (W1-T5706). A smoke container left in the Created state
+# outlives its run and pins its image through the protected set, and the reclaim then reads 0B every time. So a
+# non-running container named exactly `${SMOKE_NAME}` is removed first. `--filter name=` is a substring match, hence
+# the exact re-check, and `rm` has no `-f`, so docker refuses a running one. No other name is ever removed. When the
+# prune still frees nothing, each image held only by stopped containers is named with its unique bytes and those
+# containers, for the operator to judge.
 if [ "${RMD_RECYCLE_SKIP_RECLAIM:-0}" = "1" ]; then
   echo "recycle-container: reclaim SKIPPED (RMD_RECYCLE_SKIP_RECLAIM=1)"
 else
@@ -3755,14 +3609,12 @@ else
   PROTECTED_IMAGE_IDS="$(printf '%s\n%s\n' "${PROTECTED_IMAGE_IDS}" "${PULLED_IMAGE_ID}" | sed '/^$/d' | sort -u)"
   echo "recycle-container: reclaiming unreferenced images ($(printf '%s\n' "${PROTECTED_IMAGE_IDS}" | sed '/^$/d' | wc -l | tr -d ' ') protected)"
 
-  # `|| true`: a prune failure is NON-FATAL, exactly as in host-update.sh. The recycle has already
-  # succeeded by this point, and failing it now over a housekeeping step would report a good
-  # recycle as a bad one. The error text still prints.
+  # `|| true`: a prune failure is not fatal, as in host-update.sh. The recycle has already succeeded, and the error
+  # text still prints.
   RECLAIM_OUTPUT="$(docker image prune -af 2>&1 || true)"
   RECLAIMED="$(printf '%s\n' "${RECLAIM_OUTPUT}" | sed -n 's/^Total reclaimed space: //p' | tail -1)"
 
-  # THE FALSIFIER THE RATIONALE ASKS FOR: every protected id must still resolve. This is the check
-  # that would catch a prune which reached further than its documented scope.
+  # Every protected id must still resolve. This catches a prune that reached further than its documented scope.
   RECLAIM_TOOK_A_PROTECTED_IMAGE=""
   while IFS= read -r protected_id; do
     [ -n "${protected_id}" ] || continue

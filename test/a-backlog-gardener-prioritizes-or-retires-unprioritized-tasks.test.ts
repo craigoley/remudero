@@ -130,7 +130,8 @@ test("W1-T4941: a quiet day cannot retire an unproven task", (t) => {
   const inv = backlogInventory(f.sources);
   assert.deepEqual(inv.candidates[0]?.disposition, { kind: "band", band: 4 });
   assert.match(inv.candidates[0]!.reason, /task remains valid/);
-  assert.equal(inv.candidates[0]!.evidence.symptoms[0]?.earlier, 1);
+  // W1-T17208: the cited symptom is read over the two days judgeBacklog compares; the row sits in the previous day.
+  assert.deepEqual(inv.candidates[0]!.evidence.symptoms[0], { step: "dispatch.value.refused", recent: 0, previousDay: 1 });
 });
 
 test("backlog stale actions preserve explicit operator priorities at the write boundary", async (t) => {

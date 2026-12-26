@@ -17,17 +17,22 @@ design working as built, not a revert.
   returns exactly that sha. The run branch `run-W1-T13862-1795126442000` is no longer on origin.
 - Earlier commit on the same branch: `40d7e1634d`, the CI-red head recorded in the W1-T13916
   record (coverage-shard 12/12, run 44631962397).
-- State: closed, not merged. Evidence from git, not from a live read:
+- LIVE READ gh pr view 19769 on 2026-12-21T10:09:15.625Z, run by the harness:
+
+  ```sh
+  gh pr view 19769 --repo craigoley/remudero --json number,title,state,headRefName,baseRefName,createdAt,closedAt,mergedAt,mergeCommit
+  ```
+
+  GitHub returned `state: CLOSED`, `closedAt: 2026-11-20T01:59:27Z`, `mergedAt: null`,
+  and `mergeCommit: null`. The closing comment and the reason stated in it remain unmeasured
+  because the query omitted `comments`.
+- Git and task-record evidence for the closure and rebuild:
   - `git ls-remote origin 'refs/pull/19769/*'` lists only `head`. There is no `merge` ref.
   - origin/main commit `b23b265754` (#21051) says W1-T13904 "asked about #19769 ... closed
     unmerged and their work merged as #20110".
   - The W1-T13904 record says why: "REBUILD of W1-T13862, filed by the sweep (W1-T12709) from
     pull/19769 at 32adc5ad94: the design hold covers 1 red checks and no criterion; a red check
     cannot leave the task, so the pull request is closed and rebuilt as a held task."
-- Closing comment and closing time: NOT READ. The `gh` read-cooldown hook (floor 180 s,
-  W1-T3275) refused every `gh pr view 19769` this run, so the comment text and `closedAt` are
-  unverified here. The reason is the sweep closure quoted above, not a human decision. A live
-  `gh pr view 19769 --json state,closedAt,comments` would settle the wording.
 - Why it needed the hold: the red check was the W1-T13853 compile-cache expectation in
   `test/a-static-author-admits-its-nested-checks-once.test.ts`. That file was outside
   W1-T13862's `files:`, and the acceptance author gate refused the fix inside the PR as
@@ -102,7 +107,7 @@ sweep-rebuilt tasks through the rebuild's `Remudero-Task` trailer. This note doe
 
 ## Method and limits
 
-Git only, plus `git ls-remote`. A live `gh` read was refused by the cooldown hook, so the
-closing comment text and closing time are unverified (section 1).
+The 2026-12-10 diagnosis used Git and `git ls-remote` after the GitHub read cooldown hook
+refused its reads. The 2026-12-21 harness read supplied the close state and timestamp (section 1).
 
 This task changed no plan record or source file.

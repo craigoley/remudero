@@ -341,7 +341,8 @@ test("observe mode runs the worker without the broker when it cannot start, and 
   };
   const result = await fixtureSpawn(run, { mode: "observe", checkVersion: () => "ok", startProxy: async () => { throw new Error("proxy startup failed: bind unavailable"); } });
   assert.equal(result.egressUnenforced, "proxy startup failed: bind unavailable");
-  assert.equal(typeof seen[0], "string", "the worker got the settings file unchanged, exactly as before the broker");
+  assert.equal((seen[0] as { sandbox: { network: { httpProxyPort?: number } } }).sandbox.network.httpProxyPort, undefined,
+    "the worker got its policy without a broker port, exactly as before the broker");
   const drift = await fixtureSpawn(run, { mode: "observe", checkVersion: () => { throw new Error("version drift"); } });
   assert.equal(drift.egressUnenforced, "version drift");
 });

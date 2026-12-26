@@ -4,11 +4,16 @@
 // push path's to judge. Every fixture here is a real gitRepo() clone of a bare origin.
 
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
+import { sandboxPlaceholderPaths } from "#src/lib/porcelain-status.js";
 import { QuietRoundEndedError, type QuietWatchdogOptions } from "../src/lib/quiet-worker-watchdog.js";
+import { commitCodexWriterEdits, spawnCodexWorker } from "#src/lib/worker-provider.js";
+import { worktreeAdd } from "#src/lib/worker.js";
 import * as runTask from "../src/run-task.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "./helpers/git-repo.js";
 
@@ -100,7 +105,7 @@ function quietEndRound(cwd: string) {
   const handle = { observer: () => {}, tick: async () => {}, start: () => () => {} };
   const spawn = runTask.watchDispatchSpawn((async () => { throw new Error("The operation was aborted"); }) as never, watch,
     { runWatchdog: ((options: QuietWatchdogOptions) => { captured.push(options); return handle; }) as never });
-  return { spawn, endRound: () => captured[0].endRound!("stalled", undefined) };
+  return { spawn, endRound: (trigger?: "recycle") => captured[0].endRound!("stalled", trigger) };
 }
 
 test("W1-T8008: a quiet-worker checkpoint keeps undeclared work", async () => {
@@ -153,4 +158,167 @@ test("W1-T8008: a conflicted file still refuses the checkpoint", async () => {
     withLiveWritesAllowed(() => runTask.commitAndPushRestartCheckpoint(merged.work.dir, { files: ["src/declared.ts"], acceptance: [] }, TASK, "worker")),
     /restart checkpoint refused: unresolved merge conflict outside the declared paths in src\/shared\.ts/);
   assert.equal(merged.origin.git("rev-parse", merged.branch), mergedBefore, "nothing was pushed");
+});
+
+const BODY = Array.from({ length: 20 }, (_, i) => `export const line${i} = ${i};\n`).join("");
+
+test("W1-T18516: a checkpoint keeps a staged rename, and its commit deletes the old path", async () => {
+  const { origin, work, branch } = rig();
+  write(work.dir, "test/review/old-name.test.ts", BODY);
+  work.git("add", "-A");
+  work.git("commit", "--quiet", "-m", "seed the test");
+  work.git("mv", "test/review/old-name.test.ts", "test/review/new-name.test.ts");
+  write(work.dir, "src/declared.ts", "export const a = 1;\n");
+  assert.match(work.git("status", "--porcelain", "-z"), /R {2}test\/review\/new-name\.test\.ts\0test\/review\/old-name\.test\.ts\0/);
+  const rigged = quietEndRound(work.dir);
+  const ended = await withLiveWritesAllowed(() => rigged.endRound());
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.deepEqual(files(origin, branch), ["src/declared.ts", "test/review/new-name.test.ts"]);
+  assert.equal(work.git("status", "--porcelain"), "");
+  await assert.rejects(rigged.spawn({} as never), (error) => {
+    assert.ok(error instanceof QuietRoundEndedError);
+    assert.deepEqual(error.detail.undeclaredPaths, ["test/review/new-name.test.ts", "test/review/old-name.test.ts"]);
+    return true;
+  });
+});
+
+test("W1-T18516: a checkpoint keeps a rename whose old path holds a new file", async () => {
+  const { origin, work, branch } = rig();
+  write(work.dir, "test/moved.test.ts", BODY);
+  work.git("add", "-A");
+  work.git("commit", "--quiet", "-m", "seed the test");
+  work.git("mv", "test/moved.test.ts", "test/moved-to.test.ts");
+  write(work.dir, "test/moved.test.ts", "export const fresh = true;\n");
+  const rigged = quietEndRound(work.dir);
+  const ended = await withLiveWritesAllowed(() => rigged.endRound());
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.equal(origin.git("show", `${branch}:test/moved.test.ts`), "export const fresh = true;");
+  assert.deepEqual(files(origin, branch), ["test/moved-to.test.ts", "test/moved.test.ts"]);
+});
+
+test("W1-T18516: a checkpoint keeps a staged copy and leaves its source alone", async () => {
+  const { origin, work, branch } = rig();
+  write(work.dir, "src/source.ts", BODY);
+  work.git("add", "-A");
+  work.git("commit", "--quiet", "-m", "seed the source");
+  work.git("config", "status.renames", "copies");
+  write(work.dir, "src/copy.ts", BODY);
+  write(work.dir, "src/source.ts", `${BODY}export const more = 1;\n`); // git names a copy only of a source changed beside it
+  work.git("add", "-A");
+  assert.match(work.git("status", "--porcelain", "-z"), /C {2}src\/copy\.ts\0src\/source\.ts\0/);
+  const rigged = quietEndRound(work.dir);
+  const ended = await withLiveWritesAllowed(() => rigged.endRound());
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.deepEqual(files(origin, branch), ["src/copy.ts", "src/source.ts"]);
+  assert.equal(work.git("status", "--porcelain"), "");
+});
+
+// W1-T18810: an agent's sandbox makes empty files at the config names it write-protects and removes them when its command
+// ends. A restart ends the worker in the middle of a command, so the checkpoint committed 22 of them: wild-trails #276,
+// and remudero-console #2836, which merged them.
+/** The 22 files of wild-trails #276. */
+const LEFT_BEHIND = [
+  ".bash_profile", ".bashrc", ".claude/agents", ".claude/commands", ".claude/hooks", ".claude/launch.json", ".claude/loop.md",
+  ".claude/output-styles", ".claude/routines", ".claude/scheduled_tasks.json", ".claude/settings.json", ".claude/settings.local.json",
+  ".claude/skills", ".claude/workflows", ".gitconfig", ".gitmodules", ".mcp.json", ".profile", ".ripgreprc", ".vscode", ".zprofile", ".zshrc",
+];
+
+/** The rig with those files in the worktree, beside the worker's one edit. */
+function interrupted(edit = true) {
+  const built = rig();
+  if (edit) write(built.work.dir, "src/declared.ts", "export const a = 1;\n");
+  for (const path of LEFT_BEHIND) write(built.work.dir, path, "");
+  return built;
+}
+
+const saveForRestart = (dir: string, declared: string[]) => withLiveWritesAllowed(() =>
+  runTask.commitAndPushRestartCheckpoint(dir, { files: declared, acceptance: [] }, TASK, "worker"));
+
+test("W1-T18810: a restart checkpoint leaves out the sandbox's empty files", async () => {
+  const { origin, work, branch } = interrupted();
+  write(work.dir, "docs/note.md", "undeclared work is still kept\n");
+  const { undeclared } = await saveForRestart(work.dir, ["src/declared.ts"]);
+  assert.deepEqual(files(origin, branch), ["docs/note.md", "src/declared.ts"]);
+  assert.deepEqual(undeclared, ["docs/note.md"]);
+  assert.doesNotMatch(work.git("log", "-1", "--format=%B"), /bashrc/);
+
+  const recycled = interrupted();
+  const ended = await withLiveWritesAllowed(() => quietEndRound(recycled.work.dir).endRound("recycle"));
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.deepEqual(files(recycled.origin, recycled.branch), ["src/declared.ts"]);
+});
+
+test("W1-T18810: a worker that left only those files is ended without a commit", async () => {
+  const { origin, work, branch } = interrupted(false);
+  const before = work.git("rev-parse", "HEAD");
+  assert.deepEqual((await saveForRestart(work.dir, ["src/declared.ts"])).undeclared, []);
+  const ended = await withLiveWritesAllowed(() => quietEndRound(work.dir).endRound("recycle"));
+  assert.equal(ended.ended, true, String(ended.reason));
+  assert.equal(ended.checkpointSha, before);
+  assert.equal(origin.git("rev-parse", branch), before);
+});
+
+/** A worktree the harness cut, the only kind it commits a Codex writer's edits in. */
+function codexTree() {
+  const origin = gitRepo({ bare: true, kind: "t18810-codex-origin" });
+  const seed = gitRepo({ kind: "t18810-codex", seedCommit: true, branch: "main" });
+  seed.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
+  seed.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
+  seed.addRemote("origin", origin.dir);
+  seed.git("push", "--quiet", "origin", "main");
+  const tree = join(seed.dir, "wt");
+  worktreeAdd(seed.dir, tree, "codex-writer");
+  return { seed, tree };
+}
+
+test("W1-T18810: a declared, filled or tracked config file is still saved", async () => {
+  const { origin, work, branch } = interrupted();
+  write(work.dir, ".mcp.json", '{ "mcpServers": {} }\n');
+  await saveForRestart(work.dir, ["src/declared.ts", ".vscode"]);
+  assert.deepEqual(files(origin, branch), [".mcp.json", ".vscode", "src/declared.ts"]);
+  write(work.dir, ".mcp.json", ""); // tracked now, so emptying it is the worker's own edit
+  await saveForRestart(work.dir, []);
+  assert.equal(origin.git("show", `${branch}:.mcp.json`), "");
+  // The sandbox's files sit directly in .claude, so an empty marker file further down is the worker's own.
+  assert.deepEqual([...sandboxPlaceholderPaths(work.dir, "?? .claude/agents\0?? .claude/templates/.gitkeep\0")], [".claude/agents"]);
+  // A file that went away after the status was read cannot be staged either.
+  assert.deepEqual([...sandboxPlaceholderPaths(work.dir, "?? .bashrc\0?? .gone\0?? .zshrc-gone\0")], [".bashrc"]);
+  assert.deepEqual([...sandboxPlaceholderPaths(join(work.dir, "src"), "?? .bashrc\0")], [".bashrc"]);
+
+  // The Codex adapter commits its writer's edits itself, so the caller's declared files have to reach it.
+  const { seed, tree } = codexTree();
+  for (const path of LEFT_BEHIND) write(tree, path, "");
+  const home = join(seed.dir, "home");
+  const stdout = new PassThrough();
+  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout });
+  const outputClosed = new Promise<void>((resolve) => stdout.once("end", resolve));
+  let spawned!: () => void;
+  const hasSpawned = new Promise<void>((resolve) => { spawned = resolve; });
+  const run = spawnCodexWorker({
+    workerHome: home, cwd: tree, prompt: "add a marker", settingsFile: join(process.cwd(), "settings/worker.json"),
+    runId: `${TASK}-run`, taskId: TASK, declaredFiles: [".vscode"],
+    containment: { spawn: () => { spawned(); return { process: proc as never, pid: 18810, outputClosed }; }, teardown: () => { proc.emit("exit", null); } },
+  }, { claudeBin: "/unused", root: home, workerProviders: { codexBin: "/bin/sh", codexModel: "gpt-6-luna" } });
+  void run.catch(() => undefined);
+  stdout.write('{"type":"thread.started","thread_id":"t18810"}\n{"type":"turn.started"}\n');
+  stdout.write(`${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "done\nCOMMIT_MESSAGE: chore: add a marker" } })}\n`);
+  stdout.end('{"type":"turn.completed","usage":{"input_tokens":1,"cached_input_tokens":0,"output_tokens":1}}\n');
+  await hasSpawned;
+  proc.emit("exit", 0);
+  assert.equal((await run).harnessCommit?.outcome, "committed");
+  assert.equal(seed.git("show", "--name-only", "--format=", "codex-writer").trim(), ".vscode");
+});
+
+test("W1-T18810: the commits that stage a whole worktree leave them out too", () => {
+  const { seed, tree } = codexTree();
+  for (const path of LEFT_BEHIND) write(tree, path, "");
+  assert.deepEqual(commitCodexWriterEdits(tree, "COMMIT_MESSAGE: feat(css): add a rule"), { outcome: "nothing-to-commit" });
+  write(tree, "src/declared.ts", "export const a = 1;\n");
+  assert.equal(commitCodexWriterEdits(tree, "COMMIT_MESSAGE: feat(css): add a rule").outcome, "committed");
+  assert.equal(seed.git("show", "--name-only", "--format=", "codex-writer").trim(), "src/declared.ts");
+
+  assert.deepEqual(runTask.commitGeneratorOutputViaGit({ cwd: tree, message: "chore(gen): run" }), { sha: "", changed: false });
+  write(tree, "gen.json", "{}\n");
+  assert.equal(runTask.commitGeneratorOutputViaGit({ cwd: tree, message: "chore(gen): run" }).changed, true);
+  assert.equal(seed.git("show", "--name-only", "--format=", "codex-writer").trim(), "gen.json");
 });

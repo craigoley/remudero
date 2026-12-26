@@ -7,14 +7,15 @@ import { test } from "node:test";
 
 import * as selector from "../src/lib/affected-suites.js";
 // @ts-ignore executable census module has no declaration file.
-import { measureReach as measureTree, unreadableImports } from "#scripts/affected-reach-count.mjs";
+import { measureReach as measureTree, unreadableImports, unreadableImportSites } from "#scripts/affected-reach-count.mjs";
 // @ts-ignore executable census module has no declaration file.
 import { censusSnapshotPaths, readCensusSnapshot } from "../scripts/census-precheck.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const SNAPSHOT = readCensusSnapshot();
 const ROOT = SNAPSHOT?.root ?? REPO_ROOT;
-const BASELINE = `${ROOT}/scripts/affected-reach-baseline.json`;
+const BASELINE_PATH = "scripts/affected-reach-baseline.json";
+const BASELINE = `${ROOT}/${BASELINE_PATH}`;
 const SUITE = /^test\/.*\.test\.ts$/;
 const CODE = /\.(?:ts|mts|mjs|js|cjs)$/;
 
@@ -58,6 +59,20 @@ export function reachVerdict(actual: Baseline, baseline: Baseline): { refused: s
   return { refused, tighter };
 }
 
+/** W1-T18415 — the live refusals a fix round's snapshot charges to its branch: a metric counts only when the merge base
+ *  was within its own ceiling, or this tree grew it further. A ceiling main already broke is main's to repair, as in
+ *  scripts/census-precheck.mjs. Only a snapshot asks this; CI refuses every metric over its ceiling. A record from
+ *  before the package-imports measurement is not comparable with this one, so it keeps the plain refusal. */
+export function branchRefusals(live: string[], actual: Baseline, recorded: Baseline, base: { measured: () => Baseline; recorded?: Baseline }): string[] {
+  const ceiling = base.recorded;
+  if (live.length === 0 || recorded.resolution !== RESOLUTION || ceiling?.resolution !== RESOLUTION) return live;
+  const before = base.measured();
+  return live.filter((row) => {
+    const metric = row.slice(0, row.indexOf(":")) as keyof Reach;
+    return before[metric] <= ceiling[metric] || actual[metric] > before[metric];
+  });
+}
+
 /** W1-T10820 — the verdict on `recorded` against main's `previous` record. The ONE transition: a main record with no
  *  `resolution` to the alias-aware record, which must EQUAL the live measurement (it is a measurement correction, so
  *  the shrink-only comparison cannot apply across it). Any other change of the field is refused; with the field
@@ -87,13 +102,13 @@ export function readCodeTree(): Map<string, string> {
 
 function unreadableImportRefusals(current: ReadonlyMap<string, string>, previous: ReadonlyMap<string, string>): string[] {
   const remaining = new Map<string, number>();
-  for (const site of unreadableImports(previous) as string[]) {
-    remaining.set(site, (remaining.get(site) ?? 0) + 1);
+  for (const { key } of unreadableImportSites(previous) as Array<{ site: string; key: string }>) {
+    remaining.set(key, (remaining.get(key) ?? 0) + 1);
   }
   const refused: string[] = [];
-  for (const site of unreadableImports(current) as string[]) {
-    const inherited = remaining.get(site) ?? 0;
-    if (inherited > 0) remaining.set(site, inherited - 1);
+  for (const { site, key } of unreadableImportSites(current) as Array<{ site: string; key: string }>) {
+    const inherited = remaining.get(key) ?? 0;
+    if (inherited > 0) remaining.set(key, inherited - 1);
     else refused.push(`${site} has an unreadable module specifier. Import the module literally.`);
   }
   return refused;
@@ -128,6 +143,27 @@ function unreadableImportsAgainstMain(tree: ReadonlyMap<string, string>): string
   }
   return unreadableImportRefusals(current, previous);
 }
+
+test("W1-T17597 criterion 1: an inherited unreadable import moved by lines added above it is not refused", () => {
+  const previous = new Map(FIXTURE).set("test/inherited.test.ts", "const a = 1;\nawait import(data.viewsModule);\nrequire(name);");
+  const moved = new Map(FIXTURE).set("test/inherited.test.ts", "import { b } from \"./b.js\";\nconst a = 1;\n\nawait import(data.viewsModule);\nrequire(name);");
+  assert.deepEqual(unreadableImports(moved), ["test/inherited.test.ts:4 import()", "test/inherited.test.ts:5 require()"],
+    "positive control: both inherited sites are found, on their new lines");
+  assert.deepEqual(unreadableImportRefusals(moved, previous), []);
+});
+
+test("W1-T17597 criterion 2: invariant:no-new-unreadable-import — a second copy of an inherited specifier or a new specifier is refused, wherever it sits", () => {
+  const previous = new Map(FIXTURE).set("test/inherited.test.ts", "const a = 1;\nawait import(data.viewsModule);");
+  const copied = new Map(FIXTURE).set("test/inherited.test.ts", "await import(data.viewsModule);\nconst a = 1;\nawait import(data.viewsModule);");
+  assert.deepEqual(unreadableImportRefusals(copied, previous),
+    ["test/inherited.test.ts:3 import() has an unreadable module specifier. Import the module literally."]);
+  const swapped = new Map(FIXTURE).set("test/inherited.test.ts", "const a = 1;\nawait import(data.otherModule);");
+  assert.deepEqual(unreadableImportRefusals(swapped, previous),
+    ["test/inherited.test.ts:2 import() has an unreadable module specifier. Import the module literally."],
+    "a new specifier on the inherited line is still new");
+  const required = new Map(FIXTURE).set("test/inherited.test.ts", "const a = 1;\nrequire(data.viewsModule);");
+  assert.equal(unreadableImportRefusals(required, previous).length, 1, "the same text under another call is new");
+});
 
 const FIXTURE = new Map([
   ["src/run-task.ts", 'export { a } from "./a.js";'],
@@ -186,12 +222,17 @@ test("unit test: test/the-affected-suite-reach-ratchet.test.ts", () => {
   assert.deepEqual(unreadable, [], unreadable.join("\n"));
   const actual = measureReach(tree);
   const live = reachVerdict(actual, recorded);
-  assert.deepEqual(live.refused, [], live.refused.join("\n"));
+  const refused = SNAPSHOT ? branchRefusals(live.refused, actual, recorded, {
+    measured: () => measureReach(new Map(Object.entries<string>(SNAPSHOT.baseBlobs)
+      .filter(([p]) => /^(?:src|scripts|bin|test)\//.test(p) && CODE.test(p)))),
+    recorded: SNAPSHOT.baseBlobs[BASELINE_PATH] === undefined ? undefined : JSON.parse(SNAPSHOT.baseBlobs[BASELINE_PATH]) as Baseline,
+  }) : live.refused;
+  assert.deepEqual(refused, [], refused.join("\n"));
   if (live.tighter.length > 0) console.log(`affected reach tighter — record in scripts/affected-reach-baseline.json: ${live.tighter.join("; ")}`);
 });
 
 test("the recorded reach baseline may only shrink against origin/main", () => {
-  const path = "scripts/affected-reach-baseline.json";
+  const path = BASELINE_PATH;
   const exists = SNAPSHOT ? (SNAPSHOT.mainBlobs[path] === undefined ? "" : path) :
     execFileSync("git", ["ls-tree", "--name-only", "origin/main", "--", path], { cwd: ROOT, encoding: "utf8" }).trim();
   if (exists === "") return; // Initial capture has no previous ceiling.
@@ -250,6 +291,20 @@ test("reach ratchet refuses SCC and median growth and prints shrink-only measure
   assert.deepEqual(reachVerdict(baseline, { ...baseline, largestScc: 2 }).tighter, ["largestScc: 1"]);
   const even = new Map(FIXTURE).set("src/other.ts", "export {};");
   assert.equal(measureReach(even).medianReachPercent, 50);
+});
+
+test("W1-T18415: a snapshot charges its branch only with reach it grew, and an unlike record keeps the plain refusal", () => {
+  const like = { largestScc: 1, medianReachPercent: 1, importers: [], resolution: RESOLUTION };
+  const at = (importerCount: number, resolution: string | undefined = RESOLUTION): Baseline => ({ ...like, importerCount, resolution });
+  const judged = (head: number, measured: number, ceiling: Baseline | undefined, recorded = at(10)) =>
+    branchRefusals(reachVerdict(at(head), recorded).refused, at(head), recorded, { measured: () => at(measured), recorded: ceiling }).length;
+  assert.equal(judged(11, 11, at(10)), 0, "main was already over: not this branch");
+  assert.equal(judged(12, 11, at(10)), 1, "this branch grew it further");
+  assert.equal(judged(11, 10, at(10)), 1, "main was at its ceiling");
+  assert.equal(judged(11, 11, at(11)), 1, "this branch lowered the ceiling below its own count");
+  assert.equal(judged(11, 11, undefined), 1, "a base with no record");
+  assert.equal(judged(11, 11, { ...at(10), resolution: undefined }), 1, "a base measured another way");
+  assert.equal(judged(10, 10, at(10)), 0);
 });
 
 test("exported graph preserves selector edges, deleted targets, and literal path readers", () => {

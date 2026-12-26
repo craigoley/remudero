@@ -9,20 +9,18 @@ import {
   FAST_GATE_STEPS,
   KNOWN_CENSUS_SUITES,
   censusSuiteMembership,
+  walkedPopulationSuites,
+  type CensusPopulationMember,
 } from "#src/lib/ci-parity.js";
 import { censusMembershipCommand } from "#src/run-task.js";
 
-const COST_REFUSED_TEST_FILE = "test/enforcement-data-carveout.test.ts";
-const COST_REFUSED_JOB = "enforcement-data-carveout-census";
-
-function costRefusedMember() {
-  const member = CENSUS_POPULATION.find((m) => m.testFile === COST_REFUSED_TEST_FILE);
-  assert.ok(member, "control: the cost-refused suite is a population member");
-  assert.equal(member.verdict.status, "REFUSED");
-  assert.equal(member.verdict.reason.kind, "cost");
-  assert.deepEqual(member.walks, ["src/", "scripts/"]);
-  return member;
-}
+/** No member is refused for its cost today, so the rule is asked of one that would be. */
+const COST_REFUSED: CensusPopulationMember = {
+  testFile: "test/a-slow-census.test.ts", job: "a-slow-census", walks: ["src/", "scripts/"], reason: "walks tracked src/ and scripts/",
+  verdict: { status: "REFUSED", reason: { kind: "cost", measuredMs: FAST_GATE_CENSUS_BOUND_MS + 1, detail: "over the bound, for this test" } },
+};
+/** A census the fast gate runs now, after its cost had kept it out (W1-T18593). */
+const CARVEOUT_JOB = "enforcement-data-carveout-census";
 
 function suitesFor(path: string): readonly string[] {
   return censusSuiteMembership([path], []).entries[0]!.suites;
@@ -44,50 +42,32 @@ function captured(fn: () => number): { code: number; out: string } {
 
 const noDiscoveredCandidates = (() => ({ status: 1, stdout: "", stderr: "" })) as never;
 
-test("W1-T3012 a src diff is told it joins the cost-refused suite that walks that prefix", () => {
-  costRefusedMember();
-
-  assert.ok(
-    suitesFor("src/lib/ci-parity.ts").includes(COST_REFUSED_JOB),
-    "membership must include a walked population member even when fast-gate admission refused it for cost",
-  );
+test("W1-T3012 a src diff joins a cost-refused suite that walks that prefix", () => {
+  const { testFile, job, walks } = COST_REFUSED;
+  assert.deepEqual(walkedPopulationSuites([COST_REFUSED]), [{ testFile, job, walks }], "membership ignores the verdict");
+  const live = new Set(CENSUS_MEMBERSHIP_SUITES.map((s) => s.testFile));
+  for (const s of walkedPopulationSuites(CENSUS_POPULATION)) assert.ok(live.has(s.testFile), `${s.testFile} must answer membership`);
 });
 
-test("W1-T3012 the census-membership verb renders the cost-refused suite for a src diff", () => {
-  costRefusedMember();
-
+test("W1-T3012 the census-membership verb renders a walked member for a src diff", () => {
+  assert.ok(suitesFor("src/lib/ci-parity.ts").includes(CARVEOUT_JOB));
   const r = captured(() =>
     censusMembershipCommand([], { changedPaths: ["src/lib/ci-parity.ts"], spawn: noDiscoveredCandidates }),
   );
   assert.equal(r.code, 0, "census-membership is report-only");
   assert.match(r.out, /src\/lib\/ci-parity\.ts/);
-  assert.match(r.out, new RegExp(COST_REFUSED_JOB));
+  assert.match(r.out, new RegExp(CARVEOUT_JOB));
 });
 
-test("W1-T3012 admission stays unchanged and the cost-refused suite remains unadmitted", () => {
-  costRefusedMember();
-
-  assert.ok(
-    !KNOWN_CENSUS_SUITES.some((s) => s.testFile === COST_REFUSED_TEST_FILE),
-    "KNOWN_CENSUS_SUITES remains the admitted projection, not the membership projection",
-  );
-  assert.ok(
-    !CENSUS_ADMITTED_MEMBERS.some((m) => m.testFile === COST_REFUSED_TEST_FILE),
-    "the cost-refused population member must not become admitted",
-  );
-  const report = censusSuiteMembership(["src/lib/ci-parity.ts"], [COST_REFUSED_TEST_FILE]);
-  assert.deepEqual(report.unknownCoverage, [COST_REFUSED_TEST_FILE]);
-});
-
-test("W1-T3012 fast-gate census steps remain the admitted projection", () => {
-  costRefusedMember();
-
-  const censusSteps = FAST_GATE_STEPS.filter((s) => s.boundMs === FAST_GATE_CENSUS_BOUND_MS);
+test("W1-T3012 only an admitted member is known to the fast gate, and its census steps are the admitted projection", () => {
+  const admitted = CENSUS_POPULATION.filter((m) => m.verdict.status === "ADMITTED").map((m) => m.testFile);
+  assert.deepEqual(CENSUS_ADMITTED_MEMBERS.map((m) => m.testFile), admitted);
+  assert.deepEqual(KNOWN_CENSUS_SUITES.map((s) => s.testFile), admitted);
+  assert.deepEqual(censusSuiteMembership(["src/lib/ci-parity.ts"], [COST_REFUSED.testFile]).unknownCoverage, [COST_REFUSED.testFile]);
   assert.deepEqual(
-    censusSteps.map((s) => ({ job: s.job, script: s.script, boundMs: s.boundMs })),
-    CENSUS_ADMITTED_MEMBERS.map((m) => ({ job: m.job, script: m.script, boundMs: FAST_GATE_CENSUS_BOUND_MS })),
+    FAST_GATE_STEPS.filter((s) => s.boundMs === FAST_GATE_CENSUS_BOUND_MS).map((s) => ({ job: s.job, script: s.script })),
+    CENSUS_ADMITTED_MEMBERS.map((m) => ({ job: m.job, script: m.script })),
   );
-  assert.ok(!FAST_GATE_STEPS.some((s) => s.job === COST_REFUSED_JOB), "a cost-refused suite is not run by --fast");
 });
 
 test("W1-T3012 a population member declaring no walked prefix remains absent from membership", () => {

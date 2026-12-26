@@ -2,6 +2,8 @@
  * Crash boundary for daemon-fired retros. The foreground `rmd retro` command remains in-process;
  * only the daemon hook comes through this adapter.
  */
+import { closeSync, fstatSync, mkdirSync, openSync, readSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { systemClock, type Clock } from "./clock.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
@@ -11,6 +13,7 @@ import {
   type ContainedProcess,
   type ContainedSpawnOptions,
 } from "./worker-containment.js";
+import { lowerRunChildPriority, type RunChildPriorityPorts } from "./run-child.js";
 import type { RetroTriggerDecision } from "./retro.js";
 
 export const AUTOMATED_RETRO_DECISION_ENV = "RMD_AUTOMATED_RETRO_DECISION";
@@ -18,7 +21,9 @@ export const AUTOMATED_RETRO_DECISION_ENV = "RMD_AUTOMATED_RETRO_DECISION";
 export const AUTOMATED_RETRO_HEAP_LIMIT_MB = 1792;
 export const AUTOMATED_RETRO_OUTPUT_TAIL_BYTES = 16 * 1024;
 
-export const RETRO_HANDOFF_EXIT_CODES = { 3: "ci_not_concluded", 4: "review_withheld" } as const;
+/** W1-T18731: a retro that made way for a container recycle. Its trigger runs it again after the restart, so it did not fail. */
+export const RETRO_YIELD_EXIT_CODE = 5;
+export const RETRO_HANDOFF_EXIT_CODES = { 3: "ci_not_concluded", 4: "review_withheld", [RETRO_YIELD_EXIT_CODE]: "recycle_yield" } as const;
 type RetroHandoffReason = (typeof RETRO_HANDOFF_EXIT_CODES)[keyof typeof RETRO_HANDOFF_EXIT_CODES];
 
 export function retroExitAfterPrOpened(ci: "green" | "red" | "timeout" | "freshness_handoff", reviewCode?: number): number {
@@ -29,7 +34,7 @@ export function retroExitAfterPrOpened(ci: "green" | "red" | "timeout" | "freshn
 }
 
 function handoffReason(exitCode: number | null): RetroHandoffReason | undefined {
-  return exitCode === 3 || exitCode === 4 ? RETRO_HANDOFF_EXIT_CODES[exitCode] : undefined;
+  return exitCode === 3 || exitCode === 4 || exitCode === RETRO_YIELD_EXIT_CODE ? RETRO_HANDOFF_EXIT_CODES[exitCode] : undefined;
 }
 
 type FiredRetroDecision = Extract<RetroTriggerDecision, { fire: true }>;
@@ -165,6 +170,38 @@ function boundedTail(text: string, secrets: readonly string[]): string {
   return bytes.subarray(Math.max(0, bytes.length - AUTOMATED_RETRO_OUTPUT_TAIL_BYTES)).toString("utf8");
 }
 
+/**
+ * W1-T17959 — THE RETRO OUTLIVES THE DAEMON THAT STARTED IT, SO ITS OUTPUT CANNOT GO TO THAT DAEMON'S PIPE. OBSERVED
+ * 2026-12-18..22: a restart leaves the retro running, and five runs then ended with no row soon after their daemon
+ * exited, two of them where adding a worktree prints. A write to a pipe with no reader fails with EPIPE, which ends a
+ * node process. The two files hold the newest retro's output; each launch starts them again.
+ */
+interface RetroOutputFiles { fds: readonly [stdout: number, stderr: number]; tails(): [stdout: string, stderr: string]; close(): void }
+
+function openRetroOutput(dir: string): RetroOutputFiles {
+  mkdirSync(dir, { recursive: true });
+  const open = (name: string): number => {
+    // Removed, not truncated: an earlier retro that still runs keeps its own file.
+    rmSync(join(dir, name), { force: true });
+    return openSync(join(dir, name), "wx+", 0o600);
+  };
+  const stdout = open("last-retro-stdout.log");
+  let stderr: number;
+  try {
+    stderr = open("last-retro-stderr.log");
+  } catch (error) {
+    closeSync(stdout);
+    throw error;
+  }
+  const tail = (fd: number): string => {
+    const size = fstatSync(fd).size;
+    // Twice the kept bytes, so a secret cut at the read's start is still outside the tail that is kept.
+    const bytes = Buffer.alloc(Math.min(size, 2 * AUTOMATED_RETRO_OUTPUT_TAIL_BYTES));
+    return bytes.subarray(0, readSync(fd, bytes, 0, bytes.length, size - bytes.length)).toString("utf8");
+  };
+  return { fds: [stdout, stderr], tails: () => [tail(stdout), tail(stderr)], close: () => { closeSync(stdout); closeSync(stderr); } };
+}
+
 export async function runAutomatedRetroSubprocess(
   decision: FiredRetroDecision,
   deps: {
@@ -178,6 +215,10 @@ export async function runAutomatedRetroSubprocess(
     now?: () => number;
     env?: Record<string, string | undefined>;
     entrypoint?: string;
+    /** W1-T17959: where the retro's two output files go. Absent: pipes to this process, which end with it. */
+    outputDir?: string;
+    /** W1-T18015: the priority seams. A test that injects `spawn` hands back a made-up pid, so without these it lowers nothing. */
+    priority?: RunChildPriorityPorts;
   } = {},
 ): Promise<void> {
   const spawn = deps.spawn ?? spawnDetachedGroup;
@@ -198,17 +239,20 @@ export async function runAutomatedRetroSubprocess(
   let stderr = "";
   let spawnError: Error | undefined;
   let contained: ContainedProcess | undefined;
+  let output: RetroOutputFiles | undefined;
   let exitCode: number | null = null;
   let signal: NodeJS.Signals | null = null;
   let failure: AutomatedRetroSubprocessError | undefined;
   let failureClass: "spawn_error" | "signal" | "nonzero_exit" | "teardown_error" = "spawn_error";
 
   try {
+    output = deps.outputDir === undefined ? undefined : openRetroOutput(deps.outputDir);
     contained = spawn(
       {
         command: process.execPath,
         args: [`--max-old-space-size=${AUTOMATED_RETRO_HEAP_LIMIT_MB}`, ...nodeArgs, "--import", "tsx", entrypoint, "retro"],
         env,
+        ...(output ? { outputFds: output.fds } : {}),
       },
       (chunk) => {
         stderr = boundedTail(`${stderr}${chunk}`, secrets);
@@ -218,7 +262,10 @@ export async function runAutomatedRetroSubprocess(
       },
     );
     const child = contained.process;
-    child.stdout.on("data", (chunk: Buffer | string) => {
+    // W1-T18015: a retro runs for up to an hour beside the reviews, so it yields the CPU as every other child does.
+    if (deps.spawn === undefined || deps.priority !== undefined) void lowerRunChildPriority(contained.pid, log, deps.priority);
+    // Null when the output goes to files.
+    (child.stdout as typeof child.stdout | null)?.on("data", (chunk: Buffer | string) => {
       stdout = boundedTail(`${stdout}${String(chunk)}`, secrets);
     });
     log("daemon.retro_subprocess.start", {
@@ -230,6 +277,7 @@ export async function runAutomatedRetroSubprocess(
       child.once("exit", (code, childSignal) => resolve({ code, signal: childSignal }));
       child.once("error", reject);
     });
+    if (output) [stdout, stderr] = output.tails().map((text) => boundedTail(text, secrets)) as [string, string];
     exitCode = terminal.code;
     signal = terminal.signal;
     if (spawnError) throw spawnError;
@@ -243,6 +291,7 @@ export async function runAutomatedRetroSubprocess(
       : new AutomatedRetroSubprocessError({ exitCode, signal, stdoutTail: stdout, stderrTail: stderr, cause });
     failureClass = signal ? "signal" : exitCode === null ? "spawn_error" : "nonzero_exit";
   } finally {
+    output?.close();
     if (contained) {
       try {
         teardown(contained.pid);

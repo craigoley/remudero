@@ -24,6 +24,11 @@
  * MAIN-INHERITED: it files nothing and writes one `flake_incident.main_inherited` row the main-health
  * rung reads.
  *
+ * W1-T18050: after a repair merges, only a run created after that merge can reopen the incident. OBSERVED 2026-12-23:
+ * of 37 incidents filed after a repair of the same test, 14 cited only runs from before it and 2 more needed such runs
+ * to reach `filePrs`. The row's `base_sha` cannot decide this: CI tests the PR merged with main as it stood at the run's
+ * creation, and 9 of 13 runs read that day recorded another base, up to 18 commits older.
+ *
  * W1-T9708: a census walks the tree and imports none of it, so a PR adding a site it reports reds it
  * untouched (W1-T7532, W1-T7765). A retry that also failed, on a PR whose diff enters the census's
  * walk ({@link censusWalksOf}), is that PR's own red; a recovered retry is timing and keeps the rule above.
@@ -31,11 +36,14 @@
 import { dirname, join, normalize } from "node:path/posix";
 import { censusWalksOf } from "./ci-parity.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { landedPrUrl, prepareGardenTaskIds, releaseGardenTaskIds, type GardenerDeps, type GardenTaskIdMinter } from "./gardener.js";
 import { ledgerRotationDigests, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
-import { retirementHoldsOrigin, taskLandedOnMain } from "./plan.js";
+import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
+import { retirementHoldsOrigin, taskLandedArgs, taskLandedOnMain } from "./plan.js";
+import { planDestinationRepository } from "./plan-destination.js";
 import {
   selectorShadowPlanTasksAsync, type SelectorShadowMainFailures, type SelectorShadowTaskIdMinter,
 } from "./selector-shadow-gardener.js";
@@ -91,13 +99,25 @@ export interface FlakeIncidentSources {
   readChangedPaths: (baseSha: string, headSha: string) => string[] | Promise<string[]>;
   /** The plan's tasks, read only when an incident is ready to file. Absent: the daemon checkout's plan. */
   planTasks?: () => PlanTaskLite[] | Promise<PlanTaskLite[]>;
+  /** The ops catalog, where new incidents are filed. Absent: the configured plan destination's; undefined when there is none. */
+  opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
   /** A test file's source, to name the modules it imports. Absent: read from the daemon checkout. */
   readSource?: (file: string) => string | undefined;
   /** Test files main's own CI failed at a base sha; `undefined` is unread (W1-T9551). Absent: never read. */
   mainFailures?: SelectorShadowMainFailures;
   /** Whether a superseding task has landed (W1-T9729). Absent: its `Remudero-Task:` trailer on the checkout's origin/main. */
   isLanded?: (taskId: string) => boolean | Promise<boolean>;
+  /** The merge of one incident task on origin/main, undefined when none landed (W1-T18050). Absent: read from the checkout. */
+  repairMerge?: (taskId: string) => FlakeRepairMerge | undefined | Promise<FlakeRepairMerge | undefined>;
   policy?: Partial<FlakeIncidentPolicy>;
+}
+
+export interface FlakeRepairMerge { sha: string; mergedMs: number }
+
+/** The newest commit on origin/main that carries the task's trailer, and when it landed. */
+export async function readFlakeRepairMerge(taskId: string, runGit: (args: string[]) => string | Promise<string>): Promise<FlakeRepairMerge | undefined> {
+  const [sha, seconds] = (await runGit(taskLandedArgs(taskId).map((arg) => (arg === "--format=%H" ? "--format=%H %ct" : arg)))).trim().split(" ");
+  return sha ? { sha, mergedMs: Number(seconds) * 1000 } : undefined;
 }
 
 type RetryOutcome = "recovered" | "also_failed";
@@ -118,6 +138,8 @@ interface FlakeObservation {
   /** A fix-round observation of a retry a coverage shard also logged: it still names its PR, but adds no retry. */
   duplicate?: true;
   tsMs: number;
+  /** W1-T18050: when the CI run was created. A row that does not say falls back to `tsMs`, which is never earlier. */
+  ranMs: number;
 }
 
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
@@ -148,13 +170,14 @@ function observationsOf(rows: readonly Record<string, unknown>[]): FlakeObservat
         ...base, title, source: "selector-shadow", runId: row.ci_run_id, shard: row.shard,
         ...(typeof row.head_sha === "string" ? { headSha: row.head_sha } : {}),
         ...(typeof row.base_sha === "string" ? { baseSha: row.base_sha } : {}),
+        ranMs: typeof row.ci_run_created_at === "string" && Number.isFinite(Date.parse(row.ci_run_created_at)) ? Date.parse(row.ci_run_created_at) : base.tsMs,
       });
     }
   }
   // One retry seen by a coverage shard and by the fix round that rerouted it is one retry: the fix-round
   // observation keeps its PR (a set) and its own clear verdict, but adds nothing to the retry counts.
   const shardSaw = (file: string, head: string, prs: readonly number[]) =>
-    out.some((o) => o.source === "selector-shadow" && o.file === file && o.headSha === head && o.prs.some((pr) => prs.includes(pr)));
+    out.filter((o) => o.source === "selector-shadow" && o.file === file && o.headSha === head && o.prs.some((pr) => prs.includes(pr)));
   for (const row of rows) {
     if (row.source !== "fix-round" || typeof row.head_sha !== "string") continue;
     const base = common(row);
@@ -162,10 +185,12 @@ function observationsOf(rows: readonly Record<string, unknown>[]): FlakeObservat
     const key = `fix-round|${base.prs.join(",")}|${row.head_sha}|${base.file}|${base.outcome}`;
     if (seen.has(key)) continue;
     seen.add(key);
+    const shardRows = shardSaw(base.file, row.head_sha, base.prs);
     out.push({
       ...base, title: "", source: "fix-round", headSha: row.head_sha,
+      ranMs: shardRows.length > 0 ? Math.max(...shardRows.map((o) => o.ranMs)) : base.tsMs,
       ...(typeof row.task_id === "string" ? { taskId: row.task_id } : {}),
-      ...(shardSaw(base.file, row.head_sha, base.prs) ? { duplicate: true as const } : {}),
+      ...(shardRows.length > 0 ? { duplicate: true as const } : {}),
     });
   }
   return out;
@@ -232,6 +257,8 @@ interface Evidence {
   /** W1-T9730: per PR, the newest CI run a coverage-shard log names, and the newest fix-round row. */
   latestRunId: Map<number, number>;
   latestFixRoundMs: Map<number, number>;
+  /** W1-T18050: per PR, when its newest counted run was created. */
+  latestRanMs: Map<number, number>;
   runs: Set<number>;
   recovered: number;
   alsoFailed: number;
@@ -324,16 +351,18 @@ export async function runFlakeIncidentGardener(deps: GardenerDeps, sources: Flak
     const alsoFailedPrs = new Set(retries.filter((o) => o.outcome === "also_failed").flatMap((o) => o.prs.filter((pr) => verdict.get(pr) === true)));
     const latestRunId = new Map<number, number>();
     const latestFixRoundMs = new Map<number, number>();
+    const latestRanMs = new Map<number, number>();
     for (const o of counted) {
       for (const pr of o.prs) {
         if (verdict.get(pr) !== true) continue;
         latestMs.set(pr, Math.max(latestMs.get(pr) ?? 0, o.tsMs));
+        latestRanMs.set(pr, Math.max(latestRanMs.get(pr) ?? 0, o.ranMs));
         if (o.runId !== undefined) latestRunId.set(pr, Math.max(latestRunId.get(pr) ?? 0, o.runId));
         else latestFixRoundMs.set(pr, Math.max(latestFixRoundMs.get(pr) ?? 0, o.tsMs));
       }
     }
     return {
-      prs, latestMs, latestRunId, latestFixRoundMs, runs: new Set(counted.flatMap((o) => (o.runId === undefined ? [] : [o.runId]))),
+      prs, latestMs, latestRunId, latestFixRoundMs, latestRanMs, runs: new Set(counted.flatMap((o) => (o.runId === undefined ? [] : [o.runId]))),
       recovered: retries.filter((o) => o.outcome === "recovered").length,
       alsoFailed: retries.filter((o) => o.outcome === "also_failed").length,
       alsoFailedPrs: alsoFailedPrs.size,
@@ -345,9 +374,20 @@ export async function runFlakeIncidentGardener(deps: GardenerDeps, sources: Flak
 
   /** Whether main's own CI failed `file` at any base sha: an unread or cancelled base is no evidence. */
   let plan: PlanTaskLite[] | undefined;
-  const planTasks = async (): Promise<PlanTaskLite[]> => (plan ??= await (sources.planTasks ?? (() => selectorShadowPlanTasksAsync(deps.repoRoot)))());
+  // W1-T17729: both catalogs' tasks, each with its own status. OBSERVED 2026-12-21: with the public plan alone, one test's
+  // incident was filed 18 times in ops. A catalog that cannot be read throws, so the pass files nothing and tries again.
+  const planTasks = async (): Promise<PlanTaskLite[]> => {
+    if (plan !== undefined) return plan;
+    const publicTasks = await (sources.planTasks ?? (() => selectorShadowPlanTasksAsync(deps.repoRoot)))();
+    if (sources.opsSnapshot === undefined && planDestinationRepository(deps.stateDir).outcome === "unreadable") throw new Error("the plan destination is unreadable");
+    const ops = await (sources.opsSnapshot ?? (() => readEscalationOpsSnapshot(deps.stateDir)))();
+    if (ops !== undefined && (ops.outcome !== "ok" || ops.plan === undefined)) throw new Error(`the ops catalog is unreadable (${ops.outcome})`);
+    const publicIds = new Set(publicTasks.map((t) => t.id));
+    return (plan = [...publicTasks, ...(ops?.plan?.tasks ?? []).filter((t) => !publicIds.has(t.id))]);
+  };
   const closed = new Set(["merged", "done"]);
   const isLanded = sources.isLanded ?? ((id: string) => taskLandedOnMain(id, (args) => hostWorktreeGitAsync(deps.repoRoot, args)));
+  const repairMerge = sources.repairMerge ?? ((id: string) => readFlakeRepairMerge(id, (args) => hostWorktreeGitAsync(deps.repoRoot, args)));
   /** Why an origin is already held, as the skip reason: a plan task neither merged nor retired, a retirement
    *  whose superseding task has not landed (W1-T9729), or a recent filing whose PR may not have landed. */
   const openTaskFor = async (origin: string): Promise<string | undefined> => {
@@ -380,6 +420,21 @@ export async function runFlakeIncidentGardener(deps: GardenerDeps, sources: Flak
     if (last === undefined) return { ms: 0 };
     return last.runs.length > 0 ? { ms: last.ms, maxRunId: Math.max(...last.runs) } : { ms: last.ms };
   };
+  /** W1-T18050: the newest merged repair of the origin's test file. An unreadable main judges the evidence as before. */
+  const lastRepair = async (origin: string, file: string): Promise<FlakeRepairMerge | undefined> => {
+    let newest: FlakeRepairMerge | undefined;
+    try {
+      for (const t of await planTasks()) {
+        if (typeof t.origin !== "string" || !sameIncidentOrigin(t.origin, origin)) continue;
+        const merge = await repairMerge(t.id);
+        if (merge !== undefined && merge.mergedMs > (newest?.mergedMs ?? 0)) newest = merge;
+      }
+    } catch (error) {
+      deps.log("flake_incident.main_unread", { file, error: String((error as Error)?.message ?? error) });
+      return undefined;
+    }
+    return newest;
+  };
   const filedThisPass = new Map<string, string>();
 
   let filed = 0;
@@ -407,10 +462,13 @@ export async function runFlakeIncidentGardener(deps: GardenerDeps, sources: Flak
       continue;
     }
     try {
-      const reason = await openTaskFor(origin);
-      if (reason !== undefined) {
+      const skip = (reason: string): void => {
         const said = byStep("flake_incident.skipped").some((r) => r.origin === origin && r.reason === reason);
         if (!said) deps.log("flake_incident.skipped", { origin, file, title, reason, prs: evidence.prs });
+      };
+      const reason = await openTaskFor(origin);
+      if (reason !== undefined) {
+        skip(reason);
         continue;
       }
       // After a merged repair, only PRs that failed AFTER the last filing can reopen the incident. W1-T9730: a
@@ -421,6 +479,11 @@ export async function runFlakeIncidentGardener(deps: GardenerDeps, sources: Flak
         ? (evidence.latestMs.get(pr) ?? 0) > last.ms
         : (evidence.latestRunId.get(pr) ?? 0) > last.maxRunId || (evidence.latestFixRoundMs.get(pr) ?? 0) > last.ms);
       if (fresh.length < policy.filePrs || filed >= policy.filingsPerPass) continue;
+      const repair = await lastRepair(origin, file);
+      if (repair !== undefined && fresh.filter((pr) => (evidence.latestRanMs.get(pr) ?? 0) > repair.mergedMs).length < policy.filePrs) {
+        skip(`repaired-by ${repair.sha}`);
+        continue;
+      }
       filedThisPass.set(file, await fileIncident(deps, sources, { origin, file, title, evidence, prs: evidence.prs }));
       filed++;
     } catch (error) {

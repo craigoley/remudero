@@ -34,9 +34,9 @@ function fixture(t: TestContext, extra: Partial<ReadModelTickerOptions> = {}) {
 test("W1-T16795 criterion 1: real instance ticks roll up their CPU and ingest counts once per interval", t => {
   const f = fixture(t);
   writeFileSync(join(f.ledgerDir, "ledger.2026-09-30T12-00-00-000Z.ndjson"), f.input.replace("projector-cost", "archived-cost"));
-  const cpuUsage = process.cpuUsage.bind(process);
+  const cpuUsage = process.threadCpuUsage.bind(process);
   const tickCpu: number[] = [];
-  t.mock.method(process, "cpuUsage", (previous?: NodeJS.CpuUsage) => {
+  t.mock.method(process, "threadCpuUsage", (previous?: NodeJS.CpuUsage) => {
     const used = cpuUsage(previous);
     if (previous) tickCpu.push((used.user + used.system) / 1_000);
     return used;
@@ -81,9 +81,9 @@ test("W1-T16795 criterion 2: no ticks emit nothing and CPU between ticks is excl
   const f = fixture(t);
   f.advance(1_000);
   assert.deepEqual(f.costs(), []);
-  const cpuUsage = process.cpuUsage.bind(process);
+  const cpuUsage = process.threadCpuUsage.bind(process);
   const deltas: number[] = [];
-  t.mock.method(process, "cpuUsage", (previous?: NodeJS.CpuUsage) => {
+  t.mock.method(process, "threadCpuUsage", (previous?: NodeJS.CpuUsage) => {
     const used = cpuUsage(previous);
     if (previous) deltas.push((used.user + used.system) / 1_000);
     return used;

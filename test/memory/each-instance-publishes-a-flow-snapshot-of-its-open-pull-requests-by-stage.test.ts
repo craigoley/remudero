@@ -485,3 +485,41 @@ test("W1-T15659 criterion 1: a flow snapshot never creates the directory of a le
   publishFlowSnapshot([], [], join(state, "ledger.ndjson"), opts);
   assert.equal(existsSync(join(state, "flow-snapshot-history.json")), true, "a ledger's own directory keeps its history");
 });
+
+test("W1-T15801 criterion 1: a merge that ages past the seven-day window leaves the count and rate", async () => {
+  const url = "https://github.com/o/r/pull/2100";
+  const mergedAt = NOW - 6 * DAY;
+  const f = fixture([
+    row("pr.opened", mergedAt - HOUR, { lane: "run-task", pr_url: url }),
+    row("pr.terminal", mergedAt, { state: "merged", pr_url: url, merged_at: iso(mergedAt) }),
+  ]);
+  try {
+    // An established history: the fold began thirty days ago, so the whole merge window is covered.
+    writeFileSync(f.historyPath, JSON.stringify({ schema: 1, sinceMs: NOW - 30 * DAY, events: { build: [], review: [], fix: [] }, merges: [], opened: {} }));
+    const first = await passAt(f, NOW, []);
+    assert.equal(first.merges.count, 1, "the merge is inside the window at NOW");
+    writeFileSync(f.ledgerPath, "");
+    const second = await passAt(f, NOW + 2 * DAY, []);
+    assert.deepEqual(second.merges, { windowHours: 168, count: 0, perHour: 0, p50LeadTimeMs: null, leadTimeSamples: 0 },
+      "eight days old, the merge is outside the seven-day window");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15801 criterion 3: one pull request merged on two dated rows is counted once", async () => {
+  const url = "https://github.com/o/r/pull/2101";
+  const mergedAt = NOW - 2 * HOUR;
+  const f = fixture([
+    row("pr.opened", mergedAt - 3 * HOUR, { lane: "run-task", pr_url: url }),
+    row("pr.terminal", mergedAt, { state: "merged", pr_url: url, merged_at: iso(mergedAt) }),
+    row("pr.terminal", mergedAt + 1000, { state: "merged", pr_url: url, merged_at: iso(mergedAt) }),
+  ]);
+  try {
+    const snap = await passAt(f, NOW, []);
+    assert.equal(snap.merges.count, 1, "one merge");
+    assert.equal(snap.merges.leadTimeSamples, 1, "one lead-time sample");
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});

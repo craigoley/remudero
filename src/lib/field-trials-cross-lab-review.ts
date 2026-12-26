@@ -13,8 +13,9 @@
  * A NEW REVIEWER MODEL NEEDS NO HAND STEP: every served model with a first review is a row, whatever its name.
  */
 import { decisionModelsSiteId } from "./field-trials-decision-models.js";
-import { openLedgerUnion } from "./ledger-union.js";
+import { fingerprintLedgerLine, openLedgerUnion } from "./ledger-union.js";
 import { CROSS_LAB_REVIEWER_STEP, labOfProvider, type ModelLab } from "./review-cross-lab.js";
+import { namesWithheldModel } from "./withheld-models.js";
 
 /** The site withholds a row under this many first reviews (remudero-site lib/cross-lab-review.ts MIN_FIRST_REVIEWS). */
 export const CROSS_LAB_REVIEW_MIN_FIRST_REVIEWS = 10;
@@ -108,7 +109,8 @@ const sessionOf = (row: Record<string, unknown>): string | undefined =>
  * the evidence filter uses. One evidence cutoff, the newest counted first review, bounds
  * the steering and is reported as asOf, so the same evidence derives the same bytes.
  */
-export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown>[]): CrossLabReviewDerivation {
+export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown>[],
+  withheld: (model: string) => boolean = namesWithheldModel): CrossLabReviewDerivation {
   const posted = lines.filter(isJudgedReview).sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
   const firstByPr = new Map<string, Record<string, unknown>>();
   for (const row of posted) {
@@ -149,6 +151,8 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
     const provenance = (row.evaluator_provenance ?? {}) as Record<string, unknown>;
     const served = str(provenance.servedModel) ?? str(provenance.routedModel) ?? str(provenance.requestedModel);
     if (served === undefined) continue;
+    // Any of the three names counts: a served alias must not publish a withheld model the route named.
+    if ([provenance.servedModel, provenance.routedModel, provenance.requestedModel].some((name) => withheld(str(name) ?? ""))) continue;
     const reviewerModel = decisionModelsSiteId(served);
     const key = `${writerLab}|${reviewerModel}`;
     const pool = pools.get(key) ?? { writerLab, reviewerLab: reviewerLabOf(provenance.provider), reviewerModel, firstReviews: 0,
@@ -198,9 +202,29 @@ export function deriveCrossLabReviewInput(lines: readonly Record<string, unknown
   return { state: "derived", input: { asOf, windowStart: CROSS_LAB_PREFERENCE_LIVE_AT, steering, steeringByReason, rows, cohorts }, withheldRows };
 }
 
-/** The review rows one state directory's ledger union holds for {@link deriveCrossLabReviewInput}. */
+/** Every field {@link deriveCrossLabReviewInput} reads; the rest of a review row is prose. */
+const READ_FIELDS = ["step", "ts", "run_id", "pr_url", "head_sha", "state", "review_reused", "review_discriminated", "reason",
+  "exclude_providers", "author_labs", "exclusion_unhonoured", "provider", "session_id", "total_cost_usd", "notional_cost_usd"] as const;
+const READ_PROVENANCE = ["sessionId", "provider", "servedModel", "routedModel", "requestedModel"] as const;
+
+const cut = (row: Record<string, unknown>, fields: readonly string[]): Record<string, unknown> =>
+  Object.fromEntries(fields.flatMap((field) => (row[field] === undefined ? [] : [[field, row[field]]])));
+
+/**
+ * The review rows one state directory's ledger union holds for {@link deriveCrossLabReviewInput}. W1-T18832: each is cut
+ * to the fields read there, and a replayed line is known by its digest, so no row's prose stays in memory.
+ */
 export async function readCrossLabReviewLines(stateDir: string): Promise<Record<string, unknown>[]> {
   const lines: Record<string, unknown>[] = [];
-  for await (const line of openLedgerUnion(stateDir, { step: [...CROSS_LAB_REVIEW_STEPS] })) lines.push(line);
+  const seen = new Set<string>();
+  let digest = "";
+  for await (const row of openLedgerUnion(stateDir, { step: [...CROSS_LAB_REVIEW_STEPS], dedupe: false,
+    onAcceptedRecord: (_row, raw) => { digest = fingerprintLedgerLine(raw); } })) {
+    if (seen.has(digest)) continue;
+    seen.add(digest);
+    const provenance = row.evaluator_provenance;
+    lines.push({ ...cut(row, READ_FIELDS), ...(typeof provenance === "object" && provenance !== null
+      ? { evaluator_provenance: cut(provenance as Record<string, unknown>, READ_PROVENANCE) } : {}) });
+  }
   return lines;
 }

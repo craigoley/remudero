@@ -1,5 +1,6 @@
+import { clusterRefusalReasons, type RefusalClusterPorts, type RefusalClusterResult } from "./refusal-clusters.js";
 import { inboxMechanicalProposalDigest, inboxSemanticDigest, mechanicalAskPurpose, stampMechanicalAsk } from "./inbox-retirement.js";
-import { composeRecordStatuses, reconcilePlanByFile, requeueRevertedShard, type RevertedRequeue } from "./plan-reconcile.js";
+import { PLAN_MOVE_HOLD_RULE, composeRecordStatuses, readPlanMoveActive, reconcilePlanByFile, reconcileRecordStatus, requeueRevertedShard, type PlanMoveHold, type RevertedRequeue } from "./plan-reconcile.js";
 import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./plan-reconcile-batch.js";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { setPriority as osSetPriority } from "node:os";
@@ -54,6 +55,8 @@ import {
   type LedgerRotationDigestCounts,
   type LedgerUnionRecordRead,
   type LedgerUnionRecordReadOptions,
+  ledgerStepsSeen,
+  type LedgerStepsSeen,
 } from "./ledger-union.js";
 import { noteLedgerColdReach } from "./ledger-cold-index.js";
 import {
@@ -1210,6 +1213,8 @@ export function runVerbCensus(opts: {
   checkoutDir?: string;
   stateDir: string;
   ledgerUnion: (stateDir: string, pattern: RegExp, fsDeps?: undefined, opts?: LedgerUnionOptions & { keep?: (line: string) => boolean }) => LedgerUnionResult;
+  /** W1-T18682: the steps the ledger holds ({@link ledgerStepsSeen}). Given, no archive is scanned for them. */
+  stepsSeen?: LedgerStepsSeen;
   allowlist?: ReadonlyMap<string, string>;
   /** See {@link VerbCensusReaddir}. Absent ⇒ the real `readdirSync`, unchanged. */
   readdirImpl?: VerbCensusReaddir;
@@ -1262,14 +1267,16 @@ export function runVerbCensus(opts: {
     if (m && dot !== -1) counts.set(m[1].slice(0, dot), (counts.get(m[1].slice(0, dot)) ?? 0) + 1);
     return false;
   };
-  const union = opts.ledgerUnion(opts.stateDir, pattern, undefined, { keep: tally });
+  const union = opts.stepsSeen ?? opts.ledgerUnion(opts.stateDir, pattern, undefined, { keep: tally });
   if (!union.ok) {
     return refuse(
       `ledger corpus incomplete under ${union.stateDir} (${union.archiveCount} archive(s), ${union.unread.length} unread)`,
       { measurableCount: measurable.length, unmeasurableCount: unmeasurableVerbs.length, unmeasurableVerbs },
     );
   }
-  for (const line of union.matches) tally(line);
+  if ("steps" in union) {
+    for (const step of union.steps) if (step.includes(".")) counts.set(step.slice(0, step.indexOf(".")), 1);
+  } else for (const line of union.matches) tally(line);
 
   const allow = opts.allowlist ?? EMISSIONS_ALLOWLIST;
   const silentVerbs: string[] = [];
@@ -1633,23 +1640,35 @@ export interface PlanReconcileCadenceOpts {
   land?: (writes: ReadonlyArray<PlanReconcileWrite>) => void | { held: PlanReconcileHeld[]; landed: number };
   /** W1-T14302: merged-to-queued writes from {@link requeueRevertedShard}. Any one lands below the threshold. */
   requeue?: ReadonlyArray<{ taskId: string; text: string }>;
+  /** W1-T15569: the tasks a plan move carries right now. Their public status flips (and re-queues) are held and named,
+   *  never written, and every other flip goes on as before; a later pass applies a held flip once the move settles. */
+  moving?: PlanMoveHold;
 }
 
 /** Schedule `reconcilePlan` unchanged: report every cycle; land only at or above the threshold. */
 export function planReconcileCadence(opts: PlanReconcileCadenceOpts): PlanReconcileCadenceResult {
-  const { writes } = reconcilePlanByFile(opts.shards, opts.isCreditedMerged);
+  const moving = opts.moving;
+  // W1-T15569: a task whose move is in flight reads as an unanswerable credit, so its record is skipped and no other is.
+  const credit = moving === undefined ? opts.isCreditedMerged : (id: string) => moving.has(id) ? undefined : opts.isCreditedMerged(id);
+  const moveHeld: PlanReconcileHeld[] = moving === undefined ? [] : [
+    ...opts.shards.filter((s) => moving.has(s.taskId) && reconcileRecordStatus(s.text, s.taskId, opts.isCreditedMerged).text !== undefined)
+      .map((s) => ({ taskId: s.taskId, rule: PLAN_MOVE_HOLD_RULE })),
+    ...(opts.requeue ?? []).filter((r) => moving.has(r.taskId)).map((r) => ({ taskId: r.taskId, rule: PLAN_MOVE_HOLD_RULE })),
+  ];
+  const { writes } = reconcilePlanByFile(opts.shards, credit);
   const taskIds = writes.flatMap((w) => w.taskIds);
-  const requeue = (opts.requeue ?? []).filter((r) => !taskIds.includes(r.taskId));
+  const requeue = (opts.requeue ?? []).filter((r) => !taskIds.includes(r.taskId) && !(moving?.has(r.taskId) ?? false));
   const requeued = requeue.length > 0 ? { requeued: requeue.map((r) => r.taskId) } : {};
   if (taskIds.length === 0 && requeue.length === 0) {
+    if (moveHeld.length > 0) return { drift: 0, taskIds, status: "reported", threshold: opts.threshold, held: moveHeld };
     return { drift: 0, taskIds, status: "clear", threshold: opts.threshold };
   }
   // Below threshold or without `land`, report-only by construction. A re-queue is never held for the threshold.
   if ((taskIds.length < opts.threshold && requeue.length === 0) || opts.land === undefined) {
-    return { drift: taskIds.length, taskIds, status: "reported", threshold: opts.threshold, ...requeued };
+    return { drift: taskIds.length, taskIds, status: "reported", threshold: opts.threshold, ...(moveHeld.length > 0 ? { held: moveHeld } : {}), ...requeued };
   }
   const outcome = opts.land([...writes, ...requeue]);
-  const held = outcome?.held ?? [];
+  const held = [...(outcome?.held ?? []), ...moveHeld];
   const status = outcome !== undefined && outcome.landed === 0 ? "reported" : "landed";
   return { drift: taskIds.length, taskIds, status, threshold: opts.threshold, ...(held.length > 0 ? { held } : {}), ...requeued };
 }
@@ -1997,6 +2016,7 @@ export async function verifyHumanCadence(opts: VerifyHumanCadenceOpts): Promise<
 }
 
 export interface MeasurementCadenceRunResult {
+  refusalClusters?: RefusalClusterResult;
   ruleEfficacy: RuleEfficacyCadenceResult;
   verdictCalibration: VerdictCalibrationCadenceResult;
   autonomyRate: AutonomyRateCadenceResult;
@@ -2050,6 +2070,7 @@ export function defaultMeasurementCadenceGitLog(cwd: string): { dump: string; re
 }
 
 export interface MeasurementCadenceReportOpts {
+  refusalClusters?: Partial<RefusalClusterPorts>;
   /** `<root>/state`, the ledger union's root. */
   stateDir: string;
   landingStateRoot?: string;
@@ -2068,6 +2089,8 @@ export interface MeasurementCadenceReportOpts {
   checkoutDir?: string;
   /** Injectable only for tests; production takes `defaultAdoptionShipDate`. */
   shipDateFor?: (checkoutDir: string, file: string, needle?: string) => string;
+  /** See {@link runVerbCensus}. {@link runMeasurementCadenceReportAsync} supplies it. */
+  stepsSeen?: LedgerStepsSeen;
   /** {@link runMeasurementCadenceReportAsync}'s lookup; injectable only for tests. */
   shipDateForAsync?: (checkoutDir: string, file: string, needle?: string) => Promise<string>;
   /** Injectable only for tests; production takes {@link resolveLedgerUnion}. */
@@ -2874,6 +2897,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     checkoutDir: opts.checkoutDir,
     stateDir: opts.stateDir,
     ledgerUnion,
+    stepsSeen: opts.stepsSeen,
   });
 
   // ── wipe-test's report seat (W1-T2659): per-factor aggregates only above the pairing floor ──
@@ -2965,7 +2989,9 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
   // `planReconcileCadence` performs no I/O of its own — its only outward effect is the caller's
   // `land` seam — so this cannot turn a cadence tick into a failure however large the drift is.
   noteMeasurementCadencePhase("plan_reconcile");
-  const planReconcile = opts.planReconcile ? planReconcileCadence(opts.planReconcile) : undefined;
+  // W1-T15569: the tasks the daemon says a plan move carries are read from the state directory it writes them to.
+  const planReconcile = opts.planReconcile
+    ? planReconcileCadence({ ...opts.planReconcile, moving: opts.planReconcile.moving ?? readPlanMoveActive(opts.stateDir) }) : undefined;
 
   // ── W1-T4243: the knowledge rung, opt-in; its product is its own `knowledge.measured` row ─────
   noteMeasurementCadencePhase("knowledge");
@@ -3054,8 +3080,12 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
   const digests = opts.ledgerUnion ? undefined : (opts.ledgerDigestUnion ?? measurementCadenceDigestUnion(opts.stateDir));
   const result = runMeasurementCadenceReport({
     ...opts,
-    ...(digests ? readsThroughDigests(opts, digests.ledgerUnion) : {}),
+    ...(digests ? { ...readsThroughDigests(opts, digests.ledgerUnion), stepsSeen: opts.stepsSeen ?? await ledgerStepsSeen(opts.stateDir) } : {}),
     shipDateFor: (c, file, needle) => resolved.get(keyOf(file, needle)) ?? fallback(c, file, needle),
+  });
+  if (opts.escalate) result.refusalClusters = await clusterRefusalReasons({
+    cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
+    windowMs: DAY_MS, ports: opts.refusalClusters,
   });
   shipDates?.finish();
   noteMeasurementCadencePhase("spend_per_merged");
@@ -4375,7 +4405,8 @@ export function nextMeasurementCadenceChildHeapLimitMb(statePath: string, parent
 }
 /** BACKSTOP: a dead child's run gets this many attempts in all, then is discarded. */
 export const MEASUREMENT_CADENCE_CHILD_MAX_ATTEMPTS = 2;
-const MEASUREMENT_CADENCE_CHILD_NICENESS = 10;
+/** Housekeeping, like a garden pass (garden-registry.ts GARDEN_CHILD_NICENESS). */
+const MEASUREMENT_CADENCE_CHILD_NICENESS = 19;
 /** Runs the entry as a cadence child. */
 export const MEASUREMENT_CADENCE_CHILD_FLAG = "--measurement-cadence-child";
 const MEASUREMENT_CADENCE_CHILD_POLL_MS = 5_000;

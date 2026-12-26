@@ -25,7 +25,8 @@
  * and tsc discards any cached entry whose hash, options or version differ. Extra argv is passed through to tsc.
  */
 import { spawnSync } from "node:child_process";
-import { existsSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
 import { systemClock, type Clock } from "./clock.js";
@@ -33,6 +34,7 @@ import { acquireInflightLock, InflightLockError, type InflightLockHandle, type I
 import { appendProducerLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { discoverLiveLedgerRoot } from "./live-write-guard.js";
+import { RMD_TMP_PREFIX } from "./tmp.js";
 import {
   acquireTestSlot, admitStaticWork, probeRecordedPidNamespace, readBootId, readMemoryHeadroom, readPidNamespace, sleepSync,
   testSlotExecutionAllowed, testSlotProcessFacts, type ReservedTreeProbeHost, type StaticAdmission, type TestSlotLease, type TestSlotOptions,
@@ -45,12 +47,14 @@ import {
   lowMemoryTypecheckArgs,
   measuredTypecheckInvocation,
   measuredTypecheckResult,
-  prepareWorktreeTypecheck,
+  partBuildInfo,
   recordTypecheckPeak,
   seedBuildInfo,
+  seedFromCanonical,
   typecheckArgs,
   typecheckEnv,
   typecheckPeakBytes,
+  watchTypecheckReuse,
   worktreeBuildInfoPath,
   WORKTREE_LOCK_BEAT_MS,
   WORKTREE_LOCK_MISSED_BEATS,
@@ -58,9 +62,13 @@ import {
   type TypecheckObservation,
   type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
+import { combinedObservation, newDiagnostics, planTypecheckParts, type TypecheckPart } from "./typecheck-parts.js";
 
 /** The slot label an `npm run typecheck` holds while tsc runs. */
 export const NPM_TYPECHECK_SLOT_LABEL = "typecheck:npm";
+
+/** Room for one part's diagnostics; Node's default of 1 MiB would kill a tsc that reports many. */
+const TYPECHECK_OUTPUT_BYTES = 256 * 1024 ** 2;
 
 /** The buildinfo's name in the worktree root when the git dir is not writable. */
 export const WORKTREE_BUILDINFO_NAME = ".rmd-typecheck.tsbuildinfo";
@@ -68,7 +76,7 @@ export const WORKTREE_BUILDINFO_NAME = ".rmd-typecheck.tsbuildinfo";
 /** Runs tsc with stdio inherited in `env`; returns its exit status (null when it was killed or never started). */
 export type TypecheckRunSpawn = (
   file: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, heartbeat?: string,
-) => { status: number | null; error?: Error; observation?: TypecheckObservation };
+) => { status: number | null; error?: Error; observation?: TypecheckObservation; stdout?: string };
 
 export interface TypecheckRunOptions {
   spawn?: TypecheckRunSpawn;
@@ -77,6 +85,8 @@ export interface TypecheckRunOptions {
   /** Options for the default slot acquisition; a check names its peak, {@link typecheckPeakBytes}, unless these do. */
   testSlot?: TestSlotOptions;
   log?: (line: string) => void;
+  /** The root-file bytes of one part; default {@link TYPECHECK_PART_BYTES}. */
+  partBytes?: number;
   /** Seams for the per-worktree lock (W1-T15169); the defaults probe the real pid table and sleep for real. */
   worktreeLock?: WorktreeLockOptions;
 }
@@ -190,6 +200,14 @@ const inheritSpawn: TypecheckRunSpawn = (file, args, cwd, env, heartbeat) => {
   return measuredTypecheckResult(spawnSync(command.file, command.args, command.options));
 };
 
+/** For a check in parts: its diagnostics come back as text, so one that several parts report is printed once. */
+const captureSpawn: TypecheckRunSpawn = (file, args, cwd, env, heartbeat) => {
+  const command = measuredTypecheckInvocation(file, args, { cwd, env, encoding: "utf8", maxBuffer: TYPECHECK_OUTPUT_BYTES }, false, heartbeat);
+  const result = measuredTypecheckResult(spawnSync(command.file, command.args, command.options));
+  if (result.stderr) process.stderr.write(result.stderr);
+  return result;
+};
+
 /** The ledger a check of the tree at `root` writes its typecheck.peak row to, and reads its learned warm peak from. */
 function typecheckLedgerPath(root: string): string {
   const parent = dirname(resolve(root));
@@ -237,6 +255,22 @@ export function dirIsWritable(dir: string): boolean {
   }
 }
 
+/** One tsc run of a check: the whole program, or one part of it (W1-T17963). */
+export interface TypecheckPass {
+  args: string[];
+  buildInfo?: string;
+}
+
+export interface PreparedTypecheckPasses {
+  passes: TypecheckPass[];
+  seed: SeedOutcome;
+  where: PreparedTypecheck["where"];
+  /** Is there a usable buildinfo for every pass? */
+  warm: boolean;
+  /** Removes the parts' own configs once the check is over, unless they live in the git dir. */
+  release: () => void;
+}
+
 export interface PreparedTypecheck {
   args: string[];
   buildInfo?: string;
@@ -258,15 +292,42 @@ export function prepareTypecheckRun(root: string, canWrite: (dir: string) => boo
   return prepareAtSite(root, buildInfoSite(root, canWrite));
 }
 
-function prepareAtSite(root: string, site: BuildInfoSite): PreparedTypecheck {
-  if (site.where === "git-dir") return { ...prepareWorktreeTypecheck(root), where: "git-dir" };
+function prepareAtSite(root: string, site: BuildInfoSite, part?: TypecheckPart): PreparedTypecheck {
   if (site.where === "plain") return { args: typecheckArgs(undefined), seed: "no-seed", where: "plain" };
-  const own = worktreeBuildInfoPath(root);
-  const buildInfo = site.buildInfo;
-  const from = own !== undefined && existsSync(own) ? { root, buildInfo: own } : canonicalBuildInfo(root);
+  const buildInfo = partBuildInfo(site.buildInfo, part), args = typecheckArgs(buildInfo, part?.config);
+  if (site.where === "git-dir") return { args, buildInfo, seed: seedFromCanonical(root, buildInfo, part), where: "git-dir" };
+  const ownPath = worktreeBuildInfoPath(root), own = ownPath && partBuildInfo(ownPath, part), canonical = canonicalBuildInfo(root);
+  const from = own !== undefined && existsSync(own) ? { root, buildInfo: own }
+    : canonical && { root: canonical.root, buildInfo: partBuildInfo(canonical.buildInfo, part) };
   const seed = from === undefined ? (existsSync(buildInfo) ? "kept" : "no-seed")
     : seedBuildInfo(from, { root, buildInfo }, installedTypescriptVersion(root));
-  return { args: typecheckArgs(buildInfo), buildInfo, seed, where: "worktree" };
+  return { args, buildInfo, seed, where: "worktree" };
+}
+
+/** The runs of `root`'s check: one for each part (lib/typecheck-parts.ts), or one for the whole program when the tree
+ *  fits a part, cannot be split, or has nowhere to keep a buildinfo. Every pass is seeded and every one must run. */
+export function prepareTypecheckPasses(
+  root: string, canWrite: (dir: string) => boolean = dirIsWritable, partBytes?: number,
+): PreparedTypecheckPasses {
+  return passesAtSite(root, buildInfoSite(root, canWrite), partBytes);
+}
+
+function passesAtSite(root: string, site: BuildInfoSite, partBytes?: number): PreparedTypecheckPasses {
+  const tsc = join(root, "node_modules", ".bin", "tsc");
+  // Beside the buildinfo in the git dir, where nothing can commit them. A worktree root is no such place.
+  const scratch = site.where === "worktree" && existsSync(tsc) ? mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}typecheck-parts-`)) : undefined;
+  const dir = site.where === "git-dir" && existsSync(tsc) ? dirname(site.buildInfo) : scratch;
+  const release = (): void => { if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true }); };
+  // Each step below answers a failure with a value, never a throw, so `release` always reaches the caller.
+  const parts = dir === undefined ? undefined
+    : planTypecheckParts(root, { file: tsc, args: [] }, "tsconfig.json", dir, { ...process.env, RMD_TSC_ENTRY: "1" }, partBytes);
+  const prepared = (parts ?? [undefined]).map((part) => prepareAtSite(root, site, part));
+  const version = installedTypescriptVersion(root);
+  return {
+    passes: prepared.map(({ args, buildInfo }) => ({ args, buildInfo })), where: site.where,
+    seed: (prepared.find(({ seed }) => seed !== "kept" && seed !== "seeded") ?? prepared[0]!).seed,
+    warm: prepared.every(({ buildInfo }) => hasUsableTypecheckBuildInfo(buildInfo, version)), release,
+  };
 }
 
 /** Run the incremental full typecheck of the checkout at `root`, warm or cold, inside an admission sized by its peak. */
@@ -275,19 +336,23 @@ export function runTypecheck(root: string, extraArgs: readonly string[] = [], op
   const log = opts.log ?? ((line: string) => process.stderr.write(line + "\n"));
   // W1-T15169: taken before seeding, the warm/cold read and the admission, so a second check reads the first's buildinfo.
   const worktree = site.buildInfo === undefined ? undefined : holdWorktreeTypecheck(site.buildInfo, opts.worktreeLock, log);
+  let prepared: PreparedTypecheckPasses | undefined;
   try {
     const held = worktree === undefined ? undefined : { path: worktree.path, beat: () => beatLock(worktree.path, opts.worktreeLock?.clock ?? systemClock) };
-    return runHeldTypecheck(root, prepareAtSite(root, site), extraArgs, opts, log, held);
+    held?.beat();
+    prepared = passesAtSite(root, site, opts.partBytes);
+    return runHeldTypecheck(root, prepared, extraArgs, opts, log, held);
   } finally {
+    prepared?.release();
     worktree?.release();
   }
 }
 
 function runHeldTypecheck(
-  root: string, prepared: PreparedTypecheck, extraArgs: readonly string[], opts: TypecheckRunOptions, log: (line: string) => void,
+  root: string, prepared: PreparedTypecheckPasses, extraArgs: readonly string[], opts: TypecheckRunOptions, log: (line: string) => void,
   held: { path: string; beat: () => void } | undefined,
 ): number {
-  const cold = !hasUsableTypecheckBuildInfo(prepared.buildInfo, installedTypescriptVersion(root));
+  const cold = !prepared.warm, inParts = prepared.passes.length > 1;
   const peak = typecheckAdmissionPeak(root, !cold);
   held?.beat();
   // W1-T15169: a holder waiting for its admission keeps beating, so no waiter reads it as gone.
@@ -302,25 +367,36 @@ function runHeldTypecheck(
       log(JSON.stringify({ step: "typecheck.not_run", note: slot.note }));
       return 75;
     }
-    log(JSON.stringify({ step: cold ? "typecheck.cold" : "typecheck.warm", where: prepared.where, seed: prepared.seed, slot: slot.outcome, note: slot.note }));
+    log(JSON.stringify({ step: cold ? "typecheck.cold" : "typecheck.warm", where: prepared.where, seed: prepared.seed, slot: slot.outcome, note: slot.note,
+      ...(inParts ? { parts: prepared.passes.length } : {}) }));
     // Read after any wait for a slot: a tight container runs tsc with fewer checkers, same diagnostics.
     const headroom = (testSlot?.memoryHeadroom ?? readMemoryHeadroom)();
     const tight = lowMemoryTypecheckArgs(headroom, peak);
     if (tight.length > 0) log(JSON.stringify({ step: "typecheck.low_memory", headroomMiB: Math.round(headroom! / 1024 ** 2), args: tight }));
-    let res: ReturnType<TypecheckRunSpawn> | undefined;
-    held?.beat();
+    const observations: Array<TypecheckObservation | undefined> = [], seen = new Set<string>();
+    let status = 0;
     try {
-      res = (opts.spawn ?? inheritSpawn)(
-        join(root, "node_modules", ".bin", "tsc"), [...prepared.args, ...tight, ...extraArgs], root, typecheckEnv(process.env), held?.path,
-      );
+      for (const pass of prepared.passes) {
+        held?.beat();
+        const at = observations.push(undefined) - 1, reuse = watchTypecheckReuse(pass.buildInfo);
+        const res = (opts.spawn ?? (inParts ? captureSpawn : inheritSpawn))(
+          join(root, "node_modules", ".bin", "tsc"), [...pass.args, ...tight, ...extraArgs], root, typecheckEnv(process.env), held?.path,
+        );
+        observations[at] = { ...res.observation, reuse: reuse() };
+        if (res.stdout) process.stdout.write(newDiagnostics(seen, res.stdout));
+        if (res.error) {
+          log(`typecheck: could not run tsc: ${res.error.message}`);
+          return 127;
+        }
+        // A part that was killed has no verdict, so neither has the check.
+        if (res.status === null) return 1;
+        status = Math.max(status, res.status);
+      }
+      return status;
     } finally {
-      recordTypecheckPeak(typecheckPeakWriter(root), "npm", !cold, res?.observation, "", slot.waitedMs);
+      recordTypecheckPeak(typecheckPeakWriter(root), "npm", !cold, inParts ? combinedObservation(observations) : observations[0], "",
+        slot.waitedMs, prepared.passes.length);
     }
-    if (res.error) {
-      log(`typecheck: could not run tsc: ${res.error.message}`);
-      return 127;
-    }
-    return res.status ?? 1;
   } finally {
     slot?.release();
   }

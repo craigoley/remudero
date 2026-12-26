@@ -273,7 +273,7 @@ test("depReviewCommand: a non-Dependabot author REFUSES immediately (no gates po
     [
       "#!/bin/sh",
       "if [ \"$1\" = 'pr' ] && [ \"$2\" = 'view' ]; then",
-      '  echo \'{"number":1,"url":"https://github.com/craigoley/remudero/pull/1","title":"chore: bump","body":"","headRefOid":"deadbeef","author":{"login":"not-dependabot"},"statusCheckRollup":[]}\'',
+      '  echo \'{"number":1,"url":"https://github.com/craigoley/remudero/pull/1","title":"chore: bump","body":"","headRefOid":"deadbeef","isCrossRepository":false,"author":{"login":"not-dependabot"},"statusCheckRollup":[]}\'',
       "  exit 0",
       "fi",
       "if [ \"$1\" = 'pr' ] && [ \"$2\" = 'diff' ]; then",

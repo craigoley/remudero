@@ -91,7 +91,13 @@ export interface FixProgressReviewEvidence {
 
 export interface FixProgressCiFailure {
   name: string; logTail: string; statusDescription?: string; tailSource?: string; logUnavailable?: { kind: string; detail?: string };
+  conclusion?: string; jobId?: string;
 }
+
+/** W1-T11146: a named check with no conclusion, no Actions job and no output has not reported, so it is pending and not
+ *  red. A failure whose job log could not be read has a job or a conclusion: it stays red. */
+const notConcluded = (f: FixProgressCiFailure): boolean => (f.conclusion ?? "").trim() === "" && !f.jobId && !f.logTail.trim() &&
+  !f.statusDescription && (f.logUnavailable === undefined || f.logUnavailable.kind === "no-job-id");
 
 /** BACKSTOP (W1-T9297): the failing titles and log characters the judge's input keeps per failing check. */
 export const FIX_PROGRESS_EVIDENCE_TESTS_CAP = 5;
@@ -132,6 +138,8 @@ export interface FixProgressInput {
   taskId?: string;
   prNumber?: number;
   headSha: string;
+  /** W1-T11146: the pull request's head now. Present only when it is not {@link headSha}. */
+  liveHeadSha?: string;
   strikesSpent: number;
   currentRed: string[];
   /** W1-T10067: the head's required checks that have not concluded. Present only when non-empty. */
@@ -190,18 +198,24 @@ export interface FixProgressInput {
  *  hold matcher reads its "fix needs design at this exact head" opening, and its prompt reads the parenthesis. */
 export const NEW_FINDINGS_REDESIGN_REASON = "fix needs design at this exact head (new findings each round)";
 export const FIX_PROGRESS_REDESIGN_SITE = "rung.progress_redesign";
+/** W1-T17639: rounds that must each raise a new review finding before a change-approach goes to the redesign hold. One
+ *  round never tested a repeat: all 22 holds in the 7 days to 2026-12-21 fired after one, and 12 of their approaches were
+ *  a scope fix or a re-run, so the first change-approach dispatches a round carrying the judge's approach instead. */
+export const REDESIGN_NEW_FINDING_ROUNDS = 2;
 
 /**
  * W1-T15384: the design hold a verdict routes to, or undefined. A change-approach on a PR whose review rounds keep
  * raising lineage keys no earlier round raised says the design is unsound, so another fix round under a constraint is
- * not the remedy: the redesign Architect is. Any other verdict, or a history whose findings only repeat, returns
- * undefined and the fix lane dispatches as before. No round count decides it; the judge's verdict does. PURE.
+ * not the remedy: the redesign Architect is. Any other verdict, a history whose findings only repeat, or fewer than
+ * {@link REDESIGN_NEW_FINDING_ROUNDS} new-finding rounds returns undefined and the fix lane dispatches as before. PURE.
  * W1-T17185: while no round has run on an amended record, the findings are about the old one, so the approach goes to
  * the next round instead.
  */
 export function newFindingsRedesignReason(verdict: { verdict: string; approach?: string; reason?: string },
   signals: Pick<FixProgressInput["signals"], "newFindingRounds" | "recordAmendedAfterRounds">): string | undefined {
-  if (verdict.verdict !== "change-approach" || !(signals.newFindingRounds && signals.newFindingRounds > 0)) return undefined;
+  if (verdict.verdict !== "change-approach" || !(signals.newFindingRounds && signals.newFindingRounds >= REDESIGN_NEW_FINDING_ROUNDS)) {
+    return undefined;
+  }
   if (signals.recordAmendedAfterRounds) return undefined;
   return `${NEW_FINDINGS_REDESIGN_REASON} — ${signals.newFindingRounds} round(s) each raised a review finding no earlier ` +
     `round had; the judge's approach: ${verdict.approach ?? ""} (${verdict.reason ?? ""})`;
@@ -216,6 +230,8 @@ export interface FixProgressReaskedFrom { provider: string; model: string; subty
 export type FixProgressJudge = (input: FixProgressInput) => Promise<((FixProgressVerdict |
   { verdict: "harness"; reason: string }) & { reasked_from?: FixProgressReaskedFrom }) | undefined>;
 export type FixProgressResult = FixProgressVerdict | { verdict: "unavailable"; reason: string };
+/** W1-T11146: the head moved after the facts were read, so nothing was asked. The next pass reads the live head's facts. */
+export interface FixProgressNotYet { verdict: "not_yet"; reason: string }
 /** W1-T12711: the second answer was again an uncorroborated harness: rerun the head's failed checks once. */
 export interface FixProgressRerun { verdict: "rerun-checks"; reason: string; reask: 1 }
 /** W1-T12711: why a re-asked judgment was decided without the judge's verdict. */
@@ -457,6 +473,8 @@ function findingAnchorIdentity(row: Record<string, unknown>): string | undefined
 }
 
 export function buildFixProgressInput(facts: {
+  /** W1-T11146: the pull request's head now; undefined when it was not read or the read failed. */
+  liveHeadSha?: string;
   taskId?: string; prNumber?: number; headSha: string; strikesSpent?: number; currentRed: string[];
   ledger: readonly Record<string, unknown>[]; omitFindingSignals?: true; operatorAnswer?: string; formerCeiling?: number; parkedReason?: string;
   /** W1-T7762: the red's names at gate granularity, when the caller can name the failing sub-gate. */
@@ -570,8 +588,11 @@ export function buildFixProgressInput(facts: {
   // amendment is open it is a wait, and once merged the next round can do what this one could not.
   const notLanded = (r: FixProgressRound) => r.subtype === "push_failed";
   const awaitedOrLanded = (r: FixProgressRound) => r.scopeAmendment?.state === "pending" || r.scopeAmendment?.state === "merged";
-  const currentRed = sorted(facts.currentRed);
-  const pendingChecks = sorted([...facts.pendingChecks ?? []]);
+  const reported = facts.ciFailures?.filter(f => !notConcluded(f));
+  const unreported = new Set(facts.ciFailures?.filter(f => notConcluded(f) && !reported!.some(r => r.name === f.name)).map(f => f.name));
+  const concluded = (names: readonly string[]) => names.filter(name => !unreported.has(name));
+  const currentRed = sorted(concluded(facts.currentRed));
+  const pendingChecks = sorted([...facts.pendingChecks ?? [], ...unreported]);
   for (const [index, round] of rounds.entries()) {
     if (!round.completed || round.redAfter !== undefined) continue;
     const next = rounds[index + 1];
@@ -650,7 +671,7 @@ export function buildFixProgressInput(facts: {
       ...(c.loadError ? { loadError: c.loadError.slice(0, FIX_PROGRESS_EVIDENCE_EXCERPT_CAP) } : {}) };
   });
   const offHostPassEvidence = signals.reviewerOnlyFailurePersists > 0
-    ? offHostPassEvidenceOf(facts, rounds, pendingChecks) : [];
+    ? offHostPassEvidenceOf({ ...facts, currentRed }, rounds, pendingChecks) : [];
   if (offHostPassEvidence.length > 0) signals.offHostPass = true;
   const rerun = facts.prNumber === undefined ? undefined : facts.ledger.findLast(row => row.step === "fix.progress_rerun" &&
     rowPrNumber(row) === facts.prNumber && row.head_sha === facts.headSha && row.outcome === "rerun");
@@ -661,7 +682,8 @@ export function buildFixProgressInput(facts: {
     ...(offHostPassEvidence.length > 0 ? { offHostPassEvidence,
       harnessGuidance: "A harness verdict escalates this review-only failure with both off-host passes and the recorded review load; it never dispatches a fix round." } : {}),
     taskId: facts.taskId, prNumber: facts.prNumber, headSha: facts.headSha,
-    strikesSpent: facts.strikesSpent ?? 0, currentRed, ...(pendingChecks.length > 0 ? { pendingChecks } : {}), redClass: fixRedClass(facts.redClassNames ?? currentRed), failureEvidence: failureEvidenceOf(facts.ciFailures), rounds,
+    ...(facts.liveHeadSha !== undefined && facts.liveHeadSha !== facts.headSha ? { liveHeadSha: facts.liveHeadSha } : {}),
+    strikesSpent: facts.strikesSpent ?? 0, currentRed, ...(pendingChecks.length > 0 ? { pendingChecks } : {}), redClass: fixRedClass(concluded(facts.redClassNames ?? currentRed)), failureEvidence: failureEvidenceOf(reported), rounds,
     operatorAnswer: facts.operatorAnswer, formerCeiling: facts.formerCeiling, parkedReason: facts.parkedReason, signals,
     ...(persistentReviewerFailures.length > 0 ? { persistentReviewerFailures } : {}) };
 }
@@ -698,6 +720,25 @@ export function firstFixRoundVerdict(input: FixProgressInput):
   return { verdict: "continue", reason: FIRST_FIX_ROUND_UNJUDGED_REASON, judge_skipped: "first-round" };
 }
 
+/** The refusals `gateLooseningRefusal` writes for a protected file, and the words each one stops a conflict round with. A read
+ *  that failed (`gate-diff-unreadable`, `pr-conversation-unreadable`) is not one of them: the next read can succeed. */
+const PROTECTED_FILE_REFUSALS: ReadonlyMap<string, (files: string) => string> = new Map([
+  ["gate-loosening", files => `a fix round may not edit ${files} without the operator's yes`],
+  ["census-map-key-added", files => `a fix round may not add a census map key in ${files} without the operator's yes`],
+  ["owner-refusal", files => `a person's instruction on the pull request forbids a fix round to edit ${files}`],
+]);
+
+/** W1-T18600: the still conflicting files this refusal keeps from the next round too. The push gate reads the owner's
+ *  instruction before any grant, so a grant never releases that one. */
+function filesHeldFromRounds(row: Readonly<Record<string, unknown>>, input: ConflictRoundFacts, granted: ReadonlySet<string>): string[] {
+  // A row with an error was refused because the grant could not be read, not because it was missing.
+  if (!PROTECTED_FILE_REFUSALS.has(String(row.reason)) || row.error !== undefined || !Array.isArray(row.files)) return [];
+  const keys = Array.isArray(row.keys) ? row.keys.map(String) : [];
+  const released = (file: string) => row.reason === "gate-loosening" ? granted.has(file)
+    : row.reason === "census-map-key-added" && keys.every(key => !key.startsWith(`${file}#`) || granted.has(key));
+  return row.files.map(String).filter(file => input.conflictedFiles.includes(file) && !released(file)).sort();
+}
+
 /** W1-T12541: why a merge-conflict round was not shown to the progress judge. */
 export const CONFLICT_ROUND_UNJUDGED_REASON =
   "merge-conflict round: decided on the conflict's head, base and files, not on a CI progress verdict";
@@ -705,6 +746,9 @@ export const CONFLICT_ROUND_UNJUDGED_REASON =
 /** The conflict facts one merge-conflict round is decided on. */
 export interface ConflictRoundFacts {
   taskId?: string; prNumber?: number; headSha: string; baseSha?: string; conflictedFiles: readonly string[];
+  /** W1-T18600: the protected paths, and census keys as `file#key`, that a round may edit now: the task's declared grants and
+   *  the operator's yes. */
+  grantedFiles?: readonly string[];
 }
 
 /**
@@ -712,14 +756,20 @@ export interface ConflictRoundFacts {
  * two earlier merge-conflict rounds at this head, this base and this sorted conflicted file set each ended with no
  * pushed head on the PR; else `continue`. A round sent at the PR's current head that has ended left the PR at that
  * head, so whatever it pushed did not reach the PR. An unknown base matches only another unknown base.
+ *
+ * W1-T18600: a round at this head whose finished work was refused for editing a file that still conflicts escalates at
+ * once, whatever the base: the next round has to edit the same file. A grant from the operator or a
+ * changed task record releases it; an instruction of the pull request's owner holds until the head moves.
  */
 export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: readonly Record<string, unknown>[]):
   | { verdict: "continue"; reason: string; judge_skipped: "conflict-round" }
   | { verdict: "escalate"; loop: "conflict"; reason: string; judge_skipped: "conflict-round" } {
   const files = JSON.stringify(sorted([...input.conflictedFiles]));
   const base = input.baseSha ?? null;
+  const granted = new Set(input.grantedFiles);
   const dispatched = new Map<string, string | undefined>();
   const stuck: { id: string; reason?: string }[] = [];
+  let ownerHeld: { id: string; why: string } | undefined;
   for (const row of ledger) {
     const rowPr = rowPrNumber(row);
     if (input.taskId !== undefined ? row.task_id !== input.taskId : rowPr !== input.prNumber) continue;
@@ -730,11 +780,21 @@ export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: 
       const rowFiles = Array.isArray(row.conflicted_files) ? row.conflicted_files.filter((p): p is string => typeof p === "string") : [];
       if ((stringValue(row.base_sha) ?? null) === base && JSON.stringify(sorted(rowFiles)) === files)
         dispatched.set(id, dispatched.get(id) ?? stringValue(row.reason));
-    } else if (row.step === "fix.commit_refused" && dispatched.has(id)) {
+    }
+    if (row.step === "fix.commit_refused") {
+      const held = filesHeldFromRounds(row, input, granted);
+      if (held.length > 0) ownerHeld = { id, why: PROTECTED_FILE_REFUSALS.get(String(row.reason))!(held.join(", ")) };
+    }
+    if (row.step === "fix.commit_refused" && dispatched.has(id)) {
       dispatched.set(id, dispatched.get(id) ?? stringValue(row.reason));
     } else if (row.step === "fix.done" && dispatched.has(id) && !stuck.some(r => r.id === id)) {
       stuck.push({ id, reason: dispatched.get(id) });
     }
+  }
+  if (ownerHeld !== undefined) {
+    return { verdict: "escalate", loop: "conflict", judge_skipped: "conflict-round",
+      reason: `merge-conflict round ${ownerHeld.id} finished at head ${input.headSha} and was not pushed: ${ownerHeld.why}, ` +
+        "and the conflict is in that file. Resolve it by hand" };
   }
   if (stuck.length < 2) return { verdict: "continue", reason: CONFLICT_ROUND_UNJUDGED_REASON, judge_skipped: "conflict-round" };
   const [a, b] = stuck.slice(-2);
@@ -811,6 +871,23 @@ export async function judgeFixProgress(input: FixProgressInput, judge?: FixProgr
 export interface FixProgressWitness {
   reviewInputDigest?: string;
   contractRevision?: string | null;
+  /** W1-T11146: the pull request's head now, read only when the judge is about to be asked. Undefined, or a failed read, asks as before. */
+  readLiveHead?: () => Promise<string | undefined>;
+}
+
+/** W1-T11146: `not_yet` when the facts were read at a head the pull request has left, else undefined. PURE. */
+export function progressNotYet(input: FixProgressInput): FixProgressNotYet | undefined {
+  return input.liveHeadSha === undefined ? undefined
+    : { verdict: "not_yet", reason: `facts read at ${input.headSha}, head is ${input.liveHeadSha}` };
+}
+
+/** W1-T11146: {@link progressNotYet} against a head read now, for a caller about to ask the judge. A read that fails or is not wired
+ *  moves nothing, so the judge is asked as before. */
+export async function progressHeadMoved(input: FixProgressInput, readLiveHead: FixProgressWitness["readLiveHead"]):
+  Promise<{ notYet: FixProgressNotYet; liveHeadSha: string } | undefined> {
+  const liveHeadSha = await Promise.resolve().then(() => readLiveHead?.()).catch((): undefined => undefined);
+  const notYet = liveHeadSha === undefined || liveHeadSha === input.headSha ? undefined : progressNotYet({ ...input, liveHeadSha });
+  return notYet && { notYet, liveHeadSha: liveHeadSha! };
 }
 
 /** W1-T9502: one lookup for automated repair callers, over their existing ledger snapshot. No TTL or store.
@@ -819,17 +896,26 @@ export interface FixProgressWitness {
 type FixProgressResolveOptions = FixProgressWitness & { judge?: FixProgressJudge; firstRound?: boolean;
   /** W1-T15386: re-ask a refused answer once in this pass; a second refusal is `unavailable`, as without a re-ask. */
   reaskThenHold?: boolean };
-type FixProgressReceipt = { step: "fix.progress_judged" | "fix.progress_reused"; input_key: string; judged_at?: string; contract_revision?: string };
+type FixProgressReceipt = { step: "fix.progress_judged" | "fix.progress_reused" | "fix.progress_deferred"; input_key: string;
+  judged_at?: string; contract_revision?: string; live_head_sha?: string; verdict?: FixProgressNotYet["verdict"] };
 export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
   opts: FixProgressResolveOptions & { reask: true }): Promise<{ decision: FixProgressReaskResult; receipt: FixProgressReceipt }>;
 export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
+  opts: FixProgressResolveOptions & { mayDefer: true }): Promise<{ decision: FixProgressResult | FixProgressNotYet; receipt: FixProgressReceipt }>;
+export function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
   opts?: FixProgressResolveOptions): Promise<{ decision: FixProgressResult; receipt: FixProgressReceipt }>;
 export async function resolveFixProgress(input: FixProgressInput, ledger: readonly Record<string, unknown>[],
-  opts: FixProgressResolveOptions & { reask?: boolean } = {},
-): Promise<{ decision: FixProgressReaskResult; receipt: FixProgressReceipt }> {
+  opts: FixProgressResolveOptions & { reask?: boolean; mayDefer?: boolean } = {},
+): Promise<{ decision: FixProgressReaskResult | FixProgressNotYet; receipt: FixProgressReceipt }> {
   const inputKey = createHash("sha256").update(JSON.stringify({ input,
     reviewInputDigest: opts.reviewInputDigest, contractRevision: opts.contractRevision })).digest("hex");
   const witness = typeof opts.contractRevision === "string" ? { contract_revision: opts.contractRevision } : {};
+  // A caller that does not handle `not_yet` holds the round, as on any judgment it could not get. Its row says `not_yet` all the same.
+  const deferred = (notYet: FixProgressNotYet, liveHeadSha: string | undefined) => ({
+    decision: opts.mayDefer ? notYet : { verdict: "unavailable" as const, reason: notYet.reason },
+    receipt: { step: "fix.progress_deferred" as const, input_key: inputKey, live_head_sha: liveHeadSha, verdict: notYet.verdict, ...witness } });
+  const notYet = progressNotYet(input);
+  if (notYet) return deferred(notYet, input.liveHeadSha);
   const readable = Boolean(opts.reviewInputDigest?.trim()) && opts.contractRevision !== undefined &&
     (opts.contractRevision === null || opts.contractRevision.trim().length > 0);
   const newest = ledger.findLast(row => row.step === "fix.progress_judged" && row.pr_number === input.prNumber &&
@@ -842,7 +928,10 @@ export async function resolveFixProgress(input: FixProgressInput, ledger: readon
       return { decision, receipt: { step: "fix.progress_reused", input_key: inputKey, judged_at: newest.ts, ...witness } };
     }
   }
-  const decision = (opts.firstRound ? firstFixRoundVerdict(input) : undefined) ??
+  const first = opts.firstRound ? firstFixRoundVerdict(input) : undefined;
+  const moved = first === undefined && opts.judge !== undefined ? await progressHeadMoved(input, opts.readLiveHead) : undefined;
+  if (moved) return deferred(moved.notYet, moved.liveHeadSha);
+  const decision = first ??
     (opts.reask ? await judgeFixProgress(input, opts.judge, { reask: true })
       : opts.reaskThenHold ? await judgeFixProgress(input, opts.judge, { reaskThenHold: true }) as FixProgressResult
       : await judgeFixProgress(input, opts.judge));

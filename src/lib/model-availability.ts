@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { Config } from "./config.js";
 import { enabledWorkerProviders } from "./config.js";
 import { cashConfiguredAccounts } from "./config-schema.js";
@@ -10,7 +10,8 @@ import { loadMounts, mountsPath } from "./mounts.js";
 import {
   OPENWEIGHT_API_KEY_ENV,
   openWeightDeploymentReady,
-  readCodexRuntime,
+  readCodexRuntimeWithTimeoutHedge,
+  type CodexCapacityDeps,
   type CodexModelInfo,
 } from "./worker-provider.js";
 
@@ -27,7 +28,7 @@ export interface SuccessorModel {
   family: string;
   generation: number;
   state: SuccessorState;
-  sources: readonly ("cash" | "codex")[];
+  sources: readonly (ModelCatalog["source"] | "claude-docs")[];
   gated: boolean;
   nextStep: string;
   actionable: boolean;
@@ -61,17 +62,124 @@ export interface SuccessorWatchOptions {
   ledger?: (row: { step: string; [key: string]: unknown }) => void;
   /** Return a durable issue URL when the alert was delivered; null means it was not delivered. */
   alert?: (alert: SuccessorAlert) => string | null | Promise<string | null>;
+  /** Given the cash catalog as soon as it is read, and an empty one when no account could be; `complete` is false when any could not. */
+  onCashCatalog?: (catalog: { models: readonly string[]; complete: boolean }) => Promise<void>;
 }
 
 const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
 const GENERATIONAL_MODEL = /^gpt-(\d+(?:\.\d+)?)-([a-z0-9][a-z0-9-]*)$/i;
 const STATE_FILENAME = "model-successor-watch.json";
 
+export const OPENAI_PRICING_URL = "https://developers.openai.com/api/docs/pricing.md";
+/** BACKSTOP: a docs page is tens of kilobytes; this only stops a hostile or broken response. */
+export const MAX_OPENAI_PRICING_BYTES = 2 * 1024 * 1024;
+/** BACKSTOP: a docs page answers in well under a second; this fires only on a request that has hung. */
+const OPENAI_PRICING_TIMEOUT_MS = 20_000;
+/** How a ledger row names that page, beside the `cash` and `codex` catalogs. */
+export const OPENAI_PRICING_SOURCE = "openai-pricing";
+/** The last Codex catalog read, beside the successor watch's own state. The model-adoption garden reads it. */
+export const CODEX_RELEASE_STATE_FILENAME = "codex-release-watch.json";
+
+/** One price tier; a model has more than one when its price depends on the prompt length. */
+export interface CodexPriceTier {
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number;
+}
+
+export interface CodexReleaseReading {
+  readAt: string;
+  /** Every model id the account's Codex catalog listed. */
+  listed: string[];
+}
+
+const usd = (cell: string | undefined): number | undefined => {
+  const match = /^\$(\d+(?:\.\d+)?)(?![\d.,])/.exec(cell ?? "");
+  return match ? Number(match[1]) : undefined;
+};
+
+const cellsOf = (line: string): string[] => line.replace(/^\||\|$/g, "").split("|").map((cell) => cell.trim());
+
+/** A model cell: the id, with only emphasis, a footnote element or a parenthesised context length around it. */
+const PRICED_MODEL_CELL = /^(?:\s|[`*]|\([^)]*\)|<[^<>]*>[^<]*<\/[^<>]*>)*(gpt-\d[a-z0-9.-]*)(?:\s|[`*]|\([^)]*\)|<[^<>]*>[^<]*<\/[^<>]*>)*$/i;
+
+/** A table cell's model id, its link read as its text. The id is matched in place, so no markup is stripped out. */
+const pricedModel = (cell: string): string | undefined =>
+  PRICED_MODEL_CELL.exec(cell.replace(/\[([^\]]*)\]\([^)]*\)/g, "$1"))?.[1]?.toLowerCase();
+
+/**
+ * The standard-tier prices of OpenAI's pricing page, by model id. A standard section opens at a heading or a content
+ * pane that names `standard`, and ends where another tier or another section of that level begins. A table counts when it
+ * has a model column and as many input as output columns; a model keeps the tiers of the first table that names it.
+ */
+export function parseOpenAiPricing(markdown: string): Map<string, CodexPriceTier[]> {
+  const prices = new Map<string, CodexPriceTier[]>();
+  let level = 0; // The heading level that opened the standard section; 0 outside one, 7 for a pane.
+  let columns: { model: number; input: number[]; output: number[]; cached: number[] } | undefined;
+  let here = new Set<string>();
+  let inTable = false;
+  for (const line of markdown.split("\n").map((raw) => raw.trim())) {
+    if (!line.startsWith("|")) {
+      inTable = false;
+      const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+      const marker = heading?.[2] ?? /data-value="([^"]*)"/.exec(line)?.[1];
+      if (marker === undefined) continue;
+      const depth = heading ? heading[1]!.length : 7;
+      if (/\bstandard\b/i.test(marker)) level = depth;
+      else if (/\b(batch|flex|priority|fast)\b/i.test(marker) || depth <= level || !heading) level = 0;
+      continue;
+    }
+    if (level === 0) continue;
+    const cells = cellsOf(line);
+    if (!inTable) {
+      inTable = true;
+      here = new Set();
+      const matching = (name: RegExp, not: RegExp): number[] => cells.flatMap((cell, i) => (name.test(cell) && !not.test(cell) ? [i] : []));
+      columns = { model: cells.findIndex((cell) => /model/i.test(cell)), input: matching(/input/i, /cache|audio|image/i),
+        output: matching(/output/i, /audio|image/i), cached: matching(/cached input/i, /audio|image/i) };
+      continue;
+    }
+    const model = columns && columns.model >= 0 && columns.input.length === columns.output.length ? pricedModel(cells[columns.model] ?? "") : undefined;
+    if (model === undefined || (prices.has(model) && !here.has(model))) continue;
+    const tiers = columns!.input.flatMap((at, i): CodexPriceTier[] => {
+      const inputUsdPerMillion = usd(cells[at]);
+      const outputUsdPerMillion = usd(cells[columns!.output[i]!]);
+      const cachedInputUsdPerMillion = usd(cells[columns!.cached[i] ?? -1]);
+      return inputUsdPerMillion === undefined || outputUsdPerMillion === undefined ? []
+        : [{ inputUsdPerMillion, outputUsdPerMillion, ...(cachedInputUsdPerMillion === undefined ? {} : { cachedInputUsdPerMillion }) }];
+    });
+    if (tiers.length === 0) continue;
+    here.add(model);
+    prices.set(model, [...(prices.get(model) ?? []), ...tiers]);
+  }
+  return prices;
+}
+
+/** Read the public pricing page: bounded in time and size. */
+export async function readOpenAiPricing(): Promise<string> {
+  const response = await fetch(OPENAI_PRICING_URL, { headers: { accept: "text/markdown" }, signal: AbortSignal.timeout(OPENAI_PRICING_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`${OPENAI_PRICING_URL} returned HTTP ${response.status}`);
+  const body = Buffer.from(await response.arrayBuffer());
+  if (body.byteLength > MAX_OPENAI_PRICING_BYTES) throw new Error(`${OPENAI_PRICING_URL} exceeds ${MAX_OPENAI_PRICING_BYTES} bytes`);
+  return body.toString("utf8");
+}
+
+/** The last catalog reading, or undefined when none was written yet. A torn file is no reading. */
+export function readCodexReleaseState(statePath: string): CodexReleaseReading | undefined {
+  try {
+    const value = JSON.parse(readFileSync(statePath, "utf8")) as Partial<CodexReleaseReading>;
+    return Array.isArray(value.listed) ? value as CodexReleaseReading : undefined;
+  } catch {
+    // No reading: the next measured read writes the file again, and no release starts from a torn one.
+    return undefined;
+  }
+}
+
 function modelIds(models: readonly string[]): string[] {
   return [...new Set(models.filter((model) => MODEL_ID.test(model)))].sort();
 }
 
-function generationOf(model: string): { generation: number; family: string } | undefined {
+export function generationOf(model: string): { generation: number; family: string } | undefined {
   const match = GENERATIONAL_MODEL.exec(model);
   if (!match) return undefined;
   return { generation: Number(match[1]), family: match[2].toLowerCase() };
@@ -255,9 +363,30 @@ export async function readCashModelCatalog(
   return modelIds([...models]);
 }
 
-/** Read Codex's account catalog through the same bounded app-server exchange as routing. */
-export async function readCodexModelCatalog(config: Config): Promise<string[]> {
-  const reading = await readCodexRuntime(config, config.workerProviders?.codexBin ?? "codex", { timeoutMs: 10_000 });
+/** PRIMARY CONTROL: how long the background catalog read waits for Codex. On a busy host a start took close to the
+ *  10 s routing allows (W1-T18928); nothing waits for this read, so only a start that hangs should reach it. */
+const CODEX_CATALOG_TIMEOUT_MS = 60_000;
+
+/** What one Codex catalog read cost, on the ledger so that the next slowdown shows before it refuses a pass. */
+export interface CodexCatalogTiming {
+  codex_read_ms: number;
+  /** The first app-server had not answered and a second one, started beside it, did. */
+  codex_second_try: boolean;
+}
+
+/** Read Codex's account catalog through the same app-server exchange as routing, its second try included. */
+export async function readCodexModelCatalog(
+  config: Config,
+  opts: { spawn?: CodexCapacityDeps["spawn"]; onTiming?: (timing: CodexCatalogTiming) => void } = {},
+): Promise<string[]> {
+  const startedAt = systemClock.now();
+  const reading = await readCodexRuntimeWithTimeoutHedge(config, config.workerProviders?.codexBin ?? "codex", {
+    timeoutMs: CODEX_CATALOG_TIMEOUT_MS, clock: systemClock, spawn: opts.spawn,
+  });
+  opts.onTiming?.({
+    codex_read_ms: systemClock.now() - startedAt,
+    codex_second_try: !("provider" in reading) && reading.retryDetail !== undefined,
+  });
   if ("provider" in reading) throw new Error(reading.detail ?? "Codex model catalog was unreadable");
   return modelIds(reading.models.flatMap((model: CodexModelInfo) => [model.id, model.model].filter((value): value is string => typeof value === "string")));
 }
@@ -274,9 +403,15 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
   // W1-T10837: a per-account read failure is named on the ledger instead of disappearing into the
   // union it did not affect -- "one unreadable account is reported by name and does not hide the
   // other account's listing" (design ii).
+  let complete = true;
+  let codexTiming: CodexCatalogTiming | undefined;
   const cashReader = opts.readCash ?? (providers.includes("cash") ? () => readCashModelCatalog(opts.config, undefined, undefined,
-    (failure) => opts.ledger?.({ step: "model.successor.catalog_account_unreadable", source: "cash", endpoint: failure.endpoint, keyEnv: failure.keyEnv, reason: failure.reason })) : undefined);
-  const codexReader = opts.readCodex ?? (providers.includes("codex") ? () => readCodexModelCatalog(opts.config) : undefined);
+    (failure) => {
+      complete = false;
+      opts.ledger?.({ step: "model.successor.catalog_account_unreadable", source: "cash", endpoint: failure.endpoint, keyEnv: failure.keyEnv, reason: failure.reason });
+    }) : undefined);
+  const codexReader = opts.readCodex ?? (providers.includes("codex")
+    ? () => readCodexModelCatalog(opts.config, { onTiming: (timing) => { codexTiming = timing; } }) : undefined);
   if (!cashReader && !codexReader) {
     opts.ledger?.({ step: "model.successor.read", successor_count: 0, reason: "no catalog providers enabled" });
     return { status: "measured", successors: [], alerted: [] };
@@ -285,12 +420,13 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
   let codex: readonly string[] = [];
   try {
     [cash, codex] = await Promise.all([
-      cashReader ? cashReader() : Promise.resolve([]),
+      cashReader ? cashReader().then(async (models) => { await opts.onCashCatalog?.({ models, complete }); return models; },
+        async (error: unknown) => { await opts.onCashCatalog?.({ models: [], complete: false }); throw error; }) : Promise.resolve([]),
       codexReader ? codexReader() : Promise.resolve([]),
     ]);
   } catch (error) {
     const reason = `model catalog read refused: ${String((error as Error)?.message ?? error)}`;
-    opts.ledger?.({ step: "model.successor.refused", reason });
+    opts.ledger?.({ step: "model.successor.refused", reason, ...codexTiming });
     return { status: "refused", successors: [], alerted: [], refusedReason: reason };
   }
 
@@ -298,6 +434,10 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
     { source: "cash", models: cash },
     { source: "codex", models: codex },
   ]);
+  if (codex.length > 0) {
+    const reading: CodexReleaseReading = { readAt: now().toISOString(), listed: [...codex] };
+    writeAtomic(join(dirname(statePath), CODEX_RELEASE_STATE_FILENAME), JSON.stringify(reading, null, 2) + "\n", { mode: 0o600 });
+  }
   const previous = readState(statePath);
   const nextState: SuccessorWatchState = { ...previous };
   const alerted: SuccessorAlert[] = [];
@@ -313,6 +453,7 @@ export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise
       sources: successor.sources,
       gated: successor.gated,
       next_step: successor.nextStep,
+      ...codexTiming,
     });
     if (previous[successor.model]?.state === successor.state) continue;
     const issueUrl = opts.alert ? await opts.alert(alert) : null;

@@ -71,6 +71,8 @@ export interface GithubDeliveryChecks {
   actionOf(body: unknown): string | undefined;
   /** The allowlist, or the operator's reply on a needs-human issue. */
   wakes(event: string, action: string | undefined, body: unknown): boolean;
+  /** W1-T18863: the code repository whose daemon asked the question that this delivery answers, when it is an operator's reply. */
+  answeredRepository?(event: string, action: string | undefined, body: unknown): string | undefined;
   /** Counts the delivery's class into the semantic summary and says whether it is actionable. */
   classify(event: string, action: string | undefined, body: unknown): boolean;
   /** The semantic summary since the last accepted row, then zeroed; undefined when nothing was counted. */
@@ -214,17 +216,22 @@ export async function acceptGithubDelivery(rawBody: string, headers: IncomingHtt
     // W1-T14810: written before the marker, so the sweep the marker wakes already sees the run.
     await checks.writeWorkflowRunCompleted(markerPath, { deliveryId, repository: owningRepository, receivedAtIso: record.receivedAtIso });
   }
+  // W1-T18863: questions of every product are asked in one shared repository, so the reply also wakes the daemon that asked. The
+  // shared repository's own daemon alone would leave a parked product daemon asleep over its answer.
+  const asker = checks.answeredRepository?.(event, action, body);
+  const askerPath = asker === undefined || asker === owningRepository ? undefined : deps.resolveMarkerPath?.(asker);
+  if (asker !== undefined && askerPath !== undefined) await deps.writeMarker(askerPath, { ...record, repository: asker });
   await deps.writeMarker(markerPath, record);
   await checks.journalChangedHead?.(markerPath, event, body, record.receivedAtIso);
   const closedWakePath = checks.closedPullRequestWakePath(markerPath, record);
   if (closedWakePath) await deps.writeMarker(closedWakePath, record);
   await deps.dedup.record(deliveryId);
-  if (deps.count && !armed) {
+  if (deps.count && !armed && askerPath === undefined) {
     deps.count("accepted_coalesced", event, action);
     return { status: 202, body: { accepted: true }, ...followUp };
   }
   const summary = checks.semanticSummary();
-  log("github.wake.accepted", { delivery_id: deliveryId, event, action, repository, ...(summary ? { semantic_check_summary: summary } : {}) });
+  log("github.wake.accepted", { delivery_id: deliveryId, event, action, repository, ...(askerPath === undefined ? {} : { answers_repository: asker }), ...(summary ? { semantic_check_summary: summary } : {}) });
   return { status: 202, body: { accepted: true }, ...followUp };
 }
 

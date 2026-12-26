@@ -10,14 +10,14 @@
  *
  * WHY A SEED NEEDS REBASING. tsc writes every buildinfo path relative to the buildinfo, resolving `node_modules` through
  * its symlink. A fleet worktree at `worktrees/<id>` links the canonical checkout's `node_modules`, so a verbatim seed's
- * `./node_modules/...` names nothing and the first check runs cold. Tree files keep their tree-relative path; anything
- * outside the tree (its `node_modules` and git directory included) keeps its absolute location.
+ * `./node_modules/...` names nothing and the first check runs cold. Tree files keep their tree-relative path; a
+ * package's file goes to the target's own `node_modules`; anything else outside the tree keeps its absolute location.
  *
  * A SEED CAN ONLY COST TIME, NEVER CHANGE A RESULT: tsc discards any cached entry whose hash, options or version differ.
  * Node builtins only, so it loads directly under Node's type stripping.
  */
 import type { SpawnSyncOptionsWithStringEncoding, SpawnSyncReturns } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The buildinfo's file name inside a checkout's git directory. */
@@ -121,9 +121,20 @@ export function lowMemoryTypecheckArgs(headroom: number | undefined, peakBytes: 
   return checkers >= TSC_DEFAULT_CHECKERS ? [] : ["--checkers", String(checkers)];
 }
 
+/** Which part of a check that runs in parts (W1-T17963, lib/typecheck-parts.ts). */
+export interface TypecheckPartNumber {
+  index: number;
+  count: number;
+}
+
+/** Where `part` keeps its incremental state, beside the whole check's. A whole check keeps `buildInfo` itself. */
+export function partBuildInfo(buildInfo: string, part: TypecheckPartNumber | undefined): string {
+  return part === undefined ? buildInfo : buildInfo.replace(/(?:\.tsbuildinfo)?$/, `.${part.index}of${part.count}.tsbuildinfo`);
+}
+
 /** The argv tail of the fleet's full type-check. `buildInfo` undefined is the plain, non-incremental check. */
-export function typecheckArgs(buildInfo: string | undefined): string[] {
-  const base = ["-p", "tsconfig.json", "--noEmit"];
+export function typecheckArgs(buildInfo: string | undefined, config = "tsconfig.json"): string[] {
+  const base = ["-p", config, "--noEmit"];
   return buildInfo === undefined ? base : [...base, "--incremental", "--tsBuildInfoFile", buildInfo];
 }
 
@@ -177,12 +188,39 @@ function tscRelative(fromDir: string, abs: string): string {
   return rel.startsWith("../") || rel === ".." ? rel : `./${rel}`;
 }
 
-/** Rebase one buildinfo path. A bare name (`lib.es5.d.ts`) is tsc's bundled lib and has no location. */
-function rebasePath(p: string, from: { root: string; dir: string }, to: { root: string; dir: string }): string {
+type Site = { root: string; dir: string };
+
+/** Rebase a path that lies in its own tree, `node_modules` included; any other keeps its place. */
+function rebaseTreePath(abs: string, from: Site, to: Site): string {
+  return tscRelative(to.dir, within(abs, from.root) ? join(to.root, relative(from.root, abs)) : abs);
+}
+
+const PACKAGES = `${sep}node_modules${sep}`;
+
+/** Where `abs` lies in its `node_modules`, or undefined outside one. */
+function inPackages(abs: string): string | undefined {
+  const at = abs.indexOf(PACKAGES);
+  return at < 0 ? undefined : abs.slice(at + PACKAGES.length);
+}
+
+/**
+ * Rebase one buildinfo path. A bare name (`lib.es5.d.ts`) is tsc's bundled lib and has no location.
+ *
+ * A PACKAGE'S FILE IS WHERE THE TARGET'S OWN `node_modules` HOLDS IT. tsc names it by its real path; the `typescript`
+ * package's it names through the tree, since src/lib/typescript-scanner.ts imports it by a relative path. Under any
+ * other name the file reads as removed, and tsc checks again whatever used it: everything, when its names are global.
+ * Only the place is corrected: tsc still compares the hash recorded here with the file it finds, so another version of
+ * a package is a change.
+ */
+function rebasePath(p: string, from: Site, to: Site): string {
   if (p !== "." && p !== ".." && !p.startsWith("./") && !p.startsWith("../") && !isAbsolute(p)) return p;
-  const abs = resolve(from.dir, p);
-  const inTree = within(abs, from.root) && !within(abs, join(from.root, "node_modules")) && !within(abs, join(from.root, ".git"));
-  return tscRelative(to.dir, inTree ? join(to.root, relative(from.root, abs)) : abs);
+  const abs = resolve(from.dir, p), packaged = inPackages(abs);
+  if (packaged === undefined) return within(abs, join(from.root, ".git")) ? tscRelative(to.dir, abs) : rebaseTreePath(abs, from, to);
+  const packages = join(to.root, "node_modules"), target = join(packages, packaged);
+  if (!existsSync(packages)) return tscRelative(to.dir, abs);
+  // `missingPackageJsons` names files that exist nowhere, spelled as tsc looked for them.
+  if (packaged.startsWith(`typescript${sep}`) || !existsSync(target)) return rebaseTreePath(abs, from, to);
+  return tscRelative(to.dir, realpathSync(target));
 }
 
 const PATH_LIST_FIELDS = ["fileNames", "packageJsons", "missingPackageJsons"] as const;
@@ -216,6 +254,11 @@ export function rebaseBuildInfo(
     const opts = options as Record<string, unknown>;
     for (const [key, value] of Object.entries(opts)) {
       if (typeof value === "string") opts[key] = rebasePath(value, src, dst);
+      // A part's config names `typeRoots` through the tree (typecheck-parts.ts). Left at the donor's tree, it reads as a
+      // changed setting and tsc keeps nothing.
+      if (key === "typeRoots" && Array.isArray(value)) {
+        opts[key] = value.map((p) => (typeof p === "string" ? rebaseTreePath(resolve(src.dir, p), src, dst) : p));
+      }
     }
     if (typeof opts.tsBuildInfoFile === "string") opts.tsBuildInfoFile = tscRelative(dst.dir, resolve(to.buildInfo));
   }
@@ -309,22 +352,37 @@ export function refreshCanonicalSeed(root: string): SeedOutcome {
   const owner = modulesOwnerRoot(root);
   const donor = owner === undefined ? undefined : worktreeBuildInfoPath(owner);
   if (canonical === undefined || owner === undefined || donor === undefined || resolve(donor) === resolve(canonical.buildInfo)) return "no-seed";
+  const version = installedTypescriptVersion(root), donorDir = dirname(donor), seedDir = dirname(canonical.buildInfo);
+  const outcomes = [basename(donor), ...partBuildInfoNames(donorDir)].map((name) =>
+    refreshSeed({ root: owner, buildInfo: join(donorDir, name) }, { root: canonical.root, buildInfo: join(seedDir, name) }, version));
+  return outcomes.find((outcome) => outcome === "mismatch" || outcome === "unwritable")
+    ?? outcomes.find((outcome) => outcome === "published" || outcome === "kept") ?? "no-seed";
+}
+
+/** The buildinfos of a check that runs in parts, in one git directory (W1-T17963). */
+function partBuildInfoNames(gitDir: string): string[] {
+  const names = existsSync(gitDir) ? readdirSync(gitDir) : [];
+  return names.filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort();
+}
+
+function refreshSeed(donor: { root: string; buildInfo: string }, seed: { root: string; buildInfo: string }, version: string | undefined): SeedOutcome {
   try {
-    if (statSync(canonical.buildInfo).mtimeMs >= statSync(donor).mtimeMs) return "kept";
+    if (statSync(seed.buildInfo).mtimeMs >= statSync(donor.buildInfo).mtimeMs) return "kept";
   } catch {
     // One side is absent: a missing seed is published below, a missing donor answers "no-seed" there.
   }
-  return publishBuildInfo({ root: owner, buildInfo: donor }, canonical, installedTypescriptVersion(root));
+  return publishBuildInfo(donor, seed, version);
 }
 
 /**
  * Seed `buildInfo` — the check of the tree at `root` — from the canonical checkout behind `root`, when it has none yet.
  * The canonical checkout's own check needs no seed: its buildinfo IS the seed.
  */
-export function seedFromCanonical(root: string, buildInfo: string): SeedOutcome {
+export function seedFromCanonical(root: string, buildInfo: string, part?: TypecheckPartNumber): SeedOutcome {
   const canonical = canonicalBuildInfo(root);
-  if (canonical === undefined || resolve(canonical.buildInfo) === resolve(buildInfo)) return "no-seed";
-  return seedBuildInfo(canonical, { root, buildInfo }, installedTypescriptVersion(root));
+  const seed = canonical && { root: canonical.root, buildInfo: partBuildInfo(canonical.buildInfo, part) };
+  if (seed === undefined || resolve(seed.buildInfo) === resolve(buildInfo)) return "no-seed";
+  return seedBuildInfo(seed, { root, buildInfo }, installedTypescriptVersion(root));
 }
 
 /**
@@ -337,11 +395,82 @@ export function prepareWorktreeTypecheck(root: string): { args: string[]; buildI
   return { args: typecheckArgs(buildInfo), buildInfo, seed: seedFromCanonical(root, buildInfo) };
 }
 
+interface SavedResult { settings: Map<string, string>; hashes: Map<string, string>; globals: Set<string>; uses: Map<string, string[]> }
+
+/** A buildinfo's settings and files, by their real places; undefined when there is none to read. */
+function savedResult(buildInfo: string): SavedResult | undefined {
+  try {
+    const info = JSON.parse(readFileSync(buildInfo, "utf8")) as {
+      fileNames: string[]; fileInfos: Array<string | { version: string; affectsGlobalScope?: boolean }>; options?: Record<string, unknown>;
+      referencedMap?: Array<[number, number]>; fileIdsList?: number[][];
+    };
+    const names = info.fileNames.map((name) => /^\.\.?\/|^\//.test(name) ? resolve(dirname(buildInfo), name) : name);
+    const hashes = new Map<string, string>(), globals = new Set<string>();
+    info.fileInfos.forEach((file, i) => {
+      const name = names[i]!;
+      hashes.set(name, typeof file === "string" ? file : file.version);
+      if (typeof file !== "string" && file.affectsGlobalScope) globals.add(name);
+    });
+    // Ids in a buildinfo count from 1.
+    const uses = new Map((info.referencedMap ?? []).map(([file, list]) => [names[file - 1]!, info.fileIdsList![list - 1]!.map((id) => names[id - 1]!)]));
+    const settings = Object.entries(info.options ?? {}).filter(([key]) => key !== "tsBuildInfoFile");
+    return { settings: new Map(settings.map(([key, value]) => [key, JSON.stringify(value)])), hashes, globals, uses };
+  } catch (error) {
+    // No saved result, or not one: a cold check has nothing to lose. Only an unreadable file is worth a word.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write(`typecheck: reuse not measured: ${String(error).slice(0, 200)}\n`);
+    return undefined;
+  }
+}
+
+/** A package file's package, or `source` for a file of the tree. Bounded, for a ledger row. */
+function reuseLabel(file: string): string {
+  const [scope = "", name = ""] = (inPackages(file) ?? "source").split(sep);
+  return (scope.startsWith("@") ? `${scope}/${name}` : scope).slice(0, 40);
+}
+
+/**
+ * Compares the saved result a check starts from with the one it leaves: call before the compiler, and the answer after
+ * it. WHY: from 2026-12-22 to 12-26 every seeded check ran in full, its rows still said `warm`, and nobody saw it.
+ */
+export function watchTypecheckReuse(buildInfo: string | undefined): () => TypecheckReuse | undefined {
+  const before = buildInfo === undefined ? undefined : savedResult(buildInfo);
+  return () => {
+    const after = before === undefined ? undefined : savedResult(buildInfo!);
+    if (before === undefined || after === undefined) return undefined;
+    const setting = [...new Set([...before.settings.keys(), ...after.settings.keys()])]
+      .find((key) => before.settings.get(key) !== after.settings.get(key));
+    const differs = (file: string): boolean => before.hashes.get(file) !== after.hashes.get(file);
+    const global = [...before.globals, ...after.globals].find(differs);
+    // An unchanged file that now uses another package file, by its text or its place, is checked again for that alone.
+    // One that no unchanged file used or uses came or went with a changed source, and is no loss.
+    const packaged = [...after.hashes.keys()].filter((file) => !differs(file))
+      .flatMap((file) => {
+        const was = before.uses.get(file) ?? [], is = after.uses.get(file) ?? [];
+        return [...is.filter((used) => differs(used) || !was.includes(used)), ...was.filter((used) => !is.includes(used))];
+      }).find((used) => inPackages(used) !== undefined);
+    const lost = setting !== undefined ? `settings:${setting.slice(0, 40)}`
+      : global !== undefined ? `globals:${reuseLabel(global)}`
+        : packaged !== undefined ? `packages:${reuseLabel(packaged)}` : undefined;
+    const changed = [...after.hashes.keys()].filter((file) => isAbsolute(file) && inPackages(file) === undefined && differs(file)).length;
+    return { ...(lost === undefined ? {} : { lost }), changed };
+  };
+}
+
 export type TypecheckEntry = "npm" | "preflight" | "merge-probe" | "bwrap";
+
+/** What a check that started from a saved result had to do again, read from the buildinfo before and after it. */
+export interface TypecheckReuse {
+  /** Why more than the changed sources was checked again, as `<kind>:<name>`. `settings` and `globals`: tsc kept nothing.
+   *  `packages`: it checked again whatever uses that package. */
+  lost?: string;
+  /** Files of the tree that are new or changed since the saved result. */
+  changed: number;
+}
 
 export interface TypecheckObservation {
   peak?: number;
   rechecked?: number;
+  reuse?: TypecheckReuse;
   killedAfterGraceMs?: number;
 }
 
@@ -351,8 +480,13 @@ export interface TypecheckPeakRow {
   warm: boolean;
   peak_rss_bytes: number | "unknown";
   rechecked_files?: number;
+  /** W1-T19055: {@link TypecheckReuse} of a warm check: `reuse_lost` only when more than its changed files was checked again. */
+  reuse_lost?: string;
+  changed_files?: number;
   /** W1-T14145: how long the check's memory admission waited before tsc started. */
   waited_ms?: number;
+  /** W1-T17963: how many parts the check ran in; absent for one whole program. */
+  parts?: number;
 }
 
 const RECHECKED_FILES = /^(?:Files rechecked|Rechecked files):[ \t]*(\d+)[ \t]*\r?$/im;
@@ -360,7 +494,7 @@ const TYPECHECK_PEAK_MARKER = "\nrmd-typecheck-observation:";
 
 export function recordTypecheckPeak(
   write: (row: TypecheckPeakRow) => void, entry: TypecheckEntry, warm: boolean,
-  observation?: TypecheckObservation, output = "", waitedMs?: number,
+  observation?: TypecheckObservation, output = "", waitedMs?: number, parts = 1,
 ): void {
   const peak = observation?.peak;
   const rechecked = observation?.rechecked ?? Number(RECHECKED_FILES.exec(output)?.[1]);
@@ -369,7 +503,11 @@ export function recordTypecheckPeak(
     step: "typecheck.peak", entry, warm,
     peak_rss_bytes: peak !== undefined && Number.isSafeInteger(peak) && peak > 0 ? peak : "unknown",
     ...(Number.isSafeInteger(rechecked) && rechecked >= 0 ? { rechecked_files: rechecked } : {}),
+    ...(warm && observation?.reuse ? {
+      changed_files: observation.reuse.changed, ...(observation.reuse.lost ? { reuse_lost: observation.reuse.lost } : {}),
+    } : {}),
     ...(Number.isSafeInteger(waited) && waited >= 0 ? { waited_ms: waited } : {}),
+    ...(parts > 1 ? { parts } : {}),
   };
   try {
     write(row);

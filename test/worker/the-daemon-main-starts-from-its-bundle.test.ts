@@ -10,11 +10,11 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { materializeFromStore } from "#src/lib/child-entry-store.js";
+import { defaultChildEntryStoreRoot, materializeFromStore } from "#src/lib/child-entry-store.js";
 import { MAIN_ENTRY_SELECTED_STEP, MAIN_ENTRY_SETTLED_STEP, readMainEntry, startMainEntryWatch } from "#src/lib/main-entry.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -75,6 +75,33 @@ test("bundlemain: a current bundle with its linked map starts the daemon from th
     assert.equal(build.settleMainAttempt(root, undefined, () => "2026-10-20T00:01:00.000Z"), true);
     const second = await build.mainEntry(root, "daemon", { build: () => Promise.reject(new Error("must not rebuild a current tree")) });
     assert.deepEqual(second, { kind: "bundle", reason: "source-hash-match", bundle: out(root, "run-task.mjs") });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T18528: a daemon put back to its last good revision starts from a build of its own, with nothing stored", async (t) => {
+  const root = makeTree();
+  // The instance's own store, where a lookup would go: empty, so a start that depends on it can't answer "bundle".
+  const store = join(root, "home", "Remudero", "child-entries");
+  mkdirSync(store, { recursive: true });
+  const home = process.env["HOME"];
+  process.env["HOME"] = join(root, "home");
+  t.after(() => { process.env["HOME"] = home; });
+  const main = join(root, "src", "run-task.ts");
+  try {
+    /** What the daemon started from this source runs. It settles its start, as a healthy one does. */
+    const start = async (revision: string): Promise<{ reason: string; revision: string }> => {
+      writeFileSync(main, `console.log(${JSON.stringify(revision)});\n`);
+      const choice = await build.mainEntry(root, "daemon");
+      assert.equal(choice.kind, "bundle", JSON.stringify(choice));
+      build.settleMainAttempt(root);
+      const run = spawnSync(process.execPath, [choice.bundle!], { encoding: "utf8", cwd: tmpdir() });
+      return { reason: choice.reason, revision: run.stdout.trim() };
+    };
+    for (const revision of ["good", "bad", "good"]) assert.deepEqual(await start(revision), { reason: "built-at-boot", revision });
+    assert.deepEqual(await start("good"), { reason: "source-hash-match", revision: "good" }, "the next start builds nothing");
+    assert.deepEqual([defaultChildEntryStoreRoot(), readdirSync(store)], [store, []], "no start read a build from the store or put one there");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

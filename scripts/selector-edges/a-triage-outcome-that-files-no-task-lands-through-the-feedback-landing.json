@@ -1,0 +1,17 @@
+{
+  "suite": "test/inbox/a-triage-outcome-that-files-no-task-lands-through-the-feedback-landing.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/review.ts",
+      "recordedBy": "coverage run 51169858891"
+    },
+    {
+      "path": "src/run-task.ts",
+      "recordedBy": "coverage run 51169858891"
+    },
+    {
+      "path": "test/plan/an-uncommitted-plan-filing-is-linted-as-its-review-lints-it.test.ts",
+      "recordedBy": "coverage run 51169858891"
+    }
+  ]
+}

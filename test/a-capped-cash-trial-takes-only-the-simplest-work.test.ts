@@ -276,9 +276,12 @@ test("a cash-arm decision moves the spawn onto the trial models and a control ke
 });
 
 test("the cash ladder restricted to the trial models never reaches nano", () => {
-  const ladder = loadMounts(mountsPath(REPO_ROOT)).capabilities;
+  const live = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
   const ready = () => true;
-  assert.equal(selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready }).model, "gpt-5-nano", "the balanced row leads nano");
+  assert.equal(selectOpenWeightModel(live, "sonnet", "high", undefined, { ready }).model, "gpt-oss-120b", "the balanced row leads gpt-oss");
+  // W1-T17479 took nano off the live ladder; this fixture row puts it back so `only` still has a lead to skip.
+  const ladder = { ...live, cash: { ...live.cash!, balanced: { high: ["gpt-5-nano", "gpt-oss-120b"] } } };
+  assert.equal(selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready }).model, "gpt-5-nano", "the fixture row leads nano");
   assert.equal(selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready, only: ["gpt-oss-120b"] }).model, "gpt-oss-120b");
   assert.throws(() => selectOpenWeightModel(ladder, "sonnet", "high", undefined, { ready, only: ["nonexistent"] }), /no safe deployment/);
 });
@@ -347,6 +350,9 @@ function result(over: Partial<WorkerResult>): WorkerResult {
 async function dispatchDocsTask(sharePercent: number): Promise<SpawnWorkerArgs[]> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}cash-trial-root-`));
   const planPath = join(root, "tasks.yaml");
+  // A host's live ledger exists before any build starts; the trial refuses paid work when it cannot read its own spend.
+  mkdirSync(join(root, "state"));
+  writeFileSync(join(root, "state", "ledger.ndjson"), "");
   writeFileSync(planPath, [
     "- id: T-CASH-TRIAL",
     "  title: cash trial dispatch probe",

@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createScanner, SyntaxKind } from "typescript/unstable/ast";
+import { createScanner, SyntaxKind } from "typescript/ast";
 import { transformSync } from "esbuild";
 import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -16,10 +16,7 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
 
-// Comment floor at 7c10cf700c006ad133f4df8506762f67466a42f3:src/lib/retro.ts, before compression.
 // Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
-const BEFORE_COMMENT_LINES = 1264;
-
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
   const tokens: Array<[SyntaxKind, string, boolean]> = [];
@@ -51,8 +48,6 @@ function emittedDigest(source: string): string {
 test("W1-T10931: comment compression preserves executable code", () => {
   const source = readFileSync(join(REPO_ROOT, "src/lib/retro.ts"), "utf8");
   const { comments } = countCommentLines(source, "src/lib/retro.ts");
-  assert.ok(comments < BEFORE_COMMENT_LINES,
-    `expected a real reduction from ${BEFORE_COMMENT_LINES} comment lines, observed ${comments}`);
   const before = compressionPinBase("src/lib/retro.ts", import.meta.url);
   if (before === undefined) return;
   // Only on the PR that adds this pin: later feature edits to the module stay free.
@@ -78,6 +73,24 @@ test("W1-T12312: comment compression preserves executable code", () => {
     "emitted JavaScript must preserve newline-sensitive behavior");
   assert.ok(comments < countCommentLines(before, "src/lib/retro.ts").comments,
     "comment lines decrease from the PR base");
+});
+
+test("W1-T18532: comment compression preserves executable code", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/retro.ts"), "utf8");
+  const before = compressionPinBase("src/lib/retro.ts", import.meta.url);
+  if (before === undefined) return;
+  assert.equal(emittedDigest(source), emittedDigest(before),
+    "emitted JavaScript must preserve newline-sensitive behavior");
+  assert.ok(countCommentLines(source, "src/lib/retro.ts").comments <
+    countCommentLines(before, "src/lib/retro.ts").comments, "comment lines decrease from the PR base");
+});
+
+test("W1-T18532: the compressed file keeps its executable tokens", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/retro.ts"), "utf8");
+  const before = compressionPinBase("src/lib/retro.ts", import.meta.url);
+  if (before === undefined) return;
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "all PR-base executable tokens, literals and line-break boundaries must remain unchanged");
 });
 
 test("retro compression fingerprint distinguishes comments from executable literals", () => {

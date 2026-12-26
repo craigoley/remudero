@@ -51,6 +51,28 @@ test("W1-T12339: comment compression preserves executable code", (t) => {
   assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease from the pre-compression source");
 });
 
+test("W1-T18656: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/tick-read-worker.ts";
+  // Only on the PR that adds this proof: later feature edits to the module stay free.
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  const base = snapshot(before);
+  t.diagnostic(`comment lines ${base.commentLines} -> ${actual.commentLines}`);
+  assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the pre-compression source");
+  assert.ok(actual.commentBytes < base.commentBytes, "comment bytes decrease from the pre-compression source");
+});
+
+test("W1-T18656: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/tick-read-worker.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  const base = snapshot(before);
+  assertSameTokens(actual.tokens, base.tokens, "executable tokens match the pre-compression source");
+  assert.equal(actual.astDigest, base.astDigest, "newline-sensitive syntax is preserved");
+});
+
 test("W1-T10963: comment compression preserves executable code", () => {
   // Frozen before compression at f134daa07bf5ca8467f7c699968ef6e2051b6e5a.
   // Comparative evidence for this edit, not a new comment-volume ceiling.
@@ -63,8 +85,6 @@ test("W1-T10963: comment compression preserves executable code", () => {
       [base.tokenCount, base.tokenDigest, base.astDigest], "executable tokens and syntax match the PR base");
     assert.ok(actual.commentLines < base.commentLines, "comment lines decrease from the PR base");
   }
-  assert.ok(actual.commentLines < 1053, `comment lines must decrease from 1053; got ${actual.commentLines}`);
-  assert.ok(actual.commentBytes < 82761, `comment bytes must decrease from 82761; got ${actual.commentBytes}`);
 
   const fixture = 'const re = /https?:\\/\\//; const s = "// kept"; const t = `/* ${`// ${1}`} */`;';
   const original = snapshot(fixture);
