@@ -3,7 +3,7 @@
 // asks on the public plan alone, so neither the release retirement nor the draft-free release could see the task.
 // 70 of the 141 task ids in the Waiting folder were ops-only.
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
@@ -12,6 +12,8 @@ import { askTaskPlan, buildInboxVerbActions, classifyAllProposalsMemo, classifyA
 import type { Plan, Task } from "#src/lib/plan.js";
 import type { BoardCatalogContext } from "#src/lib/serve-plan-reload.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
+import { inboxCommand } from "#src/run-task.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 
 const PUBLIC = "W1-T1";
@@ -217,4 +219,64 @@ test("W1-T15105: an ops task's decline follows its dependency flag while the ver
     assert.equal(recordedState(declining.ledgerPath), `${OPS_PARKED}:deps=1:cited=0`, `wired=${wired}: the summary's state is recorded`);
     assert.equal(declining.reads.catalog, 0, `wired=${wired}: a decline reads no catalog`);
   }
+});
+
+// W1-T15970: `rmd inbox` listed tasks and classified asks on two separate ops-catalog reads.
+const HELD_PUBLIC = "W1-T900841";
+const HELD_OPS = "W1-T900842";
+const heldTask = (id: string, label: string): Task => ({ ...task(id, "human"),
+  needs_input: { question: `${label} question`, asked_at: "2026-01-01T00:00:00Z" } });
+
+/** A real inbox host: a public plan holding one held task, a registry with one ask naming an ops-only task. */
+function inboxHost(t: TestContext) {
+  const root = makeTempDir("rmd-inbox-one-read");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const state = join(root, "state");
+  mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
+  writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
+  writeFileSync(join(root, "plan", "tasks.d", `${HELD_PUBLIC}.yaml`), JSON.stringify([{ id: HELD_PUBLIC, title: "public", repo: "public",
+    type: "implement", status: "queued", needs_input: { question: "public question", asked_at: "2026-01-01T00:00:00Z" } }]));
+  assert.equal(writeDaemonTargetRecord(state, { owner: "fixture", repo: "public", isSelf: false, checkoutRoot: root }).written, true);
+  updateProposalRegistry(join(state, "inbox-proposals.json"), () => [ask(`verify-human:${HELD_OPS}`)]);
+  return { root, config: { root, claudeBin: process.execPath } as never, ledger: join(state, "ledger.ndjson") };
+}
+
+async function runInbox(t: TestContext, read: (calls: number) => BoardCatalogContext | undefined) {
+  const host = inboxHost(t);
+  let calls = 0;
+  const lines: string[] = [];
+  const log = t.mock.method(console, "log", (line: string) => lines.push(String(line)));
+  try {
+    const status = await inboxCommand(["--dry-run"], { config: host.config, github: fakeGitHub(), readInboxCatalog: async () => read(++calls) });
+    const classified = readFileSync(host.ledger, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(row => row.step === "inbox.classified" && row.proposal_id === `verify-human:${HELD_OPS}`);
+    return { status, calls, output: lines.join("\n"), state: classified.at(-1)?.state };
+  } finally {
+    log.mock.restore();
+  }
+}
+
+test("W1-T15970 criterion 1: rmd inbox reads the ops catalog once across task listing and proposal classification", async (t) => {
+  const catalog = plan(task(HELD_PUBLIC, "human"), heldTask(HELD_OPS, "ops"));
+  const run = await runInbox(t, () => context(catalog));
+  assert.equal(run.status, 0);
+  assert.equal(run.calls, 1, "the listing and the ask's classification share one catalog read");
+  assert.ok(run.output.includes(`  ${HELD_OPS}: ops question`), "the ops task is still listed");
+  assert.equal(run.state, "ready", "and the ask naming it is judged on that ops task");
+});
+
+test("W1-T15970 criterion 2: invariant:inbox-task-scope — rmd inbox keeps the public task listing and ask-scoped classification when the ops catalog is unavailable", async (t) => {
+  for (const unavailable of [() => context(), () => undefined]) {
+    const run = await runInbox(t, unavailable);
+    assert.equal(run.status, 0);
+    assert.equal(run.calls, 1);
+    assert.ok(run.output.includes(`  ${HELD_PUBLIC}: public question`), "the public listing is unchanged");
+    assert.doesNotMatch(run.output, /ops question/);
+    assert.notEqual(run.state, "ready", "no ops task is known, so no release is offered");
+  }
+  // Only tasks the asks name join: an unnamed ops task in the catalog is neither judged nor classified.
+  const wide = plan(task(HELD_PUBLIC, "human"), heldTask(HELD_OPS, "ops"), heldTask("W1-T900843", "unnamed"));
+  const run = await runInbox(t, () => context(wide));
+  assert.equal(run.calls, 1);
+  assert.equal(run.state, "ready");
 });

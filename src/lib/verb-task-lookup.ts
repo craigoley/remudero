@@ -25,15 +25,25 @@ export type VerbTaskResolution =
   | { ok: false; error: string };
 
 /** A caller's own whole-catalog read (rmd inbox's `readInboxCatalog`): its ok plan is the ops listing's source. */
-export type VerbCatalogRead = (readPublic: () => Plan) => Promise<{ outcome: string; plan?: Plan } | undefined>;
+export type VerbCatalogRead = (readPublic: () => Plan) => Promise<{ outcome: string; plan?: Plan; reason?: string } | undefined>;
+
+/** W1-T15970: the reasons a whole-catalog read refuses after reading the ops catalog fine. The listing never validated
+ *  these (a duplicate id keeps the public task), so the one shared read must not drop the ops tasks it already read. */
+const COMPOSITION_REFUSALS: ReadonlySet<string> = new Set(["duplicate_task_id", "invalid_cross_catalog_dependency"]);
 
 /** List records for operator verbs in public-first order, even during a catalog move.
- *  `readCatalog`, when given, is the one ops read the listing uses, so a verb never opens a second transport. */
-export async function catalogTasksForVerb(publicPlan: Plan, sources: TaskLookupOptions & { readCatalog?: VerbCatalogRead }): Promise<Task[]> {
+ *  `readCatalog`, when given, is the one ops read the listing uses, so a verb never opens a second transport.
+ *  `composedRead` marks a `readCatalog` that validates the two catalogs together: only when it refuses the
+ *  composition itself does the listing read the ops catalog as it did without one. */
+export async function catalogTasksForVerb(publicPlan: Plan,
+  sources: TaskLookupOptions & { readCatalog?: VerbCatalogRead; composedRead?: boolean }): Promise<Task[]> {
   if (sources.readCatalog !== undefined) {
     const context = await sources.readCatalog(() => publicPlan);
-    const ops = context?.outcome === "ok" ? context.plan?.tasks ?? [] : [];
-    return [...publicPlan.tasks, ...ops.filter(task => !publicPlan.byId.has(task.id))];
+    const refused = sources.composedRead === true && context?.outcome === "unreadable" && COMPOSITION_REFUSALS.has(context.reason ?? "");
+    if (!refused) {
+      const ops = context?.outcome === "ok" ? context.plan?.tasks ?? [] : [];
+      return [...publicPlan.tasks, ...ops.filter(task => !publicPlan.byId.has(task.id))];
+    }
   }
   const destination = planDestinationRepository(sources.stateDir);
   if (destination.outcome !== "named") return publicPlan.tasks;

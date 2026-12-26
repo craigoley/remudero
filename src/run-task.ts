@@ -36941,7 +36941,11 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   const { owner, repo } = instancePlan.target ?? resolveOwnerRepo();
 
   // W1-T12715: tasks held for an operator answer come first; the console reads the same gates.
-  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: deps.readInboxCatalog });
+  // W1-T15970: one ops-catalog read per invocation, shared by the task listing and the ask classification below.
+  const catalogRead = deps.readInboxCatalog ?? ((pub: () => Plan | undefined) => readBoardCatalogs(pub, dirname(ledgerPath)));
+  let catalogOnce: ReturnType<typeof catalogRead> | undefined;
+  const readCatalogOnce: NonNullable<PanelGraphDeps["readInboxCatalog"]> = (pub) => catalogOnce ??= catalogRead(pub);
+  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: readCatalogOnce, composedRead: deps.readInboxCatalog === undefined });
   const held = renderHeldTaskQuestions([
     ...projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`),
     // An ops answer can stay in instance state without copying it to the public question store.
@@ -36982,7 +36986,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
 
   const deriveDeps: DeriveDeps = { ledgerPath, github: deps.github ?? buildBatchedGithub(owner, repo) };
   // W1-T15105: an ask for an ops-catalog task is judged on that task, as serve's Inbox judges it.
-  const askPlan = await readAskTaskPlan(plan, proposals, dirname(ledgerPath), deps.readInboxCatalog);
+  const askPlan = await readAskTaskPlan(plan, proposals, dirname(ledgerPath), readCatalogOnce);
   const { isMerged, depsUnobservable } = buildDepsReadinessAccessors(askPlan, deriveDeps);
   const openProposalIds = new Set(proposals.map((p) => p.id));
   // W1-T190: re-derive "already ratified" from the ledger on every `rmd inbox` pass, never
