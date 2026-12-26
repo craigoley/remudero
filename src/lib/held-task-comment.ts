@@ -61,6 +61,8 @@ interface TaskHoldCheck {
 /** Each open pull request's newest hold reading, by URL. A hold is the task's, so a new head keeps a `held` or `clear` reading. */
 const taskHolds = new Map<string, TaskHoldCheck>();
 export function resetTaskHolds(): void { taskHolds.clear(); }
+/** Drop the reading of a pull request that no longer builds a task: its hold is not read again, so a stored `held` would stand for ever. */
+export function forgetTaskHold(prUrl: string): void { taskHolds.delete(prUrl); }
 
 /** BACKSTOP, bound kind: calibrated — how long a head's first reading may hold its review, as ELIGIBILITY_REFRESH_HOLD_MS
  *  bounds the refresh ask beside it: the wait only saves a slot, since the review's publisher reads the hold again. */

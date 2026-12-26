@@ -113,6 +113,22 @@ for (const [name, pass] of [["light", runSweepLightPass], ["full", runSweep]] as
   });
 }
 
+// wild-trails #312, 2026-12-25: it was read as held, then became the pull request that removes the hold. It had no review 38 minutes
+// later, because its hold was no longer read and the stored reading stood until a restart.
+for (const [name, view] of [["names no task any more", { taskId: undefined }], ["changes only plan records", { isPlanFiling: true }]] as const) {
+  test(`a pull request read as held is reviewed once it ${name}`, async (t) => {
+    const d = daemon(t);
+    d.state.reading = HELD;
+    await d.passAt(0);
+    await d.passAt(1);
+    assert.deepEqual(d.reviewed, [], "its task is on hold");
+    d.state.view = view;
+    await d.passAt(2);
+    assert.equal(taskHoldWait(d.pr()), undefined);
+    assert.deepEqual(d.reviewed, [HEAD_A]);
+  });
+}
+
 test("W1-T17941: a first reading that never settles holds its head's review for five minutes at most", async (t) => {
   const d = daemon(t);
   d.state.reading = new Promise(() => {});
