@@ -14,6 +14,7 @@ const ARCHIVE_CENSUS = "test/ledger/every-ledger-archive-reader-declares-what-it
 
 // Spliced so this file does not itself read as the walker its fixtures spell.
 const LIST = "readdir" + "Sync";
+const NEAR = "./near.js", QUOTED = "../src/quoted.js", GONE = "../src/gone.js";
 const WALKER = [
   `const files = (dir: string) => ${LIST}(dir).map(String);`,
   'export function sites(root: string) {\n  return ["src", "scripts"].flatMap((dir) => files(root + "/" + dir));\n}',
@@ -66,17 +67,17 @@ test("W1-T19248: an import the selector finds no file for is counted and named",
     'import { test } from "node:test";',
     'import { sites } from "#src/lib/walk.js";',
     'import type { Gone } from "#src/lib/gone.js";',
-    'import { near } from "./near.js";',
+    `import { near } from "${NEAR}";`,
     "const FIXTURE = `",
-    'import { x } from "../src/quoted.js";',
+    `import { x } from "${QUOTED}";`,
     "`;",
   ].join("\n");
-  assert.deepEqual(unresolvedImports(suite, testDir, root), ["#src/lib/gone.js", "./near.js"]);
+  assert.deepEqual(unresolvedImports(suite, testDir, root), ["#src/lib/gone.js", NEAR]);
 
   writeFileSync(join(testDir, "lost.test.ts"), suite);
   const unresolved = new Map<string, string[]>();
   censusSuiteFiles(["src/lib/walk.ts"], root, unresolved);
-  assert.deepEqual([...unresolved], [["test/lost.test.ts", ["#src/lib/gone.js", "./near.js"]]]);
+  assert.deepEqual([...unresolved], [["test/lost.test.ts", ["#src/lib/gone.js", NEAR]]]);
 });
 
 test("W1-T19248: the job log shows the count of unresolved imports", async (t) => {
@@ -87,7 +88,7 @@ test("W1-T19248: the job log shows the count of unresolved imports", async (t) =
   assert.deepEqual(readAffectedListings(root, ["src/lib/walk.ts"]), ["test/found.test.ts"]);
   assert.deepEqual(said.splice(0), ["diff-class: census unresolved_imports=0"]);
 
-  writeFileSync(join(testDir, "lost.test.ts"), 'import { gone } from "../src/gone.js";\ngone();\n');
+  writeFileSync(join(testDir, "lost.test.ts"), `import { gone } from "${GONE}";\ngone();\n`);
   assert.deepEqual(await readAffectedListingsAsync(root, ["src/lib/walk.ts"]), ["test/found.test.ts"]);
   assert.deepEqual(said, ["diff-class: census unresolved_imports=1: test/lost.test.ts (../src/gone.js)"]);
 });
