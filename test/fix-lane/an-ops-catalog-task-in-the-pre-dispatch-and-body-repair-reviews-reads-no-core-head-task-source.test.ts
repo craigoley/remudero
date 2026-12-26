@@ -11,7 +11,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
-import type { FixCommandHost } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -41,12 +40,6 @@ function review(site: Site, state: "failure" | "success"): RungReview {
 async function reviewedTaskAt(site: Site, taskId: string, sourcePath: string, catalog?: "public" | "ops"): Promise<Record<string, unknown>> {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t16728-`));
   let reviewed: Record<string, unknown> | undefined;
-  const host = {
-    workerBoundaryStack: {},
-    prNumberFromRef: () => 3,
-    readRegistrationChanges: () => [],
-    fixRoundGitOwnership: () => { throw new Error("no worker dispatch is expected at this site"); },
-  } as unknown as FixCommandHost;
   try {
     await runFixRung({
       taskId,
@@ -81,7 +74,7 @@ async function reviewedTaskAt(site: Site, taskId: string, sourcePath: string, ca
         say: () => {},
         account: (r) => r,
       },
-    }, host);
+    });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
