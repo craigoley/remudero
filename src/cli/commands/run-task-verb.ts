@@ -1322,9 +1322,7 @@ export const IMPLEMENT_WAIT_TARGET_CONTRACT = [
   "- A wait on a background test run waits on the RUNNER'S EXIT (the process, or the `[exited with code N]` marker in its output), never on a reporter-specific line such as `duration_ms`.",
 ].join("\n");
 
-export const RUN_BRANCH_FILED_FORM = "run-<taskId>-<epochMs>";
-
-export const RUN_BRANCH_UNFILED_FORM = "run-unfiled-<epochMs>";
+export { RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM } from "../../lib/head-shapes.js";
 
 export const WORKER_ACTIVITY_LEDGER_STEP = "worker.activity";
 

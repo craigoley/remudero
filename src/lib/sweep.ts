@@ -1128,16 +1128,8 @@ export function splitOpenPrOwnership(openPrs: ReadonlyArray<{ number: number; he
  * Synthetic PRs may use descriptive heads, but NEVER another task's run branch: that would
  * amend foreign work under a mis-trailered identity. Disposition eligibility stays unchanged. */
 
-/**
- * Is `head` ANY dispatched run's own branch, `run-<taskId>-<epochMs>`? TASK-AGNOSTIC, unlike status.ts's `ownsBranch`/`isBareRunBranch`, which ask "does this head
- * claim THIS task".
- * W1-T385: it is the only authorship signal the review path holds; `runReview` derives `humanAuthored` (see {@link "./lib/review.js".RubricPrMeta.humanAuthored}) as
- * "a head ref exists AND is not this shape". Absent head ⇒ `false`, so that consumer fails CLOSED.
- * `fixHeadAcceptable` calls this, so the shape has ONE home.
- */
-export function isDispatchedRunBranch(head: string | undefined): boolean {
-  return head !== undefined && /^run-.+-\d+$/.test(head);
-}
+import { isDispatchedRunBranch } from "./head-shapes.js";
+export { isDispatchedRunBranch };
 
 export function fixHeadAcceptable(head: string | undefined, taskId: string, synthetic: boolean): boolean {
   if (!head) return false;
