@@ -72,7 +72,8 @@ test("C5: an oracle slice runs in a child process that answers, exits, and names
   assert.ok(got.ok);
   createLedgerProjector({ ledgerDir, db, lease: got.lease, clock }).tick();
   // A parent larger than the child: a peak carried over the fork (getrusage's maxRSS on Linux) would read above it.
-  const ballast = Buffer.alloc(512 * 1024 * 1024, 1);
+  // The child's own peak is about 300 MiB, and 533 to 549 MiB under coverage, so the ballast is well above both.
+  const ballast = Buffer.alloc(1024 * 1024 * 1024, 1);
   const rows: Row[] = [];
   const pids: number[] = [];
   // The real fork, watched: the child the oracle starts must be gone once its slice is answered.

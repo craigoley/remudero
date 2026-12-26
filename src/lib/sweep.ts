@@ -179,6 +179,7 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
+import { riskJudgmentAtHead } from "./risk-judgment-gate.js";
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
@@ -19899,6 +19900,8 @@ export type ArmOutcomeName =
   // W1-T1000002: refused because an operator hold stands over this PR. A deliberate refusal,
   // never armed here or later, until the hold is released and a fresh pass re-derives whole.
   | "hold-refused"
+  // W1-T19072: the risk judge stopped this head, or has not ruled on it yet; the next pass asks it.
+  | "risk-refused"
   // W1-T3551: refused because the PR is a draft — GitHub refuses auto-merge on a draft. A deliberate refusal, mirrored here for the same reason every other member is.
   | "draft-refused"
   // W1-T4581: declared stack parents are not all merged, or their state could not be read.
@@ -22241,26 +22244,14 @@ export function riskJudgeHandedOffHead(
 
 /** W1-T5403 — the hand-off reason (`pr_open_yield`, `freshness_yield`, `recycle_yield`) when a run
  *  that opened THIS PR ended `handed_off` and no available `risk_judge.decision` row exists for its
- *  CURRENT head; `undefined` otherwise. A decision whose judge was unavailable is not a judgment. */
+ *  CURRENT head; `undefined` otherwise. A decision whose judge was unavailable is not a judgment.
+ *  W1-T19072: the merge gate's own reading, so every head the gate holds as unjudged is one this asks the judge about. */
 export function handedOffHeadAwaitingJudgment(
   pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha">,
   lines: ReadonlyArray<Record<string, unknown>>,
 ): string | undefined {
-  let handoff: string | undefined;
-  for (const line of lines) {
-    if (
-      line.step === "risk_judge.decision" &&
-      line.pr_number === pr.prNumber &&
-      line.head_sha === pr.headSha &&
-      line.availability !== "unavailable"
-    ) {
-      return undefined;
-    }
-    if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === pr.prUrl) {
-      handoff = typeof line.reason === "string" ? line.reason : "handed_off";
-    }
-  }
-  return handoff;
+  const judged = riskJudgmentAtHead(lines, pr);
+  return judged.state === "unjudged" ? judged.handoff : undefined;
 }
 
 /** PRIMARY CONTROL (W1-T5523): handed-off-head risk judgments in flight at once, process-wide. A
@@ -23739,6 +23730,8 @@ export interface FixRungInputs {
   headSha: string; contractRevision?: string; bodySha256?: string;
   /** W1-T14871: the rollup state and red checks an empty-CI-evidence stand-down read; a hold releases once either moves. */
   checksState?: string; redChecks?: readonly string[];
+  /** W1-T15617: release on ANY move of the recorded rollup state, not only pending to settled (the conflict gardener's read). */
+  anyChecksStateChange?: boolean;
 }
 
 /** The non-conflict rung defers a dirty PR to the existing conflict repair route. */
@@ -23779,6 +23772,8 @@ export function fixRungInputsUnchanged(row: Record<string, unknown>, current: Fi
   // W1-T14871: a stand-down taken while CI was still pending is released once it settles, and one that recorded its
   // red checks is released when the red checks differ. A row without these fields keeps today's hold.
   if (row.read_checks_state === "pending" && current.checksState !== undefined && current.checksState !== "pending") return false;
+  if (current.anyChecksStateChange === true && typeof row.read_checks_state === "string" && current.checksState !== undefined &&
+      row.read_checks_state !== current.checksState) return false;
   if (Array.isArray(row.read_red_checks) && current.redChecks !== undefined) {
     const recorded = [...new Set(row.read_red_checks.map(String))].sort();
     const now = [...new Set(current.redChecks)].sort();
@@ -34157,7 +34152,7 @@ async function runSweepPinned(
               if (armedIdleDue) {
                 const step = armOutcomeName === "direct-merged" ? "automerge.armed_idle_merged"
                   : armOutcomeName === "armed" ? "automerge.armed_idle_enqueued" : "automerge.armed_idle_refused";
-                const stillIdle = !["direct-merged", "head-unavailable", "ledger-refused", "hold-refused",
+                const stillIdle = !["direct-merged", "head-unavailable", "ledger-refused", "hold-refused", "risk-refused",
                   "draft-refused", "stack-parent-refused"].includes(armOutcomeName ?? "unknown");
                 const idleError = typeof armResult === "object" && armResult !== null ? armResult.error : undefined;
                 recordIdle(step, pr, stillIdle, { outcome: armOutcomeName ?? "unknown", ...(idleError === undefined ? {} : { error: idleError }) });
@@ -37339,7 +37334,8 @@ async function runSweepPinned(
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
       const seed = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
         contractRevision: pr.taskId ? deps.readTaskContractRevision?.(pr.taskId) : undefined,
-        bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body) });
+        bodySha256: carriesTaskTrailer(pr) ? undefined : prBodyDigest(pr.body),
+        checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [], anyChecksStateChange: true });
       const hold = await fixDispatchHoldAtHeadAsync(pr, rows, existsSync, deps.fixOwnerReclaimableAtHold, {
         nowMs: deps.now?.() ?? systemClock.now(), causeProbe: deps.fixDispatchCauseProbe,
         ...(deps.refreshCiRunForHead ? { liveCiRun: () => deps.refreshCiRunForHead!(pr) } : {}),

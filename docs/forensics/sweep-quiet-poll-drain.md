@@ -1,6 +1,6 @@
 # Does the sweep quiet poll still guard late gh calls at zero gap?
 
-Yes, within its observation window. All five fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.
+Yes, within its observation window. All six fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.
 
 At `f597358c169779210fcc07224ed7c6b15d346f51`, each loop samples the shim's child start/end events every 50 ms. Any change in event count or any unmatched start resets the quiet count. Teardown restores `PATH` after 40 quiet rounds or 600 total rounds. A pending read before spawn has no event. [Shim event recording](../../test/helpers/gh-shim.ts#L97)
 
@@ -41,7 +41,10 @@ Each poll requests at least 40 × 50 ms = 2 s of timer waits. Count named tests 
 | Restart and boot | 13 of 15 | 20 | 4 | 48 s |
 | Last-good list | 5 of 6 | 5 | 0 | 10 s |
 | No-scope tick views | 6 of 6 | 11 | 8 | 38 s |
-| **Total** | **27 of 40** | **39** | **12** | **102 s** |
+| Light-pass time attribution | 2 of 3 | 2 | 0 | 4 s |
+| **Total** | **29 of 43** | **41** | **12** | **106 s** |
+
+The attribution row is the sixth poll suite. Its two cleanup polls each take the 2 s minimum, and its third named test uses no shim.
 
 Restart runs five fixtures in the missing/old generation test, two in the idle/drain test, three in the scope-guard test, and two in the failed-source test. Its four explicit polls cover the own refill, two generation transitions, and the first shim before a head change. No-scope runs two fixtures in the scope test and five in the stale/missing-generation test. Its eight explicit polls comprise one refill check, two generation transitions, four timing scopes, and one list/check/status refill check.
 
@@ -49,7 +52,7 @@ The 52 s figure would buy 26 polls. One per named test gives 27 × 2 s = 54 s. C
 
 ## zero-gap census
 
-Searching `test/` for the env key and its exported alias `GH_SHARED_READ_GAP_ENV` found 35 test files that set it and one setup file. The census records explicit fixture cases, including fresh environment objects that omit the key to reach the default. Fixtures using the process environment can inherit a value. The coverage preload supplies `"0"` via `??=` when `NODE_V8_COVERAGE` is set, preserving an existing override. [Coverage preload](../../test/setup/tmp-hygiene.ts#L145)
+Searching `test/` for the env key and its exported alias `GH_SHARED_READ_GAP_ENV` found 35 test files that set it and one setup file. The 35-file count is the measured figure and is unchanged; `github/a-light-pass-names-where-its-time-went.test.ts` is not among those 35 census rows and is listed separately below. The census records explicit fixture cases, including fresh environment objects that omit the key to reach the default. Fixtures using the process environment can inherit a value. The coverage preload supplies `"0"` via `??=` when `NODE_V8_COVERAGE` is set, preserving an existing override. [Coverage preload](../../test/setup/tmp-hygiene.ts#L145)
 
 The schema registers an override. `resolveGhSharedReadGapMs` takes any finite nonnegative override. Unset, blank, or invalid values take `normalGhReadGapMs()`, which uses the installation's `readGapMs()` when it has a consumer count and 1,500 ms otherwise. The separate views pacer also uses that normal gap when no fixed pacer gap is passed, even with a zero shared gap. [Schema](../../src/lib/config-schema.ts#L597) [Budget gap](../../src/lib/github-transport.ts#L781) [Shared-gap resolution](../../src/lib/github-transport.ts#L1143) [Views pacer](../../src/lib/github-transport.ts#L853)
 
@@ -71,6 +74,7 @@ The schema registers an override. `resolveGhSharedReadGapMs` takes any finite no
 | `gardeners/gardener-reads-large-pinned-source.test.ts` | 0 |
 | `github/a-cli-gh-read-floor-follows-the-measured-secondary-limit.test.ts` | 1,500 override |
 | `github/a-daemon-sync-github-read-never-sleeps-on-its-loop.test.ts` | 0, 100 |
+| `github/a-light-pass-names-where-its-time-went.test.ts` | 0 |
 | `github/a-paced-read-stands-down-past-a-short-wait-for-the-installation-reset.test.ts` | 0 |
 | `github/the-fleets-app-installation-stays-under-its-hourly-rate-limit.test.ts` | 0 |
 | `github/the-pacer-waits-out-a-normal-gap-on-the-daemon-loop.test.ts` | 0 |
@@ -92,7 +96,7 @@ The schema registers an override. `resolveGhSharedReadGapMs` takes any finite no
 | `the-transport-paces-its-own-reads.test.ts` | 0 |
 | `triage-plan-deps-seam.test.ts` | 0 |
 
-All five poll fixtures and the sixth sweep file that sets the key use zero. Across the census, several transport tests deliberately use nonzero overrides, and two use fresh environments to exercise the default branch. The installation-budget suite explicitly checks the unset override against two budget gaps. [Budget regression](../../test/github/the-read-gap-follows-the-installation-budget.test.ts#L307) [Unset cadence scene](../../test/github/the-shared-read-gap-is-waited-out-on-the-daemon-loop.test.ts#L33)
+All six poll fixtures and the sixth sweep file that sets the key use zero. Across the census, several transport tests deliberately use nonzero overrides, and two use fresh environments to exercise the default branch. The installation-budget suite explicitly checks the unset override against two budget gaps. [Budget regression](../../test/github/the-read-gap-follows-the-installation-budget.test.ts#L307) [Unset cadence scene](../../test/github/the-shared-read-gap-is-waited-out-on-the-daemon-loop.test.ts#L33)
 
 ## admissible idle signal
 
