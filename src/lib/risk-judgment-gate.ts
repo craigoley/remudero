@@ -12,7 +12,7 @@
  * every refresh kept a passed pull request waiting: #24340 was let go three times on 2026-12-26 with one unchanged diff.
  */
 import { statSync } from "node:fs";
-import { prUrlKey } from "./ledger-carry.js";
+import { OPENED_OUTSIDE_A_RUN, prUrlKey } from "./ledger-carry.js";
 import { codeRepository } from "./plan.js";
 import { installPolicyPath } from "./policy.js";
 import { readRiskPolicy, type OutsideRunMode } from "./risk-judge.js";
@@ -36,9 +36,6 @@ type Row = Readonly<Record<string, unknown>>;
 
 /** Why a head is due a judgment when no hand-off row says so: the judge ruled on an earlier head of the same pull request. */
 export const JUDGED_AT_ANOTHER_HEAD = "judged_at_another_head";
-
-/** W1-T19157 — why a head is due a judgment when no run handed it off: a person, a session or Dependabot opened it. */
-export const OPENED_OUTSIDE_A_RUN = "opened_outside_a_run";
 
 /** The fleet App as REST names it. GitHub allows no brackets in a person's login, so no hand-made pull request carries it. */
 const FLEET_APP_LOGIN = "remudero-fleet[bot]";
@@ -73,19 +70,6 @@ export function outsideRunMode(
     console.error(`### rmd: the risk judge's rule for ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for a ruling`);
     return "block";
   }
-}
-
-/** W1-T19157 — in `record` mode a ruling is kept under a step of its own, which no merge gate reads. */
-export const RISK_RECORDED_STEP = "risk_judge.recorded";
-
-/** W1-T19157 — one row per stopped pull request that no run handed off and that has merged: did it merge as the judge
- *  stopped it (`unchanged`), or at another head (`changed`)? The share of unchanged merges is the judge's false-alarm rate. */
-export const RISK_STOP_OUTCOME_STEP = "risk_judge.stop_outcome";
-
-/** Is this row a stop, or a stop kept for the record, of a pull request no run handed off? */
-export function isOutsideRunStop(row: Row): boolean {
-  return (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) && row.action === "escalate" &&
-    row.availability !== "unavailable" && row.handoff === OPENED_OUTSIDE_A_RUN;
 }
 
 /** What the reviewer recorded a head to be: the pull request's own diff over main, and the task contract it was held to.

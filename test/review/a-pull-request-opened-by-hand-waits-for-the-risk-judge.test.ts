@@ -4,14 +4,16 @@
  * judge orchestrator over ledger rows; only the model's verdict and GitHub are faked.
  */
 import assert from "node:assert/strict";
-import { readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { armAutoMergeDetailed, readOutsideRunModeAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { type Config } from "#src/lib/config.js";
+import { MAX_RETAINED_LINES_PER_STEP, rotateLedger } from "#src/lib/ledger.js";
+import { OPENED_OUTSIDE_A_RUN } from "#src/lib/ledger-carry.js";
 import { parseRiskPolicy, type OutsideRunMode, type RiskJudgeVerdict } from "#src/lib/risk-judge.js";
-import { OPENED_OUTSIDE_A_RUN, outsideRunMode, policyModeOf, riskJudgmentAtHead } from "#src/lib/risk-judgment-gate.js";
+import { outsideRunMode, policyModeOf, riskJudgmentAtHead } from "#src/lib/risk-judgment-gate.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { awaitHandedOffHeadJudgments, closedPrFacts, closedPrFromRef, handedOffHeadJudgmentPool, recordMergedRulings, riskJudgeHandedOffHead,
   runPrTerminalReconcile, runSweep, type ClosedPrFact, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
@@ -209,6 +211,19 @@ test("W1-T19157 criterion 6: a stopped pull request that merges is logged once a
   refs.set(url(4), { number: 4, url: url(4), state: "MERGED", headRefOid: NEXT });
   reconcile();
   assert.deepEqual(outcomes().slice(3), [[4, "changed"]], "a later merge is added, an earlier one is not repeated");
+
+  // Stops of pull requests that stay open outlive a rotation past the newest rows of their steps; a settled or closed one does not.
+  const at = (minutes: number) => new Date(NOW + minutes * 60_000).toISOString();
+  const old = [stop(8), stop(9, { step: "risk_judge.recorded" })].map((row) => ({ ts: at(0), run_id: "R", task_id: "SWEEP", ...row }));
+  const late = Array.from({ length: MAX_RETAINED_LINES_PER_STEP + 50 }, (_, i) => ["risk_judge.decision", "risk_judge.recorded"].map((step): Row =>
+    ({ ts: at(1 + i), run_id: "R", task_id: "SWEEP", step, action: "proceed", pr_number: 100 + i, pr_url: url(100 + i), head_sha: HEAD, handoff: OPENED_OUTSIDE_A_RUN }))).flat();
+  appendFileSync(ledgerPath, [...old, ...late].map((row) => `${JSON.stringify(row)}\n`).join(""));
+  assert.equal(rotateLedger(ledgerPath, { ceilingBytes: 60_000, now: () => new Date(NOW + 26 * 3_600_000) }).rotated, true);
+  const kept = readLedgerLines(ledgerPath).filter((row) => row.action === "escalate").map((row) => row.pr_number);
+  assert.deepEqual(kept, [8, 9]);
+  for (const n of [8, 9]) refs.set(url(n), { number: n, url: url(n), state: "MERGED", headRefOid: HEAD });
+  reconcile();
+  assert.deepEqual(outcomes().slice(-2), [[8, "unchanged"], [9, "unchanged"]]);
 });
 
 test("W1-T19157: a plan or feedback pull request the fleet App opened merges as before, with no ruling", async (t: TestContext) => {

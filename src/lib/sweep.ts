@@ -180,7 +180,7 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
-import { outsideRunMode, riskJudgmentAtHead, RISK_RECORDED_STEP, OPENED_OUTSIDE_A_RUN, isOutsideRunStop, RISK_STOP_OUTCOME_STEP } from "./risk-judgment-gate.js";
+import { outsideRunMode, riskJudgmentAtHead } from "./risk-judgment-gate.js";
 import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type OutsideRunMode, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
@@ -188,7 +188,9 @@ import {
   resolveLedgerUnion, rotationStatKey, withinRotationWindow,
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
-import { isMergedLedgerRow, PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
+import {
+  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_OUTCOME_STEP,
+} from "./ledger-carry.js";
 import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
@@ -42461,9 +42463,6 @@ function logRiskStopOutcomes(cursor: PrTerminalLiveCursor, lookup: (prUrl: strin
     cursor.riskStopSettled.add(key);
   }
 }
-
-/** How long after its merge a pull request may still get its ruling for the record. */
-const RISK_RECORD_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 /** W1-T19157 — in `record` mode, rule on every pull request no run handed off once it has merged, whichever lane or person merged
  *  it. Nothing waits for these rulings, so they run one at a time in a pool of their own and never take a slot from a held merge. */
