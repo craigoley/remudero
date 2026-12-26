@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   ENVIRONMENTAL_BLOCK_COOLDOWN_MS,
+  INDEPENDENT_BLOCK_QUIET_WAIT_MS,
   latestIndependentFailureBlock,
   MAX_ENVIRONMENTAL_REOFFERS,
 } from "#src/lib/status.js";
@@ -69,12 +70,17 @@ test("W1-T4597: an environmental block is re-offered once after a code change or
   assert.equal(latestIndependentFailureBlock(codexCap, TASK, undefined, T0 + 2 * HOUR), false);
   const taskFailure = [boot(-HOUR, "aaa"), ...failedRun(0, "r1", "failed", "implement"), boot(HOUR, "bbb")];
   assert.equal(
-    latestIndependentFailureBlock(taskFailure, TASK, undefined, T0 + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 10),
+    latestIndependentFailureBlock(taskFailure, TASK, undefined, T0 + INDEPENDENT_BLOCK_QUIET_WAIT_MS),
     true,
-    "a task-caused failure stays blocked through any deploy or wait",
+    "a task-caused failure stays blocked through any deploy and the environment's own wait",
+  );
+  assert.equal(
+    latestIndependentFailureBlock(taskFailure, TASK, undefined, T0 + INDEPENDENT_BLOCK_QUIET_WAIT_MS + 2000),
+    false,
+    "only its own quiet wait of a day, counted from the block, offers it again (W1-T18880)",
   );
   const noPr = [boot(-HOUR, "aaa"), ...failedRun(0, "r1", "no_pr"), boot(HOUR, "bbb")];
-  assert.equal(latestIndependentFailureBlock(noPr, TASK, undefined, T0 + ENVIRONMENTAL_BLOCK_COOLDOWN_MS * 10), true);
+  assert.equal(latestIndependentFailureBlock(noPr, TASK, undefined, T0 + INDEPENDENT_BLOCK_QUIET_WAIT_MS), true);
 
   // The re-offered run.start supersedes the block exactly as before.
   assert.equal(latestIndependentFailureBlock([...containment, boot(HOUR, "bbb"), start(2 * HOUR, "r2")], TASK), false);

@@ -4143,7 +4143,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // W1-T13865: the hold at a head adopted after the sweep decided, read the way runSweep reads it.
   const priorRoundHoldAtHead = async (pr: OpenPrView): Promise<PriorRoundHold | undefined> => {
-    const union = await readSweepRepairHistory(ledgerPath);
+    const union = await readSweepRepairHistory(ledgerPath, [pr]);
     if (!union.ok) return undefined;
     const rows = union.rows;
     const facts = { taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha, ...contractRevisionFor(pr) };
@@ -6509,7 +6509,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           const names = required === undefined ? [...requiredChecks] : [...required];
           if (!checksSettleFixHandoff(rollup, names, resumeCi.state))
             return "CI handoff checks changed before the round resumed";
-          const history = await readSweepRepairHistory(ledgerPath);
+          const history = await readSweepRepairHistory(ledgerPath, [pr]);
           if (!history.ok) return "CI handoff history could not be read";
           const current = await readResumePr();
           if (current?.state !== "open" || current.head?.sha !== pr.headSha)
@@ -23560,22 +23560,42 @@ function projectFixReviewChronology(row: Record<string, unknown>): Record<string
   const { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count } = row;
   return { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count };
 }
+/** W1-T19044: the task and the pull requests a repair row names. Whether and when a pull request ended is asked about any
+ *  pull request, so those rows have no key and stay with every reader. */
+function repairHistoryKeys(row: Record<string, unknown>): string[] {
+  if (row.step === PR_TERMINAL_STEP) return [];
+  const keys = typeof row.task_id === "string" ? [row.task_id] : [];
+  if (typeof row.pr_number === "number") keys.push(`#${row.pr_number}`);
+  for (const url of [row.repair_pr_url, row.pr_url]) {
+    const number = typeof url === "string" ? /\/pull\/(\d+)$/.exec(url)?.[1] : undefined;
+    if (number !== undefined) keys.push(`#${number}`);
+  }
+  return keys;
+}
+/** One pull request whose repair history is read: its number and the task ids its rows were logged under. */
+export interface RepairHistorySubject { taskId?: string; prNumber?: number; headRefName?: string }
+
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP, PLAN_LINT_REPAIR_STEP,
     "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
-    "review.finding", "review.posted"], project: projectFixReviewChronology };
+    "review.finding", "review.posted"], project: projectFixReviewChronology, packBy: repairHistoryKeys };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
 
 /** W1-T12954: the repair rows across rotations and the live file, as a strict union read gives them (`ok` false
- *  when incomplete). Rotations load off the loop once for each ledger directory and are kept across passes. */
-export async function readSweepRepairHistory(ledgerPath: string): Promise<LedgerUnionRecordRead> {
+ *  when incomplete). Rotations load off the loop once for each ledger directory and are kept across passes.
+ *  W1-T19044: they are kept compressed, so a caller names its pull requests and gets the rows of those, every
+ *  `pr.terminal` row, and each row that names neither a task nor a pull request. */
+export async function readSweepRepairHistory(ledgerPath: string, subjects?: readonly RepairHistorySubject[]): Promise<LedgerUnionRecordRead> {
   const stateDir = dirname(ledgerPath);
   let reader = sweepRepairHistoryReaders.get(stateDir);
   if (reader === undefined) {
     reader = createEscalationTriageHistoryReader({ slice: SWEEP_REPAIR_HISTORY_SLICE });
     sweepRepairHistoryReaders.set(stateDir, reader);
   }
-  return reader(stateDir);
+  return reader(stateDir, subjects && new Set(subjects.flatMap(({ taskId, prNumber, headRefName }) => [
+    ...(taskId === undefined ? [] : [taskId]),
+    ...(prNumber === undefined ? [] : [`#${prNumber}`, fixLedgerTaskIdFor({ prNumber }), fixRungTaskId({ taskId, prNumber }, headRefName)]),
+  ])));
 }
 
 /** Bind the rung's first cached handoff to a completed round for this exact PR and head. */
@@ -29259,7 +29279,7 @@ async function runSweepPinned(
     return judged === undefined ? pr : { ...pr, lastProgressJudgement: judged };
   });
   let repairHistory: Promise<LedgerUnionRecordRead> | undefined;
-  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath);
+  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath, openPrs);
   const buildSweepProgressInput = (facts: Parameters<typeof buildFixProgressInput>[0]) =>
     buildFixProgressInputWithHostedProofs(facts, deps.readHostedProofResults,
       deps.readLedger === undefined ? readRepairHistory : undefined);
@@ -42916,6 +42936,8 @@ export interface EscalationTriageSlice {
   rawPattern?: RegExp;
   project?: (row: Record<string, unknown>) => Record<string, unknown>;
   version?: string;
+  /** W1-T19044: keep each rotation's rows compressed and open them by these keys; not for a `sharedSnapshot` holder. */
+  packBy?: (row: Record<string, unknown>) => readonly string[];
   /** Share this holder's reduced rotations with readers in fresh processes. */
   sharedSnapshot?: boolean;
   /** Invalidate a cached read when file identity or ctime changes under the same size and mtime. */
@@ -42950,7 +42972,7 @@ export const ESCALATION_TRIAGE_EVIDENCE_SLICE: EscalationTriageSlice = {
  * not yet seen OFF the loop, then answers; `current` answers synchronously from what the last call loaded, reading
  * only the live bytes written since (a rotation no call has loaded yet is read inline, as the union reads it).
  */
-export type EscalationTriageHistoryReader = ((stateDir: string) => Promise<LedgerUnionRecordRead>) & {
+export type EscalationTriageHistoryReader = ((stateDir: string, onlyKeys?: ReadonlySet<string>) => Promise<LedgerUnionRecordRead>) & {
   /** Synchronous callers can publish the reduced rotations for a fresh process before returning. */
   current(stateDir: string, opts?: { publishSnapshot?: boolean }): LedgerUnionRecordRead;
   /** W1-T9710: the last union pass's loop reads, parsed lines and seeded rotations. */
@@ -43013,7 +43035,7 @@ export function createEscalationTriageHistoryReader(
     lastLoad.bytesRead += buf.length;
     return buf;
   };
-  const union = createIncrementalLedgerUnion({ ...identity, rawPattern, strictFileIdentity: slice.strictFileIdentity,
+  const union = createIncrementalLedgerUnion({ ...identity, rawPattern, packBy: slice.packBy, strictFileIdentity: slice.strictFileIdentity,
     verifyRotationContents: slice.verifyCurrentRotationContents,
     // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
     onForget: () => {
@@ -43122,7 +43144,7 @@ export function createEscalationTriageHistoryReader(
     }
   };
   const strictUnread = new Set<string>();
-  const current = (stateDir: string, opts: { publishSnapshot?: boolean } = {}): LedgerUnionRecordRead => {
+  const current = (stateDir: string, opts: { publishSnapshot?: boolean; onlyKeys?: ReadonlySet<string> } = {}): LedgerUnionRecordRead => {
     seedSnapshot(stateDir);
     if (strictUnread.size > 0) {
       // Do not let the permissive sync fallback write a clean digest under the strict identity.
@@ -43130,7 +43152,7 @@ export function createEscalationTriageHistoryReader(
       return { stateDir, archiveFiles, archiveCount: archiveFiles.length, liveFileRead: false,
         unread: [...strictUnread], unclassified: [], ok: false, rows: [], torn: 0, filesRead: 0 };
     }
-    return union(stateDir, { step: steps, refuseIncomplete: true, rotationWindowMs: slice.rotationWindowMs,
+    return union(stateDir, { step: steps, refuseIncomplete: true, rotationWindowMs: slice.rotationWindowMs, onlyKeys: opts.onlyKeys,
       onKeptRotations: opts.publishSnapshot && slice.sharedSnapshot ? (parts) => publishCurrentSnapshot(stateDir, parts) : undefined });
   };
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
@@ -43209,9 +43231,9 @@ export function createEscalationTriageHistoryReader(
     for (const path of kept.keys()) if (!stats.has(path)) kept.delete(path);
     return { entries, stats, fresh: fresh.length };
   };
-  return Object.assign(async (stateDir: string): Promise<LedgerUnionRecordRead> => {
+  return Object.assign(async (stateDir: string, onlyKeys?: ReadonlySet<string>): Promise<LedgerUnionRecordRead> => {
     const { stats } = await load(stateDir);
-    const read = current(stateDir);
+    const read = current(stateDir, { onlyKeys });
     if (read.ok) await writeSnapshot(stateDir, stats);
     return read;
   }, { current, lastPass: union.lastPass, lastLoad: (): EscalationTriageHistoryLoad => ({ ...lastLoad }),

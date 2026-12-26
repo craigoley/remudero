@@ -435,6 +435,21 @@ chat-completions and Responses reply, success or failure, carries `x-ratelimit-l
 Raising a deployment's quota is the operator's portal step; the next response reports the new limit
 and the ceiling follows it.
 
+## Muse Ember 1.1
+
+`muse-ember-1.1` is a cash deployment on the Responses route (`/openai/v1/responses`).
+
+- **Efforts.** It takes `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. `none` is refused
+  before any request is sent. The API reads an omitted effort as `max`, so the adapter always sends
+  one, and the default effort is `medium`, as for each Responses deployment.
+- **Price.** $0.07 input, $0.002 cached input and $0.35 output per million tokens, with no
+  long-context tier (readAt 2026-12-25). The context window is 1,048,576 tokens. The names of its
+  Azure meters are not known yet, so the invoice check reads `no export rows` for it.
+- **It leads no row.** No cash row in `.remudero/mounts.yaml` and no code fallback names it. It is
+  priced, shaped and ready, so the measurement cadence's bake-off tries it, and `shadow: auto` can
+  draw it once its judge replay passes the pool bar.
+- **Retirement.** Azure retires this version on 2027-03-18, so no row may lead with it.
+
 ## Model surfaces
 
 One model id can have two surfaces. The **text** surface is a Responses or chat reply with output

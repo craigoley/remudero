@@ -280,19 +280,27 @@ export function filingRef(repoRoot: string, shardRel: string): string | undefine
   return sha === "" ? undefined : sha;
 }
 
-/** Walk backwards to the start of the current passing run on main, including a merge's own tree. */
-export function proofLandingCommit(repoRoot: string, filed: string, proofs: string[]): string | undefined {
+/** Walk backwards to the start of the current passing run on main, including a merge's own tree.
+ *  When a task is given, require that first commit to name it. */
+export function proofLandingCommit(repoRoot: string, filed: string, proofs: string[], taskId?: string): string | undefined {
   if (proofs.length === 0) return undefined;
-  const r = spawnSync("git", ["-C", repoRoot, "rev-list", "--first-parent", `${filed}..HEAD`], { encoding: "utf8" });
+  const r = spawnSync("git", ["-C", repoRoot, "log", "--first-parent", "--no-notes", "--no-show-signature", "-z",
+    "--format=%H%x00%s%x00%b", `${filed}..HEAD`], { encoding: "utf8", maxBuffer: TRAILER_LOG_MAX_BUFFER });
   if (r.status !== 0) return undefined;
-  let landing: string | undefined;
-  for (const ref of r.stdout.split("\n").filter(Boolean)) {
+  const fields = r.stdout.split("\0");
+  let landing: number | undefined;
+  for (let i = 0; i + 2 < fields.length; i += 3) {
+    const ref = fields[i]!;
     const held = proofs.map((p) => grepProofHeldAt(repoRoot, ref, p));
     if (held.includes(undefined)) return undefined;
     if (!held.every(Boolean)) break;
-    landing = ref;
+    landing = i;
   }
-  return landing;
+  if (landing === undefined) return undefined;
+  const [commit, subject, body] = fields.slice(landing, landing + 3);
+  if (taskId === undefined || subject!.split(/[^A-Za-z0-9_-]+/).includes(taskId)
+    || [...body!.matchAll(TRAILER_RE)].some((match) => match[1] === taskId)) return commit;
+  return undefined;
 }
 
 /** W1-T16657: the task id a held rebuild rebuilds, or undefined when `t` is no held rebuild or rebuilds a plan filing. */
@@ -388,7 +396,7 @@ export function retirementCandidates(inv: PlanInventory, repoRoot: string): Plan
     const filed = own ? filingRef(repoRoot, own) : undefined;
     const atFiling = filed ? proofs.map((p) => grepProofHeldAt(repoRoot, filed, p)) : [undefined];
     if (atFiling.includes(undefined) || atFiling.every((held) => held)) continue;
-    const landingCommit = proofLandingCommit(repoRoot, filed!, allProofs);
+    const landingCommit = proofLandingCommit(repoRoot, filed!, allProofs, t.id);
     if (!landingCommit) continue;
     out.push({ class: "retire", target: t.id, retirement: "closed", landingCommit, reason: "Every acceptance proof now holds on main, and did not when it was filed." });
   }

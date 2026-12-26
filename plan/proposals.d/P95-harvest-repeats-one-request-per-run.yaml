@@ -16,6 +16,7 @@
 # R137: W1-T18729 repeats two requests across three rounds; W1-T18871 three across run and PR; W1-T15424 two near-copies in one run.
 # R138: W1-T15832 files the same two-linked-worktree removal request from its run and again from its PR.
 # R140: W1-T15449's 'count paired cases per risk level' request is harvested three times, once from its run and once per fix round.
+# R141: W1-T15569's census rerun is harvested from its run and again from its fix round; one more item matched only an open title.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open
