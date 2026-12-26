@@ -778,6 +778,8 @@ export interface CriterionVerdict {
   /** See {@link ProofExecOutcome}. Always present — `not_executable` is the safe
    * default when the proof is prose, or no PR-head checkout was supplied. */
   proof_exec: ProofExecOutcome;
+  /** Merge-base comparison outcome; absent when no base comparison was attempted. */
+  base_outcome?: "stale" | "discriminates" | "could_not_link" | "could_not_execute" | "base_unreadable";
   /** The bounded runner diagnostic when `proof_exec` is `cannot_evaluate`. */
   loadError?: string;
   reviewerUnavailable?: string;
@@ -5349,8 +5351,8 @@ export function baseBlobErrorIsAbsence(e: unknown): boolean {
 }
 
 /**
- * (W1-T362) Base re-run of a passing proof: `stale`, `discriminates`, `base_unknown` (threw, or no real checkout
- * for unit tests), `base_unreadable` (W1-T460).
+ * (W1-T362) Base re-run of a passing proof: `stale`, `discriminates`, `could_not_link` (attributed export/module
+ * gap), `base_unknown` (threw, or no real checkout for unit tests), `base_unreadable` (W1-T460).
  */
 function classifyBaseProofOutcome(
   whitelisted: WhitelistedProof,
@@ -5362,7 +5364,7 @@ function classifyBaseProofOutcome(
   headCwd?: string,
   onMissingExport?: (note: string) => void,
   missingExportNotes?: ReadonlyMap<string, string | undefined>,
-): "stale" | "discriminates" | "base_unknown" | "base_unreadable" {
+): "stale" | "discriminates" | "could_not_link" | "base_unknown" | "base_unreadable" {
   if (whitelisted.fileState && baseIsCheckout !== true) return "base_unknown";
   const target = grepProofTargetPath(whitelisted);
   if (target !== undefined && baseUnreadablePaths?.has(target)) return "base_unreadable";
@@ -5386,7 +5388,7 @@ function classifyBaseProofOutcome(
         : undefined;
     if (note === undefined) return "base_unknown";
     onMissingExport?.(note);
-    return "discriminates";
+    return "could_not_link";
   }
 }
 
@@ -5614,6 +5616,7 @@ export function judgeCriterion(
   // Whitelisted proof execution (W1-T65, W1-T3F): the observed result overrides the floor both ways —
   // `executed_pass` is MET (#100), `executed_fail` UNMET (W1-T51). `exec_error` degrades to the floor.
   let proofExec: ProofExecOutcome = "not_executable";
+  let recordedBaseOutcome: CriterionVerdict["base_outcome"];
   let loadError: string | undefined;
   let proofFailureOutput: string | undefined;
   let failureTail: string | undefined;
@@ -5709,6 +5712,7 @@ export function judgeCriterion(
                       missingExportNote = note;
                     }, execCtx.missingExportNotes)
                   : undefined;
+              recordedBaseOutcome = baseOutcome === "base_unknown" ? "could_not_execute" : baseOutcome;
               if (whitelisted.fileState && (baseOutcome === undefined || baseOutcome === "base_unknown")) {
                 proofExec = "base_unreadable";
                 reason += " — NOTE: the tracked-file check could not compare the merge-base tree";
@@ -5746,7 +5750,7 @@ export function judgeCriterion(
                 reason = `proof executed and PASSED on the PR head (${whitelisted.kind}: ${whitelisted.label})`;
                 // W1-T362: record the base-run outcome on the verdict for a `unit test:` proof specifically (grep's
                 // reason text stays byte-identical to its shipped W1-T273 shape).
-                if (whitelisted.kind === "test" && baseOutcome === "discriminates" && missingExportNote !== undefined) {
+                if (whitelisted.kind === "test" && baseOutcome === "could_not_link" && missingExportNote !== undefined) {
                   reason += ` — NOTE: re-run against the PR's merge-base, which could not load it: ${missingExportNote}`;
                 } else if (whitelisted.kind === "test" && baseOutcome === "discriminates") {
                   reason +=
@@ -6000,6 +6004,7 @@ export function judgeCriterion(
 
   return {
     ...base, met, reason, proof_exec: proofExec, proof_skip: proofSkip, ...(loadError ? { loadError } : {}),
+    ...(recordedBaseOutcome !== undefined ? { base_outcome: recordedBaseOutcome } : {}),
     ...(proofLoad !== undefined ? { load: proofLoad } : {}),
     ...(slotWaitMs !== undefined ? { slotWaitMs } : {}),
     ...(startFailure !== undefined ? { sandboxStartFailure: startFailure } : {}),
