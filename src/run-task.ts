@@ -44343,7 +44343,7 @@ function isOpsTaskPrBody(args: readonly string[]): boolean {
 
 // ── CLI entry (invoked by bin/rmd). Kept tiny; all logic is above/lib.
 async function main(
-  assessBrokerFreshness: () => void,
+  atEntry: { assessBroker: () => void; gateBundledReview: (rest: string[]) => void },
   // W1-T79/W1-T221: the freshness check is injectable so a `callMain` test can drive the
   // "refused" branch below (its console.error+process.exit can't otherwise be covered — in CI
   // the real check returns "guarded", never "refused"). Default = the real self-sync check.
@@ -44398,7 +44398,7 @@ async function main(
   // PAUSE validates its target locally; --fleet retains its independent authenticated Git path.
   if (inspectionArgv[0] !== "stop" && inspectionArgv[0] !== "pause"
     && selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
-    return withInstanceRegistryRuntime(() => main(assessBrokerFreshness, deps));
+    return withInstanceRegistryRuntime(() => main(atEntry, deps));
   }
   // FIRST, before argv is even read: a rejection escaping any line below (the freshness gate's
   // own spawns included) must reach a ledger row and a named exit code, not Node's default crash.
@@ -44501,9 +44501,9 @@ async function main(
     // `review`, `lint-plan` — all unchanged, all still fall to the `else`), but wrong for a verb
     // that only reads the ledger/state/plan and prints. `deploy/entrypoint.sh` detaches the
     // daemon's checkout on every boot, so these are exactly the verbs an operator reaches for on that host and finds refused until the next merge to `main`.
-    if (cmd === "gh-broker") assessBrokerFreshness();
+    if (cmd === "gh-broker") atEntry.assessBroker();
   } else if (cmd === "review" && process.env.RMD_MAIN_ENTRY?.startsWith("bundle:")) {
-    bundledReviewFreshnessGate(rest, repoRoot, process.env, deps.checkFreshness);
+    atEntry.gateBundledReview(rest);
   } else {
     const freshness = (deps.checkFreshness ?? checkCliFreshness)(repoRoot, process.env, selfSyncRefusalSink(cmd, rest));
     if (freshness.status === "refused") {
@@ -44539,10 +44539,13 @@ async function main(
   );
 }
 
-// Wire the synchronous checkout assessment at the CLI entry. The daemon-loop census can reach
-// the name `main` through unrelated fields named `main`, but the CLI alone supplies this effect.
+// Wire the synchronous checkout assessments at the CLI entry. The daemon-loop census can reach
+// the name `main` through unrelated fields named `main`, but the CLI alone supplies these effects.
 function runTaskCli(deps?: Parameters<typeof main>[1]): Promise<void> {
-  return main(() => ledgerFreshnessExemption("gh-broker", repoRoot, process.env, deps?.checkFreshness), deps);
+  return main({
+    assessBroker: () => void ledgerFreshnessExemption("gh-broker", repoRoot, process.env, deps?.checkFreshness),
+    gateBundledReview: (rest) => bundledReviewFreshnessGate(rest, repoRoot, process.env, deps?.checkFreshness),
+  }, deps);
 }
 
 export { runTaskCli as main };
