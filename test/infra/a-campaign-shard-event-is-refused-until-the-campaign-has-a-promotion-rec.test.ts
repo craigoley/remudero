@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { CAMPAIGN_SHARD_EVENTS, campaignProgress, campaignPromoted } from "#src/lib/campaign-progress.js";
 import { appendCampaignShardEvent, campaignPromote, campaignShadowPass, parseCampaign } from "#src/lib/campaigns.js";
 import { fixedClock } from "#src/lib/clock.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 
@@ -70,6 +71,14 @@ test("W1-T16637 criterion 3: after promotion a shard event is appended and the p
       { repo: "acme/site", state: "would-file" },
       { repo: "acme/console", state: "pr-open" },
     ]);
+    // Rotation archives every unretained step: the promotion row must survive it, or a promoted campaign goes dark.
+    const path = join(temp, "state", LEDGER_FILENAME);
+    for (let i = 0; i < 60; i += 1) appendLedger(path, { run_id: `filler-${i}`, task_id: "filler", step: "filler.noise", pad: "x".repeat(200) });
+    assert.equal(rotateLedger(path, { ceilingBytes: 4_000, smoothingWindowMs: 0 }).rotated, true);
+    assert.equal(campaignPromoted(rowsOf(temp), campaign.id), true);
+    assert.equal(rowsOf(temp).some((r) => r.step === "campaign.shadow_pass"), false);
+    appendCampaignShardEvent(campaign, { root: temp, managed, clock }, { repo: "acme/site", event: "merged" });
+    assert.equal(rowsOf(temp).at(-1)?.event, "merged");
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });
 

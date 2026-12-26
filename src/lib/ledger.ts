@@ -675,6 +675,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "redesign.judged", // W1-T15489: the sweep reads a trailerless PR's GRILL at its head to escalate its redesign hold once.
   "implement.preopen_gate.alert", // preopen-gate.ts dedups raises and clears on recovery.
   "run.start",
+  "campaign.promoted", // W1-T16637: appendCampaignShardEvent refuses every shard event without it; archived, a promoted campaign goes dark.
   "panel.question_answered", // W1-T13940: taskInputAnswerWithLedger releases a needs_input task from this row.
   "queue_judge.scorecard", // W1-T12551: the machine dispatch share reads the last completed queue-judge pass.
   "queue_judge.unavailable", // W1-T12551: and the unavailable passes after it.
