@@ -24,6 +24,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "assertion-discrimination-check.mjs");
 const FIXTURES = join(__dirname, "fixtures", "assertion-discrimination-check");
+const mod = await import(pathToFileURL(SCRIPT).href);
 
 function runCli(testDir: string, baseline: string) {
   return spawnSync(
@@ -133,7 +134,6 @@ test("discrimination: the real check runs clean against this repo's own test sui
 // suite reaches its own script -- `pathToFileURL` + a dynamic import -- and each carries a
 // POSITIVE CONTROL in the same test, so a stub that always threw would fail the control half.
 
-const mod = await import(pathToFileURL(SCRIPT).href);
 
 test("discrimination: stripComments refuses a syntax it does not implement", () => {
   // CONTROL: a syntax it DOES implement strips, so the refusal below is the arm and not the norm.

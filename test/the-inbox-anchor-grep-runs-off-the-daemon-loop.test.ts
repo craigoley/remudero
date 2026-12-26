@@ -7,7 +7,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { execFile } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   ANCHOR_GREP_CACHE_MAX_ENTRIES,
@@ -17,8 +16,10 @@ import {
   gitGrepAnchorTrueAsync,
   warmAnchorGrepCache,
   warmedAnchorGrep,
+  type AnchorGrepExecFile,
   type EvidenceAnchor,
 } from "../src/lib/inbox.js";
+import { execFileRouted } from "../src/lib/spawn-helper.js";
 import { gitRepo } from "./helpers/git-repo.js";
 
 const landed: EvidenceAnchor = { description: "landed", pattern: "LANDED", path: "sub/note.md" };
@@ -34,22 +35,14 @@ function seeded(): string {
   return repo.dir;
 }
 
-/** A child that never exits on its own: `kill` ends it, the way a real SIGTERM would. */
+/** A real child that never exits on its own, bounded as the grep asks; `kills` holds the signal that ended it. */
 function hungChild() {
-  const kills: string[] = [];
-  const run = ((_file: string, _args: string[], _opts: unknown, cb: (err: Error | null) => void) => {
-    const child = {
-      exitCode: null as number | null,
-      signalCode: null as string | null,
-      kill(signal: string) {
-        kills.push(signal);
-        child.signalCode = signal;
-        setImmediate(() => cb(Object.assign(new Error("killed"), { killed: true, signal })));
-        return true;
-      },
-    };
-    return child;
-  }) as unknown as typeof execFile;
+  const kills: Array<string | null> = [];
+  const run: AnchorGrepExecFile = (_file, _args, options) =>
+    execFileRouted(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { ...options, cwd: undefined }).catch((err: unknown) => {
+      kills.push((err as { signal?: string | null }).signal ?? null);
+      throw err;
+    });
   return { run, kills };
 }
 
@@ -73,10 +66,7 @@ test("an anchor grep past its bound is killed and fails as AnchorGrepTimeoutErro
 });
 
 test("an anchor grep whose child answers at once arms no timer", async () => {
-  const run = ((_f: string, _a: string[], _o: unknown, cb: (err: Error | null) => void) => {
-    cb(null);
-    return { kill: () => assert.fail("a finished grep is never killed") };
-  }) as unknown as typeof execFile;
+  const run: AnchorGrepExecFile = (_file, _args, options) => execFileRouted(process.execPath, ["-e", ""], { ...options, cwd: undefined });
   // The default 120 s bound: an armed, un-cleared timer would hold this test open that long.
   assert.equal(await gitGrepAnchorTrueAsync("/nowhere", "main", landed, undefined, run), true);
 });
