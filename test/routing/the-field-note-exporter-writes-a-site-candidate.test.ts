@@ -6,14 +6,14 @@
  * snapshot and writes a candidate-unreviewed envelope whose `note` the site's own validator admits
  * once the site stamps its review fields. The validator below is a PINNED COPY of the site's
  * lib/model-field-note.ts parseModelFieldNote / validRow and lib/field-trials-consent.ts registry,
- * read 2026-10-28 from remudero-site main: if the site's rule moves, this copy is what to re-read.
+ * read 2026-12-26 from remudero-site (the change that accepts hidden figures): if the site's rule moves, this copy is what to re-read.
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildModelFieldNoteCandidate, PINNED_SITE_CONSENT_REGISTRY, SITE_MIN_CELL, SITE_ROW_LIMIT, SITE_SAFE_ID_RE, type FieldNoteWindows,
+import { buildModelFieldNoteCandidate, PINNED_SITE_CONSENT_REGISTRY, SITE_MIN_CELL, SITE_ROW_LIMIT, SITE_SAFE_ID_RE, type FieldNoteSnapshot, type FieldNoteWindows,
   type ModelFieldNoteCandidate, type SiteConsentRegistry } from "#src/lib/field-trials-field-note.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, readFieldTrialsLedger, SMALL_CELL_MIN, type FieldTrialsConsent,
   type FieldTrialsFlowSnapshot, type FieldTrialsSource } from "#src/lib/field-trials-flow.js";
@@ -39,11 +39,12 @@ const publishableCount = (value: number, denominator: number) => (value === 0 ||
 function siteValidRow(value: unknown): boolean {
   if (!isRecord(value) || !exact(value, siteRowKeys) || typeof value.modelId !== "string" || !siteSafeId.test(value.modelId)
     || typeof value.taskClass !== "string" || !siteSafeId.test(value.taskClass) || !count(value.assigned)
-    || !count(value.servedObserved) || !count(value.callOutcomeObserved) || !isRecord(value.verified)) return false;
+    || !isRecord(value.verified)) return false;
   const assigned = value.assigned;
-  if (assigned < siteMinCell * 2 || value.servedObserved > assigned || value.callOutcomeObserved > assigned
-    || !publishableCount(value.servedObserved, assigned) || !publishableCount(value.callOutcomeObserved, assigned)) return false;
+  if (assigned < siteMinCell * 2 || ![value.servedObserved, value.callOutcomeObserved].every((figure) =>
+    figure === null || (count(figure) && figure <= assigned && publishableCount(figure, assigned)))) return false;
   const verified = value.verified;
+  if (verified.state === "hidden") return exact(verified, ["state"]);
   if (verified.state === "unavailable") return exact(verified, ["state", "reason"])
     && ["no-verified-outcome-join", "followup-window-open"].includes(String(verified.reason));
   if (verified.state !== "observed" || !exact(verified, ["state", "outcomes", "successes"]) || !count(verified.outcomes)
@@ -143,9 +144,12 @@ const CONSENT: FieldTrialsConsent = { version: "field-trials-consent-v1", repos:
   { repo: "craigoley/remudero-console", rights: "aggregate-opt-in", receipt: "owner-2026-10-27-craig-oley" },
 ] };
 const NO_WINDOWS: FieldNoteWindows = { version: "field-note-windows-v1", windows: [] };
-const candidateOf = (snapshot: FieldTrialsFlowSnapshot, overrides: Partial<Parameters<typeof buildModelFieldNoteCandidate>[0]> = {}) =>
+/** A salt that happens to hide no harmless figure in the hand-written cells below, so they can state what they expect. */
+const NO_DECOY_SALT = "no-decoy-984";
+const useNoDecoySalt = (outDir: string) => writeFileSync(join(outDir, "field-trials-pseudonym-salt"), NO_DECOY_SALT);
+const candidateOf = (snapshot: FieldNoteSnapshot, overrides: Partial<Parameters<typeof buildModelFieldNoteCandidate>[0]> = {}) =>
   buildModelFieldNoteCandidate({ snapshot, consent: CONSENT, registry: PINNED_SITE_CONSENT_REGISTRY, windows: NO_WINDOWS,
-    salt: "salt-one", nowIso: DAY(4, 7), ...overrides });
+    salt: NO_DECOY_SALT, nowIso: DAY(4, 7), ...overrides });
 const tempDir = (name: string) => mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}field-note-${name}-`));
 const reviewed = (note: ModelFieldNoteCandidate["note"], at: string) => ({ ...note, reviewedBy: "owner", reviewedAt: at, publishedAt: at });
 
@@ -201,10 +205,14 @@ test("W1-T10831: small cells and complements are withheld from the field note", 
   const result = candidateOf(snapshot);
   assert.equal(result.state, "candidate");
   if (result.state !== "candidate") return;
-  assert.deepEqual(result.candidate.note.rows.map((row) => row.modelId), ["model-ok"]);
-  assert.deepEqual(result.candidate.withheld.reasons, { "assigned-below-twice-min-cell": 2, "served-observed-or-complement-small": 1,
-    "call-outcome-or-complement-small": 1, "model-id-not-site-safe": 1 }, "each failing cell is withheld and counted by reason");
-  assert.equal(result.candidate.withheld.cells, 5);
+  assert.deepEqual(result.candidate.note.rows.map((row) => [row.modelId, row.assigned, row.servedObserved, row.callOutcomeObserved]), [
+    ["model-outcome-small", 25, 25, null], ["model-served-complement", 25, null, null], ["model-ok", 20, 20, 20],
+  ], "a small count hides its own figure and the row stays");
+  assert.deepEqual(result.candidate.withheld.reasons, { "assigned-below-twice-min-cell": 2, "model-id-not-site-safe": 1 },
+    "a row short of assignments is still withheld and counted by reason");
+  assert.equal(result.candidate.withheld.cells, 3);
+  assert.deepEqual(result.candidate.servedModelGap.rows.map((row) => row.modelId), ["model-outcome-small", "model-ok"],
+    "the gap carries no hidden served count");
   assert.equal(SITE_SAFE_ID_RE.test("model:colon"), false, "core's model pattern admits a colon; the site's does not");
   assert.equal(SITE_SAFE_ID_RE.test("gpt-6.1-sol"), true);
   assert.equal(SITE_SAFE_ID_RE.source, siteSafeId.source, "core's copy of the site's safeId is the pinned one");
@@ -240,15 +248,173 @@ test("W1-T10831: verified counts and their complements obey the pinned site disc
   const result = candidateOf(snapshot);
   assert.equal(result.state, "candidate");
   if (result.state !== "candidate") return;
-  assert.deepEqual(result.candidate.note.rows.map((row) => row.modelId), ["model-ok"]);
-  assert.deepEqual(result.candidate.withheld.reasons, { "verified-outcomes-or-complement-small": 2,
-    "verified-successes-or-complement-small": 2 });
-  assert.equal(result.candidate.withheld.cells, 4, "a sensitive verified count withholds the entire cell");
+  assert.deepEqual(result.candidate.note.rows.map((row) => [row.modelId, row.verified]), [
+    ["outcomes-complement-small", { state: "hidden" }], ["model-ok", { state: "observed", outcomes: 20, successes: 20 }],
+    ["outcomes-small", { state: "hidden" }], ["successes-complement-small", { state: "hidden" }], ["successes-small", { state: "hidden" }],
+  ], "a small verified count hides both verified counts, and the page can't tell which one was small");
+  assert.deepEqual(result.candidate.withheld, { cells: 0, reasons: {}, sources: [] });
   assert.ok(siteParseModelFieldNote(reviewed(result.candidate.note, result.candidate.note.asOf), PINNED_SITE_CONSENT_REGISTRY));
-  for (const verified of [{ state: "observed", outcomes: 5, successes: 5 }, { state: "observed", outcomes: 20, successes: 5 }]) {
+  for (const verified of [{ state: "observed", outcomes: 5, successes: 5 }, { state: "observed", outcomes: 20, successes: 5 },
+    { state: "hidden", outcomes: 5 }]) {
     assert.equal(siteValidRow({ ...result.candidate.note.rows[0], verified }), false,
       "the pinned site validator independently rejects the withheld subgroups");
   }
+});
+
+// ---- W1-T19181: attack a note with everything a reader could know -----------------------------------------
+type Counts = { served: number; call: number; outcomes: number; successes: number; assigned: number };
+type Table = Record<string, Record<string, Counts>>;
+type NoteRow = ModelFieldNoteCandidate["note"]["rows"][number];
+/** One made-up day of cells, by model and task class, as the snapshot would hold it. */
+const madeUpSnapshot = (table: Table): FieldNoteSnapshot => ({ asOf: DAY(4, 6), state: "observed", privateKeys: [],
+  provenance: { sources: [{ label: "core", repo: "craigoley/remudero" }] },
+  families: { adoption: Object.fromEntries([...new Set(Object.values(table).flatMap(Object.keys))].map((taskClass) =>
+    [`core|host|2026-09-03|${taskClass}`, { inputHash: "x", cells: { bySelected: Object.fromEntries(Object.entries(table)
+      .filter(([, cells]) => cells[taskClass]).map(([model, cells]) => { const cell = cells[taskClass]!;
+        return [model, { assigned: cell.assigned, servedKnown: cell.served, callOutcomeKnown: cell.call,
+          verifiedOutcomes: cell.outcomes, verifiedSuccesses: cell.successes }]; })) } }])) } });
+const madeUpNote = (table: Table) => candidateOf(madeUpSnapshot(table));
+const isSmall = (value: number) => value > 0 && value < siteMinCell;
+const add = (values: number[]) => values.reduce((total, value) => total + value, 0);
+const FIGURE_PARTS: Record<string, (cell: Counts) => number[]> = {
+  served: (cell) => [cell.served, cell.assigned - cell.served], call: (cell) => [cell.call, cell.assigned - cell.call],
+  verified: (cell) => [cell.successes, cell.outcomes - cell.successes, cell.assigned - cell.outcomes] };
+/** What a row of the note says about one figure, or null when it is hidden. */
+const shownParts = (row: NoteRow, figure: string): number[] | null => {
+  const cell = { assigned: row.assigned, served: row.servedObserved ?? 0, call: row.callOutcomeObserved ?? 0,
+    outcomes: row.verified.state === "observed" ? row.verified.outcomes : 0, successes: row.verified.state === "observed" ? row.verified.successes : 0 };
+  const hidden = { served: row.servedObserved === null, call: row.callOutcomeObserved === null, verified: row.verified.state === "hidden" }[figure];
+  return hidden ? null : FIGURE_PARTS[figure]!(cell);
+};
+/** Every value one row can hold when `caps` bound the rows and they sum to `total`: tried one by one, no formula. */
+function possibleValues(caps: number[], at: number, total: number): number[] {
+  let others = new Set([0]);
+  caps.forEach((cap, i) => {
+    if (i === at) return;
+    const next = new Set<number>();
+    for (const value of others) for (let more = 0; more <= cap && value + more <= total; more++) next.add(value + more);
+    others = next;
+  });
+  return Array.from({ length: caps[at]! + 1 }, (_, value) => value).filter((value) => others.has(total - value));
+}
+/**
+ * The attack: the reader has the note's rows and each model's exact totals for the same days. Returns every private
+ * count from 1 to 9 it narrows to fewer than ten steps. A figure the note shows in no row of a model is not the
+ * note's disclosure: what the totals say about it, they say without the note.
+ */
+function workOutSmallCounts(rows: NoteRow[], table: Table): string[] {
+  const found: string[] = [];
+  for (const [model, cells] of Object.entries(table)) {
+    const mine = rows.filter((row) => row.modelId === model);
+    if (mine.length === 0) continue;
+    const all = Object.values(cells);
+    const leftOut = add(all.map((cell) => cell.assigned)) - add(mine.map((row) => row.assigned));
+    if (isSmall(leftOut)) found.push(`${model} left-out assignments`);
+    for (const [figure, partsOf] of Object.entries(FIGURE_PARTS)) {
+      const hidden = mine.filter((row) => shownParts(row, figure) === null);
+      if (hidden.length === mine.length) continue;
+      const caps = [...hidden.map((row) => row.assigned), leftOut];
+      const outside = Object.entries(cells).filter(([taskClass]) => !mine.some((row) => row.taskClass === taskClass)).map(([, cell]) => partsOf(cell));
+      partsOf(all[0]!).forEach((_, part) => {
+        const total = add(all.map((cell) => partsOf(cell)[part]!))
+          - add(mine.map((row) => shownParts(row, figure)?.[part] ?? 0));
+        const truth = [...hidden.map((row) => partsOf(cells[row.taskClass]!)[part]!), add(outside.map((parts) => parts[part]!))];
+        truth.forEach((value, at) => {
+          const values = isSmall(value) ? possibleValues(caps, at, total) : [];
+          if (isSmall(value) && Math.max(...values) - Math.min(...values) < siteMinCell) found.push(`${model} ${figure} part ${part} row ${at}`);
+        });
+      });
+    }
+  }
+  return found;
+}
+/** Made-up tables with many small counts; seeded, so a failure repeats. */
+function madeUpTables(howMany: number): Table[] {
+  let state = 19181;
+  const below = (limit: number) => { state = (state * 48271) % 2147483647; return state % limit; };
+  const part = (limit: number) => Math.min(limit, [0, 0, 1 + below(9), below(limit + 1), Math.max(0, limit - 1 - below(9)), limit][below(6)]!);
+  return Array.from({ length: howMany }, () => Object.fromEntries(["model-a", "model-b"].map((model) =>
+    [model, Object.fromEntries(["src", "docs", "test", "review", "unknown"].slice(below(4)).map((taskClass) => {
+      const assigned = 1 + below([12, 40, 160][below(3)]!);
+      const outcomes = part(assigned);
+      return [taskClass, { assigned, served: part(assigned), call: part(assigned), outcomes, successes: part(outcomes) }];
+    }))])));
+}
+
+test("W1-T19181 criterion 1: a small count hides its figure and the row stays", () => {
+  const result = madeUpNote({ "model-a": { src: { assigned: 300, served: 280, call: 296, outcomes: 90, successes: 70 },
+    docs: { assigned: 60, served: 40, call: 60, outcomes: 40, successes: 36 },
+    unknown: { assigned: 500, served: 450, call: 440, outcomes: 0, successes: 0 } } });
+  assert.equal(result.state, "candidate");
+  if (result.state !== "candidate") return;
+  assert.deepEqual(result.candidate.note.rows, [
+    { modelId: "model-a", taskClass: "src", assigned: 300, servedObserved: 280, callOutcomeObserved: null, verified: { state: "hidden" } },
+    { modelId: "model-a", taskClass: "docs", assigned: 60, servedObserved: 40, callOutcomeObserved: 60, verified: { state: "hidden" } },
+  ], "the src call count and the docs failures are small; src verified is hidden because it would give the docs failures away");
+  assert.ok(siteParseModelFieldNote(reviewed(result.candidate.note, result.candidate.note.asOf), PINNED_SITE_CONSENT_REGISTRY),
+    "the site's validator admits hidden figures");
+});
+
+test("W1-T19181 criterion 2: a hidden small count can't be worked out from the note and the model's totals", () => {
+  let hidden = 0, shownBesideHidden = 0, naiveLeaks = 0;
+  for (const table of madeUpTables(600)) {
+    const result = madeUpNote(table);
+    if (result.state !== "candidate") continue;
+    const { rows } = result.candidate.note;
+    assert.ok(siteParseModelFieldNote(reviewed(result.candidate.note, result.candidate.note.asOf), PINNED_SITE_CONSENT_REGISTRY));
+    assert.deepEqual(workOutSmallCounts(rows, table), [], JSON.stringify({ table, rows }));
+    // Control: hide only the figures that are small themselves, and the same attack finds counts.
+    const naive = rows.map((row): NoteRow => {
+      const cell = table[row.modelId]![row.taskClass]!;
+      const own = (figure: string) => FIGURE_PARTS[figure]!(cell).some(isSmall);
+      return { ...row, servedObserved: own("served") ? null : cell.served, callOutcomeObserved: own("call") ? null : cell.call,
+        verified: own("verified") ? { state: "hidden" } : { state: "observed", outcomes: cell.outcomes, successes: cell.successes } };
+    });
+    naiveLeaks += workOutSmallCounts(naive, table).length;
+    for (const figure of Object.keys(FIGURE_PARTS)) for (const model of Object.keys(table)) {
+      const states = rows.filter((row) => row.modelId === model).map((row) => shownParts(row, figure) === null);
+      hidden += states.filter(Boolean).length;
+      if (states.includes(true)) shownBesideHidden += states.filter((isHidden) => !isHidden).length;
+    }
+  }
+  assert.ok(naiveLeaks > 100, `the attack works when only small figures are hidden: ${naiveLeaks}`);
+  assert.ok(hidden > 100 && shownBesideHidden > 20, `and the rule still shows figures beside hidden ones: ${hidden}, ${shownBesideHidden}`);
+  const digestOf = (salt: string) => { const result = candidateOf(madeUpSnapshot(madeUpTables(1)[0]!), { salt });
+    return result.state === "candidate" ? result.candidate.note.sourceDigest : result.reason; };
+  assert.notEqual(digestOf("salt-one"), digestOf("salt-two"), "the public digest is keyed, so guesses can't be tested against it");
+});
+
+test("W1-T19181 criterion 3: a hidden figure doesn't prove a small count, even to a reader who knows the rule", () => {
+  const servedOf = (rows: NoteRow[]) => JSON.stringify(rows.map((row) => [row.modelId, row.taskClass, row.assigned, row.servedObserved]));
+  const cell = (assigned: number, served: number): Counts => ({ assigned, served, call: 0, outcomes: 0, successes: 0 });
+  const noteWith = (table: Table, salt: string) => { const result = candidateOf(madeUpSnapshot(table), { salt });
+    return result.state === "candidate" ? result.candidate.note.rows : []; };
+  /** Whether the note `rows` could also have come from `table`, for some secret the reader doesn't have. */
+  const couldComeFrom = (rows: NoteRow[], table: Table) => Array.from({ length: 4000 }, (_, i) => `guess-${i}`)
+    .some((salt) => servedOf(noteWith(table, salt)) === servedOf(rows));
+  // The reader knows each class's assignments and the model's served total, and the note hides docs and test.
+  const nines: Table = { "model-a": { src: cell(20, 20), docs: cell(30, 9), test: cell(40, 9) } };
+  const rows = Array.from({ length: 200 }, (_, i) => noteWith(nines, `real-${i}`)).find((note) =>
+    note.map((row) => row.servedObserved).join() === ",,20")!;
+  assert.ok(rows, "two small counts that add up to 18, beside a figure that is shown");
+  for (const docs of [0, 1, 9, 10, 18]) {
+    assert.ok(couldComeFrom(rows, { "model-a": { src: cell(20, 20), docs: cell(30, docs), test: cell(40, 18 - docs) } }),
+      `docs could be ${docs}, so nobody can conclude that both are 9`);
+  }
+  // Rows the note leaves out hold part of the total, and one row shows its figure.
+  const lowVolume = (docs: number): Table => ({ "model-a": { src: cell(30, 30), docs: cell(20, docs), a: cell(10, 5 - Math.floor(docs / 2)),
+    b: cell(10, 5 - Math.ceil(docs / 2)) } });
+  const beside = Array.from({ length: 200 }, (_, i) => noteWith(lowVolume(3), `real-${i}`)).find((note) =>
+    note.map((row) => row.servedObserved).join() === "30,")!;
+  for (const docs of [0, 1, 9, 10]) assert.ok(couldComeFrom(beside, lowVolume(docs)), `docs could be ${docs}`);
+
+  // The choice is fixed for a note, follows the secret, and never stands in for the needed hiding.
+  const harmless: Table = Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`model-${i}`, { src: cell(60, 30) }]));
+  assert.deepEqual(noteWith(harmless, "one"), noteWith(harmless, "one"), "building the same note again hides the same figures");
+  const hiddenShare = add(Array.from({ length: 250 }, (_, i) => noteWith(harmless, `salt-${i}`).filter((row) => row.servedObserved === null).length)) / 2000;
+  assert.ok(hiddenShare > 0.15 && hiddenShare < 0.25, `about one harmless figure in five is hidden: ${hiddenShare}`);
+  assert.ok(Array.from({ length: 50 }, (_, i) => noteWith(nines, `salt-${i}`)).every((note) =>
+    note.filter((row) => row.taskClass !== "src").every((row) => row.servedObserved === null)), "a small count is hidden under every secret");
 });
 
 test("W1-T10831: only the verified outcome join can populate verified field-note counts", async () => {
@@ -356,6 +522,7 @@ test("W1-T10831: the field note honours the consent receipts and carries no priv
   try {
     const outDir = join(root, "ft");
     mkdirSync(outDir, { recursive: true });
+    useNoDecoySalt(outDir);
     writeFileSync(join(outDir, "field-trials-flow-v1.json"), JSON.stringify(snapshot));
     const out = join(root, "candidate.json");
     const lines: string[] = [];
@@ -395,6 +562,7 @@ test("W1-T10831: consecutive field-note windows never overlap", async () => {
   try {
     const outDir = join(root, "ft");
     mkdirSync(outDir, { recursive: true });
+    useNoDecoySalt(outDir);
     writeFileSync(join(root, "consent.json"), JSON.stringify(CONSENT));
     const out = join(root, "candidate.json");
     const lines: string[] = [];

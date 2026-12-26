@@ -22,11 +22,12 @@ import {
   LEDGER_KEY_MANIFEST_HOLDER,
   LEDGER_KEY_MANIFEST_VERSION,
   ledgerKeyManifestDirectory,
-  ledgerManifestMayHold,
+  ledgerArchiveMayHold,
+  ledgerArchiveMayHoldSync,
   ledgerRowMatchesKeys,
   pruneLedgerKeyManifests,
   readLedgerKeyManifest,
-  readLedgerKeyManifestSync,
+  rememberedArchiveSpan,
   streamLedgerKeyManifest,
   type LedgerKeyQuery,
 } from "./ledger-key-manifest.js";
@@ -1471,6 +1472,8 @@ function lineStampedWithin(line: string, minimumTs: number | undefined, maximumT
  */
 async function cachedArchiveCoverage(stateDir: string, entry: LedgerCorpusEntry): Promise<{ minTs?: string; maxTs?: string } | undefined> {
   try {
+    const remembered = rememberedArchiveSpan(stateDir, entry);
+    if (remembered !== undefined) return remembered;
     const archive = basename(entry.path);
     const stat = nodeStatSync(entry.path);
     const stored = JSON.parse(await nodeReadFile(join(ledgerKeyManifestDirectory(stateDir), `${archive}.json`), "utf8")) as Record<string, unknown> | null;
@@ -3385,12 +3388,12 @@ async function ledgerRowsForPass(
   let built = 0;
   for (const entry of rotations) {
     opts.signal?.throwIfAborted();
-    const read = await readLedgerKeyManifest(stateDir, entry);
+    const read = await ledgerArchiveMayHold(stateDir, entry, query);
     if (read.kind === "built") built += 1;
     if (read.kind === "unbuildable") {
       unindexed.push(entry.path);
       open.add(entry.path);
-    } else if (ledgerManifestMayHold(read.manifest, query)) open.add(entry.path);
+    } else if (read.mayHold) open.add(entry.path);
     else skipped += 1;
   }
   const archivesOpened: string[] = [];
@@ -3468,14 +3471,14 @@ export function ledgerRowsForSync(
   let skipped = 0;
   let built = 0;
   for (const entry of rotations) {
-    const read = readLedgerKeyManifestSync(stateDir, entry);
+    const read = ledgerArchiveMayHoldSync(stateDir, entry, query);
     if (read.kind === "built") built += 1;
     if (read.kind === "unbuildable") {
       unindexed.push(entry.path);
       open.add(entry.path);
     } else {
-      unscannedTorn.set(entry.path, read.manifest.torn);
-      if (ledgerManifestMayHold(read.manifest, query)) open.add(entry.path);
+      unscannedTorn.set(entry.path, read.torn);
+      if (read.mayHold) open.add(entry.path);
       else skipped += 1;
     }
   }
