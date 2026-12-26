@@ -53,19 +53,21 @@ test("a garden pass that is picked writes its CPU row under its own garden's nam
   const home = process.env.HOME;
   process.env.HOME = root;
   t.after(() => { if (home === undefined) delete process.env.HOME; else process.env.HOME = home; });
-  const passes = new Map<string, string[]>();
-  const both = (): boolean => new Set([...passes.keys()].map(picked)).size === 2;
-  // The run id holds the time, so which passes are picked is not up to the test: it asks until it has seen both.
-  for (let i = 0; i < 80 && !both(); i++) {
+  const cpuRows = () => readLedgerLines(join(root, "state", "ledger.ndjson")).filter((row) => row.step === RUN_CHILD_CPU_STEP);
+  // The run id holds the time, so which passes are picked is not up to the test, and a pass with nothing due writes no
+  // other row: it runs passes until one has reported and another has not.
+  let passes = 0;
+  while (passes < 100 && (passes === 0 || cpuRows().length === 0 || cpuRows().length === passes)) {
     assert.equal(await withLiveWritesAllowed(() => gardenCommand(["run", "evidence-coverage"])), 0);
-    for (const row of readLedgerLines(join(root, "state", "ledger.ndjson"))) {
-      const runId = String(row.run_id);
-      if (runId.startsWith("GARDEN-")) passes.set(runId, passes.get(runId) ?? []);
-      if (row.step === RUN_CHILD_CPU_STEP) passes.set(runId, [`${String(row.kind)} ${String(row.task_id)}`]);
-    }
+    passes++;
   }
-  assert.ok(both(), "a picked and an unpicked pass both ran");
-  for (const [runId, rows] of passes) assert.deepEqual(rows, picked(runId) ? ["garden evidence-coverage DAEMON"] : [], runId);
+  const rows = cpuRows();
+  assert.ok(rows.length > 0 && rows.length < passes, `${rows.length} of ${passes} passes reported`);
+  for (const row of rows) {
+    assert.deepEqual([row.kind, row.task_id], ["garden evidence-coverage", "DAEMON"]);
+    assert.match(String(row.run_id), /^GARDEN-evidence-coverage-\d+$/);
+    assert.ok(picked(String(row.run_id)));
+  }
 });
 
 test("a log request can ask for one kind of child alone", async (t) => {
