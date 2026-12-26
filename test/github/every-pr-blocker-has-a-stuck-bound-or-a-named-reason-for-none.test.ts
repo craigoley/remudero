@@ -39,7 +39,8 @@ const view = (over: Partial<OpenPrView> = {}): OpenPrView => ({
 });
 /** What puts a pull request in each blocker through the real sweep. */
 const HELD: Record<string, { pr: Partial<OpenPrView>; rows?: Row[]; deps?: Partial<SweepDeps> }> = {
-  "review-failed": { pr: { reviewState: "failure", unmetCriteria: [{ claim: "c", met: false, reason: "r" } as never] } },
+  "review-failed": { pr: { reviewState: "failure", unmetCriteria: [{ claim: "c", met: false, reason: "r" } as never] },
+    deps: { claimFixAdmission: () => ({ admitted: false, reason: "the last fix round ruled NEEDS_SCOPE and no scope amendment has merged" }) } },
   "base-red": { pr: { checksState: "red", ciFailures: [{ name: "ci-gate", logTail: "main red" }] },
     rows: [{ step: "main.health.observed", sha: "main-sha", state: "red", failing_checks: ["ci-gate"] }] },
   "held-draft": { pr: { isDraft: true } },
@@ -47,10 +48,10 @@ const HELD: Record<string, { pr: Partial<OpenPrView>; rows?: Row[]; deps?: Parti
   "stale-reviewer-withheld": { pr: { reviewState: "none" }, deps: { reviewerCodeStaleThisPass: () => ({ oldSha: "old", newSha: "new" }) } },
 };
 
-function fixture(blocker: string, minutes: number) {
+function fixture(blocker: string, minutes: number, extra: Row[] = [], over: Partial<SweepDeps> = {}) {
   const held = HELD[blocker]!;
   const ledger = writeLedger([{ ts: ago(minutes), run_id: "old", task_id: "W1-T990840", step: "sweep.disposed", pr_number: N, head_sha: HEAD,
-    disposition: "wait", acted: false, blocker, blocker_since: ago(minutes) }, ...(held.rows ?? [])]);
+    disposition: "wait", acted: false, blocker, blocker_since: ago(minutes) }, ...(held.rows ?? []), ...extra]);
   const acts: string[] = [];
   const escalations: string[] = [];
   const deps: SweepDeps = {
@@ -58,7 +59,7 @@ function fixture(blocker: string, minutes: number) {
     arm: () => { acts.push("arm"); return "armed"; }, close: () => { acts.push("close"); }, dispatchFix: () => { acts.push("fix"); },
     updateBranch: (() => { acts.push("refresh"); return Promise.resolve({ outcome: "updated" }); }) as never,
     postReview: (pr) => { ledger.append([{ step: "review.skipped_stale_reviewer_code", pr: String(pr.prNumber), run_id: "w1-t12840" }]); },
-    escalate: (_pr, reason) => { escalations.push(reason); }, ...held.deps,
+    escalate: (_pr, reason) => { escalations.push(reason); }, ...held.deps, ...over,
   };
   const rows = (step: string): Row[] => readLedgerLines(ledger.path).filter((row) => row.step === step) as Row[];
   const pass = (now = NOW) => runSweep([view(held.pr)], { ...deps, now: () => now });
@@ -84,6 +85,24 @@ test("W1-T12840 criterion 1: a pull request held past the bound of each of the f
     assert.equal(inside.rows("sweep.disposed").at(-1)?.blocker, blocker);
     assert.deepEqual(inside.rows("pr.stuck"), [], `${blocker} inside its bound is not stuck`);
   }
+});
+
+test("W1-T12840: a failed review whose repair is running or has just ended is not reported stuck", async () => {
+  const minutes = boundOf("review-failed") + 1;
+  const who = { pr_number: N, task_id: "W1-T990840", head_sha: HEAD };
+  const ended = (at: number): Row => ({ ...who, run_id: "round", ts: ago(at), step: "fix.dispatch" });
+  const handedOver: Row = { ...who, run_id: "w1-t12840", ts: ago(20), step: "sweep.disposed", disposition: "blocked-fixable", acted: true,
+    blocker: "review-failed", blocker_since: ago(2 * minutes) };
+  // A pass that only observes: a full pass would settle the round itself, as no repair process stands behind this fixture.
+  const report = async (rows: Row[]) => {
+    const f = fixture("review-failed", 2 * minutes, rows, { actionable: () => false });
+    await f.pass();
+    assert.equal(f.rows("sweep.disposed").at(-1)?.blocker, "review-failed", "setup sanity");
+    return { stuck: f.rows("pr.stuck").length, told: f.escalations.filter((reason) => reason.startsWith("PR stage stalled:")).length };
+  };
+  assert.deepEqual(await report([ended(minutes)]), { stuck: 1, told: 1 }, "a round that ended a whole bound ago keeps nothing silent");
+  assert.deepEqual(await report([ended(minutes), handedOver]), { stuck: 0, told: 0 }, "a newer round is running");
+  assert.deepEqual(await report([ended(10)]), { stuck: 0, told: 0 }, "a round has just ended");
 });
 
 test("W1-T12840 criterion 2: the six older bounds and the SLO ladder's members are unchanged", () => {

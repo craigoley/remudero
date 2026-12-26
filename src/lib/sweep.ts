@@ -29081,11 +29081,13 @@ async function runSweepPinned(
       ledgerLines.some(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber && row.acted === true &&
         row.head_sha === pr.headSha && Date.parse(String(row.ts)) >= since);
     // W1-T12542: an ended round silences the backstop only while its quiet time since, less held time, is in bound.
-    const lastRoundEnd = fields.blocker === "conflict" || fields.blocker === "own-red" ? lastFixRoundEndedAt(stageRows) : undefined;
+    // W1-T12840: a failed review is repaired by the same lane, so its rounds are no stall either.
+    const fixLaneStage = fields.blocker === "conflict" || fields.blocker === "own-red" || fields.blocker === "review-failed";
+    const lastRoundEnd = fixLaneStage ? lastFixRoundEndedAt(stageRows) : undefined;
     const lastRoundEndMs = Date.parse(String(lastRoundEnd));
     const recentRound = lastRoundEnd !== undefined && (!bound || now - lastRoundEndMs -
       fleetWithheldStageMs(stageRows.filter(row => Date.parse(String(row.ts)) >= lastRoundEndMs), now) <= bound.minutes * 60_000);
-    if ((fields.blocker === "conflict" || fields.blocker === "own-red") && (repairStarted || roundInFlight || recentRound ||
+    if (fixLaneStage && (repairStarted || roundInFlight || recentRound ||
           (priorBlockerByPr.get(pr.prNumber)?.blocker === fields.blocker &&
             ledgerLines.findLast(row => row.step === "sweep.disposed" && row.pr_number === pr.prNumber)?.head_sha !== pr.headSha))) return;
     const signatureOf = (reason: string): string => reason
@@ -31458,7 +31460,9 @@ async function runSweepPinned(
         (acted || deduped || actionError !== undefined || (pr.isPlanFiling === true && !pr.taskId)) ||
         // Ownerless stages still report immediately; the disposition owns repairs, waits and prior escalations.
         (blockerRow.blocker_owner === "NONE" && (acted || deduped || actionError !== undefined || disposition === "wait" ||
-          (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true))));
+          (standDownReason !== undefined && (deps.actionable?.(disposition, pr) ?? true)))) ||
+        // W1-T12840: this pass read an open escalation at this head, so a person is already asked.
+        (blockerRow.blocker === "review-failed" && typeof extraDisposedFields?.open_escalation_hold_since === "string");
       const stageStandDown = disposition === "stale" && acted ? "CLOSED" : standDownReason;
       await reportStuckStage(pr, blockerRow, repairStarted, stageStandDown, escalationHandled, shownReason);
     }
