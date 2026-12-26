@@ -809,6 +809,19 @@ function scanUnadoptedSymbols(
   corpus: AdoptionCorpusFile[],
   shipDateFor: (checkoutDir: string, file: string, needle?: string) => string,
 ): AdoptionFinding[] {
+  // W1-T15975 — declaredTaskIds is a measured false no-caller at 27e6f206c7.
+  // Same-file calls in src/lib/task-id.ts cannot adopt its export: candidate === file.rel
+  // is skipped below. The homonym in scripts/worker-branch-shape.mjs is neither an
+  // importer of that export nor an isAdoptionSourcePath (only src/ enters the graph).
+  // src/run-task.ts DOES import it from ./lib/task-id.js and call declaredTaskIds(out).
+  // The exact missed rule is evidence.test(executable): the function branch requires
+  // notMember + localName + "\\s*\\(" in the candidate's stripAdoptionText(..., true) output.
+  // That stripper has no regex-literal lexer and treats nested templates as flat quotes.
+  // In task-id.ts, TASK_ID_DECL_RE's ["'] starts a bogus string; all own name tokens vanish.
+  // In run-task.ts, quote state is already wrong: the CLOSING quote of "--" in
+  // remotePlanCeilingOnRef opens a bogus string through REMOTE_PLAN_ID_DECL_PATTERN's
+  // double quote. The entire declaredTaskIds(out) line becomes spaces, so the parsed
+  // import survives but the call regex fails. This is lost evidence, not a missing caller.
   const EXPORT_DECL_RE = /^export\s+(?:async\s+)?function\s+(\w+)\s*\(|^export\s+const\s+(\w+)\s*=/gm;
   // A function-valued const, like `export function`, is adopted only by a call; a plain value const
   // (object, array, string, number) by any read, since it is never called.
