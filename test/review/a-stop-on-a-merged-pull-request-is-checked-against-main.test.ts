@@ -106,7 +106,7 @@ test("W1-T19073 criterion 4: the judge gets the part of main that it asks for", 
   const second = f.prompts[1]!;
   assert.match(second, /lines 5941 to 6061:[\s\S]*export const LIMIT = 3;/);
   assert.match(second, /Too long to show whole/);
-  assert.match(second, /src\/none\.ts\nmain holds no such file/);
+  assert.match(second, /src\/none\.ts\nThe tree holds no such file/);
   assert.match(second, /src\/a\.ts, whole\nshort file/);
   assert.equal(f.labels[0]!.label, "false_alarm");
 });

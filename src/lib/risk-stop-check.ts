@@ -10,6 +10,7 @@
  */
 import { createHash } from "node:crypto";
 import { systemClock, type Clock } from "./clock.js";
+import { evidenceAsks, evidenceBlock, lineOf, records, text, type EvidenceAsk } from "./judge-evidence.js";
 import { RISK_STOP_CHECKED_STEP } from "./ledger-carry.js";
 import type { ReviewFollowUpFilingPorts } from "./review-follow-up-filing.js";
 import { boundRiskJudgeDiff, type RiskJudgeChangeView } from "./risk-judge.js";
@@ -56,18 +57,13 @@ export const RISK_STOP_CHECK_MAX_ASKS = 3;
 /** Characters of the change, and of main's text, that one prompt shows; both fit the 60,000-token budget of a judge mount. */
 const DIFF_CHARS = 70_000;
 const EVIDENCE_CHARS = 70_000;
-const EXCERPT_LINES = 60;
 const MARKER = "STOP_CHECK";
 
-interface EvidenceAsk { path: string; find?: string }
 type Reply =
   | { kind: "need"; asks: EvidenceAsk[] }
   | { kind: "answers"; answers: ReadonlyMap<number, { real: boolean; why: string; path: string; quote: string }> }
   | { kind: "refused"; why: string };
 
-const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
-const records = (value: unknown): Record<string, unknown>[] =>
-  Array.isArray(value) ? value.filter((entry): entry is Record<string, unknown> => entry !== null && typeof entry === "object") : [];
 
 /** The judge's last marked line, read strictly: every finding is answered, or evidence is named. */
 export function parseRiskStopReply(reply: string, findings: number): Reply {
@@ -79,7 +75,7 @@ export function parseRiskStopReply(reply: string, findings: number): Reply {
   } catch (error) {
     return { kind: "refused", why: `the ${MARKER} line is not JSON (${String((error as Error).message)})` };
   }
-  const asks = records(parsed?.need).map((n) => ({ path: text(n.path), ...(text(n.find) === "" ? {} : { find: text(n.find) }) })).filter((n) => n.path !== "");
+  const asks = evidenceAsks(parsed?.need);
   if (asks.length > 0) return { kind: "need", asks };
   const answers = new Map(records(parsed?.answers).filter((a) => typeof a.real === "boolean").map((a) =>
     [Number(a.finding), { real: a.real === true, why: text(a.why), path: text(a.path), quote: text(a.quote) }]));
@@ -88,27 +84,6 @@ export function parseRiskStopReply(reply: string, findings: number): Reply {
     if (answers.get(n)!.why === "") return { kind: "refused", why: `finding ${n} is answered without a reason` };
   }
   return { kind: "answers", answers };
-}
-
-/** Where `quote` stands in main's `source`, as a 1-based line, or undefined. A quote too short to name one place is none. */
-function lineOf(source: string | undefined, quote: string): number | undefined {
-  if (source === undefined || quote.replace(/\s/g, "").length < 8) return undefined;
-  const at = source.indexOf(quote);
-  return at < 0 ? undefined : source.slice(0, at).split("\n").length;
-}
-
-/** What main holds for one ask: the file whole when it fits, else the lines around each place it holds the text asked for. */
-function evidenceBlock(ask: EvidenceAsk, source: string | undefined, room: number): string {
-  const name = `${ask.path}${ask.find === undefined ? "" : ` around ${JSON.stringify(ask.find)}`}`;
-  if (source === undefined) return `### ${name}\nmain holds no such file.`;
-  if (source.length <= room) return `### ${ask.path}, whole\n${source}`;
-  if (ask.find === undefined) return `### ${name}\nToo long to show whole (${source.length} characters). Ask again with "find".`;
-  const lines = source.split("\n");
-  const shown = lines.flatMap((l, i) => (l.includes(ask.find!) ? [i] : [])).slice(0, 3).map((i) => {
-    const from = Math.max(0, i - EXCERPT_LINES);
-    return `lines ${from + 1} to ${Math.min(lines.length, i + EXCERPT_LINES + 1)}:\n${lines.slice(from, i + EXCERPT_LINES + 1).join("\n")}`;
-  });
-  return `### ${name}\n${shown.length === 0 ? "main's file does not hold that text." : shown.join("\n…\n").slice(0, room)}`;
 }
 
 export function buildRiskStopPrompt(stop: MergedRiskStop, change: string, mainSha: string, extra: readonly string[]): string {
