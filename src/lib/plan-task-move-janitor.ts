@@ -122,6 +122,8 @@ export interface PlanTaskMoveMemory {
   /** Ticks the held stand-down reason has answered; the row that replaces it names them as previous_ticks. */
   standDownTicks?: number;
   lastStep?: { side: Side; number: number };
+  /** W1-T15569: the task ids the preview carries during apply, then those carried by `lastStep`. */
+  activeIds?: readonly string[];
   /** W1-T16038: the last completed stall observation while `lastStep` holds the gate: the pin it read and the crossing
    *  it saw ahead. The run that opened the step observed too, so this survives into every tick the step holds. */
   stallObserved?: { key: string; dueAtMs: number | undefined };
@@ -139,6 +141,8 @@ export interface PlanTaskMoveTickInputs {
   log: (step: string, fields: Json) => void;
   /** W1-T14536: the daemon clock's reading as it starts this tick; the in-flight row's age counts from it. */
   startedAtMs?: number;
+  /** Publish before apply can change either catalog, and again when the tick settles. */
+  publishActiveIds?: (ids: readonly string[]) => void;
 }
 export type PlanTaskMoveTickOutcome = { outcome: "off" } | { outcome: "stand_down"; reason: string; detail?: string }
   | { outcome: "step"; step: string };
@@ -155,17 +159,41 @@ const failureOf = (error: unknown): string => error instanceof Error ? (/^[\w.-]
  *  that row decides: the janitor applies a step only after its last one landed or closed, so a newest row with applied
  *  false leaves nothing pending. An unparsable newest row, or one naming no side and pull request, seeds nothing. */
 export function lastStepFromLedger(lines: readonly string[]): { side: Side; number: number } | undefined {
+  const row = newestStepRow(lines);
+  return row === undefined ? undefined : openedStep(row);
+}
+
+/** The newest plan.move.janitor_step row, or undefined when there is none or the newest one is unparsable. */
+function newestStepRow(lines: readonly string[]): Json | undefined {
   for (let i = lines.length - 1; i >= 0; i--) {
     if (!lines[i]!.includes(PLAN_MOVE_JANITOR_STEP)) continue;
     let row: unknown;
     try { row = JSON.parse(lines[i]!); }
     catch (error) { void error; return undefined; /* The newest row is unreadable: no seed, never an older row. */ }
     if (row === null || typeof row !== "object" || (row as Json).step !== PLAN_MOVE_JANITOR_STEP) continue;
-    const { applied, side, pull_request: number } = row as Json;
-    const opened = applied === true && (side === "public" || side === "ops") && Number.isSafeInteger(number) && (number as number) > 0;
-    return opened ? { side, number: number as number } : undefined;
+    return row as Json;
   }
   return undefined;
+}
+
+/** The step a janitor_step row opened: a row with applied false, or naming no side and pull request, opened none. */
+function openedStep(row: Json): { side: Side; number: number } | undefined {
+  const { applied, side, pull_request: number } = row;
+  const opened = applied === true && (side === "public" || side === "ops") && Number.isSafeInteger(number) && (number as number) > 0;
+  return opened ? { side, number: number as number } : undefined;
+}
+
+/** W1-T15569: the task ids a step's answer or row names: its `ids` batch, else its one `id` (`task_ids` / `task_id` on a row). */
+function carriedIds(source: Json, many: string, one: string): readonly string[] {
+  const list = source[many];
+  if (Array.isArray(list)) return list.map(String);
+  return typeof source[one] === "string" ? [source[one] as string] : [];
+}
+
+/** W1-T15569: the task ids the step the newest row opened carries; none when that row opened no step. */
+export function lastStepIdsFromLedger(lines: readonly string[]): readonly string[] {
+  const row = newestStepRow(lines);
+  return row === undefined || openedStep(row) === undefined ? [] : carriedIds(row, "task_ids", "task_id");
 }
 
 /** A janitor for one daemon process. Given a ledger reader, it resumes the wait on the step the last process opened
@@ -176,7 +204,7 @@ export function createPlanTaskMover(ports: PlanTaskMovePorts): PlanTaskMover {
   try { lines = ports.readLedgerLines?.() ?? []; }
   catch (error) { void error; /* An unreadable ledger seeds nothing; the mover's own WAIT still reads GitHub. */ }
   const last = lastStepFromLedger(lines);
-  if (last) memory.lastStep = last;
+  if (last) { memory.lastStep = last; memory.activeIds = lastStepIdsFromLedger(lines); }
   return { ports, memory };
 }
 
@@ -240,6 +268,7 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
         return standDown(last.state, last.detail);
       }
       memory.lastStep = undefined;
+      memory.activeIds = undefined;
       memory.stallObserved = undefined;
       memory.answer = undefined;
     }
@@ -272,11 +301,14 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     memory.answer = undefined;
     memory.standDown = undefined;
     enter("apply");
+    memory.activeIds = carriedIds(dry.out, "ids", "id");
+    inputs.publishActiveIds?.(memory.activeIds);
     const ran = await ports.move(pin, true);
     const repository = text(ran.out.repository);
     const opened = ran.out.applied === true && typeof ran.out.pullRequest === "number" && repository !== undefined;
     if (opened) {
       memory.lastStep = { side: repository === pin.publicRepository ? "public" : "ops", number: ran.out.pullRequest as number };
+      memory.activeIds = carriedIds(ran.out, "ids", "id");
       // W1-T16038: the applying run observed at this pin before it opened the step; its answer is the first record.
       const observed = stallObservationOf(ran.out);
       memory.stallObserved = observed === undefined ? undefined : { key: pin.key, dueAtMs: observed.dueAtMs };
@@ -292,6 +324,8 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
     const failed = failureOf(error);
     return standDown("tick_failed", failed);
   } finally {
+    if (memory.lastStep === undefined) memory.activeIds = undefined;
+    inputs.publishActiveIds?.(planTaskMoveActiveIds(mover));
     if (memory.inFlight === inFlight) memory.inFlight = undefined;
   }
 }
@@ -300,6 +334,11 @@ export async function runPlanTaskMoveTick(inputs: PlanTaskMoveTickInputs, mover:
  *  settles. It only reads the tick's memory. */
 export function planTaskMoveTickPhase(mover: PlanTaskMover): PlanTaskMovePhase | undefined {
   return mover.memory.inFlight?.phase;
+}
+
+/** W1-T15569: the task ids being applied or carried by the open step; cleared when the step settles. */
+export function planTaskMoveActiveIds(mover: PlanTaskMover): readonly string[] {
+  return mover.memory.activeIds ?? [];
 }
 
 /** The daemon's ops catalog feed, read for its outcome only: the private plan never reaches the janitor. */

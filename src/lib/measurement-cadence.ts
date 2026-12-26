@@ -1,6 +1,6 @@
 import { clusterRefusalReasons, type RefusalClusterPorts, type RefusalClusterResult } from "./refusal-clusters.js";
 import { inboxMechanicalProposalDigest, inboxSemanticDigest, mechanicalAskPurpose, stampMechanicalAsk } from "./inbox-retirement.js";
-import { composeRecordStatuses, reconcilePlanByFile, requeueRevertedShard, type RevertedRequeue } from "./plan-reconcile.js";
+import { PLAN_MOVE_HOLD_RULE, composeRecordStatuses, readPlanMoveActive, reconcilePlanByFile, reconcileRecordStatus, requeueRevertedShard, type PlanMoveHold, type RevertedRequeue } from "./plan-reconcile.js";
 import { PLAN_RECONCILE_LANDING_BODY_BUDGET, PLAN_RECONCILE_LANDING_RECORD_LIMIT, takePlanReconcileBatch } from "./plan-reconcile-batch.js";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { setPriority as osSetPriority } from "node:os";
@@ -1640,23 +1640,35 @@ export interface PlanReconcileCadenceOpts {
   land?: (writes: ReadonlyArray<PlanReconcileWrite>) => void | { held: PlanReconcileHeld[]; landed: number };
   /** W1-T14302: merged-to-queued writes from {@link requeueRevertedShard}. Any one lands below the threshold. */
   requeue?: ReadonlyArray<{ taskId: string; text: string }>;
+  /** W1-T15569: the tasks a plan move carries right now. Their public status flips (and re-queues) are held and named,
+   *  never written, and every other flip goes on as before; a later pass applies a held flip once the move settles. */
+  moving?: PlanMoveHold;
 }
 
 /** Schedule `reconcilePlan` unchanged: report every cycle; land only at or above the threshold. */
 export function planReconcileCadence(opts: PlanReconcileCadenceOpts): PlanReconcileCadenceResult {
-  const { writes } = reconcilePlanByFile(opts.shards, opts.isCreditedMerged);
+  const moving = opts.moving;
+  // W1-T15569: a task whose move is in flight reads as an unanswerable credit, so its record is skipped and no other is.
+  const credit = moving === undefined ? opts.isCreditedMerged : (id: string) => moving.has(id) ? undefined : opts.isCreditedMerged(id);
+  const moveHeld: PlanReconcileHeld[] = moving === undefined ? [] : [
+    ...opts.shards.filter((s) => moving.has(s.taskId) && reconcileRecordStatus(s.text, s.taskId, opts.isCreditedMerged).text !== undefined)
+      .map((s) => ({ taskId: s.taskId, rule: PLAN_MOVE_HOLD_RULE })),
+    ...(opts.requeue ?? []).filter((r) => moving.has(r.taskId)).map((r) => ({ taskId: r.taskId, rule: PLAN_MOVE_HOLD_RULE })),
+  ];
+  const { writes } = reconcilePlanByFile(opts.shards, credit);
   const taskIds = writes.flatMap((w) => w.taskIds);
-  const requeue = (opts.requeue ?? []).filter((r) => !taskIds.includes(r.taskId));
+  const requeue = (opts.requeue ?? []).filter((r) => !taskIds.includes(r.taskId) && !(moving?.has(r.taskId) ?? false));
   const requeued = requeue.length > 0 ? { requeued: requeue.map((r) => r.taskId) } : {};
   if (taskIds.length === 0 && requeue.length === 0) {
+    if (moveHeld.length > 0) return { drift: 0, taskIds, status: "reported", threshold: opts.threshold, held: moveHeld };
     return { drift: 0, taskIds, status: "clear", threshold: opts.threshold };
   }
   // Below threshold or without `land`, report-only by construction. A re-queue is never held for the threshold.
   if ((taskIds.length < opts.threshold && requeue.length === 0) || opts.land === undefined) {
-    return { drift: taskIds.length, taskIds, status: "reported", threshold: opts.threshold, ...requeued };
+    return { drift: taskIds.length, taskIds, status: "reported", threshold: opts.threshold, ...(moveHeld.length > 0 ? { held: moveHeld } : {}), ...requeued };
   }
   const outcome = opts.land([...writes, ...requeue]);
-  const held = outcome?.held ?? [];
+  const held = [...(outcome?.held ?? []), ...moveHeld];
   const status = outcome !== undefined && outcome.landed === 0 ? "reported" : "landed";
   return { drift: taskIds.length, taskIds, status, threshold: opts.threshold, ...(held.length > 0 ? { held } : {}), ...requeued };
 }
@@ -2977,7 +2989,9 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
   // `planReconcileCadence` performs no I/O of its own — its only outward effect is the caller's
   // `land` seam — so this cannot turn a cadence tick into a failure however large the drift is.
   noteMeasurementCadencePhase("plan_reconcile");
-  const planReconcile = opts.planReconcile ? planReconcileCadence(opts.planReconcile) : undefined;
+  // W1-T15569: the tasks the daemon says a plan move carries are read from the state directory it writes them to.
+  const planReconcile = opts.planReconcile
+    ? planReconcileCadence({ ...opts.planReconcile, moving: opts.planReconcile.moving ?? readPlanMoveActive(opts.stateDir) }) : undefined;
 
   // ── W1-T4243: the knowledge rung, opt-in; its product is its own `knowledge.measured` row ─────
   noteMeasurementCadencePhase("knowledge");
