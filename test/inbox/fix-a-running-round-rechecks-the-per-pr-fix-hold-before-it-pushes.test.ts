@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -35,7 +35,7 @@ function review(headSha: string): ReviewVerdict & { headSha: string; reviewerOut
     criteria: [{ claim: "the fix lands", proof: "unit test: the fix lands", met: false, reason: "still blocked", proof_exec: "not_executable" }] };
 }
 
-async function round(t: TestContext, mode: "engaged" | "released" | "none" | "other-pr") {
+async function round(t: TestContext, mode: "engaged" | "archived" | "released" | "none" | "other-pr") {
   const rows: Row[] = [];
   const pushes: string[] = [];
   const comments: FixRoundCommentInput[] = [];
@@ -57,7 +57,11 @@ async function round(t: TestContext, mode: "engaged" | "released" | "none" | "ot
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: worktree, reviewerMount: MOUNT },
     deps: {
       spawn: async () => {
-        if (mode === "engaged") hold("engage");
+        if (mode === "engaged" || mode === "archived") hold("engage");
+        if (mode === "archived") {
+          renameSync(ledgerPath, join(root, "ledger.2026-12-01T00-00-00-000Z.ndjson"));
+          writeFileSync(ledgerPath, "");
+        }
         if (mode === "released") hold("release");
         if (mode === "other-pr") hold("engage", 15592);
         return worker("REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(ci): repair the red");
@@ -82,6 +86,7 @@ async function round(t: TestContext, mode: "engaged" | "released" | "none" | "ot
 }
 
 test("W1-T15591: a hold engaged mid-round refuses the push", async (t) => {
+  assert.deepEqual((await round(t, "archived")).pushes, [], "a hold whose row has moved to an archive still stands");
   const run = await round(t, "engaged");
   assert.deepEqual(run.pushes, []);
   assert.deepEqual(run.comments, []);

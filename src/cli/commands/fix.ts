@@ -89,7 +89,7 @@ import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FI
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
 import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
-import { fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
+import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { headProviderClaimsOf, noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
@@ -4078,6 +4078,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (!read.ok) throw new Error(`refresh history is incomplete: ${read.unread.join(", ")}`);
     return read.rows;
   };
+  /** W1-T15591: this PR's fix-hold rows, archives included, read off the daemon loop. A file that cannot be read is
+   *  named, and the rows that were read still count, so a hold found in them stands. */
+  const readFixHoldRows = async (pr: number): Promise<ReadonlyArray<Record<string, unknown>>> => {
+    if (deps.ledgerLines) return deps.ledgerLines();
+    const read = await ledgerRowsFor(dirname(deps.ledgerPath), { prNumbers: [pr], steps: [FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP] });
+    if (read.unread.length > 0) deps.say(`fix rung: fix-hold history is incomplete, unread: ${read.unread.join(", ")}`);
+    return read.rows;
+  };
   /** W1-T14595: refresh, with no worker, when the failing suites pass with main merged into the head. Main's fix may
    *  sit in a file the CI log never names, which {@link decideRedBaseRefresh}'s path match cannot see. */
   const refreshWhenMainAlreadyFixes = async (facts: RedBaseRefreshFacts, headSha: string): Promise<FixRungOutcome | undefined> => {
@@ -4264,8 +4272,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       } else if (selfServe.kind === "refused") {
         throw new host.FixRoundPushError("run-error", selfServe.refusal, selfServe.refusal.text);
       }
-      const hold = prNumber === undefined ? undefined
-        : fixHoldFromLedger((deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), prNumber);
+      const hold = prNumber === undefined ? undefined : fixHoldFromLedger(await readFixHoldRows(prNumber), prNumber);
       if (hold) {
         const reason = "per-pr-fix-hold";
         const detail = `fix hold on #${prNumber} by ${describeHoldSetter(hold)}: ${hold.reason}`;
