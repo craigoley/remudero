@@ -43864,6 +43864,44 @@ export function ledgerFreshnessExemption(
 }
 
 /**
+ * W1-T15748 — A BUNDLED REVIEW ASSESSES; IT NEVER SYNCS. A bundled main has no tsx loader (bin/rmd), so a self-sync re-exec of its `.ts` entry cannot
+ * start. The git runner stops at `merge`, so nothing moves: a checkout the check would have synced exits 1 naming the remedy, a refusal keeps its own
+ * message and exit 1, and every other status returns.
+ */
+export function bundledReviewFreshnessGate(
+  rest: string[],
+  repoDir: string,
+  env: NodeJS.ProcessEnv,
+  checkFreshness?: typeof checkCliFreshness,
+  ledgerPath?: () => string,
+): void {
+  // The assess-only git runner below switches off the check's own test-runner guard, so keep it here.
+  if (!checkFreshness && testRunnerOnItsOwnCheckout(repoDir, env)) return;
+  const sink = selfSyncRefusalSink("review", rest, ledgerPath);
+  const mergeBlocked = new Error("assess only: a bundled review never ff-merges");
+  const git = (args: string[]): string => {
+    if (args[0] === "merge") throw mergeBlocked;
+    return hostWorktreeGit(repoDir, args, { env: { GIT_OPTIONAL_LOCKS: "0" } });
+  };
+  const reexec = (): never => {
+    throw new Error("a bundled review never re-execs: its bundle has no tsx loader");
+  };
+  let result: ReturnType<typeof checkCliFreshness>;
+  try {
+    result = (checkFreshness ?? checkCliFreshness)(repoDir, env, { ...sink, git, reexec });
+  } catch (err) {
+    if (err !== mergeBlocked) throw err;
+    sink.warn?.("rmd review: this checkout is behind origin/main and a bundled review cannot sync itself. " +
+      "Run `rmd sync` (or `git pull --ff-only origin main`), then run the review again.");
+    sink.log?.("self_sync.refused", { reason: "bundled-behind" });
+    process.exit(1);
+  }
+  if (result.status !== "refused") return;
+  console.error(result.message);
+  process.exit(1);
+}
+
+/**
  * A PROMISE REJECTION THAT ESCAPED EVERY HANDLER — the fourth named halt, alongside {@link DAEMON_EXIT_STALE} (75), {@link DAEMON_EXIT_BLOCKED} (76) and
  * {@link DAEMON_EXIT_ENVIRONMENTAL} (77), and the same argument: a supervisor cannot read a message, only a number, so a halt worth telling apart gets its
  * own value. This one is NOT a routine outcome. It means an `await`-less code path threw somewhere nothing was watching, which under Node's default is an
@@ -44464,6 +44502,8 @@ async function main(
     // that only reads the ledger/state/plan and prints. `deploy/entrypoint.sh` detaches the
     // daemon's checkout on every boot, so these are exactly the verbs an operator reaches for on that host and finds refused until the next merge to `main`.
     if (cmd === "gh-broker") assessBrokerFreshness();
+  } else if (cmd === "review" && process.env.RMD_MAIN_ENTRY?.startsWith("bundle:")) {
+    bundledReviewFreshnessGate(rest, repoRoot, process.env, deps.checkFreshness);
   } else {
     const freshness = (deps.checkFreshness ?? checkCliFreshness)(repoRoot, process.env, selfSyncRefusalSink(cmd, rest));
     if (freshness.status === "refused") {
