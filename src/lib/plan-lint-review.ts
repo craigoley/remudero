@@ -6,6 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { formatTail } from "./proofExecutor.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import type { PlanLintOutcome } from "./review.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { killProcessGroup } from "./worker-containment.js";
@@ -54,7 +55,7 @@ export async function lintPlanForReview(
     if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
     if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
     const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
-    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(resolveRepoLayout(headCheckoutDir).planDir, "tasks.d")));
     return outcome.ran ? outcome : planLintUnreadable(outcome, result, options.log);
   } catch (e) {
     return { ran: false, reason: `lint-plan threw: ${String((e as Error).message).split("\n")[0]}` };
@@ -104,8 +105,11 @@ function spawnReviewPlanLint(argv: string[], options: { cwd: string; signal?: Ab
   });
 }
 
+/** The shard directory as the skip note has always named it. */
+const SHARD_DIR_LABEL = ["plan", "tasks.d"].join("/");
+
 /** W1-T4423: read the `lint-plan` verb's printed report back into violations. `monolith-filing` is dropped for a
- *  repo that keeps no `plan/tasks.d/`: the shard convention is core's, and such a repo can only file in the monolith. */
+ *  repo that keeps no shard directory under its plan dir: the shard convention is core's, and such a repo can only file in the monolith. */
 export function planLintOutcomeFromOutput(code: number, lines: string[], mergeBase: string, hasShardDir: boolean): PlanLintOutcome {
   const summary = lines.map((l) => /rmd lint-plan: (\d+) task\(s\) checked/.exec(l)).find((m) => m !== null);
   if (code === 2 || !summary) {
@@ -129,6 +133,6 @@ export function planLintOutcomeFromOutput(code: number, lines: string[], mergeBa
     label: `lint-plan changed-task pass (offline) vs merge base ${mergeBase.slice(0, 12)}`,
     checked: Number(summary[1]),
     violations: kept,
-    ...(dropped > 0 ? { skipped: `${dropped} monolith-filing skipped, no plan/tasks.d` } : {}),
+    ...(dropped > 0 ? { skipped: `${dropped} monolith-filing skipped, no ${SHARD_DIR_LABEL}` } : {}),
   };
 }
