@@ -12,7 +12,6 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 const NO_CONSUMER_PROFILE: Record<string, string> = {
   "craigoley/remudero": "core has its own preflight",
   "craigoley/remudero-ops": "the catalog runs its record lint (W1-T16310)",
-  "craigoley/oley-arcade": "it has no test suite on main yet; W1-T16389 adds its row",
 };
 
 /** What each product's own files said on 2026-12-24: the CI lines its profile has to find, by workflow file. */
@@ -34,6 +33,11 @@ const PRODUCTS: Record<string, { ci: Record<string, string[]>; scripts: Record<s
   },
   "v0-word-archipelago": {
     ci: { "ci.yml": ["npx tsc --noEmit", "pnpm test", "pnpm lint"] },
+    scripts: { lint: "eslint", test: "vitest run" },
+    runs: ["run lint", "run test -- --maxWorkers=1"],
+  },
+  "oley-arcade": {
+    ci: { "ci.yml": ["npx tsc --noEmit", "pnpm lint", "pnpm test", "pnpm build"] },
     scripts: { lint: "eslint", test: "vitest run" },
     runs: ["run lint", "run test -- --maxWorkers=1"],
   },
