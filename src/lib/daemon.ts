@@ -4515,11 +4515,9 @@ async function runGatedSweep(
   // W1-T19108: the daemon's own shutdown closes the read plane under a pass still reading; that pass's "read plane stopped" is
   // the stop landing, not a sweep defect, so it is ledgered as an interruption. Any other failure, and the same error with no
   // STOP asked for, still lands as daemon.sweep.failed.
-  const logSweepFailure = (e: unknown, extra: Record<string, unknown>): void => {
-    const error = String((e as Error)?.message ?? e);
-    if (error === "read plane stopped" && deps.checkStop?.() !== undefined) log("daemon.sweep.interrupted_by_stop", { error, ...extra });
-    else log("daemon.sweep.failed", { error, ...extra });
-  };
+  const sweepFailureStep = (e: unknown): string =>
+    String((e as Error)?.message ?? e) === "read plane stopped" && deps.checkStop?.() !== undefined
+      ? "daemon.sweep.interrupted_by_stop" : "daemon.sweep.failed";
   try {
     if (deps.claimSweepSettled) await deps.claimSweepSettled;
     const bound = learnedSweepBound(sweepBound);
@@ -4603,7 +4601,7 @@ async function runGatedSweep(
         // Never leave the real pass's eventual outcome unhandled — it may resolve or throw well after this
         // call has moved on, which the reconciler's shared mutex is what makes safe.
         sweepPromise.catch((e) => {
-          logSweepFailure(e, { after_abandon: true });
+          log(sweepFailureStep(e), { error: String((e as Error)?.message ?? e), after_abandon: true });
         });
       } else {
         outcome = winner ?? undefined;
@@ -4612,7 +4610,7 @@ async function runGatedSweep(
       if (timer) clearTimeout(timer);
     }
   } catch (e) {
-    logSweepFailure(e, {});
+    log(sweepFailureStep(e), { error: String((e as Error)?.message ?? e) });
   } finally {
     await stopSweepTicker();
   }

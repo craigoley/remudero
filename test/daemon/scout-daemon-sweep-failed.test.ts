@@ -22,7 +22,7 @@ async function runWithFailingSweep(message: string, stopping: boolean): Promise<
       sleep: async () => {},
       sweep: async () => { swept = true; throw new Error(message); },
       checkStop: () => (swept && stopping ? "stop requested" : (swept ? "bail" : undefined)),
-      log: (step) => { steps.push(step); },
+      log: (step: string) => { steps.push(step); },
     } as never,
     { pollIntervalMs: 5, sweepWallClockBoundMs: 1000 } as never,
   ).catch(() => undefined);
