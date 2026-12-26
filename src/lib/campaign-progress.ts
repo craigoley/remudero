@@ -8,7 +8,7 @@
  * filing every repo reads `would-file`; the latest such row only dates the last pass. A repo the campaign does not
  * select, or has opted out, never appears.
  */
-import { CAMPAIGN_SHARD_EVENTS, repoKey, resolveCampaignRepos, type CampaignRecord, type CampaignShardEvent } from "./campaigns.js";
+import { CAMPAIGN_SHARD_EVENTS, campaignPromoted, repoKey, resolveCampaignRepos, type CampaignRecord, type CampaignShardEvent } from "./campaigns.js";
 import type { ManagedRepo } from "./managed-repos.js";
 
 export type CampaignRepoState = "would-file" | "filed" | "pr-open" | "merged" | "refused";
@@ -31,6 +31,10 @@ export interface CampaignProgress {
 /** The closed vocabulary of `campaign.shard` events, declared in campaigns.ts (the writer's module, so there is no import
  *  cycle) and exported here as the one list the writer validates against and the projection reads. */
 export { CAMPAIGN_SHARD_EVENTS, type CampaignShardEvent };
+
+/** W1-T16637: whether ledger rows hold a `campaign.promoted` row for the campaign. Declared in campaigns.ts beside the
+ *  writer that gates on it (campaign-progress.ts imports campaigns.ts at load, so the pure check lives there). */
+export { campaignPromoted };
 
 const STATE_OF: Readonly<Record<CampaignShardEvent, CampaignRepoState>> = {
   filed: "filed", pr_open: "pr-open", merged: "merged", refused: "refused",
