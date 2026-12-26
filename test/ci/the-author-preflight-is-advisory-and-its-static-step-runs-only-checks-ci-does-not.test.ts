@@ -402,7 +402,7 @@ test("W1-T12511 criterion 6: authorCensusPrecheckArgs passes --counts-only, so t
   assert.ok(run.censusCall?.args.includes("--counts-only") && !run.censusCall.args.includes("--skip-when-unread"), run.out.join("\n"));
 });
 
-test("W1-T12511 criterion 7: author preflight replay derives fixture growth from the live ledgerHelperNames ceiling", (t) => {
+test("W1-T12511 criterion 7: replaying the W1-T12842 fixture-copy growth above the live ledgerHelperNames ceiling refuses at the counts step, before any census suite or the static step", (t) => {
   // Replay the fixture-copy growth against the real population and ceiling, including any headroom left today.
   const texts: [string, string][] = (listFixtureCopyFiles(REPO_ROOT) as string[]).map((name) => [name, readFileSync(join(REPO_ROOT, "test", name), "utf8")]);
   const bearing = texts.filter((entry) => countFixtureCopiesInTexts([entry]).ledgerHelperNames > 0);
@@ -426,7 +426,8 @@ test("W1-T12511 criterion 7: author preflight replay derives fixture growth from
   const counted = authorCensus(t, root);
   const row = new RegExp(`^ {2}fixture-copy: ledgerHelperNames ${grown} > baseline ${ceiling} — build the fixture with test/helpers/`);
   assert.equal(counted.status, 1, counted.err.join("\n"));
-  assert.ok(counted.err.some((l) => row.test(l)), counted.err.join("\n"));
+  // The ceiling read above already includes the names W1-T15279 brought into the count, so it is never pinned here.
+  assert.ok(counted.err.some((l) => row.test(l)), `W1-T15279 criterion 2: the refusal records the widened baseline ${ceiling}\n${counted.err.join("\n")}`);
   assert.deepEqual(counted.seams, { admitted: 0, measured: 0, suites: 0 }, "refused at the counts step: no census suite started");
   // The full precheck refuses the same growth with the same row: counts-only drops no count.
   const full = authorCensus(t, root, ["--base", "main"]);

@@ -2781,6 +2781,15 @@ function datedStateBackupDir(backupsRoot: string, now: Date): string {
   return join(backupsRoot, `state-backup.${stamp}`);
 }
 
+function freeStateBackupDir(backupsRoot: string, now: Date): string {
+  const dated = datedStateBackupDir(backupsRoot, now);
+  let candidate = dated;
+  for (let counter = 1; existsSync(candidate); counter++) {
+    candidate = `${dated}-${process.pid}-${String(counter).padStart(10, "0")}`;
+  }
+  return candidate;
+}
+
 export const STATE_SNAPSHOT_LINKS_EVERY_UNCHANGED_FILE = true;
 
 /** Stage, verify from disk, then rename under backupsRoot, never inside stateDir.
@@ -2838,8 +2847,18 @@ export function snapshotState(stateDir: string, backupsRoot: string, opts: Snaps
     }
     if (staged.includes(STATE_BACKUP_LEDGER_RELPATH)) assertStagedLedgerParses(join(tmpDir, STATE_BACKUP_LEDGER_RELPATH), stateDir);
 
-    const archiveDir = datedStateBackupDir(backupsRoot, now());
-    renameSync(tmpDir, archiveDir);
+    const stamp = now();
+    let archiveDir: string;
+    for (;;) {
+      archiveDir = freeStateBackupDir(backupsRoot, stamp);
+      try {
+        renameSync(tmpDir, archiveDir);
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST" && code !== "ENOTEMPTY") throw err;
+      }
+    }
     tmpDir = undefined;
     return { archiveDir, entries: staged, ...report };
   } catch (err) {

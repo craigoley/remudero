@@ -2029,7 +2029,7 @@ function unitTestRefusalExample(when: string, proof: string): { when: string; pr
 export const PROOF_DIALECT = {
   grep: {
     prefixRe: DIALECT_GREP_RE,
-    form: "grep: <pattern> in <path>",
+    form: "grep: <pattern> in <path>, with an optional >= N clause (a minimum match count, N a positive integer)",
     pathRe: DIALECT_GREP_PATH_RE,
     fileTargetRequirement: GREP_PROOF_FILE_TARGET_REQUIREMENT,
     refusals: [
@@ -6576,6 +6576,8 @@ export async function preparePromisedReviewDecision(args: {
   input: ReviewDecisionDigestInput; headCheckoutDir?: string;
   task: { id: string; sourcePath?: string; sealedRecord?: string; catalog?: "public" | "ops"; design?: unknown }; ledgerPath: string; prUrl: string;
   prCreatedAt?: string; fetchPrCreatedAt?: (prUrl: string) => Promise<string>;
+  /** W1-T16575: a synthetic task's sealed record, forwarded unchanged to {@link observePromisedFollowUps}. */
+  synthetic?: Parameters<typeof observePromisedFollowUps>[0]["synthetic"];
   /** W1-T18395: this review's run, which its proofs' rows carry. */
   runId?: string;
   /** W1-T16875: told the name of each awaited read as it starts ({@link REVIEW_DECISION_STEP}). */
@@ -6587,7 +6589,7 @@ export async function preparePromisedReviewDecision(args: {
   const { headCheckoutDir, ledgerPath, prUrl } = args, task = { ...args.task };
   args.onStep?.("follow-up-observe");
   const sources = await observePromisedFollowUps({
-    diff: input.diff, headSha: input.headSha, headCheckoutDir, task,
+    diff: input.diff, headSha: input.headSha, headCheckoutDir, task, synthetic: args.synthetic,
   });
   args.onStep?.("follow-up-recover");
   const observation = await recoverPromisedFollowUpReports(sources, {
