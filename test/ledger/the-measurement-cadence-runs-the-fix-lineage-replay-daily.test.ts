@@ -274,6 +274,8 @@ test("fix-lineage cadence: a child run that ends in the replay still records its
       return { knowledge: { status: "measured" } } as unknown as MeasurementCadenceRunResult;
     } }, () => ({ stateDir: dir, replay: () => 0 }));
     const statePath = join(dir, "measurement-cadence-child.json");
+    // The daemon records the start before the child runs; without it the start is read after the report's own time.
+    writeFileSync(statePath, JSON.stringify({ runId, pid: process.pid, attempt: 1, startedAt: new Date().toISOString(), status: "running" }));
     assert.equal(await measurementCadenceChildMain(statePath, runId, hooks.runMeasurementCadence), 0);
     assert.deepEqual((await readMeasurementCadenceCompletions(dir)).map(completion => completion.runId), [runId]);
   });
