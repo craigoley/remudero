@@ -79,6 +79,34 @@ in each six-hour read bucket, and the trial starts once the CLI update lands. A 
 reaches this garden. To stop one step, create `state/MODEL-ADOPTION_OFF-<step>`; to decline one change,
 close its PR.
 
+**A same-price Codex release takes the same steps.** The successor watch records the Codex account's
+catalog in `state/codex-release-watch.json`. A release is a newer generation of a family that leads a
+`capabilities.codex` row (the row's first entry, the incumbent). When an untried one is listed, the
+garden reads the standard-tier table of OpenAI's [pricing](https://developers.openai.com/api/docs/pricing.md)
+page. No tier of input, cached input or output may cost more than the incumbent's. Each listed release
+is compared on its own, so a dearer or unpriced one does not hold back an older one that qualifies.
+The newest that qualifies is tried first, one trial at a time against an incumbent. A page that cannot
+be read, or prices no model in the rows, starts nothing. Changes that are already settled still land,
+and the scorecard names the refusal as `codexPricesUnread`. With no such change left the pass fails
+(`model-adoption.gardener_failed`), so the gardener overseer notices it. A release or incumbent with
+no price row waits.
+
+| Step | Change |
+| --- | --- |
+| `start-trial` | the release goes second in every row its family leads, and one record under `codex_trials` in `.remudero/model-trials.json` keeps both prices |
+| `adopt` | the release moves to the head of those rows, and older models trail |
+| `roll-back` | the incumbent returns to the head |
+| `prune` | a release that lost its trial leaves the rows, and its record stays with `closed: true` |
+
+The trial is registered under the first capability the family leads that prefers Codex. It covers
+every row that lists both models and is led by one of them: the router sets the task's arm ahead of the
+row on each Codex build and fix, which also stands the Sol and Terra trials aside for that call. An
+operator's console preference or `workerProviders.codexModel(s)` outranks it. The arm's notional cost
+uses the registered price, because a new release has no price row in the code. Claude-side readers
+(sealed builds, review pairs, the public trial page) read `trials` only. A withheld model and a
+human-gated family are never a release. A model only Azure lists is not one either, and no cash row
+changes: deploying on Azure is still an operator step.
+
 **2026-10-07 Haiku 5.5 switch.** Claude subscription economy aliases resolve to
 `claude-haiku-5-5`, with Haiku 4.5 retained as the same-capability health fallback. Cash economy
 retains OSS 120B, nano and both Luna generations ahead of Haiku; balanced and frontier ordering
