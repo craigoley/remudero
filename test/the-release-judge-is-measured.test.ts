@@ -49,6 +49,7 @@ test("W1-T4083: a judge that never escalates raises one alert", () => {
       appendRow: (row: Record<string, unknown>) => ledger.push(row),
       stageProposal: (p: Parameters<typeof stageInboxProposalOnce>[1]) => void stageInboxProposalOnce(registry, p),
       runId: "AUDIT",
+      unreadArchives: 0,
       readState: () => state ?? { released: {}, escalationKeys: [], outcomes: {} },
       writeState: (s: ReleaseAuditState) => void (state = s),
     };
