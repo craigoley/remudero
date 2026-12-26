@@ -158,7 +158,7 @@ import { ghExec, ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBloc
 import { readReviewEvidenceRecord } from "./review-evidence-record.js";
 import { withdrawStaleConflictedJudgePr } from "./machine-filing-judge.js";
 import type { AdmissionObserver, AdmissionSettings, AdmissionRead } from "./contributor-admission.js";
-import { isOwnerMergeOnlyHead, observeContributorAdmission, type BeforeReviewRefresh } from "./arm-auto-merge.js";
+import { isOwnerMergeOnlyHead, observeContributorAdmission, readOutsideRunModeAsync, type BeforeReviewRefresh } from "./arm-auto-merge.js";
 // @ts-expect-error — pure ESM policy constant shared with the dependency-free producer; tsconfig includes TS only.
 import { CODEQL_CONFIGURATION_NOT_FOUND } from "./code-scanning-merge-policy.mjs";
 // @ts-expect-error — pure ESM read-only adapter, the read path security-merge-admission.ts already uses.
@@ -180,8 +180,8 @@ import {
   capStrikeLadderNote, decideStrikeLadderRung, firstFailingTestTitle, hasUnspentLadderRefresh,
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
-import { outsideRunHeadToRecord, outsideRunMode, riskJudgmentAtHead, RISK_RECORDED_STEP, OPENED_OUTSIDE_A_RUN, isOutsideRunStop, RISK_STOP_OUTCOME_STEP, type OutsideRunModeReader } from "./risk-judgment-gate.js";
-import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
+import { outsideRunMode, riskJudgmentAtHead, RISK_RECORDED_STEP, OPENED_OUTSIDE_A_RUN, isOutsideRunStop, RISK_STOP_OUTCOME_STEP } from "./risk-judgment-gate.js";
+import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type OutsideRunMode, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
   ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
@@ -4545,7 +4545,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T54 ROUTED (the 2026-07-22 #533/#534 stall): the SAME depReviewCommand `rmd dep-review` runs by hand, invoked from the sweep so a Dependabot PR
     // is judged unattended. The command's exit code conflates hold/escalate, so the DECISION is read back off the dep-review.decided ledger line it just
     // wrote — the outcome drives the sweep's terminal-vs-hold dedup.
-    outsideRunMode: (prUrl) => outsideRunMode(prUrl),
+    // A list read that carried no author is not guessed at: the PR's own row is read.
+    outsideRunMode: (pr) => pr.authorLogin === undefined ? readOutsideRunModeAsync(pr.prUrl, (args) => readJsonImpl(args)) : outsideRunMode(pr.prUrl, pr.authorLogin),
     depReview: async (pr, refresh, ownRed) => {
       await observePr(pr, "review");
       await depReviewCommand(String(pr.prNumber), ["--repo", repo, ...dependabotReviewArgs(refresh, ownRed),
@@ -10566,6 +10567,8 @@ export interface OpenPrView {
   /** Head ref starts with `dependabot/` — routed to the W1-T54 dep-review lane and its own
    *  deterministic judge, NEVER the fix rung, which would push commits onto a Dependabot branch. */
   isDependabot?: boolean;
+  /** The PR's author as GitHub names it. Absent when the read did not carry it, never inferred from the branch. */
+  authorLogin?: string;
   /** W1-T528 — the operator's hold, and once auto-merge is armed the ONLY veto
    *  {@link selectUpdateBranchTarget} still checks for itself. The check is `=== true`, so an
    *  absent field leaves a PR eligible: GitHub refuses to arm a draft and only ARMED PRs reach
@@ -20774,7 +20777,7 @@ export interface SweepDeps {
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal, asked?: JudgmentAsked) => Promise<HandedOffHeadJudgment>;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
    *  the judge about. Omitted, only the PRs a run handed off are asked about. */
-  outsideRunMode?: OutsideRunModeReader;
+  outsideRunMode?: (pr: Pick<OpenPrView, "prUrl" | "authorLogin">) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
   planContextDigestFor?: (pr: OpenPrView) => string | undefined;
   /** Bind a hosted fix to its task record, or name the branch that left the task unbound. */
   fixTaskContextFor?: (pr: OpenPrView) => { digest: string | undefined } | { unbound: string };
@@ -22302,10 +22305,17 @@ export function riskJudgeHandedOffHead(
 export function handedOffHeadAwaitingJudgment(
   pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha">,
   lines: ReadonlyArray<Record<string, unknown>>,
-  outsideRuns?: OutsideRunModeReader,
 ): string | undefined {
-  const judged = riskJudgmentAtHead(lines, pr, outsideRuns);
+  const judged = riskJudgmentAtHead(lines, pr);
   return judged.state === "unjudged" ? judged.handoff : undefined;
+}
+
+/** W1-T19157 — {@link handedOffHeadAwaitingJudgment}, or that nothing but the merge gate's own rule for a pull request no run
+ *  handed off holds this head: every head the gate holds as not judged is one the sweep asks the judge about. */
+async function headAwaitingJudgment(pr: Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "authorLogin">,
+  lines: ReadonlyArray<Record<string, unknown>>, outsideRuns: SweepDeps["outsideRunMode"]): Promise<string | undefined> {
+  if (outsideRuns === undefined || riskJudgmentAtHead(lines, pr).state !== "not-covered") return handedOffHeadAwaitingJudgment(pr, lines);
+  return await outsideRuns(pr) === "block" ? OPENED_OUTSIDE_A_RUN : undefined;
 }
 
 /** PRIMARY CONTROL (W1-T5523): handed-off-head risk judgments in flight at once, process-wide. A
@@ -34177,7 +34187,7 @@ async function runSweepPinned(
               }
               // W1-T5403: a handed-off head never met the in-run risk judge — judge it once here.
               const planDigest = deps.planContextDigestFor?.(pr);
-              const handoff = handedOffHeadAwaitingJudgment(pr, ledgerLines, deps.outsideRunMode) ?? riskEscalationAwaitingRejudge(pr, ledgerLines, planDigest);
+              const handoff = await headAwaitingJudgment(pr, ledgerLines, deps.outsideRunMode) ?? riskEscalationAwaitingRejudge(pr, ledgerLines, planDigest);
               // W1-T17543: `judge_input_changed` takes the same path; a judgment this process settled ran on the current input.
               if (handoff === "plan_context_changed") {
                 const key = `${pr.prNumber}@${pr.headSha}`;
@@ -34193,10 +34203,6 @@ async function runSweepPinned(
                   standDownReason = riskHold;
                   break;
                 }
-              } else if (deps.judgeHandedOffHead !== undefined && judgmentPool.flights.size < judgmentPool.limit &&
-                  !judgmentPool.flights.has(`${pr.prNumber}@${pr.headSha}`) && outsideRunHeadToRecord(ledgerLines, pr, deps.outsideRunMode)) {
-                // W1-T19157: policy only records these rulings, so the judge starts beside the arm and nothing waits for it.
-                startHandedOffHeadJudgment(pr, OPENED_OUTSIDE_A_RUN, deps.judgeHandedOffHead, log, judgmentPool, true);
               }
               const { attempt: previousAttempt, undecoded: failedArm } = undecodedArmAttempt(armLines, pr);
               const facts = !armedIdleDue ? await deps.readArmFacts?.(pr) : undefined;
@@ -36386,7 +36392,7 @@ async function runSweepPinned(
             case "dep-review": {
               const retryTask = dependabotArmRetryTask(pr, ledgerLines);
               // W1-T19157: this lane is the only one that arms a Dependabot PR, so it asks the risk judge itself.
-              const handoff = retryTask === undefined ? undefined : handedOffHeadAwaitingJudgment(pr, ledgerLines, deps.outsideRunMode);
+              const handoff = retryTask === undefined ? undefined : await headAwaitingJudgment(pr, ledgerLines, deps.outsideRunMode);
               const riskHold = handoff === undefined ? undefined
                 : await holdHandedOffHeadForRiskJudgment(pr, handoff, deps.judgeHandedOffHead, log, judgmentPool);
               if (riskHold !== undefined) {
@@ -42234,12 +42240,14 @@ export interface ClosedPrFact {
   state: "merged" | "closed";
   at?: string;
   headSha?: string;
+  authorLogin?: string;
+  taskId?: string;
 }
 
 /** The gateway's closed-half rows as facts. An open row is not terminal, nor is a stale closed row for a
  *  number the open read lists (a reopened PR the closed half has not re-read). */
 export function closedPrFacts(
-  rows: Iterable<{ number: number; url: string; state: string; headRefOid?: string }>,
+  rows: Iterable<{ number: number; url: string; state: string; headRefOid?: string; authorLogin?: string; headRefName?: string; body?: string }>,
   at: ReadonlyMap<number, string>,
   open: ReadonlySet<number>,
 ): ClosedPrFact[] {
@@ -42247,8 +42255,9 @@ export function closedPrFacts(
   for (const row of rows) {
     if ((row.state !== "MERGED" && row.state !== "CLOSED") || open.has(row.number)) continue;
     const time = at.get(row.number);
+    const taskId = extractTaskTrailerId(row.body ?? "") ?? taskIdFromRunBranch(row.headRefName);
     facts.push({ prUrl: row.url, prNumber: row.number, state: row.state === "MERGED" ? "merged" : "closed", ...(time ? { at: time } : {}),
-      ...(row.headRefOid ? { headSha: row.headRefOid } : {}) });
+      ...(row.headRefOid ? { headSha: row.headRefOid } : {}), ...(row.authorLogin ? { authorLogin: row.authorLogin } : {}), ...(taskId ? { taskId } : {}) });
   }
   return facts;
 }
@@ -42289,13 +42298,15 @@ interface PrTerminalLiveCursor {
   /** W1-T19157 — the heads the risk judge stopped, per PR no run handed off; and the PRs whose outcome row is written. */
   riskStops: Map<string, Set<string>>;
   riskStopSettled: Set<string>;
+  /** W1-T19157 — `pr@head` of every ruling that names its PR. */
+  riskRuled: Set<string>;
 }
 
 const terminalLiveCursors = new Map<string, PrTerminalLiveCursor>();
 
 function newPrTerminalLiveCursor(identity = ""): PrTerminalLiveCursor {
   return { identity, offset: 0, pending: Buffer.alloc(0), named: new Map(), seq: 0, namedSeq: new Map(), namedTs: new Map(), terminalSeq: new Map(), terminalState: new Map(),
-    riskStops: new Map(), riskStopSettled: new Set() };
+    riskStops: new Map(), riskStopSettled: new Set(), riskRuled: new Set() };
 }
 
 function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Record<string, unknown>>): void {
@@ -42303,6 +42314,7 @@ function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Reco
     if (row.step === RISK_STOP_OUTCOME_STEP) cursor.riskStopSettled.add(String(row.pull_request));
     const key = prUrlKey(row.pr_url);
     if (key === undefined) continue;
+    if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
     if (isOutsideRunStop(row)) cursor.riskStops.set(key, (cursor.riskStops.get(key) ?? new Set()).add(String(row.head_sha)));
     const seq = cursor.seq++;
     if (row.step === PR_TERMINAL_STEP) {
@@ -42449,6 +42461,30 @@ function logRiskStopOutcomes(cursor: PrTerminalLiveCursor, lookup: (prUrl: strin
     cursor.riskStopSettled.add(key);
   }
 }
+
+/** How long after its merge a pull request may still get its ruling for the record. */
+const RISK_RECORD_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** W1-T19157 — in `record` mode, rule on every pull request no run handed off once it has merged, whichever lane or person merged
+ *  it. Nothing waits for these rulings, so they run one at a time in a pool of their own and never take a slot from a held merge. */
+export function recordMergedRulings(closed: Iterable<ClosedPrFact>, judge: NonNullable<SweepDeps["judgeHandedOffHead"]>,
+  deps: Pick<SweepDeps, "ledgerPath"> & { modeOf?: typeof outsideRunMode; log: (step: string, extra?: Record<string, unknown>) => void; clock?: Clock },
+  pool: HandedOffHeadJudgmentPool = recordedRulingPool): void {
+  const since = (deps.clock ?? systemClock).now() - RISK_RECORD_WINDOW_MS;
+  const modeOf = deps.modeOf ?? outsideRunMode;
+  let ruled: ReadonlySet<string> | undefined;
+  for (const { prNumber, prUrl, headSha, authorLogin, state, at, taskId } of closed) {
+    if (pool.flights.size >= pool.limit) return;
+    if (state !== "merged" || headSha === undefined || !(Date.parse(at ?? "") >= since)) continue;
+    if (authorLogin === undefined || modeOf(prUrl, authorLogin) !== "record") continue;
+    ruled ??= readPrTerminalLiveCursor(deps.ledgerPath).riskRuled;
+    if (ruled.has(`${prUrlKey(prUrl)}@${headSha}`)) continue;
+    startHandedOffHeadJudgment({ prNumber, prUrl, headSha, taskId, authorLogin, reviewState: "success", checksState: "green" } as OpenPrView,
+      OPENED_OUTSIDE_A_RUN, judge, deps.log, pool, true);
+  }
+}
+
+const recordedRulingPool = handedOffHeadJudgmentPool({ limit: 1 });
 
 /**
  * THE TERMINAL-ROW RUNG: each PR the live file names that `lookup` reports closed and with no `pr.terminal` row gets exactly one. Dedup reads the live file then

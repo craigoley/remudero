@@ -1714,7 +1714,7 @@ function codeCatalogIds(root: string): ReadonlySet<string> {
 
 /** The code checkout's repository. W1-T17898: the image's /app is a copy with no `.git`, so there the package names it, under
  *  the satellite's owner. A checkout whose `.git` exists but names no origin still throws. */
-function codeRepository(owner: string): { owner: string; repo: string } {
+export function codeRepository(owner: string): { owner: string; repo: string } {
   if (existsSync(join(codeRoot, ".git"))) return resolveOwnerRepoAt(codeRoot);
   const { name } = JSON.parse(readFileSync(join(codeRoot, "package.json"), "utf8")) as { name?: unknown };
   if (typeof name !== "string" || name === "") throw new Error(`${codeRoot} has no .git and its package.json has no name`);

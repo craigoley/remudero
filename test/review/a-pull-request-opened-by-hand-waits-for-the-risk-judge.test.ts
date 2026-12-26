@@ -7,13 +7,16 @@ import assert from "node:assert/strict";
 import { readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { armAutoMergeDetailed, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { armAutoMergeDetailed, readOutsideRunModeAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { fixedClock } from "#src/lib/clock.js";
 import { type Config } from "#src/lib/config.js";
 import { parseRiskPolicy, type OutsideRunMode, type RiskJudgeVerdict } from "#src/lib/risk-judge.js";
 import { OPENED_OUTSIDE_A_RUN, outsideRunMode, policyModeOf, riskJudgmentAtHead } from "#src/lib/risk-judgment-gate.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { closedPrFromRef, riskJudgeHandedOffHead, runPrTerminalReconcile, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { awaitHandedOffHeadJudgments, closedPrFacts, closedPrFromRef, handedOffHeadJudgmentPool, recordMergedRulings, riskJudgeHandedOffHead,
+  runPrTerminalReconcile, runSweep, type ClosedPrFact, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { depReviewCommand } from "#test/helpers/run-task-test.js";
+import { resolveOwnerRepoAt } from "#src/lib/owner-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -61,7 +64,14 @@ function fleet(t: TestContext, mode: OutsideRunMode | undefined, verdict: () => 
       orchestrator: { judge: async () => { asked += 1; return answer(); }, escalate: () => ISSUE, log },
     })),
   } as unknown as SweepDeps;
-  return { rows, merged, asked: () => asked, now: (next: () => Promise<RiskJudgeVerdict>) => { answer = next; }, arm,
+  const record = async (closed: ClosedPrFact[]) => {
+    const ledgerPath = join(ownedFixtureDir(t, "outside-run-record").dir, "ledger.ndjson");
+    writeFileSync(ledgerPath, rows.map((row) => `${JSON.stringify(row)}\n`).join(""));
+    const pool = handedOffHeadJudgmentPool({ limit: 1 });
+    recordMergedRulings(closed, deps.judgeHandedOffHead!, { ledgerPath, log, clock: fixedClock(NOW), modeOf: () => mode }, pool);
+    await awaitHandedOffHeadJudgments(pool);
+  };
+  return { rows, merged, record, asked: () => asked, now: (next: () => Promise<RiskJudgeVerdict>) => { answer = next; }, arm,
     sweep: (pr: OpenPrView = OPEN) => runSweep([pr], deps), steps: () => rows.map((row) => row.step) };
 }
 
@@ -71,15 +81,15 @@ test("W1-T19157 criterion 1: a pull request no run handed off does not merge on 
   assert.deepEqual(f.merged, []);
   // The default is what production runs on: this checkout's own repository, and a policy that says nothing.
   const self = () => ({ owner: "CraigOley", repo: "remudero" });
-  assert.equal(outsideRunMode(URL, self, () => parseRiskPolicy(undefined).pullRequestsOutsideRuns), "block");
+  assert.equal(outsideRunMode(URL, "a-person", self, () => parseRiskPolicy(undefined).pullRequestsOutsideRuns), "block");
   assert.equal(parseRiskPolicy({ pullRequestsOutsideRuns: { value: "record" } }).pullRequestsOutsideRuns, "record");
   for (const bad of [{ value: "off" }, { value: true }, "record", null]) {
     assert.throws(() => parseRiskPolicy({ pullRequestsOutsideRuns: bad }), /must be "block" or "record"/);
   }
   // Neither an origin nor a policy that cannot be read lets a head go.
   const errors = t.mock.method(console, "error", () => {});
-  assert.equal(outsideRunMode(URL, () => { throw new Error("no origin"); }), "block");
-  assert.equal(outsideRunMode(URL, self, () => { throw new Error("no policy"); }), "block");
+  assert.equal(outsideRunMode(URL, "a-person", () => { throw new Error("no origin"); }), "block");
+  assert.equal(outsideRunMode(URL, "a-person", self, () => { throw new Error("no policy"); }), "block");
   assert.equal(errors.mock.callCount(), 2);
 });
 
@@ -145,16 +155,28 @@ test("W1-T19157 criterion 5: in record mode the ruling is logged and holds nothi
   assert.equal(f.arm(OPEN).outcome, "armed", "the review lane arms it unasked");
   f.merged.length = 0;
   await f.sweep();
-  assert.deepEqual(f.merged, [HEAD]);
+  assert.deepEqual([f.merged, f.asked()], [[HEAD], 0], "and so does the sweep");
+  // Once it has merged, whichever lane armed it, the judge rules on it for the record.
+  const closed: ClosedPrFact[] = [
+    { prNumber: 1, prUrl: "https://github.com/craigoley/remudero/pull/1", state: "closed", at: new Date(NOW).toISOString(), headSha: HEAD, authorLogin: "a-person" },
+    { prNumber: 2, prUrl: "https://github.com/craigoley/remudero/pull/2", state: "merged", at: new Date(NOW - 25 * 3_600_000).toISOString(), headSha: HEAD, authorLogin: "a-person" },
+    { prNumber: N, prUrl: URL, state: "merged", at: new Date(NOW).toISOString(), headSha: HEAD, authorLogin: "a-person" }];
+  await f.record(closed);
   const recorded = f.rows.filter((row) => row.step === "risk_judge.recorded");
   assert.deepEqual(recorded.map((row) => [row.pr_number, row.head_sha, row.action, row.handoff]), [[N, HEAD, "escalate", OPENED_OUTSIDE_A_RUN]]);
   assert.equal(f.steps().some((step) => step === "risk_judge.decision" || step === "risk_judge.escalated"), false, "no gate can read a ruling kept for the record");
-  await f.sweep();
-  assert.equal(f.asked(), 1, "one ruling per head");
+  await f.record(closed);
+  assert.equal(f.asked(), 1, "one ruling per merged head");
 
   const unanswered = fleet(t, "record", async () => { throw new Error("mount offline"); });
-  await unanswered.sweep();
-  assert.deepEqual([unanswered.merged, unanswered.steps().includes("risk_judge.recorded")], [[HEAD], false]);
+  await unanswered.record(closed);
+  assert.equal(unanswered.steps().includes("risk_judge.recorded"), false);
+  unanswered.now(LOW);
+  await unanswered.record(closed);
+  assert.equal(unanswered.steps().includes("risk_judge.recorded"), true, "a judge that could not be asked is asked again");
+  const blocking = fleet(t, "block", HIGH);
+  await blocking.record(closed);
+  assert.equal(blocking.asked(), 0, "in block mode the merge already waited for its ruling");
 
   const fleetPr = fleet(t, "record", HIGH, [{ step: "verdict", verdict: "handed_off", reason: "pr_open_yield", pr_url: URL, task_id: OPEN.taskId }, passed(OPEN)]);
   assert.equal(fleetPr.arm(OPEN).outcome, "risk-refused");
@@ -189,10 +211,25 @@ test("W1-T19157 criterion 6: a stopped pull request that merges is logged once a
   assert.deepEqual(outcomes().slice(3), [[4, "changed"]], "a later merge is added, an earlier one is not repeated");
 });
 
+test("W1-T19157: a plan or feedback pull request the fleet App opened merges as before, with no ruling", async (t: TestContext) => {
+  const self = () => ({ owner: "craigoley", repo: "remudero" });
+  assert.equal(outsideRunMode(URL, "remudero-fleet[bot]", self, () => "block"), undefined);
+  // GitHub's own author decides, never a branch name; one that was not read is not taken for the App.
+  for (const other of ["a-person", "remudero-fleet", "dependabot[bot]", undefined]) assert.equal(outsideRunMode(URL, other, self, () => "block"), "block");
+  const url = `https://github.com/${resolveOwnerRepoAt(REPO_ROOT).owner}/${resolveOwnerRepoAt(REPO_ROOT).repo}/pull/${N}`;
+  const read = (login: string) => readOutsideRunModeAsync(url, async () => ({ user: { login }, head: { sha: HEAD } }));
+  assert.deepEqual([await read("remudero-fleet[bot]"), await read("a-person")], [undefined, "block"]);
+  assert.equal(await readOutsideRunModeAsync("https://github.com/someone/else/pull/7", async () => { throw new Error("no read is needed"); }), undefined);
+  t.mock.method(console, "error", () => {});
+  assert.equal(await readOutsideRunModeAsync(url, async () => { throw new Error("HTTP 502"); }), "block");
+  assert.deepEqual(closedPrFacts([{ number: N, url: URL, state: "MERGED", headRefOid: HEAD, authorLogin: "a-person", headRefName: "run-W1-T19157-1", body: "" }], new Map(), new Set()),
+    [{ prUrl: URL, prNumber: N, state: "merged", headSha: HEAD, authorLogin: "a-person", taskId: "W1-T19157" }]);
+});
+
 test("W1-T19157 criterion 7: invariant:other-repositories-merge-as-before — the judge is not asked there about a pull request no run handed off", async (t: TestContext) => {
   const self = () => ({ owner: "craigoley", repo: "remudero" });
   for (const other of ["https://github.com/craigoley/remudero-site/pull/7", "https://github.com/someone/remudero/pull/7", "not a pull request"]) {
-    assert.equal(outsideRunMode(other, self, () => "block"), undefined);
+    assert.equal(outsideRunMode(other, "a-person", self, () => "block"), undefined);
   }
   const f = fleet(t, undefined, HIGH);
   assert.equal(f.arm(OPEN).outcome, "armed");

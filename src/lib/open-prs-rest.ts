@@ -359,6 +359,8 @@ export interface OpenPrRest {
   /** REST's `created_at`, carried for the board-review rung's age arm. Absent on a malformed row
    *  — a consumer must treat absence as "age unknown", never as age zero or age infinity. */
   createdAt?: string;
+  /** The author as GitHub names it (REST `user.login`); an App's ends in `[bot]`, which no person's can. */
+  authorLogin?: string;
 }
 
 /** Translate one REST pull row to the `gh --json` shape, without its rollup. Four translations are
@@ -381,6 +383,7 @@ export function mapRestPr(row: RestPullRow): OpenPrRest {
     ...(row.draft === undefined ? {} : { isDraft: row.draft }),
     // Same omitted-rather-than-defaulted discipline as `isDraft` directly above.
     ...(row.created_at === undefined ? {} : { createdAt: row.created_at }),
+    ...(typeof row.user?.login === "string" ? { authorLogin: row.user.login } : {}),
   };
 }
 
