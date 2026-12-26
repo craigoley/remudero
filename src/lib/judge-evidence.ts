@@ -19,11 +19,12 @@ export function evidenceAsks(need: unknown): EvidenceAsk[] {
   return records(need).map((n) => ({ path: text(n.path), ...(text(n.find) === "" ? {} : { find: text(n.find) }) })).filter((n) => n.path !== "");
 }
 
-/** Where `quote` stands in `source`, as a 1-based line, or undefined. A quote too short to name one place is none. */
+/** Which line of `source` is `quote`, 1-based, or undefined. Only the whole line counts, its indentation aside: a fragment
+ *  can hold where the condition around it was left out. A quote too short to name one place is none. */
 export function lineOf(source: string | undefined, quote: string): number | undefined {
   if (source === undefined || quote.replace(/\s/g, "").length < 8) return undefined;
-  const at = source.indexOf(quote);
-  return at < 0 ? undefined : source.slice(0, at).split("\n").length;
+  const at = source.split("\n").findIndex((line) => line.trim() === quote.trim());
+  return at < 0 ? undefined : at + 1;
 }
 
 /** What the tree holds for one ask: the file whole when it fits, else the lines around each place it holds the text asked for. */
