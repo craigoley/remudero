@@ -60,6 +60,8 @@ export interface BlockerFacts {
   ownRed?: boolean;
   /** A green, reviewed PR an operator merge hold stands over (W1-T1000002): it is waiting on a person, not on arming. */
   operatorHold?: boolean;
+  /** W1-T17135: the risk judge's refusal of this head stands, so it waits for a person's decision, not for its arm. */
+  riskRefusalStands?: boolean;
   /** W1-T17721: why this pass held a fix dispatch at this head, when it did. */
   dispatchHeld?: DispatchHeld;
   /** W1-T9633: the security merge policy refused this head's newest arm attempt. */
@@ -146,9 +148,10 @@ export function finalBlocker(ruleBlocker: PrBlocker, facts: BlockerFacts): PrBlo
   if (facts.dispatchHeld === "retry") return ruleBlocker === "conflict" ? "conflict" : "own-red";
   if (facts.ownRed) return "own-red";
   if (facts.mergeable && facts.operatorHold) return "operator-hold";
-  if (facts.mergeable && !facts.autoMergeArmed && facts.securityArmRefusal) {
-    return facts.securityArmRefusal.state === "blocked" ? "security-alert-hold" : "security-unknown-hold";
-  }
+  const securityRefusal = facts.mergeable && !facts.autoMergeArmed ? facts.securityArmRefusal?.state : undefined;
+  if (securityRefusal === "blocked") return "security-alert-hold";
+  if (facts.mergeable && facts.riskRefusalStands) return "escalated";
+  if (securityRefusal === "unknown") return "security-unknown-hold";
   if (facts.mergeable) return facts.autoMergeArmed ? "armed-idle" : "awaiting-arm";
   return ruleBlocker;
 }
