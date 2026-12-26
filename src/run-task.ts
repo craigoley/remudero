@@ -200,6 +200,7 @@ import { proofDebtPopulationPermit } from "./lib/inbox-retirement.js";
 import { GARDEN_PLAN_FLAG, GARDEN_REPO_FLAG, issueRevalidationPolicyForTarget, registeredGardenEnabled } from "./lib/garden-registry.js";
 import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveInChild, productionStuckStatePorts, readApproveRelease, runStuckStateGardener } from "./lib/stuck-state-gardener.js";
 import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
+import { cpuHistory, runCpuWaste } from "./lib/cpu-waste.js";
 import { gitMemoryHistory, memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
@@ -27922,6 +27923,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
               ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
           ]),
         });
+        await runCpuWaste({ stateDir, log, ...cpuHistory(gitMemoryHistory(repoRoot, async () => []), { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), github: ghJsonAsync }) });
       };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
@@ -28283,13 +28285,15 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
   }
 }
 
-/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. */
+/** The daemon's garden pass spawn (W1-T5475): a child pass logs through the daemon's ledger `log`, not stderr. The CPU
+ *  shares it measures are kept in `stateDir`. */
 export function daemonGardenPassSpawn(
   log: (step: string, extra?: Record<string, unknown>) => void,
   injected?: GardenPassSpawn,
   childOpts: Parameters<typeof childGardenPassSpawn>[0] = {},
+  stateDir?: string,
 ): GardenPassSpawn {
-  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }));
+  return cpuShareGardenPassSpawn(injected ?? childGardenPassSpawn({ ...childOpts, log }), { stateDir, log });
 }
 
 export function registeredGardenDueProbe(name: RegisteredGardenName, ctx: GardenBuildContext): () => boolean | Promise<boolean> {
