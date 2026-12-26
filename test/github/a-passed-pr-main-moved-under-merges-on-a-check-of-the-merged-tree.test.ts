@@ -90,7 +90,7 @@ function world(t: TestContext, options: { start?: Files; pr?: Files; main?: File
     output: { title: "No new alerts in code changed by this pull request",
       summary: `[View all branch alerts](/${OWNER}/${REPO}/security/code-scanning?query=pr%3A${PR}+tool%3ACodeQL+is%3Aopen).` } };
   return { root, clone, origin, headSha, mainSha, config: (() => ({ root, claudeBin: "/bin/true" })) as unknown as typeof loadConfig,
-    ports: { sandbox: () => ({ mode: "bwrap", binary }) },
+    ports: { sandbox: () => ({ mode: "bwrap", binary }), install: async () => false },
     routes: [
       json("/update-branch", { message: "Updating pull request branch." }),
       { when: "--auto", stdout: "" },
@@ -241,8 +241,8 @@ test("W1-T17930 criterion 4: invariant:every-other-cause-still-refreshes — a r
     assert.equal(waiting.row.merged_head_check, undefined, "the check was not asked");
     assertClean(w);
   });
-  await t.test("a package.json change beside the overlap", async (sub) => {
-    const w = world(sub, { main: { ...MAIN_SIDE, "package.json": `${JSON.stringify({ name: "fixture", type: "module", version: "2.0.0" })}\n` } });
+  await t.test("a tsconfig.json change beside the overlap", async (sub) => {
+    const w = world(sub, { main: { ...MAIN_SIDE, "tsconfig.json": `${START["tsconfig.json"]}\n` } });
     assertUpdated(w, await inside(w, (shim) => pass(w, shim)), undefined);
   });
   await t.test("a check that throws", async (sub) => {
@@ -359,7 +359,7 @@ test("W1-T18065 criterion 3: invariant:every-other-cause-is-still-refreshed — 
   assert.deepEqual(picks(), [], "left to the merge step");
   assert.deepEqual(picks({ behind: 11 }), [], "the distance refresh leaves it too");
   assert.deepEqual(picks({ behind: 61 }), ["distance-overlap"], "past the ceiling it is refreshed");
-  assert.deepEqual(picks({ base: { files: ["src/mine.ts", "package.json"], truncated: false } }), ["ready-overlap"], "a package change beside the overlap");
+  assert.deepEqual(picks({ base: { files: ["src/mine.ts", "tsconfig.json"], truncated: false } }), ["ready-overlap"], "a compiler change beside the overlap");
   assert.deepEqual(picks({ base: { files: ["src/mine.ts", "scripts/x-baseline.json"], truncated: false } }), ["ready-overlap"], "a baseline change beside the overlap");
   assert.deepEqual(picks({ source: readOf("src/theirs.ts") }), ["ready-overlap"], "its test reads another file main changed");
   assert.deepEqual(picks({ source: null }), ["ready-overlap"], "its test is unread");
@@ -461,13 +461,13 @@ test("W1-T18270 criterion 3: the sweep leaves such a PR to the merge step instea
   assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
 });
 
-test("W1-T18270 criterion 4: invariant:any-other-cause-still-refreshes — another baseline, a package or compiler file, and a PR's edit to the gate's own script keep the branch update", () => {
+test("W1-T18270 criterion 4: invariant:any-other-cause-still-refreshes — another baseline, a compiler file, and a PR's edit to the gate's own script keep the branch update", () => {
   const own = ["src/mine.ts"];
   const only = (files: string[], pr = own, truncated = false) => onlyOwnFilesRefresh(pr, { files, truncated });
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE, "src/theirs.ts"]), true);
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, LEDGER_BASELINE]), true, "a PR that edits the baseline itself");
   assert.equal(only([LEDGER_BASELINE]), false, "the baseline alone has its own check");
-  for (const other of ["scripts/x-baseline.json", "tsconfig.json", "package.json"]) assert.equal(only(["src/mine.ts", LEDGER_BASELINE, other]), false, other);
+  for (const other of ["scripts/x-baseline.json", "tsconfig.json"]) assert.equal(only(["src/mine.ts", LEDGER_BASELINE, other]), false, other);
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], [...own, GATE]), false, "the PR edits the gate");
   assert.equal(only(["src/mine.ts", LEDGER_BASELINE], own, true), false, "a cut list");
 });
@@ -517,11 +517,11 @@ test("W1-T18476 criterion 5: invariant:a-merge-that-does-not-hold-is-still-refus
   assertClean(w);
 });
 
-test("W1-T18476 criterion 6: invariant:any-other-cause-still-refreshes — a PR that edits a CI workflow itself, and a package file, compiler file or other baseline beside the workflow, keep the branch update", () => {
+test("W1-T18476 criterion 6: invariant:any-other-cause-still-refreshes — a PR that edits a CI workflow itself, and a compiler file or other baseline beside the workflow, keep the branch update", () => {
   const only = (files: string[], pr = ["src/mine.ts"], truncated = false) => onlyOwnFilesRefresh(pr, { files, truncated });
   for (const workflow of [CI, CI_GATE]) {
     for (const own of [CI, CI_GATE]) assert.equal(only([workflow, "src/theirs.ts"], ["src/mine.ts", own]), false, `the PR edits ${own}, main ${workflow}`);
-    for (const other of ["package.json", "package-lock.json", "tsconfig.json", "scripts/x-baseline.json"]) assert.equal(only([workflow, other]), false, other);
+    for (const other of ["tsconfig.json", "scripts/x-baseline.json"]) assert.equal(only([workflow, other]), false, other);
     assert.equal(only([workflow, LEDGER_BASELINE, GATE], ["src/mine.ts", GATE]), false, "the PR edits the gate");
     assert.equal(only([workflow], undefined, true), false, "a cut list");
   }
@@ -609,9 +609,121 @@ test("W1-T18529 criterion 5: a PR that edits the gate's script or a file it impo
   assert.deepEqual([p.outcome, p.updates, p.merges.length, p.row.merged_head_check], ["direct-merge-updated", 1, 0, undefined], "updated without asking the check");
 });
 
-test("W1-T18529 criterion 6: invariant:any-other-cause-still-refreshes — another baseline, a package file, a compiler file and a cut list beside the script keep the branch update", () => {
+test("W1-T18529 criterion 6: invariant:any-other-cause-still-refreshes — another baseline, a compiler file and a cut list beside the script keep the branch update", () => {
   const only = (files: string[], truncated = false) => onlyOwnFilesRefresh(["src/mine.ts"], { files, truncated });
-  for (const other of ["scripts/x-baseline.json", "package.json", "package-lock.json", "tsconfig.json"]) assert.equal(only([LEDGER_BASELINE, GATE, other]), false, other);
+  for (const other of ["scripts/x-baseline.json", "tsconfig.json"]) assert.equal(only([LEDGER_BASELINE, GATE, other]), false, other);
   assert.equal(only([LEDGER_BASELINE, GATE], true), false, "a cut list");
   assert.equal(only([GATE]), false, "the script alone refreshes nothing");
+});
+
+const PACKAGE = "package.json", LOCK = "package-lock.json";
+const LIMITS = "scripts/bound-kind-baseline.json", LIMITS_SUITE = "test/bound-kind-declared.test.ts";
+/** Main lifts a package and touches nothing of the PR's. */
+const MAIN_PACKAGES: Files = { [PACKAGE]: `${JSON.stringify({ name: "fixture", type: "module", version: "2.0.0" })}\n`, [LOCK]: "{ }\n" };
+/** Moves the clone's own install to main's package files, as the daemon's restart does. */
+const installMain = (w: World): void => { for (const [path, text] of Object.entries(MAIN_PACKAGES)) writeFileSync(join(w.clone, path), text); };
+/** The suite counts the files under src/ against the limit the baseline holds. */
+const LIMITED: Files = { [LIMITS]: "{\"max\":9}\n", [LIMITS_SUITE]: `import assert from "node:assert/strict";\nimport { readdirSync, ${["read", "FileSync"].join("")} as read } from "node:fs";\n` +
+  `import { test } from "node:test";\ntest("src stays under its limit", () => { assert.ok(readdirSync("src").length <= JSON.parse(read("${LIMITS}", "utf8")).max); });\n` };
+const lower = (max: number): Files => ({ [LIMITS]: `{"max":${max}}\n` });
+
+test("W1-T19116 criterion 1: a passed PR is merged at its exact head when main changed only package files, once the merged tree type-checks", async (t) => {
+  for (const [name, main] of [["the package files alone", MAIN_PACKAGES], ["beside the PR's own file", { ...MAIN_PACKAGES, ...MAIN_SIDE }]] as Array<[string, Files]>) await t.test(name, async (sub) => {
+    const w = world(sub, { main });
+    installMain(w);
+    const p = await inside(w, (shim) => pass(w, shim));
+    assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
+    assert.deepEqual([p.updates, p.armed, p.merges.length], [0, 0, 1]);
+    assert.match(p.merges[0]!, new RegExp(`sha=${w.headSha}`), "the merge names the head that was checked");
+    assertClean(w);
+  });
+});
+
+test("W1-T19116 criterion 2: when the clone's own install is behind main's packages, the check compiles against an install made for the merged tree", async (t) => {
+  const w = world(t, { main: MAIN_PACKAGES });
+  const asked: string[][] = [];
+  const install = async (wt: string): Promise<boolean> => {
+    asked.push([PACKAGE, LOCK].map((path) => readFileSync(join(wt, path), "utf8")));
+    assert.equal(existsSync(join(wt, "node_modules")), false, "the clone's install is out of the way");
+    symlinkSync(realpathSync(join(w.clone, "node_modules")), join(wt, "node_modules"));
+    return true;
+  };
+  w.ports = { ...w.ports, install };
+  const p = await inside(w, (shim) => pass(w, shim));
+  assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
+  assert.deepEqual(asked, [[MAIN_PACKAGES[PACKAGE], MAIN_PACKAGES[LOCK]]], "asked once, for the package files the merge lands");
+  assert.equal(existsSync(join(w.clone, "node_modules", "tsx")), true, "the clone keeps its own install");
+  await t.test("the install reviews use answers when no other is given, and a lockfile it cannot install updates the branch", async (sub) => {
+    const bad = world(sub, { main: MAIN_PACKAGES });
+    bad.ports = { sandbox: bad.ports.sandbox! };
+    const refused = await inside(bad, (shim) => pass(bad, shim));
+    assert.deepEqual([refused.outcome, refused.updates, refused.merges.length], ["direct-merge-updated", 1, 0], refused.said);
+    assert.match(String(refused.check.reason), /linked-lockfile-mismatch, and no matching install could be made/);
+    assertClean(bad);
+  });
+});
+
+test("W1-T19116 criterion 3: when main changed a limits file, its own suite runs on the merged tree and its answer decides", async (t) => {
+  const w = world(t, { start: LIMITED, main: lower(2) });
+  const p = await inside(w, (shim) => pass(w, shim));
+  assert.equal(p.outcome, "direct-merged", `${p.said}\n${JSON.stringify(p.check)}`);
+  assert.deepEqual([p.updates, p.merges.length, p.check.limits_suites], [0, 1, [LIMITS_SUITE]]);
+  assertClean(w);
+  await t.test("the PR's new file crosses the limit main lowered", async (sub) => {
+    const red = world(sub, { start: LIMITED, main: lower(1), pr: { ...PR_SIDE, "src/extra.ts": "export {};\n" } });
+    const refused = await inside(red, (shim) => pass(red, shim));
+    assert.deepEqual([refused.outcome, refused.updates, refused.merges.length], ["direct-merge-updated", 1, 0], refused.said);
+    assert.match(String(refused.check.reason), /fails test\/bound-kind-declared\.test\.ts: .*src stays under its limit/);
+    assertClean(red);
+  });
+  await t.test("a suite that runs no test is no pass", async (sub) => {
+    const empty = world(sub, { start: { ...LIMITED, [LIMITS_SUITE]: "import { test } from \"node:test\";\ntest.skip(\"later\", () => {});\n" }, main: lower(2) });
+    const refused = await inside(empty, (shim) => pass(empty, shim));
+    assert.deepEqual([refused.updates, refused.merges.length], [1, 0], refused.said);
+    assert.match(String(refused.check.reason), /bound-kind-declared\.test\.ts ran no test/);
+  });
+  await t.test("the ledger gate still decides beside it", async (sub) => {
+    const { "src/shared.ts": _own, ...gated } = MAIN_BOTH;
+    const both = gatedWorld(sub, { start: LIMITED, main: { ...gated, ...lower(5) } });
+    const merged = await inside(both, (shim) => pass(both, shim));
+    assert.deepEqual([merged.outcome, merged.check.ledger_gate, merged.check.limits_suites], ["direct-merged", "pass", [LIMITS_SUITE]], merged.said);
+  });
+});
+
+test("W1-T19116 criterion 4: the light pass leaves such a PR to the merge step, which merges it with no branch update", async (t) => {
+  for (const [name, options] of [["package files", { main: MAIN_PACKAGES }], ["a limits file", { start: LIMITED, main: lower(2) }]] as Array<[string, { start?: Files; main: Files }]>) await t.test(name, async (sub) => {
+    const w = lightWorld(sub, options);
+    if (name === "package files") installMain(w);
+    const p = await inside(w, (shim) => lightPass(w, shim));
+    assert.deepEqual([p.updates, p.merges.length], [0, 1], JSON.stringify(p.rows, null, 1));
+    assert.deepEqual(p.rows.filter((row) => String(row.step).startsWith("sweep.update_branch")), []);
+  });
+});
+
+test("W1-T19116 criterion 5: every limits file named has suites that exist and read it", () => {
+  assert.ok(mergeSafety.LIMITS_FILE_SUITES.size >= 4);
+  for (const [file, suites] of mergeSafety.LIMITS_FILE_SUITES) {
+    assert.ok(existsSync(join(REPO_ROOT, file)), file);
+    assert.ok(suites.length > 0, file);
+    for (const suite of suites) assert.ok(readFileSync(join(REPO_ROOT, suite), "utf8").includes(posix.basename(file)), `${suite} reads ${file}`);
+  }
+});
+
+test("W1-T19116 criterion 6: invariant:any-other-cause-still-refreshes — a PR that edits a package file, the limits file or its suite, a limits file with no named suite, a compiler file and a cut list keep the branch update", () => {
+  const only = (files: string[], pr: string[] = [], truncated = false) => onlyOwnFilesRefresh(["src/mine.ts", ...pr], { files, truncated });
+  assert.equal(only([PACKAGE, LOCK, LIMITS]), true, "the control");
+  for (const main of [PACKAGE, LOCK]) for (const own of [PACKAGE, LOCK]) assert.equal(only([main], [own]), false, `main ${main}, the PR ${own}`);
+  for (const [file, suites] of mergeSafety.LIMITS_FILE_SUITES) for (const own of [file, ...suites]) assert.equal(only([file], [own]), false, `main ${file}, the PR ${own}`);
+  for (const other of ["scripts/x-baseline.json", "tsconfig.json"]) assert.equal(only([PACKAGE, LIMITS, other]), false, other);
+  assert.equal(only([PACKAGE], [], true), false, "a cut list");
+});
+
+test("W1-T19116 criterion 7: invariant:a-merge-that-does-not-hold-is-still-refused — a merged tree with a type error under main's packages updates the branch", async (t) => {
+  const w = world(t, { start: { "src/theirs.ts": "export const theirs = 1;\n" }, main: { ...MAIN_PACKAGES, "src/theirs.ts": "export const renamed = 1;\n" },
+    pr: { ...PR_SIDE, "src/user.ts": "import { theirs } from \"./theirs.js\";\nexport const user = theirs;\n" } });
+  installMain(w);
+  const p = await inside(w, (shim) => pass(w, shim));
+  assert.deepEqual([p.outcome, p.updates, p.armed, p.merges.length], ["direct-merge-updated", 1, 0, 0], p.said);
+  assert.match(String(p.check.reason), /does not type-check/);
+  assertClean(w);
 });
