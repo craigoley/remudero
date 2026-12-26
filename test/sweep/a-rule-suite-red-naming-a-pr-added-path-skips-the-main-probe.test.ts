@@ -15,7 +15,6 @@ type Row = Record<string, unknown>;
 type BaseProbeResult = Awaited<ReturnType<NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>>>;
 type Failures = NonNullable<OpenPrView["ciFailures"]>;
 const NOW = Date.now();
-const HEAD = "f".repeat(40);
 const RUNNER = "/home/runner/work/remudero/remudero";
 const SUITE = "test/host-capability-fixtures.test.ts";
 const OTHER_SUITE = "test/fixture-copy-census.test.ts";
@@ -64,8 +63,9 @@ const ADDS_IT = files(["src/lib/sweep.ts", "modified"], [ADDED, "added"]);
 
 let passes = 0;
 async function sweepOnce(ciFailures: Failures, readPrFileStatuses: SweepDeps["readPrFileStatuses"], history: (main: string) => Row[] = () => [], over: Partial<OpenPrView> = {}) {
-  // A probe still running is shared by every later pass at the same main, so each pass gets a main of its own.
+  // A probe still running is shared by every later pass at the same main or over the same head, so each pass gets its own of both.
   const MAIN = (passes += 1).toString(16).padStart(40, "c");
+  const HEAD = passes.toString(16).padStart(40, "f");
   const ts = new Date(NOW - 120 * 60_000).toISOString();
   const rows: Row[] = [
     ...["fix.base_refreshed", "sweep.base_red.refresh", "sweep.base_fixed.refresh", "refresh.clearance"].map((step) => ({ step, ts, pr_number: 1, outcome: "skipped" })),

@@ -1394,6 +1394,9 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
       out.push(`  ${n} of these ${n === 1 ? "is" : "are"} ALREADY crossing on the base ref, so this diff did not plant ${n === 1 ? "it" : "them"}.`);
       out.push(`  Every open PR is seeing the same ${n === 1 ? "one" : n}, and each will pay this diagnosis separately until the`);
       out.push(`  base is repaired -- so fix it THERE, in one change, rather than defusing it per branch.`);
+      out.push(`  Repair owner: the gate gardener's defuse lane (src/lib/gate-gardener.ts) judges each inherited crossing`);
+      out.push(`  with a shifted run and files the repair when that run calls for one; a passing shifted run files nothing.`);
+      out.push(`  No per-branch follow-up is needed.`);
     }
   }
   if (populationDrop.length === 0 && reported.length === 0) {
