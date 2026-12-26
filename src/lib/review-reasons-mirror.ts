@@ -5,9 +5,10 @@
  * Public remudero-review evidence carries no reasons ("detailed evidence retained on host"), so every build thread
  * had to wait on a host session to read `review.posted` rows by hand. This mirror renders each new `review.posted`
  * row into `review-reasons/pr-<n>/<head>.md` holding ONLY the pull request, head, round, reviewer code sha, provider
- * and model, verdict state, per criterion its claim, met, proof_exec and the reviewer's verbatim reason, and the
- * review's answer to each earlier finding on the same code (W1-T18547), and
- * commits the pending files to that one branch, a bounded number per commit (W1-T15988).
+ * and model, verdict state, what failed the review as a whole, how many findings its full review holds and where
+ * (W1-T18044), per criterion its claim, met, proof_exec and the reviewer's verbatim reason, and the review's answer to
+ * each earlier finding on the same code (W1-T18547), and commits the pending files to that one branch, a bounded
+ * number per commit (W1-T15988).
  *
  * INVARIANT mirror-changes-nothing: the mirror never posts a status, comment or pull request, never writes any ref but
  * `refs/heads/review-reasons`, refuses a destination GitHub does not report private (checked before every push), and
@@ -18,8 +19,9 @@ import { rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Clock } from "./clock.js";
+import { reviewFindingsRelPath } from "./feedback-landing.js";
 import { earlierAnswersOfRow, type AnsweredFinding } from "./review-earlier-findings.js";
-import { createIncrementalLedgerUnion } from "./ledger-union.js";
+import { createIncrementalLedgerUnion, ledgerRowsFor } from "./ledger-union.js";
 import { privateRecordsDestination, type EscalationRegistryRead } from "./plan-destination.js";
 
 type Row = Record<string, unknown>;
@@ -60,6 +62,12 @@ export interface MirroredReview {
   provider: string | null;
   model: string | null;
   state: string;
+  /** W1-T18044: what failed the review as a whole. A finding outside the criteria (a weakened test limit, a task id
+   *  collision) leaves every criterion met, so without this the record names no reason. Absent on a pass. */
+  failure?: { kind: string; reason: string };
+  /** W1-T18044: how many findings the full review holds, and its page in this repository. Only a failed review of a task
+   *  filed there has a page (`review_record_path` marks one). */
+  findings?: { count: number; path: string };
   criteria: MirroredCriterion[];
   /** Absent for a review that was shown no earlier finding, so its record is unchanged. */
   earlierAnswers?: AnsweredFinding[];
@@ -85,6 +93,12 @@ function criteriaOf(verdict: unknown): MirroredCriterion[] {
     return typeof claim === "string" && typeof met === "boolean"
       ? [{ claim, met, proof_exec: typeof proofExec === "string" ? proofExec : "", reason: typeof reason === "string" ? reason : "" }] : [];
   });
+}
+
+function findingsOf(row: Row): Pick<MirroredReview, "findings"> {
+  const { finding_verified_count: verified, finding_unverified_count: unverified } = row;
+  if (row.state !== "failure" || typeof row.review_record_path !== "string" || typeof verified !== "number" || typeof unverified !== "number") return {};
+  return { findings: { count: verified + unverified, path: reviewFindingsRelPath(prNumberOf(String(row.pr_url))!, String(row.head_sha)) } };
 }
 
 /**
@@ -113,6 +127,9 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
       provider: typeof provenance.provider === "string" ? provenance.provider : null,
       model: typeof provenance.requestedModel === "string" ? provenance.requestedModel : null,
       state: typeof row.state === "string" ? row.state : "unknown",
+      ...(typeof row.failure_reason === "string" ? { failure: { kind: typeof row.failure_class === "string" ? row.failure_class : "unrecorded",
+        reason: row.failure_reason } } : {}),
+      ...findingsOf(row),
       criteria: criteriaOf(row.decision_verdict),
       ...(earlierAnswers.length === 0 ? {} : { earlierAnswers }),
     });
@@ -148,6 +165,8 @@ export function renderHeadRecord(reviews: readonly MirroredReview[]): string {
   for (const r of [...reviews].sort((a, b) => a.round - b.round)) {
     lines.push("", `## Round ${r.round}`, "", `- Reviewer code: ${r.reviewerCodeSha ?? "unrecorded"}`,
       `- Reviewer: ${r.provider ?? "unrecorded"} ${r.model ?? "unrecorded"}`, `- Verdict: ${r.state}`);
+    if (r.failure !== undefined) lines.push(`- Failed on: ${r.failure.kind}`, "", fenced(r.failure.reason));
+    if (r.findings !== undefined) lines.push("", `${r.findings.count} ${r.findings.count === 1 ? "finding" : "findings"}: see ${r.findings.path}`);
     r.criteria.forEach((c, i) => {
       lines.push("", `### Criterion ${i + 1}`, "", `- Claim: ${c.claim}`, `- Met: ${c.met}`, `- Proof exec: ${c.proof_exec || "unrecorded"}`,
         "- Reason:", "", fenced(c.reason));
@@ -165,6 +184,8 @@ export type MirrorApi = (args: string[], body?: unknown) => Promise<unknown>;
 
 export interface ReviewReasonsMirrorPorts {
   readRows: () => readonly Row[];
+  /** These pull requests' whole `review.posted` rows, for a failed review that {@link readRows} returns with no reason. */
+  readWholeReviews: (prNumbers: readonly number[]) => Promise<readonly Row[]>;
   destination: () => { owner: string; repo: string } | { off: string };
   api: MirrorApi;
   log: (row: Row) => void;
@@ -254,8 +275,23 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   if (pending.length === 0) return { state: "idle" };
   const destination = ports.destination();
   if ("off" in destination) return { state: "off", reason: destination.off };
+  const pendingPaths = new Set(pending.map(pathOf));
+  let reviews = ofTheirPrs;
+  // A digest written before W1-T18044 widened the projection holds a failed review without its reason or its findings.
+  const short = [...new Set(reviews.filter((r) => pendingPaths.has(pathOf(r)) && r.state === "failure" && r.failure === undefined).map((r) => r.prNumber))];
+  if (short.length > 0) {
+    try {
+      const whole = new Map((await ports.readWholeReviews(short)).map((row) => [reviewKeyOf(row), row]));
+      const theirPrs = new Set<unknown>(ofTheirPrs.map((r) => r.prUrl));
+      reviews = mirroredReviewsOf(rows.filter((row) => row.step === "review.posted" && theirPrs.has(row.pr_url))
+        .map((row) => whole.get(reviewKeyOf(row)) ?? row));
+    } catch (e) {
+      // deliberate: a record without its reason is what this read prevents, so nothing is pushed and the reviews stay pending.
+      return failure(ports, rows, pending, `the failed reviews could not be read in full: ${errorText(e)}`);
+    }
+  }
   const reviewsAt = new Map<string, MirroredReview[]>();
-  for (const r of ofTheirPrs) {
+  for (const r of reviews) {
     const path = pathOf(r);
     reviewsAt.set(path, [...(reviewsAt.get(path) ?? []), r]);
   }
@@ -264,10 +300,10 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
   let commit = "";
   try {
     for (const batch of batchesOf(pending)) {
-      const reviews = pending.filter((r) => batch.includes(pathOf(r)));
-      commit = await commitHeads(ports, destination, new Map(batch.map((path) => [path, renderHeadRecord(reviewsAt.get(path)!)])), reviews.length);
+      const landing = pending.filter((r) => batch.includes(pathOf(r)));
+      commit = await commitHeads(ports, destination, new Map(batch.map((path) => [path, renderHeadRecord(reviewsAt.get(path)!)])), landing.length);
       const at = ports.clock.iso();
-      for (const r of reviews) {
+      for (const r of landing) {
         ports.log({ step: REVIEW_REASONS_MIRRORED_STEP, at, review_key: r.key, pr_number: r.prNumber, head_sha: r.headSha,
           round: r.round, path: pathOf(r), commit });
         landed.add(r.key);
@@ -284,9 +320,12 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
 // ── The production leaves ──────────────────────────────────────────────────────────────────────
 
 const PROJECTED_FIELDS = ["step", "ts", "pr_url", "head_sha", "state", "reviewer_code_sha", "evaluator_provenance",
-  "decision_verdict", "review_attempt_id", "run_id", "review_key"] as const;
+  "decision_verdict", "review_attempt_id", "run_id", "review_key", "failure_class", "failure_reason", "finding_verified_count",
+  "finding_unverified_count", "review_record_path"] as const;
 
-/** The daemon's one long-lived reader: each rotation is parsed once, then only the live file's new bytes. */
+/** The daemon's one long-lived reader: each rotation is parsed once, then only the live file's new bytes.
+ *  `reducerVersion` stays at 1 although W1-T18044 widened the projection: a new version would re-read every archive on the
+ *  daemon's loop. A pending failed review that an older digest holds without its reason is read by {@link readWholeReviews}. */
 const mirrorUnion = createIncrementalLedgerUnion({
   holder: "review-reasons-mirror", reducerVersion: "1",
   project: (row) => Object.fromEntries(PROJECTED_FIELDS.filter((f) => f in row).map((f) => [f, row[f]])),
@@ -297,6 +336,13 @@ export function readReviewReasonsRows(stateDir: string): readonly Row[] {
   const read = mirrorUnion(stateDir, { step: [...REVIEW_REASONS_READ_STEPS], refuseIncomplete: true });
   if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
   return read.rows as readonly Row[];
+}
+
+/** These pull requests' `review.posted` rows with every field, read off the daemon's loop from the archives that hold them. */
+export async function readWholeReviews(stateDir: string, prNumbers: readonly number[]): Promise<readonly Row[]> {
+  const read = await ledgerRowsFor(stateDir, { prNumbers, steps: ["review.posted"] }, { refuseIncomplete: true });
+  if (!read.ok) throw new Error(`the ledger under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
+  return read.rows;
 }
 
 /** A `gh` JSON call: the daemon's own GitHub App credential. */
@@ -322,6 +368,7 @@ export function liveReviewReasonsMirrorPorts(stateDir: string, w: { code?: strin
   registry?: EscalationRegistryRead }): ReviewReasonsMirrorPorts {
   return {
     readRows: () => readReviewReasonsRows(stateDir),
+    readWholeReviews: (prNumbers) => readWholeReviews(stateDir, prNumbers),
     destination: privateRecordsDestination({ stateDir, code: w.code, reader: "review-reasons", log: w.log, registry: w.registry }),
     api: ghMirrorApi(w.gh),
     log: ({ step, ...rest }) => w.log(String(step), rest),
