@@ -55,14 +55,18 @@ test("W1-T19056: the release audit holds none of the week's other rows and gives
   // The archive's manifest is built once from every line, one at a time. Built here, it is no part of what the run parses.
   await rowsWithArchivedVerifyHumanVerdictsAsync(ledger, []);
   const parse = JSON.parse;
-  let parsed = 0;
+  const statePath = join(root, "state", "measurement-cadence-child.json");
+  // An earlier reader of the same run parses the lookalikes too, so those count from the audit's own step on.
+  const auditing = (): boolean => readFileSync(statePath, "utf8").includes('"release_audit"');
+  const parsed = { other: 0, alike: 0 };
   JSON.parse = ((text: string, ...rest: []) => {
     const value = parse(text, ...rest) as unknown;
-    if ((value as Row | null)?.step === NOISE) parsed += 1;
+    const step = (value as Row | null)?.step;
+    if (step === NOISE) parsed.other += 1;
+    if (step === `${NOISE}.alike` && auditing()) parsed.alike += 1;
     return value;
   }) as typeof JSON.parse;
   t.after(() => { JSON.parse = parse; });
-  const statePath = join(root, "state", "measurement-cadence-child.json");
   let result: Awaited<ReturnType<typeof defaultVerifyHumanCadenceResult>> | undefined;
   await measurementCadenceChildMain(statePath, "RUN-AUDIT", async () => {
     result = await defaultVerifyHumanCadenceResult(checkout, { claudeBin: "/unused", root } as Config, "VH-TEST");
@@ -70,7 +74,9 @@ test("W1-T19056: the release audit holds none of the week's other rows and gives
   });
   JSON.parse = parse;
   assert.notEqual(result?.status, "refused", result?.refusedReason);
-  assert.equal(parsed, 0, "a row of another step is dropped as text, never parsed and held");
+  assert.deepEqual(parsed, { other: 0, alike: OTHERS.length / 2 },
+    "a row of another step is dropped as text; one that carries a judged step's name is parsed once, to be dropped");
+  assert.deepEqual(readLedgerUnionBounded(ledger, { keep: isReleaseAuditLine }), JUDGED, "the audit is handed its own rows and no others");
   const { releases, escalations, merged, failed, alerts } = whole.audit;
   assert.deepEqual(result?.releaseAudit, { releases, escalations, merged, failed, alerts: alerts.map((a) => a.kind) });
   assert.deepEqual(parse(readFileSync(join(root, "state", "verify-human-release-audit.json"), "utf8")), whole.state);
