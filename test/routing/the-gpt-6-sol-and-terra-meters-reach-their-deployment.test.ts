@@ -1,24 +1,21 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { reconcileCashInvoice, type CashInvoiceReconciliation } from "#src/lib/cash-invoice-reconcile.js";
-import { CODEX_NOTIONAL_PRICES, OPENWEIGHT_PRICES, type OpenWeightPrice } from "#src/lib/worker-provider.js";
+import { OPENWEIGHT_PRICES, type OpenWeightPrice } from "#src/lib/worker-provider.js";
 
 const day = "2026-12-26";
 const account = "fleet-east";
 
-// gpt-6-sol and DeepSeek-V4.1-Flash have stems but no cash price row, and the reconciler walks priced deployments only,
-// so these tests supply one for each.
-const prices: Record<string, OpenWeightPrice> = {
-  ...OPENWEIGHT_PRICES,
-  "gpt-6-sol": { ...CODEX_NOTIONAL_PRICES["gpt-6-sol"]!, unbilledAzureOpenAi429: true },
-  "DeepSeek-V4.1-Flash": OPENWEIGHT_PRICES["DeepSeek-V4-Flash"]!,
-};
 const solAndTerra = ["gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-sol", "gpt-6.1-terra"];
 const bare = (deployment: string): string => deployment.slice("gpt-".length);
+// The fleet sends cash requests to priced deployments only, so only these have receipts and accounts in production.
+const cashPriced = solAndTerra.filter((deployment) => deployment in OPENWEIGHT_PRICES);
 
 type Row = [meterName: string, costUsd: number];
 
-function reconcile(deployments: readonly string[], rows: readonly Row[]): CashInvoiceReconciliation {
+/** With no `prices`, the reconciler runs on its own default set, as the production caller does. */
+function reconcile(deployments: readonly string[], rows: readonly Row[],
+  prices?: Readonly<Record<string, OpenWeightPrice>>): CashInvoiceReconciliation {
   const exportCsv = ["Date,ResourceId,MeterName,CostInUsd", ...rows.map(([meter, cost]) =>
     `${day},/subscriptions/0/resourceGroups/rg/providers/Microsoft.CognitiveServices/accounts/${account},"${meter}",${cost}`)].join("\n");
   const receipts = deployments.map((model) => ({ ts: `${day}T10:00:00.000Z`, step: "implement.done", provider: "cash", model,
@@ -54,9 +51,10 @@ test("no billed row under a GPT-6 sol or terra meter is left unattributed in the
     [`${spelling} LongCo Inp Std Gl 1M Tokens`, 1], [`${spelling} LongCo Cd Inp Std Gl 1M Tokens`, 2],
     [`${spelling} LongCo Cd Wr Std Gl 1M Tokens`, 4], [`${spelling} LongCo Outp Std Gl 1M Tokens`, 8],
   ]));
-  const result = reconcile(solAndTerra, rows);
+  const result = reconcile(cashPriced, rows);
   assert.equal(result.unattributedExportRows, 0);
-  for (const deployment of solAndTerra) {
+  assert.equal(result.verdicts.some((v) => v.deployment === "gpt-6-sol"), false);
+  for (const deployment of cashPriced) {
     assert.deepEqual(placed(result, deployment), { rows: 8, billed: { input: 10, "cached input": 4, output: 16 } }, deployment);
   }
 });
@@ -72,8 +70,10 @@ test("the existing stems keep their rows", () => {
   // Distinct costs, so a row that moved to another deployment or meter changes a sum.
   const rows = existing.flatMap(([, stem], at): Row[] => [[`${stem} Inp glbl Tokens`, 4 ** at], [`${stem} Outp glbl Tokens`, 2 * 4 ** at]]);
   // The day also carries the new stems' rows, so a new entry that took an existing row, or lost its own, shows here.
-  const added = solAndTerra.map((deployment): Row => [`${bare(deployment)} LongCo Inp Std Gl 1M Tokens`, 1]);
-  const result = reconcile([...deployments, ...solAndTerra], [...rows, ...added]);
+  const added = cashPriced.map((deployment): Row => [`${bare(deployment)} LongCo Inp Std Gl 1M Tokens`, 1]);
+  // DeepSeek-V4.1-Flash has a stem but left the price table (W1-T15593), so this test supplies a row for it.
+  const result = reconcile([...deployments, ...cashPriced], [...rows, ...added],
+    { ...OPENWEIGHT_PRICES, "DeepSeek-V4.1-Flash": OPENWEIGHT_PRICES["DeepSeek-V4-Flash"]! });
   for (const deployment of deployments) {
     const own = existing.flatMap(([name], at) => name === deployment ? [4 ** at] : []);
     const input = own.reduce((sum, cost) => sum + cost, 0);
