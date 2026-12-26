@@ -114,6 +114,7 @@ test("W1-T16400: the close blocker clears once the current reviewer sha carries 
   assert.ok(state.incident, "one clean review does not close the incident");
   assert.equal(state.incident.closeBlockedReason, undefined);
   assert.equal(health.closeBlockedReason(state, state.incident, current), null);
+  assert.deepEqual(h.steps(BLOCKED).at(-1), { incident_id: state.incident.id, reason: null, current_reviewer_code_sha: current });
 });
 
 test("W1-T16400: reviewer.regression_close_blocked is logged once per distinct blocker value", async (t) => {
@@ -130,12 +131,13 @@ test("W1-T16400: reviewer.regression_close_blocked is logged once per distinct b
   h.queue.push(posted(current, 400));
   await h.evaluate(current);
   await h.evaluate(current);
-  assert.equal(h.steps(BLOCKED).length, 1, "clearing the blocker logs no blocked row");
+  assert.equal(h.steps(BLOCKED).length, 2, "clearing the blocker is a change of value, logged once");
 
   const later = fake("later-main");
   await h.evaluate(later);
   await h.evaluate(later);
-  assert.deepEqual(h.steps(BLOCKED).map((row) => row.current_reviewer_code_sha), [current, later]);
+  assert.deepEqual(h.steps(BLOCKED).map((row) => [row.reason, row.current_reviewer_code_sha]),
+    [["no-counted-outcomes", current], [null, current], ["no-counted-outcomes", later]]);
 });
 
 test("W1-T16400: a zero-outcome current reviewer leaves the incident open and a healthy one still closes it", async (t) => {

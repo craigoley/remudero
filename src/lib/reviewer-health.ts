@@ -3839,11 +3839,9 @@ export async function evaluateReviewerHealthNow(
     if (!live || state.incident === null || current === null) return;
     const blocked = closeBlockedReason(state, state.incident, current);
     if (blocked === (state.incident.closeBlockedReason ?? null)) return;
-    if (blocked === null) {
-      delete state.incident.closeBlockedReason;
-      return;
-    }
-    state.incident.closeBlockedReason = blocked;
+    if (blocked === null) delete state.incident.closeBlockedReason;
+    else state.incident.closeBlockedReason = blocked;
+    // A cleared blocker is a change of value too, so it logs with a null reason.
     log("reviewer.regression_close_blocked", { incident_id: state.incident.id, reason: blocked, current_reviewer_code_sha: current });
   };
 
