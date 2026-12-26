@@ -18,6 +18,10 @@
 # 3 triage rows at $0.17 that calibration prices at $0.000. Types and classes reconcile at 40 runs / $17.703 a sixth cycle.
 # R142: the SHIPPED union's 26 ships price $36.68 / 268 turns against calibration's window total of $15.851 / ~43 implement turns;
 # the fourteen pre-marker runs carry $28.40 and 244 turns (W1-T17715 alone 75). G-17 prices 6 triage rows at $0.36, calibration $0.000.
+# R143: totals fit this cycle. The union's 40 ships price $53.43 / 603 turns inside calibration's $58.391 / 618 turns;
+# types and classes reconcile at 40 runs / $58.391. G-17 still prices triage at $0.05 where calibration prints $0.000.
+# R144: the union's 31 ships price $47.007 over 652 turns against the window's $44.678 and 730 turns (R143 fit, R142 overran);
+# the 11 pre-marker ships carry $25.247. G-17 prints 3 triage rows ($0.14) against 2 calibration triage runs at $0.000.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

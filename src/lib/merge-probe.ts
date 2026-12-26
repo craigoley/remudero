@@ -7,8 +7,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { proofChildEnv } from "./review.js";
 import { readLedgerLines } from "./status.js";
 import {
-  canonicalBuildInfo, hasUsableTypecheckBuildInfo, lowMemoryTypecheckArgs, partBuildInfo, publishBuildInfo, recordTypecheckPeak, seedBuildInfo,
-  typecheckEnv, watchTypecheckReuse, watchTypecheckRss, type TypecheckObservation, type TypecheckPeakRow,
+  canonicalBuildInfo, globalPackageFiles, hasUsableTypecheckBuildInfo, lowMemoryTypecheckArgs, partBuildInfo, publishBuildInfo, recordTypecheckPeak, seedBuildInfo,
+  startFromShared, typecheckEnv, watchTypecheckReuse, watchTypecheckRss, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics, planTypecheckPartsAsync } from "./typecheck-parts.js";
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
@@ -349,7 +349,8 @@ export function harnessTypecheck(
     // The proof env is an allowlist that drops an inherited GOMEMLIMIT, so the daemon's own limit is passed on.
     const env = typecheckEnv(proofChildEnv(home), process.env.GOMEMLIMIT);
     // W1-T17963: a large tree is checked in parts, one after another, inside this one admission and time limit.
-    const parts = await planTypecheckPartsAsync(dir, { file: process.execPath, args: [tsc] }, config, home, env, partBytes) ?? [undefined];
+    const parts = await planTypecheckPartsAsync(dir, { file: process.execPath, args: [tsc] }, config, home, env, partBytes,
+      globalPackageFiles(previous?.buildInfo, state.tsVersion, dir)) ?? [undefined];
     const at = (tree: { root: string; buildInfo: string }, part: (typeof parts)[number]) =>
       ({ root: tree.root, buildInfo: partBuildInfo(tree.buildInfo, part) });
     const donor = previous;
@@ -398,6 +399,7 @@ export function harnessTypecheck(
       const observations = parts.map((): TypecheckObservation | undefined => undefined);
       for (const [i, part] of parts.entries()) {
         const reuse = watchTypecheckReuse(at(self, part).buildInfo);
+        if (i > 0 && parts[0]?.shared) startFromShared(dir, at(self, parts[0]).buildInfo, at(self, part).buildInfo, state.tsVersion);
         const res = await runPart(part, Math.max(1, deadline - performance.now()));
         observations[i] = { peak: res.peak, reuse: reuse() };
         run.output += parts.length > 1 ? newDiagnostics(seen, res.output) : res.output;
