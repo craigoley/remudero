@@ -7,7 +7,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { claimProofRecheck, keepPublicTextInOutbox, REVIEW_EXIT_CAUSE_FLAG, REVIEW_INFLIGHT_DIR, reviewCommand, runReview, type ReviewCommandDeps,
+import { claimProofRecheck, REVIEW_EXIT_CAUSE_FLAG, REVIEW_INFLIGHT_DIR, reviewCommand, runReview, type ReviewCommandDeps,
   type ReviewCommandHost } from "#src/cli/commands/review.js";
 import type { Config } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
@@ -273,27 +273,30 @@ test("W1-T12053 criterion 3: a verdict whose post failed keeps the comment and s
       `${catalog}: a review cut at its post leaves the same`);
 
     const comments: string[] = [], statuses: Array<string | undefined> = [];
-    const pending = await postReviewPending({ owner: "craigoley", repo: "remudero", sha: kept.headSha, taskId: KEY, runId: "run-2",
-      ledgerPath: kept.ledgerPath, prUrl: PR_URL, reviewInputDigest: reviewInputDigest(kept.headSha, BODY),
+    const later = (runId: string, post: (status: { description?: string }) => void): ReturnType<typeof postReviewPending> => postReviewPending({
+      owner: "craigoley", repo: "remudero", sha: kept.headSha, taskId: KEY, runId, ledgerPath: kept.ledgerPath, prUrl: PR_URL, reviewInputDigest: reviewInputDigest(kept.headSha, BODY),
       fetchLifecycle: () => ({ merged: false, closed: false }), readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
-      judgeReviewerCode: async () => FRESH, post: (status) => { statuses.push(status.description); },
+      judgeReviewerCode: async () => FRESH, post,
       commentDeps: { fetchNewestReview: () => undefined, postReview: (_url, body) => { comments.push(body); } } });
-    assert.equal(pending.outbox, "posted");
+    assert.equal((await later("run-2", () => { throw new Error("HTTP 422 invalid status"); })).outbox, "held", `${catalog}: setup: the later post fails too`);
+    assert.equal((await later("run-3", (status) => { statuses.push(status.description); })).outbox, "posted");
     assert.deepEqual([statuses, comments], [[posted.status], [kept.entry?.comment_body]], `${catalog}: the later post carries both`);
     assert.equal([...statuses, ...comments].some((text) => text?.includes(REASON) || text?.includes("export const y")), catalog === "public",
       `${catalog}: only a public task's reasons are public`);
   }
 });
 
-test("W1-T12053 criterion 3: a kept verdict whose public text can't be written is dropped, and no entry is no work", async (t) => {
+test("W1-T12053 criterion 3: a verdict whose comment can't be built is not kept, so its full reasons never wait to be posted", async (t) => {
   const ledgerPath = join(ownedFixtureDir(t, "w12053-drop").dir, "state", "ledger.ndjson");
-  const errors = t.mock.method(console, "error", () => {});
-  keepPublicTextInOutbox(ledgerPath, PR_URL, INPUT, "status", () => assert.fail("no entry, no comment"));
-  assert.equal(errors.mock.callCount(), 0);
-  await keepVerdict(ledgerPath, "failure");
-  keepPublicTextInOutbox(ledgerPath, PR_URL, INPUT, "status", () => { throw new Error("disk full"); });
-  assert.equal(existsSync(reviewOutboxEntryPath(ledgerPath, PR_URL, INPUT)), false, "text that may be private never waits to be posted");
-  assert.match(String(errors.mock.calls[0]?.arguments), /a kept verdict was dropped.*disk full/);
+  const keep = (commentBody: () => string) => postReviewStatusGuarded({ owner: "craigoley", repo: "remudero", sha: HEAD, state: "failure",
+    description: REASON, taskId: KEY, evidence: "executed", ledgerPath, runId: "run-1", prUrl: PR_URL, reviewInputDigest: INPUT,
+    reviewDecisionDigest: DECISION, reviewerCodeFreshness: FRESH, outboxBeforePost: true, commentBody, verdict: verdictOf("failure"),
+    fetchLifecycle: () => ({ merged: false, closed: false }), readReviewStatusHistory: async () => ({ kind: "readable", failures: [] }),
+    post: () => { throw new Error("HTTP 422 invalid status"); } });
+  await keep(() => { throw new Error("no comment"); });
+  assert.equal(existsSync(reviewOutboxEntryPath(ledgerPath, PR_URL, INPUT)), false);
+  await keep(() => "the public comment");
+  assert.match(readFileSync(reviewOutboxEntryPath(ledgerPath, PR_URL, INPUT), "utf8"), /"comment_body":"the public comment"/, "control: the same verdict is kept");
 });
 
 test("W1-T12053 criterion 3: an ops verdict whose replay failed to post keeps no private reason either", async (t) => {

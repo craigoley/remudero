@@ -77,7 +77,7 @@ import { ensureDepsAsync, PROOF_INSTALL_ARGS, proofInstallEnv } from "../../lib/
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, type PostReviewPendingResult, type ReviewOutboxEntry, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ProofExecOutcome, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type PriorReproducedReviewFailure, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -100,7 +100,7 @@ import { taskTargetsRepo } from "../../lib/drain.js";
 import { asyncGit, checkHarnessReviewerCodeFreshnessAsync, harnessCheckoutRoot, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { acquireInflightLock, readInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
 import { defaultIsPidAlive } from "../../lib/drain-lock.js";
-import { isHolderStale, writeAtomic } from "../../lib/fs-race-safe.js";
+import { isHolderStale } from "../../lib/fs-race-safe.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { fetchPrDiff, localPrDiffAsync, PR_DIFF_READ_TIMEOUT_MS, prDiffSourceAsync, type PrDiffSource } from "../../lib/pr-diff.js";
@@ -1267,22 +1267,6 @@ export function failureRecordingPoster(): { post: (o: Parameters<typeof postRevi
   };
 }
 
-/** W1-T12053: gives a verdict that waits in the outbox the status and comment its review would have posted. The outbox builds its
- *  own from the full verdict, which for an ops task holds reasons its public pull request may not show. An entry that can't be
- *  rewritten is dropped, so the head is reviewed again. */
-export function keepPublicTextInOutbox(ledgerPath: string, prUrl: string, inputDigest: string, description: string | undefined,
-  commentOf: (verdict: ReviewVerdict) => string): void {
-  const path = reviewOutboxEntryPath(ledgerPath, prUrl, inputDigest);
-  if (!existsSync(path)) return;
-  try {
-    const entry = JSON.parse(readFileSync(path, "utf8")) as ReviewOutboxEntry;
-    writeAtomic(path, `${JSON.stringify({ ...entry, description, comment_body: commentOf(entry.decision_verdict!) })}\n`);
-  } catch (error) {
-    settleReviewOutboxEntry(ledgerPath, prUrl, inputDigest);
-    console.error(`rmd review: a kept verdict was dropped, its public text was not written: ${String((error as Error)?.message ?? error)}`);
-  }
-}
-
 /** W1-T12053: the verdict this run's pending step just posted from the outbox, read back from the row that step wrote. */
 async function keptVerdictPosted(ledgerPath: string, runId: string, headSha: string): Promise<ReviewRunResult | undefined> {
   // The live rows only, off the event loop: this process wrote the row a moment ago.
@@ -1716,6 +1700,12 @@ async function prepareHostedProofs(comparison: Extract<ProofReuseComparison, { e
 export const noReviewRunningDescription = (runId: string, why?: string): string =>
   `pending (owned by run ${runId}) — no review running${why === undefined ? "; re-review due" : `: ${why}`}`;
 
+/** The public status text of an ops task's verdict: its reasons stay on the host. */
+const opsVerdictDescription = (state: string, codeSha: string | undefined): string => {
+  const description = `remudero-review: ${state} — detailed evidence retained on host`;
+  return codeSha ? reviewDescriptionWithCodeProvenance(description, codeSha) : description;
+};
+
 // Project at the final write: status guards may replace a description with a private failure reason.
 export function catalogReviewPoster(catalog: "public" | "ops" | undefined, post: typeof postReviewStatus, codeSha?: string): typeof postReviewStatus {
   return catalog !== "ops" ? post : async options => {
@@ -1727,7 +1717,7 @@ export function catalogReviewPoster(catalog: "public" | "ops" | undefined, post:
       await post({ ...options, description: noReviewRunningDescription(ended) });
       return;
     }
-    const description = held ?? `remudero-review: ${options.state} — detailed evidence retained on host`;
+    const description = held ?? opsVerdictDescription(options.state, undefined);
     const owner = options.state === "pending" ? reviewStatusOwnerRun(options.description) : undefined;
     await post({ ...options, description: owner !== undefined ? reviewPendingDescriptionWithOwner(description, owner)
       : codeSha ? reviewDescriptionWithCodeProvenance(description, codeSha) : description });
@@ -3613,17 +3603,11 @@ export async function runReview(host: ReviewCommandHost, args: {
         verdict.noCriteriaFailure === "with_other_findings" ||
           (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
   };
-  let publicDescription: string | undefined;
-  const keepPublicText = (): void => {
-    if (inputDigest !== undefined) keepPublicTextInOutbox(args.ledgerPath, prUrl, inputDigest, publicDescription, reviewComment);
-  };
   const posted = await postReviewStatusGuarded({
-    post: catalogReviewPoster(task.catalog, async (status) => {
-      publicDescription = status.description;
-      keepPublicText(); // this process can end during the post
-      await poster.post(status);
-    }, codeSha),
+    post: catalogReviewPoster(task.catalog, poster.post, codeSha),
     outboxBeforePost: true,
+    commentBody: reviewComment,
+    ...(task.catalog === "ops" ? { keptDescription: (state) => opsVerdictDescription(state, codeSha) } : {}),
     owner,
     repo,
     sha: headSha,
@@ -3661,7 +3645,6 @@ export async function runReview(host: ReviewCommandHost, args: {
     // W1-T15559: a subject-freshness refusal retires this run's own pending on this head and requeues the current head.
     retireOnSubjectChange: args.retireSupersededReview ?? {},
   });
-  if (poster.failed()) keepPublicText(); // a failed post wrote its entry again
   phases.post = systemClock.now();
   // W1-T11151: `posted` releases admission once the outcome is terminal: posted, refused (review.post_refused) or a
   // replayed terminal. Only a publication that threw (review.post_failed) holds its slot until the review settles.
@@ -5519,18 +5502,17 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       const restorePoster = failureRecordingPoster();
       const restoringState = verdict.state;
       const restoringFreshness = await publicationFreshness();
+      const restoringCode = restoringFreshness.status === "fresh" ? restoringFreshness.codeSha : undefined;
       // W1-T15030: replay withdrawals renew refused tokens and check the claim before disarming.
       const replayClaimLost = () => reviewClaimLost(ledgerPath, runId, view.headRefOid, view.url);
       const withdrawReplayed = (v: ReviewVerdict) => withdrawAfterPublication(v,
         { prUrl: view.url, taskId: reviewKey, headSha: view.headRefOid, ledgerPath, log, runId },
         { disarm: deps.disarm, claimLost: replayClaimLost });
       let replayDispute: ReviewPassDispute | undefined;
-      let replayDescription: string | undefined;
       const restored = await postStatusDep({
-        post: catalogReviewPoster(taskCatalog, async (status) => {
-          replayDescription = status.description;
-          await restorePoster.post(status);
-        }, restoringFreshness.status === "fresh" ? restoringFreshness.codeSha : undefined),
+        post: catalogReviewPoster(taskCatalog, restorePoster.post, restoringCode),
+        ...(taskCatalog === "ops" ? { keptDescription: (state: string) => opsVerdictDescription(state, restoringCode),
+          commentBody: (kept: ReviewVerdict) => opsReviewCommentBody(kept.state, criteria, kept.criteria) } : {}),
         owner, repo, sha: view.headRefOid, state: verdict.state, verdict,
         readReviewStatusHistory: disputeGuardedHistoryReader(deps.readReviewStatusHistory ?? readSharedReviewStatusHistory, verdict,
           { runId, inputDigest, codeSha: restoringFreshness.status === "fresh" ? restoringFreshness.codeSha : undefined },
@@ -5552,8 +5534,6 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         semanticJudgement: { planOnly: verdict.planOnly, reviewerOutcome: verdict.reviewerOutcome },
         claimLost: replayClaimLost,
       });
-      if (taskCatalog === "ops" && restorePoster.failed()) keepPublicTextInOutbox(ledgerPath, view.url, inputDigest, replayDescription,
-        (kept) => opsReviewCommentBody(kept.state, criteria, kept.criteria));
       verdict.reviewDecisionDigest = restored.effectiveReviewDecisionDigest ?? verdict.reviewDecisionDigest;
       if (restored.effectiveVerdict) verdict = { ...verdict, ...restored.effectiveVerdict, state: restored.effectiveState ?? restored.effectiveVerdict.state };
       if (restored.claimLost !== undefined) verdict.verdictWithheld = "claim_lost";
