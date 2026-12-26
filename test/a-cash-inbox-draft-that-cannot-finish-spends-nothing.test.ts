@@ -22,7 +22,6 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = { step: string } & Record<string, unknown>;
 const proposal: Proposal = { id: "P13863", summary: "a cash draft that cannot finish", evidenceAnchors: [] };
-const costProposal = { ...proposal, summary: "x".repeat(49_000) };
 const clean = `=== FRAGMENT START ===\n${inboxDraftExampleFragmentYaml()}\n=== FRAGMENT END ===\nSTAMP: cash fit`;
 const dirty = "=== FRAGMENT START ===\n- id: NEW-1\n  title: x\n  acceptance: not a list\n=== FRAGMENT END ===\nSTAMP: cash fit";
 const PLAN = "- id: W1-T1\n  title: one\n- id: W1-T2\n  title: two\n";
@@ -228,6 +227,21 @@ async function productionBatch(t: TestContext, opts: FixtureOptions) {
     auctionReads, claudeReads, cashAdapterCalls, cashPostures, proposal: draftedProposal };
 }
 
+/** The whole prompt the dollar budgets below are set for. Each sits between two models' costs at this size. */
+const COST_PROMPT_BYTES = 58_000;
+let costPadding: number | undefined;
+
+/** A proposal whose whole prompt is {@link COST_PROMPT_BYTES} long however long the live instructions are. A fixed
+ * padding let one added paragraph (#24315) carry the prompt over a budget, and main went red. */
+async function costProposalFor(t: TestContext): Promise<Proposal> {
+  if (costPadding === undefined) {
+    const measured = await productionBatch(t, { cap: 1000, proposal: { ...proposal, summary: "x" }, deployments: ["gpt-5-nano"] });
+    costPadding = COST_PROMPT_BYTES - Buffer.byteLength(measured.prompts[0]!) + 1;
+    assert.ok(costPadding > 0, "the instructions alone outgrew the priced prompt: raise COST_PROMPT_BYTES and its budgets");
+  }
+  return { ...proposal, summary: "x".repeat(costPadding) };
+}
+
 function skipRow(rows: Row[]) {
   const skipped = rows.find(row => row.step === "inbox.draft_cash_skipped");
   assert.ok(skipped, JSON.stringify(rows));
@@ -301,9 +315,11 @@ test("W1-T13863 criterion 1: the cash draft is held to the deployment selected b
 });
 
 test("W1-T13863 criterion 2: normal cash and squeezed fallback report both allowance figures", async t => {
+  const costProposal = await costProposalFor(t);
   const run = await productionBatch(t, { cap: 1, leaveUsd: 0.03, proposal: costProposal, deployments: ["claude-haiku-5-5"],
     only: ["claude-haiku-5-5"] });
   assert.deepEqual(run.transports, []);
+  assert.equal(Buffer.byteLength(run.prompts[0]!), COST_PROMPT_BYTES);
   assert.equal(run.outcomes[0].ok, false);
   assert.equal(run.rows.find(row => row.step === "draft.routing.choice")?.deployment, "claude-haiku-5-5");
   const skipped = skipRow(run.rows);
@@ -385,6 +401,7 @@ test("W1-T13863 criterion 3: a skipped draft stays due, costs zero and can draft
 });
 
 test("W1-T13863 criterion 3: an allowance skip walks the unchanged row-order ladder to a fitting deployment", async t => {
+  const costProposal = await costProposalFor(t);
   const run = await productionBatch(t, { cap: 1, leaveUsd: 0.02, proposal: costProposal,
     deployments: [], statsUnavailable: true, cashResult: worker({ costUsd: 0.001 }) });
   assert.deepEqual(run.rows.filter(row => row.step === "draft.routing.choice").map(row => [row.deployment, row.reason]), [
@@ -402,6 +419,7 @@ test("W1-T13863 criterion 3: an allowance skip walks the unchanged row-order lad
 });
 
 test("W1-T13863 criterion 3: a refused relint resumes after the paid synthesis without replaying it", async t => {
+  const costProposal = await costProposalFor(t);
   const run = await productionBatch(t, { cap: 0.02, proposal: costProposal,
     deployments: ["gpt-5-nano", "claude-haiku-5-5"], cashResult: worker({ text: dirty, costUsd: 0.001 }) });
   assert.deepEqual(run.transports, ["gpt-5-nano"]);
@@ -429,6 +447,7 @@ test("W1-T13863 criterion 3: a refused relint resumes after the paid synthesis w
 });
 
 test("W1-T13863 criterion 4: a fitting nano route and subscription routing retain their behavior", async t => {
+  const costProposal = await costProposalFor(t);
   const run = await productionBatch(t, { cap: 0.02, proposal: costProposal, deployments: ["gpt-5-nano"] });
   assert.deepEqual(run.transports, ["gpt-5-nano"]);
   assert.equal(run.outcomes[0].ok, true);
@@ -486,6 +505,7 @@ test("W1-T13863 criterion 4: unreadable cash allowance still reaches the existin
 });
 
 test("W1-T13863 criterion 4: a subscription retry starts with the original prompt and attempt after a cash relint skip", async t => {
+  const costProposal = await costProposalFor(t);
   const held = await productionBatch(t, { cap: 0.02, proposal: costProposal,
     deployments: ["gpt-5-nano", "claude-haiku-5-5"], cashResult: worker({ text: dirty, costUsd: 0.001 }) });
   assert.deepEqual(held.transports, ["gpt-5-nano"]);
@@ -529,6 +549,7 @@ test("a subscription batch returns per-proposal projection failures for an empty
 });
 
 test("the routed squeeze posture selects the squeeze allowance", async t => {
+  const costProposal = await costProposalFor(t);
   const cap = { normal: 0.01, squeezed: 0.02 };
   const normal = await productionBatch(t, { cap, proposal: costProposal, deployments: ["gpt-5-nano"] });
   assert.equal(skipRow(normal.rows).left_usd, cap.normal);
