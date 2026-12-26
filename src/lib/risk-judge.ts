@@ -6,7 +6,7 @@ import { MountsError } from "./mounts.js";
 import { capStderrExcerpt, REPORT_EXCERPT_CAP, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { benchmarkNonDispatchSpawn, withGuardrailAttempt } from "./benchmark-run.js";
-import { evidenceAsks, evidenceBlock, lineOf, text, type EvidenceAsk } from "./judge-evidence.js";
+import { evidenceAsks, evidenceBlock, text, type EvidenceAsk } from "./judge-evidence.js";
 import { argmaxTypedJudgmentOption, runTypedJudgment, type TypedJudgmentResult } from "./typed-judgment.js";
 
 /**
@@ -1545,7 +1545,13 @@ export const RISK_JUDGE_EVIDENCE_ROUNDS = 2;
 /** Files read for one look. */
 const EVIDENCE_FILES = 8;
 
-interface ObjectionLook { verdict: RiskJudgeVerdict; rounds: number; supplied: string[]; unread?: string; faultLine?: number }
+interface ObjectionLook { verdict: RiskJudgeVerdict; rounds: number; supplied: string[]; unread?: string; faultAt: string }
+
+/** Where the head holds a fault's line, as `2` or `2, 9`, or "" when it does not. A line it holds more than once, or a short one
+ *  such as `return;`, is a fault as well, so every place is told. */
+function linesHolding(source: string | undefined, quote: string): string {
+  return (source ?? "").split("\n").flatMap((line, i) => (line.trim() === quote.trim() ? [i + 1] : [])).join(", ");
+}
 
 /**
  * W1-T19178 — an objection must name a fault or the evidence it lacks. Without a fault that the head really holds, the judge is
@@ -1556,17 +1562,17 @@ async function settleObjection(
   input: RiskJudgeInput, first: RiskJudgeVerdict, diff: RiskJudgeDiffEvidence | undefined,
   deps: RiskJudgeOrchestratorDeps & Required<Pick<RiskJudgeOrchestratorDeps, "diffSource" | "headFiles">>, config: RiskJudgeConfig,
 ): Promise<ObjectionLook> {
-  const look: ObjectionLook = { verdict: first, rounds: 0, supplied: [] };
+  const look: ObjectionLook = { verdict: first, rounds: 0, supplied: [], faultAt: "" };
   const shown: string[] = [];
-  const objects = (verdict: RiskJudgeVerdict): boolean => planRiskJudgeAction(verdict, config).kind === "escalate" && verdict.gateConsequence !== "STOP";
+  const objects = (verdict: RiskJudgeVerdict): boolean => planRiskJudgeAction(verdict, config).kind === "escalate";
   try {
     while (objects(look.verdict)) {
       const { fault, needs } = look.verdict;
       if (fault !== undefined) {
-        look.faultLine = lineOf((await deps.headFiles([fault.path])).get(fault.path), fault.line);
-        if (look.faultLine !== undefined) return look;
+        look.faultAt = linesHolding((await deps.headFiles([fault.path])).get(fault.path), fault.line);
+        if (look.faultAt !== "") return look;
       }
-      if (look.rounds === RISK_JUDGE_EVIDENCE_ROUNDS) return look;
+      if (look.verdict.gateConsequence === "STOP" || look.rounds === RISK_JUDGE_EVIDENCE_ROUNDS) return look;
       const view = await deps.diffSource.read();
       const full = new Set(diff?.full.map((f) => f.path));
       const asks = (needs ?? view.files.filter((f) => f.status !== "removed" && !full.has(f.path)).map((f): EvidenceAsk => ({ path: f.path })))
@@ -1646,8 +1652,8 @@ export async function runRiskJudge(
     look = await settleObjection(input, verdict, evidence, { ...deps, diffSource: deps.diffSource, headFiles: deps.headFiles }, config);
     if (deps.signal?.aborted) return cancelledRiskJudgeResult();
     const { fault } = look.verdict;
-    verdict = fault === undefined || look.faultLine === undefined ? look.verdict
-      : { ...look.verdict, reasons: [`${fault.path}:${look.faultLine} — ${fault.breaks}`, ...look.verdict.reasons] };
+    verdict = fault === undefined || look.faultAt === "" ? look.verdict
+      : { ...look.verdict, reasons: [`${fault.path}:${look.faultAt} — ${fault.breaks}`, ...look.verdict.reasons] };
   }
   const action =
     verdict.availability === "unavailable" && config.judgeUnavailableAction === "proceed"
@@ -1682,7 +1688,7 @@ export async function runRiskJudge(
         }),
     ...(diffUnread === undefined ? {} : { diff_unread: diffUnread }),
     // W1-T19178: did the objection name a fault that the head holds, and what was it shown before it ruled.
-    ...(look === undefined ? {} : { fault_named: look.faultLine !== undefined, evidence_rounds: look.rounds, evidence_supplied: look.supplied,
+    ...(look === undefined ? {} : { fault_named: look.faultAt !== "", evidence_rounds: look.rounds, evidence_supplied: look.supplied,
       ...(look.unread === undefined ? {} : { evidence_unread: look.unread }) }),
     ...(deps.captureInput === undefined || (action.kind !== "escalate" && evidence === undefined && look === undefined) ? {} : capturedInput(deps.captureInput)),
     ...digest,
