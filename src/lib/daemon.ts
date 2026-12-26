@@ -1814,6 +1814,8 @@ export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => b
   /** W1-T18194: a due restart is deferred, so the pass starts no draft batch that would hold it longer. */
   restartWaiting?: () => boolean;
   conflictGarden?: SweepConflictGarden;
+  /** W1-T19108: the bound this full pass runs under, learned or policy, so an exit that waits for the pass waits by it. */
+  boundMs?: number;
 };
 
 /** One pending "run this task now" kick. `repo` is set for a repo-scoped marker (W1-T429) and absent for a
@@ -4342,7 +4344,10 @@ function startInFlightTicker(
             const last = sweepRetrigger.state.lastRunAtMs;
             const trigger = eventWakePending ? "github-event" : "interval";
             if (eventWakePending || last === undefined || nowMs - last >= sweepRetrigger.intervalMs) {
-              const halt = deps.checkStop?.() ?? deps.checkPause?.();
+              // W1-T19108: a prepared exit waits only for the pass it found running. One started after that was cut off by the
+              // exit: 6 of the 7 daemon.sweep.failed rows of 2026-12-19..26. The wake stays pending; the successor passes at boot.
+              const halt = deps.checkStop?.() ?? deps.checkPause?.() ??
+                (sweepRetrigger.exitPrepared?.() ? "a decided restart waits for no new full pass" : undefined);
               if (halt) {
                 log("daemon.sweep.retrigger_held", { phase: owner.phase, detail: halt, trigger });
               } else if (sweepRetrigger.slot.busy()) {
@@ -4483,6 +4488,8 @@ interface SweepRetrigger {
   latchedAdmission?: () => RestartAdmission | undefined;
   recycleWaitAdmission?: () => RestartAdmission;
   restartDecided?: () => boolean;
+  /** W1-T19108: true from the moment a restart's exit is prepared until it is withdrawn. */
+  exitPrepared?: () => boolean;
 }
 
 /** Share the pass gate across iteration, freshness exit and in-flight retrigger to prevent drift (W1-T1272). Pass a continuation that rereads STOP/PAUSE;
@@ -4560,6 +4567,7 @@ async function runGatedSweep(
       return reason;
     };
     continueReviewAdmissions.workerAdmissionHold = workerAdmissionHold;
+    continueReviewAdmissions.boundMs = bound.boundMs;
     if (!recyclePause) continueReviewAdmissions.conflictGarden = liveness?.conflictGarden;
     continueReviewAdmissions.restartWaiting = () => liveness?.restartWaiting === true;
     let endedEarly = false;
@@ -5774,6 +5782,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     latchedAdmission: () => latchedAdmission(),
     recycleWaitAdmission: () => recycleWait(),
     restartDecided: () => sweepStopsForRestart(),
+    exitPrepared: () => preparedFreshnessExit !== undefined,
     slot: {
       busy: () => backgroundSweep !== undefined || sweepLiveness.inFlight,
       adopt: (started) => {
@@ -11709,13 +11718,13 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     // batch (W1-T254; startInFlightTicker). Clear on every exit after lanes settle; never abort a call. W1-T2984: stopInterphaseReviewClock must not discard
     // selected work on a wake. That lost two logged batches (W1-T2655/W1-T2673) without run.start or worktrees; 77 wakes in five minutes starved dispatch. As with
     // W1-T2960/W1-T2981, honor post-selection interrupts next tick, dispatch the admitted batch now. Workers use fresh origin/main worktrees.
-        const interphaseWakeSeen = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
-        if (restorePublicTickCatalog()) {
-          restartInterphaseReviewClock();
-          continue;
-        }
-        if (interphaseWakeSeen) log("daemon.dispatch.wake_deferred", { tasks: admitted.map((t) => t.id) });
-        break;
+    const interphaseWakeSeen = await held("stop_interphase_review_clock", stopInterphaseReviewClock());
+    if (restorePublicTickCatalog()) {
+      restartInterphaseReviewClock();
+      continue;
+    }
+    if (interphaseWakeSeen) log("daemon.dispatch.wake_deferred", { tasks: admitted.map((t) => t.id) });
+    break;
     }
     // Concurrent dispatch: settle-all, never fail-fast, so a sibling lane's rejection can never abort another lane
     // in flight, and every lane's outcome is recorded before this tick decides anything (W1-T343). W1-T4416: a lane

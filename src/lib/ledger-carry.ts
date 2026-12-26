@@ -113,6 +113,17 @@ export function isOutsideRunStop(row: Readonly<Record<string, unknown>>): boolea
     row.availability !== "unavailable" && row.handoff === OPENED_OUTSIDE_A_RUN;
 }
 
+/** W1-T19073 — one row per stop on a merged pull request that was checked against main. Its `label` settles the stop. */
+export const RISK_STOP_CHECKED_STEP = "risk_judge.stop_checked";
+
+/** What the risk judge objected to, for a row that stops a pull request; undefined for any other row. */
+export function riskStopFindings(row: Readonly<Record<string, unknown>>): string[] | undefined {
+  if ((row.step !== "risk_judge.decision" && row.step !== RISK_RECORDED_STEP) || row.action !== "escalate" || row.availability === "unavailable") return undefined;
+  const reasons = (Array.isArray(row.reasons) ? row.reasons : []).filter((f): f is string => typeof f === "string" && f.trim() !== "");
+  if (reasons.length > 0) return reasons;
+  return typeof row.reason === "string" && row.reason.trim() !== "" ? [row.reason] : undefined;
+}
+
 /** How long after its merge a pull request may still get its ruling for the record (sweep.ts's `recordMergedRulings`). */
 export const RISK_RECORD_WINDOW_MS = 24 * 60 * 60 * 1000;
 

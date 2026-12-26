@@ -126,8 +126,9 @@ interface MemoryState {
 export interface MemoryHistory {
   /** Whether any commit between two that ran changed how a part is counted. */
   changed: (from: string, to: string, by: CountedBy) => Promise<boolean>;
-  /** The newest cut of these files on main since the commit, by its subject: a performance change, or a fix that gives a size. */
-  cut: (since: string, files: readonly string[]) => Promise<string | undefined>;
+  /** The newest cut of these files on main since the commit, by its subject: a performance change, or a fix whose message matches
+   *  `about`, which is a size unless given. */
+  cut: (since: string, files: readonly string[], about?: string) => Promise<string | undefined>;
   /** An open task that names this part of this kind of process. */
   task: (kind: string, part: string) => Promise<string | undefined>;
 }
@@ -142,10 +143,10 @@ export function gitMemoryHistory(repoRoot: string, open: () => Promise<readonly 
   return {
     changed: async (from, to, { files, word }) => await log("--format=%H", `${from}...${to}`, "--", ...files) !== "" ||
       (word !== undefined && await log("--format=%H", `-G${word}`, `${from}...${to}`, "--", "src") !== ""),
-    cut: async (since, files) => {
+    cut: async (since, files, about = "[0-9] ?[MG]i?B") => {
       const range = [`${since}..origin/main`, "--", ...files];
       return await log("--format=%s", "--extended-regexp", "--grep=^perf[(:!]", ...range) ||
-        await log("--format=%s", "--extended-regexp", "--all-match", "--grep=^(fix|refactor)[(:!]", "--grep=[0-9] ?[MG]i?B", ...range) || undefined;
+        await log("--format=%s", "--extended-regexp", "--all-match", "--grep=^(fix|refactor)[(:!]", `--grep=${about}`, ...range) || undefined;
     },
     task: async (kind, part) => {
       for (const task of await open()) {
