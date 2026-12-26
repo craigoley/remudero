@@ -41,3 +41,11 @@ test("W1-T18627 criterion 3: the inbox drafter is still told that new behaviour 
   const prompt = PROMPTS["inbox drafter"]!();
   assert.match(prompt, /Behaviour the task creates is never a guard, whatever its label,\s+and at least one criterion of a task that changes source must not be a guard/);
 });
+
+test("a planner is told that a claim that the new thing stays absent is a guard", () => {
+  for (const [lane, prompt] of Object.entries(PROMPTS)) {
+    const text = prompt().replace(/\s+/g, " ");
+    assert.match(text, /the new thing stays ABSENT in some case is a guard too, .*"a word through no marked island shows no mark"/, lane);
+    assert.match(text, /The claim that it appears where it should is the one that proves the work/, lane);
+  }
+});

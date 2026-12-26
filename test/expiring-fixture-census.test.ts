@@ -17,10 +17,13 @@ import { REPO_ROOT as PROJECT_ROOT } from "#test/helpers/repo-root.js";
 // module with no shadow copy that could drift from it.
 const REPO_ROOT = joinPath(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = joinPath(REPO_ROOT, "scripts", "expiring-fixture-census.mjs");
+// The one top-level await in this file. Under --test-force-exit, which CI and the reviewer pass, a later one can end the
+// run before the tests below it have finished.
 const {
   AGED_FIELDS,
   EXEMPT_MARKER,
   MARGIN_DAYS,
+  NEAR_CROSSING_HOURS,
   RECORDED_POPULATION_BY_FILE,
   KNOWN_UNCOVERED_CLOCK_FIELDS,
   assertFieldListComplete,
@@ -33,11 +36,13 @@ const {
   isBlocked,
   listJsonFixtureFiles,
   main,
+  proveNearCrossings,
   refusePopulationDrop,
 } = (await import(pathToFileURL(SCRIPT).href)) as {
     AGED_FIELDS: ReadonlyArray<{ field: string; threshold: string; source: string; evidence: string[]; offsetDays: number | string; consumers?: readonly string[] }>;
     EXEMPT_MARKER: string;
     MARGIN_DAYS: number;
+    NEAR_CROSSING_HOURS: number;
     RECORDED_POPULATION_BY_FILE: Readonly<Record<string, number>>;
     KNOWN_UNCOVERED_CLOCK_FIELDS: ReadonlyArray<{ field: string; source: string }>;
     assertFieldListComplete: (o: { files: string[]; readFile: (p: string) => string; agedFields?: ReadonlyArray<{ field: string }> }) => unknown;
@@ -59,6 +64,7 @@ const {
       exempt: unknown[];
       alreadyExpired: unknown[];
     };
+    proveNearCrossings: (reported: ProvedRow[], runSuites: (files: string[], days: number) => Map<string, ShiftResult>, controlShiftDays: number) => void;
     refusePopulationDrop: (
       currentByFile: Record<string, number>,
       recordedByFile?: Record<string, number>,
@@ -84,6 +90,8 @@ const {
       assertComplete?: () => void;
       recordedPopulationByFile?: Record<string, number>;
       env?: NodeJS.ProcessEnv;
+      listJsonFixtures?: () => string[];
+      runSuites?: (files: string[], days: number) => Map<string, ShiftResult>;
     }) => Promise<number>;
   };
 
@@ -981,10 +989,6 @@ test("a derived sweep stamp enters the 24-hour proof tier at its policy crossing
 type ShiftMeasurement = { passed: boolean; pass: number; tests: number };
 type ShiftResult = ShiftMeasurement | { error: unknown };
 type ProvedRow = { file: string; line: number; daysLeft: number; verification?: { verdict: string; shiftDays?: number; reason?: string } };
-const { NEAR_CROSSING_HOURS, proveNearCrossings } = (await import(pathToFileURL(SCRIPT).href)) as {
-  NEAR_CROSSING_HOURS: number;
-  proveNearCrossings: (reported: ProvedRow[], runSuites: (files: string[], days: number) => Map<string, ShiftResult>, controlShiftDays: number) => void;
-};
 
 /** `files` near-crossing files of `perFile` crossings each, plus one far crossing that no run proves. */
 function crossings(files: number, perFile: number): ProvedRow[] {
@@ -1189,4 +1193,117 @@ test("W1-T17394 criterion 4: an unknown classification value fails the test", ()
   assert.throws(() => assertJsonFixtureIsoManifest(rows, counts), {
     message: `${CONTRACT_JSON_FIXTURE}: unknown classification unknown`,
   });
+});
+
+
+async function mainRepairCensus({
+  inherited = true,
+  introduced = false,
+  headRef = "run-main-repair-c76efd624ec7-1798275752170",
+  unreadableBase = false,
+  verdict = "confirmed",
+  populationDrop = false,
+  field = "lastActivityAt",
+}: {
+  inherited?: boolean;
+  introduced?: boolean;
+  headRef?: string;
+  unreadableBase?: boolean;
+  verdict?: "confirmed" | "control_failed" | "run_error";
+  populationDrop?: boolean;
+  field?: "lastActivityAt" | "deadline";
+} = {}) {
+  const fixture = `const row = { ${field}: "${at((field === "deadline" ? 0.5 : -13.5) * DAY)}" };`;
+  const files = [inherited && "test/inherited.test.ts", introduced && "test/introduced.test.ts"].filter(Boolean) as string[];
+  const output: string[] = [];
+  const shifts: number[] = [];
+  const code = await main({
+    execFile: (cmd, args) => {
+      if (cmd === "node") return JSON.stringify({ staleDays: THRESHOLD });
+      if (args[0] === "ls-files") return files.join("\n");
+      if (args[0] === "rev-parse" || args[0] === "merge-base") {
+        if (unreadableBase) throw new Error("base unavailable");
+        return "base-sha";
+      }
+      if (args[0] === "show") return args[1].endsWith(":test/inherited.test.ts") ? fixture : "";
+      throw new Error(`unexpected command: ${cmd} ${args.join(" ")}`);
+    },
+    listJsonFixtures: () => [],
+    readFile: () => fixture,
+    now: () => NOW,
+    assertAged: () => undefined,
+    assertComplete: () => undefined,
+    recordedPopulationByFile: Object.fromEntries(files.map(file => [file, populationDrop ? 2 : 1])),
+    env: headRef ? { GITHUB_HEAD_REF: headRef } : {},
+    log: line => output.push(line),
+    runSuites: (batch, days) => {
+      shifts.push(days);
+      return new Map(batch.map(file => [file, verdict === "run_error" ? { error: new Error("runner unavailable") }
+        : { passed: verdict === "confirmed" && days < 1, pass: days < 1 ? 1 : 0, tests: 1 }]));
+    },
+  });
+  assert.ok(shifts.length > 0, "the near crossing reached the shifted-run producer");
+  return { code, report: output.join("\n") };
+}
+
+test("a main repair reports a confirmed inherited fixture crossing without blocking", async () => {
+  // The names the fleet has pushed: a repair, a revert and a ratchet repair.
+  for (const headRef of ["run-main-repair-c76efd624ec7-1798275752170", "run-main-repair-revert-cdf2364a4bcf-1795740334310",
+    "run-main-repair-ratchet-cdf2364a4bcf-1795740334310"]) {
+    const { code, report } = await mainRepairCensus({ headRef });
+    assert.equal(code, 0, headRef);
+    assert.match(report, /expiring-fixture-census: CLEAR/);
+    assert.doesNotMatch(report, /BLOCKED/);
+    assert.match(report, /test\/inherited.test.ts:1.*goes red 2026-09-10.*inherited from the base/);
+    assert.match(report, /confirmed/);
+  }
+});
+
+test("a main repair that introduces a confirmed fixture crossing remains blocked", async () => {
+  const { code, report } = await mainRepairCensus({ inherited: false, introduced: true });
+  assert.equal(code, 1);
+  assert.match(report, /BLOCKED/);
+  assert.match(report, /test\/introduced.test.ts:1/);
+  assert.match(report, /confirmed/);
+  assert.doesNotMatch(report, /inherited from the base/);
+});
+
+test("a main repair charges only the introduced crossing beside an inherited one", async () => {
+  const mixed = await mainRepairCensus({ introduced: true });
+  assert.equal(mixed.code, 1);
+  assert.match(mixed.report, /BLOCKED/);
+  assert.match(mixed.report, /test\/inherited.test.ts:1.*inherited from the base/);
+  assert.match(mixed.report, /test\/introduced.test.ts:1/);
+  const inheritedOnly = await mainRepairCensus();
+  assert.equal(inheritedOnly.code, 0, "removing the introduced crossing clears the run");
+  assert.match(inheritedOnly.report, /CLEAR/);
+});
+
+test("a confirmed inherited fixture crossing still blocks outside the main repair lane", async () => {
+  for (const headRef of ["run-feature-123", "main-repair-abcdef123456", "run-main-repair-notes-123", "feature/run-main-repair-abcdef123456-123", ""]) {
+    const { code, report } = await mainRepairCensus({ headRef });
+    assert.equal(code, 1, headRef || "absent head ref");
+    assert.match(report, /BLOCKED/);
+    assert.match(report, /inherited from the base/);
+    assert.match(report, /confirmed/);
+  }
+});
+
+test("main repair attribution stays strict with an unreadable base or a population drop", async () => {
+  for (const options of [{ unreadableBase: true }, { populationDrop: true }]) {
+    const { code, report } = await mainRepairCensus(options);
+    assert.equal(code, 1);
+    assert.match(report, /BLOCKED/);
+  }
+});
+
+
+test("main repair leaves inherited control failures and runner errors charged", async () => {
+  for (const verdict of ["control_failed", "run_error"] as const) {
+    const { code, report } = await mainRepairCensus({ field: "deadline", verdict });
+    assert.equal(code, 1);
+    assert.match(report, /BLOCKED/);
+    assert.match(report, /inherited from the base/);
+    assert.ok(report.includes(verdict));
+  }
 });

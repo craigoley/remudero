@@ -47,7 +47,7 @@
 // a `Remudero-Task` trailer would be a false credit and a run-shaped branch a lie about origin.
 // What makes them safe to admit is that their diffs touch no code — a fact about the DIFF, which
 // no author can misspell and no pusher can forge by renaming a branch. A head whose changed paths
-// are ALL non-code (`isNonCodePath` / `NON_CODE_PATH_PATTERNS`, `src/run-task.ts`, imported rather
+// are ALL non-code (`isNonCodePath` / `NON_CODE_PATH_PATTERNS`, `src/lib/head-shapes.ts`, imported rather
 // than re-spelled here — see this file's own filing-subject import above for the same discipline)
 // is admitted whatever its subject says. Asked LAST, exactly like the dependency-bump form, so it
 // can only ever admit a head every earlier form already refused; one path outside the list (or an
@@ -78,15 +78,15 @@ import {
   RUN_BRANCH_UNFILED_FORM,
   isDispatchedRunBranch,
   isNonCodePath,
-} from "../src/run-task.ts";
-import { extractTaskTrailerId } from "../src/lib/review.ts";
+} from "../src/lib/head-shapes.ts";
+import { extractTaskTrailerId } from "../src/lib/untasked-review.ts";
 // W1-T3707: ONE manifest predicate, owned by the dependency-review lane. This script used to
 // keep its own BASENAME matcher, which admitted test/fixtures/onboard/repo/package.json while
 // dep-review's ROOT-ANCHORED list refused apps/dashboard/package.json -- two sources of truth
 // for one concept, disagreeing in opposite directions, with #5757 stuck between them.
-import { isDependencyDeclarationPath as isDependencyDeclarationPathFromReview, isManifestPath } from "../src/lib/dep-review.ts";
+import { isDependencyDeclarationPath as isDependencyDeclarationPathFromReview, isManifestPath } from "../src/lib/head-shapes.ts";
 
-// Re-exported so a caller/test can name these shapes without a second import of src/run-task.ts.
+// Re-exported so a caller/test can name these shapes without a second import of src/lib/head-shapes.ts.
 export { LINT_FILING_SUBJECT_RE, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, isDispatchedRunBranch, isNonCodePath };
 
 /**
@@ -205,7 +205,7 @@ export function evaluateHeadIdentityGate({ headCommitMessage, headRef, changedPa
   }
   // A gardener's own head (`gardenCheckout`): scheduled repo tending that builds no filed task and is
   // not a fleet run, so it carries neither a trailer nor a run-shaped ref. Only the registered
-  // gardeners' shape is admitted, imported from src/run-task.ts rather than re-spelled.
+  // gardeners' shape is admitted, imported from src/lib/head-shapes.ts rather than re-spelled.
   if (GARDEN_BRANCH_RE.test(String(headRef ?? ""))) {
     return { ok: true, message: `identified via its gardener head ref (${headRef})` };
   }

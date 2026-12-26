@@ -28,7 +28,7 @@ import {
 } from "./measurement-cadence.js";
 import type { WipeTestPair } from "./wipe-test.js";
 import { REVIEW_VERDICT_SETTLED_STEP } from "./review-verdict-settle.js";
-import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
+import { CHARS_PER_TOKEN, noteLedgeredSessions, renderTokenWasteReport, renderTranscriptBudgetLine, reportTokenWaste, type TokenWasteRun } from "./token-waste.js";
 import { fixedClock, systemClock } from "./clock.js";
 
 /**
@@ -1394,7 +1394,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
     lines: [
       `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
-      ...renderTokenWasteReport(report),
+      renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
     ],
     measured: true,
   };
