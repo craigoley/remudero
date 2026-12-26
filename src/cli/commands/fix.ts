@@ -2713,7 +2713,7 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
     /** W1-T18018: the reviewer's own scope read, the ops record as of `headSha`'s merge base. Omitted, no finding is asked again. */
     readScopeAtMergeBase?: (headSha: string) => Promise<OpsMergeBaseScope>;
     /** The one-week trial of fix-pin-request.ts: its clock and the filing judge, so a test asks no model. */
-    pinRequest?: Partial<PinRequestJudgePorts> & { now?: () => number };
+    pinRequest?: Partial<PinRequestJudgePorts> & { clock?: Clock };
     opsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight"> & {
       catalogLookup?: Omit<TaskLookupOptions, "stateDir">;
       io?: Partial<OpsScopeAmendmentIo>;
@@ -4089,7 +4089,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   };
   // fix-pin-request.ts: a task record is what a request amends, so an unfiled pull request or one with no files asks for none.
   const pinTrialOpen = () => !unfiledScope && prNumber !== undefined && (opts.task.files ?? []).length > 0 &&
-    (deps.pinRequest?.now ?? systemClock.now)() < PIN_REQUEST_TRIAL_END_MS;
+    (deps.pinRequest?.clock ?? systemClock).now() < PIN_REQUEST_TRIAL_END_MS;
   /** Asks the filing judge for the older assertions this round's uncommitted change replaces, and for the amendment that names
    *  them. Undefined when it may not ask, or got no yes: the refusal then stands as it did before the trial. */
   const requestReplacedPins = async (round: { refusal: string; base: string; evidence: FixEvidence; report: string; headSha: string;

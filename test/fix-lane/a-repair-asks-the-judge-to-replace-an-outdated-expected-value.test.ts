@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parseDocument } from "yaml";
 
+import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import type { TaskFileInput } from "#src/lib/feedback-landing.js";
 import { outdatedTestNote, PIN_REQUEST_TRIAL_END_MS, pinRequestJudgeInput, pinsThatAdmit, rulePinRequest } from "#src/lib/fix-pin-request.js";
@@ -126,7 +127,7 @@ function fixture(t: TestContext, over: { verdict?: RiskJudgeVerdict | Error; pro
             return { landed: [recordPath], prUrl: "https://github.com/acme/ops/pull/17", waiting: [], refused: [], setAside: [], pushed: true };
           },
         },
-        pinRequest: { now: () => over.now ?? PIN_REQUEST_TRIAL_END_MS - 1, confidenceThreshold: () => 0.8, judge: async (input) => {
+        pinRequest: { clock: fixedClock(over.now ?? PIN_REQUEST_TRIAL_END_MS - 1), confidenceThreshold: () => 0.8, judge: async (input) => {
           asked.push(input);
           const verdict = over.verdict ?? low;
           if (verdict instanceof Error) throw verdict;
