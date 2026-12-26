@@ -428,6 +428,7 @@ import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gar
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { liveRepeatPorts } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
@@ -37720,7 +37721,7 @@ export function productionMechanicalPort(opts: {
           const origin = task.origin ?? "";
           if (origin.startsWith("scout:")) {
             if (scoutRows === undefined) {
-              const read = reader(opts.stateDir, { sinceTs: new Date(nowMs - SCOUT_WINDOW_MS).toISOString(), step: scoutSteps, refuseIncomplete: true });
+              const read = readScoutLedgerRows(reader, opts.stateDir, new Date(nowMs - SCOUT_WINDOW_MS).toISOString(), scoutSteps);
               if (!read.ok) throw new Error(`incomplete ledger union: ${read.unread.join(", ")}`);
               scoutRows = withoutScoutWaits(read.rows);
             }
