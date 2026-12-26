@@ -18,7 +18,7 @@ import { fileURLToPath } from "node:url";
 
 import { listRuleSuites } from "../src/lib/ci-parity.ts";
 import { COVERAGE_SOURCE_FILE } from "../src/lib/coverage-narrow.ts";
-import { diffWords, emptyReport, NEARBY_TEST_FILE, planSuites, rankByWords, runPlan } from "../src/lib/nearby-suites.ts";
+import { diffWords, emptyReport, NEARBY_TEST_FILE, planSuites, rankByWords, repeatedReds, runPlan } from "../src/lib/nearby-suites.ts";
 import { gateDetailTail, gateTimeoutBin } from "../src/lib/preopen-gate.ts";
 import { redactProofOutput } from "../src/lib/proofExecutor.ts";
 import { isMainModule, parseArgv } from "./lib/argv.mjs";
@@ -26,6 +26,7 @@ import { ruleSuiteConcurrency, runRuleSuitesConcurrently, spawnSuiteCaptured, su
 import { loadManifest } from "./test-tier-manifest.mjs";
 
 const MANIFEST = fileURLToPath(new URL("./test-tier-manifest.json", import.meta.url));
+const RECENT_REDS = new URL("./recent-red-suites.json", import.meta.url);
 /** BACKSTOP: how much of a failure's text is redacted; a report keeps far less of it. */
 const TAIL_CHARS = 64 * 1024;
 const DAY_MS = 24 * 60 * 60_000;
@@ -50,6 +51,7 @@ export function planCheckout(repo, main, part) {
   return planSuites({
     head_sha, base_sha, part, manifest: loadManifest(MANIFEST),
     own: changed.filter((path) => present.has(path)), ranked: words.size === 0 ? [] : rankByWords(words, texts()), rule: listRuleSuites(repo),
+    recent: repeatedReds(JSON.parse(readFileSync(RECENT_REDS, "utf8"))).filter((path) => present.has(path)),
     atBase: new Set(paths("ls-tree", "-r", "-z", "--name-only", base_sha)),
   });
 }

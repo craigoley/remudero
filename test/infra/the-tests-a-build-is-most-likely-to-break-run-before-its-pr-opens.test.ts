@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 import {
   diffWords, emptyReport, failureText, HOSTED_LIMITS, planSuites, predictedWallMs, RANKED_BUDGET_MS, RANKED_LONGEST_MS, RANKED_SUITES,
-  rankByWords, readSuiteRun, runPlan, type PlannedSuite, type SuiteChild, type SuitePlan, type SuiteReport,
+  rankByWords, readSuiteRun, repeatedReds, runPlan, type PlannedSuite, type SuiteChild, type SuitePlan, type SuiteReport,
 } from "#src/lib/nearby-suites.js";
 // @ts-expect-error Repository script ports have no emitted declarations.
 import { main, planCheckout, reportLines, runCheckout } from "#scripts/nearby-suites.mjs";
@@ -41,7 +41,7 @@ test("nearby suites: a test that only reads the changed file as text ranks first
 
 const names = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `test/${prefix}-${String(i).padStart(3, "0")}.test.ts`);
 const planned = (over: Partial<Parameters<typeof planSuites>[0]>, parts = 3) => Array.from({ length: parts }, (_, i) => planSuites({
-  head_sha: HEAD, base_sha: BASE, part: `${i + 1}/${parts}`, own: [], ranked: [], rule: [], atBase: new Set(), manifest: { files: {} }, ...over,
+  head_sha: HEAD, base_sha: BASE, part: `${i + 1}/${parts}`, own: [], ranked: [], recent: [], rule: [], atBase: new Set(), manifest: { files: {} }, ...over,
 }));
 
 test("nearby suites: the parts share one plan with no suite twice, own tests first, and as many ranked suites as their own time allows", () => {
@@ -57,7 +57,7 @@ test("nearby suites: the parts share one plan with no suite twice, own tests fir
   assert.deepEqual(of("ranked"), ranked.slice(0, RANKED_SUITES).filter((suite) => suite !== ranked[1]), "the first places, without the one that is too long");
   assert.deepEqual(plans[0]!.left_out, [ranked[1]], "which is named");
   for (const { suites, predicted_ms } of plans) {
-    const order = (planned: PlannedSuite) => ["own", "ranked", "rule"].indexOf(planned.source);
+    const order = (planned: PlannedSuite) => ["own", "ranked", "recent", "rule"].indexOf(planned.source);
     assert.deepEqual(suites, [...suites].sort((x, y) => order(x) - order(y) || y.ms - x.ms), "the likeliest failures first, and of each kind the longest first");
     assert.equal(predicted_ms, predictedWallMs(suites.map(({ ms }) => ms)));
   }
@@ -69,7 +69,19 @@ test("nearby suites: the parts share one plan with no suite twice, own tests fir
   assert.equal(tight.flatMap((plan) => plan.suites).filter(({ source }) => source === "ranked").length, 3, "a long list of rule suites takes no ranked suite's place");
   assert.deepEqual(tight[2]!.left_out, long.slice(3));
   assert.deepEqual([predictedWallMs([]), predictedWallMs([9, 5, 4, 3])], [0, 9]);
-  for (const part of ["0/3", "4/3", "3", "1/0"]) assert.throws(() => planSuites({ head_sha: HEAD, base_sha: BASE, part, own: [], ranked: [], rule: [], atBase: new Set(), manifest: { files: {} } }), /is not a part/);
+  for (const part of ["0/3", "4/3", "3", "1/0"]) assert.throws(() => planSuites({ head_sha: HEAD, base_sha: BASE, part, own: [], ranked: [], recent: [], rule: [], atBase: new Set(), manifest: { files: {} } }), /is not a part/);
+});
+
+test("nearby suites: a test that lately failed on several branches runs without a word in common with the diff", () => {
+  const listed = repeatedReds({ suites: { "test/once.test.ts": 1, "test/walks-b.test.ts": 2, "test/often.test.ts": 7, "test/walks-a.test.ts": 2, "test/endless.test.ts": 3 } });
+  assert.deepEqual(listed, ["test/often.test.ts", "test/endless.test.ts", "test/walks-a.test.ts", "test/walks-b.test.ts"]);
+  const files = { ...Object.fromEntries(listed.map((suite) => [suite, 40_000])), "test/endless.test.ts": RANKED_LONGEST_MS + 1, "test/near.test.ts": RANKED_LONGEST_MS, "test/nearer.test.ts": RANKED_LONGEST_MS };
+  const [plan] = planned({ ranked: ["test/near.test.ts", "test/nearer.test.ts", "test/often.test.ts"], recent: listed, rule: ["test/walks-b.test.ts"], manifest: { files } }, 1);
+  assert.deepEqual(plan!.suites.map(({ suite, source }) => [suite, source]), [
+    ["test/near.test.ts", "ranked"], ["test/nearer.test.ts", "ranked"], ["test/often.test.ts", "ranked"],
+    ["test/walks-a.test.ts", "recent"], ["test/walks-b.test.ts", "recent"],
+  ], "each suite once, and the ranked ones' time is not theirs");
+  assert.deepEqual(plan!.left_out, ["test/endless.test.ts"]);
 });
 
 const summary = (fail: number) => `ℹ tests 3\nℹ fail ${fail}\n`;

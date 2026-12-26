@@ -4,6 +4,7 @@
  * On 2026-12-25, 13 of 55 pull requests were red on their first CI run. Most broke an older test, and the others broke a
  * repository rule. The older test shared rare words with the diff each time, also when it imported nothing from the
  * changed file. So the plan holds the diff's own tests, the test files that share the rarest words with it, and every rule suite.
+ * A test that walks all of `src/` can break without a word in common, so those that lately failed on several branches run too.
  *
  * A failure is judged as `attributeFailure` (coverage-narrow.ts) judges one: run again alone at the head, then at the merge
  * base. What cannot be judged is said, and is never a pass. scripts/nearby-suites.mjs is the edge: git, files, processes.
@@ -18,12 +19,14 @@ const WORD = /[A-Za-z_][A-Za-z0-9_]{5,}/g;
 export const COMMON_WORD_SHARE = 0.05;
 /** PRIMARY CONTROL: how far down the ranking a test is still worth its time. The tests CI found stood at places 1 to 20. */
 export const RANKED_SUITES = 24;
+/** PRIMARY CONTROL: a suite that failed on one branch may say more about that branch than about the suite. */
+export const REPEATED_RED_BRANCHES = 2;
 /**
- * PRIMARY CONTROL: the recorded test time the ranked suites may add. They have their own allowance, so a longer list of rule
- * suites never pushes them out without a word.
+ * PRIMARY CONTROL: the recorded test time the ranked suites may add, and the recently red ones as much again. Each has its
+ * own allowance, so a longer list of another kind never pushes them out without a word.
  */
 export const RANKED_BUDGET_MS = 300_000;
-/** PRIMARY CONTROL: the longest a ranked suite may take alone. A longer one would set when the whole part ends. */
+/** PRIMARY CONTROL: the longest a ranked or recently red suite may take alone. A longer one would set when the whole part ends. */
 export const RANKED_LONGEST_MS = 120_000;
 /** Four processes on a hosted runner work off the recorded times as fast as three would alone: 1,014 s took 356 s. */
 export const EFFECTIVE_WORKERS = 3;
@@ -68,8 +71,14 @@ export function rankByWords(words: ReadonlySet<string>, texts: Iterable<readonly
     .sort((a, b) => b.score - a.score || (a.suite < b.suite ? -1 : 1)).map((row) => row.suite);
 }
 
+/** The suites of scripts/recent-red-suites.json that failed on several branches, the most often first. The test gardener keeps the list. */
+export function repeatedReds({ suites }: { suites: Record<string, number> }): string[] {
+  return Object.entries(suites).filter(([, branches]) => branches >= REPEATED_RED_BRANCHES)
+    .sort(([a, x], [b, y]) => y - x || (a < b ? -1 : 1)).map(([suite]) => suite);
+}
+
 /** In the order in which they are run, so that a part that runs out of time has reached the likeliest failures. */
-const SOURCES = ["own", "ranked", "rule"] as const;
+const SOURCES = ["own", "ranked", "recent", "rule"] as const;
 export type SuiteSource = (typeof SOURCES)[number];
 export interface PlannedSuite { suite: string; source: SuiteSource; ms: number; at_base: boolean }
 export interface SuitePlan {
@@ -77,7 +86,7 @@ export interface SuitePlan {
   /** How long this part's suites should take on a hosted runner. */
   predicted_ms: number;
   suites: PlannedSuite[];
-  /** Ranked suites that did not fit {@link RANKED_BUDGET_MS}, in any part. */
+  /** Ranked or recently red suites that did not fit {@link RANKED_BUDGET_MS}, in any part. */
   left_out: string[];
 }
 
@@ -85,7 +94,7 @@ export interface PlanInput {
   head_sha: string; base_sha: string;
   /** `k/n`, both from 1. */
   part: string;
-  own: readonly string[]; ranked: readonly string[]; rule: readonly string[];
+  own: readonly string[]; ranked: readonly string[]; recent: readonly string[]; rule: readonly string[];
   /** The test files of the merge base. */
   atBase: ReadonlySet<string>;
   /** scripts/test-tier-manifest.json, as the harness has it. */
@@ -109,14 +118,16 @@ export function planSuites(input: PlanInput): SuitePlan {
   // The first list that holds a suite names its source.
   const source = new Map<string, SuiteSource>(input.own.map((suite) => [suite, "own"]));
   const left_out: string[] = [];
-  let spent = 0;
-  for (const suite of input.ranked.filter((ranked) => !source.has(ranked)).slice(0, RANKED_SUITES)) {
-    if (weight(suite) > RANKED_LONGEST_MS || spent + weight(suite) > RANKED_BUDGET_MS) {
-      left_out.push(suite);
-      continue;
+  for (const [kind, list] of [["ranked", input.ranked], ["recent", input.recent]] as const) {
+    let spent = 0;
+    for (const suite of list.filter((listed) => !source.has(listed)).slice(0, RANKED_SUITES)) {
+      if (weight(suite) > RANKED_LONGEST_MS || spent + weight(suite) > RANKED_BUDGET_MS) {
+        left_out.push(suite);
+        continue;
+      }
+      spent += weight(suite);
+      source.set(suite, kind);
     }
-    spent += weight(suite);
-    source.set(suite, "ranked");
   }
   for (const suite of input.rule) if (!source.has(suite)) source.set(suite, "rule");
   const mine = balanceFilesByDuration([...source.keys()], manifest, parts)[index - 1] as string[];
@@ -124,7 +135,7 @@ export function planSuites(input: PlanInput): SuitePlan {
   const suites = mine.map((suite) => ({ suite, source: source.get(suite)!, ms: Math.round(weight(suite)), at_base: atBase.has(suite) }))
     .sort((a, b) => SOURCES.indexOf(a.source) - SOURCES.indexOf(b.source) || b.ms - a.ms);
   return { head_sha: input.head_sha, base_sha: input.base_sha, part, predicted_ms: predictedWallMs(suites.map(({ ms }) => ms)), suites,
-    left_out: left_out.filter((suite) => !source.has(suite)) };
+    left_out: [...new Set(left_out)].filter((suite) => !source.has(suite)) };
 }
 
 /** What a suite's own process came back with. */

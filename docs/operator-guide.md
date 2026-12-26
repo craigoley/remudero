@@ -350,7 +350,7 @@ The `implement.preopen_gate` ledger row says which gate decided a build: `decide
 `host_decides` gives the reason whenever the host's gate decided. `RMD_PREOPEN_GATE=full` always uses the host's gate.
 
 The same GitHub run has three more parts. They run the tests the build is most likely to break: its own, those that share
-the rarest words with its diff, and every rule suite. Each part uploads a report, `suites.json`, whose `result` is `pass`,
+the rarest words with its diff, those that lately failed on several branches, and every rule suite. Each part uploads a report, `suites.json`, whose `result` is `pass`,
 `fail` or `incomplete`; `failing` lists only tests that fail twice at the head and not at its merge base with main. No
 build waits for these reports or is decided by them yet. To run the same tests by hand, on a clean checkout of a head
 with its dependencies installed:
