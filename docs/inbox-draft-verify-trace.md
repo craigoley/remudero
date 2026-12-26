@@ -10,8 +10,7 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
 
 1. `inboxDraftPrompt` is the prompt-side writer of the inbox draft's verification policy:
    `src/lib/inbox.ts:2034` instructs the Architect to emit `verify: auto`, except for a task
-   declaring a `.github/workflows/` path (`src/lib/inbox.ts:2123-2124`; the earlier anchor
-   `src/lib/inbox.ts:2098` now holds the retracted-rounds text, not this exception). Its worked example writes
+   declaring a `.github/workflows/` path (`src/lib/inbox.ts:2123-2124`). Its worked example writes
    `verify: auto` at `src/lib/inbox.ts:1978`. The material producer of the fragment is the
    drafting model's answer: `runDraftRung` builds this prompt at `src/lib/inbox.ts:3127` and
    parses the worker transcript at `src/lib/inbox.ts:3106`. The prompt directs the value;
@@ -63,8 +62,7 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
    defined at `src/lib/task-linter.ts:1642`: a file's trimmed path, with a leading `./`
    removed, starts with `.github/workflows/`. `src/lib/inbox.ts:18` imports it. The exception
    is the test at `src/lib/inbox.ts:3055` (verify human with `workflowPaths(task).length === 0`
-   is blocked), with its message at :3056-3060. The earlier anchor `src/lib/inbox.ts:3029`
-   now holds the `parseTasksFromYaml` call, and the inbox-local `declaresWorkflowPath` no
+   is blocked), with its message at :3056-3060. The inbox-local `declaresWorkflowPath` no
    longer exists. This exception permits human verification; it does not itself rewrite the
    value. `test/inbox/inbox-reuses-the-workflowpaths-export-from-drain-without-an-import-cycle.test.ts`
    pins this: it asserts inbox keeps no local copy of the predicate.
