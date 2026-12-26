@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess, type ExecFileOptionsWithStringEncoding } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { clockFromMillisFn, type Clock } from "./clock.js";
@@ -45,8 +46,13 @@ export interface SpawnRequest {
   /** The child's whole environment; absent means this process's own at call time, exactly as a direct spawn. */
   env?: NodeJS.ProcessEnv;
   input?: string | Buffer;
+  /** Files in place of pipes, for output too large for the pipe: the child writes `out` (created or emptied) and reads
+   *  `in`, or nothing when absent. `input` and stdout's `maxBuffer` do not apply, and the result's `stdout` is empty. */
+  files?: { in?: string; out: string };
   timeoutMs?: number;
   killSignal?: NodeJS.Signals;
+  /** A child still running this long after the signal at `timeoutMs` is sent SIGKILL. */
+  escalateAfterMs?: number;
   maxBuffer?: number;
   /** W1-T17788: once this aborts the child is sent SIGTERM; the request still settles only when the child has exited. */
   stop?: AbortSignal;
@@ -112,10 +118,24 @@ export interface SpawnHelperOptions {
 /** The helper's whole program: CommonJS on `node -e`, so it loads nothing from this repository. */
 export const HELPER_SOURCE = String.raw`
 const cp = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:os");
 const rl = require("node:readline").createInterface({ input: process.stdin });
 const running = new Map();
 const b64 = (v) => Buffer.isBuffer(v) ? v.toString("base64") : Buffer.from(String(v ?? "")).toString("base64");
+const onFiles = (req, answer) => {
+  const fds = [];
+  const open = (path, flags) => { fds.push(fs.openSync(path, flags)); return fds.at(-1); };
+  try {
+    const child = cp.spawn(req.file, req.args, { cwd: req.cwd, env: req.env,
+      stdio: [req.files.in === undefined ? "ignore" : open(req.files.in, "r"), open(req.files.out, "w"), "pipe"] });
+    const said = [];
+    child.stderr?.on("data", (chunk) => said.push(chunk));
+    child.on("error", (err) => answer(err, "", Buffer.concat(said)));
+    child.on("close", (code, signal) => answer({ code: code ?? undefined, signal }, "", Buffer.concat(said)));
+    return child;
+  } finally { for (const fd of fds) fs.closeSync(fd); }
+};
 rl.on("line", (line) => {
   let req;
   try { req = JSON.parse(line); } catch (error) {
@@ -132,7 +152,8 @@ rl.on("line", (line) => {
       timedOut, stdout: b64(stdout), stderr: b64(stderr) }) + "\n");
   };
   try {
-    child = cp.execFile(req.file, req.args, { cwd: req.cwd, env: req.env, maxBuffer: req.maxBuffer, encoding: "buffer" }, answer);
+    child = req.files ? onFiles(req, answer)
+      : cp.execFile(req.file, req.args, { cwd: req.cwd, env: req.env, maxBuffer: req.maxBuffer, encoding: "buffer" }, answer);
   } catch (error) {
     answer(error, "", ""); /* Reason: a spawn that throws settles as that error, as execFile's own does. */
   }
@@ -147,6 +168,7 @@ rl.on("line", (line) => {
       if (child.exitCode !== null || child.signalCode !== null) return;
       timedOut = true;
       child.kill(req.killSignal || "SIGTERM");
+      if (req.escalateAfterMs > 0) timer = setTimeout(() => child.kill("SIGKILL"), req.escalateAfterMs);
     }, req.timeoutMs);
   }
   child.stdin?.on("error", () => {});
@@ -167,6 +189,25 @@ function settled(code: unknown, signal: unknown, stdout: string, stderr: string)
   return out;
 }
 
+type ChildAnswer = (err: { code?: unknown; signal?: unknown } | null, stdout: unknown, stderr: unknown) => void;
+
+/** A direct child on {@link SpawnRequest.files}: the same few lines as `onFiles` in {@link HELPER_SOURCE}. */
+function startOnFiles(request: SpawnRequest, files: NonNullable<SpawnRequest["files"]>, answer: ChildAnswer): ChildProcess {
+  const fds: number[] = [];
+  const open = (path: string, flags: string): number => { const fd = openSync(path, flags); fds.push(fd); return fd; };
+  try {
+    const child = spawn(request.file, [...(request.args ?? [])], { cwd: request.cwd, env: request.env,
+      stdio: [files.in === undefined ? "ignore" : open(files.in, "r"), open(files.out, "w"), "pipe"] });
+    const said: Buffer[] = [];
+    child.stderr?.on("data", (chunk: Buffer) => { said.push(chunk); });
+    child.on("error", (error) => { answer(error as Error & { code?: unknown }, "", Buffer.concat(said)); });
+    child.on("close", (code, signal) => { answer({ code: code ?? undefined, signal }, "", Buffer.concat(said)); });
+    return child;
+  } finally {
+    for (const fd of fds) closeSync(fd); // The child holds its own copies.
+  }
+}
+
 /** The direct path, the one every fallback takes: a spawn from this process, its fork on this loop. */
 export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock(), reason?: string):
   Promise<SpawnResult> {
@@ -176,7 +217,7 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
   return new Promise((resolve) => {
     let bound: LoopBound | undefined;
     let release = (): void => {};
-    const answer = (err: (Error & { code?: unknown; signal?: unknown }) | null, stdout: unknown, stderr: unknown): void => {
+    const answer: ChildAnswer = (err, stdout, stderr) => {
       bound?.cancel();
       release();
       resolve({ ...settled(err?.code, err?.signal, String(stdout ?? ""), String(stderr ?? "")), via: "direct",
@@ -186,8 +227,9 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
     let child: ChildProcess;
     try {
       // No execFile `timeout`: that is a wall-clock timer, which on a held loop destroys a finished child's stdout.
-      child = execFile(request.file, [...(request.args ?? [])], { cwd: request.cwd, env: request.env,
-        maxBuffer: request.maxBuffer, encoding: "utf8" }, answer);
+      child = request.files !== undefined ? startOnFiles(request, request.files, answer)
+        : execFile(request.file, [...(request.args ?? [])], { cwd: request.cwd, env: request.env,
+          maxBuffer: request.maxBuffer, encoding: "utf8" }, answer);
     } catch (error) {
       // Reason: execFile throws on an argument it refuses; that settles as its error code, never as a throw.
       syncMs = now() - began;
@@ -195,7 +237,7 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
       return;
     }
     if (request.timeoutMs !== undefined && request.timeoutMs > 0) {
-      bound = boundChildByLoopTime(child, request.timeoutMs, { killSignal: request.killSignal });
+      bound = boundChildByLoopTime(child, request.timeoutMs, { killSignal: request.killSignal, escalateAfterMs: request.escalateAfterMs });
     }
     child.stdin?.on("error", () => { /* Reason: a child that exits before reading its input settles by its exit. */ });
     child.stdin?.end(request.input);
@@ -291,8 +333,8 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
       if (why !== undefined) return routed(runDirect(request, clock, why), request.file);
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
-        env: request.env ?? process.env, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
-        niceness: options.niceness?.(request.file),
+        env: request.env ?? process.env, files: request.files, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
+        escalateAfterMs: request.escalateAfterMs, niceness: options.niceness?.(request.file),
         // JSON has no Infinity: it would arrive as null, which execFile reads as a bound of nothing at all.
         maxBuffer: request.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : request.maxBuffer,
         input: request.input === undefined ? undefined : Buffer.from(request.input).toString("base64") });
@@ -460,7 +502,6 @@ function unroutable(options: ExecFileRoutedOptions): string | undefined {
   if (extra.length > 0) return `unsupported_option: ${extra.map(([key]) => key).join(",")}`;
   if (options.encoding !== undefined && options.encoding !== "utf8" && options.encoding !== "utf-8") return "unsupported_encoding";
   if (typeof options.killSignal === "number") return "numeric_kill_signal";
-  if (options.escalateAfterMs !== undefined && options.escalateAfterMs > 0) return "escalation_requested";
   return undefined;
 }
 
@@ -523,8 +564,40 @@ export function execFileRouted(file: string, args: readonly string[], options: E
   }
   return helper.run({ file, args, cwd: options.cwd === undefined ? undefined : String(options.cwd), env: options.env,
     timeoutMs: options.timeout, killSignal: typeof options.killSignal === "string" ? options.killSignal : undefined,
-    maxBuffer: options.maxBuffer, input: options.input, stop: options.stop }).then((result) => {
+    escalateAfterMs: options.escalateAfterMs, maxBuffer: options.maxBuffer, input: options.input, stop: options.stop }).then((result) => {
     if (result.exitCode === 0 && result.error === undefined && !result.timedOut) return { stdout: result.stdout, stderr: result.stderr };
     throw failure(file, args, result, options);
   });
+}
+
+/** How {@link routedAnswer} names and bounds one call. */
+export interface RoutedAnswerBounds {
+  /** What a stopped call is named as, such as `git fetch`. */
+  what: string;
+  timeoutMs: number;
+  /** How long a program that ignores SIGTERM may linger before SIGKILL. */
+  graceMs: number;
+}
+
+/**
+ * One program as an exit answer that never rejects, through {@link execFileRouted}. Exit N is N. A program stopped at its
+ * bound is 1 with stderr naming the bound. One ended by a signal, one that never started, and one whose answer was lost
+ * with the helper are 1 with stderr naming why, so none reads as an answer the program gave.
+ */
+export async function routedAnswer(file: string, args: readonly string[], bounds: RoutedAnswerBounds):
+  Promise<{ status: number; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileRouted(file, args,
+      { encoding: "utf8", maxBuffer: 1 << 26, timeout: bounds.timeoutMs, escalateAfterMs: bounds.graceMs });
+    return { status: 0, stdout, stderr };
+  } catch (error) {
+    const failed = error as Error & { code?: unknown; stdout?: string; stderr?: string };
+    const stdout = failed.stdout ?? "";
+    const stderr = failed.stderr ?? "";
+    if (error instanceof LoopBoundedChildTimeout) {
+      const said = stderr.trim() ? ` ${file.split("/").pop()} said: ${stderr.trim()}` : "";
+      return { status: 1, stdout, stderr: `${bounds.what} timed out after ${bounds.timeoutMs}ms and was killed.${said}` };
+    }
+    return { status: typeof failed.code === "number" ? failed.code : 1, stdout, stderr: stderr || failed.message };
+  }
 }

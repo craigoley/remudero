@@ -74,7 +74,7 @@ export function renderTaskRecordContext({ taskId, recordPath, recordAbsent, crit
 }
 
 function renderCriteria(criteria: ReadonlyArray<AcceptanceCriterion>, heading: string): string {
-  const rendered = criteria.map((c, i) => `    (${String.fromCharCode(97 + i)}) ${c.claim}\n        proof: ${c.proof}`);
+  const rendered = visibleCriteria([...criteria]).map((c, i) => `    (${String.fromCharCode(97 + i)}) ${c.claim}\n        proof: ${c.proof}`);
   return rendered.length ? `\n    ${heading}:\n${rendered.join("\n")}` : "";
 }
 
@@ -92,7 +92,7 @@ function absentRecordNotice(taskId: string): string {
 
 export function renderAbsentTaskRecordContext(taskId: string, criteria: ReadonlyArray<AcceptanceCriterion> = []): string {
   return `${absentRecordNotice(taskId)} ${citation(`plan#${taskId}`)}` +
-    renderCriteria(visibleCriteria([...criteria]), "Acceptance criteria, as dispatched");
+    renderCriteria(criteria, "Acceptance criteria, as dispatched");
 }
 
 // The original criteria-only form for callers without a worker-tree resolution result.
@@ -102,7 +102,7 @@ function unlocatedRecord(taskId: string, criteria: ReadonlyArray<AcceptanceCrite
     "acceptance criteria from it are in this prompt. Look for it inside your own worktree, in " +
     `${MONOLITH_LOCATION} or in ${SHARD_LOCATION}, and read it before you build. ` +
     `${citation(`plan#${taskId}`)}` +
-    renderCriteria(visibleCriteria([...criteria]), "Acceptance criteria, as dispatched")
+    renderCriteria(criteria, "Acceptance criteria, as dispatched")
   );
 }
 

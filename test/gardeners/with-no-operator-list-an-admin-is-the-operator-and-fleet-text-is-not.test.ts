@@ -216,7 +216,14 @@ test("W1-T15283 criterion 1: legacy fleet thumbs-ups never gain admin authority 
   const configured = answers(t, [reaction(7, "listed-operator", "+1", "User", afterAnswer)],
     () => assert.fail("configured operator needs no permission lookup"), ["listed-operator"]);
   seedDecline(configured.root);
-  assert.equal((await configured.pass()).accepted, 1, "the configured list still governs explicit authority");
+  // W1-T19176, operator ruling 2026-12-26: a listed operator's late +1 may be the old writer's too, so it answers nothing.
+  assert.deepEqual(await configured.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  assert.deepEqual(configured.rows.map(r => [r.origin, r.reason]), [["issue#42:reaction:7", "fleet-acknowledgement-unattributed"]]);
+
+  const declined = answers(t, [reaction(8, "listed-operator", "-1", "User", afterAnswer)],
+    () => assert.fail("configured operator needs no permission lookup"), ["listed-operator"]);
+  seedDecline(declined.root);
+  assert.equal((await declined.pass()).accepted, 1, "the configured list still governs explicit authority");
 });
 
 test("W1-T15283 criterion 2: admin speech keeps issues and unreadable permissions prevent closing and refreshing", async t => {

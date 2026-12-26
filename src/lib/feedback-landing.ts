@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { execFile, execFileSync } from "node:child_process";
 import { isDeepStrictEqual, promisify } from "node:util";
+import { execFileRouted } from "./spawn-helper.js";
 import { secretScanArgs } from "./worktree-git.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
 import {
@@ -407,11 +408,22 @@ function defaultGh(): GhExec {
 
 const execFileAsync = promisify(execFile);
 
-/** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here. */
-function defaultGitAsync(root: string): GitExecAsync {
+/** The code of a git whose answer was lost with the spawn helper that started it: whether it had its effect is unknown. */
+const ANSWER_LOST = "helper_died_in_flight";
+const answerLost = (e: unknown): boolean => (e as { code?: unknown })?.code === ANSWER_LOST;
+
+/** {@link defaultGit} as an awaited child process (W1-T5672): the per-poll sweep's network verbs run here.
+ *  W1-T19139: the daemon's spawn helper starts it, so the loop pays a pipe write and not a copy of its own page tables.
+ *  INVARIANT a-lost-push-is-never-repeated: a push whose answer was lost fails, and the next pass reads the remote
+ *  first. Any other landing command can run twice, so it is asked again. */
+function defaultGitAsync(root: string, exec: typeof execFileRouted = execFileRouted): GitExecAsync {
   return async (args, opts) => {
-    const run = async (argv: string[]) =>
-      (await execFileAsync("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const start = async (argv: string[]) =>
+      (await exec("git", ["-C", root, ...argv], { encoding: "utf8", maxBuffer: GIT_OUTPUT_BYTES, env: opts?.env ?? process.env })).stdout;
+    const run = (argv: string[]) => start(argv).catch((e: unknown) => {
+      if (!answerLost(e) || argv === args && args[0] === "push") throw e;
+      return start(argv);
+    });
     const scan = secretScanArgs(args);
     if (scan) await run(scan);
     return run(args);
@@ -1471,6 +1483,7 @@ export function pushFailure(branch: string, e: unknown): string {
     seen.add(link);
     parts.push(String((link as Error)?.message ?? link));
   }
+  if (answerLost(e)) return `the answer to the push of ${branch} was lost, so the next pass reads the branch before it pushes: ${parts.join(": caused by ")}`;
   return `${branch} was not pushed, and no lease was lost, so nothing was re-derived: ${parts.join(": caused by ")}`;
 }
 
@@ -3755,13 +3768,15 @@ async function releaseSetAsideTaskIdAsync(
 export async function landTaskFilesAsync(root: string, inputs: readonly TaskFileInput[], opts: LandTaskFilesOpts): Promise<TaskFilesLandingResult> {
   const { planPrPreflight, ...landOpts } = opts;
   const preflight = planPrPreflight ?? ((sha, pr) => planPrPreflightAtCommitAsync(root, sha, pr, { log: opts.log }));
-  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts) }), preflight);
+  // W1-T19139: all git that gives an id back keeps its direct start; only the landing's git goes through the helper.
+  const releaseGitAsync = landOpts.gitAsync ?? (landOpts.git ? undefined : defaultGitAsync(root, execFileAsync));
+  return driveLandingAsync(taskFilesLandingSteps(root, inputs, { ...landOpts, ...asyncSeamsOf(root, landOpts), releaseGitAsync }), preflight);
 }
 
 function* taskFilesLandingSteps(
   root: string,
   inputs: readonly TaskFileInput[],
-  opts: Omit<LandTaskFilesOpts, "planPrPreflight">,
+  opts: Omit<LandTaskFilesOpts, "planPrPreflight"> & { releaseGitAsync?: GitExecAsync },
 ): PreflightSteps<TaskFilesLandingResult> {
   const result: TaskFilesLandingResult = { landed: [], waiting: [], refused: [], setAside: [], pushed: false };
   const { stateRoot } = opts;
@@ -3789,7 +3804,8 @@ function* taskFilesLandingSteps(
       f.repository === undefined ? !isPlanDestination : f.repository === repository);
     // W1-T13169: the reservations are in the public repository. A landing into the plan destination reads them
     // only through the git its caller gives for that repository; its own git would ask the destination.
-    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : opts.gitAsync!);
+    const releaseGit = opts.releaseGitAsync ?? opts.gitAsync!;
+    const reservationGit = opts.reservationGitAsync ?? (isPlanDestination ? undefined : releaseGit);
     scratchDir = mkdtempSync(join(tmpdir(), `rmd-${kind.branch}-`));
     const scratch = scratchDir;
     const env = { ...process.env, GIT_INDEX_FILE: join(scratch, "index") };
@@ -3859,7 +3875,7 @@ function* taskFilesLandingSteps(
         return id === undefined ? { id_release: "no_id" } : { reserved_id: id, id_release: "kept_main_holds_path", id_release_detail: kept };
       }
       const target = {
-        git: opts.gitAsync!, planDir: relative(root, resolveRepoLayout(root).planDir),
+        git: releaseGit, planDir: relative(root, resolveRepoLayout(root).planDir),
         // W1-T17987: a landing into the public repository asks the plan destination too.
         elsewhere: () => (isPlanDestination ? [] : planDestinationPlacesAsync(join(stateRoot, "state"))),
         // The refused file has left the queue by now, so an id found here is another file's.

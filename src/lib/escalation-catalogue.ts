@@ -2486,6 +2486,19 @@ export async function escalateClaimStallCleared(
 const NO_START_ESCALATED_STEP = "dispatch.no_start.escalated";
 const NO_START_CLEARED_STEP = "dispatch.no_start.cleared";
 
+/** W1-T16768: the newest start in `starts` (the shared `queueDispatchRunStarts` rows) strictly after `afterMs`, by `ts`: the
+ *  issue garden's `newestQueueDispatchStartAfter` test, so the two modules answer one question one way. */
+function newestStartAfter(starts: ReadonlySet<Record<string, unknown>>, afterMs: number): Record<string, unknown> | undefined {
+  if (!Number.isFinite(afterMs)) return undefined;
+  let newest: Record<string, unknown> | undefined;
+  let newestAt = afterMs;
+  for (const row of starts) {
+    const at = typeof row.run_id === "string" && typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
+    if (Number.isFinite(at) && at > newestAt) { newest = row; newestAt = at; }
+  }
+  return newest;
+}
+
 /**
  * W1-T14608: the page for a fleet that started no task past its measured pick gap while a lane was free and a task was
  * dispatchable. DEDUP IS ON THE NEWEST STARTED RUN (W1-T13249's rule), never on the `run.start` of a refused run: if the
@@ -2501,7 +2514,15 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
     if (row.step === NO_START_ESCALATED_STEP) lastEscalatedIdx = i;
     else if (starts.has(row)) lastStartIdx = i;
   });
-  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastStartIdx) return;
+  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastStartIdx) {
+    // W1-T16768: a queue dispatch can start AFTER the start the page names yet BEFORE the page's own row (an operator
+    // `run-task` during the stall). The issue garden resolves such a page by timestamp, so the catalogue closes it by the
+    // same test; the episode is then over, so no new page opens on this call.
+    const later = newestStartAfter(starts, Date.parse(String(rows[lastEscalatedIdx]!.last_start_at)));
+    if (later === undefined) return;
+    closeNoStartPages(openNoStartPages(rows), typeof later.task_id === "string" ? later.task_id : "daemon", undefined, ctx);
+    return;
+  }
 
   // W1-T16313: a start followed an open page this process never saw (a restart, or a start the daemon's in-memory
   // clock missed), so close it before the new episode opens its own: at most one no-start page is open.

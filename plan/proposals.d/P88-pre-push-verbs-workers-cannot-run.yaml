@@ -15,6 +15,9 @@
 # W1-T15569 (fixture-copy census needs the harness-staged test; git metadata not writable) ask a later rung to run their checks.
 # R142: test-slow-shard (#24164), rmd census-membership (W1-T15540; shared FETCH_HEAD unwritable), coverage shards (W1-T15611,
 # W1-T19028) and fixture-copy census after staging (W1-T15877) are each left for a later rung to rerun.
+# R145: W1-T16637's fix rounds (twice) and W1-T19111's say they could run none of `rmd census-membership`,
+# `comment-load-signal`, `source-size-ratchet` or the census prechecks the prompt names; W1-T15885 asks that
+# `renderFixPrompt` (src/lib/prompt-render.ts:691) stop telling shell-less rounds to run `rmd census-membership`.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open

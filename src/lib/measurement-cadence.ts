@@ -1864,7 +1864,7 @@ export interface VerifyHumanCadenceResult {
    *  releases nor stages an ask for; the machine-filing judge's landing owns the write. Absent reads as none. */
   deferredToRules?: string[];
   /** W1-T4083: the release judge's running audit; absent when the audit did not run. */
-  releaseAudit?: { releases: number; escalations: number; merged: number; failed: number; alerts: string[] };
+  releaseAudit?: { releases: number; escalations: number; merged: number; failed: number; alerts: string[]; unreadArchives: number };
   /** W1-T14641: why this pass judged no ops catalog record although a destination is named; absent when it read one. */
   opsRefusal?: string;
   status: "clear" | "judged" | "refused";

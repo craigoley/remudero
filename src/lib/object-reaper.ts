@@ -1159,6 +1159,17 @@ function clearUnchangedGcLog({ path, stat: original }: GcLogFile): boolean {
 }
 
 const maintenanceInFlight = new Set<string>();
+/** W1-T19167: git older than 2.41 leaves unreachable objects below the prune age loose, so `gc --auto` stays due and every new
+ *  worktree, which has no gc.log of its own yet, repeats the whole gc for nothing. `gc.cruftPacks` keeps them in one pack with
+ *  their ages, as newer git does by itself. A value that is already there wins; prune age, refs and automatic runs stay git's. */
+async function ensureCruftPacks(repo: string, timeoutMs: number): Promise<string> {
+  const present = await runMaintenanceGit(repo, ["config", "--default", "absent", "--get", "gc.cruftPacks"], timeoutMs);
+  if (!present.ok) return `unreadable: ${present.error}`;
+  if (present.stdout.trim() !== "absent") return present.stdout.trim();
+  // A peer may hold the config lock: the row says so, and the next pass tries again.
+  const written = await runMaintenanceGit(repo, ["config", "--local", "gc.cruftPacks", "true"], timeoutMs);
+  return written.ok ? "enabled" : `not written: ${written.error}`;
+}
 
 export async function runRepositoryMaintenance(
   repo: string, statePath: string, policy: MaintenancePolicy,
@@ -1179,6 +1190,7 @@ export async function runRepositoryMaintenance(
   let closedIssue: string | undefined;
   let operatorError: string | undefined;
   let receiptError: string | undefined;
+  let cruftPacks: string | undefined;
   const started = clock.now();
   const emit = (outcome: string, reason: string) => log(`repository_maintenance.${outcome}`, {
     repo, kind: kind ?? "survey", outcome, reason, duration_ms: Math.max(0, clock.now() - started),
@@ -1193,6 +1205,7 @@ export async function runRepositoryMaintenance(
     leftovers_kept: leftovers.kept.map((k) => `${k.path}: ${k.reason}`),
     prune_expire: prune?.expire ?? (prune === undefined ? undefined : "git-default"), prune_inputs: prune?.inputs,
     operator_issue: state?.operatorIssue, operator_issue_closed: closedIssue, operator_error: operatorError, boot_receipt_error: receiptError,
+    cruft_packs: cruftPacks,
   });
   const jittered = (backoff: number) =>
     Math.min(policy.maxBackoffMs, Math.round(backoff * (1 + (deps.random ?? Math.random)() * 0.2)));
@@ -1227,6 +1240,7 @@ export async function runRepositoryMaintenance(
     state = readMaintenanceState(statePath);
     // W1-T10750: escalation is the "operator has been told" tier, never a stop; the retry window alone gates a pass.
     if (started < Math.max(state.nextEligibleAt, state.nextSurveyAt)) return;
+    cruftPacks = await ensureCruftPacks(repo, Math.min(policy.timeoutMs, 30000));
     if (state.lastOutcome === "running") {
       const wasEscalated = state.escalated;
       state.lastOutcome = "fail";

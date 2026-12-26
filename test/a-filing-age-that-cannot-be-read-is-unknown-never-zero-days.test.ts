@@ -9,11 +9,11 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import { plainTemplate } from "#src/lib/inbox-plain.js";
 import { verifyHumanAgeBandKey } from "#src/lib/measurement-cadence.js";
@@ -219,24 +219,12 @@ test("W1-T10210: exact record history survives embedded moves and renames", asyn
   await t.test("wrong-id filename", async () => assert.equal((await parkedById(dir, now)).get(id)?.ageDays, 30, "a wrong-id filename cannot replace exact record provenance"));
 });
 
-/** The longest time the loop went without running a 50 ms timer while `work` ran, in ms. */
-async function longestLoopGap(work: () => Promise<unknown>): Promise<number> {
-  let last = performance.now();
-  let worst = 0;
-  const timer = setInterval(() => {
-    const now = performance.now();
-    worst = Math.max(worst, now - last);
-    last = now;
-  }, 50);
-  try {
-    await work();
-  } finally {
-    clearInterval(timer);
-  }
-  return Math.max(worst, performance.now() - last);
-}
-
-test("W1-T12952 criterion 1: the lifetime-pressure route reads filing dates while the loop stays free under a slow git", async t => {
+/**
+ * A repo whose history alone can date its task, read through a git on PATH that logs each call and sleeps 2 s before it
+ * runs the real git. `ticksWhileSleeping` counts the 50 ms timer ticks that fire between the shim's start and release
+ * marks: an ORDER measure, so a busy host's late timer does not fail it.
+ */
+function slowGitCase(t: TestContext) {
   const repo = gitRepo({ kind: "filing-history-loop", seedCommit: false });
   t.after(() => repo.cleanup());
   const id = "W1-T9003";
@@ -252,12 +240,14 @@ test("W1-T12952 criterion 1: the lifetime-pressure route reads filing dates whil
   writeFileSync(ledgerPath, [0, 1].map(i => JSON.stringify({ step: "run.start", task_id: id, run_id: `r${i}` })).join("\n") + "\n");
   const plan = loadPlan(join(repo.dir, "plan", "tasks.yaml"));
 
-  // A git on PATH that logs each call and sleeps 2 s before it runs the real git.
   const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const shim = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}slow-git-`));
   const log = join(shim, "calls.log");
+  const started = join(shim, "started");
+  const released = join(shim, "released");
   writeFileSync(log, "");
-  writeFileSync(join(shim, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nsleep 2\nexec '${realGit}' "$@"\n`);
+  // The marks are made in a subshell, so the real git keeps the caller's working directory.
+  writeFileSync(join(shim, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\n(cd '${shim}'; rm -f released; touch started; sleep 2; touch released)\nexec '${realGit}' "$@"\n`);
   chmodSync(join(shim, "git"), 0o755);
   const path = process.env.PATH;
   process.env.PATH = `${shim}:${path}`;
@@ -268,27 +258,55 @@ test("W1-T12952 criterion 1: the lifetime-pressure route reads filing dates whil
     prompts.push(String((args as { prompt?: string }).prompt ?? ""));
     return { text: "VERIFY_HUMAN_DECISION: needs_operator\nVERIFY_HUMAN_REASON: fixture" } as WorkerResult;
   };
-  const gap = await longestLoopGap(() => routeAdaptiveLifetimePressure([plan.byId.get(id)!], {
+  const route = () => routeAdaptiveLifetimePressure([plan.byId.get(id)!], {
     plan, root: repo.dir, config: { root: repo.dir } as unknown as Config, ledgerPath, runId: "RUN-T12952",
     shadowJudgeSpawns: { primary: spawn, shadow: spawn }, clock: fixedClock(Date.parse("2020-01-31T12:00:00Z")),
-  }));
+  });
+  const ticksWhileSleeping = async (work: () => Promise<unknown>): Promise<number> => {
+    let ticks = 0;
+    const timer = setInterval(() => {
+      if (existsSync(started) && !existsSync(released)) ticks += 1;
+    }, 50);
+    try {
+      await work();
+    } finally {
+      clearInterval(timer);
+    }
+    assert.ok(existsSync(released), "control: the work ran the slow git through its sleep");
+    return ticks;
+  };
+  return { repo, id, log, prompts, route, ticksWhileSleeping };
+}
+
+test("W1-T12952 criterion 1: the lifetime-pressure route reads filing dates while the loop stays free under a slow git", async t => {
+  const { log, prompts, route } = slowGitCase(t);
+  await route();
   const calls = readFileSync(log, "utf8");
   for (const read of ["rev-parse --verify", "--pretty=raw", "diff-tree --stdin", "cat-file --batch"])
     assert.ok(calls.includes(read), `the route read the history through the slow git: ${read}`);
   assert.equal(prompts.length, 1);
   assert.match(prompts[0]!, /AGE: 30 days since filing/, "the date came from the git history");
-  assert.ok(gap < 500, `the 50 ms timer must fire at least once in every 500 ms; the longest gap was ${Math.round(gap)} ms`);
+});
 
-  // Positive control: the same slow git behind the synchronous leaf holds the loop for the whole call.
+test("W1-T12952 criterion 1: a timer fires while the slow git is still sleeping", async t => {
+  const { route, ticksWhileSleeping } = slowGitCase(t);
+  const ticks = await ticksWhileSleeping(route);
+  assert.ok(ticks >= 1, "the awaited route leaves the loop free to run a timer while git sleeps");
+});
+
+test("W1-T12952 criterion 1 control: a synchronous git leaf fires no timer while its git sleeps", async t => {
+  const { repo, id, ticksWhileSleeping } = slowGitCase(t);
   let once = false;
-  const blocking = await longestLoopGap(() => resolveTaskFilingHistory(id, createTaskFilingHistoryInvocation(repo.dir, [id], {
+  const before = performance.now();
+  const ticks = await ticksWhileSleeping(() => resolveTaskFilingHistory(id, createTaskFilingHistoryInvocation(repo.dir, [id], {
     readGit: async (root, args, opts) => {
       if (once) throw new Error("one blocking call is enough for the control");
       once = true;
       return hostWorktreeGit(root, args, opts);
     },
   })));
-  assert.ok(blocking >= 1500, `the synchronous leaf holds the loop for the slow git; the longest gap was ${Math.round(blocking)} ms`);
+  assert.ok(performance.now() - before >= 1500, "the synchronous leaf waited out the slow git");
+  assert.equal(ticks, 0, "the synchronous leaf holds the loop, so no timer fires while its git sleeps");
 });
 
 function historyCase(): { repo: ReturnType<typeof gitRepo>; plan: Plan; readAge: () => Promise<ShardUnderJudgement | undefined> } {

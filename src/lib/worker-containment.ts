@@ -16,6 +16,7 @@ import { createHash } from "node:crypto";
 import type { Socket } from "node:net";
 import { resolve } from "node:path";
 import type { SpawnedProcess as SdkSpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
+import { WORKER_SCOPE_ENV } from "./live-write-guard.js";
 
 /** Env var names carrying run/task/scope attribution into a spawned worker's
  * child process — inherited automatically by every descendant that does not
@@ -24,7 +25,7 @@ import type { SpawnedProcess as SdkSpawnedProcess } from "@anthropic-ai/claude-a
  * default), so run/task/scope markers support orphan ownership; gardener context never does. */
 export const RUN_ID_ENV = "REMUDERO_RUN_ID";
 export const TASK_ID_ENV = "REMUDERO_TASK_ID";
-export const WORKER_SCOPE_ENV = "REMUDERO_WORKER_SCOPE";
+export { WORKER_SCOPE_ENV };
 
 export const GARDENER_ORIGIN_ENV = "REMUDERO_GARDENER_ORIGIN";
 /** PRIMARY CONTROL: a carrier holds only the version, garden name, and UUID. */
