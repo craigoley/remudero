@@ -3106,6 +3106,26 @@ function opsCatalogShadowRow(
   }
 }
 
+/** W1-T15840: a refused schedule holds no filing age, yet its filing snapshot still dates tasks. Observation only: pick
+ *  waits and starvation rows read these times; ordering, the expedite yield included, never does. */
+export interface DispatchObservationContext extends DispatchValueContext {
+  readonly observationFiledAtByTaskId?: ReadonlyMap<string, number>;
+}
+
+/** {@link dispatchReadySince}, plus the later of an observation-only filing time and the last dependency's merge. */
+function observedReadySince(
+  eligible: readonly Task[], context: DispatchObservationContext | undefined, nowMs: number,
+  mergedAtById: ReadonlyMap<string, number>,
+): Map<string, number> {
+  const readySince = dispatchReadySince(eligible, context, nowMs, mergedAtById);
+  for (const task of eligible) {
+    const filedAt = context?.observationFiledAtByTaskId?.get(task.id);
+    if (filedAt === undefined) continue;
+    readySince.set(task.id, Math.max(filedAt, ...task.depends_on.map(dep => mergedAtById.get(dep) ?? -Infinity)));
+  }
+  return readySince;
+}
+
 export function dispatchPickPayload(
   task: Task, site: "tick" | "lane-refill", eligible: readonly Task[], context: DispatchValueContext | undefined,
   started: readonly Task[], occupied: readonly Task[], observed: ObservedScopeByTask, readyWaitMs?: number,
@@ -6186,6 +6206,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   const pickWaits = dispatchPickWaits(bootReads.live, SWEEP_BOUND_WINDOW);
   const readySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
     dispatchReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
+  const observedReadySinceFor = (eligible: readonly Task[], context: DispatchValueContext | undefined, nowMs: number) =>
+    observedReadySince(eligible, context, nowMs, starvationLedger.mergedAtById);
   const captureExpediteFrontier = (plan: Plan, opts: NextRunnableOpts, limit: number) => {
     const lanes = opts.expediteLanes ?? (opts.inFlight?.length ?? 0) + limit;
     if (!previousStartExpedited || lanes > 1 || limit <= 0) return captureDispatchFrontier(plan, opts);
@@ -6204,7 +6226,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     occupied: readonly Task[], context: DispatchValueContext | undefined) => {
     const nowMs = daemonClock.now();
     const bound = starvationWaitBound(pickWaits);
-    const readySinceById = readySinceFor([...eligible, ...picked], context, nowMs);
+    const readySinceById = observedReadySinceFor([...eligible, ...picked], context, nowMs);
     for (const task of picked) {
       const readySince = readySinceById.get(task.id);
       const wait = readySince === undefined ? NaN : nowMs - readySince;
@@ -6236,7 +6258,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     const nowMs = daemonClock.now();
     const filtered = { ...declined, [RETIRED_STILL_OPEN_REASON]: retiredStillOpenIds(current.tasks) };
     for (const row of observeDispatchFrontier({ eligible, picked, filtered, context, nowMs,
-      readySinceById: readySinceFor(eligible, context, nowMs), lastRowDayByReason: frontierSummaryDays })) {
+      readySinceById: observedReadySinceFor(eligible, context, nowMs), lastRowDayByReason: frontierSummaryDays })) {
       frontierSummaryDays.set(row.reason, utcDayOf(nowMs));
       log(DISPATCH_FRONTIER_SUMMARY_STEP, { ...row });
     }
