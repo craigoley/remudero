@@ -565,6 +565,18 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const keepLines = Boolean(options.writeBehind);
   // W1-T13665: each row's line as the load read it, so the first commit after a boot reuses unchanged rows' bytes.
   const loadedLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
+  /** W1-T19113: with no data file and no collection receipt, nothing has written this repository's snapshot yet, so there
+   *  is no load to refuse. A receipt without its data file, or any other filesystem error, is still a refusal. */
+  const neverWritten = (error: unknown): boolean => {
+    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+    try {
+      io.stat(boardClosedCollectionPath(root, owner, repo));
+      return false;
+    } catch (receiptError) {
+      // deliberate: only an absent receipt says never written; any other error answers false, and the refusal is logged.
+      return (receiptError as NodeJS.ErrnoException)?.code === "ENOENT";
+    }
+  };
   const load = (): SnapshotState => {
     let size = 0;
     try {
@@ -573,6 +585,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       if (!st.isFile) throw new SnapshotRefusal("not_file");
       if (!Number.isSafeInteger(size) || size < 0 || size > maxBytes) throw new SnapshotRefusal("oversized");
     } catch (error) {
+      if (neverWritten(error)) return {};
       const reason = error instanceof SnapshotRefusal ? error.reason : "missing";
       log("board_snapshot.load_refused", "snapshot", 0, size, reason);
       return {};
