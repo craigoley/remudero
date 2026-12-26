@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { mergePlanBlobs } from "#src/lib/plan.js";
-import { planCandidates, planInventory, type PlanOpsRead } from "#src/lib/plan-gardener.js";
+import { planCandidates, planGardenSpec, type PlanOpsRead } from "#src/lib/plan-gardener.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const localTask = "W1-T1";
@@ -41,7 +41,16 @@ function world(t: TestContext) {
     repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
     repo.git("reset", "-q", "--hard", checkoutHead);
   };
-  const inventory = (opsRead?: PlanOpsRead) => planInventory(repo.dir, join(repo.dir, "state"), opsRead);
+  const inventory = (opsRead: PlanOpsRead = { outcome: "off" }) => {
+    const spec = planGardenSpec({
+      repoRoot: repo.dir,
+      stateDir: join(repo.dir, "state"),
+      openWorkspace: () => { throw new Error("this proof only reads inventory"); },
+      log: () => {},
+    }, { read: () => opsRead, land: () => assert.fail("inventory must never land an edit") });
+    assert.ok(spec.inventoryAsync);
+    return spec.inventoryAsync();
+  };
   return { repo, dir, monolith, publishMain, inventory };
 }
 
@@ -53,40 +62,41 @@ function opsDependent(): PlanOpsRead {
     shards: new Map([[dependent, path]]), sources: new Map([[path, text]]) };
 }
 
-test("W1-T19076 criterion 1: a dependency held only on origin/main is not retired as unknown", (t) => {
+test("W1-T19076 criterion 1: a dependency held only on origin/main is not retired as unknown", async (t) => {
   const w = world(t);
   w.publishMain("file the dependency", () => writeFileSync(join(w.dir, `${dependency}-new.yaml`), record(dependency)));
-  const inventory = w.inventory(opsDependent());
+  const inventory = await w.inventory(opsDependent());
   assert.ok(inventory.known?.has(dependency));
   assert.deepEqual(planCandidates(inventory, w.repo.dir), []);
 });
 
-test("W1-T19076 criterion 2: a task merged on origin/main but not in the checkout is not reopened", (t) => {
+test("W1-T19076 criterion 2: a task merged on origin/main but not in the checkout is not reopened", async (t) => {
   const w = world(t);
   w.publishMain(`implement task\n\nRemudero-Task: ${localTask}`, () => writeFileSync(join(w.repo.dir, "implementation.ts"), "export {};\n"));
-  assert.equal(w.inventory().all[0]?.id, localTask);
-  assert.deepEqual(w.inventory().open, []);
+  const inventory = await w.inventory();
+  assert.equal(inventory.all[0]?.id, localTask);
+  assert.deepEqual(inventory.open, []);
 });
 
-test("W1-T19076 criterion 3: an unparseable origin/main plan retires no dependent as unknown", (t) => {
+test("W1-T19076 criterion 3: an unparseable origin/main plan retires no dependent as unknown", async (t) => {
   const w = world(t);
   w.publishMain("introduce an unreadable plan", () => writeFileSync(w.monolith, "[unclosed\n"));
-  const inventory = w.inventory(opsDependent());
+  const inventory = await w.inventory(opsDependent());
   assert.equal(inventory.known, undefined);
   assert.deepEqual(planCandidates(inventory, w.repo.dir), []);
 });
 
-test("W1-T19076 criterion 4: a dependency neither ref holds still retires its dependent", (t) => {
+test("W1-T19076 criterion 4: a dependency neither ref holds still retires its dependent", async (t) => {
   const w = world(t);
   w.publishMain("add an unrelated file", () => writeFileSync(join(w.repo.dir, "unrelated"), "other\n"));
-  const inventory = w.inventory(opsDependent());
+  const inventory = await w.inventory(opsDependent());
   assert.deepEqual(planCandidates(inventory, w.repo.dir).map(({ target, retirement }) => [target, retirement]), [[dependent, "retired"]]);
 });
 
-test("W1-T19076 criterion 5: a task merged on neither ref stays open", (t) => {
+test("W1-T19076 criterion 5: a task merged on neither ref stays open", async (t) => {
   const w = world(t);
   w.publishMain("add an unrelated file", () => writeFileSync(join(w.repo.dir, "unrelated"), "other\n"));
-  const inventory = w.inventory();
+  const inventory = await w.inventory();
   assert.deepEqual(inventory.open.map(task => task.id), [localTask]);
   assert.deepEqual(planCandidates(inventory, w.repo.dir), []);
 });

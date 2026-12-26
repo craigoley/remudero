@@ -8,7 +8,7 @@ import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./g
 import { bestNearDuplicate } from "./knowledge-dedup.js";
 import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
-import { loadPlan, loadPlanAtRefAsync, readBlobsAtRef, type GitBlobRunner, type MergedResolver, type Plan, type RetirementReason, type Task } from "./plan.js";
+import { loadPlan, loadPlanAtRefAsync, readBlobsAtRefAsync, type MergedResolver, type Plan, type RetirementReason, type Task } from "./plan.js";
 import { heldRebuildOf } from "./parked-pr-remedy.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
 import { planPrPreflightAtCommitAsync, type PlanPrPreflightInput } from "./plan-pr-emitter.js";
@@ -131,18 +131,23 @@ export const DUPLICATE_TITLE_SIMILARITY = 1;
 
 const TRAILER_RE = /^Remudero-Task:[ \t]+([A-Za-z0-9][A-Za-z0-9-]*)[ \t]*$/gm;
 const TRAILER_LOG_MAX_BUFFER = 32 * 1024 * 1024;
+const TRAILER_LOG_ARGS = ["log", "--format=%B", "--grep=^Remudero-Task:"];
+
+function trailerTaskIds(log: string): Set<string> {
+  return new Set([...log.matchAll(TRAILER_RE)].map((match) => match[1]!));
+}
 
 /** A merge may reach main before the daemon refreshes merge-credit.json. A trailer in reachable
  * main history is a reason to HOLD a retirement proposal, not to grant build credit: the durable
  * credit resolver also checks PR scope and the independent head-branch path. */
-export function mainTrailerTaskIds(repoRoot: string, tip = "HEAD"): Set<string> {
-  const result = spawnSync("git", ["-C", repoRoot, "log", "--format=%B", "--grep=^Remudero-Task:", tip], {
+export function mainTrailerTaskIds(repoRoot: string): Set<string> {
+  const result = spawnSync("git", ["-C", repoRoot, ...TRAILER_LOG_ARGS, "HEAD"], {
     encoding: "utf8", maxBuffer: TRAILER_LOG_MAX_BUFFER,
   });
   if (result.status !== 0 || result.error) {
     throw new Error(`plan gardener: cannot read task trailers from main history: ${result.error?.message ?? String(result.stderr ?? "").trim()}`);
   }
-  return new Set([...result.stdout.matchAll(TRAILER_RE)].map((m) => m[1]!));
+  return trailerTaskIds(result.stdout);
 }
 
 /** W1-T16794: the trailer commits `git log` prints in {@link OPS_TRAILER_LOG_ARGS}' shape, newest first, as task id → the
@@ -161,37 +166,51 @@ function codeTrailerCommits(log: string): Map<string, string> {
 
 const OPS_TRAILER_LOG_ARGS = ["log", "--grep=^Remudero-Task:", "--format=%x1e%H%n%B%x1d", "--name-only"];
 
+interface UpstreamPlanInventory {
+  taskIds?: readonly string[];
+  trailerIds: ReadonlySet<string>;
+}
+
 /** Both upstream reads use the same commit even if a concurrent fetch advances origin/main. */
-function upstreamPlanIds(repoRoot: string, monolith: string, inMain: Set<string>): string[] | undefined {
-  const runGit: GitBlobRunner = (args, input, opts) => execFileSync("git", ["-C", repoRoot, ...args], {
-    encoding: "utf8", input, maxBuffer: opts?.maxBuffer ?? TRAILER_LOG_MAX_BUFFER,
-  });
+async function upstreamPlanInventory(repoRoot: string): Promise<UpstreamPlanInventory> {
+  const runGit = (args: string[], input?: string, opts?: { maxBuffer?: number }) =>
+    hostWorktreeGitAsync(repoRoot, args, { input, maxBuffer: opts?.maxBuffer ?? TRAILER_LOG_MAX_BUFFER });
   const ref = "refs/remotes/origin/main";
+  let trailerIds = new Set<string>();
   try {
-    const row = runGit(["for-each-ref", "--format=%(refname) %(objectname)", ref])
-      .split("\n").find(line => line.startsWith(`${ref} `));
-    if (!row) return [];
+    const refs = await runGit(["for-each-ref", "--format=%(refname) %(objectname)", ref]);
+    const row = refs.split("\n").find(line => line.startsWith(`${ref} `));
+    if (!row) return { taskIds: [], trailerIds };
     const tip = row.slice(ref.length + 1);
-    for (const id of mainTrailerTaskIds(repoRoot, tip)) inMain.add(id);
-    const path = relative(repoRoot, monolith);
-    const shardDir = join(dirname(path), "tasks.d");
-    const shards = runGit(["ls-tree", "-r", "--name-only", "-z", tip, "--", shardDir])
-      .split("\0").filter(file => /\.ya?ml$/.test(file));
-    const paths = [path, ...shards];
-    return readBlobsAtRef(runGit, tip, paths).flatMap((text, index) => planTextTaskIds(text, `${tip}:${paths[index]}`));
+    trailerIds = trailerTaskIds(await runGit([...TRAILER_LOG_ARGS, tip]));
+    const monolith = relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith);
+    const shardDir = join(dirname(monolith), "tasks.d");
+    const listing = await runGit(["ls-tree", "-r", "--name-only", "-z", tip, "--", shardDir]);
+    const paths = [monolith, ...listing.split("\0").filter(file => /\.ya?ml$/.test(file))];
+    const texts = await readBlobsAtRefAsync(runGit, tip, paths);
+    const taskIds = texts.flatMap((blob, index) => planTextTaskIds(blob, `${tip}:${paths[index]}`));
+    return { taskIds, trailerIds };
   } catch {
     // A present but unreadable upstream plan cannot prove that a dependency is unknown.
-    return undefined;
+    return { trailerIds };
   }
 }
 
-/** `reserved`: the ids `refs/rmd-id/` holds (a reserved id is not unknown), or `"unreadable"` when they cannot be read. */
-export function planInventory(repoRoot: string, stateDir: string, opsRead: PlanOpsRead = { outcome: "off" }, reserved: ReadonlySet<string> | "unreadable" = new Set()): PlanInventory {
+/** `reserved`: the ids `refs/rmd-id/` holds (a reserved id is not unknown), or `"unreadable"` when they cannot be read.
+ * The asynchronous gardener supplies upstream evidence; synchronous inventory callers still read their checkout. */
+export function planInventory(
+  repoRoot: string,
+  stateDir: string,
+  opsRead: PlanOpsRead = { outcome: "off" },
+  reserved: ReadonlySet<string> | "unreadable" = new Set(),
+  upstream?: UpstreamPlanInventory,
+): PlanInventory {
   const layout = resolveRepoLayout(repoRoot);
   const plan = loadPlan(layout.planMonolith);
   const credited = loadCreditStore(join(stateDir, "merge-credit.json"));
   const inMain = mainTrailerTaskIds(repoRoot);
-  const upstream = upstreamPlanIds(repoRoot, layout.planMonolith, inMain);
+  for (const id of upstream?.trailerIds ?? []) inMain.add(id);
+  const upstreamIds = upstream === undefined ? [] : upstream.taskIds;
   const ops = opsRead.outcome === "ok" ? opsRead : undefined;
   const all = [...plan.tasks, ...(ops?.tasks ?? [])];
   const open = all.filter((t) => t.status === "queued" && !t.retirement && !credited[t.id] && !inMain.has(t.id));
@@ -199,8 +218,8 @@ export function planInventory(repoRoot: string, stateDir: string, opsRead: PlanO
     open, all, shards: planShards(repoRoot),
     ...(ops ? { ops: { pin: ops.pin, tasks: ops.tasks, shards: ops.shards, sources: ops.sources,
       ...(ops.repo === undefined ? {} : { repo: ops.repo }), ...(ops.landed === undefined ? {} : { landed: ops.landed }) } } : {}),
-    ...(opsRead.outcome === "unavailable" || reserved === "unreadable" || upstream === undefined
-      ? {} : { known: new Set([...all.map((t) => t.id), ...upstream, ...reserved]) }),
+    ...(opsRead.outcome === "unavailable" || reserved === "unreadable" || upstreamIds === undefined
+      ? {} : { known: new Set([...all.map((t) => t.id), ...upstreamIds, ...reserved]) }),
   };
 }
 
@@ -620,8 +639,8 @@ export function planStateAgreementGarden(
 export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): GardenSpec<PlanGardenClass, PlanInventory, PlanGardenAction, GardenCheckout> {
   // The ops catalog the pass's own inventory read: an ops edit is made on those bytes, so apply reads them from here.
   let readOps: PlanOpsCatalog | undefined;
-  const inventoryOf = (opsRead: PlanOpsRead, reserved?: ReadonlySet<string> | "unreadable"): PlanInventory => {
-    const inv = planInventory(deps.repoRoot, deps.stateDir, opsRead, reserved);
+  const inventoryOf = (opsRead: PlanOpsRead, reserved?: ReadonlySet<string> | "unreadable", upstream?: UpstreamPlanInventory): PlanInventory => {
+    const inv = planInventory(deps.repoRoot, deps.stateDir, opsRead, reserved, upstream);
     readOps = inv.ops;
     return inv;
   };
@@ -636,8 +655,9 @@ export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): Gar
     // A sync caller cannot await the catalog read, so with an ops seam it sees the ops catalog as unreadable.
     inventory: () => inventoryOf(opsSeam ? { outcome: "unavailable", reason: "sync-read" } : { outcome: "off" }),
     ...(opsSeam ? { inventoryAsync: async () => {
-      const opsRead = await opsSeam.read();
-      return inventoryOf(opsRead, opsSeam.reservedIds ? (await opsSeam.reservedIds()) ?? "unreadable" : undefined);
+      const [opsRead, upstream] = await Promise.all([opsSeam.read(), upstreamPlanInventory(deps.repoRoot)]);
+      const reserved = opsSeam.reservedIds ? (await opsSeam.reservedIds()) ?? "unreadable" : undefined;
+      return inventoryOf(opsRead, reserved, upstream);
     } } : {}),
     fingerprint: (inv) => `${inv.all.length}:${inv.open.map((t) => t.id).join(",")}`,
     candidates: (inv) => planCandidates(inv, deps.repoRoot),
