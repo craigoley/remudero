@@ -735,6 +735,37 @@ export function evaluateCommitTrailerGate({ trailerCommits, changedPaths, taskFi
 }
 
 /**
+ * W1-T16438 — THE ONE OPS RESOLVER for `evaluateCommitTrailerGate`'s `opsScopeForId`, shared by CI's
+ * `--commit-trailer-only` run and the author preflight (INVARIANT one-trailer-gate). For each task id a
+ * branch's trailers name that the public plan does not declare, read the CanonicalTaskScope at the public
+ * merge base; the reads are asynchronous, so they finish BEFORE the synchronous gate runs, and the map's
+ * lookup is what the gate consumes. An id whose read cannot be made (no merge base, a rejected read) maps to
+ * `unreadable`, which the gate names as an unenforced scope — never a silent pass.
+ * @param {{ trailerCommits?: Iterable<{ taskId: string }>, taskFilesForId?: (taskId: string) => readonly string[] | undefined, baseSha?: string, headSha?: string, root?: string, readOpsScope?: OpsScopeReader }} input
+ * @returns {Promise<Map<string, CanonicalTaskScope>>}
+ */
+export async function readCommitTrailerOpsScopes({ trailerCommits, taskFilesForId, baseSha, headSha, root = REPO_ROOT, readOpsScope = readOpsScopeAtMergeBase }) {
+  const scopes = new Map();
+  const pending = [];
+  for (const taskId of new Set([...(trailerCommits ?? [])].map(trailer => trailer.taskId))) {
+    if (taskFilesForId?.(taskId) !== undefined) continue;
+    scopes.set(taskId, { outcome: "unreadable" });
+    try {
+      const ancestor = scopeGit(root)(["merge-base", baseSha, headSha]).trim();
+      if (COMMIT_SHA.test(ancestor)) {
+        pending.push(Promise.resolve().then(() => readOpsScope(taskId, ancestor, root))
+          .catch(() => ({ outcome: "unreadable" }))
+          .then(scope => { scopes.set(taskId, scope); }));
+      }
+    } catch {
+      // Missing range evidence leaves this commit's ops scope explicitly unenforced.
+    }
+  }
+  await Promise.all(pending);
+  return scopes;
+}
+
+/**
  * W1-T4206 — THE TASK IDENTITY SURFACES, IN THE REVIEWER'S ORDER. `resolveReviewTaskId` (run-task.ts)
  * reads the body's `Remudero-Task:` trailer first and, absent one, the task id a fleet `run-<taskId>-<epochMs>`
  * head ref carries; `reviewCommand` then synthesizes a trailer from that recovered id. This gate and
@@ -1071,23 +1102,10 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
       mergeBaseOpsScope = { outcome: "unreadable" };
     }
   }
-  if (values["commit-trailer-only"] && planOnly) {
-    const pending = [];
-    for (const taskId of new Set((trailerCommits ?? []).map(trailer => trailer.taskId))) {
-      if (taskFilesForId?.(taskId) !== undefined) continue;
-      commitOpsScopes.set(taskId, { outcome: "unreadable" });
-      try {
-        const ancestor = scopeGit(root)(["merge-base", effectiveBaseSha, payload.headSha]).trim();
-        if (COMMIT_SHA.test(ancestor)) {
-          pending.push(Promise.resolve().then(() => readOpsScope(taskId, ancestor, root))
-            .catch(() => ({ outcome: "unreadable" }))
-            .then(scope => { commitOpsScopes.set(taskId, scope); }));
-        }
-      } catch {
-        // Missing range evidence leaves this commit's ops scope explicitly unenforced.
-      }
-    }
-    if (pending.length > 0) pendingOpsScope = Promise.all(pending).then(() => undefined);
+  // Stay synchronous (as before) when every trailer names a public-plan task: no ops read is then needed.
+  if (values["commit-trailer-only"] && planOnly && (trailerCommits ?? []).some(trailer => taskFilesForId?.(trailer.taskId) === undefined)) {
+    pendingOpsScope = readCommitTrailerOpsScopes({ trailerCommits, taskFilesForId, baseSha: effectiveBaseSha, headSha: payload.headSha, root, readOpsScope })
+      .then(scopes => { for (const [taskId, scope] of scopes) commitOpsScopes.set(taskId, scope); });
   }
   const runGate = () => {
     const result = values["commit-trailer-only"]
