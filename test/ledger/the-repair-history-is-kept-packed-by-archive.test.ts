@@ -4,7 +4,7 @@
  * every row that says how a pull request ended, and each row that names neither a task nor a pull request.
  */
 import assert from "node:assert/strict";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { setFlagsFromString, writeHeapSnapshot } from "node:v8";
@@ -69,6 +69,25 @@ test("W1-T19044 criterion 1: a reader that names its pull requests gets their ro
   assert.deepEqual(text(grown.rows), text([...seven.rows, added]));
   assert.deepEqual(text((await readSweepRepairHistory(ledger.path)).rows), text(strict(ledger.dir).rows), "a reader that names none gets every row");
 
+  // The live file's rows are kept in pieces: many small additions, one of them still being written, and a line that is no row.
+  for (let from = 0; from < 700; from += 50) {
+    ledger.append(Array.from({ length: 50 }, (_, i) => i % 9 === 0 ? row("pr.terminal", { pr_number: from + i, state: "merged" })
+      : row("fix.dispatch", { task_id: `W1-T${i % 4 === 0 ? 7 : 5000 + i}`, pr_number: i % 4 === 0 ? 7 : 5000 + i })));
+    if (from === 300) appendFileSync(ledger.path, "{torn\n");
+    const added = await readSweepRepairHistory(ledger.path, [{ taskId: "W1-T7", prNumber: 7 }]);
+    const whole = strict(ledger.dir);
+    assert.deepEqual(text(added.rows), text(whole.rows.filter((value) => value.task_id === "W1-T7" || value.pr_number === 7 || value.task_id === 1 ||
+      value.step === "pr.terminal" || value.note !== undefined)), `after ${from + 50} live rows`);
+    assert.equal(added.torn, whole.torn);
+  }
+  const last = row("fix.done", { task_id: "W1-T7", pr_number: 7, round_id: "half written" });
+  appendFileSync(ledger.path, JSON.stringify(last));
+  const newest = async () => (await readSweepRepairHistory(ledger.path, [{ taskId: "W1-T7", prNumber: 7 }])).rows.at(-1);
+  assert.deepEqual(await newest(), last, "a last line without its line break is read");
+  appendFileSync(ledger.path, "\n");
+  assert.deepEqual(await newest(), last);
+  assert.equal((await readSweepRepairHistory(ledger.path)).rows.filter((value) => value.round_id === "half written").length, 1);
+
   writeFileSync(join(ledger.dir, "ledger.2026-12-03T00-00-00-000Z.ndjson.gz"), "not gzip");
   const broken = await readSweepRepairHistory(ledger.path, pulls);
   assert.equal(broken.ok, false, "an archive that cannot be read still makes the history incomplete");
@@ -77,6 +96,8 @@ test("W1-T19044 criterion 1: a reader that names its pull requests gets their ro
 
 /** How many longer strings on the heap contain `text`, after a full collection. */
 function heldTexts(text: string, dir: string): number {
+  // JavaScript holds the last text that any pattern was matched against, here the last line read. This match takes its place.
+  assert.match("nothing", /nothing/);
   const path = writeHeapSnapshot(join(dir, "held.heapsnapshot"));
   const { strings } = JSON.parse(readFileSync(path, "utf8")) as { strings: string[] };
   rmSync(path);
@@ -84,22 +105,29 @@ function heldTexts(text: string, dir: string): number {
 }
 
 test("W1-T19044 criterion 2: between reads only the asked pull requests' rows are held open, and the memory census is told the packed size", async (scope) => {
-  const PULLS = 300;
+  const PULLS = 400;
   // Put together at run time, so the source text of this file is not counted.
   const marker = ["kept", "reason"].join("-");
   const reason = (pr: number) => `${marker} ${pr} ${"the same check failed again on this head ".repeat(20)}`;
-  const rows = (from: number) => Array.from({ length: PULLS / 3 }, (_, i) => row("fix.progress_judged", { task_id: `W1-T${from + i}`, pr_number: from + i, reason: reason(from + i) }));
-  const ledger = writeLedger([], { scope, rotations: [1, 2, 3].map((n) => ({ at: `2026-12-0${n}T00:00:00.000Z`, rows: rows(n * 1000) })) });
+  const rows = (from: number) => Array.from({ length: PULLS / 4 }, (_, i) => row("fix.progress_judged", { task_id: `W1-T${from + i}`, pr_number: from + i, reason: reason(from + i) }));
+  // The live file starts with the rows of 100 pull requests, too.
+  const ledger = writeLedger(rows(4000), { scope, rotations: [1, 2, 3].map((n) => ({ at: `2026-12-0${n}T00:00:00.000Z`, rows: rows(n * 1000) })) });
   const census = () => ledgerMemoHolders().find((holder) => holder.name === "sweep.repair-history")!;
   const read = async (pr: number) => (await readSweepRepairHistory(ledger.path, [{ taskId: `W1-T${pr}`, prNumber: pr }])).rows.map((value) => String(value.reason).length);
   const before = census()?.approx_bytes ?? 0, entries = census()?.entries ?? 0;
 
   assert.deepEqual(await read(2005), [reason(2005).length]);
-  assert.equal(heldTexts(marker, ledger.dir), 1, "one of 300 pull requests is open");
+  assert.equal(heldTexts(marker, ledger.dir), 1, "one of 400 pull requests is open, in the archives and in the live file");
   const text = PULLS * reason(2005).length, counted = census().approx_bytes - before;
   assert.equal(census().entries - entries, PULLS, "every kept row is counted");
   assert.ok(counted > 0 && counted < text / 3, `the census counts ${counted} bytes for ${text} bytes of reasons`);
 
   assert.deepEqual(await read(3005), [reason(3005).length]);
   assert.equal(heldTexts(marker, ledger.dir), 1, "the next reader's rows take the place of the last one's");
+  assert.deepEqual(await read(4005), [reason(4005).length], "a pull request whose rows are in the live file");
+  assert.equal(heldTexts(marker, ledger.dir), 1);
+  ledger.append([row("fix.progress_judged", { task_id: "W1-T4006", pr_number: 4006, reason: reason(4006) })]);
+  assert.deepEqual(await read(4005), [reason(4005).length]);
+  assert.equal(heldTexts(marker, ledger.dir), 1, "a row the live file gained is packed as well");
+  assert.equal(census().entries - entries, PULLS + 1);
 });
