@@ -30,13 +30,14 @@ function statements(db: DatabaseSync) {
  */
 export function createIndexedLifetimeAccounting(
   identitiesPerTask: number,
-  options: { maxPages?: number; database?: () => DatabaseSync; onUnavailable?: (failure: LifetimeIndexFailure) => void } = {},
+  options: { residentKeys?: number; maxPages?: number; database?: () => DatabaseSync; onUnavailable?: (failure: LifetimeIndexFailure) => void } = {},
 ) {
+  const residentLimit = options.residentKeys ?? identitiesPerTask;
   let db: DatabaseSync | undefined;
   let sql: ReturnType<typeof statements> | undefined;
   let unavailable: Unavailable | undefined;
   let lastError: string | undefined;
-  // The resident join budget still covers task tallies and terminal decisions awaiting a start.
+  // The resident budget covers one key per task, and one per terminal decision awaiting its start, across all tasks.
   // All started identity keys live in the bounded exact index, including distant replays.
   const tallies = new Map<string, LifetimeDispatchTally>();
   const earlyVerdicts = new Map<string, boolean>();
@@ -74,6 +75,7 @@ export function createIndexedLifetimeAccounting(
   try {
     const maxPages = options.maxPages ?? LIFETIME_INDEX_MAX_PAGES;
     if (!Number.isSafeInteger(identitiesPerTask) || identitiesPerTask < 1 ||
+        !Number.isSafeInteger(residentLimit) || residentLimit < 1 ||
         !Number.isSafeInteger(maxPages) || maxPages < 1 || maxPages > LIFETIME_INDEX_MAX_PAGES) throw new Error("invalid lifetime index policy");
     db = (options.database ?? (() => new DatabaseSync("")))();
     db.exec(`PRAGMA page_size=${LIFETIME_INDEX_PAGE_BYTES}; PRAGMA max_page_count=${maxPages};
@@ -103,9 +105,9 @@ export function createIndexedLifetimeAccounting(
   const tallyForRecordedTask = (taskId: string): LifetimeDispatchTally | undefined => {
     const prior = tallies.get(taskId);
     if (prior) return prior;
-    if (residentKeys() >= identitiesPerTask) {
+    if (residentKeys() >= residentLimit) {
       unavailable = "start_identity_ceiling";
-      lastError = `resident task/terminal key budget reached (${identitiesPerTask})`;
+      lastError = `resident task/terminal key budget reached (${residentLimit})`;
       close();
       return undefined;
     }
@@ -124,7 +126,7 @@ export function createIndexedLifetimeAccounting(
           maxPages: Number(db.prepare("PRAGMA max_page_count").get()?.max_page_count),
           pageBytes: Number(db.prepare("PRAGMA page_size").get()?.page_size),
           cacheKiBHint: -Number(db.prepare("PRAGMA cache_size").get()?.cache_size),
-          residentKeys: residentKeys(), residentLimit: identitiesPerTask };
+          residentKeys: residentKeys(), residentLimit };
       } catch (error) {
         // A failed resource query invalidates the history; fail retains its error for the caller.
         fail(error); return undefined;
@@ -155,9 +157,9 @@ export function createIndexedLifetimeAccounting(
               sql.terminal.run(Number(excluded), Number(!excluded), identity);
             }
           } else {
-            if (!earlyVerdicts.has(identity) && residentKeys() >= identitiesPerTask) {
+            if (!earlyVerdicts.has(identity) && residentKeys() >= residentLimit) {
               unavailable = "start_identity_ceiling";
-              lastError = `resident task/terminal key budget reached (${identitiesPerTask})`;
+              lastError = `resident task/terminal key budget reached (${residentLimit})`;
               close(); return;
             }
             earlyVerdicts.set(identity, excluded);

@@ -158,6 +158,15 @@ test("W1-T19183: a file that Node loads before the program is not the program", 
     ["test file", "node --test", "rmd sweep", "census.mjs", "node -e"]);
 });
 
+test("W1-T19237: the CPU ranking names the spawn helper and its short children", () => {
+  const procs = container();
+  const daemon = daemonOver(procs);
+  daemon.pass();
+  procs.set(HELPER, { ...procs.get(HELPER)!, own: 25, waited: 300 });
+  daemon.due();
+  assert.deepEqual(linesOf(daemon.rows[0]!), [["spawn helper", "spawn helper (ended children)", 3_000], ["spawn helper", "spawn helper", 200]]);
+});
+
 test("the process listing carries each process's own CPU and that of the children it waited for", () => {
   const cpu = (): { own: number; waited: number } => defaultListProcesses(DEFAULT_WALK_LIMITS).rows.find((row) => row.pid === process.pid)!.cpu!;
   const before = cpu();
