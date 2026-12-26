@@ -69,5 +69,8 @@ test("W1-T15539 criterion 5: the ledgered toolStepSignature and hashToolCall byt
   assert.equal(toolStepSignature("Read", { file_path: "/etc/hosts" }, WT), "Read:<outside>");
   const expected = createHash("sha256").update(`Read\0{"file_path":${JSON.stringify(input.file_path)}}`).digest("hex");
   assert.equal(hashToolCall({ name: "Read", input }), expected, "hashToolCall keys on the raw input");
-  assert.equal(toolCallFingerprint("Bash", { command: "ls" }, WT), hashToolCall({ name: "Bash", input: { command: "ls" } }).slice(0, 16));
+  const live = toolCallFingerprint("Bash", { command: "ls" }, WT);
+  assert.match(live, /^[0-9a-f]{16}$/);
+  assert.equal(toolCallFingerprint("Bash", { command: "ls" }, WT), live, "the same call repeats its fingerprint in this process");
+  assert.notEqual(live, hashToolCall({ name: "Bash", input: { command: "ls" } }).slice(0, 16), "the live fingerprint is keyed to the process");
 });

@@ -26,7 +26,7 @@ type FakeIo = { stdout: PassThrough; stderr: PassThrough; proc: EventEmitter };
 
 const MODELS = [
   { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", isDefault: true, defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
-  { id: "gpt-5.6-terra", displayName: "GPT-5.6-Terra", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+  { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
   { id: "gpt-5.3-codex-spark", displayName: "GPT-5.3-Codex-Spark", defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }] },
 ];
 
@@ -43,7 +43,7 @@ const CAPABILITIES: CapabilityLadder = {
   claude: { haiku: "economy", sonnet: "balanced", opus: "frontier" },
   codex: {
     economy: { low: ["gpt-5.3-codex-spark"], medium: ["gpt-5.3-codex-spark"], high: ["gpt-5.3-codex-spark"] },
-    balanced: { low: ["gpt-5.6-terra"], medium: ["gpt-5.6-terra"], high: ["gpt-5.6-terra"] },
+    balanced: { low: ["gpt-6.2-sol"], medium: ["gpt-6.2-sol"], high: ["gpt-6.2-sol"] },
     frontier: { low: ["gpt-5.6-sol"], medium: ["gpt-5.6-sol"], high: ["gpt-5.6-sol"] },
   },
 };
@@ -115,7 +115,7 @@ test("three concurrent ordinary cold reads share one app-server while preserving
     [economy, balanced, frontier].map((reading) => [reading.model, reading.effort]),
     [
       ["gpt-5.3-codex-spark", "low"],
-      ["gpt-5.6-terra", "medium"],
+      ["gpt-6.2-sol", "medium"],
       ["gpt-5.6-sol", "high"],
     ],
   );
@@ -148,7 +148,7 @@ test("W1-T3435 criterion 1: a stalled primary is recovered by one fresh hedge an
     [economy, balanced, frontier].map((reading) => [reading.readable, reading.model, reading.effort]),
     [
       [true, "gpt-5.3-codex-spark", "low"],
-      [true, "gpt-5.6-terra", "medium"],
+      [true, "gpt-6.2-sol", "medium"],
       [true, "gpt-5.6-sol", "high"],
     ],
   );
@@ -659,7 +659,7 @@ async function realCapacityExchangeDuringBlockedLoop(initializeReplyDelayMs: num
       { id: 2, method: "account/rateLimits/read" }, { id: 3, method: "model/list" },
     ], "the real child observed both protocol requests after release and before the parent resumed");
     assert.equal(result.readable, true, result.detail);
-    assert.equal(result.model, "gpt-5.6-terra");
+    assert.equal(result.model, "gpt-6.2-sol");
   } finally {
     await pending?.catch(() => undefined);
     rmSync(root, { recursive: true, force: true });

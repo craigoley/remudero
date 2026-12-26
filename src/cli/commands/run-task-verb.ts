@@ -11,7 +11,7 @@ import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
-import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
+import { recyclePauseDetail, recycleStepAsideDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
 import { observeAgentWait, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
@@ -122,6 +122,7 @@ import { computeMatchedLearningsForArm, REAL_LEARNINGS_INJECTION_DEPS, resolveWi
 import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
 import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
+import { noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
 import { decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
@@ -139,7 +140,7 @@ import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../
 import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
 import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
-import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
+import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, recordSelfCheckProofs, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
@@ -4630,7 +4631,7 @@ export async function runTask(
     // W1-T7807: the quiet-worker watchdog rides every REAL dispatch spawn (an injected spawn has no process tree to read).
     const watchedSpawn = watchDispatchSpawn(rawSpawn, {
       enabled: !opts.spawn, taskId, runId, ledgerPath, fallbackBoundMs: workerStallFallbackMs, spawnArgs: effectiveSpawnArgs, task, log,
-      provider: () => selectionAssignment?.selected.provider, recyclePending: opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)),
+      provider: () => selectionAssignment?.selected.provider, recyclePending: () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle),
       collectAfterBound: opts.atAgentWait,
     });
     return recordBenchmarkWorkerAttempt(() => providerProof.launch(() => watchedSpawn({
@@ -6486,9 +6487,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ONE call yields both the text the worker gets and the parts it was assembled from. The
     // manifest below is ledgered from THESE parts; deriving them a second time is what let the
     // manifest disagree with the prompt (see renderImplementPromptWithParts).
+    const recordDelivery = taskRecordDelivery(recordContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
     );
     // This is an output-only contract, deliberately outside `# CONTEXT`; the provenance manifest
     // still hashes the exact prompt sent to the worker below. The companion anchor append keeps a
@@ -6511,7 +6513,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // run is about to spawn with, so `rmd receipt <pr>` (src/lib/receipt.ts's buildReceipt) has a
     // ground-truth field to read instead of a fabricated one. Rides the SAME `prompt.linted` line
     // (a one-line addition, per the task's own design), never a second ledger step.
-    const recordDelivery = taskRecordDelivery(recordContract);
     log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts returned by the render, including skills.
@@ -6521,7 +6522,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
     // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
-    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${implementContractTail}${publicationRestriction}`;
+    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit, recordDelivery)}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.
@@ -6567,8 +6568,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const branch = await readPapercutRepositoryPaths(worktreePath, "HEAD", declared);
       return new Set([...base, ...declared.filter(path => branch.has(path))]);
     };
+    // The providers the build's workers really ran on, repair turns included, so its self-check can prefer another lab.
+    const implementWriters = new Set<WorkerProviderId>();
     const accountImplement = async (result: WorkerResult): Promise<WorkerResult> => {
       const worker = account(result);
+      noteWriter(implementWriters, worker);
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
@@ -6589,12 +6593,15 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
+    // A build keeps working while the recycle still waits for a fix round or a review. A CI wait never asks this.
+    const recycleCallsBuildIn = () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle);
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
-    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
+    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen,
+      recyclePending: () => string | undefined = recycleCallsBuildIn): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
       // W1-T18536: a finished build goes on to its gate and push; sent back, it would only be started again to do nothing.
       const freshness = waitingOn === "worker" ? undefined : await opts.externalWaitFreshness?.();
-      const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
+      const recycle = freshness ? undefined : recyclePending();
       if (!freshness && !recycle) return undefined;
       let undeclared: readonly string[] = [];
       try {
@@ -7239,12 +7246,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
     const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
       const settled = new AbortController();
-      const pending = opts.externalWaitRecycle;
-      const recycle = recycleYieldSignal(config.root, { release: settled.signal, ...(pending ? { readDetail: () => pending() } : {}) });
+      const recycle = recycleYieldSignal(config.root, { release: settled.signal, readDetail: recycleCallsBuildIn });
       try {
         const result = await onPushedTree(() => gate(worktreePath, recycle));
         const stopped = recycle.aborted && result.kind === "unmeasured";
-        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true) : undefined;
+        // A stopped gate measured nothing, so the run hands off even when the recycle would now let it go on.
+        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true,
+          opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root))) : undefined;
         return yielded ? { yielded } : { result };
       } finally {
         settled.abort();
@@ -7331,6 +7339,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
       task: { ...task, acceptance: [...((opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [])] },
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
+      writers: implementWriters,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
         const next = await accountImplement(await spawn({
@@ -8636,6 +8645,8 @@ export async function maybeRunImplementSelfCheck(input: {
   reviewerMount: Pick<Mount, "model" | "provider" | "effort" | "maxTurns">;
   settingsFile: string;
   config: Config;
+  /** The providers this run's workers ran on, read at each check: a continuation can add one. */
+  writers?: ReadonlySet<WorkerProviderId>;
   budgetUsd?: number;
   runId: string;
   taskId: string;
@@ -8643,20 +8654,28 @@ export async function maybeRunImplementSelfCheck(input: {
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
   timeoutMs?: number;
+  runProof?: SelfCheckProofRunner;
 }): Promise<ImplementSelfCheckOutcome | undefined> {
   const criteria = input.task.acceptance ?? [];
   const runner = input.runner;
   if (!runner || !input.gateRan || input.workerOpenedPr || criteria.length === 0) return undefined;
   const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
+  let reviewerFields: Record<string, unknown> = {};
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
-    check: async (_attempt, commitSha) => {
+    recordProofs: (headSha) => recordSelfCheckProofs({ criteria, worktreePath: input.worktreePath, headSha,
+      target: { owner: input.owner, repo: input.repo }, runProof: input.runProof }),
+    check: async (_attempt, commitSha, proofEvidencePath) => {
       const bound = new AbortController();
+      const preference = selfCheckReviewerPreference({ runWriters: input.writers ?? [], pinnedReviewer: input.reviewerMount.provider });
+      reviewerFields = selfCheckReviewerFields(preference);
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
-        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
+        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha, proofEvidencePath }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
-        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId }), bound, timeoutMs);
+        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId, excludeProviders: preference.excludeProviders }), bound, timeoutMs);
+      reviewerFields = selfCheckReviewerFields(preference, result.worker);
       return result.transcript;
     },
+    reviewerFields: () => reviewerFields,
   });
 }
