@@ -1,7 +1,8 @@
 import { stripTypeScriptTypes } from "node:module";
 import { posix } from "node:path";
 import { parse, type AnyNode, type Token } from "acorn";
-import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE, type SelfServeGit } from "./baseline-self-serve.js";
+import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE, type LedgerStepScanner, type SelfServeGit } from "./baseline-self-serve.js";
+import { ratchetEmittedSteps } from "./merged-ratchet-worker.js";
 
 /**
  * W1-T17470 invariant only-judged-edits-leave-the-scope-check: the paths outside an ops record's plain files: that review's
@@ -16,15 +17,13 @@ export interface ScopeAdmission {
   notes: string[];
 }
 
-type Scan = (sources: { path: string; text: string }[]) => Promise<ReadonlySet<string> | ReadonlyMap<string, unknown>>;
-
 export async function admittedOutsideScope(input: {
   files: readonly string[];
   diffPaths: readonly string[];
   mergeBase: string;
   headSha: string;
   git: SelfServeGit;
-  scan?: Scan;
+  scan?: LedgerStepScanner;
   /** The new tests the placement rule admits as a declared test's computed-folder home, judged against `files`. */
   placedTests?: ReadonlySet<string>;
   /** The new tests that declare one of the record's own proof titles: the rule commitWorkerEdits commits them by. */
@@ -36,7 +35,7 @@ export async function admittedOutsideScope(input: {
   if (input.diffPaths.includes(WRITE_ONLY_LEDGER_BASELINE) && !input.files.includes(WRITE_ONLY_LEDGER_BASELINE)) {
     try {
       const verdict = await judgeSelfServeRound(input.git, { priorHead: input.mergeBase, nextHead: input.headSha,
-        declaredFiles: input.files, ...(input.scan === undefined ? {} : { scan: input.scan }) });
+        declaredFiles: input.files, scan: input.scan ?? ratchetEmittedSteps });
       if (verdict.kind === "admitted") {
         paths.add(verdict.path);
         const steps = [...verdict.recordedSteps, ...verdict.removedDebt.map((s) => `-${s}`),

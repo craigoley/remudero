@@ -56,6 +56,7 @@ import { escalateWithJudge, escalationCause, escalationContractRevision, operato
 import { fetchSinglePrRest, codeqlCheckFailed, hydrateCodeqlHeadAlertsSteps, CODEQL_CHECK_NAME, createPlanFilingFileCache, hydratePlanFilingFilesSteps, type GhApiFetcher, rollupForAsync } from "../../lib/open-prs-rest.js";
 import { leftToPersonRecorder } from "../../lib/left-to-person.js";
 import { remedyFilesForFailingChecks, type RemedyFileForGate } from "../../lib/ci-parity.js";
+import { ratchetEmittedSteps } from "../../lib/merged-ratchet-worker.js";
 import { isSelfServeBaseline, judgeSelfServeRound, selfServeBaselinesForFailures, selfServedRemedies } from "../../lib/baseline-self-serve.js";
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
@@ -4241,7 +4242,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (headSha === undefined || scope.length === 0) return { kind: "untouched" as const };
     return await judgeSelfServeRound(
       (args, input) => (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, args, { input, maxBuffer: 1 << 26 }),
-      { priorHead: review.headSha, nextHead: headSha, declaredFiles: opts.task.files ?? [] });
+      { priorHead: review.headSha, nextHead: headSha, declaredFiles: opts.task.files ?? [], scan: ratchetEmittedSteps });
   };
   // W1-T15466: every rung push is judged against the PR's head before the round, never the worktree's own start,
   // which can already hold an unpushed emptied commit. An unreadable diff is named and pushes as before.
