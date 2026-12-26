@@ -15,6 +15,8 @@
 # scripts/test-tier-manifest.json and W1-T18725 an inbox test, each outside declared scope.
 # R140: seven harvest items ask to add a path to the task's own files: (W1-T15922, W1-T15449, W1-T15859, W1-T15838,
 # W1-T15436, W1-T18961, W1-T18305); W1-T18880's review failed canonical-task-scope-exceeded on an added test.
+# R144: failed-review mining names canonical-task-scope-exceeded twice: W1-T16637 needed src/lib/ledger.ts and W1-T19098
+# test/routing/the-usage-probe-reads-the-current-usage-output.test.ts, and W1-T19098's harvest asks both paths to join its files:.
 id: P92
 title: 'A task whose deliverable path is absent from its own declared files loses that file at push, and fix rounds re-find the loss'
 status: open
