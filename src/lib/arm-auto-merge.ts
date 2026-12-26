@@ -38,6 +38,7 @@ import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { resolveInstallRoot } from "./install-root.js";
+import { riskJudgmentHold } from "./risk-judgment-gate.js";
 import { ownFilesHoldFor, timesPassedOver, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
@@ -1358,6 +1359,8 @@ export type ArmOutcome =
   | "irreversible-refused"
   // W1-T1000002: {@link attemptArm} refused because an operator merge hold stands over this PR.
   | "hold-refused"
+  // W1-T19072: the risk judge stopped this head, or has not ruled on it yet.
+  | "risk-refused"
   // W1-T3551: {@link attemptArm} refused because the PR was a draft — GitHub refuses auto-merge
   // on a draft, so this is named distinctly rather than surfacing as a generic arm failure.
   | "draft-refused"
@@ -1526,6 +1529,15 @@ function* armDetailedSteps(
   if (!decision.arm) {
     deps.say(`automerge.ledger_refused (W1-T230): ${decision.reason} — ${prUrl}`);
     return { outcome: "ledger-refused" };
+  }
+  // W1-T19072: asked here, where the review lane's arm and the sweep's meet, so neither merges a head the judge stopped
+  // or has not ruled on. An unreadable ledger holds no review row either, so it never gets this far.
+  const prNumber = prNumberFromRef(prUrl);
+  const riskHold = prNumber === undefined ? undefined : riskJudgmentHold(ledgerLines, { prNumber, prUrl, headSha },
+    cappedOverrideFromLedger(ledgerLines, taskId, headSha, prUrl) !== undefined);
+  if (riskHold !== undefined) {
+    deps.say(`automerge.risk_refused (W1-T19072): ${riskHold} — arming withheld: ${prUrl}`);
+    return { outcome: "risk-refused", error: riskHold };
   }
   return yield* attemptArmNamingPassedSteps(prUrl, deps, headSha, isDraft);
 }
@@ -3759,6 +3771,8 @@ export function armOutcomeReason(outcome: ArmOutcome | "skipped", decisionReason
       return "the diff was classified IRREVERSIBLE (W1-T919/W1-T947) — auto-merge refuses regardless of verdict; an operator must arm this manually";
     case "hold-refused":
       return "an operator merge hold (W1-T1000002) stands over this PR — auto-merge refuses regardless of verdict; only an explicit release lifts it";
+    case "risk-refused":
+      return "the risk judge stopped this head and no person released it, or it has not ruled on this head yet (W1-T19072) — see this row's `error` field";
     case "draft-refused":
       return "the pull request is a draft (W1-T3551) — GitHub refuses auto-merge on a draft regardless of verdict; held until marked ready for review";
     case "stack-parent-refused":
