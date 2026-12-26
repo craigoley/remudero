@@ -72,8 +72,11 @@ async function startedTogether(lane: ReturnType<typeof daemon>): Promise<string[
 test("a restarted daemon charges each garden the CPU share the last one measured", async (t) => {
   const stateDir = stateDirectory(t);
   const before = daemon(stateDir, 0.05);
-  for (const name of ["ci-friction", "selector-shadow", "plan", "hot-file"] as const) await before.run(name, [], { stopped: false });
-  await until(() => Object.keys(saved(stateDir)).length === 4);
+  for (const name of ["ci-friction", "selector-shadow", "plan", "hot-file"] as const) {
+    await before.run(name, [], { stopped: false });
+    // One save at a time, so none is still writing when the directory is removed.
+    await until(() => saved(stateDir)[name] !== undefined);
+  }
   assert.deepEqual(saved(stateDir), { "ci-friction": 0.05, "selector-shadow": 0.05, plan: 0.05, "hot-file": 0.05 });
 
   assert.deepEqual(await startedTogether(daemon(stateDir)), ["ci-friction", "selector-shadow", "plan", "hot-file"], "0.2 of a core runs at once");
@@ -106,8 +109,9 @@ test("a share that cannot be saved is named in a row and the lane keeps running"
   mkdirSync(join(stateDir, GARDEN_CPU_SHARES_FILE, "taken"), { recursive: true });
   const lane = daemon(stateDir, 0.05);
   assert.equal(await lane.run("plan", [], { stopped: false }), 0);
-  await until(() => lane.rows.some((row) => row.reason === "cpu-shares-write-failed"));
   assert.equal(await lane.run("test", [], { stopped: false }), 0);
+  await until(() => lane.rows.length === 3);
+  assert.deepEqual(lane.rows.map((row) => row.reason), ["cpu-shares-unreadable", "cpu-shares-write-failed", "cpu-shares-write-failed"]);
 });
 
 test("the daemon's own garden spawn keeps its shares in the state directory", async (t) => {
