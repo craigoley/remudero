@@ -11929,6 +11929,8 @@ export const INSTRUMENT_SURFACE: readonly string[] = [
   // when AGENTS.md drifts from CLAUDE.md, so it is enforcement logic rather than generated content.
   "^scripts/generate-agents-md\\.mjs$",
   "^scripts/list-rule-suites\\.mjs$",
+  // Says in the hosted pre-open run which older tests a build broke, and the build's worker is sent back to repair those.
+  "^scripts/nearby-suites\\.mjs$",
 ];
 
 const INSTRUMENT_SURFACE_RE = new RegExp(INSTRUMENT_SURFACE.join("|"));
@@ -11956,9 +11958,6 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "pushes that onto the bump's own branch. It grades nothing and gates nothing; the exact-pin rule it satisfies is " +
     "measured by the tests that read .nvmrc against deploy/Dockerfile, and those stay the instrument.",
   "plan/tasks.yaml": "plan/task DATA, not gate logic",
-  "scripts/nearby-suites.mjs":
-    "runs the tests a build is most likely to break in the hosted pre-open run and records whose failure each one is. No " +
-    "gate reads its reports yet; the change that lets one decide a build must move this path to INSTRUMENT_SURFACE.",
   "scripts/recent-red-suites.json":
     "a list of test files that lately failed, kept by the test gardener. It only adds tests to the author preflight and to the " +
     "hosted pre-open run, never takes one away, and holds no rule; same shape as scripts/test-tier-manifest.json below.",
