@@ -16,7 +16,8 @@ import { writeLedger } from "#test/helpers/ledger-fixture.js";
 const DAEMON = 900;
 const HELPER = 901;
 const DAEMON_ENV = { REMUDERO_DAEMON_PROCESS: "1", [DAEMON_PID_ENV]: String(DAEMON) };
-interface Proc { parent: number; argv: string[]; own: number; waited?: number; start?: number }
+/** `ending`: listed, but gone before its command line is read. */
+interface Proc { parent: number; argv: string[]; own: number; waited?: number; start?: number; ending?: true }
 type Row = Record<string, unknown> & { lines: Array<{ work: string; program: string; cpu_ms: number }> };
 
 /** tini over the daemon, which has its spawn helper. CPU times are in ticks of 10 ms. */
@@ -36,7 +37,7 @@ function daemonOver(procs: Map<number, Proc>, write?: (row: Row) => void) {
     if (path === "/sys/fs/cgroup/cpu.stat" && usageMs !== undefined) return `usage_usec ${usageMs * 1_000}\nuser_usec 1\n`;
     const pid = Number(/^\/proc\/(\d+)\//.exec(path)?.[1]);
     const p = procs.get(pid);
-    if (!p) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    if (!p || (p.ending && path.endsWith("/cmdline"))) throw Object.assign(new Error("ENOENT"), { code: "ENOENT" });
     if (path.endsWith("/cmdline")) return `${p.argv.join("\0")}\0`;
     return path.endsWith("/stat") ? statOf(pid, p) : "VmRSS:\t1024 kB\nVmHWM:\t1024 kB\n";
   };
@@ -94,6 +95,15 @@ test("the CPU census counts a child it saw once, and gives the rest of an ended 
   procs.set(DAEMON, { ...procs.get(DAEMON)!, waited: 1_200 });
   daemon.due();
   assert.deepEqual(linesOf(daemon.rows[1]!), [["daemon", "daemon (ended children)", 200]]);
+});
+
+test("the CPU census counts a process that ended before its command line was read, under no name", () => {
+  const procs = container();
+  const daemon = daemonOver(procs);
+  daemon.pass();
+  procs.set(50, { parent: DAEMON, argv: ["git", "status"], own: 70, ending: true });
+  daemon.due();
+  assert.deepEqual(linesOf(daemon.rows[0]!), [["unknown", "unknown", 700]]);
 });
 
 test("the CPU census leaves an orphan's time that init waited for in the unattributed rest", () => {
