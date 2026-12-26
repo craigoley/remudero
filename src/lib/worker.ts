@@ -122,10 +122,10 @@ import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTri
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { noteReviewLaneChild } from "./review-lane-children.js";
-import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
+import { validateWorkerSettings, validateWorkerSettingsFile, WorkerSettingsError } from "./settings.js";
 import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
-import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
+import { claudeScratchRoot, DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
 import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedInstallInputsHash, lockedPackagesHash } from "./install-hash.js";
@@ -3985,8 +3985,11 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
-    const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
-      { root: config.root, operatorHome: realHome });
+    // W1-T16452: the sandboxed command's TMPDIR is the CLI's claude-<uid> root, not this process's TMPDIR.
+    const workerPolicy = grantWorkerTmpdirUnixSockets(
+      resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
+        { root: config.root, operatorHome: realHome }),
+      claudeScratchRoot({ env: childEnv, platform }) ?? undefined, platform);
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -5371,6 +5374,15 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
+/** W1-T16452: on darwin, grant unix-socket binds under `workerTmpdir` and nowhere else. Every other platform gets the
+ * input back: the SDK ignores `allowUnixSockets` on Linux, and `allowAllUnixSockets` would open every socket. */
+function grantWorkerTmpdirUnixSockets(settings: unknown, workerTmpdir: string | undefined, platform: NodeJS.Platform): unknown {
+  if (platform !== "darwin" || workerTmpdir === undefined) return settings;
+  const policy = settings as { sandbox?: { network?: Record<string, unknown> } } | null;
+  if (!policy?.sandbox) return settings;
+  return { ...policy, sandbox: { ...policy.sandbox, network: { ...policy.sandbox.network, allowUnixSockets: [workerTmpdir] } } };
+}
+
 /** Render the committed worker-settings TEMPLATE into a concrete settings file, returning its path. The template ships
  * `${HOOKS_DIR}` so the public tree carries no absolute machine path; the real hooks dir is substituted at runtime and
  * written outside the tree, because workers run with cwd set to a worktree and the hook path must therefore be absolute. */
@@ -5378,14 +5390,21 @@ export function renderWorkerSettings(opts: {
   templatePath: string;
   hooksDir: string;
   outPath: string;
+  workerTmpdir?: string;
+  platform?: NodeJS.Platform;
 }): string {
   const template = readFileSync(opts.templatePath, "utf8");
-  const rendered = template.split("${HOOKS_DIR}").join(opts.hooksDir);
+  let rendered = template.split("${HOOKS_DIR}").join(opts.hooksDir);
   // Validate JSON before writing so a bad substitution fails loud. TRAP: a settings file that fails validation is SILENTLY
   // ignored by `claude -p`.
   try {
     const parsed: unknown = JSON.parse(rendered);
     if (runtimeInstanceRegistryPrivateFile() !== undefined) validateWorkerSettings(parsed);
+    if ((parsed as { sandbox?: { network?: { allowAllUnixSockets?: unknown } } } | null)?.sandbox?.network?.allowAllUnixSockets === true) {
+      throw new WorkerSettingsError("`sandbox.network.allowAllUnixSockets` must not be true, so this settings file is not rendered.");
+    }
+    const granted = grantWorkerTmpdirUnixSockets(parsed, opts.workerTmpdir, opts.platform ?? process.platform);
+    if (granted !== parsed) rendered = JSON.stringify(granted, null, 2);
   } catch (error) {
     if (runtimeInstanceRegistryPrivateFile() !== undefined) throw new InstanceRegistryRuntimeError("worker_policy_unqualified");
     throw error;
