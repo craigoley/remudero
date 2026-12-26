@@ -8617,8 +8617,9 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
       ? `restart in place requested by ${requested.origin} at ${requested.requestedAt}`
       : `origin/main advanced ${freshness.oldSha.slice(0, 7)}..${freshness.newSha.slice(0, 7)} ` +
         `past this process's boot sha`;
-    if (lifetimePressureLeftToSuccessor.size > 0) {
-      log("dispatch.lifetime_pressure.left_to_successor", { tasks: [...lifetimePressureLeftToSuccessor] });
+    if (deps.onLifetimePressure !== undefined) {
+      const tasks = new Set([...lifetimePressureLeftToSuccessor, ...lifetimePressureTasks.keys(), ...lifetimePressure.judging]);
+      if (tasks.size > 0) log("dispatch.lifetime_pressure.left_to_successor", { tasks: [...tasks] });
     }
     log("daemon.freshness_exit", { children_left_running: [...children.values()].map((child) => child.runId),
       phases_ms: { ...freshnessPhases, ...(freshnessDecidedAtMs === undefined ? {} : {
