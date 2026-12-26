@@ -4,8 +4,10 @@
  * drain is not held by work the sweep resumes after any restart. Read through fleet-control's own PAUSE
  * reader (`pauseDetail`), never a second parser; any other PAUSE reason still means hold.
  */
-import { isRecyclePauseDetail, pauseDetail } from "./fleet-control.js";
+import { isRecyclePauseDetail, pauseDetail, pauseFilePath } from "./fleet-control.js";
 import { readFileSync, unlinkSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { systemClock, type Clock } from "./clock.js";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import type { RetroAttemptRecord } from "./retro.js";
 
@@ -13,6 +15,30 @@ import type { RetroAttemptRecord } from "./retro.js";
 export function recyclePauseDetail(root: string, readDetail: (root: string) => string | undefined = pauseDetail): string | undefined {
   const detail = readDetail(root);
   return isRecyclePauseDetail(detail) ? detail : undefined;
+}
+
+/**
+ * Whether the recycle that wrote this PAUSE says, in its own file beside it, that it still waits for a fix round or a live
+ * review (`let_builds_stay` in deploy/recycle-container.sh). A build that steps aside then only leaves its lane empty.
+ */
+export function recycleLetsBuildsStay(root: string, clock: Clock = systemClock): boolean {
+  try {
+    const pausePath = pauseFilePath(root);
+    const stay = JSON.parse(readFileSync(join(dirname(pausePath), "recycle-builds-stay.json"), "utf8")) as Record<string, unknown>;
+    const pause = JSON.parse(readFileSync(pausePath, "utf8")) as Record<string, unknown>;
+    return pause.phase === "waiting" && typeof stay.requestedAt === "string" && stay.requestedAt === pause.requestedAt &&
+      typeof stay.pid === "number" && stay.pid === pause.pid && typeof stay.until === "number" && clock.now() < stay.until * 1000;
+  } catch {
+    return false; // No file, or none that can be read: builds step aside at once, as they do for any recycle PAUSE.
+  }
+}
+
+/** The PAUSE detail when a BUILD should step aside for a container recycle now. `pending` is the run's own recycle reader. */
+export function recycleStepAsideDetail(
+  root: string, pending: () => string | undefined = () => recyclePauseDetail(root), clock: Clock = systemClock,
+): string | undefined {
+  const detail = pending();
+  return detail !== undefined && recycleLetsBuildsStay(root, clock) ? undefined : detail;
 }
 
 /**

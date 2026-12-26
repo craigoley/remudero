@@ -151,15 +151,15 @@ test("an unreadable capacity probe is not reported as no headroom", () => {
   assert.match(message, /codex=full \(balanced Codex models have no reserved headroom\)/);
 
   // The Codex selector itself used to say "no reserved headroom" for a quota it could not READ.
-  const models = [{ id: "gpt-5.6-terra", displayName: "GPT-5.6-Terra", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }];
-  const config = { claudeBin: "/unused", root: "/tmp", workerProviders: { enabled: ["codex"] as Array<"codex">, codexModel: "gpt-5.6-terra" } };
-  const unreadable = selectCodexModel(models, { rateLimitsByLimitId: { terra: { limitId: "terra", limitName: "GPT-5.6-Terra", primary: null } } }, config, undefined, "medium");
+  const models = [{ id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }];
+  const config = { claudeBin: "/unused", root: "/tmp", workerProviders: { enabled: ["codex"] as Array<"codex">, codexModel: "gpt-6.2-sol" } };
+  const unreadable = selectCodexModel(models, { rateLimitsByLimitId: { sol: { limitId: "sol", limitName: "GPT-6.2-Sol", primary: null } } }, config, undefined, "medium");
   assert.equal(unreadable.readable, false);
   assert.doesNotMatch(unreadable.detail ?? "", /no reserved headroom/, "an unreadable quota is not a full one");
   assert.match(unreadable.detail ?? "", /quota is unreadable/);
   assert.equal(providerRefusalCondition(unreadable), "cannot-be-asked");
 
-  const exhausted = selectCodexModel(models, { rateLimitsByLimitId: { terra: { limitId: "terra", limitName: "GPT-5.6-Terra", primary: { usedPercent: 99 } } } }, config, undefined, "medium");
+  const exhausted = selectCodexModel(models, { rateLimitsByLimitId: { sol: { limitId: "sol", limitName: "GPT-6.2-Sol", primary: { usedPercent: 99 } } } }, config, undefined, "medium");
   assert.match(exhausted.detail ?? "", /no reserved headroom/);
   assert.equal(providerRefusalCondition(exhausted), "full");
 });

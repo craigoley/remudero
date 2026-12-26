@@ -1046,7 +1046,7 @@ interface CodexModelListResult {
 /** W1-T2573: last-resort candidates ONLY when mounts' capabilities are unavailable/omitted.
  * Real routing uses {@link CapabilityLadder.codex}; missing data preserves fail-soft dispatch. */
 const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
-  economy: ["gpt-6-luna", "gpt-5.6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
+  economy: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
   balanced: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"],
   frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"],
 };

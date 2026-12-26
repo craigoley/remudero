@@ -5568,6 +5568,7 @@ export async function updateBranchViaGh(
     const outcome = classifyUpdateBranchFailure(msg);
     recordBranchUpdate({ ...fields, outcome, error: msg, arm }, record);
     onFailure?.(msg);
+    if (outcome === "error") throw new Error(msg, { cause: e });
     return outcome;
   }
 }

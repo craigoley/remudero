@@ -57,19 +57,10 @@ tiers:
   claude-opus-5: 4
   claude-opus-5-5: 4
   claude-opus-5-6: 4
-  # THE TOP TIER IS NO LONGER CLAUDE-ONLY. An Architect that exists only while the Claude
-  # subscription has headroom is a single point of failure, not a fleet -- so the two Azure
-  # deployments the fleet already trusts are rankable here and may hold a top-tier seat when
-  # nothing else can. These are the SAME models the Codex subscription routes (they lead its
-  # economy and balanced rows), so a squeeze diverts a seat to identical intelligence on a
-  # different bill, never to a cheaper substitute of unknown quality.
-  #
-  # THE RANKS ARE CAPABILITY PEERS, NOT NEW RUNGS. terra sits with `opus` at 3 and luna with
-  # `sonnet` at 2, so the Tier Invariant keeps meaning what it meant: a seat holding terra still
-  # dominates every worker capped at the sonnet/luna ceiling, and NOTHING here lowers that ceiling.
-  # sol is deliberately unranked: $5.00/$30.00 is 2.5x terra for the same band.
-  gpt-5.6-terra: 3
-  gpt-5.6-luna: 2
+  # Keep the Azure Terra and Luna ranks on their supported successors. Terra is a peer of
+  # `opus` at 3 and Luna is a peer of `sonnet` at 2. Sol remains unranked.
+  gpt-6.1-terra: 3
+  gpt-6-luna: 2
 
 # Effort ordering — same idea for the thinking-effort axis.
 efforts:
@@ -114,9 +105,8 @@ capabilities:
     claude-haiku-5-5: economy
     sonnet: balanced
     opus: frontier
-    # terra answers for a frontier seat under squeeze; luna is a balanced peer of sonnet.
-    gpt-5.6-terra: frontier
-    gpt-5.6-luna: balanced
+    gpt-6.1-terra: frontier
+    gpt-6-luna: balanced
     claude-opus-5-6: frontier
     claude-opus-5-5: frontier
     claude-opus-5: frontier
@@ -212,11 +202,12 @@ capabilities:
   # 2026-11-17: Sol 6.2 leads Sol seats; 6.1 is next for availability and effort rollback; older
   # Sols trail as before (ruling 2026-10-08: every Sol seat runs the current Sol).
   # New concrete-model experiment epochs keep Field Trials history separate (DECISIONS.md).
+  # W1-T4081 follow-up: the retired GPT-5.6 Luna and Terra are absent from the active rows.
   codex:
     economy:
-      low:    [gpt-5.3-codex-spark, gpt-6-luna, gpt-5.6-luna, gpt-5.4-mini]
-      medium: [gpt-6-luna, gpt-5.3-codex-spark, gpt-5.6-luna, gpt-5.4-mini]
-      high:   [gpt-5.3-codex-spark, gpt-6-luna, gpt-5.6-luna, gpt-5.4-mini]
+      low:    [gpt-5.3-codex-spark, gpt-6-luna, gpt-5.4-mini]
+      medium: [gpt-6-luna, gpt-5.3-codex-spark, gpt-5.4-mini]
+      high:   [gpt-5.3-codex-spark, gpt-6-luna, gpt-5.4-mini]
     balanced:
       low:    [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol]
       medium: [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol]

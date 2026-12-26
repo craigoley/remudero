@@ -33825,7 +33825,7 @@ async function runSweepPinned(
           // W1-T5922: a light pass reads the live head for its arm only (W1-T12755: every lane on a last good list).
           // W1-T7734: a view read during this pass (the re-derive below) needs no second live read.
           const guardHead = !rederivedIndices.has(prIndex) && (deps.repairAdmissionSurface !== "light" || disposition === "mergeable" || deps.guardEveryHeadAtAct === true);
-          const liveAtAct = guardHead ? await deps.readLiveStateAtAct?.(pr) : undefined;
+          const liveAtAct = guardHead ? await deps.readLiveStateAtAct?.(pr, true) : undefined;
           const liveHead = !guardHead ? undefined : deps.readLiveStateAtAct
             ? liveAtAct?.headSha : await deps.readLiveHeadSha?.(pr);
           if (liveHead !== undefined && liveHead !== pr.headSha) {
@@ -40027,7 +40027,7 @@ async function runSweepLightPassCore(
     let skip: string | undefined;
     try {
       note({ prNumber: next.prNumber, step: "refill" });
-      const live = deps.readLiveStateAtAct ? await deps.readLiveStateAtAct(next) : undefined;
+      const live = deps.readLiveStateAtAct ? await deps.readLiveStateAtAct(next, true) : undefined;
       const liveHead = deps.readLiveStateAtAct ? live?.headSha : await deps.readLiveHeadSha?.(next);
       const terminal = live?.ok === true ? terminalStateReason(live.state) : undefined;
       if (terminal !== undefined) skip = terminal;
