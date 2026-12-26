@@ -70,7 +70,7 @@ import { cashDeploymentEndpoint, cashDeploymentTarget } from "./config-schema.js
 import {
   hasUsableTypecheckBuildInfo, installedTypescriptVersion, learnedTypecheckWarmPeakBytes, lowMemoryTypecheckArgs, measuredTypecheckArgs,
   recordTypecheckPeak, seedFromCanonical, takeTypecheckObservation, TYPECHECK_BUILDINFO_NAME,
-  typecheckEnv, typecheckPeakBytes, type TypecheckObservation, type TypecheckPeakRow,
+  typecheckEnv, typecheckPeakBytes, watchTypecheckReuse, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
 import { acquireTestSlotAsync, admitStaticWorkAsync, defaultTestSlots, readHostLoad, readMemoryHeadroom, testRunConcurrency, TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
 import { selectFromRoutingPool, type RoutingPoolDecision, type RoutingPoolRequest, type RoutingPoolSnapshot } from "./model-pool.js";
@@ -6794,6 +6794,7 @@ async function executeOpenWeightTool(
       }
       if (args.check === "typecheck") argv = [...argv, ...lowMemoryTypecheckArgs(readMemoryHeadroom(), peak)];
       let observation: TypecheckObservation | undefined;
+      const reuse = watchTypecheckReuse(warm ? join(workerHome, TYPECHECK_BUILDINFO_NAME) : undefined);
       let compilerOutput = "";
       let compilerStderr = "";
       try {
@@ -6804,7 +6805,7 @@ async function executeOpenWeightTool(
           env: args.check === "typecheck" ? typecheckEnv(checkEnv) : checkEnv,
           ...(args.check === "typecheck" ? {
             observeTypecheck: (sample: TypecheckObservation | undefined, stderr: string) => {
-              observation = sample;
+              observation = { ...sample, reuse: reuse() };
               compilerStderr = stderr;
             },
           } : {}),
@@ -7785,7 +7786,7 @@ function codexWorkerExit(code: number | null, signal: NodeJS.Signals | null | un
 /** Only the typed observation crosses from completed command output into the host ledger. */
 export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
   const rows: TypecheckPeakRow[] = [];
-  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,180}\})\r?$/gm)) {
+  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,280}\})\r?$/gm)) {
     let row: Partial<TypecheckPeakRow> | null;
     try {
       row = JSON.parse(match[1]!);
@@ -7802,6 +7803,10 @@ export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
       ...(typeof row.rechecked_files === "number" && row.rechecked_files >= 0 && Number.isSafeInteger(row.rechecked_files)
         ? { rechecked_files: row.rechecked_files } : {}),
       ...(typeof row.waited_ms === "number" && row.waited_ms >= 0 && Number.isSafeInteger(row.waited_ms) ? { waited_ms: row.waited_ms } : {}),
+      ...(typeof row.changed_files === "number" && row.changed_files >= 0 && Number.isSafeInteger(row.changed_files)
+        ? { changed_files: row.changed_files } : {}),
+      ...(typeof row.reuse_lost === "string" && /^(?:settings|globals|packages):[\w@./-]{1,40}$/.test(row.reuse_lost)
+        ? { reuse_lost: row.reuse_lost } : {}),
     });
   }
   return rows;
@@ -7831,6 +7836,7 @@ async function spawnCodexWorkerInPrivateTemp(
       }), row.entry, row.warm, {
         peak: typeof row.peak_rss_bytes === "number" ? row.peak_rss_bytes : undefined,
         rechecked: row.rechecked_files,
+        ...(row.changed_files === undefined ? {} : { reuse: { changed: row.changed_files, lost: row.reuse_lost } }),
       }, "", row.waited_ms);
     }
   },

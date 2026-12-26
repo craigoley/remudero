@@ -8,7 +8,7 @@ import { proofChildEnv } from "./review.js";
 import { readLedgerLines } from "./status.js";
 import {
   canonicalBuildInfo, hasUsableTypecheckBuildInfo, lowMemoryTypecheckArgs, partBuildInfo, publishBuildInfo, recordTypecheckPeak, seedBuildInfo,
-  typecheckEnv, watchTypecheckRss, type TypecheckPeakRow,
+  typecheckEnv, watchTypecheckReuse, watchTypecheckRss, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics, planTypecheckPartsAsync } from "./typecheck-parts.js";
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
@@ -395,10 +395,11 @@ export function harnessTypecheck(
       });
       const deadline = performance.now() + MERGED_TYPECHECK_TIMEOUT_MS, seen = new Set<string>();
       const run: TypecheckRun = { status: 0, output: "", timedOut: false };
-      const observations = parts.map((): { peak?: number } | undefined => undefined);
+      const observations = parts.map((): TypecheckObservation | undefined => undefined);
       for (const [i, part] of parts.entries()) {
+        const reuse = watchTypecheckReuse(at(self, part).buildInfo);
         const res = await runPart(part, Math.max(1, deadline - performance.now()));
-        observations[i] = { peak: res.peak };
+        observations[i] = { peak: res.peak, reuse: reuse() };
         run.output += parts.length > 1 ? newDiagnostics(seen, res.output) : res.output;
         run.timedOut = res.timedOut;
         // A part with no verdict leaves the check with none, whatever the parts before it said.
