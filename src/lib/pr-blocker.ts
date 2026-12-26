@@ -303,6 +303,17 @@ export const SLO_CLIMBING_BLOCKERS: readonly PrBlocker[] = [
   "awaiting-ci", "strikes-exhausted", "escalated", "conflict", "plan-proof-unrunnable", "other",
 ];
 
+/** W1-T12840 — the blockers that deliberately have no `stageBackstops` bound in sweep.ts, each with what reports it instead.
+ *  A blocker outside both lists can hold a pull request for ever with nobody told. */
+export const BLOCKERS_REPORTED_ELSEWHERE: Partial<Record<PrBlocker, string>> = {
+  "awaiting-ci": "the SLO ladder climbs it at its class's own measured deadline",
+  "strikes-exhausted": "the strike ladder and the SLO ladder climb it",
+  "plan-proof-unrunnable": "the SLO ladder climbs it, and with no repair lane its disposition asks the operator",
+  "armed-idle": "a later full pass completes the merge itself, or the head falls back to awaiting-arm",
+  "escalated": "it has no owner, so the stuck report names it on its first pass",
+  "other": "it has no owner, so the stuck report names it on its first pass",
+};
+
 /** `no-op-hold` is `strikes-exhausted` with the repeated-refusal reason: another fix round adds no
  *  information, so the climb starts at `rebuild`. `ladder-hold` is a `decideStrikeLadderRung` hold. */
 export type SloReasonClass = "no-op-hold" | "ladder-hold" | "other";
