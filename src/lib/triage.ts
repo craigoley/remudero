@@ -5,7 +5,7 @@ import { closeSync, existsSync, ftruncateSync, openSync, readFileSync, writeSync
 import { join, resolve, sep } from "node:path";
 import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
-import { ACCEPTANCE_PROOF_GRAMMAR, GUARD_CRITERION_RULES } from "./proof-grammar.js";
+import { ACCEPTANCE_PROOF_GRAMMAR, EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
 import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, feedbackHeld, instanceStateDir, readFeedbackEntry } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
@@ -207,6 +207,7 @@ export function triagePrompt(
         ]),
     ...ACCEPTANCE_PROOF_GRAMMAR,
     ...GUARD_CRITERION_RULES.map((line) => `  ${line}`),
+    ...EXISTING_TEST_SCOPE_RULES.map((line) => `  ${line}`),
     "  End your output with a line",
     "  starting exactly `PROPOSED:` with a one-line summary of what changed and why, e.g.",
     "  `PROPOSED: add W1-T200 (origin: feedback#" + entry.id + ") to cover the requested CLI flag`.",
