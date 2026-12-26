@@ -35218,7 +35218,7 @@ async function runSweepPinned(
                 if (mainCannotFail) extraDisposedFields = { ...extraDisposedFields, main_probe_skipped: reproductionFiles };
               }
               if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
-                // W1-T18996: a later main cannot have caused a red this head already had, so a finished clear probe is not run again.
+                // W1-T18996: a later main cannot have caused a red this head already had, so a finished probe that was clear or only timed out is not run again.
                 const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
                   ? standingClearProbe(reproductionHistory, pr, reproductionFiles) : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
