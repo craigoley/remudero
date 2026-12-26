@@ -36,7 +36,7 @@ const WRITE_TOKEN = "codex-model-write-token";
 const TAILNET_CAP = "remudero:console";
 
 const MODELS = [
-  { id: "gpt-5.6-terra", displayName: "GPT-5.6 Terra", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
+  { id: "gpt-6.2-sol", displayName: "GPT-6.2 Sol", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
   { id: "gpt-5.6-sol", displayName: "GPT-5.6 Sol", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
   { id: "gpt-5.4", displayName: "GPT-5.4", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
   { id: "gpt-5.5", displayName: "GPT-5.5", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "high" }] },
@@ -48,7 +48,7 @@ const MODELS = [
 const LIMITS = {
   accountId: "acct-must-not-reach-console",
   rateLimitsByLimitId: {
-    terra: { limitId: "terra", limitName: "gpt-5.6-terra", primary: { usedPercent: 30, resetsAt: NOW / 1000 + 3600 } },
+    currentSol: { limitId: "currentSol", limitName: "gpt-6.2-sol", primary: { usedPercent: 30, resetsAt: NOW / 1000 + 3600 } },
     sol: { limitId: "sol", limitName: "gpt-5.6-sol", primary: { usedPercent: 20, resetsAt: NOW / 1000 + 3600 } },
     unsupported: { limitId: "unsupported", limitName: "gpt-5.4", primary: { usedPercent: 10, resetsAt: NOW / 1000 + 3600 } },
     exhausted: { limitId: "exhausted", limitName: "gpt-5.3-codex", primary: { usedPercent: 96, resetsAt: NOW / 1000 + 3600 } },
@@ -60,11 +60,11 @@ const CAPABILITIES: CapabilityLadder = {
   ladder: { economy: 1, balanced: 2, frontier: 3 },
   claude: { sonnet: "balanced" },
   codex: {
-    economy: { low: ["gpt-5.6-luna"], medium: ["gpt-5.6-luna"], high: ["gpt-5.6-luna"] },
+    economy: { low: ["gpt-6-luna"], medium: ["gpt-6-luna"], high: ["gpt-6-luna"] },
     balanced: {
-      low: ["gpt-5.6-terra"],
-      medium: ["gpt-5.6-terra"],
-      high: ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.4", "gpt-5.5", "gpt-5.3-codex"],
+      low: ["gpt-6.2-sol"],
+      medium: ["gpt-6.2-sol"],
+      high: ["gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.4", "gpt-5.5", "gpt-5.3-codex"],
     },
     frontier: { low: ["gpt-5.6-sol"], medium: ["gpt-5.6-sol"], high: ["gpt-5.6-sol"] },
   },
@@ -126,9 +126,9 @@ test("one authenticated Codex observation explains every model outcome and pins 
 
   const modelDecision = selected.modelDecision!;
   const options = new Map(modelDecision.options.map((option) => [option.id, option]));
-  assert.deepEqual(modelDecision.mappedCandidates, ["gpt-5.6-terra", "gpt-5.6-sol", "gpt-5.4", "gpt-5.5", "gpt-5.3-codex"]);
+  assert.deepEqual(modelDecision.mappedCandidates, ["gpt-6.2-sol", "gpt-5.6-sol", "gpt-5.4", "gpt-5.5", "gpt-5.3-codex"]);
   assert.equal(options.get("gpt-5.6-sol")?.selected, true);
-  assert.equal(options.get("gpt-5.6-terra")?.eligible, true);
+  assert.equal(options.get("gpt-6.2-sol")?.eligible, true);
   assert.equal(options.get("gpt-5.4")?.reason, "unsupported-effort");
   assert.equal(options.get("gpt-5.5")?.reason, "quota-unreadable");
   assert.equal(options.get("gpt-5.3-codex")?.reason, "below-reserve");
@@ -138,7 +138,7 @@ test("one authenticated Codex observation explains every model outcome and pins 
   assert.doesNotMatch(JSON.stringify(modelDecision), /acct-must-not-reach-console|\/home\/operator|rateLimitsByLimitId|initialize/);
 
   const preference = (model: string): CodexModelPreference => ({ capability: "balanced", effort: "high", model });
-  assert.equal(decision(preference("gpt-5.6-terra")).model, "gpt-5.6-terra");
+  assert.equal(decision(preference("gpt-6.2-sol")).model, "gpt-6.2-sol");
   for (const [model, reason] of [
     ["gpt-5.4", "unsupported-effort"],
     ["gpt-5.5", "quota-unreadable"],

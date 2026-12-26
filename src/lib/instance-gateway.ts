@@ -374,11 +374,19 @@ function instancePlanReader(root: InstanceStateRoot, board: BoardDeps, opts: Ins
     lastFailure = reason;
   };
   try {
-    const before = initialInstancePlanIdentity(root.planPath);
-    attemptedIdentity = before;
-    const next = (opts.loadPlan ?? instancePlanLoader(root))(root.planPath);
-    if (initialInstancePlanIdentity(root.planPath) !== before) throw new Error("instance plan source changed during startup");
-    board.plan = next; source = planSourceLoaded(source, before, opts.clock);
+    // A writer rewriting the mounted plan while boot reads it is a race, not an unavailable instance:
+    // re-read once against the settled files. A persistent failure still reaches fail() and is recorded.
+    for (let attempt = 0; ; attempt++) {
+      const before = initialInstancePlanIdentity(root.planPath);
+      attemptedIdentity = before;
+      const next = (opts.loadPlan ?? instancePlanLoader(root))(root.planPath);
+      if (initialInstancePlanIdentity(root.planPath) !== before) {
+        if (attempt === 0) continue;
+        throw new Error("instance plan source changed during startup");
+      }
+      board.plan = next; source = planSourceLoaded(source, before, opts.clock);
+      break;
+    }
   } catch (error) {
     // fail preserves the reason in the unavailable source outcome returned by current().
     fail(error, "serve.instance_unavailable");

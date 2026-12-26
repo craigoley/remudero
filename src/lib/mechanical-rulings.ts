@@ -7,7 +7,8 @@
  *   1. ALREADY SHIPPED OR ALREADY DECLINED -> retire.
  *   2. CAUSE STOPPED (zero occurrences across the gardener's own window) -> retire.
  *   3. LIVE AND LOW-PRIVILEGE -> release.
- *   4. TOO THIN (recurs below its family's median, or below its own filing rate) -> hold, quietly.
+ *   4. TOO THIN (recurs below its family's median, or below its own filing rate) -> hold, quietly. W1-T19023: below its
+ *      filing rate alone, a symptom that still recurs a whole window after the hold began goes to rule 3.
  *
  * A fifth came with the operator's 2026-12-21 rulings (accept the cost of 18, then 18 more, small CI-friction causes;
  * "make things less strict and reduce our overhead"):
@@ -62,6 +63,8 @@ export interface MechanicalEvidence {
   symptom?: SymptomReading;
   /** The current symptom counts of every live parked record in the record's family, itself included. */
   familyCounts: readonly number[];
+  /** W1-T19023: when rule 4 began to hold the record, and now. Absent: the caller keeps no hold times, so a hold stands. */
+  hold?: { sinceMs: number; nowMs: number };
 }
 
 export type MechanicalRuleNumber = 1 | 2 | 3 | 4 | 5;
@@ -72,6 +75,8 @@ export interface MechanicalDecision {
   evidence: string;
   /** The symptom count the decision read, so a hold is re-recorded only when it moves. */
   count?: number;
+  /** W1-T19023: how long rule 4 had held the record, on a release that ends such a hold. */
+  heldMs?: number;
 }
 
 export type MechanicalRuling = MechanicalDecision | { escalate: string } | undefined;
@@ -137,9 +142,18 @@ export function medianCount(counts: readonly number[]): number | undefined {
 }
 
 const DAY_MS = 86_400_000;
+const days = (ms: number): number => Math.round((ms / DAY_MS) * 100) / 100;
 const describe = (s: SymptomReading): string =>
-  `${s.count} occurrence(s) across ${Math.round((s.windowMs / DAY_MS) * 100) / 100} day(s)` +
+  `${s.count} occurrence(s) across ${days(s.windowMs)} day(s)` +
   `${s.lastSeen === undefined ? ", never seen" : `, last seen ${s.lastSeen}`}`;
+
+/** W1-T19023: how long a hold has lasted, once it is as old as the gardener's own window and the symptom was seen after
+ *  it began; undefined before that. An absent or unreadable last-seen time compares false, so the hold stands. */
+function outlastedHoldMs(s: SymptomReading, hold: MechanicalEvidence["hold"]): number | undefined {
+  if (hold === undefined || !(Date.parse(s.lastSeen ?? "") > hold.sinceMs)) return undefined;
+  const heldMs = hold.nowMs - hold.sinceMs;
+  return heldMs >= s.windowMs ? heldMs : undefined;
+}
 
 /**
  * Decide ONE record, in this order, or say the rules cannot.
@@ -149,7 +163,7 @@ const describe = (s: SymptomReading): string =>
  *    every gate as it is;
  *  - a privileged path or a gate cause escalates, so no rule below retires or releases it;
  *  - a family with no symptom reader is undecided (undefined);
- *  - rule 2 retires a stopped cause; rule 4 holds a thin one; rule 3 releases a live low-privilege one,
+ *  - rule 2 retires a stopped cause; rule 4 holds a thin one ({@link outlastedHoldMs} ends some holds); rule 3 releases a live low-privilege one,
  *    unless the plan bands it `risk: high`, which stays with the risk judge (undefined).
  */
 export function mechanicalRuling(
@@ -176,15 +190,20 @@ export function mechanicalRuling(
   const belowFamily = median !== undefined && symptom.count < median;
   const belowFiling = filing !== undefined && filing.windowMs > 0 && symptom.windowMs > 0 &&
     symptom.count / symptom.windowMs < filing.count / filing.windowMs;
-  if (belowFamily || belowFiling) {
+  const belowFilingWords = belowFiling ? `below the ${filing.count} occurrence(s) per ${days(filing.windowMs)} day(s) its own filing recorded` : undefined;
+  // The filing rate is the only reason to hold when the family's median was measured and the count is not below it.
+  const heldMs = belowFiling && median !== undefined && !belowFamily ? outlastedHoldMs(symptom, evidence.hold) : undefined;
+  if (belowFamily || (belowFiling && heldMs === undefined)) {
     const why = [
       belowFamily ? `below its family's median of ${median} live count(s)` : undefined,
-      belowFiling ? `below the ${filing!.count} occurrence(s) per ${Math.round((filing!.windowMs / DAY_MS) * 100) / 100} day(s) its own filing recorded` : undefined,
+      belowFilingWords,
     ].filter((w): w is string => w !== undefined).join(" and ");
     return { rule: 4, verdict: "hold", count: symptom.count, evidence: `the symptom recurs, ${describe(symptom)}, ${why}` };
   }
   if (task.risk === "high") return undefined;
-  return { rule: 3, verdict: "release", evidence: `the symptom is live, ${describe(symptom)}, and the record declares no privileged path` };
+  const live = `the symptom is live, ${describe(symptom)}, and the record declares no privileged path`;
+  if (heldMs === undefined) return { rule: 3, verdict: "release", evidence: live };
+  return { rule: 3, verdict: "release", count: symptom.count, heldMs, evidence: `${live}; held ${days(heldMs)} day(s) and still recurring, it is ${belowFilingWords} and below no other bound` };
 }
 
 /** Rule 5: both costs are measured and the cause's is the smaller. A cost of zero is rule 2's question, not this one's. */

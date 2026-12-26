@@ -687,7 +687,7 @@ function readRegularJson<T>(path: string): T | undefined {
 
 /** W1-T11468: the inputs of the verified generation `modules` was materialized from for `owner`, or
  * undefined when its marker does not name `owner` or its generation is not ready. A generation that
- * fails verifyImmutableGeneration throws: a node_modules its seed cannot verify is never replaced. */
+ * fails verifyImmutableGeneration throws, except for an owned stale Mac clone about to be discarded. */
 function ownMaterializationInputs(owner: string, modules: string, checkout: string, opts: DependencySeedOptions): Record<string, string> | undefined {
   if (!lstatSync(modules).isDirectory()) return undefined;
   // An absent, non-regular or unparseable marker names no checkout: the destination is not provably this checkout's, so it is left to the old refusal.
@@ -698,6 +698,12 @@ function ownMaterializationInputs(owner: string, modules: string, checkout: stri
   const ready = readRegularJson<SeedMetadata>(join(marker.seed, "ready.json"));
   if (!ready || ready.version !== VERSION || ready.key !== marker.key) return undefined;
   const seed = marker.seed;
+  if ((opts.platform ?? process.platform) === "darwin" && marker.method === "apfs-clone") {
+    const current = readInputs(checkout);
+    const names = new Set([...Object.keys(ready.files), ...Object.keys(current)]);
+    // The clone has no payload links into the old generation; only its ownership and stale inputs matter.
+    if ([...names].some(name => ready.files[name] !== current[name])) return ready.files;
+  }
   checkReadyGeneration(seed, marker.key, checkout, opts, () => verifyImmutableGeneration(seed, ready.files));
   return ready.files;
 }

@@ -19,8 +19,13 @@
  *
  * W1-T12892: a `--paginate` read is sent page by page. Each page is one conditional read under its
  * own path and query, and the next page is the `rel="next"` Link of the answer this read returned.
+ *
+ * W1-T19038: a stored body is held packed and unpacked for the 304 that returns it. OBSERVED 2026-12-25: core's full store
+ * took 72 MiB of heap, over twice its bound, because one character outside Latin-1 makes V8 hold a whole text at two bytes
+ * each. MEASURED on ten real answers: 2.5 MB of UTF-8, 4.5 MB in memory, 0.12 MB packed in under 2 ms each.
  */
 import { STATUS_CODES } from "node:http";
+import { constants as zlibConstants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 
 import { loopAvailableDeadline, systemClock } from "./clock.js";
 import { LIVE_WRITE_SENTINEL_TOKEN, LiveWriteBlockedError } from "./live-write-guard.js";
@@ -61,12 +66,20 @@ export const GITHUB_HTTP_READ_STORE_MAX_BYTES = 32 * 1024 * 1024;
 /** BACKSTOP: an answer larger than this is never stored, so one page cannot take most of the store. */
 export const GITHUB_HTTP_READ_ENTRY_MAX_BYTES = 2 * 1024 * 1024;
 
-/** One stored answer: the validator GitHub sent and the response it validates. */
+/** One stored answer: the validator GitHub sent and the response it validates, its body packed. `bytes` is the answer's
+ *  size as GitHub sent it, which both bounds count. */
 interface StoredRead {
   etag: string;
-  response: GithubHttpReadResponse;
+  response: Omit<GithubHttpReadResponse, "body">;
+  packedBody: Uint8Array;
   bytes: number;
 }
+
+/** The fastest level: JSON this repetitive packs to a twentieth with it. */
+const PACK_OPTIONS = { params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 } };
+/** A copy, because a short result is a view of the 16 KiB buffer zlib wrote it to. */
+const packed = (body: string): Uint8Array => new Uint8Array(zstdCompressSync(body, PACK_OPTIONS));
+const unpacked = (body: Uint8Array): string => zstdDecompressSync(body).toString("utf8");
 
 let origin = GITHUB_API_ORIGIN;
 let storeMaxBytes = GITHUB_HTTP_READ_STORE_MAX_BYTES;
@@ -106,6 +119,16 @@ export function githubHttpReadStoredBytes(): number {
   return storeBytes;
 }
 
+/** What the store takes in memory, for the daemon's memory census: its packed bodies and its header texts. */
+export function githubHttpReadStoreSize(): { entries: number; approx_bytes: number } {
+  let approx_bytes = 0;
+  for (const { response, packedBody } of store.values()) approx_bytes += packedBody.buffer.byteLength + headerBytes(response.headers);
+  return { entries: store.size, approx_bytes };
+}
+
+const headerBytes = (headers: ReadonlyArray<[string, string]>): number =>
+  headers.reduce((n, [name, value]) => n + name.length + value.length, 0);
+
 function dropStored(key: string): void {
   const entry = store.get(key);
   if (entry === undefined) return;
@@ -118,13 +141,14 @@ function storeRead(key: string, response: GithubHttpReadResponse): void {
   dropStored(key);
   const etag = response.headers.find(([name]) => name === "etag")?.[1];
   if (etag === undefined || etag === "") return;
-  const bytes = Buffer.byteLength(response.body) + response.headers.reduce((n, [name, value]) => n + name.length + value.length, 0);
+  const bytes = Buffer.byteLength(response.body) + headerBytes(response.headers);
   if (bytes > entryMaxBytes || bytes > storeMaxBytes) return;
   for (const [oldest] of store) {
     if (storeBytes + bytes <= storeMaxBytes) break;
     dropStored(oldest);
   }
-  store.set(key, { etag, response, bytes });
+  const { body, ...rest } = response;
+  store.set(key, { etag, response: rest, packedBody: packed(body), bytes });
   storeBytes += bytes;
 }
 
@@ -133,6 +157,7 @@ function revalidated(entry: StoredRead, notModified: Array<[string, string]>): G
   const isRate = (name: string): boolean => name.startsWith("x-ratelimit-");
   return {
     ...entry.response,
+    body: unpacked(entry.packedBody),
     headers: [...entry.response.headers.filter(([name]) => !isRate(name)), ...notModified.filter(([name]) => isRate(name))],
     notModified: true,
   };

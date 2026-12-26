@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { armAutoMergeDetailed, type ArmDeps } from "#src/lib/arm-auto-merge.js";
 import type { Config } from "#src/lib/config.js";
+import { reappendLostReviewPosted, tailSafeAppend } from "#src/cli/commands/review.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -216,4 +217,108 @@ test("a re-read that fails appends nothing and names its cause — the gate deci
   assert.equal(failed.outcome, "unreadable", "a failed re-read is its own outcome, never 'present'");
   assert.deepEqual(failed.logged, [], "nothing is appended on a re-read failure");
   assert.match(failed.said.join("\n"), /EISDIR/, "the cause is carried, not erased");
+});
+
+/** A private ledger holding one complete row, and a `log` whose writes go through the real appendLedger with a writer
+ *  that lands HALF of the first row and then fails with ENOSPC. */
+function enospcFixture() {
+  const root = mkdtempSync(join(tmpdir(), "rmd-t15940-"));
+  const ledgerPath = join(root, "ledger.ndjson");
+  writeFileSync(ledgerPath, `${JSON.stringify({ step: "earlier", run_id: "RUN-A" })}\n`);
+  const log = (step: string, extra: Record<string, unknown> = {}) =>
+    appendLedger(ledgerPath, { run_id: "RUN-A", task_id: TASK_ID, step, ...extra }, {
+      writeSync: (fd, buffer, offset, length) => {
+        writeSync(fd, buffer, offset, Math.floor(length / 2));
+        throw Object.assign(new Error("ENOSPC: no space left on device, write"), { code: "ENOSPC" });
+      },
+    });
+  return { root, ledgerPath, log };
+}
+
+test("W1-T15940 criterion 1: a partial ENOSPC during review re-append restores the ledger tail and reports failure", () => {
+  const { root, ledgerPath, log } = enospcFixture();
+  try {
+    const original = readFileSync(ledgerPath);
+    const said: string[] = [];
+    const outcome = reappendLostReviewPosted(
+      { ledgerPath, runId: "RUN-A", headSha: HEAD_SHA, decisionDigest: "sha256:mine", prUrl: PR_URL, row: ROW, log, say: (m) => void said.push(m) },
+      () => [],
+    );
+    assert.equal(outcome, "append_failed", "a failed write is not reported as a re-append");
+    assert.ok(readFileSync(ledgerPath).equals(original), "the exact original ledger bytes are back, no torn tail");
+    assert.match(said.join("\n"), /ENOSPC.*restored.*fails closed/s);
+    // A real partial write really happened: without the restore the tail is torn.
+    const torn = enospcFixture();
+    try {
+      assert.throws(() => torn.log("review.posted", ROW), /ENOSPC/);
+      assert.ok(readFileSync(torn.ledgerPath).length > readFileSync(ledgerPath).length, "the fixture leaves partial bytes behind");
+    } finally {
+      rmSync(torn.root, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15940 criterion 1: the restore reports a replaced ledger, a failing truncate and a first-ever ledger", () => {
+  const { root, ledgerPath } = enospcFixture();
+  try {
+    const shrunk = tailSafeAppend(ledgerPath, () => {
+      writeFileSync(ledgerPath, "x");
+      throw new Error("boom");
+    });
+    assert.deepEqual(shrunk, { ok: false, error: "boom; the ledger was replaced, so the tail was not restored", restored: false });
+
+    writeFileSync(ledgerPath, "head\n");
+    const stuck = tailSafeAppend(ledgerPath, () => {
+      writeFileSync(ledgerPath, "head\npartial");
+      throw new Error("boom");
+    }, () => {
+      throw new Error("EROFS");
+    });
+    assert.equal(stuck.ok, false);
+    assert.equal(stuck.ok === false && stuck.restored, false);
+    assert.match(stuck.ok === false ? stuck.error : "", /boom; restoring the ledger tail failed: EROFS/);
+
+    const fresh = join(root, "fresh.ndjson");
+    const first = tailSafeAppend(fresh, () => {
+      writeFileSync(fresh, "partial");
+      throw new Error("boom");
+    });
+    assert.deepEqual(first, { ok: false, error: "boom", restored: true });
+    assert.throws(() => readFileSync(fresh), /ENOENT/, "a ledger that did not exist is not left behind");
+
+    assert.deepEqual(tailSafeAppend(fresh, () => writeFileSync(fresh, "ok\n")), { ok: true });
+    const unstatable = tailSafeAppend(join(fresh, "nested"), () => assert.fail("never written"));
+    assert.equal(unstatable.ok, false);
+    assert.match(unstatable.ok === false ? unstatable.error : "", /could not stat the ledger/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15940 criterion 2: a present review.posted row is not duplicated by the tail-safe re-append", () => {
+  const { root, ledgerPath, log } = enospcFixture();
+  try {
+    const outcome = reappendLostReviewPosted(
+      { ledgerPath, runId: "RUN-A", headSha: HEAD_SHA, decisionDigest: "sha256:mine", prUrl: PR_URL, row: ROW, log, say: () => {} },
+      () => [{ step: "review.posted", run_id: "RUN-A", head_sha: HEAD_SHA, review_decision_digest: "sha256:mine" }],
+      () => assert.fail("a present row is never re-appended"),
+    );
+    assert.equal(outcome, "present");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T15940 criterion 3: an unreadable ledger never invokes the tail-safe re-append writer", () => {
+  const outcome = reappendLostReviewPosted(
+    { ledgerPath: "/nonexistent/ledger.ndjson", runId: "RUN-A", headSha: HEAD_SHA, decisionDigest: "sha256:mine", prUrl: PR_URL,
+      row: ROW, log: () => assert.fail("nothing is logged"), say: () => {} },
+    () => {
+      throw new Error("EISDIR");
+    },
+    () => assert.fail("an unreadable ledger never reaches the writer"),
+  );
+  assert.equal(outcome, "unreadable");
 });

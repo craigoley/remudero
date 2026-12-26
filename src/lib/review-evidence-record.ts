@@ -37,6 +37,7 @@ const payloadSchema = z.object({
     criteria: z.array(z.object({
       claim: z.string(), proof: z.string(), reason: z.string(), met: z.boolean(),
       proof_exec: proofOutcomes, holdout: z.literal(true).optional(),
+      failure_tail: z.string().optional(),
     })),
   }),
   unmet_criteria: z.array(z.string()),
@@ -124,6 +125,7 @@ export function renderReviewEvidenceRecord(row: PostedReview, catalog?: "public"
       met: criterion.met, proof_exec: criterion.proof_exec,
       claim: criterion.holdout ? "" : criterion.claim,
       proof: criterion.holdout || catalog === "ops" ? "" : criterion.proof,
+      failure_tail: criterion.holdout || catalog === "ops" ? undefined : criterion.failureTail,
       // W1-T14859: an ops criterion's reason is its fixed-category public reason when unmet, never the record's text.
       reason: criterion.holdout ? "" : catalog !== "ops" ? criterion.reason
         : criterion.met || criterion.notApplicableToFiling ? "" : opsPublicUnmetReason(criterion),
@@ -190,7 +192,10 @@ export async function readReviewEvidenceRecord(
     (args, options) => ghJsonAsync(args, undefined, undefined, options),
   onReject: (reason: string) => void = () => {},
 ): Promise<{
-  row: ReviewEvidencePayload & { context: string; proof_exec: CriterionVerdict["proof_exec"][] };
+  row: Omit<ReviewEvidencePayload, "decision_verdict"> & {
+    decision_verdict: { criteria: CriterionVerdict[] };
+    context: string; proof_exec: CriterionVerdict["proof_exec"][];
+  };
   commentId: number;
 } | undefined> {
   const target = mergeTargetFromPrUrl(expected.prUrl);
@@ -246,7 +251,11 @@ export async function readReviewEvidenceRecord(
       !(Date.parse(newest.created_at) >= Date.parse(entry.createdAt)))
     return reject("the review status has another state, poster or reviewer code, or is newer than the record");
 
-  return { row: { ...row, context: REVIEW_CONTEXT, proof_exec: row.decision_verdict.criteria.map(criterion => criterion.proof_exec) },
+  const criteria = row.decision_verdict.criteria.map(({ failure_tail, ...criterion }) => ({
+    ...criterion, ...(failure_tail === undefined ? {} : { failureTail: failure_tail }),
+  }));
+  return { row: { ...row, decision_verdict: { criteria }, context: REVIEW_CONTEXT,
+    proof_exec: criteria.map(criterion => criterion.proof_exec) },
     commentId: newest.id };
 }
 

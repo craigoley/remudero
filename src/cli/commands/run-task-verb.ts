@@ -139,7 +139,7 @@ import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../
 import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
 import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
-import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
+import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, recordSelfCheckProofs, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
@@ -6486,9 +6486,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ONE call yields both the text the worker gets and the parts it was assembled from. The
     // manifest below is ledgered from THESE parts; deriving them a second time is what let the
     // manifest disagree with the prompt (see renderImplementPromptWithParts).
+    const recordDelivery = taskRecordDelivery(recordContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
     );
     // This is an output-only contract, deliberately outside `# CONTEXT`; the provenance manifest
     // still hashes the exact prompt sent to the worker below. The companion anchor append keeps a
@@ -6511,7 +6512,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // run is about to spawn with, so `rmd receipt <pr>` (src/lib/receipt.ts's buildReceipt) has a
     // ground-truth field to read instead of a fabricated one. Rides the SAME `prompt.linted` line
     // (a one-line addition, per the task's own design), never a second ledger step.
-    const recordDelivery = taskRecordDelivery(recordContract);
     log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts returned by the render, including skills.
@@ -6521,7 +6521,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
     // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
-    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${implementContractTail}${publicationRestriction}`;
+    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit, recordDelivery)}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.
@@ -8643,6 +8643,7 @@ export async function maybeRunImplementSelfCheck(input: {
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
   timeoutMs?: number;
+  runProof?: SelfCheckProofRunner;
 }): Promise<ImplementSelfCheckOutcome | undefined> {
   const criteria = input.task.acceptance ?? [];
   const runner = input.runner;
@@ -8650,10 +8651,12 @@ export async function maybeRunImplementSelfCheck(input: {
   const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
-    check: async (_attempt, commitSha) => {
+    recordProofs: (headSha) => recordSelfCheckProofs({ criteria, worktreePath: input.worktreePath, headSha,
+      target: { owner: input.owner, repo: input.repo }, runProof: input.runProof }),
+    check: async (_attempt, commitSha, proofEvidencePath) => {
       const bound = new AbortController();
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
-        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
+        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha, proofEvidencePath }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
         budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId }), bound, timeoutMs);
       return result.transcript;

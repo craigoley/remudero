@@ -130,6 +130,19 @@ fi
 # own hook (a worker or an operator pushing their checkout), the two roots coincide and nothing changes.
 gate_root="$(CDPATH='' cd -- "$(dirname -- "$0")/.." 2>/dev/null && pwd -P)"
 tree_root="$(pwd -P)"
+# Refuse a known package/lock mismatch before loading or starting any check.
+if [ -f "$gate_root/scripts/lib/author-dependency-provenance.mjs" ]; then
+  node --input-type=module - "$gate_root" "$tree_root" <<'DEPENDENCY_PRECHECK'
+import { pathToFileURL } from 'node:url';
+const { authorDependencyProvenance } = await import(pathToFileURL(process.argv[2] + '/scripts/lib/author-dependency-provenance.mjs'));
+const result = authorDependencyProvenance(process.argv[3]);
+if (result.state === 'unavailable' && result.reason.startsWith('installed package version differs')) {
+  console.error('pre-push: REFUSED — packages are behind package-lock.json: ' + result.reason);
+  process.exit(1);
+}
+DEPENDENCY_PRECHECK
+  [ "$?" -eq 0 ] || exit 1
+fi
 tsx_loader="$gate_root/node_modules/tsx/dist/loader.mjs"
 if [ ! -f "$tsx_loader" ]; then
   tsx_loader=""

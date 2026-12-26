@@ -128,3 +128,67 @@ test("W1-T13950 criterion 4: a settled taskless child can end its seed before wr
   assert.equal(disposition.acted, true);
   assert.doesNotMatch(String(disposition.stand_down_reason), /fix already dispatched for this head/);
 });
+
+/** A daemon boot's adoption census: `children` are adopted rows, each naming the task it adopted. */
+function census(boot: string, children: { task_id: string; step?: string }[], counts?: Record<string, number>) {
+  const rows = children.map(child => ({ step: "run_child.adopted", run_id: boot, ...child }));
+  const adopted = rows.filter(row => row.step === "run_child.adopted").length;
+  return [...rows,
+    { step: "run_child.adoption_pass", run_id: boot, live: adopted, adopted, unreadable: 0, misidentified: 0, ...counts },
+    { step: "daemon.boot", run_id: boot }];
+}
+
+function silentChild() {
+  // The seed's child died before writing any fix.* or run_child.* row for this task.
+  return incident(21072, "701d191", "work-fix-dispatch-PR-21072-1795740995443-2a5e",
+    "2026-11-27T01:06:35Z", "rung.scope_authority_unreadable", "scope authority history is incomplete");
+}
+
+test("W1-T15837 criterion 1: a later complete boot settles a taskless seed whose child died without writing rows", async t => {
+  const { pr, seed } = silentChild();
+  const other = { task_id: "W1-T1" };
+  for (const rows of [
+    [seed, ...census("DAEMON-2", [])],
+    [seed, ...census("DAEMON-2", [other])],
+  ]) {
+    assert.equal(pr.taskId, undefined);
+    assert.equal(fixSeedRead(rows, pr, RUN)?.kind, "orphaned");
+  }
+  const rows = [seed, ...census("DAEMON-2", [other])];
+  const { dispatched, disposition } = await sweep(t, pr, rows);
+  assert.deepEqual(dispatched, [pr.headSha], String(disposition.stand_down_reason));
+  assert.equal(disposition.acted, true);
+  const ledger = readLedgerLines(writeLedger([...rows], { scope: t }).path);
+  assert.equal(fixSeedRead(ledger, pr, RUN)?.kind, "orphaned");
+});
+
+test("W1-T15837 criterion 2: a taskless seed without a later adoption census stays live when its child wrote no rows", async t => {
+  const { pr, seed } = silentChild();
+  assert.equal(fixSeedRead([seed], pr, RUN)?.kind ?? "live", "live");
+  // A boot before the seed, or by the seed's own run, is no later census of its child.
+  assert.equal(fixSeedRead([...census("DAEMON-2", []), seed], pr, RUN)?.kind ?? "live", "live", "census predates the seed");
+  assert.equal(fixSeedRead([seed, ...census("prior-sweep", [])], pr, RUN)?.kind ?? "live", "live", "the owner's own boot");
+  assert.equal(fixSeedRead([seed, { step: "daemon.boot", run_id: "DAEMON-2" }], pr, RUN)?.kind ?? "live", "live",
+    "a boot with no adoption pass");
+  const live = await sweep(t, pr, [seed]);
+  assert.deepEqual(live.dispatched, []);
+  assert.match(String(live.disposition.stand_down_reason), /fix already dispatched for this head/);
+});
+
+test("W1-T15837 criterion 3: an adopted or uncertain taskless child keeps its seed deduped", async t => {
+  const { pr, seed } = silentChild();
+  const mine = { task_id: "PR-21072" };
+  for (const [name, rows] of [
+    ["adopted for this task", [seed, ...census("DAEMON-2", [mine])]],
+    ["unreadable for this task", [seed, ...census("DAEMON-2", [{ ...mine, step: "run_child.adoption_unreadable" }],
+      { adopted: 0, live: 0, unreadable: 1 })]],
+    ["census counts disagree with child rows", [seed, ...census("DAEMON-2", [{ task_id: "W1-T1" }], { adopted: 2, live: 2 })]],
+    ["a child row with no identity", [seed, ...census("DAEMON-2", [{ task_id: "" }])]],
+    ["adopted after the census", [seed, ...census("DAEMON-2", []), { step: "run_child.adopted", run_id: "DAEMON-2", ...mine }]],
+  ] as const) {
+    assert.equal(fixSeedRead([...rows], pr, RUN)?.kind ?? "live", "live", name);
+  }
+  const live = await sweep(t, pr, [seed, ...census("DAEMON-2", [mine])]);
+  assert.deepEqual(live.dispatched, []);
+  assert.match(String(live.disposition.stand_down_reason), /fix already dispatched for this head/);
+});

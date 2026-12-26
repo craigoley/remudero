@@ -4143,7 +4143,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   // W1-T13865: the hold at a head adopted after the sweep decided, read the way runSweep reads it.
   const priorRoundHoldAtHead = async (pr: OpenPrView): Promise<PriorRoundHold | undefined> => {
-    const union = await readSweepRepairHistory(ledgerPath);
+    const union = await readSweepRepairHistory(ledgerPath, [pr]);
     if (!union.ok) return undefined;
     const rows = union.rows;
     const facts = { taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha, ...contractRevisionFor(pr) };
@@ -6509,7 +6509,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           const names = required === undefined ? [...requiredChecks] : [...required];
           if (!checksSettleFixHandoff(rollup, names, resumeCi.state))
             return "CI handoff checks changed before the round resumed";
-          const history = await readSweepRepairHistory(ledgerPath);
+          const history = await readSweepRepairHistory(ledgerPath, [pr]);
           if (!history.ok) return "CI handoff history could not be read";
           const current = await readResumePr();
           if (current?.state !== "open" || current.head?.sha !== pr.headSha)
@@ -8925,7 +8925,7 @@ function deliveredFailureView(
 export const REVIEW_RERUN_CONTRADICTION_STEP = "sweep.review_rerun_contradiction";
 
 /** W1-T12994 — why a review the disposition asked for did not start. */
-export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed";
+export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed" | "merged";
 
 const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   delivered: "a verdict is already recorded delivered for this head and input",
@@ -8933,6 +8933,7 @@ const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   refused: "a review post was already refused for this head and input",
   backoff: "the review retry is inside its backoff",
   claimed: "a review of this head and input is already claimed",
+  merged: "the ledger records this pull request merged",
 };
 
 /** W1-T12994 — the disposition's sentence once its review did not start: it no longer says a review is being run, and it names
@@ -19980,7 +19981,10 @@ async function amendmentMergeTimes(rows: readonly Record<string, unknown>[], tas
  *  newest; each side keeps its own order, and a row with no readable ts is taken where it stands. */
 export function mergePriorRoundHistory(union: readonly Record<string, unknown>[], snapshot: readonly Record<string, unknown>[]):
   Record<string, unknown>[] {
-  const seen = new Set(union.map(row => JSON.stringify(row)));
+  // W1-T19042: equal rows carry the same time, so of the whole history only rows of a snapshot row's time are written out.
+  const timeText = (row: Record<string, unknown>) => typeof row.ts === "string" ? row.ts : undefined;
+  const times = new Set(snapshot.map(timeText));
+  const seen = new Set(union.filter(row => times.has(timeText(row))).map(row => JSON.stringify(row)));
   const extra = snapshot.filter(row => !seen.has(JSON.stringify(row)));
   const time = (row: Record<string, unknown>) => typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
   const merged: Record<string, unknown>[] = [];
@@ -23556,22 +23560,42 @@ function projectFixReviewChronology(row: Record<string, unknown>): Record<string
   const { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count } = row;
   return { step, ts, task_id, head_sha, pr_number, pr_url, review_decision_digest, finding_verified_count, finding_unverified_count };
 }
+/** W1-T19044: the task and the pull requests a repair row names. Whether and when a pull request ended is asked about any
+ *  pull request, so those rows have no key and stay with every reader. */
+function repairHistoryKeys(row: Record<string, unknown>): string[] {
+  if (row.step === PR_TERMINAL_STEP) return [];
+  const keys = typeof row.task_id === "string" ? [row.task_id] : [];
+  if (typeof row.pr_number === "number") keys.push(`#${row.pr_number}`);
+  for (const url of [row.repair_pr_url, row.pr_url]) {
+    const number = typeof url === "string" ? /\/pull\/(\d+)$/.exec(url)?.[1] : undefined;
+    if (number !== undefined) keys.push(`#${number}`);
+  }
+  return keys;
+}
+/** One pull request whose repair history is read: its number and the task ids its rows were logged under. */
+export interface RepairHistorySubject { taskId?: string; prNumber?: number; headRefName?: string }
+
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP, PLAN_LINT_REPAIR_STEP,
     "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
-    "review.finding", "review.posted"], project: projectFixReviewChronology };
+    "review.finding", "review.posted"], project: projectFixReviewChronology, packBy: repairHistoryKeys };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
 
 /** W1-T12954: the repair rows across rotations and the live file, as a strict union read gives them (`ok` false
- *  when incomplete). Rotations load off the loop once for each ledger directory and are kept across passes. */
-export async function readSweepRepairHistory(ledgerPath: string): Promise<LedgerUnionRecordRead> {
+ *  when incomplete). Rotations load off the loop once for each ledger directory and are kept across passes.
+ *  W1-T19044: they are kept compressed, so a caller names its pull requests and gets the rows of those, every
+ *  `pr.terminal` row, and each row that names neither a task nor a pull request. */
+export async function readSweepRepairHistory(ledgerPath: string, subjects?: readonly RepairHistorySubject[]): Promise<LedgerUnionRecordRead> {
   const stateDir = dirname(ledgerPath);
   let reader = sweepRepairHistoryReaders.get(stateDir);
   if (reader === undefined) {
     reader = createEscalationTriageHistoryReader({ slice: SWEEP_REPAIR_HISTORY_SLICE });
     sweepRepairHistoryReaders.set(stateDir, reader);
   }
-  return reader(stateDir);
+  return reader(stateDir, subjects && new Set(subjects.flatMap(({ taskId, prNumber, headRefName }) => [
+    ...(taskId === undefined ? [] : [taskId]),
+    ...(prNumber === undefined ? [] : [`#${prNumber}`, fixLedgerTaskIdFor({ prNumber }), fixRungTaskId({ taskId, prNumber }, headRefName)]),
+  ])));
 }
 
 /** Bind the rung's first cached handoff to a completed round for this exact PR and head. */
@@ -24030,7 +24054,11 @@ export function fixSeedRead(
     // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
     earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
       line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
-    if (earlyStandDown === undefined) return undefined;
+    // W1-T15837: a child that died without writing any row is confirmed gone only by a LATER complete adoption census
+    // that adopted no child naming this task; a missing row alone proves nothing, and an adopted or uncertain census keeps it live.
+    if (earlyStandDown === undefined &&
+        (seed.runId === undefined || !continuationEndedAtTaskBoot(lines, seedAt, seed.runId, taskId, runId)) &&
+        fixSeedSettlementAt(lines, pr, seed) <= seedAt) return undefined;
   }
   // W1-T11169: a written settlement for this (PR, head, seed) is read back until a later dispatch starts a new seed.
   const settledAt = fixSeedSettlementAt(lines, pr, seed);
@@ -25025,6 +25053,16 @@ export async function abandonDetachedSweepAction(descriptor: DetachedSweepAction
  *  pass that comes back before the verdict waits again instead of queueing the same probe twice. */
 const baseProbesInFlight = new Map<string, Promise<unknown>>();
 const baseProbeFlightKey = (mainSha: string, files: readonly string[]) => `${mainSha}\n${[...files].sort().join("\n")}`;
+/** The detached probe each head started and has not seen settle, keyed by {@link baseProbeHeadKey}. Its row will answer the
+ *  head even at a later main ({@link standingClearProbe}), and all probes share one host queue, so a main that moves must
+ *  not queue a second one behind it. */
+const baseProbeOfHead = new Map<string, { mainSha: string; files: readonly string[]; work: Promise<unknown> }>();
+const baseProbeHeadKey = (pr: Pick<OpenPrView, "prUrl" | "headSha">) => `${pr.prUrl}@${pr.headSha}`;
+/** The main an unsettled probe of this head runs at, when it covers every file; undefined when a probe must be started. */
+const baseProbeRunningAt = (pr: Pick<OpenPrView, "prUrl" | "headSha">, files: readonly string[]): string | undefined => {
+  const running = baseProbeOfHead.get(baseProbeHeadKey(pr));
+  return running !== undefined && files.every((file) => running.files.includes(file)) ? running.mainSha : undefined;
+};
 /** The stand-down a light pass writes while its pull request's base-reproduction probe runs detached. */
 export const BASE_PROBE_RUNNING_REASON = "base reproduction running";
 
@@ -28752,7 +28790,40 @@ async function runSweepPinned(
   // Alias-bound call site (W1-T2393): the bare `readLedgerLines` regex cannot match a name-bound
   // call, so this marker is documentary only — the enforced corpus and the regex are unchanged. ledger-read-intent: live — this fold reads the live file only, never rotations.
   const readLedger = deps.readLedger ?? readLiveLedgerRows;
-  const appendLine = deps.appendLine ?? appendLedger;
+  // W1-T15563: a source can close while the remedy awaits its reservation. Check at filing, before the
+  // held file enters the landing queue, and carry that decision onto the remedy's own filing row.
+  const terminalRebuilds = new Map<string, string>();
+  const parkedHost = deps.parkedPr;
+  if (parkedHost && deps.readLiveState) deps.parkedPr = {
+    ...parkedHost,
+    landTaskFiles: async (files, target) => {
+      const filing = [] as typeof files[number][];
+      for (const file of files) {
+        const rebuild = file.newFile ? heldRebuildsOfTaskText(file.content)[0] : undefined;
+        const source = rebuild && openPrs.find(pr => pr.prUrl === rebuild.prUrl);
+        const live = source && await readLiveBeforeRefresh(deps.readLiveState, source);
+        const state = live?.ok ? live.state?.toUpperCase() : undefined;
+        if (!rebuild || (state !== "CLOSED" && state !== "MERGED")) {
+          filing.push(file);
+          continue;
+        }
+        const doc = parseDocument(file.content);
+        doc.deleteIn([0, "needs_input"]);
+        filing.push({ ...file, content: doc.toString({ lineWidth: 0 }) });
+        terminalRebuilds.set(rebuild.id, state);
+      }
+      return parkedHost.landTaskFiles(filing, target);
+    },
+  };
+  const appendLine: NonNullable<SweepDeps["appendLine"]> = (path, row) => {
+    const state = row.step === PARKED_PR_REMEDY_STEP && row.outcome === "taken"
+      ? terminalRebuilds.get(String(row.held_task_id)) : undefined;
+    (deps.appendLine ?? appendLedger)(path, state === undefined ? row : {
+      ...row, source_pr_state: state, needs_input_dropped: true,
+      reason: `${String(row.reason)}; source pull request ${state === "CLOSED" ? "closed unmerged" : "merged"} before filing, ` +
+        "so the rebuild carries no needs_input question",
+    });
+  };
   const now = deps.now ? deps.now() : Date.now();
   const repairDemandMark = repairMemoryDemandMark(); // W1-T9706: what this pass did not refuse again, it clears at its end.
   const log = deps.log ?? (() => {});
@@ -29251,7 +29322,7 @@ async function runSweepPinned(
     return judged === undefined ? pr : { ...pr, lastProgressJudgement: judged };
   });
   let repairHistory: Promise<LedgerUnionRecordRead> | undefined;
-  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath);
+  const readRepairHistory = () => repairHistory ??= readSweepRepairHistory(deps.ledgerPath, openPrs);
   const buildSweepProgressInput = (facts: Parameters<typeof buildFixProgressInput>[0]) =>
     buildFixProgressInputWithHostedProofs(facts, deps.readHostedProofResults,
       deps.readLedger === undefined ? readRepairHistory : undefined);
@@ -29818,7 +29889,12 @@ async function runSweepPinned(
         });
         baseProbesInFlight.set(flightKey, work);
         const settledWork = work;
-        void settledWork.then(() => { if (baseProbesInFlight.get(flightKey) === settledWork) baseProbesInFlight.delete(flightKey); });
+        const headKey = baseProbeHeadKey(pr);
+        baseProbeOfHead.set(headKey, { mainSha, files: [...reproductionFiles], work: settledWork });
+        void settledWork.then(() => {
+          if (baseProbesInFlight.get(flightKey) === settledWork) baseProbesInFlight.delete(flightKey);
+          if (baseProbeOfHead.get(headKey)?.work === settledWork) baseProbeOfHead.delete(headKey);
+        });
         detachSweepAction(settledWork, { actionKind: "light-pass-action", taskId: pr.taskId ?? `PR-${pr.prNumber}` });
       }
       // Not a time bound: a probe the host already answered (a cached file) settles before the next macrotask, and this
@@ -30626,6 +30702,14 @@ async function runSweepPinned(
     registration.reviewKey = reviewKey;
     try {
       const freshLines = readLedger(deps.ledgerPath);
+      // W1-T9908: a merge is final. It is matched by URL, because two repositories can share a PR number.
+      const prKey = prUrlKey(pr.prUrl);
+      const merge = prKey && freshLines.find(row => isMergedLedgerRow(row) && prUrlKey(row.pr_url) === prKey);
+      if (merge) {
+        claimedReviewKeys.delete(reviewKey);
+        return { ok: false, deduped: true, cause: "merged",
+          reason: `PR #${pr.prNumber} is recorded merged (${merge.step} at ${merge.ts}) — no review is admitted for a merged PR` };
+      }
       const fresh = priorActionsFromLedger(freshLines, openPrs, deps.sampleLoad, now);
       const proofWait = fresh.reviewProofWait.get(reviewKey);
       if (proofWait !== undefined) {
@@ -35135,12 +35219,16 @@ async function runSweepPinned(
                 const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
                   ? standingClearProbe(reproductionHistory, pr, reproductionFiles) : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
+                // Main moved while this head's probe runs: wait for that answer. One that does not stand is asked again after it.
+                const runningAt = standing === undefined && reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                  ? baseProbeRunningAt(pr, reproductionFiles) : undefined;
+                const awaitsEarlierMain = runningAt !== undefined && runningAt !== mainTipSha;
                 const row = standing !== undefined
                   ? { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, head_sha: pr.headSha, ...standing }
-                  : await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
+                  : awaitsEarlierMain ? undefined : await probeMain(pr, reproductionFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
                 if (row === undefined) {
                   acted = false;
-                  const reason = `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
+                  const reason = `${BASE_PROBE_RUNNING_REASON} at main ${awaitsEarlierMain ? runningAt : mainTipSha}: ${reproductionFiles.join(", ")} — no fix dispatched or strike spent`;
                   if (!standDownForPriorRound(roundHold, reason)) standDownReason = reason;
                   break;
                 }
@@ -42900,6 +42988,8 @@ export interface EscalationTriageSlice {
   rawPattern?: RegExp;
   project?: (row: Record<string, unknown>) => Record<string, unknown>;
   version?: string;
+  /** W1-T19044: keep each rotation's rows compressed and open them by these keys; not for a `sharedSnapshot` holder. */
+  packBy?: (row: Record<string, unknown>) => readonly string[];
   /** Share this holder's reduced rotations with readers in fresh processes. */
   sharedSnapshot?: boolean;
   /** Invalidate a cached read when file identity or ctime changes under the same size and mtime. */
@@ -42934,7 +43024,7 @@ export const ESCALATION_TRIAGE_EVIDENCE_SLICE: EscalationTriageSlice = {
  * not yet seen OFF the loop, then answers; `current` answers synchronously from what the last call loaded, reading
  * only the live bytes written since (a rotation no call has loaded yet is read inline, as the union reads it).
  */
-export type EscalationTriageHistoryReader = ((stateDir: string) => Promise<LedgerUnionRecordRead>) & {
+export type EscalationTriageHistoryReader = ((stateDir: string, onlyKeys?: ReadonlySet<string>) => Promise<LedgerUnionRecordRead>) & {
   /** Synchronous callers can publish the reduced rotations for a fresh process before returning. */
   current(stateDir: string, opts?: { publishSnapshot?: boolean }): LedgerUnionRecordRead;
   /** W1-T9710: the last union pass's loop reads, parsed lines and seeded rotations. */
@@ -42997,7 +43087,7 @@ export function createEscalationTriageHistoryReader(
     lastLoad.bytesRead += buf.length;
     return buf;
   };
-  const union = createIncrementalLedgerUnion({ ...identity, rawPattern, strictFileIdentity: slice.strictFileIdentity,
+  const union = createIncrementalLedgerUnion({ ...identity, rawPattern, packBy: slice.packBy, strictFileIdentity: slice.strictFileIdentity,
     verifyRotationContents: slice.verifyCurrentRotationContents,
     // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
     onForget: () => {
@@ -43106,7 +43196,7 @@ export function createEscalationTriageHistoryReader(
     }
   };
   const strictUnread = new Set<string>();
-  const current = (stateDir: string, opts: { publishSnapshot?: boolean } = {}): LedgerUnionRecordRead => {
+  const current = (stateDir: string, opts: { publishSnapshot?: boolean; onlyKeys?: ReadonlySet<string> } = {}): LedgerUnionRecordRead => {
     seedSnapshot(stateDir);
     if (strictUnread.size > 0) {
       // Do not let the permissive sync fallback write a clean digest under the strict identity.
@@ -43114,7 +43204,7 @@ export function createEscalationTriageHistoryReader(
       return { stateDir, archiveFiles, archiveCount: archiveFiles.length, liveFileRead: false,
         unread: [...strictUnread], unclassified: [], ok: false, rows: [], torn: 0, filesRead: 0 };
     }
-    return union(stateDir, { step: steps, refuseIncomplete: true, rotationWindowMs: slice.rotationWindowMs,
+    return union(stateDir, { step: steps, refuseIncomplete: true, rotationWindowMs: slice.rotationWindowMs, onlyKeys: opts.onlyKeys,
       onKeptRotations: opts.publishSnapshot && slice.sharedSnapshot ? (parts) => publishCurrentSnapshot(stateDir, parts) : undefined });
   };
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
@@ -43193,9 +43283,9 @@ export function createEscalationTriageHistoryReader(
     for (const path of kept.keys()) if (!stats.has(path)) kept.delete(path);
     return { entries, stats, fresh: fresh.length };
   };
-  return Object.assign(async (stateDir: string): Promise<LedgerUnionRecordRead> => {
+  return Object.assign(async (stateDir: string, onlyKeys?: ReadonlySet<string>): Promise<LedgerUnionRecordRead> => {
     const { stats } = await load(stateDir);
-    const read = current(stateDir);
+    const read = current(stateDir, { onlyKeys });
     if (read.ok) await writeSnapshot(stateDir, stats);
     return read;
   }, { current, lastPass: union.lastPass, lastLoad: (): EscalationTriageHistoryLoad => ({ ...lastLoad }),

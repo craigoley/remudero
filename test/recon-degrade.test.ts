@@ -665,6 +665,11 @@ test("an absent public record is delivered inline from the in-memory task contra
     assert.doesNotMatch(prompt, /YOUR TASK'S OWN RECORD IS AT/);
   }
   assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "inline");
+  // W1-T18822: neither the implement prompt nor the anchor sends the worker to a record file.
+  for (const contract of [prompts.at(-1)!, String(ledger.find((row) => row.step === "anchor.built")?.anchor)]) {
+    assert.match(contract, /BEFORE EDITING, read the task contract given inline in CONTEXT/);
+    assert.doesNotMatch(contract, /open your task record/);
+  }
 });
 
 test("an unresolvable task record is ledgered once as task_record.absent", async (t) => {
