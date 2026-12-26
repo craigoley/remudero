@@ -31,6 +31,8 @@
 # record from the private ops catalog; none could scope its task from the worktree.
 # R145: seven recons (W1-T16477, W1-T19145, W1-T16741, W1-T16743, W1-T16768, W1-T15721, W1-T19165) ask a later rung to
 # fetch their own record from the private ops catalog; W1-T16743's recon says the code is the only way to scope the fix.
+# R146: the gather names 12 recons without a spec; W1-T19180, W1-T15842, W1-T16420 and W1-T19188 each ask a later rung
+# for their own record from the ops catalog, and W1-T15859 asks to grep the plan for its own prerequisites.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
