@@ -165,7 +165,7 @@ test("W1-T19179 criterion 5: the operator's own task is dropped only when a smal
   writeFileSync(path(TASK), shard(TASK, "operator"));
   const logs: string[] = [];
   const ports: MachineJudgePorts = { stateDir: join(root, "state"), plan: () => loadPlan(join(root, "plan", "tasks.yaml")), riskJudge: async () => assert.fail("nothing is judged"), writeRoot: root,
-    isMerged: () => false, riskStopDrops: () => drops, stageProposal: () => {}, log: (step, extra) => logs.push(`${step} ${JSON.stringify(extra)}`), clock: fixedClock(AT) };
+    isMerged: () => false, riskStopDrops: async () => drops, stageProposal: () => {}, log: (step, extra) => logs.push(`${step} ${JSON.stringify(extra)}`), clock: fixedClock(AT) };
   assert.equal((await runMachineFilingJudge(ports)).withdrawn, undefined, "no smaller task yet, so it is not dropped");
   writeFileSync(path("W1-T501"), shard("W1-T501", `feedback#${id}`));
   assert.deepEqual((await runMachineFilingJudge(ports)).withdrawn, [TASK], logs.join("\n"));

@@ -857,7 +857,7 @@ export interface MachineJudgePorts {
   operatorReleases?: () => ReleaseEvidence;
   releaseLedgerLines?: () => readonly string[];
   /** W1-T19179: the tasks the sweep asked to drop after their last rebuild. Omitted: none. */
-  riskStopDrops?: () => readonly RiskStopDrop[];
+  riskStopDrops?: () => Promise<readonly RiskStopDrop[]>;
   prState?: (prUrl: string) => PrState;
   stageProposal: (proposal: Proposal) => void;
   log: (step: string, extra?: Record<string, unknown>) => void;
@@ -1842,7 +1842,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   const ofGroup = (items: { task: Task }[], ops: boolean): void => {
     for (let i = items.length - 1; i >= 0; i--) if (opsIds.has(items[i]!.task.id) !== ops) items.splice(i, 1);
   };
-  const drops = riskStopWithdrawals(ports.riskStopDrops?.() ?? [], plan, state).filter((d) => !decisions.has(d.task.id) &&
+  const drops = riskStopWithdrawals((await ports.riskStopDrops?.()) ?? [], plan, state).filter((d) => !decisions.has(d.task.id) &&
     ![...ruled, ...retire, ...withdraw].some((other) => other.task.id === d.task.id));
   const publicWork = [...ruled, ...retire, ...withdraw, ...mechRetire, ...drops].some((item) => !opsIds.has(item.task.id));
   const landingOps = !publicWork && ports.openOpsWorkspace !== undefined && ports.writeRoot === undefined;

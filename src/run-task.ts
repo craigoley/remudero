@@ -1435,6 +1435,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
+import { RISK_STOP_DROP_STEP } from "./lib/ledger-carry.js";
 import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
@@ -37944,8 +37945,7 @@ export function productionMachineFilingJudgePorts(opts: {
     gardenRecord: (family) => gardenFamilyRecord(opts.stateDir, family),
     operatorReleases: () => readOperatorReleaseRecords(opts.stateDir),
     releaseLedgerLines: () => readReleaseLedgerLines(join(opts.stateDir, LEDGER_FILENAME)),
-    // ledger-read-intent: live — `risk_stop.drop_asked` is in the retention set.
-    riskStopDrops: () => riskStopDropsOf(readLedgerLines(join(opts.stateDir, LEDGER_FILENAME)) as unknown as Record<string, unknown>[]),
+    riskStopDrops: async () => riskStopDropsOf((await ledgerRowsFor(opts.stateDir, { steps: [RISK_STOP_DROP_STEP] })).rows),
     // W1-T9043: a ledgered release, `rmd release`, or an `rmd note` on a parked escalation is a ruling that stops its withdrawal.
     operatorRulings: () => {
       // ledger-read-intent: live — `dispatch.breaker_released` is in the retention set, and `rmd approve` is durable in operator-releases.json.
