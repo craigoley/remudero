@@ -213,7 +213,33 @@ test("W1-T19127 criterion 3: a result that is missing, damaged, stale or another
   assert.ok(errorLines(res.stdout).some((line) => line.startsWith("src/shared.ts")), res.stdout);
 });
 
-test("W1-T19127 criterion 4: the shared part loads the global names the tests loaded, from this tree's own packages", (t) => {
+/** The tests as they are once none of them loads the package. */
+const WITHOUT_PACKAGE = Object.fromEntries(Array.from({ length: TESTS }, (_, i) => [
+  `test/t${i}.ts`, testFile(i).replace('import "rmd-ambient";', "//".padEnd(21)).replace(" + rmdAmbient", "".padEnd(13)),
+]));
+
+test("W1-T19127 criterion 4: the first part loads the packages' global names the tests loaded, and leaves them out once no test does", (t) => {
+  const dir = settled(t), linked = join(scratch(t), "worktree");
+  const git = (...args: string[]): void => assert.equal(spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: dir }).status, 0);
+  git("add", "src", "scripts", "test", "package.json", "tsconfig.json");
+  git("commit", "-qm", "the fixture");
+  git("worktree", "add", "-q", "--detach", linked);
+  symlinkSync(join(dir, "node_modules"), join(linked, "node_modules"));
+  const site = (root: string): string => prepareTypecheckPasses(root, undefined, PART).passes[0]!.buildInfo!;
+  /** What the compiler read for the first part, by its own saved result. */
+  const firstPartLoads = (root: string): boolean => [...hashes(site(root)).keys()].some((name) => name.endsWith("rmd-ambient/index.d.ts"));
+  assert.equal(firstPartLoads(dir), true);
+  assert.equal(check(linked).status, 0);
+  assert.equal(firstPartLoads(linked), true, "a tree with no check of its own takes the names from the main checkout");
+
+  write(linked, WITHOUT_PACKAGE);
+  assert.equal(check(linked).status, 0);
+  assert.equal(check(linked).status, 0);
+  assert.equal(firstPartLoads(linked), false, "gone with the check after the one that saw the tests drop it");
+  assert.equal(firstPartLoads(dir), true, "the main checkout still uses it, and says nothing for a tree that was checked");
+});
+
+test("W1-T19127 criterion 4: the names come from this tree's own packages, and an unreadable result gives none", (t) => {
   const first = settled(t), second = tree(t), site = prepareTypecheckPasses(first, undefined, PART).passes[0]!.buildInfo!;
   const stem = join(dirname(site), "rmd-typecheck.tsbuildinfo");
   const at = (root: string): string[] => [join(root, "node_modules/rmd-ambient/index.d.ts")];
@@ -221,13 +247,12 @@ test("W1-T19127 criterion 4: the shared part loads the global names the tests lo
   assert.deepEqual(buildinfo.globalPackageFiles(stem, VERSION, second), at(second), "never another tree's copy, whose names would clash");
   rmSync(join(second, "node_modules/rmd-ambient"), { recursive: true });
   assert.deepEqual(buildinfo.globalPackageFiles(stem, VERSION, second), []);
-  for (const [saved, version] of [[undefined, VERSION], [stem, undefined], [join(first, "absent", "x.tsbuildinfo"), VERSION]] as const) {
-    assert.deepEqual(buildinfo.globalPackageFiles(saved, version, first), []);
+  const absent = join(first, "absent", "x.tsbuildinfo"), unchecked = join(first, "x.tsbuildinfo");
+  for (const [saved, version] of [[undefined, VERSION], [stem, undefined], [absent, VERSION], [unchecked, VERSION]] as const) {
+    assert.equal(buildinfo.globalPackageFiles(saved, version, first), undefined, "no check, which is not a check that found none");
   }
   // Once no test loads the package, the shared part's own result must not keep it for ever.
-  write(first, Object.fromEntries(Array.from({ length: TESTS }, (_, i) => [
-    `test/t${i}.ts`, testFile(i).replace('import "rmd-ambient";', "//".padEnd(21)).replace(" + rmdAmbient", "".padEnd(13)),
-  ])));
+  write(first, WITHOUT_PACKAGE);
   assert.equal(check(first).status, 0);
   assert.deepEqual(buildinfo.globalPackageFiles(stem, VERSION, first), []);
   let said = "";

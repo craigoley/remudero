@@ -15,8 +15,8 @@
  *
  * GLOBAL DECLARATIONS GO IN EVERY PART: a `.d.ts`, a `.cts`, or a file with `declare global` or `declare module`. Under
  * nodenext every other file is a module, whose names no other file sees without importing it, so any other `module`
- * setting is checked whole. What only the whole program can show (a global that a file has from another file's package) is
- * left to the `Typecheck` step of CI's `ci` job, which runs plain `tsc -p tsconfig.json` and which `ci-gate` requires.
+ * setting is checked whole. What only the whole program can show (a global that a file has from another file's package, or
+ * had until this check, when the last test that loaded the package let it go) is left to the `Typecheck` step of CI's `ci` job, which runs plain `tsc -p tsconfig.json` and which `ci-gate` requires.
  *
  * ANY DOUBT RUNS THE WHOLE PROGRAM: a config that cannot be read, a file that cannot be measured, a failed search.
  */

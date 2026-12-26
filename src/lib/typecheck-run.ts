@@ -316,10 +316,10 @@ export function prepareTypecheckPasses(
   return passesAtSite(root, buildInfoSite(root, canWrite), partBytes);
 }
 
-/** The tree's own last check names its global files, or else the canonical checkout's does. */
+/** The tree's own last check names its global files, also when it names none. The canonical checkout's does so only for a
+ *  tree that was not checked yet, or a package that this tree's tests dropped would stay while canonical uses it. */
 function knownGlobals(root: string, site: BuildInfoSite, version: string | undefined): string[] {
-  const own = globalPackageFiles(site.buildInfo, version, root);
-  return own.length > 0 ? own : globalPackageFiles(canonicalBuildInfo(root)?.buildInfo, version, root);
+  return globalPackageFiles(site.buildInfo, version, root) ?? globalPackageFiles(canonicalBuildInfo(root)?.buildInfo, version, root) ?? [];
 }
 
 function passesAtSite(root: string, site: BuildInfoSite, partBytes?: number): PreparedTypecheckPasses {

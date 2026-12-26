@@ -414,19 +414,24 @@ function readBuildInfoGraph(path: string, tsVersion: string): BuildInfoGraph {
  * `root`'s own `node_modules` holds them. The shared part loads them too, since tsc keeps no result across a new global.
  *
  * The shared part's own list is left out, or a package that the tests dropped would stay for ever. A missing name costs
- * time: the test part that loads it is checked in full.
+ * time: the test part that loads it is checked in full. A name that the tests dropped goes with the check after that one.
+ *
+ * Undefined when no test part has a result there. That is not the same as tests that load no such file: only the first
+ * may be answered from another checkout.
  */
-export function globalPackageFiles(buildInfo: string | undefined, tsVersion: string | undefined, root: string): string[] {
-  if (buildInfo === undefined || tsVersion === undefined || !existsSync(dirname(buildInfo))) return [];
+export function globalPackageFiles(buildInfo: string | undefined, tsVersion: string | undefined, root: string): string[] | undefined {
+  if (buildInfo === undefined || tsVersion === undefined || !existsSync(dirname(buildInfo))) return undefined;
   const dir = dirname(buildInfo), stem = basename(buildInfo).replace(/\.tsbuildinfo$/, ".");
   const parts = readdirSync(dir).flatMap((name) => {
     const [, index, count] = name.startsWith(stem) ? /^(\d+)of(\d+)\.tsbuildinfo$/.exec(name.slice(stem.length)) ?? [] : [];
     const written = index === undefined ? undefined : statSync(join(dir, name), { throwIfNoEntry: false })?.mtimeMs;
     return written === undefined ? [] : [{ name, index: Number(index), count, written }];
   }).sort((a, b) => b.written - a.written);
-  const found = new Set<string>();
   // Results of another part count are of an older tree.
-  for (const { name } of parts.filter((part) => part.index > 1 && part.count === parts[0]!.count)) {
+  const tests = parts.filter((part) => part.index > 1 && part.count === parts[0]!.count);
+  if (tests.length === 0) return undefined;
+  const found = new Set<string>();
+  for (const { name } of tests) {
     try {
       for (const file of readBuildInfoGraph(join(dir, name), tsVersion).globals) {
         const packaged = inPackages(file), here = packaged === undefined ? "" : join(root, "node_modules", packaged);
