@@ -21683,14 +21683,17 @@ export async function defaultVerifyHumanCadenceResult(
     // rotations showed in a state file, so a judge that never escalates is caught.
     const auditStatePath = join(config.root, "state", "verify-human-release-audit.json");
     noteMeasurementCadencePhase("release_audit");
-    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine }) as unknown as Record<string, unknown>[], {
+    let unreadArchives = 0;
+    const auditRows = readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine, onUnreadArchive: () => { unreadArchives += 1; } });
+    const audit = runReleaseAudit(auditRows as unknown as Record<string, unknown>[], {
+      unreadArchives,
       appendRow: (row) => appendLedger(ledgerPath, row as LedgerLine),
       stageProposal: (proposal) => void stageInboxProposalOnce(registryPath, proposal),
       runId,
       readState: () => readReleaseAuditState(auditStatePath),
       writeState: (state) => writeAtomic(auditStatePath, JSON.stringify(state)),
     });
-    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind) } };
+    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind), unreadArchives } };
   } catch (e) {
     return {
       parked: 0,
@@ -35712,6 +35715,8 @@ export async function planCommand(
     // same way unless the linter itself is in the loop. `decidePlanArchitect` is UNCHANGED.
     let worker!: WorkerResult;
     let changedTaskLint: PlanLintOutcome | undefined;
+    const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
+      await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
     const loop = await runRelintLoop({
       lane: "plan",
       filedIds: reservedIds,
@@ -35741,9 +35746,7 @@ export async function planCommand(
         });
         const changed = worktreeChangedFiles(worktreePath);
         const result = { decision: decidePlanArchitect({ verdict: parsePlanVerdict(workerTranscript(worker)), changedFiles: changed }), changedFiles: changed };
-        changedTaskLint = result.decision.action === "propose"
-          ? await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view)
-          : undefined;
+        changedTaskLint = result.decision.action === "propose" ? await lintFiledPlan() : undefined;
         if (changedTaskLint && !changedTaskLint.ran) {
           log("plan.relint_plan_lint_unavailable", { attempt, reason: changedTaskLint.reason });
         }
@@ -35799,9 +35802,7 @@ export async function planCommand(
       removePlanWorktree();
       return 1;
     }
-    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint,
-      () => runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view),
-      reservedIds, log);
+    const unlinted = await unlintedFilingRefusal("plan", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
       removePlanWorktree();

@@ -166,6 +166,7 @@ async function runFixture(
   seedFiles: Record<string, string> = {},
   workerRuleHeadlinesEnabled?: boolean,
   workerPlan: { text?: string; file?: string; omit?: boolean } = {},
+  maskRecon?: boolean,
 ): Promise<{
   res: Awaited<ReturnType<typeof runTask>>;
   ledger: Array<Record<string, unknown>>;
@@ -200,6 +201,7 @@ async function runFixture(
         containmentExec: holdingContainmentExec,
         isolationExec: cleanIsolationExec,
         ...(workerRuleHeadlinesEnabled === undefined ? {} : { workerRuleHeadlinesEnabled }),
+        ...(maskRecon === undefined ? {} : { maskRecon }),
       }),
     );
     const ledger = readFileSync(join(root, "state", "ledger.ndjson"), "utf8")
@@ -956,6 +958,70 @@ test("a resolvable task record renders byte-identically to the pointer line it r
     "- YOUR TASK'S OWN RECORD IS AT plan/tasks.d/T-X.yaml — READ IT FIRST. It carries the design, rationale and " +
       "acceptance criteria that recon would otherwise have relayed, and nothing else in this prompt contains them. " +
       "[src: plan#T-X]",
+  );
+});
+
+// ── W1-T16702: a resolvable record's holdout criteria stay out of the record bullet ──────────
+
+// A `grep:` holdout proof, so the whole-prompt assertion is about the record bullet: the
+// proof-title list is built by lib/prompt-render.ts, not by the record renderer under test.
+const HOLDOUT_PLAN = FIXTURE_PLAN_WITH_ACCEPTANCE +
+  ['    - claim: "private holdout claim"', '      proof: "grep: PRIVATE_HOLDOUT in src/lib/daemon.ts"', "      holdout: true", ""].join("\n");
+
+const FIXTURE_POINTER_WITH_CRITERIA = FIXTURE_POINTER +
+  "\n    Acceptance criteria, verbatim from that record:" +
+  "\n    (a) the widget is load-bearing\n        proof: unit test: the widget bears load" +
+  "\n    (b) the second criterion is also carried\n        proof: grep: WIDGET in src/lib/daemon.ts";
+
+/** The implement prompt of one real dispatch whose recon degraded, or was masked. */
+async function promptWithoutRecon(t: import("node:test").TestContext, planText: string, path: "degraded" | "masked"): Promise<string> {
+  const spawnCalls: SpawnWorkerArgs[] = [];
+  const reconSpawns = path === "masked" ? 0 : 2;
+  const spawn: typeof spawnWorker = async (args) => {
+    spawnCalls.push(args);
+    if (spawnCalls.length <= reconSpawns) return result({ subtype: "error_max_turns", isError: true, numTurns: 20 });
+    return result({ subtype: "error_max_budget_usd", isError: true });
+  };
+  const { ledger } = await runFixture(t, spawn, planText, {}, undefined, {}, path === "masked");
+  assert.equal(spawnCalls.length, reconSpawns + 1, `the fixture reached implement on the ${path} path`);
+  assert.equal(ledger.filter((row) => row.step === `recon.${path}`).length, 1, `the ${path} branch ran`);
+  assert.equal(ledger.find((row) => row.step === "prompt.linted")?.record_delivery, "pointer", "the record resolved");
+  return String(spawnCalls.at(-1)!.prompt);
+}
+
+test("a holdout criterion on a resolvable record never reaches the worker prompt", async (t) => {
+  for (const path of ["degraded", "masked"] as const) {
+    const prompt = await promptWithoutRecon(t, HOLDOUT_PLAN, path);
+    assert.ok(prompt.includes(FIXTURE_POINTER_WITH_CRITERIA), `the visible criteria still travel on the ${path} path`);
+    assert.doesNotMatch(prompt, /private holdout claim|PRIVATE_HOLDOUT/, `no holdout text on the ${path} path`);
+  }
+});
+
+test("a resolvable record without holdout criteria renders byte-identically on the degraded path", async (t) => {
+  const prompt = await promptWithoutRecon(t, FIXTURE_PLAN_WITH_ACCEPTANCE, "degraded");
+  assert.ok(prompt.includes(FIXTURE_POINTER_WITH_CRITERIA), "pointer and criteria block, byte for byte");
+});
+
+test("the resolved and absent-record bullets filter holdouts through one visibleCriteria", () => {
+  const criteria = [
+    { claim: "a hidden claim", proof: "unit test: hidden", holdout: true },
+    { claim: "a visible claim", proof: "unit test: visible" },
+  ];
+  const block = "\n    (a) a visible claim\n        proof: unit test: visible";
+  const resolved = taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml", criteria);
+  const bullets = [
+    resolved,
+    taskRecordContextLine("T-X", undefined, criteria),
+    renderTaskRecordContext({ taskId: "T-X", recordPath: undefined, criteria }),
+  ];
+  for (const bullet of bullets) {
+    assert.ok(bullet.endsWith(`:${block}`), `only the visible criterion, lettered from (a): ${JSON.stringify(bullet)}`);
+    assert.doesNotMatch(bullet, /hidden/);
+  }
+  assert.equal(
+    taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml", criteria.slice(0, 1)),
+    taskRecordContextLine("T-X", "plan/tasks.d/T-X.yaml"),
+    "a record whose every criterion is held out renders the bare pointer, with no empty heading",
   );
 });
 
