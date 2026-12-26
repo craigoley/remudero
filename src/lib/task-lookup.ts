@@ -88,6 +88,25 @@ function digestRecords(tasks: readonly Task[], visit?: (record: string, index: n
   return hash.digest("hex");
 }
 
+/** How many task ids the duplicate check holds at once, whatever the plan's size. */
+const ID_CHUNK = 256;
+
+/** True when two of the first `count` ids are equal. One chunk of ids is held at a time and compared with every later id. */
+function hasRepeatedId(count: number, idAt: (index: number) => string): boolean {
+  const chunk = new Set<string>();
+  for (let start = 0; start < count; start += ID_CHUNK) {
+    chunk.clear();
+    for (let index = start; index < count; index++) {
+      const id = idAt(index);
+      if (chunk.has(id)) return true;
+      if (index < start + ID_CHUNK) chunk.add(id);
+    }
+  }
+  return false;
+}
+
+const canonicalRecordId = (record: string): string => parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!.id;
+
 function canonicalParseVerdict(tasks: readonly Task[]): boolean {
   const key = digestRecords(tasks);
   const kept = snapshotVerdicts.get(key);
@@ -98,41 +117,24 @@ function canonicalParseVerdict(tasks: readonly Task[]): boolean {
   }
   snapshotParses++;
   let verdict = true;
-  // Ordinary records use their task object's id, which the structural pass checks for duplicates.
-  // Only custom serialization needs the parser's separate cross-record duplicate check; do that
-  // pairwise so even that path retains no plan-sized collection of parsed ids.
-  let customSerializedId = false;
-  const parseId = (index: number): string | undefined => {
+  // Set when a task's own serialization writes another id than the task's: its ids are then read from the text.
+  let rewritesIds = false;
+  const inspected = digestRecords(tasks, (record, index) => {
+    if (!verdict) return;
     try {
-      const record = JSON.stringify([tasks[index]]);
-      return parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!.id;
+      if (canonicalRecordId(record) !== tasks[index]!.id) rewritesIds = true;
     } catch (error: unknown) {
       // The parser refuses this text whenever it sees it, so its refusal is the verdict.
       void error;
       verdict = false;
-      return undefined;
     }
-  };
-  const inspected = digestRecords(tasks, (record, index) => {
-    if (!verdict) return;
-    let id: string | undefined;
-    try { id = parseTasksFromJson(record, "secondary catalog shadow snapshot")[0]!.id; }
-    catch (error: unknown) { void error; verdict = false; }
-    if (id !== tasks[index]!.id) customSerializedId = true;
   });
-  if (verdict && customSerializedId) {
-    for (let index = 0; index < tasks.length && verdict; index++) {
-      const id = parseId(index);
-      if (id === undefined) break;
-      for (let earlier = 0; earlier < index && verdict; earlier++) {
-        const earlierId = parseId(earlier);
-        if (earlierId === undefined || earlierId === id) verdict = false;
-      }
-    }
+  // The parser sees one record at a time, so its duplicate check across records is made here.
+  if (verdict) {
+    verdict = !hasRepeatedId(tasks.length, index => rewritesIds ? canonicalRecordId(JSON.stringify([tasks[index]])) : tasks[index]!.id);
   }
-  const validated = digestRecords(tasks);
-  // A snapshot that reads differently the second time is refused, and nothing is kept under either content.
-  if (inspected !== key || validated !== key) return false;
+  // A snapshot that reads differently a later time is refused, and nothing is kept under either content.
+  if (inspected !== key || (rewritesIds && digestRecords(tasks) !== key)) return false;
   snapshotVerdicts.set(key, verdict);
   if (snapshotVerdicts.size > KEPT_SNAPSHOT_VERDICTS) snapshotVerdicts.delete(snapshotVerdicts.keys().next().value!);
   return verdict;
@@ -149,24 +151,28 @@ function malformedSnapshot(value: unknown, side: CompositionRecordFailure["side"
     // A manually constructed snapshot can bypass parse-time constraints such as not_before and precondition.
     // Revalidate a detached serialization through the canonical plan parser before trusting any task.
     const canonical = canonicalParseVerdict(plan.tasks);
-    const seen = new Set<string>();
-    for (const task of plan.tasks) {
+    const repeatsWithin = (count: number): boolean => hasRepeatedId(count, index => plan.tasks[index]!.id);
+    for (let index = 0; index < plan.tasks.length; index++) {
+      const task = plan.tasks[index]!;
       if (task === null || typeof task !== "object") return structural;
       const field = invalidParsedTaskField(task);
       if (field === "id") {
-        const indexedId = [...plan.byId].find(([, record]) => record === task)?.[0];
+        if (repeatsWithin(index)) return structural;
+        let indexedId: string | undefined;
+        for (const [id, record] of plan.byId) {
+          if (record === task) { indexedId = id; break; }
+        }
         return { outcome: "malformed", field, side, ...(isSafeTaskId(indexedId) ? { taskId: indexedId } : {}) };
       }
-      if (seen.has(task.id) || plan.byId.get(task.id) !== task) return structural;
+      if (plan.byId.get(task.id) !== task) return structural;
       if (field !== undefined) {
+        // An id repeated up to here is the earlier fault, so it is the one answered.
+        if (repeatsWithin(index + 1)) return structural;
         return { outcome: "malformed", field, side, ...(isSafeTaskId(task.id) ? { taskId: task.id } : {}) };
       }
-      seen.add(task.id);
     }
-    for (const [id, task] of plan.byId) {
-      if (typeof id !== "string" || !seen.has(id) || task?.id !== id) return structural;
-    }
-    return canonical ? undefined : structural;
+    // Unique task ids, exact byId identity for each task, and equal sizes prove the map has no extra entries.
+    return canonical && !repeatsWithin(plan.tasks.length) ? undefined : structural;
   } catch (error: unknown) {
     // A hostile snapshot getter/proxy is malformed; never expose its value or partially trust it.
     void error;

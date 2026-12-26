@@ -61,6 +61,45 @@ const ones = (count: number): number[] => Array.from({ length: count }, () => 1)
 const largestRecord = (...plans: Plan[]): number =>
   Math.max(...plans.flatMap(p => p.tasks.map(task => JSON.stringify([task]).length)));
 
+/** Watches every Set and Map `run` puts a task id into: how many went into Sets, and the most ids any one collection held. */
+function trackedTaskIdSetAdds<T>(t: TestContext, plans: Plan[], run: () => T): { result: T; adds: number; largest: number } {
+  const ids = new Set<unknown>(plans.flatMap(p => p.tasks.map(task => task.id)));
+  const { add } = Set.prototype;
+  const { set } = Map.prototype;
+  let adds = 0;
+  let largest = 0;
+  const added = t.mock.method(Set.prototype, "add", function (this: Set<unknown>, value: unknown) {
+    add.call(this, value);
+    if (ids.has(value)) { adds++; largest = Math.max(largest, this.size); }
+    return this;
+  });
+  const stored = t.mock.method(Map.prototype, "set", function (this: Map<unknown, unknown>, key: unknown, value: unknown) {
+    set.call(this, key, value);
+    if (ids.has(key)) largest = Math.max(largest, this.size);
+    return this;
+  });
+  try {
+    const result = run();
+    return { result, adds, largest };
+  } finally {
+    added.mock.restore();
+    stored.mock.restore();
+  }
+}
+
+/** The most task ids one collection holds while a plan of `count` tasks, never checked before, is validated. Its last
+ *  task is spoiled, so validation reads the whole plan and stops before the composition builds its own id sets. */
+function largestIdCollection(t: TestContext, prefix: string, count: number, spoilLast: (p: Plan, last: Task) => void): number {
+  const primary = plan(prefix, count);
+  spoilLast(primary, primary.tasks[count - 1]!);
+  const secondary = plan("OPS-H", 3);
+  const seen = trackedTaskIdSetAdds(t, [primary, secondary], () => composeSecondaryPlan(primary, secondary));
+  assert.equal(seen.result.outcome, "malformed");
+  return seen.largest;
+}
+const unindexed = (p: Plan, last: Task): void => { p.byId.set(last.id, { ...last }); };
+const untitled = (_: Plan, last: Task): void => { last.title = ""; };
+
 /** `task` still reads as itself, but serializes as `record`. */
 function serializingAs(secondary: Plan, index: number, record: unknown): void {
   Object.defineProperty(secondary.tasks[index]!, "toJSON", { enumerable: false, value: () => record });
@@ -79,6 +118,10 @@ test("secondary plan snapshot validation preserves canonical rejection behavior"
     ["a record that serializes to nothing", s => serializingAs(s, 2, undefined), structural],
     ["a record that cannot serialize", s => { (s.tasks[2] as { principles?: unknown }).principles = { big: 1n }; }, structural],
     ["a byId map that does not match", s => { s.byId.set(s.tasks[0]!.id, { ...s.tasks[0]! }); }, structural],
+    // New rows go last: the row number is part of every id above.
+    ["an empty id", s => { s.tasks[2]!.id = ""; }, field("id", "OPS-R80003")],
+    ["one task listed twice, with an unlisted task in byId", s => { s.tasks[5] = s.tasks[0]!; }, structural],
+    ["a repeated task before an empty title", s => { s.tasks[1] = s.tasks[0]!; s.tasks[4]!.title = ""; }, structural],
   ];
   cases.forEach(([name, spoil, expected], i) => {
     const secondary = plan(`OPS-R${i}`, 6);
@@ -100,6 +143,26 @@ test("secondary plan snapshot validation bounds scratch memory for a large plan"
 
   primary.tasks[1999]!.not_before = "not a date";
   assert.deepEqual(compose(t, primary, secondary).result, { outcome: "malformed" }, "the last record is still checked");
+
+  delete primary.tasks[1999]!.not_before;
+  primary.byId.set(primary.tasks[1999]!.id, { ...primary.tasks[1999]! });
+  const malformed = trackedTaskIdSetAdds(t, [primary, secondary], () => composeSecondaryPlan(primary, secondary));
+  assert.deepEqual(malformed.result, { outcome: "malformed" });
+  assert.equal(malformed.adds, 0, "structural validation retains no plan-sized set of task ids");
+
+  // An unseen plan runs the canonical pass too. The first spoiler reaches its duplicate check, the second the structural one.
+  for (const [prefix, spoil] of [["W1-M", unindexed], ["W1-N", untitled]] as const) {
+    const held = largestIdCollection(t, prefix, 2000, spoil);
+    assert.ok(held <= 256, `${prefix}: one collection held ${held} of 2,000 task ids, past the 256 of one chunk`);
+  }
+
+  // Ids repeated further apart than one chunk are still found, by the task's own id and by the id its text gives.
+  const repeated = plan("W1-O", 2000);
+  repeated.tasks[1999] = repeated.tasks[0]!;
+  assert.deepEqual(composeSecondaryPlan(repeated, secondary), { outcome: "malformed" }, "a task listed twice");
+  const rewritten = plan("W1-P", 600);
+  serializingAs(rewritten, 599, { ...rewritten.tasks[0]! });
+  assert.deepEqual(composeSecondaryPlan(rewritten, secondary), { outcome: "malformed" }, "one serialized id twice");
 });
 
 test("secondary plan snapshot validation reuses content verdicts while running structural checks", t => {
@@ -155,4 +218,15 @@ test("secondary plan snapshot validation bounds auxiliary memory without whole-p
     return Math.max(cold.longest, warm.longest);
   });
   assert.equal(large, small, "ten times the tasks needs no longer a scratch text");
+
+  const primary = plan("W1-W", 500);
+  primary.byId.set(primary.tasks[499]!.id, { ...primary.tasks[499]! });
+  const malformed = trackedTaskIdSetAdds(t, [primary, secondary], () => composeSecondaryPlan(primary, secondary));
+  assert.deepEqual(malformed.result, { outcome: "malformed" });
+  assert.equal(malformed.adds, 0, "ordinary multi-task validation retains no whole-plan ID set");
+
+  for (const [prefix, spoil] of [["W1-T", unindexed], ["W1-U", untitled]] as const) {
+    const [some, many] = [600, 1800].map(count => largestIdCollection(t, `${prefix}${count}-`, count, spoil));
+    assert.equal(many, some, `${prefix}: three times the tasks needs no larger collection of task ids`);
+  }
 });
