@@ -207,7 +207,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   realReviewWorktree: 1,
   realSharedPauseGitDeps: 1,
   reapBranchesSteps: 1,
-  redBaseRefreshFactsFromRest: 1,
   referencesOutside: 1,
   refreshKnowledgeAssertions: 2,
   refreshProofToolchain: 1,
