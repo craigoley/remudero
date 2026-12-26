@@ -103,6 +103,33 @@ test("W1-T15755 criterion 3: a JSON fixture stamp already past its threshold is 
   assert.ok((alreadyExpired[0]?.daysLeft ?? 1) <= 0);
 });
 
+// A deadline row is not a sweep.staleDays row: it fires AT its instant, so the JSON scan has to
+// measure it with the same AGED_FIELDS row a .ts stamp gets, not only the updated_at family.
+const future = (days: number) => new Date(NOW + days * DAY).toISOString();
+const deadlineJson = (stamp: string) => `{\n  "deadline": "${stamp}"\n}\n`;
+const deadlineTs = (stamp: string) => `const x = { deadline: "${stamp}" };\n`;
+
+test("W1-T15755 criterion 1: the census measures a clock-aged stamp inside a JSON fixture, whatever its field", () => {
+  const json = census({ [READER]: reader(), [JSON_FIXTURE]: deadlineJson(future(4)) });
+  const ts = census({ "test/x.test.ts": deadlineTs(future(4)) });
+  assert.equal(json.population, 1);
+  assert.equal(json.population, ts.population);
+});
+
+test("W1-T15755 criterion 2: a JSON fixture deadline inside the margin is reported as a crossing", () => {
+  const json = census({ [READER]: reader(), [JSON_FIXTURE]: deadlineJson(future(4)) });
+  assert.equal(json.reported.length, 1);
+  assert.equal(json.reported[0]?.field, "deadline");
+  assert.equal(census({ "test/x.test.ts": deadlineTs(future(4)) }).reported.length, 1);
+});
+
+test("W1-T15755 criterion 3: a JSON fixture deadline already past its threshold is counted and never reported", () => {
+  const json = census({ [READER]: reader(), [JSON_FIXTURE]: deadlineJson(future(-5)) });
+  assert.equal(json.population, 1);
+  assert.equal(json.reported.length, 0);
+  assert.equal(json.alreadyExpired.length, 1);
+});
+
 test("W1-T15755 criterion 4: the census measures the same .ts population after the JSON scan", () => {
   const ts: Record<string, string> = {
     "test/a.test.ts": `const a = { updatedAt: "${iso(10)}" };\n`,
