@@ -32,6 +32,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { systemClock, type Clock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -142,6 +143,9 @@ export interface WalkLimits {
 export const DEFAULT_WALK_LIMITS: WalkLimits = { maxEntries: 8_192, maxMs: 250 };
 /** After this long without its owner's verification, a foreign entry is reported "uncertain". Never a release. */
 export const UNVERIFIED_AFTER_MS = 10 * 60_000;
+/** How old the verification on disk may get before a sweep that found nothing else new writes it again: a tenth of the time
+ *  another container trusts it for, so a sweeping daemon's entry never comes near unverified. */
+const REVERIFY_ON_DISK_MS = UNVERIFIED_AFTER_MS / 10;
 /**
  * Unmeasured per-class estimates (MiB): the cold-start PRIORS a learned estimate starts from (host-memory-learning.ts).
  * OBSERVED 2026-10-09: worker children 0.5-4.6 GB per instance. OBSERVED 2026-10-10 (core census): a review tree about
@@ -1006,6 +1010,16 @@ function includeOwnCopies(
   return [...byPath.values()];
 }
 
+/**
+ * Whether a sweep must write `kept` over the entry it read from disk: it says something new, or the verification on disk is
+ * due again. Each write is flushed. OBSERVED 2026-12-26 on core: 490 sweeps an hour wrote 26 entries each, and held the
+ * daemon's loop for 132 s of it, mostly to move two timestamps.
+ */
+function worthWriting(ctx: Context, disk: MemoryReservationEntry, kept: MemoryReservationEntry): boolean {
+  const said = ({ verifiedAt: _at, walk, ...rest }: MemoryReservationEntry) => ({ ...rest, walk: walk && { ...walk, at: "" } });
+  return !(ctx.clock.now() - Date.parse(disk.verifiedAt) < REVERIFY_ON_DISK_MS) || !isDeepStrictEqual(said(disk), said(kept));
+}
+
 function sweepWith(ctx: Context, deps: HostMemoryLedgerOptions): SweepResult {
   const observation = observeSentinel(ctx, true);
   let listed: ReturnType<typeof listEntries>;
@@ -1064,8 +1078,11 @@ function sweepWith(ctx: Context, deps: HostMemoryLedgerOptions): SweepResult {
           remaining.push(item);
         }
       } else {
-        if (ownReservations.has(path)) rememberOwn(ctx, verdict.keep);
-        persist(ctx, verdict.keep);
+        // A copy in memory that is newer than the file would be written back by the next sweep, so it stays as the file is.
+        if (observation.state !== "present" || worthWriting(ctx, entry, verdict.keep)) {
+          if (ownReservations.has(path)) rememberOwn(ctx, verdict.keep);
+          persist(ctx, verdict.keep);
+        }
         remaining.push({ entry: verdict.keep, path });
       }
     } catch (error) {

@@ -338,6 +338,26 @@ test("W1-T7735: the production refresh judge has an off switch, a single flight,
     cause: "c", ciInFlight: true }, ""), /5 more cut[\s\S]*GitHub truncated this list/);
 });
 
+test("refresh judge reads its verdict past a note that holds braces", () => {
+  assert.equal(parseRefreshJudgeReply('Note {quoted context}\n{"verdict":"overlap"}'), "overlap");
+});
+
+test("refresh judge prefers its verdict object over an earlier brace-holding object", () => {
+  const note = JSON.stringify({ note: 'The patch includes a quoted "}" and a { brace.' });
+  assert.equal(parseRefreshJudgeReply(note + '\n{"verdict":"independent"}'), "independent");
+});
+
+test("refresh judge keeps the verdict of a bare ruling object", () => {
+  assert.equal(parseRefreshJudgeReply('{"verdict":"overlap"}'), "overlap");
+  assert.equal(parseRefreshJudgeReply('{"verdict":"independent"}'), "independent");
+});
+
+test("refresh judge still refuses a reply with no JSON object or no verdict", () => {
+  assert.throws(() => parseRefreshJudgeReply("no json"), { message: "the refresh judge reply holds no JSON object" });
+  assert.throws(() => parseRefreshJudgeReply('{"reason":"unclear"}'), { message: "the refresh judge reply names no verdict" });
+  assert.throws(() => parseRefreshJudgeReply('{"verdict":"perhaps"}'), { message: "the refresh judge reply names no verdict" });
+});
+
 test("a failed refresh worker cannot release a refresh or cache a valid-looking ruling", async (t) => {
   const refusals = [
     { subtype: "error_max_turns" },

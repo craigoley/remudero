@@ -21,6 +21,7 @@ import { join } from "node:path";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import { askPrimaryCandidate, JUDGE_SHADOW_QUESTIONS, judgeShadowOnlyArm, judgeShadowOnlyPrimary, recordJudgePrimaryAnswer, shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { loadMounts, mountsPath } from "./mounts.js";
+import { firstBalancedJsonObject } from "./model-answer-json.js";
 import { resolveRiskJudgeMount } from "./risk-judge.js";
 import { spawnWorker } from "./worker.js";
 
@@ -316,9 +317,8 @@ export function buildRefreshJudgePrompt(question: RefreshJudgeQuestion, diff: st
 
 /** Reads the judge's reply; anything but a ruling throws, and the caller reads that as `judge-unavailable`. */
 export function parseRefreshJudgeReply(text: string): "overlap" | "independent" {
-  const match = /\{[\s\S]*\}/.exec(text);
-  if (match === null) throw new Error("the refresh judge reply holds no JSON object");
-  const parsed = JSON.parse(match[0]) as { verdict?: unknown };
+  const parsed = firstBalancedJsonObject(text, "verdict");
+  if (parsed === null) throw new Error("the refresh judge reply holds no JSON object");
   if (parsed.verdict !== "overlap" && parsed.verdict !== "independent") throw new Error("the refresh judge reply names no verdict");
   return parsed.verdict;
 }

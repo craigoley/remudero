@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import "#src/lib/live-analytics-snapshot-cache.js";
 import * as daemon from "#src/lib/daemon.js";
 import * as starvation from "#src/lib/dispatch-starvation.js";
@@ -15,6 +15,7 @@ import type { Plan, Task } from "#src/lib/plan.js";
 import { assertLintClean } from "#src/lib/task-linter.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { dispatchValueContextForSelection, prefetchedDispatchFilingReader, readDispatchFilingSnapshotAsync } from "#test/helpers/run-task-test.js";
 
 const HOUR = 60 * 60_000;
 const NOW = Date.parse("2026-11-29T12:00:00Z");
@@ -80,19 +81,22 @@ function pickFixture() {
   return { plan, context };
 }
 
-async function runPick(plan: Plan, context: DispatchValueContext, bootLines: readonly string[] = [],
-  readRestartHistory?: () => readonly string[], pickLedger?: string, nowMs = NOW) {
+async function runPick(plan: Plan, context: DispatchValueContext | NonNullable<daemon.DaemonDeps["buildDispatchValueContext"]>, bootLines: readonly string[] = [],
+  readRestartHistory?: () => readonly string[], pickLedger?: string, nowMs = NOW,
+  options: { laneCount: number; max: number; mergedIds?: readonly string[] } = { laneCount: 2, max: 2 }) {
   const started: string[] = [];
+  const merged = new Set(options.mergedIds);
   const rows: Array<Record<string, unknown>> = [];
   await daemon.runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     now: () => new Date(nowMs),
-    buildDispatchValueContext: () => context,
+    buildDispatchValueContext: typeof context === "function" ? context : () => context,
     readLedgerLines: () => bootLines,
     ...(readRestartHistory ? { readRestartHistory } : {}),
-    refreshMerged: () => () => false,
+    refreshMerged: () => id => merged.has(id),
     runOne: async id => {
       started.push(id);
+      merged.add(id);
       return { taskId: id, runId: id, merged: true, verdict: "merged", costUsd: 0 };
     },
     sleep: async () => {},
@@ -103,11 +107,12 @@ async function runPick(plan: Plan, context: DispatchValueContext, bootLines: rea
           { clock: fixedClock(nowMs) });
       }
     },
-  }, { laneCount: 2, max: 2 });
+  }, options);
   return {
     started,
     picks: rows.filter(row => row.step === "dispatch.pick_scored"),
     starved: rows.filter(row => row.step === starvation.DISPATCH_STARVED_STEP),
+    unpicked: rows.flatMap(row => (row.unpicked ?? []) as Array<{ id: string; wait_ms: number | null }>),
   };
 }
 
@@ -123,6 +128,92 @@ test("W1-T15198 criterion 4: a boot restores the bound from the waits the pick a
   assert.deepEqual(restarted.starved.map(row => [row.task, row.bound_ms, row.basis, row.samples]), [
     ["W1-T8003", 12 * HOUR, "settled_max_fallback", 1],
   ]);
+});
+
+async function productionFallback(t: TestContext, expedited = false, firstAgeHours = expedited ? 60 : 4) {
+  const { plan } = pickFixture();
+  if (expedited) plan.tasks[0].expedite = "operator requested the next lane";
+  const stateDir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}production-ready-wait-`));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const planPath = join(stateDir, "tasks.yaml");
+  const ages: Array<[string, number]> = [[plan.tasks[0].id, firstAgeHours], [plan.tasks[2].id, 33]];
+  if (expedited) ages.push([plan.tasks[1].id, 4]);
+  const history = ages.map(([id, hours]) => `filing:${(NOW - hours * HOUR) / 1000}\n+- id: ${id}\n`).join("");
+  const filing = prefetchedDispatchFilingReader(path => readDispatchFilingSnapshotAsync(path, async (_cwd, args) => {
+    if (args.includes("--show-toplevel")) return stateDir;
+    if (args.includes("--is-shallow-repository")) return "false";
+    if (args[0] === "rev-parse") return "a".repeat(40);
+    assert.equal(args[0], "log");
+    return history;
+  }));
+  assert.equal((await filing.refresh(planPath)).kind, "ready");
+  // The real union's newest row fixes calibration time; no historical starts can calibrate a schedule.
+  writeFileSync(join(stateDir, "ledger.ndjson"), JSON.stringify({
+    ts: new Date(NOW).toISOString(), step: "verdict.merged", task_id: "W1-T8999",
+  }) + "\n");
+  const logs: Array<{ step: string; reasons?: unknown }> = [];
+  const select: NonNullable<daemon.DaemonDeps["buildDispatchValueContext"]> = (current, merged) =>
+    dispatchValueContextForSelection(current, merged, stateDir, (step, extra) => logs.push({ step, ...extra }), planPath, undefined, filing);
+  const withoutDates: typeof select = (current, merged) => dispatchValueContextForSelection(current, merged,
+    stateDir, () => {}, planPath, undefined, () => ({ kind: "refused", reasons: ["missing-filing-history"] }));
+  const context = select(plan, () => false);
+  assert.equal(context?.costOfDelayFallback, true);
+  assert.equal(context.stridePassByTaskId, undefined);
+  assert.deepEqual(logs.find(row => row.step === "dispatch.cost_of_delay.fallback")?.reasons, ["no-wait-evidence"]);
+  return { plan, select, withoutDates };
+}
+
+test("W1-T15198 production fallback supplies the picked task's ready wait", async t => {
+  const { plan, select } = await productionFallback(t);
+  const run = await runPick(plan, select);
+  assert.deepEqual(run.picks.map(row => [row.task, row.ready_wait_ms]), [["W1-T8001", 4 * HOUR], ["W1-T8002", undefined]]);
+  assert.equal(Object.hasOwn(run.picks[1], "ready_wait_ms"), false, "an undated task remains unmeasured");
+  assert.deepEqual(run.starved, [], "a cold boot has no earlier pick wait to learn from");
+  assert.deepEqual(run.unpicked.map(row => [row.id, row.wait_ms]), [["W1-T8003", 33 * HOUR]], "the frontier summary dates the passed-over task too");
+
+  plan.tasks[0].depends_on = ["W1-T8999"];
+  const dependency = task("W1-T8999", 4);
+  plan.tasks.push(dependency);
+  plan.byId.set(dependency.id, dependency);
+  const merge = JSON.stringify({ ts: new Date(NOW - 2 * HOUR).toISOString(), step: "verdict.merged", task_id: "W1-T8999" });
+  const dependent = await runPick(plan, select, [merge], undefined, undefined, NOW,
+    { laneCount: 2, max: 2, mergedIds: ["W1-T8999"] });
+  assert.equal(dependent.picks[0].ready_wait_ms, 2 * HOUR, "the last dependency merge bounds readiness");
+
+  const future = await productionFallback(t, false, -1);
+  const undatable = await runPick(future.plan, future.select);
+  assert.equal(Object.hasOwn(undatable.picks[0], "ready_wait_ms"), false, "a future git timestamp supplies no wait");
+});
+
+test("W1-T15198 production ready-time fallback preserves the bound across restart", async t => {
+  const coldFixture = await productionFallback(t);
+  const cold = await runPick(coldFixture.plan, coldFixture.select);
+  assert.deepEqual(daemon.dispatchPickWaits(cold.picks.map(row => JSON.stringify(row)), daemon.SWEEP_BOUND_WINDOW), [4 * HOUR]);
+  const freshFixture = await productionFallback(t);
+  const restartAt = NOW + HOUR;
+  const restarted = await runPick(freshFixture.plan, freshFixture.select, cold.picks.map(row => JSON.stringify(row)),
+    undefined, undefined, restartAt);
+  assert.deepEqual(restartedStarved(restarted), [["W1-T8003", 12 * HOUR, "settled_max_fallback", 1]]);
+  assert.equal(restarted.picks[0].ready_wait_ms, 5 * HOUR, "absolute filing time survives stale calibration evidence");
+  assert.equal(restarted.starved[0].ready_since, new Date(NOW - 33 * HOUR).toISOString());
+});
+
+test("W1-T15198 production ready-time evidence leaves pick order unchanged", async t => {
+  const priorExpedited = JSON.stringify({ ts: new Date(NOW - HOUR).toISOString(), step: "daemon.iteration", expedited: true });
+  for (const expedited of [false, true]) {
+    const { plan, select, withoutDates } = await productionFallback(t, expedited);
+    for (const laneCount of [1, 2]) {
+      const options = { laneCount, max: 2 };
+      const baseline = await runPick(plan, withoutDates, [priorExpedited], undefined, undefined, NOW, options);
+      const observed = await runPick(plan, select, [priorExpedited], undefined, undefined, NOW, options);
+      const expected = expedited && laneCount === 1 ? ["W1-T8002", "W1-T8001"] : ["W1-T8001", "W1-T8002"];
+      assert.deepEqual(baseline.started, expected);
+      assert.deepEqual(observed.started, baseline.started);
+      assert.deepEqual(observed.picks.map(row => row.task), baseline.picks.map(row => row.task));
+      assert.equal(baseline.picks.every(row => !Object.hasOwn(row, "ready_wait_ms")), true);
+      assert.equal(observed.picks[0].ready_wait_ms, (expedited && laneCount === 2 ? 60 : 4) * HOUR);
+    }
+  }
 });
 
 const restartedStarved = (run: Awaited<ReturnType<typeof runPick>>) =>

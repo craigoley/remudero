@@ -38,7 +38,8 @@ import { parse as parseYaml } from "yaml";
 import { loadConfig, type Config } from "./config.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { resolveInstallRoot } from "./install-root.js";
-import { riskJudgmentHold } from "./risk-judgment-gate.js";
+import { outsideRunMode, riskJudgmentAtHead, riskJudgmentHold } from "./risk-judgment-gate.js";
+import type { OutsideRunMode } from "./risk-judge.js";
 import { ownFilesHoldFor, timesPassedOver, type OwnFilesHoldVerdict } from "./own-files-hold.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type BranchUpdateRecorder } from "./branch-update.js";
@@ -65,6 +66,7 @@ import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "./status.js";
 import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { appendLedger } from "./ledger.js";
+import { SQUASH_TASK_LINE_STEP, squashTaskLine } from "./squash-task-line.js";
 import {
   SHARED_COMMITS_DETAIL_PREFIX,
   sharedCommitsGuardSteps,
@@ -506,15 +508,44 @@ function* headShaSteps(prUrl: string, fetch: RestReader): Steps<string> {
   return sha;
 }
 
+/** W1-T19157 — {@link outsideRunMode} for a caller that holds only the PR's url: the author is read off the same REST row as
+ *  the head, and only where policy says `block`. A read that fails there makes the merge wait, and the next attempt reads again. */
+function* outsideRunModeSteps(prUrl: string, fetch: RestReader, modeOf: typeof outsideRunMode): Steps<OutsideRunMode | undefined> {
+  const unread = modeOf(prUrl, undefined);
+  if (unread !== "block") return unread;
+  try {
+    const row = (yield* step(() => fetch(headShaRestArgs(prUrl)))) as RestPullRow;
+    return modeOf(prUrl, row.user?.login);
+  } catch (error) {
+    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its merge waits for the risk judge`.replace(/[\r\n]+/g, " "));
+    return "block";
+  }
+}
+
+/** W1-T19157 — who opened `prUrl`, off its REST row; undefined, and said so, when the row cannot be read. */
+export async function readPrAuthorAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args)): Promise<string | undefined> {
+  try {
+    return mapRestPr((await fetch(headShaRestArgs(prUrl))) as RestPullRow).authorLogin;
+  } catch (error) {
+    console.error(`### rmd: the author of ${prUrl} cannot be read (${String((error as Error)?.message ?? error)}) — its ruling waits for the next pass`.replace(/[\r\n]+/g, " "));
+    return undefined;
+  }
+}
+
+export function readOutsideRunModeAsync(prUrl: string, fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
+  modeOf: typeof outsideRunMode = outsideRunMode): Promise<OutsideRunMode | undefined> {
+  return runStepsAsync(outsideRunModeSteps(prUrl, fetch, modeOf));
+}
+
 // ── W1-T1255: the REST direct-merge write — moved here wholesale (its only caller was and is
 // realArmDeps().mergeDirect) ─────────────────────────────────────────────────────────────────
 
 /** W1-T1255: the argv for GitHub's own MERGE endpoint — the REST/core-budget twin of
  *  `gh pr merge --squash`, which is GraphQL. See run-task.ts's own `ghUpdateBranchArgv`, whose
  *  shape this copies deliberately: same `gh api --method PUT` mechanism, different endpoint. */
-export function ghMergePrArgv(owner: string, repo: string, prNumber: number, expectedHead?: string): string[] {
+export function ghMergePrArgv(owner: string, repo: string, prNumber: number, expectedHead?: string, message?: string): string[] {
   return ["api", "--method", "PUT", `repos/${owner}/${repo}/pulls/${prNumber}/merge`, "-f", "merge_method=squash",
-    ...(expectedHead ? ["-f", `sha=${expectedHead}`] : [])];
+    ...(expectedHead ? ["-f", `sha=${expectedHead}`] : []), ...(message ? ["-f", `commit_message=${message}`] : [])];
 }
 
 /** W1-T1255: resolve the three REST path components out of a PR URL, or `undefined` when the URL
@@ -552,7 +583,20 @@ export function mergeDirectViaRest(
 
 const execFilePromise = promisify(execFile);
 
-/** W1-T5284 — {@link mergeDirectViaRest} with the write awaited, for {@link realArmDepsAsync}. */
+/** W1-T19223: how a direct merge reads and records its squash text. Left out under the test runner, where a suite that
+ *  fakes the write alone would otherwise read a real pull request; the reader's own suite injects it. */
+export interface SquashTextPort {
+  read: (args: string[]) => Promise<unknown>;
+  record: (row: { task_id: string; step: string } & Record<string, unknown>) => void;
+}
+export const squashTextPort = (env: NodeJS.ProcessEnv = process.env, load: typeof loadConfig = loadConfig): SquashTextPort | undefined => isTestRunner(env) ? undefined : {
+  read: (args) => ghJsonAsync(args, undefined, undefined, { fresh: true }),
+  record: (row) => appendLedger(ledgerPathFor(load()), { run_id: "squash-task-line", ...row }),
+};
+
+/** W1-T5284 — {@link mergeDirectViaRest} with the write awaited, for {@link realArmDepsAsync}. W1-T19223: it also adds the
+ *  `Remudero-Task:` line that the branch's commits lack; see {@link squashTaskLine}. The synchronous twin merges as before,
+ *  because no production lane reaches it (W1-T14902). */
 export async function mergeDirectViaRestAsync(
   prUrl: string,
   exec: (file: string, args: string[], opts: { encoding: "utf8" }) => Promise<unknown> = execFilePromise,
@@ -560,16 +604,26 @@ export async function mergeDirectViaRestAsync(
   expectedHead?: string,
   qualification?: SelectedModeQualification,
   beforeWrite: () => void = () => { throw new Error("direct merge requires an operator-hold write guard"); },
+  text: SquashTextPort | undefined = squashTextPort(),
 ): Promise<void> {
   const target = mergeTargetFromPrUrl(prUrl);
   if (!target) {
     throw new Error(`W1-T1255: cannot resolve owner/repo/number from ${prUrl} — refusing to merge blind`);
   }
-  const head = await securityMergeHeadAsync(prUrl, securityRead, expectedHead);
+  const reading = securityMergeHeadAsync(prUrl, securityRead, expectedHead).then((secured) => secured ?? expectedHead);
+  const [head, line] = await Promise.all([reading, text && squashTaskLine(target, reading, text.read)]);
   await observeSelectedMode(qualification, "direct-merge", () => {
     beforeWrite();
-    return exec("gh", ghMergePrArgv(target.owner, target.repo, target.prNumber, head ?? expectedHead), { encoding: "utf8" });
+    return exec("gh", ghMergePrArgv(target.owner, target.repo, target.prNumber, head, line?.outcome === "added" ? line.message : undefined), { encoding: "utf8" });
   }, prUrl);
+  if (text === undefined || line === undefined || line.outcome === "not_needed") return;
+  try {
+    text.record({ step: SQUASH_TASK_LINE_STEP, task_id: line.taskId ?? `PR-${target.prNumber}`, repo: `${target.owner}/${target.repo}`, pr_number: target.prNumber,
+      outcome: line.outcome, ...(line.outcome === "left_out" ? { reason: line.reason } : {}) });
+  } catch (error) {
+    // Reason: the merge has happened, and a missing row must not report it as failed.
+    console.error(`${SQUASH_TASK_LINE_STEP}: the row for ${prUrl} was not written: ${String((error as Error)?.message ?? error)}`);
+  }
 }
 
 /**
@@ -682,6 +736,9 @@ export interface ArmDeps<A extends boolean = false> {
    *  a shadow instance arms and merges nothing, so every arm path refuses (`shadow-refused`) before its first
    *  gh call. Absent keeps every arm path byte-for-byte; {@link realArmDeps} reads the registry. */
   shadowInstance?: (prUrl: string) => MaybeAsync<boolean, A>;
+  /** W1-T19157 — OPTIONAL. What the risk judge's ruling does to a PR no run handed off. `block` refuses the arm of a head
+   *  it has not ruled on; anything else, or absent, holds only the PRs a run handed off. */
+  outsideRunMode?: (prUrl: string) => MaybeAsync<OutsideRunMode | undefined, A>;
   /** W1-T2347 — see {@link REAL_ARM_DEPS_MARKER}'s own doc. Optional and never set by a fixture. */
   [REAL_ARM_DEPS_MARKER]?: true;
   /** The PR's live head sha — read over REST, never `gh --json`. */
@@ -783,6 +840,8 @@ export function realArmDeps(
     contributorAdmission: (prUrl, head) => runStepsSync(armAdmissionSteps(prUrl, head, loadConfigImpl,
       (path) => readAdmissionRest(path, runGh))),
     shadowInstance: (prUrl) => runningInstanceIsShadow(prUrl, loadConfigImpl, ownTree),
+    // No lane arms through this synchronous port, so it reads no author and treats every PR as one opened by hand.
+    outsideRunMode: (prUrl) => outsideRunMode(prUrl, undefined),
     [REAL_ARM_DEPS_MARKER]: true,
     headSha: (prUrl) => readHeadShaRest(prUrl),
     ledgerLines: () => {
@@ -892,6 +951,7 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
   return {
     ...shared,
     contributorAdmission: (prUrl, head) => runStepsAsync(armAdmissionSteps(prUrl, head, loadConfigImpl, readAdmissionRestAsync)),
+    outsideRunMode: (prUrl) => readOutsideRunModeAsync(prUrl),
     headSha: (prUrl, opts) => runStepsAsync(headShaSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, opts))),
     // Read right after a write that may have merged the PR, so never a cached answer or a read already under way.
     isMerged: (prUrl) => runStepsAsync(isMergedSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }))),
@@ -1500,7 +1560,7 @@ export async function armAutoMergeDetailedAsync(
 function* armDetailedSteps(
   prUrl: string,
   taskId: string | undefined,
-  deps: Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "say"> & Parameters<typeof attemptArmSteps>[1],
+  deps: Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "say" | "outsideRunMode"> & Parameters<typeof attemptArmSteps>[1],
   isDraft?: boolean,
 ): Steps<ArmAttemptResult> {
   // W1-T13698: before the head read, so a shadow instance spends no gh call on an arm it will refuse.
@@ -1533,8 +1593,12 @@ function* armDetailedSteps(
   // W1-T19072: asked here, where the review lane's arm and the sweep's meet, so neither merges a head the judge stopped
   // or has not ruled on. An unreadable ledger holds no review row either, so it never gets this far.
   const prNumber = prNumberFromRef(prUrl);
-  const riskHold = prNumber === undefined ? undefined : riskJudgmentHold(ledgerLines, { prNumber, prUrl, headSha },
-    cappedOverrideFromLedger(ledgerLines, taskId, headSha, prUrl) !== undefined);
+  const head = prNumber === undefined ? undefined : { prNumber, prUrl, headSha };
+  // W1-T19157: the author is read only where no row of the judge or of a run decides.
+  const outsideRuns = head !== undefined && deps.outsideRunMode !== undefined && riskJudgmentAtHead(ledgerLines, head).state === "not-covered"
+    ? yield* step(() => deps.outsideRunMode!(prUrl)) : undefined;
+  const riskHold = head === undefined ? undefined : riskJudgmentHold(ledgerLines, head,
+    cappedOverrideFromLedger(ledgerLines, taskId, headSha, prUrl) !== undefined, () => outsideRuns);
   if (riskHold !== undefined) {
     deps.say(`automerge.risk_refused (W1-T19072): ${riskHold} — arming withheld: ${prUrl}`);
     return { outcome: "risk-refused", error: riskHold };

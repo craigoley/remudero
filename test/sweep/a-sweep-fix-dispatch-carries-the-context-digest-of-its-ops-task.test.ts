@@ -91,7 +91,7 @@ function fixture(t: TestContext, { source = "served", publicSibling = false }: {
     createPlanFilingClassificationTelemetry: () => noop, buildEscalationTriageRuntime: noop,
     sweepPostFixReverification: () => ({ results: [] }), tickReadReverificationDeps: () => ({}),
     updatedForWorkflowFromLedger: () => () => false, buildRereadPrAtAct: noop,
-    handedOffHeadRiskJudge: noop, codeScanningJudgeDeps: () => ({}),
+    handedOffHeadRiskJudge: noop, checkMergedRiskStops: noop, codeScanningJudgeDeps: () => ({}),
     sweepEscalationReconcile: noop, sweepPrTerminalRung: noop,
     runTmpSweepRung: noop, runWorkerTailSweepRung: noop, runInflightLockSweepRung: noop,
     runWorkerStallDetectorRung: noop, runMountRecommenderRung: noop,
