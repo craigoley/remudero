@@ -2,7 +2,7 @@ import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementA
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import { copySourceIntoLane } from "./lib/architect-source-copy.js";
 import { copyPlayReportIntoLane } from "./lib/play-reports.js";
-import { readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import { defaultOpsCatalogApi, readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins, openFilingOf } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
@@ -37035,11 +37035,13 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
 
   // W1-T12715: tasks held for an operator answer come first; the console reads the same gates.
   // W1-T15970: one ops-catalog read per invocation, shared by the task listing and the ask classification below.
-  const catalogRead = deps.readInboxCatalog ?? ((pub: () => Plan | undefined) => readBoardCatalogs(pub, dirname(ledgerPath), deps.opsCatalogApi));
+  // Its own reader: serve's shared one answers from a kept read for minutes, so an unreadable catalog would still list.
+  const opsApi = deps.opsCatalogApi ?? defaultOpsCatalogApi();
+  const catalogRead = deps.readInboxCatalog ?? ((pub: () => Plan | undefined) => readBoardCatalogs(pub, dirname(ledgerPath), opsApi));
   const inboxCatalog = await catalogRead(() => plan);
   const readInboxCatalogOnce: NonNullable<PanelGraphDeps["readInboxCatalog"]> = async () => inboxCatalog;
   const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: readInboxCatalogOnce,
-    api: deps.opsCatalogApi, composedRead: deps.readInboxCatalog === undefined });
+    api: opsApi, composedRead: deps.readInboxCatalog === undefined });
   const held = renderHeldTaskQuestions([
     ...projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`),
     // An ops answer can stay in instance state without copying it to the public question store.
