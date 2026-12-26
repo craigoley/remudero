@@ -90,6 +90,7 @@ function supervisorAt(
           current = onMessage;
           queueMicrotask(() => onMessage.forEach((l) => l({ type: "rmd.promoted" })));
         }
+        if (message.type === "rmd.shed_workers") queueMicrotask(() => onMessage.forEach((l) => l({ type: "rmd.shed_workers_done", workers: 0 })));
         if (message.type === "rmd.drain") queueMicrotask(() => onExit.forEach((l) => l(0, null)));
       },
       onMessage: (l) => {

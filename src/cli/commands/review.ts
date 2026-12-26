@@ -21,7 +21,7 @@ import {
 import { feedbackEntryRepoPath, instanceStateDir } from "../../lib/feedback.js";
 import { liveInlineNotePorts, postInlineNotes, reviewNoteFindings, type InlineNotePorts } from "../../lib/review-inline-notes.js";
 import { ghMirrorApi } from "../../lib/review-reasons-mirror.js";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
@@ -35,6 +35,7 @@ import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP,
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
+import { reviewerPreferenceAt } from "../../lib/reviewer-accuracy-preference.js";
 import { withTempDir } from "../../lib/tmp.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { reapWorkerScratch } from "../../lib/worker-scratch.js";
@@ -920,7 +921,47 @@ export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHo
 
 /** What {@link reappendLostReviewPosted} found: THIS run's `review.posted` row in the ledger the arm
  *  gate reads, a row it had to re-append, or a ledger it could not re-read (nothing appended). */
-export type ReviewPostedRecheck = "present" | "reappended" | "unreadable";
+export type ReviewPostedRecheck = "present" | "reappended" | "unreadable" | "append_failed";
+
+/** W1-T15940: what {@link tailSafeAppend} made of one multi-row append. */
+export type TailSafeAppendResult = { ok: true } | { ok: false; error: string; restored: boolean };
+
+/** W1-T15940: run `write` (one or more ledger appends) and, if it throws, put the ledger back to the exact bytes it held
+ *  before — a partial write (ENOSPC mid-row) must not leave a torn tail for the next row to be swallowed by. The restore
+ *  only truncates the SAME file (inode) at or past the recorded size; a replaced or shrunk ledger is left alone and
+ *  reported as `restored: false`. `truncate` is a seam for the restore's own failure arm. */
+export function tailSafeAppend(ledgerPath: string, write: () => void,
+  truncate: (path: string, size: number) => void = truncateSync): TailSafeAppendResult {
+  let before: { size: number; ino: number } | undefined;
+  try {
+    const st = statSync(ledgerPath);
+    before = { size: st.size, ino: st.ino };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { ok: false, error: `could not stat the ledger before the re-append: ${String((e as Error)?.message ?? e)}`, restored: false };
+    }
+  }
+  try {
+    write();
+    return { ok: true };
+  } catch (writeError) {
+    const error = String((writeError as Error)?.message ?? writeError);
+    try {
+      if (before === undefined) {
+        rmSync(ledgerPath, { force: true });
+        return { ok: false, error, restored: true };
+      }
+      const now = statSync(ledgerPath);
+      if (now.ino !== before.ino || now.size < before.size) {
+        return { ok: false, error: `${error}; the ledger was replaced, so the tail was not restored`, restored: false };
+      }
+      if (now.size > before.size) truncate(ledgerPath, before.size);
+      return { ok: false, error, restored: true };
+    } catch (restoreError) {
+      return { ok: false, error: `${error}; restoring the ledger tail failed: ${String((restoreError as Error)?.message ?? restoreError)}`, restored: false };
+    }
+  }
+}
 
 /** W1-T5516 — re-read the ledger for THIS run's `review.posted` (run, head, decision digest) and
  *  re-append `row` plus a `review.posted_reappended` row when it is gone, so a row lost by any cause
@@ -937,6 +978,7 @@ export function reappendLostReviewPosted(
     say: (msg: string) => void;
   },
   readLines: (path: string) => ReadonlyArray<Record<string, unknown>> = readLedgerLines,
+  appendTailSafe: (ledgerPath: string, write: () => void) => TailSafeAppendResult = tailSafeAppend,
 ): ReviewPostedRecheck {
   let lines: ReadonlyArray<Record<string, unknown>>;
   try {
@@ -954,13 +996,21 @@ export function reappendLostReviewPosted(
       l.review_decision_digest === ctx.decisionDigest,
   );
   if (present) return "present";
-  ctx.log("review.posted", ctx.row);
-  ctx.log("review.posted_reappended", {
-    head_sha: ctx.headSha,
-    pr_url: ctx.prUrl,
-    review_decision_digest: ctx.decisionDigest,
-    reason: "this run's review.posted row was not in the ledger the arm gate reads",
+  // W1-T15940: both rows land or neither does; a failed write is its own outcome, never a re-append.
+  const appended = appendTailSafe(ctx.ledgerPath, () => {
+    ctx.log("review.posted", ctx.row);
+    ctx.log("review.posted_reappended", {
+      head_sha: ctx.headSha,
+      pr_url: ctx.prUrl,
+      review_decision_digest: ctx.decisionDigest,
+      reason: "this run's review.posted row was not in the ledger the arm gate reads",
+    });
   });
+  if (!appended.ok) {
+    ctx.say(`remudero-review: re-appending review.posted for ${ctx.headSha.slice(0, 7)} failed (${appended.error}); ` +
+      `${appended.restored ? "the ledger tail was restored" : "the ledger tail could not be restored"} — the arm gate fails closed (W1-T15940)`);
+    return "append_failed";
+  }
   ctx.say(`remudero-review: review.posted for ${ctx.headSha.slice(0, 7)} was missing from the ledger — re-appended (W1-T5516)`);
   return "reappended";
 }
@@ -2836,10 +2886,13 @@ export async function runReview(host: ReviewCommandHost, args: {
         // W1-T14146: every reviewer call, the judge's and its shadow's, carries the reviewed work, so its assignment
         // receipt records the plan task's class.
         const reviewedWork = reviewedTaskWork(task, replayInput);
+        const reviewerPreference = reviewerSpawnMount!.provider === undefined && !args.shadow && task.risk !== undefined
+          ? await reviewerPreferenceAt(args.ledgerPath, args.runId, systemClock, task.risk) : undefined;
         const reviewerSpawnWithReceipt: typeof spawnWorker = (spawnArgs) => {
           signal?.throwIfAborted();
           const workerSignal = signal && spawnArgs.signal ? AbortSignal.any([signal, spawnArgs.signal]) : signal ?? spawnArgs.signal;
-          return reviewerSpawn(withReceiptWork({ ...spawnArgs, signal: workerSignal }, reviewedWork));
+          return reviewerSpawn(withReceiptWork(
+            { ...spawnArgs, signal: workerSignal, ...(reviewerPreference ? { reviewerPreference } : {}) }, reviewedWork));
         };
         // The calibration case reports its total separately; its call rows supply that total.
         const calibrationSpend = args.calibrationCase ? { spend_role: "restated" } : {};
@@ -4403,12 +4456,17 @@ export async function writeRecordOnlyReview(args: {
     // W1-T15919: the path is left alone. The write is whole or nothing, so any record there is an earlier complete
     // decision, readable only for its own request (W1-T15438 C5).
     // ENOSPC can refuse the ledger append too (one filesystem): the command still exits 1, naming both on stderr.
+    // W1-T15925: a stage the failed write could not remove stays on disk; name it beside the record path.
+    const { stage, stageError } = error as { stage?: unknown; stageError?: unknown };
+    const leftover = typeof stage === "string" ? { leftover_stage: stage, leftover_stage_error: String(stageError ?? "") } : {};
+    const leftoverNote = typeof stage === "string" ? `; the staging file ${stage} could not be removed (${String(stageError ?? "")})` : "";
     try {
-      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error) });
+      args.log(REVIEW_RECORDED_STEP, { ...fields, written: false, error: String((error as Error)?.message ?? error), ...leftover });
     } catch (logError) {
       console.error(`rmd review: the record was not written (${String((error as Error)?.message ?? error)}) and its ` +
         `${REVIEW_RECORDED_STEP} row was refused too (${String((logError as Error)?.message ?? logError)})`);
     }
+    if (typeof stage === "string") console.error(`rmd review: the record at ${args.path} was not written${leftoverNote}`);
     return 1;
   }
   try {
