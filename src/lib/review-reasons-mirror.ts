@@ -120,11 +120,18 @@ export function mirroredReviewsOf(rows: readonly Row[]): MirroredReview[] {
   return out;
 }
 
-/** The reviews no `review_reasons.mirrored` row covers yet. */
-export function pendingReviews(rows: readonly Row[]): MirroredReview[] {
-  const mirrored = new Set(rows.filter((r) => r.step === REVIEW_REASONS_MIRRORED_STEP && typeof r.review_key === "string").map((r) => String(r.review_key)));
-  return mirroredReviewsOf(rows).filter((r) => !mirrored.has(r.key));
+/** The reviews no `review_reasons.mirrored` row covers yet, and every review of the pull requests they are on. A round is
+ *  counted within its pull request, so no other pull request's history is sorted or rendered. */
+export function reviewsToMirror(rows: readonly Row[]): { pending: MirroredReview[]; ofTheirPrs: MirroredReview[] } {
+  const mirrored = new Set<unknown>();
+  for (const row of rows) if (row.step === REVIEW_REASONS_MIRRORED_STEP) mirrored.add(row.review_key);
+  const waiting = new Set<unknown>();
+  for (const row of rows) if (row.step === "review.posted" && !mirrored.has(reviewKeyOf(row))) waiting.add(row.pr_url);
+  const ofTheirPrs = waiting.size === 0 ? [] : mirroredReviewsOf(rows.filter((row) => waiting.has(row.pr_url)));
+  return { ofTheirPrs, pending: ofTheirPrs.filter((r) => !mirrored.has(r.key)) };
 }
+
+export const pendingReviews = (rows: readonly Row[]): MirroredReview[] => reviewsToMirror(rows).pending;
 
 /** A verbatim reason, fenced so no markdown in it can end the block. */
 function fenced(text: string): string {
@@ -243,12 +250,12 @@ export async function mirrorReviewReasons(ports: ReviewReasonsMirrorPorts): Prom
     // deliberate: an unread history is a failed pass, recorded as one mirror_failed row naming why; nothing is pushed.
     return failure(ports, [], [], `the ledger could not be read in full: ${errorText(e)}`);
   }
-  const pending = pendingReviews(rows);
+  const { pending, ofTheirPrs } = reviewsToMirror(rows);
   if (pending.length === 0) return { state: "idle" };
   const destination = ports.destination();
   if ("off" in destination) return { state: "off", reason: destination.off };
   const reviewsAt = new Map<string, MirroredReview[]>();
-  for (const r of mirroredReviewsOf(rows)) {
+  for (const r of ofTheirPrs) {
     const path = pathOf(r);
     reviewsAt.set(path, [...(reviewsAt.get(path) ?? []), r]);
   }

@@ -427,6 +427,7 @@ import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gar
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
 import { SCOUT_WINDOW_MS, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { liveRepeatPorts } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
 import { CONFIG_GARDEN_NAME, configCanariesDue, configGardenSpec, mountRecommendationSource, randomisedRecommendationSource, readConfigGardenLedgerRows, runConfigGarden } from "./lib/config-gardener.js";
@@ -23829,7 +23830,7 @@ async function retroCommand(
         }
         const resumed = expected.mode === "resumed" && expected.reason === "same-provider";
         const freshWriter = worker.provider === "codex" && expected.mode === "fresh-handoff" &&
-          expected.reason === "provider-fresh-only";
+          expected.reason === "codex-writer-fresh-only";
         if (!worker.sessionId || !repaired.sessionId ||
             worker.sessionId.trim() === "" || repaired.sessionId.trim() === "" ||
             (resumed ? repaired.sessionId !== worker.sessionId : !freshWriter || repaired.sessionId === worker.sessionId)) {
@@ -37761,7 +37762,7 @@ export function productionMechanicalPort(opts: {
           const origin = task.origin ?? "";
           if (origin.startsWith("scout:")) {
             if (scoutRows === undefined) {
-              const read = reader(opts.stateDir, { sinceTs: new Date(nowMs - SCOUT_WINDOW_MS).toISOString(), step: scoutSteps, refuseIncomplete: true });
+              const read = readScoutLedgerRows(reader, opts.stateDir, new Date(nowMs - SCOUT_WINDOW_MS).toISOString(), scoutSteps);
               if (!read.ok) throw new Error(`incomplete ledger union: ${read.unread.join(", ")}`);
               scoutRows = withoutScoutWaits(read.rows);
             }

@@ -43,6 +43,7 @@ const internalReferences = [
   'test/a-precheck-child-loads-each-source-file-once.test.ts',
   'test/a-spawned-child-credits-the-test-that-spawned-it.test.ts',
   'test/ci-sharding.test.ts',
+  'test/ci/coverage/a-coverage-merge-splits-its-shards-by-file.test.ts',
   'test/ci/coverage/a-coverage-shard-makes-its-line-report-from-packed-data.test.ts',
   'test/ci/coverage/a-coverage-shard-packs-its-reports-on-every-core.test.ts',
   'test/ci/coverage/a-line-above-a-class-is-covered-only-if-a-process-ran-it.test.ts',
