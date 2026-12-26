@@ -104,11 +104,50 @@ test("W1-T11436: every compression pin compares comment volume only on the pull 
     "a guard in one function does not cover the next");
 });
 
+// core #24256: a pin asserted that compressionPinBase finds the text from before its pull request. After the merge there is none, so
+// the pin failed on main and on every open pull request. No check of its own pull request can see that: there the text exists.
+/** The assertions that need an earlier text outside the branch only the pull request adding the pin takes. */
+function demandsEarlierText(text: string): string[] {
+  const wrappers = [...text.matchAll(/function (\w+)\([^)]*\)[^{]*\{\s*return compressionPinBase\(/g)].map(([, name]) => name);
+  const reads = new RegExp(`(?:const|let) (\\w+)(?:: [^=]+)? = (?:${["compressionPinBase", ...wrappers].join("|")})\\([^;\\n]*?\\)(!?);`, "g");
+  return [...text.matchAll(reads)].flatMap(([read, name, forced], at, all) => {
+    if (forced) return [read];
+    const from = all[at]!.index, end = text.indexOf("\n}", from);
+    const body = text.slice(from, end === -1 ? undefined : end);
+    const demand = new RegExp(`assert(?:\\.(?:ok|notEqual|notStrictEqual))?\\(\\s*(?:typeof )?${name}\\b(?=\\s*(?:[,)]|[!=]==? (?:undefined|"string")))[^\\n]*`).exec(body);
+    const leaves = new RegExp(`if \\((?:${name} === undefined|!${name})\\)\\s*(?:\\{[^}]*)?return\\b`).exec(body);
+    return demand !== null && (leaves === null || demand.index < leaves.index) ? [demand[0]] : [];
+  });
+}
+
+test("W1-T19118: no compression pin demands the text from before its pull request, which no later commit has", () => {
+  const pins = compressionPins(join(REPO_ROOT, "test"));
+  assert.ok(pins.includes("test/console-api/board/compress-src-lib-status-ts.test.ts"), "positive control: the pin that turned main red is read");
+  const demanding = pins.flatMap((pin) => demandsEarlierText(readFileSync(join(REPO_ROOT, pin), "utf8")).map((line) => `${pin}: ${line}`));
+  assert.deepEqual(demanding, [], "compressionPinBase finds nothing once the pull request is merged; return then, and never assert that it found a text");
+});
+
+test("W1-T19118: the check catches each way to demand the earlier text and passes a pin that ends without it", () => {
+  const pin = (body: string, read = 'compressionPinBase("src/lib/x.ts", import.meta.url)') => `test("pin", (t) => {\n  const before = ${read};\n  ${body}\n});\n`;
+  for (const demand of ['assert.ok(before, "the pin must compare");', "assert(before);", "assert.ok(before !== undefined);", "assert.notEqual(before, undefined);",
+    'assert.ok(typeof before === "string");', 'assert.ok(before, "too early");\n  if (before === undefined) return;']) {
+    assert.equal(demandsEarlierText(pin(demand)).length, 1, demand);
+  }
+  assert.equal(demandsEarlierText(pin("assertSameTokens(a, b);", 'compressionPinBase("src/lib/x.ts", import.meta.url)!')).length, 1, "a forced read");
+  const wrapped = 'function earlier(): string | undefined {\n  return compressionPinBase("src/lib/x.ts", import.meta.url);\n}\n';
+  assert.equal(demandsEarlierText(wrapped + pin("assert.ok(before);", "earlier()")).length, 1, "a read through the pin's own function");
+  for (const fine of ["if (before === undefined) return;\n  assert.ok(before);", 'if (before === undefined) return t.diagnostic("merged");\n  assert.ok(before);',
+    "if (!before) { t.diagnostic('merged'); return; }\n  assert.ok(before);", "assert.ok(comments < commentLines(before));", "assertSameTokens(a, before ?? source);"]) {
+    assert.deepEqual(demandsEarlierText(pin(fine)), [], fine);
+  }
+});
+
 test("PR-pins: the compression shard the gardener mints names compressionPinBase", () => {
   const rendered = renderCommentCompressionShard({ file: "src/subject.ts", comments: 900 }, "W1-T999903");
   assert.equal(rendered.refused, undefined);
   assert.match(rendered.text, /compressionPinBase from #test\/helpers\/compression-pin\.js, never a frozen digest/);
   assert.match(rendered.text, /assertSameTokens from #test\/helpers\/compression-pin\.js, never assert\.deepEqual/);
+  assert.match(rendered.text, /returns undefined once the pull request is merged: return then, never assert/);
 });
 
 test("PR-pins: historical compression evidence stays separate from live serve and worker pins", () => {
