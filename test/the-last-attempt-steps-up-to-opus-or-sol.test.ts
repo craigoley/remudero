@@ -29,10 +29,7 @@ test("every worker route stays at or below the sonnet ceiling while step_up ride
 
 test("the loader refuses a step_up ABOVE the Architect's tier, allows a PEER, and an absent row means no step-up", () => {
   // Operator ruling 2026-09-22: a peer tier is allowed, above it is not. The step-up is held to the
-  // bar the `judge` seat already clears — `judge: opus` (3) is a peer of a squeeze Architect on
-  // `gpt-5.6-terra` (3) and nothing refuses that, because G-17 constrains worker ROUTES, not seats.
-  // Requiring STRICT dominance here made the whole table unloadable under exactly that squeeze,
-  // which is what `test/the-top-tier-is-not-claude-only.test.ts` pins.
+  // same comparison as the Judge seat. G-17's strict tier comparison applies to worker routes.
   const raw = readFileSync(mountsPath(REPO_ROOT), "utf8");
   const root = mkdtempSync(join(tmpdir(), "rmd-step-up-"));
   try {
