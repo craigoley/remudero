@@ -33,6 +33,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
 import { fixedClock, type Clock } from "./clock.js";
+import { RISK_STOP_DROP_STEP } from "./ledger-carry.js";
 import { rotationStampIso, type readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { fetchOriginRetryingRefLock } from "./git-fetch-retry.js";
@@ -576,7 +577,7 @@ function flakeRetirementReason(facts: FlakeJudgeFacts & { retries: FlakeIncident
  *  `retirement: <kind>` with the reason, and `verify: human`. Undefined, with the reason, when it cannot be.
  *  W1-T9043 withdraws an unanswered escalation as `withdrawn`; the judge keeps that outcome separately from duplicates. */
 export function renderRetiredShard(
-  text: string, relPath: string, reason: string, kind: "retired" | "withdrawn" = "retired",
+  text: string, relPath: string, reason: string, kind: "retired" | "withdrawn" = "retired", supersededBy?: string,
 ): { contents: string } | { refused: string } {
   if ((text.match(/^- id:/gm) ?? []).length !== 1) return { refused: `${relPath} does not hold exactly one record` };
   const lines = text.replace(/\n+$/, "").split("\n").filter((l) => !/^ {2}retirement:/.test(l));
@@ -585,11 +586,12 @@ export function renderRetiredShard(
   if (verifyAt < 0 || statusAt < 0) return { refused: `${relPath} has no verify: or status: line` };
   lines[verifyAt] = "  verify: human  # parked with the retirement: any risk ruling judged the record before this edit";
   lines[statusAt] = "  status: blocked";
-  lines.splice(statusAt + 1, 0, `  retirement: ${kind}  # ${reason.replace(/\s+/g, " ").trim()}`);
+  lines.splice(statusAt + 1, 0, `  retirement: ${kind}  # ${reason.replace(/\s+/g, " ").trim()}`,
+    ...(supersededBy === undefined ? [] : [`  superseded_by: ${supersededBy}`]));
   const contents = lines.join("\n") + "\n";
   const before = shardRecord(text, relPath);
   const after = shardRecord(contents, relPath);
-  if (after.id !== before.id || after.status !== "blocked" || after.retirement !== kind) return { refused: `${relPath}: the retirement did not parse back` };
+  if (after.id !== before.id || after.status !== "blocked" || after.retirement !== kind || after.superseded_by !== (supersededBy ?? before.superseded_by)) return { refused: `${relPath}: the retirement did not parse back` };
   const checks = (vs: readonly LintViolation[]) => new Set(vs.filter((v) => v.severity === "block").map((v) => v.check));
   const had = checks(lintTask(before).violations);
   const added = [...checks(promoteIntroducedPlanOnlyDiagnostics(lintTask(after).violations, lintTask(before).violations, false))].filter((c) => !had.has(c));
@@ -731,7 +733,7 @@ export function staleRulingPins(records: RulingPins[], main: Map<string, string>
     // The source pin covers the unruled record; the rendered pin covers verify/priority after release,
     // and a retirement (W1-T9694) is current while the tree reads the record as it was written.
     const current = (task?.status === "queued" && task.retirement === undefined && (pin === record.sourcePin || pin === record.pin)) ||
-      ((record.action === "retire" || record.action === "withdraw" || record.action === "rule-retire") && pin === record.pin);
+      ((record.action === "retire" || record.action === "withdraw" || record.action === "rule-retire" || record.action === "risk-stop-drop") && pin === record.pin);
     const operatorCurrent = record.operatorReleasePin === undefined || (task !== undefined && releasePinMatches(task, record.operatorReleasePin));
     return current && operatorCurrent ? [] : [{ id: record.id, pin: record.pin, main_pin: pin }];
   });
@@ -739,6 +741,8 @@ export function staleRulingPins(records: RulingPins[], main: Map<string, string>
 
 interface MachineJudgeState {
   unansweredWithdrawn?: Record<string, string>;
+  /** W1-T19179: when each asked-for drop was rendered. A record a person opens again after it is left alone. */
+  riskStopDropped?: Record<string, string>;
   operatorDeclined?: Record<string, string>;
   operatorReapprovalRequired?: string[];
   /** W1-T17918: per re-judged record, the amended pin its voided approval was ledgered at, so it is ledgered once. */
@@ -852,6 +856,8 @@ export interface MachineJudgePorts {
   /** Task ids the operator released with `rmd approve` ({@link readOperatorReleases}). */
   operatorReleases?: () => ReleaseEvidence;
   releaseLedgerLines?: () => readonly string[];
+  /** W1-T19179: the tasks the sweep asked to drop after their last rebuild. Omitted: none. */
+  riskStopDrops?: () => readonly RiskStopDrop[];
   prState?: (prUrl: string) => PrState;
   stageProposal: (proposal: Proposal) => void;
   log: (step: string, extra?: Record<string, unknown>) => void;
@@ -1255,6 +1261,43 @@ interface Withdrawal {
   ageDays: number;
   band: number | null;
   escalatedAt: string;
+}
+
+/** W1-T19179: a task whose last allowed rebuild two judges of different companies found at fault again, as the sweep asked. */
+export interface RiskStopDrop {
+  taskId: string;
+  prUrl: string;
+  faults: string[];
+  /** The origin of the smaller task that must be on main first, for a task the operator filed. */
+  successorOrigin?: string;
+}
+
+/** The newest ask of each task among the ledger's rows. */
+export function riskStopDropsOf(rows: Iterable<Readonly<Record<string, unknown>>>): RiskStopDrop[] {
+  const drops = new Map<string, RiskStopDrop>();
+  for (const row of rows) {
+    if (row.step !== RISK_STOP_DROP_STEP || typeof row.task_id !== "string") continue;
+    drops.set(row.task_id, { taskId: row.task_id, prUrl: String(row.pr_url ?? ""), faults: Array.isArray(row.faults) ? row.faults.map(String) : [],
+      ...(typeof row.successor_origin === "string" ? { successorOrigin: row.successor_origin } : {}) });
+  }
+  return [...drops.values()];
+}
+
+/** The records to withdraw for those asks. The operator's own task waits until its smaller successor is in the plan. */
+function riskStopWithdrawals(asked: readonly RiskStopDrop[], plan: Plan, state: Pick<MachineJudgeState, "declined" | "riskStopDropped">): { task: Task; drop: RiskStopDrop; successor?: Task }[] {
+  return asked.flatMap((drop) => {
+    const task = plan.byId.get(drop.taskId);
+    if (task === undefined || task.retirement !== undefined || shardRelPath(task) === undefined ||
+        state.riskStopDropped?.[task.id] !== undefined || state.declined?.[task.id] === taskRulingPin(task)) return [];
+    if (drop.successorOrigin === undefined) return task.author_class === "machine" ? [{ task, drop }] : [];
+    const successor = plan.tasks.find((t) => t.origin === drop.successorOrigin && t.id !== task.id && t.retirement === undefined);
+    return successor === undefined ? [] : [{ task, drop, successor }];
+  });
+}
+
+function riskStopWithdrawalReason(w: { drop: RiskStopDrop; successor?: Task }, atIso: string): string {
+  return `withdrawn after two rebuilds: each build had a fault that two judges of different companies confirmed, the last in ${w.drop.prUrl}: ` +
+    `${w.drop.faults.join(" | ")}.${w.successor === undefined ? "" : ` ${w.successor.id} carries the goal on.`} Operator ruling 2026-12-26 (W1-T19179), ${atIso}`;
 }
 
 /**
@@ -1799,10 +1842,12 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   const ofGroup = (items: { task: Task }[], ops: boolean): void => {
     for (let i = items.length - 1; i >= 0; i--) if (opsIds.has(items[i]!.task.id) !== ops) items.splice(i, 1);
   };
-  const publicWork = [...ruled, ...retire, ...withdraw, ...mechRetire].some((item) => !opsIds.has(item.task.id));
+  const drops = riskStopWithdrawals(ports.riskStopDrops?.() ?? [], plan, state).filter((d) => !decisions.has(d.task.id) &&
+    ![...ruled, ...retire, ...withdraw].some((other) => other.task.id === d.task.id));
+  const publicWork = [...ruled, ...retire, ...withdraw, ...mechRetire, ...drops].some((item) => !opsIds.has(item.task.id));
   const landingOps = !publicWork && ports.openOpsWorkspace !== undefined && ports.writeRoot === undefined;
-  for (const items of [ruled, retire, withdraw, mechRetire] as { task: Task }[][]) ofGroup(items, landingOps);
-  if (ruled.length === 0 && retire.length === 0 && withdraw.length === 0 && mechRetire.length === 0) return report;
+  for (const items of [ruled, retire, withdraw, mechRetire, drops] as { task: Task }[][]) ofGroup(items, landingOps);
+  if (ruled.length === 0 && retire.length === 0 && withdraw.length === 0 && mechRetire.length === 0 && drops.length === 0) return report;
 
   const ws = landingOps ? await ports.openOpsWorkspace!() : ports.writeRoot === undefined ? await ports.openWorkspace?.() : undefined;
   const root = ports.writeRoot ?? ws?.root;
@@ -1886,6 +1931,30 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
           task_id: task.id, family: judgementFamily(task), age_days: w.ageDays, age_band: w.band,
           withdraw_after_days: MACHINE_JUDGE_UNANSWERED_WITHDRAW_DAYS, escalated_at: w.escalatedAt, retirement: "withdrawn",
         });
+      } catch (e) {
+        report.failed.push(task.id);
+        ports.log("machine_judge.record_failed", { task_id: task.id, error: String((e as Error)?.message ?? e) });
+      }
+    }
+    for (const w of drops) {
+      const { task } = w;
+      try {
+        const relPath = shardRelPath(task)!;
+        const text = readFileIfExists(join(root, relPath));
+        // A successor in the other catalog is named in the reason alone: this catalog's plan could not resolve its id.
+        const supersededBy = w.successor !== undefined && opsIds.has(w.successor.id) === opsIds.has(task.id) ? w.successor.id : undefined;
+        const out = text === undefined ? { refused: `${relPath} is absent from the landing tree` }
+          : renderRetiredShard(text, relPath, riskStopWithdrawalReason(w, ports.clock.iso()), "withdrawn", supersededBy);
+        if ("refused" in out) {
+          (state.declined ??= {})[task.id] = taskRulingPin(task);
+          report.refused.push(task.id);
+          ports.log("machine_judge.refused", { task_id: task.id, reason: out.refused, risk_stop: true });
+          continue;
+        }
+        writeAtomic(join(root, relPath), out.contents);
+        landed.push({ id: task.id, relPath, pin: taskRulingPin(shardRecord(out.contents, relPath)), sourcePin: taskRulingPin(shardRecord(text!, relPath)), action: "risk-stop-drop" });
+        (state.riskStopDropped ??= {})[task.id] = ports.clock.iso();
+        (report.withdrawn ??= []).push(task.id);
       } catch (e) {
         report.failed.push(task.id);
         ports.log("machine_judge.record_failed", { task_id: task.id, error: String((e as Error)?.message ?? e) });
@@ -2005,7 +2074,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       dropFromReport(report, new Set(reasons.keys()));
       const carried = landed.filter((l) => !reasons.has(l.id));
       const ids = carried.map((l) => l.id);
-      const repoRoot = dirname(dirname(dirname((ruled[0]?.task ?? retire[0]?.task ?? mechRetire[0]?.task ?? withdraw[0]!.task).sourcePath!)));
+      const repoRoot = dirname(dirname(dirname((ruled[0]?.task ?? retire[0]?.task ?? mechRetire[0]?.task ?? withdraw[0]?.task ?? drops[0]!.task).sourcePath!)));
       if (isGardenLandWaiting(result)) {
         state.waitingLanding = { ...result.waiting, ids, records: carried, repoRoot, since: ports.clock.iso() };
         report.waiting = ids;
@@ -2043,6 +2112,10 @@ const LANDED_NOTE: Record<string, { note: string; claim: (id: string) => string;
   withdraw: {
     note: " (escalated to a person and unanswered for 30 days, so withdrawn, never released; operator ruling 2026-10-13, W1-T9043)",
     claim: (id) => `${id} is withdrawn as an unanswered escalation`, grep: "^  retirement: withdrawn",
+  },
+  "risk-stop-drop": {
+    note: " (two judges of different companies found a real fault in each of its builds, so withdrawn after two rebuilds; operator ruling 2026-12-26, W1-T19179)",
+    claim: (id) => `${id} is withdrawn after two rebuilds with a confirmed fault`, grep: "^  retirement: withdrawn",
   },
 };
 

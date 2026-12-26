@@ -442,6 +442,7 @@ import { hotFileGardenSpec, readMainHistory, type HotFileGardenSources } from ".
 import {
   gardenFamilyRecord, ledgerCorpusSpan, machineSplitChildJudge, machineJudgeFoundWork, machineJudgeComposedPlan, machineJudgeInputsAsync, machineJudgePlanSource, mechanicalDecisions, operatorRulingTimes, readOperatorReleaseRecords,
   recordOperatorRelease, recordScopeVoidedApproval, runMachineFilingJudge, unionTaskActivity, type MachineJudgePorts, type MechanicalPort,
+  riskStopDropsOf,
 } from "./lib/machine-filing-judge.js";
 import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } from "./lib/mechanical-rulings.js";
 import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
@@ -1663,6 +1664,7 @@ import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
+import { modelCompany, secondOpinionProviders, settleStandingStop, type SecondOpinionPorts } from "./lib/risk-stop-second-opinion.js";
 import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
@@ -3007,6 +3009,67 @@ export function checkMergedRiskStops(
     },
     ...over.ports,
   }, over.lane ?? riskStopChecks, over.clock);
+}
+
+const standingStops = newRiskStopCheckLane();
+
+/**
+ * W1-T19179 — the sweep's settler of standing stops: the change and the head's files over GitHub, and a model of another
+ * company than the one that stopped the pull request. A provider that is off, has no room, or serves the first judge's
+ * company gives no answer; with none left, the stop is asked about again on a later pass. A test needs a `spawn` of its own.
+ */
+export function standingRiskStopSettler(
+  config: Config, plan: Plan, ledgerPath: string, runId: string, log: (step: string, extra?: Record<string, unknown>) => void,
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<SecondOpinionPorts>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+): NonNullable<SweepDeps["settleStandingStop"]> {
+  return (stop, hands) => {
+    if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+    startRiskStopCheck([stop], {
+      covers: () => true,
+      mainHoldsMerge: async () => true,
+      settle: async (_, signal) => {
+        const mounts = loadMounts(mountsPath(repoRoot));
+        const mount = mounts.risk_second_opinion ?? mounts.machine_filing_judge ?? resolveRiskJudgeRoleMount(mounts);
+        const install = resolveInstallRoot(config);
+        const settingsFile = renderWorkerSettings({ templatePath: join(install, "settings", "worker.json"), hooksDir: join(install, "hooks"),
+          outPath: join(config.root, "tmp", `risk-second-opinion-settings-${runId}.json`) });
+        const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+        let spent = 0;
+        let answeredBy = "";
+        const said = await settleStandingStop(stop, {
+          view: (prUrl) => changeViewAsync(prUrl, over.github ?? ghJsonAsync),
+          main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
+          ask: async (prompt) => {
+            const refused: string[] = [];
+            for (const mountProvider of secondOpinionProviders(stop.stoppedBy)) {
+              try {
+                const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
+                  maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, mountProvider, signal });
+                if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+                spent += result.costUsd ?? 0;
+                const model = result.servedModel ?? result.model;
+                if (modelCompany(model) === modelCompany(stop.stoppedBy)) throw new Error(`${model} is of the company that stopped it`);
+                answeredBy = model;
+                return result.text;
+              } catch (error) {
+                if (signal.aborted) throw error;
+                refused.push(`${mountProvider}: ${String((error as Error)?.message ?? error)}`);
+              }
+            }
+            throw new Error(`no model of another company answered (${refused.join("; ")})`);
+          },
+          judgeModel: () => answeredBy, spentUsd: () => spent, log, ...hands,
+          task: (taskId) => {
+            const task = plan.byId.get(taskId);
+            return task === undefined ? undefined : { author: task.author_class === "machine" ? "machine" : "operator", retired: task.retirement !== undefined };
+          },
+          feedback: liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath))),
+          ...(over.clock === undefined ? {} : { clock: over.clock }), ...over.ports,
+        });
+        console.log(`### rmd: ${stop.key}: ${said}`);
+      },
+    }, over.lane ?? standingStops, over.clock);
+  };
 }
 
 /**
@@ -37866,6 +37929,8 @@ export function productionMachineFilingJudgePorts(opts: {
     gardenRecord: (family) => gardenFamilyRecord(opts.stateDir, family),
     operatorReleases: () => readOperatorReleaseRecords(opts.stateDir),
     releaseLedgerLines: () => readReleaseLedgerLines(join(opts.stateDir, LEDGER_FILENAME)),
+    // ledger-read-intent: live — `risk_stop.drop_asked` is in the retention set.
+    riskStopDrops: () => riskStopDropsOf(readLedgerLines(join(opts.stateDir, LEDGER_FILENAME)) as unknown as Record<string, unknown>[]),
     // W1-T9043: a ledgered release, `rmd release`, or an `rmd note` on a parked escalation is a ruling that stops its withdrawal.
     operatorRulings: () => {
       // ledger-read-intent: live — `dispatch.breaker_released` is in the retention set, and `rmd approve` is durable in operator-releases.json.
@@ -45223,7 +45288,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     sweepPostFixReverification,
     updatedForWorkflowFromLedger,
     runOneShotSweep,
-    handedOffHeadRiskJudge, checkMergedRiskStops,
+    handedOffHeadRiskJudge, checkMergedRiskStops, standingRiskStopSettler,
     codeScanningJudgeDeps,
     sweepEscalationReconcile,
     sweepEscalationTriage,
