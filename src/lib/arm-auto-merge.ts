@@ -3682,7 +3682,7 @@ function* refreshBeforeReviewSteps(ctx: BeforeReviewCtx, deps: ArmDeps<true>): S
   // every proof run again there, and the pass is kept only while the PR's own diff is unchanged (W1-T15392). Asked of every head,
   // each merge to a busy file or to package.json sent every green PR behind it back through CI, 72 times in 7 days.
   // W1-T17850: a head next in line is refreshed here, once, because its PASS would lead to the same refresh and a second slot.
-  // W1-T18019: only for a change the merge step cannot judge on the merged tree, such as a package file.
+  // W1-T18019: only for a change the merge step cannot judge on the merged tree, such as a compiler file.
   // With no ledger to say whether this pull request had its one refresh, it gets none.
   const refreshLines = deps.ledgerLines?.();
   const nextInLine = ctx.nextInLine === true && refreshLines !== undefined && !refreshedNextInLine(refreshLines, prUrl);
