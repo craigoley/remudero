@@ -5309,7 +5309,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let verdictWritten = false;
   let prOpened = false;
   let openedPrUrl: string | undefined;
-  let publishedPrUrl: string | undefined; // W1-T16080: known before `pr.opened`, so a throw in between is still open work.
+  // W1-T16080: a PR held before `pr.opened`, so a throw there is still open work. A reported URL is only a claim.
+  let createdPrUrl: string | undefined;
+  let reportedPrIsOwn: (() => boolean) | undefined;
   let plannerRecordPath: string | undefined;
   let pendingRunStart: Record<string, unknown> | undefined;
   const writeRunStart = (worktreePath?: string): void => {
@@ -5327,7 +5329,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (step === "verdict") {
       writeRunStart();
       verdictWritten = true;
-      const workState = runWorkState(extra ?? {}, prOpened || publishedPrUrl !== undefined);
+      const row = extra ?? {};
+      let workState = runWorkState(row, prOpened || createdPrUrl !== undefined);
+      // The reported PR is checked only when the answer changes the row.
+      if (!prOpened && workState !== runWorkState(row, true) && reportedPrIsOwn?.()) workState = runWorkState(row, true);
       if (workState !== undefined) extra = { ...extra, work_state: workState };
     }
     if (step === "pr.opened") {
@@ -7467,7 +7472,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── PR (worker REPORT or orchestrator fallback).
     let prUrl = parseReport(fullText(impl))?.prUrl;
-    publishedPrUrl = prUrl;
+    const claimedUrl = prUrl;
+    // No PR exists without its head on origin, so GitHub is asked only once the branch is there.
+    if (claimedUrl) reportedPrIsOwn = () =>
+      hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`]).status === 0 &&
+      !checkPrOwnership(claimedUrl, branch, ghPrHeadGateway(), costUsd);
     let stagedClosureCatalogFiles: string[] = [];
 
     // W1-T9741: a build that ran no pre-open gate is committed here, exactly once; one that ran it commits what its
@@ -7885,7 +7894,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const deferred = await deferOpenToSiblingPr({ ...ctx, log }, { impl, branch, worktreePath, repoDir, costUsd }, retireQualifiedWorktree);
       if (deferred) return deferred;
       prUrl = runGhPrCreate(prCreate, branch, log, say, opts.prCreateExec).prUrl;
-      publishedPrUrl = prUrl;
+      createdPrUrl = prUrl;
       // A worker may have opened this exact PR without reporting its URL. The generic-422
       // adoption above discovers it only here, after the earlier direct-PR normalization point.
       if (prUrl) await normalizePublishedRunPr(prUrl);

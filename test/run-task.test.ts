@@ -1955,6 +1955,8 @@ async function verdictRowOfRealRun(
   fixedTs: number,
   pr: { state: string; ci: string },
   implement: Partial<WorkerResult>,
+  /** The worker commits and pushes, then the harness's trailer push throws; the reported PR is on `prHead`. */
+  pushThrows?: { prHead: "own" | "foreign" },
 ): Promise<Record<string, unknown>> {
   const root = mkdtempSync(join(tmpdir(), "runtask-workstate-root-"));
   const planPath = join(root, "tasks.yaml");
@@ -1963,7 +1965,7 @@ async function verdictRowOfRealRun(
   followupGitFixture(root);
   const dateNowSpy = t.mock.method(Date, "now", () => fixedTs);
   const fakeBinDir = statefulFakeGh({
-    branch: `run-T-FOLLOWUP-${fixedTs}`,
+    branch: pushThrows?.prHead === "foreign" ? "someone-elses-branch" : `run-T-FOLLOWUP-${fixedTs}`,
     ciSeq: [[{ name: "ci", conclusion: "SUCCESS" }]],
     pollSeq: [{ state: pr.state, statusCheckRollup: [{ name: "ci", conclusion: pr.ci }] }],
   });
@@ -1973,19 +1975,30 @@ async function verdictRowOfRealRun(
   process.env.PATH = `${fakeBinDir}:${savedPath}`;
 
   let calls = 0;
-  const spawn: typeof spawnWorker = async () => {
+  const spawn: typeof spawnWorker = async (spawnOpts) => {
     calls += 1;
     if (calls === 1) {
       return result({ sessionId: "s-recon", text: "RECON REPORT\nOBSERVED: nothing\nINFERRED: nothing\nCOULDN'T-VERIFY: nothing\n" });
     }
-    if (calls === 2) return result({ sessionId: "s-implement", ...implement });
+    if (calls === 2) {
+      if (pushThrows) {
+        const git = (...args: string[]) =>
+          execFileSync("git", ["-C", spawnOpts.cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+            "-c", "core.hooksPath=/dev/null", ...args]); // no hook adds the trailer
+        writeFileSync(join(spawnOpts.cwd, "worker.txt"), "built\n"); // an empty commit cannot be amended with a trailer
+        git("add", "worker.txt");
+        git("commit", "--quiet", "-m", "feat: the worker's own commit");
+        git("push", "--quiet", "origin", "HEAD");
+      }
+      return result({ sessionId: "s-implement", ...implement });
+    }
     return result({ sessionId: "s-later", ...implement, ...(implement.isError ? {} : {
       text: "RISK_VERDICT: low\nRISK_CONFIDENCE: 0.95\nRISK_REASON: a small, well-tested fixture change\n",
     }) });
   };
 
   try {
-    await withLiveWritesAllowed(() =>
+    const run = withLiveWritesAllowed(() =>
       runTask("T-FOLLOWUP", {
         skipGitSync: true,
         planPath,
@@ -1995,8 +2008,11 @@ async function verdictRowOfRealRun(
         containmentExec: followupHoldingContainmentExec,
         isolationExec: followupCleanIsolationExec,
         runReview: async () => fakeReview("success", []),
+        ...(pushThrows ? { implementPush: async () => { throw new Error("push failed"); } } : {}),
       }),
     );
+    if (pushThrows) await assert.rejects(run, /push failed/);
+    else await run;
     const verdicts = readLedgerLinesFor(root).filter((l) => l.step === "verdict");
     assert.equal(verdicts.length, 1, "one run, one verdict row");
     return verdicts[0];
@@ -2024,6 +2040,11 @@ test("terminal build failure is classified as terminal, not open work", async (t
   assert.equal(closed.pr_state, "CLOSED");
   assert.equal(closed.work_state, "terminal_failure");
 
+  // A reported URL on another branch is not this run's PR, so a later throw leaves nothing open.
+  const foreign = await verdictRowOfRealRun(t, 1785000016083, { state: "OPEN", ci: "SUCCESS" }, OPENED_PR_REPORT, { prHead: "foreign" });
+  assert.equal(foreign.verdict, "failed");
+  assert.equal(foreign.work_state, "terminal_failure");
+
   // The rows a real run cannot cheaply reach: each producer's fields, read by the same classifier.
   assert.equal(runWorkState({ verdict: "blocked", pr_url: "u", pr_state: "CLOSED" }, true), "terminal_failure");
   assert.equal(runWorkState({ verdict: "blocked" }, false), "terminal_failure", "a judged no-progress loop holds no PR");
@@ -2038,6 +2059,11 @@ test("nonterminal work remains classified as open work", async (t) => {
   assert.equal(waiting.verdict, "blocked_ci");
   assert.equal(waiting.pr_state, undefined);
   assert.equal(waiting.work_state, "open_work");
+
+  // A throw after the worker opened this run's own PR, but before `pr.opened`, leaves that PR open.
+  const thrown = await verdictRowOfRealRun(t, 1785000016084, { state: "OPEN", ci: "SUCCESS" }, OPENED_PR_REPORT, { prHead: "own" });
+  assert.equal(thrown.verdict, "failed");
+  assert.equal(thrown.work_state, "open_work");
 
   for (const verdict of ["awaiting_merge", "handed_off", "blocked_review", "blocked_inflight", "blocked_transient",
     "blocked_containment", "blocked_isolation", "blocked_external_data"]) {
