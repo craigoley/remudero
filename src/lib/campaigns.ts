@@ -182,10 +182,10 @@ type LedgerRow = Record<string, unknown>;
 const hasShadowPass = (rows: readonly LedgerRow[], campaignId: string): boolean =>
   rows.some((r) => r.campaign_id === campaignId && r.step === "campaign.shadow_pass");
 
-/** Pure: whether `rows` hold a `campaign.promoted` row for the campaign. A campaign with none is still shadow. */
-export function campaignPromoted(rows: readonly LedgerRow[], campaignId: string): boolean {
-  return rows.some((r) => r.campaign_id === campaignId && r.step === "campaign.promoted");
-}
+/** The writer's own gate. The exported pure reader is {@link campaignPromoted} in campaign-progress.ts, which cannot be
+ *  imported here: it imports this module at load, and a cycle is a ratcheted defect. */
+const isPromoted = (rows: readonly LedgerRow[], campaignId: string): boolean =>
+  rows.some((r) => r.campaign_id === campaignId && r.step === "campaign.promoted");
 
 export interface CampaignPromotePorts {
   /** The state root whose live ledger under `state/` takes the row. */
@@ -253,7 +253,7 @@ export function appendCampaignShardEvent(
   if (event === "refused" && (typeof reason !== "string" || reason.trim() === "")) {
     throw new Error(`campaign ${campaign.id}: a refused shard event for ${repo} needs a non-empty reason`);
   }
-  if (!campaignPromoted((deps.rows ?? (() => liveRows(deps.root)))(), campaign.id)) {
+  if (!isPromoted((deps.rows ?? (() => liveRows(deps.root)))(), campaign.id)) {
     throw new Error(`campaign ${campaign.id}: shard event "${event}" for ${repo} is refused until the campaign is promoted`);
   }
   const append = deps.append ?? ((path: string, line: LedgerLine) => appendLedger(path, line));

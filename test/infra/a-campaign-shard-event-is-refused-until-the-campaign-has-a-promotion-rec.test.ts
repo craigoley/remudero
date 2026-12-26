@@ -19,7 +19,7 @@ const clock = fixedClock(1_700_000_000_000);
 type Row = Record<string, unknown>;
 const shadowRow: Row = { campaign_id: campaign.id, step: "campaign.shadow_pass" };
 const promotedRow: Row = { campaign_id: campaign.id, step: "campaign.promoted" };
-const ledgerRows = (root: string): Row[] =>
+const rowsOf = (root: string): Row[] =>
   readFileSync(join(root, "state", LEDGER_FILENAME), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Row);
 
 test("W1-T16637 criterion 1: promoting a campaign with no shadow pass is refused and writes nothing", () => {
@@ -64,7 +64,7 @@ test("W1-T16637 criterion 3: after promotion a shard event is appended and the p
     campaignPromote(campaign, { root: temp, clock });
     const row = appendCampaignShardEvent(campaign, { root: temp, managed, clock }, { repo: "acme/console", event: "pr_open" });
     assert.equal(row.step, "campaign.shard");
-    const rows = ledgerRows(temp);
+    const rows = rowsOf(temp);
     assert.deepEqual(rows.map((r) => r.step), ["campaign.shadow_pass", "campaign.promoted", "campaign.shard"]);
     assert.deepEqual(campaignProgress(campaign, managed, rows).repos, [
       { repo: "acme/site", state: "would-file" },
