@@ -815,7 +815,12 @@ export interface OpenLedgerUnionOptions extends LedgerUnionOptions {
   stopAfterRotation?: (path: string) => boolean;
   /** W1-T15628: answer a stored ROTATION unopened, store a missed one; its steps must cover `step`. */
   rotationLines?: LedgerRotationLineStore;
+  /** What earlier passes of this same read accepted: an archive in it is answered from here, and one read whole is added. */
+  keptRows?: KeptUnionRows;
 }
+
+/** The rows of one read's passes, by the digest of their line, and the digests each archive held, in its order. */
+interface KeptUnionRows { rows: Map<string, Record<string, unknown>>; archives: Map<string, string[]> }
 
 /** Bytes of `input` from `offset` on. */
 async function* skipBytes(input: AsyncIterable<Buffer | string>, offset: number): AsyncGenerator<Buffer> {
@@ -940,6 +945,7 @@ export async function* openLedgerUnion(
   const chosenRotations = opts.selectRotation === undefined ? selectedRotations : selectedRotations.filter(opts.selectRotation);
   const entries = opts.includeLive === false ? chosenRotations : [...chosenRotations, { path: livePath, form: "plain" as const }];
   const seen = new Set<string>();
+  const kept = opts.keptRows;
   const recentByStep = new Map<string, { order: string[]; next: number; seen: Set<string> }>();
   if (opts.dedupeSeed !== undefined) {
     for (const seed of opts.dedupeSeed) {
@@ -982,6 +988,16 @@ export async function* openLedgerUnion(
     if (entry.path === livePath && !liveInitiallyExists) continue;
     if (rotationBeforeWindow(entry, minimumTs)) continue;
     if (opts.windows !== undefined && entry.path !== livePath && await coveredOutside(stateDir, entry, opts.windows)) continue;
+    const already = kept?.archives.get(entry.path);
+    if (already !== undefined) {
+      for (const identity of already) {
+        if (seen.has(identity)) continue;
+        seen.add(identity);
+        yield kept!.rows.get(identity)!;
+      }
+      continue;
+    }
+    const identities: string[] | undefined = kept === undefined || entry.path === livePath ? undefined : [];
     let source: Readable | undefined;
     let gunzip: ReturnType<typeof createGunzip> | undefined;
     let input: Readable | undefined;
@@ -1095,8 +1111,12 @@ export async function* openLedgerUnion(
         if (exact) {
           if ((opts.exactDedupeWhere === undefined || opts.exactDedupeWhere(parsed)) && !exact.add(line)) continue;
         } else if (opts.dedupe !== false && opts.dedupeWindowPerStep === undefined) {
-          if (seen.has(line)) continue;
-          seen.add(line);
+          // The line's digest, not the line: a kept line is as long as the row it holds, so the caller's rows would be held twice.
+          const identity = hash("sha256", line, "binary");
+          identities?.push(identity);
+          if (seen.has(identity)) continue;
+          seen.add(identity);
+          if (kept !== undefined) kept.rows.set(identity, kept.rows.get(identity) ?? parsed);
         }
         const step = typeof parsed.step === "string" ? parsed.step : "";
         const fingerprint = opts.dedupeWindowPerStep === undefined ? undefined : fingerprintLedgerLine(line);
@@ -1111,6 +1131,7 @@ export async function* openLedgerUnion(
       if (!archiveUnread) opts.onSourceRead?.({ path: entry.path, form: entry.path === livePath ? "live" : entry.form });
       // Only a rotation read to its end is stored: a torn or cancelled read would answer every later read short.
       if (captured !== undefined && !archiveUnread) await lineStore!.put(entry, captured);
+      if (identities !== undefined && !archiveUnread) kept!.archives.set(entry.path, identities);
     } catch (error) {
       if (exact?.isError(error)) throw error;
       if (opts.signal?.aborted) throw opts.signal.reason ?? error;
@@ -1239,14 +1260,13 @@ export async function readLedgerUnionRecords(
   // A caller that is told about rows or files as they stream, or that fixed its own file list, cannot take a second pass.
   if (UNREPEATABLE_READ_OPTIONS.some((name) => opts[name] !== undefined)) return collectLedgerUnion(stateDir, opts);
   // Compaction can come round again before a long read ends, so a repeat opens only the archives no earlier pass read whole.
-  // The lines kept are the ones the read's own dedupe holds already; a read without that dedupe, or with `where`, keeps none.
-  const steps = opts.step === undefined ? [] : [opts.step].flat();
-  const keepsLines = steps.length > 0 && opts.dedupe !== false && opts.dedupeWindowPerStep === undefined && opts.where === undefined &&
+  // The rows kept are the ones the read returns; a read without the whole-corpus dedupe, or with `where`, keeps none.
+  const keepsRows = opts.step !== undefined && [opts.step].flat().length > 0 && opts.dedupe !== false && opts.dedupeWindowPerStep === undefined && opts.where === undefined &&
     opts.rotationLines === undefined && opts.rotationStartOffset === undefined;
-  const rotationLines = keepsLines ? rotationLinesInMemory(steps) : opts.rotationLines;
+  const keptRows: KeptUnionRows | undefined = keepsRows ? { rows: new Map(), archives: new Map() } : undefined;
   for (;;) {
     const archives: string[] = [], live: string[] = [], directories: Array<[string, unknown]> = [];
-    const rows = await collectLedgerUnion(stateDir, { ...opts, rotationLines, onUnreadArchive: (path) => archives.push(path),
+    const rows = await collectLedgerUnion(stateDir, { ...opts, keptRows, onUnreadArchive: (path) => archives.push(path),
       onUnreadLive: (path) => live.push(path), onUnreadDirectory: (path, error) => directories.push([path, error]) });
     if (archives.length > 0 && mergedAwaySinceListed(stateDir, archives)) continue;
     for (const path of archives) opts.onUnreadArchive?.(path);
@@ -2706,25 +2726,6 @@ export interface LedgerRotationLineStore {
   get(entry: LedgerCorpusEntry): Promise<string[] | undefined>;
   put(entry: LedgerCorpusEntry, lines: string[]): Promise<void>;
   counts(): LedgerRotationDigestCounts;
-}
-
-/** A {@link LedgerRotationLineStore} for the passes of one read: an archive is written once, so its name is its key. */
-function rotationLinesInMemory(steps: readonly string[]): LedgerRotationLineStore {
-  const counts: LedgerRotationDigestCounts = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0 };
-  const kept = new Map<string, string[]>();
-  return {
-    steps,
-    get: async (entry) => {
-      const lines = kept.get(entry.path);
-      if (lines) counts.hits += 1;
-      return lines;
-    },
-    put: async (entry, lines) => {
-      counts.parsed += 1;
-      kept.set(entry.path, lines);
-    },
-    counts: () => ({ ...counts }),
-  };
 }
 
 /** W1-T15628 — {@link ledgerRotationDigests} for the async stream: each rotation's `steps` lines, keyed by size:mtime,

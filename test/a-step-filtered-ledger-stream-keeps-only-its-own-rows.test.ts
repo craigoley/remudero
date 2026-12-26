@@ -47,7 +47,8 @@ test("a step-filtered ledger stream yields the unfiltered stream's rows with onl
   let sightings = 0;
   let parses = 0;
   Set.prototype.add = function (this: Set<unknown>, value: unknown) {
-    if (typeof value === "string" && value.startsWith("{")) sightings += 1;
+    // W1-T19184: a row's identity is its line's 32-byte digest; the line itself is never kept.
+    if (typeof value === "string" && value.length === 32) sightings += 1;
     return add.call(this, value);
   } as typeof Set.prototype.add;
   JSON.parse = ((...args: Parameters<typeof JSON.parse>) => (parses += 1, parse(...args))) as typeof JSON.parse;
