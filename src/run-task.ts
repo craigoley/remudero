@@ -7926,23 +7926,23 @@ export function ghUpdateBranch(
  * W1-T2671's REST read. GitHub documents compare as `git log BASE..HEAD` plus the files changed between those commits. Reversing the ordinary PR comparison
  * (`headSha...baseRef`) therefore yields the base-only side of a divergent history in one response: `ahead_by` is the branch's behind count and `files[]`
  * is what changed on base. The API caps that file list at 300; omission can only cause this optimization to abstain and spend the ordinary strike, never a
- * false merge.
+ * false merge. The sweep asks this on the daemon's loop, so the reads never wait in a synchronous child.
  */
-export function redBaseRefreshFactsFromRest(
+export async function redBaseRefreshFactsFromRest(
   owner: string,
   repo: string,
   prNumber: number,
-  fetch: GhApiFetcher = ghJson,
-): RedBaseRefreshFacts {
+  fetch: (args: string[]) => unknown = ghJsonAsync,
+): Promise<RedBaseRefreshFacts> {
   try {
-    const pr = fetch(["api", `repos/${owner}/${repo}/pulls/${prNumber}`]) as {
+    const pr = await fetch(["api", `repos/${owner}/${repo}/pulls/${prNumber}`]) as {
       base?: { ref?: string };
       head?: { sha?: string };
     };
     const base = pr?.base?.ref;
     const head = pr?.head?.sha;
     if (!base || !head) return {};
-    const compare = fetch(["api", `repos/${owner}/${repo}/compare/${head}...${base}`]) as {
+    const compare = await fetch(["api", `repos/${owner}/${repo}/compare/${head}...${base}`]) as {
       ahead_by?: unknown;
       files?: unknown;
     };
@@ -7956,7 +7956,7 @@ export function redBaseRefreshFactsFromRest(
     // a base change) — a refresh merges base lines and can never cover a line the PR itself added.
     const prAddedLines =
       behindBy !== undefined && behindBy > 0 && files !== undefined && files.length > 0
-        ? prAddedLinesFromRest(owner, repo, prNumber, fetch)
+        ? await prAddedLinesFromRest(owner, repo, prNumber, fetch)
         : undefined;
     return {
       behindBy,
@@ -7969,15 +7969,15 @@ export function redBaseRefreshFactsFromRest(
 }
 
 /** W1-T7445: `GET pulls/{n}/files`, every page, folded into head-side added line numbers per path. */
-function prAddedLinesFromRest(
+async function prAddedLinesFromRest(
   owner: string,
   repo: string,
   prNumber: number,
-  fetch: GhApiFetcher,
-): Record<string, number[]> | undefined {
+  fetch: (args: string[]) => unknown,
+): Promise<Record<string, number[]> | undefined> {
   try {
     return prAddedLinesFromPullFiles(
-      fetch(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=100`]),
+      await fetch(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${prNumber}/files?per_page=100`]),
     );
   } catch {
     // Deliberate: a failed PR-files read is UNKNOWN added-line evidence, and undefined is that

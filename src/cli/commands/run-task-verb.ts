@@ -321,7 +321,7 @@ export interface RunTaskCommandHost {
   readonly captureWorktreeSnapshotViaGit: (worktreePath: string) => WorktreeSnapshot | undefined;
   readonly ghUpdateBranch: (owner: string, repo: string, prNumber: number, exec?: typeof execFileSync, via?: string, record?: BranchUpdateRecorder, expectedHeadSha?: string) => { ok: boolean; error?: string };
   readonly fixBranchClaimKey: (owner: string, repo: string, branch: string) => string;
-  readonly redBaseRefreshFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: GhApiFetcher) => RedBaseRefreshFacts;
+  readonly redBaseRefreshFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: (args: string[]) => unknown) => Promise<RedBaseRefreshFacts>;
   readonly fixRebaseMergeFactsFromRest: (owner: string, repo: string, prNumber: number, fetch?: GhApiFetcher) => FixRebaseMergeFacts;
   readonly reclaimAbandonedWorker: (info: { runId: string; taskId: string; elapsedMs: number }, deps?: {
     listCandidates?: typeof defaultListCandidates;
