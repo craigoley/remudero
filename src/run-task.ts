@@ -210,7 +210,7 @@ import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type B
 import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapabilityReplays,
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
-import { fixRoundClaimId } from "./lib/sweep.js";
+import { fixRoundClaimId, mergedRiskStops, type ClosedPrFact } from "./lib/sweep.js";
 import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
@@ -1644,6 +1644,7 @@ import {
   DEFAULT_RISK_POLICY,
   readRiskPolicy,
   realRiskJudge,
+  RISK_JUDGE_TOOLS,
   resolveRiskJudgeMount,
   resolveRiskJudgeRoleMount,
   riskJudgeDiffInputBudget,
@@ -1658,6 +1659,9 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
+import { outsideRunMode } from "./lib/risk-judgment-gate.js";
+import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFilingDeps } from "./lib/risk-stop-check.js";
+import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
 import { evaluateRiskJudgeDisposition } from "./lib/risk-judge-eval.js";
@@ -2953,6 +2957,54 @@ export function codeScanningJudgeDeps(
       ghExec(["pr", "comment", pr.prUrl, "--repo", `${owner}/${repo}`, "--body", body], { stdio: "pipe" });
     },
   };
+}
+
+const riskStopChecks = newRiskStopCheckLane();
+
+/**
+ * W1-T19073 — check one stopped, merged pull request against main, beside the pass: the change over GitHub, main's text from the
+ * code checkout, the filing judge's mount (its answer files work, as that judge's does) and the feedback queue. Without a
+ * `spawn` of its own a test starts nothing.
+ */
+export function checkMergedRiskStops(
+  closed: Iterable<ClosedPrFact>, config: Config, ledgerPath: string, runId: string,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<RiskStopCheckPorts & RiskStopFilingDeps>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+): void {
+  if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+  const github = over.github ?? ghJsonAsync;
+  startRiskStopCheck(mergedRiskStops(closed, ledgerPath, over.clock), {
+    covers: (prUrl) => outsideRunMode(prUrl, undefined) !== undefined,
+    mainHoldsMerge: async (prUrl) => {
+      const merge = ((await github(headShaRestArgs(prUrl))) as { merge_commit_sha?: unknown }).merge_commit_sha;
+      if (typeof merge !== "string") throw new Error("GitHub names no merge commit");
+      return (await hostWorktreeGitAsync(repoRoot, ["branch", "--remotes", "--list", "origin/main", "--contains", merge])).trim() !== "";
+    },
+    settle: (stop, signal) => {
+      const mounts = loadMounts(mountsPath(repoRoot));
+      const mount = mounts.machine_filing_judge ?? resolveRiskJudgeRoleMount(mounts);
+      const install = resolveInstallRoot(config);
+      const settingsFile = renderWorkerSettings({ templatePath: join(install, "settings", "worker.json"), hooksDir: join(install, "hooks"),
+        outPath: join(config.root, "tmp", `risk-stop-check-settings-${runId}.json`) });
+      const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
+      const main = originMainReader(repoRoot);
+      let spent = 0;
+      return settleRiskStop(stop, {
+        view: (prUrl) => changeViewAsync(prUrl, github),
+        main: { read: main.read, commit: main.commit! },
+        ask: async (prompt) => {
+          const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
+            maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, signal });
+          if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+          spent += result.costUsd ?? 0;
+          return result.text;
+        },
+        ports: liveReviewFollowUpFilingPorts(repoRoot, dirname(dirname(ledgerPath))),
+        log, spentUsd: () => spent, ...over.ports,
+      });
+    },
+    ...over.ports,
+  }, over.lane ?? riskStopChecks, over.clock);
 }
 
 /**
@@ -45165,7 +45217,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     sweepPostFixReverification,
     updatedForWorkflowFromLedger,
     runOneShotSweep,
-    handedOffHeadRiskJudge,
+    handedOffHeadRiskJudge, checkMergedRiskStops,
     codeScanningJudgeDeps,
     sweepEscalationReconcile,
     sweepEscalationTriage,

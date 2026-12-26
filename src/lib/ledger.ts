@@ -1041,6 +1041,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "risk_judge.decision",
   "risk_judge.recorded",
   "risk_judge.stop_outcome",
+  "risk_judge.stop_checked", // W1-T19073: a labelled stop is not checked again
   // W1-T186: `priorActionsFromLedger` counts these to enforce ABSENT_REPUSH_CAP.
   "sweep.absent_repush",
   // `escalatePostReviewStall` (run-task.ts) episode key; archived, it pages every sweep tick.

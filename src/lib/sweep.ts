@@ -189,8 +189,10 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_OUTCOME_STEP,
+  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_OUTCOME_STEP,
+  riskStopFindings,
 } from "./ledger-carry.js";
+import type { MergedRiskStop } from "./risk-stop-check.js";
 import { ledgerRowPrNumbers } from "./ledger-key-manifest.js";
 import { checkReaderAgreement, type ReaderAgreementOptions } from "./reader-agreement.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
@@ -42308,21 +42310,28 @@ interface PrTerminalLiveCursor {
   riskStopSettled: Set<string>;
   /** W1-T19157 — `pr@head` of every ruling that names its PR. */
   riskRuled: Set<string>;
+  /** W1-T19073 — the newest stop per PR, whoever opened it, and the PRs whose stop has its label. */
+  riskFindings: Map<string, { headSha: string; findings: string[] }>;
+  riskChecked: Set<string>;
 }
 
 const terminalLiveCursors = new Map<string, PrTerminalLiveCursor>();
 
 function newPrTerminalLiveCursor(identity = ""): PrTerminalLiveCursor {
   return { identity, offset: 0, pending: Buffer.alloc(0), named: new Map(), seq: 0, namedSeq: new Map(), namedTs: new Map(), terminalSeq: new Map(), terminalState: new Map(),
-    riskStops: new Map(), riskStopSettled: new Set(), riskRuled: new Set() };
+    riskStops: new Map(), riskStopSettled: new Set(), riskRuled: new Set(),
+    riskFindings: new Map(), riskChecked: new Set() };
 }
 
 function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Record<string, unknown>>): void {
   for (const row of rows) {
     if (row.step === RISK_STOP_OUTCOME_STEP) cursor.riskStopSettled.add(String(row.pull_request));
+    if (row.step === RISK_STOP_CHECKED_STEP) cursor.riskChecked.add(String(row.pull_request));
     const key = prUrlKey(row.pr_url);
     if (key === undefined) continue;
     if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
+    const findings = riskStopFindings(row);
+    if (findings !== undefined) cursor.riskFindings.set(key, { headSha: String(row.head_sha), findings });
     if (isOutsideRunStop(row)) cursor.riskStops.set(key, (cursor.riskStops.get(key) ?? new Set()).add(String(row.head_sha)));
     const seq = cursor.seq++;
     if (row.step === PR_TERMINAL_STEP) {
@@ -42492,6 +42501,18 @@ export async function recordMergedRulings(closed: Iterable<ClosedPrFact>, judge:
     startHandedOffHeadJudgment({ prNumber, prUrl, headSha, taskId, authorLogin: author, reviewState: "success", checksState: "green" } as OpenPrView,
       OPENED_OUTSIDE_A_RUN, judge, deps.log, pool, true);
   }
+}
+
+/** W1-T19073 — the pull requests merged in the last 24 hours that the risk judge stopped and whose stop has no label yet. */
+export function mergedRiskStops(closed: Iterable<ClosedPrFact>, ledgerPath: string, clock: Clock = systemClock): MergedRiskStop[] {
+  const since = clock.now() - RISK_RECORD_WINDOW_MS;
+  const { riskFindings, riskChecked } = readPrTerminalLiveCursor(ledgerPath);
+  if (riskFindings.size === 0) return [];
+  return [...closed].flatMap(({ prNumber, prUrl, state, at }): MergedRiskStop[] => {
+    const key = prUrlKey(prUrl);
+    const stop = key === undefined || riskChecked.has(key) ? undefined : riskFindings.get(key);
+    return stop === undefined || state !== "merged" || !(Date.parse(at ?? "") >= since) ? [] : [{ prNumber, prUrl, key: key!, ...stop }];
+  });
 }
 
 const recordedRulingPool = handedOffHeadJudgmentPool({ limit: 1 });

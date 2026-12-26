@@ -142,6 +142,7 @@ export interface SweepCommandHost {
   runOneShotSweep(run: (pool: import("../../lib/sweep.js").HandedOffHeadJudgmentPool) =>
     Promise<import("../../lib/sweep.js").SweepSummary>): Promise<import("../../lib/sweep.js").SweepSummary>;
   readonly handedOffHeadRiskJudge: HostFn;
+  readonly checkMergedRiskStops: HostFn;
   readonly codeScanningJudgeDeps: HostFn;
   readonly sweepEscalationReconcile: HostFn;
   readonly sweepEscalationTriage: HostFn;
@@ -1246,7 +1247,7 @@ export function buildSweepHook(
     buildEscalationTriageRuntime, refreshEscalationTriageEvidence,
     sweepPostFixReverification, tickReadReverificationDeps, gitCredentialFixSpawn,
     updatedForWorkflowFromLedger,
-    buildRereadPrAtAct, handedOffHeadRiskJudge, codeScanningJudgeDeps,
+    buildRereadPrAtAct, handedOffHeadRiskJudge, checkMergedRiskStops, codeScanningJudgeDeps,
     sweepEscalationReconcile, sweepEscalationTriage, sweepPrTerminalRung, runAutomaticBranchReapRung,
     runTmpSweepRung, runWorkerTailSweepRung, runInflightLockSweepRung, runWorkerStallDetectorRung,
     DEFAULT_WORKER_STALL_MS, runMountRecommenderRung,
@@ -1536,6 +1537,7 @@ export function buildSweepHook(
       await timed("credit_backfill", () => runCreditBackfill(creditCandidates, { ledgerPath, runId, log }));
       await timed("pr_terminal", async () => sweepPrTerminalRung(boardGithub, ledgerPath, runId, tickRead)); // W1-T5318: every closed PR, task or not
       if (tickRead?.closedPrs) await recordMergedRulings(tickRead.closedPrs, handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log), { ledgerPath, log });
+      if (tickRead?.closedPrs) checkMergedRiskStops(tickRead.closedPrs, config, ledgerPath, runId, log);
       // W1-T175 — the worktree reaper rung, on the daemon's own poll cadence: the hole
       // this closes is specifically an IDLE fleet (no run dispatched, so pruneStaleRuns'
       // run-start trigger never fires) leaving crashed-run debris to grow unbounded. Own
