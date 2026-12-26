@@ -533,6 +533,8 @@ function inheritanceStampKey(stampText) {
 
 /** A literal stamp or a supported expression based on a preceding clock binding. */
 function stampOnLine(line, row, constants, offset, literalLine = line) {
+  // Both patterns below hold the field's name as it is written, so a line without it can match neither.
+  if (!line.includes(row.field)) return undefined;
   const literal = stampRe(row.field).exec(literalLine);
   if (literal) return { stampText: literal[1], named: false };
   // The regex bounds the parse work. Only a property at that exact source position can supply a named stamp.
@@ -963,7 +965,6 @@ export const RECORDED_POPULATION_BY_FILE = Object.freeze({
   "test/sweep/flow-plan-proof-unrunnable-parked-pr-remedy-fix-on-pr-w1-t12709-a-plan-scoped-round-a.test.ts": 1,
   "test/sweep/flow-review-failed-empty-diff-supersession.test.ts": 1,
   "test/sweep/flow-review-failed-parked-pr-remedy-fix-on-pr-task-the-criteria-that-need-operator-in.test.ts": 1,
-  "test/sweep/key-the-tick-read-pending-answer-reader-by-pr-number-for-unfiled-prs.test.ts": 2,
   "test/sweep/one-stalled-pr-keeps-one-needs-human-question.test.ts": 1,
   "test/sweep/one-stalled-pr-keeps-one-stall-question-across-heads-and-blockers.test.ts": 2,
   "test/sweep/sweep-summary-counts-the-heads-in-view.test.ts": 1,

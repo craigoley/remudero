@@ -5,7 +5,7 @@ import {
 } from "./operator-message.js";
 import {
   hasUsableTypecheckBuildInfo, installedTypescriptVersion, lowMemoryTypecheckArgs, measuredTypecheckInvocation,
-  measuredTypecheckResult, recordTypecheckPeak, typecheckEnv, type TypecheckObservation,
+  measuredTypecheckResult, recordTypecheckPeak, typecheckEnv, watchTypecheckReuse, type TypecheckObservation,
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics } from "./typecheck-parts.js";
 import { dirIsWritable, prepareTypecheckPasses, typecheckAdmissionPeak, typecheckPeakWriter, type PreparedTypecheckPasses } from "./typecheck-run.js";
@@ -602,8 +602,9 @@ export function typecheckStep(
     let output = "", spawnFailed: string | undefined;
     try {
       for (const pass of passes) {
+        const reuse = watchTypecheckReuse(pass.buildInfo);
         const run = spawn(tsc, [...pass.args, ...tight], { cwd: repoRoot, env: typecheckEnv(process.env), measureTypecheck: true });
-        runs.push(run);
+        runs.push({ ...run, observation: { ...run.observation, reuse: reuse() } });
         output += (passes.length > 1 ? newDiagnostics(seen, run.stdout) : run.stdout) + run.stderr;
         spawnFailed = spawnFailureDetail("typecheck", run);
         if (spawnFailed) break;
