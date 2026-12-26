@@ -50,11 +50,12 @@ test("W1-T19149: pr.identity_trailer.refused no longer recurs", async () => {
     for (let pass = 0; pass < 4; pass++) await h.sweep();
     assert.deepEqual(h.refusals().map(row => row.reason), ["other reds present"]);
 
-    // Rotation archives the row, so a standing hold is written once more in the new live ledger, not once per pass.
+    // Rotation retains the row in the live ledger, so a standing hold is not written again after it.
     const ceiling = statSync(h.ledgerPath).size * 4;
     const noise = JSON.stringify({ step: "ci.polling", run_id: "noise", task_id: "W1-NOISE", detail: "x".repeat(64) }) + "\n";
     appendFileSync(h.ledgerPath, noise.repeat(Math.ceil(ceiling / noise.length) + 50));
     assert.equal(rotateLedger(h.ledgerPath, { ceilingBytes: ceiling }).rotated, true);
+    assert.equal(h.refusals().length, 1, "rotation keeps the hold's row in the live ledger");
     await h.sweep();
     await h.sweep();
     assert.equal(h.refusals().length, 1);
