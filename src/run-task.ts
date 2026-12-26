@@ -3857,17 +3857,17 @@ export async function peekCommand(
   const runId = rest[0];
   const badArg = unknownArgError("peek", rest.slice(1), ["--lines"], ["--follow"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("peek"));
     return 2;
   }
   if (!runId) {
-    console.error(`rmd peek: <runId> is required — usage: ${commandSyntax("peek")}\n` + USAGE);
+    console.error(`rmd peek: <runId> is required — usage: ${commandSyntax("peek")}\n` + usageOf("peek"));
     return 2;
   }
   const linesRaw = flagValue(rest, "--lines");
   const maxLines = linesRaw === undefined ? PEEK_DEFAULT_LINES : Number(linesRaw);
   if (!Number.isInteger(maxLines) || maxLines <= 0) {
-    console.error(`rmd peek: --lines must be a positive integer, got ${JSON.stringify(linesRaw)}\n` + USAGE);
+    console.error(`rmd peek: --lines must be a positive integer, got ${JSON.stringify(linesRaw)}\n` + usageOf("peek"));
     return 2;
   }
   const follow = rest.includes("--follow");
@@ -4225,12 +4225,12 @@ export function prOwnerCommand(
 ): number | Promise<number> {
   const badArg = unknownArgError("pr-owner", rest.slice(1), [], []);
   if (badArg) {
-    (deps.error ?? console.error)(badArg + "\n" + USAGE);
+    (deps.error ?? console.error)(badArg + "\n" + usageOf("pr-owner"));
     return 2;
   }
   const prNumber = parsePrOwnerNumber(rest[0]);
   if (prNumber === undefined) {
-    (deps.error ?? console.error)(`rmd pr-owner: <pr-number> is required — usage: ${commandSyntax("pr-owner")}\n` + USAGE);
+    (deps.error ?? console.error)(`rmd pr-owner: <pr-number> is required — usage: ${commandSyntax("pr-owner")}\n` + usageOf("pr-owner"));
     return 2;
   }
   const stateDir = deps.stateDir ?? (deps.readLedger ? "" : dirname(ledgerPathFor(loadConfig())));
@@ -4330,7 +4330,7 @@ export async function prOwnerRecoverCommand(
   const prNumber = parsePrOwnerNumber(rest[0]);
   const mode = rest.includes("--authorize") === rest.includes("--apply") ? undefined : rest.includes("--apply") ? "apply" : "authorize";
   if (badArg || prNumber === undefined || mode === undefined) {
-    error(`${badArg ?? "rmd pr-owner-recover: <pr-number> and exactly one of --authorize or --apply are required"} — usage: ${commandSyntax("pr-owner-recover")}\n` + USAGE);
+    error(`${badArg ?? "rmd pr-owner-recover: <pr-number> and exactly one of --authorize or --apply are required"} — usage: ${commandSyntax("pr-owner-recover")}\n` + usageOf("pr-owner-recover"));
     return 2;
   }
   const flag = (name: string) => flagValue(rest, name) ?? "";
@@ -6926,7 +6926,7 @@ export async function liveEditsCommand(rest: string[], clock: Clock = systemCloc
   const checkout = flagValue(rest, "--checkout");
   const stateDir = flagValue(rest, "--state-root");
   if (badArg || !tree || !LIVE_EDIT_TREES.includes(tree) || !checkout || !stateDir) {
-    console.error((badArg ?? `rmd live-edits: --tree (${LIVE_EDIT_TREES.join("|")}), --checkout and --state-root are required`) + "\n" + USAGE);
+    console.error((badArg ?? `rmd live-edits: --tree (${LIVE_EDIT_TREES.join("|")}), --checkout and --state-root are required`) + "\n" + usageOf("live-edits"));
     return 2;
   }
   const voice = spoolingIssueVoice(stateDir, { source: "live-edits", host: hostname(), clock });
@@ -6942,7 +6942,7 @@ export function hostAlertCommand(rest: string[], clock: Clock = systemClock): nu
     { host: hostname(), clock },
   );
   if (typeof result === "string") {
-    console.error(`${result}\n${USAGE}`);
+    console.error(`${result}\n${usageOf("host-alert")}`);
     return 2;
   }
   console.log(rest.includes("--json") ? JSON.stringify(result) : `host-alert ${result.condition} (${result.instance}): ${result.tier}, count ${result.count}`);
@@ -6953,7 +6953,7 @@ export function hostAlertCommand(rest: string[], clock: Clock = systemClock): nu
 export function testPlaceCommand(rest: string[], root: string = repoRoot): number {
   const done = testPlaceOutcome(rest, root, () => hostWorktreeGit(root, ["rev-parse", "HEAD^{tree}"]).trim());
   if (done.out !== "") console.log(done.out);
-  if (done.error !== "") console.error(done.code === 2 ? `${done.error}\n${USAGE}` : done.error);
+  if (done.error !== "") console.error(done.code === 2 ? `${done.error}\n${usageOf("test-place")}` : done.error);
   return done.code;
 }
 
@@ -13349,7 +13349,7 @@ export function checkAcceptanceCommand(
   const baseFlagIdx = rest.indexOf("--base");
   const baseRef = baseFlagIdx >= 0 ? rest[baseFlagIdx + 1] : undefined;
   if (baseFlagIdx >= 0 && baseRef === undefined) {
-    console.error("rmd check-acceptance: --base needs a <ref> argument, e.g. `--base origin/main`\n" + USAGE);
+    console.error("rmd check-acceptance: --base needs a <ref> argument, e.g. `--base origin/main`\n" + usageOf("check-acceptance"));
     return 2;
   }
   const file = rest.find((a, i) => !a.startsWith("--") && !(baseFlagIdx >= 0 && i === baseFlagIdx + 1));
@@ -13626,7 +13626,7 @@ export function authorityCommand(rest: string[], deps: AuthorityCommandDeps = {}
   const err = deps.err ?? console.error;
   if (rest[0] === "inspect") return capabilityInspectCommand(rest.slice(1), deps);
   if (badArg) {
-    err(`${badArg}\n${USAGE}`);
+    err(`${badArg}\n${usageOf("authority")}`);
     return 2;
   }
   const stateDir = deps.stateDir ?? dirname(ledgerPathFor(loadConfig()));
@@ -13683,13 +13683,13 @@ function assertVerbScanAgreesWithRegistry(scanned: ReadonlyArray<string>, declar
 export function emissionsCommand(rest: string[], opts: { stateDir?: string } = {}): number {
   const badArg = unknownArgError("emissions", rest, ["--days"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("emissions"));
     return 2;
   }
   const daysRaw = flagValue(rest, "--days");
   const days = daysRaw === undefined ? EMISSIONS_DEFAULT_DAYS : Number(daysRaw);
   if (!Number.isFinite(days) || days <= 0) {
-    console.error(`rmd emissions: --days must be a positive number, got ${JSON.stringify(daysRaw)}\n` + USAGE);
+    console.error(`rmd emissions: --days must be a positive number, got ${JSON.stringify(daysRaw)}\n` + usageOf("emissions"));
     return 2;
   }
 
@@ -14723,7 +14723,7 @@ export function worktreeCommand(rest: string[], opts: { repoDir?: string } = {})
       else if (tok === "-b") branch = value;
       else donorArg = value;
       i++;
-    } else if (tok.startsWith("-")) badArg = `rmd worktree add: unexpected argument '${tok}' — see \`rmd --help\``;
+    } else if (tok.startsWith("-")) badArg = `rmd worktree add: unexpected argument '${tok}' — see \`rmd worktree --help\``;
     else positional.push(tok);
   }
   const [dir, base] = positional;
@@ -14761,7 +14761,7 @@ export function handRunsCommand(rest: string[], opts: { stateDir?: string } = {}
   const badArg = unknownArgError("hand-runs", rest, [], []);
   if (badArg) {
     console.error(badArg);
-    console.error(`usage: ${commandSyntax("hand-runs")}\n` + USAGE);
+    console.error(`usage: ${commandSyntax("hand-runs")}\n` + usageOf("hand-runs"));
     return 2;
   }
 
@@ -15011,7 +15011,7 @@ export interface CiFailuresCommandDeps {
 export function ciFailuresCommand(rest: string[], deps: CiFailuresCommandDeps = {}): number {
   const badArg = unknownArgError("ci-failures", rest, ["--days"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ci-failures"));
     return 2;
   }
   const at = rest.indexOf("--days");
@@ -15086,7 +15086,7 @@ function defaultFleetRepos(deps: BoardCommandOptions): readonly string[] {
 export function boardCommand(rest: string[], deps: BoardCommandOptions = {}): number {
   const badArg = unknownArgError("board", rest, ["--repo"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("board"));
     return 2;
   }
   const requested: string[] = [];
@@ -15139,7 +15139,7 @@ export function censusMembershipCommand(
 ): number {
   const badArg = unknownArgError("census-membership", rest, ["--base"], ["--files"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("census-membership"));
     return 2;
   }
   const at = rest.indexOf("--base");
@@ -15254,7 +15254,7 @@ export function callerSweepCommand(
   const symbols = rest.filter((a) => a !== "--files");
   const badFlag = symbols.find((a) => a.startsWith("--"));
   if (badFlag) {
-    console.error(`rmd caller-sweep: unexpected argument '${badFlag}' — see \`rmd --help\`\n${USAGE}`);
+    console.error(`rmd caller-sweep: unexpected argument '${badFlag}' — see \`rmd caller-sweep --help\`\n${usageOf("caller-sweep")}`);
     return 2;
   }
   if (symbols.length === 0) {
@@ -15338,7 +15338,7 @@ export function ciLearningCommand(
 ): number {
   const badArg = unknownArgError("ci-learning", rest, ["--days"], ["--force"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ci-learning"));
     return 2;
   }
   const at = rest.indexOf("--days");
@@ -15687,7 +15687,7 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
 export function ruleEfficacyCommand(rest: string[], opts: { stateDir?: string; signatures?: readonly RuleSignature[] } = {}): number {
   const badArg = unknownArgError("rule-efficacy", rest, [], ["--no-escalate"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("rule-efficacy"));
     return 2;
   }
 
@@ -15784,18 +15784,18 @@ export function coverageImproveCommand(
 ): number {
   const badArg = unknownArgError("coverage-improve", rest, ["--lcov"], ["--from-ci"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("coverage-improve"));
     return 2;
   }
   const fromCi = rest.includes("--from-ci");
   const lcovFlagIdx = rest.indexOf("--lcov");
   const lcovArg = lcovFlagIdx >= 0 ? rest[lcovFlagIdx + 1] : undefined;
   if (fromCi && lcovFlagIdx >= 0) {
-    console.error("rmd coverage-improve: choose exactly one of --from-ci or --lcov\n" + USAGE);
+    console.error("rmd coverage-improve: choose exactly one of --from-ci or --lcov\n" + usageOf("coverage-improve"));
     return 2;
   }
   if (lcovFlagIdx >= 0 && lcovArg === undefined) {
-    console.error("rmd coverage-improve: --lcov requires a value\n" + USAGE);
+    console.error("rmd coverage-improve: --lcov requires a value\n" + usageOf("coverage-improve"));
     return 2;
   }
 
@@ -15917,7 +15917,7 @@ export function defaultVerdictCalibrationGitLog(cwd: string): { dump: string; re
 export function verdictCalibrationCommand(rest: string[], opts: { stateDir?: string; cwd?: string } = {}): number {
   const badArg = unknownArgError("verdict-calibration", rest, [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("verdict-calibration"));
     return 2;
   }
 
@@ -16017,7 +16017,7 @@ export function verdictCalibrationCommand(rest: string[], opts: { stateDir?: str
 export function autonomyRateCommand(rest: string[], opts: { stateDir?: string; cwd?: string; planPath?: string } = {}): number {
   const badArg = unknownArgError("autonomy-rate", rest, [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("autonomy-rate"));
     return 2;
   }
 
@@ -16711,7 +16711,7 @@ function prefixedNextTaskIdCommand(rest: string[], deps: NextTaskIdReserveDeps):
   const parsed = parsePrefixedTaskId(`${(flagValue(rest, "--prefix") ?? "").replace(/-T$/, "")}-T1`);
   const repo = flagValue(rest, "--repo") ?? "";
   if (!parsed || !/^[\w.-]+\/[\w.-]+$/.test(repo) || ["--offline", "--no-reserve", "--audit", "--plan"].some((f) => rest.includes(f))) {
-    console.error("### rmd next-task-id: --prefix <P> needs --repo <owner/name>, and always reserves on that repo's origin (no --offline, --no-reserve, --audit or --plan)\n" + USAGE);
+    console.error("### rmd next-task-id: --prefix <P> needs --repo <owner/name>, and always reserves on that repo's origin (no --offline, --no-reserve, --audit or --plan)\n" + usageOf("next-task-id"));
     return 2;
   }
   const prefix = parsed.prefix;
@@ -17496,7 +17496,7 @@ export async function nextTaskIdCommand(
 ): Promise<number> {
   const badArg = unknownArgError("next-task-id", rest, ["--plan", "--files", "--audit-age-days", "--prefix", "--repo", "--branch", "--count", "--max-scan"], ["--offline", "--reserve", "--no-reserve", "--audit", "--reap", "--apply", "--reconcile"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("next-task-id"));
     return 2;
   }
   const maxScanFlagCount = rest.filter((arg) => arg === "--max-scan").length;
@@ -17505,15 +17505,15 @@ export async function nextTaskIdCommand(
     const rawMaxScan = flagValue(rest, "--max-scan");
     const parsedMaxScan = rawMaxScan !== undefined && /^\d+$/.test(rawMaxScan) ? Number(rawMaxScan) : NaN;
     if (maxScanFlagCount !== 1 || !Number.isSafeInteger(parsedMaxScan) || parsedMaxScan < 1 || parsedMaxScan > 200) {
-      console.error("### rmd next-task-id: --max-scan must be an integer between 1 and 200\n" + USAGE);
+      console.error("### rmd next-task-id: --max-scan must be an integer between 1 and 200\n" + usageOf("next-task-id"));
       return 2;
     }
     if (!rest.includes("--reserve")) {
-      console.error("### rmd next-task-id: --max-scan requires explicit --reserve\n" + USAGE);
+      console.error("### rmd next-task-id: --max-scan requires explicit --reserve\n" + usageOf("next-task-id"));
       return 2;
     }
     if (rest.includes("--prefix") || rest.includes("--repo")) {
-      console.error("### rmd next-task-id: --max-scan applies only to W1 task reservations, not --prefix\n" + USAGE);
+      console.error("### rmd next-task-id: --max-scan applies only to W1 task reservations, not --prefix\n" + usageOf("next-task-id"));
       return 2;
     }
     requestedMaxScan = parsedMaxScan;
@@ -17527,22 +17527,22 @@ export async function nextTaskIdCommand(
   }
   const countArg = parseTaskIdCount(rest);
   if ("error" in countArg) {
-    console.error(countArg.error + "\n" + USAGE);
+    console.error(countArg.error + "\n" + usageOf("next-task-id"));
     return 2;
   }
   if (rest.includes("--prefix") || rest.includes("--repo")) return prefixedNextTaskIdCommand(rest, deps);
   const auditAgeDays = reservationAuditAgeDays(rest);
   if (auditAgeDays === null) {
-    console.error("### rmd next-task-id: --audit-age-days must be a non-negative number\n" + USAGE);
+    console.error("### rmd next-task-id: --audit-age-days must be a non-negative number\n" + usageOf("next-task-id"));
     return 2;
   }
   const contradiction = validateReserveArgs(rest);
   if (contradiction) {
-    console.error(contradiction + "\n" + USAGE);
+    console.error(contradiction + "\n" + usageOf("next-task-id"));
     return 2;
   }
   if (rest.includes("--audit") && rest.includes("--reserve")) {
-    console.error("### rmd next-task-id: --audit and --reserve are contradictory — the audit is read-only\n" + USAGE);
+    console.error("### rmd next-task-id: --audit and --reserve are contradictory — the audit is read-only\n" + usageOf("next-task-id"));
     return 2;
   }
   // W1-T12216: a session in the plan destination mints and reserves on the public checkout, for its own branch.
@@ -17658,7 +17658,7 @@ export async function nextTaskIdCommand(
     const filingBranch = flagValue(rest, "--branch")
       ?? (destinationSession === undefined ? undefined : (hostWorktreeGit(process.cwd(), ["branch", "--show-current"]).trim() || undefined));
     if (destinationSession !== undefined && filingBranch === undefined) {
-      console.error("### rmd next-task-id: this checkout of the plan destination is on no branch; name the filing branch with --branch\n" + USAGE);
+      console.error("### rmd next-task-id: this checkout of the plan destination is on no branch; name the filing branch with --branch\n" + usageOf("next-task-id"));
       return 2;
     }
     const base = deps.reserver ?? gitRemoteRefReserver({ run: gitRunAdapter(run), filingBranch, policyCurrency: deps.policyCurrency ?? reservationPolicyCurrency });
@@ -18232,7 +18232,7 @@ export function windowShortShards(
 export async function planReconcileCommand(rest: string[], deps: PlanReconcileDeps = {}): Promise<number> {
   const badArg = unknownArgError("plan-reconcile", rest, ["--plan"], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("plan-reconcile"));
     return 2;
   }
   const write = rest.includes("--write");
@@ -18618,7 +18618,7 @@ export function renderPlanReconcile(summary: ReconcileSummary, write: boolean, i
 export async function proofQueueAuditCommand(rest: string[], deps: ProofQueueAuditDeps = {}): Promise<number> {
   const badArg = unknownArgError("proof-queue-audit", rest, ["--plan"], ["--credited"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("proof-queue-audit"));
     return 2;
   }
   const planPathArg = flagValue(rest, "--plan");
@@ -18823,7 +18823,7 @@ function readPlanFiles(root: string, monolithRel: string): Map<string, string> {
 export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps = {}): Promise<number> {
   const badArg = unknownArgError("lint-plan", rest, ["--plan", "--base", "--repo-root", "--code-root"], ["--all", "--merge-base", "--offline"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("lint-plan"));
     return 2;
   }
   // W1-T324: a standalone token, never a substring match on a proof body quoting "--all".
@@ -19997,7 +19997,7 @@ export function preflightSummaryTarget(
 export async function preflightCommand(rest: string[], deps: PreflightCommandDeps = {}): Promise<number> {
   const badArg = unknownArgError("preflight", rest, [...PREFLIGHT_VALUE_FLAGS], [...PREFLIGHT_BOOL_FLAGS]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("preflight"));
     return 2;
   }
   const startedAtMs = Date.now();
@@ -21079,13 +21079,13 @@ export function ratifyCommand(rest: string[], deps: { now?: () => Date; ratified
   const rung = rest[0];
   const badArg = unknownArgError("ratify", rest.slice(1), [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ratify"));
     return 2;
   }
   if (!rung || !GATED_RUNGS.includes(rung)) {
     console.error(
       `rmd ratify: <rung> must be one of policy.ts's gated rungs (${GATED_RUNGS.join(", ")}) — got '${rung ?? ""}'\n` +
-        USAGE,
+        usageOf("ratify"),
     );
     return 2;
   }
@@ -25377,7 +25377,7 @@ async function drainCommand(
   // must spawn NOTHING — the daemon-install hazard). drain takes only these flags.
   const badArg = unknownArgError("drain", rest, ["--until", "--max", "--repo", "--curated"], ["--dry-run", "--allow-stale"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("drain"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -28306,7 +28306,7 @@ export function gardenReplayCommand(rest: string[], opts: GardenReplayOptions = 
   const days = value(GARDEN_REPLAY_DAYS_FLAG, 7);
   const stepHours = value(GARDEN_REPLAY_STEP_FLAG, 6);
   if (name !== "ci-friction" || badArg || Number.isNaN(days) || Number.isNaN(stepHours)) {
-    console.error(`${badArg ?? "rmd garden: usage: rmd garden replay ci-friction [--days <n>] [--step-hours <h>]"}\n` + USAGE);
+    console.error(`${badArg ?? "rmd garden: usage: rmd garden replay ci-friction [--days <n>] [--step-hours <h>]"}\n` + usageOf("garden"));
     return 2;
   }
   const say = opts.say ?? ((line: string) => console.log(line));
@@ -28378,7 +28378,7 @@ export async function gardenCommand(rest: string[], source: { repoRoot?: string 
 async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): Promise<number> {
   const parsed = parseGardenRunArgs(rest);
   if ("error" in parsed) {
-    console.error(`${parsed.error}\n` + USAGE);
+    console.error(`${parsed.error}\n` + usageOf("garden"));
     return 2;
   }
   const { name, repoFlag, planFlag, opsCache } = parsed;
@@ -28648,7 +28648,7 @@ export function daemonCommandHost(): DaemonCommandHost {
   // W1-T14551: none under test, so a test driving the real loop never reads GitHub for alerts.
   installDaemonAlertPoll({ alertPoll: isTestRunner() ? undefined : (target) => runDaemonAlertPoll(target, { engine: resolveOwnerRepo, engineRoot: repoRoot }) });
   return {
-    USAGE,
+    USAGE: usageOf("daemon"),
     auditedLifetimeTalliesFromArchives,
     baseReproductionHostCache,
     boardReviewHooksForTick,
@@ -28747,7 +28747,7 @@ export function daemonCommandHost(): DaemonCommandHost {
 export async function daemonPlistCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("daemon-plist", rest, ["--poll-ms", "--repo"], ["--write", "--allow-self-target"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("daemon-plist"));
     return 2;
   }
   const config = loadConfig();
@@ -28798,7 +28798,7 @@ export async function daemonPlistCommand(rest: string[]): Promise<number> {
 async function deployCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("deploy", rest, ["--reason"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("deploy"));
     return 2;
   }
   const config = loadConfig();
@@ -28825,7 +28825,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
   markLedgerProcessActor("host_automation");
   const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("deploy-run"));
     return 2;
   }
   const hasStateRootOverride = rest.includes("--state-root");
@@ -28934,7 +28934,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
 async function installCheckoutCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("install-checkout", rest, [], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("install-checkout"));
     return 2;
   }
   const config = loadConfig();
@@ -28978,7 +28978,7 @@ async function installCheckoutCommand(rest: string[]): Promise<number> {
 export async function deployPlistCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("deploy-plist", rest, ["--interval"], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("deploy-plist"));
     return 2;
   }
   const config = loadConfig();
@@ -29032,7 +29032,7 @@ export async function deployPlistCommand(rest: string[]): Promise<number> {
 export async function servePlistCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("serve-plist", rest, ["--port", "--host"], ["--write"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("serve-plist"));
     return 2;
   }
   const config = loadConfig();
@@ -29042,7 +29042,7 @@ export async function servePlistCommand(rest: string[]): Promise<number> {
     port = resolveServePort(rest, config.serve?.port);
     hosts = resolveServeHosts(rest, process.env, config.serve?.host);
   } catch (e) {
-    console.error(`### rmd serve-plist — ${(e as Error).message}\n${USAGE}`);
+    console.error(`### rmd serve-plist — ${(e as Error).message}\n${usageOf("serve-plist")}`);
     return 2;
   }
   // W1-T925: install-derived, never repoRoot — see daemonPlistCommand's identical comment above.
@@ -29272,7 +29272,7 @@ export async function downCommand(rest: string[], deps: DownDeps = {}): Promise<
   const err = deps.err ?? ((l: string) => console.error(l));
   const badArg = unknownArgError("down", rest, ["--port", "--host"], []);
   if (badArg) {
-    err(badArg + "\n" + USAGE);
+    err(badArg + "\n" + usageOf("down"));
     return 2;
   }
   const config = (deps.loadConfig ?? loadConfig)();
@@ -29388,7 +29388,7 @@ export async function upCommand(rest: string[], deps: UpDeps = {}): Promise<numb
   const err = deps.err ?? ((l: string) => console.error(l));
   const badArg = unknownArgError("up", rest, ["--port", "--host"], ["--allow-off-main"]);
   if (badArg) {
-    err(badArg + "\n" + USAGE);
+    err(badArg + "\n" + usageOf("up"));
     return 2;
   }
 
@@ -29573,7 +29573,7 @@ export async function serveCommand(
   // flag and the tailnet bind was reachable only via RMD_SERVE_HOST (W1-T152).
   const badArg = unknownArgError("serve", rest, ["--port", "--host"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("serve"));
     return 2;
   }
 
@@ -29589,7 +29589,7 @@ export async function serveCommand(
     // clean startup refusal, not a silent inherited default discovered later at request time.
     identity = resolveServeIdentity(config.serve?.identityCapability, config.serve?.trustedProxy);
   } catch (e) {
-    console.error(`### rmd serve — ${(e as Error).message}\n${USAGE}`);
+    console.error(`### rmd serve — ${(e as Error).message}\n${usageOf("serve")}`);
     return 2;
   }
   const self = resolveOwnerRepo();
@@ -29967,7 +29967,7 @@ export async function serveCommand(
 export async function relayConnectCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("relay", rest, [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("relay"));
     return 2;
   }
 
@@ -33660,7 +33660,7 @@ export async function wipeTestCommand(
   const badArg = unknownArgError("wipe-test", rest.slice(1), ["--repo", "--factor"], ["--allow-non-sandbox"]);
   if (!taskId || badArg) {
     if (badArg) console.error(badArg);
-    console.error(`usage: ${commandSyntax("wipe-test")}\n` + USAGE);
+    console.error(`usage: ${commandSyntax("wipe-test")}\n` + usageOf("wipe-test"));
     return 2;
   }
 
@@ -33670,14 +33670,14 @@ export async function wipeTestCommand(
   // `resolveWipeTestFactor`'s own doc for why that keeps every pre-existing invocation byte-identical.
   const resolvedFactor = resolveWipeTestFactor(rest.slice(1));
   if ("error" in resolvedFactor) {
-    console.error(resolvedFactor.error + "\n" + USAGE);
+    console.error(resolvedFactor.error + "\n" + usageOf("wipe-test"));
     return 2;
   }
   const { factor } = resolvedFactor;
 
   const resolvedTarget = resolveWipeTestTarget(rest.slice(1));
   if ("error" in resolvedTarget) {
-    console.error(resolvedTarget.error + "\n" + USAGE);
+    console.error(resolvedTarget.error + "\n" + usageOf("wipe-test"));
     return 2;
   }
 
@@ -33706,7 +33706,7 @@ export async function wipeTestCommand(
     },
   );
   if (result.status === "refused") {
-    console.error(result.reason + (result.target ? "" : "\n" + USAGE));
+    console.error(result.reason + (result.target ? "" : "\n" + usageOf("wipe-test")));
     return 2;
   }
   console.log("\n" + JSON.stringify({ pair: result.pair, delta: result.delta }, null, 2));
@@ -33727,7 +33727,7 @@ export function syncCommand(
 ): number {
   const badArg = unknownArgError("sync", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("sync"));
     return 2;
   }
   const result = runOperatorSync(opts.repoDir ?? repoRoot, { dryRun: rest.includes("--dry-run") }, opts.deps);
@@ -34015,12 +34015,12 @@ export function mergeHoldCommand(
 ): number {
   const parsed = parseOperatorMergeHoldArgs(rest);
   if (!parsed.ok) {
-    console.error(`rmd merge-hold: ${parsed.error} — usage: ${commandSyntax("merge-hold")}\n` + USAGE);
+    console.error(`rmd merge-hold: ${parsed.error} — usage: ${commandSyntax("merge-hold")}\n` + usageOf("merge-hold"));
     return 2;
   }
   if (!(deps.isInteractive ?? (() => process.stdin.isTTY === true))()) {
     console.error(
-      `rmd merge-hold: refusing a non-interactive hold writer — use the confirmed console control instead.\n` + USAGE,
+      `rmd merge-hold: refusing a non-interactive hold writer — use the confirmed console control instead.\n` + usageOf("merge-hold"),
     );
     return 2;
   }
@@ -34291,14 +34291,14 @@ export function renderFeedbackReconcile(result: ReconcileFeedbackLandingResult, 
 export async function feedbackReconcileCommand(rest: string[], configOverride?: Config, gh?: LandFeedbackOpts["gh"]): Promise<number> {
   const badArg = unknownArgError("feedback-reconcile", rest, ["--root", "--checkout"], ["--apply"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("feedback-reconcile"));
     return 2;
   }
   const rawRoots = parseReconcileRootArgs(rest);
   if (rawRoots.length === 0) {
     console.error(
       "rmd feedback-reconcile: at least one --root <name>=<path> is required — an explicit enrolment, " +
-        "never discovered by globbing the host's filesystem (design iv)\n" + USAGE,
+        "never discovered by globbing the host's filesystem (design iv)\n" + usageOf("feedback-reconcile"),
     );
     return 2;
   }
@@ -34706,7 +34706,7 @@ async function triageCommandLocked(
 ): Promise<number> {
   const parsed = parseTriageArgs(rest);
   if ("error" in parsed) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("triage"));
     return 2;
   }
   const { feedbackId } = parsed;
@@ -35589,7 +35589,7 @@ export async function planCommand(
 ): Promise<number> {
   const parsed = parsePlanArgs(rest);
   if ("error" in parsed) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("plan"));
     return 2;
   }
   const { mode, brief } = parsed;
@@ -36323,13 +36323,13 @@ export async function inboxBakeoffCommand(
 ): Promise<number> {
   const badArg = unknownArgError("inbox-bakeoff", rest, ["--sample"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("inbox-bakeoff"));
     return 2;
   }
   const sampleRaw = flagValue(rest, "--sample");
   const sample = sampleRaw === undefined ? INBOX_BAKEOFF_DEFAULT_SAMPLE : Number(sampleRaw);
   if (!Number.isInteger(sample) || sample < 1) {
-    console.error(`inbox-bakeoff: --sample must be a positive integer, got ${sampleRaw}\n${USAGE}`);
+    console.error(`inbox-bakeoff: --sample must be a positive integer, got ${sampleRaw}\n${usageOf("inbox-bakeoff")}`);
     return 2;
   }
   const replayCandidates = createInboxBakeoffReplay(loadConfig(), sample, rawSpawn, replay, repoClone);
@@ -36945,7 +36945,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   readInboxCatalog?: PanelGraphDeps["readInboxCatalog"] } = {}): Promise<number> {
   const badArg = unknownArgError("inbox", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("inbox"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -37947,7 +37947,7 @@ export async function verifyHumanSweepCommand(
   const dryRun = rest.includes("--dry-run");
   const badArg = unknownArgError("verify-human-sweep", rest, ["--limit"], ["--dry-run"]);
   if (badArg) {
-    console.error(`${badArg}\n` + USAGE);
+    console.error(`${badArg}\n` + usageOf("verify-human-sweep"));
     return 2;
   }
   const limitProvided = rest.includes("--limit");
@@ -38211,7 +38211,7 @@ export async function ruleCommand(
     ...(supersedes.length > 0 ? { supersedes } : {}),
   };
   if (!ruling.taskId) {
-    console.error(`rmd rule: --task <W#-T#> is required — usage: ${commandSyntax("rule")}\n` + USAGE);
+    console.error(`rmd rule: --task <W#-T#> is required — usage: ${commandSyntax("rule")}\n` + usageOf("rule"));
     return 2;
   }
 
@@ -38672,7 +38672,7 @@ export async function approveCommand(
     return approveBatchCommand(rest, deps);
   }
   if (!proposalId || badArg) {
-    console.error((badArg ?? `rmd approve: <P##> is required — usage: ${commandSyntax("approve")}`) + "\n" + USAGE);
+    console.error((badArg ?? `rmd approve: <P##> is required — usage: ${commandSyntax("approve")}`) + "\n" + usageOf("approve"));
     return 2;
   }
 
@@ -39810,7 +39810,7 @@ export async function noteCommand(
   const text = rest.slice(1).join(" ");
   if (!taskId || taskId.startsWith("--") || text.trim().length === 0) {
     console.error(
-      `rmd note: <id> and <text...> are both required — usage: ${commandSyntax("note")}\n` + USAGE,
+      `rmd note: <id> and <text...> are both required — usage: ${commandSyntax("note")}\n` + usageOf("note"),
     );
     return 2;
   }
@@ -39864,12 +39864,12 @@ export async function reframeCommand(rest: string[], deps: { config?: Config } =
   const proposalId = rest[0];
   const badArg = unknownArgError("reframe", rest.slice(1), ["--feedback", "--supersedes", "--input-id", "--instance"], []);
   if (!proposalId || badArg) {
-    console.error((badArg ?? `rmd reframe: <P##> is required — usage: ${commandSyntax("reframe")}`) + "\n" + USAGE);
+    console.error((badArg ?? `rmd reframe: <P##> is required — usage: ${commandSyntax("reframe")}`) + "\n" + usageOf("reframe"));
     return 2;
   }
   const feedback = flagValue(rest, "--feedback");
   if (!feedback) {
-    console.error(`rmd reframe: --feedback "<text>" is required — usage: ${commandSyntax("reframe")}\n` + USAGE);
+    console.error(`rmd reframe: --feedback "<text>" is required — usage: ${commandSyntax("reframe")}\n` + usageOf("reframe"));
     return 2;
   }
 
@@ -39923,7 +39923,7 @@ export async function reframeCommand(rest: string[], deps: { config?: Config } =
       console.error(
         `rmd reframe: --supersedes '${supersedesExpr}' is not a valid round expression for ${proposalId} ` +
           `(${historyLength} round${historyLength === 1 ? "" : "s"} on record) — expected round numbers, a ` +
-          `range (e.g. "2-3"), or ALL. Usage: ${commandSyntax("reframe")}\n${USAGE}`,
+          `range (e.g. "2-3"), or ALL. Usage: ${commandSyntax("reframe")}\n${usageOf("reframe")}`,
       );
       return 2;
     }
@@ -39988,7 +39988,7 @@ export async function opsCommand(
 ): Promise<number> {
   const badArg = unknownArgError("ops", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("ops"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -41000,7 +41000,7 @@ export interface AlertFixCommandDeps {
 export async function alertFixCommand(rest: string[], deps: AlertFixCommandDeps = {}): Promise<number> {
   const badArg = unknownArgError("alert-fix", rest, ["--repo"], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("alert-fix"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -41061,7 +41061,7 @@ export function feedbackIntakeAdmission(config: Pick<Config, "contributorAdmissi
 async function issuesCommand(rest: string[]): Promise<number> {
   const badArg = unknownArgError("issues", rest, [], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("issues"));
     return 2;
   }
   const dryRun = rest.includes("--dry-run");
@@ -41187,13 +41187,13 @@ async function initCommand(rest: string[]): Promise<number> {
 async function projectCommand(rest: string[]): Promise<number> {
   const sub = rest[0];
   if (sub !== "init") {
-    console.error(`rmd project: unknown subcommand '${sub ?? ""}' — usage: ${commandSyntax("project")}\n` + USAGE);
+    console.error(`rmd project: unknown subcommand '${sub ?? ""}' — usage: ${commandSyntax("project")}\n` + usageOf("project"));
     return 2;
   }
 
   const parsed = parseProjectInitArgs(rest.slice(1));
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("project"));
     return 2;
   }
 
@@ -41273,7 +41273,7 @@ export async function onboardCommand(rest: string[], deps: OnboardCommandDeps = 
   };
   const parsed = parseOnboardArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir, owner: ownerFlag, repo: repoFlag } = parsed.args;
@@ -41390,7 +41390,7 @@ export function defaultReconRunLens(
 export async function reconCommand(rest: string[], deps: ReconCommandDeps = {}): Promise<number> {
   const parsed = parseReconArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir, owner: ownerFlag, repo: repoFlag } = parsed.args;
@@ -41481,7 +41481,7 @@ export async function readlineAsk(
 export async function sessionCommand(rest: string[], deps: SessionCommandDeps = {}): Promise<number> {
   const parsed = parseSessionArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir } = parsed.args;
@@ -41679,7 +41679,7 @@ export function defaultSynthesizeDraft(
 export async function synthesizeCommand(rest: string[], deps: SynthesizeCommandDeps = {}): Promise<number> {
   const parsed = parseSynthesizeArgs(rest);
   if (!parsed.ok) {
-    console.error(parsed.error + "\n" + USAGE);
+    console.error(parsed.error + "\n" + usageOf("onboard"));
     return 2;
   }
   const { targetDir } = parsed.args;
@@ -41726,12 +41726,12 @@ export async function skillCommand(
   if (sub === "effectiveness") return (deps.effectiveness ?? skillEffectivenessCommand)(rest.slice(1));
   if (sub === "lifecycle") return (deps.lifecycle ?? skillLifecycleCommand)(rest.slice(1));
   if (sub !== "list") {
-    console.error(`rmd skill: unknown subcommand '${sub ?? ""}' — usage: rmd skill list | rmd skill effectiveness <approved-skill> | rmd skill lifecycle <approved-skill>\n` + USAGE);
+    console.error(`rmd skill: unknown subcommand '${sub ?? ""}' — usage: rmd skill list | rmd skill effectiveness <approved-skill> | rmd skill lifecycle <approved-skill>\n` + usageOf("skill"));
     return 2;
   }
   const badArg = unknownArgError("skill list", rest.slice(1), [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("skill"));
     return 2;
   }
 
@@ -41769,7 +41769,7 @@ export function skillEffectivenessCommand(
   }
   const badArg = unknownArgError("skill effectiveness", rest.slice(1), [], []);
   if (badArg) {
-    (deps.error ?? console.error)(badArg + "\n" + USAGE);
+    (deps.error ?? console.error)(badArg + "\n" + usageOf("skill"));
     return 2;
   }
   const stateDir = deps.stateDir ?? dirname(ledgerPathFor(loadConfig()));
@@ -41818,7 +41818,7 @@ export function skillLifecycleCommand(
   }
   const badArg = unknownArgError("skill lifecycle", rest.slice(1), [], []);
   if (badArg) {
-    (deps.error ?? console.error)(badArg + "\n" + USAGE);
+    (deps.error ?? console.error)(badArg + "\n" + usageOf("skill"));
     return 2;
   }
   const config = deps.stateDir && deps.registryPath && deps.approvedSkillsDir ? undefined : loadConfig();
@@ -41870,18 +41870,18 @@ const NARRATIVE_FOLD_KINDS: NarrativeFoldKind[] = ["decisions", "master-plan", "
 export function knowledgeCommand(rest: string[], opts: { root?: string } = {}): number {
   const sub = rest[0];
   if (sub !== "fold") {
-    console.error(`rmd knowledge: unknown subcommand '${sub ?? ""}' — usage: rmd knowledge fold [--store <kind>] [--dry-run]\n` + USAGE);
+    console.error(`rmd knowledge: unknown subcommand '${sub ?? ""}' — usage: rmd knowledge fold [--store <kind>] [--dry-run]\n` + usageOf("knowledge"));
     return 2;
   }
   const args = rest.slice(1);
   const badArg = unknownArgError("knowledge fold", args, ["--store"], ["--dry-run"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("knowledge"));
     return 2;
   }
   const storeFlag = flagValue(args, "--store");
   if (storeFlag && !NARRATIVE_FOLD_KINDS.includes(storeFlag as NarrativeFoldKind)) {
-    console.error(`rmd knowledge fold: unknown --store '${storeFlag}' — one of ${NARRATIVE_FOLD_KINDS.join(", ")}\n` + USAGE);
+    console.error(`rmd knowledge fold: unknown --store '${storeFlag}' — one of ${NARRATIVE_FOLD_KINDS.join(", ")}\n` + usageOf("knowledge"));
     return 2;
   }
   const kinds = storeFlag ? [storeFlag as NarrativeFoldKind] : NARRATIVE_FOLD_KINDS;
@@ -41910,7 +41910,7 @@ export function bundleCommand(rest: string[]): number {
   if (sub === "import") return bundleImportCommand(rest.slice(1));
   console.error(
     `rmd bundle: unknown subcommand '${sub ?? ""}' — usage: rmd bundle export <path> | rmd bundle import <file> --pin <hash>\n` +
-      USAGE,
+      usageOf("bundle"),
   );
   return 2;
 }
@@ -41937,16 +41937,16 @@ export function bundleImportCommand(rest: string[], opts: { registryPath?: strin
   const file = rest[0];
   const badArg = unknownArgError("bundle import", rest.slice(1), ["--pin"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("bundle"));
     return 2;
   }
   if (!file) {
-    console.error(`rmd bundle import: <file> is required — usage: rmd bundle import <file> --pin <hash>\n` + USAGE);
+    console.error(`rmd bundle import: <file> is required — usage: rmd bundle import <file> --pin <hash>\n` + usageOf("bundle"));
     return 2;
   }
   const pin = flagValue(rest, "--pin");
   if (!pin) {
-    console.error(`rmd bundle import: --pin <hash> is required — the operator-supplied hash the bundle must match\n` + USAGE);
+    console.error(`rmd bundle import: --pin <hash> is required — the operator-supplied hash the bundle must match\n` + usageOf("bundle"));
     return 2;
   }
   let text: string;
@@ -41957,7 +41957,7 @@ export function bundleImportCommand(rest: string[], opts: { registryPath?: strin
     return 2;
   }
 
-  const learningsExit = learningsImportCommand(rest, { usage: USAGE });
+  const learningsExit = learningsImportCommand(rest, { usage: usageOf("bundle") });
   if (learningsExit !== 0) return learningsExit;
 
   const proposalsCheck = verifyBundlePolicyProposalsPin(text);
@@ -42012,11 +42012,11 @@ export function bundleExportCommand(
   const out = rest[0];
   const badArg = unknownArgError("bundle export", rest.slice(1), [], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("bundle"));
     return 2;
   }
   if (!out) {
-    console.error(`rmd bundle export: <path> is required — usage: rmd bundle export <path>\n` + USAGE);
+    console.error(`rmd bundle export: <path> is required — usage: rmd bundle export <path>\n` + usageOf("bundle"));
     return 2;
   }
   const settingsPath = opts.settingsPath ?? join(repoRoot, "settings", "worker.json");
@@ -42118,12 +42118,12 @@ async function correctCommand(rest: string[]): Promise<number> {
   const taskId = rest[0];
   const badArg = unknownArgError("correct", rest.slice(1), ["--pr", "--reason"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("correct"));
     return 2;
   }
   const prFlag = flagValue(rest, "--pr");
   if (!prFlag) {
-    console.error(`rmd correct: --pr <n> is required — usage: ${commandSyntax("correct")}\n` + USAGE);
+    console.error(`rmd correct: --pr <n> is required — usage: ${commandSyntax("correct")}\n` + usageOf("correct"));
     return 2;
   }
 
@@ -42168,12 +42168,12 @@ async function releaseCommand(rest: string[]): Promise<number> {
   const taskId = rest[0];
   const badArg = unknownArgError("release", rest.slice(1), ["--reason"], []);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("release"));
     return 2;
   }
   const reason = flagValue(rest, "--reason");
   if (!reason) {
-    console.error(`rmd release: --reason <text> is required — usage: ${commandSyntax("release")}\n` + USAGE);
+    console.error(`rmd release: --reason <text> is required — usage: ${commandSyntax("release")}\n` + usageOf("release"));
     return 2;
   }
 
@@ -42270,7 +42270,7 @@ export function progressWatchdogCommand(
 ): number {
   const badArg = unknownArgError("progress-watchdog", rest, ["--state-root"], ["--json", "--request-restart"]);
   if (badArg) {
-    console.error(badArg + "\n" + USAGE);
+    console.error(badArg + "\n" + usageOf("progress-watchdog"));
     return 2;
   }
   const stateDir = flagValue(rest, "--state-root") ?? join(loadConfig().root, "state");
@@ -42464,7 +42464,7 @@ export function claimCommand(rest: string[], opts: ClaimVerbOpts = {}, preparedR
   const taskId = rest[0];
   const badArg = claimArgumentError(rest);
   if (badArg !== null || taskId === undefined) {
-    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + usageOf("claim"));
     return 2;
   }
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(taskId)) {
@@ -42545,7 +42545,7 @@ export async function claimHoldCommand(rest: string[], opts: ClaimHoldOpts = {})
   const taskId = rest[0];
   const badArg = claimArgumentError(rest, true);
   if (badArg !== null || taskId === undefined) {
-    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + USAGE);
+    console.error((badArg ?? "rmd claim: a task id is required") + "\n" + usageOf("claim"));
     return 2;
   }
   const intervalMs = Number(flagValue(rest, "--interval-ms") ?? DISPATCH_CLAIM_RENEW_INTERVAL_MS);
@@ -43485,8 +43485,8 @@ const COMMANDS: readonly CommandSpec[] = [
 // reaches an operator on either surface without a per-command rewrite; docs/operator-guide.md's
 // verb-table preamble states the same condition in full prose for the reader who wants it.
 const USAGE_FOOTER =
-  "An UNKNOWN command, or an unrecognized argument to a command, prints this usage and exits\n" +
-  "NON-ZERO, spawning nothing — the control surface never falls through to a drain on bad input.\n" +
+  "An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.\n" +
+  "Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.\n" +
   "\n" +
   "A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT\n" +
   "can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a\n" +
@@ -43527,6 +43527,11 @@ function commandSpec(name: string): CommandSpec {
  */
 function commandSyntax(name: string): string {
   return commandSpec(name).syntax;
+}
+
+/** What an argument error prints after its message: that one command's usage. The whole list took 20 KB of a worker's context for one wrong flag. */
+function usageOf(name: string): string {
+  return `usage:\n  ${commandSyntax(name)}\n\nSee \`rmd ${name} --help\` for what each argument does.`;
 }
 
 // W1-T2777: moved to `src/lib/install-hash.ts` so `src/lib/worker.ts` can consume it
@@ -44068,7 +44073,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("note"));
         return 2;
       }
       return await noteCommand(rest);
@@ -44079,7 +44084,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("wipe-test"));
         return 2;
       }
       return await wipeTestCommand(rest);
@@ -44090,12 +44095,12 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("run-task"));
         return 2;
       }
       const badArg = unknownArgError("run-task", rest.slice(1), [], ["--allow-stale", "--rerun"]);
       if (badArg) {
-        console.error(badArg + "\n" + USAGE);
+        console.error(badArg + "\n" + usageOf("run-task"));
         return 2;
       }
       /* c8 ignore next 6 -- entering a real task run mutates git/PR state; runTask itself is tested through injectable deps */
@@ -44113,7 +44118,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("review"));
         return 2;
       }
       /* c8 ignore next 2 -- dispatch glue enters GitHub-backed reviewCommand; reviewCommand has injectable tests */
@@ -44129,7 +44134,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("dep-review"));
         return 2;
       }
       /* c8 ignore next 2 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
@@ -44142,7 +44147,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("receipt"));
         return 2;
       }
       return await receiptCommand(arg, rest.slice(1), { repoRoot, resolveOwnerRepo });
@@ -44153,10 +44158,10 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("replay"));
         return 2;
       }
-      return replayCommand(arg, rest[1], rest.slice(2), { usage: USAGE, commandSyntax: commandSyntax("replay") });
+      return replayCommand(arg, rest[1], rest.slice(2), { usage: usageOf("replay"), commandSyntax: commandSyntax("replay") });
     },
   ],
   ["risk-judge-eval", async (rest) => await evaluateRiskJudgeDispositionCommand(rest)],
@@ -44168,9 +44173,9 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["emissions", (rest) => emissionsCommand(rest)],
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
   // W1-T15792: host memory admits it before that reservation opens.
-  ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, USAGE))],
+  ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, usageOf("check-proof")))],
   ["reap-branches", (rest) => reapBranchesCommand(rest)],
-  ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("ledger-grep") })],
+  ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: usageOf("ledger-grep"), commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
     ? selectedRegistryShadowMain(rest.slice(1)) : readOnlyInspectionCommand(rest)],
   ["gh", async (rest) => await ghCommand(rest)],
@@ -44277,16 +44282,16 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["up", async (rest) => await upCommand(rest)],
   ["sync", (rest) => syncCommand(rest)],
   ["doctor", async (rest) => await doctorCommand(rest, { repoRoot })],
-  ["status", async (rest) => await statusCommand(rest, { usage: USAGE, repoRoot, resolveOwnerRepo })],
+  ["status", async (rest) => await statusCommand(rest, { usage: usageOf("status"), repoRoot, resolveOwnerRepo })],
   ["mcp", async (rest) => await operatorMcpCommand(rest, loadConfig(), repoRoot, (deps) => createOperatorMcpServer(deps))],
-  ["case-file", async (rest) => await caseFileCommand(rest, { usage: USAGE, repoRoot, resolveOwnerRepo, resolveTaskPlan: reportTaskPlan })],
+  ["case-file", async (rest) => await caseFileCommand(rest, { usage: usageOf("case-file"), repoRoot, resolveOwnerRepo, resolveTaskPlan: reportTaskPlan })],
   ["sweep", async (rest) => await sweepCommand(rest)],
   [
     "fix",
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("fix"));
         return 2;
       }
       return await fixCommand(rest);
@@ -44301,7 +44306,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("correct"));
         return 2;
       }
       return await correctCommand(rest);
@@ -44312,7 +44317,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("release"));
         return 2;
       }
       return await releaseCommand(rest);
@@ -44325,7 +44330,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["triage", async (rest) => await triageCommand(rest)],
   ["ratify", (rest) => ratifyCommand(rest)],
   ["digest", async (rest) => await digestCommand(rest)],
-  ["digest-plist", async (rest) => await digestPlistCommand(rest, { usage: USAGE })],
+  ["digest-plist", async (rest) => await digestPlistCommand(rest, { usage: usageOf("digest-plist") })],
   ["ops", async (rest) => await opsCommand(rest)],
   ["alert-fix", async (rest) => await alertFixCommand(rest)],
   ["issues", async (rest) => await issuesCommand(rest)],
@@ -44333,13 +44338,13 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["project", async (rest) => await projectCommand(rest)],
   ["onboard", async (rest) => await onboardCommand(rest)],
   ["skill", async (rest) => await skillCommand(rest)],
-  ["learnings", (rest) => learningsCommand(rest, { usage: USAGE, repoRoot, resolveOwnerRepo })],
+  ["learnings", (rest) => learningsCommand(rest, { usage: usageOf("learnings"), repoRoot, resolveOwnerRepo })],
   ["bundle", (rest) => bundleCommand(rest)],
   ["knowledge", (rest) => knowledgeCommand(rest)],
   [
     "trace",
     async (rest) => {
-      return await traceCommand(rest, { usage: USAGE, commandSyntax: commandSyntax("trace"), repoRoot,
+      return await traceCommand(rest, { usage: usageOf("trace"), commandSyntax: commandSyntax("trace"), repoRoot,
         resolveOwnerRepo, resolveTaskPlan: reportTaskPlan });
     },
   ],
@@ -44356,7 +44361,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("approve"));
         return 2;
       }
       return await approveCommandMirrored(rest);
@@ -44372,7 +44377,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     async (rest) => {
       const arg = rest[0];
       if (!arg) {
-        console.error(USAGE);
+        console.error(usageOf("reframe"));
         return 2;
       }
       return await reframeCommand(rest);
@@ -45077,7 +45082,7 @@ export function fixCommandHost(): FixCommandHost {
     get MERGE_UP_TO_DATE_REASON() { return MERGE_UP_TO_DATE_REASON; },
     get MISSING_COMMIT_MESSAGE_REASON() { return MISSING_COMMIT_MESSAGE_REASON; },
     get PLAN_SCOPE_PATHS() { return "plan/** (or MASTER-PLAN.md/ORIENTATION.md)"; },
-    get USAGE() { return USAGE; },
+    get USAGE() { return usageOf("fix"); },
     get acceptanceGateBodyRepair() { return acceptanceGateBodyRepair; },
     get addedTestCriterion() { return addedTestCriterion; },
     get addedTestFilesAtHead() { return addedTestFilesAtHead; },
@@ -45167,7 +45172,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
   return {
     ...ports,
     buildSweepEffects,
-    USAGE,
+    USAGE: usageOf("sweep"),
     DEFAULT_BUDGET_USD,
     DEFAULT_WORKER_STALL_MS,
     buildReviewerHealthRoute,
