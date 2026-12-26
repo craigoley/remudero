@@ -3954,20 +3954,21 @@ export interface DaemonRetirement {
 
 /** W1-T19108: the full passes the loop started and that still read, so the command can wait for them after the loop returns. */
 export function trackOpenSweepPasses() {
-  const open = new Set<Promise<unknown>>();
+  const open = new Map<Promise<unknown>, number | undefined>();
   return {
-    track: <A extends unknown[], R>(sweep: (...args: A) => R) => (...args: A): R => {
+    track: <A extends [gate?: ReviewAdmissionGate], R>(sweep: (...args: A) => R) => (...args: A): R => {
       const pass = sweep(...args);
       const settled: Promise<unknown> = Promise.resolve(pass).then(() => undefined, () => undefined).finally(() => { open.delete(settled); });
-      open.add(settled);
+      open.set(settled, args[0]?.boundMs);
       return pass;
     },
-    /** Resolves once every open pass has settled, or at the bound. */
-    settled: async (boundMs: number): Promise<void> => {
+    /** Resolves once every open pass has settled, or at the longest bound an open pass runs under. */
+    settled: async (fallbackMs: number): Promise<void> => {
       if (open.size === 0) return;
+      const boundMs = Math.min(2 ** 31 - 1, Math.max(...[...open.values()].map((bound) => bound ?? fallbackMs)));
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        await Promise.race([Promise.all(open), new Promise<void>((resolve) => { timer = setTimeout(resolve, boundMs); })]);
+        await Promise.race([Promise.all(open.keys()), new Promise<void>((resolve) => { timer = setTimeout(resolve, boundMs); })]);
       } finally { clearTimeout(timer); }
     },
   };

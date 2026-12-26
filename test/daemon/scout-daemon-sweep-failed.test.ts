@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
-import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
+import { runDaemon, type DaemonDeps, type ReviewAdmissionGate } from "#src/lib/daemon.js";
 import { DEPLOY_RESTART_SCORE_THRESHOLD, FRESHNESS_COALESCE_WINDOW_MS } from "#src/lib/deploy-judge.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { detachSweepAction } from "#src/lib/sweep.js";
@@ -50,6 +50,7 @@ async function restarting(t: TestContext) {
   const sleeps: Array<ReturnType<typeof deferred>> = [];
   const passes: Array<ReturnType<typeof deferred>> = [];
   const rows: Row[] = [];
+  const bounds: unknown[] = [];
   const epoch = Date.now();
   let nowMs = epoch;
   let isStale = false;
@@ -64,7 +65,7 @@ async function restarting(t: TestContext) {
       options?.onChild?.({ started: true, runId: `${id}-run`, dir: root, pid: 1, settled: lane, abort: async () => undefined as never });
       return lane;
     },
-    sweep: () => { const pass = deferred(); passes.push(pass); return pass.promise; },
+    sweep: (gate) => { bounds.push(gate?.boundMs); const pass = deferred(); passes.push(pass); return pass.promise; },
     sleep: () => { const wait = deferred(); if (exited) wait.resolve(); else sleeps.push(wait); return wait.promise; },
     log: (step, extra = {}) => { rows.push({ step, extra }); },
   }, { freshnessMinLifetimeMs: 0, laneCount: 1, max: 1, sweepRetriggerIntervalMs: 2 * windowMs });
@@ -85,7 +86,7 @@ async function restarting(t: TestContext) {
   });
   await turn();
   const steps = (step: string) => rows.filter((row) => row.step === step);
-  return { run, rows, passes, tick, turn, repair, steps,
+  return { run, rows, bounds, passes, tick, turn, repair, steps,
     decide: async () => {
       detachSweepAction(repair.promise, { actionKind: "fix-dispatch", taskId: "FIX", phase: "worker" });
       isStale = true;
@@ -190,4 +191,23 @@ test("W1-T19108: the wait for an open pass ends at its bound", async () => {
   void passes.track(() => new Promise<void>(() => {}))();
   await passes.settled(5);
   assert.ok(true, "a pass that never settles does not hold the command for good");
+});
+
+test("W1-T19108: the wait lasts as long as the open pass may run, not only the shorter policy bound", async () => {
+  const passes = trackOpenSweepPasses();
+  const pass = deferred();
+  const gate: ReviewAdmissionGate = Object.assign(() => true, { boundMs: 60_000 });
+  void passes.track((_gate?: ReviewAdmissionGate) => pass.promise)(gate);
+  let waited = false;
+  const wait = passes.settled(1).then(() => { waited = true; });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(waited, false, "the policy bound is over and the pass still reads");
+  pass.resolve();
+  await wait;
+});
+
+test("W1-T19108: a full pass is told the bound it runs under", async (t) => {
+  const h = await restarting(t);
+  assert.equal(typeof h.bounds[0], "number");
+  assert.deepEqual(h.bounds, h.steps("daemon.sweep.started").map(({ extra }) => extra.bound_ms));
 });

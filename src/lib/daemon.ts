@@ -1814,6 +1814,8 @@ export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => b
   /** W1-T18194: a due restart is deferred, so the pass starts no draft batch that would hold it longer. */
   restartWaiting?: () => boolean;
   conflictGarden?: SweepConflictGarden;
+  /** W1-T19108: the bound this full pass runs under, learned or policy, so an exit that waits for the pass waits by it. */
+  boundMs?: number;
 };
 
 /** One pending "run this task now" kick. `repo` is set for a repo-scoped marker (W1-T429) and absent for a
@@ -4543,6 +4545,7 @@ async function runGatedSweep(
       return reason;
     };
     continueReviewAdmissions.workerAdmissionHold = workerAdmissionHold;
+    continueReviewAdmissions.boundMs = bound.boundMs;
     if (!recyclePause) continueReviewAdmissions.conflictGarden = liveness?.conflictGarden;
     continueReviewAdmissions.restartWaiting = () => liveness?.restartWaiting === true;
     let endedEarly = false;
