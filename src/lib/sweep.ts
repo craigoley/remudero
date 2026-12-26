@@ -5635,6 +5635,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       // (`acted = false`): swallowing it (e.g. a `checkout -B` racing `.git/config`) recorded `acted:true` and seeded the `prior.fixed` dedup for a head that never
       // got a `fix.*` row, so `fixRungStalledWithoutNewHead` (W1-T1110) could never re-arm it. A throw AFTER is still swallowed, because the strike is real.
       let dispatchStarted = false;
+      let priorWorkerHold = false;
       // W1-T5919: a registered-owner decline names its head and reports itself, never a dispatch.
       const declineClaim = (fields: Record<string, unknown> & { owner_recovery_reason: string }): FixClaimDeclined => {
         log("sweep.fix.checkout_claim_declined", { ...fields, head_sha: pr.headSha });
@@ -6645,6 +6646,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
               // is still real engagement — a worker demonstrably ran and pushed — so a throw AFTER it must reach this SAME "already acted" path, never the "wrote no fix.* row"
               // rethrow meant for a dispatch that never got this far.
               if (s === "fix.dispatch" || s === "fix.retrigger") dispatchStarted = true;
+              if (s === "fix.dispatch_held") priorWorkerHold = true; // W1-T15758
               // The next sweep compares main to this revision. The worker's task above came from the PR head.
               // A round that stood down on a moved record keeps its own revision: main's would hold the head against that record.
               log(s, { task_id: task.id, pr_number: pr.prNumber, ...extra,
@@ -6705,6 +6707,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         });
         keepWorktree = rung?.superseded !== undefined || rung?.retainWorktree !== undefined;
         if (resumeCi && !resumeStarted) return { roundNotRun: true, reason: rung.reason };
+        if (priorWorkerHold && !dispatchStarted) return { roundNotRun: true, reason: rung.reason };
         if (rung?.outcome === "handed_off" && !dispatchStarted) return { roundNotRun: true, reason: rung.reason };
       } catch (e) {
         if (evidence.conflictGardenRound && e === gardenerYield)

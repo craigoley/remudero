@@ -19,7 +19,8 @@ type Options = Parameters<typeof runFixRung>[0];
 type LedgerRow = Record<string, unknown>;
 
 const taskId = "W1-T15758";
-const priorRunId = "fix-test-prior-W1-T15758";
+// Copies of this file may run side by side, and each looks for its own worker in one process table.
+const priorRunId = `fix-test-prior-W1-T15758-${process.pid}`;
 const branch = "run-W1-T15758-1798245278670";
 const prUrl = "https://github.com/acme/remudero/pull/15758";
 const mount: Mount = { model: "sonnet", effort: "medium", maxTurns: 10, contextBudget: 120000 };
@@ -156,6 +157,19 @@ test("a no-match reclaim alone does not lift a fix round hold", async (t) => {
   });
   assert.equal((await f.run("next-run")).outcome, "fixed");
   assert.equal(f.spawns(), 1);
+});
+
+test("a fix round stays held while the process table can't be read", async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.run(priorRunId, { spawn: stuck })).outcome, "spawn_abandoned");
+  f.log("fix.spawn_reclaimed");
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; });
+  process.env.PATH = "/nonexistent";
+  assert.equal((await f.run("next-run")).outcome, "stood_down");
+  assert.match(String(f.rows().find((row) => row.step === "fix.dispatch_held")?.reason), /could not verify/);
+  process.env.PATH = path;
+  assert.equal((await f.run("next-run")).outcome, "fixed");
 });
 
 test("a fix spawn that never returns is still bounded by its wall-clock row", { timeout: 5000 }, async (t) => {

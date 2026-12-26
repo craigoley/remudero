@@ -670,7 +670,7 @@ import {
 } from "./lib/daemon-health.js";
 // W1-T117/W1-T356: the orphan sweep's own exported defaults — see the shared `sweepOrphans`
 // closure below (daemonCommand), wired into BOTH daemonBoot's boot-time param and DaemonDeps.sweepOrphans.
-import { defaultListCandidates, defaultReadMarkers, killProcessGroup, RUN_ID_ENV, type OrphanSweepDeps } from "./lib/worker-containment.js";
+import { defaultListCandidates, defaultReadMarkers, killProcessGroup, type OrphanSweepDeps } from "./lib/worker-containment.js";
 import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "./lib/tmp.js";
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
 import { daemonInstanceRegistryPath, deriveDrainWait, fixRoundClaimLane, readDrainWaitLanes, readFixRoundDurationsMs, readImplementDurationsMs, requestDeploy, runDeployCycle } from "./lib/deployer.js";
@@ -2922,15 +2922,7 @@ export function buildSweepEffects(
 
   export function fixRungTaskFor(
   */
-  const effects = buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).toString() }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
-  return { ...effects, async dispatchFix(...args) {
-    try {
-      return await effects.dispatchFix(...args);
-    } catch (error) {
-      if (!(error instanceof FixDispatchHeld)) throw error;
-      return { roundNotRun: true, reason: error.message };
-    }
-  } };
+  return buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).toString() }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
 }
 
 /** W1-T17259: a judgment that holds a reviewed, green head's merge waits for memory with the reviews, not the advisory lanes.
@@ -8663,128 +8655,8 @@ export function formerBoundStandIn(reached: () => boolean,
   return fixCommandHelpers(fixCommandHost()).formerBoundStandIn(reached, log, say);
 }
 
-const FIX_SPAWN_ABANDONED = "fix.spawn_abandoned";
-const FIX_SPAWN_LATE_ACTIVITY = "fix.spawn_activity_after_abandon";
-const FIX_SPAWN_RECLAIMED = "fix.spawn_reclaimed";
-
-type FixSpawnSubject = { branch: string; pr_url: string; task_id: string; run_id: string };
-type FixSpawnLedger = Pick<FixRungOptions["deps"], "ledgerPath" | "ledgerLines">;
-
-async function fixRunMarkerPresence(runId: string): Promise<"present" | "absent" | "unreadable"> {
-  try {
-    const { stdout } = await execFilePromise("ps", ["eww", "-Ao", "pid=,stat=,command="], {
-      encoding: "utf8", timeout: 5_000, maxBuffer: Number.POSITIVE_INFINITY,
-    });
-    const marker = `${RUN_ID_ENV}=${runId}`;
-    let sawSelf = false;
-    for (const line of stdout.split("\n")) {
-      const row = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-      if (!row) continue;
-      if (Number(row[1]) === process.pid) sawSelf = true;
-      if (!/^[ZX]/.test(row[2]) && row[3].split(/\s+/).includes(marker)) return "present";
-    }
-    return sawSelf ? "absent" : "unreadable";
-  } catch (error) {
-    // The listing can fail or time out. In either case absence is unproved.
-    return "unreadable";
-  }
-}
-
-async function priorFixDispatchHold(subject: FixSpawnSubject, ledger: FixSpawnLedger): Promise<{ reason: string; prior_run_id?: string } | undefined> {
-  const read = ledger.ledgerLines ? { ok: true, rows: ledger.ledgerLines() }
-    : await ledgerRowsFor(dirname(ledger.ledgerPath), {
-      taskIds: [subject.task_id], steps: [FIX_SPAWN_ABANDONED, FIX_SPAWN_LATE_ACTIVITY, FIX_SPAWN_RECLAIMED],
-    }, { refuseIncomplete: true });
-  if (!read.ok) return { reason: "fix spawn history could not be read" };
-
-  const prNumber = prNumberFromRef(subject.pr_url);
-  const onBranch = (row: Record<string, unknown>) => row.task_id === subject.task_id &&
-    (typeof row.branch === "string" ? row.branch === subject.branch && row.pr_url === subject.pr_url
-      : row.pr_url === subject.pr_url || (prNumber !== undefined && row.pr_number === prNumber)
-        || (typeof row.run_id === "string" && subject.branch === `run-${row.run_id}`));
-  const index = read.rows.findLastIndex((row) => row.step === FIX_SPAWN_ABANDONED && onBranch(row));
-  const prior = read.rows[index];
-  if (typeof prior?.run_id !== "string") return undefined;
-
-  const after = read.rows.slice(index + 1).filter((row) => row.run_id === prior.run_id && row.task_id === subject.task_id);
-  const reclaimed = after.some((row) => row.step === FIX_SPAWN_RECLAIMED &&
-    (row.branch === undefined || onBranch(row)));
-  const lastActivity = after.reduce((latest, row) => row.step === FIX_SPAWN_LATE_ACTIVITY && onBranch(row) &&
-    typeof row.last_activity_ms === "number" ? Math.max(latest, row.last_activity_ms) : latest,
-  typeof prior.last_activity_ms === "number" ? prior.last_activity_ms : Date.parse(String(prior.ts)));
-  const expired = typeof prior.bound_ms === "number" && systemClock.now() - lastActivity > prior.bound_ms;
-  if (!reclaimed && !expired) {
-    return { prior_run_id: prior.run_id, reason: "prior abandoned fix worker has no confirmed reclaim and has not passed its activity bound" };
-  }
-  // A reclaim row can be written as soon as the signal is sent. The process table verifies it took effect.
-  const markers = await fixRunMarkerPresence(prior.run_id);
-  if (markers === "unreadable") {
-    return { prior_run_id: prior.run_id, reason: "could not verify the prior abandoned fix worker is gone" };
-  }
-  if (markers === "present") {
-    return { prior_run_id: prior.run_id, reason: "a process still carries the prior abandoned fix worker's run marker" };
-  }
-  return undefined;
-}
-
-class FixDispatchHeld extends Error {}
-
-// A round's follow-up spawns share its logger. Keep their abandonment attributed to the same PR.
-const fixSpawnSubjects = new WeakMap<FixRungOptions["deps"]["log"], FixSpawnSubject>();
-
-async function spawnFixWorkerForRound(
-  deps: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[0] & Partial<FixSpawnLedger>,
-  args: SpawnWorkerArgs,
-  ctx: Parameters<RunTaskCommandHost["spawnFixWorkerBounded"]>[2],
-): ReturnType<RunTaskCommandHost["spawnFixWorkerBounded"]> {
-  if (ctx.fixRound) fixSpawnSubjects.set(deps.log, {
-    branch: ctx.fixRound.branch, pr_url: ctx.fixRound.prUrl, task_id: ctx.taskId, run_id: ctx.runId,
-  });
-  const subject = fixSpawnSubjects.get(deps.log);
-  if (subject?.task_id !== ctx.taskId || subject.run_id !== ctx.runId || deps.ledgerPath === undefined) {
-    return spawnFixWorkerBounded(deps, args, ctx);
-  }
-  const hold = await priorFixDispatchHold(subject, { ledgerPath: deps.ledgerPath, ledgerLines: deps.ledgerLines });
-  if (hold !== undefined) {
-    deps.log("fix.dispatch_held", { ...subject, ...hold });
-    throw new FixDispatchHeld(hold.reason);
-  }
-
-  let abandoned = false;
-  let lastActivityMs: number | undefined;
-  const noteAbandonment = (fields: Record<string, unknown>) => {
-    abandoned = true;
-    deps.log(FIX_SPAWN_ABANDONED, { ...subject, ...fields, last_activity_ms: lastActivityMs ?? systemClock.now() });
-  };
-  // The main spawn already supplies its tail observer. Follow-ups without an observer keep their provider's default.
-  const track: WorkerStreamObserver = (event) => {
-    lastActivityMs = event.tsMs;
-    args.streamObserver?.(event);
-    if (abandoned) deps.log(FIX_SPAWN_LATE_ACTIVITY, { ...subject, last_activity_ms: lastActivityMs });
-  };
-  try {
-    return await spawnFixWorkerBounded({
-      ...deps,
-      log: (step, fields) => step === FIX_SPAWN_ABANDONED ? noteAbandonment(fields ?? {}) : deps.log(step, fields),
-    }, ctx.fixRound || args.streamObserver ? { ...args, streamObserver: track } : args, ctx);
-  } catch (error) {
-    if (!(error instanceof WorkerAbandonedError)) throw error;
-    const evidence = error.evidence;
-    lastActivityMs = evidence.lastStateMs ?? lastActivityMs ?? systemClock.now() - evidence.elapsedMs;
-    noteAbandonment({ reason: error.message, reason_class: error.reasonClass,
-      elapsed_ms: evidence.elapsedMs, bound_ms: evidence.boundMs });
-    throw error;
-  }
-}
-
 export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskCommandHost["runFixRung"]> {
-  try {
-    return await runFixRungFromModule(asyncFixRungOptions(opts, hostWorktreeGitAsync), fixCommandHost());
-  } catch (error) {
-    if (!(error instanceof FixDispatchHeld)) throw error;
-    return { outcome: "stood_down", review: opts.initialReview, strikes: 0, retriggers: 0,
-      reason: error.message, standDownReason: error.message };
-  }
+  return runFixRungFromModule(asyncFixRungOptions(opts, hostWorktreeGitAsync), fixCommandHost());
 }
 
 function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
@@ -46121,7 +45993,7 @@ export function fixCommandHost(): FixCommandHost {
     get readRegistrationChanges() { return readRegistrationChanges; },
     get readWorktreeHeadReflog() { return readWorktreeHeadReflog; },
     get requeueActionsJobSteps() { return requeueActionsJobSteps; },
-    get spawnFixWorkerBounded() { return spawnFixWorkerForRound; },
+    get spawnFixWorkerBounded() { return spawnFixWorkerBounded; },
     get startShellLessMergeConflictMerge() { return startShellLessMergeConflictMerge; },
     get updatePrBodyViaGh() { return updatePrBodyViaGh; },
     get withPredecessorTranscriptCopies() { return withPredecessorTranscriptCopies; },
@@ -46178,17 +46050,7 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     spawnRmdReviewForFreshTree,
     realDeps,
     reviewCommandHost,
-    fixCommandHost: () => ({
-      ...fixCommandHost(),
-      async spawnFixWorkerBounded(deps, args, ctx) {
-        const result = await spawnFixWorkerForRound(deps, args, ctx);
-        if (ctx.fixRound && result.kind === "abandoned") {
-          // An abandoned spawn spent no strike. Let a later sweep reconsider this same head.
-          throw new FixDispatchHeld("fix worker spawn exceeded its wall-clock bound");
-        }
-        return result;
-      },
-    }),
+    fixCommandHost,
     materializeReviewWorktree: materializeReviewWorktreeAsync,
     reviewPostedDescription,
     buildBaseReproductionProbe,
