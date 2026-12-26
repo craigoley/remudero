@@ -509,9 +509,10 @@ Five windows, all `implement`/`src`: RETRO-1785919636675, -1785992364048, -17865
 - Retro authority (**P71**): this retro filed no task shard, and P71's falsifier does not match.
 - Noted, not routed: W1-T19100's unnamed `core.v1.sqlite` lock holder and a `tick_failed` backoff measured from tick start; W1-T19098's SDK reporting `five_hour=null`, which leaves the governor no five-hour gate; W1-T16306's 30-day quiet age hard-coded outside `plan/policy.yaml`; W1-T16580's held-line ruling contradicting its criterion 1; W1-T16646's duplicated `fakeTraceGithub` copies.
 
-**R144 COMPRESSION:** replace R143's CURRENT headline, NET STATE, G-17, calibration, failure-mining and compression blocks. Fold R143's SHIPPED entry into the R70–R143 index as ids and bare PR numbers, dropping its prices, credit prose and out-of-band list; fold R143 into the calibration band. Delete the three struck DEBT stubs (2), (12) and (14); the surviving entries keep their numbers, which records cite. No guard is retired.
+**R144 COMPRESSION:** replace R143's CURRENT headline, NET STATE, G-17, calibration, failure-mining and compression blocks. Fold R143's SHIPPED entry into the R70–R143 index as ids and bare PR numbers, dropping its prices, credit prose and out-of-band list; fold R143 into the calibration band. Unbold the task ids across the folded SHIPPED index and shorten its link-cutting note. No guard is retired.
 **(j) THE STANDING DEBT LINE — EACH ENTRY WITH ITS AGE IN CYCLES (R51-5's arm, still firing).** This rung has proposed the same corrective tasks every cycle and filed none; each entry's mechanism lives in the record it names, and opportunity intake reads this line.
 **(1)** `plan/mast-mapping.yaml` (untouched since #1270) needs `incomplete`, `blocked_transient` and `failed` rows, its merge-state join must exclude ledger-credit rescues, and `blocked_inflight` must map to no failure category (P42/P76) — **AGE: 108 cycles**.
+**(2)** struck by R69 (W1-T49 retired, #6254).
 **(3)** the credit row needs an idempotency key (P70) — **AGE: 86 cycles**.
 **(4)** the retro lane needs a per-run key (P69) — **AGE: 88 cycles**.
 **(5)** the ownership assert must resolve across all runs of a task id (P74) — **AGE: 83 cycles**.
@@ -521,7 +522,9 @@ Five windows, all `implement`/`src`: RETRO-1785919636675, -1785992364048, -17865
 **(9)** the expiring-fixture/shared-counter census must warn and file rather than block unrelated PRs (P79) — **AGE: 78 cycles**.
 **(10)** the `gh` cadence floor must stamp its clock on the ALLOWED call only and count its refusals (P80) — **AGE: 77 cycles**.
 **(11)** a record whose falsifier can close a criterion the same record asserts must be refused at filing time, or the reviewer's input must carry the falsifier (P81) — **AGE: 76 cycles**.
+**(12)** struck by R89 (P82 retired on #7862).
 **(13)** the selector-shadow gardener must file under the id convention and dedupe per edge, not per head (P83) — **AGE: 61 cycles**.
+**(14)** struck by R93 (P84 retired on its own kill trigger).
 **(15)** `lint-plan` must refuse a new `plan/tasks.d` shard whose filename fails `shardSlugFromPath`, whoever files it (P85) — **AGE: 51 cycles; the four `NEW-1*` filenames and one three-record shard persist**.
 **(16)** the squash subject must come from the task record, and a required check must refuse a `wip` type or scope in a PR title (P86) — **AGE: 50 cycles**.
 **(17)** the plan-state truth rung's extractor must end a clause at a sentence boundary (P87) — **AGE: 49 cycles**.
