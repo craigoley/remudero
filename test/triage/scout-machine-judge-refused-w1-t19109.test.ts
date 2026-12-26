@@ -76,7 +76,8 @@ async function pass(t: TestContext) {
   return { root, report, landed, released, refusals };
 }
 
-test("W1-T19109: machine_judge.refused no longer recurs from the landing preflight after a rule 3 release", async (t) => {
+// Scope: the recurrence this covers is the landing preflight refusing a rule 3 release.
+test("W1-T19109: machine_judge.refused no longer recurs", async (t) => {
   const f = await pass(t);
   assert.deepEqual(f.refusals.filter((r) => r.by_preflight === true), []);
   assert.deepEqual(f.released, [SOUND], "no release row for a rewrite that cannot land");
