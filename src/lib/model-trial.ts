@@ -22,6 +22,9 @@
  *     heads (review-trial-pairs.ts), and the candidate leads or wins only if it is no worse there too; harm there stops it.
  *     A decided trial sends new tasks to its winner. A task keeps the arm it
  *     entered with, except that a harm stop takes every task off the candidate.
+ *  6. CODEX: a trial of two Codex models is registered under its own key, {@link CODEX_TRIALS_KEY}, so no reader that runs
+ *     Claude (sealed builds, review pairs, the public page) takes one. {@link routeCodexModelTrial} sets its arm ahead of
+ *     the Codex row's order; steps 2 to 4 are the same.
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -31,6 +34,7 @@ import { writeAtomic } from "./fs-race-safe.js";
 import { appendLedger } from "./ledger.js";
 import { isMergedLedgerRow } from "./ledger-carry.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { MODEL_TRIAL_REVIEW_STEPS, REVIEW_METRICS, scoreTrialReviews, type ReviewMetric, type TrialReviewCounts } from "./model-trial-reviews.js";
 import type { CapabilityLadder } from "./mounts.js";
@@ -40,6 +44,8 @@ import { experimentTaskIdentity, routingDayValid } from "./routing-experiments.j
 
 /** The registrations' file, beside the mounts table. */
 export const MODEL_TRIALS_FILE = "model-trials.json";
+/** The key of that file that holds the Codex trials. */
+export const CODEX_TRIALS_KEY = "codex_trials";
 export const MODEL_TRIAL_RESULT_STEP = "model_trial.result" as const;
 /** One task both models of a trial built in sealed copies (model-trial-builds.ts). */
 export const MODEL_TRIAL_BUILD_STEP = "model_trial.build_pair" as const;
@@ -62,15 +68,26 @@ type Row = Record<string, unknown>;
 export type ModelTrialArm = "baseline" | "candidate";
 const ARMS: readonly ModelTrialArm[] = ["baseline", "candidate"];
 
+/** A Codex model's published standard-tier price per million tokens. */
+export interface CodexTrialPrice {
+  inputUsdPerMillion: number;
+  outputUsdPerMillion: number;
+  cachedInputUsdPerMillion?: number;
+}
+
 export interface ModelTrialArmSpec {
   modelId: string;
   /** Absent: the mount's own effort, the same in both arms. */
   effort?: string;
+  /** A Codex arm's price when the trial was registered: its cost basis. A new release has no price row in the code. */
+  price?: CodexTrialPrice;
 }
 
 export interface ModelTrial {
   id: string;
   capability: string;
+  /** Absent: a Claude trial. */
+  provider?: "codex";
   arms: Record<ModelTrialArm, ModelTrialArmSpec>;
   /** One of its models left the capability's ladder: the record stays, so the pair is not tried again, and routes nothing. */
   closed?: boolean;
@@ -219,11 +236,25 @@ export function parseModelTrials(source: string): ModelTrial[] {
   });
 }
 
-/** The trials the running checkout registers; none when it has no registration file. */
-export function readModelTrials(root: string = PROMOTION_BARS_ROOT): ModelTrial[] {
-  const path = join(resolveRepoLayout(root).stateDir, MODEL_TRIALS_FILE);
-  return existsSync(path) ? parseModelTrials(readFileSync(path, "utf8")) : [];
+/** Every registered Codex trial, under the same rules as {@link parseModelTrials}; none when the file names none. */
+export function parseCodexModelTrials(source: string): ModelTrial[] {
+  const registered = record(JSON.parse(source))[CODEX_TRIALS_KEY];
+  if (registered === undefined) return [];
+  const trials = parseModelTrials(JSON.stringify({ trials: registered }));
+  const other = trials.find((trial) => trial.provider !== "codex");
+  if (other) throw new Error(`${MODEL_TRIALS_FILE}: trial ${other.id} has an invalid provider`);
+  return trials;
 }
+
+function readRegistered(root: string, parse: (source: string) => ModelTrial[]): ModelTrial[] {
+  const path = join(resolveRepoLayout(root).stateDir, MODEL_TRIALS_FILE);
+  return existsSync(path) ? parse(readFileSync(path, "utf8")) : [];
+}
+
+/** The trials the running checkout registers; none when it has no registration file. */
+export const readModelTrials = (root: string = PROMOTION_BARS_ROOT): ModelTrial[] => readRegistered(root, parseModelTrials);
+/** The running checkout's Codex trials. */
+export const readCodexModelTrials = (root: string = PROMOTION_BARS_ROOT): ModelTrial[] => readRegistered(root, parseCodexModelTrials);
 
 const baselineShare = (stage: ModelTrialStage): number => (stage === "safety" ? 0.5 : HOLDOUT_BASELINE_SHARE);
 
@@ -295,15 +326,66 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
       const stage = latest?.stage ?? "safety";
       if (latest === undefined || latest.status === "running" ? today > trial.decision.stopOn : latest.winner === null) continue;
       if (latest?.winner && followed(trial.id)) continue;
-      const drawn = latest === undefined || latest.winner === null;
-      const entered: EnteredTask = latest?.winner ? { arm: latest.winner, stage, probability: 1 } : enteredArm(spawn.stateDir, trial.id, task, stage);
-      const { modelId, effort } = trial.arms[entered.arm];
-      return { model: modelId, ...(effort === undefined ? {} : { effort }), assignment: { id: trial.id, ...entered, assignedModel: modelId, drawn } };
+      const assignment = assignArm(spawn.stateDir, trial, task, stage, latest?.winner ?? undefined);
+      const { effort } = trial.arms[assignment.arm];
+      return { model: assignment.assignedModel, ...(effort === undefined ? {} : { effort }), assignment };
     }
   } catch (error) {
     console.error(JSON.stringify({ event: "model_trial.unreadable", reason: String((error as Error)?.message ?? error) }));
   }
   return undefined;
+}
+
+/** `task`'s assignment under `trial`: the arm `decided` names, else the one the task entered with. */
+function assignArm(stateDir: string, trial: ModelTrial, task: string, stage: ModelTrialStage, decided: ModelTrialArm | undefined): ModelTrialAssignment {
+  const entered: EnteredTask = decided ? { arm: decided, stage, probability: 1 } : enteredArm(stateDir, trial.id, task, stage);
+  return { id: trial.id, ...entered, assignedModel: trial.arms[entered.arm].modelId, drawn: decided === undefined };
+}
+
+export interface CodexModelTrialSpawn {
+  taskId?: string;
+  workerClass: string;
+  /** The models that the spawn's Codex capability and effort row lists, in order. */
+  row: readonly string[] | undefined;
+  stateDir: string;
+  today?: string;
+  trials?: () => readonly ModelTrial[];
+}
+
+/**
+ * The model a build or fix spawn runs on Codex under a trial, or undefined when none covers it. A trial covers every row,
+ * of any capability, that lists both its models and is led by one of them: its family's rows, before and after adoption. Once it
+ * has ended, its winner takes new tasks; with no winner, only a candidate that stayed the default does.
+ */
+export function routeCodexModelTrial(spawn: CodexModelTrialSpawn): { model: string; price?: CodexTrialPrice; assignment: ModelTrialAssignment } | undefined {
+  const task = experimentTaskIdentity(spawn.taskId);
+  const row = spawn.row;
+  if (!task || !row || (spawn.workerClass !== "implement" && spawn.workerClass !== "fix")) return undefined;
+  const today = spawn.today ?? systemClock.iso().slice(0, 10);
+  try {
+    for (const trial of (spawn.trials ?? readCodexModelTrials)()) {
+      const models = ARMS.map((arm) => trial.arms[arm].modelId);
+      if (trial.closed === true || today < trial.startedOn) continue;
+      if (!models.includes(row[0]!) || !models.every((model) => row.includes(model))) continue;
+      const latest = readModelTrialResult(spawn.stateDir, trial.id);
+      const ended = latest !== undefined && latest.status !== "running";
+      const decided = !ended ? undefined : latest.winner ?? (latest.default_arm === "candidate" ? "candidate" as const : undefined);
+      if (ended ? decided === undefined : today > trial.decision.stopOn) continue;
+      const assignment = assignArm(spawn.stateDir, trial, task, latest?.stage ?? "safety", decided);
+      const { price } = trial.arms[assignment.arm];
+      return { model: assignment.assignedModel, ...(price ? { price } : {}), assignment };
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: "model_trial.unreadable", reason: String((error as Error)?.message ?? error) }));
+  }
+  return undefined;
+}
+
+/** A Codex arm's subscription tokens at its registered price, never billed. Input includes the cached reads. */
+export function codexTrialCostUsd(price: CodexTrialPrice, tokens: { input: number; output: number; cacheRead: number }): number {
+  const cached = Math.min(tokens.input, tokens.cacheRead);
+  return ((tokens.input - cached) * price.inputUsdPerMillion + cached * (price.cachedInputUsdPerMillion ?? price.inputUsdPerMillion)
+    + tokens.output * price.outputUsdPerMillion) / 1_000_000;
 }
 
 /** The half-width, at `n` units in total, of a two-sided asymptotic confidence sequence whose estimate has variance
@@ -539,15 +621,16 @@ export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: 
   onResult?: (trial: ModelTrial, result: ModelTrialResult, earlier: readonly ModelTrialResult[]) => void }): Promise<ModelTrialResult[]> {
   const nowMs = opts.nowMs ?? systemClock.now();
   const day = fixedClock(nowMs).iso().slice(0, 10);
-  const trials = (opts.trials ?? readModelTrials()).filter((trial) => trial.startedOn <= day);
-  if (trials.length === 0) return [];
+  const trials = (opts.trials ?? [...readModelTrials(), ...readCodexModelTrials()]).filter((trial) => trial.startedOn <= day);
+  const ids = trials.map((trial) => trial.id);
+  if (trials.length === 0 || dailyPassCovered(opts.stateDir, MODEL_TRIAL_RESULT_STEP, day, ids)) return [];
   const unread: string[] = [];
   const rows = await readLedgerUnionRecords(opts.stateDir, {
     step: [...MODEL_TRIAL_STEPS, MODEL_TRIAL_RESULT_STEP, ...(trials.some((trial) => trial.reviews) ? MODEL_TRIAL_REVIEW_STEPS : [])],
     since: `${trials.map((trial) => trial.startedOn).sort()[0]}T00:00:00.000Z`,
     onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
   if (unread.length > 0) throw new Error(`model trial ledger unreadable: ${unread.join(", ")}`);
-  return trials.flatMap((trial) => {
+  const recorded = trials.flatMap((trial) => {
     const earlier = rows.filter((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id) as Array<Row & ModelTrialResult>;
     if (earlier.some((row) => row.day === day)) return [];
     const latest = readModelTrialResult(opts.stateDir, trial.id);
@@ -557,6 +640,8 @@ export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: 
     opts.onResult?.(trial, result, earlier);
     return [result];
   });
+  noteDailyPass(opts.stateDir, MODEL_TRIAL_RESULT_STEP, day, ids);
+  return recorded;
 }
 
 /** The counts-only shape the public trial page is derived from: no task, pull request, title or reason leaves with it. */

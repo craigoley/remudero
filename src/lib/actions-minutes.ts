@@ -47,8 +47,11 @@ const SETTLE_MS = HOUR_MS;
 const WHOLE_DAY_RUNS_MAX = 300;
 const RUN_SEARCH_LIMIT = 1000;
 const SUITES_PER_READ = 50;
-/** PRIMARY CONTROL of the first count of a month, which takes several passes; a settled pass stays well under it. */
-export const ACTIONS_MINUTES_READS_PER_PASS_MAX = 200;
+/** PRIMARY CONTROL of the first count of a month, which takes several passes. A short host starts only four or five
+ *  passes a day, and one day of a busy month takes about 500 reads: at 200 a pass the count never caught up. */
+export const ACTIONS_MINUTES_READS_PER_PASS_MAX = 1000;
+/** Repositories read at the same time. Each read is its own process, so this bounds the pass's memory. */
+export const ACTIONS_MINUTES_READ_WIDTH = 4;
 /** Kept back from the counting, so that an incident found while a month is still being read can say what changed. */
 const HISTORY_READS_SHARE = 0.05;
 const BASELINE_DAYS = 7;
@@ -368,10 +371,13 @@ class MinutesReader {
   }
 }
 
+type Slot = [repo: string, startMs: number, hours: number];
+const newestFirst = (a: Slot, b: Slot): number => b[1] - a[1] || a[0].localeCompare(b[0]);
+
 /** The slots still to read, newest first: four-hour slices for two days, whole days before that. */
-function unreadSlots(slices: readonly Slice[], repos: readonly string[], fromMs: number, toMs: number): Array<[repo: string, startMs: number, hours: number]> {
+function unreadSlots(slices: readonly Slice[], repos: readonly string[], fromMs: number, toMs: number): Slot[] {
   const wholeBefore = dayStart(toMs) - DAY_MS;
-  const slots: Array<[string, number, number]> = [];
+  const slots: Slot[] = [];
   for (const repo of repos) {
     const mine = slices.filter((s) => s.repo === repo);
     const read = (startMs: number) => mine.some((s) => s.startMs <= startMs && startMs < endOf(s));
@@ -379,10 +385,10 @@ function unreadSlots(slices: readonly Slice[], repos: readonly string[], fromMs:
       const starts = Array.from({ length: 24 / SLICE_HOURS }, (_, i) => day + i * SLICE_HOURS * HOUR_MS).filter((s) => s < toMs);
       const missing = starts.filter((s) => !read(s));
       if (day < wholeBefore && missing.length === starts.length) slots.push([repo, day, 24]);
-      else slots.push(...missing.map((s): [string, number, number] => [repo, s, SLICE_HOURS]));
+      else slots.push(...missing.map((s): Slot => [repo, s, SLICE_HOURS]));
     }
   }
-  return slots.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return slots.sort(newestFirst);
 }
 
 const within = (slices: readonly Slice[], repo: string, fromMs: number, toMs: number): Slice[] =>
@@ -560,28 +566,41 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
   }
   const save = () => writeAtomic(join(ports.stateDir, ACTIONS_MINUTES_STATE_FILE), JSON.stringify(state) + "\n");
   const reader = new MinutesReader(ports, state, nowMs);
-  state.lastPassMs = nowMs;
   const repos = await reader.privateRepositories();
   const detailFrom = dayStart(endMs) - DETAIL_DAYS * DAY_MS;
   const keepFrom = Math.min(monthStart(endMs - 1), detailFrom);
   state.slices = state.slices.filter((s) => repos.includes(s.repo) && s.startMs >= keepFrom);
 
-  const queue = unreadSlots(state.slices, repos, keepFrom, endMs);
+  let queue = unreadSlots(state.slices, repos, keepFrom, endMs);
   const unread = new Map<string, string>();
-  let slot: ReturnType<typeof unreadSlots>[number] | undefined;
-  while ((slot = queue.shift()) !== undefined) {
-    const [repo, startMs, hours] = slot;
-    if (unread.has(repo)) continue;
+  let spent = false;
+  const readSlot = async ([repo, startMs, hours]: Slot): Promise<Slot[]> => {
+    let slice: Slice | "too-many";
     try {
-      const slice = await reader.slice(repo, startMs, hours);
-      if (slice !== "too-many") state.slices.push(slice);
-      else queue.unshift(...Array.from({ length: hours / SLICE_HOURS }, (_, i): [string, number, number] =>
-        [repo, startMs + (hours / SLICE_HOURS - 1 - i) * SLICE_HOURS * HOUR_MS, SLICE_HOURS]));
+      slice = await reader.slice(repo, startMs, hours);
     } catch (e) {
-      if (e === READS_SPENT) break;
-      unread.set(repo, errorText(e));
-      ports.log(ACTIONS_MINUTES_UNREAD_STEP, { repository: repo, from: isoOf(startMs), hours, error: errorText(e) });
+      if (e === READS_SPENT) spent = true;
+      else {
+        unread.set(repo, errorText(e));
+        ports.log(ACTIONS_MINUTES_UNREAD_STEP, { repository: repo, from: isoOf(startMs), hours, error: errorText(e) });
+      }
+      return [];
     }
+    if (slice === "too-many") return Array.from({ length: hours / SLICE_HOURS }, (_, i): Slot => [repo, startMs + i * SLICE_HOURS * HOUR_MS, SLICE_HOURS]);
+    state.slices.push(slice);
+    // At once, so a restart loses only the slots still being read, and the next pass goes on from there.
+    save();
+    return [];
+  };
+  while (!spent && queue.length > 0) {
+    // One slot of each repository at a time, since a repository's runs teach the next slot its runners.
+    const together: Slot[] = [];
+    for (const slot of queue) {
+      if (together.length === ACTIONS_MINUTES_READ_WIDTH || slot[1] !== queue[0]![1]) break;
+      together.push(slot);
+    }
+    const split = (await Promise.all(together.map(readSlot))).flat();
+    queue = [...split, ...queue.slice(together.length)].filter(([repo]) => !unread.has(repo)).sort(newestFirst);
   }
   for (const slice of state.slices) if (slice.startMs < detailFrom) delete slice.jobs;
   for (const [key, { readMs }] of Object.entries(state.runners)) if (nowMs - readMs >= RATE_TTL_MS) delete state.runners[key];
@@ -589,6 +608,8 @@ export async function runActionsMinutesPass(ports: ActionsMinutesPorts): Promise
   // Days still to be counted are missing from every total. A repository that cannot be read is named instead.
   const counting = left.some(([repo]) => !unread.has(repo));
   state.backlog = left.length > 0;
+  // Written only now: a pass that is cut off leaves the old times, so the next one does not wait its hour.
+  state.lastPassMs = nowMs;
   state.lastSettledMs = endMs;
   const projection = projectMonth(state.slices, repos, endMs);
   const verdict: MinutesVerdict = { atMs: nowMs, over: projection.over };

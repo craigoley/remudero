@@ -298,41 +298,50 @@ test("W1-T15438 a record-only review that cannot write its record exits 1 and na
   assert.equal(await rowRefused.run, 1);
   assert.equal(existsSync(rowRefused.path), false);
   assert.deepEqual(rowRefused.causes, ["record-unwritten"]);
-  // C5: a retry at the same path whose write fails (ENOSPC while staging the replacement) leaves no file either: the
-  // earlier run's record never stands in for this run's unwritten one.
-  const retry = recordRun({ existing: "{\"earlier\":\"record\"}", write: () => { throw new Error("ENOSPC: no space left on device"); } });
-  assert.equal(existsSync(retry.path), true, "positive control: an earlier record sits at the path");
-  assert.equal(await retry.run, 1);
-  assert.equal(existsSync(retry.path), false);
-  assert.deepEqual(retry.causes, ["record-unwritten"]);
-  // C5: a retry for a NEW request (the PR moved to a later head, so a new input digest) at a path holding the earlier
-  // request's decision, in a read-only directory: the new record cannot be staged and the earlier one cannot be
-  // removed. The command exits 1 and its row names the leftover; the leftover answers only its own request, so the
-  // reader the posting host serves this request with refuses it. The directory's two refusals (EACCES on the stage
-  // and on the unlink) are injected, since mode bits deny nothing to root.
-  const NEW_HEAD = "a".repeat(40);
-  const NEW_INPUT = `v2:${"3".repeat(64)}`;
+  // A refused row whose record then cannot be removed either still exits 1, without throwing.
+  const stuck = recordRun({ log: () => { throw new Error("ledger: short write"); },
+    remove: () => { throw new Error("EACCES: permission denied, unlink"); } });
+  assert.equal(await stuck.run, 1);
+  assert.deepEqual(stuck.causes, ["record-unwritten"]);
+  assert.equal(existsSync(stuck.path), true, "the refused removal left the file");
+});
+
+/** An earlier run's complete record for {@link REQUEST}, as text. */
+async function earlierDecision(): Promise<string> {
   const earlier = recordRun();
   assert.equal(await earlier.run, 0, "positive control: the earlier request's decision was written");
-  const earlierText = readFileSync(earlier.path, "utf8");
-  const eacces = (what: string) => () => { throw Object.assign(new Error(`EACCES: permission denied, ${what}`), { code: "EACCES" }); };
-  const locked = recordRun({ existing: earlierText, hashedHeadSha: NEW_HEAD, inputDigest: NEW_INPUT, rereadHeadSha: () => NEW_HEAD,
-    result: shadowResult({ headSha: NEW_HEAD }), write: eacces("open"), remove: eacces("unlink") });
-  assert.equal(await locked.run, 1, "a record that cannot be written exits 1");
-  assert.deepEqual(locked.causes, ["record-unwritten"]);
-  assert.equal(readFileSync(locked.path, "utf8"), earlierText, "positive control: the earlier decision is still at the path");
-  assert.equal(locked.rows[0]?.written, false);
-  assert.equal(locked.rows[0]?.leftover_record, locked.path, "the row names the leftover");
-  assert.match(String(locked.rows[0]?.leftover_error), /EACCES/);
-  const forNew = readReviewDecisionRecord(locked.path, requestFor(NEW_HEAD, NEW_INPUT));
-  assert.equal(forNew.ok, false, "the reader refuses the leftover for the new request");
-  assert.match(forNew.ok ? "" : forNew.reason, /answers another request: its request_head_sha is "c{40}", this request's is "a{40}"/);
-  assert.ok(readReviewDecisionRecord(locked.path, REQUEST).ok, "positive control: it still answers its own request");
-  // The binding covers every part of the request: the input digest (an edited body) and the PR, alike.
-  const editedBody = readReviewDecisionRecord(locked.path, requestFor(HEAD, NEW_INPUT));
-  assert.match(editedBody.ok ? "" : editedBody.reason, /its review_input_digest is/);
-  const otherPr = readReviewDecisionRecord(locked.path, { ...REQUEST, prNumber: 8 });
+  return readFileSync(earlier.path, "utf8");
+}
+const fullDisk = () => { throw new Error("ENOSPC: no space left on device"); };
+
+test("W1-T15438 a record-only retry that cannot write preserves the earlier decision", async () => {
+  const earlierText = await earlierDecision();
+  const retry = recordRun({ existing: earlierText, write: fullDisk });
+  assert.equal(await retry.run, 1);
+  assert.deepEqual(retry.causes, ["record-unwritten"]);
+  assert.equal(retry.rows[0]?.written, false);
+  assert.equal(retry.rows[0]?.error, "ENOSPC: no space left on device", "the row reports the new write error");
+  assert.equal(readFileSync(retry.path, "utf8"), earlierText);
+  assert.ok(readReviewDecisionRecord(retry.path, REQUEST).ok, "the earlier decision still answers its own request");
+  // ENOSPC refuses the row too: the earlier decision is preserved all the same.
+  const noRow = recordRun({ existing: earlierText, write: fullDisk, log: fullDisk });
+  assert.equal(await noRow.run, 1);
+  assert.equal(readFileSync(noRow.path, "utf8"), earlierText);
+});
+
+test("W1-T15438 a preserved decision record is refused for a different request", async () => {
+  // The retry is for an edited body: the same PR and head, another review-input digest.
+  const NEW_INPUT = `v2:${"3".repeat(64)}`;
+  const retry = recordRun({ existing: await earlierDecision(), inputDigest: NEW_INPUT, write: fullDisk });
+  assert.equal(await retry.run, 1);
+  const forNew = readReviewDecisionRecord(retry.path, requestFor(HEAD, NEW_INPUT));
+  assert.match(forNew.ok ? "" : forNew.reason, /answers another request: its review_input_digest is/);
+  // The binding covers every part of the request: a later head and another PR are refused alike.
+  const laterHead = readReviewDecisionRecord(retry.path, requestFor("a".repeat(40)));
+  assert.match(laterHead.ok ? "" : laterHead.reason, /its request_head_sha is "c{40}", this request's is "a{40}"/);
+  const otherPr = readReviewDecisionRecord(retry.path, { ...REQUEST, prNumber: 8 });
   assert.match(otherPr.ok ? "" : otherPr.reason, /its pr_number is 7, this request's is 8/);
+  assert.ok(readReviewDecisionRecord(retry.path, REQUEST).ok, "positive control: it still answers its own request");
 });
 
 test("W1-T15438 a decision record with a missing or malformed field is refused, naming it", () => {

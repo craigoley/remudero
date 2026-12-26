@@ -128,6 +128,48 @@ export function readingEveryCheckRunAttempt<O>(owner: string, repo: string, sha:
   };
 }
 
+/** One page of a head's check-runs listing, as REST answers it. */
+interface CheckRunListing { total_count?: number; check_runs?: RestCheckRun[] }
+
+const CHECK_RUN_PAGE_SIZE = 100;
+
+/** `next` appended to `sofar`, keeping GitHub's order. A run registered between two reads moves an older one onto the
+ *  next page, so a run already in hand is not added twice. */
+function withCheckRunPage(sofar: CheckRunListing | undefined, next: CheckRunListing | undefined): CheckRunListing {
+  const held = sofar?.check_runs ?? [];
+  const ids = new Set(held.map((run) => run.id));
+  return {
+    total_count: next?.total_count ?? sofar?.total_count,
+    check_runs: [...held, ...(next?.check_runs ?? []).filter((run) => run.id === undefined || !ids.has(run.id))],
+  };
+}
+
+/** Whether GitHub counts more runs than are in hand. Only a full page can have another one behind it. */
+function hasMoreCheckRuns(listing: CheckRunListing | undefined): boolean {
+  const held = listing?.check_runs?.length ?? 0;
+  return held >= CHECK_RUN_PAGE_SIZE && typeof listing?.total_count === "number" && held < listing.total_count;
+}
+
+/** `sofar` with one more page. A page that adds no run while GitHub still counts more throws: a partial set of checks is
+ *  unreadable, never a rollup, because a required check it lacks reads as one that never started. */
+function joinCheckRunPage(sofar: CheckRunListing, next: CheckRunListing | undefined, sha: string): CheckRunListing {
+  const joined = withCheckRunPage(sofar, next);
+  if (joined.check_runs!.length === sofar.check_runs!.length && hasMoreCheckRuns(joined)) {
+    throw new Error(`check runs for ${sha}: read ${joined.check_runs!.length}, fewer than GitHub's total_count`);
+  }
+  return joined;
+}
+
+/** Keep a check-runs response under its first page's path, with later pages joined in the order the rollup holds them:
+ *  {@link rollupForAsync}'s rows and these runs are matched by position. Any other response is ignored. */
+export function rememberCheckRunPages(kept: Map<string, unknown>, args: string[], response: unknown): void {
+  const path = args[1];
+  if (path === undefined || !path.includes("/check-runs?")) return;
+  const first = path.replace(/&page=\d+$/, "");
+  kept.set(first, first === path ? response
+    : withCheckRunPage(kept.get(first) as CheckRunListing | undefined, response as CheckRunListing | undefined));
+}
+
 /** The COMBINED commit status for a head SHA — where `remudero-review` (a commit status, not a
  *  check run) lives. The sweep's review lane is blind without this half. */
 export function combinedStatusRestArgs(owner: string, repo: string, sha: string): string[] {
@@ -396,7 +438,10 @@ export function rollupFor(owner: string, repo: string, sha: string, fetch: GhApi
 }
 
 function* rollupSteps(owner: string, repo: string, sha: string, fetch: GhApiFetcher): GhReadSteps<RestRollupEntry[]> {
-  const runs = (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as { check_runs?: RestCheckRun[] };
+  let runs = (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as CheckRunListing;
+  for (let page = 2; hasMoreCheckRuns(runs); page += 1) {
+    runs = joinCheckRunPage(runs, (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha, { page }))) as CheckRunListing, sha);
+  }
   const combined = (yield* ghRead(fetch, combinedStatusRestArgs(owner, repo, sha))) as { statuses?: RestStatus[] };
   const checks = runs?.check_runs ?? [];
   const listing = needsWorkflowIdentity(checks)
@@ -411,7 +456,10 @@ export async function rollupForAsync(
   sha: string,
   fetch: (args: string[]) => unknown,
 ): Promise<RestRollupEntry[]> {
-  const runs = (await fetch(checkRunsRestArgs(owner, repo, sha))) as { check_runs?: RestCheckRun[] };
+  let runs = (await fetch(checkRunsRestArgs(owner, repo, sha))) as CheckRunListing;
+  for (let page = 2; hasMoreCheckRuns(runs); page += 1) {
+    runs = joinCheckRunPage(runs, (await fetch(checkRunsRestArgs(owner, repo, sha, { page }))) as CheckRunListing, sha);
+  }
   const combined = (await fetch(combinedStatusRestArgs(owner, repo, sha))) as { statuses?: RestStatus[] };
   const checks = runs?.check_runs ?? [];
   const listing = needsWorkflowIdentity(checks)
@@ -440,7 +488,7 @@ export interface HeadReadCounts {
 }
 
 /** A head's own rollup reads: check-runs, combined status and the runs-for-head listing. */
-const HEAD_READ_PATH = /^repos\/[^/]+\/[^/]+\/(?:commits\/([0-9a-f]{40})\/(?:check-runs\?per_page=100|status)|actions\/runs\?head_sha=([0-9a-f]{40})&per_page=100)$/;
+const HEAD_READ_PATH = /^repos\/[^/]+\/[^/]+\/(?:commits\/([0-9a-f]{40})\/(?:check-runs\?per_page=100(?:&page=\d+)?|status)|actions\/runs\?head_sha=([0-9a-f]{40})&per_page=100)$/;
 
 function headReadSha(args: string[]): string | undefined {
   if (args.length !== 2 || args[0] !== "api") return undefined;
@@ -678,6 +726,8 @@ export interface BoardPrRest {
   /** REST's current `head.sha`; empty only when GitHub omitted it from a malformed/legacy row. */
   headRefOid: string;
   body: string;
+  /** W1-T18934: `body` lacks part of the pull request's text, so a marker missing from it proves nothing. */
+  bodyCut?: true;
   autoMergeRequest: unknown;
   title: string;
   /** REST's `updated_at`. Not rendered — the delta's stop key. */

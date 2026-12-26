@@ -15,6 +15,16 @@
 # the worktree does not hold it (W1-T15239, W1-T18501 and W1-T18631 twice each).
 # R137: sixteen tasks ask for the record their worktree lacks (W1-T15686, W1-T15688, W1-T15711, W1-T15801, W1-T15802,
 # W1-T15803, W1-T15805, W1-T15807, W1-T16190, W1-T17397, W1-T17401, W1-T17849, W1-T18054, W1-T18720, W1-T18841, W1-T18906).
+# R138: W1-T15730, W1-T15732, W1-T15769, W1-T15772 and W1-T15794 each ask for their record from the ops catalog, and
+# W1-T18371 needs PR numbers that only the private catalog holds.
+# R139: #24054 (W1-T15349, merged 17:47Z) makes the brief name a record path only where the worker holds it. Five recons
+# on base aa95c193db, which contains #24054, still ask for their record ~32 minutes later (W1-T15457, W1-T15678, W1-T15679,
+# W1-T15825, W1-T15859), as do W1-T15757, W1-T15806, W1-T15852, W1-T18212, W1-T18694, W1-T18896 and W1-T18971. The brief's
+# wording changed; the record's absence did not. No discharge is claimed (DR-18(i)); the falsifier does not match.
+# R140: seventeen harvest items ask for the task record from the ops catalog (W1-T18867, W1-T18997, W1-T18950, W1-T15828,
+# W1-T18733, W1-T15925 and W1-T15944 among them, all seven of which shipped). No discharge is claimed; the falsifier does not match.
+# R142: seven research items across six tasks (W1-T18736 x2, W1-T18740, W1-T18309, W1-T18311, W1-T16009, W1-T18202) ask for the
+# ledger rows, TAP output or fixture path their filing cited, which only an authorized ops session or the private catalog holds.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

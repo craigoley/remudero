@@ -1038,6 +1038,27 @@ export function renderFixPrompt(opts: {
       ? renderUnmetCriteria(opts.evidence.review!)
       : `(no single criterion is unmet — the review floor's overall verdict is: ${summary})`;
 
+  if (mode === "body-coverage" && opts.harnessCommits) {
+    // W1-T15944: a shell-less worker cannot edit the PR body, and the harness repairs it automatically
+    // before dispatch; the shell-bearing wording below stays intact.
+    return [
+      header,
+      ...constraintBlock,
+      ...scopeBlock,
+      ...skillsBlock,
+      `The review gate is FAILING on ${n} unmet acceptance criteri${n === 1 ? "on" : "a"} whose reviewer`,
+      `reason is a PROOF-KEYWORD COVERAGE gap — the report text never mentions the proof, this is`,
+      `NOT an executed failure. The harness owns the PR body and repairs its Acceptance block`,
+      `automatically before this round is dispatched; do NOT edit the PR body. Change code ONLY if the`,
+      `body's claim would actually be FALSE — never patch code just to satisfy keywords (the #157/#143`,
+      `lesson). Flag any remaining body wording concern with an \`action:\` line under '## Follow-ups'.`,
+      `Review summary: ${summary}`,
+      "",
+      list,
+      ...footer,
+    ].join("\n");
+  }
+
   if (mode === "body-coverage") {
     return [
       header,
@@ -1559,6 +1580,8 @@ export function renderImplementPromptWithParts(
   capabilityContextPart = "",
   prerequisiteOutcomePart = "",
   ledgerEvidencePart = "",
+  // W1-T18822: `taskRecordDelivery`'s answer, for the OUTPUT CONTRACT's record sentence.
+  recordDelivery: "pointer" | "inline" = "pointer",
 ): { prompt: string; parts: Array<{ name: string; value: string }> } {
   const parts = implementPromptParts(
     task, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart, harnessCommits,
@@ -1604,7 +1627,7 @@ export function renderImplementPromptWithParts(
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
     // worker was told at turn 0, never a re-derived/paraphrased copy.
-    ...outputContractLines(task.id, harnessCommits),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
   return { prompt, parts };
 }

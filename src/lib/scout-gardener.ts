@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 
@@ -22,7 +22,7 @@ import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { exchangeRepeats, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatHeld, type RepeatPorts } from "./scout-repeats.js";
+import { exchangeRepeats, isAttemptEnd, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatHeld, type RepeatPorts } from "./scout-repeats.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -120,6 +120,8 @@ export interface ScoutSymptom {
   investigated?: boolean;
   /** W1-T18568: `step` names a cause, not a ledger step: one task or pull request kept ending this way on some daemon. */
   repeat?: RepeatFault;
+  /** W1-T18977: another test, on main or claimed by a task record, already has the name this step gives. */
+  nameTaken?: boolean;
 }
 
 type ScoutFilingSymptom = Omit<ScoutSymptom, "reasons"> & { reasons?: string[] };
@@ -259,6 +261,7 @@ function scoutWriters(repoRoot: string, step: string, corpus = scoutSourceTexts(
 /** The files that hold a repeated ending's own words, one that writes them first; without any, those that write its step. */
 function repeatWriters(repoRoot: string, fault: RepeatFault): string[] {
   const corpus = scoutSourceTexts(repoRoot);
+  if (!isAttemptEnd(fault.step)) return scoutWriters(repoRoot, fault.step, corpus);
   const phrase = repeatPhrase(fault.ending);
   const holding = corpus.filter((f) => f.path.startsWith("src/") && f.text.includes(phrase))
     .map((f) => ({ path: f.path, writes: countScoutStepLiterals(f.path, f.text, phrase, undefined, { logged: true }) }));
@@ -537,15 +540,17 @@ export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: n
 /**
  * The steps a queued task, or a task merged in the trailing window, already cites (the backlog gardener's
  * own citation rule), plus the steps a gardener's scorecard prices. A covered symptom is never filed.
+ * W1-T18967: a withdrawn task that names its successor covers its steps for as long as the successor would cover its own.
  */
 export function scoutCoveredSteps(plan: PlanInventory, merged: ReadonlyMap<string, number>, nowMs: number, priced: ReadonlySet<string>): Set<string> {
   const covered = new Set<string>(priced);
   const since = nowMs - SCOUT_MERGED_COVERAGE_MS;
   const openIds = new Set(plan.open.map((o) => o.id));
+  const retired = new Set(plan.all.flatMap((t) => (t.retirement === undefined ? [] : [t.id])));
+  const covers = (id: string): boolean => openIds.has(id) || (merged.get(id) ?? -Infinity) >= since;
   for (const task of plan.all) {
-    const queued = openIds.has(task.id);
-    const at = merged.get(task.id);
-    if (!queued && !(at !== undefined && at >= since)) continue;
+    const next = task.retirement === undefined ? undefined : task.superseded_by;
+    if (!covers(task.id) && !(next !== undefined && !retired.has(next) && covers(next))) continue;
     for (const step of backlogCitedSteps(task)) covered.add(step);
     if (typeof task.origin === "string" && task.origin.startsWith("scout:")) covered.add(task.origin.slice("scout:".length));
   }
@@ -595,7 +600,8 @@ function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: Readonl
   const open = new Set(plan.open.map((t) => t.id));
   const phrase = repeatPhrase(fault.ending).toLowerCase();
   // One plain word, such as "refused", stands in many unrelated tasks, so such a task must name the step too.
-  const words = /^[a-z]+$/.test(phrase) ? [phrase, fault.step.toLowerCase()] : [phrase];
+  // An error step (W1-T19001) is a cause of its own, whatever its rows say.
+  const words = !isAttemptEnd(fault.step) ? [fault.step.toLowerCase()] : /^[a-z]+$/.test(phrase) ? [phrase, fault.step.toLowerCase()] : [phrase];
   const names = (t: Task): boolean => {
     const text = `${t.title}\n${t.rationale ?? ""}`.replace(/\s+/g, " ").toLowerCase();
     return words.every((word) => text.includes(word));
@@ -622,7 +628,9 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const faults = repeatFaults(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS), [REPEATS_READ_STEP]));
   const repeats = faults.map((fault) => ({ cause: fault.cause, covered_by: repeatTrackers(fault, plan, merged, nowMs), ...(fault.held ? { held: fault.held } : {}) }));
   repeats.forEach(({ cause, covered_by }) => { if (covered_by.length > 0) covered.add(cause); });
-  symptoms.push(...faults.filter((fault) => fault.held === undefined).map((repeat) => {
+  // A step the scout already sees in core's own ledger is that symptom, not a second one.
+  const own = new Set(symptoms.map((s) => s.step));
+  symptoms.push(...faults.filter((fault) => fault.held === undefined && !own.has(fault.step)).map((repeat) => {
     const total = repeat.days.reduce((sum, day) => sum + day.rows, 0);
     return { step: repeat.cause, older: 0, newer: total, total, files: [], reasons: [], repeat };
   }));
@@ -631,7 +639,8 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const unprioritized = plan.open.filter((t) => t.priority === undefined).length;
   const unprioritizedShare = plan.open.length === 0 ? 0 : unprioritized / plan.open.length;
   const blocked = unprioritizedShare > SCOUT_UNPRIORITIZED_SHARE_BOUND;
-  const selected = blocked ? [] : uncovered.slice(0, budget);
+  const claimed = new Set(plan.all.flatMap((t) => testNames(t.files ?? [])));
+  const selected = blocked ? [] : uncovered.slice(0, budget).map((s) => (claimed.has(scoutStem(s.step)) ? { ...s, nameTaken: true } : s));
   // Survival reads only the steps a scout-filed task names, from one window before the oldest tracked merge.
   const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
   const oldestMerge = Math.min(nowMs, ...plan.all.flatMap((t) => (t.origin?.startsWith("scout:") && merged.has(t.id) ? [merged.get(t.id)!] : [])));
@@ -659,8 +668,12 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.step)).map((s) => s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, survival: outcome, tracked };
 }
 
-/** The test a filed record's acceptance proof names, one per symptom. */
-const scoutTestPath = (step: string, files: readonly string[]): string => newTestPath(`scout-${slug(step, 60).replace(/-+$/, "")}`, files, "scout-gardener");
+const scoutStem = (step: string): string => `scout-${slug(step, 60).replace(/-+$/, "")}`;
+/** The name of a filing's test and record, one per symptom; with the task's own id where another test has the plain name. */
+const filingStem = (symptom: ScoutFilingSymptom, taskId: string): string =>
+  symptom.nameTaken ? `${scoutStem(symptom.step)}-${taskId.toLowerCase()}` : scoutStem(symptom.step);
+/** The bare names of the test files among `paths`: no two test files may share one, whatever their folders. */
+const testNames = (paths: readonly string[]): string[] => paths.flatMap((path) => /([^/\\]+)\.test\.ts$/.exec(path)?.[1] ?? []);
 
 /**
  * Render ONE uncovered symptom as a single-record shard; `refused` names the lint checks that blocked it.
@@ -676,18 +689,26 @@ export function scoutShard(symptom: ScoutFilingSymptom, taskId: string, populati
 }
 
 /** What a repeated fault's record says: the limit it reached, and each daemon's count for each such day, those with none too. */
-const repeatLines = (fault: RepeatFault): string[] => [
+const repeatLines = (fault: RepeatFault): string[] => isAttemptEnd(fault.step) ? [
   `The same task or pull request ended the ledger step ${fault.step} with ${JSON.stringify(fault.ending)} at least ${fault.limit} times in one UTC day. Each end is a paid attempt that made no progress.`,
   ...[...new Set(fault.days.map((d) => d.day))].sort().reverse().map((day) => `${day}: ${fault.days.filter((d) => d.day === day)
     .map((d) => `${d.instance} ${d.rows} of ${d.ends} ends${d.rows === 0 ? "" : `, at most ${d.most} for one (${d.subject})`}`).join("; ")}.`),
   "When one daemon has many and another has none, look first at what differs between the two: their repository, settings or age of code.",
   "Fix what makes the attempt end this way. A limit on attempts, or a row that is no longer written, is not a fix.",
   "No open task and no task merged in the last 7 days names this ending.",
+] : [
+  `The ledger step ${fault.step} says that something went wrong, and it landed at least ${fault.limit} times in one UTC day, spread over the day, so what it reports came back without progress.`,
+  ...[...new Set(fault.days.map((d) => d.day))].sort().reverse().map((day) => `${day}: ${fault.days.filter((d) => d.day === day)
+    .map((d) => d.rows === 0 ? `${d.instance} below the limit` : `${d.instance} ${d.rows} rows, the newest in hour ${d.subject}`).join("; ")}.`),
+  `Most rows said: ${JSON.stringify(fault.ending)}.`,
+  "First decide what the rows are. When the daemon reports a real failure, fix its cause. When they report a state that is normal for that repository, such as a file it never had, stop calling it an error there and keep the row for a real failure.",
+  "Fewer rows for the same failure is not a fix. When one daemon has many and another has none, look first at what differs between the two.",
+  "No open task and no task merged in the last 7 days names this step.",
 ];
 
 /** The record that declares `files`, a leading part of the `located` files its text names. */
 function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population: readonly number[], files: readonly string[], located: readonly string[]): { text: string; refused?: string } {
-  const testPath = scoutTestPath(symptom.step, files);
+  const testPath = newTestPath(filingStem(symptom, taskId), files, "scout-gardener");
   const recon = symptom.files.length === 0 && !symptom.investigated;
   const investigation = files.length === 0;
   const repeat = symptom.repeat;
@@ -702,6 +723,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
     taskId,
     title: investigation
       ? investigationTitle(symptom.step)
+      : repeat && !isAttemptEnd(repeat.step) ? `THE SCOUT'S REPEATED ERROR — ${repeat.step} came back all day on a daemon without progress, and no task tracks it`
       : repeat ? `THE SCOUT'S REPEATED FAULT — ${repeat.step} ended "${repeat.ending}" ${most?.most} times in one day for one task or pull request, and no task tracks it`
       : `THE SCOUT'S UNCOVERED RECURRING SYMPTOM — ${symptom.step} landed ${symptom.total} ledger rows across the trailing window and no task cites it`,
     origin: scoutOrigin(symptom.step),
@@ -719,7 +741,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
       ...(repeat ? [] : ["No queued task and no task merged in that window cites this step, and no gardener scorecard prices it."]),
       ...(investigation ? [investigationLine(symptom.step)] : [
         symptom.investigated ? `A merged investigation of this step named its writer: ${located.join(", ")}. Start there.`
-          : repeat ? `These files hold the words of this ending or write its step: ${located.join(", ")}. Start there.`
+          : repeat ? `These files ${isAttemptEnd(repeat.step) ? "hold the words of this ending or write its step" : "hold this step"}: ${located.join(", ")}. Start there.`
           : recon ? `The rows name no file; tracked source literals locate this step in: ${located.join(", ")}. Start there.`
             : `The rows themselves name these files: ${located.join(", ")}. Start there.`,
         ...(files.length < located.length ? [`This record declares only ${files.join(", ")}, the likeliest writer; the others may only read the step.`] : []),
@@ -728,12 +750,21 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
   });
 }
 
-/** The records one pass would file, as the pure core: ids are minted by the caller, one per symptom. */
+/**
+ * The records one pass would file, as the pure core: ids are minted by the caller, one per symptom.
+ * W1-T18977, OBSERVED 2026-12-25: a step filed a second time got the name of its first fix's test, in another folder, so
+ * the build (#24045) broke the one-name-per-test rule whatever it changed.
+ */
 export function scoutFilings(selected: readonly ScoutFilingSymptom[], mint: () => string, repoRoot?: string): Array<{ symptom: ScoutFilingSymptom; taskId: string; text: string; refused?: string }> {
   const population = selected.map((s) => s.total);
   const minted = new Set<string>();
-  return selected.map((symptom) => {
+  const tests = repoRoot === undefined ? undefined : join(repoRoot, "test");
+  const names = new Set(tests !== undefined && existsSync(tests) ? testNames(readdirSync(tests, { recursive: true, encoding: "utf8" })) : []);
+  return selected.map((found) => {
     const taskId = mint();
+    const stem = scoutStem(found.step);
+    const symptom = names.has(stem) ? { ...found, nameTaken: true } : found;
+    names.add(stem);
     if (minted.has(taskId)) throw new Error(`scout gardener: the id minter returned ${taskId} twice in one pass`);
     minted.add(taskId);
     const initial = scoutShard(symptom, taskId, population);
@@ -925,7 +956,7 @@ export function scoutGardenSpec(
           continue;
         }
         mkdirSync(shardDir, { recursive: true });
-        const path = join(shardDir, `${f.taskId}-scout-${slug(f.symptom.step, 60).replace(/-+$/, "")}.yaml`);
+        const path = join(shardDir, `${f.taskId}-${filingStem(f.symptom, f.taskId)}.yaml`);
         writeFileSync(path, f.text);
         written.push({ rel: relative(ws.root, path), step: f.symptom.step, origin: scoutOrigin(f.symptom.step) });
       }

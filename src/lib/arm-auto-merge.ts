@@ -62,6 +62,7 @@ import {
 } from "./plan-pr-merge-safety.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
 import { readLedgerLines, readRequiredStatusCheckContextsAsync } from "./status.js";
+import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { appendLedger } from "./ledger.js";
 import {
   SHARED_COMMITS_DETAIL_PREFIX,
@@ -666,6 +667,10 @@ function isRealArmDepsObject(deps: unknown): boolean {
 /** W1-T5284: a write or read {@link ArmDeps} lets the async driver await when `A` is true. */
 type MaybeAsync<T, A extends boolean> = A extends true ? T | Promise<T> : T;
 
+/** A read broker answers from its saved copy for GitHub's max-age (60 s). A re-read, or a read after GitHub refused a merge,
+ *  passes this so it reaches GitHub; a first read does not. */
+const ASK_GITHUB: { fresh: true } = { fresh: true };
+
 /** Injectable side effects for {@link armAutoMerge} — exported so a behavioral test drives EVERY
  *  branch (incl. the clean-status direct-merge fallback) with fakes; the real defaults are the
  *  same gh calls the function always made. W1-T5284: `ArmDeps<true>` is the same seam whose gh
@@ -679,11 +684,11 @@ export interface ArmDeps<A extends boolean = false> {
   /** W1-T2347 — see {@link REAL_ARM_DEPS_MARKER}'s own doc. Optional and never set by a fixture. */
   [REAL_ARM_DEPS_MARKER]?: true;
   /** The PR's live head sha — read over REST, never `gh --json`. */
-  headSha: (prUrl: string) => MaybeAsync<string, A>;
+  headSha: (prUrl: string, opts?: { fresh?: true }) => MaybeAsync<string, A>;
   /** The ledger lines the W1-T230 verdict gate reads. */
-  ledgerLines: () => Array<Record<string, unknown>>;
+  ledgerLines: () => ReadonlyArray<Record<string, unknown>>;
   /** Every PR's rows, for the own-file hold when {@link ledgerLines} is narrowed to one PR. Absent: `ledgerLines`. */
-  holdLedgerLines?: () => Array<Record<string, unknown>>;
+  holdLedgerLines?: () => ReadonlyArray<Record<string, unknown>>;
   /** The post-verdict review arm requires local evidence that the fleet has swept this ledger. */
   requireSweepLedger?: true;
   /** `gh pr merge --auto --squash` — arms the deferred merge; throws on refusal. W1-T1111: NO
@@ -699,7 +704,7 @@ export interface ArmDeps<A extends boolean = false> {
   /** W1-T18046 — OPTIONAL. Whether GitHub reads `prUrl` closed, merged or not. Absent, an own-file hold ends on ledger rows alone. */
   isClosed?: (prUrl: string) => MaybeAsync<boolean, A>;
   /** W1-T1280 — OPTIONAL. Fresh merge-facts reading for `prUrl`, over REST (never `--json`). */
-  readMergeFacts?: (prUrl: string) => MaybeAsync<ArmMergeFacts, A>;
+  readMergeFacts?: (prUrl: string, opts?: { fresh?: true }) => MaybeAsync<ArmMergeFacts, A>;
   /** W1-T2855 — OPTIONAL companion to {@link readMergeFacts}. When both are present,
    *  {@link attemptArm} requires fresh merge facts before every direct-merge fallback and uses
    *  this existing REST update-branch write once when the PR is behind. */
@@ -781,7 +786,7 @@ export function realArmDeps(
     headSha: (prUrl) => readHeadShaRest(prUrl),
     ledgerLines: () => {
       try {
-        return readLedgerLines(ledgerPathFor(loadConfigImpl()));
+        return liveLedgerRowsNow(ledgerPathFor(loadConfigImpl()));
       } catch {
         // an unreadable ledger is read as "no hold is RECORDED", which is what an empty line set
         // already means to automergeHoldFromLedger — never a crash on a host with no hold ledger.
@@ -886,13 +891,14 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
   return {
     ...shared,
     contributorAdmission: (prUrl, head) => runStepsAsync(armAdmissionSteps(prUrl, head, loadConfigImpl, readAdmissionRestAsync)),
-    headSha: (prUrl) => runStepsAsync(headShaSteps(prUrl, ghJsonAsync)),
+    headSha: (prUrl, opts) => runStepsAsync(headShaSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, opts))),
     // Read right after a write that may have merged the PR, so never a cached answer or a read already under way.
     isMerged: (prUrl) => runStepsAsync(isMergedSteps(prUrl, (args) => ghJsonAsync(args, undefined, undefined, { fresh: true, alone: true }))),
     isClosed: (prUrl) => runStepsAsync(isClosedSteps(prUrl, ghJsonAsync)),
-    readMergeFacts: async (prUrl) => {
+    readMergeFacts: async (prUrl, opts) => {
       const target = mergeTargetFromPrUrl(prUrl);
-      return target ? runStepsAsync(mergeFactsSteps(target.owner, target.repo, target.prNumber, ghJsonAsync)) : {};
+      return target ? runStepsAsync(mergeFactsSteps(target.owner, target.repo, target.prNumber,
+        (args) => ghJsonAsync(args, undefined, undefined, opts))) : {};
     },
     updateBranch: async (prUrl) => {
       const target = mergeTargetFromPrUrl(prUrl);
@@ -1551,11 +1557,12 @@ function* directMergePreflightSteps(
 ): Steps<DirectMergePreflightDecision> {
   if (!deps.readMergeFacts || !deps.updateBranch) return { proceed: true };
   const reused = rereads === 0 ? preArm : undefined;
+  const ask = rereads > 0 ? ASK_GITHUB : undefined;
 
   let observedHead = priorHeadSha ?? reused?.head;
   if ((observedHead === undefined || rereads > 0) && deps.headSha) {
     try {
-      observedHead = yield* step(() => deps.headSha!(prUrl));
+      observedHead = yield* step(() => deps.headSha!(prUrl, ask));
     } catch (e) {
       const headRead = { error: String((e as Error)?.message ?? e) };
       deps.say(
@@ -1583,7 +1590,7 @@ function* directMergePreflightSteps(
   let facts: ArmMergeFacts;
   let readError: string | undefined;
   try {
-    facts = reused ? reused.facts : yield* step(() => deps.readMergeFacts!(prUrl));
+    facts = reused ? reused.facts : yield* step(() => deps.readMergeFacts!(prUrl, ask));
   } catch (e) {
     const failedRead = { error: String((e as Error)?.message ?? e) };
     facts = {};
@@ -1949,7 +1956,7 @@ function* ownFilesBeforeArmSteps(
     for (let reread = 1; facts.behindBy === undefined && reread <= PLAN_PR_UNKNOWN_MAX_REREADS; reread++) {
       deps.say(`automerge.direct_merge_preflight_reread (W1-T17812): behind_by unread; re-read ${reread}/${PLAN_PR_UNKNOWN_MAX_REREADS} in this pass: ${prUrl}`);
       yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
-      facts = yield* step(() => deps.readMergeFacts!(prUrl));
+      facts = yield* step(() => deps.readMergeFacts!(prUrl, ASK_GITHUB));
     }
   } catch (e) {
     const failedRead = { error: String((e as Error)?.message ?? e) };
@@ -2509,7 +2516,10 @@ function* attemptArmSteps(
         deps.say(`automerge.arm_base_moved_retry (W1-T17874): main moved during the merge; retry ` +
           `${baseMovedRetries + 1}/${ARM_BASE_MOVED_MAX_RETRIES} starts over with every check: ${prUrl}`);
         yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
-        return yield* attemptArmSteps(prUrl, deps, passContext, priorHeadSha, isDraft, baseMovedRetries + 1);
+        // Main moved, so a saved distance from main is wrong: every read of this pull request's facts asks GitHub again.
+        const readMergeFacts = deps.readMergeFacts;
+        const again = { ...deps, readMergeFacts: (url: string, opts?: { fresh?: true }) => readMergeFacts(url, url === prUrl ? ASK_GITHUB : opts) };
+        return yield* attemptArmSteps(prUrl, again, passContext, priorHeadSha, isDraft, baseMovedRetries + 1);
       }
     }
     // GitHub REFUSES to enable auto-merge on an ALREADY-mergeable PR ("Pull request is in clean
@@ -2554,7 +2564,7 @@ function* attemptArmSteps(
         // byte-for-byte and the refusal below is unchanged from W1-T1255.
         if (deps.readMergeFacts && mergeDirectRefusalMayBeUnsettled(msg3)) {
           for (let read = 1; read <= REST_MERGE_UNSETTLED_MAX_READS; read++) {
-            const facts = yield* step(() => deps.readMergeFacts!(prUrl));
+            const facts = yield* step(() => deps.readMergeFacts!(prUrl, ASK_GITHUB));
             if (facts.mergeable === "CONFLICTING") {
               deps.say(
                 `automerge.rate_limited_rest_merge_conflict (W1-T1280): mergeFactsFromRest settled ` +
@@ -2824,7 +2834,7 @@ function* mergeDirectAfterPreflightSteps(
     // and retry the write once. `readMergeFacts` is optional — absent, this block is skipped.
     if (deps.readMergeFacts && mergeDirectRefusalIsBaseModified(msg2)) {
       for (let read = 1; read <= REST_MERGE_UNSETTLED_MAX_READS; read++) {
-        const facts = yield* step(() => deps.readMergeFacts!(prUrl));
+        const facts = yield* step(() => deps.readMergeFacts!(prUrl, ASK_GITHUB));
         if (facts.mergeable === "CONFLICTING") {
           deps.say(
             `automerge.clean_status_direct_merge_conflict (W1-T11259): settled CONFLICTING on read ` +
@@ -2942,7 +2952,7 @@ function planPrMergeabilityUnknown(facts: ArmMergeFacts): boolean {
   return facts.mergeableState === "unknown" || facts.mergeable === "UNKNOWN";
 }
 
-function planPrUnknownElapsedMs(rows: Array<Record<string, unknown>>, prUrl: string, head: string, now: number): number {
+function planPrUnknownElapsedMs(rows: ReadonlyArray<Record<string, unknown>>, prUrl: string, head: string, now: number): number {
   let firstHeldAt = now;
   for (const row of rows) {
     if (row.step !== "automerge.plan_pr_held" || row.pr_url !== prUrl || row.prior_head_sha !== head ||
@@ -2953,7 +2963,7 @@ function planPrUnknownElapsedMs(rows: Array<Record<string, unknown>>, prUrl: str
   return now - firstHeldAt;
 }
 
-function planPrUnknownWasEscalated(rows: Array<Record<string, unknown>>, prUrl: string, head: string): boolean {
+function planPrUnknownWasEscalated(rows: ReadonlyArray<Record<string, unknown>>, prUrl: string, head: string): boolean {
   return rows.some((row) => row.step === "automerge.plan_pr_mergeability_unknown_escalated" &&
     row.pr_url === prUrl && row.prior_head_sha === head);
 }
@@ -2982,7 +2992,7 @@ function* attemptPlanPrMergeSteps(
       facts = yield* step(() => readMergeFacts(prUrl));
       for (let retry = 0; retry < PLAN_PR_UNKNOWN_MAX_REREADS && planPrMergeabilityUnknown(facts); retry++) {
         yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
-        facts = yield* step(() => readMergeFacts(prUrl));
+        facts = yield* step(() => readMergeFacts(prUrl, ASK_GITHUB));
       }
     } catch (e) {
       // held, and the read failure rides on the result and the say line below.

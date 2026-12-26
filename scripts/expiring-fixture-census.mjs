@@ -532,6 +532,8 @@ function inheritanceStampKey(stampText) {
 
 /** A literal stamp or a supported expression based on a preceding clock binding. */
 function stampOnLine(line, row, constants, offset) {
+  // Both patterns below hold the field's name as it is written, so a line without it can match neither.
+  if (!line.includes(row.field)) return undefined;
   const literal = stampRe(row.field).exec(line);
   if (literal) return { stampText: literal[1], named: false };
   // The regex bounds the parse work. Only a property at that exact source position can supply a named stamp.
@@ -947,6 +949,11 @@ export function isBlocked({ reported, populationDrop = [] }) {
   });
 }
 
+/** A shifted-run verdict as one report line prints it. */
+function describeProof(proof) {
+  return `${proof.verdict}${proof.reason ? ` -- ${proof.reason}` : ` -- ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`}`;
+}
+
 /** ISO day for a report line — the DATE IT GOES RED is the whole point of the output. */
 export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
@@ -982,7 +989,7 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
       out.push(`  - ${r.file}:${r.line}  ${r.field}="${r.stamp}" vs ${r.threshold}  --  goes red ${expiryDay(r.expiresAt)} (${r.daysLeft.toFixed(1)}d)${owner}`);
       const proof = r.verification;
       if (proof) {
-        out.push(`    ${proof.verdict}${proof.reason ? ` -- ${proof.reason}` : ` -- ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`}`);
+        out.push(`    ${describeProof(proof)}`);
         if (proof.verdict === "shifted_passed") {
           out.push(`    ${EXEMPT_MARKER} -- suite remains green across the crossing; ${proof.pass}/${proof.tests} pass with Date.now shifted +${proof.shiftDays}d`);
         }
@@ -998,6 +1005,9 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
       out.push(`  ${n} of these ${n === 1 ? "is" : "are"} ALREADY crossing on the base ref, so this diff did not plant ${n === 1 ? "it" : "them"}.`);
       out.push(`  Every open PR is seeing the same ${n === 1 ? "one" : n}, and each will pay this diagnosis separately until the`);
       out.push(`  base is repaired -- so fix it THERE, in one change, rather than defusing it per branch.`);
+      out.push(`  Repair owner: the gate gardener's defuse lane (src/lib/gate-gardener.ts) judges each inherited crossing`);
+      out.push(`  with a shifted run and files the repair when that run calls for one; a passing shifted run files nothing.`);
+      out.push(`  No per-branch follow-up is needed.`);
     }
   }
   if (populationDrop.length === 0 && reported.length === 0) {
@@ -1008,7 +1018,10 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
   }
   if (exempt.length > 0) {
     out.push(`  ${exempt.length} fixture(s) exempted by marker, each with its reason on the line:`);
-    for (const e of exempt) out.push(`    - ${e.file}:${e.line}`);
+    for (const e of exempt) {
+      const measured = e.verification ? `  ${describeProof(e.verification).replace(/\s*\n\s*/g, " ")}` : "";
+      out.push(`    - ${e.file}:${e.line}${measured}`);
+    }
   }
   return out.join("\n");
 }
@@ -1160,11 +1173,15 @@ export async function main({
     readBaseFile,
   });
   // JSON exemptions belong to every reading suite; a shifted run of the JSON itself proves nothing.
-  const suiteCrossings = result.reported.filter(row => !row.file.endsWith(".json"));
-  if (suiteCrossings.some(crossingIsNear)) {
+  // A marker is measured too (W1-T15643), in its own batch: a waived suite that hangs the run must not
+  // cost a reported crossing its verdict. Exempt verdicts are printed only; `isBlocked` never reads them.
+  const batches = [result.reported, result.exempt]
+    .map(rows => rows.filter(row => !row.file.endsWith(".json")))
+    .filter(rows => rows.some(crossingIsNear));
+  if (batches.length > 0) {
     const shared = await loadGateGardener();
     const batched = runSuites ?? (runSuite ? perFileRunSuites(runSuite) : (files, days) => shared.runSuitesShifted(repoRoot, files, days));
-    proveNearCrossings(suiteCrossings, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
+    for (const rows of batches) proveNearCrossings(rows, batched, shared.DEFUSE_CONTROL_SHIFT_DAYS);
   }
   const populationDrop = refusePopulationDrop(result.populationByFile, recordedPopulationByFile);
   const report = formatReport({ ...result, populationDrop });

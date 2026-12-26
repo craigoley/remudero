@@ -61,7 +61,7 @@ import { bootstrapConfirmed, fileTargetJobStore, ghProductBuildTarget, nativeTar
 import { playReportIntake, type PlayReportsOptions } from "../../lib/play-reports.js";
 import { productNotesPlanner, productNotesRunRecorded, type ProductNotesPlannerOptions } from "../../lib/product-notes.js";
 import { gardenPrState } from "../../lib/gardener.js";
-import { drainedQueuePlanner, findRegisteredProduct, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
+import { drainedQueuePlanner, findRegisteredProduct, openPullRequestReader, type OpenPullRequestRow, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
 import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
@@ -90,7 +90,7 @@ import { appendLedger, markDaemonProcessActor } from "../../lib/ledger.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "../../lib/clock.js";
 import { getHeapStatistics } from "node:v8";
 import { sweepInflightLocksWithReceipts } from "../../lib/benchmark-run.js";
-import { ledgerMemoHolders, readLedgerUnionRawLinesAsync, readLedgerUnionRawLinesSync, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
+import { bookRecordReadsWith, ledgerMemoHolders, readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
 import { runsBundled } from "../../lib/child-entry-argv.js";
 import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
@@ -114,7 +114,7 @@ import {
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
 import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type LedgerSnapshot, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
-import { DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
+import { addedLinesFromPullFiles, DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
 import { startDaemonHeapProfiler } from "../../lib/daemon-heap-profiler.js";
@@ -125,6 +125,9 @@ import { createBuildShareBook } from "../../lib/product-build-share.js";
 import { readHeapAdmissionHoldMode } from "../../lib/daemon-heap-admission-hold.js";
 import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackReclaimer, installDaemonSlackReclaimer, readDaemonMemoryPolicy } from "../../lib/daemon-memory-policy.js";
 import { workerThreads } from "../../lib/worker-heaps.js";
+import { enterKeptRead, keptLedgerReads, keptReads } from "../../lib/kept-reads.js";
+import { githubHttpReadStoreSize } from "../../lib/github-http-read.js";
+import { sharedLiveLedgerRowsSize } from "../../lib/live-ledger-tail.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
 import { activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
 import { publishingFootprintIo, sharedDaemonFootprintPath } from "../../lib/shared-daemon-footprint.js";
@@ -191,7 +194,10 @@ export function daemonDrainedQueueDeps(ctx: {
   operation?: Partial<ProductPlanOperationOptions>;
   prState?: ProductNotesPlannerOptions["prState"];
   plays?: Partial<PlayReportsOptions>;
-}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes"> {
+  /** This target's open pull requests as last read, and a test seam for the read of their files. */
+  openRows?: () => readonly OpenPullRequestRow[] | undefined;
+  readPullFiles?: Parameters<typeof openPullRequestReader>[0]["text"];
+}): Pick<DaemonDeps, "drainedQueuePlan" | "planProductNotes" | "openPrTitles"> {
   const { target } = ctx;
   if (target.isSelf || target.dryRun || ctx.explicitPlan) return {};
   const wanted = `${target.owner}/${target.repo}`.toLowerCase();
@@ -226,6 +232,7 @@ export function daemonDrainedQueueDeps(ctx: {
     ...ctx.plays,
   });
   return {
+    openPrTitles: ctx.openRows && openPullRequestReader({ repository, rows: ctx.openRows, addedLines: addedLinesFromPullFiles, text: ctx.readPullFiles }),
     // W1-T18324: the operator's notes on this product, planned even while other tasks are queued.
     planProductNotes: async (tick) => {
       const nextLookMs = await readPlays();
@@ -370,6 +377,32 @@ export function daemonApprovalJobPump(input: {
     approve: (proposalId) => input.gateway.approve(proposalId) }, input.intervalMs);
 }
 
+type CashProbeError = { code?: string; param?: string; message?: string };
+type CashProbePayload = CashProbeError & { error?: CashProbeError | string; detail?: string };
+
+/** W1-T15769: the three body shapes the empty-messages probe meets: `{error:{...}}`, `{error:"text"}` and the flat
+ *  `{message,code,param}` an open-weight serving layer returns. A field of the wrong type reads as absent. */
+function cashProbeError(payload: CashProbePayload | null | undefined): CashProbeError | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const text = (v: unknown) => (typeof v === "string" ? v : undefined);
+  const source = payload.error && typeof payload.error === "object" ? payload.error : payload;
+  const message = text(source.message) ?? text(payload.detail) ?? text(payload.error);
+  const code = text(source.code);
+  const param = text(source.param);
+  return code === undefined && param === undefined && message === undefined ? undefined : { code, param, message };
+}
+
+/** W1-T15769: a reply that proves the deployment exists and failed only on the empty request: a 400 that names the
+ *  request's messages, input or empty content, or the 404 `api_not_supported` a deployment answers on a route it does
+ *  not serve. DeploymentNotFound, any other status and any other 400 stay unread. */
+export function cashProbeReplyReadsReachable(reply: { status: number; error?: CashProbeError }): boolean {
+  const error = reply.error;
+  if (reply.status === 404) return error?.code === "api_not_supported";
+  if (reply.status !== 400) return false;
+  return error?.code === "OperationNotSupported" || error?.param === "messages" || error?.param === "input" ||
+    /messages|\binput\b|empty (?:request )?content|content (?:is |must be )?(?:empty|required)/i.test(error?.message ?? "");
+}
+
 /** W1-T16315: a deployment reads reachable, absent, unreadable or TIMED OUT. Only a probe that failed with the shared
  *  startup signal already aborted timed out. */
 async function reachableCashDeployments(config: Config, priorDeployments: string[] = []): Promise<{
@@ -398,8 +431,8 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
     if (response.status !== 400 && response.status !== 404) {
       throw new Error(`deployment check returned HTTP ${response.status}`);
     }
-    const payload = await response.json() as { error?: { code?: string; param?: string; message?: string } };
-    return { status: response.status, error: payload.error };
+    const payload = await response.json() as CashProbePayload;
+    return { status: response.status, error: cashProbeError(payload) };
   };
   await Promise.all(candidates.map(async (name) => {
     const target = cashDeploymentTarget(config, name);
@@ -423,8 +456,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
         confirmedAbsentDeployments.add(name);
         return;
       }
-      if (reply.status === 400 && (reply.error?.code === "OperationNotSupported" ||
-        reply.error?.param === "messages" || /messages/i.test(reply.error?.message ?? ""))) {
+      if (cashProbeReplyReadsReachable(reply)) {
         deployments.push(name);
         return;
       }
@@ -800,6 +832,8 @@ export interface GardenBuildContext {
 /** W1-T15247: the daemon sets this on a judge child's argv when its ops view answers ok; a getter cannot cross into a
  *  child, so the child rebuilds that view from the kept last good snapshot. */
 export const GARDEN_OPS_CACHE_FLAG = "--ops-cache";
+/** W1-T18933: what the two sweep passes take as a boot plan. They ask for the current plan on every pass and keep this one. */
+const NO_BOOT_PLAN: Plan = { tasks: [], byId: new Map() };
 
 /** W1-T15247: the feed's cached view, only while the named plan destination is the repository the feed reads.
  *  Undefined before the feed exists. */
@@ -911,7 +945,7 @@ export function createNativeTargetRepository(root: string, owner: string, repo: 
   const ledgerPath = ledgerPathFor({ root });
   const state = join(root, "state", "target-repositories", encodeURIComponent(owner.toLowerCase()), encodeURIComponent(repo.toLowerCase()));
   const cache = createDispatchBreakerCache();
-  let snapshot: Pick<LedgerSnapshot, "lines" | "index"> | undefined;
+  let snapshot: ReturnType<typeof readLedgerSnapshot> | undefined;
   let details = new Map<string, DispatchBreakerDetail>();
   let branches: ReturnType<NonNullable<GitHub["listOpenHeadBranches"]>> | undefined;
   let branchesRead = false;
@@ -1641,25 +1675,29 @@ export function freshnessRestartLadder(rows: FreshnessRestartValues): { scoreLim
  *  `daemon.first_tick_read` row (`done`). W1-T18559: private tasks give each tick a new plan object, so
  *  `earlyForOtherPlan` offers the early read to review and merging once, and dispatch reads again. */
 function firstTickReadOf<I extends { plan: Plan }, T extends { openPrError?: string }>(
-  read: (input: I) => Promise<ReadGeneration<T>>, plan: Plan, log: (step: string, extra?: Record<string, unknown>) => void,
+  read: (input: I) => Promise<ReadGeneration<T>>, bootPlan: Plan, log: (step: string, extra?: Record<string, unknown>) => void,
   clock: Clock, onEarlyRead: (startedAtMs: number) => void,
 ): ((input: I) => Promise<ReadGeneration<T>>) & {
   earlyForOtherPlan: (other: Plan) => Promise<{ generation: ReadGeneration<T>; done: () => void } | undefined>;
 } {
   const startedAtMs = clock.now();
   let settledAtMs: number | undefined;
-  const early: Promise<{ generation?: ReadGeneration<T>; reason?: string }> = read({ plan } as I)
-    .then((generation) => ({ generation }))
-    .catch((error: unknown) => ({ reason: String((error as Error)?.message ?? error).slice(0, 300) }))
-    .finally(() => { settledAtMs = clock.now(); });
-  let taken = false;
+  // W1-T18933: this lives as long as the daemon, so it drops the plan and the read once the read has been taken.
+  let boot: { plan: Plan; early: Promise<{ generation?: ReadGeneration<T>; reason?: string }> } | undefined = {
+    plan: bootPlan,
+    early: read({ plan: bootPlan } as I)
+      .then((generation) => ({ generation }))
+      .catch((error: unknown) => ({ reason: String((error as Error)?.message ?? error).slice(0, 300) }))
+      .finally(() => { settledAtMs = clock.now(); }),
+  };
   let firstAskedAtMs: number | undefined;
   const writeRow = (askedAtMs: number, source: string, extra: Record<string, unknown>) =>
     log("daemon.first_tick_read", { source, first_tick_read_ms: clock.now() - askedAtMs,
       first_tick_read_overlap_ms: Math.max(0, Math.min(settledAtMs ?? askedAtMs, askedAtMs) - startedAtMs), ...extra });
   const firstRead = async (input: I): Promise<ReadGeneration<T>> => {
-    if (taken) return read(input);
-    taken = true;
+    if (boot === undefined) return read(input);
+    const { plan, early } = boot;
+    boot = undefined;
     const askedAtMs = firstAskedAtMs ??= clock.now();
     let source = "plan_changed";
     let reason: string | undefined;
@@ -1677,12 +1715,12 @@ function firstTickReadOf<I extends { plan: Plan }, T extends { openPrError?: str
   };
   return Object.assign(firstRead, {
     earlyForOtherPlan: async (other: Plan) => {
-      if (taken || other === plan) return undefined;
+      if (boot === undefined || other === boot.plan) return undefined;
       const askedAtMs = firstAskedAtMs ??= clock.now();
-      const generation = freshReadGeneration((await early).generation, { consumer: "first_tick_read", clock, log });
+      const generation = freshReadGeneration((await boot.early).generation, { consumer: "first_tick_read", clock, log });
       // A read whose open list failed has nothing for review: the full read below tries that list again.
-      if (taken || !generation || generation.facts.openPrError !== undefined) return undefined;
-      taken = true;
+      if (boot === undefined || !generation || generation.facts.openPrError !== undefined) return undefined;
+      boot = undefined;
       onEarlyRead(startedAtMs);
       return { generation, done: () => writeRow(askedAtMs, "plan_changed", { early_published: true }) };
     },
@@ -1820,6 +1858,7 @@ export async function daemonCommand(
   host: DaemonCommandHost,
   standby?: StandbyBoot,
 ): Promise<number> {
+  bookRecordReadsWith((rows, size) => enterKeptRead("record-read", rows, size));
   // W1-T17903: before the first stack, since Node keeps a map for good once it has parsed it.
   (deps.installStackMap ?? installOwnBundleStackMap)(runsBundled());
   if (standby === undefined && rest.includes("--standby")) return daemonStandbyCommand(rest, deps, host);
@@ -2074,7 +2113,7 @@ export async function daemonCommand(
   bootPhases.mark("token_mint");
 
   // A non-self target without --plan reads from its clone, synced to the default branch so the plan is current.
-  let plan: Plan;
+  let plan!: Plan;
   const raiseDuplicate = (e: Escalation): string => deps.raiseEscalation
     ? deps.raiseEscalation({ ...e, runId })
     : escalate({ ...e, runId }, { issues: ghIssueGateway(target.owner, target.repo), ledgerPath, runId });
@@ -2120,7 +2159,7 @@ export async function daemonCommand(
     log(step, extra);
   });
   // The boot plan read: a managed target's checkout is synced first, unless --plan names a file. Undefined: refused.
-  const syncBootPlan = async (): Promise<Plan | undefined> => {
+  const readBootPlan = async (): Promise<Plan | undefined> => {
     if (!target.isSelf && !flagValue(rest, "--plan")) {
       const repoDir = join(reposDir, target.repo);
       if (!existsSync(repoDir)) {
@@ -2147,13 +2186,17 @@ export async function daemonCommand(
     // An explicit --plan overrides the derived path — read it literally, no git sync.
     return target.isSelf ? loadDaemonPlan(target.planPath, log, raiseDuplicate) : loadDaemonPlan(target.planPath, log, raiseDuplicate, foreignTargetPlanLoad);
   };
+  /** W1-T18933: false is a refusal. The plan is set in here, because a local of this command would hold it for good. */
+  const syncBootPlan = async (): Promise<boolean> => {
+    const fresh = await readBootPlan();
+    if (fresh !== undefined) plan = fresh;
+    return fresh !== undefined;
+  };
   if (standby) {
     // W1-T14544: a standby reads the plan as it stands and syncs only once it holds the lock.
     plan = target.isSelf ? loadDaemonPlan(target.planPath, log, deferUntilLocked) : loadDaemonPlan(target.planPath, log, deferUntilLocked, foreignTargetPlanLoad);
   } else {
-    const synced = await syncBootPlan();
-    if (synced === undefined) return 1;
-    plan = synced;
+    if (!await syncBootPlan()) return 1;
   }
   bootPhases.mark("plan_load");
 
@@ -2188,7 +2231,8 @@ export async function daemonCommand(
   const laneGithubFor = memoiseGatewayByRepo((o: string, r: string) => (deps.githubFactory ? deps.githubFactory(o, r) : gatewayFor(o, r)));
   const targetRepositoryFor = nativeTargetRepositoryResolver(config.root, laneGithubFor);
   // W1-T9647/W1-T9763: the plans held are counted on `daemon.memory`; one revision is one instance there.
-  const daemonPlanCopies = createPlanCopyBook({ refs: () => [plan, activePlanRef.current, tickReadGeneration?.facts.plan] });
+  const daemonPlanCopies = createPlanCopyBook({ refs: () => [plan, activePlanRef.current, tickReadGeneration?.facts.plan],
+    reads: () => keptReads("plan-read") });
   const planSyncCoalescer = createPlanSyncCoalescer(target.planPath, observedPlanSync(planReaders.sync, daemonPlanCopies.observe));
   // Keep the projection gateway warm across ticks (R-24, docs/audits/recon-2026-09-05.md): rebuilding forced a cold
   // closed-PR walk. resetFailureFlags clears failed verdicts and keeps the delta cache.
@@ -2430,10 +2474,8 @@ export async function daemonCommand(
   try {
   if (standbyPromotion) {
     // W1-T14544: the checkout sync a standby skipped runs now that it holds the lock; a refusal releases it.
-    const synced = await syncBootPlan();
-    if (synced === undefined) return 1;
-    plan = synced;
-    activePlanRef.current = synced;
+    if (!await syncBootPlan()) return 1;
+    activePlanRef.current = plan;
     bootPhases.mark("plan_sync");
     // W1-T15431: the predecessor's exit may now leave its still-reading SRE lane page to this boot.
     if (standby?.ports) {
@@ -2868,10 +2910,12 @@ export async function daemonCommand(
     holders: daemonHolderSource({
       planCopies: daemonPlanCopies,
       sizedMemos: { terminalUnionScans: terminalUnionScans.size, mergeLogEvidenceByRoot: mergeLogEvidenceByRoot.size,
-        dispatchFilingCache: dispatchFilingCache.size, baseReproductionHostCache: baseReproductionHostCache.size },
+        dispatchFilingCache: dispatchFilingCache.size, baseReproductionHostCache: baseReproductionHostCache.size,
+        liveLedgerRows: sharedLiveLedgerRowsSize, githubReads: githubHttpReadStoreSize },
       boardSnapshots: boardSnapshotFor.built,
       tickRead: () => tickReadGeneration?.facts,
       ledgerMemos: ledgerMemoHolders,
+      keptReads: keptLedgerReads,
       sourceMapsEnabled: () => process.sourceMapsEnabled,
     }),
     log, liveSet: daemonLiveSet.read, bootHeadSha: daemonLoadedCodeSha,
@@ -3063,10 +3107,12 @@ export async function daemonCommand(
         approvalJobsWaiting: () => approvalJobsWaiting(dirname(ledgerPath)),
         startedProcessStillRunning,
         recordIdleBoundary: (readSinceMs, wakeAtMs) => recordIdleBoundary(dirname(ledgerPath), readSinceMs, wakeAtMs),
+        heldPageDueAtMs: mainHealthRung.heldPageDueAtMs,
         independentFailureRetryAtMs: (id) => lastProj?.get(id)?.independentFailureRetryAtMs,
         confirmedOpenPrCount: boardOpenPrCount.readConfirmed,
-        openPrTitles: () => (lastOpenRows ?? []).map((pr) => `#${pr.number} ${pr.title ?? "(title unread)"}`),
         onPlanReload: (fresh) => {
+          // W1-T18933: this command waits here for the daemon's whole life, so its own name must not keep the boot plan.
+          plan = fresh;
           activePlanRef.current = fresh;
           daemonPlanCopies.observe(fresh);
         },
@@ -3317,7 +3363,8 @@ export async function daemonCommand(
           }
         },
         // oper#queue-starvation-2026-08-03: starvation notification; dispatch is already idle.
-        onStarvation: (census) => escalateStarvation(census, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
+        onStarvation: (census) => escalateStarvation(census, { owner: target.owner, repo: target.repo, ledgerPath, runId,
+          mode: instanceMode(`${target.owner}/${target.repo}`, readInstanceRegistryText(repoRoot)) }),
         // This task: the cleared half closes the `escalateStarvation` issue on the edge that resets `starvationEscalated`.
         onStarvationCleared: (info) => escalateStarvationCleared(info, { owner: target.owner, repo: target.repo, ledgerPath, runId }),
         // W1-T13248: the page for a fleet whose slots go only to refused runs, and its close on the next claim-passing run.
@@ -3367,7 +3414,7 @@ export async function daemonCommand(
         ...daemonKickPort(config.root, target),
         ...daemonDrainedQueueDeps({
           target, explicitPlan: flagValue(rest, "--plan") !== undefined, engineRoot: effectiveRepoRoot, root: config.root,
-          checkout: targetCheckoutRoot, ledgerPath, gateway: fleetRatify,
+          checkout: targetCheckoutRoot, ledgerPath, gateway: fleetRatify, openRows: () => lastOpenRows,
           operatorUserIds: () => (config.serve?.operatorIdentity ?? operatorIdentityFromFile())?.operatorUserIds ?? [],
           expandGateway: (spawnExpand) => fleetRatifyGateway(repoRoot, join(config.root, "state", "logs"), ledgerPath, { spawn: spawnExpand }),
         }),
@@ -3538,7 +3585,7 @@ export async function daemonCommand(
           config,
           ledgerPath,
           runId,
-          plan,
+          NO_BOOT_PLAN,
           log,
           policy.values.sweep.tmpMaxAgeMs,
           undefined,
@@ -3574,7 +3621,7 @@ export async function daemonCommand(
           config,
           ledgerPath,
           runId,
-          plan,
+          NO_BOOT_PLAN,
           log,
           reviewerCodeRecovery,
           // W1-T3585 — the same projection accessor as the full sweep.

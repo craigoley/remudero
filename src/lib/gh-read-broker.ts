@@ -1714,6 +1714,7 @@ src/lib/producer-identity.ts
 src/lib/short-path-root.ts
 src/lib/spawn-helper.ts
 src/lib/state-backup-engine-links.ts
+src/lib/thread-names.ts
 src/lib/worker-containment.ts
 src/lib/worktree-git.ts
 `;

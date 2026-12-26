@@ -4,16 +4,17 @@
 // `gh` is a fake.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { ACTIONS_MINUTES_VERDICT_FILE, GATHER_LONGER_MS } from "#src/lib/actions-minutes.js";
+import { newFeedbackIdsOldestFirst } from "#src/lib/auto-triage.js";
 import { fixedClock } from "#src/lib/clock.js";
 import {
-  LANDING_COMPANY_WAIT_MS, feedbackLandingSweepRungs, landFeedbackStatusContent, landingIdentity, landReviewFindingsAsync,
-  reviewFindingsRelPath,
+  LANDING_COMPANY_WAIT_MS, feedbackLandingSweepRungs, feedbackRecordDigest, landFeedbackStatusContent, landingIdentity,
+  landReviewFindingsAsync, queuedClosureMayWait, reviewFindingsRelPath,
 } from "#src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { planDestinationPath } from "#src/lib/plan-destination.js";
@@ -61,7 +62,7 @@ function host(t: TestContext) {
   const on = (origin: string, branch: string): string[] =>
     git(origin, "for-each-ref", `refs/heads/${branch}`) === "" ? [] : git(origin, "diff", "--name-only", `main...${branch}`).split("\n").filter(Boolean);
   return {
-    stateDir, root, created, rows, opsOrigin: ops.origin.dir,
+    stateDir, root, created, rows, opsOrigin: ops.origin.dir, opsClone: ops.clone.dir, publicClone: pub.clone.dir,
     /** The daemon's pass, `minutes` after the fixture began. */
     pass: async (minutes = 0) => {
       const rungs = feedbackLandingSweepRungs(pub.clone.dir, {
@@ -175,4 +176,76 @@ test("findings land at once where no daemon has swept lately, and a refused file
   await leaky.pass();
   const refused = await leaky.findings(0, `token ghp_${"a".repeat(24)}\n`);
   assert.deepEqual([refused.landed, refused.queued, refused.refused?.[0]?.path], [false, undefined, FINDINGS_FILE]);
+});
+
+const INCIDENT = "incident-0123456789abcdef";
+const OLD_NOTE = `id: ${INCIDENT}\nts: 2026-11-01T00:00:00.000Z\nraw: an old incident\nattachments: []\norigin: cli\nstatus: new\n`;
+const closure = (extra = "settled_reason: W1-T4 fixed it\n"): string => OLD_NOTE.replace("status: new", "status: rejected") + extra;
+
+/** A host whose private main holds a new incident, and a way to queue a closure of it as triage does. */
+function incidentHost(t: TestContext) {
+  const h = host(t);
+  const main = (text: string): void => {
+    mkdirSync(join(h.opsClone, "plan", "feedback"), { recursive: true });
+    writeFileSync(join(h.opsClone, rel(INCIDENT)), text);
+    git(h.opsClone, "add", "-A");
+    git(h.opsClone, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "--quiet", "-m", "incident");
+    git(h.opsClone, "push", "--quiet", "origin", "HEAD:main");
+  };
+  main(OLD_NOTE);
+  return {
+    ...h, main,
+    close: (text = closure()) => landFeedbackStatusContent(h.opsClone, rel(INCIDENT), text, { stateRoot: h.root, basis: feedbackRecordDigest(OLD_NOTE) }),
+    waiting: () => newFeedbackIdsOldestFirst(h.publicClone),
+    file: join(h.root, "state", "feedback-landing-pending", rel(INCIDENT)),
+  };
+}
+
+test("closures of machine notes wait and land in one pull request", async (t) => {
+  const h = incidentHost(t);
+  await h.pass();
+  h.close();
+  h.queue("review-follow-up-o-r-pr2-c0");
+  assert.equal((await h.pass(59))?.waiting_for_company, 2, "the closure's own age counts and not the old note's");
+  assert.deepEqual(h.landed(), []);
+  await h.pass(61);
+  assert.deepEqual(h.landed(), [rel(INCIDENT), rel("review-follow-up-o-r-pr2-c0")]);
+  assert.equal(h.created.length, 1);
+});
+
+test("only a closure with a reason and no person behind it waits", async (t) => {
+  const h = incidentHost(t);
+  h.close();
+  const may = (): boolean => queuedClosureMayWait(h.root, rel(INCIDENT), fixedClock(h.start + MINUTE));
+  assert.equal(may(), false, "no daemon has swept here");
+  await h.pass();
+  assert.equal(may(), true);
+  assert.equal(queuedClosureMayWait(h.root, rel(INCIDENT), fixedClock(h.start + 60 * MINUTE)), false, "the daemon's last pass is as old as the wait");
+  for (const text of [closure(""), closure("settled_reason: x\nanswered_by: fb-1\n"), closure("settled_reason: x\nthread_id: t-1\n"), OLD_NOTE]) {
+    h.close(text);
+    assert.equal(may(), false, text);
+  }
+  assert.equal(queuedClosureMayWait(h.root, rel("incident-ffffffffffffffff")), false, "nothing is queued for this one");
+});
+
+test("triage skips a note only while its own closure waits in the queue", async (t) => {
+  const h = incidentHost(t);
+  assert.deepEqual(h.waiting(), [INCIDENT]);
+  h.close();
+  assert.deepEqual(h.waiting(), []);
+  rmSync(h.file);
+  assert.deepEqual(h.waiting(), [INCIDENT], "the queued closure is gone");
+
+  h.close();
+  const stuck = (Date.now() - 4 * 60 * MINUTE) / 1000;
+  utimesSync(h.file, stuck, stuck);
+  assert.deepEqual(h.waiting(), [INCIDENT], "a closure that never lands gives its note back");
+
+  h.close();
+  writeFileSync(h.file, "status: [\n");
+  assert.deepEqual(h.waiting(), [INCIDENT], "a closure that can't be read holds nothing");
+
+  h.close();
+  h.main(OLD_NOTE.replace("an old incident", "an old incident that came back"));
+  assert.deepEqual(h.waiting(), [INCIDENT], "the note changed after triage read it");
 });

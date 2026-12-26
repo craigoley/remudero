@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { createKeptTexts } from "./ledger-union.js";
 
 /**
  * W1-T11210: the live ledger's rows as `readLedgerLines` would return them, kept across calls so each call
@@ -20,6 +21,7 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
  * every row `readLedgerLines` returns. The sweep's light pass folds rows such as `fix.dispatch` written without one.
  * A returned array is never changed afterwards: a call over no new bytes returns the same array, and new rows
  * yield a new one, so a caller holds a stable snapshot without copying.
+ * W1-T18978: `onKeep` is given each row once, before any caller sees it as kept, and `undefined` when the tail starts over.
  */
 export type LiveLedgerTail = (nowMs: number) => ReadonlyArray<Record<string, unknown>>;
 
@@ -70,6 +72,12 @@ function parseLines(path: string, text: string, out: Array<Record<string, unknow
   }
 }
 
+/** W1-T18962: rows parsed from a last line that has no newline yet; a reader that counts each row once waits for it. */
+const unterminatedRows = new WeakSet<object>();
+export function isUnterminatedLedgerRow(row: Readonly<Record<string, unknown>>): boolean {
+  return row !== null && typeof row === "object" && unterminatedRows.has(row);
+}
+
 function tentativeRow(text: string, keepLine?: (line: string) => boolean): Record<string, unknown> | undefined {
   const line = text.trim();
   if (!line || (keepLine && !keepLine(line))) return undefined;
@@ -81,7 +89,7 @@ function tentativeRow(text: string, keepLine?: (line: string) => boolean): Recor
   }
 }
 
-export function createLiveLedgerTail(path: string, retainMs: number, opts: { keepUntimed?: boolean; keepLine?: RegExp } = {}): LiveLedgerTail {
+export function createLiveLedgerTail(path: string, retainMs: number, opts: { keepUntimed?: boolean; keepLine?: RegExp; onKeep?: (rows: ReadonlyArray<Record<string, unknown>> | undefined) => void } = {}): LiveLedgerTail {
   const keepUntimed = opts.keepUntimed === true;
   const keepLine = opts.keepLine && lineFilter(opts.keepLine);
   let identity: string | undefined;
@@ -105,6 +113,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
     pendingBytes = Buffer.alloc(0);
     pendingRow = undefined;
     withPending = undefined;
+    opts.onKeep?.(undefined);
   };
   const bytesAt = (fd: number, from: number, length: number): Buffer => {
     const out = Buffer.alloc(length);
@@ -161,11 +170,13 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
       let start = 0;
       if (pendingRow && chunk[pendingBytes.length] === NEWLINE &&
           chunk.subarray(0, pendingBytes.length).equals(pendingBytes)) {
+        if (typeof pendingRow === "object") unterminatedRows.delete(pendingRow);
         appended.push(pendingRow);
         start = pendingBytes.length + 1;
       }
       parseLines(path, chunk.subarray(start, end).toString("utf8"), appended, keepLine);
       offset += end;
+      if (appended.length > 0) opts.onKeep?.(appended);
       const cutoff = nowMs - retainMs;
       // Nothing can age out of an unbounded tail that keeps untimed rows, so an unchanged read allocates nothing.
       const dropsNone = cutoff === Number.NEGATIVE_INFINITY && keepUntimed;
@@ -179,6 +190,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
       if (end > 0 || !tailBytes.equals(pendingBytes)) {
         pendingBytes = Buffer.from(tailBytes);
         pendingRow = tentativeRow(tailBytes.toString("utf8"), keepLine);
+        if (pendingRow && typeof pendingRow === "object") unterminatedRows.add(pendingRow);
         withPending = undefined;
       }
       if (!pendingRow || !retained(pendingRow, cutoff, keepUntimed)) return rows;
@@ -191,4 +203,55 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
       closeSync(fd);
     }
   };
+}
+
+/** W1-T11260: one tail per live ledger path, so a pass parses only bytes appended since the last read. */
+const shared = new Map<string, { read: LiveLedgerTail; size: () => { entries: number; approx_bytes: number } }>();
+
+function createSharedTail(path: string) {
+  let texts = createKeptTexts(), entries = 0, bytes = 0;
+  const read = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, onKeep: (rows) => {
+    if (rows === undefined) {
+      texts = createKeptTexts();
+      entries = bytes = 0;
+    } else {
+      bytes += texts.share(rows);
+      entries += rows.length;
+    }
+  } });
+  return { read, size: () => ({ entries, approx_bytes: entries === 0 ? 0 : bytes + texts.bytes() }) };
+}
+
+/**
+ * W1-T11260: the live file's rows, as `readLedgerLines` returns them, without re-reading and re-parsing
+ * the whole 15 MB file on the daemon's thread for each pass and each PR. A rotation renames the file, which
+ * resets its tail, so every row is kept. The array is shared between calls and read-only: a read over no new
+ * bytes returns the same array, and an append yields a new one. A caller that mutates it copies it first.
+ * W1-T18978: the rows hold each equal text once.
+ */
+export function readLiveLedgerRows(path: string): ReadonlyArray<Readonly<Record<string, unknown>>> {
+  let tail = shared.get(path);
+  if (!tail) shared.set(path, tail = createSharedTail(path));
+  return tail.read(0);
+}
+
+/**
+ * W1-T18978: the same rows for a step that runs in the daemon and in short-lived processes alike. Where this process
+ * already keeps the shared rows, they are read; where it does not, the file is read for this call and nothing is kept.
+ * Either way the answer holds every row written before the call, and a row written later is only in a later answer.
+ */
+export function liveLedgerRowsNow(path: string): ReadonlyArray<Readonly<Record<string, unknown>>> {
+  return shared.has(path) ? readLiveLedgerRows(path)
+    : createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true })(0);
+}
+
+/** What the shared rows take in the heap, over every file, for the memory census. */
+export function sharedLiveLedgerRowsSize(): { entries: number; approx_bytes: number } {
+  let entries = 0, approx_bytes = 0;
+  for (const { size } of shared.values()) {
+    const held = size();
+    entries += held.entries;
+    approx_bytes += held.approx_bytes;
+  }
+  return { entries, approx_bytes };
 }

@@ -4,6 +4,7 @@
  * plan/seeds/test-restructure-2026-10-16/taxonomy.md section 1 onto two committed data files under
  * scripts/test-placement/ (subsystem-map.json, test-folders.tsv). Nothing here reads plan/seeds.
  */
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, join, posix } from "node:path";
 import { RULE_SUITE_NAME_RE } from "./rule-suites.js";
@@ -136,102 +137,100 @@ export function stripComments(src: string): string {
   let lastSignificant = "";
   const n = src.length;
   let i = 0;
-  const regexAllowedAfter = new Set(["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
+  // Text that means nothing here is copied a run at a time: placing one test scans every test in the repository.
+  const copyRun = (run: RegExp): string => {
+    run.lastIndex = i;
+    const text = run.exec(src)?.[0] ?? "";
+    if (text !== "") out.push(text);
+    i += text.length;
+    return text;
+  };
+  const copy = (count: number): void => {
+    out.push(src.slice(i, i + count));
+    i += count;
+  };
   const scanTemplate = (): void => {
     // enters just after an opening backtick or after the `}` closing a ${ }
     while (i < n) {
-      const c = src[i] as string;
-      if (c === "\\") {
-        out.push(c, src[i + 1] ?? "");
-        i += 2;
-      } else if (c === "`") {
-        out.push(c);
-        i++;
+      copyRun(TEMPLATE_TEXT);
+      const c = src[i];
+      if (c === "\\") copy(2);
+      else if (c === "`") {
+        copy(1);
         return;
       } else if (c === "$" && src[i + 1] === "{") {
-        out.push("${");
-        i += 2;
+        copy(2);
         braceStack.push(braces);
         braces = 0;
         return;
-      } else {
-        out.push(c);
-        i++;
-      }
+      } else copy(1);
     }
   };
   while (i < n) {
+    const plain = copyRun(PLAIN_CODE).trimEnd();
+    if (plain !== "") lastSignificant = plain[plain.length - 1] as string;
+    if (i >= n) break;
     const c = src[i] as string;
     const next = src[i + 1];
     if (c === "/" && next === "/") {
-      while (i < n && src[i] !== "\n") {
-        out.push(" ");
-        i++;
-      }
+      const end = src.indexOf("\n", i);
+      const stop = end === -1 ? n : end;
+      out.push(" ".repeat(stop - i));
+      i = stop;
     } else if (c === "/" && next === "*") {
-      out.push("  ");
-      i += 2;
-      while (i < n && !(src[i] === "*" && src[i + 1] === "/")) {
-        out.push(src[i] === "\n" ? "\n" : " ");
-        i++;
-      }
-      out.push("  ");
-      i += 2;
+      const end = src.indexOf("*/", i + 2);
+      const stop = end === -1 ? n : end;
+      out.push("  ", src.slice(i + 2, stop).replace(/[^\n]/g, " "), "  ");
+      i = stop + 2;
     } else if (c === '"' || c === "'") {
-      out.push(c);
-      i++;
-      while (i < n && src[i] !== c && src[i] !== "\n") {
-        if (src[i] === "\\") {
-          out.push(src[i] as string);
-          i++;
-        }
-        out.push(src[i] ?? "");
-        i++;
-      }
-      out.push(src[i] ?? "");
-      i++;
+      copy(1);
+      const run = c === '"' ? DOUBLE_QUOTED_TEXT : SINGLE_QUOTED_TEXT;
+      for (copyRun(run); src[i] === "\\"; copyRun(run)) copy(2);
+      copy(1);
       lastSignificant = c;
     } else if (c === "`") {
-      out.push(c);
-      i++;
+      copy(1);
       scanTemplate();
       lastSignificant = "`";
-    } else if (c === "/" && regexAllowedAfter.has(lastSignificant)) {
-      out.push(c);
-      i++;
+    } else if (c === "/" && REGEX_ALLOWED_AFTER.has(lastSignificant)) {
+      copy(1);
       let inClass = false;
       while (i < n && src[i] !== "\n" && (inClass || src[i] !== "/")) {
         if (src[i] === "\\") {
-          out.push(src[i] as string);
-          i++;
-        } else if (src[i] === "[") inClass = true;
+          copy(2);
+          continue;
+        }
+        if (src[i] === "[") inClass = true;
         else if (src[i] === "]") inClass = false;
-        out.push(src[i] ?? "");
-        i++;
+        copy(1);
       }
-      out.push(src[i] ?? "");
-      i++;
+      copy(1);
       lastSignificant = "/";
     } else {
       if (c === "{") braces++;
       else if (c === "}") {
         if (braces === 0 && braceStack.length > 0) {
           braces = braceStack.pop() as number;
-          out.push(c);
-          i++;
+          copy(1);
           scanTemplate();
           lastSignificant = "`";
           continue;
         }
         braces--;
       }
-      out.push(c);
-      i++;
-      if (!/\s/.test(c)) lastSignificant = c;
+      copy(1);
+      lastSignificant = c;
     }
   }
   return out.join("");
 }
+
+const PLAIN_CODE = /[^/"'`{}]+/y;
+const TEMPLATE_TEXT = /[^\\`$]+/y;
+const DOUBLE_QUOTED_TEXT = /[^"\\\n]+/y;
+const SINGLE_QUOTED_TEXT = /[^'\\\n]+/y;
+/** What a `/` can follow and still open a regex literal. */
+const REGEX_ALLOWED_AFTER = new Set(["", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "+", "-", "*", "%", "<", ">", "~", "^"]);
 
 interface RawImport {
   readonly spec: string;
@@ -291,19 +290,64 @@ function readHelper(repoPath: string, readFile: (p: string) => string | undefine
   return undefined;
 }
 
+/** All that placement takes from one file's text. It names no path, so files and trees with the same text share it. */
+interface TextScan {
+  readonly imports: readonly RawImport[];
+  /** Repository modules the code names as strings. */
+  readonly namedModules: readonly string[];
+  readonly artifacts: readonly (typeof ARTIFACT_PREFIXES)[number][];
+  readonly walksRepo: boolean;
+  readonly readsRepo: boolean;
+  readonly spawnsMoreThanGit: boolean;
+  readonly namesContract: boolean;
+  readonly spawns: boolean;
+}
+
+function scanText(text: string): TextScan {
+  const code = stripComments(text);
+  const anchored = anchoredNames(code);
+  const anchoredUse = (arg: string): boolean => !/(mkdtemp|tmpdir)/.test(arg) && (ANCHOR.test(arg) || [...anchored].some((n) => new RegExp(`\\b${n}\\b`).test(arg)));
+  return {
+    imports: rawImports(code),
+    namedModules: [...new Set([...code.matchAll(/["'`]((?:scripts|src)\/[\w./-]+\.(?:mjs|cjs|js|ts|sh))["'`]/g)].map((m) => moduleName(m[1] as string)))],
+    artifacts: ARTIFACT_PREFIXES.filter(([prefix]) => code.includes(prefix)),
+    walksRepo: /ls-files/.test(code) && (ANCHOR.test(code) || /cwd/.test(code)),
+    readsRepo: [...code.matchAll(/\b(?:readFileSync|readdirSync|readFile|readdir)\(([^\n]{0,160})/g)].some((m) => anchoredUse(m[1] as string)),
+    spawnsMoreThanGit: /(spawnSync|execFileSync|spawn\(|execSync|execFile\()/.test(code.replace(/execFileSync\("git"/g, "")),
+    namesContract: /(openapi|contracts\/)/i.test(code),
+    spawns: /(spawnSync|execFileSync|child_process)/.test(code),
+  };
+}
+
+type HelperReader = (repoPath: string) => { readonly path: string; readonly imports: readonly RawImport[] } | undefined;
+
+/** Helpers by the path that names them, each found and scanned once: thousands of tests share a few hundred. */
+function helperReader(readFile: (repoPath: string) => string | undefined, scan: (text: string) => TextScan = scanText): HelperReader {
+  const known = new Map<string, ReturnType<HelperReader>>();
+  return (repoPath) => {
+    if (!known.has(repoPath)) {
+      const file = readHelper(repoPath, readFile);
+      known.set(repoPath, file && { path: file.path, imports: scan(file.text).imports });
+    }
+    return known.get(repoPath);
+  };
+}
+
 /**
  * The placement signal of one test file. `readFile` maps a repo-relative path to its text (or
  * undefined) and is what lets helper imports be followed through test/helpers|setup|lib; without it
- * a helper counts only as itself.
+ * a helper counts only as itself. Many files read together share one `helperOf`
+ * and pass the scan they kept.
  */
 export function extractTestFeatures(
   path: string,
   text: string,
   readFile: (repoPath: string) => string | undefined = () => undefined,
   map?: SubsystemMap,
+  helperOf: HelperReader = helperReader(readFile),
+  scanned: TextScan = scanText(text),
 ): TestFeatures {
   const genericHelpers = new Set(map?.generic_helpers ?? []);
-  const code = stripComments(text);
   const best = new Map<string, TestImport>();
   const weight: Record<ReachKind, number> = { direct: 7, helper: 6, harness: 5, type: 4, string: 3, artifact: 2, "artifact-plan": 1 };
   const add = (imp: TestImport): void => {
@@ -313,8 +357,8 @@ export function extractTestFeatures(
     best.set(imp.module, { module: imp.module, reach, symbols });
   };
   const followed = new Set<string>();
-  const follow = (fromPath: string, source: string, depth: number): void => {
-    for (const r of rawImports(stripComments(source))) {
+  const follow = (fromPath: string, imports: readonly RawImport[], depth: number): void => {
+    for (const r of imports) {
       const target = resolveSpec(fromPath, r.spec);
       if (target === undefined) continue;
       if (/^(src|scripts)\//.test(target)) {
@@ -324,18 +368,16 @@ export function extractTestFeatures(
         if (depth === 0) add({ module: `helper:${helper}`, reach: genericHelpers.has(helper) ? "harness" : "helper" });
         if (genericHelpers.has(helper) || followed.has(target) || depth > 3) continue;
         followed.add(target);
-        const file = readHelper(target, readFile);
-        if (file) follow(file.path, file.text, depth + 1);
+        const file = helperOf(target);
+        if (file) follow(file.path, file.imports, depth + 1);
       }
     }
   };
-  follow(path, text, 0);
-  for (const m of code.matchAll(/["'`]((?:scripts|src)\/[\w./-]+\.(?:mjs|cjs|js|ts|sh))["'`]/g)) add({ module: moduleName(m[1] as string), reach: "string" });
-  for (const [prefix, subsystem, reach] of ARTIFACT_PREFIXES) {
-    if (code.includes(prefix)) add({ module: `artifact:${subsystem}`, reach });
-  }
+  follow(path, scanned.imports, 0);
+  for (const module of scanned.namedModules) add({ module, reach: "string" });
+  for (const [, subsystem, reach] of scanned.artifacts) add({ module: `artifact:${subsystem}`, reach });
   const name = basename(path).replace(/\.test\.[cm]?[jt]sx?$/, "");
-  return { path, name, kind: detectKind(name, code, [...best.values()], (m) => map !== undefined && subsystemOfModule(map, m) !== undefined && (map.infra_subsystems.includes(subsystemOfModule(map, m) as string) || subsystemOfModule(map, m) === HARNESS)), imports: [...best.values()] };
+  return { path, name, kind: detectKind(name, scanned, [...best.values()], (m) => map !== undefined && subsystemOfModule(map, m) !== undefined && (map.infra_subsystems.includes(subsystemOfModule(map, m) as string) || subsystemOfModule(map, m) === HARNESS)), imports: [...best.values()] };
 }
 
 const ANCHOR = /(REPO_ROOT|repoRoot|import\.meta\.(?:dirname|url)|__dirname|process\.cwd\(\)|TEST_DIR|testDir)/;
@@ -355,16 +397,12 @@ function anchoredNames(code: string): Set<string> {
 }
 
 /** Rule = reads the real repo as text with no behavioural src import (taxonomy.md section 4). */
-function detectKind(name: string, code: string, imports: readonly TestImport[], isInfra: (module: string) => boolean): TestKind {
+function detectKind(name: string, scanned: TextScan, imports: readonly TestImport[], isInfra: (module: string) => boolean): TestKind {
   const behavioural = imports.filter((i) => i.reach === "direct" && !i.module.startsWith("helper:") && !isInfra(i.module)).length;
-  const anchored = anchoredNames(code);
-  const anchoredUse = (arg: string): boolean => !/(mkdtemp|tmpdir)/.test(arg) && (ANCHOR.test(arg) || [...anchored].some((n) => new RegExp(`\\b${n}\\b`).test(arg)));
-  const reads = [...code.matchAll(/\b(?:readFileSync|readdirSync|readFile|readdir)\(([^\n]{0,160})/g)].some((m) => anchoredUse(m[1] as string));
-  const walks = /ls-files/.test(code) && (ANCHOR.test(code) || /cwd/.test(code));
-  const spawns = /(spawnSync|execFileSync|spawn\(|execSync|execFile\()/.test(code.replace(/execFileSync\("git"/g, ""));
-  if (walks || (reads && behavioural <= 0 && !spawns) || (reads && RULE_SUITE_NAME_RE.test(name))) return "rule";
-  if (/(openapi|contracts\/)/i.test(code) && behavioural === 0) return "contract";
-  if (/(spawnSync|execFileSync|child_process)/.test(code)) return "integration";
+  const { walksRepo, readsRepo, spawnsMoreThanGit, namesContract, spawns } = scanned;
+  if (walksRepo || (readsRepo && behavioural <= 0 && !spawnsMoreThanGit) || (readsRepo && RULE_SUITE_NAME_RE.test(name))) return "rule";
+  if (namesContract && behavioural === 0) return "contract";
+  if (spawns) return "integration";
   return "unit";
 }
 
@@ -398,19 +436,43 @@ export function readerFor(repoRoot: string): (repoPath: string) => string | unde
   return (p) => (existsSync(join(repoRoot, p)) ? readFileSync(join(repoRoot, p), "utf8") : undefined);
 }
 
-/**
- * Features for every test at the tree, and the IDF population over them. Computed ONCE per
- * `treeSha` (a caller passes `git rev-parse HEAD^{tree}`), never per placed file.
- */
-export function populationFor(repoRoot: string, data: PlacementData, treeSha: string): { population: TestPopulation; features: ReadonlyMap<string, TestFeatures> } {
+/** The scans of the last tree's tests, by text digest. The next tree differs from it by a few files, and scans only those.
+ *  Each is kept as JSON, because a string cut from a text keeps that whole text in memory. */
+let scansOfLastTree: ReadonlyMap<string, string> = new Map();
+
+/** Features for every test at the tree, and the IDF population over them, kept for {@link populationOf}. `onScan` hears of
+ *  each text that no earlier tree had. */
+export function populationFor(repoRoot: string, data: PlacementData, treeSha: string, onScan: (text: string) => void = () => {}): { population: TestPopulation; features: ReadonlyMap<string, TestFeatures> } {
   const read = readerFor(repoRoot);
+  const scans = new Map<string, string>();
+  const scan = (text: string): TextScan => {
+    const digest = createHash("sha256").update(text).digest("base64");
+    let kept = scans.get(digest) ?? scansOfLastTree.get(digest);
+    if (kept === undefined) {
+      onScan(text);
+      kept = JSON.stringify(scanText(text));
+    }
+    scans.set(digest, kept);
+    return JSON.parse(kept) as TextScan;
+  };
+  const helperOf = helperReader(read, scan);
   const features = new Map<string, TestFeatures>();
-  for (const p of listTestFiles(repoRoot)) features.set(p, extractTestFeatures(p, read(p) ?? "", read, data.map));
+  for (const p of listTestFiles(repoRoot)) {
+    const text = read(p) ?? "";
+    features.set(p, extractTestFeatures(p, text, read, data.map, helperOf, scan(text)));
+  }
+  scansOfLastTree = scans;
   const cached = populationBySha.get(treeSha);
   if (cached) return { population: cached, features };
   const population = buildPopulation([...features.values()]);
   populationBySha.set(treeSha, population);
   return { population, features };
+}
+
+/** The population of `treeSha` (a caller passes `git rev-parse HEAD^{tree}`), computed once per tree and never per placed
+ *  file: it reads every test in the repository, and the daemon's guards ask from the main loop. */
+function populationOf(repoRoot: string, data: PlacementData, treeSha: string): TestPopulation {
+  return populationBySha.get(treeSha) ?? populationFor(repoRoot, data, treeSha).population;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -571,7 +633,7 @@ export interface PlacedFile {
 /** Place each file against the population of the current tree. A missing file is refused by name. */
 export function placePaths(repoRoot: string, paths: readonly string[], treeSha: string): PlacedFile[] {
   const data = loadPlacementData(repoRoot);
-  const { population } = populationFor(repoRoot, data, treeSha);
+  const population = populationOf(repoRoot, data, treeSha);
   const read = readerFor(repoRoot);
   return paths.map((given) => {
     const path = given.startsWith(`${repoRoot}/`) ? given.slice(repoRoot.length + 1) : given;

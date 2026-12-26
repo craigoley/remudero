@@ -7,12 +7,15 @@ import { lastReviewDecisionTerminal, reviewContractDigest, reviewDecisionDigest,
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import type { WorkerResult } from "#src/lib/worker.js";
+import { forgetRebuildableCaches } from "#src/lib/rebuildable-caches.js";
+import { CI_RISK_SCORED_STEP } from "#src/lib/ci-risk.js";
 import { runReview } from "#test/helpers/run-task-test.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const explanation = "the change exceeds the operator-approved identity backstop";
-async function fixture(t: TestContext, text: string, prior?: "same" | "old-engine" | "old-body" | "old-contract" | "unreadable" | "unreadable-input") {
+async function fixture(t: TestContext, text: string, prior?: "same" | "old-engine" | "old-body" | "old-contract" | "unreadable" | "unreadable-input",
+  whileReviewing: () => void = () => {}) {
   const repo = gitRepo({ scope: t, kind: "review-explanation" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -54,7 +57,7 @@ async function fixture(t: TestContext, text: string, prior?: "same" | "old-engin
       log: (step, fields = {}) => { rows.push({ step, fields }); appendLedger(ledgerPath, { run_id: "review-explanation", task_id: task.id, step, ...fields }); },
       say: () => {}, account: result => result,
       reviewerMount: { model: "sonnet", effort: "high", maxTurns: 10, contextBudget: 120000 }, budgetUsd: 0.5,
-      reviewerSpawnWorker: async () => ({ sessionId: "explanation-fixture", text, blocks: [], stderr: "", subtype: "success",
+      reviewerSpawnWorker: async () => (whileReviewing(), { sessionId: "explanation-fixture", text, blocks: [], stderr: "", subtype: "success",
         exit: { kind: "exit", code: 0 }, isError: false, apiError: false, costUsd: 0, numTurns: 1,
         permissionDenials: [], childEnvKeys: [], model: "sonnet", effort: "high", provider: "claude",
         tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [], qualitySuspect: false } as WorkerResult),
@@ -137,4 +140,21 @@ test("the explanation-wiring engine cannot replay a cached pass from the unwired
     decision_verdict: { state: "success", criteria: [] } }];
   assert.ok(lastReviewDecisionTerminal(rows, "W1-T1", rows[0]!.pr_url, oldDecision), "positive control: the existing cache consumer sees the old pass");
   assert.equal(lastReviewDecisionTerminal(rows, "W1-T1", rows[0]!.pr_url, currentDecision), undefined);
+});
+
+test("W1-T18930: a review that drops its caches while its reviewer works posts the same verdict", async t => {
+  // "same" reads the prior verdict from the ledger after the reviewer answered; the other case must stay a failure.
+  for (const [prior, expected] of [["same", "success"], [undefined, "failure"]] as const) {
+    let drops = 0;
+    const text = `REVIEW_VERDICT 1: FAIL (c) — ${explanation}`;
+    const kept = await fixture(t, text, prior);
+    const dropped = await fixture(t, text, prior, () => { drops++; forgetRebuildableCaches(); });
+    assert.ok(drops > 0, "the caches were dropped during the review");
+    assert.equal(dropped.verdict.state, expected);
+    // Each fixture commits its own head, so a head named in a reason is the one difference.
+    // The CI risk score is written beside the review, so its row lands at any point between the review's own.
+    const judged = ({ verdict, rows, arms }: typeof kept) => JSON.stringify({ state: verdict.state, floor: verdict.floorState, criteria: verdict.criteria,
+      theater: verdict.testTheater, capped: verdict.capped, steps: rows.map(row => row.step).filter(step => step !== CI_RISK_SCORED_STEP), arms }).replace(/\b[0-9a-f]{7,40}\b/g, "<head>");
+    assert.equal(judged(dropped), judged(kept));
+  }
 });

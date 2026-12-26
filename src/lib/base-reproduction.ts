@@ -169,6 +169,33 @@ export function mainFailingTestFiles(lines: readonly Row[]): Set<string> {
   return files;
 }
 
+/** The probe ran this file and stopped it at its time limit. Any other unrunnable outcome says nothing about the file. */
+const PROBE_TIMED_OUT = /^LoopBoundedChildTimeout\b/;
+const probeTimedOut = (probe: BaseProbeFile) => probe.outcome === "unrunnable" && typeof probe.reason === "string" && PROBE_TIMED_OUT.test(probe.reason);
+
+/** The probe row that already answered this head's red: its newest one that covers every file, when each of them passed on
+ *  main or ran into the probe's time limit. A main that moved since cannot have caused a red the head already had, so the
+ *  answer holds until the head changes. A timeout lets the fix round go at the main it ran on, and running the file again at
+ *  a later main never found it failing (0 of 40). It does not hold for a file main is known to fail now, nor for a
+ *  timed-out file this head's probes have seen fail. */
+export function standingClearProbe(
+  lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
+): { main_sha: string; files: BaseProbeFile[]; verdict: "clear" | "unrunnable" } | undefined {
+  const covers = (line: Row) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
+    Array.isArray(line.files) && files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file));
+  const newest = lines.findLast(covers);
+  if (files.length === 0 || newest === undefined || typeof newest.main_sha !== "string" || newest.setup_error !== undefined) return undefined;
+  const probes = (newest.files as BaseProbeFile[]).filter((probe) => files.includes(probe?.file));
+  const verdict = decideBaseReproduction(files, probes);
+  if (verdict !== "clear" && verdict !== "unrunnable") return undefined;
+  const unanswered = probes.filter((probe) => probe.outcome === "unrunnable");
+  const failedForHead = (file: string) => lines.some((line) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber &&
+    line.head_sha === pr.headSha && Array.isArray(line.files) && line.files.some((probe) => probe?.file === file && probe.outcome === "fails"));
+  if (!unanswered.every((probe) => probeTimedOut(probe) && !failedForHead(probe.file))) return undefined;
+  const failing = mainFailingTestFiles(lines);
+  return files.some((file) => failing.has(file)) ? undefined : { main_sha: newest.main_sha, files: probes, verdict };
+}
+
 /** Test files a probe found failing at a main sha whose own CI main health then judged green: the probe's
  *  environment failed, not main, so CI wins and the file never stands a PR down as base red. */
 export function ciContradictedProbeFiles(lines: readonly Row[]): Set<string> {

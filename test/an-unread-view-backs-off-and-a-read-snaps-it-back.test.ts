@@ -214,6 +214,7 @@ setInterval(() => {}, 1000);
   const lanes = threadViews({ data: { stateDir: "/nonexistent", instances: [], tickMs: 5, holder: "h" }, workerUrl, relay: () => {}, log: () => {}, every: () => () => undefined });
   onReadModelClose(t, () => lanes.close());
   const got = (): string[] => (existsSync(inputs) ? readFileSync(inputs, "utf8").trim().split("\n") : []);
+  lanes.read("/v1/views/now"); // W1-T18973: a start waits for a reader before it runs the heavy lane.
   await until(() => got().includes("heavy:lane:now:true") || got().some((l) => l.startsWith("heavy:lane")), "the heavy lane was spawned");
   lanes.read("/v1/views/nav-badge");
   await until(() => got().includes("fast:read:/v1/views/nav-badge") && got().includes("heavy:read:/v1/views/nav-badge"), "both lanes received the read");

@@ -1,7 +1,8 @@
 import { stringify as stringifyYaml } from "yaml";
 
 import {
-  ACTIONS_APP_ID, dependabotEcosystems, judgeRepository, REVIEW_APP_ID, REVIEW_CHECK, STANDARD_SETTINGS, workflowFacts, type StandardVerdict,
+  ACTIONS_APP_ID, dependabotEcosystems, judgeRepository, REVIEW_APP_ID, REVIEW_CHECK, SKIP_BUILD_FILE, SKIP_BUILD_SCRIPT, STANDARD_SETTINGS,
+  VERCEL_JSON, workflowFacts, type StandardVerdict,
 } from "./fleet-standard.js";
 import { targetProfileFor } from "./target-profiles.js";
 
@@ -1041,7 +1042,8 @@ export function buildProjectInit(input: ProjectInitInput): ProjectInitPayload {
     "SECURITY.md": buildSecurityMd(input.owner, input.repo),
     [spec.archFitnessFile]: spec.archFitnessContent(),
     [spec.strictConfigFile]: spec.strictConfigContent(),
-    ...(input.liveUrl === undefined ? {} : { "scripts/live-check.sh": buildLiveCheckScript(input.liveUrl) }),
+    ...(input.liveUrl === undefined ? {} : {
+      "scripts/live-check.sh": buildLiveCheckScript(input.liveUrl), [SKIP_BUILD_FILE]: SKIP_BUILD_SCRIPT, "vercel.json": VERCEL_JSON }),
   };
   const branchProtection = buildBranchProtection();
   const { gaps: remaining } = judgeRepository({
@@ -1050,6 +1052,7 @@ export function buildProjectInit(input: ProjectInitInput): ProjectInitPayload {
     requiredChecks: branchProtection.required_status_checks.checks.map((c) => ({ name: c.context, appId: c.app_id })),
     workflows: Object.entries(workflows).map(([name, text]) => workflowFacts(name, text)),
     ecosystems: dependabotEcosystems(configs["dependabot.yml"]!),
+    vercelJson: configs["vercel.json"], skipBuildScript: configs[SKIP_BUILD_FILE],
     hasAgentRules: false, hasPlan: false, hasTestFolders: targetProfileFor(input.owner, input.repo) !== undefined, exceptions: {},
   });
 

@@ -266,6 +266,12 @@ export const INCIDENT_TEMPLATE_CATALOG: readonly IncidentTemplate[] = [
   invariant("serve-memory-relief",
     "serve relieved memory on {streak} consecutive samples; headroom={headroom}% of {limit_bytes} bytes, rss={rss_bytes}; last relief: {reliefs}",
     ["streak", "headroom", "limit_bytes", "rss_bytes", "reliefs"], "src/lib/serve-memory.ts"),
+  invariant("serve-memory-dip",
+    "serve's container was down to {lowest_bytes} of {limit_bytes} bytes; sampled free={free_bytes}, child swap={swap_bytes}, child peak above sample={peak_gap_bytes}, rss={rss_bytes}",
+    ["lowest_bytes", "limit_bytes", "free_bytes", "swap_bytes", "peak_gap_bytes", "rss_bytes"], "src/lib/serve-memory.ts"),
+  invariant("serve-handoff-memory-dip",
+    "serve's container was down to {free_bytes} free bytes, limit {limit_bytes}, while two servers ran; ended with {step} for {sha}",
+    ["free_bytes", "limit_bytes", "step", "sha"]),
   invariant("model-trial-fault", "model trial {trial} cannot decide: {fault}", ["trial", "fault"], "src/lib/model-trial-health.ts"),
   {
     id: "ci.test-failure", literal: "{title}", placeholders: ["title"], kinds: ["test_failure"], sources: ["ci"],

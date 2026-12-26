@@ -30,7 +30,7 @@
  * real money, ghost branches and PRs. A shifted clock does not make a paid spawn cheaper.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
 import { isMainModule } from "./lib/argv.mjs";
@@ -579,7 +579,11 @@ export function renderReport({ drift, probe = [], newDrift, staleExclusions, unr
   return out;
 }
 
-const writeJsonFile = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+const writeJsonFile = (path, value) => {
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
+  renameSync(temporary, path);
+};
 
 // Every collaborator injected LAST with a real default, so the CLI call stays `main()` while a
 // test can exercise the list / pass / drift / stale-exclusion paths without spawning anything.
@@ -651,12 +655,18 @@ export function main({
   const results = new Map();
   let done = 0;
   const started = now();
+  const saveResults = (drift, complete) => writeJson(resultsOut, {
+    version: 1, shard: shard.i, of: shard.n, candidates: candidates.length, runnable: runnable.length, order,
+    elapsedMs: now() - started, ran: [...results.keys()], unreached: ordered.slice(done),
+    results: [...results].map(([suite, r]) => ({ suite, failed: r.failed, ms: r.ms })), drift, complete,
+  });
   for (const suite of ordered) {
     if (now() - started >= SWEEP_BUDGET_MS) break;
     const suiteStarted = sharded ? now() : undefined;
     const r = run(suite, SWEEP_SHIFT_DAYS);
     results.set(suite, sharded ? { ...r, ms: now() - suiteStarted } : r);
     done++;
+    if (sharded) saveResults([], false);
     const verdict = r.failed ? (isExcluded(artifacts, suite) ? "fail (known artifact)" : "FAIL") : "ok";
     write(`  [${String(done).padStart(3)}/${slice.length}] ${verdict.padEnd(21)} ${suite}\n`);
   }
@@ -664,11 +674,7 @@ export function main({
 
   if (sharded) {
     const drift = [...results].filter(([s, r]) => r.failed && !isExcluded(artifacts, s)).map(([suite, r]) => describeDrift({ suite, ...r }, run, readSuite));
-    writeJson(resultsOut, {
-      version: 1, shard: shard.i, of: shard.n, candidates: candidates.length, runnable: runnable.length, order,
-      elapsedMs: now() - started, ran: [...results.keys()], unreached,
-      results: [...results].map(([suite, r]) => ({ suite, failed: r.failed, ms: r.ms })), drift,
-    });
+    saveResults(drift, true);
     if (unreached.length) log(`\nUNREACHED — ${unreached.length} suite(s) not run inside the ${SWEEP_BUDGET_MS / 60000}-minute budget: ${unreached.slice(0, 10).join(", ")}${unreached.length > 10 ? ` + ${unreached.length - 10} more` : ""}`);
     log(`\nshard ${shard.i}/${shard.n} wrote ${resultsOut}: ${results.size} run, ${drift.length} failing; the merge classifies them.`);
     return unreached.length ? 1 : 0;

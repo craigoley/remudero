@@ -100,6 +100,42 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["off", "unavailable", "duplicate"],
   },
   {
+    step: "memory_waste.day",
+    meaning: "One ended day's median memory per process kind and part, its load, and the day's low points of free host memory.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "memory_waste.found",
+    meaning: "What the loop files for the newest ended day (or would file, while it only records), what it holds back and why, whose earlier days no longer compare, and the parts that cost the host most.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "memory_waste.filed",
+    meaning: "The machine filing accepted a task for the part that grew, or for the part that costs the host most.",
+    writer: ["pass"],
+    outcomes: ["filed"],
+  },
+  {
+    step: "memory_waste.checked",
+    meaning: "What became of a filed task's part on the first comparable day of new code: saved, accepted, withdrawn, not landed, no saving or unmeasured.",
+    writer: ["pass"],
+    outcomes: ["settled"],
+  },
+  {
+    step: "memory_waste.raised",
+    meaning: "Two tasks brought no saving on one part, so it went to the operator and is not filed a third time.",
+    writer: ["pass"],
+    outcomes: ["escalated"],
+  },
+  {
+    step: "memory_waste.declined",
+    meaning: "The memory pass found the off switch, could not read the whole ledger, or could not land its filing.",
+    writer: ["pass", "runMemoryWaste"],
+    outcomes: ["off", "unavailable"],
+  },
+  {
     step: "inbox.draft_cache_missing",
     meaning: "The daemon skipped a proposal because its current input already has a lint-clean draft receipt, and the cache has no draft for that input. Recorded once per proposal and input.",
     writer: ["buildInboxDraftHook"],
@@ -552,6 +588,17 @@ const SEED_ROWS: readonly SeedRow[] = [
       "whether it was right. pairScores folds these rows into per-model false-FAIL and detection rates with counts.",
     writer: ["pairLiveReview"],
     outcomes: ["PASS", "FAIL"],
+  },
+  {
+    // W1-T15449: the reviewer a risk level's measured accuracy names; the router reads each level's newest row.
+    step: "review.reviewer.learned_preference",
+    meaning:
+      "The reviewer provider learned for one risk level changed. from and to are the provider before and after " +
+      "(null: the reviewer preference the mounts table declares). The row gives each provider's false-FAIL rate on " +
+      "controls and detection rate on escaped defects over the cases both judged, with their counts, and the " +
+      "sequential test's p-value per metric and for the decision. The router reads each level's newest row.",
+    writer: ["refreshLearnedReviewers"],
+    outcomes: ["claude", "codex", "null"],
   },
   {
     // W1-T12546: a fix dispatch whose head moved before the checkout claim.

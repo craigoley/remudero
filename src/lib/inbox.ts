@@ -36,7 +36,7 @@ import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filin
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
+import { EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { placeTest } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
@@ -1358,18 +1358,48 @@ function unmetOutsideDeps(
 ): { unmet: string[]; unobservable: UnobservableDep[] } {
   const fragmentIds = new Set(fragmentPlan.tasks.map((t) => t.id));
   const merged = mergedPlan(basePlan, fragmentPlan);
+  const pending = fragmentPlan.tasks.flatMap((task) => unmetDependencies(merged, task, isMerged)
+    .filter((dep) => !fragmentIds.has(dep))
+    .map((depId) => ({ pair: `${task.id}->${depId}`, depId })));
+  return splitUnobservableDeps(pending, depsUnobservable);
+}
+
+function splitUnobservableDeps(
+  pending: readonly { pair: string; depId: string }[],
+  depsUnobservable?: (taskId: string) => GhFailureReason | undefined,
+): { unmet: string[]; unobservable: UnobservableDep[] } {
   const unmet: string[] = [];
   const unobservable: UnobservableDep[] = [];
-  for (const task of fragmentPlan.tasks) {
-    for (const dep of unmetDependencies(merged, task, isMerged)) {
-      if (fragmentIds.has(dep)) continue;
-      const pair = `${task.id}->${dep}`;
-      const reason = depsUnobservable?.(dep);
-      if (reason) unobservable.push({ pair, depId: dep, reason });
-      else unmet.push(pair);
-    }
+  for (const { pair, depId } of pending) {
+    const reason = depsUnobservable?.(depId);
+    if (reason) unobservable.push({ pair, depId, reason });
+    else unmet.push(pair);
   }
   return { unmet, unobservable };
+}
+
+function dependencyReasons({ unmet, unobservable }: { unmet: string[]; unobservable: UnobservableDep[] }): PredicateFailure[] {
+  const reasons: PredicateFailure[] = [];
+  if (unmet.length > 0) {
+    reasons.push({ predicate: "deps_merged", detail: `dep-unmet: ${unmet.join(", ")} not merged` });
+  }
+  // W1-T510: an unobservable dep is never folded into `dep-unmet` — it names the classified reason instead of
+  // accusing an unread dependency. Still an AND-clause failure, just an honest one.
+  if (unobservable.length > 0) {
+    const detail = unobservable.map((u) => `${u.depId} (${u.reason})`).join(", ");
+    reasons.push({
+      predicate: "deps_observable",
+      detail: `deps-unobservable: ${detail} — GitHub could not be read, this is not a claim that it is unmerged`,
+    });
+  }
+  return reasons;
+}
+
+/** W1-T15717: a parked task's release waits on its direct `depends_on`, the same check dispatch admission applies. */
+function parkedDependencyReasons(task: Task | undefined, ctx: ReadinessContext): PredicateFailure[] {
+  if (!task) return [];
+  const pending = unmetDependencies(ctx.plan, task, ctx.isMerged).map((depId) => ({ pair: `${task.id}->${depId}`, depId }));
+  return dependencyReasons(splitUnobservableDeps(pending, ctx.depsUnobservable));
 }
 
 export function blockingLintMessages(
@@ -1671,7 +1701,10 @@ export function classifyProposal(
     if (parkedId && !reframed && isReleasableTask(ctx.plan.byId.get(parkedId)) && ctx.isReleasedHumanTask?.(parkedId) === false &&
       proposal.evidenceAnchors.every((a) => ctx.grepAnchorTrue(a)) &&
       !(proposal.conflictsWith ?? []).some((id) => ctx.openProposalIds.has(id))) {
-      return { proposalId: proposal.id, state: "ready", reasons, releaseTaskId: parkedId, proposal, ...referentUnverified };
+      reasons.push(...parkedDependencyReasons(ctx.plan.byId.get(parkedId), ctx));
+      return reasons.length > 0
+        ? { proposalId: proposal.id, state: "not_ready", reasons, ...referentUnverified }
+        : { proposalId: proposal.id, state: "ready", reasons, releaseTaskId: parkedId, proposal, ...referentUnverified };
     }
     reasons.push({ predicate: "drafted", detail: "not-drafted: no drafted candidate available yet" });
     return { proposalId: proposal.id, state: "not_ready", reasons, ...referentUnverified };
@@ -1689,6 +1722,7 @@ export function classifyProposal(
     if ((proposal.conflictsWith ?? []).some((id) => ctx.openProposalIds.has(id))) {
       reasons.push({ predicate: "no_conflict", detail: "conflict: release proposal conflicts with another open proposal" });
     }
+    reasons.push(...parkedDependencyReasons(task, ctx));
     return reasons.length > 0
       ? { proposalId: proposal.id, state: "not_ready", reasons, draftStale, ...referentUnverified }
       : { proposalId: proposal.id, state: "ready", reasons, releaseTaskId: draft.releaseTaskId, proposal, ...referentUnverified };
@@ -1703,19 +1737,7 @@ export function classifyProposal(
   } else {
     const stampLine = composeStampLine(proposal.id, draft.stampLine, fragment.plan.tasks.map((t) => t.id), ctx.clock);
     draft = { ...draft, fragmentYaml: verdict.judged, stampLine };
-    const { unmet, unobservable } = unmetOutsideDeps(ctx.plan, fragment.plan, ctx.isMerged, ctx.depsUnobservable);
-    if (unmet.length > 0) {
-      reasons.push({ predicate: "deps_merged", detail: `dep-unmet: ${unmet.join(", ")} not merged` });
-    }
-    // W1-T510: an unobservable dep is never folded into `dep-unmet` — it names the classified reason instead of
-    // accusing an unread dependency. Still an AND-clause failure, just an honest one.
-    if (unobservable.length > 0) {
-      const detail = unobservable.map((u) => `${u.depId} (${u.reason})`).join(", ");
-      reasons.push({
-        predicate: "deps_observable",
-        detail: `deps-unobservable: ${detail} — GitHub could not be read, this is not a claim that it is unmerged`,
-      });
-    }
+    reasons.push(...dependencyReasons(unmetOutsideDeps(ctx.plan, fragment.plan, ctx.isMerged, ctx.depsUnobservable)));
     const repoFacts = ctx.draftRepoFacts ?? HARNESS_FACTS;
     verdict.blocking ??= blockingLintMessages(ctx.plan, fragment.plan, lintPlan, repoFacts)
       .filter((message) => !message.includes("[draft-path-missing]"));
@@ -2138,6 +2160,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     `A \`type: implement\` task whose result shows in ledger rows says so with \`${AFTER_CHECK_FORM}\`: \`step\` alone names rows that`,
     "should become rarer; with `appears_when`, `step` names rows the new behaviour writes and `appears_when` the rows that show it had a chance to run.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
+    ...EXISTING_TEST_SCOPE_RULES,
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a `kind: guard` criterion's.",
     ...GUARD_CRITERION_RULES,

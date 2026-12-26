@@ -28,7 +28,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
 import { fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, type GitRunner } from "./git-fetch-retry.js";
 import { ensureWorktreeConfigEnabledAsync } from "./worktree-config.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { SDKAssistantMessageError } from "@anthropic-ai/claude-agent-sdk";
 import {
   appendFileSync,
@@ -62,7 +62,7 @@ import { retireUnlinkedDependencyTrees, retireUnlinkedDependencyTreesAfterReuse,
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
 import { performance } from "node:perf_hooks";
-import { createSdkMcpServer, query, tool, type Options, type PermissionMode, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, tool, type HookCallbackMatcher, type Options, type PermissionMode, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { detectUsageLimitRefusal } from "./classify.js";
 import {
@@ -115,7 +115,7 @@ import {
   routingExperimentFor,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
-import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
+import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { noteReviewLaneChild } from "./review-lane-children.js";
@@ -262,6 +262,7 @@ import {
   type CapabilityPreferenceStandAside,
   type EffectiveProviderRoutingPolicy,
   type ProviderRoutingPreference,
+  type ReviewerRiskPreference,
 } from "./provider-routing-policy.js";
 import { cashDeploymentEndpoint } from "./config-schema.js";
 import { FIX_ROUTING_LEARNER, fixRoutingDecisionFields, mountedFixArms, type FixLearnedArms, type FixRoutingWeights } from "./fix-routing-learner.js";
@@ -1316,6 +1317,8 @@ export interface SpawnWorkerArgs {
    * `bypassPermissions` (claude-code#20946), whereas a disallowed tool is never presented to the model at all. Default
    * UNRESTRICTED for the caller (W1-T2591); the claude.ai account-connector denies are merged in on every spawn (W1-T9489). */
   disallowedTools?: readonly string[];
+  /** W1-T15434: worktree directories `Write` is limited to on a Claude spawn; absent adds no limit. */
+  writeScope?: readonly string[];
   /** Models whose drafts already failed this proposal's lint; context fit still applies first. */
   avoidModels?: readonly string[];
   prompt: string;
@@ -1343,7 +1346,10 @@ export interface SpawnWorkerArgs {
   excludeProviders?: readonly WorkerProviderId[];
   /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
+  /** W1-T15449: the reviewed task's risk and the learned reviewers; only the disposable reviewer's auction reads them. */
+  reviewerPreference?: ReviewerRiskPreference;
   modelTrial?: ModelTrialAssignment;
+  codexTrial?: ModelTrialAssignment; // the Codex model trial's assignment, set by the router whichever provider serves
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
    *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
@@ -1378,6 +1384,7 @@ export interface SpawnWorkerArgs {
   /** Capacity-reader seams for provider-routing tests; production reads both subscriptions live. */
   providerRouting?: {
     modelTrials?: () => readonly ModelTrial[];
+    codexModelTrials?: () => readonly ModelTrial[];
     readClaudeHealth?: () => Promise<ClaudeModelHealthReading>;
     readClaude?: (request?: Pick<ClaudeCapacityDeps, "forceRefresh">) => Promise<ProviderCapacity>;
     readCodex?: (
@@ -1605,14 +1612,15 @@ export type GenericRouteLane = keyof typeof GENERIC_ROUTE_TOOL_BOUNDS;
 
 /** PRIMARY CONTROL (W1-T3616, W1-T1266; test/bound-kind-declared.test.ts): missing lanes inherit
  * unrestricted tools. Derive bounds from lane prompts: recon and diagnose need read-only git,
- * retro edits one existing plan file before commit, and alert_fix needs fix tools plus commit and push.
+ * retro edits one existing plan file and creates proposal records, and alert_fix needs fix tools plus commit and push.
  * "ROUTE NOTHING HERE". W1-T3656 pairs Claude Bash with openweight RunCheck (W1-T3615, W1-T3617,
  * W1-T3572) so shell-less command lanes can still run. TRAP: openWeightTools throws on Bash.
  * The guard must still redden if Claude loses Bash. */
 export const DISPATCH_LANE_TOOL_BOUNDS = {
   recon: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
   diagnose: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
-  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
+  // W1-T15434: Claude `Write` is path-limited by DISPATCH_LANE_WRITE_SCOPES. The cash adapter enforces no such limit, so it gets none.
+  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
   // Acceptance reviewer (runReview, run-task.ts), added after W1-T3726. Claude mirrors SPECIALIST_TOOLS;
   // test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts pins it without a cyclic specialist-panel.ts import.
   // OPENWEIGHT_CHECKS covers read-only git/checks; harness ProofExecContext.exec (lib/review.ts) owns proofs.
@@ -1740,6 +1748,51 @@ export function implementToolBound(
 }
 
 export type DispatchLane = keyof typeof DISPATCH_LANE_TOOL_BOUNDS;
+
+/** W1-T15434: the worktree directories a lane's `Write` is limited to. A lane absent here gets no write scope. */
+export const DISPATCH_LANE_WRITE_SCOPES: Partial<Record<DispatchLane, readonly string[]>> = { retro: ["plan/proposals.d"] };
+
+/** The spawn fields that carry a lane's write scope; empty for every other lane. */
+export function dispatchLaneWriteFields(lane: DispatchLane): { writeScope?: readonly string[] } {
+  const writeScope = DISPATCH_LANE_WRITE_SCOPES[lane];
+  return writeScope === undefined ? {} : { writeScope };
+}
+
+/** Why `Write` may not touch `candidate`, or undefined when it resolves strictly inside a scoped directory of `cwd`.
+ *  Symlinks are resolved first, and anything that cannot be resolved is refused. */
+export function writeScopeRefusal(cwd: string, writeScope: readonly string[], candidate: unknown): string | undefined {
+  const refusal = `Write is limited to ${writeScope.map((dir) => `${dir}/`).join(", ")} in this worktree (W1-T15434); ` +
+    "change an existing file elsewhere with Edit";
+  if (typeof candidate !== "string" || candidate === "" || candidate.split(sep).includes("..")) return refusal;
+  try {
+    const root = fs.realpathSync(cwd);
+    let existing = resolve(root, candidate);
+    const missing: string[] = [];
+    while (fs.lstatSync(existing, { throwIfNoEntry: false }) === undefined) {
+      missing.unshift(basename(existing));
+      existing = dirname(existing);
+    }
+    const target = join(fs.realpathSync(existing), ...missing);
+    return writeScope.some((dir) => target.startsWith(join(root, dir) + sep)) ? undefined : refusal;
+  } catch (error) {
+    // Fails closed: an unresolvable path is refused, and the refusal names why.
+    return `${refusal}: ${String(error)}`;
+  }
+}
+
+/** The SDK `PreToolUse` gate for a write scope. A hook denial holds under `bypassPermissions`. */
+function writeScopeHook(cwd: string, writeScope: readonly string[]): HookCallbackMatcher {
+  return {
+    matcher: "Write",
+    hooks: [async (input) => {
+      if (input.hook_event_name !== "PreToolUse" || input.tool_name !== "Write") return {};
+      const reason = writeScopeRefusal(cwd, writeScope, (input.tool_input as { file_path?: unknown } | undefined)?.file_path);
+      return reason === undefined ? {} : {
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
+      };
+    }],
+  };
+}
 
 /** W1-T3726: offer a blocked auction the lane's cash surface; undefined keeps it subscription-only.
  * TRAP: fallback reads args.cashTools ?? args.tools. Only implement supplied cashTools; recon/diagnose
@@ -2008,6 +2061,8 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
+      // Cash keeps one elsewhere, and the Claude trial's wins.
+      ...(args.codexTrial ? { [input.provider === "codex" ? "model_trial" : "model_trial_elsewhere"]: args.codexTrial } : {}),
       ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
@@ -2069,7 +2124,7 @@ function routingDecision(args: SpawnWorkerArgs, input: Parameters<typeof workerS
   const learner = input.selection?.draw?.learned ? FIX_ROUTING_LEARNER : undefined;
   // W1-T12172: a role preference serves the provider but the task keeps the arm it drew, so the row still joins the experiment.
   const drawn = rule === "headroom-auction" || (input.rolePreference !== undefined && (rule === "role-preference" || rule === "preference-bypassed"));
-  const ab = drawn && learner === undefined && !args.modelTrial && experimentTaskIdentity(args.taskId) !== undefined
+  const ab = drawn && learner === undefined && !args.modelTrial && !args.codexTrial && experimentTaskIdentity(args.taskId) !== undefined
     ? routingExperimentFor({ capability: input.capability, effort: args.effort, considered: experimentArms(considered) })
     : undefined;
   return {
@@ -2127,7 +2182,7 @@ function emitWorkerSelectionAssignment(
 
 /** W1-T4617: key the auction's draw on the TASK when it joins an experiment, else on this attempt's decision point. */
 export function auctionDrawSeed(
-  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial">,
+  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial" | "codexTrial">,
   policy: { preference: ProviderRoutingPreference; reservePercent: number },
   capacities: readonly ProviderCapacity[],
   capability: CodexModelTier | undefined,
@@ -2147,8 +2202,9 @@ export function auctionDrawSeed(
     : undefined;
   const experiment = ROUTING_EXPERIMENTS.find((candidate) => candidate.id === id);
   const unit = experimentTaskIdentity(args.taskId);
-  if (args.modelTrial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
-    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${args.modelTrial.id}`, order: ["claude", "codex"] };
+  const trial = args.modelTrial ?? args.codexTrial;
+  if (trial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
+    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${trial.id}`, order: ["claude", "codex"] };
   }
   if (experiment && unit) return experimentDrawSeed(experiment, unit);
   return { unit: "spawn", taskId: args.taskId ?? "no-task", attempt: args.runId ?? "no-run", point: spawnDecisionPoint(args) };
@@ -2718,7 +2774,7 @@ export function withWorkerPidReport<A extends unknown[], R extends { pid: number
 export interface WorkerContinuationReceipt {
   mode: "resumed" | "fresh-handoff";
   reason: "same-provider" | "provider-changed" | "origin-unavailable" | "provider-fresh-only" | "session-unavailable"
-    | "private-registry-fresh-only";
+    | "private-registry-fresh-only" | "codex-writer-fresh-only";
   from?: WorkerProviderId;
   to: WorkerProviderId;
 }
@@ -2765,7 +2821,7 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
     receipt: { mode: "fresh-handoff",
       reason: !args.resumeSessionId ? "session-unavailable" : from === undefined ? "origin-unavailable"
         : from !== to ? "provider-changed" : privateFreshOnly && (to === "claude" || codexReadOnly(args))
-          ? "private-registry-fresh-only" : "provider-fresh-only",
+          ? "private-registry-fresh-only" : to === "codex" ? "codex-writer-fresh-only" : "provider-fresh-only",
       ...(from === undefined ? {} : { from }), to } };
 }
 
@@ -3005,6 +3061,19 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
   if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
   const requestedCapability = args.model && capabilities ? codexCapabilityForRequestedModel(capabilities, args.model) : undefined;
+  // A Codex model trial sets its arm ahead of the row's order (model-trial.ts). An operator's own Codex model outranks it.
+  const codexTrialFor = (tier: CodexModelTier | undefined): ReturnType<typeof routeCodexModelTrial> => {
+    const pinned = routingPolicy.codexModelPreference;
+    if (!tier || args.mountProvider || !providers.includes("codex") || config.workerProviders?.codexModel !== undefined ||
+        config.workerProviders?.codexModels?.[tier] !== undefined ||
+        (pinned?.capability === tier && pinned.effort === (args.effort ?? "default"))) return undefined;
+    const byEffort = capabilities?.codex[tier];
+    return routeCodexModelTrial({ taskId: args.taskId, workerClass: workerClassOf(args),
+      row: (args.effort ? byEffort?.[args.effort] : undefined) ?? byEffort?.medium,
+      stateDir: join(config.root, "state"), trials: args.providerRouting?.codexModelTrials });
+  };
+  let codexArm = codexTrialFor(requestedCapability);
+  if (codexArm) args = { ...args, codexTrial: codexArm.assignment };
   const operatorPreference = args.mountProvider !== undefined || routingPolicy.preference !== "automatic" ||
     routingPolicy.codexModelPreference !== undefined || config.workerProviders?.codexModel !== undefined;
   const economyFirst = operatorPreference ? undefined : args.economyFirst;
@@ -3082,14 +3151,17 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const refusedModels = args.sandboxIntent === "disposable-review" && providers.includes("codex")
       ? (await refusedReviewerModels(join(config.root, "state"))).filter((entry) => (entry.provider ?? "codex") === "codex")
       : [];
-    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) =>
-      (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
+    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) => {
+      const tier = codexCapability ?? requestedCapability;
+      const arm = codexTrialFor(tier);
+      return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
         requestedModel: args.model,
         requestedEffort: args.effort,
         // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
         // preference says whether it is the operator's console policy or the fix learner's re-read.
         ...(args.taskId ? { taskId: args.taskId } : {}),
-        ...(preferred ? { preferredModel: preferred,
+        // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
+        ...(arm ? { preferredModel: { capability: tier!, effort: args.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
@@ -3098,6 +3170,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         headroomTiming,
         ...(args.model && capabilities ? { capabilities } : {}),
       });
+    };
     let capacities = await Promise.all(
       providers.map((provider) => {
         if (provider === "codex") return readCodexFor(routingPolicy.codexModelPreference, economyCapability);
@@ -3126,6 +3199,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }
       economyFirst.onDecision?.(startsOnEconomy ? "economy-first" : "no-codex-capacity");
     }
+    if (startsOnEconomy) {
+      codexArm = codexTrialFor(economyCapability);
+      args = { ...args, codexTrial: codexArm?.assignment };
+    }
     const statusBase = {
       enabledProviders: providers,
       reservePercent,
@@ -3152,7 +3229,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           requestedCapability,
           capabilities?.providerPreference,
           // W1-T12172: the disposable review sandbox identifies the reviewer role for the router.
-          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference },
+          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference,
+            ...args.reviewerPreference },
           // W1-T14298: use this decision's capacities, exclusions and W1-T14200's clock and curve.
           { capacities, timing: headroomTiming, ...(args.excludeProviders ? { excludeProviders: args.excludeProviders } : {}) },
         );
@@ -3181,7 +3259,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           const preferred = byPreference(capacities);
           const learning = await applyFixLearner({
             args, learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
-            codexPreference: routingPolicy.codexModelPreference, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
+            codexPreference: routingPolicy.codexModelPreference ?? args.codexTrial, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
             ...(preferred && !preferred.preferenceBypass ? { only: preferred.selection.provider } : {}),
           });
           capacities = learning.capacities;
@@ -3445,6 +3523,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
         const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, selection.capacity);
+        // A trial arm is costed at its registered price: a new release has no price row, and a trial needs its cost.
+        if (codexArm?.price && codexArm.model === selection.capacity.model && result.tokenUsageState === "observed") {
+          result.notionalCostUsd = codexTrialCostUsd(codexArm.price, result.tokens);
+        }
         result.promptChars = execution.prompt.length;
         result.continuation = execution.receipt;
         result.routedModel = selection.capacity.model ?? result.model;
@@ -3973,6 +4055,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (typeof args.maxTurns === "number") options.maxTurns = args.maxTurns;
     if (typeof args.maxBudgetUsd === "number") options.maxBudgetUsd = args.maxBudgetUsd;
     if (args.tools) options.tools = args.tools;
+    if (args.writeScope) options.hooks = { PreToolUse: [writeScopeHook(args.cwd, args.writeScope)] };
     if (args.ruleLookup) {
       if (args.tools === undefined) throw new Error("rule lookup requires a declared tool bound");
       if (!args.tools.includes(WORKER_RULE_TOOL_NAME)) options.tools = [...args.tools, WORKER_RULE_TOOL_NAME];
@@ -4057,6 +4140,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     });
 
     let unregisterRunningWorker: (() => void) | undefined;
+    let releaseTranscript: (() => Promise<void>) | undefined;
     let egressProxy: Awaited<ReturnType<NonNullable<NonNullable<SpawnWorkerArgs["egress"]>["startProxy"]>>> | undefined;
     let egressUnenforced: string | undefined;
     let privatePolicyArtifact: PrivateRegistryWorkerPolicyArtifact | undefined, queryFailure: unknown;
@@ -4101,6 +4185,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         model: sdkRequestedModel(options),
         effort: sdkRequestedEffort(options),
       };
+      if (options.resume) releaseTranscript = await holdResumedTranscript(childEnv.HOME, options.resume);
       const liveQuery = runQuery({ prompt: execution.prompt, options });
       unregisterRunningWorker = args.taskId ? registerRunningWorker(args.taskId, liveQuery) : undefined;
       const result = await withWorkerGroupTeardown(
@@ -4190,6 +4275,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       unchainSignal?.();
       // Unconditional: no exit path may leave a handle for a later answer to steer into a dead session (W1-T4673).
       unregisterRunningWorker?.();
+      await releaseTranscript?.();
       try { await egressProxy?.close(); }
       finally { if (privatePolicyArtifact) retirePrivateRegistryWorkerPolicy(privatePolicyArtifact, queryFailure); }
     }
@@ -4232,6 +4318,25 @@ export type UsageProbeQueryFn = (params: {
   prompt: AsyncIterable<never>;
   options: Pick<Options, "env" | "settingSources" | "pathToClaudeCodeExecutable"> & ReturnType<typeof workerMcpProbeBoundary>;
 }) => UsageProbeSession;
+
+/** W1-T15851: the CLI appends and closes, so between appends a resumed transcript looks unheld to the janitor's `is_open`
+ *  (deploy/rmd-host-cleanup.sh). Hold it open until the returned release, and restart its idle window for a removal pass
+ *  that snapshotted open files earlier. Best effort: a failure is reported and the resume runs unheld. */
+async function holdResumedTranscript(home: string, sessionId: string): Promise<() => Promise<void>> {
+  const held: fs.promises.FileHandle[] = [];
+  try {
+    const projects = join(home, ".claude", "projects");
+    for await (const match of fs.promises.glob(`*/${sessionId}.jsonl`, { cwd: projects })) {
+      const handle = await fs.promises.open(join(projects, match), "r");
+      held.push(handle);
+      const now = systemClock.date();
+      await handle.utimes(now, now);
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: "worker.resumed_transcript_unheld", session_id: sessionId, reason: String(error) }));
+  }
+  return async () => { for (const handle of held) await handle.close(); };
+}
 
 function claudeTranscriptExecutable(executable: string, env: NodeJS.ProcessEnv): string {
   const writer = process.env.RMD_CLAUDE_TRANSCRIPT_WRITER;
@@ -4561,6 +4666,7 @@ export const FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP = "worker.flight_signal.tripped";
 export const FLIGHT_SIGNAL_ERROR_LEDGER_STEP = "worker.flight_signal.error";
 /** Fingerprints are 16 hex characters: bounded, stable, and carrying no byte of the payload they stand for. */
 const FLIGHT_FINGERPRINT_CHARS = 16;
+const FLIGHT_FINGERPRINT_KEY = randomBytes(32);
 /** Turns the rolling window keeps per run; older turns fall out, so the hot path's cost is capped however long a run is. */
 export const FLIGHT_SIGNAL_WINDOW_TURNS = 24;
 /** Occurrences inside the window that trip either live predicate. Five, not the module's N>=3 default: re-running one
@@ -4572,7 +4678,8 @@ const FLIGHT_SIGNAL_MAX_RUNS = 64;
 
 /** A bounded identity for one tool call — the same name + stable-stringified input {@link hashToolCall} keys on. */
 export function toolCallFingerprint(name: string, input: unknown, cwd?: string): string {
-  return hashToolCall({ name, input: canonicalToolInput(name, input, cwd) }).slice(0, FLIGHT_FINGERPRINT_CHARS);
+  const identity = hashToolCall({ name, input: canonicalToolInput(name, input, cwd) });
+  return createHmac("sha256", FLIGHT_FINGERPRINT_KEY).update(identity).digest("hex").slice(0, FLIGHT_FINGERPRINT_CHARS);
 }
 
 /** A bounded identity for one error tool_result, normalised as flight-signals' own reducer normalises error text: numbers

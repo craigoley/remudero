@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement } from "../../lib/sweep.js";
+import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement, sharedPriorReviewArchiveReader } from "../../lib/sweep.js";
 import { appendLedger, deriveLedgerActor } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { loadPlan, type Plan, type MergedResolver } from "../../lib/plan.js";
@@ -530,7 +530,8 @@ export function buildSweepEffects(
     if (mode.kind === "discriminate-only") {
       const reuseInputs = pr as OpenPrView & Partial<ReviewReuseInputs>;
       // W1-T11340: the PR's own created_at bounds the archive scan behind a live miss.
-      const priorRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl, { prCreatedAt: pr.createdAt });
+      const priorRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl,
+        { prCreatedAt: pr.createdAt, archiveReader: sharedPriorReviewArchiveReader });
       const { verdict: prior, refusal } = await verdictToCarryOver(priorRow, () => currentReviewContract(pr.taskId));
       const missing = refusal ?? missingReviewReuseFact(prior, reuseInputs);
       if (!prior || missing !== undefined) return fallbackToFullReview(missing ?? "no-prior-verdict");
@@ -705,7 +706,8 @@ export function buildSweepEffects(
     if (mode.kind !== "reuse") {
       return fallbackToFullReview("unknown review reuse mode");
     }
-    const reusedRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl, { prCreatedAt: pr.createdAt });
+    const reusedRow = await priorPostedReviewRow(deps.ledgerPath, pr.taskId, pr.prUrl,
+        { prCreatedAt: pr.createdAt, archiveReader: sharedPriorReviewArchiveReader });
     const carried = await verdictToCarryOver(reusedRow, () => currentReviewContract(pr.taskId));
     if (carried.refusal !== undefined) return fallbackToFullReview(carried.refusal);
     let verdict = carried.verdict;
@@ -830,7 +832,7 @@ export function buildSweepEffects(
     },
     depReviewCommandImpl: (pr, rest) => depReviewCommand(pr, rest, { root: repoRoot, landingStateRoot: feedbackLandingStateRoot }),
     dispatchFixPreflightStandDownImpl: dispatchFixPreflightStandDown,
-    ghLiveStateImpl: ghLiveStateAsync,
+    ghLiveStateImpl: (prUrl: string) => ghLiveStateAsync(prUrl, true),
     fixRungTaskForImpl: fixRungTaskFor,
     resolveTaskContractAtHeadImpl: resolveFixRungTaskContractAtHeadAsync,
     ...(taskContractAdvanceAtHead === undefined ? {} : {
@@ -1256,6 +1258,8 @@ export function buildSweepHook(
   const resolvedReadMainPlan = legacyResequenceShape
     ? (isMergedOrReadMainPlan as ((root: string) => Plan) | undefined)
     : readMainPlan;
+  // W1-T18904: the target's own plan, which the daemon holds; without it each read loads and keeps the engine's plan.
+  const planReads = resolvedReadMainPlan ? { readMainPlan: resolvedReadMainPlan } : { heldPlan: planAccessor };
   let ciGateSourceRead: Promise<CiGateRequiredSource> | undefined;
   // W1-T192: the daemon-side draft rung, built ONCE per daemon start (mirrors this
   // function's own once-per-daemon-start construction) — see buildInboxDraftHook's doc for
@@ -1405,7 +1409,7 @@ export function buildSweepHook(
           planFilingFileCache,
           onPlanFilingClassification: reportPlanFilingClassification,
           isMerged,
-          readMainPlan: resolvedReadMainPlan,
+          ...planReads,
         }));
       // W1-T4002 — derived ONLY from the `openPrs` just built: no second GitHub read.
       thisPassPlanOnlyRunBranchReceipts = planOnlyRunBranchReceipts(openPrs);
@@ -1486,7 +1490,7 @@ export function buildSweepHook(
             pacer,
             fetchAsync: readSweepPrAtAct,
             views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
-              readMainPlan: resolvedReadMainPlan, ciGateSource, log },
+              ...planReads, ciGateSource, log },
           }),
           ...(servedAtMs !== undefined ? { snapshotPublishedAtMs: servedAtMs } : {}),
           ...(listReadStartedAtMs !== undefined ? { listReadStartedAtMs } : {}),
@@ -1720,6 +1724,8 @@ export function buildSweepLightHook(
   const resolvedReadMainPlan = legacyResequenceShape
     ? (isMergedOrReadMainPlan as ((root: string) => Plan) | undefined)
     : readMainPlan;
+  // W1-T18904: the target's own plan, which the daemon holds; without it each read loads and keeps the engine's plan.
+  const planReads = resolvedReadMainPlan ? { readMainPlan: resolvedReadMainPlan } : { heldPlan: planAccessor };
   const ciGateSource = resolveCiGateRequiredSource({ owner, repo }, {
     self: resolveOwnerRepo(), selfRoot: repoRoot, configRoot: config.root,
   });
@@ -1778,7 +1784,7 @@ export function buildSweepLightHook(
           planFilingFileCache,
           onPlanFilingClassification: reportPlanFilingClassification,
           isMerged,
-          readMainPlan: resolvedReadMainPlan,
+          ...planReads,
           pacer: viewsPacer,
           stageReuse,
           stagesMs: timing.openPrViewStagesMs,
@@ -1855,7 +1861,7 @@ export function buildSweepLightHook(
       const rereadPrAtAct = effects.rereadPrAtAct ?? buildRereadPrAtAct(owner, repo, ledgerPath, {
         fetchAsync: readSweepPrAtAct,
         views: { planFilingFileCache, onPlanFilingClassification: reportPlanFilingClassification, isMerged,
-          readMainPlan: resolvedReadMainPlan, ciGateSource, log },
+          ...planReads, ciGateSource, log },
       });
       const postedHead = scope?.postedHead;
       // `mergeHold`, when set, is the one reason a batch's ready heads stand down instead of arming.
