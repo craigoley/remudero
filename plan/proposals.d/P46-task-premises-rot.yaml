@@ -6,6 +6,8 @@
 # dispatch time.
 # R138: W1-T15820 asks to reword criterion 1 to match what sibling W1-T15605 merged, and W1-T15769 to rebase off
 # a branch cut that main (7056353109) had already passed; both premises moved between filing and dispatch.
+# R143: W1-T16528's recon finds its recon-side fix already shipped as W1-T15251 (#22989) and W1-T14812 (#22913), and
+# its design describes a fifth-argument shape that no longer exists; W1-T19123's recon finds no `state/telemetry` match.
 id: P46
 title: 'Task premises rot between filing and dispatch, and nothing re-checks them'
 status: open
