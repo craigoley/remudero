@@ -34,6 +34,7 @@ parentPort.on("message", (msg) => {
   if (msg.type === "stop") { clearInterval(alive); return parentPort.close(); }
   if (msg.type === "old_saves") return parentPort.postMessage({ type: "old_saves", units: ${JSON.stringify(old.map(([view, instance]) => ({ view, instance })))} });
   if (msg.type === "want" && lane === "fast" && msg.view === "remembered") return move(["incidents"], { restoredCost: true });
+  if (msg.type === "want" && lane === "fast" && msg.view === "unnamed") return move(["host"], { restoredCost: true });
   if (msg.type === "want" && lane === "fast" && msg.view === "measured") return move(["actions"], {});
   if (msg.type === "read" && msg.path.startsWith("/echo")) return say({ echo: msg.path });
   if (msg.type === "shadow") return say({ compared: msg.request.view, requests: msg.request.requests });
@@ -142,6 +143,26 @@ test("W1-T19222 criterion 3: a read of a path that needs no large view leaves th
   assert.deepEqual(s.lanes.read("/v1/views/versions"), { woke: "restarted" }, "control: a poll that names no views reads every one");
   await s.settled();
   assert.deepEqual(s.built(), ["now@core", "now@site", "workstreams", "agent@core"]);
+});
+
+test("W1-T19222: a view that a route reads without naming it is built while the heavy lane runs, and starts no lane by itself", async (t) => {
+  const moved = async (s: Awaited<ReturnType<typeof started>>) => {
+    s.lanes.want("unnamed", "");
+    await until(() => s.said("read_model.view_lane_moved").length === UNITS.length + 1, "the move was heard");
+    await s.settled();
+  };
+  const before = await started(t, "unnamed-before");
+  await moved(before);
+  before.lanes.read("/v1/views/repositories");
+  assert.equal(before.threads(), 0, "it wakes nothing");
+  before.lanes.read("/v1/views/now?instance=core");
+  await before.settled();
+  assert.deepEqual(before.built(), ["now@core", "host"]);
+
+  const after = await started(t, "unnamed-after");
+  after.lanes.read("/v1/views/now?instance=core");
+  await moved(after);
+  assert.deepEqual(after.built(), ["now@core", "host"], "a running lane is handed it at once");
 });
 
 test("W1-T19222 criterion 4: a view that is still being compared gets its hourly comparison while the lane runs for other views", async (t) => {

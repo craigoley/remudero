@@ -272,6 +272,11 @@ const READ_MODEL_LEGACY_VIEW_READS: Readonly<Record<string, string>> = { "/v1/st
  * takes its board flags from its own `now` body; core's list has its own board and must not keep every `now` building.
  */
 const READ_MODEL_INSTANCE_VIEW_READS: Readonly<Record<string, string>> = { "/v1/escalation/threads": NOW_VIEW_NAME };
+/**
+ * W1-T19222: views whose bodies a route reads that names no view: the operator agent, serve.ts's instance registry and its host
+ * snapshot. No read's path asks for them, so a heavy lane that runs for other views holds them too.
+ */
+const READ_MODEL_UNNAMED_VIEW_READS: ReadonlySet<string> = new Set([OPERATOR_AGENT_ROWS_VIEW, INSTANCES_VIEW_NAME, HOST_VIEW_NAME]);
 /** Work outstanding without a commit for this long is stalled; serve watches silent workers too. */
 export const READ_MODEL_STALL_MS = 60_000;
 /**
@@ -2941,7 +2946,8 @@ export function threadViews(opts: {
     const scope = readScopeOf(path, coreName);
     return scope.direct !== view || scope.instance === undefined || instance === undefined || scope.instance === instance;
   };
-  const askedUnit = (id: string): boolean => [...askedPaths].some((path) => pathNeedsUnit(path, id));
+  const readUnnamed = (id: string): boolean => READ_MODEL_UNNAMED_VIEW_READS.has(unitOf(id).view);
+  const askedUnit = (id: string): boolean => [...askedPaths].some((path) => pathNeedsUnit(path, id)) || (heavy.worker !== undefined && readUnnamed(id));
   let lexicon: Set<string> | undefined;
   /** Whether `path` reads any view at all; most routes of serve read none, and are not kept. */
   const pathReadsView = (path: string): boolean =>
@@ -3168,8 +3174,8 @@ export function threadViews(opts: {
     readSinceStart = true;
     if (closed || !pathReadsView(path)) return { woke: "none" };
     askedPaths.add(path);
-    const needed = [...heavyUnits].filter((id) => pathNeedsUnit(path, id));
-    if (needed.length === 0) return { woke: "none" };
+    if (![...heavyUnits].some((id) => pathNeedsUnit(path, id))) return { woke: "none" };
+    const needed = [...heavyUnits].filter((id) => pathNeedsUnit(path, id) || readUnnamed(id));
     const first = !wokenByRead;
     wokenByRead = true;
     if (heavy.idle) {
