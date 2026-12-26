@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { workerVisibleRecordPath } from "#src/run-task.js";
+import { workerVisibleRecordPath } from "#test/helpers/run-task-test.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { renderImplementPrompt, renderReconPrompt } from "#src/lib/prompt-render.js";
 import { isOpsBlobLabel, opsTaskRecordContract, renderTaskRecordContext } from "#src/lib/task-record-context.js";
