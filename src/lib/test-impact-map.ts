@@ -735,7 +735,19 @@ export function inertLines(content: string): Set<number> {
   lines.forEach((line, i) => {
     if (line.trim() === "") inert.add(i + 1);
   });
-  const lineAt = (offset: number) => stripped.slice(0, offset).split("\n").length;
+  // Each line's first offset, searched by halves: counting newlines from the top for every import took seconds on src/lib/sweep.ts.
+  const starts = [0];
+  for (let at = stripped.indexOf("\n"); at !== -1; at = stripped.indexOf("\n", at + 1)) starts.push(at + 1);
+  const lineAt = (offset: number) => {
+    let low = 0;
+    let high = starts.length;
+    while (high - low > 1) {
+      const mid = (low + high) >> 1;
+      if (starts[mid]! <= offset) low = mid;
+      else high = mid;
+    }
+    return low + 1;
+  };
   const markSpan = (from: number, to: number) => {
     for (let l = lineAt(from); l <= lineAt(to); l += 1) inert.add(l);
   };
@@ -1078,6 +1090,8 @@ export const EXECUTED_SUITE_LIMIT = 200;
 /** The suites that ran the changed code when the map was taken, or why there is no answer. */
 export interface ExecutedSuites {
   suites: string[];
+  /** W1-T19135: each changed constant whose users more than the limit of suites ran, with that count; it added none for them. */
+  overLimit?: Array<{ constant: string; suites: number }>;
   problem?: string;
 }
 
@@ -1105,8 +1119,149 @@ export function executedSuites(
   return [...picked].filter((s) => SUITE.test(s)).sort();
 }
 
+/** A top-level variable and the lines of its whole statement, 1-based and inclusive. */
+interface TopLevelConstant { name: string; start: number; end: number }
+
+/** The top-level `const`, `let` and `var` declarations of `content` that hold data. One that holds a function is left
+ *  out: the map has its body, so an edit inside it is a changed function already. */
+function topLevelConstants(content: string): TopLevelConstant[] {
+  const lines = maskLiterals(stripComments(content, { keepLines: true })).split("\n");
+  const found: TopLevelConstant[] = [];
+  let open: TopLevelConstant | undefined;
+  let depth = 0;
+  lines.forEach((line, i) => {
+    if (depth <= 0 && /^[^\s)\]}]/.test(line)) {
+      open = undefined;
+      const m = /^(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)/.exec(line);
+      if (m && !/=\s*(?:async\b\s*)?(?:\(|<|function\b|[\w$]+\s*=>)/.test(line)) found.push((open = { name: m[1]!, start: i + 1, end: i + 1 }));
+    }
+    if (open && line.trim() !== "") open.end = i + 1;
+    for (const c of line) {
+      if ("([{".includes(c)) depth += 1;
+      else if (")]}".includes(c)) depth -= 1;
+    }
+  });
+  return found;
+}
+
+/** `file`'s function rows without the build's own helpers. A bundled module's helpers are mapped to spans that start at
+ *  its first line and cover the code below, and every loader runs them: 224 of the 1,180 files of the 2026-12-26 map
+ *  hold one. Such a row would claim a constant, or an import, as the body of a function. */
+function sourceFunctions(file: ImpactMap["files"][string]): number[][] {
+  return file.functions.filter((row) => row[0]! > 1 || row.length - 2 < file.loadedBy.length);
+}
+
+/** The changed constants of `diffText`, as `path` and `name`, in files that more than `limit` suites load. In any other
+ *  file {@link executedSuites} already takes every loader. Lines are the map's, so a constant new to the map has none. */
+function changedConstants(
+  diffText: string,
+  map: ImpactMap,
+  text: { base: (path: string) => string | undefined; head: (path: string) => string | undefined },
+  limit: number,
+): Array<{ path: string; name: string }> {
+  const changed: Array<{ path: string; name: string }> = [];
+  for (const f of parseDiff(diffText)) {
+    const path = f.oldPath;
+    if (path === undefined || f.newPath !== path || map.files[path] === undefined || map.files[path].loadedBy.length <= limit) continue;
+    const base = text.base(path);
+    const head = text.head(path);
+    if (base === undefined || head === undefined) continue;
+    const rows = sourceFunctions(map.files[path]);
+    const oldInert = inertLines(base);
+    const newInert = inertLines(head);
+    const live = (start: number, count: number, inert: Set<number>) => Array.from({ length: count }, (_, i) => start + i).some((l) => !inert.has(l));
+    const hunks = f.hunks.filter((h) => live(h.oldStart, h.oldCount, oldInert) || live(h.newStart, h.newCount, newInert));
+    for (const c of topLevelConstants(base)) {
+      // A line inside a function the constant holds is that function's edit, which the map credits by itself.
+      const edited = hunks.some((h) => h.oldCount === 0
+        ? c.start <= h.oldStart && h.oldStart < c.end && innermost(rows, h.oldStart, true) === undefined
+        : Array.from({ length: h.oldCount }, (_, i) => h.oldStart + i)
+          .some((l) => c.start <= l && l <= c.end && innermost(rows, l, false) === undefined));
+      if (edited) changed.push({ path, name: c.name });
+    }
+  }
+  return changed;
+}
+
+/** W1-T19135: the suites that ran a function USING a changed top-level constant. A constant has no body the map could
+ *  credit, only its file's loaders, so a constant in a widely loaded file picked nothing: core #24315 added two lines to
+ *  GUARD_CRITERION_RULES, which 4,615 suites load, and turned an inbox suite red on main that no job of the pull request had
+ *  run. A use inside another constant follows that one in turn. `limit` holds for each user, and again for all users of
+ *  one constant together; what it withholds is reported, never a failure. A use counts only in the constant's own file
+ *  or one that imports a module of that file name, so a namesake elsewhere, or a use through a re-export, is not seen. */
+function constantUserSuites(
+  changed: ReadonlyArray<{ path: string; name: string }>,
+  map: ImpactMap,
+  uses: (names: readonly string[]) => Array<{ path: string; line: number; text: string }>,
+  base: (path: string) => string | undefined,
+  limit: number,
+): Required<Pick<ExecutedSuites, "suites" | "overLimit">> {
+  const sources = new Map<string, { text: string; lines: string[]; constants: TopLevelConstant[] } | undefined>();
+  const sourceOf = (path: string) => {
+    if (!sources.has(path)) {
+      const content = base(path);
+      sources.set(path, content === undefined ? undefined : { text: content, lines: stripComments(content, { keepLines: true }).split("\n"), constants: topLevelConstants(content) });
+    }
+    return sources.get(path);
+  };
+  const picked = new Set<number>();
+  const overLimit: Array<{ constant: string; suites: number }> = [];
+  for (const root of changed) {
+    const taken = new Set<number>();
+    const withheld = new Set<number>();
+    const seen = new Set([`${root.path}#${root.name}`]);
+    let next = [root];
+    while (next.length > 0) {
+      const now = next;
+      next = [];
+      const hits = uses([...new Set(now.map((c) => c.name))]);
+      for (const c of now) {
+        const word = new RegExp(`(?<![\\w$])${c.name.replaceAll("$", "\\$")}(?![\\w$])`);
+        const module = `/${c.path.slice(c.path.lastIndexOf("/") + 1).replace(/\.[^.]+$/, "")}.`;
+        for (const hit of hits) {
+          const file = map.files[hit.path];
+          if (!file || !word.test(hit.text)) continue;
+          const source = sourceOf(hit.path);
+          // An import or a type is in no function and no constant, so only a comment has to be told apart here.
+          if (!source || !word.test(source.lines[hit.line - 1] ?? "") || (hit.path !== c.path && !source.text.includes(module))) continue;
+          let user: number[] | undefined;
+          for (const row of sourceFunctions(file)) {
+            if (row[0]! <= hit.line && hit.line <= row[1]! && (!user || row[1]! - row[0]! < user[1]! - user[0]!)) user = row;
+          }
+          if (user) {
+            const ids = user.slice(2);
+            for (const id of ids) (ids.length <= limit ? taken : withheld).add(id);
+            continue;
+          }
+          const holder = source.constants.find((d) => d.start <= hit.line && hit.line <= d.end);
+          if (!holder || seen.has(`${hit.path}#${holder.name}`)) continue;
+          seen.add(`${hit.path}#${holder.name}`);
+          next.push({ path: hit.path, name: holder.name });
+        }
+      }
+    }
+    if (taken.size > limit) for (const id of taken) withheld.add(id);
+    else for (const id of taken) picked.add(id);
+    if (withheld.size > 0) overLimit.push({ constant: `${root.path}#${root.name}`, suites: withheld.size });
+  }
+  return { suites: [...picked].map((i) => map.suites[i]!).filter((s) => SUITE.test(s)).sort(), overLimit };
+}
+
+/** The lines of `ref` in src/, scripts/ and bin/ that hold one of `names`. Exit 1 is git's "no match"; anything else is a problem. */
+function usesAt(root: string, run: Run, ref: string, failed: (problem: string) => void) {
+  return (names: readonly string[]): Array<{ path: string; line: number; text: string }> => {
+    const r = gitIn(root, run)(["grep", "-n", "-I", "-w", "-F", ...names.flatMap((n) => ["-e", n]), ref, "--", "src", "scripts", "bin"]);
+    if (r.status !== 0 && r.status !== 1) failed(`git could not look for the users of ${names.length} constant(s): ${(r.stderr ?? "").trim().slice(0, 200)}`);
+    return (r.status === 0 ? r.stdout : "").split("\n").flatMap((line) => {
+      const m = /^[^:]+:([^:]+):(\d+):(.*)$/.exec(line);
+      return m ? [{ path: m[1]!, line: Number(m[2]), text: m[3]! }] : [];
+    });
+  };
+}
+
 /** {@link executedSuites} for a checkout: the map at `mapPath`, and each changed code file's text and diff read through
- *  git. A missing map or a failed git read is a named problem with no suites, so the caller's selection stands. */
+ *  git, and beside them the suites that ran a user of a changed constant. A missing map or a failed diff is a named
+ *  problem with no suites, so the caller's selection stands; a failed look for users keeps the rest. */
 export function readExecutedSuites(root: string, mapPath: string, changed: readonly string[], run: Run = defaultRun): ExecutedSuites {
   const { map, problem } = readImpactMap(mapPath);
   if (!map) return { suites: [], problem: problem! };
@@ -1114,5 +1269,14 @@ export function readExecutedSuites(root: string, mapPath: string, changed: reado
   if (code.length === 0) return { suites: [] };
   const diff = gitIn(root, run)(["diff", "-U0", "--no-renames", map.sha, "HEAD", "--", ...code]);
   if (diff.status !== 0) return { suites: [], problem: `git could not compare HEAD with the map's ${map.sha}: ${(diff.stderr ?? "").trim().slice(0, 200)}` };
-  return { suites: executedSuites(diff.stdout, map, { base: textAt(root, run, map.sha), head: textAt(root, run, "HEAD") }) };
+  const text = { base: textAt(root, run, map.sha), head: textAt(root, run, "HEAD") };
+  const ran = executedSuites(diff.stdout, map, text);
+  let lost: string | undefined;
+  const users = constantUserSuites(changedConstants(diff.stdout, map, text, EXECUTED_SUITE_LIMIT), map,
+    usesAt(root, run, map.sha, (why) => { lost = why; }), text.base, EXECUTED_SUITE_LIMIT);
+  return {
+    suites: [...new Set([...ran, ...users.suites])].sort(),
+    ...(users.overLimit.length === 0 ? {} : { overLimit: users.overLimit }),
+    ...(lost === undefined ? {} : { problem: lost }),
+  };
 }
