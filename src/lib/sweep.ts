@@ -9041,9 +9041,27 @@ export const ARTIFACT_FINALIZE_INTERMEDIARY_403 = "artifact-finalize-intermediar
 /** W1-T9932: a transport reset while finalizing an artifact, after the job's tests all passed (#12415). */
 export const ARTIFACT_FINALIZE_TRANSPORT_RESET = "artifact-finalize-transport-reset" as const;
 
+/** ci.yml bounds a shard's checkout and retries it once (W1-T13825). When both sat in one silent fetch until their bound
+ *  the job ran no code, so there is nothing to repair: #24189, #24198 and #24261 each got a fix round for it. */
+export const CHECKOUT_STALLED_TWICE = "checkout-stalled-twice" as const;
+
 export type CiInfrastructureFailureSignature =
   | typeof ARTIFACT_FINALIZE_INTERMEDIARY_403
-  | typeof ARTIFACT_FINALIZE_TRANSPORT_RESET;
+  | typeof ARTIFACT_FINALIZE_TRANSPORT_RESET
+  | typeof CHECKOUT_STALLED_TWICE;
+
+/** The runner's own line for the retried checkout, in a job log or an annotation. */
+const CHECKOUT_RETRY_TIMED_OUT = /^(?:##\[error\])?The action 'Retry the checkout once after a stalled fetch[^']*' has timed out after \d+ minutes\.$/;
+/** Every line such a job leaves: git's commands, the two timeouts, and the reset of a checkout that has no commit yet. */
+const STALLED_CHECKOUT_LINE =
+  /^(?:\[command\]\S*\/git |(?:##\[error\])?(?:The action 'Run actions\/checkout@[^']*' has timed out after |(?:fatal: )?ambiguous argument 'HEAD': ))/;
+
+/** True only when the excerpt holds nothing but the two stalled checkouts: any other line may be a real failure. */
+function checkoutStalledTwice(text: string): boolean {
+  const lines = text.split("\n").map((line) => line.trim()).filter((line) => line !== "");
+  return lines.some((line) => CHECKOUT_RETRY_TIMED_OUT.test(line)) &&
+    lines.every((line) => CHECKOUT_RETRY_TIMED_OUT.test(line) || STALLED_CHECKOUT_LINE.test(line));
+}
 
 const FINALIZE_TRANSPORT_RESET_LINE =
   /Failed to FinalizeArtifact: Unable to make request:\s*(?:ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|socket hang up)\b/;
@@ -9053,7 +9071,8 @@ const ARTIFACT_UPLOADED_LINE = /Finished uploading artifact content to blob stor
 
 /** The classified error line itself, at most 200 chars, for the requeue row. */
 export function ciInfrastructureMatchedError(logTail: string): string | undefined {
-  return logTail.split("\n").find((line) => line.includes("Failed to FinalizeArtifact"))?.trim().slice(0, 200);
+  return logTail.split("\n").map((line) => line.trim())
+    .find((line) => line.includes("Failed to FinalizeArtifact") || CHECKOUT_RETRY_TIMED_OUT.test(line))?.slice(0, 200);
 }
 
 /** The `##[group]Run …` header the region names for the failed step, at most 200 chars. */
@@ -9084,6 +9103,7 @@ export function classifyCiInfrastructureFailure(
   ) {
     return undefined;
   }
+  if (checkoutStalledTwice(text)) return CHECKOUT_STALLED_TWICE;
   const uploadedAt = text.search(ARTIFACT_UPLOADED_LINE);
   const finalizingAt = text.search(/finalizing artifact upload/i);
   const failedAt = text.search(
