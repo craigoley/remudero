@@ -567,6 +567,27 @@ test("tool-symptom criterion 3: different or missing symptoms file nothing and a
   assert.equal(f.mints(), 0);
 });
 
+test("tool-symptom criterion 3: a symptom two runs share hides none of that tool's other reports", async t => {
+  const f = await fixture(t);
+  await f.pass();
+  f.after(DAY);
+  f.logReport("run-one", reported("git", "crashed"));
+  f.logReport("run-two", reported("git", "crashed"));
+  f.logReport("run-two", "REPORT\nPAPERCUT: tool=git | tried=x");
+  f.logReport("run-three", "REPORT\nPAPERCUT: tool=git | tried=x");
+  f.logReport("run-four", reported("git", "too-slow"));
+  f.logReport("run-one", reported("gh", "crashed"));
+  f.logReport("run-two", reported("gh", "crashed"));
+  f.logReport("run-three", reported("gh", "too-slow"));
+  f.after(7 * DAY);
+  await f.pass();
+  const scorecard = f.scorecards.at(-1)!;
+  assert.deepEqual((scorecard.recurring_tools as Array<Record<string, unknown>>).map(({ tool, symptom, distinct_runs }) => [tool, symptom, distinct_runs]),
+    [["gh", "crashed", 2], ["git", "crashed", 2]]);
+  assert.deepEqual(scorecard.unshared_tools, [{ tool: "git", distinct_runs: 3, unlisted_runs: 2 }],
+    "the three git runs with another or no symptom are counted; the one other gh report is not yet two");
+});
+
 test("tool-symptom criterion 4: invariant: symptom text outside the list never leaves the report", async t => {
   const f = await fixture(t);
   await f.pass();

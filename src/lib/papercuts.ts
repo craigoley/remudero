@@ -134,7 +134,8 @@ interface Recurrence {
   fingerprint: string;
   runs: ReportingRuns;
 }
-/** A tool that several runs named without any two naming the same symptom: counted, never filed. */
+/** The reports of one tool that no recurring finding covers: counted, never filed. Two runs are enough to list a tool,
+ *  and so is one run whose symptom is unlisted. */
 interface UnsharedReports {
   tool: string;
   runs: number;
@@ -179,7 +180,7 @@ function findRecurrences(
   rows: readonly Record<string, unknown>[], identifyTool: PapercutToolResolver,
 ): Pick<PapercutInventory, "recurring" | "unshared"> {
   const byFingerprint = new Map<string, Recurrence>();
-  const byTool = new Map<string, { runs: Set<string>; unlisted: Set<string> }>();
+  const unlistedByTool = new Map<string, Set<string>>();
   for (const row of rows) {
     if (row.step !== WORKER_PAPERCUT_STEP || typeof row.tool !== "string" || typeof row.run_id !== "string" || !/^[\w.-]+$/.test(row.run_id)) continue;
     const name = row.tool;
@@ -187,13 +188,10 @@ function findRecurrences(
     // identity survives removal; filing checks the current owner separately.
     if (!isPapercutRepositoryPath(name) && identifyTool(name)?.name !== name) continue;
     if (row.tool_fingerprint !== fingerprintOf(name)) continue;
-    const named = byTool.get(name) ?? { runs: new Set(), unlisted: new Set() };
-    byTool.set(name, named);
-    named.runs.add(row.run_id);
     // A row from before W1-T19086 carries no symptom, and reads like one whose word was not on the list.
     const symptom = PAPERCUT_SYMPTOMS.find((word) => word === row.symptom);
     if (symptom === undefined) {
-      named.unlisted.add(row.run_id);
+      unlistedByTool.set(name, (unlistedByTool.get(name) ?? new Set()).add(row.run_id));
       continue;
     }
     const fingerprint = findingFingerprint(name, symptom);
@@ -206,9 +204,12 @@ function findRecurrences(
   }
   const recurring = [...byFingerprint.values()].filter((item) => item.runs.size >= 2)
     .sort((a, b) => a.tool.name.localeCompare(b.tool.name) || a.symptom.localeCompare(b.symptom));
-  const shared = new Set(recurring.map((item) => item.tool.name));
-  const unshared = [...byTool].filter(([tool, { runs }]) => runs.size >= 2 && !shared.has(tool))
-    .map(([tool, { runs, unlisted }]) => ({ tool, runs: runs.size, unlisted: unlisted.size }))
+  const uncovered = new Map([...unlistedByTool].map(([tool, runs]) => [tool, new Set(runs)]));
+  for (const { tool, runs } of byFingerprint.values()) {
+    if (runs.size < 2) uncovered.set(tool.name, new Set([...uncovered.get(tool.name) ?? [], ...runs.keys()]));
+  }
+  const unshared = [...uncovered].map(([tool, runs]) => ({ tool, runs: runs.size, unlisted: unlistedByTool.get(tool)?.size ?? 0 }))
+    .filter(({ runs, unlisted }) => runs >= 2 || unlisted > 0)
     .sort((a, b) => a.tool.localeCompare(b.tool));
   return { recurring, unshared };
 }
