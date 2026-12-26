@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess, type ExecFileOptionsWithStringEncoding } from "node:child_process";
+import { closeSync, openSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { createInterface } from "node:readline";
 import { clockFromMillisFn, type Clock } from "./clock.js";
@@ -45,6 +46,9 @@ export interface SpawnRequest {
   /** The child's whole environment; absent means this process's own at call time, exactly as a direct spawn. */
   env?: NodeJS.ProcessEnv;
   input?: string | Buffer;
+  /** Files in place of pipes, for output too large for the pipe: the child writes `out` (created or emptied) and reads
+   *  `in`, or nothing when absent. `input` and stdout's `maxBuffer` do not apply, and the result's `stdout` is empty. */
+  files?: { in?: string; out: string };
   timeoutMs?: number;
   killSignal?: NodeJS.Signals;
   /** A child still running this long after the signal at `timeoutMs` is sent SIGKILL. */
@@ -77,13 +81,21 @@ export interface SpawnResult {
   sync_ms: number;
 }
 
+/** Which git command `args` runs, such as `git cat-file`: the one word a row may hold, never an argument. */
+export function gitCommandName(args: readonly string[]): string {
+  // `-c` and `-C` are git's only options here that take the next argument.
+  let at = 0;
+  while (at < args.length && args[at]!.startsWith("-")) at += /^-[cC]$/.test(args[at]!) ? 2 : 1;
+  return /^[a-z][a-z-]*$/.test(args[at] ?? "") ? `git ${args[at]}` : "git";
+}
+
 export interface SpawnHelper {
   readonly pid: number | undefined;
   /** Undefined while the helper can take a request; otherwise why it cannot. */
   unhealthy(): string | undefined;
   run(request: SpawnRequest): Promise<SpawnResult>;
   /** Writes the `spawn.routed` row of a spawn the caller ran directly without asking the helper, naming why. */
-  noteDirect(file: string, syncMs: number, reason: string): void;
+  noteDirect(file: string, syncMs: number, reason: string, args?: readonly string[]): void;
   stop(): void;
 }
 
@@ -97,7 +109,8 @@ export interface SpawnHelperEnd {
 }
 
 export interface SpawnHelperOptions {
-  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms and any fallback reason. */
+  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms, any fallback reason, and a git child's
+   *  command as `kind` ({@link gitCommandName}). */
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** The helper's old-space ceiling, in MB. Its resident size is what it touches, not this bound. */
   heapMb?: number;
@@ -114,10 +127,24 @@ export interface SpawnHelperOptions {
 /** The helper's whole program: CommonJS on `node -e`, so it loads nothing from this repository. */
 export const HELPER_SOURCE = String.raw`
 const cp = require("node:child_process");
+const fs = require("node:fs");
 const os = require("node:os");
 const rl = require("node:readline").createInterface({ input: process.stdin });
 const running = new Map();
 const b64 = (v) => Buffer.isBuffer(v) ? v.toString("base64") : Buffer.from(String(v ?? "")).toString("base64");
+const onFiles = (req, answer) => {
+  const fds = [];
+  const open = (path, flags) => { fds.push(fs.openSync(path, flags)); return fds.at(-1); };
+  try {
+    const child = cp.spawn(req.file, req.args, { cwd: req.cwd, env: req.env,
+      stdio: [req.files.in === undefined ? "ignore" : open(req.files.in, "r"), open(req.files.out, "w"), "pipe"] });
+    const said = [];
+    child.stderr?.on("data", (chunk) => said.push(chunk));
+    child.on("error", (err) => answer(err, "", Buffer.concat(said)));
+    child.on("close", (code, signal) => answer({ code: code ?? undefined, signal }, "", Buffer.concat(said)));
+    return child;
+  } finally { for (const fd of fds) fs.closeSync(fd); }
+};
 rl.on("line", (line) => {
   let req;
   try { req = JSON.parse(line); } catch (error) {
@@ -134,7 +161,8 @@ rl.on("line", (line) => {
       timedOut, stdout: b64(stdout), stderr: b64(stderr) }) + "\n");
   };
   try {
-    child = cp.execFile(req.file, req.args, { cwd: req.cwd, env: req.env, maxBuffer: req.maxBuffer, encoding: "buffer" }, answer);
+    child = req.files ? onFiles(req, answer)
+      : cp.execFile(req.file, req.args, { cwd: req.cwd, env: req.env, maxBuffer: req.maxBuffer, encoding: "buffer" }, answer);
   } catch (error) {
     answer(error, "", ""); /* Reason: a spawn that throws settles as that error, as execFile's own does. */
   }
@@ -170,6 +198,25 @@ function settled(code: unknown, signal: unknown, stdout: string, stderr: string)
   return out;
 }
 
+type ChildAnswer = (err: { code?: unknown; signal?: unknown } | null, stdout: unknown, stderr: unknown) => void;
+
+/** A direct child on {@link SpawnRequest.files}: the same few lines as `onFiles` in {@link HELPER_SOURCE}. */
+function startOnFiles(request: SpawnRequest, files: NonNullable<SpawnRequest["files"]>, answer: ChildAnswer): ChildProcess {
+  const fds: number[] = [];
+  const open = (path: string, flags: string): number => { const fd = openSync(path, flags); fds.push(fd); return fd; };
+  try {
+    const child = spawn(request.file, [...(request.args ?? [])], { cwd: request.cwd, env: request.env,
+      stdio: [files.in === undefined ? "ignore" : open(files.in, "r"), open(files.out, "w"), "pipe"] });
+    const said: Buffer[] = [];
+    child.stderr?.on("data", (chunk: Buffer) => { said.push(chunk); });
+    child.on("error", (error) => { answer(error as Error & { code?: unknown }, "", Buffer.concat(said)); });
+    child.on("close", (code, signal) => { answer({ code: code ?? undefined, signal }, "", Buffer.concat(said)); });
+    return child;
+  } finally {
+    for (const fd of fds) closeSync(fd); // The child holds its own copies.
+  }
+}
+
 /** The direct path, the one every fallback takes: a spawn from this process, its fork on this loop. */
 export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock(), reason?: string):
   Promise<SpawnResult> {
@@ -179,7 +226,7 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
   return new Promise((resolve) => {
     let bound: LoopBound | undefined;
     let release = (): void => {};
-    const answer = (err: (Error & { code?: unknown; signal?: unknown }) | null, stdout: unknown, stderr: unknown): void => {
+    const answer: ChildAnswer = (err, stdout, stderr) => {
       bound?.cancel();
       release();
       resolve({ ...settled(err?.code, err?.signal, String(stdout ?? ""), String(stderr ?? "")), via: "direct",
@@ -189,8 +236,9 @@ export function runDirect(request: SpawnRequest, clock: Clock = monotonicClock()
     let child: ChildProcess;
     try {
       // No execFile `timeout`: that is a wall-clock timer, which on a held loop destroys a finished child's stdout.
-      child = execFile(request.file, [...(request.args ?? [])], { cwd: request.cwd, env: request.env,
-        maxBuffer: request.maxBuffer, encoding: "utf8" }, answer);
+      child = request.files !== undefined ? startOnFiles(request, request.files, answer)
+        : execFile(request.file, [...(request.args ?? [])], { cwd: request.cwd, env: request.env,
+          maxBuffer: request.maxBuffer, encoding: "utf8" }, answer);
     } catch (error) {
       // Reason: execFile throws on an argument it refuses; that settles as its error code, never as a throw.
       syncMs = now() - began;
@@ -268,18 +316,20 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     });
   }
   refs();
-  function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined): void {
+  function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined, args: readonly string[] | undefined): void {
     try {
-      options.log?.("spawn.routed", { via, sync_ms: Math.round(syncMs * 100) / 100, command: file.split("/").pop(),
+      const command = file.split("/").pop();
+      options.log?.("spawn.routed", { via, sync_ms: Math.round(syncMs * 100) / 100, command,
+        ...(command === "git" && args !== undefined ? { kind: gitCommandName(args) } : {}),
         ...(reason === undefined ? {} : { reason }) });
     } catch (error) {
       void error; // Reason: the row is observability; a throwing logger must never cost the spawn's result.
     }
   }
-  function routed(result: Promise<SpawnResult>, file: string): Promise<SpawnResult> {
+  function routed(result: Promise<SpawnResult>, { file, args }: SpawnRequest): Promise<SpawnResult> {
     if (!options.log) return result;
     return result.then((settledResult) => {
-      row(file, settledResult.via, settledResult.sync_ms, settledResult.reason);
+      row(file, settledResult.via, settledResult.sync_ms, settledResult.reason, args ?? []);
       return settledResult;
     });
   }
@@ -291,10 +341,10 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     run(request) {
       const began = now();
       const why = unhealthy();
-      if (why !== undefined) return routed(runDirect(request, clock, why), request.file);
+      if (why !== undefined) return routed(runDirect(request, clock, why), request);
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
-        env: request.env ?? process.env, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
+        env: request.env ?? process.env, files: request.files, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
         escalateAfterMs: request.escalateAfterMs, niceness: options.niceness?.(request.file),
         // JSON has no Infinity: it would arrive as null, which execFile reads as a bound of nothing at all.
         maxBuffer: request.maxBuffer === Infinity ? Number.MAX_SAFE_INTEGER : request.maxBuffer,
@@ -307,9 +357,9 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
         child.stdin?.write(`${line}\n`);
         release = onStop(request.stop, () => { child.stdin?.write(`${JSON.stringify({ id, stop: true })}\n`); });
         waiting.syncMs = now() - began;
-      }), request.file);
+      }), request);
     },
-    noteDirect: (file, syncMs, reason) => row(file, "direct", syncMs, reason),
+    noteDirect: (file, syncMs, reason, args) => row(file, "direct", syncMs, reason, args),
     stop() {
       stopped = true;
       die("helper_stopped");
@@ -382,8 +432,8 @@ export function keepSpawnHelper(
       startAgain();
       return answer;
     },
-    noteDirect(file, syncMs, reason) {
-      current.noteDirect(file, syncMs, reason);
+    noteDirect(file, syncMs, reason, args) {
+      current.noteDirect(file, syncMs, reason, args);
       startAgain();
     },
     stop() {
@@ -520,7 +570,7 @@ export function execFileRouted(file: string, args: readonly string[], options: E
   if (why !== undefined) {
     const began = performance.now();
     const direct = loopBoundedDirect(file, args, options);
-    helper.noteDirect(file, performance.now() - began, why);
+    helper.noteDirect(file, performance.now() - began, why, args);
     return direct;
   }
   return helper.run({ file, args, cwd: options.cwd === undefined ? undefined : String(options.cwd), env: options.env,

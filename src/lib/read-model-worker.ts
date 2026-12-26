@@ -41,6 +41,7 @@ import { createTaskView, type ReadModelInstanceState as TaskViewInstanceState } 
 import { acceptForwardedThreadPlan, forwardThreadPlans, planFilesIdentity, releaseThreadPlans, threadPlanPin, type PinPost } from "./thread-plan.js";
 import { createWorkstreamsView, WORKSTREAMS_VIEW_NAME } from "./workstreams-view.js";
 import { ACTIONS_VIEW_NAME, createActionsView } from "./actions-view.js";
+import { CHANGES_VIEW_NAME, createChangesView } from "./changes-view.js";
 import { createDemandBook, TASK_VIEW_NAME, VIEW_DEMAND_EVICT_MS, type DemandBook } from "./view-demand.js";
 import {
   ORACLE_DEFAULT_WINDOW_MS,
@@ -630,6 +631,8 @@ export const READ_MODEL_VIEW_READERS: ReadModelViewReaders = {
   [AGENT_VIEW_NAME]: [{ consumer: "GET /v1/views/agent", reader: "serve.ts servedByDefault" }],
   // W1-T13456: served with no switch entry, so it is built with none.
   [INBOX_THREADS_VIEW_NAME]: [{ consumer: "GET /v1/views/inbox-threads", reader: "serve.ts servedByDefault" }],
+  // W1-T19199: a new view with no older route to compare with, so it is built and served with no switch entry.
+  [CHANGES_VIEW_NAME]: [{ consumer: "GET /v1/views/changes", reader: "serve.ts servedByDefault" }],
 };
 
 function readModelViewRead(view: string, switches: ReadModelSwitches, readers: ReadModelViewReaders, seen: Set<string>): boolean {
@@ -2821,6 +2824,7 @@ export function readModelLaneViews(
     { name: INBOX_THREADS_VIEW_NAME, create: () => createInboxThreadsView({ ...(data.inboxRoot ? { inboxRoot: data.inboxRoot } : {}), log }) },
     { name: WORKSTREAMS_VIEW_NAME, create: () => createWorkstreamsView({ instances, ledgerSource, clock, log }) },
     { name: ACTIONS_VIEW_NAME, create: () => createActionsView({ instances, ledgerSource }) },
+    { name: CHANGES_VIEW_NAME, create: () => createChangesView({ instances }) },
     { name: HOST_VIEW_NAME, create: () => createHostView({ ...(data.host ? { config: data.host } : {}), ledgerSource, clock }) },
     { name: AGENT_VIEW_NAME, qualificationGeneration: AGENT_QUALIFICATION_GENERATION, perInstance: true, snapshotSourced: true, create: () => createAgentView({ instances, ledgerSource, log }) },
     { name: INCIDENTS_VIEW_NAME, create: () => createIncidentsView({ instances, ledgerSource }) },

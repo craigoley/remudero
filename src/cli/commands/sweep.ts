@@ -46,7 +46,7 @@ import { readEscalationAnswers } from "../../lib/escalation-answers.js";
 import type { FullPassServe } from "../../lib/read-plane.js";
 import { createLightPassOpenPrList, headReadOrStandDown, LIGHT_PASS_VIEWS_DEADLINE_MS, LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS, mergeAtListHead, withoutMergedPrs } from "../../lib/light-pass-open-pr-list.js";
 import { buildBehindMainByPr, buildBehindMainByPrAsync, createDistanceProbeSequence, buildCreditCandidates, buildOpenPrViewsAsync, buildStaleGateWorkflowsByPr, createOpenPrStageReuse, fetchCiFailuresAsync, openPrListReadStart, type TickReadFacts } from "../../lib/tick-read-worker.js";
-import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchPr, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
+import { DEFAULT_SWEEP_POLICY, FULL_REVIEW_FALLBACK_PHASE, REVIEW_STATUS_RESTORED_STEP, restorableDeliveredVerdict, buildSweepEffects as buildSweepEffectsFromLib, dispatchFixCatchOutcome, fixRungTaskFor, sweepPlanContext, discriminateReviewReuseAsync, projectMergedTaskCandidates, runSweep, runSweepLightPass, runCreditBackfill, renderSweepSummary, planOnlyRunBranchReceipts, withFullSweepRepairAdmission, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, createFullPreludeTimer, type FullPreludeTimer, LightPassPreReviewTiming, observeLightPassReviewEligibility, runLightPassReadyRefresh, selectLightPassReadyOverlap, refreshAdmissionWaiters, runLightPassRefreshAdmission, lightPassHeadContractRefresh, runArmedRatchetRejudge, recordMergedRulings, isReviewLaneDisposition, deriveDisposition, lightPassEarlyReviewBatch, currentLightPassProgress, lightPassProgressNotifier, type BuildSweepEffectsDeps, type ReviewerCodeAdvance, type SweepDeps, type OpenPrView, type ReviewDispatchPr, type ReviewDispatchMode, type ReviewReuseInputs, type BaseChangedFiles, type Disposition } from "../../lib/sweep.js";
 import { execWhitelistedProofAsync, missingReviewReuseFact, priorPostedReviewRow, reviewLedgerKeyFor, semanticJudgementRefusal, REVIEW_ENGINE_REVISION, REVIEW_CONTEXT, reviewEvidenceStrength, UNFILED_RUN_SENTINEL, type ProofExecutor, type ReviewVerdict, reviewContractDigest, reviewTaskNarrative } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { claimProofRecheck, failureRecordingPoster, opsScopeAtPrMergeBase, refreshHeadAtEligibility, reviewedHeadArmContext, reviewerCodeFreshnessAtHarness, reviewCommand as reviewCommandFromModule, runReview as runReviewFromModule, withdrawArmIfVerdictRefusesAsync, type ReviewCommandDeps, type ReviewCommandHost } from "./review.js";
@@ -142,6 +142,7 @@ export interface SweepCommandHost {
   runOneShotSweep(run: (pool: import("../../lib/sweep.js").HandedOffHeadJudgmentPool) =>
     Promise<import("../../lib/sweep.js").SweepSummary>): Promise<import("../../lib/sweep.js").SweepSummary>;
   readonly handedOffHeadRiskJudge: HostFn;
+  readonly checkMergedRiskStops: HostFn;
   readonly codeScanningJudgeDeps: HostFn;
   readonly sweepEscalationReconcile: HostFn;
   readonly sweepEscalationTriage: HostFn;
@@ -244,6 +245,7 @@ export function buildSweepEffects(
   | "fixOwnerReclaimableAtHold"
   | "readLiveState"
   | "terminalFixStandDown"
+  | "readyTerminalFixHistory"
   | "readRedBaseRefreshFacts"
   | "readOpenEscalations"
   | "depReview"
@@ -258,6 +260,7 @@ export function buildSweepEffects(
   | "stackPrerequisite"
   | "withdrawStackAutoMerge"
   | "withdrawUnreviewedAutoMerge"
+  | "outsideRunMode"
   | "requeueCheck"
   | "escalateCancelledCheck"
   | "escalateInfrastructureCheck"
@@ -1245,7 +1248,7 @@ export function buildSweepHook(
     buildEscalationTriageRuntime, refreshEscalationTriageEvidence,
     sweepPostFixReverification, tickReadReverificationDeps, gitCredentialFixSpawn,
     updatedForWorkflowFromLedger,
-    buildRereadPrAtAct, handedOffHeadRiskJudge, codeScanningJudgeDeps,
+    buildRereadPrAtAct, handedOffHeadRiskJudge, checkMergedRiskStops, codeScanningJudgeDeps,
     sweepEscalationReconcile, sweepEscalationTriage, sweepPrTerminalRung, runAutomaticBranchReapRung,
     runTmpSweepRung, runWorkerTailSweepRung, runInflightLockSweepRung, runWorkerStallDetectorRung,
     DEFAULT_WORKER_STALL_MS, runMountRecommenderRung,
@@ -1534,6 +1537,8 @@ export function buildSweepHook(
       // daemon's own poll cadence — never a second, separately-scheduled loop.
       await timed("credit_backfill", () => runCreditBackfill(creditCandidates, { ledgerPath, runId, log }));
       await timed("pr_terminal", async () => sweepPrTerminalRung(boardGithub, ledgerPath, runId, tickRead)); // W1-T5318: every closed PR, task or not
+      if (tickRead?.closedPrs) await recordMergedRulings(tickRead.closedPrs, handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log), { ledgerPath, log });
+      if (tickRead?.closedPrs) checkMergedRiskStops(tickRead.closedPrs, config, ledgerPath, runId, log);
       // W1-T175 — the worktree reaper rung, on the daemon's own poll cadence: the hole
       // this closes is specifically an IDLE fleet (no run dispatched, so pruneStaleRuns'
       // run-start trigger never fires) leaving crashed-run debris to grow unbounded. Own

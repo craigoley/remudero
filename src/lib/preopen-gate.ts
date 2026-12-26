@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { CENSUS_COUNTS_STEP_JOB, LIGHT_GATE_SKIPPED_JOBS } from "./ci-parity.js";
-import { runPushGate, type PushGateOutcome } from "./git-push.js";
+import { runPushGate, type PushGateKeyFields, type PushGateOutcome } from "./git-push.js";
 import { systemClock, type Clock } from "./clock.js";
 import { loadConfig } from "./config.js";
 import { appendLedger } from "./ledger.js";
@@ -268,8 +268,8 @@ export interface PreopenGateOptions {
   log?: GateLog;
   /** W1-T9619: the default runner's sandbox; default {@link defaultGateContainment}. */
   contain?: GateContain;
-  /** W1-T9602: the harness push gate asked after the fast gate; default the push leaf's own {@link runPushGate}. */
-  runPushGate?: (cwd: string) => Promise<PushGateOutcome>;
+  /** W1-T9602: the harness push gate; default the push leaf's own {@link runPushGate}, which calls `onScanned` as it says there. */
+  runPushGate?: (cwd: string, onScanned?: (key: PushGateKeyFields) => void) => Promise<PushGateOutcome>;
   /** W1-T10267: the procfs-write census asked of the changed test files; default {@link changedProcfsWriteOffences}. */
   scanProcfsWrites?: (cwd: string) => string[];
   /** W1-T11257: the shadow producer audit; default {@link producerAudit} when the gate runner is the harness's own. */
@@ -919,10 +919,12 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
     // A gate with no hosted run starts its child at once, as it always did.
     beside = deps.hosted ? await startHostedBeside(worktreePath, deps.hosted, deps, clock) : undefined;
     const asked = now();
-    const decision = beside ? await decideByHosted(beside, health.state === "unhealthy" ? "the host's gate is on trial" : hostedGateStanding(rows, asked), deps) : undefined;
+    const decision = beside ? await decideBesidePrePush(beside, health.state === "unhealthy" ? "the host's gate is on trial" : hostedGateStanding(rows, asked), deps) : undefined;
     // The first time, a part gets the time after which it would end itself (HOSTED_LIMITS).
     if (beside) beside.suitesWaitMs = hostedSuitesWaitMs(rows, asked) ?? HOSTED_LIMITS.endMs;
-    const measured = await measurePreopenGate(worktreePath, deps, health.backstopMs, decision?.run ? asked : beside ? now() : startedAt, beside, decision?.run);
+    // A hosted answer's gate time is the wait for it, not what the pre-push checks took beyond that.
+    const waitedMs = decision?.run ? decision.record.waitedMs ?? 0 : 0;
+    const measured = await measurePreopenGate(worktreePath, deps, health.backstopMs, beside ? now() - waitedMs : startedAt, beside, decision?.run);
     const result = beside ? await withHosted(measured, beside, decision, clock) : measured;
     // An injected runner without history owns its deadline; do not claim a bound it did not use.
     if (deps.runGate && !deps.history) return result;
@@ -935,12 +937,17 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
   }
 }
 
+interface PrePushAnswer { asked: PushGateOutcome; durationMs: number }
+
 /**
- * W1-T17962: the hosted run of one gate, the pre-push answer it waited for, and the host's own fast-gate result. `suites` is
- * the wait for the run's suite reports, which goes on beside the host's own checks; `over` ends it with the gate.
+ * W1-T17962: the hosted run of one gate, the head it was sent, and the host's own fast-gate result. `suites` is the wait for
+ * the run's suite reports, which goes on beside the host's own checks; `over` ends it with the gate.
  */
 interface HostedBeside {
-  gate: HostedGate; prePush?: { asked: PushGateOutcome; durationMs: number }; hostResult?: PreopenGateResult["kind"];
+  gate: HostedGate; sentHead?: string; hostResult?: PreopenGateResult["kind"];
+  /** The pre-push checks beside the hosted run, and their answer once it was waited for; undefined when they threw. */
+  asking?: Promise<PrePushAnswer | undefined>;
+  prePush?: PrePushAnswer;
   suitesWaitMs?: number; suites?: Promise<HostedSuites | undefined>; over: AbortController;
 }
 
@@ -974,17 +981,28 @@ export const HOSTED_GATE_COMPARE_ONE_IN = 10;
 type HostedDecision = { run?: GateRun; record: Pick<HostedGateRecord, "decidedBy" | "hostDecides" | "waitedMs"> };
 
 /**
+ * What {@link decideByHosted} says, once the pre-push checks have ended too. They end before a host's gate starts, whenever it
+ * turns out to be needed: both keep the processor busy, and that gate's time sets its own limit. A stop waits for neither.
+ */
+async function decideBesidePrePush(beside: HostedBeside, standing: HostedGateStanding | string, deps: PreopenGateOptions): Promise<HostedDecision> {
+  const decision = await decideByHosted(beside, standing, deps);
+  beside.prePush = await unlessStopped(async () => beside.asking, deps.signal);
+  if (decision.run && deps.signal?.aborted) return { run: { exitCode: null, error: GATE_STOPPED_EARLY }, record: { waitedMs: decision.record.waitedMs } };
+  return decision;
+}
+
+/**
  * W1-T18857: the hosted answer as the gate's own run, or why the host's gate has to run. A run that is `undefined` means it does.
  * The answer is taken for a pass and for a failure: both went through the rules the host's light gate is judged by.
  */
-async function decideByHosted({ gate, prePush }: HostedBeside, standing: HostedGateStanding | string, deps: PreopenGateOptions): Promise<HostedDecision> {
+async function decideByHosted({ gate, sentHead }: HostedBeside, standing: HostedGateStanding | string, deps: PreopenGateOptions): Promise<HostedDecision> {
   const host = (hostDecides: string, waitedMs?: number): HostedDecision =>
     ({ record: { decidedBy: "host", hostDecides, ...(waitedMs === undefined ? {} : { waitedMs }) } });
   if (typeof standing === "string") return host(standing);
   if ((deps.env ?? process.env)[PREOPEN_GATE_MODE_ENV] === "full") return host(`${PREOPEN_GATE_MODE_ENV}=full asks for the full gate`);
-  if (prePush?.asked.kind !== "pass" || prePush.asked.key === undefined) return host("nothing was sent");
+  if (sentHead === undefined) return host("nothing was sent");
   if (!standing.decides) return host(standing.reason!);
-  if (Number.parseInt(prePush.asked.key.head.slice(0, 8), 16) % HOSTED_GATE_COMPARE_ONE_IN === 0) return host("this head compares the two gates");
+  if (Number.parseInt(sentHead.slice(0, 8), 16) % HOSTED_GATE_COMPARE_ONE_IN === 0) return host("this head compares the two gates");
   const answer = await gate.wait({ waitMs: standing.waitMs, signal: deps.signal, ...deps.hostedLooks });
   if (deps.signal?.aborted) return { run: { exitCode: null, error: GATE_STOPPED_EARLY }, record: { waitedMs: answer.waitedMs } };
   if (answer.verdict === undefined || answer.files === undefined) return host(`no hosted answer: ${answer.outcome}: ${answer.reason}`, answer.waitedMs);
@@ -993,8 +1011,8 @@ async function decideByHosted({ gate, prePush }: HostedBeside, standing: HostedG
 }
 
 /**
- * W1-T17962: ask the pre-push checks that guard the real push, then send the head they passed to GitHub's runner. The
- * push and the event go on beside the host's gate. Undefined for a build that has no hosted run.
+ * W1-T17962: start the pre-push checks that guard the real push, and send the head to GitHub's runner as soon as their secret
+ * scan has passed. The other checks go on beside the hosted run. Undefined for a build that has no hosted run.
  */
 async function startHostedBeside(worktreePath: string, hosted: NonNullable<PreopenGateOptions["hosted"]>, deps: PreopenGateOptions, clock: Clock): Promise<HostedBeside | undefined> {
   const over = new AbortController();
@@ -1005,12 +1023,19 @@ async function startHostedBeside(worktreePath: string, hosted: NonNullable<Preop
   try {
     const run = await hosted(worktreePath);
     if (run === undefined) return undefined;
-    const from = clock.now();
-    const asked = await unlessStopped(() => (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath), deps.signal);
-    if (asked === undefined) return { over, gate: unsent("the build was stopped") };
-    const prePush = { asked, durationMs: clock.now() - from };
-    if (asked.kind !== "pass" || asked.key === undefined) return { over, prePush, gate: unsent(`the pre-push checks did not pass: ${asked.kind === "skipped" ? asked.reason : asked.kind}`) };
-    return { over, prePush, gate: startHostedGate(run, asked.key, classifyHostedGate, clock) };
+    const first = await unlessStopped(async () => {
+      const from = clock.now();
+      let passed = (_key: PushGateKeyFields): void => {};
+      const scanned = new Promise<PushGateKeyFields>((resolve) => { passed = resolve; });
+      const asked = (deps.runPushGate ?? ((cwd, onScanned) => runPushGate(cwd, { onScanned })))(worktreePath, passed)
+        .then((outcome): PrePushAnswer => ({ asked: outcome, durationMs: clock.now() - from }));
+      const asking = asked.catch(() => undefined /* Checks that threw judged nothing: they are asked again where their answer is needed. */);
+      return Promise.race([scanned.then((key) => ({ key, asking })), asked.then((ended) => ({ ended, asking }))]);
+    }, deps.signal);
+    if (first === undefined) return { over, gate: unsent("the build was stopped") };
+    if ("key" in first) return { over, asking: first.asking, sentHead: first.key.head, gate: startHostedGate(run, first.key, classifyHostedGate, clock) };
+    const { asked } = first.ended;
+    return { over, asking: first.asking, gate: unsent(`the pre-push checks did not pass: ${asked.kind === "skipped" ? asked.reason : asked.kind}`) };
   } catch (error) {
     // The host's gate runs whatever happened here, and the row says why nothing was sent.
     return { over, gate: unsent(`the hosted run could not be prepared: ${boundFailureLine(String((error as Error)?.message ?? error))}`) };
@@ -1096,17 +1121,14 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
   }
   // W1-T9602: the same harness push gate the push leaf runs, asked now on the clean committed tree. A pass is
   // recorded and the push of that identical tree reuses it; a refusal joins the steps handed back, as push-gate.
-  // W1-T17962: a refusal the hosted run already waited for is about this same head, and is not asked for twice.
+  // A verdict the hosted run was started beside is about this same head, and is not asked for twice.
   const pushStarted = now();
-  const first = beside?.prePush;
-  const refused = first?.asked.kind === "refused" ? first : undefined;
-  const asked = refused?.asked ?? await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
-  // A pass the hosted run waited for makes this one a reuse of it. The row keeps what the checks cost this gate.
-  const passed = first?.asked.kind === "pass" && asked.kind === "pass" && asked.reused ? { asked: first.asked, durationMs: first.durationMs } : undefined;
+  const beforehand = beside?.prePush?.asked.kind === "skipped" ? undefined : beside?.prePush;
+  const asked = beforehand?.asked ?? await (deps.runPushGate ?? ((cwd) => runPushGate(cwd)))(worktreePath);
   const pushGate: PreopenPushGate = {
     outcome: asked.kind,
-    durationMs: refused?.durationMs ?? (passed?.durationMs ?? 0) + now() - pushStarted,
-    ...(asked.kind === "pass" ? { reused: passed?.asked.reused ?? asked.reused } : asked.kind === "skipped" ? { reason: asked.reason } : {}),
+    durationMs: beforehand?.durationMs ?? now() - pushStarted,
+    ...(asked.kind === "pass" ? { reused: asked.reused } : asked.kind === "skipped" ? { reason: asked.reason } : {}),
     ...(asked.key ? { key: asked.key } : {}),
   };
   if (asked.kind !== "refused") return shadow({ ...fast, pushGate });
@@ -1233,8 +1255,9 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
  * W1-T18788: `leftOut` names the worker's changes the commit does not hold, while the worker can still act on them.
  * W1-T18884: it asks for `--light`, the check the harness itself repeats, and names any failed step that check leaves out.
  * An older test the build broke ({@link BROKEN_SUITE_STEP}) is listed by itself, with the choice between the change and the test.
+ * W1-T19217: `mayAskForTests` says the harness will ask for such a test when the task does not declare it (build-test-scope.ts).
  */
-export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = []): string {
+export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = [], mayAskForTests = false): string {
   const notInLight = failedSteps.filter((step) => LIGHT_GATE_SKIPPED_JOBS.includes(step));
   const broken = failedSteps.filter((step) => step.startsWith(BROKEN_SUITE_STEP));
   const steps = failedSteps.filter((step) => !broken.includes(step));
@@ -1252,7 +1275,9 @@ export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessO
       "  - Your change is wrong: the test protects something that must still hold. Fix your change.",
       "  - Your task really makes the test outdated. Make the smallest edit to it that matches the new behaviour, and keep every assertion that still applies.",
       "Never delete, skip or weaken a test to make it pass.",
-      harnessOwnsGit
+      harnessOwnsGit && mayAskForTests
+        ? "If your task does not declare that test file and the test really is outdated, edit it all the same: the harness then asks to add it to the task. It asks only when every assertion and expected value that main holds is still there. If one of those must change, leave the test as it is."
+        : harnessOwnsGit
         ? "The harness commits only the files your task declares. If it does not declare that test file, make the older test pass with a change inside a declared file."
         : "If your task does not declare that test file, leave it as it is: make the older test pass with a change inside a declared file.",
       "If that is not possible, name the test file and what needs it in your REPORT, so the task's `files:` can be corrected.",

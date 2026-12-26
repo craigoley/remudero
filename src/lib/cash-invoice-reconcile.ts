@@ -7,7 +7,7 @@ import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { spendRoleOf } from "./spend-rows.js";
-import { isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type OpenWeightPrice } from "./worker-provider.js";
+import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type OpenWeightPrice } from "./worker-provider.js";
 
 /**
  * W1-T10858: AN OPEN-WEIGHT ARM CANNOT LEAD A CASH ROW ON A LIST PRICE.
@@ -42,6 +42,11 @@ const METERS: readonly CashInvoiceMeter[] = ["input", "cached input", "output"];
 const INVOICE_METER_STEMS: Readonly<Record<string, string | readonly string[]>> = {
   // GPT-6 meters read "6-luna LongCo ...", without "gpt" (W1-T14517); the deployment id still matches.
   "gpt-6-luna": ["gpt-6-luna", "6-luna"],
+  // The sol and terra stems are inferred from the luna meters, not read from Azure (W1-T16418).
+  "gpt-6.2-sol": ["gpt-6.2-sol", "6.2-sol"],
+  "gpt-6.1-sol": ["gpt-6.1-sol", "6.1-sol"],
+  "gpt-6-sol": ["gpt-6-sol", "6-sol"],
+  "gpt-6.1-terra": ["gpt-6.1-terra", "6.1-terra"],
   "DeepSeek-V4-Flash": "V4 Flash",
   "DeepSeek-V4.1-Flash": "V4.1 Flash",
   "Kimi-K2.6": "K2.6",
@@ -213,7 +218,10 @@ function cashReceipt(row: Record<string, unknown>): boolean {
 
 export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconciliation {
   if (!DAY.test(input.day)) throw new Error(`reconcile day must be YYYY-MM-DD, got ${JSON.stringify(input.day)}`);
-  const prices = input.prices ?? OPENWEIGHT_PRICES;
+  // gpt-6-sol has no cash price row. It is walked as a control, so its billed rows are claimed and it is never verdicted.
+  const prices: Readonly<Record<string, OpenWeightPrice>> = input.prices ?? {
+    "gpt-6-sol": { ...CODEX_NOTIONAL_PRICES["gpt-6-sol"]!, unbilledAzureOpenAi429: true }, ...OPENWEIGHT_PRICES,
+  };
   const exported = parseCostExport(input.exportCsv).filter((row) => row.day === input.day);
   const claimed = new Set<ExportRow>();
   const figures = Object.keys(prices).sort().map((deployment): CashInvoiceDeploymentFigures => {

@@ -565,6 +565,20 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const keepLines = Boolean(options.writeBehind);
   // W1-T13665: each row's line as the load read it, so the first commit after a boot reuses unchanged rows' bytes.
   const loadedLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
+  /**
+   * W1-T19113: a repository with neither a data file nor a collection receipt has had no closed collection yet, so there is
+   * no snapshot to refuse. A receipt without its data file is a lost snapshot; a path that cannot be examined proves nothing.
+   */
+  const neverWritten = (dataError: unknown): boolean => {
+    if ((dataError as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+    try {
+      io.stat(boardClosedCollectionPath(root, owner, repo));
+      return false;
+    } catch (receiptError) {
+      // deliberate: only an absent receipt proves nothing was ever collected; the caller logs every other case as a refusal.
+      return (receiptError as NodeJS.ErrnoException)?.code === "ENOENT";
+    }
+  };
   const load = (): SnapshotState => {
     let size = 0;
     try {
@@ -573,6 +587,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       if (!st.isFile) throw new SnapshotRefusal("not_file");
       if (!Number.isSafeInteger(size) || size < 0 || size > maxBytes) throw new SnapshotRefusal("oversized");
     } catch (error) {
+      if (neverWritten(error)) return {};
       const reason = error instanceof SnapshotRefusal ? error.reason : "missing";
       log("board_snapshot.load_refused", "snapshot", 0, size, reason);
       return {};
@@ -1203,7 +1218,7 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): BoardS
       const st = io.stat(path);
       return st.mtimeMs === undefined ? undefined : `${st.ino ?? "-"}:${st.mtimeMs}:${st.size}`;
     } catch {
-      // deliberate: an absent file is an identity of its own; the load below logs the refusal with its reason.
+      // deliberate: an absent file is an identity of its own; the load below logs a lost file's refusal with its reason.
       return "missing";
     }
   };
@@ -1234,6 +1249,101 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): BoardS
     held.clear();
   };
   return Object.assign(read, { release });
+}
+
+/** One saved board file's rows merged at or after an instant, or why the file could not be read. */
+export type RecentMergedRows =
+  | { ok: true; rows: ClosedDiskRow[]; content: SnapshotIdentity; savedAt?: string }
+  | { ok: false; reason: string };
+
+const MERGED_AT_KEY = Buffer.from('"mergedAt":"');
+const ISO_STAMP_BYTES = 24;
+
+/** What {@link readRecentMergedRows} depends on besides `sinceIso`: the data file's identity and its sidecar's. */
+export function recentMergedRowsIdentity(root: string, owner: string, repo: string): { rows: string; observation: string } {
+  const of = (path: string): string => {
+    const st = fs.statSync(path, { throwIfNoEntry: false });
+    return st ? `${st.ino}:${st.mtimeMs}:${st.size}` : "missing";
+  };
+  return { rows: of(boardSnapshotPath(root, owner, repo)), observation: of(boardObservationPath(root, owner, repo)) };
+}
+
+/**
+ * W1-T19199: the pull requests merged at or after `sinceIso`, whole text included, for a reader that keeps a few fields of a
+ * few days. It passes over the file one chunk at a time and parses only the lines it returns, so the thread never holds the
+ * other rows (24,892 of them, 103 MiB of text, on 2026-12-25). An unescaped `"mergedAt":"` cannot occur inside a JSON
+ * string, so the row's own stamp is the only match. A file whose header, footer or counts do not agree is refused whole.
+ */
+export function readRecentMergedRows(root: string, owner: string, repo: string, sinceIso: string): RecentMergedRows {
+  const repository = `${owner}/${repo}`;
+  const rows: ClosedDiskRow[] = [];
+  const digest = createHash("sha256");
+  let fd: number | undefined;
+  let header: SnapshotHeader | undefined;
+  let footer: SnapshotFooter | undefined;
+  let bytes = 0;
+  let lines = 0;
+  const consume = (line: Buffer): void => {
+    if (line.length > DEFAULT_MAX_LINE_BYTES) throw new SnapshotRefusal("line_too_large");
+    if (!header) {
+      header = parseHeader(JSON.parse(line.toString("utf8")), repository);
+      return;
+    }
+    if (footer) throw new SnapshotRefusal("partial");
+    if (line.indexOf('{"type":"complete"') === 0) {
+      footer = parseFooter(JSON.parse(line.toString("utf8")), repository);
+      return;
+    }
+    lines += 1;
+    const at = line.indexOf(MERGED_AT_KEY);
+    if (at < 0 || line.toString("latin1", at + MERGED_AT_KEY.length, at + MERGED_AT_KEY.length + ISO_STAMP_BYTES) < sinceIso) return;
+    const record = JSON.parse(line.toString("utf8")) as { type?: unknown; row?: unknown };
+    if (record.type !== "closed") return;
+    if (!isClosedDiskRow(record.row, DEFAULT_MAX_LINE_BYTES)) throw new SnapshotRefusal("invalid_row");
+    if (record.row.state === "MERGED") rows.push(record.row);
+  };
+  try {
+    fd = fs.openSync(boardSnapshotPath(root, owner, repo), "r");
+    // One buffer for the whole pass: a line cut by a chunk's end moves to the front, so the pass leaves no garbage per chunk.
+    const buffer = Buffer.allocUnsafe(DEFAULT_MAX_LINE_BYTES + READ_CHUNK_BYTES);
+    let held = 0;
+    for (let n = fs.readSync(fd, buffer, held, READ_CHUNK_BYTES, null); n > 0; n = fs.readSync(fd, buffer, held, READ_CHUNK_BYTES, null)) {
+      bytes += n;
+      if (bytes > DEFAULT_MAX_BYTES) throw new SnapshotRefusal("oversized");
+      const filled = buffer.subarray(0, held + n);
+      digest.update(filled.subarray(held));
+      let start = 0;
+      for (let end = filled.indexOf(0x0a, held); end >= 0; end = filled.indexOf(0x0a, start)) {
+        consume(filled.subarray(start, end));
+        start = end + 1;
+      }
+      held = filled.length - start;
+      if (held > DEFAULT_MAX_LINE_BYTES) throw new SnapshotRefusal("line_too_large");
+      buffer.copyWithin(0, start, filled.length);
+    }
+    if (held > 0 || !header || !footer) throw new SnapshotRefusal("partial");
+    if (!header.channels.closed.complete) return { ok: false, reason: "the saved pull requests hold no complete closed list" };
+    if (footer.counts.closed + footer.counts.issues !== lines || header.channels.closed.count !== footer.counts.closed) throw new SnapshotRefusal("count_mismatch");
+    const savedAt = header.channels.closed.observedAt;
+    return { ok: true, rows, content: { sha256: digest.digest("hex"), bytes }, ...(stampMs(savedAt) === undefined ? {} : { savedAt }) };
+  } catch (error) {
+    const code = error instanceof SnapshotRefusal ? error.reason : (error as NodeJS.ErrnoException).code ?? "invalid data";
+    return { ok: false, reason: `the saved pull requests cannot be read (${code})` };
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+/** When the closed list with exactly this content was last seen unchanged, by its sidecar; undefined when none says so. */
+export function recentMergedRowsObservedAt(root: string, owner: string, repo: string, data: SnapshotIdentity): string | undefined {
+  try {
+    const value = JSON.parse(fs.readFileSync(boardObservationPath(root, owner, repo), "utf8")) as Partial<ObservationRecord>;
+    return value.repository === `${owner}/${repo}` && value.channel === "closed" && value.snapshot?.sha256 === data.sha256 &&
+      value.snapshot.bytes === data.bytes && stampMs(value.observedAt) !== undefined ? value.observedAt : undefined;
+  } catch {
+    // deliberate: no sidecar, or one mid-write, leaves the data file's own clock, which is never later than the truth.
+    return undefined;
+  }
 }
 
 interface SnapshotOptions {

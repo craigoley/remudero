@@ -143,8 +143,8 @@ usage:
   rmd snooze <proposalId> --until <RFC3339-UTC>|--wake   # Hide an inbox item until a UTC instant, or wake it now.
   rmd keep <proposalId> [--reason "<text>"] [--unkeep]   # Record the current observation as kept, or undo that decision.
 
-An UNKNOWN command, or an unrecognized argument to a command, prints this usage and exits
-NON-ZERO, spawning nothing — the control surface never falls through to a drain on bad input.
+An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.
+Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.
 
 A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT
 can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a

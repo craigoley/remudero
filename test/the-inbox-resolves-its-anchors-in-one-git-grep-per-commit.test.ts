@@ -186,3 +186,22 @@ test("path groups respect warm concurrency and overlapping passes keep independe
   assert.equal(first.results.size, 2);
   assert.equal(second.results.size, 2);
 });
+
+test("a batch's text is searched whole for each anchor, never split again", async (t) => {
+  const stdout = `${Array.from({ length: 2_000 }, (_, i) => `line ${i} holds alpha`).join("\n")}\nthe last line holds omega\n`;
+  const run: AnchorGrepExecFile = () => Promise.resolve({ stdout, stderr: "" });
+  const anchors = [anchor("alpha"), anchor("omega"), anchor("line 1999 holds"), anchor(""), anchor("alphaline"), anchor("absent"),
+    ...Array.from({ length: 50 }, (_, i) => anchor(`absent-${i}`))];
+  let splits = 0;
+  const real = String.prototype.split;
+  t.mock.method(String.prototype, "split", function (this: string, ...args: Parameters<typeof real>) {
+    if (this.length === stdout.length) splits += 1;
+    return real.apply(this, args);
+  });
+  const cache = createAnchorGrepCache();
+  const failures = await warmAnchorGrepCache(cache, "sha", anchors, (ref, a) => gitGrepAnchorTrueAsync("/unused", ref, a, undefined, run));
+  const answers = anchors.map((a) => warmedAnchorGrep(cache, "sha", failures, a, syncFallback));
+  assert.deepEqual(answers.slice(0, 6), [true, true, true, true, false, false]);
+  assert.ok(!answers.slice(6).includes(true));
+  assert.equal(splits, 0, `the text was split ${splits} times for ${anchors.length} anchors`);
+});
