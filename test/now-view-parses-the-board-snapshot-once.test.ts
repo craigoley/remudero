@@ -223,7 +223,8 @@ test("a snapshot gateway is rebuilt when the open pull requests change and kept 
 
 test("a rewritten board snapshot leaves its earlier parse unreachable from the now view", async (t) => {
   const { home, clock, stores, open, readBoardSnapshot, base } = setup(t, ["core"]);
-  // One row of each parse: the gateway built over a parse keeps its rows, not the parse's own maps.
+  // One row of each parse: the gateway built over a parse keeps its rows, not the parse's own maps. The rewrite changes
+  // that row, because a row that did not change is the same object in both parses (W1-T18903).
   const parsed: Array<WeakRef<object>> = [];
   let latest: object | undefined;
   const view = createNowView({ ...base, readBoardSnapshot: (...args) => {
@@ -234,7 +235,9 @@ test("a rewritten board snapshot leaves its earlier parse unreachable from the n
   } });
   view.materialize(ctxOf(clock, stores));
   clock.set(T0 + NOW_REFRESH_MS);
-  assert.equal(createBoardSnapshotCache(home, "o", "r").commitClosed([pr(8001, "W1-T2", "MERGED"), pr(8003, "W1-T3", "MERGED")]), true);
+  const rewrite = createBoardSnapshotCache(home, "o", "r");
+  assert.equal(rewrite.commitClosed([pr(8001, "W1-T2", "MERGED"), pr(8003, "W1-T3", "MERGED")]), true);
+  assert.equal(rewrite.commitIssues([issue(5, "CLOSED")]), true);
   resaveOpen(home, open, clock.now());
   view.materialize(ctxOf(clock, stores));
   assert.equal(parsed.length, 2, "the rewrite was parsed");

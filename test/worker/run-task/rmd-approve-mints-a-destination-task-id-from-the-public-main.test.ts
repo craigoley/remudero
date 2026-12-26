@@ -8,6 +8,7 @@ import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { UNFILED_PROOF_TITLE } from "#test/helpers/unfiled-proof.js";
 
 // W1-T13050: a destination approve mints its task ids from the public origin/main it fetched, never from the
 // long-lived public clone's checked-out main, which no lane keeps current.
@@ -30,7 +31,7 @@ const newDraft = (id: string) => ({
   fragmentYaml: `- id: NEW-1\n  title: ${TITLES[id]}\n  repo: remudero\n  type: implement\n  verify: auto\n  origin: architect\n` +
     `  files: [src/lib/plan.ts]\n  design: "NO-INVARIANTS: a fixture task."\n` +
     // A new `verify: auto` implement task needs one criterion (shard-shape, promoted to block on a draft).
-    `  acceptance:\n    - claim: the approval files its task\n      proof: 'unit test: the approval files its task'\n`,
+    `  acceptance:\n    - claim: the approval files its task\n      proof: "unit test: ${UNFILED_PROOF_TITLE}"\n`,
 });
 
 interface World {
@@ -161,6 +162,23 @@ test("W1-T13050 criterion 2: the batch form mints two different ids above origin
   for (const id of ids) {
     assert.ok(idNumber(id) > 40, `minted ${id}, origin/main already holds W1-T40`);
     assert.ok(reserved(w.publicOrigin).includes(`refs/rmd-id/${id}`), `${id} is reserved in the public origin`);
+  }
+});
+
+test("W1-T18635 criterion 1: a grouped approval files with main checked out in the public clone, and its ids name its own branch", async (t) => {
+  const w = world(t, { kinds: ["task"], ids: ["P-A", "P-B"] });
+  // The fleet host's clone sits on main. A detached clone, as above, hides a reservation that names no branch.
+  w.publicClone.git("checkout", "--quiet", "--detach");
+  w.publicClone.git("-C", w.publicCheckout, "checkout", "--quiet", "main");
+  await w.approve(["P-A", "P-B"]);
+  assert.equal(errors(w).length, 0, JSON.stringify(errors(w)));
+  const ids = minted(w);
+  assert.equal(ids.length, 2);
+  const branches = w.runBranches(w.opsOrigin);
+  assert.equal(branches.length, 1, "both findings go to the destination on one branch");
+  for (const id of ids) {
+    const holder = w.publicOrigin.git("show", "--no-patch", "--format=%B", `refs/rmd-id/${id}`);
+    assert.ok(holder.includes(`branch=${branches[0]} `), `${id} is held by ${holder}`);
   }
 });
 

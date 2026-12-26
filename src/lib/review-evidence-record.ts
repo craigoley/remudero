@@ -37,6 +37,7 @@ const payloadSchema = z.object({
     criteria: z.array(z.object({
       claim: z.string(), proof: z.string(), reason: z.string(), met: z.boolean(),
       proof_exec: proofOutcomes, holdout: z.literal(true).optional(),
+      failure_tail: z.string().optional(),
     })),
   }),
   unmet_criteria: z.array(z.string()),
@@ -99,10 +100,12 @@ export function opsPublicUnmetReason(criterion: Pick<CriterionVerdict, "proof_ex
   const state = fixed(PUBLIC_PROOF_STATE, criterion.proof_exec, "proof in an unrecognised state");
   const judged = criterion.downgrade_class !== undefined
     ? `semantic review judged it non-responsive (${fixed(PUBLIC_DOWNGRADE_CLASS, criterion.downgrade_class, "unrecognised class")})`
-    : criterion.floorMet === false
-      ? `the mechanical floor judged it unmet${criterion.proof_skip === undefined ? ""
-        : ` (floor class: ${fixed(PUBLIC_FLOOR_CLASS, criterion.proof_skip, "unrecognised")})`}`
-      : criterion.reviewerUnmet === true ? "the reviewer judged it unmet" : "judged unmet";
+    // W1-T17967: a timed-out proof leaves the floor false too, but it is the reviewer's FAIL that made the criterion unmet.
+    : criterion.reviewerUnmet === true ? "the reviewer judged it unmet"
+      : criterion.floorMet === false
+        ? `the mechanical floor judged it unmet${criterion.proof_skip === undefined ? ""
+          : ` (floor class: ${fixed(PUBLIC_FLOOR_CLASS, criterion.proof_skip, "unrecognised")})`}`
+        : "judged unmet";
   return `unmet: ${state}, ${judged}; detailed evidence is retained on the host`;
 }
 
@@ -122,6 +125,7 @@ export function renderReviewEvidenceRecord(row: PostedReview, catalog?: "public"
       met: criterion.met, proof_exec: criterion.proof_exec,
       claim: criterion.holdout ? "" : criterion.claim,
       proof: criterion.holdout || catalog === "ops" ? "" : criterion.proof,
+      failure_tail: criterion.holdout || catalog === "ops" ? undefined : criterion.failureTail,
       // W1-T14859: an ops criterion's reason is its fixed-category public reason when unmet, never the record's text.
       reason: criterion.holdout ? "" : catalog !== "ops" ? criterion.reason
         : criterion.met || criterion.notApplicableToFiling ? "" : opsPublicUnmetReason(criterion),
@@ -188,7 +192,10 @@ export async function readReviewEvidenceRecord(
     (args, options) => ghJsonAsync(args, undefined, undefined, options),
   onReject: (reason: string) => void = () => {},
 ): Promise<{
-  row: ReviewEvidencePayload & { context: string; proof_exec: CriterionVerdict["proof_exec"][] };
+  row: Omit<ReviewEvidencePayload, "decision_verdict"> & {
+    decision_verdict: { criteria: CriterionVerdict[] };
+    context: string; proof_exec: CriterionVerdict["proof_exec"][];
+  };
   commentId: number;
 } | undefined> {
   const target = mergeTargetFromPrUrl(expected.prUrl);
@@ -244,7 +251,11 @@ export async function readReviewEvidenceRecord(
       !(Date.parse(newest.created_at) >= Date.parse(entry.createdAt)))
     return reject("the review status has another state, poster or reviewer code, or is newer than the record");
 
-  return { row: { ...row, context: REVIEW_CONTEXT, proof_exec: row.decision_verdict.criteria.map(criterion => criterion.proof_exec) },
+  const criteria = row.decision_verdict.criteria.map(({ failure_tail, ...criterion }) => ({
+    ...criterion, ...(failure_tail === undefined ? {} : { failureTail: failure_tail }),
+  }));
+  return { row: { ...row, decision_verdict: { criteria }, context: REVIEW_CONTEXT,
+    proof_exec: criteria.map(criterion => criterion.proof_exec) },
     commentId: newest.id };
 }
 

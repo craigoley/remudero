@@ -10,7 +10,8 @@ import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { parse as parseYaml } from "yaml";
 import { observeFeedbackAdmission } from "./authority.js";
 import type { FeedbackAdmissionContext } from "./contributor-admission.js";
-import { assertOneFeedbackCopy, feedbackReadRoots, instanceStateDir } from "./feedback.js";
+import { assertOneFeedbackCopy, feedbackReadRoots, instanceStateDir, WAITING_TASK_DRAFT } from "./feedback.js";
+import { feedbackRecordDigest, waitingNoteClosures } from "./feedback-landing.js";
 import { planDestinationRepository } from "./plan-destination.js";
 
 /**
@@ -629,6 +630,8 @@ export function autoTriageMarkerPath(root: string): string {
 export interface AutoTriageMarker {
   /** ISO timestamps of recent fires, newest last. Trimmed to the rolling window by the writer. */
   fires: string[];
+  /** W1-T18218: when the last weekly follow-up batch started; absent when none did, or when the last one failed. */
+  followUpBatchAt?: string;
 }
 
 export type MarkerResolution =
@@ -648,7 +651,9 @@ export function readAutoTriageMarker(path: string): MarkerResolution {
     if (!raw || typeof raw !== "object") return { kind: "corrupt" };
     const fires = (raw as AutoTriageMarker).fires;
     if (!Array.isArray(fires) || fires.some((f) => typeof f !== "string")) return { kind: "corrupt" };
-    return { kind: "ok", marker: { fires } };
+    const { followUpBatchAt } = raw as AutoTriageMarker;
+    if (followUpBatchAt !== undefined && (typeof followUpBatchAt !== "string" || Number.isNaN(Date.parse(followUpBatchAt)))) return { kind: "corrupt" };
+    return { kind: "ok", marker: { fires, ...(followUpBatchAt === undefined ? {} : { followUpBatchAt }) } };
   } catch {
     return { kind: "corrupt" };
   }
@@ -661,13 +666,28 @@ export function recordAutoTriageFire(path: string, at: Date, windowMs: number): 
     prior.kind === "ok"
       ? prior.marker.fires.filter((f) => at.getTime() - Date.parse(f) < windowMs && !Number.isNaN(Date.parse(f)))
       : [];
-  const marker: AutoTriageMarker = { fires: [...kept, at.toISOString()] };
+  const batchAt = prior.kind === "ok" ? prior.marker.followUpBatchAt : undefined;
+  const marker: AutoTriageMarker = { fires: [...kept, at.toISOString()], ...(batchAt === undefined ? {} : { followUpBatchAt: batchAt }) };
+  writeAutoTriageMarker(path, marker);
+  return marker;
+}
+
+/**
+ * W1-T18218: record that a follow-up batch starts at `at`, or, with `undefined`, that it failed. A failed batch is due
+ * again, and {@link failedFireBackoff} spaces its retries. A corrupt marker is left alone, so it still fails closed.
+ */
+export function recordFollowUpBatch(path: string, at: Date | undefined): void {
+  const prior = readAutoTriageMarker(path);
+  if (prior.kind === "corrupt") return;
+  writeAutoTriageMarker(path, { fires: prior.kind === "ok" ? prior.marker.fires : [], ...(at === undefined ? {} : { followUpBatchAt: at.toISOString() }) });
+}
+
+function writeAutoTriageMarker(path: string, marker: AutoTriageMarker): void {
   // The directory is created, not assumed, or an absent marker reads as "no prior fire" forever
   // and every tick pays for a re-read.
   // Why: the incident this fixed — docs/forensics/auto-triage.md#recordautotriagefire.
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, JSON.stringify(marker, null, 2));
-  return marker;
 }
 
 export interface AutoTriagePolicy {
@@ -681,7 +701,7 @@ export interface AutoTriagePolicy {
 }
 
 export const AUTO_TRIAGE_REFUSAL_REPEATED_STEP = "auto_triage.refusal_repeated";
-const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "verdict"] as const;
+const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "triage.closure_queued", "verdict"] as const;
 const TRIAGE_PROGRESS: ReadonlySet<unknown> = new Set(TRIAGE_PROGRESS_STEPS);
 
 export const AUTO_TRIAGE_FAILURE_STEPS = [
@@ -931,15 +951,24 @@ export function decideAutoTriage(i: AutoTriageInputs): AutoTriageDecision {
 function feedbackEntriesOldestFirst(root: string, admission?: FeedbackAdmissionContext): Array<{ id: string; ts: string }> {
   // W1-T12202: the public root and, while the host file names one, the destination checkout. One id is read once.
   const texts = new Map<string, { path: string; text: string }>();
+  const destination = planDestinationRepository(instanceStateDir());
   for (const r of triageFeedbackRoots(root)) {
+    // W1-T17902: a task draft on the plan destination's main is filed by the plan garden, with no model call.
+    const drafts = destination.outcome === "named" && resolve(destination.checkoutDir) === resolve(r) ? currentMainFeedbackView(r)?.mainNames : undefined;
     for (const [id, copy] of feedbackTextsOf(r)) {
+      if (drafts?.has(`${id}.yaml`) && WAITING_TASK_DRAFT.test(copy.text)) continue;
       const held = texts.get(id);
       if (held === undefined) texts.set(id, copy);
       else assertOneFeedbackCopy(id, held, copy);
     }
   }
   const out: Array<{ id: string; ts: string }> = [];
-  for (const [id, { text }] of texts) admitNewEntry(id, text, admission, out);
+  // W1-T18966: a note whose closure waits to land still reads `new` on main, so it is not triaged a second time.
+  const stateDir = instanceStateDir();
+  const closed = stateDir === undefined ? new Map<string, string>() : waitingNoteClosures(dirname(stateDir));
+  for (const [id, { text }] of texts) {
+    if (!closed.has(id) || closed.get(id) !== feedbackRecordDigest(text)) admitNewEntry(id, text, admission, out);
+  }
   return sortOldestFirst(out);
 }
 
@@ -1219,6 +1248,24 @@ export function orderFeedbackByClass(candidates: readonly string[]): string[] {
   const rank = (id: string): number => FEEDBACK_CLASS_ORDER.indexOf(feedbackClassOf(id));
   return candidates.map((id, at) => ({ id, at, rank: rank(id) }))
     .sort((a, b) => a.rank - b.rank || a.at - b.at).map((e) => e.id);
+}
+
+/** The one id a weekly batch of reviewer follow-ups fires, claims and ledgers under (W1-T18218). No entry has it. */
+export const FOLLOW_UP_BATCH_ID: string = "review-follow-up-batch";
+
+const FOLLOW_UP_BATCH_EVERY_MS = 7 * DAY_MS;
+
+/**
+ * W1-T18218: the queue auto-triage picks from. Reviewer follow-ups never wait in it one by one. While any is at `status:
+ * new` and the last batch started a week or more ago, {@link FOLLOW_UP_BATCH_ID} stands first for all of them: behind the
+ * incidents it would never run (205 were waiting on 2026-12-23). {@link decideAutoTriage} applies its bounds to it unchanged.
+ */
+export function withFollowUpBatch(candidates: readonly string[], marker: MarkerResolution, now: Date): string[] {
+  const rest = candidates.filter((id) => feedbackClassOf(id) !== "review-follow-up");
+  if (rest.length === candidates.length) return rest;
+  const last = marker.kind === "ok" ? marker.marker.followUpBatchAt : undefined;
+  const due = last === undefined || now.getTime() - Date.parse(last) >= FOLLOW_UP_BATCH_EVERY_MS;
+  return due ? [FOLLOW_UP_BATCH_ID, ...rest] : rest;
 }
 
 /** How many candidates wait in each class, in class order: `operator=2 evidence=0 incident=9 review-follow-up=40`. */

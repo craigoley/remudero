@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { BaseProbeOutcome, ImportClosureRead } from "./base-reproduction.js";
 import { censusWalksOf } from "./ci-parity.js";
+import { redactProofOutput } from "./proofExecutor.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 export type FixOutcome =
@@ -54,8 +55,48 @@ export function anchoredFixOutcome(report: string): FixOutcome | undefined {
   return undefined;
 }
 
+/** W1-T17143 — how a reviewer-unmet round answered one unmet criterion's finding. Recorded, never read by a decision. */
+export interface FindingDisposition {
+  criterion: number;
+  disposition: "FIXED" | "DISPUTED" | "INTENDED";
+  /** Worker-written: secret shapes redacted, then cut to {@link FINDING_EVIDENCE_MAX_CHARS}. */
+  evidence: string;
+  /** The repo-relative path of a `path:line` citation; absent when the evidence is a command. */
+  evidencePath?: string;
+}
+
+/** BACKSTOP: a citation or a command is one short line; the ledger keeps no more of a worker's prose than this. */
+export const FINDING_EVIDENCE_MAX_CHARS = 300;
+
+/** The path of evidence that starts with `path:line`. An absolute or escaping path cites nothing in this repository. */
+function citedPath(evidence: string): string | undefined {
+  const path = /^`?(?:\.\/)?([\w.@+[\]/-]+):\d+(?=$|[\s`,;:)-])/.exec(evidence)?.[1];
+  return path === undefined || path.length > 240 || path.split("/").some((part) => part === "" || part === "." || part === "..")
+    ? undefined : path;
+}
+
+/** Every anchored FINDING_DISPOSITION line of a report. A line with no evidence, an unknown disposition or a criterion
+ *  this round did not hand over is counted in `invalid`, never guessed. A transcript repeats its final message, so an
+ *  identical line counts once; two different answers for one criterion are both kept. */
+export function anchoredFindingDispositions(report: string, handedCriteria: readonly number[]): { dispositions: FindingDisposition[]; invalid: number } {
+  const dispositions: FindingDisposition[] = [];
+  let invalid = 0;
+  const lines = new Set([...report.matchAll(/^[ \t]*FINDING_DISPOSITION:(.*)$/gm)].map((match) => match[1]!.trim()));
+  for (const line of lines) {
+    const match = /^criterion=(\d{1,4})[ \t]*\|[ \t]*(FIXED|DISPUTED|INTENDED)[ \t]*\|[ \t]*evidence=(.*)$/.exec(line);
+    const evidence = match?.[3]?.trim() ?? "";
+    if (!match || !/\w/.test(evidence) || !handedCriteria.includes(Number(match[1]))) { invalid++; continue; }
+    const evidencePath = citedPath(evidence);
+    dispositions.push({ criterion: Number(match[1]), disposition: match[2] as FindingDisposition["disposition"],
+      evidence: redactProofOutput(evidence).slice(0, FINDING_EVIDENCE_MAX_CHARS), ...(evidencePath === undefined ? {} : { evidencePath }) });
+  }
+  return { dispositions, invalid };
+}
+
 export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
   admitTests: boolean;
+  /** W1-T19002: test files a review or gate refused as undeclared; a request for one goes to the amendment writer. */
+  refusedTests?: readonly string[];
   attribution?: RedAttribution;
   declaredAtMain?: ScopeAtCatalogMain;
   outsideRoundContract?: readonly string[];
@@ -69,7 +110,7 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
     case "FLAKE": return { kind: "rerun-once" };
     case "NEEDS_DESIGN": return { kind: "hand-off", reason: outcome.reason };
     case "NEEDS_SCOPE": {
-      const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/")) : [];
+      const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/") && facts.refusedTests?.includes(path) !== true) : [];
       let paths = outcome.paths.filter((path) => !testPaths.includes(path));
       if (paths.length === 0) return testPaths.length > 0 && facts.hasWorktreeEdits === false
         ? { kind: "tests-admitted", paths: testPaths } : { kind: "commit" };

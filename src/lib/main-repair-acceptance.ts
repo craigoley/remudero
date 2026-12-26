@@ -194,7 +194,8 @@ function withAcceptanceCriteria(body: string, criteria: AcceptanceCriterion[]): 
 export type BaseProofGrade = "discriminates" | "stale" | "head-failed" | "unknown";
 export type BaseProofGrader = (proof: string) => Promise<BaseProofGrade>;
 
-/** The grep dialect requires a match. For a removal-only revert, a changed suite present on both sides can prove it. */
+/** `grep:` requires a match, so a removal-only revert is proved by a changed suite present on both sides, by tree
+ *  state, or by {@link removedLineAbsentCriterion}. */
 export function revertDiffTestCriteria(diffText: string | undefined): AcceptanceCriterion[] {
   const paths = new Set<string>();
   for (const [, path] of (diffText ?? "").matchAll(/^--- a\/[^\r\n]+\r?\n\+\+\+ b\/(\S+)\r?$/gm)) {
@@ -239,7 +240,8 @@ function byteLineCountCriterion(path: string, line: string, text: string | undef
   if (proof) return { claim: `the revert leaves ${expected} exact match(es) for the changed line in ${displayRevertPath(path)}`, proof };
 }
 
-function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader): Generator<AcceptanceCriterion> {
+/** Each line the diff removes from a surviving file, in diff order; a deleted file is one entry with no line. */
+function* removedDiffEntries(diff: string | undefined): Generator<{ path: string; line?: string }> {
   let diffPath: string | undefined;
   let path: string | undefined;
   let inHunk = false;
@@ -249,16 +251,48 @@ function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFile
       path = undefined;
       inHunk = false;
     } else if (!inHunk && raw.startsWith("deleted file mode ") && diffPath) {
-      const proof = fileStateProofText({ kind: "absent", path: diffPath });
-      if (proof) yield { claim: `the revert removes ${displayRevertPath(diffPath)}`, proof };
+      yield { path: diffPath };
     } else if (!inHunk && raw.startsWith("+++ b/")) {
       path = raw.slice(6).replace(/\t$/, "");
     } else if (raw.startsWith("@@ ")) {
       inHunk = true;
     } else if (inHunk && path && raw.startsWith("-")) {
-      const criterion = lineCountCriterion(path, raw.slice(1), readFile(path));
-      if (criterion) yield criterion;
+      yield { path, line: raw.slice(1) };
     }
+  }
+}
+
+function* removedDiffCriteria(diff: string | undefined, readFile: DiffAnchorFileReader): Generator<AcceptanceCriterion> {
+  for (const { path, line } of removedDiffEntries(diff)) {
+    if (line === undefined) {
+      const proof = fileStateProofText({ kind: "absent", path });
+      if (proof) yield { claim: `the revert removes ${displayRevertPath(path)}`, proof };
+      continue;
+    }
+    const criterion = lineCountCriterion(path, line, readFile(path));
+    if (criterion) yield criterion;
+  }
+}
+
+/** Longer removed lines are not offered: the pattern is one proof line of a PR body and one argv element. */
+const ABSENT_LINE_MAX_LENGTH = 512;
+
+/**
+ * W1-T15605 — a `grep-absent:` proof of one distinctive line the revert removes. The line is present before the revert
+ * by construction, so it discriminates only when the reverted file no longer holds it anywhere: grep matches
+ * substrings, so a surviving copy inside a longer line disqualifies it too.
+ */
+function removedLineAbsentCriterion(diff: string | undefined, readFile: DiffAnchorFileReader): AcceptanceCriterion | undefined {
+  for (const { path, line: removed } of removedDiffEntries(diff)) {
+    const line = removed?.trim() ?? "";
+    if (line.length < DIFF_ANCHOR_MIN_LENGTH || line.length > ABSENT_LINE_MAX_LENGTH || /\sin\s|[\0\uFFFD]/i.test(line)) continue;
+    const text = readFile(path);
+    if (text === undefined || text.includes(line)) continue;
+    const criterion = { claim: `the revert removes this line from ${displayRevertPath(path)}`, proof: `grep-absent: ${escapeGrepLiteral(line)} in ${path}` };
+    // The proof must parse to this file and survive the block it is written into, verbatim.
+    if (parseWhitelistedProof(criterion.proof)?.args.at(-1) !== path) continue;
+    if (parseAcceptanceBlock(renderAcceptanceBlock([criterion]))[0]?.proof !== criterion.proof) continue;
+    return criterion;
   }
 }
 
@@ -284,9 +318,11 @@ function* revertProofGroups(
     (evidence.treeChecks ?? []).flatMap((check) =>
       check.kind === "entry" && check.rawPath === undefined ? [[check.path, check] as const] : []),
   );
+  let anchored = false;
   // Reverts use the diff line's own comment shape, as the original revert opener did.
   // The whole-file heuristic can mistake regex literals for open block comments.
   for (const anchor of diffAnchorCandidates(evidence.revertDiff, undefined, evidence.revertDiffBytes)) {
+    anchored = true;
     const claim = `reverting ${sha} restores its parent's ${anchor.path}`;
     const entry = restoredEntries.get(anchor.path);
     const entryProof = entry && fileStateProofText(entry);
@@ -306,13 +342,18 @@ function* revertProofGroups(
   }
   const suites = revertDiffTestCriteria(evidence.revertDiff);
   if (suites.length > 0) yield { kind: "diff-suites", criteria: suites };
+  // A removal-only revert that names no failing suite states the removed line beside its tree-state proof. Any other
+  // revert reaches for that line only after every other candidate, as the last discriminator before a refusal.
+  const absent = removedLineAbsentCriterion(evidence.revertDiff, readFile);
+  const companion = absent && !anchored && testFiles.length === 0 && suites.length === 0 ? [absent] : [];
   for (const criterion of removedDiffCriteria(evidence.revertDiff, readFile)) {
-    yield { kind: "diff-removal", criteria: [criterion] };
+    yield { kind: "diff-removal", criteria: [criterion, ...companion] };
   }
   for (const check of evidence.treeChecks ?? []) {
     const proof = fileStateProofText(check);
-    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${displayRevertPath(check.path)}`, proof }] };
+    if (proof) yield { kind: "diff-removal", criteria: [{ claim: `reverting ${sha} changes the tracked state of ${displayRevertPath(check.path)}`, proof }, ...companion] };
   }
+  if (absent) yield { kind: "diff-removal", criteria: [absent] };
 }
 
 /** Candidate criteria for a body preview, before a proof runner has compared the two trees. */
@@ -371,6 +412,22 @@ export async function mainRepairRevertCriteria(
     provisional ??= available;
   }
   return { criteria: provisional ?? reportedSurvivors, stale };
+}
+
+/**
+ * W1-T15605 — a revert either carries a discriminating proof or does not open, graded or not: with no criteria
+ * `publish` (the branch push and the PR open) never runs, and the refusal is ledgered.
+ */
+export async function publishRevertOrRefuse<T>(
+  criteria: readonly AcceptanceCriterion[],
+  row: Record<string, unknown>,
+  log: (step: string, extra: Record<string, unknown>) => void,
+  publish: () => Promise<T>,
+): Promise<T | { refused: string }> {
+  if (criteria.length > 0) return publish();
+  const reason = "no-discriminating-proof";
+  for (const step of ["main-repair.revert_refused_no_discriminator", "main-repair.revert_refused"]) log(step, { ...row, reason });
+  return { refused: reason };
 }
 
 export type StaleRepairProofVerdict =

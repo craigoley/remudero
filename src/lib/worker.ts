@@ -28,7 +28,7 @@ import { execFile, execFileSync } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
 import { fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, type GitRunner } from "./git-fetch-retry.js";
 import { ensureWorktreeConfigEnabledAsync } from "./worktree-config.js";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import type { SDKAssistantMessageError } from "@anthropic-ai/claude-agent-sdk";
 import {
   appendFileSync,
@@ -50,10 +50,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-// The default `fs` export serves ONLY the run.lock path (writeRunLock/readRunLock/removeRunLock). Invariant: call those
-// through `fs.writeFileSync(...)` property access, never destructured, so `t.mock.method(fs, ...)` intercepts them. TRAP: ESM
-// named-export bindings off `node:fs` are non-configurable, so spying on a named import throws "Cannot redefine property"
-// (W1-T208).
+// Use default `fs` property access only for run.lock (writeRunLock/readRunLock/removeRunLock).
+// W1-T208: `t.mock.method(fs, ...)` needs that access. Spying on a named ESM import throws "Cannot redefine property".
 import fs from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -64,7 +62,7 @@ import { retireUnlinkedDependencyTrees, retireUnlinkedDependencyTreesAfterReuse,
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
 import { performance } from "node:perf_hooks";
-import { createSdkMcpServer, query, tool, type Options, type PermissionMode, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
+import { createSdkMcpServer, query, tool, type HookCallbackMatcher, type Options, type PermissionMode, type SDKUserMessage, type SettingSource } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 import { detectUsageLimitRefusal } from "./classify.js";
 import {
@@ -108,7 +106,7 @@ import {
   type ClaudeModelHealthSource,
   type ClaudeModelHealthState,
 } from "./claude-model-health.js";
-import { claudeCandidatesFrom, loadMounts, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
+import { claudeCandidatesFrom, loadMountsNamingUnknownKeys, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import {
   experimentDrawSeed,
   experimentIntentionToTreat,
@@ -117,16 +115,17 @@ import {
   routingExperimentFor,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
-import { routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
+import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
+import { noteReviewLaneChild } from "./review-lane-children.js";
 import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
 import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
 import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
-import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedInstallInputsHash, lockedPackagesHash } from "./install-hash.js";
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
@@ -178,9 +177,12 @@ import { feedbackLineagePayload, feedbackLineageSnapshot } from "./contributor-a
 import { envelope as feedbackLineageEnvelope } from "./untrusted-envelope.js";
 import { openLearnedReservation, type LearnedReservation, type LearnedReservationOptions } from "./host-memory-learning.js";
 import type { HostMemoryLedgerOptions, MemoryReservationHandle, WorkerClass } from "./host-memory-ledger.js";
+import { recordAbandonedOutput } from "./abandoned-output-record.js";
 import { recordShadowMemoryVerdict } from "./host-memory-shadow.js";
 import {
   buildContainedSpawnFn,
+  messagesUntilAbandoned,
+  type AbandonedOutput,
   spawnDetachedGroup,
   teardownProcessGroup,
   withWorkerGroupTeardown,
@@ -260,6 +262,7 @@ import {
   type CapabilityPreferenceStandAside,
   type EffectiveProviderRoutingPolicy,
   type ProviderRoutingPreference,
+  type ReviewerRiskPreference,
 } from "./provider-routing-policy.js";
 import { cashDeploymentEndpoint } from "./config-schema.js";
 import { FIX_ROUTING_LEARNER, fixRoutingDecisionFields, mountedFixArms, type FixLearnedArms, type FixRoutingWeights } from "./fix-routing-learner.js";
@@ -1314,6 +1317,8 @@ export interface SpawnWorkerArgs {
    * `bypassPermissions` (claude-code#20946), whereas a disallowed tool is never presented to the model at all. Default
    * UNRESTRICTED for the caller (W1-T2591); the claude.ai account-connector denies are merged in on every spawn (W1-T9489). */
   disallowedTools?: readonly string[];
+  /** W1-T15434: worktree directories `Write` is limited to on a Claude spawn; absent adds no limit. */
+  writeScope?: readonly string[];
   /** Models whose drafts already failed this proposal's lint; context fit still applies first. */
   avoidModels?: readonly string[];
   prompt: string;
@@ -1341,7 +1346,10 @@ export interface SpawnWorkerArgs {
   excludeProviders?: readonly WorkerProviderId[];
   /** W1-T16623 (operator 2026-12-11): the exclusion is the cross-lab reviewer's, which Codex credits may honour. */
   crossLabExclusion?: boolean;
+  /** W1-T15449: the reviewed task's risk and the learned reviewers; only the disposable reviewer's auction reads them. */
+  reviewerPreference?: ReviewerRiskPreference;
   modelTrial?: ModelTrialAssignment;
+  codexTrial?: ModelTrialAssignment; // the Codex model trial's assignment, set by the router whichever provider serves
   /** this spawn reached cash ONLY because the capacity auction found no subscription with
    *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
    *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
@@ -1376,6 +1384,7 @@ export interface SpawnWorkerArgs {
   /** Capacity-reader seams for provider-routing tests; production reads both subscriptions live. */
   providerRouting?: {
     modelTrials?: () => readonly ModelTrial[];
+    codexModelTrials?: () => readonly ModelTrial[];
     readClaudeHealth?: () => Promise<ClaudeModelHealthReading>;
     readClaude?: (request?: Pick<ClaudeCapacityDeps, "forceRefresh">) => Promise<ProviderCapacity>;
     readCodex?: (
@@ -1417,14 +1426,11 @@ export interface SpawnWorkerArgs {
    * `sandboxReadRoots` is ignored outside that intent. Unselected Claude interprets only `tools`;
    * Codex also uses the intent to choose its sandbox permission profile. */
   tools?: string[];
-  /**
-   * The EQUIVALENT surface to retry with if this spawn's auction blocks and the work diverts to
-   * cash (W1-T3692 + W1-T3696).
-   *
-   * THE PROMPT IS BUILT BEFORE THE AUCTION RUNS, so this is declared rather than inferred: a worker
-   * told to `git push` cannot be handed a shell-less surface on retry. A caller sets it ONLY when
-   * its prompt already said the harness owns git. Absent, the fallback judges `tools`. */
+  /** Equivalent cash tools for a blocked auction (W1-T3692, W1-T3696). The prompt precedes the
+   * auction, so declare these only when it gives git to the harness. Otherwise fallback judges `tools`. */
   cashTools?: readonly string[];
+  /** The task's own `files:`, for a provider whose adapter commits the writer's edits (W1-T18810). */
+  declaredFiles?: readonly string[];
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
   /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an
@@ -1594,14 +1600,9 @@ export function buildInboxDraftWorkerArgs(args: {
   };
 }
 
-/** W1-T3573, PRIMARY CONTROL (test/bound-kind-declared.test.ts): the declaration below IS what
- * stops `review`/`manual` from reaching the SDK unrestricted — nothing else backstops it.
- * `routes.review`/`routes.manual` share `routes.implement`'s spawn (same OUTPUT CONTRACT: git
- * push, `gh pr create`) and previously inherited `disallowedTools`'s UNRESTRICTED default above
- * with no lane declared. This is the coding toolkit that contract needs (Bash for `git`/`gh`,
- * WebSearch/WebFetch like TRIAGE_WORKER_TOOLS/PLAN_WORKER_TOOLS), minus the unattended-unsafe
- * `AskUserQuestion`/`Agent`/`Monitor`. `implement`/`diagnose`/`recon`/fix keep their own
- * untouched spawns. */
+/** W1-T3573, PRIMARY CONTROL (test/bound-kind-declared.test.ts): keep review and manual out of
+ * the shared implement spawn's unrestricted default. Their output contract needs Bash for git
+ * and gh, plus web tools, while AskUserQuestion, Agent, and Monitor are unsafe unattended. */
 export const GENERIC_ROUTE_TOOL_BOUNDS = {
   review: ["Read", "Write", "Edit", "Grep", "Glob", "Bash", "WebSearch", "WebFetch"],
   manual: ["Read", "Write", "Edit", "Grep", "Glob", "Bash", "WebSearch", "WebFetch"],
@@ -1609,22 +1610,17 @@ export const GENERIC_ROUTE_TOOL_BOUNDS = {
 
 export type GenericRouteLane = keyof typeof GENERIC_ROUTE_TOOL_BOUNDS;
 
-/** PRIMARY CONTROL (W1-T3616, W1-T1266; test/bound-kind-declared.test.ts): bound every spawn;
- * missing entries inherit SpawnWorkerArgs' unrestricted default. Containers still provide containment.
- * Like GENERIC_ROUTE_TOOL_BOUNDS, derive capabilities from lane prompts, never cheaper-provider fit:
- * recon: read-only git remote/log/ls; diagnose: read-only git diff/status and rerun failures;
- * retroPrompt: Edit one existing plan file (never Write), then commit; alert_fix: fix tools, commit/push.
- * W1-T3616's Claude lists all require Bash, absent from OPENWEIGHT_FUNCTIONS. Routing stays separate
- * ("ROUTE NOTHING HERE"); W1-T3615's check-runner supplies the shell-less equivalent.
- * W1-T3656 pairs equivalent capabilities: Claude Bash/no RunCheck; openweight RunCheck/no Bash.
- * TRAP: openWeightTools throws on Bash rather than silently dropping a required capability.
- * The former flat list pinned command lanes to subscriptions; outside the adapter, RunCheck had
- * zero src/ hits despite W1-T3617 shipping the runner requested by W1-T3572. Keep Claude Bash
- * (its guard must still redden if removed), and use the allowlisted runner where no shell exists. */
+/** PRIMARY CONTROL (W1-T3616, W1-T1266; test/bound-kind-declared.test.ts): missing lanes inherit
+ * unrestricted tools. Derive bounds from lane prompts: recon and diagnose need read-only git,
+ * retro edits one existing plan file and creates proposal records, and alert_fix needs fix tools plus commit and push.
+ * "ROUTE NOTHING HERE". W1-T3656 pairs Claude Bash with openweight RunCheck (W1-T3615, W1-T3617,
+ * W1-T3572) so shell-less command lanes can still run. TRAP: openWeightTools throws on Bash.
+ * The guard must still redden if Claude loses Bash. */
 export const DISPATCH_LANE_TOOL_BOUNDS = {
   recon: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
   diagnose: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
-  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
+  // W1-T15434: Claude `Write` is path-limited by DISPATCH_LANE_WRITE_SCOPES. The cash adapter enforces no such limit, so it gets none.
+  retro: { claude: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "RunCheck"] },
   // Acceptance reviewer (runReview, run-task.ts), added after W1-T3726. Claude mirrors SPECIALIST_TOOLS;
   // test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts pins it without a cyclic specialist-panel.ts import.
   // OPENWEIGHT_CHECKS covers read-only git/checks; harness ProofExecContext.exec (lib/review.ts) owns proofs.
@@ -1753,6 +1749,51 @@ export function implementToolBound(
 
 export type DispatchLane = keyof typeof DISPATCH_LANE_TOOL_BOUNDS;
 
+/** W1-T15434: the worktree directories a lane's `Write` is limited to. A lane absent here gets no write scope. */
+export const DISPATCH_LANE_WRITE_SCOPES: Partial<Record<DispatchLane, readonly string[]>> = { retro: ["plan/proposals.d"] };
+
+/** The spawn fields that carry a lane's write scope; empty for every other lane. */
+export function dispatchLaneWriteFields(lane: DispatchLane): { writeScope?: readonly string[] } {
+  const writeScope = DISPATCH_LANE_WRITE_SCOPES[lane];
+  return writeScope === undefined ? {} : { writeScope };
+}
+
+/** Why `Write` may not touch `candidate`, or undefined when it resolves strictly inside a scoped directory of `cwd`.
+ *  Symlinks are resolved first, and anything that cannot be resolved is refused. */
+export function writeScopeRefusal(cwd: string, writeScope: readonly string[], candidate: unknown): string | undefined {
+  const refusal = `Write is limited to ${writeScope.map((dir) => `${dir}/`).join(", ")} in this worktree (W1-T15434); ` +
+    "change an existing file elsewhere with Edit";
+  if (typeof candidate !== "string" || candidate === "" || candidate.split(sep).includes("..")) return refusal;
+  try {
+    const root = fs.realpathSync(cwd);
+    let existing = resolve(root, candidate);
+    const missing: string[] = [];
+    while (fs.lstatSync(existing, { throwIfNoEntry: false }) === undefined) {
+      missing.unshift(basename(existing));
+      existing = dirname(existing);
+    }
+    const target = join(fs.realpathSync(existing), ...missing);
+    return writeScope.some((dir) => target.startsWith(join(root, dir) + sep)) ? undefined : refusal;
+  } catch (error) {
+    // Fails closed: an unresolvable path is refused, and the refusal names why.
+    return `${refusal}: ${String(error)}`;
+  }
+}
+
+/** The SDK `PreToolUse` gate for a write scope. A hook denial holds under `bypassPermissions`. */
+function writeScopeHook(cwd: string, writeScope: readonly string[]): HookCallbackMatcher {
+  return {
+    matcher: "Write",
+    hooks: [async (input) => {
+      if (input.hook_event_name !== "PreToolUse" || input.tool_name !== "Write") return {};
+      const reason = writeScopeRefusal(cwd, writeScope, (input.tool_input as { file_path?: unknown } | undefined)?.file_path);
+      return reason === undefined ? {} : {
+        hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason },
+      };
+    }],
+  };
+}
+
 /** W1-T3726: offer a blocked auction the lane's cash surface; undefined keeps it subscription-only.
  * TRAP: fallback reads args.cashTools ?? args.tools. Only implement supplied cashTools; recon/diagnose
  * offered Claude Bash, which cashCanServeToolSurface refuses, ignoring W1-T3656's valid table rows.
@@ -1801,11 +1842,7 @@ export function cashCanServeToolSurface(tools: readonly string[] | undefined): b
   return tools.every((tool) => OPENWEIGHT_FUNCTIONS[tool] !== undefined);
 }
 
-/**
- * W1-T3692: why a blocked auction may (or may not) hand this spawn to cash. Returns the refusal
- * REASON rather than a bare boolean so the ledger can say which condition failed -- a silent
- * `false` here reads, in the logs, exactly like the stall it was meant to explain.
- */
+/** W1-T3692: ledger the specific reason a blocked auction cannot divert to cash. */
 /** Re-exported from config.ts, where it lives so {@link providerRoutingOwnsHeadroom} can read the
  *  SAME rule rather than a second copy of it (W1-T3705). */
 export { overflowFallbackRefusal };
@@ -2024,6 +2061,8 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
+      // Cash keeps one elsewhere, and the Claude trial's wins.
+      ...(args.codexTrial ? { [input.provider === "codex" ? "model_trial" : "model_trial_elsewhere"]: args.codexTrial } : {}),
       ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
@@ -2085,7 +2124,7 @@ function routingDecision(args: SpawnWorkerArgs, input: Parameters<typeof workerS
   const learner = input.selection?.draw?.learned ? FIX_ROUTING_LEARNER : undefined;
   // W1-T12172: a role preference serves the provider but the task keeps the arm it drew, so the row still joins the experiment.
   const drawn = rule === "headroom-auction" || (input.rolePreference !== undefined && (rule === "role-preference" || rule === "preference-bypassed"));
-  const ab = drawn && learner === undefined && !args.modelTrial && experimentTaskIdentity(args.taskId) !== undefined
+  const ab = drawn && learner === undefined && !args.modelTrial && !args.codexTrial && experimentTaskIdentity(args.taskId) !== undefined
     ? routingExperimentFor({ capability: input.capability, effort: args.effort, considered: experimentArms(considered) })
     : undefined;
   return {
@@ -2143,7 +2182,7 @@ function emitWorkerSelectionAssignment(
 
 /** W1-T4617: key the auction's draw on the TASK when it joins an experiment, else on this attempt's decision point. */
 export function auctionDrawSeed(
-  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial">,
+  args: Pick<SpawnWorkerArgs, "taskId" | "runId" | "model" | "effort" | "sandboxIntent" | "prompt" | "modelTrial" | "codexTrial">,
   policy: { preference: ProviderRoutingPreference; reservePercent: number },
   capacities: readonly ProviderCapacity[],
   capability: CodexModelTier | undefined,
@@ -2163,8 +2202,9 @@ export function auctionDrawSeed(
     : undefined;
   const experiment = ROUTING_EXPERIMENTS.find((candidate) => candidate.id === id);
   const unit = experimentTaskIdentity(args.taskId);
-  if (args.modelTrial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
-    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${args.modelTrial.id}`, order: ["claude", "codex"] };
+  const trial = args.modelTrial ?? args.codexTrial;
+  if (trial && unit && policy.preference === "automatic") { // Both arms take the draw no provider experiment can tell apart.
+    return { unit: "task", taskId: unit, attempt: "every-attempt", point: `model-trial:${trial.id}`, order: ["claude", "codex"] };
   }
   if (experiment && unit) return experimentDrawSeed(experiment, unit);
   return { unit: "spawn", taskId: args.taskId ?? "no-task", attempt: args.runId ?? "no-run", point: spawnDecisionPoint(args) };
@@ -2189,13 +2229,9 @@ function emitFixRoutingDecision(learned: FixLearnedArms, fields: Record<string, 
   }
 }
 
-/**
- * W1-T5535: shape ONE fix-lane auction by commit acceptance. Steers the Codex read to the arm whose Thompson draw
- * beats the model the read served (revalidated by that read: a model without headroom is bypassed, never forced),
- * then weighs every eligible provider's served arm. Never throws: an unreadable re-read keeps the original capacity.
- * W1-T14297: `only` is the provider a serving capability or role preference names; the learner then ranks that
- * provider's models alone, so a Claude preference re-reads no Codex model and weighs no Codex arm.
- */
+/** W1-T5535: shape one fix auction by commit acceptance. Re-read a winning Codex draw to
+ * confirm headroom before weighing served arms. On an unreadable re-read, keep the original capacity.
+ * W1-T14297: a serving capability or role preference limits ranking and re-reads to its provider. */
 async function applyFixLearner(input: {
   args: SpawnWorkerArgs;
   learned: FixLearnedArms;
@@ -2364,27 +2400,32 @@ export async function readClaudeProviderCapacity(
   }
 }
 
-/** Worker checkouts carry the repository-owned capability policy. TRAP: `config.root` is the daemon state root on the fleet,
- * not the repository root, so resolving from it silently misses `.remudero/mounts.yaml`. Task workers use their checkout
- * `cwd`; early isolation probes run before that worktree exists, so they fall back to the module's installed repository root.
- * Neither path guesses from the state root. */
-/** Every `.remudero/mounts.yaml` location {@link resolveWorkerCapabilities} tries, in order — the single source both that
- *  function and the W1-T3097 fallback report read, so "where the table was looked for" can never drift out of sync with
- *  where it actually was. */
-function capabilityTableSearchPaths(cwd: string): string[] {
-  const installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
+/** {@link resolveWorkerCapabilities} and the W1-T3097 fallback report share this search order.
+ * Use the task checkout first and the installed repo for probes before checkout. TRAP: `config.root`
+ * holds daemon state and silently misses the repository's `.remudero/mounts.yaml`. */
+function capabilityTableSearchPaths(cwd: string, installRoot = dirname(dirname(dirname(fileURLToPath(import.meta.url))))): string[] {
   return [...new Set([cwd, installRoot])].map((root) => mountsPath(root));
 }
 
-function resolveWorkerCapabilities(cwd: string): CapabilityLadder | undefined {
-  for (const path of capabilityTableSearchPaths(cwd)) {
+/**
+ * W1-T18467: a checkout's table can hold a rule this code does not know, as a pull request that adds one does. Its other
+ * rules may depend on that one, so the install root's table answers instead. With no install root table that loads, the
+ * checkout's answers without the unknown rule: an unknown key never stops a spawn.
+ */
+export function resolveWorkerCapabilities(cwd: string, installRoot?: string): CapabilityLadder | undefined {
+  let newerThanCode: CapabilityLadder | undefined;
+  const [checkoutTable, installTable] = capabilityTableSearchPaths(cwd, installRoot);
+  for (const path of [checkoutTable, installTable]) {
+    if (path === undefined) continue; // the worker runs in the install root itself
     try {
-      return loadMounts(path).capabilities;
+      const { mounts, unknownKeys } = loadMountsNamingUnknownKeys(path);
+      if (path === installTable || unknownKeys.length === 0) return mounts.capabilities;
+      newerThanCode = mounts.capabilities;
     } catch {
       // Try the next repository-owned location; a missing/malformed table remains fail-soft.
     }
   }
-  return undefined;
+  return newerThanCode;
 }
 
 async function resolveWorkerClaudeHealth(
@@ -2539,6 +2580,7 @@ function reservationBoundContainment(
     spawn: (opts, onStderr, onSpawnError) => {
       const spawned = spawn(opts, onStderr, onSpawnError);
       memory.bindRoot(spawned.pid);
+      noteReviewLaneChild(spawned.pid, spawned.process);
       return spawned;
     },
   };
@@ -2614,24 +2656,15 @@ async function finishSelectedCapacityMeasurement(
   }
 }
 
-/** Spawn one headless Claude Code worker via the Agent SDK, or an opted-in Codex worker. The installed SDK's isolation options
- * are the ground truth (SDK 0.3.209):
- *  - `pathToClaudeCodeExecutable` — resolved FRESH at spawn time, never the disk-cached `config.claudeBin` and never bare
- *    PATH inheritance (W1-T113).
- *  - `env` — REPLACES the subprocess env entirely, so buildWorkerEnv()'s ANTHROPIC-stripped env is the billing boundary. No
- *    wholesale `process.env` inheritance.
- *  - `settings` / `settingSources: []` — the worker settings file, and isolation mode, so `~/.claude/settings.json` is never
- *    loaded. `sandbox` is parsed from that file and passed validated, so a malformed block fails loud instead of running
- *    unsandboxed.
- *  - `env.home` — a worker-home dir UNIQUE to this call, reaped in a `finally` whatever the outcome (W1-T170, W1-T2463). */
+/** Worker isolation in the Agent SDK: resolve `pathToClaudeCodeExecutable`
+ * afresh (W1-T113). `env` replaces the child environment, making buildWorkerEnv()'s
+ * ANTHROPIC-stripped env the billing boundary. Use `settings` for the worker settings file, and isolation mode
+ * (`settingSources: []`) to skip local settings. Validate `sandbox` before launch and reap the
+ * unique `env.home` in `finally` (W1-T170, W1-T2463). */
 
-/** The literal SDK option object every spawn's `settingSources` is drawn from below, kept as an
- *  object literal (rather than inlined at the call site) so the ONE place that ever writes
- *  `settingSources: [],` in this file is this declaration — BOTH the comment-stripped raw-text
- *  census in `test/what-a-worker-loads.test.ts` AND plan/claims.yaml's `worker-loads-no-claude-md`
- *  claim read that literal text (trailing comma included) directly out of the object literal
- *  below, not out of this prose, so a caller wanting the real value imports
- *  {@link WORKER_SETTING_SOURCES} instead of re-deriving it. */
+/** Keep one `settingSources: [],` declaration. The comment-stripped census in
+ * `test/what-a-worker-loads.test.ts` and plan/claims.yaml's `worker-loads-no-claude-md` claim
+ * pin the literal and its trailing comma. Callers import {@link WORKER_SETTING_SOURCES}. */
 const WORKER_SPAWN_ISOLATION: { settingSources: SettingSource[] } = {
   settingSources: [],
 };
@@ -2772,8 +2805,9 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
   const from = args.continuation?.provider === undefined ? undefined :
     canonicalWorkerProviderId(args.continuation.provider) as WorkerProviderId;
   const to = canonicalWorkerProviderId(provider) as WorkerProviderId;
-  // W1-T11596: the selected-registry Codex adapter refuses every resume, so a handoff is the only way on.
-  const privateFreshOnly = to === "codex" && hasFreshHandoff(args) && runtimeInstanceRegistryPrivateFile() !== undefined;
+  // W1-T11596, W1-T18741: a selected registry refuses every resume (a saved session may carry older permissions), so a
+  // fresh session with the handoff is the only way on, for Codex and for Claude.
+  const privateFreshOnly = (to === "codex" || to === "claude") && hasFreshHandoff(args) && runtimeInstanceRegistryPrivateFile() !== undefined;
   if (args.resumeSessionId && from === to && !privateFreshOnly && (to === "claude" || to === "codex" && codexReadOnly(args))) {
     return { prompt: args.prompt, resumeSessionId: args.resumeSessionId,
       receipt: { mode: "resumed", reason: "same-provider", from, to } };
@@ -2786,7 +2820,7 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
   return { prompt: `${contextPrompt}\n\nPending action:\n${args.prompt}`,
     receipt: { mode: "fresh-handoff",
       reason: !args.resumeSessionId ? "session-unavailable" : from === undefined ? "origin-unavailable"
-        : from !== to ? "provider-changed" : to === "codex" && codexReadOnly(args) && privateFreshOnly
+        : from !== to ? "provider-changed" : privateFreshOnly && (to === "claude" || codexReadOnly(args))
           ? "private-registry-fresh-only" : "provider-fresh-only",
       ...(from === undefined ? {} : { from }), to } };
 }
@@ -2949,7 +2983,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   const releaseWorkerOccupancy = claimWorkerOccupancy();
   const forgetWorker = nameWorker(args);
-  noteAgentStart();
+  const noteAgentEnd = noteAgentStart();
   const memoryReservation = childReservationId ? undefined :
     (admission && "reservation" in admission ? admission.reservation : undefined) ??
       openOccupancyReservation({ workerClass: workerClassOf(args), root: args.config?.root });
@@ -3027,6 +3061,19 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     stateDir: join(config.root, "state"), trials: args.providerRouting?.modelTrials });
   if (trialRoute) args = { ...args, model: trialRoute.model, effort: trialRoute.effort ?? args.effort, modelTrial: trialRoute.assignment };
   const requestedCapability = args.model && capabilities ? codexCapabilityForRequestedModel(capabilities, args.model) : undefined;
+  // A Codex model trial sets its arm ahead of the row's order (model-trial.ts). An operator's own Codex model outranks it.
+  const codexTrialFor = (tier: CodexModelTier | undefined): ReturnType<typeof routeCodexModelTrial> => {
+    const pinned = routingPolicy.codexModelPreference;
+    if (!tier || args.mountProvider || !providers.includes("codex") || config.workerProviders?.codexModel !== undefined ||
+        config.workerProviders?.codexModels?.[tier] !== undefined ||
+        (pinned?.capability === tier && pinned.effort === (args.effort ?? "default"))) return undefined;
+    const byEffort = capabilities?.codex[tier];
+    return routeCodexModelTrial({ taskId: args.taskId, workerClass: workerClassOf(args),
+      row: (args.effort ? byEffort?.[args.effort] : undefined) ?? byEffort?.medium,
+      stateDir: join(config.root, "state"), trials: args.providerRouting?.codexModelTrials });
+  };
+  let codexArm = codexTrialFor(requestedCapability);
+  if (codexArm) args = { ...args, codexTrial: codexArm.assignment };
   const operatorPreference = args.mountProvider !== undefined || routingPolicy.preference !== "automatic" ||
     routingPolicy.codexModelPreference !== undefined || config.workerProviders?.codexModel !== undefined;
   const economyFirst = operatorPreference ? undefined : args.economyFirst;
@@ -3104,14 +3151,17 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const refusedModels = args.sandboxIntent === "disposable-review" && providers.includes("codex")
       ? (await refusedReviewerModels(join(config.root, "state"))).filter((entry) => (entry.provider ?? "codex") === "codex")
       : [];
-    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) =>
-      (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
+    const readCodexFor = (preferred: typeof routingPolicy.codexModelPreference, codexCapability?: CodexModelTier) => {
+      const tier = codexCapability ?? requestedCapability;
+      const arm = codexTrialFor(tier);
+      return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
         requestedModel: args.model,
         requestedEffort: args.effort,
         // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
         // preference says whether it is the operator's console policy or the fix learner's re-read.
         ...(args.taskId ? { taskId: args.taskId } : {}),
-        ...(preferred ? { preferredModel: preferred,
+        // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
+        ...(arm ? { preferredModel: { capability: tier!, effort: args.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
@@ -3120,6 +3170,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         headroomTiming,
         ...(args.model && capabilities ? { capabilities } : {}),
       });
+    };
     let capacities = await Promise.all(
       providers.map((provider) => {
         if (provider === "codex") return readCodexFor(routingPolicy.codexModelPreference, economyCapability);
@@ -3148,6 +3199,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       }
       economyFirst.onDecision?.(startsOnEconomy ? "economy-first" : "no-codex-capacity");
     }
+    if (startsOnEconomy) {
+      codexArm = codexTrialFor(economyCapability);
+      args = { ...args, codexTrial: codexArm?.assignment };
+    }
     const statusBase = {
       enabledProviders: providers,
       reservePercent,
@@ -3174,7 +3229,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           requestedCapability,
           capabilities?.providerPreference,
           // W1-T12172: the disposable review sandbox identifies the reviewer role for the router.
-          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference },
+          { role: args.sandboxIntent === "disposable-review" ? "reviewer" : undefined, preferences: capabilities?.rolePreference,
+            ...args.reviewerPreference },
           // W1-T14298: use this decision's capacities, exclusions and W1-T14200's clock and curve.
           { capacities, timing: headroomTiming, ...(args.excludeProviders ? { excludeProviders: args.excludeProviders } : {}) },
         );
@@ -3203,7 +3259,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           const preferred = byPreference(capacities);
           const learning = await applyFixLearner({
             args, learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
-            codexPreference: routingPolicy.codexModelPreference, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
+            codexPreference: routingPolicy.codexModelPreference ?? args.codexTrial, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
             ...(preferred && !preferred.preferenceBypass ? { only: preferred.selection.provider } : {}),
           });
           capacities = learning.capacities;
@@ -3246,13 +3302,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         }));
       }
     } catch (error) {
-      // W1-T3692: A BLOCKED AUCTION IS THE MOMENT CASH SHOULD CARRY THE WORK, NOT A DEAD END.
-      // This fires ONLY where dispatch would otherwise stall, so its worst case is spending
-      // bounded money instead of stalling -- and `cash` still never enters the auction, which is
-      // what keeps it from being represented by a fabricated capacity window.
-      // `args.mountProvider === undefined` BOUNDS THE RECURSION STRUCTURALLY. The retry below sets
-      // it, and a spawn that already carries one never reached this auction in the first place --
-      // so the fallback can fire at most once per spawn, by construction rather than by a counter.
+      // W1-T3692: a blocked auction may make one bounded cash retry outside the capacity auction.
+      // The retry sets `mountProvider`, which bypasses this auction and prevents a second fallback.
       // Inbox drafts use the stronger whole-run gate on the actual ladder and log its refusals there.
       const checkDraftFit = args.draftRouting?.cashFit;
       const allowanceRefusal = (models: readonly string[]) => checkDraftFit ? undefined
@@ -3472,6 +3523,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
         const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, selection.capacity);
+        // A trial arm is costed at its registered price: a new release has no price row, and a trial needs its cost.
+        if (codexArm?.price && codexArm.model === selection.capacity.model && result.tokenUsageState === "observed") {
+          result.notionalCostUsd = codexTrialCostUsd(codexArm.price, result.tokens);
+        }
         result.promptChars = execution.prompt.length;
         result.continuation = execution.receipt;
         result.routedModel = selection.capacity.model ?? result.model;
@@ -3493,9 +3548,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           const decision = selection.capacity.modelDecision!;
           // TRAP: the Codex capacity read below (`readCodexCapacity` -> `resolveCapabilityLadder`, worker-provider.ts)
           // resolves the ladder it actually routes on INDEPENDENTLY of this function's own `capabilities` local — it takes
-          // the injected value only when `args.model && capabilities` both held, and otherwise tries `config.root` itself.
-          // The fallback firing therefore means `config.root`'s table was searched too, not only `args.cwd`/the install
-          // root, so it belongs in "where the table was looked for" alongside them.
+          // the injected value only when `args.model && capabilities` both held, and otherwise tries `config.root`, then the
+          // install root (W1-T17864). The fallback firing therefore means `config.root`'s table was searched too, not only
+          // `args.cwd`/the install root, so it belongs in "where the table was looked for" alongside them.
           const searchedPaths = [...new Set([...capabilityTableSearchPaths(args.cwd), mountsPath(config.root)])];
           result.codexCapabilityFallback = {
             reason: capabilityFallbackReason,
@@ -3597,15 +3652,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (args.providerRouting?.spawnOpenWeight === undefined) {
       assertLiveSpawnAllowed(`spawnOpenWeightWorker for task ${args.taskId ?? "<no taskId>"}`);
     }
-    // This lookup is the provider's authority: a Claude mount model/effort resolves through the
-    // capability table. No capacity record exists or is fabricated for a cash-billed endpoint.
-    //
-    // THE PROMPT'S SIZE IS PART OF THAT AUTHORITY (W1-T3619). Passing it here is what lets the
-    // selector skip a deployment whose context window cannot hold the request, instead of paying a
-    // full reservation to be told so by an HTTP 400. The prompt is the dominant term in the request
-    // body -- the tool schemas and the output contract add a bounded preamble -- and the estimate
-    // deliberately OVER-states tokens, so using it rather than the fully serialized body can only
-    // make the gate stricter.
+    // The capability table resolves model and effort for cash, which has no capacity window.
+    // W1-T3619: a conservative prompt token estimate rejects undersized context windows before
+    // reservation. Tool schemas and the output contract contribute a bounded preamble.
     const [foundryLead, ...foundryNext] = foundryClaudeLadder(args.model, args.cashOpusEmergency === true ? "frontier" : "balanced", capabilities);
     let openWeight: OpenWeightModelSelection = args.cashOpusEmergency === true
       ? { model: foundryLead!, effort: args.effort ?? "medium", capability: "frontier", alternatives: foundryNext }
@@ -3866,13 +3915,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       });
       workerKeychainPath = keychainSummary.keychainPath;
     } else {
-      // The SAME refusal contract, one rung later in the taxonomy and one platform over; the darwin branch above is
-      // untouched. Worth a rung even though `probeContainment` catches a credential-dead worker everywhere, because that
-      // catches it by SPAWNING and reading the death while this costs one file read, and throws `WorkerKeychainError` with a
-      // named reason class so the failure stays queryable. It refuses only the unambiguously unusable. An EXPIRED token is
-      // reported and allowed through: nothing here can re-provision, the CLI maintains its own refresh, and refusing would be
-      // a bound firing on a healthy condition (recon-cloud-workers-spike stop 6).
-      // Provision or heal the shared credential store BEFORE judging it, or the refusal below fires until someone intervenes.
+      // Seed before checking so the shared credential store can heal. Refuse only unusable files
+      // with a named `WorkerKeychainError` before the containment probe would pay for a spawn.
+      // Report expiry and let the CLI refresh (recon-cloud-workers-spike stop 6).
       seedClaudeFleetCredentials({ realHome, onEvent: logClaudeCredentialSeed });
       assertWorkerCredentialFile(workerCredentialFilePath(realHome), args.keychain?.readCredentialFile);
     }
@@ -3940,7 +3985,15 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // `withWorkerGroupTeardown` guarantees teardown against it once the stream settles on EITHER path, so a run's process
     // group never outlives its own teardown. That closure also owns stderr piping, because a custom spawn gets none from the
     // SDK (W1-T117).
-    const pidRef: { pid?: number; outputClosed?: Promise<void> } = {};
+    // W1-T18569: when the exited CLI's output had to be closed for it, the reader below is told, and the ledger names the run.
+    let outputAbandoned!: (output: AbandonedOutput) => void;
+    const abandonedOutput = new Promise<AbandonedOutput>((resolve) => { outputAbandoned = resolve; });
+    const pidRef: Parameters<typeof buildContainedSpawnFn>[2] = {
+      onOutputAbandoned: (output) => {
+        outputAbandoned(output);
+        recordAbandonedOutput(config, args, "claude", output);
+      },
+    };
     const spawnContainedBase = boundContainment.spawn ?? spawnDetachedGroup;
     const spawnContained: typeof spawnContainedBase = withWorkerPidReport(spawnContainedBase, args.onWorkerPid);
     const teardownContained = args.containment?.teardown ?? ((pgid: number) => void teardownProcessGroup(pgid));
@@ -4002,6 +4055,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     if (typeof args.maxTurns === "number") options.maxTurns = args.maxTurns;
     if (typeof args.maxBudgetUsd === "number") options.maxBudgetUsd = args.maxBudgetUsd;
     if (args.tools) options.tools = args.tools;
+    if (args.writeScope) options.hooks = { PreToolUse: [writeScopeHook(args.cwd, args.writeScope)] };
     if (args.ruleLookup) {
       if (args.tools === undefined) throw new Error("rule lookup requires a declared tool bound");
       if (!args.tools.includes(WORKER_RULE_TOOL_NAME)) options.tools = [...args.tools, WORKER_RULE_TOOL_NAME];
@@ -4086,6 +4140,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     });
 
     let unregisterRunningWorker: (() => void) | undefined;
+    let releaseTranscript: (() => Promise<void>) | undefined;
     let egressProxy: Awaited<ReturnType<NonNullable<NonNullable<SpawnWorkerArgs["egress"]>["startProxy"]>>> | undefined;
     let egressUnenforced: string | undefined;
     let privatePolicyArtifact: PrivateRegistryWorkerPolicyArtifact | undefined, queryFailure: unknown;
@@ -4130,6 +4185,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         model: sdkRequestedModel(options),
         effort: sdkRequestedEffort(options),
       };
+      if (options.resume) releaseTranscript = await holdResumedTranscript(childEnv.HOME, options.resume);
       const liveQuery = runQuery({ prompt: execution.prompt, options });
       unregisterRunningWorker = args.taskId ? registerRunningWorker(args.taskId, liveQuery) : undefined;
       const result = await withWorkerGroupTeardown(
@@ -4140,6 +4196,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             harness: { fixture: args.queryFn !== undefined || args.containment?.spawn !== undefined, resume: options.resume !== undefined },
             stderrOutput,
             stderrFailure: () => stderrFailure,
+            outputAbandoned: abandonedOutput,
+            aborted: () => options.abortController?.signal.aborted === true,
             settleOutput: async () => {
               if (pidRef.pid !== undefined) teardownOnce(pidRef.pid);
               await pidRef.outputClosed;
@@ -4217,6 +4275,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       unchainSignal?.();
       // Unconditional: no exit path may leave a handle for a later answer to steer into a dead session (W1-T4673).
       unregisterRunningWorker?.();
+      await releaseTranscript?.();
       try { await egressProxy?.close(); }
       finally { if (privatePolicyArtifact) retirePrivateRegistryWorkerPolicy(privatePolicyArtifact, queryFailure); }
     }
@@ -4237,6 +4296,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     }
   }
   } finally {
+    noteAgentEnd();
     releaseWorkerOccupancy();
     forgetWorker();
     memoryReservation?.releaseOccupancy();
@@ -4258,6 +4318,25 @@ export type UsageProbeQueryFn = (params: {
   prompt: AsyncIterable<never>;
   options: Pick<Options, "env" | "settingSources" | "pathToClaudeCodeExecutable"> & ReturnType<typeof workerMcpProbeBoundary>;
 }) => UsageProbeSession;
+
+/** W1-T15851: the CLI appends and closes, so between appends a resumed transcript looks unheld to the janitor's `is_open`
+ *  (deploy/rmd-host-cleanup.sh). Hold it open until the returned release, and restart its idle window for a removal pass
+ *  that snapshotted open files earlier. Best effort: a failure is reported and the resume runs unheld. */
+async function holdResumedTranscript(home: string, sessionId: string): Promise<() => Promise<void>> {
+  const held: fs.promises.FileHandle[] = [];
+  try {
+    const projects = join(home, ".claude", "projects");
+    for await (const match of fs.promises.glob(`*/${sessionId}.jsonl`, { cwd: projects })) {
+      const handle = await fs.promises.open(join(projects, match), "r");
+      held.push(handle);
+      const now = systemClock.date();
+      await handle.utimes(now, now);
+    }
+  } catch (error) {
+    console.error(JSON.stringify({ event: "worker.resumed_transcript_unheld", session_id: sessionId, reason: String(error) }));
+  }
+  return async () => { for (const handle of held) await handle.close(); };
+}
 
 function claudeTranscriptExecutable(executable: string, env: NodeJS.ProcessEnv): string {
   const writer = process.env.RMD_CLAUDE_TRANSCRIPT_WRITER;
@@ -4587,6 +4666,7 @@ export const FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP = "worker.flight_signal.tripped";
 export const FLIGHT_SIGNAL_ERROR_LEDGER_STEP = "worker.flight_signal.error";
 /** Fingerprints are 16 hex characters: bounded, stable, and carrying no byte of the payload they stand for. */
 const FLIGHT_FINGERPRINT_CHARS = 16;
+const FLIGHT_FINGERPRINT_KEY = randomBytes(32);
 /** Turns the rolling window keeps per run; older turns fall out, so the hot path's cost is capped however long a run is. */
 export const FLIGHT_SIGNAL_WINDOW_TURNS = 24;
 /** Occurrences inside the window that trip either live predicate. Five, not the module's N>=3 default: re-running one
@@ -4598,7 +4678,8 @@ const FLIGHT_SIGNAL_MAX_RUNS = 64;
 
 /** A bounded identity for one tool call — the same name + stable-stringified input {@link hashToolCall} keys on. */
 export function toolCallFingerprint(name: string, input: unknown, cwd?: string): string {
-  return hashToolCall({ name, input: canonicalToolInput(name, input, cwd) }).slice(0, FLIGHT_FINGERPRINT_CHARS);
+  const identity = hashToolCall({ name, input: canonicalToolInput(name, input, cwd) });
+  return createHmac("sha256", FLIGHT_FINGERPRINT_KEY).update(identity).digest("hex").slice(0, FLIGHT_FINGERPRINT_CHARS);
 }
 
 /** A bounded identity for one error tool_result, normalised as flight-signals' own reducer normalises error text: numbers
@@ -4900,6 +4981,9 @@ export async function collectWorkerResult(
     stderrFailure?: () => StderrFailure | undefined;
     /** Teardown and drain the child pipes after the SDK stream ends, before judging retained output. */
     settleOutput?: () => Promise<void>;
+    /** W1-T18569: settles when the exited worker's output was closed for it; the stream then ends here. `aborted` says why. */
+    outputAbandoned?: Promise<AbandonedOutput>;
+    aborted?: () => boolean;
     /** Configured input, logged verbatim — defaults to `DEFAULT_MODEL_LABEL`. */
     model?: string;
     /** Configured input, logged verbatim — defaults to `DEFAULT_EFFORT_LABEL`. */
@@ -4984,7 +5068,7 @@ export async function collectWorkerResult(
     sink: opts.flightSignalSink });
 
   try {
-    for await (const raw of messages) {
+    for await (const raw of opts.outputAbandoned ? messagesUntilAbandoned(messages, opts.outputAbandoned, opts.aborted) : messages) {
       observeWorkerToolLineage(toolLineage, raw);
       const msg = raw as { type?: string; message?: unknown };
       if (msg.type === "system") {
@@ -5734,13 +5818,8 @@ export interface SkillsUsedResult {
 
 const SKILLS_USED_REFUSAL_REASON = "never injected into this run";
 
-/**
- * W1-T4114 — SKILLS_USED is `parseLearningsUsed`'s own mirror for the skill procedures a task
- * class was offered (`## skill: <name>` sections rendered by `renderSkillsPart`). Same
- * last-line-wins, same explicit-`none`-vs-silent distinction, same by-name refusal of a citation
- * for a skill the worker was never shown: a worker claiming to have used a skill it never saw is
- * the same fabrication `parseLearningsUsed` already refuses on the learnings channel.
- */
+/** W1-T4114: apply `parseLearningsUsed` rules to skills offered by `renderSkillsPart`.
+ * The last line wins, explicit `none` differs from silence, and uninjected names are refused. */
 export function parseSkillsUsed(text: string, injectedNames: readonly string[]): SkillsUsedResult | null {
   const matches = [...text.matchAll(/^[ \t]*SKILLS_USED:[ \t]*(.*)$/gim)];
   if (matches.length === 0) return null;
@@ -6014,29 +6093,20 @@ export function worktreesDir(config: Config): string {
   return join(config.root, "worktrees");
 }
 
-/** THE DECLARED HOME FOR HAND-CUT (AD-HOC) LANES, and the only new root W1-T2847 adds. A SIBLING of {@link worktreesDir},
- * never `config.root` itself and never `$HOME`: a reaper pointed at `config.root` would walk live worktrees and non-worktree
- * entries alike (the 2026-07-31 failure), and a home-scoped one would gain `Documents`, `Library` and `.ssh` while still
- * refusing most of the leak. DERIVED, never a hardcoded absolute path, for the same public-repo-hygiene reason {@link
- * worktreesDir} follows.
- * Why: 4.7G of linked worktrees sat one directory above the reaper's 44K scan surface, reachable by nothing (W1-T2847;
- *      docs/forensics/worker.md). */
+/** Derive the ad-hoc lane root beside {@link worktreesDir} to give the reaper a bounded scan.
+ * Scanning `config.root` exposed live worktrees on 2026-07-31. Scanning `$HOME` would expose
+ * unrelated paths and still miss much of the 4.7G leak (W1-T2847, docs/forensics/worker.md). */
 export function adhocLaneRoot(config: Config): string {
   return join(config.root, "lanes");
 }
 
-/** THE AGE CEILING FOR AN OPERATOR LANE, SIZED FOR A HUMAN RATHER THAN FOR A RUN. Deliberately not {@link
- * DEFAULT_WORKTREE_REAP_GRACE_MS}, which is calibrated against run wall-clock: reusing it would fire on a healthy condition,
- * this repo's recurring defect (W1-T312, W1-T380, W1-T382). The longest legitimate idle window for a hand-cut lane is a long
- * weekend, about 84 hours, so fourteen days is roughly four times that while still bounding a directory growing at 15-88
- * entries a day. AGE IS THE BACKSTOP, NOT THE PREDICATE: {@link reapStaleWorktrees} fails closed on a live pid, a live
- * upstream branch and an incomplete probe, so against the measured population this reclaims ZERO today — the value delivered
- * is the bound (W1-T2847; docs/forensics/worker.md). W1-T4065 scales this ceiling by the free-space fraction. */
+/** The operator-lane age ceiling allows roughly four long weekends. Using the run grace would
+ * reap healthy idle lanes (W1-T312, W1-T380, W1-T382). Age is a backstop: {@link reapStaleWorktrees}
+ * keeps live pids, live upstream branches, and incomplete probes (W1-T2847, docs/forensics/worker.md).
+ * W1-T4065 scales this ceiling by the free-space fraction. */
 export const ADHOC_LANE_REAP_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
 
-/** This rmd install's own root — the same derivation `src/lib/policy.ts` uses from a `src/lib/` module. Its `node_modules` is
- * guaranteed populated whenever rmd runs at all, because `bin/rmd` execs `$DIR/node_modules/.bin/tsx`: a missing or empty one
- * means this process could not have started. */
+/** Resolve the install root as policy.ts does. Its dependencies exist because `bin/rmd` starts its local tsx. */
 function installRootDir(): string {
   return join(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
 }
@@ -6168,8 +6238,8 @@ type WorktreePrimeReceipt = DependencyGenerationRefusalReceipt | SeedPrimeChildF
 type WorktreeNodeModulesOutcome = NodeModulesLinkOutcome | { outcome: "refused"; receipt: WorktreePrimeReceipt };
 
 /** Thrown by `worktreeAdd`, only when its caller opts in, instead of linking a SAME-package tree whose install inputs differ
- * from the worktree's (W1-T4193). `reasonClass` is the `blocked_toolchain` tag daemon.ts's `isSpawnInfraBlocked` defers
- * WITHOUT a strike: every daemon installs its install root before a freshness restart, so the mismatch clears. */
+ * from the worktree's and whose own package set could not be installed (W1-T4193, W1-T7813). `reasonClass` is the
+ * `blocked_toolchain` tag daemon.ts's `isSpawnInfraBlocked` defers WITHOUT a strike: every daemon installs its install root before a freshness restart, so the mismatch clears. */
 /** W1-T14916: a consumer whose port returns only a transcript throws this on a `notStarted` result, so its caller can
  *  record a round no worker ran instead of judging an empty transcript as the worker's answer. */
 export class WorkerNotStartedError extends RmdError {
@@ -6237,17 +6307,16 @@ function readPackageName(dir: string): PackageNameRead {
   }
 }
 
-/** The implement lane's pre-link check (W1-T4193). Throws {@link WorktreeNodeModulesRefusedError} only when BOTH
- * package.json files name the SAME package and the install-input hashes differ. A cross-package link (a satellite on core's
- * install root) and an unreadable name are ledgered and left to today's link; a package-less side changes nothing. */
-function assertSamePackageInstallInputs(
-  repoDir: string,
-  worktreePath: string,
-  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
-  resolveSource = resolveNodeModulesSource,
-): void {
-  const source = resolveSource(repoDir);
-  if (!source) return;
+/** The implement lane's pre-link check (W1-T4193), for a worktree and an install of the SAME package whose install inputs
+ * differ. W1-T7813: the shared checkout cannot be refreshed while a running worker borrows it, so on 2026-12-24 one changed script
+ * in package.json refused 14 builds until a retrospective ended. An install that holds the locked packages is still linked, and any
+ * other worktree gets the set keyed by its own lock file, returned here; {@link WorktreeNodeModulesRefusedError} is left for a set
+ * that cannot be installed. A cross-package link (a satellite on core's install root) and an unreadable name are ledgered and left
+ * to today's link; a package-less side changes nothing. */
+function samePackageNodeModulesSource(repoDir: string, worktreePath: string, deps: WorktreeAddDepsArg): string | undefined {
+  const log = deps.log;
+  const source = (deps.resolveSource ?? resolveNodeModulesSource)(repoDir);
+  if (!source) return undefined;
   const sourceDir = dirname(source);
   const worktreeName = readPackageName(worktreePath);
   const sourceName = readPackageName(sourceDir);
@@ -6258,9 +6327,9 @@ function assertSamePackageInstallInputs(
       worktree_error: worktreeName.kind === "unreadable" ? worktreeName.error : undefined,
       node_modules_error: sourceName.kind === "unreadable" ? sourceName.error : undefined,
     });
-    return;
+    return undefined;
   }
-  if (worktreeName.kind !== "named" || sourceName.kind !== "named") return;
+  if (worktreeName.kind !== "named" || sourceName.kind !== "named") return undefined;
   if (worktreeName.name !== sourceName.name) {
     log?.("worktree.node_modules_cross_package", {
       worktree_package: worktreeName.name,
@@ -6268,31 +6337,19 @@ function assertSamePackageInstallInputs(
       node_modules_package: sourceName.name,
       node_modules_source: source,
     });
-    return;
+    return undefined;
   }
-  if (hashInstallInputs(worktreePath) !== linkedInstallInputsHash(source)) {
-    throw new WorktreeNodeModulesRefusedError(worktreeName.name, worktreePath, source);
-  }
-}
-
-/** The install-input hash `source` was really installed from: the marker `ensureInstallFresh` (run-task.ts) writes inside the
- *  RESOLVED install, else that install's own package files. Never the linking tree's: an engine tree links the canonical
- *  install, which a restart re-installs, while its own package files stay at the revision it was cut from — on
- *  2026-10-17 that refused every implement run for 4 h against engine 649bcb7, an install current since 14:53Z. */
-export function linkedInstallInputsHash(source: string): string {
-  let real = source;
+  if (hashInstallInputs(worktreePath) === linkedInstallInputsHash(source)) return undefined;
   try {
-    real = realpathSync(source);
-  } catch (error) {
-    void error; // an unresolvable link is judged where it sits
+    return installHoldsLockedPackages(worktreePath, source)
+      ? undefined
+      : provisionDependencyTree(repoDir, worktreePath, worktreeName.name, deps, lockedPackagesHash(worktreePath));
+  } catch (e) {
+    // The failed install is ledgered by name, then the run is deferred without a strike, as every mismatch was before W1-T7813.
+    const stage = (e as { depsStage?: string } | null)?.depsStage ?? "unexpected";
+    log?.("deps.install_failed", { package: worktreeName.name, worktreePath, stage, reason: String((e as Error)?.message ?? e), fallback: null });
+    throw new WorktreeNodeModulesRefusedError(worktreeName.name, worktreePath, source, "failed");
   }
-  try {
-    const marker = readFileSync(installHashMarkerPath(dirname(real)), "utf8").trim();
-    if (/^[0-9a-f]{64}$/.test(marker)) return marker;
-  } catch (error) {
-    void error; // no marker: the install's own package files are the record
-  }
-  return hashInstallInputs(dirname(real));
 }
 
 /** Give a fresh worktree a `node_modules`, by SYMLINK — never by installing. INVARIANT: a symlink, never `npm ci`. An install
@@ -6536,16 +6593,33 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+/** W1-T7813: a set is installed from the package files alone, so npm finds no workspace folder and leaves each workspace's link out
+ *  without a word; core's typecheck then fails on `@remudero/api-client`. Link each one to `repoDir`, where the shared packages'
+ *  own links lead. The lock file may come from a pull request, so only a plain path below each folder is linked. */
+function linkWorkspacePackages(repoDir: string, setDir: string): void {
+  const lock = join(setDir, "package-lock.json");
+  if (!existsSync(lock)) return;
+  const packages = (JSON.parse(readFileSync(lock, "utf8")) as { packages?: Record<string, { link?: boolean; resolved?: string } | undefined> }).packages ?? {};
+  for (const [path, entry] of Object.entries(packages)) {
+    if (entry === undefined || entry.link !== true || !/^node_modules\/(?:@[\w.-]+\/)?[\w-][\w.-]*$/.test(path)) continue;
+    if (!entry.resolved || entry.resolved.includes("*") || !isSafeWorkspaceGlob(entry.resolved)) continue;
+    const dest = join(setDir, path);
+    if (lstatSync(dest, { throwIfNoEntry: false })) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    symlinkSync(join(repoDir, entry.resolved), dest, "dir");
+  }
+}
+
 /** Install (or reuse) `<depsRoot>/<package>/<hash>/node_modules` for `worktreePath` and return it. Installed into a temp dir
  * BESIDE the target under an exclusive lock, then renamed, so a reader never sees half a tree; the tree dir carries copies of
  * the worktree's install inputs ({@link resolveInstallTool}), so `linkWorktreeNodeModules`' hash compare reads a match. Throws
  * {@link DepsProvisionFailure} on every failure. */
-function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg): string {
+function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg,
+  hash = hashInstallInputs(worktreePath)): string {
   const clock = opts.clock ?? systemClock;
   const now = () => clock.now();
   const segment = depsPackageSegment(packageName);
   const pkgDir = join(depsRootFor(repoDir, opts.depsRoot), segment);
-  const hash = hashInstallInputs(worktreePath);
   const tree = join(pkgDir, hash);
   const treeNm = join(tree, "node_modules");
   const reused = (): string => {
@@ -6574,6 +6648,8 @@ function provisionDependencyTree(repoDir: string, worktreePath: string, packageN
     (opts.installDependencies ?? defaultInstallDependencies)(tmp, DEPS_INSTALL_TIMEOUT_MS);
     // An empty dependency set is a real, empty tree: `npm ci` then creates no node_modules at all (measured, npm 10.9).
     mkdirSync(join(tmp, "node_modules"), { recursive: true });
+    stage = "workspace_links";
+    linkWorkspacePackages(repoDir, tmp);
     stage = "rename";
     (opts.renameDir ?? renameSync)(tmp, tree);
     opts.log?.("deps.installed", {
@@ -6695,6 +6771,18 @@ export function reprovisionWorktreeDependencies(
   }
   opts.log?.("deps.reprovisioned", { package: name.name, worktreePath, from_hash: fromHash, to_hash: toHash, reason, node_modules: tree });
   return { kind: "reprovisioned", fromHash, toHash, nodeModules: tree };
+}
+
+/** W1-T18437: a tree cut at origin/main links the daemon's own packages, and those are older after a package upgrade until the
+ *  daemon restarts. On 2026-12-23 every review child of such a daemon died at import. A tree that needs another version of a
+ *  package gets the set keyed by its own lock file, installed once under the deps root; when that fails the tree is refused. */
+export function matchTreePackages(repoDir: string, worktreePath: string, opts: () => WorktreeAddDepsArg): void {
+  const foreign = foreignPackage(worktreePath);
+  if (foreign === undefined) return;
+  const outcome = reprovisionWorktreeDependencies(repoDir, worktreePath, `fresh origin/main tree: ${foreign}`, opts());
+  if (outcome.kind === "failed") {
+    throw new Error(`${worktreePath}: ${foreign}, and its own set could not be installed (${outcome.stage}): ${outcome.reason}`);
+  }
 }
 
 /** Is `glob` a workspace pattern this repo's workspace-linking is willing to read? Only a normalized relative path
@@ -6938,14 +7026,10 @@ export class WorktreeBaseStaleError extends Error {
   }
 }
 
-/** Assert-and-refuse: compare the base a worktree was just created from against the remote head an INDEPENDENT read observes
- * now, and throw {@link WorktreeBaseStaleError} when they differ. WHY INDEPENDENT: `worktreeAdd`'s own fetch already moves
- * the local `origin/<ref>`, so ordinarily this never fires — that is the point. It exists for a fetch that exits zero without
- * the worktree landing on the ref it believed it moved, which re-reading the remote (never the just-fetched local ref)
- * catches. STALE MEANS BEHIND BY ANY COMMIT, a deliberate over-approximation: the precise question needs the diff, which
- * needs the run, which is the spend this avoids. UNREADABLE WARNS, NEVER REFUSES, and also ledgers
- * `worktree.base_uncheckable`, because `warn`'s only production channel is `console.error`. PURE aside from the injected
- * callbacks (W1-T405, W1-T2621). */
+/** Read the remote independently of the fetch to catch a successful fetch that left the
+ * worktree on the wrong base. Throw {@link WorktreeBaseStaleError} for any mismatch before
+ * spending on the run. An unreadable remote warns and ledgers `worktree.base_uncheckable`
+ * since the production warning goes to stderr (W1-T405, W1-T2621). */
 export function assertWorktreeBaseCurrent(
   base: string,
   ref: string,
@@ -7347,8 +7431,9 @@ export function worktreeAdd(
      * carrying the three-way base reading plus `ref` and `behind`, and on the fail-open branch `worktree.base_uncheckable`. A
      * refusal stays the caller's to ledger, since only the caller decides what it means for dispatch (W1-T2621). */
     log?: (step: string, extra?: Record<string, unknown>) => void;
-    /** W1-T4193: set ONLY by runTaskBody's implement path. Refuses a same-package lockfile mismatch before linking;
-     * absent, every caller keeps the warn-and-link baseline byte-identically. */
+    /** W1-T4193: set ONLY by runTaskBody's implement path. A same-package lockfile mismatch gets its own package set, or is
+     * refused before linking when that set cannot be installed (W1-T7813); absent, every caller keeps the warn-and-link
+     * baseline byte-identically. */
     refuseSamePackageLockfileMismatch?: boolean;
     /** Trusted install resolver, shared by the pre-link check and root provisioning. */
     resolveSource?: (repoDir: string) => string | undefined;
@@ -7440,7 +7525,8 @@ function prepareWorktreeDependencies(
   // …and give that hook the `commitlint` it resolves, or it rejects every commit made here. Must run AFTER the hooksPath line
   // and AFTER the worktree exists, and excluding FIRST keeps the link from ever being visible to git as an untracked file.
   exclude();
-  if (deps.refuseSamePackageLockfileMismatch) assertSamePackageInstallInputs(repoDir, worktreePath, deps.log, deps.resolveSource);
+  const ownSet = deps.refuseSamePackageLockfileMismatch ? samePackageNodeModulesSource(repoDir, worktreePath, deps) : undefined;
+  if (ownSet !== undefined) return ownSet;
   // A satellite on core's install root gets its OWN lockfile-keyed tree instead; every other worktree links exactly as
   // before, through the unchanged call below (W1-T4260).
   return satelliteNodeModulesSource(repoDir, worktreePath, deps);
@@ -8128,13 +8214,10 @@ export function runConfigLockReclaimRung(
   }
 }
 
-/** Reclaim leftovers from crashed prior runs so they cannot block this one: force-remove every DEAD `run-*` worktree, prune
- * the admin records, then delete every remaining local `run-*` branch. Best-effort and per-item guarded; the caller's own
- * about-to-be-created branch does not exist yet, so it is safe. LIVENESS GUARD: a worktree whose sibling {@link runLockPath}
- * names a LIVE pid is SKIPPED. A CORRUPT lock is treated the SAME as an ABSENT one, never as proof of death — both go through
- * the age and grace guard, which is what makes a torn read survivable.
- * Why: force-removing any `run-*` worktree once destroyed a successful 65-turn implement mid-run (docs/archive/DIAGNOSIS.md
- *      diag/drain-concurrency; W1-T208). */
+/** Remove dead `run-*` worktrees, prune admin records, then delete leftover branches, best effort
+ * per item. Skip live {@link runLockPath} pids. Absent and corrupt locks both require the age
+ * guard so a torn read cannot repeat the mid-run worktree loss (W1-T208, docs/archive/DIAGNOSIS.md
+ * diag/drain-concurrency). */
 export function pruneStaleRuns(
   repoDir: string,
   worktreesRoot: string,

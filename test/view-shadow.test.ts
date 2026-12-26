@@ -118,7 +118,7 @@ function evidenceDb(t: TestCtx): ReadModelDb {
 }
 
 const NONE: ShadowEvidence = {
-  legacyAsOfMs: T0, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0,
+  legacyAsOfMs: T0, viewAsOfMs: T0, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0,
 };
 
 /** A producer-owned manifest; exact routing keys change while logical page identities remain scoped. */
@@ -218,7 +218,6 @@ test("a diff about a task a row between the two sources' ages names is timing", 
   const db = evidenceDb(t);
   const [diff] = diffViewData({ tasks: [{ taskId: "W1-T2", status: "queued" }] }, { tasks: [{ taskId: "W1-T2", status: "running" }] });
   const ev = readShadowEvidence([db], { ids: diff!.ids, legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0 });
-  assert.equal(ev.rowsInGap, 2);
   assert.equal(classifyShadowDiff(diff!, ev).classification, "timing");
   const sameAge = readShadowEvidence([db], { ids: diff!.ids, legacyAsOfMs: T0, viewAsOfMs: T0 });
   assert.equal(classifyShadowDiff(diff!, sameAge).classification, "real", "equal ages explain nothing");
@@ -226,7 +225,23 @@ test("a diff about a task a row between the two sources' ages names is timing", 
   const olderTask = readShadowEvidence([db], { ids: old!.ids, legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0 });
   assert.equal(classifyShadowDiff(old!, olderTask).classification, "real", "a busy gap does not explain a task no gap row names");
   assert.equal(classifyShadowDiff({ path: "health.lastPollAgeMs", legacy: 1, view: 2, ids: [] }, { ...NONE, legacyAsOfMs: T0 - 1 }).classification, "timing");
-  assert.equal(classifyShadowDiff({ path: "counts.running", legacy: 1, view: 2, ids: [] }, { ...NONE, legacyAsOfMs: T0 - 1, rowsInGap: 3 }).classification, "real", "a busy gap does not explain a count no member names");
+  assert.equal(classifyShadowDiff({ path: "counts.running", legacy: 1, view: 2, ids: [] }, { ...NONE, legacyAsOfMs: T0 - 1 }).classification, "real", "a busy gap does not explain a count no member names");
+});
+
+test("W1-T18882 criterion 1: evidence across a long gap never reads the table that names every ledger row", (t) => {
+  const db = evidenceDb(t);
+  const input = { ids: ["W1-T1", "W1-T2"], legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0, legacyHorizonMs: T0 - DAY };
+  const before = readShadowEvidence([db], input);
+  assert.deepEqual([[...before.named].sort(), [...before.namedBeforeHorizon], [...before.namedInGap]], [["W1-T1", "W1-T2"], ["W1-T1"], ["W1-T2"]]);
+  db.exec("DROP TABLE seen");
+  assert.deepEqual(readShadowEvidence([db], input), before);
+});
+
+test("W1-T18882 criterion 2: a timing diff keeps its verdict and says how far apart the sources are", (t) => {
+  const ev = readShadowEvidence([evidenceDb(t)], { ids: ["W1-T1", "W1-T2"], legacyAsOfMs: T0 - HOUR, viewAsOfMs: T0 });
+  const judge = (taskId: string) => classifyShadowDiff(diffViewData({ tasks: [{ taskId, status: "queued" }] }, { tasks: [{ taskId, status: "running" }] })[0]!, ev);
+  assert.deepEqual(judge("W1-T2"), { classification: "timing", reason: `sources ${HOUR} ms apart` });
+  assert.equal(judge("W1-T1").classification, "real", "no row between the two ages names it");
 });
 
 test("a diff where legacy counted duplicate rows is dedupe", (t) => {
@@ -859,4 +874,139 @@ test("legacy's own unready sources ride on the sampled request", () => {
   const warming: ViewDefinition = { name: "nav-badge", version: 1, compute: () => ({ data: { count: 0 }, sources: [{ name: "analytics:core", asOf: null, state: "unavailable", phase: "warming" }] }) };
   legacyViewSampler({ legacy: [warming], clock: fixedClock(T0), defer: (run) => run(), post: (request) => posted.push(request) })("nav-badge", "", new URLSearchParams());
   assert.equal(posted[0]?.legacy?.unready, "analytics:core warming");
+});
+
+/** W1-T18498: a view compared once an hour, over a store, as a sleeping lane's is. */
+function hourly(keys = [""], saved: Record<string, ViewShadowState> = {}) {
+  const clock = steppedClock();
+  const states = saved;
+  const store = { load: () => structuredClone(states), save: (view: string, state: ViewShadowState) => void (states[view] = JSON.parse(JSON.stringify(state)) as ViewShadowState) };
+  const shadow = createViewShadow({ clock, log: () => {}, evidence: () => NONE, store });
+  const sample = (real = false, requests = 0): void => {
+    for (const key of keys) shadow.compare({ view: "workstreams", key, requests, legacy: { data: { n: real ? 1 : 2 }, asOfMs: T0 }, body: { data: { n: 2 }, asOf: null } });
+  };
+  return { clock, states, sample, read: () => shadow.readiness()[0]!, stored: () => shadowReadiness("workstreams", states.workstreams!, clock.now()),
+    hours: (n: number, requests = 0) => { for (let i = 0; i < n; i++) { clock.advance(HOUR); sample(false, requests); } } };
+}
+
+test("W1-T18498 criterion 3: a view compared once an hour is ready after 72 different hours, not after 72 samples", () => {
+  const h = hourly();
+  h.sample();
+  h.hours(70);
+  assert.equal(h.read().ready, false);
+  assert.match(h.read().reason, /71 of 1440 samples .*; matching samples in 71 of 72 different hours/);
+  h.sample();
+  h.sample();
+  assert.equal(h.read().ready, false, "two more samples in the same hour are no new hour");
+  h.hours(1);
+  assert.equal(h.read().ready, true, h.read().reason);
+  assert.equal(h.read().reason, "zero real diffs in 74 samples in 72 different hours");
+  assert.equal(h.stored().ready, true, "the persisted counters say the same");
+  assert.equal("hourly" in h.read(), false, "the count stays in the store; the reason shows it");
+});
+
+test("W1-T18498 criterion 3: more keys and more traffic ask for more samples, as the daily rule does", () => {
+  const two = hourly(["instance=core", "instance=site"]);
+  two.sample();
+  two.hours(71);
+  assert.equal(two.read().ready, true, two.read().reason);
+  assert.equal(shadowReadiness("workstreams", two.states.workstreams!, two.clock.now(), 3).ready, false, "144 samples are not an hourly one for each of three keys");
+  const busy = hourly();
+  busy.sample();
+  busy.hours(71, 2);
+  assert.equal(busy.read().ready, false, `about 48 requests a day ask for about 144 samples: ${busy.read().reason}`);
+});
+
+test("W1-T18498 criterion 4: a real difference or a gap of more than six hours starts an unfinished count of hours again", () => {
+  const h = hourly();
+  h.sample();
+  h.hours(70);
+  h.clock.advance(6 * HOUR);
+  h.sample();
+  assert.equal(h.read().ready, true, "control: a gap of six hours keeps the count");
+
+  const gap = hourly();
+  gap.sample();
+  gap.hours(70);
+  gap.clock.advance(6 * HOUR + 1);
+  gap.sample();
+  assert.match(gap.read().reason, /matching samples in 1 of 72 different hours/);
+
+  const real = hourly();
+  real.sample();
+  real.hours(71);
+  assert.equal(real.read().ready, true, "control");
+  real.clock.advance(HOUR);
+  real.sample(true);
+  assert.deepEqual([real.read().ready, real.states.workstreams!.hourly], [false, undefined], "a real difference ends a full count too");
+  real.hours(71);
+  assert.equal(real.read().ready, false, real.read().reason);
+  real.hours(1);
+  assert.equal(real.read().ready, true, real.read().reason);
+});
+
+test("W1-T18498 criterion 4: a gap does not take back a full count, whose view is no longer woken", () => {
+  const h = hourly();
+  h.sample();
+  h.hours(71);
+  h.clock.advance(30 * HOUR);
+  assert.equal(h.read().ready, true);
+  h.sample();
+  assert.equal(h.read().ready, true, h.read().reason);
+});
+
+test("W1-T18498 criterion 4: a record from before the count starts at zero hours, whatever its streak", () => {
+  // OBSERVED 2026-12-23: workstreams still held 331 matching samples from 2026-11-10.
+  const old = { requests: 0, firstRequestMs: T0 - 43 * DAY, samples: 331, diffs: { legacy_horizon: 0, timing: 0, dedupe: 0, real: 0 }, streakSamples: 331, streakSinceMs: T0 - 43 * DAY, lastRealMs: null, streakKeys: [""] };
+  const h = hourly([""], { workstreams: old });
+  assert.equal(h.read().ready, false);
+  h.sample();
+  assert.match(h.read().reason, /332 of 1440 samples .*; matching samples in 1 of 72 different hours/);
+});
+
+test("W1-T18498 criterion 5: a view ready by a full day of samples stays ready with no count of hours", () => {
+  const state: ViewShadowState = { requests: 0, firstRequestMs: T0 - 2 * DAY, samples: 1440, diffs: { legacy_horizon: 0, timing: 0, dedupe: 0, real: 0 }, streakSamples: 1440, streakSinceMs: T0 - 2 * DAY, lastRealMs: null, streakKeys: [""] };
+  const ready = shadowReadiness("agent", state, T0);
+  assert.deepEqual([ready.ready, ready.reason], [true, "zero real diffs in 1440 samples over 2 day(s)"]);
+  assert.equal(shadowReadiness("agent", { ...state, streakSamples: 1439 }, T0).ready, false, "control: the day itself is still asked for");
+});
+
+/** A view read once a minute beside its route, both over one value the test moves; `rebuild` false leaves the last body. */
+function sampledMinutes() {
+  let at = T0;
+  let value = "paused";
+  const clock: Clock = { now: () => at, date: () => new Date(at), iso: () => new Date(at).toISOString() };
+  let body = { data: { control: value }, asOf: "", sources: [{ name: "probe:core", asOf: "", state: "fresh" as const }] };
+  const route: ViewDefinition = { name: "flags", version: 1, shadowPrevious: "probe:core", compute: () => ({ data: { control: value }, sources: [] }) };
+  const posted: ShadowRequest[] = [];
+  const sample = legacyViewSampler({ legacy: [route], clock, defer: (run) => run(), post: (request) => posted.push(request) });
+  const shadow = createViewShadow({ clock, log: () => {}, evidence: () => ({ namedInGap: new Set(), namedBeforeHorizon: new Set() }) as unknown as ShadowEvidence });
+  const minute = (rebuild: boolean, next = value): { classes: string[]; skipped: string | undefined } => {
+    if (rebuild) body = { data: { control: value }, asOf: clock.iso(), sources: [{ name: "probe:core", asOf: clock.iso(), state: "fresh" }] };
+    at += 20_000;
+    value = next;
+    sample("flags", "", new URLSearchParams());
+    const compared = shadow.compare({ view: "flags", key: "", requests: 0, legacy: posted.at(-1)!.legacy!, body });
+    at += 40_000;
+    return { classes: compared.diffs.map((d) => d.classification), skipped: compared.skipped };
+  };
+  return { minute, state: () => shadow.readiness().find((state) => state.view === "flags")! };
+}
+
+test("W1-T18763 criterion 1: a sample whose body missed one rebuild is skipped, counted and named, and keeps the matches", () => {
+  const { minute, state } = sampledMinutes();
+  assert.deepEqual([minute(true), minute(true)], [{ classes: [], skipped: undefined }, { classes: [], skipped: undefined }], "control: both sides agree");
+  assert.deepEqual(minute(true, "running").classes, ["timing"], "control: the route read the view's value the time before");
+  const missed = minute(false);
+  assert.deepEqual(missed, { classes: [], skipped: "view probe:core missed a rebuild: read at 2026-09-30T12:02:00.000Z, before legacy's previous read" });
+  assert.deepEqual([state().streakSamples, state().skipped, state().lastSkipReason], [3, 1, missed.skipped], "the matches stay, and the skip is on record");
+  assert.deepEqual([minute(true), state().streakSamples], [{ classes: [], skipped: undefined }, 4], "the rebuilt body is compared again");
+});
+
+test("W1-T18763 criterion 2: a body that misses a second rebuild is compared, and its old value is a real difference", () => {
+  const { minute, state } = sampledMinutes();
+  minute(true);
+  minute(true, "running");
+  minute(false);
+  assert.deepEqual([minute(false), state().streakSamples], [{ classes: ["real"], skipped: undefined }, 0]);
 });

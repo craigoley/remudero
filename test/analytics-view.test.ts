@@ -1034,7 +1034,7 @@ test("the read-model worker commits a real slow lane's analytics refresh and ser
 // and cache.reuse, classified real. The overview merges EVERY instance, but the shadow paired it with the first
 // instance's source only: core's as-of matched, console's differed (legacy 18:30:00.792Z, body 18:30:55.440Z), so
 // console's own entry was timing while the overview it feeds stayed real on every sample.
-const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), rowsInGap: 0, duplicateIds: new Set(), duplicateRows: 0 };
+const NO_EVIDENCE: ShadowEvidence = { legacyAsOfMs: null, viewAsOfMs: null, named: new Set(), namedBeforeHorizon: new Set(), namedInGap: new Set(), duplicateIds: new Set(), duplicateRows: 0 };
 
 /** One analytics sample: legacy rendered over `legacy` as serve's sampler renders it, compared against a body merged over `view`. */
 function compareAnalytics(legacy: Array<[string, AnalyticsSnapshot]>, view: Array<[string, AnalyticsSnapshot]>, tamper?: (data: AnalyticsViewData) => void) {

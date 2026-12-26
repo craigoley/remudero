@@ -3210,6 +3210,12 @@ const REGISTRY_CENSUS_SUITES: readonly KnownCensusSuite[] = [
     walks: ["src/run-task.ts"],
   },
   {
+    // Every COMMANDS verb must map to a console route or a stated cli-only reason (`classifyVerbs`).
+    job: "console-parity-ratchet",
+    testFile: "test/console-parity-ratchet.test.ts",
+    walks: ["src/run-task.ts"],
+  },
+  {
     // `expectedTopLevelKeys` pins the section set, `NET_NEW` the fields with no source literal to
     // lift from. A new policy row moves both.
     job: "policy-surface-census",
@@ -3251,15 +3257,16 @@ export const KNOWN_CENSUS_SUITES: readonly KnownCensusSuite[] = CENSUS_ADMITTED_
   walks: m.walks ?? [],
 }));
 
-const CENSUS_WALKED_POPULATION_SUITES: readonly KnownCensusSuite[] = CENSUS_POPULATION.flatMap((m) =>
-  m.walks && m.walks.length > 0 ? [{ job: m.job, testFile: m.testFile, walks: m.walks }] : [],
-);
+/** The members of `population` a changed path can join, whatever their verdict: each one that names the folders it walks. */
+export function walkedPopulationSuites(population: readonly CensusPopulationMember[]): readonly KnownCensusSuite[] {
+  return population.flatMap((m) => (m.walks && m.walks.length > 0 ? [{ job: m.job, testFile: m.testFile, walks: m.walks }] : []));
+}
 
 /** Membership is wider than KNOWN_CENSUS_SUITES's admitted/verdict projection. Keep them separate:
  * unioning them would remove config-reader-seams from unknownCoverage without a verdict row,
  * violating W1-T2809 and W1-T2523. */
 export const CENSUS_MEMBERSHIP_SUITES: readonly KnownCensusSuite[] = [
-  ...CENSUS_WALKED_POPULATION_SUITES,
+  ...walkedPopulationSuites(CENSUS_POPULATION),
   ...REGISTRY_CENSUS_SUITES,
 ];
 

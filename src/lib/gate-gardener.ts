@@ -2,14 +2,14 @@ import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
-import { join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { catalogOrigins } from "./catalog-origins.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogOutcome, type OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
-import { landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
+import { isGardenLandRefused, isGardenLandWaiting, landedPrUrl, prepareGardenTaskIds, type GardenLandResult, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type Outcome } from "./gardener.js";
 import { gateFireRatesPath, type GateFireRate, type GateFireRateReport } from "./gate-fire-rate.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -289,17 +289,19 @@ function sameTreeWithoutCodeRemedy(diff: GateRepairCompare, pair: CiFailurePair)
 /** W1-T15729: the repaired pairs an earlier pass read and found no evidence for, by {@link repairNoEvidenceKey}. */
 export const REPAIR_NO_EVIDENCE_FILE = "gate-gardener-repair-no-evidence.json";
 
-/** W1-T15729: a pair's red and green commits are immutable, and so is its compare; whether a suite is enrolled is
- *  the rule set's, so the key carries the enrolled gates: a pass under another rule set reads the pair again. */
-export function repairNoEvidenceKey(rules: readonly GateRepairRule[], pair: CiFailurePair): string {
-  const enrolled = [...new Set(rules.map((rule) => rule.gate))].sort().join(",");
-  return [pair.gate, pair.producerKey ?? "", pair.redSha, pair.greenSha ?? "", enrolled].join("|");
+/** W1-T15729: a pair's red and green commits are immutable, and so is its compare: they alone key its answer. */
+export function repairNoEvidenceKey(pair: CiFailurePair): string {
+  return [pair.gate, pair.producerKey ?? "", pair.redSha, pair.greenSha ?? ""].join("|");
 }
+
+/** W1-T18723: a no-evidence answer changes only when one of `reopenedBy` is enrolled. Any other rule-set change
+ *  leaves it as it was, so the pair is neither read nor ledgered again. */
+interface RepairNoEvidence { reason: string; reopenedBy: string[] }
 
 export async function loadGateRepairObservations(rules: readonly GateRepairRule[], sources: GateDefuseSources = {},
   log: GardenerDeps["log"] = () => {}, noEvidencePath?: string): Promise<GateRepairObservation[]> {
-  const known = (noEvidencePath !== undefined && existsSync(noEvidencePath) ? readJson(noEvidencePath) : {}) as Record<string, string>;
-  const learned: Record<string, string> = {};
+  const known = (noEvidencePath !== undefined && existsSync(noEvidencePath) ? readJson(noEvidencePath) : {}) as Record<string, RepairNoEvidence>;
+  const learned: Record<string, RepairNoEvidence> = {};
   try {
     return await readGateRepairObservations(rules, sources, log, known, learned);
   } finally {
@@ -310,7 +312,8 @@ export async function loadGateRepairObservations(rules: readonly GateRepairRule[
 }
 
 async function readGateRepairObservations(rules: readonly GateRepairRule[], sources: GateDefuseSources,
-  log: GardenerDeps["log"], known: Readonly<Record<string, string>>, learned: Record<string, string>): Promise<GateRepairObservation[]> {
+  log: GardenerDeps["log"], known: Readonly<Record<string, RepairNoEvidence>>, learned: Record<string, RepairNoEvidence>): Promise<GateRepairObservation[]> {
+  const enrolled = new Set(rules.map((rule) => rule.gate));
   const readJsonAsync = sources.ghJson ?? ((args: string[]) => ghJsonAsync(args));
   const readTextAsync = sources.ghText ?? ((args: string[]) => ghTextAsync(args));
   const repo = await readJsonAsync(["repo", "view", "--json", "nameWithOwner"]) as { nameWithOwner: string };
@@ -350,11 +353,11 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
     const corpus = collectCiFailureCorpus({ prs: [{ number: pr.number, commits: corpusCommits }] });
     for (const pair of corpus.pairs.filter((pair) => pair.state === "repaired")) {
       // W1-T15729: a pair an earlier pass found no evidence for gives the same answer: it is not read again.
-      const key = repairNoEvidenceKey(rules, pair);
-      if (known[key] !== undefined) continue;
+      const key = repairNoEvidenceKey(pair);
+      if (known[key] !== undefined && !known[key].reopenedBy.some((gate) => enrolled.has(gate))) continue;
       const comparePath = `${api}/compare/${pair.redSha}...${pair.greenSha}`;
-      const unavailable = (reason: string): void => {
-        learned[key] = reason;
+      const unavailable = (reason: string, reopenedBy: string[]): void => {
+        learned[key] = { reason, reopenedBy };
         log("gate.repair_evidence_unavailable", {
           pr_number: pr.number, gate: pair.gate, red_sha: pair.redSha, green_sha: pair.greenSha,
           reason, evidence_state: "unknown",
@@ -364,7 +367,7 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
       const files = diff.files ?? [];
       if (files.length === 0) {
         if (!sameTreeWithoutCodeRemedy(diff, pair)) throw new Error(`gate repair diff unreadable for PR #${pr.number}`);
-        unavailable("same-tree-no-code-remedy");
+        unavailable("same-tree-no-code-remedy", []);
         continue;
       }
       const direct = rules.filter((rule) => rule.gate === pair.gate);
@@ -373,12 +376,12 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
       let failedLog = "";
       if (!direct.length) {
         const jobId = failed && (checkJobId(rollupFromRest([failed], [])[0] ?? {}) ?? actionsJobIdOf(failed));
-        if (jobId === undefined) { unavailable("no-actions-job"); continue; }
+        if (jobId === undefined) { unavailable("no-actions-job", [pair.gate]); continue; }
         failedLog = await readTextAsync(["run", "view", "--job", jobId, "--log-failed"]);
       }
       const failedSuites = failedSuitesInLog(failedLog);
       const implicated = direct.length ? direct : rules.filter((rule) => failedSuites.has(rule.gate));
-      if (!implicated.length) { unavailable("no-enrolled-failed-suite"); continue; }
+      if (!implicated.length) { unavailable("no-enrolled-failed-suite", [pair.gate, ...failedSuites]); continue; }
       const raw = files.some(file => typeof file.patch !== "string")
         ? await readTextAsync(["api", comparePath, "-H", "Accept: application/vnd.github.diff"]) : "";
       const repairDiff = files.map(file => `diff --git a/${file.filename} b/${file.filename}\n${
@@ -1041,6 +1044,8 @@ export function renderCommentCompressionShard(finding: CommentCompressionFinding
       `Observed ${finding.comments} comment lines in ${finding.file}. This is maintenance debt, never a merge ceiling.`,
       "Operator 2026-10-24: excess comments create high-priority follow-up work; they must not block the originating change.",
       "Compress repeated explanations. Preserve displaced historical detail in the PR review record and retain its citation; keep invariants, traps, falsifiers and text pinned by existing tests.",
+      `Some comments are read by checks: keep each marker (such as a bound's kind) and each phrase a test matches. Before the push run test/bound-kind-declared.test.ts, test/spend-is-counted-once-at-its-producer.test.ts and every suite from \`git grep -l ${basename(finding.file)} -- test\`.`,
+      "Never cut a comment in mid-sentence or end it with an ellipsis: rewrite it as a whole sentence, or leave it.",
       `Add the named regression in ${testFile}; compare executable tokens against the pre-compression source and verify a real comment-count reduction.`,
       "Read the pre-compression source with compressionPinBase from #test/helpers/compression-pin.js, never a frozen digest or token count: a frozen pin fails every later feature edit to the module (#16082).",
       "Compare the token streams with assertSameTokens from #test/helpers/compression-pin.js, never assert.deepEqual: its failure diff over two whole token arrays grows quadratically (W1-T11342).",
@@ -1124,7 +1129,10 @@ function applyDefuseActions(ws: GardenCheckout, actions: GateGardenAction[], dep
   // W1-T12221: the daemon's checkout lands awaited, so the rows follow the PR url, never a promise or a wait.
   const filed = (result: GardenLandResult): string | undefined => {
     const url = landedPrUrl(result, "gate gardener");
-    if (url) for (const a of actions) {
+    // W1-T15256: a landing that opened for some paths and refused others filed only the actions whose own shard it carried.
+    const refusedPaths = new Set((isGardenLandRefused(result) ? result.refused : isGardenLandWaiting(result) ? result.refused ?? [] : []).map((r) => r.path));
+    if (url) for (const [i, a] of actions.entries()) {
+      if (refusedPaths.has(paths[i]!)) continue;
       if (a.edit.kind === "defuse") deps.log("gate_garden.defuse_filed", defuseEvidence(a.edit.finding, a.edit.leadDays));
       if (a.edit.kind === "false-positive") deps.log("gate.false_positive_filed", { gate: a.edit.rule.gate, recognizer: a.file, classification: a.edit.classification });
       if (a.edit.kind === "compress") deps.log("gate_garden.comment_compression_filed", { file: a.edit.finding.file, observed_comments: a.edit.finding.comments, priority: 1, origin: a.target });

@@ -89,12 +89,14 @@ test("every retirement-bearing task in the shipped plan is `status: blocked` —
       "re-derive the corpus before trusting a green here",
   );
 
-  const misSet = bearing.filter((t) => t.status !== "blocked").map((t) => `${t.id} (status: ${t.status})`);
+  // W1-T18606: the plan reader turns an open status under a retirement into `blocked`; `retired_status` keeps the written one.
+  const misSet = bearing.filter((t) => t.status !== "blocked" || t.retired_status !== undefined)
+    .map((t) => `${t.id} (status: ${t.retired_status ?? t.status})`);
   assert.deepEqual(
     misSet,
     [],
-    "a `retirement:` on a non-blocked task is inert: `deriveRetiredBlockers` renders no row for it, and " +
-      "dispatch/assertRunnable/isOpenLintTask read `status` alone, so the ruling stops nothing",
+    "a `retirement:` on a task whose written status is open says two things: the plan reader treats it as `blocked`, " +
+      "but the record on disk still reads as open to a person",
   );
 });
 

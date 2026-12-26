@@ -65,6 +65,9 @@ function browserFixture(manifest: string | undefined, cliSource = "process.exit(
   writeFileSync(join(dir, "test", "browser.test.ts"),
     'import { chromium } from "playwright"; test("browser proof", () => { void chromium; });\n');
   if (manifest !== undefined) writeFileSync(join(dir, "node_modules", "playwright-core", "browsers.json"), manifest);
+  for (const name of ["playwright", "playwright-core"]) {
+    writeFileSync(join(dir, "node_modules", name, "package.json"), JSON.stringify({ name, version: "1.0.0" }));
+  }
   writeFileSync(join(dir, "node_modules", "playwright", "cli.js"), cliSource);
   return dir;
 }
@@ -199,7 +202,7 @@ test("async title lookup distinguishes absence from an interpolated declaration"
       'test(`profile coverage: \'${profile}\' is accepted and produces stable output`, () => {});\n');
     assert.deepEqual(
       await resolveNameFilteredCandidatesAsync(dir, "profile coverage: 'alpha' is accepted and produces stable output"),
-      { status: "unresolvable", reason: "an interpolated test title could render to this name" },
+      { status: "unresolvable", reason: "an interpolated test title could render to this name", files: ["test/profiles.test.ts"] },
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -285,7 +288,7 @@ test("async browser preflight treats a missing manifest as unreadable", async ()
   const previous = process.env.PLAYWRIGHT_BROWSERS_PATH;
   process.env.PLAYWRIGHT_BROWSERS_PATH = cache;
   try {
-    resetBrowserPreflightForTests();
+    resetBrowserPreflightForTests(join(dir, "package.json"));
     await runBrowserProof(dir);
   } finally {
     if (previous === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
@@ -296,16 +299,16 @@ test("async browser preflight treats a missing manifest as unreadable", async ()
 });
 
 test("async browser preflight skips an already installed pinned browser", async () => {
-  const dir = browserFixture(browserManifest, 'import { writeFileSync } from "node:fs"; writeFileSync("unexpected-install", "called");\n');
+  const dir = browserFixture(browserManifest, 'require("node:fs").writeFileSync("unexpected-install", "called");\n');
   const cache = mkdtempSync(join(tmpdir(), "rmd-async-browser-cache-"));
   const previous = process.env.PLAYWRIGHT_BROWSERS_PATH;
   process.env.PLAYWRIGHT_BROWSERS_PATH = cache;
   try {
-    resetBrowserPreflightForTests();
+    resetBrowserPreflightForTests(join(dir, "package.json"));
     mkdirSync(join(cache, "chromium-1234"));
     writeFileSync(join(cache, "chromium-1234", "INSTALLATION_COMPLETE"), "done");
     await runBrowserProof(dir);
-    assert.equal(existsSync(join(dir, "unexpected-install")), false);
+    assert.equal(existsSync(join(dir, "node_modules", "playwright", "unexpected-install")), false);
   } finally {
     if (previous === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
     else process.env.PLAYWRIGHT_BROWSERS_PATH = previous;
@@ -317,14 +320,14 @@ test("async browser preflight skips an already installed pinned browser", async 
 test("async browser preflight shares one in-flight install and remembers completion", async () => {
   const cache = mkdtempSync(join(tmpdir(), "rmd-async-browser-cache-"));
   const dir = browserFixture(browserManifest,
-    'import { appendFileSync } from "node:fs"; appendFileSync("install-calls", "x"); setTimeout(() => process.exit(0), 120);\n');
+    'require("node:fs").appendFileSync("install-calls", "x"); setTimeout(() => process.exit(0), 120);\n');
   const previous = process.env.PLAYWRIGHT_BROWSERS_PATH;
   process.env.PLAYWRIGHT_BROWSERS_PATH = cache;
   try {
-    resetBrowserPreflightForTests();
+    resetBrowserPreflightForTests(join(dir, "package.json"));
     await Promise.all([runBrowserProof(dir), runBrowserProof(dir)]);
     await runBrowserProof(dir);
-    assert.equal(readFileSync(join(dir, "install-calls"), "utf8"), "x", "one pinned install serves concurrent and later proofs");
+    assert.equal(readFileSync(join(dir, "node_modules", "playwright", "install-calls"), "utf8"), "x", "one pinned install serves concurrent and later proofs");
   } finally {
     if (previous === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;
     else process.env.PLAYWRIGHT_BROWSERS_PATH = previous;
@@ -339,7 +342,7 @@ test("async browser install failure stays best effort for the proof verdict", as
   const previous = process.env.PLAYWRIGHT_BROWSERS_PATH;
   process.env.PLAYWRIGHT_BROWSERS_PATH = cache;
   try {
-    resetBrowserPreflightForTests();
+    resetBrowserPreflightForTests(join(dir, "package.json"));
     await runBrowserProof(dir);
   } finally {
     if (previous === undefined) delete process.env.PLAYWRIGHT_BROWSERS_PATH;

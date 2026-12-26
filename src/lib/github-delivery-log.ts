@@ -23,6 +23,7 @@
  */
 import fs from "node:fs";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { realWriteAtomicIo, writeAtomic, type WriteAtomicIo } from "./fs-race-safe.js";
@@ -40,6 +41,10 @@ const APP_HOOK_CONFIG_PATH = "app/hook/config";
 const WEBHOOK_ROUTE_SUFFIX = "/v1/hooks/github";
 const GITHUB_API_ROOT = "https://api.github.com/";
 const APP_LOG_TIMEOUT_MS = 30_000;
+/** W1-T18734: the waits before each retry of a request that failed below HTTP. */
+const TRANSPORT_RETRY_DELAYS_MS = [1_000, 4_000];
+/** Failure codes that mean no connection was made, so GitHub never saw the request and even a POST is safe to resend. */
+const NEVER_SENT_CODES = new Set(["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ENETUNREACH", "EHOSTUNREACH", "UND_ERR_CONNECT_TIMEOUT"]);
 /** GitHub redelivers only deliveries from its last three days, so older ledger rows are never candidates. */
 const REDELIVERY_WINDOW_MS = 3 * 24 * 60 * 60_000;
 /** GitHub's own webhook timeout: a delivery that took this long was cut off, whatever code the log gives it. */
@@ -50,9 +55,9 @@ export interface DeliveryLogPage { body: unknown; next?: string }
 /** A GET by default; W1-T14979's redelivery is the one POST, whose answer carries no body the pass reads. */
 export type DeliveryLogApi = (path: string, method?: "GET" | "POST") => Promise<DeliveryLogPage>;
 
-/** A GET that failed, with the class of its HTTP status and the status itself when GitHub answered. */
+/** A request that failed: its status class, the status when GitHub answered, the network error's code when none did. */
 export class DeliveryLogReadError extends RmdError {
-  constructor(readonly statusClass: "auth" | "4xx" | "5xx" | "transport", readonly status?: number) {
+  constructor(readonly statusClass: "auth" | "4xx" | "5xx" | "transport", readonly status?: number, readonly code?: string) {
     super("github", GENERIC_EXIT_CODE, `github delivery log read failed (${statusClass})`, { status_class: statusClass });
   }
 }
@@ -77,16 +82,28 @@ function statusClassOfCode(status: number): DeliveryLogReadError["statusClass"] 
   return "5xx";
 }
 
-/** The production GET's seams: the env naming the App, the key reader and `fetch`. */
+/** What `fetch` threw, named: the socket or resolver code under its "fetch failed", else the error's own name. */
+function transportCode(error: unknown): string | undefined {
+  const { cause, name } = record(error instanceof Error ? { cause: error.cause, name: error.name } : {});
+  const code = (cause as { code?: unknown } | undefined)?.code;
+  return typeof code === "string" ? code : typeof name === "string" ? name : undefined;
+}
+
+/** The production GET's seams: the env naming the App, the key reader, `fetch` and the wait between retries. */
 export interface AppLogApiOptions {
   env?: NodeJS.ProcessEnv;
   readKey?: (path: string) => string;
   fetchImpl?: typeof fetch;
+  sleep?: (ms: number) => Promise<unknown>;
 }
 
 /**
  * The production GET: GitHub's REST API with a Bearer App JWT signed for this call from the App's key. Never an
  * installation token: the App's own hook log answers only to the App. An App not configured here reads as auth.
+ *
+ * W1-T18734: a request that fails below HTTP is retried before it counts as a failure, because serve's host loses its
+ * connection to api.github.com for moments at a time. A POST is resent only when no connection was made
+ * ({@link NEVER_SENT_CODES}), so one redelivery is never asked for twice.
  */
 export function defaultDeliveryLogApi(opts: AppLogApiOptions = {}): DeliveryLogApi {
   return async (path, method = "GET") => {
@@ -100,9 +117,8 @@ export function defaultDeliveryLogApi(opts: AppLogApiOptions = {}): DeliveryLogA
     } catch {
       throw new DeliveryLogReadError("auth");
     }
-    let res: Response;
-    try {
-      res = await (opts.fetchImpl ?? fetch)(`${GITHUB_API_ROOT}${path}`, {
+    const send = async (): Promise<DeliveryLogPage> => {
+      const res = await (opts.fetchImpl ?? fetch)(`${GITHUB_API_ROOT}${path}`, {
         method,
         headers: {
           Authorization: `Bearer ${jwt}`,
@@ -112,13 +128,24 @@ export function defaultDeliveryLogApi(opts: AppLogApiOptions = {}): DeliveryLogA
         },
         signal: AbortSignal.timeout(APP_LOG_TIMEOUT_MS),
       });
-    } catch {
-      throw new DeliveryLogReadError("transport");
+      if (!res.ok) throw new DeliveryLogReadError(statusClassOfCode(res.status), res.status);
+      // A redelivery answers 202 with nothing the pass needs; its body is drained so the socket closes, never parsed.
+      if (method === "POST") return { body: await res.text() };
+      return { body: parseKeepingIds(await res.text()), next: nextPagePath(res.headers.get("link")) };
+    };
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await send();
+      } catch (error) {
+        // GitHub answered: an HTTP refusal, or a body that is not JSON. Neither is the connection's fault.
+        if (error instanceof DeliveryLogReadError || error instanceof SyntaxError) throw error;
+        const code = transportCode(error);
+        const resendable = method === "GET" || (code !== undefined && NEVER_SENT_CODES.has(code));
+        const wait = TRANSPORT_RETRY_DELAYS_MS[attempt];
+        if (!resendable || wait === undefined) throw new DeliveryLogReadError("transport", undefined, code);
+        await (opts.sleep ?? delay)(wait);
+      }
     }
-    if (!res.ok) throw new DeliveryLogReadError(statusClassOfCode(res.status), res.status);
-    // A redelivery answers 202 with nothing the pass needs; its body is drained so the socket closes, never parsed.
-    if (method === "POST") return { body: await res.text() };
-    return { body: parseKeepingIds(await res.text()), next: nextPagePath(res.headers.get("link")) };
   };
 }
 
@@ -298,8 +325,9 @@ async function redeliverFailed(deps: DeliveryLogPassOptions, api: DeliveryLogApi
       // Recorded, not erased: the class names why GitHub refused, and the row above keeps the delivery from a retry.
       const statusClass = error instanceof DeliveryLogReadError ? error.statusClass : "transport";
       const status = error instanceof DeliveryLogReadError ? error.status : undefined;
+      const code = error instanceof DeliveryLogReadError ? error.code : undefined;
       deps.log(GITHUB_DELIVERY_READ_FAILED_STEP, { hook_id: APP_HOOK_ID, status_class: statusClass, delivery_id: deliveryId,
-        ...(status === undefined ? {} : { status }) });
+        ...(status === undefined ? {} : { status }), ...(code === undefined ? {} : { code }) });
       return false;
     }
   }
@@ -365,7 +393,8 @@ export async function runGithubDeliveryLogPass(deps: DeliveryLogPassOptions): Pr
     return { ledgered: fresh.length, failed: !redelivered };
   } catch (error) {
     const statusClass = error instanceof DeliveryLogReadError ? error.statusClass : "transport";
-    deps.log(GITHUB_DELIVERY_READ_FAILED_STEP, { hook_id: hookId, status_class: statusClass });
+    const code = error instanceof DeliveryLogReadError ? error.code : undefined;
+    deps.log(GITHUB_DELIVERY_READ_FAILED_STEP, { hook_id: hookId, status_class: statusClass, ...(code === undefined ? {} : { code }) });
     return { ledgered: 0, failed: true };
   }
 }

@@ -175,7 +175,7 @@ real self-sync re-exec sets on its own child, so it skips the whole check, not e
 | `rmd digest [--since <iso>] [--dry-run]` | Roll up the ledger since `<iso>` (default 24h ago) into one digest ping. |
 | `rmd digest-plist [--hour <h>] [--write]` | Generate the `launchd` unit for the daily `rmd digest` pulse (default 8am local). Loading it is an operator action. |
 | `rmd init [--tier <pro\|max5x\|max20x>] [--yes]` | Headless-safe first-run tier wizard. `--tier` wins outright; confident evidence writes with no prompt; a prompt fires **only** with a real TTY; a TTY-absent run never blocks (Standing rule 18). |
-| `rmd project init <repo> [--profile ts-node\|ts-web\|python\|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n>` | Fleet-inheritance onboarding: generates the target repo's whole gate stack with the given numbers as ratchet floors. Prints next steps; does not push/PR/arm protection itself. |
+| `rmd project init <repo> [--profile ts-node\|ts-web\|python\|dotnet] --coverage-pct <n> --branches-pct <n> --mutation-pct <n> --dup-pct <n> [--private] [--live-url <https-origin>] [--write <abs-dir>]` | Fleet-inheritance onboarding: generates the target repo's whole gate stack to [the fleet standard](fleet-standard.md), with the given numbers as ratchet floors. Prints next steps and the points still open; does not push/PR/arm protection itself. |
 | `rmd onboard <target-dir> --phase inventory [--owner <o> --repo <r>]` | Phase 1 of the `rmd onboard` family (brownfield repo onboarding): a deterministic, no-LLM inventory of a target checkout — languages, build/CI systems, docs presence, branch-protection state, issue/milestone counts, test-signal presence. Read-only against the target + `gh api`; writes only `<target-dir>/plan/onboarding/inventory.json`. Phases 2-4 (recon, planning session, synthesis) are future work, not yet built. |
 | `rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>]` | Shadow only (W1-T12416): asks one decision model named in `decision_models` (.remudero/mounts.yaml) one typed question set about one input, in one budgeted cash request, then writes one `decision_answered` ledger row (each answer's probabilities, cost and latency) and prints it. No judge reads these answers yet. See docs/cli-reference.md. |
 | `rmd deploy [--reason <text>]` | Operator trigger for the deploy supervisor (human-gated): requests a fast-forward + daemon restart at the next idle gap, health-checked with rollback on failure. |
@@ -339,6 +339,25 @@ growth; the census suites, the instrument-surface census, `rule-checks` and the 
 CI. The receipt (`coverage/preflight-author.json`) lists them under `leftToCi` with the ci.yml job and the
 required check that runs each one. If a job cannot be confirmed in ci.yml, its check stays local and
 `authorPathKept` says why. More: doctrine/before-you-push/preflight-before-first-push.md.
+
+### Which pre-open gate decided a build (W1-T18857)
+
+A build of core is gated before its PR opens. GitHub's free runner runs that gate (`.github/workflows/preopen-gate.yml`),
+and its answer, pass or fail, decides the build. The host's own gate decides when GitHub gives no answer or its recent
+answers cannot be relied on, and for one head in ten, so that the two gates are still compared.
+
+The `implement.preopen_gate` ledger row says which gate decided a build: `decided_by` is `hosted` or `host`, and
+`host_decides` gives the reason whenever the host's gate decided. `RMD_PREOPEN_GATE=full` always uses the host's gate.
+
+The same GitHub run has three more parts. They run the tests the build is most likely to break: its own, those that share
+the rarest words with its diff, those that lately failed on several branches, and every rule suite. Each part uploads a report, `suites.json`, whose `result` is `pass`,
+`fail` or `incomplete`; `failing` lists only tests that fail twice at the head and not at its merge base with main. No
+build waits for these reports or is decided by them yet. To run the same tests by hand, on a clean checkout of a head
+with its dependencies installed:
+
+```
+node --import tsx scripts/nearby-suites.mjs --repo <checkout> --out /tmp/suites.json --no-limit
+```
 
 ## Where to cut a worktree, and why it matters
 
@@ -884,6 +903,41 @@ reading the ops repository, and its tasks and feedback are no longer seen on thi
 
 The doctrine page for a hand filing says which commands to run in the destination:
 [file from the operator checkout](../doctrine/plan-and-task-hygiene/file-from-the-operator-checkout.md).
+
+#### File a task without an id
+
+A session that cannot reserve a task id sends the record as feedback, and the host files it (W1-T17902).
+Add one feedback entry to the plan destination in an ordinary plan pull request:
+
+```yaml
+# plan/feedback/fb-1798000000000-ab12cd.yaml
+id: fb-1798000000000-ab12cd
+ts: 2026-12-24T12:00:00.000Z
+raw: file this task
+attachments: []
+origin: cli
+status: new
+proposal_pr: null
+task_draft: |
+  - title: The wave counter shows the current wave
+    repo: remudero
+    # and the rest of one complete record, with no id
+```
+
+The daemon's plan garden reads the entry once it is on main. It checks the draft, reserves the id, and
+files the record at `verify: human` for the machine-filing judge. The entry then answers in `draft_outcome`:
+
+| `status` | `draft_outcome` | What to do |
+|---|---|---|
+| `accepted` | the task id | Nothing. The judge rules on the task before it can start. |
+| `rejected` | why the draft was refused | Correct the draft and send it in a new entry. |
+| `new` | absent | It waits. `session_draft.waiting` in the ledger names the cause, and the host tries again. |
+
+- The host writes `id`, `origin`, `verify`, `author_class`, `status`, `attempts` and `risk_ruling`, whatever the
+  draft says. It keeps the draft's `risk` only when that is higher than the declared files earn.
+- A draft that sets `expedite`, `operator_build` or another field only the operator grants is refused.
+- A declared file must exist, unless it is a new test. Any other new file needs a filing by hand.
+- A host files only the drafts for its own repository. A draft that names another `repo` stays `new`.
 
 For a hand build of an existing ops task, run this from the code worktree with your task ID to
 save the pull request body before pushing:
@@ -2670,7 +2724,20 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   composition; the production default producer is traced above, not measured against a
   live private catalog. Commit `33074d9bc4c5f7614f1c93e5973a327d62f2f7d4` introduced this
   composed-plan/ops-held behavior; this is local history evidence, not a GitHub merge query.
-- **H2 — UNVERIFIED for an actual production ops rewrite.** Conditional source behavior:
+- **H2 — OBSERVED under fixture ports (W1-T18612).** Observed landing repository, kinds off
+  (`kinds: []`): the public repository `acme/remudero`. The edit to existing ops record
+  `W1-T90002` (present only in the ops origin, absent from public HEAD) opened pull request
+  `https://github.com/acme/remudero/pull/701` on a public branch `plan-garden-<epochMs>`; the
+  ops origin gained no branch. Same result with sealed landing on and off. Kinds on
+  (`kinds: ["task"]`): no repository took it. The garden refused with
+  `the cause fixture:W1-T90002 is already filed as W1-T90002, which is open`, opened no pull
+  request and pushed no branch to either origin (both stayed `main` only), sealed on and off.
+  Probe: a scratch test, not committed and deleted afterwards, copying the `world` fixture of
+  `test/gardeners/a-gardener-files-a-new-task-in-the-plan-destination.test.ts`; it wrote an
+  edited `plan/tasks.d/W1-T90002-fixture.yaml` into a `gardenCheckoutAsync` workspace of the
+  public clone and called `ws.land` for each of the four kinds/sealed combinations (4 tests,
+  `# pass 4`). GitHub and preflight were that fixture's fakes. Earlier conditional reading, kept
+  for the record: Conditional source behavior:
   an ops path materialized in a public garden but absent from public HEAD is “new” to
   `gardenLandTarget`. With task enabled it selects destination; with task unlisted,
   including `kinds: []` (kinds-off), absent `taskDestination` selects own/public. That does
@@ -2693,7 +2760,12 @@ The production composition suite completed with `# tests 5`, `# pass 5`, `# fail
   production-port fixture separately proves ops records never enter that mixed landing.
   The garden fixture's mixed new/existing-path refusal is real, but is a different claim
   from a production mixed-catalog judge batch being refused and reported unlanded.
-- **H4 — UNVERIFIED as a production contradiction.** The holding-repository promise is
+- **H4 — OBSERVED as a contradiction with kinds off under the same probe (W1-T18612).** The
+  observed landing repository with kinds off was the public one, which breaks the promise that
+  an edit lands in the repository that holds the file; with kinds on the edit was refused, not
+  landed in its holding repository either. Both observations come from the H2 probe above, via a
+  fixture-supplied ops edit; no production producer of that input is established, so this is
+  not a reported production wrong-repository landing. Earlier reading, kept for the record: The holding-repository promise is
   present verbatim at lines 879–883. H2's conditional kinds-off routing would conflict
   with it if a producer sent an ops edit through the public garden and it passed admission.
   The fixtures above establish the component decisions, not that full path. The current

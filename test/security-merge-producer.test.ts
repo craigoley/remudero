@@ -62,6 +62,45 @@ test('security completion reobservation excludes unrelated events and untrusted 
   assert.equal(result.decision.mergeAllowed,false);assert.equal(writes.length,1);assert.equal(writes[0].state,'error');
  }
 });
+/** One PR with 101 checks, so two pages; the list grows between the pages of each of the first `changing` readings. */
+function growingChecks(changing:number){
+ const codeql={id:1,name:'CodeQL',head_sha:head,app:{slug:'github-advanced-security',id:57789,owner:{login:'github'}},
+  status:'completed',conclusion:'success',output:{title:'No new alerts in code changed by this pull request',
+   summary:'[View all branch alerts](/craigoley/remudero/security/code-scanning?query=pr%3A1+tool%3ACodeQL+is%3Aopen).'}};
+ const checks=[codeql,...Array.from({length:100},(_,i)=>({id:i+2,name:`check ${i}`,head_sha:head,status:'completed'}))];
+ const writes:any[]=[];const waits:number[]=[];let readings=0;
+ return {writes,waits,api:{wait:async(ms:number)=>{waits.push(ms);},status:async(s:any)=>writes.push(s),
+  read:async(p:string)=>{
+   if(p.includes('/pulls?'))return [{number:1,state:'open',head:{sha:head}}];
+   if(p.includes('/files?'))return [{filename:'src/security.ts'}];
+   if(p.includes('/check-runs?')){
+    const first=p.endsWith('page=1');if(first)readings++;
+    return {total_count:!first && readings<=changing?102:101,check_runs:first?checks.slice(0,100):checks.slice(100)};
+   }
+   return {state:'open',head:{sha:head},base:{sha:base,ref:'main',repo:repository},changed_files:1};
+  }}};
+}
+const lastEvent=(name:string,status='completed')=>({repository,workflow_run:{name,head_sha:head,status,conclusion:'success'}});
+
+test('a check list that grew while it was read is read again after the last event of a head',async()=>{
+ for(const name of ['CodeQL','Semgrep runtime compatibility']){
+  const f=growingChecks(1);
+  const [result]=await runSecurityMergeProducer('workflow_run',lastEvent(name),f.api);
+  assert.deepEqual(f.writes.map(s=>[s.state,s.description]),[['error','unknown: check-corpus-incomplete-or-changing'],
+   ['success','safe: trusted-complete-exact-head-no-new-alerts']],name);
+  assert.equal(result.decision.mergeAllowed,true);assert.deepEqual(f.waits,[60_000]);
+ }
+});
+
+test('a check list that never holds still stays unknown after three more readings, and a running event waits for none',async()=>{
+ const f=growingChecks(Infinity);
+ const [result]=await runSecurityMergeProducer('workflow_run',lastEvent('CodeQL'),f.api);
+ assert.equal(result.decision.mergeAllowed,false);assert.equal(f.waits.length,3);
+ assert.ok(f.writes.length===4 && f.writes.every(s=>s.state==='error'));
+ const running=growingChecks(1);
+ await runSecurityMergeProducer('workflow_run',lastEvent('CodeQL','in_progress'),running.api);
+ assert.equal(running.waits.length,0);assert.equal(running.writes.at(-1).state,'error');
+});
 test('trusted security producer covers fork and Dependabot metadata without executing their code',async()=>{
  const writes:any[]=[];
  const api={read:async(p:string)=>p.includes('/files?')?[{filename:'docs/a.md'}]:{state:'open',head:{sha:head},

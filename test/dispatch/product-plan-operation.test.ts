@@ -421,7 +421,7 @@ test("W1-T10823: an old completed plan never becomes evidence for a newer object
   assert.equal(f.calls.length, 1);
 });
 
-test("W1-T10823: the real CLI launcher correlates the native plan brief across distinct PIDs", async (t) => {
+test("W1-T10823: the real CLI launcher correlates the native plan brief", async (t) => {
   const f = fixture(t);
   const realRoot = repoRoot();
   const cli = join(f.root, "controlled-cli");
@@ -471,7 +471,7 @@ test("W1-T10823: the real CLI launcher correlates the native plan brief across d
   const rows = readFileSync(f.ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   const started = rows.find((row) => row.step === "ratify.cli_started"), native = rows.find((row) => row.step === "plan.start");
   assert.ok(native, JSON.stringify({ rows, childLogs: readdirSync(join(f.root, "logs")).map((name) => readFileSync(join(f.root, "logs", name), "utf8")) }));
-  assert.notEqual(started.pid, native.actor_pid, "the maintained tsx launcher starts a different runtime PID");
+  assert.equal(started.pid, native.actor_pid, "the launcher execs into the runtime, so the started PID is the native one");
   const again = await ok(service.execute(actor, f.command()));
   assert.equal(again.observation.state, "proposed");
   assert.equal(again.observation.proposal, PR_URL);
@@ -1075,8 +1075,12 @@ test("W1-T13875: invariant:bounded-read preserves stale-target and changed-brief
   assert.deepEqual(calls, [REQUESTED, REQUESTED], "an incomplete view is retried and contributes no proposal");
 
   const never = reader(() => "never");
-  const expired = await ok(f.service({ gateway: false, ledgerReadBoundMs: 20, readLedgerLines: never.read }).execute(actor, f.command()));
-  assert.deepEqual([expired.observation.state, expired.observation.proposal], ["unknown", undefined]);
+  // The bound covers the kept-evidence lookup too, so on a busy machine it can pass before the read starts. That try
+  // is still "unknown", but shows nothing about an expired read: try again with twice the bound.
+  for (let bound = 20; never.reads.length === 0 && bound <= 10_240; bound *= 2) {
+    const expired = await ok(f.service({ gateway: false, ledgerReadBoundMs: bound, readLedgerLines: never.read }).execute(actor, f.command()));
+    assert.deepEqual([expired.observation.state, expired.observation.proposal], ["unknown", undefined]);
+  }
   assert.equal(never.reads.length, 1, "the expired read could not report either changed state");
 });
 

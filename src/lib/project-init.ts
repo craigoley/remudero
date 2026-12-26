@@ -1,5 +1,11 @@
 import { stringify as stringifyYaml } from "yaml";
 
+import {
+  ACTIONS_APP_ID, dependabotEcosystems, judgeRepository, REVIEW_APP_ID, REVIEW_CHECK, SKIP_BUILD_FILE, SKIP_BUILD_SCRIPT, STANDARD_SETTINGS,
+  VERCEL_JSON, workflowFacts, type StandardVerdict,
+} from "./fleet-standard.js";
+import { targetProfileFor } from "./target-profiles.js";
+
 /**
  * `rmd project init <repo>` — the fleet-inheritance onboarding primitive (MASTER-PLAN §5A "the
  * fleet bar is inherited, not optional" / §5 "Per-repo profile — `.remudero/principles.yaml`",
@@ -95,14 +101,14 @@ export function captureBaselines(input: CaptureBaselinesInput, opts?: { now?: ()
 
 // ── SHA-pinned action refs (reused/adapted from this repo's own workflows — grepped, not invented) ──
 
-const CHECKOUT = "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0";
-const SETUP_NODE = "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0";
-const SETUP_PYTHON = "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0";
-const CODEQL_INIT = "github/codeql-action/init@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0";
-const CODEQL_ANALYZE = "github/codeql-action/analyze@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0";
-const CODEQL_UPLOAD_SARIF = "github/codeql-action/upload-sarif@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0";
-const OSV_REUSABLE = "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@9a498708959aeaef5ef730655706c5a1df1edbc2 # v2.3.8";
-const DEPENDENCY_REVIEW = "actions/dependency-review-action@a1d282b36b6f3519aa1f3fc636f609c47dddb294 # v5.0.0";
+const CHECKOUT = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1";
+const SETUP_NODE = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0";
+const SETUP_PYTHON = "actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0";
+const CODEQL_INIT = "github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7";
+const CODEQL_ANALYZE = "github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7";
+const CODEQL_UPLOAD_SARIF = "github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7";
+const OSV_REUSABLE = "google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0";
+const DEPENDENCY_REVIEW = "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1";
 // Not used anywhere in remudero's own workflow set (remudero ships no .NET code), so there was no
 // fleet-verified SHA to reuse here the way the refs above were grepped from real usage. RESOLVED
 // (not invented) from upstream instead: `gh api repos/actions/setup-dotnet/tags` on 2026-08-02
@@ -117,6 +123,8 @@ const SETUP_DOTNET_PINNED = "actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab51
 interface ProfileSpec {
   /** Dependabot `package-ecosystem` value for this profile's primary manifest. */
   ecosystem: "npm" | "pip" | "nuget";
+  /** Paths whose change means a dependency changed. A private repository's scans run on a pull request that touches one. */
+  dependencyFiles: readonly string[];
   /** Human label used in generated comments. */
   language: string;
   /** CodeQL `languages:` matrix value. */
@@ -297,6 +305,7 @@ indent_size = 2
 const PROFILES: Record<Profile, ProfileSpec> = {
   "ts-node": {
     ecosystem: "npm",
+    dependencyFiles: ["**/package.json", "**/package-lock.json", "**/pnpm-lock.yaml", "**/yarn.lock"],
     language: "TypeScript (Node)",
     codeqlLanguage: "javascript-typescript",
     codeqlBuildMode: "none",
@@ -330,6 +339,7 @@ const PROFILES: Record<Profile, ProfileSpec> = {
   },
   "ts-web": {
     ecosystem: "npm",
+    dependencyFiles: ["**/package.json", "**/package-lock.json", "**/pnpm-lock.yaml", "**/yarn.lock"],
     language: "TypeScript (Web)",
     codeqlLanguage: "javascript-typescript",
     codeqlBuildMode: "none",
@@ -365,6 +375,7 @@ const PROFILES: Record<Profile, ProfileSpec> = {
   },
   python: {
     ecosystem: "pip",
+    dependencyFiles: ["**/requirements*.txt", "**/pyproject.toml", "**/*.lock"],
     language: "Python",
     codeqlLanguage: "python",
     codeqlBuildMode: "none",
@@ -398,6 +409,7 @@ const PROFILES: Record<Profile, ProfileSpec> = {
   },
   dotnet: {
     ecosystem: "nuget",
+    dependencyFiles: ["**/*.csproj", "**/packages.lock.json", "**/Directory.Packages.props"],
     language: ".NET",
     codeqlLanguage: "csharp",
     codeqlBuildMode: "autobuild",
@@ -438,7 +450,7 @@ const PROFILES: Record<Profile, ProfileSpec> = {
 // ── Branch protection payload ────────────────────────────────────────────────
 
 export interface BranchProtectionPayload {
-  required_status_checks: { strict: true; contexts: readonly string[] };
+  required_status_checks: { strict: false; checks: ReadonlyArray<{ context: string; app_id: number }> };
   enforce_admins: true;
   required_pull_request_reviews: null;
   restrictions: null;
@@ -449,17 +461,30 @@ export interface BranchProtectionPayload {
  * requiring EXACTLY `["ci-gate", "remudero-review"]` — the single always-reporting aggregator
  * (see this module's header comment) plus the review context the orchestrator posts directly
  * (not a check-run, so it is never in `ci-gate`'s own internal REQUIRED list, only here).
+ *
+ * Each check names the one app that may report it, so no other token can turn it green. GitHub takes either `checks` or the
+ * older `contexts`, never both. A branch may be behind when it merges: the up-to-date rule only repeats CI.
  */
 function buildBranchProtection(): BranchProtectionPayload {
   return {
-    required_status_checks: { strict: true, contexts: ["ci-gate", "remudero-review"] },
+    required_status_checks: { strict: false, checks: [{ context: "ci-gate", app_id: ACTIONS_APP_ID }, { context: REVIEW_CHECK, app_id: REVIEW_APP_ID }] },
     enforce_admins: true,
     required_pull_request_reviews: null,
     restrictions: null,
   };
 }
 
+/** The `PATCH /repos/{owner}/{repo}` payload. Dependabot security updates are not part of it: GitHub switches them on through a call of their own. */
+function buildRepositorySettings() {
+  const { security_and_analysis: { secret_scanning, secret_scanning_push_protection }, ...settings } = STANDARD_SETTINGS;
+  // GitHub refuses the squash message without a title.
+  return { ...settings, squash_merge_commit_title: "COMMIT_OR_PR_TITLE", security_and_analysis: { secret_scanning, secret_scanning_push_protection } } as const;
+}
+
 // ── Workflow generators ──────────────────────────────────────────────────────
+
+/** A new push cancels the older run of the same pull request. */
+const cancelOlderRun = (group: string) => `concurrency:\n  group: ${group}-\${{ github.ref }}\n  cancel-in-progress: true\n\n`;
 
 function buildCiYml(profile: Profile): string {
   const spec = PROFILES[profile];
@@ -470,10 +495,12 @@ function buildCiYml(profile: Profile): string {
     `# rename it without also updating the REQUIRED list in ci-gate.yml.\n\n` +
     `on:\n  pull_request:\n\n` +
     `permissions:\n  contents: read\n\n` +
+    cancelOlderRun("ci") +
     `jobs:\n` +
     `  ci:\n` +
     `    name: ci\n` +
     `    runs-on: ubuntu-latest\n` +
+    `    timeout-minutes: 20\n` +
     `    steps:\n` +
     spec.ciSteps()
   );
@@ -489,10 +516,12 @@ function buildDepcruiseYml(profile: Profile): string {
     `# avoid (a required context that never registers deadlocks the merge forever).\n\n` +
     `on:\n  pull_request:\n\n` +
     `permissions:\n  contents: read\n\n` +
+    cancelOlderRun("depcruise") +
     `jobs:\n` +
     `  depcruise:\n` +
     `    name: depcruise\n` +
     `    runs-on: ubuntu-latest\n` +
+    `    timeout-minutes: 10\n` +
     `    steps:\n` +
     spec.depcruiseSteps()
   );
@@ -539,6 +568,7 @@ jobs:
   ci-gate:
     name: ci-gate
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
       GH_TOKEN: \${{ github.token }}
       REPO: \${{ github.repository }}
@@ -598,12 +628,21 @@ jobs:
 `;
 }
 
-function buildScannersYml(profile: Profile): string {
+function buildScannersYml(profile: Profile, isPrivate: boolean): string {
   const spec = PROFILES[profile];
   const codeqlJob =
     `  codeql:\n` +
-    `    name: CodeQL\n` +
+    `    name: CodeQL (\${{ matrix.language }})\n` +
     `    runs-on: ubuntu-latest\n` +
+    `    timeout-minutes: 20\n` +
+    `    strategy:\n` +
+    `      fail-fast: false\n` +
+    `      matrix:\n` +
+    `        include:\n` +
+    `          - language: ${spec.codeqlLanguage}\n` +
+    `            build-mode: ${spec.codeqlBuildMode}\n` +
+    `          - language: actions\n` +
+    `            build-mode: none\n` +
     `    permissions:\n` +
     `      security-events: write\n` +
     `      packages: read\n` +
@@ -613,12 +652,12 @@ function buildScannersYml(profile: Profile): string {
     `      - uses: ${CHECKOUT}\n` +
     `      - uses: ${CODEQL_INIT}\n` +
     `        with:\n` +
-    `          languages: ${spec.codeqlLanguage}\n` +
-    `          build-mode: ${spec.codeqlBuildMode}\n` +
+    `          languages: \${{ matrix.language }}\n` +
+    `          build-mode: \${{ matrix.build-mode }}\n` +
     `          queries: security-and-quality\n` +
     `      - uses: ${CODEQL_ANALYZE}\n` +
     `        with:\n` +
-    `          category: "/language:${spec.codeqlLanguage}"\n`;
+    `          category: "/language:\${{ matrix.language }}"\n`;
 
   const osvJob =
     `  osv-scanner:\n` +
@@ -640,6 +679,7 @@ function buildScannersYml(profile: Profile): string {
     `    name: Dependency Review\n` +
     `    if: github.event_name == 'pull_request'\n` +
     `    runs-on: ubuntu-latest\n` +
+    `    timeout-minutes: 10\n` +
     `    permissions:\n` +
     `      contents: read\n` +
     `      pull-requests: write\n` +
@@ -654,6 +694,7 @@ function buildScannersYml(profile: Profile): string {
     ? `  semgrep:\n` +
       `    name: Semgrep\n` +
       `    runs-on: ubuntu-latest\n` +
+      `    timeout-minutes: 15\n` +
       `    permissions:\n` +
       `      security-events: write\n` +
       `      contents: read\n` +
@@ -689,16 +730,20 @@ function buildScannersYml(profile: Profile): string {
     `# adapted from remudero's own codeql.yml/osv-scanner.yml/dependency-review.yml${spec.includeSemgrep ? "/semgrep.yml" : ""}.\n` +
     `# WARN-ONLY: none of these jobs are in ci-gate.yml's REQUIRED list (same as on remudero itself)\n` +
     `# — they surface findings via the Security tab / PR comments without walling every merge on a\n` +
-    `# scanner's own uptime.\n\n` +
+    `# scanner's own uptime.\n` +
+    (isPrivate
+      ? `# This repository is private, so its Actions minutes are billed: main is scanned once a day, and a pull request only when\n` +
+        `# it changes dependencies or workflows.\n\n`
+      : `# This repository is public, so its Actions minutes are free: main is scanned once a day, and so is every pull request.\n\n`) +
     `on:\n` +
-    `  push:\n` +
-    `    branches: [main]\n` +
     `  pull_request:\n` +
     `    branches: [main]\n` +
+    (isPrivate ? `    paths:\n` + [...spec.dependencyFiles, ".github/workflows/**"].map((path) => `      - "${path}"\n`).join("") : "") +
     `  schedule:\n` +
-    `    - cron: "17 4 * * 1"\n` +
+    `    - cron: "17 4 * * *"\n` +
     `  workflow_dispatch:\n\n` +
     `permissions:\n  contents: read\n\n` +
+    cancelOlderRun("scanners") +
     `jobs:\n` +
     codeqlJob +
     `\n` +
@@ -707,6 +752,96 @@ function buildScannersYml(profile: Profile): string {
     dependencyReviewJob +
     (semgrepJob ? `\n${semgrepJob}` : "")
   );
+}
+
+/** Probes the live site and keeps one issue in step with it: the fleet reads a repository's issues, so an outage becomes work by itself. */
+function buildLiveCheckYml(url: string, isPrivate: boolean): string {
+  return `name: Live check
+
+# Generated by \`rmd project init\`. Probes ${url} ${isPrivate ? "once a day, because a private repository pays for its Actions minutes" : "every hour"}.
+# One failing run opens one issue; a later healthy run closes it.
+on:
+  schedule:
+    - cron: "${isPrivate ? "47 5 * * *" : "47 * * * *"}"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: live-check
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Probe the live site
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: ${CHECKOUT}
+      - name: Probe, then open or close the outage issue
+        env:
+          GH_TOKEN: \${{ github.token }}
+          REPO: \${{ github.repository }}
+          RUN_URL: \${{ github.server_url }}/\${{ github.repository }}/actions/runs/\${{ github.run_id }}
+          TITLE: "Live check failing on ${new URL(url).host}"
+        run: |
+          healthy=true
+          report="$(bash scripts/live-check.sh)" || healthy=false
+          echo "$report" | tee -a "$GITHUB_STEP_SUMMARY"
+          # The issues API, not \`gh issue list --author\`: that one asks the search index, which can miss the open issue.
+          open="$(gh api "repos/$REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" \\
+            --jq "[.[] | select(.title == \\"$TITLE\\")][0].number // empty")"
+          if [[ "$healthy" == true && -n "$open" ]]; then
+            gh issue close "$open" --repo "$REPO" --comment "Every check passes again. Run: $RUN_URL"
+          elif [[ "$healthy" == false && -z "$open" ]]; then
+            printf 'The live check failed.\\n\\n%s\\n\\nReproduce it with bash scripts/live-check.sh. This issue closes by itself when a later run passes.\\n\\nFirst failing run: %s\\n' \\
+              "$report" "$RUN_URL" | gh issue create --repo "$REPO" --title "$TITLE" --body-file -
+          fi
+`;
+}
+
+function buildLiveCheckScript(url: string): string {
+  return `#!/usr/bin/env bash
+# Probe the live site. Prints one line per check; exits 1 when any check still fails after its retries.
+# Usage: scripts/live-check.sh [base-url]
+set -u
+BASE="\${1:-${url}}"
+TRIES="\${LIVE_CHECK_TRIES:-3}"
+WAIT="\${LIVE_CHECK_WAIT_SECONDS:-20}"
+body="$(mktemp)"
+trap 'rm -f "$body"' EXIT
+failed=0
+
+# check <name> <path> <command that reads the response body on stdin and succeeds when it is right>
+check() {
+  local name="$1" path="$2" code why i
+  shift 2
+  for ((i = 1; i <= TRIES; i++)); do
+    if ! code="$(curl -sS -L --max-time 20 -o "$body" -w '%{http_code}' "$BASE$path" 2>/dev/null)"; then
+      why="the transfer did not finish (HTTP $code)"
+    elif [[ "$code" != 200 ]]; then
+      why="HTTP $code"
+    elif ! "$@" < "$body" > /dev/null 2>&1; then
+      why="HTTP 200 with the wrong content"
+    else
+      echo "ok: $name ($path)"
+      return
+    fi
+    ((i < TRIES)) && sleep "$WAIT"
+  done
+  echo "FAILED: $name ($path): $why, $TRIES tries"
+  failed=1
+}
+
+# Look for words that only this site's own page holds, and add one line for each page or API that matters.
+check "home page" "/" grep -qi "<title"
+
+exit "$failed"
+`;
 }
 
 // ── Config generators ────────────────────────────────────────────────────────
@@ -721,7 +856,7 @@ function buildDependabotYml(profile: Profile): string {
     `    directory: /\n` +
     `    schedule:\n` +
     `      interval: weekly\n` +
-    `    open-pull-requests-limit: 10\n` +
+    `    open-pull-requests-limit: 5\n` +
     `    # IGNORE-FREE BY DESIGN (MASTER-PLAN §5 FLEET FINDING): minor+patch bumps are grouped so\n` +
     `    # they don't flood one-PR-per-bump. MAJOR bumps are excluded from AUTO-MERGE at the\n` +
     `    # dep-review lane, never via an \`ignore:\` block here — an ignore: block would hide the\n` +
@@ -842,6 +977,10 @@ export interface ProjectInitInput {
   profile: Profile;
   /** Already-measured baseline numbers for the target repo — see {@link CaptureBaselinesInput}. */
   baselines: CaptureBaselinesInput;
+  /** A private repository pays for its Actions minutes, so its scans and live check run less often. */
+  isPrivate?: boolean;
+  /** Origin of the deployed site. Without one there is no live check to generate. */
+  liveUrl?: string;
   /** Injectable clock for {@link captureBaselines} — defaults to the real time. */
   now?: () => Date;
 }
@@ -857,7 +996,27 @@ export interface ProjectInitPayload {
   principlesYaml: string;
   /** The `PUT .../branches/{branch}/protection` payload — see {@link buildBranchProtection}. */
   branchProtection: BranchProtectionPayload;
+  repositorySettings: ReturnType<typeof buildRepositorySettings>;
+  /** Points of the fleet standard that this stack cannot meet by itself, judged by the same check that core runs daily. */
+  remaining: StandardVerdict["gaps"];
   baselines: Baselines;
+}
+
+/** What a person does with the generated stack, as text to print: the settings, the pull request, the branch protection, and what is still open. */
+export function projectInitSteps(repository: string, payload: ProjectInitPayload, filesWritten: boolean): string {
+  const target = `repos/${repository}`;
+  const apply = (method: string, path: string, body: unknown) => `     gh api -X ${method} ${path} --input - <<'JSON'\n${JSON.stringify(body, null, 2)}\nJSON`;
+  return [
+    "\nThis command GENERATES the stack; it does not push/open a PR or change a setting itself (manual next steps):",
+    "  1. Bring the repository's settings up to the fleet standard:",
+    apply("PATCH", target, payload.repositorySettings),
+    `     gh api -X PUT ${target}/vulnerability-alerts\n     gh api -X PUT ${target}/automated-security-fixes`,
+    `  2. ${filesWritten ? "Commit the written files to" : "Write the files listed above into"} a branch of ${repository} and open a PR gated by ci-gate + remudero-review.`,
+    "  3. Once that PR is merged, arm branch protection (leave remudero-review out while the fleet only shadows the repository):",
+    apply("PUT", `${target}/branches/main/protection`, payload.branchProtection),
+    "  4. Points of the fleet standard that this stack does not meet by itself (docs/fleet-standard.md explains each one):",
+    ...payload.remaining.map(({ point, missing }) => `     - ${point}: ${missing}`),
+  ].join("\n");
 }
 
 /**
@@ -873,8 +1032,9 @@ export function buildProjectInit(input: ProjectInitInput): ProjectInitPayload {
   const workflows: Record<string, string> = {
     "ci.yml": buildCiYml(input.profile),
     "ci-gate.yml": buildCiGateYml(),
-    "scanners.yml": buildScannersYml(input.profile),
+    "scanners.yml": buildScannersYml(input.profile, input.isPrivate === true),
     "depcruise.yml": buildDepcruiseYml(input.profile),
+    ...(input.liveUrl === undefined ? {} : { "live-check.yml": buildLiveCheckYml(input.liveUrl, input.isPrivate === true) }),
   };
 
   const configs: Record<string, string> = {
@@ -882,13 +1042,27 @@ export function buildProjectInit(input: ProjectInitInput): ProjectInitPayload {
     "SECURITY.md": buildSecurityMd(input.owner, input.repo),
     [spec.archFitnessFile]: spec.archFitnessContent(),
     [spec.strictConfigFile]: spec.strictConfigContent(),
+    ...(input.liveUrl === undefined ? {} : {
+      "scripts/live-check.sh": buildLiveCheckScript(input.liveUrl), [SKIP_BUILD_FILE]: SKIP_BUILD_SCRIPT, "vercel.json": VERCEL_JSON }),
   };
+  const branchProtection = buildBranchProtection();
+  const { gaps: remaining } = judgeRepository({
+    owner: input.owner, repo: input.repo, shadow: false,
+    settings: STANDARD_SETTINGS,
+    requiredChecks: branchProtection.required_status_checks.checks.map((c) => ({ name: c.context, appId: c.app_id })),
+    workflows: Object.entries(workflows).map(([name, text]) => workflowFacts(name, text)),
+    ecosystems: dependabotEcosystems(configs["dependabot.yml"]!),
+    vercelJson: configs["vercel.json"], skipBuildScript: configs[SKIP_BUILD_FILE],
+    hasAgentRules: false, hasPlan: false, hasTestFolders: targetProfileFor(input.owner, input.repo) !== undefined, exceptions: {},
+  });
 
   return {
     workflows,
     configs,
     principlesYaml: buildPrinciplesYaml(input.profile, baselines),
-    branchProtection: buildBranchProtection(),
+    branchProtection,
+    repositorySettings: buildRepositorySettings(),
+    remaining,
     baselines,
   };
 }
@@ -900,6 +1074,10 @@ export interface ParsedProjectInitArgs {
   repo: string;
   profile: Profile;
   baselines: CaptureBaselinesInput;
+  /** `--private`: the target repository is private. */
+  isPrivate?: boolean;
+  /** `--live-url <https-origin>`: the deployed site that the generated live check probes. */
+  liveUrl?: string;
   /** `--write <dir>`: write the generated files into this absolute directory (project-init-write.ts). */
   writeDir?: string;
 }
@@ -915,7 +1093,7 @@ function flagValue(rest: string[], flag: string): string | undefined {
   return i >= 0 ? rest[i + 1] : undefined;
 }
 
-const PROJECT_INIT_VALUE_FLAGS = ["--profile", "--coverage-pct", "--branches-pct", "--mutation-pct", "--dup-pct", "--write"];
+const PROJECT_INIT_VALUE_FLAGS = ["--profile", "--coverage-pct", "--branches-pct", "--mutation-pct", "--dup-pct", "--live-url", "--write"];
 
 /**
  * Parse+validate `rmd project init <repo> [--profile <p>] --coverage-pct <n> --branches-pct <n>
@@ -952,6 +1130,7 @@ export function parseProjectInitArgs(rest: string[]): ParseProjectInitArgsResult
       i++; // skip its value
       continue;
     }
+    if (tok === "--private") continue;
     return { ok: false, error: `rmd project init: unrecognized argument '${tok}'` };
   }
 
@@ -992,8 +1171,19 @@ export function parseProjectInitArgs(rest: string[]): ParseProjectInitArgsResult
     return { ok: false, error: "rmd project init: --write needs a target directory" };
   }
 
+  let liveUrl: string | undefined;
+  if (tail.includes("--live-url")) {
+    const url = URL.parse(flagValue(tail, "--live-url") ?? "");
+    // Only the origin is kept, and only a plain host name is taken: both go into a shell script and a workflow file.
+    if (url?.protocol !== "https:" || !/^[a-z0-9.-]+$/.test(url.hostname)) return { ok: false, error: "rmd project init: --live-url needs an https address" };
+    liveUrl = url.origin;
+  }
+
   return {
     ok: true,
-    args: { owner, repo, profile, baselines: { coveragePct, branchesPct, mutationScorePct, dupPct }, ...(writeDir === undefined ? {} : { writeDir }) },
+    args: {
+      owner, repo, profile, baselines: { coveragePct, branchesPct, mutationScorePct, dupPct },
+      ...(tail.includes("--private") ? { isPrivate: true } : {}), ...(liveUrl === undefined ? {} : { liveUrl }), ...(writeDir === undefined ? {} : { writeDir }),
+    },
   };
 }

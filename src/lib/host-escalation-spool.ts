@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Clock } from "./clock.js";
-import { escalateAsync, type AsyncIssueGateway, type Escalation } from "./escalate.js";
+import { escalateAsync, issueGatewayRepository, issueGatewayUnfiled, issueUrlRepository, renderIssueBody, type AsyncIssueGateway, type Escalation } from "./escalate.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 
@@ -31,7 +31,15 @@ export const ESCALATION_SPOOL_DIRNAME = "escalation-spool";
 /** The daemon's last drain pass: ISO start time on line 1. Plain text, so bash can read it. */
 export const ESCALATION_SPOOL_DRAIN_PASS = ".drain-pass";
 const DELIVERED_DIRNAME = "delivered";
+/** Not `.json`: the drain and the heartbeat count every `.json` file in the spool as an entry. */
+const NOT_FILED_SUFFIX = ".not-filed";
+/** The source of the memory budget's alert. The host's daemons share that memory, so several often raise it together. */
+export const HOST_MEMORY_ALERT_SOURCE = "memory-budget";
+/** W1-T18954: a condition that returns within a week of its close is the same page again, not a new one. */
+export const REOPEN_WITHIN_MS = 7 * 24 * 3_600_000;
 const HEADLINE_CHARS = 240;
+/** The close of an issue whose condition ended before GitHub had taken it. */
+const ENDED_WHILE_POSTED = "The condition ended while this alert was being posted.";
 
 export const HOST_ESCALATION_STEPS = {
   spooled: "host_escalation.spooled",
@@ -131,10 +139,24 @@ interface Delivered {
   url?: string;
   /** Digest of the delivered detail: the same detail again has nothing new to tell the issue. */
   detail?: string;
+  /** W1-T18954: when the daemon closed that issue. A closed record names no live issue, only the page to reopen. */
+  closedAt?: string;
 }
 
-function delivered(stateDir: string, e: Pick<Escalation, "taskId" | "summary">, requireReadable = false): Delivered {
+function deliveredRecord(stateDir: string, e: Pick<Escalation, "taskId" | "summary">, requireReadable = false): Delivered {
   return readJson<Delivered>(join(escalationSpoolDir(stateDir), DELIVERED_DIRNAME, `${escalationSpoolKey(e)}.json`), requireReadable) ?? {};
+}
+
+/** The delivered record while its issue is open. */
+function delivered(stateDir: string, e: Pick<Escalation, "taskId" | "summary">, requireReadable = false): Delivered {
+  const record = deliveredRecord(stateDir, e, requireReadable);
+  return record.closedAt === undefined ? record : {};
+}
+
+/** The page the daemon closed for this condition within {@link REOPEN_WITHIN_MS}. */
+function recentlyClosedPage(stateDir: string, e: Pick<Escalation, "taskId" | "summary">, nowMs: number): string | undefined {
+  const { url, closedAt } = deliveredRecord(stateDir, e);
+  return closedAt !== undefined && nowMs - Date.parse(closedAt) <= REOPEN_WITHIN_MS ? url : undefined;
 }
 
 /** The issue the daemon opened for this condition, once it has: `""` while it is still spooled. */
@@ -257,8 +279,13 @@ export interface SpoolDrainResult {
 }
 
 export interface SpoolPoster {
-  /** Opens (or dedups onto) the issue; returns its URL, or `""` when none was opened. */
-  escalate: (e: Escalation) => Promise<string>;
+  /** Opens (or dedups onto) the issue; returns its URL, or `""` when none was opened. `firstAt` names the episode. */
+  escalate: (e: Escalation, firstAt: string) => Promise<string>;
+  /** W1-T18954: reopens the page of a condition that came back; false when `escalate` must open one. */
+  reopen?: (url: string, e: Escalation) => Promise<boolean>;
+  /** W1-T18954: true while another daemon's open page tells the same condition. The entry waits in the spool, so it is
+   *  posted if that page closes first. */
+  toldElsewhere?: (entry: SpoolEntry) => Promise<boolean>;
   close: (url: string, body: string) => Promise<void>;
   comment: (url: string, body: string) => Promise<void>;
   clock: Clock;
@@ -305,22 +332,34 @@ export async function drainEscalationSpool(stateDir: string, d: SpoolPoster): Pr
     }
     const taskId = entry.kind === "escalate" ? entry.escalation.taskId : "HOST-ESCALATION";
     try {
+      if (await d.toldElsewhere?.(entry)) continue;
       let url: string;
+      let reopened = false;
       if (entry.kind === "escalate") {
-        url = await d.escalate({ ...entry.escalation, detail: entry.escalation.detail + provenance(entry) });
+        const e = { ...entry.escalation, detail: entry.escalation.detail + provenance(entry) };
+        const closedPage = recentlyClosedPage(stateDir, entry.escalation, d.clock.now());
+        reopened = closedPage !== undefined && await d.reopen?.(closedPage, e) === true;
+        url = reopened ? closedPage! : await d.escalate(e, entry.firstAt);
         if (!url) throw new Error("escalate opened no issue (its dedup read was unreadable, or it refused)");
+        // The host may have posted it itself meanwhile (recordHostDeliveredEscalation): that issue is still wanted.
+        const postedByHost = delivered(stateDir, entry.escalation).url !== undefined;
         mkdirSync(join(dir, DELIVERED_DIRNAME), { recursive: true });
         writeAtomic(join(dir, DELIVERED_DIRNAME, name), `${JSON.stringify({ url, detail: digest(entry.escalation.detail), deliveredAt: d.clock.iso() })}\n`);
+        // Withdrawn while it was being posted: the withdrawal knew no issue to close, so close the new one here. Checked
+        // after the record is written, so a later withdrawal finds the URL itself.
+        if (!postedByHost && !existsSync(path)) {
+          spoolIssueAction(stateDir, { kind: "close", url, body: ENDED_WHILE_POSTED }, { source: entry.source, host: entry.host, clock: d.clock });
+        }
       } else {
         url = entry.url;
         await (entry.kind === "close" ? d.close(url, entry.body) : d.comment(url, entry.body));
-        if (entry.kind === "close") forgetDelivered(dir, url);
+        if (entry.kind === "close") markClosed(dir, url, d.clock);
       }
       const now = readJson<SpoolEntry>(path);
       if (now && now.lastAt === entry.lastAt && now.count === entry.count) rmSync(path, { force: true });
       loggedFailures.delete(entry.key);
       result.delivered += 1;
-      ledger(stateDir, taskId, HOST_ESCALATION_STEPS.delivered, { key: entry.key, kind: entry.kind, source: entry.source, issue_url: url, spooled_count: entry.count, first_spooled_at: entry.firstAt });
+      ledger(stateDir, taskId, HOST_ESCALATION_STEPS.delivered, { key: entry.key, kind: entry.kind, source: entry.source, issue_url: url, ...(reopened ? { reopened } : {}), spooled_count: entry.count, first_spooled_at: entry.firstAt });
     } catch (e) {
       // Kept in the spool and ledgered as host_escalation.drain_failed; the next pass retries it.
       result.failed += 1;
@@ -337,20 +376,54 @@ function logFailure(stateDir: string, key: string, taskId: string, entry: { kind
   ledger(stateDir, taskId, HOST_ESCALATION_STEPS.drainFailed, { key, kind: entry.kind, source: entry.source, error });
 }
 
-/** The delivered records (named like their spool entries) that hold `url`. */
-function deliveredNamesFor(dir: string, url: string): string[] {
-  let names: string[];
+function deliveredNames(dir: string): string[] {
   try {
-    names = readdirSync(join(dir, DELIVERED_DIRNAME));
+    return readdirSync(join(dir, DELIVERED_DIRNAME));
   } catch {
     return []; // nothing delivered on this state dir yet
   }
-  return names.filter((name) => readJson<Delivered>(join(dir, DELIVERED_DIRNAME, name))?.url === url);
 }
 
-/** A closed issue's delivered record is spent: the next episode of that condition opens afresh. */
-function forgetDelivered(dir: string, url: string): void {
-  for (const name of deliveredNamesFor(dir, url)) rmSync(join(dir, DELIVERED_DIRNAME, name), { force: true });
+/** The delivered records (named like their spool entries) that hold `url`. */
+function deliveredNamesFor(dir: string, url: string): string[] {
+  return deliveredNames(dir).filter((name) => readJson<Delivered>(join(dir, DELIVERED_DIRNAME, name))?.url === url);
+}
+
+/** A closed issue is no longer this condition's live page: its record keeps only the page to reopen, for as long as
+ *  a return would reopen it. Records past that are removed here. */
+function markClosed(dir: string, url: string, clock: Clock): void {
+  for (const name of deliveredNames(dir)) {
+    const path = join(dir, DELIVERED_DIRNAME, name);
+    const record = readJson<Delivered>(path);
+    if (record?.url === url) writeAtomic(path, `${JSON.stringify({ url, closedAt: clock.iso() })}\n`);
+    else if (record?.closedAt !== undefined && clock.now() - Date.parse(record.closedAt) > REOPEN_WITHIN_MS) rmSync(path, { force: true });
+  }
+}
+
+/** A read GitHub never answered: the send failed, the child hit its bound, or the server returned 5xx. */
+const TRANSIENT_DEDUP_READ = /in-process read failed to reach GitHub|loop-available budget|HTTP 5\d\d|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up/i;
+const DEDUP_READ_ATTEMPTS = 3;
+const DEDUP_READ_RETRY_MS = 500;
+
+/**
+ * W1-T18300: every `drain_failed` row seen was one blip on the dedup read, after which `escalate` rightly opens nothing.
+ * The read is idempotent, so it is retried here; writes are never repeated. A failure that persists still throws.
+ */
+function retryingDedupRead(issues: AsyncIssueGateway): AsyncIssueGateway {
+  if (!issues.listOpen) return issues;
+  return {
+    ...issues,
+    listOpen: async (label) => {
+      for (let attempt = 1; ; attempt += 1) {
+        try {
+          return await issues.listOpen!(label);
+        } catch (error) {
+          if (attempt >= DEDUP_READ_ATTEMPTS || !TRANSIENT_DEDUP_READ.test(String((error as Error)?.message ?? error))) throw error;
+          await new Promise((resume) => setTimeout(resume, DEDUP_READ_RETRY_MS * attempt));
+        }
+      }
+    },
+  };
 }
 
 /**
@@ -361,11 +434,37 @@ function forgetDelivered(dir: string, url: string): void {
 export function escalationSpoolDrain(
   w: { stateDir: string; ledgerPath: string; issues: () => AsyncIssueGateway; clock: Clock },
   issueAt?: (url: string) => AsyncIssueGateway,
+  toldElsewhere?: SpoolPoster["toldElsewhere"],
 ): () => Promise<SpoolDrainResult> {
   const forUrl = (url: string): AsyncIssueGateway => (issueAt ? issueAt(url) : w.issues());
   return () => drainEscalationSpool(w.stateDir, {
     clock: w.clock,
-    escalate: (e) => escalateAsync(e, { issues: w.issues(), ledgerPath: w.ledgerPath, runId: e.runId ?? e.taskId }),
+    ...(toldElsewhere ? { toldElsewhere } : {}),
+    escalate: async (e, firstAt) => {
+      const issues = w.issues();
+      const unfiled = issueGatewayUnfiled(issues);
+      // W1-T18954: the episode and reason last ledgered, on disk so that a restarted daemon does not ledger them again.
+      const marker = join(escalationSpoolDir(w.stateDir), `${escalationSpoolKey(e)}${NOT_FILED_SUFFIX}`);
+      if (unfiled !== undefined && readJson<string>(marker) === `${firstAt} ${unfiled}`) return "";
+      const url = await escalateAsync(e, { issues: retryingDedupRead(issues), ledgerPath: w.ledgerPath, runId: e.runId ?? e.taskId });
+      if (unfiled === undefined) rmSync(marker, { force: true });
+      else writeAtomic(marker, JSON.stringify(`${firstAt} ${unfiled}`));
+      return url;
+    },
+    reopen: async (url, e) => {
+      const issues = w.issues();
+      // Only in the repository this daemon's alerts go to now: a page left in another one may be public.
+      if (!issues.reopenWithComment || issueGatewayRepository(issues)?.toLowerCase() !== issueUrlRepository(url)?.toLowerCase()) return false;
+      try {
+        await issues.reopenWithComment(url, `This condition came back after its page was closed.\n\n${renderIssueBody(e)}`);
+        return true;
+      } catch (error) {
+        // deliberate: a page that cannot be reopened (deleted, locked, a failed call) is replaced by a new one, and this row says why.
+        ledger(w.stateDir, e.taskId, HOST_ESCALATION_STEPS.drainFailed, { key: escalationSpoolKey(e), kind: "reopen", issue_url: url,
+          error: String((error as Error)?.message ?? error) });
+        return false;
+      }
+    },
     close: async (url, body) => {
       const issues = forUrl(url);
       if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");

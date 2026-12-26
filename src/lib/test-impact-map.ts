@@ -1,12 +1,13 @@
 /**
  * W1-T6083 — WHICH SUITES EXECUTED THE CODE A CHANGE TOUCHES, read from one main coverage run, in
- * SHADOW beside the floor and the narrow arm.
+ * SHADOW beside the floor and the narrow arm. W1-T18629: one part is live, {@link executedSuites}: CI adds the
+ * suites that executed a changed, rarely run function to the narrow selection. It can only add.
  *
  * The import graph cannot narrow an ordinary src/ change: src/run-task.ts reaches 447 of 453 src
  * modules, so ~2,380 of ~2,700 suites reach almost anything (MEASURED 2026-10-06). V8 can: each
  * coverage shard already writes one report per test process. This module turns those reports into
  * an IMPACT MAP — for every src/, scripts/ and bin/ file, the suites that LOADED it and, per
- * function, the suites that EXECUTED it — and selects from it. Nothing here changes what runs.
+ * function, the suites that EXECUTED it — and selects from it. The impact arm changes nothing that runs.
  *
  * SOUNDNESS RULES, each with a test in test/each-test-files-executed-source-blocks-select-in-shadow:
  *   - a changed test selects itself, and the census (path-reading) suites stay selected by path;
@@ -1003,12 +1004,19 @@ export function impactArmSelection(input: ImpactArmInput, ctx: ImpactArmContext)
 }
 
 type Run = (cmd: string, args: string[], opts: { cwd: string; encoding: "utf8" }) => { status: number | null; stdout: string; stderr: string };
-const defaultRun: Run = (cmd, args, opts) => spawnSync(cmd, args, opts);
+/** W1-T18629: src/run-task.ts is over the 1 MiB a spawn returns by default, so its text and any diff that large read as failed. */
+const defaultRun: Run = (cmd, args, opts) => spawnSync(cmd, args, { ...opts, maxBuffer: 1 << 28 });
+/** Git in the checkout at `root`, and one file's text at a ref: undefined when git has none. */
+const gitIn = (root: string, run: Run) => (args: string[]) => run("git", args, { cwd: root, encoding: "utf8" });
+const textAt = (root: string, run: Run, ref: string) => (path: string): string | undefined => {
+  const r = gitIn(root, run)(["show", `${ref}:${path}`]);
+  return r.status === 0 ? r.stdout : undefined;
+};
 
 /** The map's drift against `base` in `root`: whether the base descends from the map's sha, how
  *  many commits apart, and what changed between. A git failure is a named problem, never a zero. */
 export function impactDrift(root: string, mapSha: string, base: string, run: Run = defaultRun): ImpactArmInput["drift"] {
-  const git = (args: string[]) => run("git", args, { cwd: root, encoding: "utf8" });
+  const git = gitIn(root, run);
   const anc = git(["merge-base", "--is-ancestor", mapSha, base]);
   if (anc.status === 1) return { changedSinceMap: [], problem: `${base} does not descend from ${mapSha}` };
   if (anc.status !== 0) return { changedSinceMap: [], problem: `git merge-base failed: ${(anc.stderr ?? "").trim().slice(0, 200)}` };
@@ -1025,9 +1033,54 @@ export function impactDrift(root: string, mapSha: string, base: string, run: Run
 export function readImpactArmInput(root: string, mapPath: string, base: string, diffText: string, run: Run = defaultRun): ImpactArmInput {
   const { map, problem } = readImpactMap(mapPath);
   const drift = map ? impactDrift(root, map.sha, base, run) : { changedSinceMap: [] };
-  const baseText = (path: string) => {
-    const r = run("git", ["show", `${base}:${path}`], { cwd: root, encoding: "utf8" });
-    return r.status === 0 ? r.stdout : undefined;
+  return { ...(map ? { map } : { mapProblem: problem }), diffText, drift, baseText: textAt(root, run, base) };
+}
+
+/** W1-T18629: how many suites may have executed a changed function (or loaded a changed module) before that says
+ *  nothing about which of them asserts on it. MEASURED 2026-12-24 on 39 real failures the narrow selection missed in
+ *  seven days: 200 picks 13 of them for 15.7 more test minutes a pull request (on 170); 300 picks the same 13 for
+ *  19.4, and 2,000 picks 19 for 45. Code that more suites run is left to the full run on main.
+ *  PRIMARY CONTROL: it alone decides whether a changed function adds its suites. */
+export const EXECUTED_SUITE_LIMIT = 200;
+
+/** The suites that ran the changed code when the map was taken, or why there is no answer. */
+export interface ExecutedSuites {
+  suites: string[];
+  problem?: string;
+}
+
+/** W1-T18629: the suites `map` saw execute a changed function body, or load a file changed outside one, wherever at
+ *  most `limit` suites did. It answers only "this suite ran that code", so a caller may ADD these suites to a selection
+ *  and may never drop one because it is absent here. `diffText` runs from the map's own sha to the change, so its old
+ *  lines are the map's lines even where main moved a changed file since. */
+export function executedSuites(
+  diffText: string,
+  map: ImpactMap,
+  text: { base: (path: string) => string | undefined; head: (path: string) => string | undefined },
+  limit = EXECUTED_SUITE_LIMIT,
+): string[] {
+  const picked = new Set<string>();
+  const take = (ids: readonly number[]) => {
+    if (ids.length <= limit) for (const i of ids) picked.add(map.suites[i]!);
   };
-  return { ...(map ? { map } : { mapProblem: problem }), diffText, drift, baseText };
+  for (const touch of impactTouches(diffText, map, text)) {
+    const file = map.files[touch.path];
+    if (!file) continue; // no process loaded it on the map's sha, so no suite is known to run it
+    if (touch.moduleScope) take(file.loadedBy);
+    const edited = new Set(touch.functions);
+    for (const row of file.functions) if (edited.has(`${row[0]}:${row[1]}`)) take(row.slice(2));
+  }
+  return [...picked].filter((s) => SUITE.test(s)).sort();
+}
+
+/** {@link executedSuites} for a checkout: the map at `mapPath`, and each changed code file's text and diff read through
+ *  git. A missing map or a failed git read is a named problem with no suites, so the caller's selection stands. */
+export function readExecutedSuites(root: string, mapPath: string, changed: readonly string[], run: Run = defaultRun): ExecutedSuites {
+  const { map, problem } = readImpactMap(mapPath);
+  if (!map) return { suites: [], problem: problem! };
+  const code = changed.filter((f) => map.files[f] !== undefined);
+  if (code.length === 0) return { suites: [] };
+  const diff = gitIn(root, run)(["diff", "-U0", "--no-renames", map.sha, "HEAD", "--", ...code]);
+  if (diff.status !== 0) return { suites: [], problem: `git could not compare HEAD with the map's ${map.sha}: ${(diff.stderr ?? "").trim().slice(0, 200)}` };
+  return { suites: executedSuites(diff.stdout, map, { base: textAt(root, run, map.sha), head: textAt(root, run, "HEAD") }) };
 }

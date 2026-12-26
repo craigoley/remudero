@@ -136,7 +136,7 @@ export function renderContinuationPrompt(subject: string, remaining: string | un
     : "make the terminal commit (a conventional subject, never `wip:` or `chore(wip):` or `chore(checkpoint):`), `git push origin HEAD`, and end with the REPORT from before.";
   return (
     `Your branch tip is a checkpoint, not a finished build: "${subject.trim()}". ${left} ` +
-    `Finish that remaining work now, run \`rmd preflight --fast\` and fix what it reports, then ${finish} ` +
+    `Finish that remaining work now, run \`rmd preflight --fast --light\` and fix what it reports, then ${finish} ` +
     "The terminal message must not be a checkpoint. Local validation checks the commit range too; " +
     "legacy checkpoint history remains unfinished, not exempt from those gates."
   );

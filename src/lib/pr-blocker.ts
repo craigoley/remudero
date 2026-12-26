@@ -44,6 +44,10 @@ export function blockerOwnerModule(owner: string): string | undefined {
     ? PR_BLOCKER_OWNER_MODULES[owner as keyof typeof PR_BLOCKER_OWNER_MODULES] : undefined;
 }
 
+/** W1-T17721 — why a fix dispatch is held. `escalated`: the hold told a person, so no lane will move it (#10551).
+ *  `live-ci`: a CI run for the head is still going. `retry`: any other cause, with the next retry booked. */
+export type DispatchHeld = "escalated" | "live-ci" | "retry";
+
 export interface BlockerFacts {
   baseRedStandDown?: boolean;
   baseCaused?: boolean;
@@ -56,9 +60,10 @@ export interface BlockerFacts {
   ownRed?: boolean;
   /** A green, reviewed PR an operator merge hold stands over (W1-T1000002): it is waiting on a person, not on arming. */
   operatorHold?: boolean;
-  /** A fix dispatch the backstop holds at this head after escalating: no lane can move it, so it is
-   *  escalated — never the `conflict-rebase` or `fix-lane` owner that is not going to act (#10551). */
-  dispatchHeld?: boolean;
+  /** W1-T17135: the risk judge's refusal of this head stands, so it waits for a person's decision, not for its arm. */
+  riskRefusalStands?: boolean;
+  /** W1-T17721: why this pass held a fix dispatch at this head, when it did. */
+  dispatchHeld?: DispatchHeld;
   /** W1-T9633: the security merge policy refused this head's newest arm attempt. */
   securityArmRefusal?: SecurityArmRefusal;
 }
@@ -137,12 +142,16 @@ export function finalBlocker(ruleBlocker: PrBlocker, facts: BlockerFacts): PrBlo
   if (facts.reviewerEvidenceUnreadable) return "other";
   if (facts.planProofUnrunnable) return "plan-proof-unrunnable";
   if (facts.strikesExhausted) return "strikes-exhausted";
-  if (facts.dispatchHeld) return "escalated";
+  if (facts.dispatchHeld === "escalated") return "escalated";
+  if (facts.dispatchHeld === "live-ci") return "awaiting-ci";
+  // The lane that retries owns the wait, and that blocker's backstop still reports a hold that lasts too long.
+  if (facts.dispatchHeld === "retry") return ruleBlocker === "conflict" ? "conflict" : "own-red";
   if (facts.ownRed) return "own-red";
   if (facts.mergeable && facts.operatorHold) return "operator-hold";
-  if (facts.mergeable && !facts.autoMergeArmed && facts.securityArmRefusal) {
-    return facts.securityArmRefusal.state === "blocked" ? "security-alert-hold" : "security-unknown-hold";
-  }
+  const securityRefusal = facts.mergeable && !facts.autoMergeArmed ? facts.securityArmRefusal?.state : undefined;
+  if (securityRefusal === "blocked") return "security-alert-hold";
+  if (facts.mergeable && facts.riskRefusalStands) return "escalated";
+  if (securityRefusal === "unknown") return "security-unknown-hold";
   if (facts.mergeable) return facts.autoMergeArmed ? "armed-idle" : "awaiting-arm";
   return ruleBlocker;
 }
@@ -205,7 +214,7 @@ export function blockerFields(blocker: PrBlocker, prior: PriorBlocker | undefine
   const source = continues ? prior.sinceSource : prior?.since === undefined ? "first-seen" : undefined;
   return {
     blocker,
-    blocker_owner: blocker === "plan-proof-unrunnable" && !planRepairCapable ? "NONE" : PR_BLOCKER_OWNERS[blocker],
+    blocker_owner: blockerOwner(blocker, planRepairCapable),
     blocker_since: since,
     blocker_age_ms: Math.max(0, now - Date.parse(since)),
     ...(source ? { blocker_since_source: source } : {}),

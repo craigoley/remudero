@@ -127,3 +127,75 @@ test("daemon compression digests ignore comments and catch executable edits", ()
   }
   assert.notEqual(emittedDigest("function f() { return 1; }"), emittedDigest("function f() { return\n1; }"));
 });
+
+// W1-T18127 recompresses the same module. compressionPinBase does not activate on an extended test file, so
+// compare while this title is absent at the merge base; after merge, later executable edits stay free.
+function preCompressionSource(): string | undefined {
+  const sourcePath = "src/lib/daemon.ts";
+  const added = compressionPinBase(sourcePath, import.meta.url);
+  if (added !== undefined) return added;
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+    assert.equal(result.status, 0, `git ${args[0]} failed: ${result.error ?? result.stderr}`);
+    return result.stdout;
+  };
+  const base = git("merge-base", "origin/main", "HEAD").trim();
+  const oldTest = git("show", `${base}:test/daemon/compress-src-lib-daemon-ts.test.ts`);
+  if (oldTest.includes("W1-T18127: the compressed file keeps its executable tokens")) return undefined;
+  return git("show", `${base}:${sourcePath}`);
+}
+
+test("W1-T18127: comment compression preserves executable code", (t) => {
+  const before = preCompressionSource();
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  assert.equal(executableDigest(source), executableDigest(before), "non-comment code lines match");
+  assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript and ASI match");
+  const previous = countCommentLines(before, "src/lib/daemon.ts").comments;
+  const comments = countCommentLines(source, "src/lib/daemon.ts").comments;
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+  assert.ok(comments < previous, `comment lines decrease: ${comments} >= ${previous}`);
+});
+
+test("W1-T18127: the compressed file keeps its executable tokens", () => {
+  const before = preCompressionSource();
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "executable tokens match the pre-compression source");
+});
+
+test("daemon.ts keeps the whole sentences that a comment compression had cut", () => {
+  const comments = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8").replace(/\n\s*(?:\*|\/\/)\s*/g, " ");
+  for (const sentence of [
+    "Never clamped to the policy row's max: no fixed ceiling. A hang never settles, so it never widens the sample.",
+    "this interval is itself a route into a concurrent pass that the wall-clock bound does not cover, so {@link SweepLiveness} excludes the duplicate (W1-T2582).",
+  ]) assert.ok(comments.includes(sentence), sentence);
+});
+
+test("W1-T19043: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase("src/lib/daemon.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens survive compression");
+  assert.equal(executableDigest(source), executableDigest(before), "non-comment code lines match");
+  assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript and ASI match");
+  const previous = countCommentLines(before, "src/lib/daemon.ts").comments;
+  const comments = countCommentLines(source, "src/lib/daemon.ts").comments;
+  const bytes = (text: string) => parse(text, { sourceType: "module", plugins: ["typescript"] })
+    .comments!.reduce((sum, comment) => sum + Buffer.byteLength(comment.value), 0);
+  t.diagnostic(`comment lines: ${previous} -> ${comments}; comment bytes: ${bytes(before)} -> ${bytes(source)}`);
+  assert.ok(previous > 0 && comments > 0, "both measurements see comments");
+  assert.ok(comments < previous, "comment lines decrease from the pre-compression source");
+  assert.ok(bytes(source) < bytes(before), "comment bytes decrease; rewrapping alone is insufficient");
+});
+
+test("W1-T19043: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase("src/lib/daemon.ts", import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, "src/lib/daemon.ts"), "utf8");
+  const tokens = executableTokens(before);
+  assertSameTokens(executableTokens(source), tokens, "a changed statement fails the shared comparator");
+  assert.throws(() => assertSameTokens(executableTokens(`${source}\nvoid 0;\n`), tokens, "planted statement"),
+    assert.AssertionError);
+});

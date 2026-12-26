@@ -3,7 +3,7 @@ import {
   type DecisionAnsweredRow, type PullRequestChanges,
 } from "./decision-model.js";
 import type { Config } from "./config.js";
-import { openLedgerUnion } from "./ledger-union.js";
+import { fingerprintLedgerLine, openLedgerUnion } from "./ledger-union.js";
 import { loadMounts, loadMountsWithFallback, mountsPath, type DecisionCandidate, type Mounts } from "./mounts.js";
 import { INSTRUMENT_SURFACE } from "./review.js";
 import { decisionAnsweredTypedAnswers, scoreTypedAnswers, type TypedAnswerRow, type TypedAnswerScores } from "./typed-answer-scores.js";
@@ -302,20 +302,29 @@ export async function printedReviewTriageScores(stateDir: string): Promise<strin
   return reviewTriageScoreLines(reviewTriageScores(await readReviewTriageLines(stateDir)));
 }
 
-/** Every ledger row the scorer reads: triage answers and the review rows that settle needs_human. */
+/**
+ * Every ledger row the scorer reads: triage answers and the review rows that settle needs_human. W1-T18981: a line that
+ * two ledger files hold counts once, and is known by its digest, so no row's text stays in memory.
+ */
 export async function readReviewTriageLines(stateDir: string): Promise<Record<string, unknown>[]> {
   const lines: Record<string, unknown>[] = [];
+  const seen = new Set<string>();
+  let digest = "";
   // Keep the history-wide score, but let the union reader skip every unrelated ledger step.
   // These are the only records consumed below: triage answers and review outcomes for a head.
   for await (const line of openLedgerUnion(stateDir, {
     step: [DECISION_ANSWERED_STEP, REVIEW_POSTED_STEP, REVIEW_POST_REFUSED_STEP, REVIEW_VERDICT_CONFLICT_STEP,
       "review.cannot_evaluate_escalated"], dedupe: false,
+    onAcceptedRecord: (_row, raw) => { digest = fingerprintLedgerLine(raw); },
   })) {
-    if (line.step === DECISION_ANSWERED_STEP ? line.role === REVIEW_TRIAGE_ROLE
-      : typeof line.head_sha === "string" && (line.step === REVIEW_POSTED_STEP
+    if (seen.has(digest)) continue;
+    seen.add(digest);
+    if (line.step === DECISION_ANSWERED_STEP) { if (line.role === REVIEW_TRIAGE_ROLE) lines.push(line); }
+    // W1-T18832: a review outcome is read from these four fields; the rest of its row is prose.
+    else if (typeof line.head_sha === "string" && (line.step === REVIEW_POSTED_STEP
         || line.step === REVIEW_POST_REFUSED_STEP || line.step === REVIEW_VERDICT_CONFLICT_STEP
         || ESCALATED_STEP.test(String(line.step))))
-      lines.push(line);
+      lines.push({ step: line.step, head_sha: line.head_sha, outcome: line.outcome, state: line.state });
   }
   return lines;
 }

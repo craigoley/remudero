@@ -30,7 +30,7 @@
  * real money, ghost branches and PRs. A shifted clock does not make a paid spawn cheaper.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative, sep } from "node:path";
 import { isMainModule } from "./lib/argv.mjs";
@@ -51,7 +51,7 @@ export const SWEEP_BUDGET_MS = 27 * 60 * 1000;
  * "fails by +N days" rather than only "fails at +400". Only ever run for an already-failing suite,
  * so this costs nothing on a green sweep.
  */
-export const FUSE_LADDER_DAYS = [0, 7, 14, 30, 90, 180, 400];
+export const FUSE_LADDER_DAYS = [0, 1, 7, 14, 30, 90, 180, 400];
 
 /**
  * NEVER RUN. These reach the real worker spawn primitive with no stub.
@@ -296,9 +296,11 @@ export function bisectFuse(suite, run = runSuite) {
   return null;
 }
 
+const everyFailingTitle = (output) => [...output.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1].trim());
+
 /** The failing test titles, so the report names them rather than saying "a suite failed". */
 export function failingTitles(output) {
-  return [...output.matchAll(/^not ok \d+ - (.+)$/gm)].map((m) => m[1].trim()).slice(0, 5);
+  return everyFailingTitle(output).slice(0, 5);
 }
 
 /** W1-T1104: the first raw TAP diagnostic block under the first `not ok`, so a report read where nobody can log in carries WHY, not only the title. */
@@ -323,9 +325,17 @@ export function parseShard(spec) {
   return i >= 1 && i <= n && n <= 64 ? { i, n } : null;
 }
 
-/** W1-T5102: shard i of n takes name-sorted positions k with k % n === i - 1, never the git-history order. */
-export function shardSlice(suites, i, n) {
-  return [...suites].sort().filter((_, k) => k % n === i - 1);
+// A standalone sweep copy has neither the packer nor its durations.
+const TIER_MODULE = new URL("./test-tier-manifest.mjs", import.meta.url);
+const tier = existsSync(TIER_MODULE) ? await import(TIER_MODULE.href) : undefined;
+const suiteDurations = () => tier?.loadManifest(join(REPO, tier.DEFAULT_MANIFEST_RELATIVE_PATH));
+
+/** W1-T18722: shard i of n by CI's recorded suite durations; with none, name order in turn. Never the git-history order. */
+export function shardSlice(suites, i, n, manifest = suiteDurations()) {
+  const names = [...suites].sort();
+  if (!tier || !manifest) return names.filter((_, k) => k % n === i - 1);
+  const byFile = new Map(names.map((s) => [`test/${s}.test.ts`, s]));
+  return tier.balanceFilesByDuration([...byFile.keys()], manifest, n)[i - 1].map((file) => byFile.get(file)).sort();
 }
 
 const BROWSER_RE = /chromium\.launch\(|browser-absence/;
@@ -352,16 +362,20 @@ function* syntaxNodes(node) {
 const callName = (callee) => callee.type === "MemberExpression" ? callee.property.value : callee.value;
 const bindingKey = (node) => `${node.ctxt}:${node.value}`;
 
-function failingTestBodies(source, titles) {
-  if (parseSync === undefined || !source) return [];
-  const wanted = new Set(titles.filter(title => !title.endsWith(".test.ts")));
-  const found = new Map();
-  let file;
-  try { file = parseSync(source, { syntax: "typescript", target: "es2022", decorators: true }); }
+function parseSuite(source) {
+  if (parseSync === undefined || !source) return undefined;
+  try { return parseSync(source, { syntax: "typescript", target: "es2022", decorators: true }); }
   catch (error) {
     if (error.code !== "GenericFailure") throw error;
-    return [];
+    return undefined;
   }
+}
+
+function failingTestBodies(source, titles) {
+  const file = parseSuite(source);
+  if (!file) return [];
+  const wanted = new Set(titles.filter(title => !title.endsWith(".test.ts")));
+  const found = new Map();
   for (const node of syntaxNodes(file)) {
     if (node.type !== "CallExpression") continue;
     const name = callName(node.callee);
@@ -393,19 +407,26 @@ function comparisonInputs(node, constants, seen = new Set()) {
   return inputs;
 }
 
-function testClockCause(body, source, suite) {
-  const nodes = [...syntaxNodes(body)];
-  const constants = new Map();
+function expiringFixtures(text, suite) {
+  return fixtureCensus.censusExpiringFixtures({
+    files: [`test/${suite}.test.ts`], readFile: () => text, now: 0, thresholdDays: 0, marginDays: Infinity,
+  }).reported.length > 0;
+}
+
+function constantBindings(nodes, constants = new Map()) {
   for (const node of nodes) {
     if (node.type !== "VariableDeclaration" || node.kind !== "const") continue;
     for (const { id, init } of node.declarations) if (id.type === "Identifier" && init) constants.set(bindingKey(id), init);
   }
+  return constants;
+}
+
+function testClockCause(body, source, suite) {
+  const nodes = [...syntaxNodes(body)];
+  const constants = constantBindings(nodes);
   const comparesLiteral = nodes.some(node => node.type === "BinaryExpression" && CLOCK_COMPARISON.test(node.operator) && comparisonInputs(node, constants) === 3);
   const clockBoundary = nodes.some(node => node.type === "CallExpression" && CLOCK_BOUNDARY.test(callName(node.callee)));
-  const dateLiteral = comparesLiteral || fixtureCensus.censusExpiringFixtures({
-    files: [`test/${suite}.test.ts`], readFile: () => source.subarray(body.span.start - 1, body.span.end - 1).toString(),
-    now: 0, thresholdDays: 0, marginDays: Infinity,
-  }).reported.length > 0;
+  const dateLiteral = comparesLiteral || expiringFixtures(source.subarray(body.span.start - 1, body.span.end - 1).toString(), suite);
   if (dateLiteral && !clockBoundary) return "date-literal";
   if (clockBoundary && !dateLiteral) return "clock-mismatch";
   return undefined;
@@ -417,13 +438,50 @@ function shiftedFailureCause(source, titles, suite) {
   return causes.every(cause => cause === causes[0]) ? causes[0] : undefined;
 }
 
+/**
+ * True when a failing test compares a date literal with a real clock, whatever else that test does. A failing test
+ * that cannot be found in the source (a computed or repeated title) is answered from the whole file. Undefined when the
+ * source cannot be parsed: that suite stays drift, because nothing shows it holds no date.
+ */
+function failsOnDateLiteral(source, titles, suite) {
+  const file = parseSuite(source);
+  if (!file) return undefined;
+  const bodies = failingTestBodies(source, titles);
+  const constants = constantBindings(syntaxNodes(file));
+  const bytes = Buffer.from(source);
+  return (bodies.length ? bodies : [file]).some(body =>
+    [...syntaxNodes(body)].some(node => node.type === "BinaryExpression" && CLOCK_COMPARISON.test(node.operator) && comparisonInputs(node, constants) === 3)
+    || expiringFixtures(body === file ? source : bytes.subarray(body.span.start - 1, body.span.end - 1).toString(), suite));
+}
+
+/**
+ * A suite that already fails ONE day ahead is failing on the probe, not on a date. The shift moves this process's
+ * clock only: a child process, a shell script or a worker thread keeps the real one, so any gap at all looks like
+ * lost time. Measured 2026-12-21 on the suites the sweep had been naming, some for two weeks: all 18 that still
+ * failed at +7 days failed at +1 day too, and every suite that passed at +1 passed at +7. A real date that expires tomorrow says so in its own test
+ * body (`dateLiteral`), beside a child process or not, and stays drift; any other one turns main red the next day, which no sweep can beat.
+ */
+export function isProbeArtifact({ fuse, dateLiteral }) {
+  return fuse === 1 && dateLiteral === false;
+}
+
+/** The classification once every failing suite has its fuse: probe artifacts are reported, never counted as drift. */
+export function withoutProbeArtifacts({ newDrift, staleExclusions, ceiling }, rows) {
+  const probe = rows.filter(isProbeArtifact);
+  const names = new Set(probe.map((d) => d.suite));
+  const drift = rows.filter((d) => !names.has(d.suite));
+  const fresh = newDrift.filter((d) => !names.has(d.suite));
+  return { drift, probe, newDrift: fresh, ok: fresh.length === 0 && drift.length <= ceiling && staleExclusions.length === 0 };
+}
+
 /** The report row for one drifting suite: its fuse bound, failing titles and first TAP detail. */
 export function describeDrift(row, run = runSuite, read = readSuiteText) {
   const output = row.output ?? "";
   const fuse = bisectFuse(row.suite, run);
   const titles = failingTitles(output);
   const cause = fuse === 0 ? undefined : shiftedFailureCause(read(row.suite), titles, row.suite);
-  return { suite: row.suite, fuse, titles, detail: firstFailureDetail(output), cause };
+  const dateLiteral = fuse === 1 ? failsOnDateLiteral(read(row.suite), everyFailingTitle(output), row.suite) : undefined;
+  return { suite: row.suite, fuse, titles, detail: firstFailureDetail(output), cause, dateLiteral };
 }
 
 function likelyFix({ fuse, cause }) {
@@ -444,7 +502,7 @@ export function headerLines(candidates, runnable) {
 }
 
 /** The report a single sweep and the W1-T5102 merge both print, as log lines. Pure. */
-export function renderReport({ drift, newDrift, staleExclusions, unreached, browsers = [], ceiling, ok, runnable, artifacts = CLOCK_ARTIFACTS }) {
+export function renderReport({ drift, probe = [], newDrift, staleExclusions, unreached, browsers = [], ceiling, ok, runnable, artifacts = CLOCK_ARTIFACTS }) {
   const out = [""];
   if (unreached.length) {
     out.push(`UNREACHED — ${unreached.length} suite(s) not run inside the ${SWEEP_BUDGET_MS / 60000}-minute budget (oldest-touched last): ${unreached.slice(0, 10).join(", ")}${unreached.length > 10 ? ` + ${unreached.length - 10} more` : ""}`);
@@ -492,6 +550,10 @@ export function renderReport({ drift, newDrift, staleExclusions, unreached, brow
       out.push(`\nAT CEILING — ${drift.length} drifting suite(s) matches the recorded ceiling of ${ceiling} exactly.`);
     }
   }
+  if (probe.length) {
+    out.push(`\nPROBE ARTIFACTS — ${probe.length} suite(s) fail one day ahead, because a child process or script keeps the real clock. Not drift, and no one is paged:`);
+    for (const d of probe) out.push(`  test/${d.suite}.test.ts`);
+  }
   if (staleExclusions.length) {
     out.push(`\nSTALE EXCLUSIONS — ${staleExclusions.length} suite(s) listed as clock artifacts now PASS shifted.`);
     out.push(`Their stated mechanism no longer holds; remove them from CLOCK_ARTIFACTS in scripts/clock-sweep.mjs.`);
@@ -507,16 +569,21 @@ export function renderReport({ drift, newDrift, staleExclusions, unreached, brow
     // Counted from what actually RAN, never `runnable.length - CLOCK_ARTIFACTS.size` (negative under
     // `--only`); drifting suites within the ceiling are not "immune" either (W1-T1128).
     const artifactsRun = runnable.filter((s) => isExcluded(artifacts, s)).length;
-    const immune = runnable.length - artifactsRun - drift.length;
+    const immune = runnable.length - artifactsRun - drift.length - probe.length;
     const notes = [];
     if (artifactsRun) notes.push(`${artifactsRun} known artifact(s) still failing as expected`);
+    if (probe.length) notes.push(`${probe.length} failing only on the probe's own clock`);
     if (drift.length) notes.push(`${drift.length} drifting suite(s) within the ceiling (see above)`);
     out.push(`\nPASS — ${immune} suite(s) immune at +${SWEEP_SHIFT_DAYS}d` + (notes.length ? `; ${notes.join("; ")}.` : "."));
   }
   return out;
 }
 
-const writeJsonFile = (path, value) => writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
+const writeJsonFile = (path, value) => {
+  const temporary = `${path}.${process.pid}.tmp`;
+  writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`);
+  renameSync(temporary, path);
+};
 
 // Every collaborator injected LAST with a real default, so the CLI call stays `main()` while a
 // test can exercise the list / pass / drift / stale-exclusion paths without spawning anything.
@@ -588,12 +655,18 @@ export function main({
   const results = new Map();
   let done = 0;
   const started = now();
+  const saveResults = (drift, complete) => writeJson(resultsOut, {
+    version: 1, shard: shard.i, of: shard.n, candidates: candidates.length, runnable: runnable.length, order,
+    elapsedMs: now() - started, ran: [...results.keys()], unreached: ordered.slice(done),
+    results: [...results].map(([suite, r]) => ({ suite, failed: r.failed, ms: r.ms })), drift, complete,
+  });
   for (const suite of ordered) {
     if (now() - started >= SWEEP_BUDGET_MS) break;
     const suiteStarted = sharded ? now() : undefined;
     const r = run(suite, SWEEP_SHIFT_DAYS);
     results.set(suite, sharded ? { ...r, ms: now() - suiteStarted } : r);
     done++;
+    if (sharded) saveResults([], false);
     const verdict = r.failed ? (isExcluded(artifacts, suite) ? "fail (known artifact)" : "FAIL") : "ok";
     write(`  [${String(done).padStart(3)}/${slice.length}] ${verdict.padEnd(21)} ${suite}\n`);
   }
@@ -601,21 +674,18 @@ export function main({
 
   if (sharded) {
     const drift = [...results].filter(([s, r]) => r.failed && !isExcluded(artifacts, s)).map(([suite, r]) => describeDrift({ suite, ...r }, run, readSuite));
-    writeJson(resultsOut, {
-      version: 1, shard: shard.i, of: shard.n, candidates: candidates.length, runnable: runnable.length, order,
-      elapsedMs: now() - started, ran: [...results.keys()], unreached,
-      results: [...results].map(([suite, r]) => ({ suite, failed: r.failed, ms: r.ms })), drift,
-    });
+    saveResults(drift, true);
     if (unreached.length) log(`\nUNREACHED — ${unreached.length} suite(s) not run inside the ${SWEEP_BUDGET_MS / 60000}-minute budget: ${unreached.slice(0, 10).join(", ")}${unreached.length > 10 ? ` + ${unreached.length - 10} more` : ""}`);
     log(`\nshard ${shard.i}/${shard.n} wrote ${resultsOut}: ${results.size} run, ${drift.length} failing; the merge classifies them.`);
     return unreached.length ? 1 : 0;
   }
 
-  const { drifted, newDrift, staleExclusions, ok: classified } = classifySweep(results, artifacts, ceiling, recorded);
+  const classes = classifySweep(results, artifacts, ceiling, recorded);
+  const { staleExclusions } = classes;
+  const { drift, probe, newDrift, ok: classified } = withoutProbeArtifacts(classes, classes.drifted.map((d) => describeDrift(d, run, readSuite)));
   const browsers = browserSuites(runnable, readSuite);
   const ok = classified && unreached.length === 0 && browsers.length === 0 && problems.ambiguous.length === 0;
-  const drift = drifted.map((d) => describeDrift(d, run, readSuite));
-  for (const line of renderReport({ drift, newDrift, staleExclusions, unreached, browsers, ceiling, ok, runnable, artifacts })) log(line);
+  for (const line of renderReport({ drift, probe, newDrift, staleExclusions, unreached, browsers, ceiling, ok, runnable, artifacts })) log(line);
   return ok ? 0 : 1;
 }
 

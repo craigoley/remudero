@@ -33,6 +33,7 @@ import { guardedAuthorEntry, MacAuthorCapacityRefusal, macAuthorMemorySeams, mac
 import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
 import { authorPushEligibility, failingTestsFromTap, preexistingReds, PUSH_STAGES } from './lib/author-push-eligibility.mjs';
+import { authorTaskHoldLine, readTaskHoldInChild } from './lib/author-task-hold.mjs';
 export { authorPushEligibility, failingTestsFromTap, preexistingReds } from './lib/author-push-eligibility.mjs';
 
 /** The exit status of a run whose selection the host cannot carry: distinct from pass (0) and fail (1). */
@@ -118,15 +119,22 @@ export function deadlineHostBudget(budget, { deadline, now = Date.now(), grant }
     inputs: { ...budget.inputs, deadline, pricedAtMs: now, shutdownReserveMs: AUTHOR_SHUTDOWN_RESERVE_MS } };
 }
 
-/** The priced cost of `suites` in suite-milliseconds: each at its manifest duration, an unknown file at the
- *  manifest median, never below {@link AUTHOR_MIN_SUITE_COST_MS}; times the author runtime safety factor. */
+const manifestFiles = (manifest) => (manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} });
+
+/** The raw price of one suite: its manifest duration, an unknown file at the manifest median, never below
+ *  {@link AUTHOR_MIN_SUITE_COST_MS}. */
+const rawSuiteCostMs = (suite, files, median) =>
+  Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+
+/** The priced cost of `suites` in suite-milliseconds: {@link rawSuiteCostMs} of each, times the author runtime
+ *  safety factor. It sorts the whole manifest for its median, so a caller that prices suites one by one shares it. */
 export function priceSelection(suites, manifest) {
-  const files = manifest?.files && typeof manifest.files === 'object' ? manifest : { files: {} };
+  const files = manifestFiles(manifest);
   const median = medianMeasuredDurationMs(files);
   let unmeasured = 0, total = 0;
   for (const suite of suites) {
     if (!(manifestEntryFor(files, suite) > 0)) unmeasured += 1;
-    total += Math.max(AUTHOR_MIN_SUITE_COST_MS, weightedDurationMs(suite, files, median));
+    total += rawSuiteCostMs(suite, files, median);
   }
   return { suites: suites.length, unmeasured, medianMs: median, rawMs: total,
     costMs: Math.ceil(total * AUTHOR_RUNTIME_SAFETY_FACTOR), safetyFactor: AUTHOR_RUNTIME_SAFETY_FACTOR };
@@ -147,23 +155,55 @@ export function capacityVerdict(suites, manifest, budget) {
     budgetSource: budget.source ?? 'legacy-wall-share' };
 }
 
+/** W1-T17921: the suites that failed in pull request CI in the last week, each with the number of branches it
+ *  failed on. The test gardener (src/lib/test-gardener.ts) keeps it. */
+export const RECENT_RED_SUITES_PATH = 'scripts/recent-red-suites.json';
+/** The share of the budget the recently red suites may use before the rest runs. */
+export const AUTHOR_RECENT_RED_SHARE = 1 / 4;
+
+/** The list `root` holds. One that is missing or cannot be read lists nothing and says why. */
+export function readRecentRedSuites(root, read = readFileSync) {
+  try {
+    const suites = JSON.parse(read(join(root, RECENT_RED_SUITES_PATH), 'utf8'))?.suites;
+    if (!suites || typeof suites !== 'object' || Array.isArray(suites) ||
+        Object.values(suites).some((count) => !positiveInteger(count))) throw new Error('it does not map suites to branch counts');
+    return { suites };
+  } catch (error) {
+    return { suites: {}, reason: error.code === 'ENOENT' ? `${RECENT_RED_SUITES_PATH} is missing`
+      : `${RECENT_RED_SUITES_PATH} is unreadable: ${error.message}` };
+  }
+}
+
 /**
  * The narrow subset of an over-capacity selection that fits, ordered by reach: the changed tests, then the
- * narrow candidate, then (only for an import-graph floor, never a full fallback) the rest cheapest first.
+ * narrow candidate, then the recently red suites, then (only for an import-graph floor, never a full fallback)
+ * the rest cheapest first. W1-T17921: `recentRed` maps a suite to the branches it recently failed on; those
+ * suites run most branches per second of cost first, inside {@link AUTHOR_RECENT_RED_SHARE} of the budget, and
+ * one that does not fit there stays in the rest. `joining` names suites outside the selection that may run in
+ * that share only, so a full fallback's partial set never grows past it.
  */
-export function fittingSubset(suites, manifest, budget, { changed = [], narrow = [], includeRest = true } = {}) {
+export function fittingSubset(suites, manifest, budget, { changed = [], narrow = [], includeRest = true, recentRed = {}, joining = [] } = {}) {
   const changedSet = new Set(changed), narrowSet = new Set(narrow);
   const tier = (suite) => (changedSet.has(suite) ? 0 : narrowSet.has(suite) ? 1 : 2);
-  const cost = (suite) => priceSelection([suite], manifest).costMs;
+  // Each suite is priced once, against one median: priced in every comparison, 5,100 suites took 6 CPU minutes to order.
+  const files = manifestFiles(manifest), median = medianMeasuredDurationMs(files);
+  const costs = new Map([...suites, ...joining].map((suite) => [suite, Math.ceil(rawSuiteCostMs(suite, files, median) * AUTHOR_RUNTIME_SAFETY_FACTOR)]));
+  const cost = (suite) => costs.get(suite);
   const ordered = [...suites].filter((suite) => includeRest || tier(suite) < 2)
     .sort((a, b) => tier(a) - tier(b) || cost(a) - cost(b) || a.localeCompare(b));
-  const ran = [];
+  const reds = [...costs.keys()].filter((suite) => tier(suite) === 2 && recentRed[suite] > 0)
+    .sort((a, b) => recentRed[b] / cost(b) - recentRed[a] / cost(a) || a.localeCompare(b));
+  const kept = new Set();
   let used = 0;
-  for (const suite of ordered) {
-    const next = cost(suite);
-    if (used + next <= budget.budgetMs) { ran.push(suite); used += next; }
-  }
-  const kept = new Set(ran);
+  const take = (candidates, limitMs) => {
+    for (const suite of candidates) {
+      if (!kept.has(suite) && used + cost(suite) <= limitMs) { kept.add(suite); used += cost(suite); }
+    }
+  };
+  take(ordered.filter((suite) => tier(suite) < 2), budget.budgetMs);
+  take(reds, Math.min(budget.budgetMs, used + budget.budgetMs * AUTHOR_RECENT_RED_SHARE));
+  take(ordered, budget.budgetMs);
+  const ran = [...kept];
   return { ran: ran.sort(), skipped: [...suites].filter((suite) => !kept.has(suite)).sort(), costMs: used };
 }
 
@@ -212,6 +252,18 @@ export function fullFallbackPartialSet({ root, changed, suites, fullRun, range, 
     modelled: [...new Set(modelled)].sort() };
   return { setAside, tiers, suites: [...new Set([...tiers.changed, ...tiers.setAsideReaders, ...tiers.modelled])].sort(),
     ...(unavailable.length > 0 ? { unavailable } : {}) };
+}
+
+/** The part of a full fallback's partial set that fits: changed tests, set-aside readers, recently red suites, then
+ *  the modelled rest. Recently red suites from outside the set join it (W1-T17921), unless a run that would meet its
+ *  runtime deadline without them would be refused with them. */
+export function partialFittingSubset(partial, manifest, budget, { recentRed, joining, meetsDeadline = () => true }) {
+  const fitting = (joined) => fittingSubset(partial.suites, manifest, budget, { changed: partial.tiers.changed,
+    narrow: partial.tiers.setAsideReaders, recentRed, joining: joined });
+  const subset = fitting(joining);
+  const joined = new Set(joining);
+  if (!subset.ran.some((suite) => joined.has(suite)) || meetsDeadline(subset.ran)) return subset;
+  return { ...fitting([]), joinRefused: 'the suites outside the partial set do not fit the runtime deadline' };
 }
 
 /** The W1-T9953 sentence a full-fallback run prints, ran or not: what ran locally and what is CI's. */
@@ -1009,7 +1061,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap }), host, admitHost = () => undefined,
   // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
   macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
-  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {} } = {}) {
+  testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {},
+  // W1-T17941: a test names its own reader, so no suite reads the live catalog.
+  readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild } = {}) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1222,6 +1276,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       receipt.affectedTestsNotRunReason = `commit trailers ${receipt.commitTrailers.state}; no selection, dependency, census, heavy slot, static or test phase was started`;
       throw new Error(receipt.commitTrailers.message);
     }
+    const ownTask = readTaskHold && commitTaskTrailersAtRange({ baseSha: receipt.baseSha, headSha: receipt.headSha, root, git })?.at(0)?.taskId;
+    const holdLine = ownTask && authorTaskHoldLine(ownTask, readTaskHold(ownTask, values['head-ref']));
+    if (holdLine) console.warn(holdLine);
     const selection = select(receipt.changedFiles, `${receipt.baseSha}...${receipt.headSha}`);
     // The narrow selection runs when it was computed and names a suite; else the floor; else all.
     const narrow = selection.fullRun ? undefined : selection.narrow;
@@ -1249,6 +1306,12 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
         fullRun: Boolean(selection.fullRun), range: `${receipt.baseSha}...${receipt.headSha}`, select });
       if (partial.unavailable) for (const why of partial.unavailable) console.log(`full-fallback partial set: ${why}`);
     }
+    // W1-T17921: the suites that recently went red in CI, which an over-budget selection runs early.
+    const recentRed = readRecentRedSuites(root);
+    receipt.recentRed = { listed: Object.keys(recentRed.suites).length, ran: 0, ...(recentRed.reason ? { reason: recentRed.reason } : {}) };
+    if (recentRed.reason) console.log(`recently red suites: not used; ${recentRed.reason}`);
+    // A repo-wide count suite imports nothing that names the change, so no reach arm puts it in the partial set.
+    const joining = partial ? receipt.suites.filter((suite) => recentRed.suites[suite] > 0 && !partial.suites.includes(suite)) : [];
     if (!values['dry-run']) {
       let dependencyBefore=authorDependencyProvenance(root);
       // W1-T11468: a checkout's own seed materialization behind its lockfile is re-primed once, then re-checked.
@@ -1457,7 +1520,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
             if (testsReused) cancelSuites('affected-tests reused: every selected suite passed in the last run');
             else {
               // W1-T9951: a selection naming no suite leaves the line; one that names suites waits its turn here.
-              if ((partial ? partial.suites : receipt.suites).length === 0) cancelSuites('the selection names no suite');
+              if ((partial ? [...partial.suites, ...joining] : receipt.suites).length === 0) cancelSuites('the selection names no suite');
               else admitSuites();
               // W1-T7809: price the selection against what this host can carry NOW, before spending it.
               // W1-T11891: only a real acquired grant is execution capacity; its width is the measured bound.
@@ -1484,9 +1547,11 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               let notRun = false;
               let partialSentenceAfterRun;
               if (partial) {
-                // Changed tests, then set-aside readers, then the modelled rest, each cheapest first, within the budget.
-                const subset = fittingSubset(partial.suites, manifest, budget, { changed: partial.tiers.changed,
-                  narrow: partial.tiers.setAsideReaders, includeRest: true });
+                // Changed tests, then set-aside readers, then recently red suites, then the modelled rest, within the budget.
+                const subset = partialFittingSubset(partial, manifest, budget, { recentRed: recentRed.suites, joining,
+                  ...(runtimeProfile ? { meetsDeadline: (files) => runtimeSelectionFit(files, manifest, runtimeProfile, { workers: executionWorkers,
+                    admittedWorkers: slot.concurrency, deadline, staticReserveMs: 0 }).fits } : {}) });
+                if (subset.joinRefused) receipt.recentRed.reason = subset.joinRefused;
                 receipt.selectedArm = 'full-fallback';
                 receipt.selection = 'over-capacity';
                 const sentence = partialSentence(subset.ran.length, receipt.suites.length, partial.setAside);
@@ -1505,7 +1570,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
                 }
               } else if (!verdict.fits) {
                 const subset = fittingSubset(receipt.suites, manifest, budget, { changed: receipt.changedFiles,
-                  narrow: narrow ?? [], includeRest: receipt.selection !== 'full-fallback' });
+                  narrow: narrow ?? [], includeRest: receipt.selection !== 'full-fallback', recentRed: recentRed.suites });
                 receipt.selectedArm = receipt.selection;
                 receipt.selection = 'over-capacity';
                 const inputs = JSON.stringify(verdict.inputs);
@@ -1549,6 +1614,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
                 '--import', 'tsx', '--import', './test/setup/tmp-hygiene.ts', ...ranSuites], root, manifest), ranSuites, manifest), judged.args), executionWorkers));
               const tests = runStep(testsName, child.args, child.file, judged.env, AUTHOR_STEP_RUNTIME_MS, slot.heartbeat);
               if (receipt.tiered) receipt.tiered.ran = [...ranSuites];
+              receipt.recentRed.ran = ranSuites.filter((suite) => recentRed.suites[suite] > 0).length;
               if (receipt.partial) {
                 receipt.partial.ran = [...ranSuites];
                 receipt.partial.leftToCi = receipt.suites.length - ranSuites.length;

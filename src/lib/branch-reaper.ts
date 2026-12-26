@@ -2,6 +2,7 @@
  * The CLI stays in run-task.ts: importing its repoRoot/resolveOwnerRepo/argument plumbing here
  * would create a cycle. Cross-boundary helpers are exported; escapeEre and the run token stay private.
  * Guard the landing family through its owner, isLandingRef, rather than duplicating its pattern. */
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLandingRef } from "./feedback-landing.js";
@@ -339,7 +340,6 @@ const PULL_HEADS = `${REAP_REFS}/pulls`;
 export function* readPullHeadContainmentSteps(
   runGit: (args: string[], input?: string) => string | Promise<string>,
   candidates: ReadonlySet<string>,
-  includeMain: boolean,
   reportError: (why: string) => void,
 ): Steps<{ headShas: Map<string, string>; pullsByTip: Map<string, string[]> } | undefined> {
   try {
@@ -359,9 +359,9 @@ export function* readPullHeadContainmentSteps(
     const pullsByTip = new Map<string, string[]>();
     if (headShas.size > 0) {
       // The walk starts from the heads listed above, not from the refs: another run can move a ref between the two reads.
-      // Main ancestry is needed only if a candidate tip is already in main and could also be in an open PR.
+      // It stops at main: every PR cut from later main contains every earlier main commit, and none of that is the PR's work.
       const raw = yield* step(() => runGit([
-        "rev-list", "--topo-order", "--parents", "--stdin", ...(includeMain ? [] : ["--not", "origin/main"]),
+        "rev-list", "--topo-order", "--parents", "--stdin", "--not", "origin/main",
       ], [...new Set(headShas.values())].map((sha) => `${sha}\n`).join("")));
       const tipsByCommit = containedTipsByCommit(raw, candidates);
       for (const [number, sha] of headShas) {
@@ -377,6 +377,89 @@ export function* readPullHeadContainmentSteps(
     reportError(String(err));
     return undefined;
   }
+}
+
+/** A head whose patches were not all in main when last compared, and what could change that answer. */
+export interface PatchIdMiss {
+  /** The head the answer is about: a branch that moved is compared again. */
+  tip: string;
+  /** The main commit it was compared with. */
+  main: string;
+  /** One digest per commit of the head, over the files that commit changes. */
+  files: string[];
+  /** False when some commit has no patch to compare (a merge), so the answer was "unknown", not "no". */
+  complete: boolean;
+}
+
+/** Bounds the patch comparison per head: a longer or unreadable history stays unknown. */
+const PATCH_ID_COMMIT_CAP = 100;
+const COMMIT_MARK = "\u0001"; // what git prints for `%x01`
+
+/** The digest of each commit's changed files, from `git log --name-only` with {@link COMMIT_MARK} before each commit. */
+function changedFileDigests(log: string): string[] {
+  return log.split(COMMIT_MARK).slice(1).map((entry) =>
+    createHash("sha256").update(entry.split("\n").filter(Boolean).join("\n")).digest("hex").slice(0, 24));
+}
+
+/**
+ * Whether every patch of each head is already in main. `git cherry` answers it, but it compares the head with every main
+ * commit since the two parted: with 165 held branches that took over five minutes on every sweep, for the same answers.
+ *
+ * Two commits are the same patch only when they change the same files. So a "no" stands until a new main commit changes
+ * exactly the files that one of the head's commits changes, and only then is the head compared again. A "yes" is never
+ * kept: the caller deletes on it, so it is always a fresh comparison.
+ */
+export function* readPatchIdEquivalenceSteps(
+  runGit: (args: string[]) => string | Promise<string>,
+  main: string,
+  heads: ReadonlyMap<string, string>,
+  misses: Readonly<Record<string, PatchIdMiss>>,
+  reportUnknown: (name: string, why: string) => void,
+): Steps<{ equivalent: Map<string, boolean>; misses: Record<string, PatchIdMiss>; compared: number; reused: number }> {
+  const equivalent = new Map<string, boolean>();
+  const next: Record<string, PatchIdMiss> = {};
+  let compared = 0, reused = 0;
+  const landedSince = new Map<string, ReadonlySet<string> | undefined>([[main, new Set()]]);
+  for (const [name, tip] of heads) {
+    const miss = Object.hasOwn(misses, name) ? misses[name] : undefined;
+    if (miss?.tip === tip) {
+      if (!landedSince.has(miss.main)) {
+        let landed: ReadonlySet<string> | undefined;
+        try {
+          landed = new Set(changedFileDigests(yield* step(() => runGit([
+            "log", "--no-merges", "--no-renames", "--name-only", "--format=%x01", `${miss.main}..${main}`,
+          ]))));
+        } catch {
+          landed = undefined; // main's new commits are unread, so nothing rules a match out: compare again
+        }
+        landedSince.set(miss.main, landed);
+      }
+      const landed = landedSince.get(miss.main);
+      if (landed && !miss.files.some((files) => landed.has(files))) {
+        reused++;
+        next[name] = { ...miss, main };
+        if (miss.complete) equivalent.set(name, false);
+        continue;
+      }
+    }
+    try {
+      const files = changedFileDigests(yield* step(() => runGit([
+        "log", "--no-renames", "--name-only", "--format=%x01", `--max-count=${PATCH_ID_COMMIT_CAP + 1}`, `${main}..${tip}`,
+      ])));
+      if (files.length === 0 || files.length > PATCH_ID_COMMIT_CAP) continue;
+      compared++;
+      const patches = (yield* step(() => runGit(["cherry", main, tip]))).trim().split("\n").filter(Boolean);
+      // Cherry omits merges: only a complete answer for every counted commit can certify a head.
+      const complete = patches.length === files.length && patches.every((line) => /^[+-] [0-9a-f]+$/.test(line));
+      const landed = complete && patches.every((line) => line.startsWith("- "));
+      if (complete) equivalent.set(name, landed);
+      if (!landed) next[name] = { tip, main, files: [...new Set(files)], complete };
+    } catch (err) {
+      // The caller records it. No answer is set, so the head reads as unknown and is compared again next time.
+      reportUnknown(name, String(err));
+    }
+  }
+  return { equivalent, misses: next, compared, reused };
 }
 
 /** A set waits this long after it was first seen: far longer than any run, so its run has ended. */
@@ -592,6 +675,12 @@ export function isViaPrReapReason(reason: string): boolean {
   return reason === "merged_via_pr" || reason === "closed_via_pr";
 }
 
+/** No PR was ever opened from the branch itself, so nothing proves that its worker has finished: the delete waits for
+ * the age bound and a clear claim screen, and is leased on the judged tip so that a commit pushed meanwhile survives. */
+function judgedWithoutOwnPr(reason: string): boolean {
+  return isViaPrReapReason(reason) || NO_PR_EVIDENCE_REASONS.includes(reason);
+}
+
 /** Cheap `git ls-remote` fingerprints trigger the expensive classifier on first use, branch-set
  * change, or this bound; keeping the policy here gives every repo target one tested cadence. */
 export const AUTOMATIC_BRANCH_REAP_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -604,12 +693,20 @@ export interface AutomaticBranchReapState {
   noPrHeadShas?: Record<string, string>;
   /** W1-T18002: when each leftover set of pull request heads was first seen, by its uuid. */
   leftoverPullSets?: Record<string, number>;
+  /** Heads whose patches were not all in main when last compared ({@link readPatchIdEquivalenceSteps}), by branch. */
+  patchIdMisses?: Record<string, PatchIdMiss>;
 }
 
 /** `<config.root>/state/<this>` — ONE cadence-and-cache file per repository (design (i)), so a
  *  fleet target managing several repos never collides its restarts across them. */
 export function automaticBranchReapStateFileName(repo: string): string {
   return `branch-reap-state.${repo.replace(/[^A-Za-z0-9._-]/g, "_")}.json`;
+}
+
+function isPatchIdMiss(value: unknown): value is PatchIdMiss {
+  const miss = (value ?? {}) as Partial<PatchIdMiss>;
+  return typeof miss.tip === "string" && typeof miss.main === "string" && typeof miss.complete === "boolean" &&
+    Array.isArray(miss.files) && miss.files.length > 0 && miss.files.every((files) => typeof files === "string");
 }
 
 /** Design (i): unreadable/malformed cadence state means NO STATE and forces a first pass.
@@ -631,6 +728,9 @@ export function readAutomaticBranchReapState(path: string): AutomaticBranchReapS
     }
     if (raw.leftoverPullSets && typeof raw.leftoverPullSets === "object") {
       state.leftoverPullSets = Object.fromEntries(Object.entries(raw.leftoverPullSets).filter(([, at]) => Number.isFinite(at)));
+    }
+    if (raw.patchIdMisses && typeof raw.patchIdMisses === "object") {
+      state.patchIdMisses = Object.fromEntries(Object.entries(raw.patchIdMisses).filter(([, miss]) => isPatchIdMiss(miss)));
     }
     return state;
   } catch {
@@ -666,13 +766,22 @@ export function writeAutomaticBranchReapState(path: string, state: AutomaticBran
 
 export interface AutomaticBranchReapDecision {
   fire: boolean;
-  reason: "first-pass" | "branch-set-changed" | "interval-elapsed" | "unchanged";
+  reason: "first-pass" | "branch-set-changed" | "run-branch-moved" | "interval-elapsed" | "unchanged";
   branchFingerprint: string;
 }
 
 /** Stable, order-independent identity for the remote branch corpus. */
 export function branchNamesFingerprint(names: readonly string[]): string {
   return [...new Set(names)].sort().join("\u0000");
+}
+
+/** W1-T18628: run branches whose tip moved after the reaper recorded "no PR" for an earlier one, each as `name@tip`. The
+ * dispatcher frees a leftover branch only on a proof for its exact tip. On 2026-12-24 a build pushed again 4 s after the
+ * listing; the names stayed the same, so its task was held for hours. */
+export function movedNoPrRunBranches(state: AutomaticBranchReapState, heads: ReadonlyMap<string, string>): string[] {
+  const proven = state.noPrHeadShas ?? {};
+  return [...heads].filter(([name, sha]) => name.startsWith("run-") && Object.hasOwn(proven, name) && proven[name] !== sha)
+    .map(([name, sha]) => `${name}@${sha}`);
 }
 
 /** Callers must reject unreadable/empty branch listings before cadence selection:
@@ -682,11 +791,14 @@ export function decideAutomaticBranchReap(
   names: readonly string[],
   nowMs: number,
   intervalMs: number = AUTOMATIC_BRANCH_REAP_INTERVAL_MS,
+  moved: readonly string[] = [],
 ): AutomaticBranchReapDecision {
-  const branchFingerprint = branchNamesFingerprint(names);
+  // A moved tip is part of the identity, so a pass that could not prove it does not run again before the next move or the bound.
+  const branchFingerprint = branchNamesFingerprint([...names, ...moved]);
   if (state.lastRunAtMs === undefined) return { fire: true, reason: "first-pass", branchFingerprint };
   if (state.lastBranchFingerprint !== branchFingerprint) {
-    return { fire: true, reason: "branch-set-changed", branchFingerprint };
+    const sameNames = moved.length > 0 && state.lastBranchFingerprint === branchNamesFingerprint(names);
+    return { fire: true, reason: sameNames ? "run-branch-moved" : "branch-set-changed", branchFingerprint };
   }
   if (nowMs - state.lastRunAtMs >= intervalMs) {
     return { fire: true, reason: "interval-elapsed", branchFingerprint };
@@ -736,7 +848,7 @@ export function* pruneDeletableBranchesSteps(
   for (let i = 0; i < deletable.length; i += chunkSize) {
     const chunk = deletable.slice(i, i + chunkSize);
     try {
-      const leases = chunk.filter((e) => isViaPrReapReason(e.reason))
+      const leases = chunk.filter((e) => judgedWithoutOwnPr(e.reason))
         .map((e) => `--force-with-lease=refs/heads/${e.name}:${e.sha}`);
       yield* pushOriginSteps(exec, leases.length ? ["--atomic", ...leases] : [], ["--delete", ...chunk.map((e) => e.name)]);
       for (const e of chunk) deleted.push(e.name);
@@ -765,7 +877,7 @@ export interface ActiveBranchScreen {
  * Re-read open PR heads independently of the fold: a PR may open after classification, and
  * W1-T3020 fixed reused names where merged once outranked open. Withhold any open head.
  * Withhold recent or unreadable ages when the branch has no PR by name.
- * Containment also requires a fresh open-head check and a readable, clear claim screen. */
+ * Such a branch also needs a readable, clear claim screen, and containment needs a fresh open-head check. */
 export function withholdActiveBranches(
   manifest: readonly BranchManifestEntry[],
   openPrHeads: ReadonlySet<string>,
@@ -773,7 +885,7 @@ export function withholdActiveBranches(
   opts: {
     readonly minNoPrEvidenceAgeMs?: number;
     readonly blockedByOpenContainment?: (name: string) => string | undefined;
-    readonly viaPrClaimBlocked?: (name: string) => boolean;
+    readonly claimBlocked?: (name: string) => boolean;
   } = {},
 ): ActiveBranchScreen {
   // A day. A dispatched build is bounded well under it, so this withholds an in-flight branch for
@@ -792,12 +904,11 @@ export function withholdActiveBranches(
       withheld.push({ name: entry.name, reason: containmentBlock });
       continue;
     }
-    const viaPr = isViaPrReapReason(entry.reason);
-    if (viaPr && opts.viaPrClaimBlocked?.(entry.name)) {
-      withheld.push({ name: entry.name, reason: "a live dispatch claim cannot be ruled out" });
-      continue;
-    }
-    if (viaPr || NO_PR_EVIDENCE_REASONS.includes(entry.reason)) {
+    if (judgedWithoutOwnPr(entry.reason)) {
+      if (opts.claimBlocked?.(entry.name)) {
+        withheld.push({ name: entry.name, reason: "a live dispatch claim cannot be ruled out" });
+        continue;
+      }
       const age = tipAgeMs(entry.name);
       if (age === undefined) {
         withheld.push({

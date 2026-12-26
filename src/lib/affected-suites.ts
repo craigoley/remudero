@@ -17,6 +17,7 @@
  * A change the graph cannot model — config, the lockfile, a workflow, a test fixture —
  * selects the FULL suite and says which file forced it.
  */
+import { createHash } from "node:crypto";
 import { execFile, spawnSync, type ExecFileOptionsWithStringEncoding } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -99,6 +100,8 @@ export interface AffectedSuitesInput {
   recentFailures?: readonly string[];
   /** Suites naming a changed symbol or one of its src/ callers (ci-parity's callerReachableSuites). */
   symbolSuites?: readonly string[];
+  /** W1-T18629: suites the impact map saw execute the changed code (test-impact-map's executedSuites); CI adds them to a short run. */
+  executed?: readonly string[];
   /** W1-T6083: main's impact map and the change's place against it — enables `impact`. */
   impact?: ImpactArmInput;
   /** W1-T6084: main's read map — which suites READ or LISTED each non-code path — and its drift. */
@@ -380,40 +383,112 @@ function runtimeNamedPaths(fromSrc: boolean, content: string): string[] {
   }).map(({ path }) => path);
 }
 
+/** W1-T18572 — the starting files a suite names in a comment line, `@census-closure: src/lib/x.ts — why`. The marker is
+ *  source-text-readers.ts's, which the census precheck reads too. `none` says that no import can change its answer. */
+const CLOSURE_SEEDS = /^\s*(?:\/\/|\/?\*+)\s*@census-closure:((?:\s+[\w./-]+\.(?:ts|mts|mjs|js)\b[,;]?|\s+none\b)+)/gm;
+
+/** The seeds a suite's text declares, or undefined when it declares none of either kind. */
+function closureSeeds(text: string): string[] | undefined {
+  const lines = [...text.matchAll(CLOSURE_SEEDS)];
+  return lines.length === 0 ? undefined : lines.flatMap((m) => m[1]!.split(/[\s,;]+/).filter((token) => token !== "" && token !== "none"));
+}
+
+/** W1-T18572 — whether a suite follows imports by READING the files, from its text: it asks for a file's import
+ *  specifiers, or joins a specifier onto the folder of the file that holds it and turns `.js` into `.ts`. No import and
+ *  no path in such a suite names the files it reads, so it has to declare where it starts ({@link closureSeeds}). */
+export function followsImportsUndeclared(text: string): boolean {
+  if (!/\breadFile/.test(text) || closureSeeds(text) !== undefined) return false;
+  const code = stripComments(text);
+  return /\bruntimeSpecifiers\s*\(/.test(code) ||
+    (/\b(?:join|resolve)\(\s*(?:[\w$]+\.)?dirname\([\w$.!]+\)\s*,\s*[\w$.!]+\s*\)/.test(code) && /\\\.[mc]?js\$\/\w*\s*,\s*["'`]\.m?ts["'`]/.test(code));
+}
+
+/** W1-T18546 — the code files a test names by a path relative to itself, outside an import: `"../src/lib/x.ts"` in a list
+ *  that it reads through `new URL(rel, import.meta.url)`. {@link namedPaths} matches only a path from the repo root, so
+ *  a short run left such a reader out (#23573 left out test/ledger-rotation.test.ts). */
+function relativelyNamedPaths(content: string): string[] {
+  return [...content.matchAll(/["'`](?:\.\.\/)+((?:src|scripts|bin)\/[\w./-]+\.(?:ts|mts|mjs|js|cjs))["'`]/g)]
+    .filter((m) => !/\b(?:from|import|import\s*\(|require\s*\()\s*$/.test(content.slice(Math.max(0, m.index - 40), m.index)))
+    .map((m) => m[1]!);
+}
+
 /** What one file's raw text contributes to the graph before it is resolved against a tree. Every field is a pure
  *  function of the text and of which root (src/, test/, other) the file sits under. */
-interface FileGraphFacts { specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[] }
+interface FileGraphFacts {
+  specs: readonly string[]; named: readonly string[]; runsOrReads: readonly string[];
+  /** W1-T18704: the text's {@link sourceWalks}, found when a selection first asks for them. */
+  walks?: SourceWalks;
+}
 
-/** The parse of each file text, by root then by text. A build reads what the build before it parsed or reused and
+/** The parse of each file text, by root then by {@link textKey}. A build reads what the build before it parsed or reused and
  *  writes what it uses now; when it ends, anything it did not use is dropped. Concurrent selections' trees share
  *  almost every text, so an unchanged file is scanned once across selections while the cache stays bounded by two
- *  trees' files. Keyed by the text itself, so a changed file can never be answered from a stale parse. */
+ *  trees' files. Keyed by the text's own hash, so a changed file can never be answered from a stale parse, and the texts
+ *  are not kept: core's daemon held 210 MiB of them for each code version it had last read (W1-T18478). */
 let graphFactsNow = new Map<string, Map<string, FileGraphFacts>>();
 let graphFactsBefore = new Map<string, Map<string, FileGraphFacts>>();
 let graphFileParses = 0;
+let sourceWalkScans = 0;
+
+/** W1-T18478: the git blob sha of each unmodified file in a listing's `files`, so a graph build need not hash its text. */
+const listedBlobs = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+
+/** W1-T18704: the hash of each text of a `files` map no listing named. Kept no longer than the map, which holds the
+ *  same texts itself, and used only while the map still holds the text that was hashed. */
+const hashedTexts = new WeakMap<ReadonlyMap<string, string>, Map<string, { raw: string; key: string }>>();
+
+/** A short name for the text of one file: its git blob when the listing read it from one, else a hash of the text. */
+function textKey(files: ReadonlyMap<string, string>, file: string): string {
+  const blob = listedBlobs.get(files)?.get(file);
+  if (blob !== undefined) return `blob:${blob}`;
+  const raw = files.get(file)!;
+  let hashed = hashedTexts.get(files);
+  if (hashed === undefined) hashedTexts.set(files, hashed = new Map());
+  const known = hashed.get(file);
+  if (known?.raw === raw) return known.key;
+  const key = `text:${createHash("sha256").update(raw).digest("base64")}`;
+  hashed.set(file, { raw, key });
+  return key;
+}
+
+/** Which of the three ways to parse a file's text applies to it. */
+function graphRoot(file: string): "src" | "test" | "other" {
+  return file.startsWith("src/") ? "src" : file.startsWith("test/") ? "test" : "other";
+}
 
 /** How many file texts graph builds have parsed in this process: a cached text adds nothing. */
 export function affectedGraphFileParses(): number {
   return graphFileParses;
 }
 
-function fileGraphFacts(file: string, raw: string): FileGraphFacts {
-  const root = file.startsWith("src/") ? "src" : file.startsWith("test/") ? "test" : "other";
-  const cached = graphFactsNow.get(root)?.get(raw) ?? graphFactsBefore.get(root)?.get(raw);
+/** How many file texts selections have searched for walks of src/ in this process: a kept answer adds nothing. */
+export function affectedSourceWalkScans(): number {
+  return sourceWalkScans;
+}
+
+function fileGraphFacts(files: ReadonlyMap<string, string>, file: string): FileGraphFacts {
+  const root = graphRoot(file);
+  const key = textKey(files, file);
+  const cached = graphFactsNow.get(root)?.get(key) ?? graphFactsBefore.get(root)?.get(key) ?? graphFactsHandedOn?.given.get(root)?.get(key);
   const facts = cached ?? (() => {
     graphFileParses += 1;
-    const content = stripComments(raw);
+    const content = stripComments(files.get(file)!);
     // W1-T17904: copied, because V8 keeps a matched string of 13 characters or more as a view of the whole text it came
     // from. The copies end with this call, so `content` does too (MEASURED on core 2026-12-22: 167 -> 5 MiB kept).
     return JSON.parse(JSON.stringify({
       specs: specifiers(content),
       named: runtimeNamedPaths(root === "src", content),
-      runsOrReads: root === "test" ? testFilesASuiteRunsOrReads(content) : [],
+      runsOrReads: root === "test" ? [...testFilesASuiteRunsOrReads(content), ...relativelyNamedPaths(content)] : [],
     })) as FileGraphFacts;
   })();
   let bucket = graphFactsNow.get(root);
   if (bucket === undefined) graphFactsNow.set(root, bucket = new Map());
-  bucket.set(raw, facts);
+  bucket.set(key, facts);
+  if (graphFactsHandedOn !== undefined) {
+    let used = graphFactsHandedOn.used.get(root);
+    if (used === undefined) graphFactsHandedOn.used.set(root, used = new Map());
+    used.set(key, facts);
+  }
   return facts;
 }
 
@@ -421,6 +496,25 @@ function fileGraphFacts(file: string, raw: string): FileGraphFacts {
 function retireGraphFacts(): void {
   graphFactsBefore = graphFactsNow;
   graphFactsNow = new Map();
+}
+
+/** W1-T19059: parsed facts as plain data, by root then by {@link textKey}. A thread that ends hands them to the next one. */
+export type GraphFactsData = Array<[root: string, facts: Array<[key: string, facts: FileGraphFacts]>]>;
+
+/** W1-T19059: what an earlier thread gave this one, and all this one used. A merge judgement can build two graphs, the merged
+ *  tree's and main's, and the cache above ends with the last, so it alone would lose the texts that only the first holds. */
+let graphFactsHandedOn: { given: ReadonlyMap<string, Map<string, FileGraphFacts>>; used: Map<string, Map<string, FileGraphFacts>> } | undefined;
+
+/** W1-T19059: takes {@link graphFactsData} of an earlier thread, for every graph this thread builds. */
+export function restoreGraphFacts(data: GraphFactsData): void {
+  graphFactsHandedOn = { given: new Map(data.map(([root, facts]) => [root, new Map(facts)])), used: new Map() };
+}
+
+/** W1-T19059: what every graph since {@link restoreGraphFacts} used, or what that gave when none was built. The walks are
+ *  left out: only a selection asks for them, and it finds them again. */
+export function graphFactsData(): GraphFactsData {
+  const { given, used } = graphFactsHandedOn ?? { given: new Map<string, Map<string, FileGraphFacts>>(), used: new Map<string, Map<string, FileGraphFacts>>() };
+  return [...(used.size > 0 ? used : given)].map(([root, facts]) => [root, [...facts].map(([key, { specs, named, runsOrReads }]) => [key, { specs, named, runsOrReads }])]);
 }
 
 /** The candidate files a resolved base path may name, TS's `.js` → `.ts` included. */
@@ -522,11 +616,12 @@ export function buildAffectedSuitesGraph(
   const namedDependencies = new Map<string, Set<string>>();
   try {
     for (const file of all) {
-      const facts = fileGraphFacts(file, files.get(file)!);
+      const facts = fileGraphFacts(files, file);
       const imported = new Set(facts.specs.map((s) => resolve(file, s, known, aliases))
         .filter((dep): dep is string => dep !== undefined && dep !== file));
       const named = new Set(facts.named.filter((dep) => known.has(dep) && dep !== file));
-      // W1-T13788: a test file's run-or-read edges to other suites, kept out of the import graph (and its reach).
+      // W1-T13788, W1-T18546: a test file's run-or-read edges to other suites, and to code it names by a relative
+      // path, kept out of the import graph (and its reach).
       const runsOrReads = facts.runsOrReads.filter((p) => known.has(p) && p !== file);
       directImports.set(file, imported);
       namedDependencies.set(file, runsOrReads.length === 0 ? named : new Set([...named, ...runsOrReads]));
@@ -549,10 +644,34 @@ export const SELECTOR_EDGES_DIR = "scripts/selector-edges";
 /** The suite that validates the directory; a change to any file in it selects this suite. */
 const SELECTOR_EDGES_SUITE = "test/gardeners/a-recorded-selector-edge-is-one-data-file.test.ts";
 
+/** W1-T18572 — the suite that refuses one which follows imports without declaring where it starts. */
+const CLOSURE_CENSUS_SUITE = "test/rules/a-suite-that-follows-imports-is-selected-by-what-it-reaches.test.ts";
+
 /** One changed path that must select the file's suite, and the task or coverage run that recorded it. */
 export interface SelectorEdge {
   path: string;
   recordedBy: string;
+}
+
+/** W1-T17397 — the first changed suite that imports, directly or transitively, a source file a recorded edge names. */
+function changedSuiteReachingEdge(
+  edges: readonly SelectorEdge[],
+  changed: readonly string[],
+  importers: ReadonlyMap<string, ReadonlySet<string>>,
+  suitePath: (cited: string) => string,
+): { suite: string; edge: string } | undefined {
+  const changedSuites = new Set(changed.filter((f) => SUITE.test(f)));
+  if (changedSuites.size === 0) return undefined;
+  for (const edge of edges) {
+    const start = suitePath(edge.path);
+    if (SUITE.test(start)) continue;
+    const seen = new Set([start]);
+    for (const file of seen) {
+      if (changedSuites.has(file)) return { suite: file, edge: edge.path };
+      for (const next of importers.get(file) ?? []) seen.add(next);
+    }
+  }
+  return undefined;
 }
 
 /** Every file of the directory but its README, so a misnamed or nested one is refused rather than ignored. */
@@ -842,6 +961,19 @@ function sourceWalks(raw: string): SourceWalks {
   return { own, byFunction };
 }
 
+/** {@link sourceWalks} of one file of the tree the last graph was built from, kept beside that file's other facts. */
+function keptSourceWalks(files: ReadonlyMap<string, string>, file: string): SourceWalks {
+  const facts = graphFactsBefore.get(graphRoot(file))?.get(textKey(files, file));
+  if (facts?.walks !== undefined) return facts.walks;
+  sourceWalkScans += 1;
+  const found = sourceWalks(files.get(file)!);
+  if (facts === undefined) return found;
+  // Copied for the reason fileGraphFacts copies: a matched name would keep the whole scanned text alive.
+  const [own, byFunction] = JSON.parse(JSON.stringify([[...found.own], [...found.byFunction].map(([name, roots]) => [name, [...roots]])])) as
+    [string[], Array<[string, string[]]>];
+  return facts.walks = { own: new Set(own), byFunction: new Map(byFunction.map(([name, roots]) => [name, new Set(roots)])) };
+}
+
 /** W1-T11916 — the suites that list a directory of src/ holding a changed file: in their own code, or by a name they
  *  import from a test/ helper that does. No import edge and no symbol connects such a census to what it reads. */
 function suitesWalkingSource(
@@ -852,7 +984,7 @@ function suitesWalkingSource(
   const walks = new Map<string, SourceWalks>();
   for (const [file, text] of files) {
     if (!file.startsWith("test/") || !/readdir|opendir|globSync|-files/.test(text) || !text.includes("src")) continue;
-    const found = sourceWalks(text);
+    const found = keptSourceWalks(files, file);
     if (found.own.size > 0) walks.set(file, found);
   }
   const holdsAChange = (roots: Iterable<string>) => [...roots].some((root) => source.some((f) => f.startsWith(`${root}/`)));
@@ -1116,9 +1248,14 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   // W1-T17022: the recorded edges kept as data feed the same list as the blocks below.
   for (const { file, suite, edges } of recordedEdges) {
     const hit = edges.find((edge) => changedSet.has(suitePath(edge.path)));
-    if (hit === undefined && !changedSet.has(file)) continue;
+    // W1-T17397: a changed suite that reaches a recorded source edge shares that edge's coverage, so it selects the
+    // suite too, rather than needing its own filename recorded after each miss.
+    const sharing = hit === undefined && !changedSet.has(file) ? changedSuiteReachingEdge(edges, files, importers, suitePath) : undefined;
+    if (hit === undefined && sharing === undefined && !changedSet.has(file)) continue;
     pathReaders.push(suite);
-    pick(suite, hit === undefined ? `its edges changed in ${file}` : `recorded edge from ${hit.path} in ${file}`);
+    pick(suite, hit === undefined
+      ? sharing === undefined ? `its edges changed in ${file}` : `changed suite ${sharing.suite} reaches recorded edge ${sharing.edge} in ${file}`
+      : `recorded edge from ${hit.path} in ${file}`);
   }
   const edgesSuite = trackedSuite(SELECTOR_EDGES_SUITE);
   if (edgesSuite !== undefined && files.some(isSelectorEdgeFile)) pathReaders.push(edgesSuite);
@@ -1133,6 +1270,21 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
         pick(suite, "runs a standalone TypeScript compiler probe");
       }
     }
+  }
+  // W1-T18572: a suite that follows a file's imports reads every file it reaches, and no arm above sees that (#23595).
+  for (const [suite, text] of input.files) {
+    const seeds = SUITE.test(suite) && text.includes("@census-closure:") ? closureSeeds(text) : undefined;
+    if (seeds === undefined) continue;
+    const closure = new Set(seeds);
+    for (const file of closure) for (const next of directImports.get(file) ?? []) closure.add(next);
+    const hit = files.find((f) => closure.has(f));
+    if (hit === undefined) continue;
+    pathReaders.push(suite);
+    pick(suite, `follows imports to ${hit}`);
+  }
+  const closureCensus = trackedSuite(CLOSURE_CENSUS_SUITE);
+  if (closureCensus !== undefined && files.some((f) => SUITE.test(f) && followsImportsUndeclared(input.files.get(f)!))) {
+    pathReaders.push(closureCensus);
   }
   // The mkdtemp census scans tracked src/, scripts/ and test/ .ts/.mjs files outside the maps.
   const mkdtempCensus = suitePath("test/mkdtemp-allowlist-rekey.test.ts");
@@ -1401,6 +1553,26 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(prerequisiteSplit) && prerequisiteSplitEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(prerequisiteSplit);
   }
+  // W1-T17401: test/triage.test.ts was missed again after its narrow edge merged (#22791). Every recorded edge, whole.
+  const triageSuite = suitePath("test/triage.test.ts");
+  const triageEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  if (input.files.has(triageSuite) && files.some((f) => triageEdges.includes(f))) {
+    pathReaders.push(triageSuite);
+  }
   // W1-T8471: a coverage shard failed on this suite (run 38231421366, PR #11044) and the narrow selector missed it.
   const repoLayoutSuite = suitePath("test/repo-layout.test.ts");
   const repoLayoutSuiteEdges = [
@@ -1522,8 +1694,10 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
     "src/lib/status.ts",
     "src/lib/worker-heaps.ts",
     suitePath("test/serve-starts-its-workers-from-current-worker-bundles.test.ts"),
+    // W1-T18961: missed again; the census reads every tracked src/**/*.ts, so any src change selects it.
+    "scripts/write-only-ledger-step-baseline.json",
   ];
-  if (input.files.has(envNames) && files.some((f) => envNamesEdges.includes(f))) {
+  if (input.files.has(envNames) && (changedSrcTypeScript || files.some((f) => envNamesEdges.includes(f)))) {
     pathReaders.push(envNames);
   }
   // W1-T10546: recorded miss on coverage run 40056042457, PR #13876.
@@ -1877,6 +2051,71 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(opsGateMover) && opsGateMoverEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(opsGateMover);
   }
+  // W1-T16730: keep the wall-clock child-timeout census selected for each recorded edge.
+  const wallClockChild = suitePath("test/no-daemon-loop-path-arms-a-wall-clock-child-timeout.test.ts");
+  const wallClockChildEdges = [
+    "scripts/write-only-ledger-step-baseline.json",
+    "src/cli/commands/fix.ts",
+    "src/cli/commands/run-task-verb.ts",
+    "src/run-task.ts",
+    "test/a-commit-names-the-assignment-that-wrote-it.test.ts",
+    "test/a-conflict-marker-never-reaches-a-commit.test.ts",
+    "test/a-fix-commit-cannot-land-on-a-moved-branch.test.ts",
+    "test/a-fix-round-may-add-its-own-registry-row.test.ts",
+    "test/a-merge-conflict-round-merges-the-current-main.test.ts",
+    "test/a-new-test-is-committed-through-the-subpath-alias.test.ts",
+    "test/a-round-that-changed-nothing-is-not-a-missing-commit-line.test.ts",
+    "test/a-worker-may-add-the-test-its-proof-names.test.ts",
+    "test/a-writer-that-cannot-resume-still-names-its-commit.test.ts",
+    "test/an-unresolved-conflict-outside-the-declared-paths-is-a-named-refusal.test.ts",
+    "test/harness-commit-refusal-retry.test.ts",
+    "test/retro-cash-divert.test.ts",
+    "test/review-provider-provenance.test.ts",
+    "test/the-harness-commits-for-a-worker-with-no-shell.test.ts",
+    "test/worker/a-harness-commit-that-changes-a-doc-carries-a-fresh-docs-index.test.ts",
+    "test/worker/run-task/a-fix-lane-commit-body-never-carries-an-over-long-line.test.ts",
+  ];
+  if (input.files.has(wallClockChild) && wallClockChildEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(wallClockChild);
+  }
+  // W1-T17387: the triage-claim suite was missed again after its narrow edge merged. Select it
+  // structurally for every source file its subjects import directly (one hop from the modules it loads),
+  // and keep the recorded edges, including their tests, as a floor when the graph is incomplete.
+  const triageClaim = suitePath("test/the-triage-claim-runs-git-off-the-daemon-loop.test.ts");
+  const triageClaimEdges = [
+    "src/lib/task-id-reservation.ts",
+    "src/cli/commands/sweep.ts",
+    "src/lib/daemon.ts",
+    "src/lib/sweep.ts",
+    "src/lib/parked-pr-remedy.ts",
+    "src/lib/branch-reaper.ts",
+    "src/run-task.ts",
+    suitePath("test/a-remote-task-reservation-never-crosses-the-allocation-ceiling.test.ts"),
+    suitePath("test/plan/a-prefixed-w1-mint-ignores-the-burned-sentinel-at-the-allocation-bound.test.ts"),
+    suitePath("test/daemon/a-light-pass-that-is-still-running-names-what-it-waits-on.test.ts"),
+    suitePath("test/sweep/a-held-rebuild-landing-claims-only-records-in-its-tree.test.ts"),
+    suitePath("test/github/a-branch-inside-a-pr-is-reaped-as-that-prs-head.test.ts"),
+    suitePath("test/the-fleet-reviews-plan-prs-on-a-console-product-repository.test.ts"),
+  ];
+  // The src/ modules `suite` imports, and the src/ modules those import.
+  const twoSrcHops = (suite: string): Set<string> => {
+    const hop = new Set<string>();
+    for (const first of directImports.get(suite) ?? []) {
+      if (!first.startsWith("src/")) continue;
+      hop.add(first);
+      for (const second of directImports.get(first) ?? []) if (second.startsWith("src/")) hop.add(second);
+    }
+    return hop;
+  };
+  if (input.files.has(triageClaim)) {
+    const hop = twoSrcHops(triageClaim);
+    if (files.some((f) => hop.has(f) || triageClaimEdges.includes(f))) pathReaders.push(triageClaim);
+  }
+  // W1-T17286: the diff-coverage strike suite was missed again after its narrow edge merged (#22714). Select it
+  // for the src/ modules it loads and their direct imports; its recorded edges stay in scripts/selector-edges/.
+  const coverageStrike = suitePath("test/a-diff-coverage-red-on-the-prs-own-lines-takes-a-strike-not-a-refresh.test.ts");
+  const coverageStrikeHop = twoSrcHops(coverageStrike);
+  if (files.some((f) => coverageStrikeHop.has(f))) pathReaders.push(coverageStrike);
   const moverRemoval = suitePath("test/review/a-verified-mover-removal-is-admitted-and-every-other-move-shape-fails-closed.test.ts");
   const moverRemovalEdges = [
     "src/lib/ledger.ts",
@@ -1925,8 +2164,27 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.files.has(instancePause) && instancePauseEdges.some((edge) => changedSet.has(edge))) {
     pathReaders.push(instancePause);
   }
+  // W1-T16753: a coverage shard missed the spawn-guard suite on these recorded edges; its src/ walk joins only narrow.
+  const spawnGuard = suitePath("test/spawn-guard.test.ts");
+  const spawnGuardEdges = [
+    "docs/cli-reference.md",
+    "src/lib/fix-lineage-replay.ts",
+    "src/run-task.ts",
+    suitePath("test/fix-lane/a-failed-review-fix-replays-in-sealed-lineage-arms.test.ts"),
+  ];
+  if (input.files.has(spawnGuard) && spawnGuardEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(spawnGuard);
+  }
+  // W1-T16905: a coverage shard missed the fix-arm learning suite on these recorded edges, which it does not import.
+  const fixArmsLearn = suitePath("test/fix-lane/fix-arms-learn-by-kind-of-red-round-and-pr.test.ts");
+  const fixArmsLearnEdges = ["src/lib/affected-suites.ts", suitePath("test/the-affected-suite-selector-runs-in-shadow.test.ts")];
+  if (input.files.has(fixArmsLearn) && fixArmsLearnEdges.some((edge) => changedSet.has(edge))) {
+    pathReaders.push(fixArmsLearn);
+  }
   const recent = input.recentFailures ?? [];
   for (const s of pathReaders) pick(s, "reads a changed file by path");
+  // W1-T18546: a path a suite names relative to itself is no edge of the import graph, so the walk above missed it.
+  for (const s of pathNamers) pick(s, "names a changed file by path");
   // W1-T6084: the OBSERVED readers and census readers, beside the source-text rules above (which still
   // run: a suite whose reads happen in a spawned child, or through `git ls-files`, leaves no record).
   const observed = new Set<string>();
@@ -2012,7 +2270,7 @@ export function selectAffectedSuites(changed: readonly string[], input: Affected
   if (input.symbolSuites) {
     const changedTests = files.filter((f) => SUITE.test(f));
     const walkers = suitesWalkingSource(files, input.files, directImports);
-    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...pathReaders, ...pathNamers, ...observed, ...walkers]);
+    const narrowStructural = new Set([...changedTests, ...input.symbolSuites, ...(input.executed ?? []), ...pathReaders, ...pathNamers, ...observed, ...walkers]);
     const narrow = new Set([...narrowStructural, ...recent]);
     selection.narrow = [...narrow].filter((s) => SUITE.test(s)).sort();
     selection.recentOnly.narrow = selection.narrow.filter((s) => !narrowStructural.has(s));
@@ -2140,14 +2398,16 @@ function listingLines(r: ListingChild, what: string): string[] {
 export function readAffectedSuitesInput(
   repoRoot: string,
   changed: readonly string[],
-  extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[]; readMap?: ReadMapInput } = {},
+  extra: Pick<AffectedSuitesInput, "recentFailures" | "symbolSuites" | "readMap" | "executed" | "impact"> = {},
 ): AffectedSuitesInput {
   const run = (cmd: string, args: string[]) =>
     listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const listed = trackedCodeFiles(repoRoot, tracked);
-  return { ...listed, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const reading = trackedCodeFiles(repoRoot, tracked);
+  let step = reading.next();
+  while (!step.done) step = reading.next();
+  return { ...step.value, pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 /** W1-T7744 — {@link readAffectedSuitesInput} with its git and listing children awaited, for the build lane the
@@ -2158,8 +2418,10 @@ export async function readAffectedSuitesInputAsync(
   extra: { recentFailures?: readonly string[]; symbolSuites?: readonly string[] } = {},
 ): Promise<AffectedSuitesInput> {
   const tracked = await hostWorktreeGitAsync(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
-  const listed = trackedCodeFiles(repoRoot, tracked);
-  return { ...listed, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
+  const reading = trackedCodeFiles(repoRoot, tracked);
+  let step = reading.next();
+  for (; !step.done; step = reading.next()) await new Promise<void>((resume) => setImmediate(resume));
+  return { ...step.value, pathReaders: await readAffectedListingsAsync(repoRoot, changed), packageRoot: repoRoot, ...extra };
 }
 
 const CODE_ROOTS = ["src", "scripts", "bin", "test"];
@@ -2167,14 +2429,19 @@ const CODE_ROOTS = ["src", "scripts", "bin", "test"];
  *  its working-tree file differs from the index (edited or deleted), so such a path is read from disk. */
 const TRACKED_CODE_ARGS = ["ls-files", "-t", "-c", "-m", "-s", "--", ...CODE_ROOTS];
 
-/** W1-T16891: the text of each blob the LATEST listing read, by sha. Concurrent and repeated selections on trees that
- *  share blobs share one string per blob, and an unchanged blob is never read again. Replaced by each listing. */
-let blobTexts = new Map<string, string>();
+/** W1-T16891: the text of each blob the LATEST listing read, by sha, so concurrent selections on trees that share blobs
+ *  share one string per blob. W1-T18478: held only while an input made from it is in use ({@link textsInUse}); between
+ *  selections the texts are free to go, because a daemon selects a few times an hour and kept 210 MiB for that. */
+let blobTexts = new WeakRef(new Map<string, string>());
+/** Ties a listing's shared texts to the life of its `files`. */
+const textsInUse = new WeakMap<ReadonlyMap<string, string>, ReadonlyMap<string, string>>();
+/** Disk reads between two turns of the caller's loop: about 5 ms of reading. A pacing step, not a limit. */
+const READS_PER_TURN = 100;
 
 /** The tracked code files in an `ls-files -t -c -m -s` listing, and the selector edge files, with their contents. A path
  *  tagged `C` (changed on disk), or one not at stage 0, is read from disk and never cached: its blob sha does not name
- *  what is on disk. */
-function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<string, string>; selectorEdges: Map<string, string>; diskReads: number } {
+ *  what is on disk. It yields between groups of disk reads, so the daemon's loop turns while the texts are read again. */
+function* trackedCodeFiles(repoRoot: string, tracked: string): Generator<void, { files: Map<string, string>; selectorEdges: Map<string, string>; diskReads: number }> {
   const files = new Map<string, string>();
   const selectorEdges = new Map<string, string>();
   const entries = tracked.split("\n").flatMap((line) => {
@@ -2185,13 +2452,19 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
   });
   const onDisk = new Set(entries.filter((e) => e.tag === "C").map((e) => e.path));
   const held = new Map<string, string>();
+  // Published before the first read: two listings read at once then share what either has read so far.
+  const before = blobTexts.deref();
+  const latest = (blobTexts = new WeakRef(held));
+  const blobs = new Map<string, string>();
   let reads = 0;
   for (const { tag, sha, stage, path } of entries) {
     if (tag === "C") continue;
     const into = isSelectorEdgeFile(path) ? selectorEdges : CODE_FILE.test(path) ? files : undefined;
     if (into === undefined || into.has(path)) continue;
     const cacheable = stage === "0" && sha !== undefined && !onDisk.has(path);
-    const cached = cacheable ? held.get(sha) ?? blobTexts.get(sha) : undefined;
+    // Written anew: a piece of the listing would keep the whole listing alive.
+    if (cacheable && into === files) blobs.set(path, Buffer.from(sha, "hex").toString("base64"));
+    const cached = cacheable ? held.get(sha) ?? before?.get(sha) ?? (blobTexts === latest ? undefined : blobTexts.deref()?.get(sha)) : undefined;
     if (cached !== undefined) {
       into.set(path, cached);
       held.set(sha, cached);
@@ -2206,8 +2479,10 @@ function trackedCodeFiles(repoRoot: string, tracked: string): { files: Map<strin
       // Tracked but gone from disk imports nothing now; any other read failure is real.
       if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     }
+    if (reads % READS_PER_TURN === 0) yield;
   }
-  blobTexts = held;
+  textsInUse.set(files, held);
+  listedBlobs.set(files, blobs);
   return { files, selectorEdges, diskReads: reads };
 }
 

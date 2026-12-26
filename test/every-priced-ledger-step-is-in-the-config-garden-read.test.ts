@@ -57,6 +57,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "sweep.plan_round.worker": DONE_STEPS_PRICE_THE_RUN,
   // W1-T12417: a judge shadow's decision request, under a `decision-<uuid>` run id; its pr_url names the judged PR.
   "decision.answered": A_LANE_RUN_ID,
+  "queue_judge.prediction": A_LANE_RUN_ID, // W1-T17743: the queue-judge garden's row, under the daemon's run_id; its pr_url names the re-rank's landing
+  "pr.left_to_person": A_LANE_RUN_ID, // W1-T18901: a PR the fleet leaves to a person, under its own run_id
   // The sweep.
   "main.repair.pr_unreadable": A_LANE_RUN_ID,
   "main-repair.pr_opened": A_LANE_RUN_ID,
@@ -184,6 +186,8 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "review.cross_lab_reviewer": A_LANE_RUN_ID, // rmd review's own review-PR run id: the reviewer's lab preference
   "review.skipped_closed_before_review": A_LANE_RUN_ID, // rmd review's own review-PR run id
   "review.reviewer.skipped": A_LANE_RUN_ID, // W1-T9232: the own-task-record-missing skip, under rmd review's review-PR run id
+  "review.proof_execution": A_LANE_RUN_ID, // W1-T18395: written under rmd review's own review-PR run id
+  "review.proof_phase": A_LANE_RUN_ID, // W1-T18395: written under rmd review's own review-PR run id
   "review.diff_local_fallback": AFTER_PR_OPENED,
   "review.diff_unreadable": AFTER_PR_OPENED,
   "review.finding": AFTER_PR_OPENED,

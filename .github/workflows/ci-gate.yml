@@ -232,16 +232,22 @@ jobs:
         "semgrep-runtime-compatibility",
         "Review",
         "docs-index-check",
-        "clock-sweep shard (1/10)",
-        "clock-sweep shard (2/10)",
-        "clock-sweep shard (3/10)",
-        "clock-sweep shard (4/10)",
-        "clock-sweep shard (5/10)",
-        "clock-sweep shard (6/10)",
-        "clock-sweep shard (7/10)",
-        "clock-sweep shard (8/10)",
-        "clock-sweep shard (9/10)",
-        "clock-sweep shard (10/10)",
+        "clock-sweep shard (1/16)",
+        "clock-sweep shard (2/16)",
+        "clock-sweep shard (3/16)",
+        "clock-sweep shard (4/16)",
+        "clock-sweep shard (5/16)",
+        "clock-sweep shard (6/16)",
+        "clock-sweep shard (7/16)",
+        "clock-sweep shard (8/16)",
+        "clock-sweep shard (9/16)",
+        "clock-sweep shard (10/16)",
+        "clock-sweep shard (11/16)",
+        "clock-sweep shard (12/16)",
+        "clock-sweep shard (13/16)",
+        "clock-sweep shard (14/16)",
+        "clock-sweep shard (15/16)",
+        "clock-sweep shard (16/16)",
         "clock-sweep-report (merge the shards, classify, deliver)",
         "heartbeat-watch (reads every host's beat branch off-machine; silent per host until installed)",
         "probe-path-filter",
@@ -380,7 +386,7 @@ jobs:
                                    then ($split.own | any(. == $run))
                                    else ($split.foreign_suites | any(. == $suite)) | not end))))' <<< "${raw}")" || return 1
                 fi
-                jq -c '[ .[].check_runs[] | {id, name, status, conclusion, started_at, external_id}
+                jq -c '[ .[].check_runs[] | {id, name, status, conclusion, started_at, external_id, details_url}
                           | .producer = (if ((.external_id // "")
                                              | test("^(run:[0-9]+:[0-9]+:)?job:[0-9]+$"))
                                          then "posted" else "job" end) ]
@@ -468,6 +474,25 @@ jobs:
                   | $n' <<< "$1"
           }
 
+          # W1-T17711: the failing required checks that THIS workflow run produced: a job by the run in
+          # its details_url, a posted row by the run in its external_id. This job is part of that run,
+          # so a re-run of one starts only as a later attempt, which runs this gate again: the grace
+          # window below can never see it land. One such failure keeps the verdict red whatever the
+          # others do. A row whose run cannot be read is not listed, and keeps the window.
+          own_run_fails() {
+            jq -r --argjson req "${REQUIRED}" --argjson ig "${IGNORE}" --arg run "${GITHUB_RUN_ID:-}" '
+              .[] | .name as $n | .conclusion as $c
+                  | select($run != "")
+                  | select(($req | index($n)) != null)
+                  | select(($ig | index($n)) == null)
+                  | select(["failure","timed_out","cancelled","action_required","startup_failure"] | index($c))
+                  | select((if .producer == "posted"
+                            then ((.external_id // "") | [match("^run:([0-9]+):").captures[0].string] | first)
+                            else ((.details_url // "") | [match("/actions/runs/([0-9]+)/").captures[0].string] | first)
+                            end) == $run)
+                  | $n' <<< "$1"
+          }
+
           echo "--- gated check runs ---"
           printf '%s' "${runs}" | jq -r '.[] | "  \(.conclusion // .status)\t\(.name)"' | sort
 
@@ -489,7 +514,12 @@ jobs:
           #    minute gap), short enough to fail closed instead of hanging. `fails` only updates
           #    once a read is FULLY terminal (mirrors step 1's own wait discipline) so an in-flight
           #    rerun can never be misread as a pass by landing on a still-`in_progress` snapshot.
-          if [ -n "${fails}" ]; then
+          own_fails=""
+          [ -z "${fails}" ] || own_fails="$(own_run_fails "${runs}")"
+          if [ -n "${own_fails}" ]; then
+            echo "ci-gate: no grace window — check(s) of this same workflow run failed, and only a new attempt of it can re-run them:"
+            printf '%s\n' "${own_fails}" | sed 's/^/  - /'
+          elif [ -n "${fails}" ]; then
             grace_deadline=$(( $(date +%s) + GRACE_WINDOW_SECONDS ))
             echo "::warning::ci-gate: required check(s) failing — entering a ${GRACE_WINDOW_SECONDS}s grace window for a same-sha rerun to land before concluding:"
             printf '%s\n' "${fails}" | sed 's/^/  - /'

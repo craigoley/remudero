@@ -37,7 +37,7 @@ done
 for pattern in "$state"/approval-jobs/*.json; do
   if [ -e "$pattern" ]; then exit 10; fi
 done
-for path in "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" "$state/RESTART_REQUESTED"; do
+for path in "$state/inbox-threads.jsonl" "$state/inbox-proposals.json" "$state/RESTART_REQUESTED" "$state"/product-notes/*.json; do
   if [ -e "$path" ] && ! [ "$path" -ot "$marker" ]; then exit 10; fi
 done
 
@@ -55,6 +55,7 @@ fi
 # look at GitHub. Check events come by the dozen for every push to main, so the regular reads below judge those.
 event="$state/SWEEP_WAKE_REQUESTED"
 seen="$state/idle-starved.event"
+look_at="$state/idle-starved.look-at"
 if [ "$mode" = local ]; then
   if [ -e "$event" ] && ! [ "$event" -ot "$marker" ] && [ "$event" -nt "$seen" ]; then
     record="$(cat "$event" 2>/dev/null)" || record=""
@@ -63,6 +64,15 @@ if [ "$mode" = local ]; then
       *'"event":"check_run"'* | *'"event":"status"'* | *'"event":"workflow_run"'*) ;;
       *) touch -r "$event" "$seen" || exit 2; exit 20 ;;
     esac
+  fi
+  # A look this script booked itself: a plan-only pull request it let go by has had its few minutes.
+  if [ -e "$look_at" ]; then
+    IFS= read -r look_s < "$look_at" || look_s=0
+    [[ "$look_s" =~ ^[0-9]{10,11}$ ]] || look_s=0
+    if [ "$(date +%s)" -ge "$look_s" ]; then
+      rm -f -- "$look_at" || exit 2
+      exit 20
+    fi
   fi
   exit 0
 fi
@@ -100,9 +110,34 @@ if [ -n "${GH_APP_ID:-}" ] && [ -n "${GH_APP_INSTALLATION_ID:-}" ] && [ -n "${GH
   export GH_TOKEN
 fi
 [ -n "${GH_TOKEN:-}" ] || exit 2
-prs="$(GH_TOKEN="$GH_TOKEN" run_bounded gh api "repos/$repo/pulls?state=open&per_page=1")" || exit 2
-count="$(printf '%s' "$prs" | jq -er 'if type == "array" then length else error("invalid PR board") end')" || exit 2
-if [ "$count" != 0 ]; then exit 10; fi
+prs="$(GH_TOKEN="$GH_TOKEN" run_bounded gh api "repos/$repo/pulls?state=open&per_page=10")" || exit 2
+
+# A plan-only pull request usually merges itself within a minute, before a daemon could finish booting. Let one go by until it is
+# PLAN_PR_SETTLE_S old, and book a look for that moment. One that changes anything else, or has a failed check, is work now.
+PLAN_PR_SETTLE_S=300
+young="$(printf '%s' "$prs" | jq -er --argjson from "$((now - PLAN_PR_SETTLE_S))" 'if type != "array" then error("invalid PR board")
+  elif length == 0 then "none"
+  elif length < 10 and all(.[]; (.number | type) == "number" and (.head.sha | type) == "string" and (.created_at | type) == "string"
+    and (.created_at | fromdateiso8601) > $from) then .[] | "\(.number) \(.head.sha) \(.created_at | fromdateiso8601)"
+  else "work" end')" || exit 2
+if [ "$young" = work ]; then exit 10; fi
+if [ "$young" != none ]; then
+  first=""
+  while read -r number head created; do
+    [[ "$number" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ && "$created" =~ ^[0-9]+$ ]] || exit 10
+    files="$(run_bounded gh api "repos/$repo/pulls/$number/files?per_page=100")" || exit 2
+    printf '%s' "$files" | jq -e 'type == "array" and length > 0 and length < 100
+      and all(.[] | .filename, (.previous_filename // empty); startswith("plan/"))' >/dev/null 2>&1 || exit 10
+    checks="$(run_bounded gh api "repos/$repo/commits/$head/check-runs?per_page=100")" || exit 2
+    printf '%s' "$checks" | jq -e '(.check_runs | length) < 100 and ([.check_runs[].conclusion | select(. != null)]
+      | all(. != "failure" and . != "timed_out" and . != "action_required" and . != "startup_failure"))' >/dev/null 2>&1 || exit 10
+    # A review verdict is a commit status, not a check run. GitHub's combined state is "failure" when any status failed.
+    statuses="$(run_bounded gh api "repos/$repo/commits/$head/status?per_page=1")" || exit 2
+    printf '%s' "$statuses" | jq -e '.state == "success" or .state == "pending"' >/dev/null 2>&1 || exit 10
+    if [ -z "$first" ] || [ "$created" -lt "$first" ]; then first="$created"; fi
+  done <<< "$young"
+  printf '%s\n' "$((first + PLAN_PR_SETTLE_S))" > "$look_at" || exit 2
+fi
 
 # Newer than the park, or not work: the daemon's last pass judged main, and it read the open alerts at most ten minutes before
 # parking (PARK_ALERT_READ_MINUTES in daemon.ts), so alerts get a margin. A read this repository does not allow (a feature that
@@ -115,11 +150,59 @@ newer_than_park() {
 }
 if newer_than_park updated_at 0 "repos/$repo/actions/runs?branch=main&event=push&status=failure&per_page=5"; then exit 10; fi
 
+# True only when main gained nothing but another daemon's work: task records that name another repository (one plan can hold tasks
+# for several, and this daemon starts none of the others'), and landed notes and review findings. Only the home repository's own
+# daemon turns those into tasks (daemonCommand gives no other one the auto-triage rung); a note about this product is a local file,
+# read above. A record whose reader is not plain from its text or path is work. Another repository's change can still free a task
+# here, so this holds for OTHER_REPO_MOVES_S after parking and any later move wakes the daemon.
+OTHER_REPO_MOVES_S=7200
+HOME_DAEMON_RECORD='^plan/(feedback/[A-Za-z0-9._-]+\.yaml|review-findings/pr-[0-9]+/[0-9a-f]+\.md)$'
+home_daemon_is_another() {
+  local url
+  url="$(git -C "$engine" remote get-url origin 2>/dev/null)" || return 1
+  [[ "$url" =~ github\.com[:/]([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$ ]] || return 1
+  url="${BASH_REMATCH[1]%.git}"
+  [ "${url,,}" != "${repo,,}" ]
+}
+only_other_daemons_records() {
+  local to="$1" paths path tasks=0
+  [ "$((now - since_s))" -lt "$OTHER_REPO_MOVES_S" ] || return 1
+  run_bounded git -C "$checkout" fetch --quiet --no-tags --no-write-fetch-head --no-auto-maintenance --refmap="" origin refs/heads/main 2>/dev/null || return 1
+  git -C "$checkout" merge-base --is-ancestor "$base_sha" "$to" 2>/dev/null || return 1
+  paths="$(git -C "$checkout" diff --name-only --no-renames "$base_sha" "$to")" || return 1
+  [ -n "$paths" ] || return 1
+  while IFS= read -r path; do
+    if [[ "$path" =~ ^plan/tasks\.d/[A-Za-z0-9._-]+\.yaml$ ]]; then tasks=1; continue; fi
+    [[ "$path" =~ $HOME_DAEMON_RECORD ]] && home_daemon_is_another || return 1
+  done <<< "$paths"
+  [ "$tasks" -eq 1 ] || return 0
+  # Whole files as context, so both the old and the new text of every record pass through one read.
+  git -C "$checkout" diff --no-color --no-ext-diff --no-textconv --text --no-renames --unified=1000000 "$base_sha" "$to" -- plan/tasks.d | awk -v own="${repo##*/}" '
+    function side(k) { if (records[k] != ids[k] || records[k] != repos[k]) bad = 1; total += records[k] }
+    function close_file() { if (files) { total = 0; side("-"); side("+"); if (!total) bad = 1 }; split("", records); split("", ids); split("", repos) }
+    function count(k, line, value) {
+      if (line ~ /^-/) records[k]++
+      if (line ~ /^- id:/) ids[k]++
+      if (line ~ /^  repo:/) {
+        repos[k]++
+        value = line; sub(/^  repo:[ \t]*/, "", value); sub(/[ \t]+#.*$/, "", value); gsub(/["\047 \t\r]/, "", value); sub(/^.*\//, "", value)
+        if (value == "" || value == own || value !~ /^[A-Za-z0-9_.-]+$/) bad = 1
+      }
+    }
+    /^diff --git / { close_file(); files++; body = 0; next }
+    /^@@ / { body = 1; next }
+    !body { next }
+    { mark = substr($0, 1, 1); text = substr($0, 2) }
+    mark == " " { count("-", text); count("+", text) }
+    mark == "-" || mark == "+" { count(mark, text) }
+    END { close_file(); exit (bad || !files) }'
+}
+
 if [ "$mode" = full ]; then
   remote_line="$(run_bounded git -C "$checkout" ls-remote --heads origin refs/heads/main)" || exit 2
   remote_sha="${remote_line%%[[:space:]]*}"
   [[ "$remote_sha" =~ ^[0-9a-f]{40}$ ]] || exit 2
-  if [ "$remote_sha" != "$base_sha" ]; then exit 10; fi
+  if [ "$remote_sha" != "$base_sha" ] && ! only_other_daemons_records "$remote_sha"; then exit 10; fi
   for source in dependabot code-scanning secret-scanning; do
     if newer_than_park created_at 900 "repos/$repo/$source/alerts?state=open&sort=created&direction=desc&per_page=1"; then exit 10; fi
   done

@@ -3,7 +3,7 @@ import { join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
-import { targetProfileFor } from "./target-profiles.js";
+import { targetDeclaredEmpty, targetProfileFor } from "./target-profiles.js";
 import { commitlintStep, defaultPreflightSpawn, emitterChecksStep, type PreflightDeps } from "./commit-message.js";
 import { boundedSuiteLeaf, LOCAL_FULL_SUITE_TIMEOUT_MS, type CiParityStepResult } from "./ci-parity.js";
 import { acquireTestSlot, lowPriorityCommand, readMemoryHeadroom, testSlotExecutionAllowed, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
@@ -33,9 +33,10 @@ function declaredCiCommands(ciYmlText: string): Set<string> {
     (job.steps ?? []).flatMap(step => typeof step.run === "string" ? step.run.trim().split("\n").map(line => line.trim()) : [])));
 }
 
-export function ciDeclarationGaps(ciYmlText: string, scriptNames: readonly string[]): string[] {
-  const declared = declaredCiCommands(ciYmlText);
-  return scriptNames.filter(name => !declared.has(`npm run ${name}`));
+export function ciDeclarationGaps(ciYmlText: string | readonly string[], scriptNames: readonly string[],
+  ciCommands: Readonly<Record<string, string>> = {}): string[] {
+  const declared = new Set([ciYmlText].flat().flatMap(text => [...declaredCiCommands(text)]));
+  return scriptNames.filter(name => !declared.has(ciCommands[name] ?? `npm run ${name}`));
 }
 
 /** Canonical identity is read from this checkout, never from flags, package metadata or cwd shape. */
@@ -51,6 +52,14 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       accessSync(recordLint, constants.R_OK);
       return { kind: "consumer", root: resolve(root), repository, harnessRoot: resolve(HARNESS_ROOT), commands: [], recordLint };
     }
+    if (targetDeclaredEmpty(target.owner, target.repo)) {
+      // W1-T15863: zero quality commands, and no package, CI or tool file of the target is read.
+      if (options.proofs) throw new Error("consumer proof discrimination is unavailable in this preflight profile");
+      if (options.coverage) throw new Error("target declares no coverage command");
+      accessSync(join(HARNESS_ROOT, "node_modules/.bin/commitlint"), constants.R_OK);
+      accessSync(join(HARNESS_ROOT, "commitlint.config.mjs"), constants.R_OK);
+      return { kind: "consumer", root, repository, harnessRoot: HARNESS_ROOT, commands: [] };
+    }
     const quality = targetProfileFor(target.owner, target.repo)?.preflight;
     if (quality?.kind === "core") return { kind: "core", root, repository };
     if (!quality) throw new Error(`unregistered quality profile: ${repository}`);
@@ -58,8 +67,8 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
     const { coverage, parity } = quality;
     if (options.coverage && !coverage) throw new Error("target declares no coverage command");
     const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { scripts?: Record<string, unknown> };
-    const ciYmlText = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
-    const declared = declaredCiCommands(ciYmlText);
+    const ciTexts = ["ci.yml", ...(quality.ciWorkflows ?? [])].map(file => readFileSync(join(root, ".github/workflows", file), "utf8"));
+    const declared = declaredCiCommands(ciTexts[0]!);
     const requireDeclaration = (command: string) => {
       if (!declared.has(command)) throw new Error(`CI declaration missing: ${command}`);
     };
@@ -68,7 +77,7 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       ...(options.ciParity ? parity?.run ?? [] : [])];
     // The uninstrumented replacement also relies on CI declaring the coverage script.
     const declaredScript = (name: string) => name === coverage?.replaces ? coverage.script : name;
-    const gaps = ciDeclarationGaps(ciYmlText, names.map(declaredScript));
+    const gaps = ciDeclarationGaps(ciTexts, names.map(declaredScript), quality.ciCommands);
     const commands: QualityCommand[] = quality.checks.map(name => {
       const path = `scripts/${name}.mjs`;
       accessSync(join(root, path), constants.R_OK);
@@ -78,7 +87,7 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
     for (const name of names) {
       if (pkg.scripts?.[name] !== quality.scripts[name]) throw new Error(`missing or changed target script: ${name}`);
       const script = declaredScript(name);
-      if (gaps.includes(script)) throw new Error(`CI declaration missing: npm run ${script}`);
+      if (gaps.includes(script)) throw new Error(`CI declaration missing: ${quality.ciCommands?.[script] ?? `npm run ${script}`}`);
       commands.push({ name, file: "npm", args: ["run", name, ...(quality.scriptArgs?.[name] ?? [])] });
     }
     if (parity?.audit && options.ciParity) {
@@ -156,6 +165,8 @@ export function runProjectPreflight(
     if (lint) steps.push(lint);
     return { ok: steps.every(step => step.ok), steps };
   }
+  // With no target command there is nothing to admit: commit policy must not be refused for memory or a test slot.
+  if (project.commands.length === 0) return { ok: steps.every(step => step.ok), steps };
   let slot: TestSlotLease | undefined;
   try {
     const memory = (deps.testSlot?.memoryHeadroom ?? readMemoryHeadroom)();

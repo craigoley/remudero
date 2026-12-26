@@ -270,7 +270,7 @@ test("the inbox view's legacy side reads the same snapshot as the slow lane's bo
     assert.ok(posted[0]?.legacy, "the legacy side rendered");
     return posted[0]!;
   };
-  const evidence = () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), rowsInGap: 0, duplicateIds: new Set<string>(), duplicateRows: 0 });
+  const evidence = () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), duplicateIds: new Set<string>(), duplicateRows: 0 });
   const shadow = createViewShadow({ clock: fixedClock(Date.parse("2026-10-05T12:30:00.000Z")), log: () => {}, evidence });
   const compare = (request: ShadowRequest) => shadow.compare({ view: "inbox", key: request.key, requests: 1, legacy: request.legacy!, body: { data: body.data, asOf: body.sources[0]!.asOf, sources: body.sources } });
 
@@ -317,7 +317,7 @@ test("unit test: a fleet-lane decision written after the slow lane's pass reache
       "inbox", "section=fleet", new URLSearchParams({ section: "fleet" }));
     return posted[0]!;
   };
-  const evidence = () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), rowsInGap: 0, duplicateIds: new Set<string>(), duplicateRows: 0 });
+  const evidence = () => ({ legacyAsOfMs: null, viewAsOfMs: null, named: new Set<string>(), namedBeforeHorizon: new Set<string>(), namedInGap: new Set<string>(), duplicateIds: new Set<string>(), duplicateRows: 0 });
   const shadow = createViewShadow({ clock: fixedClock(Date.parse("2026-10-06T20:35:00.000Z")), log: () => {}, evidence });
   const compare = (request: ShadowRequest, data: unknown = body.data) =>
     shadow.compare({ view: "inbox", key: request.key, requests: 1, legacy: request.legacy!, body: { data, asOf: body.sources[0]!.asOf, sources: body.sources } });

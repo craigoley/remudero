@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { STORE_IDLE_MS, storeIdleMs } from "#src/lib/child-entry-store.js";
+import { evaluateReserve } from "#src/lib/host-resource-gardener.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Disk = { usedPct: number; freeBytes: number };
@@ -18,6 +20,8 @@ const relief = (await import("#scripts/disk-relief.mjs")) as {
   readDisk: (at: string) => Disk;
   takeLock: (file: string) => boolean;
   RETRY_IDLE_MS: number;
+  SHORT_PCT: number;
+  RELIEVED_PCT: number;
 };
 
 const HOUR = 3_600_000;
@@ -114,7 +118,7 @@ test("W1-T17939: no cleanup starts on a disk with room or beside a running one",
   const go = (now: number, read = full, argv: string[] = []): Promise<number> => relief.main({ env, argv, now, read, steps });
   const start = Date.now();
 
-  await go(start, () => ({ usedPct: 79, freeBytes: 30 * GIB }));
+  await go(start, () => ({ usedPct: relief.SHORT_PCT - 1, freeBytes: 30 * GIB }));
   t.mock.method(console, "log", () => {});
   await go(start, full, ["--dry-run"]);
   assert.deepEqual([ran, rows().length], [0, 0]);
@@ -147,7 +151,8 @@ test("W1-T18033: a cleanup that ran out of time makes the next pass start withou
 test("W1-T18131: a cleanup goes on below the start mark until the disk has room", async (t) => {
   const { root, base, env, rows } = bed(t);
   const last = (): { unfinished: string[] } => JSON.parse(readFileSync(join(root, "state", "disk-relief-last.json"), "utf8")) as { unfinished: string[] };
-  let used = 79;
+  const below = relief.SHORT_PCT - 1;
+  let used = below;
   let frees = 3;
   let ran = 0;
   const steps: Step[] = [{ name: "store", at: [base], run: () => (ran++, (used -= frees), { bytes: frees * GIB }) }];
@@ -156,7 +161,7 @@ test("W1-T18131: a cleanup goes on below the start mark until the disk has room"
   const pass = (): Promise<number> => relief.main({ env, argv: [], now: (now += 5 * 60_000), read, steps });
 
   await pass();
-  assert.equal(ran, 0, "79% alone starts no cleanup");
+  assert.equal(ran, 0, "a disk just below the start mark starts no cleanup");
   used = 81;
   await pass();
   assert.deepEqual([used, last().unfinished.length > 0], [78, true]);
@@ -168,16 +173,16 @@ test("W1-T18131: a cleanup goes on below the start mark until the disk has room"
   frees = 4;
   await pass();
   assert.deepEqual([used, last().unfinished, rows().at(-1)!.relieved], [74, [], true]);
-  used = 79;
+  used = below;
   await pass();
-  assert.equal(ran, 3, "the cleanup is over, so the next one starts at 80% again");
+  assert.equal(ran, 3, "the cleanup is over, so the next one starts at the start mark again");
 
   used = 81;
   frees = 3;
   await pass();
   used = 70; // something else made room
   await pass();
-  used = 79;
+  used = below;
   await pass();
   assert.deepEqual([ran, last().unfinished], [4, []]);
 });
@@ -186,7 +191,7 @@ test("W1-T18131: only the disk that a cleanup left unfinished is taken on below 
   const { dir, base } = bed(t);
   const cleaned: string[] = [];
   const step = (at: string): Step => ({ name: at, at: [at], run: () => void cleaned.push(at) });
-  const row = await relief.relieve({ watched: [dir, base], unfinished: [base], steps: [step(dir), step(base)], device: (at) => (at === base ? 2 : 1), read: () => ({ usedPct: 76, freeBytes: GIB }) });
+  const row = await relief.relieve({ watched: [dir, base], unfinished: [base], steps: [step(dir), step(base)], device: (at) => (at === base ? 2 : 1), read: () => ({ usedPct: relief.SHORT_PCT - 1, freeBytes: GIB }) });
   assert.deepEqual([cleaned, row?.relieved], [[base], false]);
 });
 
@@ -294,6 +299,49 @@ test("W1-T17939: the used share is the one df prints", () => {
   const { usedPct, freeBytes } = relief.readDisk(tmpdir());
   assert.ok(Math.abs(usedPct - Number(/(\d+)%/.exec(out)![1])) <= 1);
   assert.ok(freeBytes > 0);
+});
+
+test("W1-T18528: a filling data disk is cleaned before the low-disk page opens", () => {
+  // The host's data disk as df printed it on 2026-12-22: 1K blocks in all, and those that are used or free for users.
+  const total = 131_460_100;
+  const usable = 101_206_388 + 23_529_720;
+  const reserve = Math.floor((total * 15) / 100); // the janitor's 85% mark, as the heartbeat publishes it
+  const at = (freeKb: number) => ({
+    usedPct: Math.ceil(((usable - freeKb) * 100) / usable),
+    paged: evaluateReserve("azure", [{ host: "azure", beatTs: "", tsMs: 0, consumers: {}, values: { state_free_kb: freeKb, state_reserve_kb: reserve } }]).length > 0,
+    shortWindow: storeIdleMs("/", () => freeKb / total) < STORE_IDLE_MS,
+  });
+  const falling = Array.from({ length: 400 }, (_, i) => at(usable * 0.4 - i * 104_857)); // 0.1 GiB a step
+  const started = falling.findIndex(({ usedPct }) => usedPct >= relief.SHORT_PCT);
+  const paged = falling.findIndex((disk) => disk.paged);
+  assert.ok(started > 0 && paged > 0, "the fall passes both marks");
+  assert.ok(paged - started >= 10, `the cleanup has at least 1 GiB to work with before the page, not ${(paged - started) / 10}`);
+  assert.deepEqual(falling.filter((disk) => disk.usedPct >= relief.RELIEVED_PCT && !disk.shortWindow), [], "above the goal, builds go after the short window");
+  assert.equal(falling[0].shortWindow, false, "a disk with room keeps builds for the long window");
+});
+
+test("W1-T18528: the heartbeat starts the cleanup at its start mark and the clock of its verdict at 80%", { skip: process.platform !== "linux" }, (t) => {
+  const { dir, root, base, env } = bed(t);
+  const bin = join(dir, "bin");
+  writeFileSync(put(join(bin, "git")), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  // Only the reading of both disks is answered here; every other df is the real one.
+  writeFileSync(put(join(bin, "df")), `#!/bin/sh\n[ "$3" = "${base}" ] || exec /usr/bin/env PATH=/usr/bin:/bin df "$@"\necho head\necho "disk 100 $USED 0 $USED% /"\n`);
+  spawnSync("chmod", ["+x", join(bin, "git"), join(bin, "df")]);
+  const done = join(dir, "done");
+  const tool = put(join(dir, "tool.mjs"), `import fs from "node:fs"; fs.writeFileSync(${JSON.stringify(done)}, "x");`);
+  const beat = (used: number): { started: boolean; clock: boolean } => {
+    rmSync(done, { force: true });
+    spawnSync("bash", [join(REPO_ROOT, "scripts", "fleet-heartbeat.sh")], {
+      encoding: "utf8", timeout: 60_000,
+      env: { ...env, USED: String(used), PATH: `${bin}:${process.env["PATH"]}`, RMD_HEARTBEAT_CONTAINER: "none", RMD_HEARTBEAT_DATA_DISK: base, RMD_HEARTBEAT_RELIEF_TOOL: tool },
+    });
+    for (let i = 0; i < 80 && !existsSync(done); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    return { started: existsSync(done), clock: existsSync(join(root, "state", "disk-relief-short-since")) };
+  };
+  assert.deepEqual(beat(relief.SHORT_PCT - 1), { started: false, clock: false });
+  assert.deepEqual(beat(relief.SHORT_PCT), { started: true, clock: false });
+  assert.deepEqual(beat(80), { started: true, clock: true });
+  assert.deepEqual(beat(79), { started: true, clock: false }, "a disk back under 80% stops the clock");
 });
 
 test("W1-T17939: the heartbeat starts the cleanup beside itself on a short disk and for an unfinished one", { skip: process.platform !== "linux" }, (t) => {

@@ -23,7 +23,7 @@ import type { RunResult } from "./run-result.js";
 
 /** The contract's schema version. The schema only grows within a major: a reader refuses an unknown major and
  *  ignores unknown minor fields. */
-export const RUN_CHILD_SCHEMA = { major: 1, minor: 3 } as const;
+export const RUN_CHILD_SCHEMA = { major: 1, minor: 4 } as const;
 
 export interface RunChildSchema {
   major: number;
@@ -38,6 +38,8 @@ export interface RunChildSpecOptions {
   skipGitSync?: boolean;
   handOffAtPrOpen?: boolean;
   pairedTrialHost?: "daemon";
+  /** W1-T18702: why no worker is free for this build's comparison copies. An older reader ignores it. */
+  comparisonHold?: string;
   /** Trusted orchestration input only; never worker options or public status. */
   selectedRegistryIntent?: SelectedRegistryIntent;
 }
@@ -53,6 +55,8 @@ export interface RunChildSpec {
   options: RunChildSpecOptions;
   /** W1-T13691 (minor 3): the parent offers verified ops catalog blobs on fd 3. The spec never holds a blob. */
   opsCatalogBlobsOffered?: true;
+  /** W1-T18827 (minor 4): the parent serves its passing sandbox proofs on fd 4 (probe-verdicts.ts). The spec never holds a proof. */
+  probeVerdictsServed?: true;
 }
 
 export type RunChildState = "starting" | "running" | "done" | "failed" | "aborted";
@@ -209,7 +213,7 @@ function parseOptions(v: unknown): RunChildSpecOptions | undefined {
   if (v === undefined) return {};
   if (!isRecord(v)) return undefined;
   const out: RunChildSpecOptions = {};
-  for (const key of ["planPath", "owner"] as const) {
+  for (const key of ["planPath", "owner", "comparisonHold"] as const) {
     if (v[key] !== undefined) {
       if (typeof v[key] !== "string") return undefined;
       out[key] = v[key];
@@ -252,6 +256,7 @@ export function parseSpec(raw: unknown): RunChildRead<RunChildSpec> {
       schema: schema.value, taskId, runId, instance, planSnapshotPath, reservationId, options,
       engine: { sourceHash: engine.sourceHash as string, sha: engine.sha as string },
       ...(raw.opsCatalogBlobsOffered === true ? { opsCatalogBlobsOffered: true as const } : {}),
+      ...(raw.probeVerdictsServed === true ? { probeVerdictsServed: true as const } : {}),
     },
   };
 }
@@ -476,6 +481,33 @@ export function classifyRunChildError(error: unknown): RunChildFailureClass {
   return "unknown";
 }
 
+/**
+ * W1-T9854: the codes Node gives a module the process asked for and the installed packages do not have: a file or package
+ * that is gone (CommonJS, ESM), or a subpath a replaced package no longer exports. Worker code never runs in a harness
+ * process, so there these name the environment. A malformed package, a missing `#import` and a missing named export are not
+ * here: none has been seen, and the last carries no code at all.
+ */
+const MODULE_LOAD_CODES: ReadonlySet<string> = new Set(["MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND", "ERR_PACKAGE_PATH_NOT_EXPORTED"]);
+
+/** Reads the error's own `code`, never its text: a failed command's output may quote the same words. */
+export function isModuleLoadError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && MODULE_LOAD_CODES.has(String((error as { code?: unknown }).code));
+}
+
+/** How Node ends the stderr of a process an uncaught error stopped: the error's own fields, then the version, then nothing. */
+const UNCAUGHT_ERROR_END = /\n {2}code: '(\w+)'(?:,(?:\n {2}.*)+)?\n\}\s+Node\.js v\S+\s*$/;
+
+/**
+ * W1-T9854: why a run child that ended before it wrote a status could not start, when its stderr ends with an uncaught
+ * module-load error; undefined for every other ending. The detail names no run, so a cause that repeats reads as one cause.
+ */
+export function moduleLoadLoss(stderrTail: string): string | undefined {
+  const code = UNCAUGHT_ERROR_END.exec(stderrTail)?.[1];
+  if (code === undefined || !MODULE_LOAD_CODES.has(code)) return undefined;
+  const said = stderrTail.split("\n").filter((line) => /^Error(?: \[\w+\])?: /.test(line)).pop();
+  return `it could not load its own modules (${code})${said === undefined ? "" : `: ${said}`}`;
+}
+
 function bounded(text: string): string {
   return text.length <= RUN_CHILD_FAILURE_TEXT_BOUND ? text : text.slice(0, RUN_CHILD_FAILURE_TEXT_BOUND);
 }
@@ -520,7 +552,9 @@ export type RunChildSettlement =
   | { kind: "lost"; detail: string };
 
 export function fromRunChildFailure(failure: RunChildFailure): RunChildSettlement {
-  switch (failure.class) {
+  // W1-T9854: judged here, so a child of an older engine reads the same.
+  const unloadable = (failure.class === "terminal_error" || failure.class === "unknown") && isModuleLoadError(failure);
+  switch (unloadable ? "spawn_infra_blocked" : failure.class) {
     case "task_admission":
       return { kind: "error", error: new TaskAdmissionError(failure.message) };
     case "transient_gh_dispatch":

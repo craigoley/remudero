@@ -32,7 +32,13 @@ export const CHILD_ENTRIES = Object.freeze([
   { name: "run-task", source: "src/run-task.ts" },
   { name: "check-proof-main", source: "src/check-proof-main.ts" },
   { name: "run-child", source: "src/run-child-main.ts" },
+  // W1-T9117 (ADR 0008, "Serve"): the serve supervisor's own main, which deploy/serve-container.sh starts from this bundle
+  // when it is current. Like a worker module, it is built where its source exists: a fixture tree holding only the
+  // other entries builds them, and `--check` judges it only there.
+  { name: "serve-supervisor-main", source: "src/lib/serve-supervisor-main.ts", whereSourceExists: true },
 ]);
+/** The declared child entries a tree builds and checks: every one, less a `whereSourceExists` entry whose source it lacks. */
+export const childEntriesOf = (root) => CHILD_ENTRIES.filter((entry) => !entry.whereSourceExists || existsSync(resolve(root, entry.source)));
 /**
  * W1-T8777: the modules that start a worker thread from their own URL, each built as its own bundle so a bundled
  * parent can start it with no tsx loader. ADR 0006 decision 4 names the first four; `grep -rln "new Worker(" src`
@@ -247,7 +253,10 @@ function moduleUrlPlugin(bundleDir) {
         const prelude = `const __rmd_module_url = new URL(${JSON.stringify(rel)}, __rmd_bundle_url).href; `;
         const ts = /\.[cm]?tsx?$/.test(args.path);
         const loader = args.path.endsWith("x") ? (ts ? "tsx" : "jsx") : ts ? "ts" : "js";
-        const text = readFileSync(args.path, "utf8");
+        let text = readFileSync(args.path, "utf8");
+        // An installed package's own map names sources that it does not ship. The bundle's map names the package's file
+        // instead, or a reader that opens every source, such as Node's coverage report, fails (W1-T18506).
+        if (args.path.includes(`${sep}node_modules${sep}`)) text = text.replace(/\n\/\/# sourceMappingURL=\S*\s*$/, "\n");
         // A hashbang must stay the first line, so the prelude goes after it.
         const cut = text.startsWith("#!") ? text.indexOf("\n") + 1 || text.length : 0;
         return { contents: text.slice(0, cut) + prelude + text.slice(cut), loader };
@@ -256,8 +265,10 @@ function moduleUrlPlugin(bundleDir) {
   };
 }
 
-function bundleBanner(bundleDir, entryPath, { worker = false } = {}) {
-  const entryRel = relative(bundleDir, entryPath).split(sep).join("/");
+/** Stands for an entry's own path in the banner its whole pass shares; each bundle's text gets its own path instead. */
+const ENTRY_MARK = "@@rmd-entry@@";
+
+function bundleBanner({ worker = false } = {}) {
   // W1-T8777: every bundle marks its isolate, so a module it holds can tell it has no tsx loader (bundledWorkerUrl).
   const marked = ["const __rmd_bundle_url = import.meta.url;", "globalThis.__rmd_bundled = true;"];
   // A worker keeps its parent's `process.argv`: a worker module's main-module guard must not see itself as the entry.
@@ -267,8 +278,31 @@ function bundleBanner(bundleDir, entryPath, { worker = false } = {}) {
   return [
     'import { fileURLToPath as __rmd_fileURLToPath } from "node:url";',
     ...marked,
-    `process.argv[1] = __rmd_fileURLToPath(new URL(${JSON.stringify(entryRel)}, __rmd_bundle_url));`,
+    `process.argv[1] = __rmd_fileURLToPath(new URL(${JSON.stringify(ENTRY_MARK)}, __rmd_bundle_url));`,
   ].join("\n");
+}
+
+/** `text` with the entry's own path in its banner. The path stands on one line, so the source map needs no change. */
+function withEntryPath(text, entryRel) {
+  const mark = Buffer.from(JSON.stringify(ENTRY_MARK));
+  const at = text.indexOf(mark);
+  if (at < 0) throw new Error(`the bundle of ${entryRel} has no banner`);
+  return Buffer.concat([text.subarray(0, at), Buffer.from(JSON.stringify(entryRel)), text.subarray(at + mark.length)]);
+}
+
+/** Where the compiler's own memory cleaner starts to work harder: what one build held when each bundle had its own pass.
+ *  A target, never a stop. */
+const COMPILER_MEMORY_TARGET = "1100MiB";
+
+/** Runs `work` with the target set for a compiler process it starts. A value the caller already set stays. */
+async function withCompilerMemoryTarget(work) {
+  if (process.env.GOMEMLIMIT !== undefined) return work();
+  process.env.GOMEMLIMIT = COMPILER_MEMORY_TARGET;
+  try {
+    return await work();
+  } finally {
+    delete process.env.GOMEMLIMIT;
+  }
 }
 
 /** SHA-256 of a bundle's bytes: a source hash says what a bundle was built FROM, never what the file now holds. */
@@ -286,7 +320,7 @@ function writeAtomic(path, text) {
  * is computed against it; `outDir` is only where the bytes land. The shared store builds into a private
  * directory laid out as `<root>/dist/child-entries`, so a copy materialized there resolves inside its tree.
  */
-export async function buildChildEntries({ root = SELF_ROOT, entries = CHILD_ENTRIES, workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
+export async function buildChildEntries({ root = SELF_ROOT, entries = childEntriesOf(root), workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
   root = resolve(root);
   const esbuild = loadEsbuild(root);
   const bundleDir = resolve(root, outDir);
@@ -295,22 +329,27 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = CHILD_ENTR
   // Remove the old manifest first, so a failed rebuild leaves no manifest vouching for half-written bundles.
   rmSync(join(bundleDir, MANIFEST_NAME), { force: true });
   const hashBefore = sourceHash(root, esbuild.version);
-  /** One bundle, built in memory as if at its layout path, then written where outDir says: the bytes never depend on outDir. */
-  const bundleOne = async (label, source, bundle, worker) => {
-    const entryPath = resolve(root, source);
-    if (!existsSync(entryPath)) throw new Error(`${label}: source ${source} does not exist under ${root}`);
-    const outfile = join(bundleDir, bundle);
-    const result = await esbuild.build({
+  /**
+   * One pass for all of `wanted`, so a module they share is parsed once, not once per bundle: 35 CPU seconds a build fell
+   * to 17. Built in memory as if at the layout paths, then written where outDir says: the bytes never depend on outDir.
+   */
+  const bundleAll = async (wanted, worker) => {
+    if (wanted.length === 0) return [];
+    for (const { label, source } of wanted) {
+      if (!existsSync(resolve(root, source))) throw new Error(`${label}: source ${source} does not exist under ${root}`);
+    }
+    const { outputFiles } = await esbuild.build({
       absWorkingDir: root,
-      entryPoints: [entryPath],
-      outfile: join(layout, bundle),
+      entryPoints: wanted.map(({ source, bundle }) => ({ in: resolve(root, source), out: basename(bundle, ".mjs") })),
+      outdir: layout,
+      outExtension: { ".js": ".mjs" },
       write: false,
       bundle: true,
       platform: "node",
       format: "esm",
       packages: "external",
       logLevel: "silent",
-      banner: { js: bundleBanner(layout, entryPath, { worker }) },
+      banner: { js: bundleBanner({ worker }) },
       define: { "import.meta.url": "__rmd_module_url" },
       // esbuild renames a symbol that collides across the merged modules (`spawn` -> `spawn4`); keepNames restores each
       // function's own name, which V8 prints in a stack frame, so serve.memory names a bundled spawn site as tsx does.
@@ -321,26 +360,33 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = CHILD_ENTR
       sourcesContent: false,
       plugins: [moduleUrlPlugin(layout)],
     });
-    const output = result.outputFiles?.find((f) => f.path === join(layout, bundle));
-    const map = result.outputFiles?.find((f) => f.path === join(layout, `${bundle}.map`));
-    rmSync(outfile, { force: true });
-    rmSync(`${outfile}.map`, { force: true });
-    if (map) writeFileSync(`${outfile}.map`, map.contents);
-    if (output) writeFileSync(outfile, output.contents);
-    const payload = readIfPresent(outfile) ?? Buffer.alloc(0);
-    if (payload.length === 0) throw new Error(`${label}: esbuild reported success but wrote no bundle at ${outfile}`);
-    return { bundle, bytes: payload.length, sha256: payloadDigest(payload) };
+    return wanted.map(({ label, source, bundle }) => {
+      const contentsOf = (name) => outputFiles?.find((f) => f.path === join(layout, name))?.contents;
+      const outfile = join(bundleDir, bundle);
+      const output = contentsOf(bundle);
+      const map = contentsOf(`${bundle}.map`);
+      rmSync(outfile, { force: true });
+      rmSync(`${outfile}.map`, { force: true });
+      if (map) writeFileSync(`${outfile}.map`, map);
+      if (output) {
+        const text = Buffer.from(output.buffer, output.byteOffset, output.byteLength);
+        writeFileSync(outfile, worker ? text : withEntryPath(text, relative(layout, resolve(root, source)).split(sep).join("/")));
+      }
+      const payload = readIfPresent(outfile) ?? Buffer.alloc(0);
+      if (payload.length === 0) throw new Error(`${label}: esbuild reported success but wrote no bundle at ${outfile}`);
+      return { bundle, bytes: payload.length, sha256: payloadDigest(payload) };
+    });
   };
-  const built = [];
-  for (const entry of entries) {
-    built.push({ name: entry.name, source: entry.source, ...(await bundleOne(`child entry ${entry.name}`, entry.source, `${entry.name}.mjs`, false)) });
-  }
-  const builtWorkers = [];
   // A tree that lacks a declared worker module (a fixture, a consumer checkout) builds the rest; the real tree holding
   // every one is a test's claim, and a bundled parent missing one refuses loudly at the start (bundledWorkerUrl).
-  for (const module of workers.filter((declared) => existsSync(resolve(root, declared)))) {
-    builtWorkers.push({ module, ...(await bundleOne(`worker entry ${module}`, module, workerBundleName(module), true)) });
-  }
+  const present = workers.filter((declared) => existsSync(resolve(root, declared)));
+  // Two passes, one after the other: all bundles in one would hold more than twice the compiler memory.
+  const [entryFiles, workerFiles] = await withCompilerMemoryTarget(async () => [
+    await bundleAll(entries.map(({ name, source }) => ({ label: `child entry ${name}`, source, bundle: `${name}.mjs` })), false),
+    await bundleAll(present.map((module) => ({ label: `worker entry ${module}`, source: module, bundle: workerBundleName(module) })), true),
+  ]);
+  const built = entries.map(({ name, source }, i) => ({ name, source, ...entryFiles[i] }));
+  const builtWorkers = present.map((module, i) => ({ module, ...workerFiles[i] }));
   const hashAfter = sourceHash(root, esbuild.version);
   if (hashAfter !== hashBefore) throw new Error("src/ changed while the child entries were being built; rerun the build");
   const manifest = { schema: MANIFEST_SCHEMA, sourceHash: hashBefore, recipe: RECIPE_VERSION, esbuild: esbuild.version, entries: built, workers: builtWorkers };
@@ -475,10 +521,31 @@ export function workerBundle(root, module, { outDir = OUT_DIR, treeHash, verifyS
  * from an existing current bundle: they never build one and never read or write a daemon boot attempt.
  */
 const HOST_WATCHDOG_VERBS = Object.freeze(["host-alert", "live-edits", "progress-watchdog", "deploy-run"]);
-/** The `rmd` verbs bin/rmd starts from the run-task bundle when it is current. */
-export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", "review", ...HOST_WATCHDOG_VERBS]);
-/** The verbs that use only an existing bundle (the review rule). */
-const EXISTING_BUNDLE_VERBS = new Set(["review", ...HOST_WATCHDOG_VERBS]);
+/**
+ * W1-T9117 (ADR 0008, "Serve"): the two serve mains. They are not `rmd` verbs: `serve-generation` is what the serve
+ * supervisor asks of a slot before it forks a generation there (src/lib/serve-supervisor.ts `generationCommand`), and
+ * `serve-supervisor` is what deploy/serve-container.sh asks of the image before it starts the supervisor. `rmd serve`
+ * itself stays on tsx. Both use only an existing bundle, since a slot's build is made and verified when the slot is
+ * prepared (src/lib/serve-slots.ts) and the image's at image build, but both keep a boot attempt: a bundled start that
+ * never reaches ready (a generation) or its start (the supervisor) sends the next start of that source to tsx.
+ */
+export const SERVE_GENERATION_VERB = "serve-generation";
+export const SERVE_SUPERVISOR_VERB = "serve-supervisor";
+/** The child entry each bundled main starts from; a verb not named here starts from the run-task bundle. */
+const MAIN_ENTRY_OF = Object.freeze({ [SERVE_SUPERVISOR_VERB]: "serve-supervisor-main" });
+/** What settles each verb's boot attempt, for the demotion reason; the daemon's is its first tick. */
+const SETTLED_AT = Object.freeze({ [SERVE_GENERATION_VERB]: "ready", [SERVE_SUPERVISOR_VERB]: "its start" });
+/**
+ * The verbs that act on one pull request or proposal and exit. W1-T18553: `approve` and `reframe` joined `review`, because
+ * compiling every source file at the start took 0.5 GiB more than starting from the bundle.
+ */
+const ONE_SHOT_VERBS = Object.freeze(["review", "approve", "reframe"]);
+/** The `rmd` verbs bin/rmd starts from the run-task bundle when it is current, and the two serve mains. */
+export const BUNDLED_MAIN_VERBS = Object.freeze(["daemon", ...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+/** The verbs that use only an existing bundle and never build one. */
+const EXISTING_BUNDLE_VERBS = new Set([...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS, SERVE_GENERATION_VERB, SERVE_SUPERVISOR_VERB]);
+/** The verbs that never read or write a boot attempt (the review rule). */
+const UNATTEMPTED_VERBS = new Set([...ONE_SHOT_VERBS, ...HOST_WATCHDOG_VERBS]);
 /** Written beside the bundle before a bundled main starts; settled by that main's first tick (ADR 0006 extension). */
 export const MAIN_ATTEMPT_NAME = "main-attempt.json";
 /** Present beside the bundle: every bundled main starts on tsx instead (the per-tree off switch). */
@@ -625,7 +692,8 @@ export function settleMainAttempt(root, outDir = OUT_DIR, now = () => new Date()
  * then writes an attempt marker settled at its first tick ({@link settleMainAttempt}); an unsettled attempt demotes
  * its next boot. Reviews and the host watchdog verbs use only existing bundles and never read or write daemon boot
  * attempts. A watchdog verb that finds none there takes the host's own build ({@link buildHostEntries}), by the
- * same checks. Never throws.
+ * same checks. The two serve mains ({@link SERVE_GENERATION_VERB}, {@link SERVE_SUPERVISOR_VERB}) use only existing
+ * bundles and keep an attempt too, armed again at every bundled start. Never throws.
  */
 export async function mainEntry(root, verb, opts = {}) {
   const choice = await entryIn(root, verb, opts);
@@ -642,8 +710,9 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
     if (existsSync(join(dir, MAIN_OFF_NAME))) return tsx("switched-off");
     if (source !== undefined && (!SHA256_HEX.test(source?.hash) ||
       source.signature !== payloadDigest(sourceSignature(root, loadEsbuild(root).version)))) return tsx("source-signature-changed");
+    const entryName = MAIN_ENTRY_OF[verb] ?? "run-task";
     let treeHash = source?.hash ?? sourceHash(root);
-    let verdict = childEntryIsCurrent(root, "run-task", { outDir, treeHash });
+    let verdict = childEntryIsCurrent(root, entryName, { outDir, treeHash });
     let built = false;
     // A current bundle without its map (a build from before recipe 5's maps) is rebuilt too: source maps stay on.
     if (!verdict.current || !existsSync(`${verdict.bundle}.map`)) {
@@ -655,7 +724,7 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
       }
       built = true;
       treeHash = sourceHash(root);
-      verdict = childEntryIsCurrent(root, "run-task", { outDir, treeHash });
+      verdict = childEntryIsCurrent(root, entryName, { outDir, treeHash });
       if (!verdict.current) return tsx(`stale-after-build: ${verdict.reason}`);
     }
     for (const module of WORKER_ENTRIES) {
@@ -663,12 +732,15 @@ async function entryIn(root, verb, { outDir = OUT_DIR, build = buildChildEntries
       if (!worker.current) return tsx(`worker-not-bundled: ${module}: ${worker.reason}`);
     }
     if (!existsSync(`${verdict.bundle}.map`)) return tsx("map-missing");
-    if (EXISTING_BUNDLE_VERBS.has(verb)) return { kind: "bundle", reason: verdict.reason, bundle: verdict.bundle };
+    if (UNATTEMPTED_VERBS.has(verb)) return { kind: "bundle", reason: verdict.reason, bundle: verdict.bundle };
     const attempt = readMainAttempt(root, outDir);
     if (attempt && attempt.sourceHash === treeHash && attempt.settled !== true) {
-      return tsx(`demoted: a bundled ${attempt.verb ?? verb} boot of this source never reached its first tick`);
+      const attempted = attempt.verb ?? verb;
+      return tsx(`demoted: a bundled ${attempted} boot of this source never reached ${SETTLED_AT[attempted] ?? "its first tick"}`);
     }
-    if (!attempt || attempt.sourceHash !== treeHash) {
+    // A serve start is judged each time: a source that reached ready once can still fail its next start in the same slot,
+    // so its settled attempt is armed again. The daemon's stays settled for its source.
+    if (!attempt || attempt.sourceHash !== treeHash || SETTLED_AT[verb] !== undefined) {
       writeAtomic(join(dir, MAIN_ATTEMPT_NAME), `${JSON.stringify({ sourceHash: treeHash, verb, settled: false, at: now() })}\n`);
     }
     return { kind: "bundle", reason: built ? "built-at-boot" : verdict.reason, bundle: verdict.bundle };
@@ -717,7 +789,7 @@ async function main(argv) {
     return 0;
   }
   if (argv.includes("--check")) {
-    const results = CHILD_ENTRIES.map((e) => ({ name: e.name, ...childEntryIsCurrent(root, e.name) }));
+    const results = childEntriesOf(root).map((e) => ({ name: e.name, ...childEntryIsCurrent(root, e.name) }));
     for (const r of results) process.stdout.write(`${r.name}: ${r.current ? "current" : `STALE (${r.reason})`}\n`);
     return results.every((r) => r.current) ? 0 : 1;
   }

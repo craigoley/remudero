@@ -25,8 +25,6 @@ import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 
 const ID = "W1-T990752";
 const HOUR_MS = 3_600_000;
-const stale = { stale: true as const, oldSha: "a".repeat(40), newSha: "b".repeat(40),
-  changes: [{ sha: "b".repeat(40), subject: "fix: refresh", files: ["src/lib/daemon.ts"] }] };
 
 type Row = Record<string, unknown>;
 
@@ -38,7 +36,7 @@ function worker(text: string): WorkerResult {
 
 function planText(withProof: boolean): string {
   return `- id: ${ID}\n  title: reconcile fixture\n  repo: remudero\n  type: implement\n  verify: auto\n  risk: medium\n  origin: test\n  status: queued\n  files: [src/change.ts]\n` +
-    (withProof ? "  acceptance:\n    - claim: the change exists\n      proof: \"grep: value = 1 in src/change.ts\"\n" : "");
+    (withProof ? "  acceptance:\n    - claim: the change exists\n      proof: \"grep: value = 4 in src/change.ts\"\n" : "");
 }
 
 const PACKAGE = "w1-t10752-fixture";
@@ -185,7 +183,8 @@ async function drive(t: TestContext, fx: Fixture, d: Drive = {}) {
     // The filed proof passes at the merge base, so the opener refuses it as stale (a returned `failed` verdict, not a throw).
     prOpenProofRunner: async () => d.provenProof ? { status: 0, stdout: "verdict:    pass" }
       : { status: 5, stdout: "verdict:    executed_stale\ncause:      the proof passes at the merge base" },
-    externalWaitFreshness: async () => (pending ? stale : undefined),
+    // W1-T18536: a finished build is stopped only by a container recycle.
+    externalWaitRecycle: () => (pending ? "container recycle" : undefined),
     ...(d.worktreeBaseDeps ? { worktreeBaseDeps: d.worktreeBaseDeps } : {}),
     ...(d.gate ? { preopenGate: async () => { gateCalls.push(spawns); pending = d.yieldAfterGate === true; return { kind: "pass" as const, durationMs: 1 }; } } : {}),
     spawn: async (args: SpawnWorkerArgs) => {

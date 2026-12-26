@@ -12,11 +12,12 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import { readClassificationSnapshot, triageFleetLane } from "#src/lib/fleet-lane.js";
-import { INBOX_CLASSIFICATION_RESTAMP_MS, refreshInboxClassification } from "#src/lib/inbox-view.js";
+import { refreshInboxClassification } from "#src/lib/inbox-view.js";
 import { buildInboxRoute, type PanelGraphDeps } from "#src/lib/panel-graph.js";
 import { runSlowLaneWorker, threadSlowLane, type SlowLaneMessage } from "#src/lib/read-model-slow-lane.js";
 import { runReadModelWorker } from "#src/lib/read-model-worker.js";
 import { makeTempDir } from "#src/lib/tmp.js";
+import { SLOW_LANE_STORE_BUDGET_MS } from "#src/lib/view-freshness.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
 import { allowGhRefusals } from "#test/setup/tmp-hygiene.js";
@@ -130,13 +131,13 @@ test("with zero gets the inbox classification refreshes on schedule", async (t) 
   await until(() => units() === 3);
   assert.equal(readClassificationSnapshot(stateDir)?.generatedAt, new Date(T0 + 60_000).toISOString(), "an unchanged classification is not rewritten before its re-stamp");
 
-  nowMs += INBOX_CLASSIFICATION_RESTAMP_MS;
+  nowMs += SLOW_LANE_STORE_BUDGET_MS;
   fire();
   await until(() => units() === 4);
   assert.equal(readClassificationSnapshot(stateDir)?.generatedAt, new Date(nowMs).toISOString(), "an unchanged classification is re-stamped, so its age says when it was last checked");
 
   send({ type: "lease", held: false });
-  nowMs += INBOX_CLASSIFICATION_RESTAMP_MS;
+  nowMs += SLOW_LANE_STORE_BUDGET_MS;
   fire();
   await sleep(20);
   assert.equal(units(), 4, "a serve that lost the lease stops writing");

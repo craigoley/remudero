@@ -8,11 +8,11 @@ import { proofChildEnv } from "./review.js";
 import { readLedgerLines } from "./status.js";
 import {
   canonicalBuildInfo, hasUsableTypecheckBuildInfo, lowMemoryTypecheckArgs, partBuildInfo, publishBuildInfo, recordTypecheckPeak, seedBuildInfo,
-  typecheckEnv, watchTypecheckRss, type TypecheckPeakRow,
+  typecheckEnv, watchTypecheckReuse, watchTypecheckRss, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics, planTypecheckPartsAsync } from "./typecheck-parts.js";
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
-import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type TestSlotOptions } from "./test-slot.js";
+import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type StaticAdmission, type StaticPlace, type TestSlotOptions } from "./test-slot.js";
 import { rankChildForOutOfMemory } from "./run-child.js";
 import { pinWorktreeGit } from "./worktree-git.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
@@ -245,17 +245,39 @@ const MERGED_TYPECHECK_TEXT_CAP = 4000;
 /** What one `tsc --noEmit` came back with. */
 export type TypecheckRun = { status: number | null; output: string; timedOut: boolean };
 
+/** W1-T13421: who made a head that fails on its own. The round did only when the head it began from passes. */
+export type HeadFailureOrigin = { round: true; startSha: string } | { round: false; why: string };
+
 /**
- * The precheck's answer, as distinct values — never collapsed. Only `merged_fails` refuses a push:
- * `skipped` (not behind, a textual conflict, unreadable git, no tsconfig/node_modules, a timeout) and
- * `head_fails` (HEAD itself does not compile, so the merge is not what broke it) both let the push
- * proceed, because a precheck that cannot look must never block.
+ * The precheck's answer, as distinct values — never collapsed. `skipped` (a textual conflict, unreadable git, no
+ * tsconfig/node_modules, a timeout) never refuses a push, because a precheck that cannot look must never block.
+ * `head_fails` means HEAD itself does not compile; {@link fixPushTypecheckVerdict} says which answers refuse.
  */
 export type MergedTypecheckResult =
   | { outcome: "passes"; mainSha: string }
   | { outcome: "merged_fails"; mainSha: string; text: string }
-  | { outcome: "head_fails"; mainSha: string }
-  | { outcome: "skipped"; reason: string };
+  | { outcome: "head_fails"; mainSha: string; text: string; origin?: HeadFailureOrigin }
+  /** `errors` is set when a fix round's head did fail and nothing could say whose failure it is. */
+  | { outcome: "skipped"; reason: string; errors?: string };
+
+export const FIX_PUSH_TYPECHECK_STEP = "fix.push_typecheck";
+
+/** W1-T13421: what a fix round's push does with the answer: refuse it under a named check, or push and leave a row. */
+export function fixPushTypecheckVerdict(result: MergedTypecheckResult): { refuse: { check: string; text: string } } | { row: Record<string, unknown> } | undefined {
+  if (result.outcome === "passes") return undefined;
+  if (result.outcome === "skipped") return result.errors === undefined ? undefined : { row: result };
+  if (result.outcome === "merged_fails") {
+    const check = "merged-tree-typecheck";
+    return { refuse: { check, text: `${check}: this head compiles alone but NOT merged with origin/main (${result.mainSha.slice(0, 9)}), ` +
+      `which is the tree CI builds — merge origin/main into the branch and fix the errors:\n${result.text}` } };
+  }
+  if (result.origin?.round) {
+    const check = "head-typecheck";
+    return { refuse: { check, text: `${check}: this head does not compile on its own, and the head this round began from ` +
+      `(${result.origin.startSha.slice(0, 9)}) does, so the round's own commit broke it — fix the errors:\n${result.text}` } };
+  }
+  return { row: { outcome: "head_fails", reason: `the failure was there before the round: ${result.origin?.why ?? "nothing says the round made it"}`, errors: result.text } };
+}
 
 /** The one spawn the default typecheck makes; a port so a test can observe its argv and env. */
 export type TypecheckSpawn = (file: string, args: readonly string[], options: SpawnOptions) => ChildProcess;
@@ -267,7 +289,13 @@ export type MergedTypecheckPorts = {
   spawn?: TypecheckSpawn;
   /** The ref the head is merged with. */
   mainRef?: string;
+  /** W1-T13421: set by a fix round's push alone. A head that contains main is then compiled too, and a head that fails
+   *  on its own is compared with the commit the round began from: `startSha`, or what `branch` holds on the remote now. The
+   *  second is the usual round, whose worker commits its own work and is pushed with no lease. */
+  fixRound?: { startSha?: string; branch?: string };
   testSlot?: Omit<TestSlotOptions, "sleep">;
+  /** The memory place this check shares with the merge checks in line behind it. */
+  place?: StaticPlace;
 };
 
 /** W1-T6155: the harness's OWN typescript, found from this module's location — never from a worktree, whose
@@ -305,7 +333,7 @@ export function mergedTypecheckArgv(tsc: string, buildInfo: string, config: stri
 export function harnessTypecheck(
   tsc: string, scratch: string, spawnChild: TypecheckSpawn, state: ProbeBuildInfo,
   writePeak: (row: TypecheckPeakRow) => void, peakOf: (warm: boolean) => number, testSlot?: Omit<TestSlotOptions, "sleep">,
-  partBytes?: number,
+  partBytes?: number, place?: StaticPlace,
 ): (dir: string, nodeModules: string) => Promise<TypecheckRun> {
   let n = 0;
   let previous = state.canonical;
@@ -329,8 +357,11 @@ export function harnessTypecheck(
     const warm = parts.every((part) => hasUsableTypecheckBuildInfo(at(self, part).buildInfo, state.tsVersion));
     const peak = peakOf(warm);
     // W1-T14145: a cold check takes a slot; a warm one waits on memory headroom alone, at the learned warm peak.
-    const slot = warm ? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...testSlot })
-      : await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...testSlot });
+    // W1-T18591: a merge check takes the memory place the one before it in line left; a cold one gives it back first.
+    if (!warm) place?.release();
+    const room: StaticAdmission | undefined = warm
+      ? place?.take(peak) ?? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot }) : undefined;
+    const slot = room ?? await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot });
     try {
       if (slot.executionAllowed === false) return { status: null, output: `typecheck NOT_RUN (${slot.note})`, timedOut: false };
       const tight = lowMemoryTypecheckArgs((testSlot?.memoryHeadroom ?? readMemoryHeadroom)(), peak);
@@ -364,10 +395,11 @@ export function harnessTypecheck(
       });
       const deadline = performance.now() + MERGED_TYPECHECK_TIMEOUT_MS, seen = new Set<string>();
       const run: TypecheckRun = { status: 0, output: "", timedOut: false };
-      const observations = parts.map((): { peak?: number } | undefined => undefined);
+      const observations = parts.map((): TypecheckObservation | undefined => undefined);
       for (const [i, part] of parts.entries()) {
+        const reuse = watchTypecheckReuse(at(self, part).buildInfo);
         const res = await runPart(part, Math.max(1, deadline - performance.now()));
-        observations[i] = { peak: res.peak };
+        observations[i] = { peak: res.peak, reuse: reuse() };
         run.output += parts.length > 1 ? newDiagnostics(seen, res.output) : res.output;
         run.timedOut = res.timedOut;
         // A part with no verdict leaves the check with none, whatever the parts before it said.
@@ -385,7 +417,8 @@ export function harnessTypecheck(
       }
       return run;
     } finally {
-      slot.release();
+      if (room !== undefined && place !== undefined) place.keep(room, peak);
+      else slot.release();
     }
   };
 }
@@ -425,7 +458,7 @@ function materializedTypecheck(
   const { realModules, harness } = inputs;
   const typecheck = ports.typecheck ?? harnessTypecheck(harness.tsc, root, ports.spawn ?? spawn, {
     canonical: useCanonicalBuildInfo ? canonicalBuildInfo(wt) : undefined, tsVersion: harness.version,
-  }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot);
+  }, typecheckPeakWriter(wt), (warm) => typecheckAdmissionPeak(wt, warm), ports.testSlot, undefined, ports.place);
   const materialise = async (treeish: string, name: string): Promise<string | undefined> => {
     const tar = join(root, `${name}.tar`);
     const dir = join(root, name);
@@ -436,6 +469,23 @@ function materializedTypecheck(
     return dir;
   };
   return { materialise, typecheck };
+}
+
+/** W1-T13421: the trees {@link typecheckPartialRepair} passed, by worktree, so the push that follows does not compile the
+ *  same tree again. A commit or tree id names its content, so an entry never goes stale. */
+const passedTrees = new Set<string>();
+const PASSED_TREES_MAX = 256;
+const passedTreeKey = (wt: string, treeish: string): string => `${wt}#${treeish}`;
+function rememberPassedTree(wt: string, treeish: string): void {
+  passedTrees.add(passedTreeKey(wt, treeish));
+  if (passedTrees.size > PASSED_TREES_MAX) passedTrees.delete(passedTrees.values().next().value as string);
+}
+
+/** The commit `branch` holds on the remote, which a push from this worktree would replace. Undefined when it holds none or cannot be read. */
+async function publishedHead(git: MergeProbeGit, branch: string | undefined): Promise<string | undefined> {
+  if (branch === undefined) return undefined;
+  const read = await git(["ls-remote", "origin", `refs/heads/${branch}`]);
+  return read.status === 0 ? /^[0-9a-f]{40,64}(?=\s)/.exec(read.stdout)?.[0] : undefined;
 }
 
 export type PartialRepairTypecheck =
@@ -462,7 +512,10 @@ export async function typecheckPartialRepair(
     const result = await typecheck(dir, join(dir, "node_modules"));
     if (result.timedOut) return { outcome: "skipped", reason: "typecheck timed out" };
     if (result.status === null) return { outcome: "skipped", reason: `typecheck could not run: ${result.output.slice(-200)}` };
-    if (result.status === 0) return { outcome: "passes" };
+    if (result.status === 0) {
+      rememberPassedTree(wt, tree);
+      return { outcome: "passes" };
+    }
     const comparisonTrees = [...new Set([candidateTree, scopedWorkerTree].filter((value): value is string => value !== undefined))];
     const comparisonReasons: string[] = [];
     for (const [index, comparisonTree] of comparisonTrees.entries()) {
@@ -508,6 +561,8 @@ export async function typecheckPartialRepair(
  * W1-T6155: the compiler is the harness's, its env the proof allowlist with a throwaway HOME (W1-T6124); the trees
  * and their declarations are data. A tree whose installed typescript is not the harness's version is skipped by
  * name rather than judged by a compiler CI would not run.
+ * W1-T13421: when main is already in the head, the merge IS the head. Only a fix round's push compiles it then: the
+ * sweep's merged-head check reads this skip as "no answer" and updates the branch, as before.
  */
 export async function mergedHeadTypechecks(wt: string, ports: MergedTypecheckPorts = {}): Promise<MergedTypecheckResult> {
   const git = ports.git ?? defaultMergeProbeGit(wt);
@@ -520,26 +575,56 @@ export async function mergedHeadTypechecks(wt: string, ports: MergedTypecheckPor
     const mainSha = main.stdout.trim();
     if (head.status !== 0 || main.status !== 0 || headSha === "" || mainSha === "") return { outcome: "skipped", reason: `${mainRef} unreadable` };
     if (headSha === mainSha) return { outcome: "skipped", reason: "head is main" };
-    // Not behind: main is already an ancestor of the head, so the merge IS the head.
-    if ((await git(["merge-base", "--is-ancestor", mainSha, headSha])).status === 0) return { outcome: "skipped", reason: "head contains main" };
-    const probe = await probeMerge({ headSha, mainSha, git });
-    if (probe.verdict !== "clean") return { outcome: "skipped", reason: `merge ${probe.verdict}` };
+    const { fixRound } = ports;
+    const containsMain = (await git(["merge-base", "--is-ancestor", mainSha, headSha])).status === 0;
+    if (containsMain && fixRound === undefined) return { outcome: "skipped", reason: "head contains main" };
+    const probe = containsMain ? undefined : await probeMerge({ headSha, mainSha, git });
+    if (probe !== undefined && probe.verdict !== "clean") return { outcome: "skipped", reason: `merge ${probe.verdict}` };
+    // The round's own preflight compiles most candidates: this check is for the head it could not judge or never saw.
+    if (containsMain && (passedTrees.has(passedTreeKey(wt, headSha)) ||
+      passedTrees.has(passedTreeKey(wt, (await git(["rev-parse", `${headSha}^{tree}`])).stdout.trim())))) return { outcome: "passes", mainSha };
     const inputs = typecheckInputs(wt);
     if ("reason" in inputs) return { outcome: "skipped", reason: inputs.reason };
     const root = mkdtempSync(join(tmpdir(), "rmd-merged-typecheck-"));
     scratch = root;
     const { materialise, typecheck } = materializedTypecheck(wt, inputs, git, root, ports, true);
-    const tree = await materialise(probe.tree, "tree");
-    if (tree === undefined) return { outcome: "skipped", reason: "git archive of the merged tree failed" };
-    const merged = await typecheck(tree, join(tree, "node_modules"));
-    if (merged.timedOut) return { outcome: "skipped", reason: "typecheck timed out" };
-    if (merged.status === null) return { outcome: "skipped", reason: `typecheck could not run:${merged.output.slice(-200)}` };
-    if (merged.status === 0) return { outcome: "passes", mainSha };
-    const headTree = await materialise(headSha, "head");
-    if (headTree === undefined) return { outcome: "skipped", reason: "git archive of the head failed" };
-    const alone = await typecheck(headTree, join(headTree, "node_modules"));
-    if (alone.timedOut) return { outcome: "skipped", reason: "head typecheck timed out" };
-    if (alone.status !== 0) return { outcome: "head_fails", mainSha };
+    const compile = async (treeish: string, name: string, what: string): Promise<{ status: number; output: string } | { reason: string }> => {
+      const dir = await materialise(treeish, name);
+      if (dir === undefined) return { reason: `git archive of ${what} failed` };
+      const run = await typecheck(dir, join(dir, "node_modules"));
+      const which = name === "tree" ? "" : `${name} `;
+      if (run.timedOut) return { reason: `${which}typecheck timed out` };
+      if (run.status === null) return { reason: `${which}typecheck could not run:${run.output.slice(-200)}` };
+      return { status: run.status, output: run.output };
+    };
+    const merged = probe === undefined ? undefined : await compile(probe.tree, "tree", "the merged tree");
+    if (merged !== undefined && "reason" in merged) return { outcome: "skipped", reason: merged.reason };
+    if (merged?.status === 0) return { outcome: "passes", mainSha };
+    const alone = await compile(headSha, "head", "the head");
+    if ("reason" in alone) return { outcome: "skipped", reason: alone.reason };
+    if (alone.status !== 0) {
+      const failed = { outcome: "head_fails" as const, mainSha, text: alone.output.slice(0, MERGED_TYPECHECK_TEXT_CAP) };
+      if (fixRound === undefined) return failed;
+      const undecided = (reason: string) => ({ outcome: "skipped" as const, reason, errors: failed.text });
+      // A compiler that crashed or ran out of memory exits non-zero too, and that says nothing about the code.
+      if (!/\berror TS\d/.test(alone.output)) return undecided(`head typecheck exited ${alone.status} and named no compiler error`);
+      const startSha = fixRound.startSha ?? await publishedHead(git, fixRound.branch);
+      if (startSha === undefined) return { ...failed, origin: { round: false, why: "the head this round began from is not known" } };
+      const start = await compile(startSha, "start", "the round's starting head");
+      if ("reason" in start) return undecided(start.reason);
+      if (start.status !== 0) return { ...failed, origin: { round: false, why: `the head this round began from (${startSha.slice(0, 9)}) fails too` } };
+      // A round that merged main in may have brought main's own failure with it.
+      const base = containsMain ? mainSha : (await git(["merge-base", mainSha, headSha])).stdout.trim();
+      const held = await git(["merge-base", "--is-ancestor", base, startSha]);
+      if (held.status !== 0 && held.status !== 1) return undecided("the round's own history is unreadable");
+      if (held.status === 1) {
+        const main = await compile(base, "main", "the main this round merged");
+        if ("reason" in main) return undecided(main.reason);
+        if (main.status !== 0) return { ...failed, origin: { round: false, why: `the main this round merged (${base.slice(0, 9)}) fails too` } };
+      }
+      return { ...failed, origin: { round: true, startSha } };
+    }
+    if (merged === undefined) return { outcome: "passes", mainSha };
     return { outcome: "merged_fails", mainSha, text: merged.output.slice(0, MERGED_TYPECHECK_TEXT_CAP) };
   } catch (e) {
     return { outcome: "skipped", reason: `precheck failed: ${String((e as Error)?.message ?? e)}` };

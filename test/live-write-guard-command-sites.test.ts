@@ -257,7 +257,7 @@ function writeGhShim(
       '  *"/pulls/"*)',
       `    ${resolveBranch}`,
       `    sha=$(git -C ${JSON.stringify(bareOrigin)} rev-parse "$branch" 2>/dev/null)`,
-      '    printf \'{"number":4242,"html_url":"https://github.com/craigoley/remudero/pull/4242","state":"OPEN","merged_at":null,"body":"","updated_at":"2026-08-16T00:00:00Z","head":{"ref":"%s","sha":"%s"}}\\n\' "$branch" "$sha"',
+      '    printf \'{"number":4242,"html_url":"https://github.com/craigoley/remudero/pull/4242","state":"OPEN","merged_at":null,"body":"","updated_at":"2026-08-16T00:00:00Z","head":{"ref":"%s","sha":"%s","repo":{"full_name":"craigoley/remudero"}}}\\n\' "$branch" "$sha"',
       "    ;;",
       opts.matchRealBranch
         ? '  *"headRefName"*)\n' + `    ${resolveBranch}\n` + '    printf \'{"headRefName":"%s"}\\n\' "${branch:-main}" ;;'

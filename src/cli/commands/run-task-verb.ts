@@ -4,15 +4,17 @@ import type { PlanLintOutcome } from "../../lib/review.js";
 import type { QuarantinedTask } from "../../lib/plan.js";
 import { type FixProgressJudge, type FixProgressVerdict } from "../../lib/fix-progress-judge.js";
 import { type BranchUpdateRecorder } from "../../lib/branch-update.js";
-import { retryWhileLockBusy } from "../../lib/lock-busy-retry.js";
+import { waitOutLockHolders } from "../../lib/lock-busy-retry.js";
+import { createProbeVerdictCache, PROCESS_PROBE_VERDICTS, type ProbeProof, type ProbeVerdictCache } from "../../lib/probe-verdicts.js";
+export { createProbeVerdictCache, type ProbeProof, type ProbeVerdictCache };
 import { retryPollRead } from "../../lib/poll-read-retry.js";
 import { captureSelectedRegistryIntent, qualifySelectedRegistryIntent, selectedRegistryObserverFromIntent, withSelectedRegistryContext,
   copySelectedRegistryIntent, observeSelectedRegistry, selectedRegistryObserverInContext, hasQualifiedSelectedRegistryRunContext,
   type SelectedRegistryIntent } from "../../lib/selected-registry-consumers.js";
-import { recyclePauseDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
+import { recyclePauseDetail, recycleStepAsideDetail, recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { execFileSync, type SpawnSyncOptionsWithStringEncoding, type SpawnSyncReturns } from "node:child_process";
 import { rm as rmAsync } from "node:fs/promises";
-import { RUN_AGENT_WAIT_HEAP_STEP, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
+import { observeAgentWait, type AgentWaitHeap } from "../../lib/agent-wait-heap.js";
 import { type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -20,6 +22,7 @@ import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js"
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
 import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
+import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -40,6 +43,7 @@ import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSu
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
+import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
 import { prepareLedgerEvidenceBlock } from "../../lib/ledger-evidence.js";
@@ -48,7 +52,7 @@ import type { RunResult } from "../../lib/run-result.js";
 import { dropTierRowsBeforePush, prePushGateRefusal } from "../../lib/pre-push-refusal.js";
 import { routeSpecialists, taskMetadataFromPrinciples } from "../../lib/specialist-panel.js";
 import { EXTERNAL_DATA_REASON, EXTERNAL_DATA_VERDICT, externalDataEscalation, externalDataRunResult, parseExternalDataUnreachable } from "../../lib/block-reason.js";
-import { type DaemonFreshness, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
+import { type DaemonFreshness, type UnpushedHeadCause, type WorkerBoundaryCheckpoint, keptRunHeadRef, pendingWorkerBoundaryHandoffs, unpushedRunHeadKeptRow } from "../../lib/daemon.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup } from "../../lib/worker-containment.js";
 import { sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "../../lib/tmp.js";
 import { IMAGE_BUILD_SHA_PATH } from "../../lib/deployer.js";
@@ -69,10 +73,11 @@ import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourc
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
 import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
-import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
+import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
-import { appendLedger } from "../../lib/ledger.js";
+import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
+import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
+import { appendLedger, TASK_RECORD_ABSENT_STEP } from "../../lib/ledger.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -80,12 +85,12 @@ import { benchmarkNonDispatchSpawn, callerOwnsBenchmarkReceipt, type BenchmarkSt
 import { type RepairReceiptContext } from "../../lib/repair-cost-evidence.js";
 import { type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import { upsertFixRoundComment, type FixRoundCommentWriter } from "../../lib/fix-round-comment.js";
-import { runTrialBuildPair, trialBuildDispatcher, trialBuildSettings } from "../../lib/model-trial-builds.js";
-import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, sealedPairedAttemptDispatcher, type PairedTrialInput } from "../../lib/paired-trial.js";
+import { runTrialBuildPair, trialBuildDispatcher, trialBuildSettings, sealedCopyMisses, type TrialBuildInput } from "../../lib/model-trial-builds.js";
+import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, sealedPairedAttemptDispatcher, type SealedLiveWork, type PairedTrialInput } from "../../lib/paired-trial.js";
 import { runProspectiveAaPair } from "../../lib/benchmark-aa-prospective.js";
 import { parseSelfForecast, SELF_FORECAST_REPORT_CONTRACT } from "../../lib/self-forecast.js";
 import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
-import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath } from "../../lib/plan.js";
+import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath, visibleCriteria } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
 import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
 import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
@@ -117,7 +122,8 @@ import { computeMatchedLearningsForArm, REAL_LEARNINGS_INJECTION_DEPS, resolveWi
 import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
 import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
-import { decideDispatchClaim, releaseDispatchClaimAsync, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
+import { noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
+import { decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, ghGateway, ghRequiredStatusCheckContexts, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
 import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
@@ -130,10 +136,13 @@ import { type AddedTestAliasRewrite, type TestAliasRewriter } from "../../lib/ad
 import { enrichWorkerStreamEvent } from "../../lib/worker-telemetry.js";
 import { toolStepSignature } from "../../lib/tool-step-signature.js";
 import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "../../lib/cost-anomaly.js";
+import { leftOutLedgerFields, withoutLeftOutFiles, type LeftOutFiles } from "../../lib/left-out-files.js";
+import { fetchOriginRetryingRefLockAsync } from "../../lib/git-fetch-retry.js";
+import { isDialectGrepProof, PROOF_STALE_AT_DISPATCH_STEP, staleAtDispatchBase } from "../../lib/proof-base-stale.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, type HostWorktreeGitOptions } from "../../lib/worktree-git.js";
-import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome } from "../../lib/fix-self-check.js";
+import { FIX_SELF_CHECK_TIMEOUT_MS, buildImplementSelfCheckPrompt, recordSelfCheckProofs, runBoundedFixSelfCheck, runImplementSelfCheck, type FixSelfCheckPromptInput, type FixSelfCheckRunArgs, type FixSelfCheckRunResult, type ImplementSelfCheckContinue, type ImplementSelfCheckOutcome, type SelfCheckProofRunner } from "../../lib/fix-self-check.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
-import { gitPushRunBranchAsync, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
+import { gitPushRunBranchAsync, pushRefusedForSecret, pushWithAuthRetry, type PushRunBranchAsyncOpts } from "../../lib/git-push.js";
 import { sweepStaleWorkerHomes, sweepStaleWorkerHomesAsync } from "../../lib/worker-home.js";
 import { FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "../../lib/fix-fence.js";
 import { acquireDrainLock, defaultIsPidAlive, type DrainLockHandle } from "../../lib/drain-lock.js";
@@ -142,13 +151,14 @@ import { acquireInflightLock, InflightLockError, inflightLockPath, type Inflight
 import { runDiagnoseThenRetry, type DiagnoseThenRetryResult, type AttemptOutcome, type FailureSignal } from "../../lib/classify.js";
 import { captureLocalQualificationReceipt } from "../../lib/local-qualification-receipt.js";
 import { shouldRecordDecision, reversibilityFactor, type DiffFileChange } from "../../lib/risk-score.js";
-import { assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
+import { assertClaimRefPushAllowedAsync, assertLiveWriteAllowed } from "../../lib/live-write-guard.js";
 import { runChildCredentialSocket } from "../../lib/secret-boundary.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { resolveOwnerRepoAtAsync } from "../../lib/owner-repo.js";
 import { managedCheckoutInstallEscalation, stagedInstall, type StagedInstallFailure } from "../../lib/staged-install.js";
 import { buildIntoStore, childEntryStoreRoot } from "../../lib/child-entry-store.js";
 import { buildEngineAfterStore } from "../../lib/engine-tree.js";
+import { fillFromStoredEngine } from "../../lib/compiled-source-store.js";
 import { chainAbortSignal } from "../../lib/run-child.js";
 import { type RollupCheck, fetchCiFailuresAsync, planSyncGitRunnerAsync } from "../../lib/tick-read-worker.js";
 
@@ -514,6 +524,8 @@ export interface RunTaskCommandHost {
   gitAdd: (worktreePath: string, relPath: string) => void;
   gitCommit: (worktreePath: string, message: string) => string;
 };
+  readonly buildOpsScopeAmendmentIo: (config: Config, publicRepo: { owner: string; repo: string }, log: (step: string, extra?: Record<string, unknown>) => void,
+    io?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">) => OpsScopeAmendmentIo;
   readonly buildProofAmendmentWritePorts: (params: {
     taskId: string;
     worktreePath: string;
@@ -582,7 +594,7 @@ export interface RunTaskCommandHost {
   readonly preserveInheritedCensusWork: (root: string, worktreePath: string, branch: string, context: Extract<InheritedCensusContext, { state: "inherited" }>) => Promise<Record<string, string>>;
   readonly readInheritedCensusContextAsync: (root: string, path: string) => Promise<InheritedCensusContext>;
   readonly checkFixCensusSnapshotAsync: (root: string, path: string | undefined, log: (step: string, extra?: Record<string, unknown>) => void, run?: CensusChildRunner<Promise<CensusChildResult>>) => Promise<{ refusal?: CensusPushRefusal; unmeasured?: string } | undefined>;
-  readonly FixRoundPushError: new (pushCause: RunErrorCause, refusal: CensusPushRefusal | undefined, detail: string) => RmdError & { readonly pushCause: RunErrorCause; readonly refusal: CensusPushRefusal | undefined; readonly detail: string };
+  readonly FixRoundPushError: new (pushCause: RunErrorCause, refusal: CensusPushRefusal | undefined, detail: string) => RmdError & { readonly pushCause: RunErrorCause; readonly refusal: CensusPushRefusal | undefined; readonly detail: string; retryLeaseSha?: string };
   readonly pushFixRound: (wt: string, branch: string, expectedHeadSha?: string, priorHeadSha?: string, deps?: Pick<PushRunBranchAsyncOpts, "capture" | "exec"> & { mergedTypecheck?: MergedTypecheckPorts; ownedSessionGuard?: { prHeadSha: string; verifyOwnership: () => Promise<string | undefined> } }) => Promise<FixRoundPushReceipt>;
   readonly coveragePrecheck: (wt: string, ports?: CoveragePrecheckPorts, site?: string) => Promise<CoveragePrecheck>;
   readonly coveragePushRefusal: (result: CoveragePrecheck, log: (step: string, extra?: Record<string, unknown>) => void, site: string) => CensusPushRefusal | undefined;
@@ -644,6 +656,8 @@ export interface RunTaskCommandHost {
     assignmentId?: string;
     /** W1-T14420: the PR's own anchored Remudero-Task id (or its reader, called only when a message is built). */
     prTaskId?: string | (() => Promise<string | undefined>);
+    /** W1-T18858: the task this build is for. Its commit carries the trailer from the start, so that no later amend makes a new head. */
+    buildTaskId?: string;
     requireMergeHead?: boolean;
     log: (step: string, extra?: Record<string, unknown>) => void;
     say: (msg: string) => void;
@@ -1006,30 +1020,12 @@ export interface ReconArtifact {
 
 export type ProbeKeyInputs = Record<(typeof PROBE_KEY_FIELDS)[number], string>;
 
-export interface ProbeProof {
-  runId: string;
-  provedAtMs: number;
-  provedAt: string;
-  containmentReason: string;
-  isolationReason: string;
-}
-
-export interface ProbeVerdictCache {
-  /** The stored pass for `key` — never while the process is held. */
-  lookup(key: string): ProbeProof | undefined;
-  /** A ticket taken before probing; {@link ProbeVerdictCache.recordPass} refuses it if a hold landed since. */
-  open(): number;
-  /** Store a clean pass and lift the hold — unless a failure was observed after `ticket` was taken. */
-  recordPass(key: string, proof: ProbeProof, ticket: number): boolean;
-  /** A probe did not cleanly pass: drop every stored pass and hold until one does. */
-  hold(reason: string): void;
-  readonly heldReason: string | undefined;
-}
-
 export interface ProbeAdmissionOptions {
   /** W1-T5346: the probe-verdict cache. Default: the process-wide one — EXCEPT when a probe executor
    *  is injected, where a fresh per-run cache keeps a test executor's verdict out of the process. */
   probeVerdictCache?: ProbeVerdictCache;
+  /** W1-T18827: a build process reads its daemon's passes here, just before it would probe. */
+  sharedProbeVerdicts?: () => Promise<ProbeVerdictCache>;
   /** W1-T5346 test seam for two key inputs. Default: {@link IMAGE_BUILD_SHA_PATH} and the harness
    *  revision this module was loaded from. */
   probeKeySources?: { imageBuildShaPath?: string; harnessRevision?: string };
@@ -1042,6 +1038,11 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   productionProgressJudge?: boolean;
   /** Test seam for the pre-open fast gate; production runs `runPreopenGate`, an injected spawn skips it. */
   preopenGate?: (worktreePath: string, signal?: AbortSignal) => Promise<PreopenGateResult>;
+  /** W1-T18531 test seam: runs the gate this body builds, its hosted run included. Set, an injected spawn has that gate too. */
+  preopenGateRunner?: typeof runPreopenGate;
+  /** W1-T18531: told each pre-open gate's result. An entry point that has to know one watches it here and never passes a
+   *  gate of its own, because a second gate has no hosted run. */
+  onPreopenGate?: (worktreePath: string, result: PreopenGateResult) => void;
   /** W1-T15527 test seam for the pre-open reviewer self-check; production uses the host's review-lane spawn. */
   implementSelfCheck?: (args: FixSelfCheckRunArgs) => Promise<FixSelfCheckRunResult>;
   instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
@@ -1076,6 +1077,8 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   implementScopeAmendment?: (request: ScopeAmendmentRequest) => ScopeAmendmentOutcome;
   implementScopeAmendmentPortsIo?: Parameters<RunTaskCommandHost["buildProofAmendmentWritePorts"]>[1];
   implementScopeAmendmentState?: (url: string) => Promise<"open" | "merged" | "closed">;
+  /** W1-T18795: test seam for the landing of an ops record's amendment; production lands through the ops plan landing. */
+  implementOpsScopeAmendment?: Pick<ProductionPlanGardenOpsOptions, "landTaskFiles" | "planPrPreflight">;
   spawnWallClockBoundMs?: number;
   workerRuleHeadlinesEnabled?: boolean;
   worktreeBaseDeps?: Parameters<typeof worktreeAdd>[4];
@@ -1119,6 +1122,8 @@ export interface RunTaskContext {
   opsCriteriaAtOpen?: CanonicalOpsCriteriaAtOpen;
   /** W1-T14795: an ops-catalog task's own contract, inlined in place of a record pointer its worker cannot open. */
   opsTaskContract?: TaskRecordContract;
+  /** Starts the model trials' sealed copies of this build, once its worker's prompt is ready; `resumed` when that prompt continues earlier work. */
+  buildTrialPair?: (live: SealedLiveWork, resumed: boolean) => void;
   /** W1-T12936: Core public-plan criteria pinned at one commit, for a target whose own plan lacks the task. */
   coreCriteriaAtOpen?: CanonicalOpsCriteriaAtOpen;
   taskId: string;
@@ -1179,6 +1184,7 @@ export type RunErrorCause =
   | "github-read-failed"
   | "base-proof-refused"
   | "subscription-only-refused"
+  | "harness-module-unresolved"
   | "run-error";
 
 export type InheritedCensusContext =
@@ -1292,30 +1298,6 @@ export function readNativeOperatorNotes(config: Config, repository: string, lega
   return loadOperatorNotesForTask(operatorNoteStore({ stateDir: join(config.root, "state"), repository, legacyRoot }), taskId);
 }
 
-export function createProbeVerdictCache(): ProbeVerdictCache {
-  const passes = new Map<string, ProbeProof>();
-  let generation = 0;
-  let heldReason: string | undefined;
-  return {
-    lookup: (key) => (heldReason === undefined ? passes.get(key) : undefined),
-    open: () => generation,
-    recordPass: (key, proof, ticket) => {
-      if (ticket !== generation) return false;
-      passes.set(key, proof);
-      heldReason = undefined;
-      return true;
-    },
-    hold: (reason) => {
-      passes.clear();
-      heldReason = reason;
-      generation += 1;
-    },
-    get heldReason() {
-      return heldReason;
-    },
-  };
-}
-
 /** W1-T12152: the placeholder task the implement template is rendered over; every task slot is a named marker. */
 const IMPLEMENT_TEMPLATE_TASK = { id: "${TASK_ID}", title: "${TASK_TITLE}", prompt: "${TASK_BODY}" } as Task;
 
@@ -1363,8 +1345,6 @@ export const RECON_MAX_TURNS = 40;
 const RULE_HEADLINES_SRC = "plan#W1-T2508";
 
 const PROBE_KEY_FIELDS = ["imageBuildSha", "harnessRevision", "workerSettings", "hooks", "cliVersion", "provider", "claudeBin", "root"] as const;
-
-const PROCESS_PROBE_VERDICTS = createProbeVerdictCache();
 
 type RunTaskHelperHost = Pick<RunTaskCommandHost,
   "BRANCH_NAME_CONTRACT_PART" |
@@ -1536,6 +1516,8 @@ function watchDispatchSpawn(
     log: (step: string, fields: Record<string, unknown>) => void;
     /** The daemon's recycle-PAUSE reader: a pending recycle ends the round on the checkpoint path. */
     recyclePending?: () => string | undefined;
+    /** Only a run child gives its collection here: it then forgets the bound's history once the bound is derived. */
+    collectAfterBound?: () => Promise<unknown>;
   },
   seams: {
     runWatchdog?: typeof runQuietWorkerWatchdog;
@@ -1565,7 +1547,7 @@ function watchDispatchSpawn(
         const read = readRows(dirname(watch.ledgerPath), { step: ["worker.state", "worker.assignment"] });
         return read.ok ? read.rows : [];
       },
-    } : quietHistoryOptions(dirname(watch.ledgerPath), seams.history ?? quietBoundHistory)),
+    } : quietHistoryOptions(dirname(watch.ledgerPath), seams.history ?? quietBoundHistory, watch.collectAfterBound)),
     fallbackBoundMs: watch.fallbackBoundMs,
     quietFloorMs: DEFAULT_WORKER_QUIET_FLOOR_MS,
     ledger: (step, fields) => log(step, fields),
@@ -1584,7 +1566,7 @@ function watchDispatchSpawn(
             `${checkpointCommitSubject(`yield at ${trigger === "recycle" ? "container recycle" : trigger === "restart" ? "daemon restart" : "quiet worker"}`)}\n\n[remudero-context]\ndecided: retain work for restart\nremaining: resume\nfailed: none\n\nRemudero-Task: ${taskId}`,
             {}, task.acceptance, { checkpoint: true });
           // W1-T8008: a checkpoint keeps undeclared work too; only what git forces (markers, unresolved paths) refuses.
-          if (!checkpoint.committed) {
+          if (!checkpoint.committed && checkpoint.reason !== WORKER_CHANGED_NOTHING_REASON) {
             return { ended: false, reason: `checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}` };
           }
           undeclaredPaths = checkpoint.undeclared;
@@ -1624,7 +1606,7 @@ async function commitAndPushRestartCheckpoint(
     const checkpoint = commitWorkerEdits(worktreePath, task.files ?? [],
       `${checkpointCommitSubject(`yield at ${waitingOn}`)}\n\n[remudero-context]\ndecided: retain work for restart\nremaining: resume ${waitingOn}\nfailed: none\n\nRemudero-Task: ${taskId}`,
       {}, task.acceptance, { checkpoint: true });
-    if (!checkpoint.committed) throw new Error(`restart checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}`);
+    if (!checkpoint.committed && checkpoint.reason !== WORKER_CHANGED_NOTHING_REASON) throw new Error(`restart checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}`);
     undeclared = checkpoint.undeclared;
   }
   await pushRestartCheckpoint(worktreePath, seams.push);
@@ -1771,6 +1753,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
               ...(toolSignature ? { tool_signature: toolSignature } : {}),
               ...(lastToolReason ? { tool_reason: lastToolReason } : {}),
               tool_started_at: eventAt,
+              ...(event.toolOutcome ? { tool_outcome: event.toolOutcome } : {}),
             }
           : {}),
         ...(toolEnded && activeTool
@@ -2612,9 +2595,6 @@ export function finishTransientRetry(
   const { taskId, runId, repoDir, worktreePath, costUsd, worker, log, say } = context;
   // W1-T13284: a worker the progress judge says cannot progress is a BLOCKER, not a flake. The
   // attempts' subtype is an API error (codex `error_codex`), but the judge has named the loop (e.g.
-  // needs-operator-input), so recording `blocked_transient` invited the daemon to retry the same
-  // task and latched a lane. Without a judge verdict (cash allowance, plain exhausted retries) the
-  // transient verdict below is unchanged.
   const judgedLoop = !driverResult.cashAllowanceExhausted && driverResult.reason !== undefined
     && JUDGED_PROGRESS_LOOP_REASON.test(driverResult.reason);
   if (driverResult.cashAllowanceExhausted) {
@@ -2683,6 +2663,55 @@ function taskRecordContextLine(
   return recordPath
     ? renderTaskRecordContext({ taskId, recordPath, criteria })
     : renderAbsentTaskRecordContext(taskId, criteria);
+}
+
+/** What {@link dispatchTaskRecord} decided for one dispatch's briefs. */
+export interface DispatchTaskRecord<T extends Task> {
+  workerRecordPath: string | undefined;
+  recordPath: string | undefined;
+  opsContract: TaskRecordContract | undefined;
+  recordContract: TaskRecordContract | undefined;
+  /** `task` as the implement brief may see it: an inlined record's criteria carry no holdout. */
+  promptTask: T;
+}
+
+/**
+ * W1-T15349: the ONE record decision for a dispatch's briefs. An ops record is decided first, since the
+ * worker's tree never holds it. A core record path is named only when that file is in the worker's
+ * checkout. Inlined criteria pass through {@link visibleCriteria}. Never throws on a missing record.
+ */
+export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops" }>(
+  task: T,
+  planPath: string,
+  worktreePath: string,
+  opsLookupContract?: TaskRecordContract,
+): DispatchTaskRecord<T> {
+  // An ops blob label marks an ops record even when the lookup did not.
+  const ops = opsLookupContract ?? (task.catalog === "ops" || isOpsCatalogSourceLabel(task.sourcePath)
+    ? opsTaskRecordContract({ outcome: "found", catalog: "ops", task })
+    : undefined);
+  const opsContract = ops && { ...ops, criteria: visibleCriteria(ops.criteria) };
+
+  // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
+  // dispatch plan supplies the task's contract, but may have been read from a different tree.
+  const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
+  const workerRecordPath = taskRecordPath(workerPlanPath, task.id);
+  // A daemon launched with --plan may have a record at another worker-visible location.
+  const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
+  const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
+  const alternateRecordPath = !opsContract && selectedWorkerPlan !== workerPlanPath
+    ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, task.id))
+    : undefined;
+  // An ops contract travels inline, so it never points at a record file.
+  const candidate = opsContract
+    ? undefined
+    : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
+  const recordPath = taskRecordInBase(worktreePath, candidate) === "present" ? candidate : undefined;
+
+  const recordContract = opsContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
+  // The implement prompt also lists proof titles in its file-scope guidance.
+  const promptTask = recordContract ? { ...task, acceptance: recordContract.criteria } : task;
+  return { workerRecordPath, recordPath, opsContract, recordContract, promptTask };
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -3472,6 +3501,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
           "The current task, output contract and refused gate are in the pending action below.", cwd,
         ) } : {}),
         tools: harnessCommits ? FIX_WORKER_TOOLS_HARNESS_COMMITS : FIX_WORKER_TOOLS,
+        declaredFiles: task.files,
         ...(cashTools === undefined ? {} : { cashTools }),
         runId: input.runId,
         taskId: task.id,
@@ -3499,6 +3529,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
       worktreePath: cwd,
       declaredPaths: [...(task.files ?? []), ...refusal.offeredBaselines, ...catalogFiles],
       acceptance: task.acceptance,
+      buildTaskId: task.id,
       assignmentId: result.selectionAssignmentId,
       log,
       say: input.say,
@@ -3575,6 +3606,34 @@ function normalizeRunPrAcceptanceFromPlan(
     log("pr.body_normalize.error", { pr_url: prUrl, error: String((e as Error)?.message ?? e) });
     return "error";
   }
+}
+
+/**
+ * W1-T17962: a build's hosted pre-open gate run and the writes that start and end it: a scratch ref pushed and deleted,
+ * and one event. Undefined unless `task` builds the core repository `coreRoot` is a checkout of; its catalog does not matter.
+ */
+export function hostedPreopenGateRun(task: { repo: string }, { owner, branch }: Omit<HostedGateTarget, "repo">, coreRoot: string): (worktreePath: string) => Promise<HostedGateRun | undefined> {
+  return async (worktreePath) => {
+    const target = hostedGateTarget({ owner, repo: task.repo, branch }, await resolveOwnerRepoAtAsync(coreRoot));
+    if (target === undefined) return undefined;
+    const git = (args: string[], env?: NodeJS.ProcessEnv) => hostWorktreeGitAsync(worktreePath, args, { timeout: 60_000, ...(env ? { env } : {}) });
+    return {
+      ...target,
+      findSecret: (commits) => findSecretInNewCommits(git, commits),
+      push: async (refspecs) => {
+        await assertClaimRefPushAllowedAsync(async (args) => ({ status: 0, stdout: await git(args), stderr: "" }), HOSTED_GATE_REF_PREFIX);
+        await pushWithAuthRetry(async (env) => { await git(["push", "origin", ...refspecs], env); }, basename(worktreePath));
+      },
+      listRefs: async () => (await git(["ls-remote", "origin", `${HOSTED_GATE_REF_PREFIX}*`])).split("\n").flatMap((line) => line.split("\t")[1] ?? []),
+      sendEvent: async (payload) => {
+        assertLiveWriteAllowed("gh-transport", "start the hosted pre-open gate");
+        await ghTextAsync(["api", "-X", "POST", `repos/${target.owner}/${target.repo}/dispatches`, "-f", `event_type=${HOSTED_GATE_EVENT}`,
+          ...Object.entries(payload).flatMap(([key, value]) => ["-f", `client_payload[${key}]=${value}`])]);
+      },
+      readJson: (args) => ghJsonAsync(args, undefined, undefined, { fresh: true }),
+      readZip: async (args) => Buffer.from(await ghTextAsync(args, { encoding: "latin1" }), "latin1"),
+    };
+  };
 }
 
 /** Private-task normalization uses awaited transport; the public legacy helper keeps its original contract. */
@@ -3902,6 +3961,7 @@ async function resumeForMissingCommitLine(
     worktreePath: string;
     declaredPaths: readonly string[];
     acceptance?: readonly AcceptanceCriterion[];
+    buildTaskId?: string;
     /** W1-T4614: the ORIGINAL worker's assignment — it did the edits; the resume only supplies the line. */
     assignmentId?: string;
     log: (step: string, extra?: Record<string, unknown>) => void;
@@ -3928,7 +3988,7 @@ async function resumeForMissingCommitLine(
     report: input.report,
     resumed: false as const,
   };
-  if (input.refusalReason !== MISSING_COMMIT_MESSAGE_REASON || input.commitCount !== 0) return noop;
+  if (input.refusalReason !== MISSING_COMMIT_MESSAGE_REASON) return noop;
   if (!worktreeHasUncommittedChanges(input.worktreePath)) return noop;
 
   input.log("implement.commit_line_requested", {});
@@ -3966,6 +4026,7 @@ async function resumeForMissingCommitLine(
       acceptance: input.acceptance,
       subjectSource: derivedCommit ? "harness-derived" : "re-asked",
       derivedCommit,
+      buildTaskId: input.buildTaskId,
       assignmentId: input.assignmentId,
       log: input.log,
       say: input.say,
@@ -4323,6 +4384,8 @@ export async function runTask(
     /** W1-T7096: the drain and the CLI ask the production LLM progress judge in the fix rung. */
     productionProgressJudge?: boolean;
     preopenGate?: RunTaskBodyOptions["preopenGate"];
+    preopenGateRunner?: RunTaskBodyOptions["preopenGateRunner"];
+    onPreopenGate?: RunTaskBodyOptions["onPreopenGate"];
     implementSelfCheck?: RunTaskBodyOptions["implementSelfCheck"];
     /** Frozen at the executing module boundary by default; trial runners may supply pinned artifacts. */
     benchmarkStackEvidence?: BenchmarkStackEvidence;
@@ -4334,7 +4397,7 @@ export async function runTask(
     /** W1-T2513: drain and daemon share one fetch and parse per tick through
      * {@link createPlanSyncCoalescer} and {@link syncPlanOrRefuse}. Other callers sync independently. */
     planSnapshot?: (o: { allowStale?: boolean }) => SyncedPlan | Promise<SyncedPlan>;
-    /** A run child's collection at each agent wait, ledgered as {@link RUN_AGENT_WAIT_HEAP_STEP}; absent in-process. */
+    /** A run child's collection at each agent wait, ledgered by {@link observeAgentWait}; absent in-process. */
     atAgentWait?: () => Promise<AgentWaitHeap>;
     /** W1-T319 (fb-1784773321502-86793d): override the zero-cost refusal for a merged task.
      * `dispatch.rerun_override` records deliberate reruns. */
@@ -4446,11 +4509,16 @@ export async function runTask(
     implementScopeAmendment?: RunTaskBodyOptions["implementScopeAmendment"];
     implementScopeAmendmentPortsIo?: RunTaskBodyOptions["implementScopeAmendmentPortsIo"];
     implementScopeAmendmentState?: RunTaskBodyOptions["implementScopeAmendmentState"];
+    implementOpsScopeAmendment?: RunTaskBodyOptions["implementOpsScopeAmendment"];
     instanceRegistryTextImpl?: (repoRoot: string) => string | undefined;
     selectedModeFileIO?: RegistryFileIO;
     selectedRegistryIntent?: SelectedRegistryIntent;
     pairedTrial?: Partial<PairedTrialInput>;
     pairedTrialHost?: "daemon";
+    /** W1-T18702: why the daemon has no worker free for this build's comparison copies. */
+    comparisonHold?: string;
+    /** Test ports for the model trials' paired builds; production uses the committed trials and live readings. */
+    trialBuilds?: Partial<TrialBuildInput>;
     /** W1-T5115: the daemon's git credential socket, handed to every spawn below. Only the daemon passes it — a direct
      *  `rmd run-task` keeps the ambient helper byte-for-byte. */
     gitCredentialSocketPath?: string;
@@ -4542,17 +4610,14 @@ export async function runTask(
   const providerProof = createProviderProofGate();
   const cashContainmentBoundary = opts.cashContainmentBoundary ?? assertOpenWeightToolBoundary;
   // A wait allocates almost nothing, so no GC would take the setup garbage before the kernel swapped it (agent-wait-heap.ts).
-  const observeAgentWait = (): void => {
-    if (!opts.atAgentWait) return;
+  const noteAgentWait = (): (() => void) => {
+    if (!opts.atAgentWait) return () => {};
     const waitingOn = restartPhase.current;
-    opts.atAgentWait().then(
-      (heap) => log(RUN_AGENT_WAIT_HEAP_STEP, { waiting_on: waitingOn, ...heap }),
-      (error: unknown) => log(RUN_AGENT_WAIT_HEAP_STEP, { waiting_on: waitingOn, error: String((error as Error)?.message ?? error) }),
-    );
+    return observeAgentWait(opts.atAgentWait, (step, fields) => log(step, { waiting_on: waitingOn, ...fields }));
   };
   const spawn: typeof spawnWorker = (requestedSpawnArgs) => {
     noteRestartPhase(restartPhase.current);
-    observeAgentWait();
+    const agentWaitEnded = noteAgentWait();
     // W1-T5115: at the ONE wrapper every dispatch spawn passes, so no spawn added later can miss the socket.
     const socketPath = runChildCredentialSocket(opts.gitCredentialSocketPath);
     const spawnArgs = chainAbortSignal(socketPath
@@ -4566,7 +4631,8 @@ export async function runTask(
     // W1-T7807: the quiet-worker watchdog rides every REAL dispatch spawn (an injected spawn has no process tree to read).
     const watchedSpawn = watchDispatchSpawn(rawSpawn, {
       enabled: !opts.spawn, taskId, runId, ledgerPath, fallbackBoundMs: workerStallFallbackMs, spawnArgs: effectiveSpawnArgs, task, log,
-      provider: () => selectionAssignment?.selected.provider, recyclePending: opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)),
+      provider: () => selectionAssignment?.selected.provider, recyclePending: () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle),
+      collectAfterBound: opts.atAgentWait,
     });
     return recordBenchmarkWorkerAttempt(() => providerProof.launch(() => watchedSpawn({
       ...effectiveSpawnArgs,
@@ -4604,7 +4670,7 @@ export async function runTask(
       // its own `clockBound` (none exist today) is respected; every future dispatch call site
       // through this wrapper is covered without remembering to add it individually.
       clockBound: effectiveSpawnArgs.clockBound ?? { boundMs: workerAbandonMs },
-    })), receiptLog, () => selectionAssignment, stopPolling);
+    })), receiptLog, () => selectionAssignment, () => { agentWaitEnded(); stopPolling(); });
   };
   // W1-T143: a raw synchronous write, not console.log — this narration is exactly what the
   // daemon's `runOne` exercises on every dispatch, and console.log's async, non-TTY-buffered
@@ -4669,8 +4735,6 @@ export async function runTask(
   const statusPath = join(config.root, "state", "status.json");
   // Share the gateway with the no-op guard's ALREADY_SATISFIED check (W1-T272).
   // Batch PR reads to avoid a GraphQL search per task, which exhausted dispatch's quota.
-  // Credit still requires the anchored Remudero-Task trailer. The bounded REST walk reports truncation.
-  // W1-T2509: memoize per owner/repo so later lanes use the warm `knownBoardPrs` delta.
   const github = opts.github ?? opts.githubFor?.(owner, task.repo) ?? createDaemonGatewayFactory(config.root, log)(owner, task.repo);
   const projection = opts.repositoryState?.project(plan) ?? projectPlan(plan, { ledgerPath: ledgerPathFor(config), github }, statusPath);
   const isMerged = (t: Task): boolean => projection.get(t.id)?.merged ?? false;
@@ -4692,7 +4756,6 @@ export async function runTask(
       );
       // W1-T2446: EVIDENCE ARM, HOISTED HERE. Release a merged task's stale claim before returning.
       // W1-T2424's merged claim needed manual deletion. Existing projection evidence suffices.
-      // Bind the reserver to the task clone. An absent holder or unreachable remote leaves it alone.
       const staleClaimReserver = opts.claimReserver ?? dispatchClaimReserverAsyncFor(join(config.root, "repos", task.repo));
       if ((await staleClaimReserver.holder(task.id)) !== undefined) {
         const released = await releaseDispatchClaimAsync(task.id, staleClaimReserver, { evidenceObserved: true });
@@ -4710,7 +4773,6 @@ export async function runTask(
 
   // W1-T3216: the released set is passed so an operator-ratified verify:human task runs here too.
   // Read once, at this single-task entry point — there is no pass to amortise it over.
-  // W1-T10348: preserve the shared resolver across the extraction.
   assertRunnable(plan, task, isMerged, resolveReleasedIds(releaseReadersFor(ledgerPath), plan), taskInputAnswerWithLedger(repoRoot, ledgerPath));
 
   // ── §5C LAYER A: deterministic task linter, FAIL-CLOSED pre-dispatch guard
@@ -4718,7 +4780,6 @@ export async function runTask(
   try {
     // Reverse W1-T246's dialect demotion (2026-07-30): a capped verdict cannot arm (#528, W1-T229, 2026-07-22).
     // W1-T101: warn on resolvability here because a proof may name a test that the worker will create (recon-AB).
-    // Filing and plan-health still block unresolved proofs. Share the options so warnings and the guard agree.
     const preDispatchLint = { proofResolvability: "warn" } as const;
     for (const v of lintTask(task, preDispatchLint).violations) {
       if ((v.check === "proof-dialect" || v.check === "proof-resolvability") && v.severity === "warn") {
@@ -4726,6 +4787,7 @@ export async function runTask(
       }
     }
     assertLintClean(task, preDispatchLint);
+    await assertProofsMissAtBase(task, join(config.root, "repos", task.repo), log);
   } catch (e) {
     if (e instanceof TaskLintError) {
       log("lint.blocked", { violations: e.violations });
@@ -4735,7 +4797,6 @@ export async function runTask(
       );
       // W1-T3657: repeated deterministic refusals wasted ticks. Dispatch one repair with the original violations,
       // escalate on a matching refusal, then hold without another GitHub write.
-      // The default only logs and says, preserving the no-spawn assertion in test/task-linter-wiring.test.ts (W1-T20c).
       const dispatchRepairLaneDefault = (input: { taskId: string; verdict: string; progress: boolean }) => {
         log("dispatch.repair.dispatched", input);
         say(
@@ -4788,7 +4849,6 @@ export async function runTask(
 
   // ── PER-TASK IN-FLIGHT LOCK (guard 1, docs/archive/DIAGNOSIS.md diag/drain-sequential-await).
   // Refuse overlapping runs on a live holder. Reclaim dead holders here or via sweepStaleInflightLocks.
-  // Finally releases on return or throw. Process termination can leave the lock behind (e.g. W1-T1.lock).
   const inflightDir = join(config.root, "state", "inflight");
   let inflightLock;
   try {
@@ -4813,14 +4873,18 @@ export async function runTask(
       spawn: benchmarkNonDispatchSpawn("aa-prospective", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) }
     : { dispatchRefusal: PAIRED_CLI_REFUSAL }), task, lane: "implement", stateDir: join(config.root, "state"), config,
     harnessRevision: (opts.benchmarkStackEvidence ?? workerBoundaryStack).harnessRevision }));
-  detach(runTrialBuildPair({ task, stateDir: join(config.root, "state"), log,
+  // Both models of a registered trial build this task beside its live build, from the prompt that build sends a Claude worker.
+  const buildTrialPair: RunTaskContext["buildTrialPair"] = (live, resumed) => detach(runTrialBuildPair({ task,
+    stateDir: join(config.root, "state"), log, misses: sealedCopyMisses(task, { prompt: live.prompt, resumed }), noPlace: opts.comparisonHold,
     capacity: () => readClaudeProviderCapacity(config), settings: () => trialBuildSettings(task, config, repoRoot, DEFAULT_SWEEP_POLICY.memoryFloorMib),
     ...(opts.pairedTrialHost === "daemon"
-      ? { dispatchAttempt: trialBuildDispatcher({ task, config, repoDir: join(config.root, "repos", task.repo),
-        spawn: benchmarkNonDispatchSpawn("paired-trial", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) } : {}) }));
+      ? { dispatchAttempt: trialBuildDispatcher({ task, config, live, repoDir: join(config.root, "repos", task.repo),
+        spawn: benchmarkNonDispatchSpawn("paired-trial", rawSpawn), maxBudgetUsd: PAIRED_ATTEMPT_MAX_BUDGET_USD, clockBoundMs: workerAbandonMs }) } : {}),
+    ...opts.trialBuilds }));
   return withInflightRunLock(inflightLock, taskId, log, async (runLog) => {
     const ctx: RunTaskContext = {
       restartPhase,
+      buildTrialPair,
       spawnInjected: opts.spawn !== undefined,
       cashContainmentBoundary,
       cashContainmentState,
@@ -4854,6 +4918,7 @@ export async function runTask(
       releasePlan: () => {
         plan = { tasks: [task], byId: new Map([[task.id, task]]) };
         ctx.plan = plan;
+        github.releaseHeldRows?.();
       },
     };
     return await observeSelectedRegistry(selectedRegistryObserverInContext(), "run-task-resume", { repository: `${owner}/${task.repo}` },
@@ -4861,6 +4926,8 @@ export async function runTask(
   });
   };
   if (hasQualifiedSelectedRegistryRunContext()) {
+    // Copied now: the pre-dispatch guard may wait on git, and a caller's later change to its object must not reach this run.
+    if (Object.hasOwn(opts, "selectedRegistryIntent")) opts = { ...opts, selectedRegistryIntent: copySelectedRegistryIntent(opts.selectedRegistryIntent) };
     return execute();
   }
   const config = opts.config ?? loadConfig();
@@ -4898,6 +4965,43 @@ export function claimRunTaskFixBranch(input: {
       return reason;
     }
   });
+}
+
+/** W1-T8759: refuse a task whose filed `grep:` proof already passes on main, before a worker is paid to build it. Whatever
+ *  cannot be read is recorded and dispatches as before: only a certain match refuses. */
+async function assertProofsMissAtBase(task: Task, repoDir: string,
+  log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
+  const criteria = task.acceptance ?? [];
+  if (!criteria.some((c) => isDialectGrepProof(c.proof ?? ""))) return;
+  const mainSha = async () => (await hostWorktreeGitAsync(repoDir, ["rev-parse", "--verify", "refs/remotes/origin/main^{commit}"])).trim();
+  let base: string | undefined;
+  let found: Awaited<ReturnType<typeof staleAtDispatchBase>>;
+  try {
+    base = await mainSha();
+    found = await staleAtDispatchBase(criteria, repoDir, base);
+    if (found.stale.length > 0) {
+      // The managed checkout is refreshed only after this guard, so a match on an old main is asked again on today's.
+      await fetchOriginRetryingRefLockAsync((args, signal) => hostWorktreeGitAsync(repoDir, args, { signal }), undefined, undefined, undefined, "main");
+      const fetched = await mainSha();
+      if (fetched !== base) found = await staleAtDispatchBase(criteria, repoDir, base = fetched);
+    }
+  } catch (error) {
+    log(PROOF_STALE_AT_DISPATCH_STEP, { task_id: task.id, outcome: "unreadable", base_sha: base, reason: String((error as Error)?.message ?? error).slice(0, 512) });
+    return;
+  }
+  const { stale, unknown } = found;
+  if (stale.length === 0) {
+    if (unknown.length > 0) log(PROOF_STALE_AT_DISPATCH_STEP, { task_id: task.id, outcome: "unreadable", base_sha: base, unknown });
+    return;
+  }
+  log(PROOF_STALE_AT_DISPATCH_STEP, { task_id: task.id, outcome: "refused", base_sha: base, proofs: stale, unknown });
+  // No sha in the text: the repair path compares it, and a moving main must not read as a new verdict.
+  throw new TaskLintError(task.id, stale.map(({ proof, why }) => ({
+    check: "proof-grep-already-true" as const,
+    severity: "block" as const,
+    message: `proof \`${proof}\` cannot show this task's work: ${why}, so the pull request would be refused as stale. Amend the ` +
+      "proof in the task's record so that it fails until the build lands, or retire the task if main already does the work.",
+  })));
 }
 
 /** Cross-repository dispatch pins the selected record before any worker starts. Same-repository runs use the local opener. */
@@ -5203,7 +5307,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
   // ── MOUNT RESOLUTION (§9, W1-T167): resolve model, effort and turn cap once from the committed table.
   // W1-T6's hardcoded cap left that table inert (docs/archive/DIAGNOSIS.md). Missing type/risk routes throw.
-  // Missing class routes use the table's src default and ledger mount.class_fallback via resolveRunMounts.
   const { mount, reviewerMount, fixMount, diagnoseMount, stepUpMount, reconMount, taskClass, mountClass } = resolveRunMounts(
     repoRoot,
     task,
@@ -5234,10 +5337,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     repo: task.repo,
     type: task.type,
     risk: task.risk,
-    // W1-T167: the task's routing class (docs / plan-lint / src) and the class
-    // the mount actually resolved to (differs from task_class only on a loud
-    // fallback, logged above) — the pair the retro's per-class calibration
-    // (lib/retro.ts's aggregateByClass) reads alongside this line's cost/verdict.
+    // W1-T167: the task's routing class, and the class its mount resolved to (they differ only on a loud fallback).
     task_class: taskClass,
     mount_class: mountClass,
     task_shape: dispatchTaskShape({ task, tasks: ctx.plan.tasks, ledgerPath, lane: "run-task", reconUnavailableReason: "recon-not-yet-run" }),
@@ -5356,10 +5456,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T2557: derive the bound once from this class's observed turns, after resolveRunMounts.
   // An unreadable ledger or policy leaves the runaway signal quiet without blocking dispatch.
   try {
-    const historyNdjson = existsSync(ledgerPath) ? readFileSync(ledgerPath, "utf8") : "";
-    const classTurnHistory = gatherRuns(parseLedger(historyNdjson))
+    // W1-T18811: read inside its own call. A local of this function keeps the whole ledger text through every agent wait.
+    const classTurnHistory = ((): number[] => gatherRuns(parseLedger(existsSync(ledgerPath) ? readFileSync(ledgerPath, "utf8") : ""))
       .filter((r) => (r.taskClass ?? "unknown") === taskClass && r.numTurns > 0)
-      .map((r) => r.numTurns);
+      .map((r) => r.numTurns))();
     workerStateSensor.setRunawayBound(deriveRunawayTurnBound(classTurnHistory, loadDefaultCostAnomalyPolicy()));
   } catch {
     // best-effort — see this block's own doc above.
@@ -5390,6 +5490,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let restoredReconcile: { mainSha: string; paths: string[] } | undefined;
   let reopenedRefusedBuild = false;
   let reconcilePrompt = "";
+  let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
   let provisionedInstallHash: string | undefined;
   /** Relink `node_modules` to the tree this checkout's own lockfile keys, when `package.json`/`package-lock.json` moved since
@@ -5431,11 +5532,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     return /^[0-9a-f]{40}$/.test(pushed) && pushed !== restoredCheckpoint.headSha
       ? { ...restoredCheckpoint, branch, headSha: pushed } : restoredCheckpoint;
   };
-  const keepUnpushedRunHead = (stage: string): void => {
+  const keepUnpushedRunHead = (stage: string, cause?: UnpushedHeadCause): void => {
     try {
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
       hostWorktreeGit(worktreePath, ["update-ref", keptRunHeadRef(branch), headSha]);
-      log("implement.checkpoint_kept", unpushedRunHeadKeptRow(taskId, branch, headSha, stage));
+      log("implement.checkpoint_kept", unpushedRunHeadKeptRow(taskId, branch, headSha, stage, cause));
     } catch (error) {
       log("implement.checkpoint_keep_unproven", { task_id: taskId, failed_stage: stage, error: String((error as Error)?.message ?? error) });
     }
@@ -5489,7 +5590,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
   // ── PROBE ADMISSION (W1-T5346): reuse this process's last passing proof only while every input the
   // probes read is unchanged. See `probeVerdictKey`'s section above for the fail-closed contract.
-  const probeCache = opts.probeVerdictCache
+  const probeCache = opts.probeVerdictCache ?? await opts.sharedProbeVerdicts?.()
     ?? (opts.containmentExec !== undefined || opts.isolationExec !== undefined ? createProbeVerdictCache() : PROCESS_PROBE_VERDICTS);
   let probeKeyInputs: ProbeKeyInputs | undefined;
   let probeKeyError = "";
@@ -5527,6 +5628,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     log("probe_cache.miss", {
       probe_key: probeKey ?? null,
       reason: probeKey === undefined ? `unkeyed: ${probeKeyError}` : heldReason !== undefined ? `held: ${heldReason}` : "no-entry",
+      ...(probeCache.unshared === undefined ? {} : { unshared: probeCache.unshared }),
     });
   }
   /** A cached pass, ledgered on the probe's OWN step so every reader of probe history sees it. */
@@ -5623,12 +5725,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
   // ── Isolation PREFLIGHT (W1-T17 / Standing rule 11 / FIELD FINDING 11b): the current shell
   // isolation (CLAUDE_CODE_SHELL routing the Bash-tool snapshot to an empty rc) works ONLY because
-  // THIS host's `~/.bashrc` happens to be absent — an accident of the machine, not construction
-  // (LEARNINGS.md). A populated `~/.bashrc` would silently isolate NOTHING. Once per boot and on any
-  // change of its inputs (`probeVerdictKey`, W1-T5346), empirically confirm a worker inherits ZERO
-  // operator aliases/functions before any task worker runs; otherwise `reuseProof` replays that
-  // verdict — never assumed from configuration. FAIL CLOSED: a nonzero count means isolation is not
-  // holding on this host — the run refuses to start.
+  // THIS host has no `~/.bashrc`; a populated one would silently isolate NOTHING. Once per boot and on any
+  // change of its inputs (`probeVerdictKey`, W1-T5346), confirm a worker inherits ZERO operator
+  // aliases/functions; otherwise `reuseProof` replays that verdict — never assumed from configuration.
+  // FAIL CLOSED: a nonzero count refuses the run.
   try {
     if (cashContainmentState.contained) {
       // No shell exists on the cash adapter, so the shell alias/function probe is inapplicable.
@@ -5763,8 +5863,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
   // ── CROSS-HOST DISPATCH CLAIM (W1-T1268), TAKEN BEFORE ANY SPEND
   // Reserve against repoDir after cloning and before locks, worktree creation or worker spend.
-  // PR and branch probes cannot see a second host before it publishes. Await the claim to keep
-  // slow git off the daemon loop (2026-10-06 profile).
   const claimReserver = opts.claimReserver ?? dispatchClaimReserverAsyncFor(repoDir);
   let claimAnchor = await claimReserver.mintAnchor();
   const claimOutcome = await claimReserver.attempt(task.id, claimAnchor);
@@ -5777,11 +5875,23 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     holder: claimHolder,
     stderr: claimOutcome === "unreachable" ? claimReserver.lastAttemptStderr?.() : undefined,
   });
+  // W1-T17752: somebody else's fresh run branch holds the task. Judged before the `created` row below, so a held run
+  // never reads as a started build.
+  const yieldToHandBuild = (anchor: string) => yieldToFreshHandBuild(task.id, claimReserver, anchor, {
+    run: gitClaimRunnerAsync(repoDir), stateDir: dirname(ledgerPath), log,
+    end: (reason): RunResult => {
+      say(`REFUSED: ${reason}`);
+      return endRefusedRun(log, verdictWritten, "dispatch.claim", { taskId, runId, merged: false, costUsd: 0, verdict: "blocked_inflight" }, reason);
+    },
+  });
+  const handBuild = claimDecision.proceed ? await yieldToHandBuild(claimAnchor) : {};
+  if (handBuild.ended) return handBuild.ended;
   log("dispatch.claim", {
     ref: dispatchClaimRef(task.id),
     outcome: claimOutcome,
     proceed: claimDecision.proceed,
     reason: claimDecision.reason,
+    ...(handBuild.note ? { hand_build_check: handBuild.note } : {}),
   });
   if (!claimDecision.proceed) {
     let reclaimedAnchor: string | undefined;
@@ -5790,7 +5900,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (claimOutcome === "taken") {
       // W1-T2784: only contention without merge evidence needs the dead-claimant probe.
       // decideDispatchClaimRelease's third arm checks the parsed anchor for same-host, prior-boot ownership.
-      // The deferred probe reuses that anchor, keeping other arms free of another git or /proc read.
       const released = await releaseDispatchClaimAsync(task.id, claimReserver, {
         evidenceObserved: isMerged(task),
         livenessProbe: (anchor) => {
@@ -5816,7 +5925,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // which signals decided it — the ledger row alone is a record nobody is watching live.
       if (released.arm === "dead-claimant") say(`RELEASED a dead claim — ${released.reason}`);
       if (!released.release)
-        reclaimedAnchor = (await reclaimSilentDispatchClaim(task.id, claimReserver, { run: gitClaimRunnerAsync(repoDir), stateDir: dirname(ledgerPath), log, say })).anchor;
+        reclaimedAnchor = (await reclaimSilentDispatchClaim(task.id, claimReserver, { run: gitClaimRunnerAsync(repoDir), stateDir: dirname(ledgerPath), log, say, hostProbe: realBootSweepHostProbe })).anchor;
     }
     if (reclaimedAnchor === undefined) {
       say(`REFUSED: ${claimDecision.reason}`);
@@ -5835,6 +5944,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       return endRefusedRun(log, verdictWritten, "dispatch.claim", refused, claimDecision.reason);
     }
     claimAnchor = reclaimedAnchor;
+    const { ended } = await yieldToHandBuild(claimAnchor);
+    if (ended) return ended;
   }
 
   // ── Reclaim debris from crashed prior runs (WS-1: a max-turns death left its
@@ -5856,7 +5967,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   logWorktreeReapBootSurvey(config, log);
   // W1-T2847: sweep the ad-hoc root too. Those siblings escaped runWorktreeReapRung (2026-09-04).
   // Default to survey. Only policy can arm reaping, still bounded by live pid, upstream, probe and age checks.
-  // This call site makes the review-approved scope widening operative (#339/W1-T281).
   runAdhocLaneReapRung(config, log, { repoDir, enabled: () => opts.armAdhocLaneReap ?? loadDefaultPolicy().values.sweep.armAdhocLaneReap });
   // W1-T411: three MORE sweeps with call sites only inside daemonCommand — stale rmd temp
   // dirs, abandoned review clones, and per-spawn worker homes — get the SAME start-of-run
@@ -5880,18 +5990,19 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4193 below. A refusal here is that same deferral, raised before a worktree exists.
   let checkoutRefresh: ManagedCheckoutRefresh;
   try {
-    checkoutRefresh = await retryWhileLockBusy(
+    checkoutRefresh = await waitOutLockHolders(
       () => refreshManagedCheckout(repoDir, join(config.root, "state", `managed-checkout-${task.repo}.lock`), log, opts.managedCheckoutInstall, (failure) => {
         void tryEscalate(managedCheckoutInstallEscalation(failure, task.id, runId), { issues: opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo), ledgerPath, runId });
       }),
       isManagedCheckoutLockBusy,
+      (error) => (error as ManagedCheckoutRefreshRefusedError).reason,
       { log },
     );
   } catch (e) {
     log("managed_checkout.refresh_refused", { reason: String((e as Error)?.message ?? e) });
     // W1-T4701: above the outer catch, so without this row the deferred run read as in flight forever.
     endThrownRun(log, verdictWritten, "managed_checkout.refresh", e, costUsd);
-    await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
+    await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
     throw e;
   }
   // W1-T405: worktreeAdd itself asserts base currency and throws WorktreeBaseStaleError before
@@ -5932,7 +6043,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T1268: this run already holds the dispatch claim taken above — drop it (holder arm)
       // before returning, or a stale base on THIS host would strand the claim for an operator
       // to clear even though nothing is actually in flight.
-      await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
+      await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
       return refused;
     }
     if (e instanceof WorktreeNodeModulesRefusedError) {
@@ -5952,12 +6063,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       } catch (removeErr) {
         log("worktree.remove.error", { on: "node_modules_refused", error: String((removeErr as Error)?.message ?? removeErr) });
       }
-      try {
-        await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
-      } catch (releaseErr) {
-        // Never replace the typed refusal: a generic throw here would read as a fatal crash, not a deferral.
-        log("dispatch.claim_release_error", { error: String((releaseErr as Error)?.message ?? releaseErr) });
-      }
+      await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
       throw e;
     }
     // W1-T2528: any OTHER add failure — ledger it before rethrowing (same idiom as `addLaneWorktree`).
@@ -5970,11 +6076,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     // W1-T5280: drop the claim AFTER the terminal row (W1-T4708), or the next dispatches read
     // `blocked_inflight` until the breaker trips; a throwing release never replaces the add's error.
-    try {
-      await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: claimAnchor });
-    } catch (releaseErr) {
-      log("dispatch.claim_release_error", { error: String((releaseErr as Error)?.message ?? releaseErr) });
-    }
+    await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
     throw e;
   } finally {
     checkoutRefresh.release();
@@ -5986,7 +6088,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     storeRoot: childEntryStoreRoot(config.root),
     log,
     liveTrees: () => listRegisteredWorktrees(repoDir).map(({ path }) => path),
-  }).then((stored) => buildEngineAfterStore(worktreePath, join(config.root, "state"), childEntryStoreRoot(config.root), stored, log));
+  }).then((stored) => buildEngineAfterStore(worktreePath, join(config.root, "state"), childEntryStoreRoot(config.root), stored, log).then(() => fillFromStoredEngine(config.root, stored, log)));
   // W1-T2626: worktreeAdd reports each unreadable remote head. Fold those rows into a streak
   // signal so a reader can distinguish persistent lack of measurement from one miss. Diagnostic only.
   const uncheckableStreak = detectWorktreeBaseUncheckableStreak(readLedgerLines(ledgerPath));
@@ -6003,10 +6105,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   const claimLease = holdDispatchClaim(task.id, claimReserver, claimAnchor, { log });
   try {
     provisionedInstallHash = hashInstallInputs(worktreePath);
-    const ledgerRows = readLedgerRawLines(ledgerPath);
-    const handoff = pendingWorkerBoundaryHandoffs(ledgerRows).get(taskId);
-    // A finished build refused at open is re-checked, not rebuilt, once its record's proofs are corrected.
-    const refusedBuild = handoff ? undefined : refusedBuildToReopen(ledgerRows, taskId, task);
+    // W1-T18811: the ledger's lines stay inside this call, for the reason the turn history above gives.
+    const { handoff, refusedBuild } = (() => {
+      const ledgerRows = readLedgerRawLines(ledgerPath);
+      const pending = pendingWorkerBoundaryHandoffs(ledgerRows).get(taskId);
+      // A finished build refused at open is re-checked, not rebuilt, once its record's proofs are corrected.
+      return { handoff: pending, refusedBuild: pending ? undefined : refusedBuildToReopen(ledgerRows, taskId, task) };
+    })();
     const checkpoint = handoff ?? refusedBuild;
     if (checkpoint) {
       try {
@@ -6027,6 +6132,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
                 `${harnessOwnsGit ? "; the harness completes the merge commit." : ", stage them and complete the merge commit."}\n`;
             }
           }
+          modePrompt = `\nMode: FINISHING prior work. Your worktree already holds this task's earlier work, restored at ${restored.headSha}. ` +
+            "Read what it changed first, then finish what is left.\n";
           reprovisionInstallIfDrifted("checkpoint_restored");
         }
       } catch (error) {
@@ -6058,7 +6165,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (!resumeAtPreopen) say("recon worker");
     // W1-T37 / MASTER-PLAN §8A Tier 2: the plan is RETRIEVED, not injected — the recon prompt
     // carries a content-hash-cached PLAN INDEX derived from the master plan, not the plan body.
-    // `loadPlanIndex` is non-fatal when the source is missing and never writes a generated file.
     const planIndex = loadPlanIndex(resolveRepoLayout(join(dirname(planPath), "..")).masterPlan);
     const planIndexBlock = planIndex ? renderPlanIndex(planIndex) : "";
     // W1-T164: task-scoped operator guidance notes — read from the durable console-editable
@@ -6070,23 +6176,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const operatorNotesBlock = [renderOperatorNotes(operatorNotes), renderTaskInputAnswer(task, task.needs_input ? taskInputAnswerWithLedger(repoRoot, ledgerPath)(task.id) : undefined)]
       .filter((part) => part !== "").join("\n");
     log("operator_notes.injected", { count: operatorNotes.length });
-    // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
-    // dispatch plan supplies the task's contract, but may have been read from a different tree.
-    const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
-    const workerRecordPath = taskRecordPath(workerPlanPath, taskId);
-    // A daemon launched with --plan may have a record at another worker-visible location.
-    const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
-    const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
-    const alternateRecordPath = !opsTaskContract && selectedWorkerPlan !== workerPlanPath
-      ? workerVisibleRecordPath(selectedWorkerPlan, taskRecordPath(selectedWorkerPlan, taskId))
-      : undefined;
-    // An ops contract travels inline, so it never points at a record file.
-    const recordPath = opsTaskContract
-      ? undefined
-      : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
-    const recordContract = opsTaskContract ?? (recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined);
-    // The implement prompt also lists proof titles in its file-scope guidance.
-    const promptTask = recordContract?.absentInWorktree ? { ...task, acceptance: recordContract.criteria } : task;
+    const { workerRecordPath, recordPath, opsContract, recordContract, promptTask } =
+      dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
     const reconRecordContext = recordContract?.absentInWorktree
       ? renderTaskRecordContext({ taskId, recordPath, contract: recordContract })
       : "";
@@ -6120,7 +6211,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     });
     // A task naming `ledger_evidence:` gets its rows extracted into the checkout before recon, since the worker cannot
     // read the state directory. Shared by recon AND implement below, like the prerequisite block.
-    // The pull request reads a report task names ride in the same block: a worker may not run gh either.
     const ledgerEvidenceBlock = [
       await prepareLedgerEvidenceBlock(task, { stateDir: dirname(ledgerPath), worktreePath, nowMs: systemClock.now() },
         (step, fields) => log(step, fields)),
@@ -6150,7 +6240,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsTaskContract) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });
@@ -6229,8 +6319,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
         // W1-T299: recon errors (often the turn cap, 2026-08-03) used to abort before implement and still count.
         // Retry once, then proceed with reconDegradedContextNote and ledger the subtype in recon.degraded.
-        // Budget breach still terminates without retry. Degraded runs still count toward
-        // dispatchesWithoutNewOwnedPr so a permanently failing recon cannot dispatch forever.
         const reconVerdict1 = workerErrorVerdict(recon, costUsd, "recon");
         if (reconVerdict1) {
           if (reconVerdict1.budgetBreach) {
@@ -6300,16 +6388,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── Promptsmith READ side (W1-T19/W1-T33/P32/W1-T145): inject rules and task-matched learnings.
     // Read project shards by index and merge user-overall and hash-pinned global entries in precedence order.
-    // Missing optional layers are harmless. Log invalid global artifacts and exclude their entries.
-    // Filter superseded entries before ranking and log entries omitted by the prompt budget.
     const learningsDir = projectLearningsHome(repoDir); // W1-T2506: follows the TARGET repo, not the plan's checkout
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
-    // W1-T16701: an unresolvable public record is announced in the prompt (the renderer stays pure)
-    // and ledgered here, once per dispatch, naming the task and the resolver that came back empty.
-    // No path or guessed filename rides on the row; an inline ops contract is not an absence.
-    if (!opsTaskContract && recordPath === undefined) {
-      log("task_record.absent", {
+    if (!opsContract && recordPath === undefined) {
+      log(TASK_RECORD_ABSENT_STEP, {
         task_id: taskId,
         resolver: workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
       });
@@ -6407,9 +6490,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ONE call yields both the text the worker gets and the parts it was assembled from. The
     // manifest below is ledgered from THESE parts; deriving them a second time is what let the
     // manifest disagree with the prompt (see renderImplementPromptWithParts).
+    const recordDelivery = taskRecordDelivery(recordContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
-      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock,
+      harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,
     );
     // This is an output-only contract, deliberately outside `# CONTEXT`; the provenance manifest
     // still hashes the exact prompt sent to the worker below. The companion anchor append keeps a
@@ -6424,7 +6508,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
       SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
     ].join("\n");
-    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${modePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
@@ -6432,7 +6516,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // run is about to spawn with, so `rmd receipt <pr>` (src/lib/receipt.ts's buildReceipt) has a
     // ground-truth field to read instead of a fabricated one. Rides the SAME `prompt.linted` line
     // (a one-line addition, per the task's own design), never a second ledger step.
-    const recordDelivery = taskRecordDelivery(recordContract);
     log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts returned by the render, including skills.
@@ -6442,13 +6525,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
     // Reuse turn zero's ruleHeadlinesPart to avoid a different index on compaction.
-    // W1-T12e owns live re-injection in the operator golden drill.
-    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit)}\n${implementContractTail}${publicationRestriction}`;
+    const anchor = `${renderAnchorBlock(task, runId, ruleHeadlinesPart, harnessOwnsGit, recordDelivery)}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.
     // W1-T7/#48 shipped the helper without a caller. Transients retry within their own cap without strikes.
-    // After two strikes, run an evidence-only diagnosis on the higher mount (§9) and pass its findings verbatim.
     if (!resumeAtPreopen && task.type === "implement") {
       log("dispatch.task_record", { state: recordPath === undefined ? "absent" : "present", delivery: recordDelivery });
     }
@@ -6490,8 +6571,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const branch = await readPapercutRepositoryPaths(worktreePath, "HEAD", declared);
       return new Set([...base, ...declared.filter(path => branch.has(path))]);
     };
+    // The providers the build's workers really ran on, repair turns included, so its self-check can prefer another lab.
+    const implementWriters = new Set<WorkerProviderId>();
     const accountImplement = async (result: WorkerResult): Promise<WorkerResult> => {
       const worker = account(result);
+      noteWriter(implementWriters, worker);
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
@@ -6512,11 +6596,15 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
+    // A build keeps working while the recycle still waits for a fix round or a review. A CI wait never asks this.
+    const recycleCallsBuildIn = () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle);
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
-    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen): Promise<RunResult | undefined> => {
+    const yieldAtWorkerBoundary = async (waitingOn: string, phase = waitingOn, atPreopen = resumeAtPreopen,
+      recyclePending: () => string | undefined = recycleCallsBuildIn): Promise<RunResult | undefined> => {
       noteRestartPhase(phase === "checkpoint" ? "checkpointed" : phase === "decision" ? "implementing" : phase);
-      const freshness = await opts.externalWaitFreshness?.();
-      const recycle = freshness ? undefined : (opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root)))();
+      // W1-T18536: a finished build goes on to its gate and push; sent back, it would only be started again to do nothing.
+      const freshness = waitingOn === "worker" ? undefined : await opts.externalWaitFreshness?.();
+      const recycle = freshness ? undefined : recyclePending();
       if (!freshness && !recycle) return undefined;
       let undeclared: readonly string[] = [];
       try {
@@ -6524,6 +6612,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       } catch (error) {
         log("verdict", { verdict: "no_pr", reason: "restart_checkpoint_failed", waiting_on: waitingOn,
           detail: String((error as Error)?.message ?? error), branch, cost_usd: costUsd, ...terminalVerdictFields(impl) });
+        // W1-T18479: the next run resumes this head, and the gate's own scan makes the finding a repair round.
+        if (pushRefusedForSecret(error)) keepUnpushedRunHead("restart_checkpoint", { cause: "secret-refused", built: atPreopen });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
       const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
@@ -6567,6 +6657,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           // W1-T3573: `undefined` for `implement`/`diagnose`/`recon` — byte-identical
           // unrestricted behavior. Only `review`/`manual` carry a declared bound (above).
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           promptTemplate: implementTemplate,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
@@ -6678,6 +6769,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (resumeAtPreopen) {
         driverResult = { outcome: "success", strikes: 0, transientRetries: 0, diagnosed: false, attempts: 0 };
       } else {
+        if (childBaseSha !== undefined) {
+          ctx.buildTrialPair?.({ prompt, base: childBaseSha, maxTurns: implementMount.maxTurns, tools: [...IMPLEMENT_CLAUDE_TOOLS], ruleLookup },
+            restoredCheckpoint !== undefined || scopeRecoveryPrompt !== "");
+        }
         driverResult = await runDiagnoseThenRetry({
           fixProgressJudge: ctx.spawnInjected ? undefined : productionFixProgressJudge({ cwd: worktreePath, settingsFile, log }),
           progressInput: buildFixProgressInput({ taskId, headSha: "implement", currentRed: [], ledger: [] }),
@@ -6721,8 +6816,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const gatePostureDeps = buildSourceSizeGatePostureRuntime(repoRoot, worktreePath, settingsFile, spawn, log, say);
       // Keep the wrapper call in the worker-return window so the worktree and summary are still
       // present; its injected consumer above remains the existing source-size writer.
-      // The production adapter still owns the existing reportWorkerSourceSizeFollowup( consumer;
-      // the gate posture layer only decides whether to invoke that same bounded writer.
       await reportWorkerSourceSizeFollowupWithGatePosture(
         {
           root: repoDir,
@@ -6816,6 +6909,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           // W1-T3573: same declared bound as the initial spawn above — a resumed session is
           // still the SAME lane, so it must not regain unrestricted tools on resume.
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
@@ -6902,6 +6996,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxBudgetUsd: budgetUsd,
           config: implementConfig,
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
@@ -6931,10 +7026,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     // SILENT NO-OP GUARD: a successful worker without a commit or PR produces no_pr, not a worker
     // failure or an empty-branch PR attempt (W1-T12a-1784117152056).
-    // W1-T407: reuse the guard's commitCount on the ledger row below.
     let commitCount = 0;
     let harnessCommitDecided = false;
-    // The report whose COMMIT_MESSAGE named the first harness commit, and the worktree status that commit left.
+    // The build's report, whose COMMIT_MESSAGE names its commit, and the worktree status once the build was committed.
     let committedReport = "";
     // The first commit's subject when the harness derived it from the task record: that report names no line to reuse.
     let firstCommitSubject: { subject: string; reason: string } | undefined;
@@ -6951,6 +7045,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         worktreePath,
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,
+        buildTaskId: task.id,
         assignmentId: impl.selectionAssignmentId,
         leftEdits: () => worktreeHasUncommittedChanges(worktreePath),
         log,
@@ -6963,15 +7058,17 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // owns its own precondition (called unconditionally, exactly like the helper above) — it no-ops
       // for every refusal EXCEPT the exact missing-line one, and only when the worktree still holds
       // uncommitted changes. A Codex writer gets its own diff and report because its resumed spawn
-      // starts fresh. A still-missing line may use the task record, through the same commit guard.
+      // starts fresh. A still-missing line may use the task record, through the same commit guard: a branch that already
+      // holds commits is pushed after a refusal, so a resumed run takes that subject too rather than push without its edits.
       const commitLineRecovery = await resumeForMissingCommitLine({
         commitCount,
         refusalReason: harnessCommitRefusalState.reason,
         report: fullText(impl),
-        task: writerCannotResume(impl.provider ?? implementMount.provider, implementTools) ? task : undefined,
+        task: commitCount > 0 || writerCannotResume(impl.provider ?? implementMount.provider, implementTools) ? task : undefined,
         worktreePath,
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,
+        buildTaskId: task.id,
         assignmentId: impl.selectionAssignmentId,
         log,
         say,
@@ -6989,6 +7086,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxBudgetUsd: budgetUsd,
           config: implementConfig,
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
@@ -6997,18 +7095,19 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       providerProof.assertNotRefused();
       commitCount = commitLineRecovery.commitCount;
       harnessCommitRefusalState.reason = commitLineRecovery.refusalReason;
-      if (harnessCommitted !== undefined) {
+      // A resumed run may have had nothing left to commit; its later turns are measured from here all the same.
+      if (harnessOwnsGit && commitCount > 0) {
         committedReport = commitLineRecovery.report;
         if (parseReport(committedReport)?.commitMessage === undefined) firstCommitSubject = derivedImplementCommit(task, task.files ?? []);
         statusAfterCommit = await worktreeStatus();
       }
     };
     const harnessCommitRefusedNow = () => harnessCommitRefusalState.reason !== undefined && commitCount === 0;
-    // W1-T9741: a worker sent back after the harness commit leaves new edits; the same call commits them as one more
+    // W1-T9741: a worker sent back after the build was committed leaves new edits; the same call commits them as one more
     // commit, under the turn's own COMMIT_MESSAGE or, when the turn named none, the first commit's. A turn that
     // changed nothing the first commit had not already left behind commits nothing.
     const commitShellLessEditsAgain = async (): Promise<void> => {
-      if (!harnessOwnsGit || harnessCommitted === undefined || await worktreeStatus() === statusAfterCommit) return;
+      if (statusAfterCommit === undefined || await worktreeStatus() === statusAfterCommit) return;
       const latest = fullText(impl);
       const committed = await harnessCommitForShellLessWorker({
         harnessOwnsGit,
@@ -7019,6 +7118,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         declaredPaths: task.files ?? [],
         acceptance: task.acceptance,
         admittedTestPaths: [...harnessAdmittedTestPaths],
+        buildTaskId: task.id,
         assignmentId: impl.selectionAssignmentId,
         log,
         say,
@@ -7028,8 +7128,26 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (committed > 0) commitCount = committed;
       statusAfterCommit = await worktreeStatus();
     };
+    // W1-T18788: every check between the commit and the pull request reads exactly the commit. What the worker left out
+    // of it is set aside for the check and put back after, and is named to the worker and on the ledger. A build with no
+    // commit of its own has nothing to push yet, so its tree is checked as it stands.
+    let leftOut: LeftOutFiles = { paths: [] };
+    const onPushedTree = async <T>(check: () => Promise<T>): Promise<T> => {
+      if (commitsAhead(worktreePath, "origin/main") === 0) {
+        leftOut = { paths: [] };
+        return check();
+      }
+      return withoutLeftOutFiles(worktreePath, (args) => hostWorktreeGitAsync(worktreePath, args), (found) => {
+        leftOut = found;
+        return check();
+      });
+    };
+    const runFiledProof: AsyncOpenPullRequestProofRunner = opts.prOpenProofRunner ??
+      ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } }));
+    const runProofOnPushedTree = failingWithoutLeftOutFiles(runFiledProof, () => leftOut.paths);
     // W1-T9741: whether the gate judged a committed tree, so the fleet can count dirty-tree gates per day.
     const treeCommittedField = async (): Promise<{ tree_committed: boolean } | { tree_committed_unread: string }> => {
+      if (leftOut.paths.length > 0 && leftOut.keptReason === undefined) return { tree_committed: true };
       try {
         const status = await worktreeStatus();
         return { tree_committed: status.length === 0 };
@@ -7080,6 +7198,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       log("verdict", {
         verdict: EXTERNAL_DATA_VERDICT,
         reason: EXTERNAL_DATA_REASON,
+        pre_dispatch_contract_revision: preDispatchContractRevision(task),
         fetch_command: fetchCommand,
         branch,
         worktree: worktreePath,
@@ -7102,7 +7221,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // The harness runs the fast gate itself before opening the PR; a failing step goes back to the worker once.
     const gateHistory = { stateDir: dirname(ledgerPath), readRows: () => readPreopenGateRows(dirname(ledgerPath)) };
-    const baseGate = opts.preopenGate ?? (spawnInjected ? undefined : (path: string, signal?: AbortSignal) => runPreopenGate(path, { history: gateHistory, signal }));
+    const hosted = hostedPreopenGateRun(task, { owner, branch }, installRoot);
+    const gateRunner = opts.preopenGateRunner ?? (spawnInjected ? undefined : runPreopenGate);
+    const ownGate = opts.preopenGate ?? (gateRunner && ((path: string, signal?: AbortSignal) => gateRunner(path, { history: gateHistory, signal, hosted })));
+    const baseGate = ownGate && (async (path: string, signal?: AbortSignal): Promise<PreopenGateResult> => {
+      const result = await ownGate(path, signal);
+      opts.onPreopenGate?.(path, result);
+      return result;
+    });
     // W1-T10752: while main's merge into the restored checkpoint is open, the gate also refuses a tree that still holds unmerged
     // index entries or conflict markers in a conflicted path, as an ordinary repair round naming each path.
     const reconcilePaths = restoredReconcile?.paths ?? [];
@@ -7115,19 +7241,21 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const preopenGate = reconciledGate === undefined ? undefined : withFiledProofCheck(
       reconciledGate,
       (opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [],
-      opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
+      runProofOnPushedTree,
       { owner, repo: task.repo },
+      () => leftOut.paths.length > 0,
     );
     // A recycle waits for this run, and holds every new review while it waits. A gate still running when one is asked for
     // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
     const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: PreopenGateResult } | { yielded: RunResult }> => {
       const settled = new AbortController();
-      const pending = opts.externalWaitRecycle;
-      const recycle = recycleYieldSignal(config.root, { release: settled.signal, ...(pending ? { readDetail: () => pending() } : {}) });
+      const recycle = recycleYieldSignal(config.root, { release: settled.signal, readDetail: recycleCallsBuildIn });
       try {
-        const result = await gate(worktreePath, recycle);
+        const result = await onPushedTree(() => gate(worktreePath, recycle));
         const stopped = recycle.aborted && result.kind === "unmeasured";
-        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true) : undefined;
+        // A stopped gate measured nothing, so the run hands off even when the recycle would now let it go on.
+        const yielded = stopped ? await yieldAtWorkerBoundary("worker", "preopen_gate", true,
+          opts.externalWaitRecycle ?? (() => recyclePauseDetail(config.root))) : undefined;
         return yielded ? { yielded } : { result };
       } finally {
         settled.abort();
@@ -7148,7 +7276,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const gate = gated.result;
       const { failed_detail: failedDetail, backstop_ms, backstop_basis, ...gateFields } = preopenGateLedgerFields(gate);
       log(PREOPEN_GATE_STEP, { result: gate.kind, failed: gate.kind === "fail" ? gate.failedSteps : [], duration_ms: gate.durationMs,
-        backstop_ms, backstop_basis, ...await treeCommittedField(),
+        backstop_ms, backstop_basis, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
         ...(failedDetail ? { failed_detail: failedDetail } : {}),
         ...(gate.kind === "unmeasured" || gate.kind === "skipped" ? { reason: gate.reason } : {}), ...gateFields });
       updatePreopenGateAlert({ ...gateHistory, log });
@@ -7170,10 +7298,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             maxBudgetUsd: budgetUsd,
             config: implementConfig,
             tools: implementTools === undefined ? undefined : [...implementTools],
+            declaredFiles: task.files,
             ...(ruleLookup === undefined ? {} : { ruleLookup }),
             ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
             ...cashTrialSpawn,
-            prompt: renderPreopenGatePrompt(gate.failedSteps, harnessOwnsGit),
+            prompt: renderPreopenGatePrompt(gate.failedSteps, harnessOwnsGit, gate.failedDetail, leftOut.paths),
           }),
         );
         log("implement.preopen_continued", { session_id: impl.sessionId, cost_usd: impl.costUsd, num_turns: impl.numTurns, subtype: impl.subtype, ...workerLedgerFields(impl) });
@@ -7184,7 +7313,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         if ("yielded" in regated) return regated.yielded;
         const repairedGate = regated.result;
         const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
-        log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(),
+        log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
           failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
           ...(repairedFailedDetail ? { failed_detail: repairedFailedDetail } : {}),
           ...(repairedGate.kind === "unmeasured" || repairedGate.kind === "skipped" ? { reason: repairedGate.reason } : {}), ...repairedGateFields });
@@ -7213,6 +7342,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       runner: opts.implementSelfCheck ?? host.runImplementSelfCheck, gateRan, workerOpenedPr: parseReport(fullText(impl))?.prUrl !== undefined,
       task: { ...task, acceptance: [...((opsCriteriaAtOpen ?? coreCriteriaAtOpen)?.criteria ?? task.acceptance ?? [])] },
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
+      writers: implementWriters,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
       continueWorker: async (lines) => {
         const next = await accountImplement(await spawn({
@@ -7221,6 +7351,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           mountProvider: implementMount.provider, effort: implementMount.effort, maxTurns: implementMount.maxTurns,
           maxBudgetUsd: budgetUsd, config: implementConfig,
           tools: implementTools === undefined ? undefined : [...implementTools],
+          declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
@@ -7283,10 +7414,25 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     for (const { sha, undeclared } of [...harnessCommitRecords].reverse()) {
       scopeNeeded = await askScopeForLeftOutImports({
         taskId, branch, commit: { sha, undeclared }, log, git: (args, options) => hostWorktreeGit(worktreePath, args, options),
-        amend: opts.implementScopeAmendment ?? ((request) => requestScopeAmendment(request, buildProofAmendmentWritePorts({
-          taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [], log,
-          gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
-        }, opts.implementScopeAmendmentPortsIo))),
+        amend: opts.implementScopeAmendment ?? (async (request) => {
+          const ops = task.catalog === "ops";
+          const ports = buildProofAmendmentWritePorts({
+            taskId, worktreePath: repoDir, config, owner, repo: task.repo, prNumber: request.prNumber, ledgerLinesNow: [],
+            log: ops ? (step, fields) => log(step, { ...fields, catalog: "ops" }) : log,
+            gitOps: buildProofAmendmentGitOps(), amendmentKind: "scope_amendment",
+          }, opts.implementScopeAmendmentPortsIo);
+          if (!ops) return requestScopeAmendment(request, ports);
+          // W1-T18795: the record of an ops task is not in the public plan. It is amended where a fix round amends it.
+          const undeclared = (request.importers ?? []).filter((path) => !pathIsUnderDeclaredSurface(path, task.files ?? []));
+          return requestOpsScopeAmendment({ ...request,
+            // A test the harness admitted by its proof title needs no entry in files.
+            importers: undeclared.filter((path) => !path.startsWith("test/")),
+            buildSource: { repo: task.repo, dir: worktreePath, sha: await buildScopeSourceCommit(worktreePath, request.headSha, request.paths) },
+          }, task.sourcePath, {
+            ...host.buildOpsScopeAmendmentIo(config, { owner, repo: task.repo }, log, opts.implementOpsScopeAmendment),
+            lookupIdentity: ports.lookupIdentity, recordIdentity: ports.recordIdentity,
+          });
+        }),
       });
       if (scopeNeeded) break;
     }
@@ -7302,6 +7448,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       log("verdict", {
         verdict: "no_pr",
         reason: "scope_needed",
+        pre_dispatch_contract_revision: preDispatchContractRevision(task),
         paths: scopeNeeded.companions.map((c) => c.path),
         head_sha: harnessCommitted?.sha,
         amendment_outcome: amendment.kind,
@@ -7318,7 +7465,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (!prUrl && commitCount === 0) {
       // W1-T412: harvest before the PR-less returns so implement follow-ups survive an empty diff
       // (W1-T388/W1-T392/W1-T393). Omit prUrl here. The disjoint PR-open harvest supplies it there.
-      // test/no-pr-followups-harvested.test.ts checks both paths harvest once.
       harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
       // W1-T272: the THIRD exit — before falling to the drain-halting `no_pr`, check whether
       // the worker instead claimed ALREADY_SATISFIED and, if so, whether that claim actually
@@ -7441,9 +7587,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       say(`fallback push firing for ${branch} — cause: ${pushCause.cause} (${pushCause.detail})`);
       // W1-T142 SCOPE GUARD, W1-T434 PUSH-AND-FLAG: compare this worktree's fresh diff before a fallback push.
       // Refusal discarded the branch needed to distinguish phantom reverts from under-declared files.
-      // Worker pushes bypass this site (W1-T393, #1521). Flag and leave containment to the merge gate (rule 3B).
-      // Empty scope ledgers every path as an overrun. Review emits no scope advisory for an empty declaration.
-      // Use origin/main...HEAD so unrelated main merges do not appear (W1-T395, #1533, test/drain-gateway-batched.test.ts).
       let diffFiles: string[] | undefined;
       try {
         diffFiles = hostWorktreeGit(worktreePath, MERGE_BASE_DIFF_ARGS)
@@ -7496,7 +7639,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       dropTierRowsBeforePush(worktreePath, log);
       // W1-T4797: CI's diff-coverage, scoped, BEFORE the push. `uncovered` goes to the bounded repair rung with
       // CI's own uncovered lines; `covered` and `unavailable` (ledgered with its reason) push as before.
-      const precheck = await coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }, COVERAGE_BUILD_PUSH_SITE);
+      const precheck = await onPushedTree(() => coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }, COVERAGE_BUILD_PUSH_SITE));
       const coverageRefusal = coveragePushRefusal(precheck, log, COVERAGE_BUILD_PUSH_SITE);
       // W1-T5309: an `uncovered-narrow` gap refuses nothing. The worker gets ONE pre-PR repair with the narrow pass's
       // lines, then the push below proceeds whatever that attempt did; CI's coverage-ratchet stays the authority.
@@ -7524,7 +7667,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       try {
         if (coverageRefusal) throw new FixRoundPushError("run-error", coverageRefusal, coverageRefusal.text);
-        await (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath);
+        await onPushedTree(() => (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath));
       } catch (err) {
         const refusal = err instanceof FixRoundPushError ? err.refusal : censusPushRefusal(err) ?? prePushGateRefusal(err);
         if (!refusal) throw err;
@@ -7600,7 +7743,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // read that tip. `appendTaskTrailerToCommit` amends only when the trailer is missing, so
     // an already-trailered commit (a worker that wrote it itself) pays no second amend.
     if (appendTaskTrailerToCommit(worktreePath, taskId)) {
-      await (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath, { force: true });
+      await onPushedTree(() => (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath, { force: true }));
     }
     if (!prUrl) {
       let prCreate: ReturnType<typeof ghPrCreateFillCommand>;
@@ -7608,8 +7751,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       try {
         // W1-T6034: the filed proofs run as awaited children, off the daemon loop. W1-T7952: titled after the task.
         const publication = opsCriteriaAtOpen ? opsRunPublication(taskId, opsCriteriaAtOpen.title, opsCriteriaAtOpen.criteria) : undefined;
-        prCreate = await ghPrCreateFillCommandAsync(worktreePath, owner, task.repo, branch,
-          branchPrTitle(worktreePath, task), opts.prOpenProofRunner, true, { log }, publication?.body, opsCriteriaAtOpen ?? coreCriteriaAtOpen);
+        prCreate = await onPushedTree(() => ghPrCreateFillCommandAsync(worktreePath, owner, task.repo, branch,
+          branchPrTitle(worktreePath, task), runProofOnPushedTree, true, { log }, publication?.body, opsCriteriaAtOpen ?? coreCriteriaAtOpen));
       } catch (err) {
         if (!(err instanceof PrOpenRefusedError)) throw err;
         // The branch is already on origin (both push paths ran above), so a refusal names it rather than stranding it.
@@ -7619,12 +7762,18 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const keptHead = reopenedRefusedBuild ? undefined : keptHeadOfFailedRun();
         const changedFiles = refusedBranchChangedFiles(worktreePath);
         // W1-T10355: a stale proof's one deterministic replacement rides the amend-proof escalation, never this branch.
-        const proofCorrection = await proposeStaleProofReplacement(
-          err, { changedFiles, declaredFiles: task.files }, worktreePath,
-          opts.prOpenProofRunner ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } })),
-          "origin/main", { owner, repo: task.repo },
-        );
-        const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection }, log, { issues, ledgerPath, runId });
+        const proofCorrection = await onPushedTree(() => proposeStaleProofReplacement(
+          err, { changedFiles, declaredFiles: task.files }, worktreePath, runFiledProof, "origin/main", { owner, repo: task.repo },
+        ));
+        // W1-T18788: the files are back in place here. A proof that passes beside them names a gap in the task's `files:`.
+        const unproven = err.refusalClass === "stale-proof" ? undefined : err.refusedProof?.proof;
+        const besideThem = leftOut.paths.length === 0 || unproven === undefined ? undefined
+          : await runFiledProof(unproven, undefined, worktreePath, { owner, repo: task.repo });
+        const contractRevision = preDispatchContractRevision(task);
+        const previousRefusal = await previousRefusedOpen(ledgerPath, taskId);
+        const issueUrl = recordRefusedPrOpen(err, { taskId, branch, headSha, changedFiles, declaredFiles: task.files, proofCorrection,
+          contractRevision, previousRefusal, leftOut: { fields: leftOutLedgerFields(leftOut),
+            ...(besideThem === undefined ? {} : { proofPassesWithThem: besideThem.status === 0 }) } }, log, { issues, ledgerPath, runId });
         // W1-T10919: the runner's scope refused this, so hold the task (W1-T3959's own record) until main moves that
         // scope or the task is amended; a rebuild on the same tree would be refused identically.
         if (err.refusalClass === "proof-collected-nothing" && err.runnerConfigDigest !== undefined) {
@@ -7632,7 +7781,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             verdict: `proof-collected-nothing: ${boundedVerdictReason(err.message)}`,
             attempts: 1,
             escalated: true,
-            preDispatchContractRevision: preDispatchContractRevision(task),
+            preDispatchContractRevision: contractRevision,
             runnerConfigDigest: err.runnerConfigDigest,
           });
         }
@@ -7646,6 +7795,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           branch,
           head_sha: headSha,
           refusal_class: err.refusalClass,
+          pre_dispatch_contract_revision: contractRevision,
           // W1-T10742: the strike classifiers read this as the harness's outcome, never the worker's miss.
           ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
           ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
@@ -7665,8 +7815,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       prUrl = runGhPrCreate(prCreate, branch, log, say, opts.prCreateExec).prUrl;
       // A worker may have opened this exact PR without reporting its URL. The generic-422
       // adoption above discovers it only here, after the earlier direct-PR normalization point.
-      // Reuse that same body repair before review so the adopted worker prose cannot fail the
-      // plan's acceptance gate. A newly created, already-matching body is a no-op.
       if (prUrl) await normalizePublishedRunPr(prUrl);
     }
     if (!prUrl) {
@@ -7725,7 +7873,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── REVIEW GATE (W1-T1D). Post remudero-review to the judged head after CI passes, before arming.
     // Non-green CI gives blocked_ci. A failed required review gives blocked_review.
-    // W1-T5345: at PR open, hand off to sweep unless a run-owned gate must still run (PR_OPEN_HANDOFF_STEP_OWNERS).
     const handoffDeclined = opts.handOffAtPrOpen
       ? prOpenHandoffDecline({ irreversible, noMerge: !!opts.noMerge, shadowInstance })
       : undefined;
@@ -8043,8 +8190,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       ) {
         // W1-T177: a terminal PR stands down before another strike or escalation.
         // W1-T1095: park an out-of-diff blocker without spending a strike or opening an issue.
-        // Keep the PR open and use outOfDiffBlockerFor/prerequisiteMerged to resume after its prerequisite merges.
-        // fixRungTerminationVerdict preserves the drain's blocked outcome and has a unit fixture per reason.
         const termination = fixRungTerminationVerdict(rung);
         log("verdict", {
           verdict: "blocked",
@@ -8063,8 +8208,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // W1-T185/W1-T229: capped verdicts cannot arm unattended, including non-strict tasks (#411).
     // A human override is read from the ledger after rmd review --override-capped-by/--override-capped-reason.
-    // W1-T185/W1-T947: independent sweep or manual recovery can revisit arming. Ledger recovery lacks
-    // the live worktree diff used for the irreversible signal here. See rule22 fixture(iii) for the cap.
     const tddStrict = isTddStrict(task.principles);
     // W1-T948: taskMetadataFromPrinciples uses the same isTddStrict read as the gate above.
     // This log observes the trigger only. specialist-panel.ts explains why it receives an empty diff.
@@ -8160,9 +8303,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── RISK JUDGE (P34(b), MASTER-PLAN §4B/§9, W1-T248): assess the actual candidate change.
     // Use the cheapest configured mount, resolved fresh from mounts.yaml (W1-T5).
-    // High risk or low confidence escalates with the observed reasons (W1-T186), after withdrawing any early arm (W1-T125).
-    // W1-T970: capture the judged head and URL before the wait. A later PR read may see a different head.
-    // W1-T2284: pass the title only in description. Duplicating it in planContext echoed a single claim as evidence (#2853).
     const riskJudgeInput: RiskJudgeInput = {
       change: { description: `${task.title} — ${prUrl}`, files: task.files },
       gatesState: { review_state: review.state, review_capped: review.capped, ci, arm_decision: armDecision.reason },
@@ -8179,7 +8319,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const riskPolicy = readRiskPolicy(policyPath(repoRoot));
     // W1-T1031: feed the judge the bounded REST change view. If it cannot be read, assessRisk
     // marks the observation unavailable and the caller keeps the deterministic gates.
-    // W1-T2383: realRiskJudge collects all spawn usage for this judgment's risk_judge.decision row.
     const riskJudgeSpend = riskJudgeSpendCollector();
     let primaryRiskServedModel: string | null = null;
     let judgedRiskInput = riskJudgeInput;
@@ -8295,8 +8434,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── ARM (W1-T125, DEFERRED BY W1-T975): require green CI, passing review and cleared post-review gates.
     // At-open arming bypassed sweep's durable W1-T970 risk refusal. Disarming early exits let sweep re-arm in races.
-    // A later blocked_ci from pollToGate keeps the arm because it was made after those decisions.
-    // W1-T1256: honor opts.noMerge for both wipe-test arms. Check shadow first so the counterfactual uses this decision.
     if (shadowInstance) {
       const shadowVerdict = shadowLiveWouldHaveDone(true);
       log("shadow.verdict", {
@@ -8457,6 +8594,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T4655: the run DID end, so it gets ONE terminal row naming the harness cause.
     endThrownRun(log, verdictWritten, "run.error", err, costUsd);
     if (failedThroughThrow && runErrorCause(err) === "push-auth-refused" && !prOpened) keepUnpushedRunHead("run.error");
+    else if (failedThroughThrow && !prOpened && pushRefusedForSecret(err)) keepUnpushedRunHead("run.error", { cause: "secret-refused", built: true });
     else if (failedThroughThrow) keepCheckpointOnFailedExit("run.error", { failed_cause: runErrorCause(err) });
     // Reclaim the worktree even on an unexpected throw — a dead run must not
     // leave debris that blocks the next one (start-of-run prune is the backstop,
@@ -8479,18 +8617,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // this can only ever delete the claim it still holds, never one that has since become
     // another lane's. Best-effort, matching `removeRunLock` immediately above: a throw here
     // must never replace whatever verdict this run actually reached.
-    try {
-      const released = await releaseDispatchClaimAsync(task.id, claimReserver, { anchor: await claimLease.stop() });
-      log("dispatch.claim_released", {
-        ref: dispatchClaimRef(task.id),
-        arm: released.arm,
-        release: released.release,
-        dropped: released.dropped,
-        reason: released.reason,
-      });
-    } catch (e) {
-      log("dispatch.claim_release_error", { error: String((e as Error)?.message ?? e) });
-    }
+    await releaseHeldDispatchClaim(task.id, claimReserver, await claimLease.stop(), log);
   }
   } finally {
     writeRunStart();
@@ -8521,6 +8648,8 @@ export async function maybeRunImplementSelfCheck(input: {
   reviewerMount: Pick<Mount, "model" | "provider" | "effort" | "maxTurns">;
   settingsFile: string;
   config: Config;
+  /** The providers this run's workers ran on, read at each check: a continuation can add one. */
+  writers?: ReadonlySet<WorkerProviderId>;
   budgetUsd?: number;
   runId: string;
   taskId: string;
@@ -8528,20 +8657,28 @@ export async function maybeRunImplementSelfCheck(input: {
   continueWorker: ImplementSelfCheckContinue;
   log: (step: string, row: Record<string, unknown>) => void;
   timeoutMs?: number;
+  runProof?: SelfCheckProofRunner;
 }): Promise<ImplementSelfCheckOutcome | undefined> {
   const criteria = input.task.acceptance ?? [];
   const runner = input.runner;
   if (!runner || !input.gateRan || input.workerOpenedPr || criteria.length === 0) return undefined;
   const timeoutMs = input.timeoutMs ?? FIX_SELF_CHECK_TIMEOUT_MS;
+  let reviewerFields: Record<string, unknown> = {};
   return runImplementSelfCheck({
     criteria, headSha: input.headSha, continueWorker: input.continueWorker, log: input.log,
-    check: async (_attempt, commitSha) => {
+    recordProofs: (headSha) => recordSelfCheckProofs({ criteria, worktreePath: input.worktreePath, headSha,
+      target: { owner: input.owner, repo: input.repo }, runProof: input.runProof }),
+    check: async (_attempt, commitSha, proofEvidencePath) => {
       const bound = new AbortController();
+      const preference = selfCheckReviewerPreference({ runWriters: input.writers ?? [], pinnedReviewer: input.reviewerMount.provider });
+      reviewerFields = selfCheckReviewerFields(preference);
       const result = await runBoundedFixSelfCheck(runner({ worktreePath: input.worktreePath, commitSha,
-        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha }),
+        prompt: buildImplementSelfCheckPrompt({ task: input.task, owner: input.owner, repo: input.repo, headSha: commitSha, proofEvidencePath }),
         timeoutMs, signal: bound.signal, mount: input.reviewerMount, settingsFile: input.settingsFile, config: input.config,
-        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId }), bound, timeoutMs);
+        budgetUsd: input.budgetUsd, runId: input.runId, taskId: input.taskId, excludeProviders: preference.excludeProviders }), bound, timeoutMs);
+      reviewerFields = selfCheckReviewerFields(preference, result.worker);
       return result.transcript;
     },
+    reviewerFields: () => reviewerFields,
   });
 }

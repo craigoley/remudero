@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, sep } from "node:path";
+import { basename, dirname, join, sep } from "node:path";
 import type { BoardIssueRest, BoardPrRest } from "./open-prs-rest.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { isTestRunner } from "./live-write-guard.js";
@@ -13,9 +13,16 @@ const DEFAULT_MAX_LINE_BYTES = 512 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_SNAPSHOT_SCHEMA = 1;
 export const OPEN_SNAPSHOT_RESAVE_MS = 60_000;
+/** W1-T18789: a write takes seconds, so a stage file that nothing wrote to for a day has lost its writer. The process id in
+ *  its name proves nothing, because each container numbers its own processes. */
+export const STALE_STAGE_MS = 24 * 60 * 60_000;
+export const STALE_STAGES_REMOVED_STEP = "board_snapshot.stale_stages_removed";
 const OBSERVATION_SCHEMA = 1;
 /** BACKSTOP: an observation is one small record; a larger sidecar is not one this module wrote. */
 const OBSERVATION_MAX_BYTES = 4096;
+
+/** What follows a repository's own file name in a stage file: the kind, the writer's process id and a random id. */
+const STAGE_NAME = /^(?:ndjson|open\.json|observed\.json|collection\.json)\.tmp-\d+-[0-9a-f-]{36}$/;
 
 /** CADENCE: successful board reads are rolled up every five minutes (W1-T4480). */
 export const BOARD_REFRESH_ROLLUP_MS = 5 * 60_000;
@@ -255,6 +262,21 @@ function writeFully(io: BoardSnapshotIo, fd: number, buffer: Buffer): void {
   }
 }
 
+/** What the readers of a closed pull request's text look for besides a task id, each at the start of a line. */
+const TEXT_MARKERS = /^Remudero-Task:\s*.*$|(?<![^\n])Resolves feedback\b[^\n]*/gm;
+
+/**
+ * W1-T18934: a closed pull request's row for a thread that reads the board: of its text only the marker lines and the task
+ * ids. MEASURED 2026-12-25 on 700 of core's pull requests: the text of 24,892 takes 103 MiB per thread, this part under 1.
+ * The ids come first, so that none of them can follow a marker that has no value and be taken for it. A row that lost text
+ * says so. {@link TEXT_MARKERS} must name what a new reader looks for; the collectors' own cache keeps the whole text.
+ */
+export function boardReaderRow(row: BoardPrRest): BoardPrRest {
+  const kept = [...new Set(row.body.match(/W1-T[0-9]+/g) ?? []), ...(row.body.match(TEXT_MARKERS) ?? [])].join("\n");
+  // A match is a slice that keeps the whole text in memory; a round trip through JSON is a copy of its own.
+  return kept.length >= row.body.length ? row : { ...row, body: JSON.parse(JSON.stringify(kept)) as string, bodyCut: true };
+}
+
 /** W1-T13665: a row's line as read, copied out of the read buffer, with its newline. */
 function lineCopy(raw: Buffer): Buffer {
   const line = Buffer.allocUnsafe(raw.length + 1);
@@ -301,7 +323,8 @@ type DiskRow = ClosedDiskRow | BoardIssueRest;
 /** A closed PR row's key is its number; an issue row's is its URL (W1-T14998: escalation issues come from more than one
  *  repository, and equal numbers in two repositories are two issues). */
 type RowKey = number | string;
-type RowLines = Map<RowKey, { row: DiskRow; line: Buffer }>;
+/** `line` is held only by a cache that writes behind its caller (W1-T18935). */
+type RowLines = Map<RowKey, { row: DiskRow; line?: Buffer }>;
 const prKey = (row: { number: number }): number => row.number;
 const issueKey = (row: { url: string }): string => row.url;
 const diskKey = (channel: keyof SnapshotRows, row: DiskRow): RowKey => channel === "issues" ? (row as BoardIssueRest).url : row.number;
@@ -472,11 +495,39 @@ export function instanceBoardSnapshotCache(owner: string, repo: string, env: Nod
   return root === undefined ? undefined : createBoardSnapshotCache(root, owner, repo, options);
 }
 
+/**
+ * W1-T18482: the instance's closed rows as a seed only, for a reader that checks the board and must not share its copy or
+ * write its file. The cache that read them goes with this call, and its line buffers with it; the reader's own walk
+ * brings the rows up to date. Undefined where {@link instanceBoardSnapshotCache} is.
+ */
+export function instanceBoardSnapshotSeed(owner: string, repo: string, env: NodeJS.ProcessEnv = process.env,
+  options: SnapshotOptions = {}): BoardSnapshotCache | undefined {
+  const cache = instanceBoardSnapshotCache(owner, repo, env, options);
+  if (cache === undefined) return undefined;
+  let closed = cache.closedSeed();
+  let issues = cache.issueSeed();
+  return {
+    closedSeed: () => {
+      const rows = closed;
+      closed = undefined;
+      return rows;
+    },
+    issueSeed: () => {
+      const rows = issues;
+      issues = undefined;
+      return rows;
+    },
+    commitClosed: () => false,
+    commitIssues: () => false,
+  };
+}
+
 export function createBoardSnapshotCache(root: string, owner: string, repo: string, options: SnapshotOptions = {}): BoardSnapshotCache {
   const io = options.io ?? defaultIo;
   const emit = options.log ?? (() => {});
   const rollup = boardRefreshRollup(options.log);
   const unchangedWritten = new Set<string>();
+  const readerOnly = options.readerOnly;
   const repository = `${owner}/${repo}`;
   const path = boardSnapshotPath(root, owner, repo);
   const maxBytes = options.bounds?.maxBytes ?? DEFAULT_MAX_BYTES;
@@ -508,6 +559,10 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
     });
   };
 
+  // W1-T18935: only a cache that writes behind its caller keeps each row's line, because its commit runs on serve's request
+  // loop. The copies are the whole file again, outside the heap: 60 MiB for 24,892 rows. Every other commit serializes the
+  // rows as it writes them.
+  const keepLines = Boolean(options.writeBehind);
   // W1-T13665: each row's line as the load read it, so the first commit after a boot reuses unchanged rows' bytes.
   const loadedLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
   const load = (): SnapshotState => {
@@ -558,17 +613,20 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
           throw new SnapshotRefusal("invalid_row");
         }
         if (closed.has(record.row.number)) throw new SnapshotRefusal("duplicate_row");
-        const held = { ...record.row, autoMergeRequest: null };
-        closed.set(record.row.number, held);
+        const whole: BoardPrRest = { ...record.row, autoMergeRequest: null };
+        const held = readerOnly ? boardReaderRow(whole) : whole;
+        const prior = readerOnly?.prior?.closed?.get(record.row.number);
+        closed.set(record.row.number, prior && sameScalarFields(held, prior) ? prior : held);
         // Held only when the parsed row is the commit's own disk form, so a reused line is byte-for-byte the fresh one.
-        if (sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, line: lineCopy(raw) });
+        if (!readerOnly && sameFlatRow(record.row, closedForDisk(held))) loadedLines.closed.set(record.row.number, { row: record.row, ...(keepLines ? { line: lineCopy(raw) } : {}) });
       } else if (record.type === "issues") {
         if (!header.channels.issues.complete || !isIssueRow(record.row, maxStringBytes)) {
           throw new SnapshotRefusal("invalid_row");
         }
         if (issues.has(record.row.url)) throw new SnapshotRefusal("duplicate_row");
-        issues.set(record.row.url, { ...record.row });
-        loadedLines.issues.set(record.row.url, { row: record.row, line: lineCopy(raw) });
+        const prior = readerOnly?.prior?.issues?.get(record.row.url);
+        issues.set(record.row.url, prior && sameScalarFields(record.row, prior) ? prior : { ...record.row });
+        if (!readerOnly) loadedLines.issues.set(record.row.url, { row: record.row, ...(keepLines ? { line: lineCopy(raw) } : {}) });
       } else {
         throw new SnapshotRefusal("invalid_row");
       }
@@ -682,7 +740,42 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   };
 
   state = load();
+  // The options live as long as this cache, so a `prior` left in them would keep every earlier copy of the board.
+  if (readerOnly) readerOnly.prior = undefined;
   reobserve();
+
+  /**
+   * W1-T18789: remove the stage files of this repository that a dead writer left, once, at this cache's first commit.
+   * OBSERVED 2026-12-24: 49 files, 2,319 MiB. Each writer removes only its own stage, and only if it lives to see the
+   * failure. A writer that is still alive after a day loses nothing: its rename fails and its next commit writes again.
+   */
+  let stagesSwept = false;
+  const sweepStaleStages = async (): Promise<void> => {
+    if (stagesSwept) return;
+    stagesSwept = true;
+    const dir = dirname(path), prefix = `${basename(path, ".ndjson")}.`;
+    let removed = 0, bytes = 0, failed = 0;
+    const names = await fs.promises.readdir(dir).catch((error: unknown) => {
+      // Before the first write there is no folder; any other failure is counted in the row.
+      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failed += 1;
+      return [] as string[];
+    });
+    for (const name of names) {
+      if (!name.startsWith(prefix) || !STAGE_NAME.test(name.slice(prefix.length))) continue;
+      const stage = join(dir, name);
+      try {
+        const st = await fs.promises.lstat(stage);
+        if (!st.isFile() || clock.now() - st.mtimeMs < STALE_STAGE_MS) continue;
+        await fs.promises.unlink(stage);
+        removed += 1;
+        bytes += st.size;
+      } catch (error) {
+        // Another cache of this repository may have removed or published it first; anything else is counted in the row.
+        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failed += 1;
+      }
+    }
+    if (removed > 0 || failed > 0) emit(STALE_STAGES_REMOVED_STEP, { repository, removed, bytes, failed });
+  };
 
   /** A successful complete read that matched the held rows: persist WHEN it was seen, never the rows again. */
   const observeUnchangedClosed = (): void => {
@@ -732,8 +825,8 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const rowLine = (channel: keyof SnapshotRows, disk: DiskRow, next: RowLines): Buffer => {
     const key = diskKey(channel, disk);
     const held = rowLines[channel].get(key);
-    const line = held && sameFlatRow(held.row, disk) ? held.line : lineBuffer({ type: channel, row: disk }, maxLineBytes);
-    next.set(key, { row: disk, line });
+    const line = (held && sameFlatRow(held.row, disk) ? held.line : undefined) ?? lineBuffer({ type: channel, row: disk }, maxLineBytes);
+    next.set(key, { row: disk, ...(keepLines ? { line } : {}) });
     return line;
   };
 
@@ -861,8 +954,6 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       counts: { closed: nextState.closed?.size ?? 0, issues: nextState.issues?.size ?? 0 },
     };
 
-    // Serialized once: the size pass keeps each line and the write pass writes the same buffers.
-    const lines: Buffer[] = [];
     const nextLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
     /** The held line of a row known unchanged: one this commit checked, or one of a channel it does not touch. */
     const carriedLine = (lineChannel: keyof SnapshotRows, key: RowKey, rowsOf: ReadonlyMap<RowKey, unknown> | undefined,
@@ -871,32 +962,35 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       const held = known ? rowLines[lineChannel].get(key) : undefined;
       if (held === undefined) return undefined;
       next.set(key, held);
-      return held.line;
+      return held.line ?? lineBuffer({ type: lineChannel, row: held.row }, maxLineBytes);
     };
-    const records = function* (): Generator<() => Buffer> {
-      yield () => lineBuffer(header, maxLineBytes);
-      for (const row of nextState.closed?.values() ?? []) yield () => carriedLine("closed", row.number, nextState.closed, nextLines.closed) ??
+    const records = function* (): Generator<Buffer> {
+      yield lineBuffer(header, maxLineBytes);
+      for (const row of nextState.closed?.values() ?? []) yield carriedLine("closed", row.number, nextState.closed, nextLines.closed) ??
         rowLine("closed", changed.get(row.number) ?? closedForDisk(row), nextLines.closed);
-      for (const row of nextState.issues?.values() ?? []) yield () => carriedLine("issues", row.url, nextState.issues, nextLines.issues) ??
+      for (const row of nextState.issues?.values() ?? []) yield carriedLine("issues", row.url, nextState.issues, nextLines.issues) ??
         rowLine("issues", row, nextLines.issues);
-      yield () => lineBuffer(footer, maxLineBytes);
+      yield lineBuffer(footer, maxLineBytes);
     };
 
     let expectedBytes = 0;
-    try {
+    const boundedRecords = function* (): Generator<Buffer> {
       for (const line of records()) {
-        const buffer = line();
-        lines.push(buffer);
-        expectedBytes += buffer.length;
+        expectedBytes += line.length;
         if (expectedBytes > maxBytes) throw new SnapshotRefusal("oversized");
+        yield line;
       }
-    } catch (error) {
-      const reason = error instanceof SnapshotRefusal ? error.reason : "invalid_row";
-      log("board_snapshot.commit_refused", channel, rows.length, expectedBytes, reason);
-      return false;
-    }
+    };
 
     if (writeBehind) {
+      let lines: Buffer[];
+      try {
+        lines = [...boundedRecords()];
+      } catch (error) {
+        const reason = error instanceof SnapshotRefusal ? error.reason : "invalid_row";
+        log("board_snapshot.commit_refused", channel, rows.length, expectedBytes, reason);
+        return false;
+      }
       // INVARIANT atomic-and-ordered: memory moves now; the file follows, latest commit last, via stage and rename.
       state = nextState;
       rowLines.closed = nextLines.closed;
@@ -914,7 +1008,8 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
     try {
       io.mkdir(dirname(path), 0o700);
       fd = io.openWrite(stage, 0o600);
-      for (const buffer of lines) {
+      // W1-T18935: a line is dropped once it is written. A row that is refused on the way leaves the earlier file as it was.
+      for (const buffer of boundedRecords()) {
         writeFully(io, fd, buffer);
         digest.update(buffer);
         writtenBytes += buffer.length;
@@ -940,10 +1035,11 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       }
       log("board_snapshot.committed", channel, rows.length, writtenBytes);
       return true;
-    } catch {
+    } catch (error) {
       safeClose(io, fd);
       safeUnlink(io, stage);
-      log("board_snapshot.commit_refused", channel, rows.length, writtenBytes, "write_failed");
+      const reason = error instanceof SnapshotRefusal ? error.reason : "write_failed";
+      log("board_snapshot.commit_refused", channel, rows.length, reason === "write_failed" ? writtenBytes : expectedBytes, reason);
       return false;
     }
   };
@@ -1018,9 +1114,11 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       return state.issues ? new Map([...state.issues].map(([url, row]) => [url, { ...row }])) : undefined;
     },
     commitClosed(rows) {
+      void sweepStaleStages();
       return commit("closed", rows);
     },
     commitIssues(rows) {
+      void sweepStaleStages();
       return commit("issues", rows);
     },
   };
@@ -1087,9 +1185,19 @@ export interface SharedBoardSnapshotRows {
 
 /** One parse per file identity (inode, mtime, size; no mtime, no reuse), shared read-only by every caller in the thread (E33).
  *  W1-T8912: a changed observation sidecar alone is re-validated against the held content identity; history is not re-parsed. */
-export function createBoardSnapshotReader(options: SnapshotOptions = {}): (root: string, owner: string, repo: string) => SharedBoardSnapshotRows {
+export interface BoardSnapshotReader {
+  (root: string, owner: string, repo: string): SharedBoardSnapshotRows;
+  /** W1-T18665: gives back every file's rows that no reader keeps; rows still kept are answered again, not parsed again. */
+  release(): void;
+}
+
+export function createBoardSnapshotReader(options: SnapshotOptions = {}): BoardSnapshotReader {
   const io = options.io ?? defaultIo;
-  const held = new Map<string, { identity: string; observation: string | undefined; cache: BoardSnapshotCache; rows: SharedBoardSnapshotRows }>();
+  type Held = { identity: string; observation: string | undefined; cache: BoardSnapshotCache; rows: SharedBoardSnapshotRows };
+  const held = new Map<string, Held>();
+  const idle = new Map<string, WeakRef<Held>>();
+  /** The rows keep their entry, and with it the file's identity, for as long as a reader keeps the rows. */
+  const entryOf = new WeakMap<SharedBoardSnapshotRows, Held>();
   const identityOf = (path: string): string | undefined => {
     try {
       const st = io.stat(path);
@@ -1099,11 +1207,12 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): (root:
       return "missing";
     }
   };
-  return (root, owner, repo) => {
+  const read = (root: string, owner: string, repo: string): SharedBoardSnapshotRows => {
     const path = boardSnapshotPath(root, owner, repo);
     const identity = identityOf(path);
     const observation = identityOf(boardObservationPath(root, owner, repo));
-    const hit = held.get(path);
+    const hit = held.get(path) ?? idle.get(path)?.deref();
+    if (idle.delete(path) && hit) held.set(path, hit);
     if (hit && hit.identity === identity) {
       if (observation === undefined || hit.observation !== observation) {
         hit.rows = reobservers.get(hit.cache)!();
@@ -1111,12 +1220,20 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): (root:
       }
       return hit.rows;
     }
-    const cache = createBoardSnapshotCache(root, owner, repo, options);
+    const cache = createBoardSnapshotCache(root, owner, repo, { ...options, readerOnly: { prior: hit?.rows } });
     const rows = cache.rows!();
     if (identity === undefined) held.delete(path);
     else held.set(path, { identity, observation, cache, rows });
     return rows;
   };
+  const release = (): void => {
+    for (const [path, entry] of held) {
+      entryOf.set(entry.rows, entry);
+      idle.set(path, new WeakRef(entry));
+    }
+    held.clear();
+  };
+  return Object.assign(read, { release });
 }
 
 interface SnapshotOptions {
@@ -1130,6 +1247,12 @@ interface SnapshotOptions {
    * per cache, the latest commit replacing any queued one. Serve sets it: its board pass runs on the request loop.
    */
   writeBehind?: boolean | { write?: (stage: string, path: string, buffers: readonly Buffer[]) => Promise<void> };
+  /**
+   * W1-T18903: the load is for a thread that reads the board and never commits. It keeps no line bytes, which only a commit
+   * reuses, and a row that is the same as in `prior` stays the object the thread already holds, so a changed file adds
+   * its changed rows and not a second copy of every row. A closed row keeps part of its text ({@link boardReaderRow}). The load takes `prior` out again.
+   */
+  readerOnly?: { prior?: SharedBoardSnapshotRows };
 }
 
 /**

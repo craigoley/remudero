@@ -8,6 +8,7 @@ import { parse as parseYaml, type DocumentOptions } from "yaml";
 import { RmdError } from "./errors.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 import { readFileIfExists } from "./fs-race-safe.js";
+import { enterKeptRead, taskItems } from "./kept-reads.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { RepoLayout } from "./repo-layout.js";
@@ -184,6 +185,41 @@ function validateLedgerEvidence(value: unknown, id: string): LedgerEvidenceSpec 
   };
 }
 
+/** Rows of one ledger step. `match` (field values) and `has` (fields that are present) narrow a step that also carries other rows. */
+export interface LedgerRowSelector {
+  step: string;
+  match?: Readonly<Record<string, string | number | boolean>>;
+  has?: readonly string[];
+}
+
+/** W1-T18047: what the ledger should show once a task is live. Alone, `step` names rows that should become rarer. With
+ *  `appears_when`, it names rows that new behaviour should write, and `appears_when` the rows that show it had a chance to. */
+export interface AfterCheckSpec extends LedgerRowSelector {
+  appears_when?: LedgerRowSelector;
+}
+
+function validateAfterCheck(value: unknown, id: string): AfterCheckSpec {
+  const refuse = (): never => {
+    throw new PlanError(`task ${id}: after_check takes step (one exact ledger step name), an optional match (field: text, number or true/false), ` +
+      "an optional has (a list of fields) and an optional appears_when with the same three keys");
+  };
+  const selector = (raw: unknown): { rows: LedgerRowSelector; rest: Record<string, unknown> } => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return refuse();
+    const { step, match, has, ...rest } = raw as Record<string, unknown>;
+    if (typeof step !== "string" || !LEDGER_STEP_NAME.test(step)) return refuse();
+    if (match !== undefined && (match === null || typeof match !== "object" || Array.isArray(match) || Object.keys(match).length === 0 ||
+      !Object.values(match).every((v) => ["string", "number", "boolean"].includes(typeof v)))) refuse();
+    if (has !== undefined && (!Array.isArray(has) || has.length === 0 || !has.every((field) => typeof field === "string" && field !== ""))) refuse();
+    return { rest, rows: { step, ...(match === undefined ? {} : { match: match as LedgerRowSelector["match"] }), ...(has === undefined ? {} : { has: has as string[] }) } };
+  };
+  const { rows, rest: { appears_when, ...unknown } } = selector(value);
+  if (Object.keys(unknown).length > 0) refuse();
+  if (appears_when === undefined) return rows;
+  const chance = selector(appears_when);
+  if (Object.keys(chance.rest).length > 0) refuse();
+  return { ...rows, appears_when: chance.rows };
+}
+
 /** W1-T13680: the ops gate's provenance shape for a moved record (remudero-ops scripts/ops-gate.rb, MOVED_FROM_RE):
  *  `moved_from: remudero@<40-hex public commit>`. */
 export const MOVED_FROM_VALUE = /^remudero@([0-9a-f]{40})$/;
@@ -208,6 +244,8 @@ export interface Task {
   symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
+  /** W1-T18047: what the ledger should show less of, or start to show, after this merges; lib/after-check.ts measures it. */
+  after_check?: AfterCheckSpec;
   /** Preserve the ci-learning rung's mined PR corpus through loading, not just its title. */
   ci_learning_prs?: number[];
   type: TaskType;
@@ -237,6 +275,8 @@ export interface Task {
    *  lib/status.ts) and never written back here; see CLAUDE.md on why this is not a completion signal. */
   status: TaskStatus;
   dispatch_hold?: boolean;
+  /** W1-T13159: the filer knows a workflow path makes this an operator build. Lifts the lint finding, never the hold. */
+  operator_build?: true;
   /** W1-T10331: opaque non-secret reference to an operator's new-path-approval-v1 confirmation. It
    *  names a receipt; it never carries one, and on its own it admits nothing. */
   new_path_approval_ref?: string;
@@ -280,6 +320,8 @@ export interface Task {
   /** Operator-only retirement category (W1-T1287): why a `blocked` task will never be built. Never
    *  auto-written; see CLAUDE.md's plan-hygiene section, {@link RETIREMENT_REASONS} and Why: docs/forensics/plan.md#taskretirement. */
   retirement?: RetirementReason;
+  /** W1-T18606: the open status a retired record still carries on disk; `status` then reads `blocked`. Absent when they agree. */
+  retired_status?: TaskStatus;
   /** W1-T9729: the task a retirement hands its origin to; the origin stays held until that task lands. */
   superseded_by?: string;
   /** The task this one replaces; its record may live in another catalog. */
@@ -775,7 +817,7 @@ function isCiLearningProposalShape(files: readonly string[]): boolean {
 }
 
 function isParkedMachineProposal(task: Task): boolean {
-  if (isFlowBlockerRemedyProposal(task)) return true;
+  if (isFlowBlockerRemedyProposal(task) || (isSessionDraftShape(task) && task.verify === "human" && task.status !== "blocked")) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
       (task.depends_on ?? []).length === 0 && (isExpiringFixtureDefuseShape(task) || isScoutDraftShape(task) || isCommentCompressionShape(task) || isRatchetHeadroomShape(task))) return true;
   if (task.author_class === "machine" && task.verify === "human" && task.status !== "blocked" &&
@@ -814,6 +856,14 @@ function isSelectorShadowStructuralShape(task: Task): boolean {
   const files = task.files ?? [];
   return task.origin?.startsWith("selector-shadow-structural:") === true && files.length === 2 &&
     files[0] === "src/lib/affected-suites.ts" && /^test\/(?:[\w-]+\/){0,2}affected-suites-selects-[\w.-]+\.test\.ts$/.test(files[1]!);
+}
+
+/** W1-T17902: the origin prefix of a record the host filed from a session's draft; the feedback entry's id follows it. */
+export const SESSION_DRAFT_ORIGIN = "session-draft:";
+
+/** A session's draft (W1-T17902): any shape a task may have, parked until the machine-filing judge rules on it. */
+function isSessionDraftShape(task: Task): boolean {
+  return task.author_class === "machine" && task.origin?.startsWith(SESSION_DRAFT_ORIGIN) === true;
 }
 
 /** A flake incident (W1-T6406): the one existing test file whose intermittent failure it names. */
@@ -966,6 +1016,15 @@ export function parseTasksFromYaml(
   return parsedTasks(raw, sourceLabel, onDuplicate, dependencyMode, verifyReading);
 }
 
+/** Sets `expedite_invalid` where no spread, clone or hash sees it. A copy of a task needs it set again from the original. */
+function markInvalidExpedite(task: Task, invalid: string | undefined): Task {
+  return invalid === undefined ? task : Object.defineProperty(task, "expedite_invalid", { value: invalid, enumerable: false });
+}
+
+const malformedDependencyText = (id: string): string => `task ${id}: depends_on must be an array of task identifiers`;
+/** W1-T17906: the tasks a strict parse accepted whose depends_on the ops reader refuses, so that one parse serves both. */
+const tasksWithMalformedDependency = new WeakSet<Task>();
+
 /** {@link parseTasksFromYaml}'s field checks over tasks this process serialized with JSON.stringify. JSON is read by its own
  *  parser: the YAML reader took 6 s and 1.3 GB to re-read the core and ops plans (MEASURED 2026-12-22, W1-T17786). */
 export function parseTasksFromJson(text: string, sourceLabel: string): Task[] {
@@ -1003,9 +1062,9 @@ function parsedTasks(
       const kind = Array.isArray(verify) ? "list" : typeof verify === "object" ? "mapping" : typeof verify;
       throw new PlanError(`task ${id}: invalid verify ${kind} (must be ${TASK_VERIFY_MODES.join("|")})`);
     }
-    const status = (e.status ?? "queued") as TaskStatus;
-    if (!TASK_STATUSES.includes(status)) {
-      throw new PlanError(`task ${id}: invalid status '${status}' (must be ${TASK_STATUSES.join("|")}; status is decorative/initial-state only — real merge-state is derived from GitHub, never written back here)`);
+    const writtenStatus = (e.status ?? "queued") as TaskStatus;
+    if (!TASK_STATUSES.includes(writtenStatus)) {
+      throw new PlanError(`task ${id}: invalid status '${writtenStatus}' (must be ${TASK_STATUSES.join("|")}; status is decorative/initial-state only — real merge-state is derived from GitHub, never written back here)`);
     }
     if (e.dispatch_hold !== undefined && typeof e.dispatch_hold !== "boolean") {
       throw new PlanError(`task ${id}: dispatch_hold must be a boolean`);
@@ -1017,6 +1076,10 @@ function parsedTasks(
     if (retirement !== undefined && !RETIREMENT_REASONS.includes(retirement)) {
       throw new PlanError(`task ${id}: invalid retirement '${String(retirement)}' (must be ${RETIREMENT_REASONS.join("|")})`);
     }
+    // W1-T18606: a retired task is never built, whatever its status says. Every reader of a plan takes its tasks from here, and
+    // the selector, the no-start count and the board refuse `blocked`, so an open status under a retirement reads as `blocked`.
+    const retiredStillOpen = retirement !== undefined && writtenStatus !== "blocked" && !MERGED_STATUSES.has(writtenStatus);
+    const status: TaskStatus = retiredStillOpen ? "blocked" : writtenStatus;
     const supersededBy = e.superseded_by;
     if (supersededBy !== undefined && (typeof supersededBy !== "string" || !TASK_ID_SHAPE.test(supersededBy))) {
       throw new PlanError(`task ${id}: superseded_by must be a task id, got '${String(supersededBy)}'`);
@@ -1030,10 +1093,9 @@ function parsedTasks(
       throw new PlanError(`task ${id}: invalid band_meaning '${String(bandMeaning)}' (must be ${BAND_MEANINGS.join("|")})`);
     }
     // The ops reader defers edge resolution, so malformed dependency evidence must refuse here.
-    if (dependencyMode === "preserve-external" && e.depends_on !== undefined &&
-      (!Array.isArray(e.depends_on) || e.depends_on.some(dep => typeof dep !== "string" || !TASK_ID_SHAPE.test(dep)))) {
-      throw new PlanError(`task ${id}: depends_on must be an array of task identifiers`);
-    }
+    const malformedDependency = e.depends_on !== undefined &&
+      (!Array.isArray(e.depends_on) || e.depends_on.some(dep => typeof dep !== "string" || !TASK_ID_SHAPE.test(dep)));
+    if (dependencyMode === "preserve-external" && malformedDependency) throw new PlanError(malformedDependencyText(id));
     if (e.ends_incidents !== undefined && (!Array.isArray(e.ends_incidents) ||
       e.ends_incidents.some(f => typeof f !== "string" || !INCIDENT_FINGERPRINT_SHAPE.test(f)))) {
       throw new PlanError(`task ${id}: ends_incidents must be a list of incident fingerprints (16 or 64 lowercase hex)`);
@@ -1052,6 +1114,8 @@ function parsedTasks(
       goal: typeof e.goal === "string" ? e.goal : undefined,
       symptom_query: validateSymptomQuery(e.symptom_query, id),
       ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
+      // Absent stays absent, so a record that declares none hashes as before.
+      ...(e.after_check !== undefined ? { after_check: validateAfterCheck(e.after_check, id) } : {}),
       plan_refs: Array.isArray(e.plan_refs) ? (e.plan_refs as string[]) : undefined,
       ci_learning_prs: Array.isArray(e.ci_learning_prs)
         ? (e.ci_learning_prs as unknown[]).filter((n): n is number => typeof n === "number")
@@ -1069,6 +1133,8 @@ function parsedTasks(
       ...(replacedPins !== undefined ? { replaces_pinned: replacedPins } : {}),
       status,
       dispatch_hold: e.dispatch_hold as boolean | undefined,
+      // Absent stays absent, so a record that declares none hashes as before.
+      ...(e.operator_build === true ? { operator_build: true as const } : {}),
       new_path_approval_ref: e.new_path_approval_ref as string | undefined,
       not_before: validateNotBefore(e.not_before, id),
       precondition: validatePrecondition(e.precondition, id),
@@ -1094,6 +1160,7 @@ function parsedTasks(
       context: e.context as ContextClaim[] | undefined,
       files: Array.isArray(e.files) ? (e.files as string[]) : undefined,
       retirement,
+      ...(retiredStillOpen ? { retired_status: writtenStatus } : {}),
       superseded_by: supersededBy,
       ...(rebuilds !== undefined ? { rebuilds } : {}),
       ...(typeof e.moved_from === "string" ? { moved_from: e.moved_from } : {}),
@@ -1103,12 +1170,8 @@ function parsedTasks(
     };
     // Invalid expedite metadata is for linting only. Keep it off enumerable contract fields so
     // operatorReleasePin's structural hash cannot treat an invalid scheduling value as a term.
-    if (expediteFields.expedite_invalid !== undefined) {
-      Object.defineProperty(task, "expedite_invalid", {
-        value: expediteFields.expedite_invalid,
-        enumerable: false,
-      });
-    }
+    markInvalidExpedite(task, expediteFields.expedite_invalid);
+    if (malformedDependency) tasksWithMalformedDependency.add(task);
     byId.set(id, task);
     return task;
   });
@@ -1132,7 +1195,7 @@ export function loadPlanFromYaml(text: string, sourceLabel: string): Plan {
 
 /** The shard files under `plan/tasks.d/`, sorted. Returns `[]` when the directory does not exist —
  *  the back-compat case for a plan that has not migrated to sharding yet (W1-T122). */
-function listShardFiles(shardDir: string): string[] {
+export function listShardFiles(shardDir: string): string[] {
   let entries: string[];
   try {
     entries = readdirSync(shardDir);
@@ -1254,13 +1317,17 @@ export function planFileParseCountsForTests(): { parsedBlobs: number; reusedBlob
  * 5-15 s per call, nearly all YAML parsing; triage's filed-files and citation reads were its main callers. Locally a
  * read and hash of all 5,350 shards takes about 134 ms and a full parse about 3.4 s.
  */
-function readMergedPlanReusingParses(path: string, io: FileIntegrityIO, shardDir: string): Plan {
+function readMergedPlanReusingParses(path: string, io: FileIntegrityIO, shardDir: string, keepsUnseenDependency?: KeepsUnseenDependency): Plan {
   const cache = planAtRefParseCache(posix.join(basename(dirname(path)), basename(path)));
   const used = new Map<string, CachedPlanBlob>();
   const reuse = cachedBlobParser(cache, used, planFileParseCounts, (label) => label, true);
   try {
-    return readMergedPlan(path, io, shardDir, undefined, undefined,
-      (text, label, onDuplicate) => structuredClone(reuse(text, label, onDuplicate)));
+    return readMergedPlan(path, io, shardDir, undefined, undefined, (text, label, onDuplicate) => {
+      const tasks = reuse(text, label, onDuplicate);
+      const malformed = keepsUnseenDependency && used.get(label)?.malformedDependency;
+      if (malformed) throw new PlanError(malformedDependencyText(malformed));
+      return structuredClone(tasks).map((copy, at) => markInvalidExpedite(copy, tasks[at]!.expedite_invalid));
+    }, keepsUnseenDependency && ((tasks) => validatedPlan(tasks, "strict", keepsUnseenDependency)));
   } finally {
     // As mergePlanBlobsReusingParses does: a refused plan's parses are as reusable as an accepted one's.
     retainParsedBlobs(cache, used, used.size);
@@ -1282,6 +1349,13 @@ export function loadPlanKeepingUnseenDependencies(
     parseTasksFromYaml(text, label, onDuplicate, {}, "preserve-external", "refuse");
   return readMergedPlan(path, io, shardDir, undefined, undefined, parse,
     (tasks) => validatedPlan(tasks, "strict", keepsUnseenDependency));
+}
+
+/** W1-T17906 — {@link loadPlanKeepingUnseenDependencies} for a daemon that reads its target's plan again and again: a file
+ *  whose content an earlier load parsed is answered from that parse, as {@link loadPlan} does. The plan and every refusal
+ *  are the same. */
+export function reloadPlanKeepingUnseenDependencies(path: string, keepsUnseenDependency: KeepsUnseenDependency): Plan {
+  return readMergedPlanReusingParses(path, defaultIntegrityIO, join(dirname(path), "tasks.d"), keepsUnseenDependency);
 }
 
 /** W1-T13669 — {@link loadPlan} that reuses `cache`'s parse of each file whose content is unchanged. */
@@ -1328,7 +1402,25 @@ type CachedPlanBlob = {
   tasks: Task[];
   duplicates: string[];
   error?: { prefix: "yaml" | "task" | "plain"; message: string };
+  /** The first task whose depends_on is no list of task ids, which only {@link reloadPlanKeepingUnseenDependencies} refuses. */
+  malformedDependency?: string;
 };
+
+/**
+ * What one plan file's parse gave, in a form another thread reads without parsing its YAML again. The marks a clone
+ * drops travel beside the tasks, and a refused file keeps its text, which names the ids its quarantine reports.
+ */
+export type ParsedPlanBlob = CachedPlanBlob & { invalidExpedite?: Array<[at: number, value: string]>; text?: string };
+
+/** The parse `cache` holds for each of `blobs`, after {@link mergePlanBlobsQuarantiningDuplicates} filled it from them. */
+export function parsedPlanBlobs(blobs: ReadonlyArray<{ label: string; text: string }>, cache: PlanBlobCache): ParsedPlanBlob[] {
+  return blobs.map(({ label, text }) => {
+    const entry = cache.entries.get(planBlobPath(label));
+    if (!entry) throw new Error(`the plan parse holds no entry for ${label}`);
+    const invalidExpedite = entry.tasks.flatMap((task, at): Array<[number, string]> => (task.expedite_invalid === undefined ? [] : [[at, task.expedite_invalid]]));
+    return { ...entry, ...(invalidExpedite.length > 0 ? { invalidExpedite } : {}), ...(entry.error ? { text } : {}) };
+  });
+}
 
 /** One path's current pin only. A merge replaces the entries after validation succeeds. */
 export class PlanBlobCache {
@@ -1337,14 +1429,31 @@ export class PlanBlobCache {
   retained = new Map<string, CachedPlanBlob>();
   parsedBlobs = 0;
   reusedBlobs = 0;
+  /** Time spent on the parses this cache keeps. */
+  parseMs = 0;
+}
+
+/** Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content. */
+const planBlobPath = (label: string): string => label.slice(label.indexOf(":") + 1);
+
+const relabelled = (entry: CachedPlanBlob, label: string): CachedPlanBlob =>
+  entry.label === label ? entry : { ...entry, label, tasks: entry.tasks.map((task) => markInvalidExpedite({ ...task, sourcePath: label }, task.expedite_invalid)) };
+
+/** The tasks `entry` holds, its duplicates and its refusal told again as the parse itself tells them. */
+function answerBlob(entry: CachedPlanBlob, label: string, onDuplicate?: (id: string) => void): Task[] {
+  for (const id of entry.duplicates) (onDuplicate ?? rejectDuplicateTaskId)(id);
+  if (entry.error) {
+    const prefix = entry.error.prefix === "yaml" ? `plan is not valid YAML (${label}): ` : entry.error.prefix === "task" ? `${label}: task ` : "";
+    throw new PlanError(prefix + entry.error.message);
+  }
+  return entry.tasks;
 }
 
 function cachedBlobParser(
   cache: PlanBlobCache,
   next: Map<string, CachedPlanBlob>,
   counts: { parsedBlobs: number; reusedBlobs: number },
-  // Ref labels are `<ref>:<repo-relative path>`; changing the ref must not invalidate unchanged content.
-  pathForLabel = (label: string) => label.slice(label.indexOf(":") + 1),
+  pathForLabel = planBlobPath,
   /** W1-T13969: answer a blob this path no longer pins from any parse of the same content kept by `retained`. */
   acrossRefs = false,
   /** W1-T15662: the parse a miss runs; a strict merge binds its YAML options and dependency mode here. */
@@ -1357,12 +1466,14 @@ function cachedBlobParser(
     if (entry?.hash !== hash && acrossRefs) entry = cache.retained.get(hash);
     if (entry?.hash === hash) {
       counts.reusedBlobs++;
-      if (entry.label !== label) entry = { ...entry, label, tasks: entry.tasks.map((task) => ({ ...task, sourcePath: label })) };
+      entry = relabelled(entry, label);
     } else {
       counts.parsedBlobs++;
+      const started = performance.now();
       entry = { hash, label, tasks: [], duplicates: [] };
       try {
         entry.tasks = parse(text, label, onDuplicate && ((id) => entry!.duplicates.push(id)));
+        entry.malformedDependency = entry.tasks.find((task) => tasksWithMalformedDependency.has(task))?.id;
       } catch (err) {
         if (!(err instanceof PlanError)) throw err;
         // Strip only the diagnostic's generated prefix, never occurrences in the author's YAML.
@@ -1374,14 +1485,10 @@ function cachedBlobParser(
             ? { prefix: "task", message: err.message.slice(taskPrefix.length) }
             : { prefix: "plain", message: err.message };
       }
+      cache.parseMs += performance.now() - started;
     }
     next.set(path, entry);
-    for (const id of entry.duplicates) (onDuplicate ?? rejectDuplicateTaskId)(id);
-    if (entry.error) {
-      const prefix = entry.error.prefix === "yaml" ? `plan is not valid YAML (${label}): ` : entry.error.prefix === "task" ? `${label}: task ` : "";
-      throw new PlanError(prefix + entry.error.message);
-    }
-    return entry.tasks;
+    return answerBlob(entry, label, onDuplicate);
   };
 }
 
@@ -1393,21 +1500,56 @@ export function mergePlanBlobsQuarantiningDuplicates(blobs: Array<{ label: strin
   plan: Plan;
   quarantined: QuarantinedTask[];
 } {
-  const duplicateFiles = new Map<string, string[]>();
-  const invalid: QuarantinedTask[] = [];
   const next = new Map<string, CachedPlanBlob>();
   const counts = { parsedBlobs: 0, reusedBlobs: 0 };
-  const tasks = mergeBlobTasks(
-    blobs,
-    (id, earlierLabel, laterLabel) => recordDuplicate(duplicateFiles, id, earlierLabel, laterLabel),
-    (label, err, text) => invalid.push(...invalidShard(label, err, text)),
-    cache ? cachedBlobParser(cache, next, counts) : parseRefusingBadVerify,
-  );
-  const read = quarantineDuplicates(tasks, duplicateFiles, blobs[0]?.label ?? "plan", invalid, keepsUnseenDependency);
+  const read = mergeQuarantining(blobs, cache ? cachedBlobParser(cache, next, counts) : parseRefusingBadVerify, keepsUnseenDependency);
   if (cache) {
     cache.entries = next;
     Object.assign(cache, counts);
   }
+  return read;
+}
+
+function mergeQuarantining(blobs: Array<{ label: string; text: string }>, parse: typeof parseTasksFromYaml, keepsUnseenDependency?: KeepsUnseenDependency) {
+  const duplicateFiles = new Map<string, string[]>();
+  const invalid: QuarantinedTask[] = [];
+  const tasks = mergeBlobTasks(
+    blobs,
+    (id, earlierLabel, laterLabel) => recordDuplicate(duplicateFiles, id, earlierLabel, laterLabel),
+    (label, err, text) => invalid.push(...invalidShard(label, err, text)),
+    parse,
+  );
+  return quarantineDuplicates(tasks, duplicateFiles, blobs[0]?.label ?? "plan", invalid, keepsUnseenDependency);
+}
+
+/**
+ * {@link mergePlanBlobsQuarantiningDuplicates} for files another thread already parsed ({@link parsedPlanBlobs}): the
+ * same merge, quarantine and dependency checks, with no YAML read. A file whose content `cache` holds is not read at all.
+ */
+export function mergeParsedPlanBlobs(blobs: ReadonlyArray<{ label: string; hash: string; read: () => ParsedPlanBlob }>, cache: PlanBlobCache): {
+  plan: Plan;
+  quarantined: QuarantinedTask[];
+} {
+  const next = new Map<string, CachedPlanBlob>();
+  const counts = { parsedBlobs: 0, reusedBlobs: 0 };
+  const texts = blobs.map(({ label, hash, read }) => {
+    const path = planBlobPath(label);
+    const kept = cache.entries.get(path);
+    // A refused file is read again: its text, which its quarantine needs, is not kept.
+    if (kept?.hash === hash && !kept.error) {
+      counts.reusedBlobs++;
+      next.set(path, relabelled(kept, label));
+      return { label, text: "" };
+    }
+    const { invalidExpedite = [], text = "", ...entry } = read();
+    if (entry.hash !== hash || entry.label !== label) throw new Error(`the handed-over parse of ${label} is not that file's`);
+    for (const [at, value] of invalidExpedite) markInvalidExpedite(entry.tasks[at]!, value);
+    next.set(path, entry);
+    return { label, text };
+  });
+  const read = mergeQuarantining(texts, (_text, label, onDuplicate) => answerBlob(next.get(planBlobPath(label))!, label, onDuplicate));
+  cache.entries = next;
+  Object.assign(cache, counts);
   return read;
 }
 
@@ -1527,7 +1669,8 @@ function validatedPlan(tasks: Task[], dependencyMode: "strict" | "preserve-exter
       }
     }    assertSupersededByResolves(t, byId);
   }
-  return { tasks, byId };
+  // W1-T18932: every reader's plan passes here. The memory census sizes it by its tasks, so no bytes are named.
+  return enterKeptRead("plan-read", { tasks, byId }, { entries: tasks.length, bytes: 0 }, taskItems(tasks));
 }
 
 /** W1-T16243: the checkout this module runs from (two levels above it, as PRECONDITION_RMD_BIN reads it). */
@@ -1728,6 +1871,23 @@ export async function loadPlanAtRefAsync(
 }
 
 const planAtRefParseCaches = new Map<string, PlanBlobCache>();
+
+/** MEASURED 2026-12-25 (Node 24.24.0): the parses of core's 5,621 plan files held 53 MiB of heap. For the row that names what
+ *  a waiting process dropped, never for a decision. */
+const PARSED_PLAN_FILE_BYTES = 10 * 1024;
+
+// W1-T18930: a parse is a function of its file's text alone, so the next load parses the same tasks again. A plan already
+// handed out keeps its tasks and is untouched, and a load under way keeps the store it began with.
+export function forgetPlanParses(): { name: string; approx_bytes: number; load_ms: number }[] {
+  let files = 0, load_ms = 0;
+  for (const cache of planAtRefParseCaches.values()) {
+    files += cache.retained.size;
+    load_ms += cache.parseMs;
+  }
+  if (files === 0) return [];
+  planAtRefParseCaches.clear();
+  return [{ name: "plan-parses", approx_bytes: files * PARSED_PLAN_FILE_BYTES, load_ms }];
+}
 
 /** W1-T13969: {@link loadPlanAtRefAsync}'s parses for one plan path, kept for the process's lifetime. Each shard's entry
  *  is keyed by its content hash, so an unchanged blob is parsed once and a changed one again; one plan's shards at most. */
@@ -2279,7 +2439,8 @@ export function machineFilingAdmissionViolations(
   }
 
   const newTestAllowed = isCommentCompressionShape(task) || isCiFrictionRemedyProposal(task) || isFlowBlockerRemedyProposal(task) || isJudgeReleasedFlowBlockerRemedy(task) ||
-    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
+    isSelectorShadowStructuralShape(task) || isHotFileRemedyProposal(task) || isPapercutRemedyShape(task) ||
+    isSessionDraftShape(task) || (isRatchetHeadroomShape(task) && task.files!.length === 2);
   // A merge-driver remedy creates the repository's .gitattributes; no other declared non-test file may be new.
   const created = (path: string) => NEW_TEST_FILE.test(path) || (path === ".gitattributes" && isHotFileRemedyProposal(task));
   const declared = task.files ?? [];

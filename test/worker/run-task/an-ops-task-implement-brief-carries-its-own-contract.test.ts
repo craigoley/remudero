@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { outputContractLines, renderAnchorBlock } from "#src/lib/compaction.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
 import { lintPrompt } from "#src/lib/provenance.js";
-import { opsTaskRecordContract, renderTaskRecordContext } from "#src/lib/task-record-context.js";
+import {
+  absentPublicTaskRecordContract, opsTaskRecordContract, renderTaskRecordContext, taskRecordDelivery,
+} from "#src/lib/task-record-context.js";
 
 // An ops-catalog record as the private reader hands it over: its sourcePath is the blob label
 // "tasks.d/<file>", relative to the ops repo's plan/, so it names no file in the worker's tree.
@@ -128,4 +132,63 @@ test("W1-T14795 criterion 2: a public-catalog task's context is byte-identical t
   const publicContract = { ...opsTaskRecordContract(opsLookup())!, taskCatalog: "public" as const };
   assert.equal(renderTaskRecordContext({ taskId: PUBLIC_ID, recordPath: PUBLIC_PATH, criteria: PUBLIC_CRITERIA, contract: publicContract }),
     FROZEN_POINTER_WITH_CRITERIA);
+});
+
+// origin/main's record sentence (77b6c1a979d), typed out, not imported.
+const FROZEN_RECORD_SENTENCE =
+  "- BEFORE EDITING, open your task record and, using Read and Grep at this HEAD: (a) re-verify\n" +
+  "  every file:line it cites — cited lines drift, and a record that names a symbol that no longer\n" +
+  "  exists is premise-rotted (REFUSED, class `premise-rotted`); (b) check whether each acceptance\n" +
+  "  proof already passes on origin/main — if every one does, the exit is ALREADY_SATISFIED (below).\n" +
+  "  Then act on what you found.\n";
+
+/** The turn-zero prompt and the post-compaction anchor, each cut to its OUTPUT CONTRACT. */
+function renderedContracts(delivery: "pointer" | "inline" | undefined, harnessCommits: boolean): string[] {
+  const task = opsLookup().task;
+  const { prompt } = renderImplementPromptWithParts(
+    task, "", "RUN-1", "", "", "", "", harnessCommits, "", "", "", delivery,
+  );
+  return [prompt, renderAnchorBlock(task, "RUN-1", "", harnessCommits, delivery)]
+    .map((text) => text.slice(text.indexOf("# OUTPUT CONTRACT")));
+}
+
+function assertNamesInlineContract(delivery: "pointer" | "inline"): void {
+  for (const harnessCommits of [false, true]) {
+    for (const contract of renderedContracts(delivery, harnessCommits)) {
+      const bullet = contract.slice(contract.indexOf("- BEFORE EDITING"), contract.indexOf("\n- Make ONLY")).replace(/\s+/g, " ");
+      assert.match(bullet, /read the task contract given inline in CONTEXT: it is your task record/);
+      assert.doesNotMatch(contract, /open your task record/);
+      // The scope-time checks stay.
+      assert.match(bullet, /Read and Grep at this HEAD: \(a\) re-verify every file:line it cites/);
+      assert.match(bullet, /each acceptance proof already passes on origin\/main .* ALREADY_SATISFIED/);
+    }
+  }
+}
+
+test("W1-T18822 criterion 1: an ops task's output contract names the inline contract and no record file", () => {
+  assertNamesInlineContract(taskRecordDelivery(opsTaskRecordContract(opsLookup())));
+});
+
+test("W1-T18822 criterion 2: a record-absent public task's output contract names the inline contract", () => {
+  assertNamesInlineContract(taskRecordDelivery(absentPublicTaskRecordContract(opsLookup().task)));
+});
+
+test("W1-T18822 criterion 3: a worktree-record task keeps the record sentence byte for byte", () => {
+  assert.equal(taskRecordDelivery(undefined), "pointer", "a record in the worktree has no inline contract");
+  for (const delivery of ["pointer", undefined] as const) {
+    for (const contract of renderedContracts(delivery, false)) {
+      assert.ok(contract.startsWith(`# OUTPUT CONTRACT\n${FROZEN_RECORD_SENTENCE}`));
+    }
+  }
+});
+
+test("W1-T18822 criterion 4: the other output contract lines are unchanged for every delivery", () => {
+  for (const harnessCommits of [false, true]) {
+    const pointer = outputContractLines(OPS_ID, harnessCommits);
+    const inline = outputContractLines(OPS_ID, harnessCommits, "inline");
+    const rest = (lines: string[]) => lines.slice(lines.findIndex((line) => line.startsWith("  every file:line it cites")));
+    assert.ok(rest(pointer).length > 20);
+    assert.deepEqual(rest(inline), rest(pointer));
+    assert.equal(inline[0], pointer[0]);
+  }
 });

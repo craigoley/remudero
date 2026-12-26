@@ -1,16 +1,18 @@
 import { DISK_FAIL_BYTES, DISK_WARN_BYTES, humanBytes } from "./doctor.js";
-import type { IdleReasonBucket } from "./drain.js";
+import type { DispatchFilterReason, IdleReasonBucket } from "./drain.js";
 import { ghRateLimitWindow, type GhRateLimitProvenance } from "./daemon-health.js";
 import { quantileOf } from "./daemon-memory-policy.js";
-import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords } from "./ledger-union.js";
-import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
+import { ledgerLineDigests, ledgerRowsFor, readLedgerUnionRecords, rotationStampIso } from "./ledger-union.js";
+import { ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, issueGatewayUnfiled, NEEDS_HUMAN_LABEL, renderIssueBody, tryEscalate, tryEscalateAsync, type AsyncIssueGateway, type Escalation, type IssueGateway } from "./escalate.js";
+import { confirmEscalation, ESCALATION_CONFIRMATION_PENDING_STEP, heldDueAtMs, heldNoticeReason, readStarvationEpisodes, starvationEpisodes, type EpisodeHistory, type HeldAttempt } from "./escalation-debounce.js";
 import { appendLedger, matchesRepoScopedTask, queueDispatchRunStarts } from "./ledger.js";
 import type { ReplayStranded } from "./inbox-replay.js";
-import type { Task } from "./plan.js";
+import type { Plan, Task } from "./plan.js";
 import { DEFAULT_MAX_TASK_LIFETIME_DISPATCHES, readLedgerLines } from "./status.js";
 import type { EscalationTriageSlice, OpenPrView, PostReviewStallVerdict } from "./sweep.js";
 import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
+import { readdirSync, readFileSync } from "node:fs";
 import { readFile, readlink } from "node:fs/promises";
 import { execFileRouted } from "./spawn-helper.js";
 import { readReviewHostObservation } from "./review-capacity.js";
@@ -243,6 +245,11 @@ export const DAEMON_CLEAN_EXIT_STEPS: ReadonlySet<string> = new Set([
  *  the newest boot, so these rows are the instance's lifetime history. */
 export const DAEMON_ABNORMAL_EXIT_STEP = "daemon.crash.abnormal_exit";
 export const DAEMON_CLEAN_EXIT_OBSERVED_STEP = "daemon.clean_exit.observed";
+/** An idle product daemon parks on purpose: it writes this row and this summary, and the entrypoint records exit 78.
+ *  The code alone proves nothing, so a 78 without that record stays an abnormal exit. */
+export const DAEMON_PARK_STEP = "daemon.idle_starved.enter";
+export const DAEMON_PARK_EXIT_CODE = 78;
+export const DAEMON_PARK_STOP_DETAIL = "confirmed empty PR board and no task that can start";
 
 /** W1-T17385: the row a daemon process writes as an exception nothing caught ends it. It sits beside
  *  `cli.unhandled_rejection` and, like it, carries a `CLI-` run id: the listener cannot know the daemon's own run id, so
@@ -391,7 +398,9 @@ export function classifyEndedDaemonProcesses(
     // Without it, only stop reasons whose exit mapping is clean may teach clean lifetime history.
     const cleanSummary = summary && ["stopped", "max_reached", "stale", "heap_pressure"].includes(String(summary.stopReason))
       ? { row: summary } : undefined;
-    const clean = exit
+    const parked = (exit === undefined || exit.exit_code === DAEMON_PARK_EXIT_CODE) &&
+      (summary?.stopReason === "idle_starved" || own.some(({ row }) => row.step === DAEMON_PARK_STEP));
+    const clean = parked ? { row: { step: DAEMON_PARK_STEP } } : exit
       ? (exit.clean_exit === true ? { row: exit } : undefined)
       : (own.find(({ row }) => DAEMON_CLEAN_EXIT_STEPS.has(String(row.step))) ?? cleanSummary);
     const memory = own.filter(({ row }) => row.step === "daemon.memory").at(-1)?.row;
@@ -440,6 +449,8 @@ export interface DaemonLifetimeRecord {
   endedTs: string;
   lifetimeMs: number;
   clean: boolean;
+  /** An idle park. It ends a run of crashes, but how long it lived says nothing about how long a busy daemon lives. */
+  parked?: boolean;
   /** W1-T14733: what an abnormal exit stopped on, when its summary said; null when it said nothing. */
   stopDetail?: string | null;
 }
@@ -494,6 +505,10 @@ function lifetimeRecordOf(row: Record<string, unknown>): DaemonLifetimeRecord | 
   if (row.step !== DAEMON_ABNORMAL_EXIT_STEP && row.step !== DAEMON_CLEAN_EXIT_OBSERVED_STEP) return undefined;
   const lifetimeMs = row.lifetime_ms;
   if (typeof row.prior_run_id !== "string" || typeof row.ended_ts !== "string" || typeof lifetimeMs !== "number") return undefined;
+  // Rows written before parks were told apart hold a park as an abnormal exit; its code and detail still name it.
+  const parked = row.clean_step === DAEMON_PARK_STEP ||
+    (row.exit_code === DAEMON_PARK_EXIT_CODE && row.stop_detail === DAEMON_PARK_STOP_DETAIL);
+  if (parked) return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: true, parked };
   return { runId: row.prior_run_id, endedTs: row.ended_ts, lifetimeMs, clean: row.step === DAEMON_CLEAN_EXIT_OBSERVED_STEP,
     ...(row.step === DAEMON_ABNORMAL_EXIT_STEP ? { stopDetail: typeof row.stop_detail === "string" ? row.stop_detail : null } : {}) };
 }
@@ -645,7 +660,7 @@ export function runDaemonCrashSentinel(
   for (const row of newRows) appendLedger(ctx.ledgerPath, row);
   const allRows = [...lines.filter((l) => lifetimeRecordOf(l) !== undefined), ...newRows];
   const history = allRows.map(lifetimeRecordOf).filter((r): r is DaemonLifetimeRecord => r !== undefined);
-  const learned = learnedCleanLifetime(history.filter((r) => r.clean).map((r) => r.lifetimeMs));
+  const learned = learnedCleanLifetime(history.filter((r) => r.clean && !r.parked).map((r) => r.lifetimeMs));
   if (!learned) return {};
   const abnormalRows = newRows.filter((row) => row.step === DAEMON_ABNORMAL_EXIT_STEP);
   const state = incidentState(lines);
@@ -656,6 +671,12 @@ export function runDaemonCrashSentinel(
   const outlived = newestEnd?.cleanStep && newestEnd.lifetimeMs > recoveryP90 ? newestEnd : undefined;
   if (open && outlived) {
     clearDaemonCrashLoopIncident(open, `${outlived.runId} lived ${minutes(outlived.lifetimeMs)} min, past the learned p90 (${learnedLine(learned)})`, ctx);
+    open = undefined;
+    incident = "cleared";
+  }
+  const openedOn = open?.runFirst;
+  if (open && history.some((r) => r.runId === openedOn && r.parked)) {
+    clearDaemonCrashLoopIncident(open, `${openedOn} stopped on purpose because it had no work`, ctx, "there was no crash loop");
     open = undefined;
     incident = "cleared";
   }
@@ -1448,25 +1469,14 @@ export interface NoTaskStartedClearedInfo {
  * already idle when this fires: a pure notification.
  */
 
-/**
- * CROSS-BOOT DEDUP keyed on "has anything dispatched since this last escalated" — never the census
- * contents, which churn within one episode. If the newest `dispatch.starvation.escalated` row
- * postdates the newest `run.start`, the episode was already reported: no-op. Otherwise escalate and
- * write the marker whether or not delivery succeeded (`escalateCircuitBreak`'s discipline).
- */
-export function escalateStarvation(
-  census: StarvationCensus,
-  ctx: { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway },
-): void {
-  const lines = readLedgerLines(ctx.ledgerPath);
-  let lastEscalatedIdx = -1;
-  let lastDispatchIdx = -1;
-  lines.forEach((l, i) => {
-    if (l.step === "dispatch.starvation.escalated") lastEscalatedIdx = i;
-    if (l.step === "run.start") lastDispatchIdx = i;
-  });
-  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastDispatchIdx) return;
+/** `mode` is the instance's mode (W1-T18950); absent reads as live. */
+type StarvationCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway; mode?: "shadow" | "live" };
 
+/** W1-T18950: what a shadow trial's page says, so its waiting pull requests do not read as a fault. */
+const SHADOW_STARVATION_NOTE = "This instance is a shadow trial: the fleet merges nothing here, so pull requests waiting for a merge are expected.";
+
+function starvationEscalation(census: StarvationCensus, runId: string, heldMs?: number, mode?: "shadow" | "live"): Escalation {
+  const shadow = mode === "shadow";
   const name = (label: string, bucket: { count: number; ids: readonly string[]; truncated: number }): string | null =>
     bucket.count === 0
       ? null
@@ -1476,41 +1486,70 @@ export function escalateStarvation(
     name("blocked", census.blocked),
     name("unmet-deps", census.unmetDeps),
   ].filter((p): p is string => p !== null);
+  return {
+    class: "BLOCKED",
+    taskId: "daemon",
+    runId,
+    summary: `dispatch queue starved — zero dispatchable, ${parts.length} recoverable class(es) blocking`,
+    detail:
+      `oper#queue-starvation-2026-08-03: the queue has nothing dispatchable, but this is NOT ` +
+      `every task being done or needing a human — at least one RECOVERABLE-class blocker is ` +
+      `holding it back: ${parts.join("; ")}. The fleet has headroom to spend and is sitting idle ` +
+      `instead; the only prior symptom was a bare \`daemon.idle\` line every poll.` +
+      (heldMs === undefined ? "" : ` The queue has been starved for ${minutes(heldMs)} min, longer than most past episodes took to clear.`)
+      + (shadow ? ` ${SHADOW_STARVATION_NOTE}` : ""),
+    options: [
+      {
+        label: "resolve the blockers",
+        detail:
+          "Fix the named ids: a circuit-broken task needs a manual patch or `rmd fix` (then a " +
+          "fresh owned PR clears the breaker); a `blocked:` task needs the plan mark lifted; an " +
+          "unmet-deps task clears itself once its dependency merges.",
+      },
+      {
+        label: "acknowledge and wait",
+        detail: "If the blockers are already being worked, no action is needed — the daemon keeps polling and re-arms this notice once it next dispatches.",
+      },
+    ],
+    recommendation: shadow && census.circuitBroken.count === 0 ? "acknowledge and wait" : "resolve the blockers",
+  };
+}
 
-  const issueUrl = tryEscalate(
-    {
-      class: "BLOCKED",
-      taskId: "daemon",
-      runId: ctx.runId,
-      summary: `dispatch queue starved — zero dispatchable, ${parts.length} recoverable class(es) blocking`,
-      detail:
-        `oper#queue-starvation-2026-08-03: the queue has nothing dispatchable, but this is NOT ` +
-        `every task being done or needing a human — at least one RECOVERABLE-class blocker is ` +
-        `holding it back: ${parts.join("; ")}. The fleet has headroom to spend and is sitting idle ` +
-        `instead; the only prior symptom was a bare \`daemon.idle\` line every poll.`,
-      options: [
-        {
-          label: "resolve the blockers",
-          detail:
-            "Fix the named ids: a circuit-broken task needs a manual patch or `rmd fix` (then a " +
-            "fresh owned PR clears the breaker); a `blocked:` task needs the plan mark lifted; an " +
-            "unmet-deps task clears itself once its dependency merges.",
-        },
-        {
-          label: "acknowledge and wait",
-          detail: "If the blockers are already being worked, no action is needed — the daemon keeps polling and re-arms this notice once it next dispatches.",
-        },
-      ],
-      recommendation: "resolve the blockers",
-    },
-    {
-      issues: ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo),
-      ledgerPath: ctx.ledgerPath,
-      runId: ctx.runId,
-    },
-  );
-  appendLedger(ctx.ledgerPath, {
-    run_id: ctx.runId,
+function starvationReopenComment(mode?: "shadow" | "live"): string {
+  return "oper#queue-starvation-2026-08-03: the queue is starved again by the tasks this page already named, so it is reopened." +
+    (mode === "shadow" ? ` ${SHADOW_STARVATION_NOTE}` : "");
+}
+
+/** W1-T18950: the page the fleet closed last, when every task of this census was already named by it. A truncated id list,
+ *  on either side, names nothing. Reads the ledger rows only: the newest `dispatch.starvation.escalated` row that a later
+ *  `dispatch.starvation.cleared` row (not a pending one) closed, with no close failure. */
+function pageNamingEveryTask(census: StarvationCensus, lines: ReadonlyArray<Record<string, unknown>>): string | undefined {
+  let page: Record<string, unknown> | undefined;
+  let closed: Record<string, unknown> | undefined;
+  for (const l of lines) {
+    if (l.step === "dispatch.starvation.escalated" && (l.stage === undefined || l.stage === "page") && typeof l.issue_url === "string") page = l;
+    else if (l.step === "dispatch.starvation.cleared" && l.stage !== "pending" && page !== undefined) {
+      closed = l.failure === undefined && l.issue_url === page.issue_url ? page : undefined;
+      page = undefined;
+    }
+  }
+  if (closed === undefined) return undefined;
+  const named = new Set<string>();
+  for (const key of ["circuit_broken", "blocked", "unmet_deps"]) {
+    const ids = closed[`${key}_ids`];
+    if (!Array.isArray(ids) || closed[key] !== ids.length) return undefined;
+    for (const id of ids) named.add(String(id));
+  }
+  const buckets = [census.circuitBroken, census.blocked, census.unmetDeps];
+  const wanted = buckets.flatMap((b) => b.ids);
+  if (wanted.length === 0 || buckets.some((b) => b.truncated > 0 || b.count !== b.ids.length)) return undefined;
+  return wanted.every((id) => named.has(id)) ? String(closed.issue_url) : undefined;
+}
+
+/** `stage` is absent on a page filed at the first observation. */
+function starvationRow(census: StarvationCensus, runId: string, issueUrl: string | null, extra: Record<string, unknown> = {}) {
+  return {
+    run_id: runId,
     task_id: "daemon",
     step: "dispatch.starvation.escalated",
     circuit_broken: census.circuitBroken.count,
@@ -1521,7 +1560,105 @@ export function escalateStarvation(
     unmet_deps_ids: census.unmetDeps.ids,
     issue_url: issueUrl,
     delivered: issueUrl !== null,
+    ...extra,
+  };
+}
+
+/** W1-T4069: the daemon calls each starvation hook once per edge, so whatever a hook defers lives here until a later
+ *  {@link starvationSettler} call acts on it. No entry for a ledger means nothing runs again: the hooks act at once. */
+interface StarvationSettling {
+  clock: Clock;
+  settle: () => Promise<void>;
+  running?: Promise<void>;
+  /** The last finished call since `inherited` was last reopened. */
+  attempt?: HeldAttempt;
+  open?: { census: StarvationCensus; sinceMs: number; noticed: boolean; mode?: "shadow" | "live";
+    /** W1-T18950: the closed page that already named every task of `census`; it is reopened instead of a new one. */
+    named?: string };
+  close?: { info: StarvationClearedInfo; sinceMs: number };
+  /** Whether an earlier process left an episode open that this one has not judged yet. */
+  inherited: "unread" | "open" | "none";
+  /** When this daemon first found its queue not starved while an inherited episode was open. */
+  endedAtMs?: number;
+  /** The ledger's episodes at the last read. */
+  live?: EpisodeHistory;
+  /** Every past episode, archives included, once that read has finished. */
+  past?: EpisodeHistory;
+  loading?: Promise<void>;
+}
+
+/** The live file's open episode, judged by whichever source knows more past ones. */
+function withPastEpisodes(history: EpisodeHistory, past: EpisodeHistory | undefined): EpisodeHistory {
+  return past && past.recoveries.length > history.recoveries.length ? { ...history, recoveries: past.recoveries, gaps: past.gaps } : history;
+}
+const starvationSettling = new Map<string, StarvationSettling>();
+
+/**
+ * CROSS-BOOT DEDUP keyed on "has anything dispatched since this last escalated" — never the census
+ * contents, which churn within one episode. If the newest page row postdates the newest `run.start`,
+ * the episode was already reported: no-op. Otherwise escalate and write the marker whether or not
+ * delivery succeeded (`escalateCircuitBreak`'s discipline).
+ *
+ * W1-T4069: with enough past episodes the queue is first a fleet notice; {@link starvationSettler} pages it if it lasts.
+ */
+export function escalateStarvation(census: StarvationCensus, ctx: StarvationCtx): void | Promise<void> {
+  const settling = starvationSettling.get(ctx.ledgerPath);
+  if (settling?.running) return settling.running.then(() => escalateStarvation(census, ctx));
+  let lines: Array<Record<string, unknown>> | undefined;
+  try {
+    lines = readLedgerLines(ctx.ledgerPath);
+  } catch (error) {
+    // Fail open: with no readable history this pages now, and the open-issue lookup still stops a second issue.
+    console.error(`starvation history unreadable, so paging now: ${String(error)}`);
+  }
+  const history = lines && withPastEpisodes(starvationEpisodes(lines), settling?.past);
+  if (settling && history) {
+    settling.inherited = "none";
+    settling.endedAtMs = settling.close = undefined;
+    settling.live = history;
+    const now = settling.clock.now();
+    if (history.clearedAtMs !== undefined) {
+      // The clear did not last: the same episode goes on, in the issue it already has.
+      appendLedger(ctx.ledgerPath, starvationRow(census, ctx.runId, history.pageUrl ?? history.noticeUrl ?? null,
+        { stage: "reopened", started_at_ms: history.openedAtMs, at_ms: now }));
+      if (history.pagedAtMs !== undefined) return;
+    }
+    const waiting = history.openedAtMs !== undefined && history.pagedAtMs === undefined;
+    const sinceMs = waiting ? history.openedAtMs! : now;
+    if (waiting || (history.openedAtMs === undefined &&
+      !confirmEscalation("dispatch-starvation", { edge: "open", sinceMs, nowMs: now, history }).confirmed)) {
+      settling.open = { census, sinceMs, noticed: typeof history.noticeUrl === "string", mode: ctx.mode, named: pageNamingEveryTask(census, lines!) };
+      return settling.settle();
+    }
+  }
+  let lastEscalatedIdx = -1;
+  let lastDispatchIdx = -1;
+  lines?.forEach((l, i) => {
+    if (l.step === "dispatch.starvation.escalated" && (l.stage === undefined || l.stage === "page")) lastEscalatedIdx = i;
+    if (l.step === "run.start") lastDispatchIdx = i;
   });
+  const heldPage = history?.openedAtMs !== undefined && history.pagedAtMs === undefined;
+  if (lastEscalatedIdx !== -1 && lastEscalatedIdx > lastDispatchIdx && !heldPage) return;
+
+  const issues = ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo);
+  // W1-T18950: the same tasks holding the queue again are the page the fleet closed last, reopened rather than a new one.
+  const named = lines && issues.reopenWithComment ? pageNamingEveryTask(census, lines) : undefined;
+  if (named !== undefined) {
+    try {
+      issues.reopenWithComment!(named, starvationReopenComment(ctx.mode));
+      appendLedger(ctx.ledgerPath, starvationRow(census, ctx.runId, named, { reopened: true }));
+      return;
+    } catch (error) {
+      // A page that cannot be reopened is replaced by a new one below, so the operator is always told.
+      console.error(`starvation page ${named} could not be reopened, so opening a new one: ${String((error as Error)?.message ?? error)}`);
+    }
+  }
+  const issueUrl = tryEscalate(starvationEscalation(census, ctx.runId, undefined, ctx.mode), {
+    issues,
+    ledgerPath: ctx.ledgerPath,
+    runId: ctx.runId,
+  });
+  appendLedger(ctx.ledgerPath, starvationRow(census, ctx.runId, issueUrl));
 }
 
 /**
@@ -1536,57 +1673,221 @@ export function escalateStarvation(
  * CANNOT-OBSERVE MEANS WAIT (W1-T130): a gateway without `closeWithComment`, or whose close
  * throws, leaves the issue OPEN and costs one `delivered: false` row — never a throw into the
  * daemon loop. The marker is written on every call that found an issue to close.
+ *
+ * W1-T4069: a clear no longer than past false clears is recorded as pending; {@link starvationSettler} closes it.
  */
-export function escalateStarvationCleared(
-  info: StarvationClearedInfo,
-  ctx: { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway },
-): void {
-  const lines = readLedgerLines(ctx.ledgerPath);
-  let issueUrl: string | null = null;
-  for (const l of lines) {
-    if (l.step === "dispatch.starvation.escalated") {
-      issueUrl = typeof l.issue_url === "string" ? l.issue_url : null;
-    } else if (l.step === "dispatch.starvation.cleared") {
-      // A prior clear already closed (or gave up on) whatever the last escalation opened —
-      // never re-derive a referent from an OLDER escalated row past this point.
-      issueUrl = null;
+export function escalateStarvationCleared(info: StarvationClearedInfo, ctx: StarvationCtx): void | Promise<void> {
+  const settling = starvationSettling.get(ctx.ledgerPath);
+  if (settling?.running) return settling.running.then(() => escalateStarvationCleared(info, ctx));
+  if (settling) {
+    // The queue is no longer starved, so no later call may page it; if the read below fails, a later call finds what is open.
+    settling.open = undefined;
+    settling.inherited = "unread";
+    settling.attempt = undefined;
+  }
+  const history = withPastEpisodes(starvationEpisodes(readLedgerLines(ctx.ledgerPath)), settling?.past);
+  if (settling) {
+    settling.inherited = "none";
+    settling.live = history;
+  }
+  if (!history.pageUrl && history.noticeUrl === undefined) return;
+  if (settling) {
+    const now = settling.clock.now();
+    if (!confirmEscalation("dispatch-starvation", { edge: "close", sinceMs: now, nowMs: now, history }).confirmed) {
+      settling.close = { info, sinceMs: now };
+      appendLedger(ctx.ledgerPath, starvationPendingClear(settling.close, ctx.runId, history));
+      return;
     }
   }
-  if (!issueUrl) return;
-
-  const reasonText =
-    info.reason === "no-recoverable-blockers"
-      ? "nothing recoverable is blocking the queue anymore"
-      : `a dispatchable task appeared${info.taskId ? ` (${info.taskId})` : ""} and ended the episode`;
-  const comment =
-    `oper#queue-starvation-2026-08-03: this starvation episode has ended — ${reasonText}. ` +
-    `Closing automatically; a fresh episode opens its own issue if the queue starves again.`;
-
   const issues = ctx.issues ?? ghIssueGateway(ctx.owner, ctx.repo);
-  let delivered = false;
   let failure: string | undefined;
-  if (!issues.closeWithComment) {
-    failure = "issue gateway cannot close issues";
-  } else {
+  for (const url of [history.pageUrl, history.noticeUrl]) {
+    if (!url) continue;
+    if (!issues.closeWithComment) {
+      failure = "issue gateway cannot close issues";
+      continue;
+    }
     try {
-      issues.closeWithComment(issueUrl, comment);
-      delivered = true;
+      issues.closeWithComment(url, starvationClosingComment(info));
     } catch (e) {
       // CANNOT-OBSERVE MEANS WAIT (W1-T130): never rethrown into the daemon loop -- the
       // ledger row appended below carries this as its own `failure` field instead.
       failure = String((e as Error)?.message ?? e);
     }
   }
+  appendLedger(ctx.ledgerPath, starvationClearedRow(info, ctx.runId, history.pageUrl ?? history.noticeUrl ?? null, failure));
+}
 
-  appendLedger(ctx.ledgerPath, {
-    run_id: ctx.runId,
+function starvationPendingClear(close: NonNullable<StarvationSettling["close"]>, runId: string, history: EpisodeHistory) {
+  return { run_id: runId, task_id: close.info.taskId ?? "daemon", step: "dispatch.starvation.cleared", stage: "pending",
+    reason: close.info.reason, issue_url: history.pageUrl ?? history.noticeUrl ?? null, cleared_at_ms: close.sinceMs };
+}
+
+function starvationClosingComment(info: StarvationClearedInfo): string {
+  const reasonText =
+    info.reason === "no-recoverable-blockers"
+      ? "nothing recoverable is blocking the queue anymore"
+      : `a dispatchable task appeared${info.taskId ? ` (${info.taskId})` : ""} and ended the episode`;
+  return `oper#queue-starvation-2026-08-03: this starvation episode has ended — ${reasonText}. ` +
+    `Closing automatically; a fresh episode opens its own issue if the queue starves again.`;
+}
+
+function starvationClearedRow(info: StarvationClearedInfo, runId: string, issueUrl: string | null, failure: string | undefined) {
+  return {
+    run_id: runId,
     task_id: info.taskId ?? "daemon",
     step: "dispatch.starvation.cleared",
     reason: info.reason,
     issue_url: issueUrl,
-    delivered,
+    delivered: issueUrl !== null && failure === undefined,
     ...(failure ? { failure } : {}),
-  });
+  };
+}
+
+/**
+ * W1-T4069: the call that runs again. Registers this ledger's starvation episodes as confirmable and returns the step that
+ * pages or closes them once their wait has passed. The caller must keep calling it (the main-health rung does, on every
+ * full sweep and light pass), which is what makes a deferred page safe. A parked daemon calls nothing, so before it parks
+ * it asks `dueAtMs` for the time to wake at, and the next process finds what is held in the ledger.
+ */
+export function starvationSettler(ctx: {
+  owner: string; repo: string; ledgerPath: string; runId: string; issues: AsyncIssueGateway; clock: Clock;
+  log: (step: string, extra?: Record<string, unknown>) => void;
+}): { settle: () => Promise<void>; dueAtMs: (minRetryMs: number) => number | undefined } {
+  const deps = { issues: ctx.issues, ledgerPath: ctx.ledgerPath, runId: ctx.runId };
+  const pending = (verdict: ReturnType<typeof confirmEscalation>): void =>
+    appendLedger(ctx.ledgerPath, { run_id: ctx.runId, task_id: "daemon", step: ESCALATION_CONFIRMATION_PENDING_STEP, ...verdict });
+  const close = async (url: string | null | undefined, comment: string): Promise<string | undefined> => {
+    if (!url) return undefined;
+    try {
+      if (!ctx.issues.closeWithComment) return "issue gateway cannot close issues";
+      await ctx.issues.closeWithComment(url, comment);
+      return undefined;
+    } catch (error) {
+      // The failure text is the answer: only undefined means closed, and the caller records the text.
+      return String((error as Error)?.message ?? error);
+    }
+  };
+  /** Whether the closed page that already named these tasks is open again. False files a new page, so the operator is always told. */
+  const reopened = async (open: NonNullable<StarvationSettling["open"]>): Promise<boolean> => {
+    if (open.named === undefined || !ctx.issues.reopenWithComment) return false;
+    try {
+      await ctx.issues.reopenWithComment(open.named, starvationReopenComment(open.mode));
+      return true;
+    } catch (error) {
+      ctx.log("daemon.escalation.failed", { reason: "starvation page not reopened", issue_url: open.named, error: String(error) });
+      return false;
+    }
+  };
+  const page = async (open: NonNullable<StarvationSettling["open"]>, now: number, noticeUrl: string | null | undefined): Promise<void> => {
+    const again = await reopened(open);
+    // No judge or executor: a worker can wait minutes for host memory while a starvation hook waits for this call.
+    const issueUrl = again ? open.named! : await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, now - open.sinceMs, open.mode), { ...deps, triage: { judge: undefined, execute: {} } });
+    // An undelivered page stays owed, and the next call files it. A host with nowhere to file it has recorded that instead.
+    if (issueUrl === null && issueGatewayUnfiled(ctx.issues) === undefined) return;
+    entry.open = undefined;
+    const failure = await close(noticeUrl, `This starvation outlasted most past episodes, so it is now a page: ${issueUrl ?? "not filed"}.`);
+    appendLedger(ctx.ledgerPath, starvationRow(open.census, ctx.runId, issueUrl, { stage: "page", started_at_ms: open.sinceMs, at_ms: now,
+      ...(again ? { reopened: true } : {}),
+      notice_closed: !!noticeUrl && failure === undefined, ...(failure === undefined ? {} : { failure }) }));
+  };
+  const step = async (): Promise<void> => {
+    if (!entry.open && !entry.close && entry.inherited === "none") return;
+    const now = ctx.clock.now();
+    let history: EpisodeHistory;
+    try {
+      const text = await readFile(ctx.ledgerPath, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      history = withPastEpisodes(starvationEpisodes(text.split("\n").flatMap((line) => {
+        if (!line.includes('"dispatch.starvation.') && !line.includes('"run.start"')) return [];
+        try {
+          return [JSON.parse(line) as Record<string, unknown>];
+        } catch (error) {
+          void error; // deliberate: a torn line is no row, as in every ledger reader.
+          return [];
+        }
+      })), entry.past);
+    } catch (error) {
+      ctx.log("daemon.escalation.failed", { reason: "starvation history unreadable", error: String(error) });
+      if (entry.open) await page(entry.open, now, undefined);
+      return;
+    }
+    entry.live = history;
+    if (entry.inherited !== "none" && !entry.open && !entry.close) {
+      // An episode an earlier process left open has ended if its clear was pending, if a build has started since, or if
+      // this daemon found its queue not starved.
+      const { clearedAtMs, dispatchedAtMs } = history;
+      const sinceMs = clearedAtMs ?? dispatchedAtMs ?? entry.endedAtMs;
+      entry.inherited = history.openedAtMs === undefined ? "none" : "open";
+      if (entry.inherited === "open" && sinceMs !== undefined) {
+        entry.close = { info: { reason: (clearedAtMs ?? dispatchedAtMs) === undefined ? "no-recoverable-blockers" : "dispatchable-task" }, sinceMs };
+        entry.inherited = "none";
+        if (clearedAtMs === undefined) appendLedger(ctx.ledgerPath, starvationPendingClear(entry.close, ctx.runId, history));
+      }
+    }
+    if (entry.close) {
+      const { info, sinceMs } = entry.close;
+      const verdict = confirmEscalation("dispatch-starvation", { edge: "close", sinceMs, nowMs: now, history });
+      if (!verdict.confirmed) return pending(verdict);
+      const comment = starvationClosingComment(info);
+      const failures = [await close(history.pageUrl, comment), await close(history.noticeUrl, comment)].filter((f) => f !== undefined);
+      appendLedger(ctx.ledgerPath, { ...starvationClearedRow(info, ctx.runId, history.pageUrl ?? history.noticeUrl ?? null, failures[0]),
+        cleared_at_ms: sinceMs });
+      entry.close = undefined;
+      return;
+    }
+    const open = entry.open;
+    if (!open) return;
+    const verdict = confirmEscalation("dispatch-starvation", { edge: "open", sinceMs: open.sinceMs, nowMs: now, history });
+    if (verdict.confirmed) return page(open, now, history.noticeUrl);
+    if (!open.noticed) {
+      const noticeUrl = await tryEscalateAsync(starvationEscalation(open.census, ctx.runId, undefined, open.mode), { ...deps, heldNotice: heldNoticeReason(verdict) });
+      appendLedger(ctx.ledgerPath, starvationRow(open.census, ctx.runId, noticeUrl, { stage: "notice", started_at_ms: open.sinceMs, at_ms: now }));
+      open.noticed = true;
+    }
+    pending(verdict);
+  };
+  const entry: StarvationSettling = {
+    clock: ctx.clock,
+    inherited: "unread",
+    settle: () => entry.running ??= attempt(ctx.clock.now()),
+  };
+  const attempt = (startedAtMs: number): Promise<void> => step()
+      .catch(async (error: unknown) => {
+        ctx.log("daemon.escalation.failed", { reason: "starvation confirmation failed", error: String(error) });
+        // What cannot be recorded cannot be held, so page now.
+        if (entry.open) await page(entry.open, ctx.clock.now(), undefined);
+      })
+      .catch((error: unknown) => ctx.log("daemon.escalation.failed", { reason: "starvation page failed", error: String(error) }))
+      .finally(() => {
+        entry.running = undefined;
+        entry.attempt = { startedAtMs, endedAtMs: ctx.clock.now() };
+      });
+  starvationSettling.set(ctx.ledgerPath, entry);
+  return {
+    settle: async () => {
+      // The hooks never wait for this read: until it ends they judge by the live file, and page if that knows too little.
+      entry.loading ??= readStarvationEpisodes(ctx.ledgerPath).then((past) => { entry.past = past; }, (error: unknown) =>
+        ctx.log("daemon.escalation.failed", { reason: "starvation archives unreadable", error: String(error) }));
+      await Promise.all([entry.settle(), entry.loading]);
+    },
+    // The daemon asks after it has judged this tick's queue, so an inherited episode its hook did not report has ended.
+    // The answer `now` keeps it up for the call that is running, or for the first one that can read what is held.
+    dueAtMs: (minRetryMs) => {
+      const now = ctx.clock.now();
+      if (entry.inherited === "open" && entry.endedAtMs === undefined) {
+        entry.endedAtMs = now;
+        entry.attempt = undefined;
+      }
+      if (entry.running || !entry.attempt) return now;
+      if (entry.inherited !== "none") return entry.attempt.endedAtMs + minRetryMs;
+      const held = entry.open ?? entry.close;
+      return held && heldDueAtMs(confirmEscalation("dispatch-starvation", { edge: entry.open ? "open" : "close", sinceMs: held.sinceMs,
+        nowMs: now, history: entry.live && withPastEpisodes(entry.live, entry.past) }), entry.attempt, now, minRetryMs);
+    },
+  };
 }
 
 const HOST_HEADROOM_RECOVERED = "dispatch.host_headroom.recovered";
@@ -1801,6 +2102,26 @@ export function createHostHeadroomPage(
     return read.rows;
   };
 
+  /** The live file is read without yielding, so a page is filed on the tick that judged it. Archives are opened only
+   *  when the ledger rotated during the hold; the read is bounded by the hold's start, and is not the history port. */
+  const runStartsSince = async (since: number): Promise<readonly HeadroomRow[]> => {
+    const sinceIso = clockFromMillisFn(() => since).iso();
+    if (readdirSync(stateDir).some(name => (rotationStampIso(name) ?? "") >= sinceIso)) {
+      const read = await ledgerRowsFor(stateDir, { since: sinceIso, steps: ["run.start"] }, { refuseIncomplete: true });
+      if (!read.ok) throw new Error(`${read.unread.length} ledger source(s) unread`);
+      return read.rows;
+    }
+    return readFileSync(ctx.ledgerPath, "utf8").split("\n").flatMap(line => {
+      if (!line.includes('"run.start"')) return [];
+      try {
+        return [JSON.parse(line) as HeadroomRow];
+      } catch (error) {
+        void error; // deliberate: a torn line is no row, so it is no evidence of a start.
+        return [];
+      }
+    });
+  };
+
   /** The page's own steps first: the older ones are 30 days of the ledger's commonest rows, and only stand in for holds
    *  the page has not recorded. Nothing is applied until every read has answered. */
   const loadHistory = async (now: number): Promise<HeadroomHistoryRead> => {
@@ -1861,6 +2182,21 @@ export function createHostHeadroomPage(
   const deliver = async (at: number, observation: HostHeadroomObservation,
     hold: { since: number; duration: number; bound: number; samples: number; learned: boolean }): Promise<void> => {
     const { since, duration, bound, samples, learned } = hold;
+    // W1-T18728: the live-ledger scan runs only between passes and can miss a start, so a page first asks every source.
+    let unverified = "";
+    try {
+      const rows = await runStartsSince(since);
+      const start = firstHeadroomStart(rows.filter(row => headroomAt(row) <= at), repo, since);
+      if (start !== undefined) {
+        if (episode !== undefined && episode.since < headroomAt(start)) episode = undefined;
+        recordRecovery(since, start);
+        return;
+      }
+    } catch (error) {
+      // An unreadable ledger is no evidence of a start: the page is still filed and says what was not checked.
+      const reason = error instanceof Error ? error.message : String(error);
+      unverified = ` Build starts since the hold began could not be verified (${reason}).`;
+    }
     const host = (ports.readHost ?? readReviewHostObservation)();
     const value = (reading: number | undefined): string => reading === undefined ? "unavailable" : String(reading);
     const minutes = (ms: number): string => `${Number((ms / 60_000).toFixed(2))} min`;
@@ -1881,7 +2217,7 @@ export function createHostHeadroomPage(
       detail: `${observation.reason} has held all ${observation.freeLanes} free lanes for ${minutes(duration)} with ` +
         `${observation.dispatchable} dispatchable task(s) waiting. Bound ${minutes(bound)} (${learned
           ? `p90 of ${samples} holds that ended with a build start over the last 30 days`
-          : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).\n\n` +
+          : `fallback with ${samples} of ${HEADROOM_MIN_SAMPLES} required samples over 30 days`}).${unverified}\n\n` +
         `Admission evidence: ${JSON.stringify(observation.evidence)}.\n` +
         `Host load (1 min) ${value(host.hostLoad1)} on ${value(host.hostCpuCount)} CPUs. ` +
         `CPU PSI avg10 some ${value(host.cpuPsiSomeAvg10Pct)}%, full ${value(host.cpuPsiFullAvg10Pct)}%. ` +
@@ -1951,9 +2287,13 @@ export const CLAIM_STALL_CLEARED_STEP = "dispatch.claim_stall.cleared";
 type ClaimStallCtx = { owner: string; repo: string; ledgerPath: string; runId: string; issues?: IssueGateway };
 
 /** The page's own rows, read off the event loop from the ledger union (live file and rotations). W1-T15633: through the
- *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation. */
+ *  key manifests, so only rotations holding one of `steps` are opened; a boot's page had streamed every rotation.
+ *  W1-T18634: every task start asks for the page markers, so those few rows are kept per archive and each archive is
+ *  opened once. A read that also asks for a common step (`run.start`, `dispatch.claim`) runs only to open a page. */
 async function claimStallRows(ctx: ClaimStallCtx, steps: readonly string[]): Promise<Array<Record<string, unknown>>> {
-  return (await ledgerRowsFor(dirname(ctx.ledgerPath), { steps: [...steps] })).rows;
+  const stateDir = dirname(ctx.ledgerPath);
+  return (await ledgerRowsFor(stateDir, { steps: [...steps] }, steps.every((step) => PAGE_MARKER_STEPS.includes(step))
+    ? { rotationLines: ledgerLineDigests(stateDir, { holder: "dispatch-pages", version: "1", steps: PAGE_MARKER_STEPS }) } : {})).rows;
 }
 
 /**
@@ -2187,11 +2527,11 @@ export async function escalateNoTaskStarted(info: NoTaskStartedInfo, ctx: ClaimS
         `W1-T14608: the newest task started at ${info.lastStartAt}, ${minutes(info.sinceLastStartMs)} ago, past the bound of ` +
         `${minutes(info.boundMs)} (${info.source}: ${bound}). For ${info.ticksWithoutStart} ticks in a row past that bound, ` +
         `${info.freeLanes} lane(s) were free and ${info.dispatchable} task(s) were dispatchable, and no task started. The newest ` +
-        `tick ended on \`${ended}\`. The daemon is live; it closes this issue when a task next starts.`,
+        `tick ended on \`${ended}\`. The ${ctx.repo} daemon is live; it closes this issue when a task next starts.`,
       options: [
         {
           label: "inspect the stalled path",
-          detail: `Read the core daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
+          detail: `Read the ${ctx.repo} daemon's rows for \`${ended}\` and the branch that writes them: each tick ended there before a task started.`,
         },
         {
           label: "acknowledge and wait",
@@ -2551,6 +2891,10 @@ export function escalateReplayStranded(
 export const SRE_LANE_UNRESOLVED_ESCALATED_STEP = "sre_lane.unresolved_escalated";
 export const SRE_LANE_UNRESOLVED_CLEARED_STEP = "sre_lane.unresolved_cleared";
 
+/** W1-T18634: the open and cleared markers of the pages {@link claimStallRows} serves: a few rows a week. */
+const PAGE_MARKER_STEPS: readonly string[] = [CLAIM_STALL_ESCALATED_STEP, CLAIM_STALL_CLEARED_STEP, NO_START_ESCALATED_STEP,
+  NO_START_CLEARED_STEP, SRE_LANE_UNRESOLVED_ESCALATED_STEP, SRE_LANE_UNRESOLVED_CLEARED_STEP];
+
 export interface SreLaneUnresolvedInfo {
   primary: string;
   stateRoot: string;
@@ -2664,4 +3008,161 @@ export async function escalateSreLaneUnresolvedCleared(
     delivered,
     ...(failure ? { failure } : {}),
   });
+}
+
+/** W1-T18384: the ledger markers of the closed-dependency notice. The newest one without a `failure` is its state. */
+export const CLOSED_DEPENDENCY_ESCALATED_STEP = "dispatch.closed_dependency.escalated";
+export const CLOSED_DEPENDENCY_UPDATED_STEP = "dispatch.closed_dependency.updated";
+export const CLOSED_DEPENDENCY_CLEARED_STEP = "dispatch.closed_dependency.cleared";
+/** BACKSTOP: the wait before a failed read or write of the notice is tried again, so an outage costs one row an hour. */
+export const CLOSED_DEPENDENCY_RETRY_MS = 60 * 60_000;
+
+/** A queued task, and the closed task it waits on whose own pull request never merged. */
+export interface ClosedDependencyPair {
+  waiting: string;
+  closed: string;
+}
+
+/** W1-T18384: the pairs one whole selection pass found, read from its filter tallies. A retired dependency holds nothing. */
+export function closedDependencyPairs(plan: Plan, declined: Pick<Record<DispatchFilterReason, readonly string[]>,
+  "unmet-deps" | "status-done-without-credit">): ClosedDependencyPair[] {
+  const closed = new Set(declined["status-done-without-credit"].filter((id) => plan.byId.get(id)?.retirement === undefined));
+  return declined["unmet-deps"].flatMap((waiting) => {
+    const task = plan.byId.get(waiting);
+    return task?.status !== "queued" ? [] : task.depends_on.filter((id) => closed.has(id)).map((id) => ({ waiting, closed: id }));
+  });
+}
+
+export interface ClosedDependencyPass {
+  pairs: readonly ClosedDependencyPair[];
+  /** True for a task this pass could not judge: its merge credit or its catalog was not read. */
+  unread: (taskId: string) => boolean;
+}
+
+export interface ClosedDependencyNoticePorts {
+  /** Every row of the notice's own steps, archives included; a throw is a history that could not be read. */
+  readHistory: () => Promise<ReadonlyArray<Record<string, unknown>>>;
+  issues?: AsyncIssueGateway;
+}
+
+/** The pairs as the notice lists them: one line each, in an order the selector's own order cannot change. */
+const pairLines = (pairs: readonly ClosedDependencyPair[]): string[] =>
+  [...new Set(pairs.map(({ waiting, closed }) => `- ${waiting} waits on ${closed}`))].sort();
+
+function closedDependencyEscalation(pairs: readonly ClosedDependencyPair[], runId: string): Escalation {
+  const remove = "remove the dependency, if the work is on main";
+  return {
+    class: "BLOCKED", taskId: "daemon", runId,
+    // No count and no id: the title is what finds an open issue again when its ledger row was lost.
+    summary: "Queued tasks wait on closed tasks that never merged",
+    detail: "Each queued task below waits on a task whose record is closed, but GitHub shows no merged pull request of that " +
+      `closed task's own. Such a dependency never counts as met, so the queued task cannot start.\n\n${pairLines(pairs).join("\n")}\n\n` +
+      "This list is kept up to date. The issue closes itself when no queued task waits on such a task (W1-T18384).",
+    options: [
+      { label: remove, detail: "Take the closed task out of `depends_on` in the waiting task's record. The waiting task can then start." },
+      { label: "withdraw the waiting task", detail: "If the waiting task is no longer needed, retire its record as withdrawn." },
+    ],
+    recommendation: remove,
+    consequence: "The queued tasks listed here never start.",
+  };
+}
+
+/**
+ * W1-T18384: one open issue for the instance while a queued task waits on a closed task that never merged. Like the
+ * starved-queue notice it names task ids only and files where the instance's escalations go. State is the ledger's, so
+ * a restarted daemon writes nothing for a list it already reported.
+ *
+ * INVARIANT unread-is-not-gone: a pair with an unread task is never added, and never dropped once listed.
+ */
+export function createClosedDependencyNotice(
+  ctx: { repository: string; ledgerPath: string; clock?: Pick<Clock, "now"> },
+  ports: ClosedDependencyNoticePorts,
+) {
+  const [owner, repo] = ctx.repository.split("/") as [string, string];
+  const now = () => (ctx.clock ?? systemClock).now();
+  /** What the open notice lists; empty while none is open. */
+  let listed: readonly ClosedDependencyPair[] = [];
+  let issueUrl: string | null = null;
+  let loaded = false;
+  let retryAt = -Infinity;
+  let working: Promise<void> | undefined;
+
+  const load = async (): Promise<void> => {
+    for (const row of await ports.readHistory()) {
+      if (row.repository !== ctx.repository || !Array.isArray(row.pairs)) continue;
+      if (typeof row.failure === "string") {
+        retryAt = Number(row.at_ms) + CLOSED_DEPENDENCY_RETRY_MS;
+        continue;
+      }
+      listed = row.pairs as ClosedDependencyPair[];
+      issueUrl = typeof row.issue_url === "string" ? row.issue_url : null;
+      retryAt = -Infinity;
+    }
+    loaded = true;
+  };
+
+  /** Brings the issue to `next` and returns the issue it left. A throw is a delivery that failed. */
+  const deliver = async (next: readonly ClosedDependencyPair[], runId: string): Promise<{ url: string | null; unfiled?: string }> => {
+    const issues = ports.issues ?? ghIssueGatewayAsync(owner, repo);
+    if (next.length === 0) {
+      if (issueUrl !== null) {
+        if (!issues.closeWithComment) throw new Error("issue gateway cannot close issues");
+        await issues.closeWithComment(issueUrl, "No queued task waits on a closed task that never merged. Closing automatically (W1-T18384).");
+      }
+      return { url: issueUrl };
+    }
+    const notice = closedDependencyEscalation(next, runId);
+    if (issueUrl !== null) {
+      const url = issueUrl;
+      if (!issues.listOpen || (await issues.listOpen(NEEDS_HUMAN_LABEL)).some((issue) => issue.url === url)) {
+        if (!issues.editBody) throw new Error("issue gateway cannot edit issues");
+        await issues.editBody(url, renderIssueBody(notice));
+        return { url };
+      }
+      // A person closed it. A shorter list tells them nothing new; a new pair is raised again below.
+      const known = pairLines(listed);
+      if (pairLines(next).every((line) => known.includes(line))) return { url };
+    }
+    const unfiled = issueGatewayUnfiled(issues);
+    // No judge worker and no archive read for a class tier: shadow triage delivers whatever they answer.
+    const url = await tryEscalateAsync(notice, { issues, ledgerPath: ctx.ledgerPath, runId,
+      triage: { mode: "shadow", judge: undefined, evidence: () => ({ classTier: undefined }) } });
+    if (url === null && unfiled === undefined) throw new Error("issue delivery failed");
+    return { url, ...(unfiled === undefined ? {} : { unfiled }) };
+  };
+
+  const reconcile = async (pass: ClosedDependencyPass): Promise<void> => {
+    const at = now();
+    if (at < retryAt) return;
+    if (!loaded) {
+      try { await load(); }
+      catch (error) { retryAt = at + CLOSED_DEPENDENCY_RETRY_MS; throw error; }
+      if (at < retryAt) return;
+    }
+    const unread = ({ waiting, closed }: ClosedDependencyPair): boolean => pass.unread(waiting) || pass.unread(closed);
+    const next = [...pass.pairs.filter((pair) => !unread(pair)), ...listed.filter(unread)];
+    if (pairLines(next).join() === pairLines(listed).join()) return;
+    const runId = `DAEMON-closed-dependency-${at}`;
+    const step = next.length === 0 ? CLOSED_DEPENDENCY_CLEARED_STEP
+      : listed.length === 0 ? CLOSED_DEPENDENCY_ESCALATED_STEP : CLOSED_DEPENDENCY_UPDATED_STEP;
+    const row = { run_id: runId, task_id: "daemon", repository: ctx.repository, step, at_ms: at, pairs: next };
+    try {
+      const { url, unfiled } = await deliver(next, runId);
+      appendLedger(ctx.ledgerPath, { ...row, issue_url: url, delivered: url !== null, ...(unfiled === undefined ? {} : { unfiled }) });
+      listed = next;
+      issueUrl = next.length === 0 ? null : url;
+    } catch (error) {
+      // CANNOT-OBSERVE MEANS WAIT (W1-T130): the notice stays as it was, and the row says why.
+      retryAt = at + CLOSED_DEPENDENCY_RETRY_MS;
+      appendLedger(ctx.ledgerPath, { ...row, issue_url: issueUrl, delivered: false, failure: String((error as Error)?.message ?? error) });
+    }
+  };
+
+  return {
+    /** Brings the notice in line with one whole pass. A pass that ends while the last is still being written is skipped. */
+    observe: (pass: ClosedDependencyPass): Promise<void> | undefined =>
+      working ? undefined : working = reconcile(pass).finally(() => { working = undefined; }),
+    /** The write under way, if any. It never rejects. */
+    settled: (): Promise<void> | undefined => working?.catch(() => { /* deliberate: observe's caller reports the failure */ }),
+  };
 }

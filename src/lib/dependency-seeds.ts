@@ -687,7 +687,7 @@ function readRegularJson<T>(path: string): T | undefined {
 
 /** W1-T11468: the inputs of the verified generation `modules` was materialized from for `owner`, or
  * undefined when its marker does not name `owner` or its generation is not ready. A generation that
- * fails verifyImmutableGeneration throws: a node_modules its seed cannot verify is never replaced. */
+ * fails verifyImmutableGeneration throws, except for an owned stale Mac clone about to be discarded. */
 function ownMaterializationInputs(owner: string, modules: string, checkout: string, opts: DependencySeedOptions): Record<string, string> | undefined {
   if (!lstatSync(modules).isDirectory()) return undefined;
   // An absent, non-regular or unparseable marker names no checkout: the destination is not provably this checkout's, so it is left to the old refusal.
@@ -698,8 +698,36 @@ function ownMaterializationInputs(owner: string, modules: string, checkout: stri
   const ready = readRegularJson<SeedMetadata>(join(marker.seed, "ready.json"));
   if (!ready || ready.version !== VERSION || ready.key !== marker.key) return undefined;
   const seed = marker.seed;
+  if ((opts.platform ?? process.platform) === "darwin" && marker.method === "apfs-clone") {
+    const current = readInputs(checkout);
+    const names = new Set([...Object.keys(ready.files), ...Object.keys(current)]);
+    // The clone has no payload links into the old generation; only its ownership and stale inputs matter.
+    if ([...names].some(name => ready.files[name] !== current[name])) return ready.files;
+  }
   checkReadyGeneration(seed, marker.key, checkout, opts, () => verifyImmutableGeneration(seed, ready.files));
   return ready.files;
+}
+
+const packageNames = (modules: string): string[] => readdirSync(modules).filter(name => !name.startsWith("."))
+  .flatMap(name => name.startsWith("@") ? readdirSync(join(modules, name)).map(pkg => `${name}/${pkg}`) : [name]);
+
+/** W1-T18891: what identifies the private copy of a generation that `checkout` runs from, while the copy is intact: made for this
+ * checkout, from the inputs it still has, holding every package its generation holds. Undefined for any other install.
+ * An install that cannot be read throws. */
+export function privateCopyIdentity(checkout: string): string | undefined {
+  const owner = realpathSync(checkout), modules = join(owner, "node_modules");
+  const stat = lstatSync(modules);
+  if (!stat.isDirectory()) return undefined;
+  const marker = readRegularJson<{ version?: unknown; key?: unknown; checkout?: unknown; seed?: unknown; method?: unknown }>(join(modules, CONSUMER_MARKER));
+  if (!marker || marker.version !== VERSION || marker.checkout !== owner || !["apfs-clone", "private-copy"].includes(marker.method as string) ||
+      typeof marker.key !== "string" || typeof marker.seed !== "string" || !isAbsolute(marker.seed)) return undefined;
+  const ready = readRegularJson<SeedMetadata>(join(marker.seed, "ready.json"));
+  if (!ready || ready.version !== VERSION || ready.key !== marker.key) return undefined;
+  const current = readInputs(owner);
+  const names = new Set([...Object.keys(ready.files), ...Object.keys(current)]);
+  if ([...names].some(name => ready.files[name] !== current[name])) return undefined;
+  if (packageNames(join(marker.seed, "node_modules")).some(name => !existsSync(join(modules, name, "package.json")))) return undefined;
+  return `${modules}\0${stat.ino}\0${marker.key}`;
 }
 
 /** W1-T11468: the node_modules directories (root, then workspaces) to replace when the checkout's

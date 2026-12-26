@@ -63,6 +63,7 @@ const TERMINAL_OF_STEP: Record<string, TriageTerminal> = {
   "triage.relint_refused": "relint_refused",
   "triage.error": "error",
   "triage.grill_opened": "grill",
+  "triage.closure_queued": "no_task",
 };
 
 function terminalOf(row: Row): TriageTerminal | undefined {

@@ -3,19 +3,22 @@ import { childEntryArgv, type ChildEntryStoreOptions } from "./child-entry-argv.
 import { fileURLToPath } from "node:url";
 import { execFile, spawnSync, type ExecFileException } from "node:child_process";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join, normalize } from "node:path";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
+import { REPEATED_REFUSAL_PHRASE } from "./escalation-triage.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { ledgerRowsFor } from "./ledger-union.js";
 import { openPrsRestArgs, prFilesRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { runnerConfigDigest } from "./dispatch-repair.js";
 import { loadPlan, type AcceptanceCriterion } from "./plan.js";
 import { renderAcceptanceBlock } from "./plan-pr-emitter.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
-import { taskIdFromRunBranch } from "./status.js";
-import { STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
+import { isIdenticalPrOpenRefusal, taskIdFromRunBranch } from "./status.js";
+import { FINISHED_BUILD_KEPT_NOTE, STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
 import {
   acceptanceAuthorTimeCheck,
   acceptanceBlockDiagnostics,
@@ -210,6 +213,8 @@ export interface RefusedProofAtOpen {
   status: number | null;
   /** The bounded tail of the run's output. */
   detail: string;
+  /** W1-T17377: the SHA the runner was given as its base; absent for a head-only guard proof. */
+  mergeBase?: string;
 }
 
 /** BACKSTOP: the longest check-proof output tail a `pr.open_refused` row carries, so one row stays readable. */
@@ -286,6 +291,22 @@ export interface RefusedPrOpenBranch {
   declaredFiles?: readonly string[];
   /** W1-T10355: the harness-derived replacement for a stale proof, from {@link proposeStaleProofReplacement}. */
   proofCorrection?: StaleProofCorrection;
+  /** W1-T17685: the contract revision this run was dispatched on, stamped on the refusal row. */
+  contractRevision?: string;
+  /** W1-T17685: the task's previous `pr.open_refused` row, from {@link previousRefusedOpen}. */
+  previousRefusal?: Record<string, unknown>;
+  /** W1-T18788: the worker's changes the pushed commit does not hold, and whether the refused proof passes beside them. */
+  leftOut?: { fields: Record<string, unknown>; proofPassesWithThem?: boolean };
+}
+
+/** W1-T17685: the task's newest `pr.open_refused` row. Repeats land hours apart, so the archives are read too, and only
+ *  those that hold such a row of this task. An unreadable ledger answers undefined: the refusal is then recorded as a first one. */
+export async function previousRefusedOpen(ledgerPath: string, taskId: string): Promise<Record<string, unknown> | undefined> {
+  try {
+    const { rows } = await ledgerRowsFor(dirname(ledgerPath), { taskIds: [taskId], steps: ["pr.open_refused"] });
+    return rows.filter((row) => row.task_id === taskId && row.step === "pr.open_refused" && typeof row.ts === "string")
+      .reduce<Record<string, unknown> | undefined>((newest, row) => newest && String(newest.ts) >= String(row.ts) ? newest : row, undefined);
+  } catch (error) { /* recorded as a first refusal, which a merge releases as before */ return undefined; }
 }
 
 /** A diff that changes something and only under `test/`: a build that found nothing to change in the code. */
@@ -315,7 +336,7 @@ export function recordRefusedPrOpen(
   log: (step: string, extra?: Record<string, unknown>) => void,
   escalation: EscalateDeps,
 ): string | null {
-  log("pr.open_refused", {
+  const refusal = {
     branch: at.branch,
     head_sha: at.headSha,
     refusal_class: err.refusalClass,
@@ -323,10 +344,17 @@ export function recordRefusedPrOpen(
     ...(err.refusedProof
       ? { proof: err.refusedProof.proof, proof_status: err.refusedProof.status, proof_output: boundedTail(err.refusedProof.detail, REFUSED_PROOF_DETAIL_MAX) }
       : {}),
+    ...(err.refusedProof?.mergeBase !== undefined ? { merge_base: err.refusedProof.mergeBase } : {}),
     ...(err.runnerConfigDigest !== undefined ? { runner_config_digest: err.runnerConfigDigest } : {}),
+    ...(err.inconclusiveProof ? { proof_exec: "exec_error" } : {}),
+    ...(at.contractRevision !== undefined ? { pre_dispatch_contract_revision: at.contractRevision } : {}),
     ...(at.proofCorrection ? { proof_correction: at.proofCorrection.outcome } : {}),
-  });
-  if (err.refusalClass !== "stale-proof") return null;
+    ...at.leftOut?.fields,
+    ...(at.leftOut?.proofPassesWithThem === undefined ? {} : { passes_with_left_out: at.leftOut.proofPassesWithThem }),
+  };
+  log("pr.open_refused", refusal);
+  const repeated = isIdenticalPrOpenRefusal(refusal, at.previousRefusal);
+  if (err.refusalClass !== "stale-proof") return repeated ? escalateRepeatedRefusal(err, at, log, escalation) : null;
   // A test-only build whose proof already passes at the merge base found nothing to change: main
   // already ships the behaviour. That is evidence for retiring the task, not a human decision.
   // A GUARD task declares only tests: its regression test IS the deliverable and passes on a main that
@@ -346,14 +374,17 @@ export function recordRefusedPrOpen(
   const proposed = at.proofCorrection?.proposedProof;
   // W1-T17680: a comment-only stale proof whose replacement the opener verified is written by the refusal-amendment pass
   // from this row (commentOnlyStaleProofCandidates), so nobody is paged for an amendment the harness can make itself.
-  if (at.proofCorrection?.commentOnly === true && proposed !== undefined && err.refusedProof !== undefined) {
+  // W1-T18389: so is the replacement for a test the branch edited, which is a grep; a proposed title (W1-T10355) still pages.
+  const editedTest = at.proofCorrection?.editedTest;
+  const editedLine = editedTest !== undefined && proposed?.startsWith("grep:") === true;
+  if ((at.proofCorrection?.commentOnly === true || editedLine) && proposed !== undefined && err.refusedProof !== undefined) {
     log(PR_OPEN_STALE_PROOF_AMENDMENT_STEP, {
       task_id: at.taskId,
       branch: at.branch,
       head_sha: at.headSha,
       proof: err.refusedProof.proof,
       proposed_proof: proposed,
-      comment_only: true,
+      ...(editedLine ? { edited_test: true } : { comment_only: true }),
     });
     return null;
   }
@@ -361,6 +392,9 @@ export function recordRefusedPrOpen(
     `\n\nEvery line the proof matched at head is a comment, and no non-comment line was found: none of ${at.taskId}'s ` +
     "declared files that this branch changed holds a non-comment line for the same pattern that fails at the merge base " +
     `and passes at head (W1-T17680${at.proofCorrection?.outcome ? `, ${at.proofCorrection.outcome}` : ""}).`;
+  const editedTestNote = editedTest === undefined ? "" :
+    `\n\nThe proof \`${err.refusedProof?.proof ?? "(the stale proof)"}\` names a test that main already holds in \`${editedTest}\`, ` +
+    "and this branch edits it. No line the branch added inside that test fails at the merge base and passes at head (W1-T18389).";
   const amendDetail = proposed === undefined
     ? `amend ${at.taskId}'s proof in a plan-only PR so it fails at the merge base, then open a PR from ${at.branch}.`
     : `amend ${at.taskId}'s proof \`${err.refusedProof?.proof ?? "(the stale proof)"}\` to \`${proposed}\` in a plan-only PR ` +
@@ -378,8 +412,9 @@ export function recordRefusedPrOpen(
     summary: `${at.taskId}: a filed proof already passes at the merge base, so branch ${at.branch} cannot open a PR`,
     detail:
       `The run pushed branch \`${at.branch}\` (head ${at.headSha}), then the PR opener refused it:\n\n${err.message}\n\n` +
-      "The branch is kept on origin. The worker cannot edit its own task's proof (Rule 15), so a rebuild would be refused the same way." +
-      commentOnlyNote + proposalNote,
+      "The branch is kept on origin. The worker cannot edit its own task's proof (Rule 15), so a rebuild would be refused the same way. " +
+      `Change only the proof: ${FINISHED_BUILD_KEPT_NOTE}.` +
+      commentOnlyNote + editedTestNote + proposalNote,
     options: [
       { label: "amend-proof", detail: amendDetail },
       { label: "retire-task", detail: `retire ${at.taskId} if the proof shows the work is already on main.` },
@@ -408,8 +443,47 @@ export function recordRefusedPrOpen(
   if (newTests.length > 0) {
     log("pr.open_guard_proof_amendment", { task_id: at.taskId, branch: at.branch, head_sha: at.headSha, proposed_proofs: newTests.map(guardFileProof) });
   }
-  const issueUrl = tryEscalate(blocked, escalation);
+  const issueUrl = tryEscalate(repeated ? { ...blocked, summary: repeatedRefusalSummary(err, at.taskId) } : blocked, escalation);
   log("pr.open_refused.escalated", { branch: at.branch, issue_url: issueUrl });
+  return issueUrl;
+}
+
+/** Bound kind: display. The part of a proof's output a one-line summary quotes; the detail carries the rest. */
+const REPEATED_REFUSAL_OUTPUT_MAX = 160;
+
+function repeatedRefusalSummary(err: PrOpenRefusedError, taskId: string): string {
+  const output = (err.refusedProof?.detail ?? "").replace(/\s+/g, " ").trim();
+  return `${taskId}: ${REPEATED_REFUSAL_PHRASE} \`${err.refusedProof?.proof ?? ""}\`: ` +
+    (output ? boundedTail(output, REPEATED_REFUSAL_OUTPUT_MAX) : `exit ${err.refusedProof?.status ?? "unknown"}`);
+}
+
+/** W1-T17685: no merge releases a task refused twice on one proof, so the second refusal asks for the record's amendment. */
+function escalateRepeatedRefusal(
+  err: PrOpenRefusedError,
+  at: RefusedPrOpenBranch,
+  log: (step: string, extra?: Record<string, unknown>) => void,
+  escalation: EscalateDeps,
+): string | null {
+  const issueUrl = tryEscalate({
+    class: "BLOCKED",
+    taskId: at.taskId,
+    runId: escalation.runId,
+    headSha: at.headSha,
+    headDedup: "independent",
+    summary: repeatedRefusalSummary(err, at.taskId),
+    detail:
+      `The run pushed branch \`${at.branch}\` (head ${at.headSha}), then the PR opener refused it for the same reason as ` +
+      `the task's previous build (branch \`${String(at.previousRefusal?.branch ?? "unknown")}\`):\n\n${err.message}\n\n` +
+      `The branch is kept on origin. ${at.taskId} is not built again until its record changes, because two builds of the same ` +
+      `record met the same refusal. Change only the proof if you can: ${FINISHED_BUILD_KEPT_NOTE}.`,
+    options: [
+      { label: "amend-proof", detail: `amend ${at.taskId}'s proof \`${err.refusedProof?.proof ?? ""}\` in a plan-only PR to one its build can satisfy.` },
+      { label: "retire-task", detail: `retire ${at.taskId} if no build can satisfy that criterion.` },
+    ],
+    recommendation: "amend-proof",
+    consequence: `${at.taskId} stays held until its record changes.`,
+  }, escalation);
+  log("pr.open_refused.escalated", { branch: at.branch, issue_url: issueUrl, repeated: true });
   return issueUrl;
 }
 
@@ -430,6 +504,9 @@ export interface StaleProofCorrection {
   /** W1-T17680: the refused proof was a `grep:` whose every head match is a comment, so the candidates are the same
    *  pattern scoped to declared files the branch changed, not test titles. */
   commentOnly?: true;
+  /** W1-T18389: the declared test file, edited by the branch, that already held the refused title at the merge base. With
+   *  `proposed`, the replacement greps a line the branch added inside that test. */
+  editedTest?: string;
   /** The qualifying titles: literal, unique at head, absent at the merge base. */
   candidates: readonly string[];
 }
@@ -490,6 +567,20 @@ export async function proposeStaleProofReplacement(
   // A code match at the merge base means the proof was stale for a real reason: it escalates like any other stale proof.
   const commentOnly = baseHolds === "code" ? undefined : headCommentOnly;
   if (commentOnly) return proposeCommentOnlyReplacement(commentOnly, at, repoRoot, mergeBase, runProofAsync, target);
+  const edited = await proposeEditedTestReplacement(err, at, repoRoot, mergeBase, runProofAsync, target);
+  if (edited?.outcome === "proposed") return edited;
+  const byTitle = await proposeNewTitle(at, repoRoot, mergeBase, runProofAsync, target);
+  return edited?.editedTest !== undefined ? { ...byTitle, editedTest: edited.editedTest } : byTitle;
+}
+
+/** W1-T10355: the one new test title in the declared `test/` files that passes its re-check at head and not at the merge base. */
+async function proposeNewTitle(
+  at: Pick<RefusedPrOpenBranch, "declaredFiles">,
+  repoRoot: string,
+  mergeBase: string,
+  runProofAsync: AsyncOpenPullRequestProofRunner,
+  target?: SuiteRegistryTarget,
+): Promise<StaleProofCorrection> {
   const titles = new Set<string>();
   for (const file of (at.declaredFiles ?? []).filter((f) => TEST_FILE.test(f))) {
     const blob = await gitAt(repoRoot, ["show", `HEAD:${file}`]);
@@ -511,6 +602,75 @@ export async function proposeStaleProofReplacement(
   return passing.length === 1
     ? { outcome: "proposed", proposedProof: `unit test: ${passing[0]}`, candidates }
     : { outcome: "no-candidate", candidates };
+}
+
+const ANY_TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const TEST_CALL = /^(\s*)(?:test|it|describe)(?:\.\w+)*\s*\(/;
+const COMMENT_LINE = /^(?:\/\/|\/\*|\*|\{\/\*)/;
+const ASSERTION_LINE = /\b(?:expect|assert)\b/;
+/** Bound kind: input shape. A shorter line (`});`, `return x;`) says nothing about the change; a longer one makes an unreadable proof. */
+const EDITED_LINE_LENGTH = { min: 12, max: 160 };
+
+/**
+ * W1-T18389: the lines `diff` (one file, zero context) added inside the test titled `title` in `head`, that are code and
+ * whose text `base` does not hold. Assertions come first, otherwise file order. PURE.
+ */
+export function linesAddedInsideTest(title: string, head: string, base: string, diff: string): string[] {
+  const lines = head.split("\n");
+  const titled = lines.findIndex((line) => line.includes(title) && !COMMENT_LINE.test(line.trim()));
+  if (titled < 0) return [];
+  // A formatter may put the title on the line after `test(`, so the call opens at the nearest one at or above it.
+  let open = titled;
+  while (open > 0 && !TEST_CALL.test(lines[open]!)) open -= 1;
+  const indent = TEST_CALL.exec(lines[open]!)?.[1]?.length ?? 0;
+  const next = lines.findIndex((line, i) => i > titled && (TEST_CALL.exec(line)?.[1]?.length ?? Infinity) <= indent);
+  const end = next < 0 ? lines.length : next;
+  const added: string[] = [];
+  for (const [, start, count] of diff.matchAll(/^@@ -\S+ \+(\d+)(?:,(\d+))? @@/gm)) {
+    for (let i = Number(start) - 1; i < Number(start) - 1 + Number(count ?? 1); i += 1) {
+      const text = lines[i]?.trim() ?? "";
+      if (i <= titled || i >= end || COMMENT_LINE.test(text) || base.includes(text) || added.includes(text)) continue;
+      if (text.length >= EDITED_LINE_LENGTH.min && text.length <= EDITED_LINE_LENGTH.max) added.push(text);
+    }
+  }
+  return [...added.filter((line) => ASSERTION_LINE.test(line)), ...added.filter((line) => !ASSERTION_LINE.test(line))];
+}
+
+/**
+ * W1-T18389: the replacement for a stale `unit test:` proof whose title main already holds because the design edits that
+ * test. A title cannot tell the build from main, but a line the branch added inside the test can. Each candidate runs
+ * through the opener's own `rmd check-proof --base`; the first that fails at the merge base and passes at head is proposed.
+ * Undefined when no declared file this branch changed holds the title at both commits.
+ */
+async function proposeEditedTestReplacement(
+  err: PrOpenRefusedError,
+  at: Pick<RefusedPrOpenBranch, "changedFiles" | "declaredFiles">,
+  repoRoot: string,
+  mergeBase: string,
+  runProofAsync: AsyncOpenPullRequestProofRunner,
+  target?: SuiteRegistryTarget,
+): Promise<StaleProofCorrection | undefined> {
+  const title = /^unit test:\s*(\S.*)$/i.exec(err.refusedProof?.proof.trim() ?? "")?.[1]?.trim();
+  if (title === undefined) return undefined;
+  const changed = new Set(at.changedFiles ?? []);
+  for (const file of at.declaredFiles ?? []) {
+    if (!changed.has(file) || !ANY_TEST_FILE.test(file)) continue;
+    const base = await gitAt(repoRoot, ["show", `${mergeBase}:${file}`]);
+    const head = await gitAt(repoRoot, ["show", `HEAD:${file}`]);
+    if (base.status !== 0 || head.status !== 0 || !base.stdout.includes(title) || !head.stdout.includes(title)) continue;
+    const diff = await gitAt(repoRoot, ["diff", "--no-color", "--no-ext-diff", "--unified=0", mergeBase, "HEAD", "--", file]);
+    if (diff.status !== 0) return { outcome: "unreadable", candidates: [], editedTest: file };
+    const candidates = linesAddedInsideTest(title, head.stdout, base.stdout, diff.stdout)
+      .map((line) => scopedGrepProof(line.replace(/[\\.*^$[\]]/g, "\\$&"), file))
+      .filter((proof): proof is string => proof !== undefined);
+    for (const proof of candidates.slice(0, STALE_PROOF_CANDIDATE_LIMIT)) {
+      if (!proofFailed(await runProofAsync(proof, mergeBase, repoRoot, target))) {
+        return { outcome: "proposed", proposedProof: proof, candidates, editedTest: file };
+      }
+    }
+    return { outcome: "no-candidate", candidates, editedTest: file };
+  }
+  return undefined;
 }
 
 /**
@@ -719,6 +879,24 @@ const NO_MATCH_PROOF = 3;
 const COLLECTED_NOTHING_CAUSE = /(?:^|\n)cause:\s+collected-nothing\b/;
 
 /**
+ * W1-T18788: a `grep:` proof whose file is not there is an execution error, which on its own is no evidence against the
+ * work, so the pull request opens. When the worker WROTE that file and its commit left it out, the cause is known: the
+ * pushed tree cannot prove the claim. That one case is answered as a failed proof; every other result is passed through.
+ */
+export function failingWithoutLeftOutFiles(
+  runProof: AsyncOpenPullRequestProofRunner, leftOutPaths: () => readonly string[],
+): AsyncOpenPullRequestProofRunner {
+  return async (proof, mergeBase, repoRoot, target) => {
+    const run = await runProof(proof, mergeBase, repoRoot, target);
+    if (run.status !== INCONCLUSIVE_PROOF || run.error || run.signal) return run;
+    const parsed = parseWhitelistedProof(proof, target);
+    const asked = parsed?.kind === "grep" ? parsed.args.at(-1) : undefined;
+    if (asked === undefined || !leftOutPaths().includes(normalize(asked)) || existsSync(join(repoRoot, asked))) return run;
+    return { ...run, status: EXECUTED_PROOF_FAILURE, stdout: `${run.stdout ?? ""}\ncause:      left-out - the commit does not hold ${asked}` };
+  };
+}
+
+/**
  * Prepare the exact body an existing PR opener will send. Filed task branches resolve their
  * criteria from plan/tasks.yaml, receive their task trailer, and execute every local proof before
  * a REST argv can be built. Only a filed `kind: guard` runs head-only, matching the canonical CI
@@ -782,6 +960,9 @@ export function openPullRequestChecked(
       const inconclusive: InconclusiveProofAtOpen | undefined = !stale && proofInconclusive(result)
         ? { proof, detail: detail.length > 3000 ? detail.slice(-3000) : detail, checkedBody, attempts: result.attempts ?? 1 }
         : undefined;
+      const refusedProof: RefusedProofAtOpen = {
+        proof, status: result.status, detail: boundedTail(detail, REFUSED_PROOF_DETAIL_MAX), mergeBase: proofBase,
+      };
       if (!stale && result.status === NO_MATCH_PROOF && COLLECTED_NOTHING_CAUSE.test(detail)) {
         return reject(
           `${taskId} proof collected no tests (${proof}): the runner's scope does not reach the files holding its title, ` +
@@ -790,7 +971,7 @@ export function openPullRequestChecked(
           undefined,
           undefined,
           runnerConfigDigest(repoRoot, "HEAD"),
-          { proof, status: result.status, detail: boundedTail(detail, REFUSED_PROOF_DETAIL_MAX) },
+          refusedProof,
         );
       }
       return reject(
@@ -801,7 +982,7 @@ export function openPullRequestChecked(
           : { proof, detail, checkedBody },
         inconclusive,
         undefined,
-        { proof, status: result.status, detail: boundedTail(detail, REFUSED_PROOF_DETAIL_MAX) },
+        refusedProof,
       );
     }
   }

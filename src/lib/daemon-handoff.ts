@@ -12,6 +12,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, w
 import { join } from "node:path";
 import { type Clock, systemClock } from "./clock.js";
 import { handoffDir, STANDBY_READY_BOUND_MS, standbyDir, standbyPromotePath, standbyReadyPath } from "./daemon-standby.js";
+import { atLoopPriority } from "./spawn-helper.js";
 
 /** The switch: a handoff is attempted only while this file exists. Default off. */
 export const handoffSwitchPath = (stateDir: string): string => join(stateDir, "daemon-handoff.on");
@@ -62,7 +63,7 @@ export interface HandoffPorts {
   readonly pollMs: number;
 }
 
-export type HandoffCriterion = "headroom" | "slot" | "spawn" | "standby_exited" | "ready_timeout";
+export type HandoffCriterion = "headroom" | "slot" | "spawn" | "standby_exited" | "ready_timeout" | "restart_withdrawn";
 
 /** A started handoff: the standby runs; the caller asks whether it became ready, then yields or aborts. */
 export interface HandoffAttempt {
@@ -216,9 +217,9 @@ export function spawnStandbyDaemon(stateDir: string, daemonArgs: readonly string
     const out = openSync(join(standbyDir(stateDir), `${runId}.log`), "a");
     let child: ChildProcess;
     try {
-      child = spawn(join(slot.dir, "bin", "rmd"), ["daemon", "--standby", ...daemonArgs.filter((arg) => arg !== "--standby")], {
+      child = atLoopPriority(() => spawn(join(slot.dir, "bin", "rmd"), ["daemon", "--standby", ...daemonArgs.filter((arg) => arg !== "--standby")], {
         cwd: slot.dir, detached: true, stdio: ["ignore", out, out], env: { ...env, REMUDERO_RUN_ID: runId },
-      });
+      }));
     } finally {
       closeSync(out);
     }

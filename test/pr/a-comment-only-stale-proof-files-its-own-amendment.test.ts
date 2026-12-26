@@ -156,6 +156,26 @@ test("W1-T17680 criterion 2: no replacement found still escalates and says why",
   assert.deepEqual(commentOnlyStaleProofCandidates(stampedRows(rows, "2026-12-21T19:59:00.000Z"), Date.parse("2026-12-21T20:00:00.000Z")), []);
 });
 
+test("W1-T18677 whoever corrects a refused proof reads that a changed claim voids the finished build", async (t) => {
+  const voids = /finished build is kept .*a changed title or claim voids it/;
+  const { dir } = history(t, { "src/feature.ts": `export const READY = true;\nexport const TASK = "${TASK_ID}";\n` });
+  const proofCorrection = await prOpen.proposeStaleProofReplacement(refusal(), AT, dir, realRunner().run);
+  const rows: Array<{ step: string; extra?: Row }> = [];
+  const raised: Array<{ title: string; body: string }> = [];
+  const log = (step: string, extra?: Row) => rows.push({ step, extra });
+  prOpen.recordRefusedPrOpen(refusal(), { ...AT, proofCorrection }, log, escalation(raised));
+  const [candidate] = commentOnlyStaleProofCandidates(stampedRows(rows, "2026-12-21T19:59:00.000Z"), Date.parse("2026-12-21T20:00:00.000Z"));
+  const { io, opened } = recordingIo();
+  await draftRefusalAmendment(candidate!, io);
+  assert.match(opened[0]!.amendedText.split("\n").filter((line) => /^\s*#/.test(line)).join("\n"), voids, "the record says so beside the task");
+  assert.equal(raised.length, 0, "that refusal pages nobody");
+
+  // With no replacement to write, the page itself asks for the correction, so it says the same.
+  prOpen.recordRefusedPrOpen(refusal(), AT, log, escalation(raised));
+  assert.equal(raised.length, 1);
+  assert.match(raised[0]!.body, voids);
+});
+
 test("W1-T17680 invariant: a non-comment stale proof still escalates", async (t) => {
   const { dir } = history(t, { "src/feature.ts": `export const READY = true;\nexport const TASK = "${TASK_ID}";\n` });
   // check-proof's output for a proof that matches a non-comment line at base: no comment-only line.

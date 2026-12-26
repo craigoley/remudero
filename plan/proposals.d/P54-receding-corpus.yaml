@@ -4,6 +4,15 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123's ratification scope again drops 6,251,342 older rows to the read budget; G-17 covers only 2026-12-08 to
 # 2026-12-10.
+# R136: the mutation gate's lifetime count reads 5 runs (1,520 killed / 195 survived) against R135's 19 (5,776 / 741);
+# a lifetime total fell, so it is read over a bounded window.
+# R138: the mutation gate's "lifetime" count reads 1 run (304 killed / 39 survived), down from R137's 5 (1,520 / 195);
+# a lifetime total that shrinks is a window reading. G-17's start moved 3.7 hours and its end 1.2 hours against R137.
+# R139: the mutation gate now prints NO POSITIVE CONTROL and says no ratchet verdict has ever been recorded, after R137's
+# 5 runs and R138's 1. A count that reads 5, 1, 0 over three cycles while calling itself lifetime is a window. G-17's retro lane
+# drops from 1 row ($2.03) to 0 as its window start moves ~4 hours.
+# R140: the mutation gate prints 1 recorded run (304 killed / 39 survived) again after R139's none, so its lifetime count
+# reads 5, 1, 0, 1 over four cycles. G-17's window moved to 12-23T18:46Z -> 12-25T23:29Z and triage reappears at 4 rows.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
 status: open

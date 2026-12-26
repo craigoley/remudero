@@ -80,7 +80,7 @@ test("a review-only pause pass names the pause in its stand-down and light_pass_
   }
   // W1-T12703: the boot pass opens its repair lanes, and its stand-down names only what it still holds.
   assert.equal(lightPassFixAdmitted({ reviewOnly: true, scope: "boot" }), true);
-  assert.equal(reviewOnlyStandDownReason("boot"), "review-only boot pass: arming and closing wait until the boot review settles");
+  assert.equal(reviewOnlyStandDownReason("boot"), "review-only boot pass: closing waits until the boot review settles");
 });
 
 // ── the callers ──────────────────────────────────────────────────────────────────────────────────

@@ -33,7 +33,7 @@ const CRITERIA: AcceptanceCriterion[] = [{ claim: "the marker ships", proof: "gr
 const READY: ProviderCapacity = { provider: "claude", readable: true, windows: [{ name: "weekly", usedPercent: 10 }] };
 
 const built = (n: number, baseline: string, candidate: string, cost: [number, number] = [1, 1]): Row => ({
-  ts: new Date(START + n * 1000).toISOString(), step: MODEL_TRIAL_BUILD_STEP, trial_id: TRIAL.id, task_id: `W1-T${n}`, outcome: "paired",
+  ts: new Date(START + n * 1000).toISOString(), step: MODEL_TRIAL_BUILD_STEP, trial_id: TRIAL.id, task_id: `W1-T${n}`, outcome: "paired", prompt: "live",
   arms: { baseline: { outcome: baseline, cost_usd: cost[0], minutes: 10 }, candidate: { outcome: candidate, cost_usd: cost[1], minutes: 20 } } });
 const pairs = (count: number, from: number, baseline: string, candidate: string, cost?: [number, number]): Row[] =>
   Array.from({ length: count }, (_, i) => built(from + i, baseline, candidate, cost));
@@ -79,7 +79,7 @@ test("a pair waits for headroom and for memory beyond the next live start, and n
   const nearReset = (usedPercent: number): ProviderCapacity => ({ ...READY, windows: [{ name: "weekly", usedPercent, resetsAt: new Date(START + 2 * HOUR).toISOString() }] });
   assert.equal(providerEligibility(nearReset(99), 5, workerHeadroomTiming(START + HOUR)).eligible, true, "setup: live work may spend it");
   assert.deepEqual(await refused({ capacity: async () => nearReset(99) }), ["refused", 0]);
-  assert.deepEqual(await refused({ capacity: async () => nearReset(94) }), ["paired", 2]);
+  assert.deepEqual(await refused({ capacity: async () => nearReset(89) }), ["paired", 2]);
   assert.deepEqual(await refused({ availableMib: () => 1999 }), ["refused", 0]);
   const container = (headroomMib: number) => ({ headroomMib, ceilingMib: 8000, workingSetMib: 8000 - headroomMib });
   assert.deepEqual([availableMemoryMib(9000, container(1999)), availableMemoryMib(1500, container(7000)), availableMemoryMib(9000, { unbounded: true }),
@@ -171,7 +171,8 @@ test("a sealed copy cannot read the live build of its task", async (t) => {
   mkdirSync(join(root, "tmp"), { recursive: true });
   const dispatch = trialBuildDispatcher({ task: { id: "W1-T7", title: "marker", repo: "remudero", depends_on: [], type: "implement", verify: "auto", risk: "low",
     origin: "fixture", files: ["notes.txt"], status: "queued", acceptance: CRITERIA } as unknown as Task,
-    config: { claudeBin: "/bin/true", root, installRoot: REPO_ROOT } as Config, repoDir: fleet.dir, spawn: worker });
+    config: { claudeBin: "/bin/true", root, installRoot: REPO_ROOT } as Config, repoDir: fleet.dir, spawn: worker,
+    live: { prompt: "build the marker", base } });
   const attempt = await dispatch({ pilotId: TRIAL.id, pairId: "pair-1", taskId: "W1-T7", arm: "candidate", position: 0,
     pin: { provider: "claude", model: "claude-new", effort: "high", billing: "subscription", stackHash: "" }, revisions: {}, stackEvidence: {},
     isolation: { worktree: "fresh-detached", push: false, openPr: false, merge: false } } as unknown as PairedAttemptRequest<string>);
@@ -241,6 +242,18 @@ test("paired builds can end the safety stage early or stop the trial, and never 
   const { builds } = evaluate([...pairs(2, 1, "pass", "unmeasurable"), built(1, "fail", "fail"), built(9, "fail", "pass")]);
   assert.deepEqual([builds!.ungraded, builds!.onlyCandidate, builds!.neither, builds!.difference], [2, 1, 0, null], "a task counts once, from its first pair");
   assert.equal(evaluateModelTrial(pairs(400, 1, "pass", "pass"), { ...TRIAL, pairedBuilds: false }, NOW).builds, null);
+});
+
+test("a trial that waits for another counts as started by its sealed builds, and its candidate leads nothing yet", () => {
+  const waiting: ModelTrial = { ...TRIAL, after: "earlier" };
+  const result = evaluateModelTrial(pairs(400, 1, "pass", "pass"), waiting, NOW);
+  assert.deepEqual([result.stage, result.default_arm, result.winner], ["safety", "baseline", null]);
+  const harm = evaluateModelTrial(pairs(200, 1, "pass", "fail"), waiting, NOW);
+  assert.deepEqual([harm.status, harm.winner], ["stopped-harm", "baseline"], "harm in the sealed builds still stops it");
+  const publish = (rows: Row[]) => modelTrialPublication([{ ts: new Date(NOW).toISOString(), step: MODEL_TRIAL_RESULT_STEP, ...evaluateModelTrial(rows, waiting, NOW) }], waiting, NOW);
+  assert.equal(publish(pairs(1, 1, "pass", "unmeasurable")).startedAt, "2026-03-01T00:00:00.000Z");
+  assert.equal(publish([]).startedAt, null);
+  assert.ok(!("after" in publish([])), "the page gets no field it does not know");
 });
 
 test("paired builds are published as their own comparison", () => {

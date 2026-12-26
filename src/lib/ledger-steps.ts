@@ -100,6 +100,42 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["off", "unavailable", "duplicate"],
   },
   {
+    step: "memory_waste.day",
+    meaning: "One ended day's median memory per process kind and part, its load, and the day's low points of free host memory.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "memory_waste.found",
+    meaning: "What the loop files for the newest ended day (or would file, while it only records), what it holds back and why, whose earlier days no longer compare, and the parts that cost the host most.",
+    writer: ["pass"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "memory_waste.filed",
+    meaning: "The machine filing accepted a task for the part that grew, or for the part that costs the host most.",
+    writer: ["pass"],
+    outcomes: ["filed"],
+  },
+  {
+    step: "memory_waste.checked",
+    meaning: "What became of a filed task's part on the first comparable day of new code: saved, accepted, withdrawn, not landed, no saving or unmeasured.",
+    writer: ["pass"],
+    outcomes: ["settled"],
+  },
+  {
+    step: "memory_waste.raised",
+    meaning: "Two tasks brought no saving on one part, so it went to the operator and is not filed a third time.",
+    writer: ["pass"],
+    outcomes: ["escalated"],
+  },
+  {
+    step: "memory_waste.declined",
+    meaning: "The memory pass found the off switch, could not read the whole ledger, or could not land its filing.",
+    writer: ["pass", "runMemoryWaste"],
+    outcomes: ["off", "unavailable"],
+  },
+  {
     step: "inbox.draft_cache_missing",
     meaning: "The daemon skipped a proposal because its current input already has a lint-clean draft receipt, and the cache has no draft for that input. Recorded once per proposal and input.",
     writer: ["buildInboxDraftHook"],
@@ -155,15 +191,15 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "model_trial.review_pair",
-    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason). skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
+    meaning: "paired: after a live review posted at a head, both models of a registered trial reviewed that head as shadows that published nothing; the row names the trial, the live verdict and its criteria, the order, and each model's verdict, criteria, cost and attempt id (a null verdict carries its reason), and waited_ms, how long the pair waited in all. waiting: the pair waits because a green pull request waits for its review; written once, when its first wait starts, so one without a later row was lost to a restart. skipped: Claude's measured subscription headroom did not admit the reviews. unread: the registration or the ledger could not be read. The trial's daily result scores the paired rows once the pull request's later history is known.",
     writer: ["pairTrialReviews", "reviewTrialHook"],
-    outcomes: ["paired", "skipped", "unread"],
+    outcomes: ["paired", "waiting", "skipped", "unread"],
   },
   {
     step: "model_trial.build_pair",
-    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them.",
+    meaning: "Both models of a registered trial built one newly dispatched task in sealed copies that are never pushed, reviewed or merged. The row names the trial, the task, the order, and per model the grade by the task's own proofs (pass, fail or unmeasurable, with its reason), the served model, cost and minutes. The trial's daily result scores the pairs; the task's normal build reads nothing from them. skipped: no copy was scored; kind says why (repeat: the task already has its pair; seal: the copies could not see what it needs; quota or memory: no room, with the measured figures; fault: an error) and reason says it in words.",
     writer: ["runTrialBuildPair"],
-    outcomes: ["paired"],
+    outcomes: ["paired", "skipped"],
   },
   {
     step: "routing.policy.estimate",
@@ -185,7 +221,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "host_cleanup.disk_relief",
-    meaning: "A watched host disk was at least 80% used, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
+    meaning: "A watched host disk was at least 76% used, or a cleanup had left it at 75% or more, so scripts/disk-relief.mjs ran each store's own cleanup on it until the disk was below 75% or the steps ended. The row gives what each step freed, for the Codex databases also the room left inside the files, any step that failed or folder it could not read, and whether every short disk was relieved.",
     writer: ["scripts/disk-relief.mjs main"],
     outcomes: ["relieved", "still-short"],
   },
@@ -554,6 +590,17 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["PASS", "FAIL"],
   },
   {
+    // W1-T15449: the reviewer a risk level's measured accuracy names; the router reads each level's newest row.
+    step: "review.reviewer.learned_preference",
+    meaning:
+      "The reviewer provider learned for one risk level changed. from and to are the provider before and after " +
+      "(null: the reviewer preference the mounts table declares). The row gives each provider's false-FAIL rate on " +
+      "controls and detection rate on escaped defects over the cases both judged, with their counts, and the " +
+      "sequential test's p-value per metric and for the decision. The router reads each level's newest row.",
+    writer: ["refreshLearnedReviewers"],
+    outcomes: ["claude", "codex", "null"],
+  },
+  {
     // W1-T12546: a fix dispatch whose head moved before the checkout claim.
     step: "sweep.fix.head_adopted",
     meaning:
@@ -675,6 +722,68 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["configured", "unconfigured"],
   },
   {
+    step: "actions_minutes.report",
+    meaning: "The self flow pass counted what the private repositories spend on GitHub Actions, in standard Linux minutes: the month " +
+      "so far, the last 24 hours, the projected month and the largest jobs. It is a count from workflow runs, not the bill. " +
+      "`unread_slots` above zero means the month so far is a floor. `over` also makes machine notes gather longer.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["over", "within"],
+  },
+  {
+    step: "actions_minutes.job_grew",
+    meaning: "One or more jobs of a private repository cost at least twice their usual share, and at least 100 standard minutes a day " +
+      "more. The jobs go to triage as one incident, unless one is open or was handed over within seven days.",
+    writer: ["handOffGrowth"],
+    outcomes: ["handed-off", "already-open"],
+  },
+  {
+    step: "actions_minutes.notice",
+    meaning: "The one notice that the included GitHub Actions minutes run out was raised, with the run-out day, or closed because the " +
+      "month recovered or a new one began.",
+    writer: ["settleNotice"],
+    outcomes: ["raised", "closed"],
+  },
+  {
+    step: "actions_minutes.unread",
+    meaning: "A private repository's workflow runs could not be read in full. It files nothing this pass and is tried again within the hour.",
+    writer: ["runActionsMinutesPass"],
+    outcomes: ["unread"],
+  },
+  {
+    step: "actions_minutes.failed",
+    meaning: "The count itself failed: `state` is a damaged count file, which is counted anew, and `pass` is a pass that threw. " +
+      "The flow report was written before it.",
+    writer: ["runActionsMinutesPass", "flowGardenPass"],
+    outcomes: ["state", "pass"],
+  },
+  {
+    step: "fleet_standard.report",
+    meaning: "The self flow pass compared every live registered repository with docs/fleet-standard.md. It names each repository's " +
+      "gaps, what GitHub did not show (`unknown`, never a gap) and the points it excepts on purpose.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["met", "gaps"],
+  },
+  {
+    step: "fleet_standard.unread",
+    meaning: "A registered repository could not be read. Its earlier gaps stand, and it is tried again within the hour.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["unread"],
+  },
+  {
+    step: "fleet_standard.notice",
+    meaning: "The one notice that lists every gap was raised, or closed because no gap is left or a newer list replaces it. " +
+      "`undelivered`: the open notices could not be read, so it is raised again within the hour.",
+    writer: ["runFleetStandardPass"],
+    outcomes: ["raised", "closed", "undelivered"],
+  },
+  {
+    step: "fleet_standard.failed",
+    meaning: "The check itself failed: `state` is a damaged state file, which is started anew, and `pass` is a pass that threw, " +
+      "for example on a registry it could not parse.",
+    writer: ["runFleetStandardPass", "flowGardenPass"],
+    outcomes: ["state", "pass"],
+  },
+  {
     step: "flow.open_repair_ages",
     meaning:
       "The daily flow pass read the open pull requests whose checks are red or whose branch conflicts. " +
@@ -790,10 +899,10 @@ const SEED_ROWS: readonly SeedRow[] = [
     meaning:
       "A new fix round (lane \"fix\") or build lane (lane \"build\") did not start, because the review width " +
       "was held by a shortage of host workers, CPU or memory (`width_reason`) and a green head had waited for review longer than one sweep cadence. " +
-      "One row per held spell: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
+      "One row starts each held spell, and a spell that lasts writes another every ten minutes with `held_ms`: `waiting_heads` names the heads that waited and `oldest_wait_ms` the longest wait. " +
       "No running worker is stopped and the budget is unchanged; the held work starts once no such head waits. " +
       "`hold: \"review-room\"` marks a build that would have taken a worker the waiting reviews want: `reviews_wanted` and " +
-      "`other_workers` of `host_worker_budget` are the counts it was held on.",
+      "`other_workers` of `host_worker_budget` are the counts it was held on, and `reviews_starting` the reviews with a lane that had not begun.",
     writer: ["decideReviewPrecedence", "reviewRoomHold"],
     outcomes: ["fix", "build"],
   },
@@ -924,7 +1033,8 @@ const SEED_ROWS: readonly SeedRow[] = [
     // W1-T14036: one row per proof execution of a review, so the proof phase's time is measurable.
     step: "review.proof_execution",
     meaning:
-      "One proof execution of a review's proof phase, on a checkout the reviewer cut. Fields: `phase` (shared with " +
+      "One proof execution of a review's proof phase, on a checkout the reviewer cut, under that review's run id. " +
+      "Fields: `pr_url`, `phase` (shared with " +
       "the phase's review.proof_phase row), `fold`, `side` (head or base), `kind` (test or grep), `proof`, `checkout`, " +
       "`run_ms` (the run without the install wait), `install_ms` (the wait on a dependency install, 0 when the checkout " +
       "was already primed), `start_load` (the host load at its start), `slots` (how many executions of the fold could " +
@@ -936,11 +1046,22 @@ const SEED_ROWS: readonly SeedRow[] = [
     // W1-T14036: one row per proof phase of a review.
     step: "review.proof_phase",
     meaning:
-      "The end of one review's proof phase, on a checkout the reviewer cut. Fields: `phase`, `outcome` (converged, " +
+      "The end of one review's proof phase, on a checkout the reviewer cut, under that review's run id. Fields: " +
+      "`pr_url`, `phase`, `outcome` (converged, " +
       "or not_converged when the folds ran out), `folds`, `executions`, `max_slots` and `total_ms`, the phase's " +
       "whole time. Nothing decides on it.",
     writer: ["proofPhaseRecorder"],
     outcomes: ["converged", "not_converged"],
+  },
+  {
+    // W1-T18472: the base run of a new test that never reached the merge-base checkout says nothing about the change.
+    step: "review.base_tests_not_copied",
+    meaning:
+      "A review's merge-base checkout lacks a new test that a proof names, so that proof's base run cannot find it. " +
+      "Fields: `head_sha`, `pr_number` and `tests`, one `file`, `title` and `why` each (the file is under no test folder " +
+      "registered in contracts/target-profiles.json, or its copy failed). Nothing decides on it.",
+    writer: ["reviewCommand"],
+    outcomes: ["not_copied"],
   },
   {
     // W1-T14987: a serve handoff the spacing would have held ran at once, because a merge changed only serve's own code.
@@ -980,6 +1101,48 @@ const SEED_ROWS: readonly SeedRow[] = [
       "A row with `flip: true` is one same-input flip that never reached the fix lane. Nothing decides on the row.",
     writer: ["runReview"],
     outcomes: ["agreed", "flip"],
+  },
+  {
+    // W1-T18047: whether the failure a merged record names became rarer.
+    step: "after_check.verdict",
+    meaning:
+      "The one verdict on a merged record's `after_check`, written when the second window is complete, about 7.5 days after the " +
+      "merge. `checked_task` and `checked_step` say what was measured; `before` and `after` are that step's rows in the 7 days " +
+      "before the merge and in 7 days from 12 hours after it. `compared` steps had a similar size, and `fell_as_far` of them " +
+      "fell at least as much. `shared_with` names other merged records aimed at the same step, and then none is credited alone. " +
+      "`why` says what evidence was missing. A check with `appears_when` is read from 2 days after the merge instead: `after` " +
+      "counts the rows the new behaviour wrote, `chances` the rows that show it could have run, and `never_ran` was handed to " +
+      "triage as one incident. Nothing else decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "appeared", "never_ran", "not_measured"],
+  },
+  {
+    step: "after_check.shared",
+    meaning:
+      "A merged record that already had its `after_check.verdict` now shares it: `shared_with` names every record aimed at the " +
+      "same step whose windows overlap, with those merged after the verdict. None of them is credited alone. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["fell", "did_not_fall", "not_measured"],
+  },
+  {
+    step: "after_check.scorecard",
+    meaning:
+      "The plan garden's daily count of records merged in the last `window_days` days: how many `named` a step to reduce, how " +
+      "many did not, how many verdicts are `waiting` for their window, and each verdict. `not_measured_why` counts each reason; " +
+      "a record that named no step counts there as `no-step-named`. `error` stands in for the counts " +
+      "when the day's pass failed. `handoff_failed` names records that never ran and could not be handed to triage; they are " +
+      "judged again the next day. Nothing decides on the row.",
+    writer: ["afterCheckPass"],
+    outcomes: ["counted", "error"],
+  },
+  {
+    step: "worker.untracked_memory_over_bound",
+    meaning:
+      "A process in the daemon's container that no tracked tree holds passed `bound_mib` of resident memory. The row names its " +
+      "`program`, redacted `args`, `parent_name` and `rss_mib`, once per pid and start time. It was NOT signalled: it may be a " +
+      "person's own command, so stopping it is the operator's call.",
+    writer: ["untrackedMemoryNamer"],
+    outcomes: ["named"],
   },
 ];
 

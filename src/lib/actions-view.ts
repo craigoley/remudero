@@ -16,9 +16,14 @@
  * leaves out, and the two read the same rows. A torn row is not seen here (the projector keeps no text of it),
  * so where the route answers `ledger-partial` this answers what it holds, and the shadow shows the diff.
  *
- * A newly applied reconciled fact or a move of the window rebuilds the body: each tick reads the facts past
- * the last `seq` folded, on the fact table's primary key. Source: `ledger:<i>` per instance.
+ * NO LEDGER YET (W1-T18755): a registered project has a store as soon as serve starts, before its first ledger row. The route
+ * says `ledger-unavailable` while there is no live ledger file, so the entry does too.
+ *
+ * A newly applied reconciled fact, a ledger file that appears or goes, or a move of the window rebuilds the body: each tick reads the facts past
+ * the last `seq` folded, on the fact table's primary key. Source: `ledger:<i>` per instance, `warming` while its
+ * store is not open in this thread.
  */
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { buildActionResultsProjection, tornRowCouldBeExternalEffect, type ActionResultsEnvelope } from "./action-results.js";
 import { EXTERNAL_EFFECT_RECONCILED_STEP } from "./ledger.js";
@@ -41,7 +46,7 @@ type Row = Record<string, unknown>;
 /** `epoch` numbers each fold afresh, so a store rebuilt below `seq` is a new input even when its row count is not. */
 type Fold = { seq: number; rows: Row[]; epoch: number };
 
-export interface ActionsViewOptions<S extends { instance: string; newestTs: string | null }> {
+export interface ActionsViewOptions<S extends { instance: string; newestTs: string | null; notInstalled?: true }> {
   instances: ReadonlyArray<{ name: string; ledgerDir: string }>;
   /** The worker's `ledger:<i>` source judge. */
   ledgerSource: (state: S, now: number) => ViewSource;
@@ -64,7 +69,7 @@ function foldFacts(folds: WeakMap<ReadModelDb, Fold>, db: ReadModelDb, nextEpoch
 }
 
 /** The `actions` view as the read-model worker materializes it: one body, key `""`. */
-export function createActionsView<S extends { instance: string; newestTs: string | null }>(opts: ActionsViewOptions<S>): {
+export function createActionsView<S extends { instance: string; newestTs: string | null; notInstalled?: true }>(opts: ActionsViewOptions<S>): {
   name: string;
   version: number;
   materialize(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }> }): Array<{ key: string; data: ActionsData; sources: ViewSource[] }>;
@@ -74,25 +79,26 @@ export function createActionsView<S extends { instance: string; newestTs: string
   const byName = new Map(opts.instances.map((i) => [i.name, i]));
   const folds = new WeakMap<ReadModelDb, Fold>();
   /** Keyed by the very `data` object a body published: its build time and each instance's projector frontier. */
-  const shown = new WeakMap<ActionsData, { builtMs: number; newestMs: Map<string, number> }>();
+  const shown = new WeakMap<ActionsData, { builtMs: number; newestMs: Map<string, number>; written: ReadonlySet<string> }>();
   const legacyMemos = new Map<string, LedgerRotationMemo>();
   let body: ActionsData | undefined;
   let builtKey: string | undefined;
   let epochs = 0;
   /**
-   * Everything the body is built from, as one key: per instance, whether its store is open, how many reconciled facts
-   * its fold holds (and which fold: a store rebuilt below it is folded afresh) and the newest instant the route's
-   * rotation window leaves out. The body is rebuilt exactly when this key moves; its `generatedAt` is the build's
-   * clock, and no field of it ages with the clock after that, so the clock is not an input.
+   * Everything the body is built from, as one key: per instance, whether its store is open and its live ledger file
+   * is there, how many reconciled facts its fold holds (and which fold: a store rebuilt below it is folded afresh)
+   * and the newest instant the route's rotation window leaves out. The body is rebuilt exactly when this key moves;
+   * its `generatedAt` is the build's clock, and no field of it ages with the clock after that, so the clock is not an input.
    */
   const inputsOf = (instances: ReadonlyArray<{ state: S; db?: ReadModelDb }>) => {
     const slots = instances.filter(({ state }) => byName.has(state.instance));
     const after = new Map(slots.map(({ state }) => [state.instance, rotationWindowExcludedThroughMs(byName.get(state.instance)!.ledgerDir, STATUS_BOARD_WINDOW_MS, STATUS_BOARD_MIN_ROTATIONS)]));
+    const written = new Set(slots.filter(({ state }) => existsSync(join(byName.get(state.instance)!.ledgerDir, LEDGER_FILENAME))).map(({ state }) => state.instance));
     const key = slots.map(({ state, db }) => {
       const fold = db ? foldFacts(folds, db, () => ++epochs) : undefined;
-      return `${state.instance}=${fold ? `${fold.epoch}.${fold.rows.length}` : "-"}>${after.get(state.instance)}`;
+      return `${state.instance}=${fold ? `${fold.epoch}.${fold.rows.length}` : "-"}${written.has(state.instance) ? "" : "!"}>${after.get(state.instance)}`;
     }).join(";");
-    return { slots, after, key };
+    return { slots, after, written, key };
   };
 
   return {
@@ -104,16 +110,27 @@ export function createActionsView<S extends { instance: string; newestTs: string
      */
     inputsFingerprint: ({ instances }) => inputsOf(instances).key,
     materialize: ({ now, instances }) => {
-      const { slots, after, key } = inputsOf(instances);
+      const { slots, after, written, key } = inputsOf(instances);
       if (body === undefined || key !== builtKey) {
         body = { instances: slots.map(({ state, db }) => {
           const fold = db ? folds.get(db) : undefined;
-          return { instance: state.instance, results: buildActionResultsProjection(withMeta((fold?.rows ?? []).filter((row) => !(Date.parse(String(row.ts)) <= after.get(state.instance)!)), fold !== undefined), {}, () => now) };
+          return { instance: state.instance, results: buildActionResultsProjection(withMeta((fold?.rows ?? []).filter((row) => !(Date.parse(String(row.ts)) <= after.get(state.instance)!)), fold !== undefined && written.has(state.instance)), {}, () => now) };
         }) };
-        shown.set(body, { builtMs: now, newestMs: new Map(slots.map(({ state }) => [state.instance, state.newestTs ? Date.parse(state.newestTs) : Number.NEGATIVE_INFINITY])) });
+        shown.set(body, { builtMs: now, newestMs: new Map(slots.map(({ state }) => [state.instance, state.newestTs ? Date.parse(state.newestTs) : Number.NEGATIVE_INFINITY])), written });
         builtKey = key;
       }
-      return [{ key: "", data: body, sources: slots.map(({ state }) => opts.ledgerSource(state, now)) }];
+      return [{ key: "", data: body, sources: slots.map(({ state, db }) => {
+        const source = opts.ledgerSource(state, now);
+        // W1-T18970: an instance that is not installed has no ledger on either side, so both answer `ledger-unavailable`
+        // and the sample counts. Without a phase the source is a lasting state; once its ledger file is there, it is not.
+        if (state.notInstalled && !written.has(state.instance)) {
+          const { phase: _phase, ...lasting } = source;
+          return { ...lasting, state: "unavailable" };
+        }
+        // W1-T18533: an instance this thread has no open store for answers `ledger-unavailable` while the route reads its
+        // ledger, so its source says warming, whatever the projector's own state, and the shadow skips the sample.
+        return db ? source : { ...source, state: "stale", phase: "warming", reason: `the ${state.instance} store is not open in this thread yet` };
+      }) }];
     },
     /**
      * The shadow side: what GET /v1/action-results answers, read the route's way (the memoized ledger
@@ -123,6 +140,7 @@ export function createActionsView<S extends { instance: string; newestTs: string
       const view = data as ActionsData;
       const built = shown.get(view);
       if (!built) return undefined;
+      let moved: string | undefined;
       const instances = view.instances.map(({ instance }) => {
         // A built body names only this view's instances, each with its frontier recorded.
         const ledgerDir = byName.get(instance)!.ledgerDir;
@@ -133,10 +151,12 @@ export function createActionsView<S extends { instance: string; newestTs: string
         let tornExternal = 0;
         const union = readLedgerUnionBounded(join(ledgerDir, LEDGER_FILENAME), { rotationRecords: pass.rotationRecords, onTorn: (raw) => void (tornRowCouldBeExternalEffect(raw) && (tornExternal += 1)) });
         pass.complete();
+        // The ledger file can appear or go between the build and this read. The next build sees it, so this sample is not compared.
+        if (built.written.has(instance) !== (union.present !== false)) moved = instance;
         const rows = union.filter((row) => row.step === EXTERNAL_EFFECT_RECONCILED_STEP && !(Date.parse(String(row.ts)) > newestMs));
         return { instance, results: buildActionResultsProjection(withMeta(rows, union.present !== false, union.torn ?? 0), {}, () => built.builtMs, tornExternal) };
       });
-      return { data: { instances }, asOfMs: built.builtMs };
+      return { data: { instances }, asOfMs: built.builtMs, ...(moved === undefined ? {} : { unready: `the ${moved} ledger file appeared or went after this body` }) };
     },
   };
 }

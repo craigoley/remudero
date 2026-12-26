@@ -115,13 +115,17 @@ fi
 if [ -n "$RELIEF_TOOL" ] && [ -d "$RELIEF_DISK" ] && [ "$(uname -s 2>/dev/null)" = "Linux" ] && command -v node >/dev/null 2>&1; then
   RELIEF_USED_PCT="$(df -Pk / "$RELIEF_DISK" 2>/dev/null | awk 'NR>1 {sub(/%/, "", $5); if ($5+0 > m) m=$5+0} END {print m+0}')"
   # W1-T18034: since when a disk is short, for the beat's verdict on the cleanup. A `df` that read nothing changes nothing.
+  # The cleanup starts at SHORT_PCT of scripts/disk-relief.mjs; the clock of the verdict still starts at 80%.
   RELIEF_SINCE_FILE="${RMD_ROOT}/state/disk-relief-short-since"
   RELIEF_START=""
   if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-80}" ]; then
     [ -s "$RELIEF_SINCE_FILE" ] || date -u +%s >"$RELIEF_SINCE_FILE" 2>/dev/null || true
-    RELIEF_START=1
   elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
     rm -f "$RELIEF_SINCE_FILE"
+  fi
+  if [ "${RELIEF_USED_PCT:-0}" -ge "${RMD_HEARTBEAT_RELIEF_PCT:-76}" ]; then
+    RELIEF_START=1
+  elif [ "${RELIEF_USED_PCT:-0}" -gt 0 ]; then
     # W1-T18131: a cleanup that left a disk above its goal goes on below the start mark; the tool ends it at the goal.
     grep -q '"unfinished":\["' "${RMD_ROOT}/state/disk-relief-last.json" 2>/dev/null && RELIEF_START=1
   fi
@@ -1288,10 +1292,11 @@ $(printf '%s\n' "$MEM_STATE_DIRS" | awk -v n="$_mem_name" '$1 == n { count++; in
 EOF_MEM_TARGET
     registry_shadow_observe heartbeat "$_mem_instance" "$_mem_repo" host "$_mem_id|$_mem_name"
     _mem_cg="$(mem_cgroup_dir "$_mem_id")"
-    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""; _mem_swap=""
+    _mem_high=""; _mem_max=""; _mem_cur=""; _mem_anon=""; _mem_file=""; _mem_ev=""; _mem_rf=""; _mem_swap=""; _mem_swap_max=""
     if [ -n "$_mem_cg" ]; then
       _mem_high="$(cat "$_mem_cg/memory.high" 2>/dev/null)"
       _mem_swap="$(cat "$_mem_cg/memory.swap.current" 2>/dev/null)"
+      _mem_swap_max="$(cat "$_mem_cg/memory.swap.max" 2>/dev/null)"
       _mem_max="$(cat "$_mem_cg/memory.max" 2>/dev/null)"
       _mem_cur="$(cat "$_mem_cg/memory.current" 2>/dev/null)"
       _mem_ev="$(awk '$1 == "high" {print $2; exit}' "$_mem_cg/memory.events" 2>/dev/null)"
@@ -1307,7 +1312,8 @@ mem_${_mem_name}_max_mib=$(mem_mib "$_mem_max")
 mem_${_mem_name}_current_mib=$(mem_mib "$_mem_cur")
 mem_${_mem_name}_anon_mib=$(mem_mib "$_mem_anon")
 mem_${_mem_name}_file_mib=$(mem_mib "$_mem_file")
-mem_${_mem_name}_swap_mib=$(mem_mib "$_mem_swap")"
+mem_${_mem_name}_swap_mib=$(mem_mib "$_mem_swap")
+mem_${_mem_name}_swap_max_mib=$(mem_mib "$_mem_swap_max")"
     # Deltas only against the SAME container id: a recycle starts its counters from zero.
     _mem_dev="unknown"; _mem_drf="unknown"
     _mem_prev_line="$(printf '%s\n' "$MEM_PREV" | awk -v n="$_mem_name" -v id="$_mem_id" '$2 == n && $3 == id {print; exit}')"
@@ -1659,6 +1665,33 @@ else
         ;;
     esac
   fi
+fi
+
+# The promotion sets the argv title in logPromoted (src/lib/daemon-standby.ts).
+# Docker Engine lists PIDs from the host. Podman's ps flags list namespace PIDs, so
+# require its explicit HPID column when the server is not identified as Docker Engine.
+DAEMON_HOST_PID=""
+if [ "$RESTART_CONTAINER" != "none" ] && command -v "$RESTART_RUNTIME" >/dev/null 2>&1; then
+  PID_TIMEOUT=()
+  ! command -v timeout >/dev/null 2>&1 || PID_TIMEOUT=(timeout 5)
+  DAEMON_HOST_PID="$(
+    if engine="$("${PID_TIMEOUT[@]+"${PID_TIMEOUT[@]}"}" "$RESTART_RUNTIME" version \
+        --format '{{range .Server.Components}}{{if eq .Name "Engine"}}{{.Name}}{{end}}{{end}}' 2>/dev/null)" \
+      && [ "$engine" = "Engine" ]; then
+      pid_header=PID
+      top_format=(-ww -eo pid,args)
+    else
+      pid_header=HPID
+      top_format=(hpid,args)
+    fi
+    "${PID_TIMEOUT[@]+"${PID_TIMEOUT[@]}"}" "$RESTART_RUNTIME" top "$RESTART_CONTAINER" "${top_format[@]}" 2>/dev/null |
+      LC_ALL=C awk -v pid_header="$pid_header" '
+        NR == 1 { if (NF != 2 || $1 != pid_header || $2 != "COMMAND") exit 1; next }
+        NF < 2 || $1 !~ /^[1-9][0-9]*$/ { exit 1 }
+        $2 == "rmd" && $3 == "daemon" && $4 == "active" { count++; pid = $1 }
+        END { if (count == 1) print pid }
+      '
+  )" || DAEMON_HOST_PID=""
 fi
 
 # Image build SHA (W1-T496). The boot and install SHAs describe the mounted checkout (W1-T494).
@@ -2226,6 +2259,7 @@ daemon_last_age_s=${DAEMON_AGE_S:-unknown}
 daemon_boot_ts=${DAEMON_BOOT_TS:-none}
 daemon_boot_age_s=${BOOT_AGE_S:-unknown}
 daemon_boot_head_sha=${DAEMON_BOOT_SHA:-none}
+daemon_host_pid=${DAEMON_HOST_PID:-null}
 stale_pin_verdict=${STALE_PIN_VERDICT}
 stale_pin_sha=${STALE_PIN_SHA:-none}
 stale_pin_new_sha=${STALE_PIN_NEW_SHA:-none}

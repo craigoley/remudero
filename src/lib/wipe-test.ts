@@ -322,6 +322,10 @@ export interface WipeTestAttemptVerdict {
   openPr: boolean;
 }
 
+/** W1-T17654: the arm-subject test lives in escalate.ts (which wipe-test.ts's imports reach, so it cannot import this
+ *  file back without a cycle); it is re-exported here as the wipe-test module's one name for it. */
+export { isWipeTestArmSubject } from "./escalate.js";
+
 /** Classify wipe-test attempt branches against the pair rows that name their run id. PURE: it takes branch
  *  facts and parsed ledger rows and returns verdicts — no exec, push, close or delete. A branch outside the
  *  generated subject shape is never named; an attempt no pair row names is `measured: false` and is kept
@@ -725,7 +729,13 @@ function ledgerPathForRoot(root: string): string {
  *  requires of every task (Rules 16/17): without it every cadence fire from 2026-09-25 to 2026-10-26 was refused
  *  (`[provenance] missing origin:`), and the refusal's escalation then failed on a sandbox repo with issues disabled. */
 export function renderGeneratedSubjectTask(subject: WipeTestPairSubject, repo: string): string {
-  const files = JSON.stringify([...(subject.files ?? [])]);
+  const [target] = subject.files ?? [];
+  if (!target || subject.files?.some((path) => !path || /[\s*?\[\]]/.test(path))) {
+    throw new Error(`renderGeneratedSubjectTask: ${subject.id} must select at least one literal file path and no globs`);
+  }
+  const marker = `wipe-test-subject ${subject.id}`;
+  // The word boundary keeps wt-sbx-1 from matching a line for wt-sbx-10.
+  const proof = `grep: ${marker}\\> in ${target}`;
   return [
     `- id: ${JSON.stringify(subject.id)}`,
     `  title: ${JSON.stringify(`wipe-test sandbox subject ${subject.id}`)}`,
@@ -735,7 +745,13 @@ export function renderGeneratedSubjectTask(subject: WipeTestPairSubject, repo: s
     "  verify: auto",
     "  risk: low",
     `  origin: ${JSON.stringify(`wipe-test cadence: synthetic subject ${subject.id} generated from the learnings index (W1-T1256)`)}`,
-    "  files: " + files,
+    `  files: ${JSON.stringify(subject.files)}`,
+    "  design: |",
+    `    Append one line containing \`${marker}\` to \`${target}\`.`,
+    "    Create the file if it does not exist. Use a non-comment line that keeps the file's syntax valid.",
+    "  acceptance:",
+    `    - claim: ${JSON.stringify(`${target} gains one line containing ${marker}.`)}`,
+    `      proof: ${JSON.stringify(proof)}`,
     "  note: |",
     "    Synthetic wipe-test cadence subject, generated from the learnings index.",
   ].join("\n") + "\n";
