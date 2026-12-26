@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
@@ -13,6 +12,7 @@ import {
   type AnchorGrepExecFile,
   type EvidenceAnchor,
 } from "../src/lib/inbox.js";
+import { execFileRouted } from "../src/lib/spawn-helper.js";
 import { gitRepo } from "./helpers/git-repo.js";
 
 const anchor = (pattern: string, path?: string): EvidenceAnchor => ({ description: pattern, pattern, path });
@@ -31,10 +31,10 @@ function fixture() {
 
 function countingRun() {
   const calls: string[][] = [];
-  const run = ((file: string, args: string[], options: object, callback: Parameters<typeof execFile>[3]) => {
-    calls.push(args);
-    return execFile(file, args, options, callback);
-  }) as AnchorGrepExecFile;
+  const run: AnchorGrepExecFile = (file, args, options) => {
+    calls.push([...args]);
+    return execFileRouted(file, args, options);
+  };
   return { calls, run };
 }
 
@@ -88,11 +88,10 @@ test("batch failures rethrow by anchor and are retried without caching an answer
   const anchors = [anchor("alpha"), anchor("beta")];
   const boom = Object.assign(new Error("git rejected the ref"), { code: 128 });
   let calls = 0;
-  const run = ((_file: string, _args: string[], _options: object, cb: (err: Error | null, stdout: string) => void) => {
+  const run: AnchorGrepExecFile = () => {
     calls++;
-    cb(boom, "");
-    return { kill: () => assert.fail("finished child") };
-  }) as unknown as AnchorGrepExecFile;
+    return Promise.reject(boom);
+  };
   const cache = createAnchorGrepCache();
   const grep = (ref: string, a: EvidenceAnchor) => gitGrepAnchorTrueAsync("/unused", ref, a, undefined, run);
   for (let pass = 0; pass < 2; pass++) {
@@ -106,16 +105,12 @@ test("batch failures rethrow by anchor and are retried without caching an answer
 
 test("a batch timeout keeps each anchor's named timeout and kills its shared child", async () => {
   const anchors = [anchor("alpha"), anchor("beta")];
-  const kills: string[] = [];
-  const run = ((_file: string, _args: string[], _options: object, cb: (err: Error) => void) => {
-    const child = { exitCode: null, signalCode: null as string | null, kill(signal: string) {
-      kills.push(signal);
-      child.signalCode = signal;
-      setImmediate(() => cb(new Error("killed")));
-      return true;
-    } };
-    return child;
-  }) as unknown as AnchorGrepExecFile;
+  const kills: Array<string | null> = [];
+  const run: AnchorGrepExecFile = (_file, _args, options) =>
+    execFileRouted(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { ...options, cwd: undefined }).catch((err: unknown) => {
+      kills.push((err as { signal?: string | null }).signal ?? null);
+      throw err;
+    });
   const cache = createAnchorGrepCache();
   const failures = await warmAnchorGrepCache(cache, "sha", anchors, (ref, a) => gitGrepAnchorTrueAsync("/unused", ref, a, 5, run));
   assert.equal(cache.results.size, 0);
@@ -143,12 +138,10 @@ test("batch no-match and spawn failures keep distinct outcomes", async () => {
   const anchors = [anchor("alpha"), anchor("beta")];
   for (const error of [Object.assign(new Error("no match"), { code: 1 }), Object.assign(new Error("cannot spawn"), { code: "ENOENT" })]) {
     let calls = 0;
-    const run = ((_file: string, _args: string[], _options: object, cb: (err: Error, stdout: string) => void) => {
+    const run: AnchorGrepExecFile = () => {
       calls++;
-      if (error.code === "ENOENT") throw error;
-      cb(error, "");
-      return { kill: () => assert.fail("finished child") };
-    }) as unknown as AnchorGrepExecFile;
+      return Promise.reject(error);
+    };
     const cache = createAnchorGrepCache();
     const failures = await warmAnchorGrepCache(cache, "sha", anchors, (ref, a) => gitGrepAnchorTrueAsync("/unused", ref, a, undefined, run));
     assert.equal(calls, 1);
@@ -166,12 +159,13 @@ test("path groups respect warm concurrency and overlapping passes keep independe
   let inFlight = 0;
   let peak = 0;
   let calls = 0;
-  const run = ((_file: string, _args: string[], _options: object, cb: (err: null, stdout: string) => void) => {
+  const run: AnchorGrepExecFile = () => {
     calls++;
     peak = Math.max(peak, ++inFlight);
-    setTimeout(() => { inFlight--; cb(null, "alpha beta\n"); }, 5);
-    return { kill: () => assert.fail("finished before the timeout") };
-  }) as unknown as AnchorGrepExecFile;
+    return new Promise((resolve) => {
+      setTimeout(() => { inFlight--; resolve({ stdout: "alpha beta\n", stderr: "" }); }, 5);
+    });
+  };
   const anchors = ["alpha", "beta"].flatMap((pattern) => Array.from({ length: 10 }, (_, i) => anchor(pattern, `path-${i}`)));
   const grep = (ref: string, a: EvidenceAnchor) => gitGrepAnchorTrueAsync("/unused", ref, a, undefined, run);
   const cache = createAnchorGrepCache();

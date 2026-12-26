@@ -1173,6 +1173,16 @@ const SEED_ROWS: readonly SeedRow[] = [
     writer: ["createContainerCpuCensus"],
     outcomes: ["counted"],
   },
+  {
+    step: "run_child.main_thread_cpu",
+    meaning:
+      "What one run child of `kind` spent its CPU on from start to end; one child in eight writes it. `cpu_ms` is its own CPU, " +
+      "`children_cpu_ms` that of the programs it waited for, and `wall_ms` how long it ran. The rankings are those of " +
+      "`daemon.main_thread_cpu`. `profile_failed` says why a row has none, or why it names no modules. Read it with the log " +
+      "request form `run_child_cpu`.",
+    writer: ["runChildMain"],
+    outcomes: ["counted"],
+  },
 ];
 
 /** THE REGISTRY — every step this task has decoded so far, `family` derived from `step` (never

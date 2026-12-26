@@ -876,7 +876,7 @@ const STALE_PROOF = 5;
 /** `rmd check-proof` exit 3 is a no-match; W1-T10919's `cause: collected-nothing` line marks the no-match the runner's
  *  scope produced (it loaded no file while head files hold the title), as opposed to a test nobody wrote. */
 const NO_MATCH_PROOF = 3;
-const COLLECTED_NOTHING_CAUSE = /(?:^|\n)cause:\s+collected-nothing\b/;
+export const COLLECTED_NOTHING_CAUSE = /(?:^|\n)cause:\s+collected-nothing\b/;
 
 /**
  * W1-T18788: a `grep:` proof whose file is not there is an execution error, which on its own is no evidence against the

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { buildFixRungDispatchArgs, runFixRung } from "#test/helpers/run-task-test.js";
 import { deriveFixMode, FIX_MODE_RULES, renderFixPrompt } from "#src/lib/prompt-render.js";
 import {
@@ -170,12 +171,13 @@ test("W1-T3306: a capped green sweep dispatches the existing fix rung, while an 
 });
 
 test("W1-T3306: stale proof repairs use the existing body input and exhaust the shared strike cap", async () => {
+  const fixtureRepo = gitRepo({ kind: "w1-t3306-stale-repair" });
   const args = buildFixRungDispatchArgs({
     task: { id: TASK, title: "Capped proof fixture" },
     runId: "W1-T3306-RUN",
     prUrl: PR_URL,
     branch: "run-W1-T3306",
-    worktreePath: process.cwd(),
+    worktreePath: fixtureRepo.dir,
     mount: MOUNT,
     settingsFile: "/tmp/rmd-capped-proof-settings.json",
     config: {} as Config,
@@ -183,43 +185,48 @@ test("W1-T3306: stale proof repairs use the existing body input and exhaust the 
     strikeCap: 1,
     evidence: { unmetCriteria: [], proofDiscrimination: PROOF },
     pr: { headSha: HEAD },
-    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: process.cwd(), reviewerMount: MOUNT },
+    reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: fixtureRepo.dir, reviewerMount: MOUNT },
   });
   assert.equal(args.initialReview.capped, true, "the cold-dispatch adapter retains the capped evidence");
   assert.deepEqual(args.proofDiscrimination, PROOF, "the adapter retains the prompt-mode evidence");
 
   const reviewReports: string[] = [];
   const issues: IssueGateway = { create: () => "https://github.com/acme/remudero/issues/3306" };
-  const outcome = await runFixRung({
-    ...args,
-    escalationJudge: async () => ({ decision: "deliver", reason: "still stale" }),
-    deps: {
-      spawn: async () => workerResult(),
-      waitForCiGreen: async () => "green",
-      runReview: async (input) => {
-        reviewReports.push(input.report);
-        return {
-          state: "success",
-          criteria: [cappedCriterion()],
-          testTheater: false,
-          summary: "still capped",
-          floorDegraded: true,
-          capped: true,
-          keywordOnly: false,
-          planOnly: false,
-          headSha: "3306bbbb",
-          reviewerOutcome: "success",
-        };
+  let outcome: Awaited<ReturnType<typeof runFixRung>>;
+  try {
+    outcome = await runFixRung({
+      ...args,
+      escalationJudge: async () => ({ decision: "deliver", reason: "still stale" }),
+      deps: {
+        spawn: async () => workerResult(),
+        waitForCiGreen: async () => "green",
+        runReview: async (input) => {
+          reviewReports.push(input.report);
+          return {
+            state: "success",
+            criteria: [cappedCriterion()],
+            testTheater: false,
+            summary: "still capped",
+            floorDegraded: true,
+            capped: true,
+            keywordOnly: false,
+            planOnly: false,
+            headSha: "3306bbbb",
+            reviewerOutcome: "success",
+          };
+        },
+        fetchPrBody: async () => "## Acceptance\n- updated proof text",
+        push: () => {},
+        issues,
+        ledgerPath: ledgerPath(),
+        log: () => {},
+        say: () => {},
+        account: (result) => result,
       },
-      fetchPrBody: async () => "## Acceptance\n- updated proof text",
-      push: () => {},
-      issues,
-      ledgerPath: ledgerPath(),
-      log: () => {},
-      say: () => {},
-      account: (result) => result,
-    },
-  });
+    });
+  } finally {
+    fixtureRepo.cleanup();
+  }
   assert.equal(outcome.outcome, "escalated", "a still-stale proof after one repair reaches the existing exhaustion route");
   assert.equal(outcome.strikes, 1, "the shared cap permits exactly one repair");
   assert.deepEqual(reviewReports, ["## Acceptance\n- updated proof text"], "proof-discrimination re-reviews the actual PR body");

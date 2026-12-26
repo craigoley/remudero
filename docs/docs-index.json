@@ -1166,6 +1166,12 @@
       "grepHint": "Root-helper codemod rule suite: measured timing (W1-T12080)"
     },
     {
+      "path": "docs/forensics/run-child-pid-readers.md",
+      "title": "Run-child pid readers: which ones trust a bare pid",
+      "summary": "This page inventories the readers that act on a pid taken from a run child, or from a ledger row that records one.",
+      "grepHint": "Run-child pid readers: which ones trust a bare pid"
+    },
+    {
       "path": "docs/forensics/scope-judged-on-request-record.md",
       "title": "W1-T15484 fix-round scope acceptance record",
       "summary": "The W1-T15484 record is present at the locally tracked `remudero-ops`",
@@ -1944,6 +1950,12 @@
       "title": "Diagnose the missing spawn callback in the shell-less fix-round test",
       "summary": "The writable Codex retry reaches the real provider adapter, then native-cache ancestor validation throws before argv construction or the fixture's child-proces…",
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
+    },
+    {
+      "path": "docs/recon/slo-ladder-replay-over-refused-escalate-and-held-blocked-fixable-prs.md",
+      "title": "SLO ladder replay over refused-escalate and held blocked-fixable PRs (W1-T10990)",
+      "summary": "Recommendation: do not widen the entry gate. Making both dispositions eligible adds no",
+      "grepHint": "SLO ladder replay over refused-escalate and held blocked-fixable PRs (W1-T10990)"
     },
     {
       "path": "docs/recon/source-text-cash-cap-census.md",

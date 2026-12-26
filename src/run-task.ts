@@ -887,6 +887,7 @@ import {
   runCiParityAdmitted,
   runPreflightCoverage,
   runPreflightFast,
+  fastProfileFor,
   createPreflightStepLog,
   preflightStepLogPlan,
   runTreeAdvisoryLine,
@@ -901,7 +902,8 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
-import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, ratchetEmittedSteps, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
+import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
+import { ratchetEmittedSteps } from "./lib/merged-ratchet-worker.js";
 import {
   COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
   SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,
@@ -11738,12 +11740,15 @@ export function planTreeIsBehindMain(source: string, repoDir: string): boolean {
 
 export { feedbackLandingSweepRungs };
 
+/** W1-T18738: GitHub dropped a read's socket (PR 22865). Only a GET says this, so no write is left in doubt. */
+const LANDING_REVIEW_DROPPED_READ = /in-process read failed to reach GitHub: (?:UND_ERR_SOCKET|ECONNRESET|EPIPE|ETIMEDOUT)\b/;
+
 /**
  * Builds the {@link LandingReviewRequest} callback `daemonBoot` wires into `sweepFeedbackLanding` (W1-T3990) — exported so its parse/dispatch/log behaviour
  * is unit-testable without booting the full daemon. Parses the PR number out of `prUrl`; an unparseable URL logs and returns without calling
  * `runReviewCommand` at all. Reusing an open landing PR can request review every poll. Keep one request per PR in flight so a repeated poll does not
  * contend with its own review claim. The callback returns synchronously and releases the PR after settlement so later sweeps can retry. A non-zero exit
- * code or a rejection logs `feedback.landing_review.failed`. The review is registered with {@link trackInFlightReview} as a {@link LANDING_REVIEW_KIND}, so
+ * code or a rejection logs `feedback.landing_review.failed`; a dropped GitHub read runs the review once more first, logging `feedback.landing_review.retried`. The review is registered with {@link trackInFlightReview} as a {@link LANDING_REVIEW_KIND}, so
  * a restart drains or counts it and the sweep's pending ceiling can abort it. Falsifier: test/feedback-landing.test.ts's `makeLandingReviewRequest` cases.
  */
 export function makeLandingReviewRequest(
@@ -11763,7 +11768,13 @@ export function makeLandingReviewRequest(
     reviewing.add(prNumber);
     // The review runs in this process, so it registers where the restart drain and the sweep's pending ceiling look:
     // unregistered, a freshness exit killed it mid-run with nothing counted, and its claim held the PR until a takeover.
-    void track(() => runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" }).then(
+    const review = () => runReviewCommand(prNumber, ["--repo", repoSlug], { executionMode: "deterministic" });
+    void track(() => review().catch((error) => {
+      const dropped = String((error as Error)?.message ?? error);
+      if (!LANDING_REVIEW_DROPPED_READ.test(dropped)) throw error;
+      log("feedback.landing_review.retried", { pr_number: Number(prNumber), error: dropped });
+      return review();
+    }).then(
       (code) => {
         if (code !== 0) log("feedback.landing_review.failed", { pr_url: prUrl, exit_code: code });
       },
@@ -20041,7 +20052,11 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   // comment-load shape, 12s green). `--fast` stays accepted and is now a no-op, so every existing
   // call site and worker prompt is byte-identical; `--no-fast` is the escape, because a bound with
   // no escape is a wall and an operator on a slow host must still be able to push.
-  const fast = !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+  // W1-T15966: a repository with a registered fast profile (the sandbox) runs that profile, chosen by the identity resolved above.
+  const fastProfile = core ? undefined : fastProfileFor(project.repository);
+  const fast = fastProfile !== undefined && !rest.includes("--no-fast")
+    ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository }))
+    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
   // W1-T4108 — RIDE THE SAME `--no-fast` ESCAPE AS `fast` ABOVE. Both are further, GitHub-free
   // additions to the same default tier that #6677/#6687/#6690/#6693 (2026-09-23) show CI, not
   // preflight, was catching: console-parity/the two census suites cost seconds like every other
@@ -21694,14 +21709,17 @@ export async function defaultVerifyHumanCadenceResult(
     // rotations showed in a state file, so a judge that never escalates is caught.
     const auditStatePath = join(config.root, "state", "verify-human-release-audit.json");
     noteMeasurementCadencePhase("release_audit");
-    const audit = runReleaseAudit(readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine }) as unknown as Record<string, unknown>[], {
+    let unreadArchives = 0;
+    const auditRows = readLedgerUnionBounded(ledgerPath, { keep: isReleaseAuditLine, onUnreadArchive: () => { unreadArchives += 1; } });
+    const audit = runReleaseAudit(auditRows as unknown as Record<string, unknown>[], {
+      unreadArchives,
       appendRow: (row) => appendLedger(ledgerPath, row as LedgerLine),
       stageProposal: (proposal) => void stageInboxProposalOnce(registryPath, proposal),
       runId,
       readState: () => readReleaseAuditState(auditStatePath),
       writeState: (state) => writeAtomic(auditStatePath, JSON.stringify(state)),
     });
-    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind) } };
+    return { ...result, releaseAudit: { releases: audit.releases, escalations: audit.escalations, merged: audit.merged, failed: audit.failed, alerts: audit.alerts.map((a) => a.kind), unreadArchives } };
   } catch (e) {
     return {
       parked: 0,
@@ -37691,7 +37709,7 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
       // Per-judgment receipts precede parse retries; symbol-only identity preserves router inputs.
       const identity = { runId: `machine-judge-${nextLaneEpochMs()}`, taskId: input.planContext.taskId ?? "RISK-JUDGE" };
       const spawn = opts.spawn ?? ledgeredNonDispatchSpawn("risk-judge");
-      const record = (result: WorkerResult | undefined, assignmentId: string | undefined): void => {
+      const record = (result: WorkerResult | undefined, assignmentId: string | undefined, refused = false): void => {
         try {
           let resources: ReturnType<typeof benchmarkWorkerAttemptResources> | undefined;
           try { if (result) resources = benchmarkWorkerAttemptResources(result); }
@@ -37702,7 +37720,7 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
           opts.log("machine_judge.attempt_spend", {
             run_id: identity.runId, task_id: identity.taskId,
             ...attemptAssignmentJoin(assignmentId, result === undefined),
-            attempt_state: result ? "result" : assignmentId ? "failed" : "not-started",
+            attempt_state: result ? "result" : assignmentId && !refused ? "failed" : "not-started",
             accounting_source: "worker-result-estimate-not-invoice",
             provider: result?.provider === "claude" || result?.provider === "codex" || result?.provider === "cash" ? result.provider : "unknown",
             billing_mode,
@@ -37717,10 +37735,10 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
           let assignmentId: string | undefined;
           const recorded = new Set<string>();
           const recordedResults = new WeakSet<WorkerResult>();
-          const recordAttempt = (result: WorkerResult | undefined, id: string | undefined): void => {
+          const recordAttempt = (result: WorkerResult | undefined, id: string | undefined, refused = false): void => {
             // A fallback observer and final return can carry the same result object without IDs.
             if (result !== undefined && recordedResults.has(result) || id !== undefined && recorded.has(id)) return;
-            record(result, id);
+            record(result, id, refused);
             if (result !== undefined) recordedResults.add(result);
             if (id !== undefined) recorded.add(id);
           };
@@ -37737,7 +37755,8 @@ function productionFilingRiskJudge(opts: { repoRoot: string; log: (step: string,
             recordAttempt(result, result.selectionAssignmentId ?? assignmentId);
             return result;
           } catch (error) {
-            recordAttempt(undefined, assignmentId);
+            // W1-T15721: a refused start is not-started even when an assignment was observed, never failed.
+            recordAttempt(undefined, assignmentId, error instanceof WorkerNotStartedError);
             throw error;
           }
         } })(input);
@@ -37874,7 +37893,14 @@ export function productionVerifyHumanRelease(
     }
   });
   const riskJudge = (input: RiskJudgeInput): Promise<RiskJudgeVerdict> => {
-    judge ??= realRiskJudge({ mount: resolveRiskJudgeRoleMount(loadMounts(mountsPath(checkoutRoot))), cwd: checkoutRoot, settingsFile: join(checkoutRoot, "settings", "worker.json"), spawn: options.spawn ?? ledgeredNonDispatchSpawn("risk-judge"),
+    const rawSpawn = options.spawn ?? ledgeredNonDispatchSpawn("risk-judge");
+    // W1-T15721: a refused start gave no answer; throwing keeps it unavailable instead of a malformed judge answer.
+    const spawn: typeof spawnWorker = async (args) => {
+      const result = await rawSpawn(args);
+      if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+      return result;
+    };
+    judge ??= realRiskJudge({ mount: resolveRiskJudgeRoleMount(loadMounts(mountsPath(checkoutRoot))), cwd: checkoutRoot, settingsFile: join(checkoutRoot, "settings", "worker.json"), spawn,
       shadowLog: (step, fields) => appendLedger(ledgerPath, { run_id: runId, task_id: runId, step, ...fields }) });
     return judge(input);
   };
@@ -43888,6 +43914,44 @@ export function ledgerFreshnessExemption(
 }
 
 /**
+ * W1-T15748 — A BUNDLED REVIEW ASSESSES; IT NEVER SYNCS. A bundled main has no tsx loader (bin/rmd), so a self-sync re-exec of its `.ts` entry cannot
+ * start. The git runner stops at `merge`, so nothing moves: a checkout the check would have synced exits 1 naming the remedy, a refusal keeps its own
+ * message and exit 1, and every other status returns.
+ */
+export function bundledReviewFreshnessGate(
+  rest: string[],
+  repoDir: string,
+  env: NodeJS.ProcessEnv,
+  checkFreshness?: typeof checkCliFreshness,
+  ledgerPath?: () => string,
+): void {
+  // The assess-only git runner below switches off the check's own test-runner guard, so keep it here.
+  if (!checkFreshness && testRunnerOnItsOwnCheckout(repoDir, env)) return;
+  const sink = selfSyncRefusalSink("review", rest, ledgerPath);
+  const mergeBlocked = new Error("assess only: a bundled review never ff-merges");
+  const git = (args: string[]): string => {
+    if (args[0] === "merge") throw mergeBlocked;
+    return hostWorktreeGit(repoDir, args, { env: { GIT_OPTIONAL_LOCKS: "0" } });
+  };
+  const reexec = (): never => {
+    throw new Error("a bundled review never re-execs: its bundle has no tsx loader");
+  };
+  let result: ReturnType<typeof checkCliFreshness>;
+  try {
+    result = (checkFreshness ?? checkCliFreshness)(repoDir, env, { ...sink, git, reexec });
+  } catch (err) {
+    if (err !== mergeBlocked) throw err;
+    sink.warn?.("rmd review: this checkout is behind origin/main and a bundled review cannot sync itself. " +
+      "Run `rmd sync` (or `git pull --ff-only origin main`), then run the review again.");
+    sink.log?.("self_sync.refused", { reason: "bundled-behind" });
+    process.exit(1);
+  }
+  if (result.status !== "refused") return;
+  console.error(result.message);
+  process.exit(1);
+}
+
+/**
  * A PROMISE REJECTION THAT ESCAPED EVERY HANDLER — the fourth named halt, alongside {@link DAEMON_EXIT_STALE} (75), {@link DAEMON_EXIT_BLOCKED} (76) and
  * {@link DAEMON_EXIT_ENVIRONMENTAL} (77), and the same argument: a supervisor cannot read a message, only a number, so a halt worth telling apart gets its
  * own value. This one is NOT a routine outcome. It means an `await`-less code path threw somewhere nothing was watching, which under Node's default is an
@@ -44329,7 +44393,7 @@ function isOpsTaskPrBody(args: readonly string[]): boolean {
 
 // ── CLI entry (invoked by bin/rmd). Kept tiny; all logic is above/lib.
 async function main(
-  assessBrokerFreshness: () => void,
+  atEntry: { assessBroker: () => void; gateBundledReview: (rest: string[]) => void },
   // W1-T79/W1-T221: the freshness check is injectable so a `callMain` test can drive the
   // "refused" branch below (its console.error+process.exit can't otherwise be covered — in CI
   // the real check returns "guarded", never "refused"). Default = the real self-sync check.
@@ -44384,7 +44448,7 @@ async function main(
   // PAUSE validates its target locally; --fleet retains its independent authenticated Git path.
   if (inspectionArgv[0] !== "stop" && inspectionArgv[0] !== "pause"
     && selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
-    return withInstanceRegistryRuntime(() => main(assessBrokerFreshness, deps));
+    return withInstanceRegistryRuntime(() => main(atEntry, deps));
   }
   // FIRST, before argv is even read: a rejection escaping any line below (the freshness gate's
   // own spawns included) must reach a ledger row and a named exit code, not Node's default crash.
@@ -44487,7 +44551,9 @@ async function main(
     // `review`, `lint-plan` — all unchanged, all still fall to the `else`), but wrong for a verb
     // that only reads the ledger/state/plan and prints. `deploy/entrypoint.sh` detaches the
     // daemon's checkout on every boot, so these are exactly the verbs an operator reaches for on that host and finds refused until the next merge to `main`.
-    if (cmd === "gh-broker") assessBrokerFreshness();
+    if (cmd === "gh-broker") atEntry.assessBroker();
+  } else if (cmd === "review" && process.env.RMD_MAIN_ENTRY?.startsWith("bundle:")) {
+    atEntry.gateBundledReview(rest);
   } else {
     const freshness = (deps.checkFreshness ?? checkCliFreshness)(repoRoot, process.env, selfSyncRefusalSink(cmd, rest));
     if (freshness.status === "refused") {
@@ -44523,10 +44589,13 @@ async function main(
   );
 }
 
-// Wire the synchronous checkout assessment at the CLI entry. The daemon-loop census can reach
-// the name `main` through unrelated fields named `main`, but the CLI alone supplies this effect.
+// Wire the synchronous checkout assessments at the CLI entry. The daemon-loop census can reach
+// the name `main` through unrelated fields named `main`, but the CLI alone supplies these effects.
 function runTaskCli(deps?: Parameters<typeof main>[1]): Promise<void> {
-  return main(() => ledgerFreshnessExemption("gh-broker", repoRoot, process.env, deps?.checkFreshness), deps);
+  return main({
+    assessBroker: () => void ledgerFreshnessExemption("gh-broker", repoRoot, process.env, deps?.checkFreshness),
+    gateBundledReview: (rest) => bundledReviewFreshnessGate(rest, repoRoot, process.env, deps?.checkFreshness),
+  }, deps);
 }
 
 export { runTaskCli as main };

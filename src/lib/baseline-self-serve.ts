@@ -47,13 +47,17 @@ export function isSelfServeBaseline(path: string): boolean {
   return SELF_SERVE_BASELINES.some((row) => row.path === path);
 }
 
+/** A shard of the hosted test run, whose red can come from any suite. */
+const TEST_SHARD_CHECK = /^coverage-shard\b/;
+
 /** The self-serve ledgers a red check makes reachable this round. A failure whose log names other gates and not this
- *  one offers nothing; an empty log offers it, because the push-time judge decides what the edit may be. */
+ *  one offers nothing; an empty log offers it, because the push-time judge decides what the edit may be. W1-T19169: a
+ *  test shard runs the suite that refuses a stale row, so it offers the ledger only when its log names the file. */
 export function selfServeBaselinesForFailures(failures: readonly { name: string; logTail?: string }[]): RemedyFileForGate[] {
   const out: RemedyFileForGate[] = [];
   for (const row of SELF_SERVE_BASELINES) {
-    const named = failures.some((failure) => row.checks.includes(failure.name) &&
-      ((failure.logTail ?? "").trim() === "" || (failure.logTail ?? "").includes(row.gate) || (failure.logTail ?? "").includes(row.path)));
+    const named = failures.some(({ name, logTail = "" }) => (row.checks.includes(name) &&
+      (logTail.trim() === "" || logTail.includes(row.gate))) || ((row.checks.includes(name) || TEST_SHARD_CHECK.test(name)) && logTail.includes(row.path)));
     if (named) out.push({ path: row.path, job: row.gate });
   }
   return out;
@@ -181,12 +185,9 @@ export function judgeWriteOnlyBaselineEdit(input: {
 export type SelfServeGit = (args: string[], input?: string) => Promise<string>;
 
 
-/** The gate's own scanner, loaded only when a round adds a row: it pulls in a parser the fix loop otherwise never needs. */
-export async function ratchetEmittedSteps(sources: { path: string; text: string }[]): Promise<ReadonlyMap<string, unknown>> {
-  // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/merged-ratchet-verdict.ts imports its siblings.
-  const ratchet = await import("../../scripts/write-only-ledger-step-ratchet.mjs");
-  return (ratchet.scanLedgerSteps as (s: { path: string; text: string }[]) => { emitted: ReadonlyMap<string, unknown> })(sources).emitted;
-}
+/** Finds the steps `sources` emit, as the gate's own scanner does. The caller brings it (`ratchetEmittedSteps`, which scans on
+ *  a worker thread), since parsing every module takes seconds and most callers run on the daemon's loop. */
+export type LedgerStepScanner = (sources: { path: string; text: string }[]) => Promise<ReadonlySet<string> | ReadonlyMap<string, unknown>>;
 
 /** The push refusal a refused edit becomes, in the census-refusal shape: the ledger stays offered to the next strike. */
 export interface SelfServeRefusal {
@@ -237,7 +238,7 @@ export async function judgeSelfServeRound(git: SelfServeGit, input: {
   nextHead: string;
   declaredFiles: readonly string[];
   baseRef?: string;
-  scan?: (sources: { path: string; text: string }[]) => Promise<ReadonlySet<string> | ReadonlyMap<string, unknown>>;
+  scan: LedgerStepScanner;
 }): Promise<SelfServeRoundOutcome> {
   const watched = SELF_SERVE_BASELINES.map((row) => row.path).filter((path) => !input.declaredFiles.includes(path));
   if (watched.length === 0 || input.priorHead === input.nextHead) return { kind: "untouched" };
@@ -260,9 +261,8 @@ export async function judgeSelfServeRound(git: SelfServeGit, input: {
     const steps = recordOnlyStepsToCheck(before, after, main) ?? [];
     const presence = new Map<string, StepPresence>();
     if (steps.length > 0) {
-      const scan = input.scan ?? ratchetEmittedSteps;
-      const atHead = await scan(await readSrcAt(git, input.nextHead));
-      const atBase = await scan(await readSrcAt(git, base));
+      const atHead = await input.scan(await readSrcAt(git, input.nextHead));
+      const atBase = await input.scan(await readSrcAt(git, base));
       for (const step of steps) presence.set(step, { atHead: atHead.has(step), atBase: atBase.has(step) });
     }
     verdict = judgeWriteOnlyBaselineEdit({ before, after, main, presence });
