@@ -86,7 +86,14 @@ export async function readOpsFilingHistory(checkoutDir: string, commit: string, 
   const shallow = await attempt(["rev-parse", "--is-shallow-repository"]);
   if (shallow === undefined) return refusal("ops-filing-history-unreadable");
   if (shallow.trim() !== "false") return refusal("incomplete-ops-filing-history");
-  if (await attempt(["cat-file", "-e", `${commit}^{commit}`]) === undefined) return refusal("ops-commit-absent");
+  const holdsCommit = () => attempt(["cat-file", "-e", `${commit}^{commit}`]);
+  // W1-T18291: the snapshot is bound to a commit the checkout may not have fetched yet (the source reads the
+  // catalog's head, the checkout refreshes on its own cadence), which refused the read on every new commit.
+  // One fetch of that exact commit ends the cause; a commit still absent after it keeps the refusal row.
+  if (await holdsCommit() === undefined) {
+    await attempt(["fetch", "--quiet", "--no-tags", "origin", commit]);
+    if (await holdsCommit() === undefined) return refusal("ops-commit-absent");
+  }
   const history = await attempt(["log", "--first-parent", "--reverse", "--format=filing:%ct", "--no-renames", "-p", "--unified=0", commit, "--", OPS_TASK_SHARDS]);
   if (history === undefined) return refusal("ops-filing-history-unreadable");
   const filedAtByTaskId = ports.parseFilingDates(history);

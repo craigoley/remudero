@@ -72,7 +72,7 @@ import { buildFixSelfCheckPrompt, decideFixSelfCheck, fixSelfCheckUnclearedLines
 import { observeFeedbackInputs, type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
 import { observeAdmissionDisposition } from "../../lib/action-executor.js";
-import { fixLaneBenchmarkWork } from "../../lib/benchmark-run.js";
+import { fixLaneBenchmarkWork, taskRecordBenchmarkWork } from "../../lib/benchmark-run.js";
 import { captureCiRemedyComponent, EXPECTATION_REWRITE, readExpectationRewriteRefusal, recordCiRemedyExecution, skipBaseInheritedRound,
   testSourceAsJs, typeScriptReadMode, type TypeScriptReadMode, upsertCiRemedyRoundComment, type CiRemedyExecution } from "../../lib/ci-remedy-execution.js";
 import type { RiskJudgeInput, RiskJudgeVerdict } from "../../lib/risk-judge.js";
@@ -7710,7 +7710,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           const result = await runBoundedFixSelfCheck(host.runFixSelfCheck({ worktreePath: opts.worktreePath, commitSha,
             prompt: checkPrompt, timeoutMs, signal: bound.signal, mount: opts.reviewBase.reviewerMount,
             settingsFile: opts.settingsFile, config: opts.config, budgetUsd: opts.budgetUsd, runId: opts.runId, taskId: opts.taskId,
-            excludeProviders: preference.excludeProviders,
+            work: taskRecordBenchmarkWork(opts.task), excludeProviders: preference.excludeProviders,
           }), bound, timeoutMs);
           reviewerFields = selfCheckReviewerFields(preference, result.worker);
           if (result.worker) additionalFixCostUsd += deps.account(result.worker).costUsd ?? 0;
