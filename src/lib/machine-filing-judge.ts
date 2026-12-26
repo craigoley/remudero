@@ -686,10 +686,14 @@ export function renderRuledShard(
   // lint-plan --base also runs the machine-filing admission on every changed machine record, and a plain lintTask
   // skips it: at verify: auto it refuses unmerged depends_on, which verify: human parks past. Only what the
   // rewrite introduces counts, as above, so a reason the record already carried is not the ruling's to answer.
+  // W1-T19111: except a missing declared path, which the plan-PR preflight refused though the record already carried it,
+  // taking the whole landing with it. Only a code checkout (it holds package.json) can answer that; a named new-path
+  // approval is left to lint-plan, which holds its verified facts.
   if (admission !== undefined) {
     const admit = (t: Task) => machineFilingAdmissionViolations(t, { ...admission, releasedIds: new Set() });
     const held = new Set(admit(before));
-    const refusedBy = admit(reparsed).filter((r) => !held.has(r));
+    const answers = reparsed.new_path_approval_ref === undefined && admission.pathExists?.("package.json") === true;
+    const refusedBy = admit(reparsed).filter((r) => !held.has(r) || (answers && r.includes("exist in neither the checkout nor the base tree")));
     if (refusedBy.length > 0) return { refused: `${reparsed.id}: at verify: auto lint-plan's machine-filing admission refuses it (${refusedBy.join("; ")})`, lint: true };
   }
   return { contents };
@@ -1801,8 +1805,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   for (const items of [ruled, retire, withdraw, mechRetire] as { task: Task }[][]) ofGroup(items, landingOps);
   if (ruled.length === 0 && retire.length === 0 && withdraw.length === 0 && mechRetire.length === 0) return report;
 
-  const openLanding = async () => landingOps ? ports.openOpsWorkspace!() : ports.writeRoot === undefined ? ports.openWorkspace?.() : undefined;
-  let ws = await openLanding();
+  const ws = landingOps ? await ports.openOpsWorkspace!() : ports.writeRoot === undefined ? await ports.openWorkspace?.() : undefined;
   const root = ports.writeRoot ?? ws?.root;
   // An ops record's declared files are public code, which the ops checkout does not hold.
   const codeRoot = landingOps ? ports.codeRoot ?? root : root;
@@ -1980,58 +1983,27 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       for (const r of ruled) if (report.escalated.includes(r.task.id)) ports.stageProposal(machineJudgeProposal(r));
     }
     if (ws && landed.length > 0) {
-      const contents = new Map(landed.map((l) => [l.relPath, readFileSync(join(root, l.relPath), "utf8")]));
-      const landing = (records: typeof landed) => ({
-        paths: records.map((l) => l.relPath),
-        title: `chore(plan): the machine-filing judge rules on ${records.length} machine-filed task(s)`,
-        body: machineJudgePrBody(records),
+      const result = await ws.land({
+        paths: landed.map((l) => l.relPath),
+        title: `chore(plan): the machine-filing judge rules on ${landed.length} machine-filed task(s)`,
+        body: machineJudgePrBody(landed),
       });
-      let carried = landed;
-      const held: string[] = [];
-      let relandError: string | undefined;
-      let result = await ws.land(landing(carried));
-      // W1-T17745: the plan-PR preflight names the records it refused; each is held at its pin like any refused ruling,
-      // so it is judged again once it changes. W1-T19111: the others land again now, in a fresh workspace (the refused
-      // commit stays in the spent one). Each turn drops a record, so the loop ends.
-      for (;;) {
-        const refusals = isGardenLandRefused(result) ? result.refused : isGardenLandWaiting(result) ? result.refused ?? [] : [];
-        const reasons = new Map(carried.flatMap((l) => refusals.filter((f) => f.path === l.relPath).map((f) => [l.id, f.reason] as const)));
-        for (const [id, reason] of reasons) {
-          const task = plan.byId.get(id)!;
-          const byOperator = ruled.some((r) => r.task.id === id && r.byOperator);
-          if (byOperator) {
-            (state.refusedReleases ??= {})[id] = operatorReleasePin(task);
-            ports.stageProposal(refusedReleaseProposal(task, reason));
-          } else (state.declined ??= {})[id] = taskRulingPin(task);
-          report.refused.push(id);
-          held.push(id);
-          ports.log("machine_judge.refused", { task_id: id, reason, by_preflight: true, ...(byOperator ? { operator_release: true } : {}) });
-        }
-        dropFromReport(report, new Set(reasons.keys()));
-        carried = carried.filter((l) => !reasons.has(l.id));
-        if (reasons.size === 0 || carried.length === 0 || !isGardenLandRefused(result) || result.opened) break;
-        try {
-          const spent = ws!;
-          ws = undefined;
-          await spent.dispose();
-          ws = (await openLanding())!;
-          const stale = staleRulingPins(carried, mainRecords(ws.root, carried.map((l) => l.relPath)));
-          for (const r of stale) {
-            delete state.rulings[r.id];
-            ports.log("machine_judge.pin_stale", { task_id: r.id, pin: r.pin, main_pin: r.main_pin });
-          }
-          const staleIds = new Set(stale.map((r) => r.id));
-          dropFromReport(report, staleIds);
-          carried = carried.filter((l) => !staleIds.has(l.id));
-          if (carried.length === 0) break;
-          for (const l of carried) writeAtomic(join(ws.root, l.relPath), contents.get(l.relPath)!);
-          result = await ws.land(landing(carried));
-        } catch (e) {
-          // The holds above still stand and the refusal is still ledgered below, with why the second landing failed.
-          relandError = String((e as Error)?.message ?? e);
-          break;
-        }
+      // W1-T17745: the plan-PR preflight names the records it refused. Each is held at its pin like any refused ruling,
+      // so it is judged again once it changes; the others keep their saved rulings and land without it on the next pass.
+      const refusals = isGardenLandRefused(result) ? result.refused : isGardenLandWaiting(result) ? result.refused ?? [] : [];
+      const reasons = new Map(landed.flatMap((l) => refusals.filter((f) => f.path === l.relPath).map((f) => [l.id, f.reason] as const)));
+      for (const [id, reason] of reasons) {
+        const task = plan.byId.get(id)!;
+        const byOperator = ruled.some((r) => r.task.id === id && r.byOperator);
+        if (byOperator) {
+          (state.refusedReleases ??= {})[id] = operatorReleasePin(task);
+          ports.stageProposal(refusedReleaseProposal(task, reason));
+        } else (state.declined ??= {})[id] = taskRulingPin(task);
+        report.refused.push(id);
+        ports.log("machine_judge.refused", { task_id: id, reason, by_preflight: true, ...(byOperator ? { operator_release: true } : {}) });
       }
+      dropFromReport(report, new Set(reasons.keys()));
+      const carried = landed.filter((l) => !reasons.has(l.id));
       const ids = carried.map((l) => l.id);
       const repoRoot = dirname(dirname(dirname((ruled[0]?.task ?? retire[0]?.task ?? mechRetire[0]?.task ?? withdraw[0]!.task).sourcePath!)));
       if (isGardenLandWaiting(result)) {
@@ -2043,7 +2015,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         else report.unlanded = ids;
       }
       if (report.unlanded === undefined) ports.log("machine_judge.landed", { pr_url: report.prUrl ?? null, ids, ...(report.waiting ? { waiting: true } : {}) });
-      else ports.log("machine_judge.landing_refused", { ids, held, ...(relandError === undefined ? {} : { reland_error: relandError }) });
+      else ports.log("machine_judge.landing_refused", { ids, held: [...reasons.keys()] });
     }
   } finally {
     await ws?.dispose();
