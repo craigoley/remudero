@@ -203,6 +203,28 @@ test("W1-T14632 criterion 4: the board's glance spend today sums every rotation 
   assert.equal(unionDayCost, 95);
 });
 
+test("W1-T18758 criterion 2: the board snapshot's mergedToday counts a merge that lives only in a rotation cut today", (t) => {
+  const fixture = dayFixture();
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  assert.equal(liveRows(fixture).filter(row => row.verdict === "merged").length, 1);
+  const archived = readLedgerDayRows(fixture.stateDir, NOW_MS).rows.find(row => row.verdict === "merged" && row.run_id === "R1");
+  assert.ok(archived);
+  assert.equal(computeBoardSnapshot(boardDeps(fixture)).spend.mergedToday, 2);
+  assert.equal(createBoardSnapshotCache().get(boardDeps(fixture)).spend.mergedToday, 2);
+});
+
+test("W1-T18758 criterion 5: invariant:part-archive-spend-counted-once, a compacted part archive's spend is counted once", (t) => {
+  const fixture = dayFixture();
+  t.after(() => rmSync(fixture.root, { recursive: true, force: true }));
+  const part = join(fixture.stateDir, DAWN_ROTATION.replace(".ndjson.gz", "-part-000001.ndjson.gz"));
+  renameSync(join(fixture.stateDir, DAWN_ROTATION), part);
+  const day = readLedgerDayRows(fixture.stateDir, NOW_MS);
+  assert.deepEqual(day.read.unread, []);
+  assert.equal(day.rows.filter(row => row.run_id === REPLAYED.run_id).length, 1);
+  assert.ok(day.rows.some(row => row.run_id === "R2" && row.cost_usd === 30));
+  assert.equal(computeBoardSnapshot(boardDeps(fixture)).spend.spendTodayUsd, 95);
+});
+
 test("W1-T14632 criterion 5: invariant:a-day-under-the-ceiling-dispatches-as-today", (t) => {
   // The gate's half (a day under the ceiling dispatches, no deferral row; no rotation, origin/main's governor figures)
   // is in test/cost-governor.test.ts. Here: no rotation, and every other reader's figure is origin/main's.
@@ -261,7 +283,9 @@ test("W1-T14632 criterion 7: invariant:other-cost-readers-unchanged", (t) => {
   assert.equal(glanceSpendScanCount() - before, 1);
   assert.deepEqual(second, first);
   assert.equal(first.spendTodayUsd, 95);
-  assert.deepEqual({ ...first, spendTodayUsd: plain.spendTodayUsd }, plain);
+  assert.equal(first.mergedToday, 2);
+  assert.equal(plain.mergedToday, 1);
+  assert.deepEqual({ ...first, spendTodayUsd: plain.spendTodayUsd, mergedToday: plain.mergedToday }, plain);
   assert.equal(plain.spendTodayUsd, deriveDayCostUsd([...lines], NOW_MS));
 });
 
