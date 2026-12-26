@@ -8322,6 +8322,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (scopeMainOwned.length > 0 && landing?.landed !== false && deps.updateBranch && prNumber !== undefined) {
         const refresh = { pr_number: prNumber, head_sha: priorHeadSha, red_checks: [...new Set((currentCiFailures ?? []).map((f) => f.name))],
           test_files: [], matching_base_files: scopeMainOwned, method: "merge", reason: "scope-main-owned" };
+        deps.log(REFRESH_DECIDED_STEP, forcedRefreshFields({
+          prNumber, headSha: priorHeadSha, forcedBy: "fix-scope-main-owned", nowMs: systemClock.now(),
+        }));
         try {
           const updated = await deps.updateBranch(prNumber);
           if (updated.ok) {
