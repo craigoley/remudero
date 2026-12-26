@@ -273,13 +273,19 @@ const READ_MODEL_LEGACY_VIEW_READS: Readonly<Record<string, string>> = { "/v1/st
  */
 const READ_MODEL_INSTANCE_VIEW_READS: Readonly<Record<string, string>> = { "/v1/escalation/threads": NOW_VIEW_NAME };
 /**
- * W1-T19222: routes that answer from a view's body and whose path does not name it: `/v1/registry`, and each read of the operator
- * agent. The heavy lane builds such a view only for its own routes. {@link viewsReadBy} leaves them out, so their pace stays as it is.
+ * W1-T19222: the reads that answer from a view's body and whose path does not name it, by view: `/v1/registry`, and each operator
+ * agent GET that takes its rows from the read model (operator-agent.ts `servedGet`). Its other routes, `ask` among them, read no
+ * view. The heavy lane builds such a view only for these reads. {@link viewsReadBy} leaves them out, so their pace stays as it is.
+ * `/v1/operator-activity` and `/v1/action-results` take a fresh body when there is one and answer without it, so they need none.
  */
-const readsUnnamedView = (path: string, view: string): boolean => {
-  const route = path.split("?")[0]!.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
-  return view === INSTANCES_VIEW_NAME ? route === "/v1/registry" : view === OPERATOR_AGENT_ROWS_VIEW && route.startsWith("/v1/operator-agent/");
+export const READ_MODEL_UNNAMED_VIEW_READS: Readonly<Record<string, ReadonlySet<string>>> = {
+  [INSTANCES_VIEW_NAME]: new Set(["/v1/registry"]),
+  [OPERATOR_AGENT_ROWS_VIEW]: new Set(["actions", "consequences", "context", "delegations", "emergency/status", "experiments", "follow-ups",
+    "intent-plans", "preferences", "promotions", "proposals", "settings"].map((name) => `/v1/operator-agent/${name}`)),
 };
+/** Whether `path` is one of those reads of `view`. Another project's copy of a route answers from that project's own ledger. */
+const readsUnnamedView = (path: string, view: string, core: string | undefined): boolean =>
+  READ_MODEL_UNNAMED_VIEW_READS[view]?.has(path.split("?")[0]!.replace(`/v1/i/${core}/`, "/v1/")) === true;
 /** Work outstanding without a commit for this long is stalled; serve watches silent workers too. */
 export const READ_MODEL_STALL_MS = 60_000;
 /**
@@ -2945,7 +2951,7 @@ export function threadViews(opts: {
   /** Whether a read of `path` needs the unit. A read of one project's copy of a view needs that project's unit alone. */
   const pathNeedsUnit = (path: string, id: string): boolean => {
     const { view, instance } = unitOf(id);
-    if (readsUnnamedView(path, view)) return true;
+    if (readsUnnamedView(path, view, coreName)) return true;
     if (!viewsReadBy(path, [view], undefined, coreName).includes(view)) return false;
     const scope = readScopeOf(path, coreName);
     return scope.direct !== view || scope.instance === undefined || instance === undefined || scope.instance === instance;
@@ -2953,7 +2959,7 @@ export function threadViews(opts: {
   const askedUnit = (id: string): boolean => [...askedPaths].some((path) => pathNeedsUnit(path, id));
   let lexicon: Set<string> | undefined;
   /** Whether `path` reads any view at all; most routes of serve read none, and are not kept. */
-  const pathReadsView = (path: string): boolean => [INSTANCES_VIEW_NAME, OPERATOR_AGENT_ROWS_VIEW].some((view) => readsUnnamedView(path, view)) ||
+  const pathReadsView = (path: string): boolean => Object.keys(READ_MODEL_UNNAMED_VIEW_READS).some((view) => readsUnnamedView(path, view, coreName)) ||
     viewsReadBy(path, [...(lexicon ??= readModelViewLexicon(opts.data.instances)), ...[...heavyUnits].map((id) => unitOf(id).view)], undefined, coreName).length > 0;
   const reclaim = (lane: Lane, reason: "exit" | "respawn"): void => {
     const survivor = other(lane);

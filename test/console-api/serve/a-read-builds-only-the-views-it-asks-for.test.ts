@@ -8,7 +8,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { Worker } from "node:worker_threads";
 import type { Clock } from "#src/lib/clock.js";
-import { READ_MODEL_COMPARE_EVERY_MS, READ_MODEL_HEAVY_IDLE_MS, threadViews } from "#src/lib/read-model-worker.js";
+import { buildOperatorAgentRoutes } from "#src/lib/operator-agent.js";
+import { READ_MODEL_COMPARE_EVERY_MS, READ_MODEL_HEAVY_IDLE_MS, READ_MODEL_UNNAMED_VIEW_READS, threadViews } from "#src/lib/read-model-worker.js";
 import { trackWorkerThreads } from "#src/lib/worker-heaps.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
 
@@ -148,12 +149,14 @@ test("W1-T19222 criterion 3: a read of a path that needs no large view leaves th
 test("W1-T19222: a view that a route reads without naming it is built for that route's reads alone", async (t) => {
   const units: Unit[] = [...UNITS, ["operator-agent-rows"], ["instances"], ["host"]];
   const s = await started(t, "asks-unnamed", [], units);
-  for (const path of ["/v1/operator-agentless/x", "/v1/registry/x"]) assert.deepEqual(s.lanes.read(path), { woke: "none" }, path);
+  const wakesNothing = ["/v1/operator-agent/ask", "/v1/operator-agent/proposals/x", "/v1/operator-agentless/x", "/v1/registry/x",
+    "/v1/i/site/registry", "/v1/i/site/operator-agent/emergency/status"];
+  for (const path of wakesNothing) assert.deepEqual(s.lanes.read(path), { woke: "none" }, path);
   s.lanes.read("/v1/views/now?instance=core");
   await s.settled();
   assert.deepEqual(s.built(), ["now@core"], "another page's read hands over none of them");
   assert.equal(s.said("read_model.view_lane_restarted")[0]!.handed, 1);
-  for (const [path, view] of [["/v1/operator-agent/emergency/status", "operator-agent-rows"], ["/v1/i/site/registry", "instances"], ["/v1/views/host", "host"]] as const) {
+  for (const [path, view] of [["/v1/operator-agent/emergency/status", "operator-agent-rows"], ["/v1/i/core/registry?fresh=1", "instances"], ["/v1/views/host", "host"]] as const) {
     s.lanes.read(path);
     await s.settled();
     assert.equal(s.built().at(-1), view, path);
@@ -175,6 +178,22 @@ test("W1-T19222: a view that a route reads without naming it is built for that r
     await after.settled();
     assert.deepEqual(after.built(), want, name);
   }
+});
+
+test("W1-T19222: the operator agent reads that wake its view are the reads that answer from it", async (t) => {
+  const dir = readModelFixtureDir(t, "asks-operator-agent").dir;
+  let asked = 0;
+  const panelRows = { read: () => { asked++; return Promise.resolve({ reason: "warming", sources: [] }); }, noteWrite: () => undefined };
+  const routes = buildOperatorAgentRoutes({ ledgerPath: join(dir, "ledger.ndjson"), panelRows } as never);
+  const answering: string[] = [];
+  for (const route of routes.filter(({ scope }) => scope === "read")) {
+    asked = 0;
+    const response = { setHeader: () => response, writeHead: () => response, end: () => response };
+    // A route that does not ask for the rows works on without a real request, and how that ends says nothing here.
+    try { await route.handler({ url: route.path, headers: {} } as never, response as never, {} as never); } catch (error) { void error; }
+    if (asked > 0) answering.push(route.path);
+  }
+  assert.deepEqual(answering.sort(), [...READ_MODEL_UNNAMED_VIEW_READS["operator-agent-rows"]!].sort());
 });
 
 test("W1-T19222 criterion 4: a view that is still being compared gets its hourly comparison while the lane runs for other views", async (t) => {
