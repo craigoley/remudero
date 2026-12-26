@@ -182,6 +182,31 @@ test("fix-lineage cadence: a significant arm pair mints one proposal naming its 
     const filed = await read(dir, "fix.lineage_replay.proposal");
     assert.deepEqual(filed.map(row => [row.proposal_id, resolveProducerIdentity(String(row.task_id)).displayName]),
       [["fix-lineage:A-over-B", "Measurement Cadence"]]);
+    // More cases under the same winner: the one open proposal restates its counts, p-value and medians.
+    for (let i = 0; i < 8; i++) seed(dir, finished(`more${i}`, { A: "pass", B: "fail" }, { A: 0.7, B: 3 }));
+    const grown = await cadence(dir).fire();
+    assert.deepEqual([grown.status, grown.mintedProposalIds, grown.supersededProposalIds], ["measured", [], []]);
+    const [restated, ...extra] = proposals(dir);
+    assert.deepEqual(extra, []);
+    assert.equal(restated!.id, "fix-lineage:A-over-B");
+    assert.deepEqual(restated!.evidenceAnchors, proposal!.evidenceAnchors);
+    assert.match(restated!.summary, /A alone passed 14, B alone passed 0, of 15; exact McNemar p=0\.0001220703125\. /);
+    assert.match(restated!.summary, /arm A median tokens 100, notional USD 0\.7, wall ms 10; arm B median tokens 300, notional USD 3, wall ms 30/);
+    assert.equal((await read(dir, "fix.lineage_replay.proposal")).length, 1, "a restated proposal is not a new filing");
+  });
+});
+
+test("fix-lineage cadence: an open proposal says when its readout is no longer significant", async () => {
+  await withTempDir("t16370", async dir => {
+    for (let i = 0; i < 6; i++) seed(dir, finished(`k${i}`, { A: "pass", B: "fail" }));
+    await cadence(dir).fire();
+    assert.doesNotMatch(proposals(dir)[0]!.summary, /no longer below/);
+    // B now leads 7 to 6, which is not significant: no direction is filed, and the open one shows the numbers.
+    for (let i = 0; i < 7; i++) seed(dir, finished(`r${i}`, { A: "fail", B: "pass" }));
+    const faded = await cadence(dir).fire();
+    assert.deepEqual([faded.status, faded.mintedProposalIds, faded.supersededProposalIds], ["measured", [], []]);
+    assert.deepEqual(proposals(dir).map(p => p.id), ["fix-lineage:A-over-B"]);
+    assert.match(proposals(dir)[0]!.summary, /A alone passed 6, B alone passed 7, of 13; exact McNemar p=1, no longer below 0\.05\./);
   });
 });
 
@@ -199,10 +224,16 @@ test("fix-lineage cadence: an unchanged readout mints nothing and a reversed one
     assert.deepEqual(reversed.supersededProposalIds, ["fix-lineage:A-over-B"]);
     assert.deepEqual(proposals(dir).map(p => p.id), ["fix-lineage:B-over-A"]);
     assert.match(proposals(dir)[0]!.summary, /Supersedes fix-lineage:A-over-B\./);
+    const superseding = proposals(dir);
+    await f.fire();
+    assert.deepEqual(proposals(dir), superseding, "an unchanged readout leaves the superseding proposal as it was");
     // Retired by the operator: the same direction is not filed again.
     updateProposalRegistry(join(dir, "inbox-proposals.json"), () => []);
     assert.deepEqual(proposals(dir), []);
     assert.deepEqual((await f.fire()).mintedProposalIds, []);
+    seed(dir, finished("later", { A: "fail", B: "pass" }));
+    assert.deepEqual((await f.fire()).mintedProposalIds, []);
+    assert.deepEqual(proposals(dir), [], "new cases under the same winner do not bring a retired proposal back");
   });
 });
 

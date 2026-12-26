@@ -1512,38 +1512,44 @@ function mintFixLineageProposals(rows: readonly Record<string, unknown>[], state
     return `arm ${arm} median tokens ${m.tokens}, notional USD ${m.notionalCostUsd}, wall ms ${m.wallMs}`;
   };
   const filed = new Map(rows.flatMap(row => row.step === FIX_LINEAGE_PROPOSAL_STEP ? [[row.pair, row.proposal_id] as const] : []));
+  const everFiled = new Set(rows.flatMap(row => row.step === FIX_LINEAGE_PROPOSAL_STEP ? [row.proposal_id] : []));
   const found = fixLineagePairs(completed).flatMap(p => {
-    if (p.pairs === 0 || p.pValue >= FIX_LINEAGE_SIGNIFICANCE_P) return [];
-    const [winner, loser, wins, losses] = p.paidOnly > p.controlOnly
+    const pair = `${p.left}/${p.right}`, last = filed.get(pair), significant = p.pValue < FIX_LINEAGE_SIGNIFICANCE_P;
+    if (p.pairs === 0 || (!significant && last === undefined)) return [];
+    // A readout that is no longer significant files no direction; it only restates the one already filed.
+    const leftWins = significant ? p.paidOnly > p.controlOnly : last === `fix-lineage:${p.left}-over-${p.right}`;
+    const [winner, loser, wins, losses] = leftWins
       ? [p.left, p.right, p.paidOnly, p.controlOnly] as const : [p.right, p.left, p.controlOnly, p.paidOnly] as const;
-    const pair = `${p.left}/${p.right}`, id = `fix-lineage:${winner}-over-${loser}`;
-    if (filed.get(pair) === id) return [];
-    const reverse = `fix-lineage:${loser}-over-${winner}`;
+    const id = `fix-lineage:${winner}-over-${loser}`, reverse = `fix-lineage:${loser}-over-${winner}`;
     const summary = `fix-lineage: arm ${winner} over arm ${loser}. Discordant pairs: ${winner} alone passed ${wins}, ` +
-      `${loser} alone passed ${losses}, of ${p.pairs}; exact McNemar p=${Number(p.pValue.toPrecision(12))}. ${costs(winner)}; ` +
+      `${loser} alone passed ${losses}, of ${p.pairs}; exact McNemar p=${Number(p.pValue.toPrecision(12))}` +
+      `${significant ? "" : `, no longer below ${FIX_LINEAGE_SIGNIFICANCE_P}`}. ${costs(winner)}; ` +
       `${costs(loser)}. A recommendation only: fix routing is unchanged until an operator adopts a lineage default.` +
-      (filed.get(pair) === reverse ? ` Supersedes ${reverse}.` : "");
-    return [{ pair, id, reverse, summary }];
+      (everFiled.has(reverse) ? ` Supersedes ${reverse}.` : "");
+    return [{ pair, id, reverse, summary, unfiled: last !== id }];
   });
   const mintedProposalIds: string[] = [];
   const supersededProposalIds: string[] = [];
   if (found.length === 0) return { mintedProposalIds, supersededProposalIds };
   updateProposalRegistry(join(stateDir, "inbox-proposals.json"), (current) => {
     let next = current;
-    for (const { id, reverse, summary } of found) {
+    for (const { id, reverse, summary, unfiled } of found) {
       if (next.some(p => p.id === reverse)) {
         next = next.filter(p => p.id !== reverse);
         supersededProposalIds.push(reverse);
       }
-      if (next.some(p => p.id === id)) continue;
+      const open = next.find(p => p.id === id);
+      // New cases under the same winner move the numbers, so an open proposal always states the current readout.
+      if (open && open.summary !== summary) next = next.map(p => p === open ? { ...p, summary } : p);
+      if (open || !unfiled) continue;
       next = [...next, { id, summary, evidenceAnchors: [{ description: "the lineage replay that measured it is in the tree",
         pattern: "fixLineageReplayCommand", path: "src/lib/fix-lineage-replay.ts" }] }];
       mintedProposalIds.push(id);
     }
     return next === current ? null : next;
   });
-  for (const { pair, id } of found) {
-    appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `FIX-LINEAGE-${systemClock.now()}`, task_id: "measurement-cadence",
+  for (const { pair, id, unfiled } of found) {
+    if (unfiled) appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `FIX-LINEAGE-${systemClock.now()}`, task_id: "measurement-cadence",
       lane: "measurement-cadence", step: FIX_LINEAGE_PROPOSAL_STEP, pair, proposal_id: id });
   }
   return { mintedProposalIds, supersededProposalIds };
