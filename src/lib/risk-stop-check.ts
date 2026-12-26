@@ -124,6 +124,7 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge): 
   const mainSha = await deps.main.commit();
   const shown: string[] = [];
   let refusal = "";
+  let partly: RiskStopVerdict | undefined;
   for (let asks = 1; asks <= RISK_STOP_CHECK_MAX_ASKS; asks++) {
     const last = asks === RISK_STOP_CHECK_MAX_ASKS ? ["This is the last ask. Answer every finding from what you have."] : [];
     const reply = parseRiskStopReply(await deps.ask(buildRiskStopPrompt(stop, change, mainSha, [
@@ -147,11 +148,13 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge): 
       return line === undefined ? [] : [{ finding: stop.findings[n - 1]!, path: a.path, line, quote: a.quote, why: a.why }];
     });
     const reasons = [...reply.answers.values()].map((a) => a.why);
-    if (faults.length > 0) return { label: "confirmed", faults, reasons, asks };
     if (real.length === 0) return { label: "false_alarm", faults, reasons, asks };
-    refusal = `main does not hold the quoted line at ${real.map(([, a]) => a.path || "an unnamed file").join(", ")}`;
+    // A fault without its place is asked for again; the ones that were shown are kept if the asks run out.
+    if (faults.length > 0) partly = { label: "confirmed", faults, reasons, asks };
+    if (partly !== undefined && (faults.length === real.length)) return partly;
+    refusal = `main does not hold the quoted line, whole and word for word, at ${real.filter(([n]) => !faults.some((f) => f.finding === stop.findings[n - 1])).map(([, a]) => a.path || "an unnamed file").join(", ")}`;
   }
-  return { label: "unproven", faults: [], reasons: [refusal], asks: RISK_STOP_CHECK_MAX_ASKS };
+  return partly ?? { label: "unproven", faults: [], reasons: [refusal], asks: RISK_STOP_CHECK_MAX_ASKS };
 }
 
 /** The entry's id is the fault's place, so two pull requests stopped for one fault file one entry. */
@@ -161,11 +164,11 @@ export function riskStopEntryId(stop: MergedRiskStop, fault: Pick<RiskStopFault,
   return `evidence-risk-stop-${repo}-${place}`;
 }
 
-export function riskStopEntry(stop: MergedRiskStop, verdict: RiskStopVerdict, mainSha: string): string {
+function riskStopEntry(stop: MergedRiskStop, fault: RiskStopFault, mainSha: string): string {
   return [
     `The risk judge stopped ${stop.key} at ${stop.headSha.slice(0, 12)}, and the pull request has merged. A second look at main (${mainSha.slice(0, 12)}) finds the fault there. ` +
       "Triage: file one task that fixes it, with a test that fails on this fault.",
-    ...verdict.faults.flatMap((f) => ["", `- ${f.path}:${f.line}: ${f.why}`, `  line: ${f.quote}`, `  finding: ${f.finding}`]),
+    "", `- ${fault.path}:${fault.line}: ${fault.why}`, `  line: ${fault.quote}`, `  finding: ${fault.finding}`,
   ].join("\n");
 }
 
@@ -176,18 +179,17 @@ export interface RiskStopFiling extends RiskStopJudge {
   judgeModel: string;
 }
 
-/** Check one stop, file its fault once, then write its label. The label comes last: a filing that failed is tried again. */
+/** Check one stop, file each fault it shows once, then write its label. The label comes last: a filing that failed is tried again. */
 export async function settleRiskStop(stop: MergedRiskStop, deps: RiskStopFiling): Promise<RiskStopVerdict> {
   const verdict = await checkRiskStop(stop, deps);
   const mainSha = await deps.main.commit();
-  let entry: string | undefined;
-  if (verdict.label === "confirmed") {
-    entry = riskStopEntryId(stop, verdict.faults[0]!);
-    if (deps.ports.read(entry) === undefined) await deps.ports.stage(entry, riskStopEntry(stop, verdict, mainSha));
+  const entries = new Map(verdict.faults.map((fault) => [riskStopEntryId(stop, fault), fault]));
+  for (const [id, fault] of entries) {
+    if (deps.ports.read(id) === undefined) await deps.ports.stage(id, riskStopEntry(stop, fault, mainSha));
   }
   deps.log(RISK_STOP_CHECKED_STEP, {
     pull_request: stop.key, pr_number: stop.prNumber, head_sha: stop.headSha, label: verdict.label, decided_by: "main_check",
-    judge_model: deps.judgeModel, evidence_sha: mainSha, findings: stop.findings, asks: verdict.asks, reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), ...(entry === undefined ? {} : { feedback_id: entry }),
+    judge_model: deps.judgeModel, evidence_sha: mainSha, findings: stop.findings, asks: verdict.asks, reasons: verdict.reasons, places: verdict.faults.map((f) => `${f.path}:${f.line}`), feedback_ids: [...entries.keys()],
     cost_usd: deps.spentUsd(),
   });
   return verdict;

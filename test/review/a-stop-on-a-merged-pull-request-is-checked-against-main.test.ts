@@ -72,7 +72,7 @@ test("W1-T19073 criterion 1: a stop whose fault main still holds becomes one fix
   assert.equal(f.entries.size, 1);
   const [[id, raw]] = [...f.entries] as [[string, string]];
   assert.match(raw, /src\/a\.ts:2: it retries for good[\s\S]*finding: the retry never ends/);
-  assert.deepEqual([f.labels[0]!.step, f.labels[0]!.label, f.labels[0]!.feedback_id, f.labels[0]!.cost_usd], ["risk_judge.stop_checked", "confirmed", id, 0.02]);
+  assert.deepEqual([f.labels[0]!.step, f.labels[0]!.label, f.labels[0]!.feedback_ids, f.labels[0]!.cost_usd], ["risk_judge.stop_checked", "confirmed", [id], 0.02]);
   assert.deepEqual([f.labels[0]!.decided_by, f.labels[0]!.evidence_sha, f.labels[0]!.findings, f.labels[0]!.places], ["main_check", MAIN, ["the retry never ends"], ["src/a.ts:2"]]);
 
   await f.pass([merged(1), merged(2)]);
@@ -81,6 +81,19 @@ test("W1-T19073 criterion 1: a stop whose fault main still holds becomes one fix
 
   await f.pass([merged(1), merged(2)]);
   assert.equal(f.prompts.length, 2, "a labelled stop is not checked again");
+});
+
+test("W1-T19073 criterion 1: two stops that share one fault still file each fault that only one of them names", async (t) => {
+  const NO_CAP = "  const cap = undefined;", NO_LOG = "  catch (e) { return; }";
+  const answers = (...quotes: string[]): string => `STOP_CHECK ${JSON.stringify({ answers: quotes.map((quote, i) =>
+    ({ finding: i + 1, real: true, why: `fault ${i + 1}`, path: "src/a.ts", quote })) })}`;
+  const two = { reasons: ["the retry never ends", "another fault"] };
+  const f = checker(t, [stopRow(1, two), stopRow(2, two)], [answers(LOOP, NO_CAP), answers(LOOP, NO_LOG)], { "src/a.ts": `${LOOP}\n${NO_CAP}\n${NO_LOG}\n` });
+  await f.pass([merged(1), merged(2)]);
+  await f.pass([merged(1), merged(2)]);
+  assert.equal(f.entries.size, 3, "the shared fault once, and each of the other two");
+  for (const place of [1, 2, 3]) assert.equal([...f.entries.values()].filter((raw) => raw.includes(`src/a.ts:${place}: `)).length, 1);
+  assert.deepEqual(f.labels.map((row) => [(row.feedback_ids as string[]).length, row.places]), [[2, ["src/a.ts:1", "src/a.ts:2"]], [2, ["src/a.ts:1", "src/a.ts:3"]]]);
 });
 
 test("W1-T19073 criterion 2: a stop that main disproves is a false alarm and files nothing", async (t) => {
@@ -93,10 +106,25 @@ test("W1-T19073 criterion 2: a stop that main disproves is a false alarm and fil
 test("W1-T19073 criterion 3: a fault the judge cannot show on main files nothing and is no false alarm", async (t) => {
   const f = checker(t, [stopRow(1)], [real({ quote: "a line main does not hold" }), "no marked line", real({ path: "src/gone.ts" })]);
   await f.pass([merged(1)]);
-  assert.match(f.prompts[1]!, /was refused: main does not hold the quoted line at src\/a\.ts/);
+  assert.match(f.prompts[1]!, /was refused: main does not hold the quoted line, whole and word for word, at src\/a\.ts/);
   assert.match(f.prompts[2]!, /was refused: the answer has no STOP_CHECK line/);
   assert.deepEqual(f.labels.map((row) => [row.label, row.asks]), [["unproven", 3]]);
   assert.equal(f.entries.size, 0);
+});
+
+test("W1-T19073 criterion 3: a fragment of a line is no place, and a fault without its place is asked for again", async (t) => {
+  const main = { "src/a.ts": `function a() {\n  if (guard) return true;\n${LOOP}\n}\n` };
+  const fragment = real({ quote: "return true;" });
+  const f = checker(t, [stopRow(1)], [fragment, fragment, fragment], main);
+  await f.pass([merged(1)]);
+  assert.deepEqual([f.labels[0]!.label, f.entries.size], ["unproven", 0]);
+
+  const both = `STOP_CHECK ${JSON.stringify({ answers: [{ finding: 1, real: true, why: "it retries for good", path: "src/a.ts", quote: LOOP },
+    { finding: 2, real: true, why: "it says yes", path: "src/a.ts", quote: "return true;" }] })}`;
+  const g = checker(t, [stopRow(1, { reasons: ["the retry never ends", "it says yes"] })], [both, both, "no marked line"], main);
+  await g.pass([merged(1)]);
+  assert.match(g.prompts[1]!, /was refused: main does not hold the quoted line, whole and word for word, at src\/a\.ts\./);
+  assert.deepEqual([g.labels[0]!.label, g.labels[0]!.places, g.entries.size], ["confirmed", ["src/a.ts:3"], 1]);
 });
 
 test("W1-T19073 criterion 4: the judge gets the part of main that it asks for", async (t) => {
