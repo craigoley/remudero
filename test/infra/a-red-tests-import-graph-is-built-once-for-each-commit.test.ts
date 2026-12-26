@@ -41,6 +41,13 @@ test("main's import graph is built once for all the red pull requests that are a
   assert.equal(git.listed.length, 3, "a later pass reads neither commit again");
   await importClosureAt("/repo-two", git.text, [main], ASKED);
   assert.equal(git.listed.length, 4, "another repository's graph is its own");
+
+  const crowd = fakeGit();
+  const newMain = sha("d");
+  const ask = (head: string) => importClosureAt("/repo-five", crowd.text, [newMain, sha(head)], ASKED);
+  assert.deepEqual(await Promise.all(["1", "2", "3", "4", "5", "6"].map(ask)), Array(6).fill(REACHED));
+  await ask("7");
+  assert.equal(crowd.listed.filter((rev) => rev === newMain).length, 1, "more asks at once than graphs are kept never drop main's");
 });
 
 test("a kept import graph is dropped when four newer ones are kept, and a graph in use stays", async () => {

@@ -61,8 +61,8 @@ export async function importClosureAt(
   repoDir: string, gitText: GitText, revs: readonly string[], testFiles: readonly string[],
 ): Promise<Map<string, Set<string>>> {
   const closure = new Map<string, Set<string>>();
-  for (const rev of revs) {
-    const graph = await importGraphAt(repoDir, gitText, rev);
+  // Asked for together, so that of many asks at once each one names main again just before its own head.
+  for (const graph of await Promise.all(revs.map((rev) => importGraphAt(repoDir, gitText, rev)))) {
     for (const test of testFiles.filter((file) => graph.has(file))) {
       const reached = closure.get(test) ?? new Set<string>();
       const visited = new Set([test]);
