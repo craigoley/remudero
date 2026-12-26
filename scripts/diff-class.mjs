@@ -833,8 +833,10 @@ export function censusSuiteFiles(changedFiles, root = REPO_ROOT, unresolved = ne
  *  Only the head: a fixture quoted further down imports modules that exist nowhere. */
 export function unresolvedImports(content, testDir, root) {
   const lost = [];
-  const statement = /(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*import\s[^"';]*["']([^"']+)["'](?:\s*with\s*\{[^}]*\})?;?/y;
-  for (let m = statement.exec(content); m !== null; m = statement.exec(content)) {
+  // One blank, comment or import statement at a time: one pattern for a whole run of them can backtrack.
+  const part = /\s+|\/\/[^\n]*|\/\*[\s\S]*?\*\/|import\s[^"';]*["']([^"']+)["'](?:\s*with\s*\{[^}]*\})?;?/y;
+  for (let m = part.exec(content); m !== null; m = part.exec(content)) {
+    if (m[1] === undefined) continue;
     const abs = /^[.#]/.test(m[1]) ? repoImportPath(m[1], testDir, root) : undefined;
     if (abs === undefined) continue;
     if (!sourceSpellings(abs).some((path) => fs.statSync(path, { throwIfNoEntry: false })?.isFile())) {
