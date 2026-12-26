@@ -124,7 +124,7 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   "src/lib/benchmark-run.ts": { count: 1, reason: "CHECKOUT: executingHarnessRevision reads the harness checkout (-C cwd)" },
   "src/lib/branch-reaper.ts": { count: 5, reason: "CHECKOUT: the reaper's injected exec(\"git\", …) steps run in the managed checkout" },
   "src/lib/ci-friction-gardener.ts": { count: 2, reason: "CHECKOUT: gardener reads of the repo root (-C repoRoot/deps.repoRoot, run(\"git\", …))" },
-  "src/lib/ci-parity.ts": { count: 21, reason: "CHECKOUT: parity reads of the repo root (cwd: repoRoot) and runIsolatedLocalMergeRoute's own sandbox clone" },
+  "src/lib/ci-parity.ts": { count: 20, reason: "CHECKOUT: parity reads of the repo root (cwd: repoRoot) and runIsolatedLocalMergeRoute's own sandbox clone" },
   "src/lib/clone-reaper.ts": { count: 2, reason: "CHECKOUT: defaultOriginOf(Async) read a reaped clone's origin (-C dir)" },
   "src/lib/commit-message.ts": { count: 1, reason: "CHECKOUT: readRangeCommitMessages reads the repo root (cwd: repoRoot)" },
   "src/lib/composition-root.ts": { count: 2, reason: "CHECKOUT (W1-T6122's file): realReviewWorktree's repoDir reads/adds against the managed checkout" },

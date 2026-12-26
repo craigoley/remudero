@@ -2953,6 +2953,8 @@ export interface LandCiLearningShardsOptions extends LandFeedbackOpts {
   mintTaskId: (filingBranch: string) => string;
   /** Every `origin:` the plan ALREADY holds. */
   planOrigins: readonly string[];
+  /** Ops-catalog origins, held too; default none. */
+  opsOrigins?: readonly string[];
   /** Inject measurement-cadence.ts's `ciLearningShardYaml` via run-task.ts to avoid the cycle
    *  documented on {@link CiLearningShardDraft}; both scheduled and tested paths use it. */
   renderShard: (draft: CiLearningShardDraft, taskId: string) => string;
@@ -3007,7 +3009,7 @@ function* ciLearningLandingSteps(
   const net = landingNet(gitExec, deps.gh ?? defaultGh(), deps);
   const kind = yield* ciLearningLandingKindSteps(checkoutRoot, deps, net);
   const shardRelDir = ciLearningShardRelDir(checkoutRoot);
-  const held = new Set([...deps.planOrigins, ...ciLearningPendingOrigins(deps.stateRoot, checkoutRoot)]);
+  const held = new Set([...deps.planOrigins, ...(deps.opsOrigins ?? []), ...ciLearningPendingOrigins(deps.stateRoot, checkoutRoot)]);
   const skipped: string[] = [];
   const refused: { findingId: string; reason: string }[] = [];
 

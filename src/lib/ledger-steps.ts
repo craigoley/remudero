@@ -240,7 +240,7 @@ const SEED_ROWS: readonly SeedRow[] = [
   {
     step: "machine_judge.attempt_spend",
     meaning: "One machine-filing judge attempt's own reported monetary evidence, before parsing. Unknown prices and unstarted calls stay unknown; subscription notional is separate and no figure is an invoice. Assignment and attempt receipts do not produce additional spend.",
-    writer: ["productionMachineFilingJudgePorts"],
+    writer: ["productionFilingRiskJudge"],
     outcomes: ["result", "failed", "not-started"],
   },
   {
@@ -845,6 +845,17 @@ const SEED_ROWS: readonly SeedRow[] = [
       "`parked_pr_remedy` and `held_task_id`). \"skipped\" means the remedy could not apply; `reason` says why.",
     writer: ["takeStallRemedy"],
     outcomes: ["taken", "skipped"],
+  },
+  {
+    // The one-week trial that lets a repair replace an older test's outdated expected value (fix-pin-request.ts).
+    step: "fix.pin_request",
+    meaning:
+      "A fix round changed expected values of older tests that its pull request broke, and `replaces_pinned` holds each " +
+      "assertion the filing judge was asked about. \"approved\" amends the task record; \"refused\" (the judge said no), " +
+      "\"unavailable\" (it could not answer), \"ineligible\" (the judge was not asked) and \"failed\" leave the refusal of the " +
+      "round's change as it was. `reason` says why.",
+    writer: ["requestReplacedPins"],
+    outcomes: ["approved", "refused", "unavailable", "ineligible", "failed"],
   },
   {
     // W1-T12709: an open pull request is never parked on a needs-human escalation.

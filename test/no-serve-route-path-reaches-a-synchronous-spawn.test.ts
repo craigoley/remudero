@@ -149,7 +149,6 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   realReviewWorktree: 1,
   realSharedPauseGitDeps: 1,
   reapBranchesSteps: 1,
-  redBaseRefreshFactsFromRest: 1,
   refreshProofToolchain: 1,
   registeredFixWorktreeOwner: 1,
   renumberPlanPrIds: 1,

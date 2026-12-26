@@ -16,7 +16,7 @@ import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import {
   HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_JOB, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
-  findSecretInNewCommits, hostedGateLedgerFields, hostedGateTarget, leakGrepPatterns, startHostedGate, type HostedGatePorts,
+  findSecretInNewCommits, hostedGateLedgerFields, hostedGateTarget, hostedSuitesArtifact, leakGrepPatterns, startHostedGate, type HostedGatePorts,
 } from "#src/lib/preopen-gate-hosted.js";
 import { HOSTED_LIMITS } from "#src/lib/nearby-suites.js";
 import { hostedGateStanding } from "#src/lib/preopen-gate-health.js";
@@ -24,7 +24,7 @@ import { classifyHostedGate, PREOPEN_GATE_STEP, preopenGateLedgerFields, runPreo
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import {
-  at, failedAt, HEAD, HOST_FAIL, HOST_PASS, hostedWorld, KEY, NOW, OTHER_HEAD, passed, storedZip, TARGET, zipOf, type Files, type World,
+  at, failedAt, HEAD, HOST_FAIL, HOST_PASS, hostedWorld, KEY, NOW, OTHER_HEAD, passed, storedZip, suiteJob, TARGET, zipOf, type Files, type World,
 } from "#test/helpers/hosted-gate-world.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -133,10 +133,13 @@ test("W1-T17962 criterion 2: an unfinished run is named on the row, and is looke
 });
 
 test("hosted gate: the light gate's answer is taken while the run's suites go on, with the light gate's own times", async () => {
-  const suite = (n: number, fields: Record<string, unknown>) => ({ name: `preopen-suites-hosted (${n}/3)`, status: "completed", started_at: at(20), completed_at: at(300), ...fields });
+  const suite = (n: number, fields: Record<string, unknown>) => suiteJob(`${n}/3`, fields);
+  // The build now waits for those suites until their limit, so this clock moves on at each reading.
+  let ms = NOW;
+  const ticking: PreopenGateOptions = { clock: clockFromMillisFn(() => (ms += 60_000)), hostedLooks: { firstLookMs: 0, lookEveryMs: 0 } };
   const suiteJobs = [suite(1, {}), suite(2, { status: "in_progress", completed_at: null })];
   const times = (row: Record<string, unknown>) => [row.hosted_outcome, row.hosted_result, row.hosted_queue_ms, row.hosted_run_ms, row.hosted_total_ms];
-  const going = await gateBeside({ run: { status: "in_progress" }, job: { status: "completed", completed_at: at(132) }, suiteJobs });
+  const going = await gateBeside({ run: { status: "in_progress" }, job: { status: "completed", completed_at: at(132) }, suiteJobs }, HOST_PASS, ticking);
   assert.deepEqual(times(going.row), ["answered", "pass", 12_000, 120_000, undefined], "a run that goes on has no total yet");
   assert.equal(hostedGateStanding([{ ts: at(0), step: PREOPEN_GATE_STEP, ...going.row }], NOW).waitMs, 132_000, "the next build waits no longer than the light gate takes");
   const ended = await gateBeside({ suiteJobs: [suite(1, {}), suite(2, { completed_at: at(310) })] });
@@ -146,7 +149,7 @@ test("hosted gate: the light gate's answer is taken while the run's suites go on
     { suiteJobs: [suite(1, {})], run: { status: "in_progress" }, job: { name: "another job", status: "completed" } },
     { suiteJobs, run: { status: "in_progress" }, job: { status: "completed", completed_at: at(132) }, artifact: { name: `${HOSTED_GATE_EVENT}-another` } },
   ] satisfies World[]) {
-    const { row } = await gateBeside(world);
+    const { row } = await gateBeside(world, HOST_PASS, ticking);
     assert.deepEqual([row.hosted_outcome, row.hosted_reason], ["unfinished", "the run is in_progress"], "the light gate still runs, or its artifact is not listed yet");
   }
 });
@@ -432,6 +435,8 @@ test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret
   assert.deepEqual(uses.filter((step) => step.uses!.startsWith("actions/upload-artifact@")).map((step) => step.with?.name), [
     `${HOSTED_GATE_EVENT}-\${{ github.event.client_payload.gate_id }}`, `${HOSTED_GATE_EVENT}-\${{ github.event.client_payload.gate_id }}-suites-\${{ strategy.job-index }}`,
   ]);
+  // The harness finds each part's report by the place of its job, which the workflow gives as strategy.job-index.
+  assert.deepEqual(job.strategy.matrix.include.slice(1).map(({ part }) => hostedSuitesArtifact("id", part)), [1, 2, 3].map((place) => `${HOSTED_GATE_EVENT}-id-suites-${place}`));
   for (const step of [scripts.find((script) => script.includes("receipt.json"))!, job.steps.find((step) => step.id === "report")!.run!]) {
     assert.match(step, /! -L "\$file" \] && \[ "\$\(stat -c %s "\$file"\)" -le 1048576 \]/, "no link and no large file is uploaded");
   }
