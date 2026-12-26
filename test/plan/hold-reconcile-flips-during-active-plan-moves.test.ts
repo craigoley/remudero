@@ -77,3 +77,12 @@ test("an active plan move keeps its public record stable until it settles", asyn
   f.reconcile();
   assert.equal(f.text(A), record(A).replace("status: queued", "status: merged"));
 });
+
+test("an unreadable active move record holds every reconcile flip", t => {
+  const state = ownedFixtureDir(t, "unreadable-reconcile-move-hold").dir;
+  writeFileSync(join(state, "plan-task-move-active.json"), "{");
+
+  const moving = readPlanMoveActive(state);
+  assert.equal(moving.has(A), true);
+  assert.equal(moving.has(OTHER), true);
+});
