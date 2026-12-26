@@ -11770,7 +11770,7 @@ export function makeLandingReviewRequest(
     void track(() => review().catch((error) => {
       const dropped = String((error as Error)?.message ?? error);
       if (!LANDING_REVIEW_DROPPED_READ.test(dropped)) throw error;
-      log("feedback.landing_review.retried", { pr_url: prUrl, error: dropped });
+      log("feedback.landing_review.retried", { pr_number: Number(prNumber), error: dropped });
       return review();
     }).then(
       (code) => {

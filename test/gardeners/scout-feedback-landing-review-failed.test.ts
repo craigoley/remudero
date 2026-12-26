@@ -117,6 +117,7 @@ test("W1-T18738: feedback.landing_review.failed no longer recurs", async () => {
   assert.equal(reviews, 2);
   assert.deepEqual(codes, [0]);
   assert.deepEqual(events.map(([step]) => step), ["feedback.landing_review.retried"]);
+  assert.equal(events[0]![1]!.pr_number, 19, "the retry row names its pull request");
   assert.match(String(events[0]![1]!.error), /in-process read failed to reach GitHub/);
 });
 

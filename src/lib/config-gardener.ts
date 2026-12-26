@@ -429,8 +429,6 @@ export const CONFIG_GARDEN_LEDGER_STEPS: readonly string[] = [
   "review.refused_after_finished_review",
   // W1-T15171: the expedited WIP admission's settlement carries its PR receipt.
   "dispatch.expedite_past_wip_settled",
-  // W1-T18738: a dropped landing-review read is retried inside the worker run and carries that PR receipt.
-  "feedback.landing_review.retried",
   // Proof reuse audits are priced and retained with the review lane's ledger history.
   "proof_reuse.disagreement",
   // Automatic follow-up filing records the originating PR on this worker-priced receipt.
