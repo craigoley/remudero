@@ -2,11 +2,12 @@
 // named an id no catalog holds, waited forever, and an ops edit had no way to land. These suites drive the real spec,
 // the real inventory and the production seams over real git; the ops catalog is a fake GitHub api over a real checkout.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 
 import type { TaskFilesLandingResult } from "#src/lib/feedback-landing.js";
 import type { GardenLandOpts, GardenerDeps } from "#src/lib/gardener.js";
@@ -19,6 +20,7 @@ import {
   planGardenSpec,
   planInventory,
   productionPlanGardenOps,
+  readOpsRecordsAtPin,
   type PlanGardenOps,
   type PlanOpsRead,
 } from "#src/lib/plan-gardener.js";
@@ -383,4 +385,40 @@ test("W1-T14642 criterion 4: the checkout must hold the pin: at the pin it is us
   w.ops.git("reset", "-q", "--hard", w.commit);
   await assertOpsCheckoutAtPin(dir, newer);
   assert.equal(w.ops.git("rev-parse", "HEAD"), w.commit, "the fetch never switches the checkout's branch");
+});
+
+/** Every git command this process starts while the test runs, one line each: a `git` ahead on PATH notes its arguments and runs the real one. */
+function gitCalls(t: TestContext, dir: string): () => string[] {
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const bin = join(dir, "git-first"), log = join(dir, "git-calls.txt"), before = process.env.PATH;
+  mkdirSync(bin); writeFileSync(log, "");
+  writeFileSync(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${log}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  process.env.PATH = `${bin}:${before ?? ""}`;
+  t.after(() => { process.env.PATH = before; });
+  return () => readFileSync(log, "utf8").split("\n").filter(Boolean);
+}
+
+test("W1-T19227 criterion 1: the production ops read starts as many git processes for forty records as for two, with the same bytes", async (t) => {
+  const readCatalog = async (count: number) => {
+    // A name outside ASCII, so a batch cut by characters and not bytes would shift every later record.
+    const files = Object.fromEntries(Array.from({ length: count }, (_, i) => [`OPS-T${i + 1}-x.yaml`, shardText(`OPS-T${i + 1}`).replace("the task", "la tâche €")]));
+    const w = productionWorld(files, "acme/ops");
+    const calls = gitCalls(t, w.root);
+    const read = await productionPlanGardenOps({ repoRoot: w.repoRoot, stateDir: w.stateDir, stateRoot: w.root, log: () => {}, api: fakeOpsApi("acme/ops", w.commit, files) }).read();
+    assert.equal(read.outcome, "ok");
+    if (read.outcome !== "ok") throw new Error("unreachable");
+    assert.deepEqual(Object.fromEntries(read.sources), Object.fromEntries(Object.entries(files).map(([name, text]) => [`plan/tasks.d/${name}`, text])));
+    assert.equal(read.shards.size, count);
+    return calls().length;
+  };
+  const two = await readCatalog(2);
+  assert.ok(two > 0, "the count sees the read's git processes");
+  assert.equal(await readCatalog(40), two);
+});
+
+test("W1-T19227 criterion 2: a record the pinned commit does not hold refuses the whole read", async () => {
+  const w = productionWorld({ "OPS-T1-x.yaml": shardText("OPS-T1") }, "acme/ops");
+  const dir = join(w.root, "repos", "ops"), held = "plan/tasks.d/OPS-T1-x.yaml";
+  assert.deepEqual([...(await readOpsRecordsAtPin(dir, w.commit, [held, held]))], [[held, shardText("OPS-T1")]]);
+  await assert.rejects(readOpsRecordsAtPin(dir, w.commit, [held, "plan/tasks.d/GONE-x.yaml"]), /could not read .*GONE-x\.yaml/);
 });
