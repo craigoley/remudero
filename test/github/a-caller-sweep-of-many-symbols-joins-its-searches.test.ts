@@ -1,14 +1,12 @@
 // A caller sweep used to start one `git grep` over the whole tree for each changed symbol and each caller: a change to 86
 // symbols took 294 of them, on every CI shard. Two or more names are now looked for together, with the same answer.
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { callerReachableSuites } from "#src/lib/ci-parity.js";
 import { defaultPreflightSpawn, type PreflightSpawn } from "#src/lib/commit-message.js";
-import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const TREE: Record<string, string> = {
   "src/lib/one.ts": "export function first(): number { return 1; }\nexport function firstLonger(): number {\n  return first();\n}\nexport const second$ = (): number => 2;\n",
@@ -23,14 +21,12 @@ const SYMBOLS = ["first", "second$", "third", "neverUsed"];
 
 /** A committed tree, and a spawn that counts the searches made in it. */
 function repo(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}caller-sweep-`));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { dir: root, git } = gitRepo({ scope: t, seedCommit: false });
   for (const [path, text] of Object.entries(TREE)) {
     mkdirSync(dirname(join(root, path)), { recursive: true });
     writeFileSync(join(root, path), text);
   }
-  execFileSync("git", ["init", "-q"], { cwd: root });
-  execFileSync("git", ["add", "."], { cwd: root });
+  git("add", ".");
   const searches: string[][] = [];
   const spawn: PreflightSpawn = (file, args, opts) => { searches.push(args); return defaultPreflightSpawn(file, args, opts); };
   return { root, searches, spawn };
