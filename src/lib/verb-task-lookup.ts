@@ -25,7 +25,7 @@ export type VerbTaskResolution =
   | { ok: false; error: string };
 
 /** A caller's own whole-catalog read (rmd inbox's `readInboxCatalog`): its ok plan is the ops listing's source. */
-export type VerbCatalogRead = (readPublic: () => Plan) => Promise<{ outcome: string; plan?: Plan; reason?: string } | undefined>;
+export type VerbCatalogRead = (readPublic: () => Plan) => Promise<{ outcome: string; plan?: Plan; opsPlan?: Plan; reason?: string } | undefined>;
 
 /** W1-T15970: the reasons a whole-catalog read refuses after reading the ops catalog fine. The listing never validated
  *  these (a duplicate id keeps the public task), so the one shared read must not drop the ops tasks it already read. */
@@ -40,6 +40,9 @@ export async function catalogTasksForVerb(publicPlan: Plan,
   if (sources.readCatalog !== undefined) {
     const context = await sources.readCatalog(() => publicPlan);
     const refused = sources.composedRead === true && context?.outcome === "unreadable" && COMPOSITION_REFUSALS.has(context.reason ?? "");
+    if (refused && context?.opsPlan !== undefined) {
+      return [...publicPlan.tasks, ...context.opsPlan.tasks.filter(task => !publicPlan.byId.has(task.id))];
+    }
     if (!refused) {
       const ops = context?.outcome === "ok" ? context.plan?.tasks ?? [] : [];
       return [...publicPlan.tasks, ...ops.filter(task => !publicPlan.byId.has(task.id))];

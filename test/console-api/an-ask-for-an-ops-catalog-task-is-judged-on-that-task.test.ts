@@ -11,6 +11,7 @@ import { askTaskPlan, buildInboxVerbActions, classifyAllProposalsMemo, classifyA
   type PanelGraphDeps } from "#src/lib/panel-graph.js";
 import type { Plan, Task } from "#src/lib/plan.js";
 import type { BoardCatalogContext } from "#src/lib/serve-plan-reload.js";
+import { catalogTasksForVerb } from "#src/lib/verb-task-lookup.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
 import { inboxCommand } from "#test/helpers/run-task-test.js";
@@ -263,6 +264,22 @@ test("W1-T15970 criterion 1: rmd inbox reads the ops catalog once across task li
   assert.equal(run.calls, 1, "the listing and the ask's classification share one catalog read");
   assert.ok(run.output.includes(`  ${HELD_OPS}: ops question`), "the ops task is still listed");
   assert.equal(run.state, "ready", "and the ask naming it is judged on that ops task");
+});
+
+test("W1-T15970: composition refusals keep the already-read ops tasks for listing", async () => {
+  const ops = plan(heldTask(HELD_OPS, "ops"));
+  let reads = 0;
+  const tasks = await catalogTasksForVerb(corePlan, {
+    composedRead: true,
+    readCatalog: async () => {
+      reads++;
+      return { outcome: "unreadable", reason: "invalid_cross_catalog_dependency", opsPlan: ops };
+    },
+    // Without the retained projection, the refused composition falls back to a fresh catalog lookup.
+    stateDir: undefined,
+  });
+  assert.equal(reads, 1);
+  assert.deepEqual(tasks.map(task => task.id), [PUBLIC, HELD_OPS]);
 });
 
 test("W1-T15970 criterion 2: invariant:inbox-task-scope — rmd inbox keeps the public task listing and ask-scoped classification when the ops catalog is unavailable", async (t) => {
