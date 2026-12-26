@@ -292,6 +292,26 @@ test("private Field Trials counts assignment class, risk, lane and effective sta
     servedModelKnownAssignments: 0, workerOutcomeKnownAssignments: 0, servedModelUnavailableReasons: {} }]);
 });
 
+test("W1-T19126 criterion 1: an assignment without a class takes the one its task's other assignments agree on", () => {
+  const assignment = (id: string, taskId: string, taskClass: string | null) => ({ step: "worker.assignment", ts: T(10), host: "h",
+    task_id: taskId, run_id: `${taskId}-run`, worker_assignment: { id, selected: { model: "claude-sonnet-5-5" } },
+    benchmark_run: { work: { taskClass: taskClass === null ? { state: "unavailable", reason: "named-task-has-no-record" }
+      : { state: "observed", value: taskClass } } } });
+  const rows = [assignment("build", "W1-T1", "docs"), assignment("check", "W1-T1", null), assignment("again", "W1-T1", "docs"),
+    assignment("src-build", "W1-T2", "src"), assignment("docs-build", "W1-T2", "docs"), assignment("torn", "W1-T2", null),
+    assignment("lone", "W1-T3", null), assignment("lane-a", "CI-JUDGE", "src"), assignment("lane-b", "CI-JUDGE", null)];
+  const snapshot = buildFieldTrialsFlowSnapshot({ asOf: T(10), sources: [{ label: "core", repo: "acme/core", ledger: flowReadOf(rows) }],
+    github: { version: "field-trials-github-v1", repos: { "acme/core": emptyRepoStore() } } });
+  const assigned: Record<string, number> = {};
+  for (const [key, partition] of Object.entries(snapshot.families.adoption)) {
+    const taskClass = key.split("|")[3]!;
+    assigned[taskClass] = (assigned[taskClass] ?? 0) + partition.cells.bySelected["claude-sonnet-5-5"]!.assigned;
+  }
+  assert.deepEqual(assigned, { docs: 4, src: 2, unknown: 3 },
+    "the self-check of W1-T1 joins its docs; W1-T2's classes disagree; W1-T3 has none; a lane's own name is no task");
+  assert.deepEqual(snapshot.taskClassFill, [{ source: "core", filled: 1, disagreed: 1 }]);
+});
+
 test("private Field Trials joins terminal cost by assignment and separates API estimates from subscription notional cost", () => {
   const assignment = (id: string) => ({ step: "worker.assignment", ts: T(10), task_id: `W1-${id}`,
     worker_assignment: { id, selected: { model: "claude-sonnet-5-5" } } });

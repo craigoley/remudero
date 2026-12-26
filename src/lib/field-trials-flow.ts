@@ -62,6 +62,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { deriveReviewFindingOutcomes, findingAnswerFacts, type FindingAnswerFacts, type FindingOutcomeReport, type VerifiedFindingEvidence } from "./review-finding-outcomes.js";
 import { deriveVerifiedReviewFindingEvidence, readReviewFindingEvidence, type FindingEvidenceInput, type FindingEvidenceReport } from "./review-finding-evidence.js";
 import type { TaskCaseFile } from "./task-case-file.js";
+import { MINTED_TASK_ID_RE } from "./task-linter.js";
 import { attributeAttemptOutcome } from "./attempt-outcome-attribution.js";
 import { publicCategoryOfLane, publicGuardrailClassOf, type GuardrailSignal, type PublicCategory,
   type PublicGuardrailClass } from "./public-model-vocabulary.js";
@@ -720,6 +721,8 @@ export interface FieldTrialsFlowSnapshot {
     environmentPinned: number; attemptReceipts: number; nonStarterAssignments: number; costMissingAssignments: number;
     apiCostEstimateUsd: number; subscriptionNotionalUsd: number; servedModelKnownAssignments: number;
     workerOutcomeKnownAssignments: number; servedModelUnavailableReasons: Record<string, number> }[];
+  /** Private: adoption assignments that took their class from the task's other assignments, and those left unknown because these disagree. */
+  taskClassFill?: { source: string; filled: number; disagreed: number }[];
   /** Private finding-quality evidence. Never copied into the public release. No trusted labels are inferred from GitHub workflow state. */
   reviewFindingOutcomes: FindingOutcomeReport;
   reviewFindingEvidence: FindingEvidenceReport;
@@ -915,8 +918,33 @@ function repairUnits(ctx: SourceContext, taskOf: Map<string, string>, classOf: M
   });
 }
 
-function adoptionUnits(ctx: SourceContext, caseFiles: readonly TaskCaseFile[] | undefined): { units: AdoptionUnit[]; transitions: ModelTransition[] } {
-  const assignments = ctx.rows.filter((row) => row.step === "worker.assignment" && row.assignmentId !== null);
+/**
+ * The class of each plan task's assignments, or "disagree" when they name more than one. Only assignments of a plan task
+ * count: a lane with no task writes its own name as the task id.
+ */
+function agreedTaskClasses(assignments: readonly FlowRow[]): Map<string, { taskClass: string } | "disagree"> {
+  const classes = new Map<string, { taskClass: string } | "disagree">();
+  for (const { taskId, taskClass } of assignments) {
+    if (taskId === null || taskClass === null || !MINTED_TASK_ID_RE.test(taskId)) continue;
+    const prior = classes.get(taskId);
+    classes.set(taskId, prior === undefined || (prior !== "disagree" && prior.taskClass === taskClass) ? { taskClass } : "disagree");
+  }
+  return classes;
+}
+
+function adoptionUnits(ctx: SourceContext, caseFiles: readonly TaskCaseFile[] | undefined): { units: AdoptionUnit[]; transitions: ModelTransition[];
+  classFill: { filled: number; disagreed: number } } {
+  const recorded = ctx.rows.filter((row) => row.step === "worker.assignment" && row.assignmentId !== null);
+  // An assignment that recorded no class takes the one its task's other assignments agree on, and stays unknown when they disagree.
+  const classes = agreedTaskClasses(recorded);
+  const classFill = { filled: 0, disagreed: 0 };
+  const assignments = recorded.map((row) => {
+    const agreed = row.taskClass === null && row.taskId !== null ? classes.get(row.taskId) : undefined;
+    if (agreed === undefined) return row;
+    if (agreed === "disagree") { classFill.disagreed += 1; return row; }
+    classFill.filled += 1;
+    return { ...row, taskClass: agreed.taskClass };
+  });
   const filesByTask = new Map<string, TaskCaseFile[]>();
   for (const file of caseFiles ?? []) appendTo(filesByTask, file.taskId, file);
   const calls = new Map<string, FlowRow>();
@@ -961,7 +989,7 @@ function adoptionUnits(ctx: SourceContext, caseFiles: readonly TaskCaseFile[] | 
     entry.sourceMerge = boot === undefined ? { state: "unavailable", reason: "no-runtime-boot" }
       : committed === undefined ? { state: "unavailable", reason: "boot-head-not-in-commit-history" } : { state: "observed", at: committed };
   }
-  return { units, transitions: [...transitions.values()].sort((a, b) => `${a.host}\n${a.model}`.localeCompare(`${b.host}\n${b.model}`)) };
+  return { units, classFill, transitions: [...transitions.values()].sort((a, b) => `${a.host}\n${a.model}`.localeCompare(`${b.host}\n${b.model}`)) };
 }
 
 /** Draft validation uses inbox.drafted; bounded retry checks use each attributable producing call. */
@@ -1135,6 +1163,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     byPath: { trailer: 0, branch: 0, ledger: 0, multiplePaths: 0 }, ledgerPrNotInGithub: 0, githubOnlyTasks: 0,
     unmatchedPrs: [], ambiguousPrs: [] };
   const provenance: FieldTrialsFlowSnapshot["provenance"]["sources"] = [];
+  const taskClassFill: NonNullable<FieldTrialsFlowSnapshot["taskClassFill"]> = [];
   // W1-T15908: the time of this run's own unbounded, online pass, whether or not its other reads all finished.
   const pass = input.githubUnbounded === true ? input.githubPass : undefined;
   const unboundedReadAt = pass !== undefined && pass.state !== "skipped" ? pass.asOf : undefined;
@@ -1321,6 +1350,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     const adoption = adoptionUnits(ctx, input.caseFiles);
     appendAll(units.adoption, adoption.units);
     appendAll(transitions, adoption.transitions);
+    if (adoption.classFill.filled + adoption.classFill.disagreed > 0) taskClassFill.push({ source: source.label, ...adoption.classFill });
     appendAll(units.learning, learningUnits(ctx, storeOf));
     appendAll(units.guardrails, guardrailUnits(ledgerRows));
   }
@@ -1357,6 +1387,7 @@ export function buildFieldTrialsFlowSnapshot(input: FieldTrialsFlowInput): Field
     reviewFindingOutcomes, reviewFindingEvidence, preventionAdoption: preventionSources, preventionExecution: preventionExecutions, servedTrialCohorts: trialCohorts,
     assignmentTelemetry: [...assignmentTelemetry.values()].sort((a, b) => a.source.localeCompare(b.source)
       || a.selectedModel.localeCompare(b.selectedModel)),
+    ...(taskClassFill.length > 0 ? { taskClassFill } : {}),
     provenance: { sources: provenance, githubPass: input.githubPass ?? null }, links, families,
     judgeReplayAges: judgeReplayAges(Object.values(families.judges).map((partition) => partition.cells), input.asOf),
     rebuild: { rebuiltPartitions: rebuilt, reusedPartitions: reused.count }, privateKeys: [...privateKeys].sort() };
