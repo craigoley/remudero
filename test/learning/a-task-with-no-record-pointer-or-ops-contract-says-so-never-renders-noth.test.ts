@@ -6,7 +6,7 @@ import { dispatchTaskRecord } from "#src/cli/commands/run-task-verb.js";
 import { parseTasksFromYaml, taskRecordPath } from "#src/lib/plan.js";
 import { assertProvenance } from "#src/lib/provenance.js";
 import { opsTaskRecordContract, renderTaskRecordContext } from "#src/lib/task-record-context.js";
-import { workerVisibleRecordPath } from "#src/run-task.js";
+import { workerVisibleRecordPath } from "#test/helpers/run-task-test.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const taskId = "W1-T990959";
