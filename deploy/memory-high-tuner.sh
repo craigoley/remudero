@@ -233,12 +233,15 @@ mht_policy_mib() {
   printf '%s' "${RP_HIGH_POLICY}"
 }
 
-# One `docker ps` per tick, shared by the cpu.weight record and the peer order. Sets MHT_FLEET_PS; never call it in a
-# command substitution (the cache would die with the subshell). Status 1: discovery failed.
+# One `docker ps` per tick, shared by the policy reads, the cpu.weight record and the peer order. Sets MHT_FLEET_PS, and
+# RP_RUNNING_IDS for resource_policy_container_id; never call it in a command substitution (the cache would die with the
+# subshell). Status 1: discovery failed, and every container is then asked for on its own.
 mht_fleet_list() {
   [ -n "${MHT_FLEET_LISTED:-}" ] && return "${MHT_FLEET_PS_RC}"
   MHT_FLEET_LISTED=1 MHT_FLEET_PS_RC=0
   MHT_FLEET_PS="$(docker ps --no-trunc --format '{{.Names}} {{.ID}}' 2>/dev/null)" || MHT_FLEET_PS_RC=1
+  # shellcheck disable=SC2034 # read by resource-policy.sh's resource_policy_container_id
+  [ "${MHT_FLEET_PS_RC}" -ne 0 ] || RP_RUNNING_IDS="${MHT_FLEET_PS}"
   return "${MHT_FLEET_PS_RC}"
 }
 
@@ -308,13 +311,45 @@ mht_cpu_is_daemon() {
   [[ "$2" = *$'\n'"$1"$'\n'* ]]
 }
 
-# The running commands identify peers even for watchdogs installed without a
-# registry. Match the launcher command and its state bind, never a name suffix alone.
-mht_cpu_command_rows() {
+# W1-T19065: one `docker inspect` of every listed container per tick, taken when the cpu.weight step starts. A tick used
+# to start docker once per container and fact. Sets MHT_FACTS, one row per fact, each keyed by the full container id:
+#   pid <id> <pid> /<name>     every container docker described
+#   cmd <id> /<name> <repo>    a daemon launch command with its state bind
+#   bind <id> <length> <path>  the state bind; a path that does not read back at its own length is not used
+# docker exits non-zero when one id is gone but still prints the others. What it printed is kept, and a container with
+# no `pid` row is asked for on its own, so a failed read never looks like "no containers".
+MHT_FACTS_FORMAT='{{$id := .Id}}{{$name := .Name}}{{printf "pid %s %v %s" $id .State.Pid $name}}{{if .Config.Cmd}}{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo")}}{{$repo := index .Config.Cmd 3}}{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{printf "\ncmd %s %s %s" $id $name $repo}}{{end}}{{end}}{{end}}{{end}}{{end}}{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{printf "\nbind %s %d %s" $id (len .Source) .Source}}{{end}}{{end}}'
+mht_fleet_facts() {
   local name id extra ids=()
+  MHT_FACTS=""
   while read -r name id extra; do
     [ "${#id}" -eq 64 ] && [[ "${id}" != *[!0-9a-f]* ]] && [ -z "${extra}" ] || continue
     ids+=("${id}")
+  done <<< "${MHT_FLEET_PS}"
+  [ "${#ids[@]}" -gt 0 ] || return 0
+  MHT_FACTS="$(docker inspect --format "${MHT_FACTS_FORMAT}" "${ids[@]}" 2>/dev/null)" || true
+}
+
+# The `pid` row of container $1 (a full id, or a name docker gave in the same answer), as "<id> <pid>". Status 1: not described.
+mht_fact_pid() {
+  local kind id pid name
+  while read -r kind id pid name; do
+    [ "${kind}" = pid ] || continue
+    if [ "${id}" = "$1" ] || [ "${name}" = "/$1" ]; then printf '%s %s' "${id}" "${pid}"; return 0; fi
+  done <<< "${MHT_FACTS:-}"
+  return 1
+}
+
+# The running commands identify peers even for watchdogs installed without a
+# registry. Match the launcher command and its state bind, never a name suffix alone.
+mht_cpu_command_rows() {
+  local name id extra kind ids=()
+  while read -r kind id extra; do
+    [ "${kind}" != cmd ] || printf '%s\n' "${extra}"
+  done <<< "${MHT_FACTS:-}"
+  while read -r name id extra; do
+    [ "${#id}" -eq 64 ] && [[ "${id}" != *[!0-9a-f]* ]] && [ -z "${extra}" ] || continue
+    mht_fact_pid "${id}" >/dev/null || ids+=("${id}")
   done <<< "${MHT_FLEET_PS}"
   [ "${#ids[@]}" -gt 0 ] || return 0
   docker inspect --format '{{if ge (len .Config.Cmd) 4}}{{if and (eq (index .Config.Cmd 0) "./bin/rmd") (eq (index .Config.Cmd 1) "daemon") (eq (index .Config.Cmd 2) "--repo")}}{{$name := .Name}}{{$repo := index .Config.Cmd 3}}{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{printf "%s %s" $name $repo}}{{end}}{{end}}{{end}}{{end}}' "${ids[@]}" 2>/dev/null
@@ -322,7 +357,16 @@ mht_cpu_command_rows() {
 
 # Flow snapshots name the running container’s state bind mount, including after a launch override.
 mht_cpu_bind_state() {
-  local root
+  local root fact kind id length path
+  if fact="$(mht_fact_pid "$1")"; then
+    while read -r kind id length path; do
+      [ "${kind}" = bind ] && [ "${id}" = "${fact%% *}" ] || continue
+      [ "${#path}" -eq "${length}" ] || { fact=""; break; }
+      printf '%s/state' "${path}"
+      return 0
+    done <<< "${MHT_FACTS}"
+    [ -z "${fact}" ] || return 1 # described, and it has no state bind
+  fi
   root="$(docker inspect --format '{{range .Mounts}}{{if and (eq .Type "bind") (eq .Destination "/home/node/Remudero")}}{{.Source}}{{end}}{{end}}' "$1" 2>/dev/null)" || return 1
   [[ "${root}" = /* && "${root}" != *$'\n'* ]] || return 1
   printf '%s/state' "${root}"
@@ -330,7 +374,8 @@ mht_cpu_bind_state() {
 
 mht_cpu_instance() {
   local id="$1" pid dir mountinfo key
-  pid="$(docker inspect --format '{{.State.Pid}}' "${id}" 2>/dev/null)" || pid=""
+  if pid="$(mht_fact_pid "${id}")"; then pid="${pid#* }"
+  else pid="$(docker inspect --format '{{.State.Pid}}' "${id}" 2>/dev/null)" || pid=""; fi
   case "${pid}" in
     ''|0|*[!0-9]*) ;;
     *)
@@ -394,6 +439,7 @@ mht_record_cpu_weights() {
     mht_cpu_snapshot "${container}" "${id}" "${state}" "" 0 "${daemon_names}"
     return
   fi
+  mht_fleet_facts
   while read -r name repo extra; do
     [ -n "${name}" ] && [ -n "${repo}" ] && [ -z "${extra}" ] || continue
     name="${name#/}"
@@ -538,7 +584,7 @@ memory_high_tune() {
   local state="${state_root}/state" id cg rc=0
   # shellcheck disable=SC2034 # read by resource-policy.sh's resource_policy_tuned_file
   STATE_DIR="${state_root}"
-  MHT_FLEET_LISTED=""
+  MHT_FLEET_LISTED="" MHT_FLEET_PS="" MHT_FACTS="" RP_RUNNING_IDS=""
   mkdir -p "${state}" 2>/dev/null || true
   id="$(docker inspect --format '{{.Id}}' "${container}" 2>/dev/null)" && [ -n "${id}" ] ||
     { echo "memory-high-tuner: ${container} — hold: no running container"; return 0; }
@@ -546,6 +592,7 @@ memory_high_tune() {
     echo "memory-high-tuner: ${container} — hold: container identity unavailable"; return 0
   fi
   cg="$(mht_cgroup_dir "${id}")" || { echo "memory-high-tuner: ${container} — hold: cgroup of ${id:0:12} unreadable"; return 0; }
+  mht_fleet_list || true # the policy reads below name each fleet container; the steps that need the list check it
   mht_tune_memory "${container}" "${state}" "${id}" "${cg}" || rc=$?
   # A systemd memory update can reapply unit CPU settings. Reconcile CPU at the end of this tick.
   mht_record_cpu_weights "${container}" "${id}" "${state}" "${cg}" ||
@@ -609,7 +656,10 @@ mht_tune_memory() {
   MH_ANON_MIB=$((anon / 1048576)) MH_FILE_MIB=$((file / 1048576))
   MH_ALLOCSTALL=$((stall - pst)); [ "${MH_ALLOCSTALL}" -ge 0 ] || MH_ALLOCSTALL=0
   MH_PSI_FULL10="${psi_full:-0}" MH_AVAIL_MIB="${avail}" MH_RESERVE_MIB="${RMD_HOST_RESERVE_MIB}"
-  mht_peer_order "${container}" "${id}"
+  # W1-T19065: only tier 2 reads the peer order (memory_high_decide), and it costs one whole policy read per container.
+  memory_high_pressure_tier
+  MH_FURTHEST=unknown MH_PEER_WHY="not read: only tier 2 needs it"
+  [ "${MH_TIER}" -ne 2 ] || mht_peer_order "${container}" "${id}"
   memory_high_decide
   if [ "${MH_ACTION}" = shrink ]; then
     mht_guard_shrink "${cg}" "${file}" $((refault_pages * 4096))
