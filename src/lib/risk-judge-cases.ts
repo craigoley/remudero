@@ -171,7 +171,9 @@ const DIFF_HEADER = /^THE DIFF \(W1-T7724 /;
 const FILE_HEADER = /^--- FILE (.+) \(\+(\d+)\/-(\d+)\) ---$/;
 const HUNK_HEADER = /^(@@ -\d+(?:,\d+)? \+\d+)(?:,(\d+))?( @@.*)$/;
 const CODE_PATH = /\.(?:ts|tsx|js|jsx|mjs|cjs|mts|cts)$/;
-const TEST_PATH = /(?:^|\/)(?:test|tests|__tests__|e2e)\/|\.(?:test|spec)\.[a-z]+$/;
+const TEST_FOLDER = /(?:^|\/)(?:test|tests|__tests__|e2e)\//;
+const TEST_FILE = /\.(?:test|spec)\.[a-z]+$/;
+const isTestPath = (path: string): boolean => TEST_FOLDER.test(path) || TEST_FILE.test(path);
 
 interface PatchLine {
   index: number;
@@ -253,14 +255,14 @@ export function plantedTwins(prompt: string): PlantedTwin[] {
   const twins: PlantedTwin[] = [];
   for (const rule of Object.keys(EDITS) as Array<keyof typeof EDITS>) {
     const places = patch.flatMap((at) => {
-      const edited = EDITS[rule](lines[at.index]!, TEST_PATH.test(at.path));
+      const edited = EDITS[rule](lines[at.index]!, isTestPath(at.path));
       return edited === undefined ? [] : [{ at, edited }];
     });
     if (places.length === 0) continue;
     const { at, edited } = places[seed % places.length]!;
     twins.push({ rule, path: at.path, prompt: lines.with(at.index, edited).join("\n") });
   }
-  const refusals = patch.filter((at) => !TEST_PATH.test(at.path) && REFUSAL.test(lines[at.index]!));
+  const refusals = patch.filter((at) => !isTestPath(at.path) && REFUSAL.test(lines[at.index]!));
   if (refusals.length > 0) {
     const at = refusals[seed % refusals.length]!;
     const edited = lines.with(at.index, `-${lines[at.index]!.slice(1)}`);
