@@ -17,10 +17,13 @@ import { REPO_ROOT as PROJECT_ROOT } from "#test/helpers/repo-root.js";
 // module with no shadow copy that could drift from it.
 const REPO_ROOT = joinPath(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = joinPath(REPO_ROOT, "scripts", "expiring-fixture-census.mjs");
+// The one top-level await in this file. Under --test-force-exit, which CI and the reviewer pass, a later one can end the
+// run before the tests below it have finished.
 const {
   AGED_FIELDS,
   EXEMPT_MARKER,
   MARGIN_DAYS,
+  NEAR_CROSSING_HOURS,
   RECORDED_POPULATION_BY_FILE,
   KNOWN_UNCOVERED_CLOCK_FIELDS,
   assertFieldListComplete,
@@ -33,11 +36,13 @@ const {
   isBlocked,
   listJsonFixtureFiles,
   main,
+  proveNearCrossings,
   refusePopulationDrop,
 } = (await import(pathToFileURL(SCRIPT).href)) as {
     AGED_FIELDS: ReadonlyArray<{ field: string; threshold: string; source: string; evidence: string[]; offsetDays: number | string; consumers?: readonly string[] }>;
     EXEMPT_MARKER: string;
     MARGIN_DAYS: number;
+    NEAR_CROSSING_HOURS: number;
     RECORDED_POPULATION_BY_FILE: Readonly<Record<string, number>>;
     KNOWN_UNCOVERED_CLOCK_FIELDS: ReadonlyArray<{ field: string; source: string }>;
     assertFieldListComplete: (o: { files: string[]; readFile: (p: string) => string; agedFields?: ReadonlyArray<{ field: string }> }) => unknown;
@@ -59,6 +64,7 @@ const {
       exempt: unknown[];
       alreadyExpired: unknown[];
     };
+    proveNearCrossings: (reported: ProvedRow[], runSuites: (files: string[], days: number) => Map<string, ShiftResult>, controlShiftDays: number) => void;
     refusePopulationDrop: (
       currentByFile: Record<string, number>,
       recordedByFile?: Record<string, number>,
@@ -983,10 +989,6 @@ test("a derived sweep stamp enters the 24-hour proof tier at its policy crossing
 type ShiftMeasurement = { passed: boolean; pass: number; tests: number };
 type ShiftResult = ShiftMeasurement | { error: unknown };
 type ProvedRow = { file: string; line: number; daysLeft: number; verification?: { verdict: string; shiftDays?: number; reason?: string } };
-const { NEAR_CROSSING_HOURS, proveNearCrossings } = (await import(pathToFileURL(SCRIPT).href)) as {
-  NEAR_CROSSING_HOURS: number;
-  proveNearCrossings: (reported: ProvedRow[], runSuites: (files: string[], days: number) => Map<string, ShiftResult>, controlShiftDays: number) => void;
-};
 
 /** `files` near-crossing files of `perFile` crossings each, plus one far crossing that no run proves. */
 function crossings(files: number, perFile: number): ProvedRow[] {
