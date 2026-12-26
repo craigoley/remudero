@@ -46,8 +46,7 @@ import {
   isDispatchBreakerTripped,
   dispatchesWithoutNewOwnedPr,
   DEFAULT_MAX_TASK_DISPATCHES,
-  STATUS_BOARD_MIN_ROTATIONS,
-  STATUS_BOARD_WINDOW_MS,
+  readLedgerUnionMemoized,
   type GhFailureReason,
   type GitHub,
   type LedgerLines,
@@ -107,7 +106,7 @@ import {
   type Policy,
 } from "./policy.js";
 import { buildActionResultsRoute } from "./action-results.js";
-import { createLedgerRotationMemo, incrementalLedgerDigestVersion, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
+import { createLedgerRotationMemo, incrementalLedgerDigestVersion, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, rotationStampIso } from "./ledger-union.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { inboxFirstSeenPath, readInboxFirstSeen, withSkillDraftVerdictLock } from "./skill-workshop.js";
 import { InflightLockError, withInflightLock } from "./inflight-lock.js";
@@ -1261,8 +1260,7 @@ function activityRows(
  * One rotation's rows reduced to those that could reach {@link activityRows}' bound: its newest
  * {@link OPERATOR_ACTIVITY_MAX_ITEMS} activities by {@link rankedActivityRows}' rank, kept in file order. The
  * union's newest items are the newest of these, and every row of an item's duplicate key ranked before it
- * is kept too, so each id's duplicate count is unchanged. A change here must bump
- * {@link OPERATOR_ACTIVITY_ROTATION_DIGEST}'s version: rows kept by the old rule would be served as the new rule's.
+ * is kept too, so each id's duplicate count is unchanged.
  */
 export function operatorActivityCandidates(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   return rankedActivityRows(rows)
@@ -1270,49 +1268,6 @@ export function operatorActivityCandidates(rows: Array<Record<string, unknown>>)
     .map((r) => r.index)
     .sort((a, b) => a - b)
     .map((index) => rows[index]);
-}
-
-/** Where {@link operatorActivityCandidates}' rows of an archive are kept, so every reader of them saves work for the others. */
-export const OPERATOR_ACTIVITY_ROTATION_DIGEST = { holder: "operator-activity", durableDigest: { reducerVersion: "1" } };
-
-/**
- * The rows {@link activityRows} would show of the live file and the board window's archives together. It goes back one
- * archive at a time and skips each one stamped before the oldest row it would show: an archive's rows were written
- * before its stamp. The live file alone usually holds enough, so most reads open no archive.
- */
-async function newestActivityRows(
-  ledgerPath: string,
-  live: ReadonlyArray<Record<string, unknown>>,
-  rotations: LedgerRotationMemo,
-): Promise<Array<Record<string, unknown>>> {
-  let newest: Array<Record<string, unknown>> = [];
-  let ranked = true;
-  let pass: LedgerRotationMemoPass | undefined;
-  const rankNewest = (): Array<Record<string, unknown>> => {
-    if (!ranked) newest = operatorActivityCandidates(newest);
-    ranked = true;
-    return newest;
-  };
-  const oldestShownMs = (): number => rankNewest().length < OPERATOR_ACTIVITY_MAX_ITEMS ? Number.NEGATIVE_INFINITY
-    : newest.reduce((oldest, row) => Math.min(oldest, Date.parse(String(row.ts))), Number.POSITIVE_INFINITY);
-  await readLedgerUnionRecordsMemoized(dirname(ledgerPath), {
-    ...rotations,
-    pass: (opts) => {
-      newest = [];
-      return (pass = rotations.pass(opts));
-    },
-  }, {
-    liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS, minRotations: STATUS_BOARD_MIN_ROTATIONS,
-    readLiveRecords: () => live,
-    onRecord: (row) => {
-      newest.push(row);
-      ranked = false;
-    },
-    // An archive still to be loaded read as empty here, so whether an older one is needed is asked again after the load.
-    selectRotation: (entry) => pass!.missing().length === 0 &&
-      !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < oldestShownMs()),
-  });
-  return rankNewest();
 }
 
 function workstreamRows(
@@ -1458,15 +1413,14 @@ export function buildOperatorActivityProjection(input: OperatorActivityProjectio
  * empty workstream.
  */
 export function buildOperatorActivityRoute(deps: PanelGraphDeps, readPlanSnapshot?: () => Plan): Route {
-  const rotations = createLedgerRotationMemo(operatorActivityCandidates, OPERATOR_ACTIVITY_ROTATION_DIGEST);
+  const rotations = createLedgerRotationMemo(operatorActivityCandidates);
   return {
     method: "GET",
     path: "/v1/operator-activity",
     scope: "read",
     handler: async (_req, res) => {
-      // ledger-read-intent: live — the frontier and projection read what /v1/plan/view reads; the activities add the archives.
-      const liveLedger = readLedgerLines(deps.ledgerPath);
-      if (!liveLedger.present) {
+      const candidates = await readLedgerUnionMemoized(deps.ledgerPath, rotations);
+      if (!candidates.present) {
         sendJson(res, 200, {
           version: OPERATOR_ACTIVITY_CONTRACT_VERSION,
           state: "unavailable",
@@ -1479,7 +1433,9 @@ export function buildOperatorActivityRoute(deps: PanelGraphDeps, readPlanSnapsho
       }
       try {
         const plan = readPanelPlan(deps, readPlanSnapshot);
-        const activities = await newestActivityRows(deps.ledgerPath, liveLedger, rotations);
+        // Activities come from the memoized union, so no refresh re-parses every rotation on serve's loop.
+        // ledger-read-intent: live — the frontier and projection read what /v1/plan/view reads.
+        const liveLedger = readLedgerLines(deps.ledgerPath);
         const projection = projectPlan(plan, {
           ledgerPath: deps.ledgerPath,
           github: deps.statusGithub,
@@ -1489,7 +1445,7 @@ export function buildOperatorActivityRoute(deps: PanelGraphDeps, readPlanSnapsho
         sendJson(res, 200, buildOperatorActivityProjection({
           plan,
           projection,
-          ledgerLines: activities,
+          ledgerLines: candidates,
           frontierLedgerLines: liveLedger,
           githubReadFailed: deps.statusGithub.readFailed?.() === true,
           githubFailureReason: deps.statusGithub.readFailureReason?.(),
