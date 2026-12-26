@@ -682,6 +682,8 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.in_flight_review_abandoned", // W1-T12229: restart-cycle recovery needs the pre-cancel review identity and age after rotation.
   DISPATCH_PICK_SCORED_STEP, // W1-T15198: boot restores measured waits even after a quiet week.
   "dispatch.claim", // W1-T9001: promise recovery uses the earliest claim to bound its archive read.
+  // reclaimSilentDispatchClaim (dispatch-claim.ts) dedups by judged sha; daemon.ts's claim reader finds the last row by ref and sha.
+  "dispatch.claim_unrenewed",
   "memory_read.recovered", // W1-T7720: past recovery durations derive the sustained-unreadable bound.
   "sweep.fix.owner_residue_preserved", // W1-T6434: the next fix round reads the preserved patch it names.
   "host_resource.janitor_pass", // Recover the cursor if the gardener stopped after appending the row.
@@ -918,6 +920,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "fix.progress_rerun", // W1-T12711: the once-per-head rerun and its red mark a harness claim refuted at that head.
   "fix.needs_design", // W1-T5532: preserve the explicit hand-off for the next fix-lane decision.
   "run_child.settled", // fixSeedRead ends unreadable-PR stand-downs only after their child settles.
+  "run_child.boot_settlement", // The boot backlog's settlement counts stay live for the next sweep (W1-T15838).
   "fix.contract_hold", // The sweep compares the actual refused head contract with the approved amendment.
   "fix.scope_amendment", // W1-T5534: runFixRung and lookupIdentity resume pending amendments after rotation.
   "fix.resolved",
