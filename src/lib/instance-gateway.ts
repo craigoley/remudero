@@ -18,7 +18,7 @@
  * `deploy/serve-container.sh` makes from the registry's `state_dir`. Its checkout (and plan) is
  * `repos/<repo>`, where the daemon clones every repo it manages (`join(config.root, "repos", repo)`).
  */
-import { accessSync, constants, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { observeSelectedRegistry, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
 import { access, readdir, stat } from "node:fs/promises";
@@ -585,14 +585,28 @@ function settleRecoveredPage(judged: InstanceLiveness, nowMs: number, pages: Liv
   pages.closing.set(name, attempt);
 }
 
+/** The folder beside the gateway's ledger that names each instance whose ledger it has read, so a restart still knows. */
+const INSTANCES_READ_DIR = "fleet-instances-read";
+const readMarker = (instance: LivenessInstance, ledgerPath: string): string => join(dirname(ledgerPath), INSTANCES_READ_DIR, instance.name);
+
+function rememberRead(instance: LivenessInstance, ledgerPath: string): void {
+  const marker = readMarker(instance, ledgerPath);
+  try {
+    if (existsSync(marker)) return;
+    mkdirSync(dirname(marker), { recursive: true });
+    writeFileSync(marker, "");
+  } catch (error) {
+    void error; // Reason: the liveness judgement never depends on this memory, and the next tick tries again.
+  }
+}
+
 /**
- * True when this host has the folder of all instances but none for this one, which only an install creates. OBSERVED
- * 2026-12-25: a project registered before its install wrote 1,438 `fleet.instance_unreadable` rows in one day. The read
- * model already says that such a project is not installed. With no folder for any instance, the mount itself is at fault.
+ * True when this host has no folder for the instance and its ledger was never read here: only an install creates the
+ * folder. OBSERVED 2026-12-25: a project registered before its install wrote 1,438 `fleet.instance_unreadable` rows in one
+ * day. The read model already says that such a project is not installed. An instance that was read before is at fault.
  */
-function notInstalledHere(instance: LivenessInstance): boolean {
-  const home = dirname(instance.stateDir);
-  return existsSync(dirname(home)) && !existsSync(home);
+function notInstalledHere(instance: LivenessInstance, ledgerPath: string): boolean {
+  return !existsSync(dirname(instance.stateDir)) && !existsSync(readMarker(instance, ledgerPath));
 }
 
 /**
@@ -611,10 +625,12 @@ export function checkInstanceLiveness(
   const unreadable = new Set<string>();
   const guardedRead: ReadLastRows = (instance, sinceMs) => {
     try {
-      return read(instance, sinceMs);
+      const rows = read(instance, sinceMs);
+      rememberRead(instance, deps.ledgerPath);
+      return rows;
     } catch (error) {
       unreadable.add(instance.name);
-      if (error instanceof LivenessLedgerUnreadableError && notInstalledHere(instance)) return [];
+      if (error instanceof LivenessLedgerUnreadableError && notInstalledHere(instance, deps.ledgerPath)) return [];
       deps.log?.("fleet.instance_unreadable", { instance: instance.name, reason: String((error as Error).message ?? error) });
       return [];
     }
