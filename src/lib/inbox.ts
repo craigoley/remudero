@@ -2,7 +2,8 @@ import { execFile, execFileSync } from "node:child_process";
 import { withGuardrailAttempt } from "./benchmark-run.js";
 import { setTimeout as waitForRegistryPoll } from "node:timers/promises";
 import { observeSelectedRegistrySync, selectedRegistryObserverInContext, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
-import { boundChildByLoopTime, type LoopBound } from "./loop-bounded-child.js";
+import { LoopBoundedChildTimeout } from "./loop-bounded-child.js";
+import { execFileRouted } from "./spawn-helper.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -36,7 +37,7 @@ import { buildPlanPrBody, buildPlanPrCommitMessage, CHANGED_FILES_HEADING, filin
 import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { GUARD_CRITERION_RULES } from "./proof-grammar.js";
+import { EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { placeTest } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
@@ -1056,6 +1057,9 @@ export function declinedReasonInLedger(
   }
   return reason;
 }
+
+/** The steps {@link ledgerProposalVerdicts} reads. */
+export const PROPOSAL_VERDICT_STEPS = ["ratify.approved", "panel.proposal_declined", "panel.proposal_restored"] as const;
 
 /**
  * W1-T4261: precompute {@link isRatifiedInLedger}/{@link declinedReasonInLedger} in one ledger pass
@@ -2160,6 +2164,7 @@ export function inboxDraftPrompt(proposal: Proposal, currentPlanText: DraftPlan,
     `A \`type: implement\` task whose result shows in ledger rows says so with \`${AFTER_CHECK_FORM}\`: \`step\` alone names rows that`,
     "should become rarer; with `appears_when`, `step` names rows the new behaviour writes and `appears_when` the rows that show it had a chance to run.",
     "Every files: path must exist in this checkout or origin/main: confirm with Glob before listing it.",
+    ...EXISTING_TEST_SCOPE_RULES,
     "A new file is either test/<folder>/<task-title-slug>.test.ts, where <folder> is the folder placeTest computes from the src modules in files: (see `rmd test-place`; never directly under test/), or declared in design on its own CREATES: <path> line.",
     "A CREATES path is new-file scope only, never the call site of a call-site proof. Every proof must fail on main, except a `kind: guard` criterion's.",
     ...GUARD_CRITERION_RULES,
@@ -3550,8 +3555,8 @@ export class AnchorGrepTimeoutError extends RmdError {
   }
 }
 
-/** One `execFile` call, injectable so a test can stand in a slow or failing child. */
-export type AnchorGrepExecFile = typeof execFile;
+/** One awaited program, injectable so a test can stand in a slow or failing child. */
+export type AnchorGrepExecFile = typeof execFileRouted;
 
 interface AnchorGrepWarmPass {
   anchors: readonly EvidenceAnchor[];
@@ -3574,7 +3579,7 @@ export function gitGrepAnchorTrueAsync(
   ref: string,
   anchor: EvidenceAnchor,
   timeoutMs = ANCHOR_GREP_TIMEOUT_MS,
-  run: AnchorGrepExecFile = execFile,
+  run: AnchorGrepExecFile = execFileRouted,
 ): Promise<boolean> {
   const pass = anchorGrepWarmPass.getStore();
   const grouped = pass !== undefined && batchableAnchor(anchor);
@@ -3582,28 +3587,27 @@ export function gitGrepAnchorTrueAsync(
   let batches = pass?.batches.get(run);
   if (pass !== undefined && batches === undefined) pass.batches.set(run, batches = new Map());
   const pending = grouped ? batches?.get(groupKey) : undefined;
-  const result = pending ?? new Promise<string>((resolve, reject) => {
+  const grep = (): Promise<string> => {
     const patterns = grouped
       ? [...new Set(pass.anchors.filter((a) => (a.path || null) === (anchor.path || null) && batchableAnchor(a)).map((a) => a.pattern))]
       : [anchor.pattern];
     const args = ["grep", "-I", ...(grouped ? ["--no-color", "--no-line-number", "--no-column", "--no-heading", "--no-break", "-h"] : ["-q"]), ...patterns.flatMap((pattern) => ["-e", pattern]), ref, ...(anchor.path ? ["--", anchor.path] : [])];
-    let done = false;
-    let bound: LoopBound | undefined;
-    const child = run("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }, (err, stdout) => {
-      done = true;
-      bound?.cancel();
-      if (bound?.timedOut) return reject(new AnchorGrepTimeoutError(anchor, timeoutMs));
-      if (!err) return resolve(grouped ? stdout : "matched");
-      // execFile's error carries the exit code as `code` (a number); a spawn failure carries a string code.
-      if ((err as { code?: unknown }).code === 1) return resolve("");
-      reject(err);
-    });
-    if (done) return;
-    bound = boundChildByLoopTime(child, timeoutMs, { escalateAfterMs: GIT_FETCH_KILL_GRACE_MS });
-  });
+    return run("git", args, { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs, escalateAfterMs: GIT_FETCH_KILL_GRACE_MS }).then(
+      ({ stdout }) => (grouped ? stdout : "matched"),
+      (err: unknown) => {
+        if (err instanceof LoopBoundedChildTimeout) throw new AnchorGrepTimeoutError(anchor, timeoutMs);
+        // The error carries the exit code as `code` (a number); a spawn failure or a lost answer carries a string code.
+        if ((err as { code?: unknown }).code === 1) return "";
+        throw err;
+      },
+    );
+  };
+  const result = pending ?? grep();
   if (grouped && pending === undefined) batches!.set(groupKey, result);
   return result.then(
-    (text) => grouped ? text.split("\n").slice(0, -1).some((line) => line.includes(anchor.pattern)) : text === "matched",
+    // A batchable pattern holds no line break, so a match in the text is a match in one of its lines. Splitting the text
+    // for each anchor held core's loop 72 s in 30 min (2026-12-26).
+    (text) => grouped ? text !== "" && text.includes(anchor.pattern) : text === "matched",
     (err: unknown) => {
       if (err instanceof AnchorGrepTimeoutError) throw new AnchorGrepTimeoutError(anchor, timeoutMs);
       throw err;

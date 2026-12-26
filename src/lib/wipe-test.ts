@@ -361,6 +361,23 @@ export function classifyWipeTestAttemptRefs(input: {
   return verdicts;
 }
 
+/** Only the classifier's measured attempts may enter the archive lane. Keep the pair's arm ids in the close reason. */
+export function planMeasuredWipeTestAttemptDisposition(input: {
+  branches: readonly WipeTestAttemptBranch[];
+  pairRows: readonly Record<string, unknown>[];
+  shaByName: ReadonlyMap<string, string>;
+}) {
+  return classifyWipeTestAttemptRefs(input).filter((a) => a.measured).flatMap((a) => {
+    const sha = input.shaByName.get(a.name);
+    const pair = input.pairRows.find((r) => r.step === WIPE_TEST_PAIR_STEP &&
+      (r.arm_a_run_id === a.runId || r.arm_b_run_id === a.runId))!;
+    const arms = [pair.arm_a_run_id, pair.arm_b_run_id].filter((id) => typeof id === "string" && id.length > 0);
+    return sha === undefined ? [] : [{ name: a.name, sha, taskId: a.taskId, ageMs: 0,
+      reason: "wipe_test_measured" as const, prState: input.branches.find((b) => b.name === a.name)!.prState,
+      closeReason: `measured wipe-test pair arm runs ${arms.join(", ")}` }];
+  });
+}
+
 // ── AGGREGATION ──────────────────────────────────────────────────────────────
 
 /** The aggregate over N pairs — the publishable learning-utility number. A single pair

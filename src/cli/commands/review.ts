@@ -26,7 +26,7 @@ import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isWorkerProviderId, loadConfig, type Config, type WorkerProviderId } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, armIfVerdictPermitsAsync, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
+import { disarmOutcomeWithdrawn, disarmAutoMerge, disarmAutoMergeAsync, realArmDepsAsync, readOutsideRunModeAsync, armIfVerdictPermitsAsync, mergeTargetFromPrUrl, refreshHeadBeforeReview, type ArmOutcome, type BeforeReviewRefresh, type DisarmOutcome, type DisarmRenewal } from "../../lib/arm-auto-merge.js";
 import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { opsPublicUnmetReason, readReviewEvidenceRecord, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
@@ -67,6 +67,8 @@ import {
 import { defaultOpsCatalogApi, readOpsRecordAsOf, type OpsCatalogApi } from "../../lib/ops-catalog-source.js";
 import { resolveMount, type Mount } from "../../lib/mounts.js";
 import { resolveRiskJudgeMount } from "../../lib/risk-judge.js";
+import { riskJudgmentAtHead, riskJudgmentHold } from "../../lib/risk-judgment-gate.js";
+import type { OutsideRunMode } from "../../lib/risk-judge.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "../../lib/shadow-judge.js";
 import { reviewMounts, type ReviewTriagePullRequest } from "../../lib/review-triage.js";
 import { CI_RISK_SCORED_STEP, ciRiskRowForHead, type CiRiskDiffReader } from "../../lib/ci-risk.js";
@@ -586,6 +588,32 @@ function armWithdrawalReason(verdict: Pick<ReviewVerdict, "state" | "capped" | "
   return decision.arm ? undefined : decision.reason;
 }
 
+const RISK_HOLD_STEPS = ["verdict", "risk_judge.decision", "risk_judge.escalated", "automerge.risk_override_observed",
+  "automerge.capped_override_granted"];
+
+/** W1-T19072: GitHub keeps an auto-merge through a push, so an arm taken at an earlier head merges a new head the moment
+ *  this pass is posted. Why any such arm must go first, or undefined once the risk judge let this head go. It asks no
+ *  ledger row whether an arm stands: the run's own arm row names no pull request, and GitHub answers a needless
+ *  withdrawal with "not armed". A ledger that cannot be read withdraws too; the sweep arms the head again. */
+type OutsideRunModeRead = (prUrl: string) => OutsideRunMode | undefined | Promise<OutsideRunMode | undefined>;
+async function unjudgedPassHold(verdict: Pick<ReviewVerdict, "state">, ctx: ArmWithdrawalCtx,
+  injected?: () => ReadonlyArray<Record<string, unknown>>, readMode: OutsideRunModeRead = readOutsideRunModeAsync): Promise<string | undefined> {
+  const prNumber = mergeTargetFromPrUrl(ctx.prUrl)?.prNumber;
+  if (verdict.state !== "success" || prNumber === undefined) return undefined;
+  let lines: ReadonlyArray<Record<string, unknown>>;
+  try {
+    lines = injected?.() ?? await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false, step: RISK_HOLD_STEPS,
+      where: (row) => row.pr_url === ctx.prUrl || row.pr_number === prNumber || row.head_sha === ctx.headSha });
+  } catch (error) {
+    const reason = `the ledger could not be read for the risk judge's ruling: ${String((error as Error)?.message ?? error)}`;
+    return reason;
+  }
+  const head = { prNumber, prUrl: ctx.prUrl, headSha: ctx.headSha };
+  const outsideRuns = riskJudgmentAtHead(lines, head).state === "not-covered" ? await readMode(ctx.prUrl) : undefined;
+  return riskJudgmentHold(lines, head,
+    cappedOverrideFromLedger([...lines], ctx.taskId, ctx.headSha, ctx.prUrl) !== undefined, () => outsideRuns);
+}
+
 /** W1-T1056: ledger the withdrawal outcome. A failed withdrawal can leave the arm live. */
 function logArmWithdrawal(ctx: ArmWithdrawalCtx, refusal: string, outcome: DisarmOutcome | void): void {
   ctx.log(disarmOutcomeWithdrawn(outcome) ? "automerge.disarmed" : "automerge.disarm_skipped", {
@@ -603,13 +631,14 @@ export async function withdrawArmIfVerdictRefusesAsync(
   ctx: Parameters<typeof withdrawArmIfVerdictRefuses>[1],
   deps: Omit<NonNullable<Parameters<typeof withdrawArmIfVerdictRefuses>[2]>, "disarm"> & DisarmRenewal & {
     disarm?: (prUrl: string) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
+    outsideRunMode?: OutsideRunModeRead;
   } = {},
 ): Promise<{ withdrawn: boolean; outcome?: DisarmOutcome | void }> {
-  // Only a capped verdict reads the ledger (its operator override), and that read is awaited.
+  // Only a capped verdict reads its operator override here; a pass reads the risk judge's ruling below. Both reads are awaited.
   const rows = !verdict.capped ? [] : deps.ledgerLines?.() ??
     await readLedgerUnionRecords(dirname(ctx.ledgerPath), { selectRotation: () => false,
       step: ["automerge.capped_override_granted"], where: (row) => row.head_sha === ctx.headSha });
-  const refusal = armWithdrawalReason(verdict, ctx, () => rows);
+  const refusal = armWithdrawalReason(verdict, ctx, () => rows) ?? await unjudgedPassHold(verdict, ctx, deps.ledgerLines, deps.outsideRunMode);
   if (refusal === undefined) return { withdrawn: false };
   const renewToken = deps.renewToken ?? (() => renewReviewPublisherToken({ force: true }));
   const outcome = await (deps.disarm ?? ((prUrl: string) => disarmAutoMergeAsync(prUrl, realArmDepsAsync(), { renewToken })))(ctx.prUrl);
@@ -2839,8 +2868,11 @@ export async function runReview(host: ReviewCommandHost, args: {
   let earlierFindings: EarlierFinding[] = [];
   const reviewerSamples: { transcript: string; semantic: readonly (boolean | undefined)[] }[] = [];
   let reuseFactsRead = retryReuseFacts;
-  const readReuseFacts = (): ReviewReuseFacts | undefined =>
-    reuseFactsRead ??= (args.readReviewReuseFacts ?? (() => tryFetchReviewReuseFacts(owner, repo, "main", headSha, ghJson)))();
+  const readReuseFacts = async (): Promise<ReviewReuseFacts | undefined> => reuseFactsRead ??= await (args.readReviewReuseFacts ?? (async () => {
+    // A failed read is thrown inside tryFetchReviewReuseFacts, which answers undefined: a full review.
+    const compare = await ghJsonAsync(compareRestArgs(owner, repo, "main", headSha)).then((read) => () => read, (error: unknown) => () => { throw error; });
+    return tryFetchReviewReuseFacts(owner, repo, "main", headSha, compare);
+  }))();
   if (planOnlySkip) {
     // The ledger must say WHICH PATH RAN. Without this row a skipped review and a completed one
     // differ only by the ABSENCE of `review.reviewer`, which is not something a query can count.
@@ -2857,7 +2889,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       const earlierRows = await priorHeadReviewRows(args.ledgerPath, reviewerHistory, task.id, prUrl, { prCreatedAt, signal });
       const priorHeadFindings = priorHeadFindingsFromLedger(earlierRows, task.id, prUrl, headSha);
       earlierFindings = unchangedCodeFindings(earlierRows, { taskId: task.id, prUrl, headSha, criteria,
-        ownDiffDigest: earlierDigestToCompare(earlierRows, task.id, prUrl, headSha) ? readReuseFacts()?.ownDiffDigest : undefined });
+        ownDiffDigest: earlierDigestToCompare(earlierRows, task.id, prUrl, headSha) ? (await readReuseFacts())?.ownDiffDigest : undefined });
       // W1-T115: withTempDir cleans up after throws too. Leaked rmd-review-* dirs drove the ENOSPC incident.
       await withTempDir("review", async (reviewRoot) => {
         const snapshot = await materializeReviewerSnapshot(reviewRoot, args.headCheckoutDir, headSha, { stateDir: dirname(args.ledgerPath) });
@@ -3391,7 +3423,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (replayDecision.class !== "posted") return withholdSemanticVerdict(replayDecision);
 
   // W1-T3704: attach reuse provenance after applyVerdictStability so it cannot change the verdict.
-  const reuseFacts = readReuseFacts();
+  const reuseFacts = await readReuseFacts();
   if (reuseFacts) verdict = { ...verdict, ...reuseFacts };
 
   let decisionDisposition: "computed" | "conflict" = "computed";
@@ -5255,6 +5287,13 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       if (claim?.headMoved !== undefined) headMovedBeforeClaim = `the head moved from ${view.headRefOid.replace(/[^0-9a-f]/gi, "")} to ${claim.headMoved.replace(/[^0-9a-f]/gi, "")}`;
       else if (claim !== undefined) claimHeld = claim.passKept ? claim.reason : pendingClaimHeldByAnotherRun(claim, runId, claimLedger, view.headRefOid);
     } catch (e) {
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        log(REVIEW_LANE_ABORTED_STEP, {
+          pr_number: view.number, pr_url: view.url, head_sha: view.headRefOid,
+          phase: "pending-post", reason: String((reason as Error)?.message ?? reason),
+        });
+      }
       signal?.throwIfAborted();
       log("review.pending_post.error", { error: String((e as Error)?.message ?? e) });
     }

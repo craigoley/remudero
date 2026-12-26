@@ -300,7 +300,7 @@ test("W1-T15270 criterion 1: a writable Codex census turn is a provider-fresh-on
   assert.equal(run.attempts.length, 2);
   const argv = seen.argv!;
   assert.ok(argv, "the Codex adapter built a real argv");
-  assert.deepEqual(seen.result?.continuation, { mode: "fresh-handoff", reason: "provider-fresh-only", from: "codex", to: "codex" });
+  assert.deepEqual(seen.result?.continuation, { mode: "fresh-handoff", reason: "codex-writer-fresh-only", from: "codex", to: "codex" });
   assert.equal(argv[0], "exec");
   assert.equal(argv.includes("resume"), false, "a writable Codex turn never takes the containment-less resume form");
   assert.equal(argv.includes(run.first.sessionId), false);

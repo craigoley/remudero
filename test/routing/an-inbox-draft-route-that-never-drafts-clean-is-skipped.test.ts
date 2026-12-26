@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Config } from "#src/lib/config.js";
-import { mountsPath } from "#src/lib/mounts.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { chooseDraftDeployment, type DraftStats } from "#src/lib/draft-routing.js";
 import { seededRandom } from "#src/lib/knowledge-value.js";
 import { withTempDir } from "#src/lib/tmp.js";
@@ -90,5 +90,13 @@ test("test/routing/an-inbox-draft-route-that-never-drafts-clean-is-skipped.test.
       assert.deepEqual(skips[0], { step: "draft.routing.skip", lane: "inbox-draft", proposal_id: "P1", deployment: bad,
         attempts: 476, clean_rate: 2 / 476, reason: "clean-rate-below-floor" });
     });
+  });
+
+  await t.test("the mounted inbox_draft max_turns is the value its recorded derivation names", () => {
+    const mounts = loadMounts(join(REPO_ROOT, ".remudero/mounts.yaml"));
+    const record = readFileSync(join(REPO_ROOT, "docs/forensics/inbox-draft-turns.md"), "utf8");
+    const derived = /^max_turns_derived: (\d+)$/m.exec(record);
+    assert.ok(derived, "the record must name a max_turns_derived integer");
+    assert.equal(mounts.synthesis.inbox_draft.maxTurns, Number(derived[1]));
   });
 });

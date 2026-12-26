@@ -8,14 +8,17 @@
  * spawnWorker router over given capacities. No reviewer, model or network is reached.
  */
 import assert from "node:assert/strict";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { runFixRung, type FixCommandHost } from "#src/cli/commands/fix.js";
 import { maybeRunImplementSelfCheck } from "#src/cli/commands/run-task-verb.js";
+import { benchmarkNonDispatchSpawn, planTaskBenchmarkWork, type BenchmarkTaskWork } from "#src/lib/benchmark-run.js";
 import type { Config, WorkerProviderId } from "#src/lib/config.js";
 import { runFixSelfCheckWith, type FixSelfCheckRunArgs } from "#src/lib/fix-self-check.js";
+import { ledgerPathFor } from "#src/lib/ledger-path.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { loadMounts, mountsPath, resolveMount, type Mount } from "#src/lib/mounts.js";
 import type { AcceptanceCriterion } from "#src/lib/plan.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
@@ -93,7 +96,7 @@ async function buildCheck(writers: WorkerProviderId[], over: Partial<Parameters<
     reviewerMount: REVIEWER, settingsFile: "/s.json", config: { root: "/r" } as Config, runId: "R", taskId: "W1-T9",
     headSha: () => "abc123head", continueWorker: async () => true, log: (step, row) => { rows.push({ step, ...row }); },
     writers: new Set(writers), ...over });
-  return { outcome, rows, excluded: checks.map((args) => args.excludeProviders ?? []) };
+  return { outcome, rows, checks, excluded: checks.map((args) => args.excludeProviders ?? []) };
 }
 
 test("a fix round's self-check avoids the provider its worker ran on, and drops that once the other lab has written too", async (t) => {
@@ -161,7 +164,7 @@ async function routed(t: TestContext, codex: ProviderCapacity) {
     })()) as never,
   } as SpawnWorkerArgs), {
     worktreePath: root, commitSha: "abc123", prompt: "review", timeoutMs: 60_000, signal: new AbortController().signal, mount: REVIEWER,
-    settingsFile: join(REPO_ROOT, "settings", "worker.json"), runId: "R", taskId: "W1-T9", excludeProviders: ["claude"],
+    settingsFile: join(REPO_ROOT, "settings", "worker.json"), runId: "R", taskId: "W1-T9", work: {}, excludeProviders: ["claude"],
     config: { claudeBin: "/unused", root, dailyCapUsd: 20, workerProviders: { enabled: ["claude", "codex"], codexBin: "/unused/codex",
       reservePercent: 5, capacityCacheMs: 60_000 } } as never,
   });
@@ -179,4 +182,35 @@ test("a self-check with no eligible alternative still runs on the excluded provi
     assert.equal(served.provider, "claude", JSON.stringify(served.routing));
     assert.match(served.transcript, /REVIEW_VERDICT 1: PASS/);
   }
+});
+
+/** What the review lane's assignment receipt records of a self-check given `work`, for a task this repository has no record of. */
+async function receiptWork(t: TestContext, work: BenchmarkTaskWork): Promise<Record<string, unknown>> {
+  const root = ownedFixtureDir(t, "self-check-receipt").dir;
+  const config = { root, claudeBin: "/unused" } as Config;
+  const provider: typeof spawnWorker = async (args) => {
+    args.onSelectionAssignment?.({ version: 1, id: "check", phase: "pre-execution", requested: { model: "m", effort: "high", maxTurns: null },
+      selected: { provider: "claude", model: "m", effort: "high" }, candidates: [],
+      routing: { mode: "multi-provider", policy: { preference: "automatic", reservePercent: 5, provenance: "default" } } });
+    return { ...worker(PASS, "claude"), selectionAssignmentId: "check" } as WorkerResult;
+  };
+  const reviewLane = { lane: "review", readTask: planTaskBenchmarkWork(join(root, "plan")) };
+  await withLiveWritesAllowed(() => runFixSelfCheckWith(benchmarkNonDispatchSpawn(reviewLane, provider), {
+    worktreePath: root, commitSha: "abc123", prompt: "review", timeoutMs: 60_000, signal: new AbortController().signal, mount: REVIEWER,
+    settingsFile: join(REPO_ROOT, "settings", "worker.json"), runId: "R", taskId: "W1-T9", work, config }));
+  const rows = readFileSync(ledgerPathFor(config), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Row);
+  return (rows.find((row) => row.step === "worker.assignment")!.benchmark_run as { work: Record<string, unknown> }).work;
+}
+
+test("W1-T19125 criterion 1: a self-check's assignment records the class and risk of the task it checks", async (t) => {
+  const round = await fixRound(t, ["claude"], [PASS]);
+  assert.deepEqual(round.checks.map((args) => args.work), [{ taskClass: "src" }], "the fix round passes its task's class");
+  const { checks } = await buildCheck(["claude"], { task: { id: "W1-T9", acceptance: ACCEPTANCE, files: ["docs/a.md"], risk: "low" } });
+  assert.deepEqual(checks.map((args) => args.work), [{ taskClass: "docs", risk: "low" }], "the build passes its task's class and risk");
+
+  const carried = await receiptWork(t, checks[0]!.work);
+  assert.deepEqual([carried.taskClass, carried.risk], [{ state: "observed", value: "docs" }, { state: "observed", value: "low" }]);
+  // The control: a task recorded in another repository leaves the lane's own reader without a class.
+  const unnamed = await receiptWork(t, {});
+  assert.equal((unnamed.taskClass as { state: string }).state, "unavailable");
 });

@@ -364,12 +364,21 @@ export function outputContractLines(taskId: string, harnessCommits = false, reco
 }
 
 /** The run-task implementation lane's optional report field. */
+/** W1-T19086: the only words a papercut may add to the ledger about what went wrong. A word from a fixed list carries no
+ *  text of the worker's own, so the four descriptive fields still never leave the report. */
+export const PAPERCUT_SYMPTOMS = ["refused-valid-use", "wrong-answer", "crashed", "timed-out", "too-slow", "too-much-output",
+  "unclear-message", "missing"] as const;
+/** What a row says when the report gave no word, or one outside the list. */
+export const UNLISTED_SYMPTOM = "unlisted";
+export type PapercutSymptom = (typeof PAPERCUT_SYMPTOMS)[number] | typeof UNLISTED_SYMPTOM;
+
 export const PAPERCUT_REPORT_CONTRACT = [
   "- Start the final report with `REPORT:` on its own line.",
   "- Optional: report each tool problem on its own line within the REPORT:",
-  "  `PAPERCUT: tool=<tool name> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
+  "  `PAPERCUT: tool=<tool name> | symptom=<word> | tried=<action> | expected=<result> | happened=<result> | suggested-fix=<idea>`.",
   "  Use the exact worker tool name (for example, run_check), a known command (for example, rmd preflight),",
   "  or a tracked repository-relative file under scripts/ or .github/workflows/.",
+  `  The symptom is exactly one of: ${PAPERCUT_SYMPTOMS.join(", ")}.`,
   "  Do not include secrets. Omit the line if you did not hit a tool problem.",
 ].join("\n");
 

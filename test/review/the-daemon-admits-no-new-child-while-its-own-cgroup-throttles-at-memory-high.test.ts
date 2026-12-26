@@ -12,6 +12,7 @@
  * real createDetachedWorkHost. Room admits every candidate: no count, width or time bound (INVARIANT room-still-admits).
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,12 +22,13 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import type { Config } from "#src/lib/config.js";
 import type { Plan } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import type { ProcessListing } from "#src/lib/host-memory-ledger.js";
+import { defaultProbe, type ProcessListing } from "#src/lib/host-memory-ledger.js";
 import { readReviewTreeResidents, reviewAdmissionCharge } from "#src/lib/host-memory-admission.js";
 import {
   initialReviewCapacityState, readDaemonCgroupMemory, reviewMemoryHighVerdict, selectAdaptiveReviewWidth,
   type DaemonCgroupMemoryReading, type ReviewCapacityObservation, type ReviewCapacityPolicy,
 } from "#src/lib/review-capacity.js";
+import { noteReviewLaneChild } from "#src/lib/review-lane-children.js";
 import { createDetachedWorkHost, type DetachedWorkSpec, type spawnRunChild } from "#src/lib/run-child.js";
 import {
   inFlightFullReviewCount, installDetachedWorkHost, productionReviewMemoryHighReaders, registerChildWork, settleChildWork,
@@ -162,7 +164,7 @@ function hostedFleet() {
     const settled = new Promise<unknown>((resolve) => { finish = () => resolve(undefined); });
     finishers.push(finish);
     return { started: true, runId: `work-review-t15116-${prNumber}`, dir: join(root, "state", "runs", String(prNumber)), pid,
-      settled, abort: async () => ({}) };
+      startTicks: `child-${pid}`, settled, abort: async () => ({}) };
   }) as unknown as typeof spawnRunChild;
   installDetachedWorkHost(createDetachedWorkHost({
     stateRoot: join(root, "state"), repoDir: root, root, repo: "fixture", log: () => {}, readMode: () => "on",
@@ -183,9 +185,9 @@ function hostedFleet() {
     if (kb === undefined) throw new Error(`ENOENT ${path}`);
     return `Name:\tnode\nVmRSS:\t${kb} kB\n`;
   };
-  const residents: ReviewMemoryHighReaders["residents"] = (pids) => {
+  const residents: ReviewMemoryHighReaders["residents"] = (pids, starts) => {
     asked.push([...pids]);
-    return readReviewTreeResidents(pids, { listProcesses: listing, readFile });
+    return readReviewTreeResidents(pids.map((pid) => ({ pid, startTicks: starts.get(pid) })), { listProcesses: listing, readFile });
   };
   /** The child's tree becomes visible in /proc: 1000 MiB in the child, 500 MiB in its descendant. */
   const show = (): void => {
@@ -381,17 +383,18 @@ test("W1-T15116: the production reader sums each launched child's own tree from 
     if (value === undefined) throw new Error(`ENOENT ${path}`);
     return `VmHWM:\t9 kB\nVmRSS:\t${value} kB\n`;
   };
-  assert.deepEqual(readReviewTreeResidents([41_000, 42_000], { listProcesses: () => listing, readFile }), [{ pid: 41_000, mib: 1_500 }],
+  const child = { pid: 41_000, startTicks: "a" };
+  assert.deepEqual(readReviewTreeResidents([child, { pid: 42_000, startTicks: "d" }], { listProcesses: () => listing, readFile }), [{ pid: 41_000, mib: 1_500 }],
     "the child and its descendant are summed; a pid not yet listed is absent, so it keeps its learned peak");
   kb.delete(41_500);
-  assert.deepEqual(readReviewTreeResidents([41_000], { listProcesses: () => listing, readFile }), [{ pid: 41_000, mib: 1_000 }],
+  assert.deepEqual(readReviewTreeResidents([child], { listProcesses: () => listing, readFile }), [{ pid: 41_000, mib: 1_000 }],
     "an unreadable member adds nothing, which can only raise the charge");
-  assert.equal(readReviewTreeResidents([41_000], { listProcesses: () => { throw new Error("EACCES /proc"); }, readFile }), undefined);
+  assert.equal(readReviewTreeResidents([child], { listProcesses: () => { throw new Error("EACCES /proc"); }, readFile }), undefined);
   assert.deepEqual(readReviewTreeResidents([], { listProcesses: () => assert.fail("no pid, no listing"), readFile }), []);
 
   // The default reader is the real /proc: this test process's own RSS reads as a positive tree.
   if (existsSync(`/proc/${process.pid}/status`)) {
-    const self = readReviewTreeResidents([process.pid], { listProcesses: () => ({ complete: true, rows: [{ pid: process.pid, parent: 0, start: "self" }] }) });
+    const self = readReviewTreeResidents([{ pid: process.pid, startTicks: "self" }], { listProcesses: () => ({ complete: true, rows: [{ pid: process.pid, parent: 0, start: "self" }] }) });
     assert.equal(self?.length, 1);
     assert.ok((self?.[0]?.mib ?? 0) > 0, JSON.stringify(self));
   }
@@ -539,7 +542,111 @@ test("W1-T15116: the real reader and the production readers run against this hos
   assert.ok(prod);
   assert.ok(["bounded", "unbounded", "unread"].includes(prod.read().kind));
   assert.ok(prod.estimateMib() > 0, "the review class's learned peak, or its default when unmeasured");
-  const residents = prod.residents([process.pid]);
+  const own = defaultProbe(process.pid);
+  const starts = new Map(own.state === "alive" ? [[process.pid, own.start]] : []);
+  const residents = prod.residents([process.pid], starts);
   assert.ok(residents === undefined || residents.every((r) => r.pid === process.pid && r.mib > 0), JSON.stringify(residents));
-  assert.deepEqual(prod.residents([]), [], "no launched pid, nothing read");
+  assert.deepEqual(prod.residents([], starts), [], "no launched pid, nothing read");
+});
+
+/** A review child (41000, 1000 MiB) with one descendant (41500, 500 MiB), listed under the start "launched". */
+function reviewTree(start = "launched") {
+  const listing: ProcessListing = { complete: true, rows: [
+    { pid: 1, parent: 0, start: "1" }, { pid: 41_000, parent: 1, start }, { pid: 41_500, parent: 41_000, start: "descendant" },
+  ] };
+  const kb = new Map([[41_000, 1_000 * 1024], [41_500, 500 * 1024]]);
+  const read: string[] = [];
+  const readFile = (path: string): string => {
+    read.push(path);
+    return `VmRSS:\t${kb.get(Number(/^\/proc\/(\d+)\/status$/.exec(path)?.[1])) ?? 0} kB\n`;
+  };
+  return { read, ports: { listProcesses: () => listing, readFile } };
+}
+
+const LAUNCHED = { pid: 41_000, startTicks: "launched" };
+
+test("a reused review pid is not read as the review child", async () => {
+  const same = reviewTree();
+  assert.deepEqual(readReviewTreeResidents([LAUNCHED], same.ports), [{ pid: 41_000, mib: 1_500 }], "control: a matching start is read");
+  const reused = reviewTree("someone-else");
+  const residents = readReviewTreeResidents([LAUNCHED], reused.ports);
+  assert.deepEqual(residents, []);
+  assert.deepEqual(reused.read, [], "no process of the unrelated tree is read");
+  assert.equal(reviewAdmissionCharge([41_000], 3_000, residents).chargeMib, 3_000);
+
+  // Reused by another review's child: the tree is credited to the later launch alone, never to the earlier review too.
+  for (const [n, startTicks] of [[1, "earlier"], [2, "launched"]] as const) {
+    registerChildWork({ runId: `t15712-shared-${n}`, kind: "review", taskId: "W1-T15712", prNumber: 71_200 + n,
+      headSha: `shared${n}`, pid: 41_000, startTicks });
+  }
+  const tree = reviewTree();
+  const h = harness(() => bounded(11_000, 13_999), { residents: (pids, starts) =>
+    readReviewTreeResidents(pids.map((pid) => ({ pid, startTicks: starts.get(pid) })), tree.ports) });
+  try {
+    await runSweep([eligiblePr(71_203, 5)], h.deps, width(4));
+    assert.match(standDown(h.deps, 71_203) ?? "", /2 admitted review\(s\) still running charged 1500 MiB \(1 measured/);
+  } finally {
+    settleChildWork("t15712-shared-1");
+    settleChildWork("t15712-shared-2");
+  }
+});
+
+test("a review with no recorded start keeps its learned peak charged", () => {
+  assert.deepEqual(readReviewTreeResidents([LAUNCHED], reviewTree().ports), [{ pid: 41_000, mib: 1_500 }], "control: a matching start is read");
+  const residents = readReviewTreeResidents([{ pid: 41_000 }], {
+    listProcesses: () => assert.fail("nothing recorded, nothing listed"), readFile: () => assert.fail("nothing recorded, nothing read"),
+  });
+  assert.deepEqual(residents, []);
+  assert.deepEqual(reviewAdmissionCharge([41_000], 3_000, residents), { chargeMib: 3_000, measured: 0, measuredMib: 0 });
+});
+
+test("a review whose recorded start matches its live pid sums its own tree", () => {
+  const residents = readReviewTreeResidents([LAUNCHED], reviewTree().ports);
+  assert.deepEqual(residents, [{ pid: 41_000, mib: 1_500 }]);
+  assert.deepEqual(reviewAdmissionCharge([41_000], 3_000, residents), { chargeMib: 1_500, measured: 1, measuredMib: 1_500 });
+});
+
+test("an unlisted review pid is absent from the residents and keeps its learned peak", () => {
+  const residents = readReviewTreeResidents([LAUNCHED, { pid: 42_000, startTicks: "launched" }], reviewTree().ports);
+  assert.deepEqual(residents, [{ pid: 41_000, mib: 1_500 }], "control: the listed child is read; the unlisted pid is not");
+  assert.deepEqual(reviewAdmissionCharge([42_000], 3_000, residents), { chargeMib: 3_000, measured: 0, measuredMib: 0 });
+});
+
+test("the sweep hands each admitted review's recorded start to the residents reader", async () => {
+  const handed: Array<{ pids: number[]; starts: Array<[number, string]> }> = [];
+  const residents: ReviewMemoryHighReaders["residents"] = (pids, starts) => {
+    handed.push({ pids: [...pids].sort((a, b) => a - b), starts: [...(starts ?? [])].sort(([a], [b]) => a - b) });
+    return [];
+  };
+  // A hosted review: the start its launch returned, through the production postReview and the real host.
+  const fleet = hostedFleet();
+  const hosted = harness(() => bounded(4_000, 30_000), { residents, postReview: fleet.postReview });
+  await runSweep([eligiblePr(71_210, 40)], hosted.deps, width(4));
+  await settle();
+  const childPid = fleet.launched[0]!.pid;
+  await runSweep([eligiblePr(71_211, 30)], hosted.deps, width(4));
+  await settle();
+  assert.deepEqual(handed.at(-1), { pids: [childPid], starts: [[childPid, `child-${childPid}`]] });
+  fleet.finishAll();
+  await settle();
+
+  // A review inside this process: each process it notes carries the start it had then; a gone one carries none.
+  handed.length = 0;
+  const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  const inProcess = harness(() => bounded(4_000, 30_000), { residents, postReview: async (pr) => {
+    if (pr.prNumber !== 71_220) return;
+    noteReviewLaneChild(process.pid, { once: () => {} });
+    noteReviewLaneChild(gone, { once: () => {} });
+    await released;
+  } });
+  const first = runSweep([eligiblePr(71_220, 40)], inProcess.deps, width(4));
+  await settle();
+  await runSweep([eligiblePr(71_221, 30)], inProcess.deps, width(4));
+  release();
+  await first;
+  const own = defaultProbe(process.pid);
+  assert.ok(own.state === "alive", "setup: this process has a readable start");
+  assert.deepEqual(handed.at(-1), { pids: [process.pid, gone].sort((a, b) => a - b), starts: [[process.pid, own.start]] });
 });

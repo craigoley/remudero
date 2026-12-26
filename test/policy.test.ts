@@ -681,6 +681,8 @@ test("every LIFTED field records origin=lifted:<source-site> — the net-new fie
     // W1-T12710: no earlier literal triggered a different remedy for a stalled criterion.
     "fix.stallRounds",
     "fix.modelOrder",
+    // W1-T15572: no code closed, archived or deleted a wipe-test attempt before this switch.
+    "sweep.armWipeTestAttemptDisposition",
   ]);
   const liftedPaths = Object.keys(p.origin).filter((path) => !NET_NEW.has(path));
   assert.ok(liftedPaths.length > 0);

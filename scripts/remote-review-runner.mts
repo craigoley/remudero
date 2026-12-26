@@ -6,6 +6,8 @@ import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { loadConfig } from "#src/lib/config.js";
+import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { AZURE_POST_TARGET, initialRemoteReviewRunnerState, remoteReviewTick, runCommand } from "#src/lib/remote-review-runner.js";
 
@@ -22,10 +24,12 @@ mkdirSync(localSpoolDir, { recursive: true });
 const ledger = join(stateDir, "remote-review.ndjson");
 const log = (step: string, extra: Record<string, unknown> = {}): void => { appendLedger(ledger, { step, lane: "remote-review", host_pid: process.pid, ...extra }); };
 const state = initialRemoteReviewRunnerState();
+// The ledger `rmd review` on this host reads: a PR a worker here pushed has its writer row in it.
+const localLedger = ledgerPathFor(loadConfig());
 
 const tick = () => remoteReviewTick(state, {
   repos, checkout, rmd: ["./bin/rmd"], localSpoolDir, target: AZURE_POST_TARGET, env: process.env,
-  claudeTokenFile: values["token-file"], run: runCommand, log, nowMs: () => Date.now(),
+  claudeTokenFile: values["token-file"], localLedger, run: runCommand, log, nowMs: () => Date.now(),
 });
 
 if (values.once) {

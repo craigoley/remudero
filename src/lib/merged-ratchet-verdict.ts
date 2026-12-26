@@ -229,22 +229,38 @@ export function describeRatchetRows(j: MergedRatchetJudgement): string {
   return j.rows.map((r) => `${r.gate} ${r.path}${r.field ? `#${r.field}` : ""} ${r.merged} > ${r.prCeiling} (main ${r.mainCeiling}, rederived ${r.rederived})`).join("; ");
 }
 
-/** Each read path's text on the two trees (null: absent), and the paths read once, at main, because both trees hold one blob. */
+/** Each read path's text on the two trees (null: absent). */
 export interface MergedRatchetBlobs {
   merged: Map<string, string | null>;
   main: Map<string, string | null>;
-  sameOnBoth: Set<string>;
+  /** The paths read once, at main, because both trees hold one blob: some 8,000 files, as git printed them. Whoever
+   *  counts them decodes them, never the daemon's loop. */
+  printed: Array<{ paths: string[]; bytes: Uint8Array }>;
 }
 
-/** The two readers over {@link MergedRatchetBlobs}: a path outside the read set throws, which the judge rules unread. */
+/** The two readers over {@link MergedRatchetBlobs}: a path outside the read set throws, which the judge rules unread. So
+ *  does a printed batch that git cut short or that names no blob, for every path it was asked for. */
 export function mergedRatchetReaders(blobs: MergedRatchetBlobs): Pick<TreeInputs, "readMerged" | "readMain"> {
+  const batchOf = new Map(blobs.printed.flatMap((batch) => batch.paths.map((path) => [path, batch] as const)));
+  const decoded = new Map<Uint8Array, Map<string, string | null>>();
+  const printedText = (path: string): string | null | undefined => {
+    const batch = batchOf.get(path);
+    if (batch === undefined) return undefined;
+    let texts = decoded.get(batch.bytes);
+    if (texts === undefined) decoded.set(batch.bytes, texts = parseBlobBatchAllowingMissing(batch.bytes, batch.paths));
+    return texts.get(path)!;
+  };
   const reader = (own: Map<string, string | null>) => (path: string): string | null => {
     if (own.has(path)) return own.get(path)!;
-    if (blobs.sameOnBoth.has(path)) return blobs.main.get(path)!;
+    const text = printedText(path);
+    if (text !== undefined) return text;
     throw new Error(`${path} was not in the read set`);
   };
   return { readMerged: reader(blobs.merged), readMain: reader(blobs.main) };
 }
+
+/** The fixture-copy census's facts by text, as countFixtureCopiesInTexts asks for them. */
+export interface FixtureCopyFacts { get(text: string): unknown; set(text: string, facts: unknown): unknown }
 
 /** What the merge-tree read hands the judge: the two trees as readers, or why it could not. */
 export type MergedRatchetInputs =
@@ -267,6 +283,8 @@ export type MergedRatchetInputs =
       reachUnread?: string;
       /** W1-T13326: the blobs behind the two readers, as plain data a worker thread can be sent. */
       blobs?: MergedRatchetBlobs;
+      /** W1-T19059: what earlier judgements found in each test file's text. Absent: this judgement keeps its own. */
+      copyFacts?: FixtureCopyFacts;
     }
   | { upToDate: true; mainSha: string; headSha: string }
   | { error: string; mainSha?: string; headSha?: string };
@@ -419,7 +437,7 @@ function fixtureCopyRows(input: TreeInputs): GateResult {
   const texts = populationTexts(input, "test", isFixtureCopyPath);
   if ("reason" in texts) return texts;
   // W1-T18525: one map for both trees, which hold the same text for every file the merge leaves alone.
-  const known = new Map();
+  const known = (input.copyFacts ?? new Map()) as Map<unknown, never>;
   const count = (m: Map<string, string>) => countFixtureCopiesInTexts([...m].map(([p, t]) => [p.slice("test/".length), t]), known) as Record<string, number>;
   const fields = (FIXTURE_COPY_SIGNATURES as string[]).map((s): [string, string] => [s, s]);
   return recordedFieldRows("fixture-copy", FIXTURE_COPY_BASELINE, input, fields, count(texts.merged), count(texts.main));
@@ -605,8 +623,8 @@ const blobIdRequest = (rev: string, paths: readonly string[], ids: ReadonlyMap<s
   paths.map((p) => `${ids.get(p) ?? `${rev}:${p}`} ${rev}:${p}\n`).join("");
 
 /** `git cat-file --batch` framing, where `<input> missing` is a path absent from that tree. */
-export function parseBlobBatchAllowingMissing(raw: string, paths: readonly string[]): Map<string, string | null> {
-  const buf = Buffer.from(raw, "utf8");
+export function parseBlobBatchAllowingMissing(raw: string | Uint8Array, paths: readonly string[]): Map<string, string | null> {
+  const buf = typeof raw === "string" ? Buffer.from(raw, "utf8") : Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
   const out = new Map<string, string | null>();
   let off = 0;
   for (const path of paths) {
@@ -696,8 +714,8 @@ function populationParts(paths: readonly string[], sizes: ReadonlyMap<string, nu
   return parts;
 }
 
-function* git(run: PlanSafetyGit, args: readonly string[], stdin?: string): Steps<PlanSafetyGitResult> {
-  return yield* step(() => run(args, stdin));
+function* git(run: PlanSafetyGit, args: readonly string[], stdin?: string, as?: "bytes"): Steps<PlanSafetyGitResult> {
+  return yield* step(() => run(args, stdin, as));
 }
 
 function failed(verb: string, res: PlanSafetyGitResult): string {
@@ -752,15 +770,16 @@ export function* readMergedRatchetInputsSteps(
       return parseBlobBatchAllowingMissing(res.stdout, paths);
     };
     // The ids are the merged tree's: a path outside the read set is unchanged by the merge, so main holds the same blob.
-    // W1-T12792: one call per part into `into`; a failed part is the reason, and `into` then holds no path of the scope.
-    const readParts = function* (rev: string, parts: readonly string[][], ids: ReadonlyMap<string, string>, into: Map<string, string | null>, read: Set<string>): Steps<string | undefined> {
-      const got = new Map<string, string | null>();
+    // W1-T12792: one call per part; a failed part is the reason, and `printed` then holds no path of the scope.
+    const printed: MergedRatchetBlobs["printed"] = [];
+    const readParts = function* (rev: string, parts: readonly string[][], ids: ReadonlyMap<string, string>): Steps<string | undefined> {
+      const got: typeof printed = [];
       for (const [i, part] of parts.entries()) {
-        const res = yield* git(run, ["cat-file", BLOB_ID_BATCH], blobIdRequest(rev, part, ids));
+        const res = yield* git(run, ["cat-file", BLOB_ID_BATCH], blobIdRequest(rev, part, ids), "bytes");
         if (res.status !== 0) return `part ${i + 1} of ${parts.length}: ${failed("git cat-file --batch", res)}`;
-        for (const [p, text] of parseBlobBatchAllowingMissing(res.stdout, part)) got.set(p, text);
+        got.push({ paths: part, bytes: res.bytes ?? Buffer.from(res.stdout, "utf8") });
       }
-      for (const [p, text] of got) { into.set(p, text); read.add(p); }
+      printed.push(...got);
       return undefined;
     };
     const mergedKeyed = yield* readBatch(tree, PATH_KEYED_BASELINES);
@@ -789,26 +808,26 @@ export function* readMergedRatchetInputsSteps(
     }
     const mergedBlobs = yield* readBatch(tree, paths);
     const mainBlobs = yield* readBatch(mainSha, paths);
-    const sameOnBoth = new Set<string>();
-    const partFailed = yield* readParts(mainSha, mainOnly, populationIds, mainBlobs, sameOnBoth);
+    const partFailed = yield* readParts(mainSha, mainOnly, populationIds);
     if (partFailed !== undefined) population = { populationUnread: `${scope}, ${partFailed}` };
-    const blobs: MergedRatchetBlobs = { merged: mergedBlobs, main: mainBlobs, sameOnBoth };
-    const { readMerged, readMain } = mergedRatchetReaders(blobs);
     // The reach graph reads the whole code tree, so it is listed only when the merge moves the graph.
     let reach: { reachFiles: string[] } | { reachUnread: string } | Record<string, never> = {};
-    if (reachMoves([...landing], readMerged, readMain)) {
+    const landed = mergedRatchetReaders({ merged: mergedBlobs, main: mainBlobs, printed: [] });
+    if (reachMoves([...landing], landed.readMerged, landed.readMain)) {
       const sized = yield* git(run, ["ls-tree", "-r", "-l", "-z", tree, "--", "src", "scripts", "bin", "test"]);
       const parsed = sized.status === 0 ? parsePopulationListing(sized.stdout, inReachTree) : { error: failed("git ls-tree -l", sized) };
       const parts = "error" in parsed ? undefined : populationParts(parsed.paths, parsed.sizes);
       if ("error" in parsed) reach = { reachUnread: parsed.error };
       else if (!Array.isArray(parts)) reach = { reachUnread: `the code tree file ${parts!.oversized}` };
       else {
-        const extra = parts.map((part) => part.filter((p) => !mainBlobs.has(p))).filter((part) => part.length > 0);
-        const extraFailed = yield* readParts(mainSha, extra, parsed.ids, mainBlobs, sameOnBoth);
+        const readAlready = new Set([...mainBlobs.keys(), ...printed.flatMap((batch) => batch.paths)]);
+        const extra = parts.map((part) => part.filter((p) => !readAlready.has(p))).filter((part) => part.length > 0);
+        const extraFailed = yield* readParts(mainSha, extra, parsed.ids);
         reach = extraFailed === undefined ? { reachFiles: parsed.paths } : { reachUnread: `the code tree, ${extraFailed}` };
       }
     }
-    return { mainSha, headSha, changed: [...changed].sort(), measuredFiles, readMerged, readMain,
+    const blobs: MergedRatchetBlobs = { merged: mergedBlobs, main: mainBlobs, printed };
+    return { mainSha, headSha, changed: [...changed].sort(), measuredFiles, ...mergedRatchetReaders(blobs),
       landing: [...landing].sort(), ...population, ...reach, blobs };
   } catch (e) {
     // the failure is the reading: the judge rules it unread, and the arm proceeds as before with it named.

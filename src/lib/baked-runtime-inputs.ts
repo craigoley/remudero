@@ -23,6 +23,7 @@ export const BAKED_RUNTIME_SOURCE_PATHS: readonly string[] = [
   "src/lib/ledger-carry.ts",
   "src/lib/ledger-cold-index.ts",
   "src/lib/ledger-key-manifest.ts",
+  "src/lib/ledger-line-search.ts",
   "src/lib/ledger-path.ts",
   "src/lib/ledger-union.ts",
   "src/lib/ledger.ts",

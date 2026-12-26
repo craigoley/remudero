@@ -40,6 +40,7 @@ function rig(opts: { free: (events: readonly string[]) => number; neverReady?: b
   };
   let now = 0;
   let prepared = 1;
+  let healthChecks = 0;
   const supervisor = createServeSupervisor({
     coldSlot: { dir: "/cold", sha: "sha-1" },
     prepare: async () => ({ dir: `/slot-${++prepared}`, sha: `sha-${prepared}` }),
@@ -55,6 +56,12 @@ function rig(opts: { free: (events: readonly string[]) => number; neverReady?: b
     exit: () => {},
     clock: { now: () => (now += 100), iso: () => new Date(now).toISOString() } as never,
     sleep: (ms) => (ms >= NEVER_MS ? new Promise<void>(() => {}) : Promise.resolve()),
+    // Held, never run: on a real timer it restarts this fake serve after the test, and an unready one then loops on the
+    // sleep above without a pause, which hangs every file in the same process (core #24218, 2026-12-26).
+    every: () => {
+      healthChecks++;
+      return () => undefined;
+    },
     pollMs: 1,
     readyBoundMs: 5_000,
     drainBackstopMs: NEVER_MS,
@@ -70,7 +77,7 @@ function rig(opts: { free: (events: readonly string[]) => number; neverReady?: b
     hostPressure: async () => ({ memAvailableBytes: 64 * GB, swapInPagesPerSec: 0, psiSomeAvg10: 0, psiFullAvg10: opts.psiFull ?? 0, unread: [], atMs: now }),
     upgradeThresholds: () => ({ hostReserveBytes: 2 * GB, swapInPagesPerSecMax: 256, psiSomeAvg10Max: 10, psiFullAvg10Max: 2, staleMs: 600_000 }),
   });
-  return { supervisor, rows: (step: string) => rows.filter((r) => r.step === step).map((r) => r.extra), acts: () => events.filter((e) => e !== "read" && !e.startsWith("rmd.swap_probe")) };
+  return { supervisor, healthChecks: () => healthChecks, rows: (step: string) => rows.filter((r) => r.step === step).map((r) => r.extra), acts: () => events.filter((e) => e !== "read" && !e.startsWith("rmd.swap_probe")) };
 }
 
 test("W1-T19036 criterion 1: a handoff that fits its need sheds the old workers before it forks", async () => {
@@ -113,4 +120,12 @@ test("W1-T19036 guard: a handoff that the host's pressure refuses sheds nothing"
   await h.supervisor.requestHandoff();
   assert.equal(h.rows("serve.handoff_deferred")[0]?.hold, "psi", "positive control: refused for pressure");
   assert.deepEqual(h.acts(), ["fork 1", "rmd.promote 1"]);
+});
+
+test("W1-T19083: the made-up serve's health check is held by the test, so nothing restarts it after the test ends", async () => {
+  const h = rig({ free: () => 4 * GB, neverReady: true });
+  await h.supervisor.start();
+  await h.supervisor.requestHandoff();
+  assert.equal(h.rows("serve.handoff_aborted").length, 1, "positive control: a serve restarted from here would never be ready");
+  assert.equal(h.healthChecks(), 1, "the supervisor started its one health check through the test, not on a real timer");
 });

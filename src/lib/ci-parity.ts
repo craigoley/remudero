@@ -3421,14 +3421,75 @@ function enclosingTopLevelSymbol(lines: readonly string[], hitLine: number): str
   return undefined;
 }
 
-/** `git grep -l -w -F <symbol> -- test/` — the mandated one-hop sweep itself, factored out so
- *  {@link callerReachableSuites} both replays it (hop 0) and re-runs it per discovered caller
- *  (hop 1). A `git grep` matching nothing exits 1 — git's documented "no match" — and reads as no
- *  suites, never thrown. */
-function suitesNamingSymbol(symbol: string, repoRoot: string, spawn: PreflightSpawn): string[] {
-  const res = spawn("git", ["grep", "-l", "-w", "-F", "--", symbol, "--", "test/"], { cwd: repoRoot });
-  return (res.stdout ?? "").split("\n").map((s) => s.trim()).filter(Boolean);
+/** The names one `git grep` may look for together: a match of one can never hide a match of another. git's `-w` ends a
+ *  word at `$`, so a name holding one can overlap a plain name and is looked for alone. */
+const PLAIN_NAME = /^\w+$/;
+
+/** One `git grep -w -F` over `under`, for one name or for several. */
+function searchTree(mode: string, names: readonly string[], under: string, repoRoot: string, spawn: PreflightSpawn): ReturnType<PreflightSpawn> {
+  const patterns = names.length === 1 ? ["--", names[0]!] : names.flatMap((name) => ["-e", name]);
+  return spawn("git", ["grep", mode, "-w", "-F", ...patterns, "--", under], { cwd: repoRoot });
 }
+
+/** Every occurrence in `text` of a name of `names`, as git's `-w` finds it. */
+function namesIn(text: string, names: ReadonlySet<string>): Set<string> {
+  const found = new Set<string>();
+  for (const [word] of text.matchAll(/\w+/g)) if (names.has(word)) found.add(word);
+  return found;
+}
+
+/**
+ * The files under test/ that name each of `names`: `git grep -l -w -F <name> -- test/`, the mandated one-hop sweep.
+ * Two or more plain names are looked for by ONE child, because each child reads the whole tree: a change to 86 symbols
+ * used to take 294 of them. A `git grep` matching nothing exits 1 — git's documented "no match" — and reads as no
+ * suites, never thrown. A joined sweep that did not end that way is asked again name by name, so a child cut off by
+ * its output bound never reads as a shorter list.
+ */
+function suitesNaming(names: readonly string[], repoRoot: string, spawn: PreflightSpawn): Map<string, Set<string>> {
+  const suites = new Map<string, Set<string>>(names.map((name) => [name, new Set()]));
+  let alone = [...suites.keys()];
+  const plain = alone.filter((name) => PLAIN_NAME.test(name));
+  if (plain.length > 1) {
+    const res = searchTree("-o", plain, "test/", repoRoot, spawn);
+    if (res.status === 0 || res.status === 1) {
+      for (const hit of (res.stdout ?? "").split("\n")) {
+        const at = hit.lastIndexOf(":");
+        if (at > 0) suites.get(hit.slice(at + 1))?.add(hit.slice(0, at));
+      }
+      alone = alone.filter((name) => !PLAIN_NAME.test(name));
+    }
+  }
+  for (const name of alone) {
+    const res = searchTree("-l", [name], "test/", repoRoot, spawn);
+    for (const file of (res.stdout ?? "").split("\n").map((s) => s.trim()).filter(Boolean)) suites.get(name)!.add(file);
+  }
+  return suites;
+}
+
+/** Each hit of `git grep -n -w -F` for `names` under src/, by name. Joined and asked again as {@link suitesNaming} is. */
+function srcHitsOf(names: readonly string[], repoRoot: string, spawn: PreflightSpawn): Map<string, string[]> {
+  const hits = new Map<string, string[]>(names.map((name) => [name, []]));
+  let alone = [...hits.keys()];
+  const plain = new Set(alone.filter((name) => PLAIN_NAME.test(name)));
+  if (plain.size > 1) {
+    const res = searchTree("-n", [...plain], "src/", repoRoot, spawn);
+    if (res.status === 0 || res.status === 1) {
+      for (const hit of (res.stdout ?? "").split("\n").filter(Boolean)) {
+        const content = SRC_HIT.exec(hit)?.[3];
+        if (content !== undefined) for (const name of namesIn(content, plain)) hits.get(name)!.push(hit);
+      }
+      alone = alone.filter((name) => !plain.has(name));
+    }
+  }
+  for (const name of alone) {
+    const res = searchTree("-n", [name], "src/", repoRoot, spawn);
+    hits.set(name, (res.stdout ?? "").split("\n").filter(Boolean));
+  }
+  return hits;
+}
+
+/** One `git grep -n` line: the path, the line number and the line. */
+const SRC_HIT = /^(.+?):(\d+):(.*)$/;
 
 /** THE ONE HOP THE MANDATED SWEEP DOES NOT TAKE: every `src/` function whose body CALLS `symbol`,
  *  found by walking every `git grep -n -w -F` hit that is an actual call site
@@ -3438,15 +3499,12 @@ function suitesNamingSymbol(symbol: string, repoRoot: string, spawn: PreflightSp
  *  with no registry to edit. */
 function srcCallersOf(
   symbol: string,
-  repoRoot: string,
-  spawn: PreflightSpawn,
-  readFile: (path: string) => string,
+  hits: readonly string[],
+  linesOf: (path: string) => readonly string[] | undefined,
 ): string[] {
-  const res = spawn("git", ["grep", "-n", "-w", "-F", "--", symbol, "--", "src/"], { cwd: repoRoot });
-  const hits = (res.stdout ?? "").split("\n").filter(Boolean);
   const byFile = new Map<string, number[]>();
   for (const hit of hits) {
-    const m = /^(.+?):(\d+):(.*)$/.exec(hit);
+    const m = SRC_HIT.exec(hit);
     if (!m) continue;
     const [, file, lineStr, content] = m;
     if (isCommentLine(content) || !isCallSite(content, symbol)) continue;
@@ -3456,13 +3514,8 @@ function srcCallersOf(
   }
   const callers = new Set<string>();
   for (const [file, lineNums] of byFile) {
-    let text: string;
-    try {
-      text = readFile(file);
-    } catch {
-      continue; // unreadable: no owner can be attributed, same convention as discoverCensusCandidates
-    }
-    const lines = text.split("\n");
+    const lines = linesOf(file);
+    if (lines === undefined) continue; // unreadable: no owner can be attributed, same convention as discoverCensusCandidates
     for (const lineNum of lineNums) {
       const owner = enclosingTopLevelSymbol(lines, lineNum);
       if (owner && owner !== symbol) callers.add(owner);
@@ -3488,15 +3541,28 @@ export function callerReachableSuites(
   spawn: PreflightSpawn,
   readFile: (path: string) => string = (path) => readFileSync(join(repoRoot, path), "utf8"),
 ): CallerReachableSuitesReport {
+  if (changedSymbols.length === 0) return { entries: [], suites: [] };
   const entries: CallerReachableEntry[] = [];
   const allSuites = new Set<string>();
-  for (const symbol of changedSymbols) {
-    const directSuites = suitesNamingSymbol(symbol, repoRoot, spawn);
-    const callers = srcCallersOf(symbol, repoRoot, spawn, readFile);
-    const suites = new Set(directSuites);
-    for (const caller of callers) {
-      for (const s of suitesNamingSymbol(caller, repoRoot, spawn)) suites.add(s);
+  const read = new Map<string, readonly string[] | undefined>();
+  const linesOf = (path: string): readonly string[] | undefined => {
+    if (!read.has(path)) {
+      try {
+        read.set(path, readFile(path).split("\n"));
+      } catch (error) {
+        void error; // {@link srcCallersOf} skips a file it cannot read.
+        read.set(path, undefined);
+      }
     }
+    return read.get(path);
+  };
+  const hits = srcHitsOf(changedSymbols, repoRoot, spawn);
+  const callersOf = new Map([...hits].map(([symbol, found]) => [symbol, srcCallersOf(symbol, found, linesOf)]));
+  const direct = suitesNaming(changedSymbols, repoRoot, spawn);
+  const named = new Map([...suitesNaming([...callersOf.values()].flat().filter((name) => !direct.has(name)), repoRoot, spawn), ...direct]);
+  for (const symbol of changedSymbols) {
+    const callers = callersOf.get(symbol)!;
+    const suites = new Set([symbol, ...callers].flatMap((name) => [...named.get(name)!]));
     const sorted = [...suites].sort();
     entries.push({ symbol, callers, suites: sorted });
     for (const s of sorted) allSuites.add(s);
@@ -3623,6 +3689,8 @@ export interface PreflightFastDeps {
   steps?: readonly FastGateStep[];
   /** Diagnostic monotonic clock only; never the census-pricing or re-measure clock. */
   timingNow?: () => number;
+  /** W1-T15966: the explicit `owner/repo` of the checkout. One a {@link FAST_PROFILES} row names runs that profile instead of {@link FAST_GATE_STEPS}. */
+  repository?: string;
 }
 
 export interface PreflightFastResult {
@@ -3720,6 +3788,68 @@ function censusPrecheckLeaf(repoRoot: string, spawn: PreflightSpawn, stepLog?: P
   return shellOut(() => res, label, process.execPath, args, { cwd: repoRoot });
 }
 
+/**
+ * W1-T15966 — the registered fast-preflight profile of the sandbox repository. The sandbox holds no `package.json`, no npm
+ * script and none of core's runners, so {@link FAST_GATE_STEPS} cannot run there: its first read, the "scripts" key set, throws.
+ * A profile is chosen by the EXPLICIT `owner/repo` identity the caller resolved from the checkout's origin, never by a
+ * guess from the tree's shape; an identity no profile names keeps the harness and consumer selections unchanged.
+ */
+export const SANDBOX_REPOSITORY = "craigoley/remudero-sandbox";
+
+export interface SandboxFastStep {
+  job: string;
+  reason: string;
+  run(repoRoot: string, spawn: PreflightSpawn): CiParityLeafResult;
+}
+
+export interface FastProfile {
+  repository: string;
+  steps: readonly SandboxFastStep[];
+}
+
+/** Every tracked-shape `.mjs` below `scripts/`, repo-relative and sorted; symlinks are never followed. */
+function sandboxScriptFiles(repoRoot: string, dir = "scripts"): string[] {
+  const out: string[] = [];
+  for (const entry of readdirSync(join(repoRoot, dir), { withFileTypes: true })) {
+    const rel = `${dir}/${entry.name}`;
+    if (entry.isDirectory()) out.push(...sandboxScriptFiles(repoRoot, rel));
+    else if (entry.isFile() && entry.name.endsWith(".mjs")) out.push(rel);
+  }
+  return out.sort();
+}
+
+const SANDBOX_FAST_STEPS: readonly SandboxFastStep[] = [
+  {
+    job: "sandbox-scripts-syntax",
+    reason: "the sandbox's only code is its scripts/*.mjs gate runners, and node alone can parse them; no npm, tsc or core runner is needed",
+    run(repoRoot, spawn) {
+      if (!existsSync(join(repoRoot, "scripts"))) return { ok: true, detail: "SKIPPED — no scripts/ directory in this checkout; nothing to parse here" };
+      const files = sandboxScriptFiles(repoRoot);
+      const failed: string[] = [];
+      for (const file of files) {
+        const leaf = shellOut(spawn, `node --check ${file}`, process.execPath, ["--check", file], { cwd: repoRoot });
+        if (!leaf.ok) failed.push(leaf.detail);
+      }
+      return failed.length > 0
+        ? { ok: false, detail: `FAIL — ${failed.length} of ${files.length} scripts failed node --check\n${failed.join("\n")}` }
+        : { ok: true, detail: `PASS — node --check over ${files.length} scripts/*.mjs file(s)` };
+    },
+  },
+];
+
+/** The registered fast profiles, keyed by explicit `owner/repo`. The harness and consumers are deliberately absent. */
+export const FAST_PROFILES: readonly FastProfile[] = [{ repository: SANDBOX_REPOSITORY, steps: SANDBOX_FAST_STEPS }];
+
+/** The profile registered for exactly this `owner/repo`, or undefined: the caller then keeps its existing selection. */
+export function fastProfileFor(repository: string | undefined): FastProfile | undefined {
+  return repository === undefined ? undefined : FAST_PROFILES.find((profile) => profile.repository === repository);
+}
+
+function runProfileFast(repoRoot: string, profile: FastProfile, spawn: PreflightSpawn): PreflightFastResult {
+  const steps = profile.steps.map((step) => runStep(step.job, () => step.run(repoRoot, spawn)));
+  return { steps, ok: steps.every((s) => s.ok) };
+}
+
 /** `rmd preflight --fast`'s engine. One step per {@link FAST_GATE_STEPS} entry, run and reported
  *  independently, the same discipline as {@link runCiParity}. A script absent from
  *  `package.json`'s "scripts" reports `SCRIPT MISSING`, distinct from `FAIL` (the script ran and
@@ -3727,6 +3857,8 @@ function censusPrecheckLeaf(repoRoot: string, spawn: PreflightSpawn, stepLog?: P
  *  spawn timed inside {@link withoutNodeTestContext}; one without runs as it always has. */
 export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {}): PreflightFastResult {
   const spawn = deps.spawn ?? defaultPreflightSpawn;
+  const profile = deps.steps === undefined ? fastProfileFor(deps.repository) : undefined;
+  if (profile !== undefined) return runProfileFast(repoRoot, profile, spawn);
   const scriptNames = fastGateScriptNames(repoRoot, deps.packageJsonText);
   const now = deps.now ?? Date.now;
   // W1-T12511: the author's static stage (marked by its census answer for this head) runs only the steps no CI job runs.

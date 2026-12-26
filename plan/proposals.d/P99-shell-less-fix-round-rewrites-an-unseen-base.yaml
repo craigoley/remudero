@@ -1,0 +1,18 @@
+# P99 — minted by R145 (RETRO-1798307534929). Highest prior id was P98 across the records and the MASTER-PLAN index.
+# A shell-less fix round edits a test file whose base text it cannot read: it has no shell and no route to the git
+# store, so it rebuilds a line or an assertion from the review finding alone. Any assertion the rebuild drops is
+# invisible to the round itself and is caught only if the weakened-bound detector happens to cover its shape (W1-T16503's
+# map lists multi-line asserts, named constants, a removed timeout and toBeCloseTo precision among its misses).
+# R145 evidence: W1-T19098's fix round on #24323 says "I rebuilt the line without seeing the original" and asks a later
+# rung to diff test/routing/the-usage-probe-reads-the-current-usage-output.test.ts against the merge base; W1-T16637's
+# fix round on #24329 asks a later rung to compare its criterion 2 and 3 tests against `git show 5c6e8e6f…:<file>`
+# because it "had no shell and couldn't reach the git store". Two independent tasks, one cycle.
+# Distinct from P88 (the prompt prescribes verbs a worker cannot run) and P89 (the round's evidence loses a check's
+# FAILED lines): here the round is never given the base content of the file it rewrites.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading).
+# Its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P99
+title: 'A shell-less fix round rewrites a test whose base text it cannot read, so an assertion it drops is invisible to it'
+status: open
+falsifier: 'grep: baseFileText in src/lib/prompt-render.ts'
+source: 'R145 mint; DEBT (29)'

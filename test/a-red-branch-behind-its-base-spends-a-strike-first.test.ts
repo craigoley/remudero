@@ -119,9 +119,9 @@ function deps(events: string[], waits: Array<"green" | "red" | "timeout">) {
   };
 }
 
-test("W1-T2671: the reversed compare maps the base-only gap and exact failing test path to a refresh decision", () => {
+test("W1-T2671: the reversed compare maps the base-only gap and exact failing test path to a refresh decision", async () => {
   const calls: string[][] = [];
-  const facts = redBaseRefreshFactsFromRest("acme", "remudero", 2671, (args) => {
+  const facts = await redBaseRefreshFactsFromRest("acme", "remudero", 2671, (args) => {
     calls.push(args);
     return calls.length === 1
       ? { base: { ref: "main" }, head: { sha: "branch-head" } }
@@ -275,20 +275,36 @@ test("W1-T2782: the pre-strike ledger fact separates source evidence from test e
   });
 });
 
-test("W1-T2671: malformed or failed REST evidence is unavailable, never a fabricated zero-gap", () => {
+test("the base-gap reads leave the loop free while GitHub answers", async () => {
+  let turns = 0;
+  const later = async (args: string[]): Promise<unknown> => {
+    await new Promise<void>((done) => setImmediate(() => { turns += 1; done(); }));
+    if (args[1]!.endsWith("/pulls/2671")) return { base: { ref: "main" }, head: { sha: "branch-head" } };
+    if (args[1]!.includes("/compare/")) return { ahead_by: 2, files: [{ filename: "src/run-task.ts" }] };
+    return [[{ filename: "src/lib/sweep.ts", patch: "@@ -4,1 +4,2 @@\n a\n+b" }]];
+  };
+  const facts = await redBaseRefreshFactsFromRest("acme", "remudero", 2671, later);
+  assert.deepEqual(facts, { behindBy: 2, baseChangedFiles: ["src/run-task.ts"], prAddedLines: { "src/lib/sweep.ts": [5] } });
+  assert.equal(turns, 3, "each read waited on the event loop");
+
+  const refused = await redBaseRefreshFactsFromRest("acme", "remudero", 2671, async () => { throw new Error("core quota unavailable"); });
+  assert.deepEqual(refused, {}, "a rejected read is unknown, as a thrown one is");
+});
+
+test("W1-T2671: malformed or failed REST evidence is unavailable, never a fabricated zero-gap", async () => {
   assert.deepEqual(
-    redBaseRefreshFactsFromRest("acme", "remudero", 2671, () => ({ base: {}, head: {} })),
+    await redBaseRefreshFactsFromRest("acme", "remudero", 2671, () => ({ base: {}, head: {} })),
     {},
   );
   assert.deepEqual(
-    redBaseRefreshFactsFromRest("acme", "remudero", 2671, () => {
+    await redBaseRefreshFactsFromRest("acme", "remudero", 2671, () => {
       throw new Error("core quota unavailable");
     }),
     {},
   );
   let calls = 0;
   assert.deepEqual(
-    redBaseRefreshFactsFromRest("acme", "remudero", 2671, () => {
+    await redBaseRefreshFactsFromRest("acme", "remudero", 2671, () => {
       calls++;
       return calls === 1
         ? { base: { ref: "main" }, head: { sha: "head" } }

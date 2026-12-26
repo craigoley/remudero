@@ -26,6 +26,7 @@
  * recorded.
  */
 import { createHash } from "node:crypto";
+import type { TraceGithub } from "#src/lib/trace.js";
 import type { GitHub } from "../../src/lib/status.js";
 
 /** One recorded invocation: the method name and the exact arguments it was called with. */
@@ -81,6 +82,11 @@ export function fakeGitHub(overrides: Partial<GitHub> = {}): FakeGitHub {
   const merged = { ...defaults, ...overrides } as Record<string, unknown>;
   const recorded = recordingProxyOf(merged, calls);
   return { ...recorded, calls } as FakeGitHub;
+}
+
+/** A fake trace gateway (src/lib/trace.ts) that resolves no PR unless `overrides` says otherwise. */
+export function fakeTraceGitHub(overrides: Partial<TraceGithub> = {}): TraceGithub {
+  return { prView: () => null, ...overrides };
 }
 
 /** One answer a live head read gives after update-branch was accepted, in place of the true head: `{ stale }` is a

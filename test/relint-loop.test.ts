@@ -979,3 +979,127 @@ for (const lane of ["plan", "triage"] as const) {
     assert.equal(ledger.filter((row) => row.step === `${lane}.relint_refused`).length, 0);
   });
 }
+
+// ── W1-T15550: a linter that ran and refused the filed plan is not an unavailable linter ─────────────────────
+
+type ReviewLint = (typeof import("#src/run-task.js"))["lintPlanForReview"];
+
+/** Drives the real triage lane; the worker files `drafts[n]` on attempt n+1 and the last draft after that. */
+async function runTriageWithPlanLint(drafts: Array<(id: string) => string>, lintFn: (real: ReviewLint) => ReviewLint): Promise<{
+  ledger: Array<Record<string, unknown>>; prompts: string[]; outcomes: PlanLintOutcome[]; filedId: string;
+}> {
+  const prompts: string[] = [];
+  const outcomes: PlanLintOutcome[] = [];
+  let filedId = "";
+  const ledger = await withLane(seedFeedback, async () => {
+    const { lintPlanForReview, triageCommand } = await import("#src/run-task.js");
+    const lint = lintFn(lintPlanForReview);
+    await triageCommand([FEEDBACK_ID], {
+      lintPlanForReviewFn: async (...args: Parameters<ReviewLint>): Promise<PlanLintOutcome> => {
+        const outcome = await lint(...args);
+        outcomes.push(outcome);
+        return outcome;
+      },
+      spawn: async (args: { cwd: string; prompt: string }) => {
+        prompts.push(args.prompt);
+        filedId = reservedFromPrompt(args.prompt, filedId || undefined);
+        const dir = join(args.cwd, "plan", "tasks.d");
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, `${filedId}-x.yaml`), drafts[Math.min(prompts.length, drafts.length) - 1](filedId));
+        return fakeWorker(`PROPOSED: file ${filedId}`);
+      },
+    } as never).catch(() => undefined); // the push/PR steps have no network in this fixture
+  });
+  return { ledger, prompts, outcomes, filedId };
+}
+
+const unavailableRows = (ledger: Array<Record<string, unknown>>): unknown[] =>
+  ledger.filter((row) => row.step === "triage.relint_plan_lint_unavailable").map((row) => row.reason);
+
+test("TRIAGE LANE: the real plan linter runs for a valid filing", async () => {
+  const valid = await runTriageWithPlanLint([CLEAN_TASK], (real) => real);
+  assert.equal(valid.prompts.length, 1);
+  assert.equal(valid.outcomes.length, 1);
+  const outcome = valid.outcomes[0];
+  assert.ok(outcome.ran, `the real lint-plan child ran: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.checked, 1, "positive control: it saw the one filed task");
+  assert.deepEqual(outcome.violations, []);
+  assert.deepEqual(unavailableRows(valid.ledger), []);
+
+  // The shape every production row had: the child ran and refused to load the filed record.
+  const redrafted = await runTriageWithPlanLint(
+    [(id) => CLEAN_TASK(id).replace("status: queued", "status: pending"), CLEAN_TASK],
+    (real) => real,
+  );
+  const id = redrafted.filedId;
+  assert.equal(redrafted.prompts.length, 2, "the refusal is redrafted into a valid filing");
+  assert.ok(redrafted.prompts[1].includes(`${id}: task ${id}: invalid status 'pending'`), "the child's own refusal reaches the worker");
+  assert.deepEqual(unavailableRows(redrafted.ledger), [], "a linter that ran is never recorded as unavailable");
+  assert.equal(redrafted.ledger.filter((row) => row.step === "triage.relint_refused").length, 0);
+});
+
+test("TRIAGE LANE: an unavailable plan linter records its reason", async () => {
+  // Each child result goes through the real lintPlanForReview; only the spawn itself is substituted. One per draft.
+  const childResults = [
+    { status: null, signal: "SIGKILL", stderr: "" },
+    // Refused by name, but about the harness's own arguments rather than the filed task.
+    { status: 2, signal: null, stderr: "### rmd lint-plan: cannot resolve --base 0000000\n" },
+    // A crash that happens to mention the filed task judged nothing.
+    { status: 1, signal: null, stderr: "crashed reading FILED\n" },
+  ] as const;
+  let filed = "";
+  let calls = 0;
+  const draft = (lines: (id: string) => string) => (id: string): string => lines(filed = id);
+  const run = await runTriageWithPlanLint([draft(DIRTY_TASK), draft(DIRTY_TASK), draft(CLEAN_TASK)], (real) => (dir, git, _run, options) => {
+    const child = childResults[Math.min(calls++, childResults.length - 1)];
+    return real(dir, git, async () => ({ status: child.status, signal: child.signal, stdout: "", stderr: child.stderr.replace("FILED", filed) }), options);
+  });
+  const [killed, unresolved, crashed, ...rest] = unavailableRows(run.ledger).map(String);
+  assert.equal(killed, "lint-plan killed by SIGKILL");
+  assert.match(unresolved, /^cannot resolve --base 0000000/);
+  assert.equal(crashed, `lint-plan exited 1 with no summary; it printed: crashed reading ${run.filedId}`);
+  assert.deepEqual(rest, [], "one row per attempt");
+  assert.equal(run.ledger.find((row) => row.step === "triage.relint_refused")?.stop, "plan-lint-unavailable");
+});
+
+// ── W1-T19134: the plan lane reads such a refusal the same way ───────────────────────────────────────────────
+
+/** The outcome lintPlanForReview gives for a child that ran and turned the plan down by name. */
+function refusedBy(reason: string): PlanLintOutcome {
+  const outcome = { ran: false as const, reason, refused: true as const };
+  return outcome;
+}
+const PENDING_REFUSAL = (id: string): string => `${id}: task ${id}: invalid status 'pending'`;
+
+test("W1-T19134 criterion 1: a plan-lane load refusal naming a reserved id is redrafted, not recorded as unavailable", async () => {
+  const { ledger, workerCalls } = await runT16967Lane("plan", (id) => [refusedBy(PENDING_REFUSAL(id)), LINT_CLEAN]);
+  assert.equal(workerCalls, 2, "the refusal goes back to the worker for one redraft");
+  assert.deepEqual(ledger.filter((row) => row.step === "plan.relint_plan_lint_unavailable"), []);
+  const relints = ledger.filter((row) => row.step === "plan.relint");
+  assert.equal(relints.length, 1);
+  assert.match(String((relints[0].violations as string[])[0]), /invalid status 'pending'/, "the redraft names the refusal");
+  assert.equal(ledger.filter((row) => row.step === "plan.relint_refused").length, 0, "the redraft converges");
+});
+
+test("W1-T19134 criterion 2: a plan-lane rerun that refuses a filed record by name is not recorded as plan-lint-unavailable", async () => {
+  const { ledger, lintCalls } = await runT16967Lane("plan", (id) => [LINT_UNAVAILABLE, refusedBy(PENDING_REFUSAL(id))]);
+  assert.equal(lintCalls, 2);
+  const refused = ledger.filter((row) => row.step === "plan.relint_refused");
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].stop, "plan-lint-retried");
+  assert.deepEqual(refused[0].checks, ["plan-load"]);
+  assert.match(String((refused[0].violations as string[])[0]), /invalid status 'pending'/);
+  assert.equal(ledger.filter((row) => row.step === "pr.opened").length, 0, "no pull request is opened");
+});
+
+test("W1-T19134 criterion 3: a plan-lane lint that could not run is still recorded as unavailable with its reason", async () => {
+  // Refused by name, but about the harness's own arguments rather than a filed task.
+  const unresolved = refusedBy("cannot resolve --base 0000000");
+  for (const outcome of [LINT_UNAVAILABLE, unresolved]) {
+    const { ledger, workerCalls } = await runT16967Lane("plan", () => [outcome]);
+    assert.equal(workerCalls, 1, "nothing to redraft");
+    assert.deepEqual(ledger.filter((row) => row.step === "plan.relint_plan_lint_unavailable").map((row) => row.reason),
+      [(outcome as { reason: string }).reason]);
+    assert.equal(ledger.find((row) => row.step === "plan.relint_refused")?.stop, "plan-lint-unavailable");
+  }
+});

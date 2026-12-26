@@ -1626,6 +1626,9 @@ function childCoverageFindings(text) {
   return [...defects.map((finding) => `delete:${finding.expr}`), ...suspects.map((finding) => `strip:${finding.ident}`)];
 }
 
+/** Where a suite gets a function src/run-task.ts itself defines: the helper re-exports it, and only a suite's own import counts. */
+export const RUN_TASK_TEST_HELPER = "#test/helpers/run-task-test.js";
+
 /** W1-T5692: these slower censuses join the same child when changed source adds a literal. */
 export const PRECHECK_TRIGGERED_SUITES = [
   { testFile: "test/ledger-rotation.test.ts",
@@ -1680,7 +1683,8 @@ export const PRECHECK_TRIGGERED_SUITES = [
       (typeof input.readHead === "function" && typeof input.readBase === "function" &&
         input.changed.some((p) => /^(?:src|scripts|bin|test)\/.+\.(?:ts|mts|mjs|js|cjs)$/.test(p) &&
           input.readHead(p) === null && input.readBase(p) !== null)),
-    remedy: "import the module the suite tests rather than src/run-task.ts; a recorded reach count can only fall, so the ceiling is never the repair" },
+    remedy: `import the module the suite tests rather than src/run-task.ts, or ${RUN_TASK_TEST_HELPER} when src/run-task.ts defines the function; ` +
+      "a recorded reach count can only fall, so the ceiling is never the repair" },
   { testFile: "test/node-24-runtime-compatibility.test.ts",
     gateRegex: NODE24_RUNTIME_RE,
     recognizer: "scripts/census-precheck.mjs", ownFiles: ["test/node-24-runtime-compatibility.test.ts"], script: "census:node24-runtime", trigger: node24RuntimeTrigger,
@@ -1734,6 +1738,12 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  // A changed test file with an await can put it below its first test; ask the rule suite before the push.
+  { testFile: "test/rules/no-top-level-await-follows-a-registered-test.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => p.endsWith(".test.ts") && readHead?.(p)?.includes("await"))
+      && readHead?.("test/rules/no-top-level-await-follows-a-registered-test.test.ts") != null,
+    remedy: "move the await above the file's first test" },
   // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
   { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     // A fixture tree that never had the suite starts no child.
@@ -2215,6 +2225,7 @@ export const PRECHECK_PARITY = {
   "test/bound-kind-declared.test.ts": { run: "census:bound-kind" },
   "test/ledger-literal-census.test.ts": { run: "census:ledger-literal" },
   "test/catch-erasure-ratchet.test.ts": { run: "census:catch-erasure" },
+  // negative-reachability-ratchet.test.ts uses an untracked-included census population.
   "test/negative-reachability-ratchet.test.ts": { run: "census:negative-reachability" },
   "test/authority-ratchet.test.ts": { run: "census:authority" },
   "test/no-shallowing-of-the-canonical-checkout.test.ts": { run: "census:no-shallowing" },
@@ -2975,7 +2986,8 @@ export function runTaskImporterCount({ root, changed, readHead, readBase, snapsh
     const without = importerCount - gained.length + dropped.length;
     if (!caused(importerCount, ceiling, without, mainBaseline === null ? ceiling : reachCeiling(mainBaseline, "on main"))) return none;
     return { unmeasured: null, violations: [`affected-reach: importerCount ${importerCount} > ceiling ${ceiling}: this branch makes ` +
-      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it; ` +
+      `${[...added].sort().join(", ")} import src/run-task.ts directly — import the function from the module that defines it, or, when that module is ` +
+      `src/run-task.ts itself, from ${RUN_TASK_TEST_HELPER}; ` +
       "the ceiling can only fall, so raising it is never the repair"] };
   } catch (e) {
     return { violations: [], unmeasured: String(e?.message ?? e) };

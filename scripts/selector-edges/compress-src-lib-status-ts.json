@@ -1,0 +1,37 @@
+{
+  "suite": "test/console-api/board/compress-src-lib-status-ts.test.ts",
+  "edges": [
+    {
+      "path": "src/cli/commands/fix.ts",
+      "recordedBy": "coverage run 51923359965"
+    },
+    {
+      "path": "src/lib/fleet-lane.ts",
+      "recordedBy": "coverage run 51923393163"
+    },
+    {
+      "path": "src/lib/inbox.ts",
+      "recordedBy": "coverage run 51923393163"
+    },
+    {
+      "path": "src/lib/status-board.ts",
+      "recordedBy": "coverage run 51923393163"
+    },
+    {
+      "path": "src/run-task.ts",
+      "recordedBy": "coverage run 51923500162"
+    },
+    {
+      "path": "test/daemon/the-fleet-lane-parses-only-the-rows-that-decide-a-finding.test.ts",
+      "recordedBy": "coverage run 51923393163"
+    },
+    {
+      "path": "test/inbox/fix-a-running-round-rechecks-the-per-pr-fix-hold-before-it-pushes.test.ts",
+      "recordedBy": "coverage run 51923359965"
+    },
+    {
+      "path": "test/relint-loop.test.ts",
+      "recordedBy": "coverage run 51923500162"
+    }
+  ]
+}

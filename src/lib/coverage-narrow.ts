@@ -10,6 +10,10 @@
  * diff touching it put the union over the ceiling and the precheck read `unavailable` on 31 of 46 source diffs
  * (2026-10-20/21) — while 20 of 28 heads CI then blocked had every blocked line in a file with at most 40. The narrow
  * pass is therefore chosen PER FILE (judgeCoverage), and a gap counts only in a file whose suites all ran.
+ *
+ * THE DIFF'S OWN SUITES RUN ALONE FIRST. One hub file has more direct importers than the ceiling, so its diff ran nothing:
+ * 283 of the 294 source diffs from 2026-12-22 to 26 read `unavailable` for width, and 5 got an answer. The one to four
+ * suites a diff brings covered every added line of 10 of 14 merged pull requests.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -44,6 +48,13 @@ export function narrowListing(groups: NarrowGroups): string[] {
   const suites = [...new Set([...groups.own, ...[...groups.importers.values()].flat(), ...[...(groups.readers?.values() ?? [])].flat()])].sort();
   NARROW_GROUPS.set(suites, groups);
   return suites;
+}
+
+/** How long one scoped run may take: twice its measured time, and never less than the time the suite ceiling already admits,
+ *  each suite at the fast tier's limit. The measured time knows neither the instrumentation nor the report, and a new suite
+ *  has none, so twice of it alone ended healthy runs while they wrote their report. */
+export function scopedCoverageBoundMs(predictedMs: number, staleness: number, fastLimitMs: number): number {
+  return Math.max(SCOPED_COVERAGE_SUITE_CEILING * fastLimitMs, Math.ceil(predictedMs * staleness));
 }
 
 /** What one scoped `diff-coverage-local.mjs` run came back with. */
@@ -170,7 +181,12 @@ export interface CoverageJudgement {
   /** W1-T13391: CI's failed-file retry at the head, or one suite at the merge base. Absent (every push but a fix
    *  round's): no failure is attributed and the verdict is origin/main's. */
   rerun?: (suites: string[], at: "head" | "merge-base") => Promise<SuiteRerun>;
+  /** What {@link judgeOwnSuites} already ran, so a narrow run of the same suites is not made twice. */
+  own?: OwnSuitesRun;
 }
+
+/** One run of the diff's own suites that decided nothing. */
+export interface OwnSuitesRun { suites: readonly string[]; boundMs: number; r: CoverageRun }
 
 const REAL_TEST_FAILURE = /^diff-coverage-local: the instrumented suite exited \d+ .*this is a real test failure/m;
 
@@ -218,6 +234,42 @@ async function attributeFailure(failing: string[], rerun: NonNullable<CoverageJu
 
 const reasonOf = (e: unknown) => String((e as Error)?.message ?? e).slice(0, 300);
 
+/** Judges the failing suites of a run, each set once. `onMain` gets the note about a failure that main already has. */
+function failureJudge(onMain: (note: string) => void) {
+  let note = "";
+  const attributions = new Map<string, Promise<Attribution>>();
+  return async (output: string, suites: string[], rerun: NonNullable<CoverageJudgement["rerun"]>): Promise<{ refused?: CoverageVerdict; main?: string; unjudged?: string }> => {
+    const failing = namedFailures(output, suites).suites;
+    const key = failing.join("\n");
+    if (!attributions.has(key)) attributions.set(key, attributeFailure(failing, rerun));
+    const a = await attributions.get(key)!;
+    if (a.main.length > 0) onMain(note = `; main already fails ${a.main.join(", ")} at the merge base`);
+    const main = a.main.length > 0 ? `${a.main.length} selected suite(s) fail at the merge base too, so main already has this failure: ${a.main.join(", ")}` : undefined;
+    if (a.head.length === 0) return { main, unjudged: a.unjudged[0] };
+    const text = [`selected suite(s) fail at this head with and without coverage instrumentation, and not at its merge base with origin/main: ${a.head.join(", ")}`,
+      ...a.lines.filter((l) => a.head.some((s) => l.startsWith(`  - ${s}: `)))].join("\n").slice(0, 4000);
+    return { main, refused: { outcome: "tests-failed", reason: `${a.head.length} selected suite(s) fail at this head and pass at its merge base${note}`, failing: a.head, text, suites: suites.length } };
+  };
+}
+
+/**
+ * The diff's own suites alone, before anything else is listed: every added line covered there is `covered`. A gap they
+ * leave proves nothing, as an older suite may cover it, so the run is handed on to {@link judgeCoverage}.
+ */
+export async function judgeOwnSuites(
+  changed: readonly string[], wt: string, j: Pick<CoverageJudgement, "ceiling" | "bounded" | "rerun">,
+): Promise<{ verdict: CoverageVerdict } | { ran?: OwnSuitesRun }> {
+  const suites = changed.filter((f) => TEST_FILE.test(f) && existsSync(join(wt, f)));
+  if (suites.length === 0 || suites.length > j.ceiling) return {};
+  const { boundMs, r } = await j.bounded(suites);
+  if (r.status === 0) return { verdict: { outcome: "covered", reason: `the diff's ${suites.length} own suite(s) cover every added src line`, suites: suites.length } };
+  if (unrun(r, boundMs) === undefined && j.rerun !== undefined && REAL_TEST_FAILURE.test(r.output)) {
+    const { refused } = await failureJudge(() => {})(r.output, suites, j.rerun);
+    if (refused !== undefined) return { verdict: refused };
+  }
+  return { ran: { suites, boundMs, r } };
+}
+
 /**
  * The narrow pass first, within the same scoped ceiling: covering every added src line is `covered`. A gap
  * runs the reach passes as before — only they can return `uncovered` — and when the reach is over the ceiling (or
@@ -233,22 +285,14 @@ export async function judgeCoverage(j: CoverageJudgement): Promise<CoverageVerdi
     ? `; ${j.narrow.length} own and direct-importer suite(s) were not measured (over preflight's scoped ceiling of ${j.ceiling})`
     : unmeasured > 0 ? `; ${unmeasured} changed source file(s) had too many direct-importer suites to measure (over preflight's scoped ceiling of ${j.ceiling})` : "";
   let mainNote = "";
-  const unavailable = (reason: string): Extract<CoverageVerdict, { outcome: "unavailable" }> => ({ outcome: "unavailable", reason: `${reason}${mainNote}${skippedNarrow}` });
-  const attributions = new Map<string, Promise<Attribution>>();
-  const failed = async (output: string, suites: string[], rerun: NonNullable<CoverageJudgement["rerun"]>): Promise<{ refused?: CoverageVerdict; main?: string; unjudged?: string }> => {
-    const failing = namedFailures(output, suites).suites;
-    const key = failing.join("\n");
-    if (!attributions.has(key)) attributions.set(key, attributeFailure(failing, rerun));
-    const a = await attributions.get(key)!;
-    if (a.main.length > 0) mainNote = `; main already fails ${a.main.join(", ")} at the merge base`;
-    const main = a.main.length > 0 ? `${a.main.length} selected suite(s) fail at the merge base too, so main already has this failure: ${a.main.join(", ")}` : undefined;
-    if (a.head.length === 0) return { main, unjudged: a.unjudged[0] };
-    const text = [`selected suite(s) fail at this head with and without coverage instrumentation, and not at its merge base with origin/main: ${a.head.join(", ")}`,
-      ...a.lines.filter((l) => a.head.some((s) => l.startsWith(`  - ${s}: `)))].join("\n").slice(0, 4000);
-    return { main, refused: { outcome: "tests-failed", reason: `${a.head.length} selected suite(s) fail at this head and pass at its merge base${mainNote}`, failing: a.head, text, suites: suites.length } };
-  };
+  let cutNote = "";
+  const unavailable = (reason: string): Extract<CoverageVerdict, { outcome: "unavailable" }> => ({ outcome: "unavailable", reason: `${reason}${mainNote}${cutNote}${skippedNarrow}` });
+  const failed = failureJudge((note) => { mainNote = note; });
   if (run !== undefined) {
-    const { r } = await j.bounded(ran);
+    const same = j.own?.suites.length === ran.length && j.own.suites.every((suite) => ran.includes(suite));
+    const { boundMs, r } = same ? j.own! : await j.bounded(ran);
+    const cut = unrun(r, boundMs);
+    if (cut !== undefined) cutNote = `; the ${ran.length} own and direct-importer suite(s) ${cut}`;
     if (!r.timedOut && r.spawnError === undefined) {
       if (r.status === 0) return { outcome: "covered", reason: `${ran.length} own and direct-importer suite(s) cover every added src line`, suites: ran.length };
       if (j.isUncovered(r.output)) narrowGap = measuredGap(j.refusalText(r.output), run.measured);

@@ -318,3 +318,17 @@ test("W1-T19001: an error step that ended, or that core's own ledger already sho
   assert.deepEqual(judged([failed("site")])[0], ["repeat.deploy-failed"]);
   assert.deepEqual(judged([failed("site"), ...own])[0], ["deploy.failed"]);
 });
+
+test("a merged task that only mentions an error step covers it for a day, not for a week", () => {
+  const rows = [errors("site", 80, 11)];
+  const covered = (fields: Partial<Task>, ageMs: number, open = false) => {
+    const byHand = task("W1-T1", fields);
+    return scout({ rows, all: [byHand], ...(open ? { open: [byHand] } : { merged: { "W1-T1": NOW - ageMs } }) }).inventory().repeats[0]!.covered_by;
+  };
+  const mention = { rationale: "MEASURED: escalation.not_filed landed 4,028 times." };
+  assert.deepEqual(covered(mention, DAY - 60_000), ["W1-T1"], "the daemons may not run the fix yet");
+  assert.deepEqual(covered(mention, DAY + 60_000), [], "it still lands a day later, so that task was not about it");
+  assert.deepEqual(covered(mention, 0, true), ["W1-T1"], "an open task covers it however old it is");
+  assert.deepEqual(covered({ title: "escalation.not_filed names its route" }, 2 * DAY), ["W1-T1"]);
+  assert.deepEqual(covered({ origin: "scout:repeat.escalation-not-filed" }, 2 * DAY), ["W1-T1"]);
+});

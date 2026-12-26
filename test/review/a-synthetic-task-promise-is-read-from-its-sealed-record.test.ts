@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { join } from "node:path";
 import { test } from "node:test";
 import { mineSyntheticTasksFromGoldenCorpus, type GoldenCorpusItem } from "#src/lib/golden-corpus.js";
-import { observePromisedFollowUps } from "#src/lib/review.js";
+import { observePromisedFollowUps, preparePromisedReviewDecision, reviewDecisionDigest } from "#src/lib/review.js";
 import * as syntheticTasks from "#src/lib/synthetic-tasks.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -81,6 +81,70 @@ test("W1-T15069 criterion 3: a sealed synthetic record pins its promises at the 
   // a shard unreadable at the merged sha is unknown, not an empty list
   const missing = mergedFixture("plan/tasks.d/W1-T0000-absent.yaml").mine().kept[0]!;
   assert.equal(missing.promises, undefined);
+});
+
+const HARVEST_CLAIM = "promised follow-ups reported for harvest";
+
+/** The production review entry over one repo: prepare the decision, then judge it with its proofs passing. */
+async function reviewAtEntry(
+  repoDir: string,
+  args: Pick<Parameters<typeof preparePromisedReviewDecision>[0], "headCheckoutDir" | "task" | "synthetic">,
+  headSha: string,
+) {
+  const ledgerPath = join(repoDir, "ledger.ndjson");
+  writeFileSync(ledgerPath, "");
+  const input = { headSha, diff: "", report: "a real change", implementationReport: "",
+    acceptance: [{ claim: "a real change", proof: "grep: fixed in feature.txt" }] };
+  const prepared = await preparePromisedReviewDecision({ ...args, input, ledgerPath, prUrl: "https://github.com/o/r/pull/7" });
+  const verdict = await prepared.judge({ diff: "", report: input.report, execProof: () => "pass" });
+  return { input, prepared, verdict };
+}
+
+test("W1-T16575 criterion 1: a sealed synthetic record reaches the production review entry and reads no shard", async () => {
+  const { repo, mine } = mergedFixture(SHARD);
+  const record = mine().kept[0]!;
+  // No checkout exists here, so any shard read would fail and leave the observation unknown.
+  const { input, prepared, verdict } = await reviewAtEntry(repo.dir, {
+    headCheckoutDir: join(repo.dir, "no-checkout"), task: { id: record.id, sourcePath: SHARD }, synthetic: record,
+  }, record.mainSha);
+  assert.equal(prepared.decisionDigest, reviewDecisionDigest({ ...input, promisedFollowUpObservation: {
+    state: "complete", planRecords: [], promised: [{ path: SHARD, text: "pinned promise", taskId: record.id }] } }));
+  const unmet = verdict.criteria.find(c => c.claim === HARVEST_CLAIM);
+  assert.equal(unmet?.met, false);
+  assert.match(unmet?.reason ?? "", /pinned promise/);
+});
+
+test("W1-T16575 criterion 2: a task without a sealed record still reads its origin main shard", async () => {
+  const { repo } = mergedFixture(SHARD);
+  writeFileSync(join(repo.dir, SHARD), shardWith("main promise\n    - filed promise"));
+  writeFileSync(join(repo.dir, "plan", "tasks.d", "W1-T9101-filing.yaml"),
+    "- id: W1-T9101\n  title: filed promise\n  plan_refs: [W1-T9100]\n");
+  repo.git("add", "-A");
+  repo.git("commit", "-m", "plan: main promises");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  writeFileSync(join(repo.dir, SHARD), shardWith("head promise"));
+  repo.git("add", "-A");
+  repo.git("commit", "-m", "PR head");
+  const { verdict } = await reviewAtEntry(repo.dir, {
+    headCheckoutDir: repo.dir, task: { id: "W1-T9100", sourcePath: SHARD },
+  }, repo.git("rev-parse", "HEAD"));
+  const reason = verdict.criteria.find(c => c.claim === HARVEST_CLAIM)?.reason ?? "";
+  assert.match(reason, /main promise/);
+  assert.doesNotMatch(reason, /head promise|filed promise/);
+});
+
+test("W1-T16575 criterion 3: a sealed record for another task is refused at the production review entry", async () => {
+  const { repo, mine } = mergedFixture(SHARD);
+  const record = mine().kept[0]!;
+  const { input, prepared, verdict } = await reviewAtEntry(repo.dir, {
+    headCheckoutDir: join(repo.dir, "no-checkout"), task: { id: "W1-T9999", sourcePath: SHARD }, synthetic: record,
+  }, record.mainSha);
+  const reason = `sealed synthetic record ${record.id} is not task W1-T9999`;
+  assert.equal(prepared.decisionDigest, reviewDecisionDigest({ ...input,
+    promisedFollowUpObservation: { state: "unknown", reason } }));
+  assert.equal(verdict.state, "pending");
+  assert.equal(verdict.cannotEvaluate, true);
+  assert.ok(verdict.summary.includes(reason), verdict.summary);
 });
 
 test("mining with a state dir keeps the same records as mining without one", () => {

@@ -19,6 +19,7 @@ import {
   selectReviewAdmissions,
   type OpenPrView,
 } from "#src/lib/sweep.js";
+import type { Plan } from "#src/lib/plan.js";
 
 // ── W1-T2439 — THE REVIEW CAP IS PRICED FOR A JUDGE 98% OF PLAN-ONLY REVIEWS NEVER SPAWN ────
 //
@@ -279,22 +280,26 @@ function viewHarness(
 }
 
 type ClassifiedView = OpenPrView & { planFilingSource?: string };
+/** No case here depends on a task record, so a build holds this plan instead of parsing the checkout's whole one. */
+const SMALL_PLAN = { tasks: [], byId: new Map() } as unknown as Plan;
 type ClassificationEvent = { prNumber: number; headSha: string; source: string };
 
 function buildClassifiedViews(
   harness: ReturnType<typeof viewHarness>,
   opts: { cache?: ReturnType<typeof createPlanFilingFileCache>; missCap?: number } = {},
-): { views: ClassifiedView[]; events: ClassificationEvent[] } {
+): { views: ClassifiedView[]; events: ClassificationEvent[]; smallPlanReads: number } {
+  let smallPlanReads = 0;
   const events: ClassificationEvent[] = [];
   const views = buildOpenPrViews("o", "r", harness.ledgerPath, {
     fetch: harness.fetch,
     requiredContexts: () => ["ci-gate"],
     readCiGateRequired: () => ["ci-gate"],
+    heldPlan: () => { smallPlanReads++; return SMALL_PLAN; },
     planFilingFileCache: opts.cache ?? createPlanFilingFileCache(),
     planFilingFileMissCap: opts.missCap ?? 3,
     onPlanFilingClassification: (event: ClassificationEvent) => events.push(event),
   }) as ClassifiedView[];
-  return { views, events };
+  return { views, events, smallPlanReads };
 }
 
 test("W1-T2864: a complete external plan changeset reaches the existing non-spawning lane", () => {
@@ -449,6 +454,19 @@ test("W1-T9820: an unattributed filing beyond the per-pass bound reaches the pla
     assert.equal(harness.fileCalls.size, 3, "the per-pass bound is unchanged");
     const admitted = selectReviewAdmissions(views, DEFAULT_SWEEP_POLICY, NOW);
     assert.deepEqual(admitted.planFilings.map((view) => view.prNumber), [903], "the filing takes the plan lane, not a semantic slot");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("W1-T19075: each made-up board build takes the small plan it is given and still tells a filing from a code change", () => {
+  const harness = viewHarness([restPr(401, "a".repeat(40)), restPr(402, "b".repeat(40))], new Map<number, unknown>([
+    [401, [{ filename: "plan/tasks.d/W1-T9401.yaml" }]], [402, [{ filename: "src/lib/a.ts" }]],
+  ]));
+  try {
+    const { views, smallPlanReads } = buildClassifiedViews(harness);
+    assert.equal(smallPlanReads, 1, "the build takes the plan it is handed, and a held plan comes before any plan file");
+    assert.deepEqual(views.map((view) => view.planFilingSource), ["github-files", "not-plan-only"]);
   } finally {
     harness.cleanup();
   }

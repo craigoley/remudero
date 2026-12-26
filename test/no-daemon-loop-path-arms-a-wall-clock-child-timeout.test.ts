@@ -63,7 +63,8 @@ const SYNC_PRIMITIVE = "(?:execFileSync|spawnSync|execSync|ghExecFile|ghExec)";
  *  as a seam default shadows the async name), and every call to the loop-bounded helpers, whose `timeout` is a
  *  loop-available budget. */
 function withoutSyncOrBoundedCalls(body: string): string {
-  const shadowed = [...body.matchAll(new RegExp(`([A-Za-z_$][\\w$]*)\\s*(?::\\s*typeof\\s+[\\w$]+\\s*)?=\\s*${SYNC_PRIMITIVE}(?![\\w$])`, "g"))].map((m) => m[1]!);
+  // The pattern ends in a primitive's name, and it is slow on a body that holds none.
+  const shadowed = !new RegExp(SYNC_PRIMITIVE).test(body) ? [] : [...body.matchAll(new RegExp(`([A-Za-z_$][\\w$]*)\\s*(?::\\s*typeof\\s+[\\w$]+\\s*)?=\\s*${SYNC_PRIMITIVE}(?![\\w$])`, "g"))].map((m) => m[1]!);
   const names = ["execFileSync", "spawnSync", "execSync", "execFileLoopBounded", "execFileRouted", "boundChildByLoopTime", ...shadowed];
   const call = new RegExp(`(?<![\\w$])(?:${names.join("|")})\\(`, "g");
   const spans: Array<[number, number]> = [];
@@ -81,6 +82,8 @@ function withoutSyncOrBoundedCalls(body: string): string {
 /** Local names a body binds to an async child primitive: a seam defaulting to one (`execAsync = execFileAsync`) or
  *  typed as one (`execAsync: typeof execFileAsync`). A call through the seam starts that child in production. */
 function seamsOver(body: string, childNames: readonly string[]): string[] {
+  // Both patterns hold one of the names as it is written, and the first is slow on a body that holds none.
+  if (!childNames.some((name) => body.includes(name))) return [];
   const named = childNames.join("|");
   const seam = new RegExp(`([A-Za-z_$][\\w$]*)\\s*\\??\\s*(?::\\s*typeof\\s+(?:${named})(?![\\w$])|(?::[^=,()]*)?=\\s*(?:${named})(?![\\w$(]))`, "g");
   // A multi-line parameter whose function type holds parens and commas: `exec: (cmd: string, …) => … = execFilePromise as never,`.
@@ -130,6 +133,16 @@ function wallClockChildArms(fn: Fn, childNames: readonly string[]): number {
   return options + kills + aborts;
 }
 
+const armsByBody = new Map<string, number>();
+/** {@link wallClockChildArms} of a function under its file's own names, counted once per file and body: each planted
+ *  case changes one body, and the census reads the whole tree again. */
+function armsIn(fn: Fn, childNames: readonly string[]): number {
+  const key = `${fn.file}\0${fn.body}`;
+  let arms = armsByBody.get(key);
+  if (arms === undefined) armsByBody.set(key, arms = wallClockChildArms(fn, childNames));
+  return arms;
+}
+
 /** Wall-clock child bounds per function NAME (same-named functions in different files sum). */
 function population(fns: Fn[]): Map<string, number> {
   const namesByFile = new Map<string, string[]>();
@@ -141,7 +154,7 @@ function population(fns: Fn[]): Map<string, number> {
       names = existsSync(url) ? asyncChildNames(readFileSync(url, "utf8")) : asyncChildNames("");
       namesByFile.set(f.file, names);
     }
-    const n = wallClockChildArms(f, names);
+    const n = armsIn(f, names);
     if (n > 0) pop.set(f.name, (pop.get(f.name) ?? 0) + n);
   }
   return pop;
@@ -234,6 +247,46 @@ test("W1-T9651: the census names a daemon-reachable async child call that arms a
   // A function the loop does NOT reach may arm one (CLI-only).
   const offLoop = [...fns, { name: "someCliOnlyVerb", file: "x", body: 'function someCliOnlyVerb() { execFile("x", [], { timeout: 1 }, cb); }' }];
   assert.deepEqual(refusals(offLoop, WALL_CLOCK_CHILD_LOOP_BASELINE), []);
+});
+
+test("W1-T19064: a wall-clock bound is counted in every form the rule accepts, though a body without the name skips the slow patterns", () => {
+  const names = asyncChildNames('import { execFile, spawn as spawnChild } from "node:child_process";\nconst run = promisify(execFile);\n');
+  const forms = {
+    "one line": '  execFile("git", [], { timeout: 1 }, cb);',
+    "across lines": '  execFile(\n    "git",\n    [],\n    {\n      timeout\n        : 1,\n    },\n    cb,\n  );',
+    "wide spacing": '  execFile(  "git",  [],  {  timeout  :  1  },  cb);',
+    "shorthand option": '  execFile("git", [], { timeout }, cb);',
+    "an import alias": '  spawnChild("git", [], { timeout: 1 });',
+    "a seam by type": '  function g(exec: typeof execFile) { return exec("git", [], { timeout: 1 }); }',
+    "a seam by type, across lines": '  function g(\n    exec\n      :\n      typeof   execFile,\n  ) { return exec("git", [], { timeout: 1 }); }',
+    "a seam by default": '  function g(exec=run) { return exec("git", [], { timeout: 1 }); }',
+    "a seam by default, across lines": '  function g(\n    exec: Exec\n      =\n      run,\n  ) { return exec("git", [], { timeout: 1 }); }',
+    "a seam whose type holds brackets": '  function g(\n    exec: (a: string, b: string[]) => Promise<void>   =   run as never,\n  ) { return exec("git", [], { timeout: 1 }); }',
+    "a timed kill": '  const c = spawnChild("git", []);\n  setTimeout(\n    () => c.kill(),\n    1,\n  );',
+    "a timed abort": '  const stop = new AbortController();\n  setTimeout(() => stop.abort(), 1);\n  execFile("git", [], {\n    signal:   stop.signal,\n  }, cb);',
+    "beside a sync seam that shadows another name": '  function g(sync = execFileSync) { sync("git", [], { timeout: 1 }); execFile("git", [], { timeout: 1 }, cb); }',
+  };
+  for (const [form, body] of Object.entries(forms)) {
+    assert.equal(wallClockChildArms({ name: "x", file: "x", body }, names), 1, form);
+  }
+  // A shadowed name stays uncounted in the same forms: the skip must not lose the seam that makes the call a sync one.
+  for (const body of [
+    '  function g(execFile=execFileSync) { return execFile("git", [], { timeout: 1 }); }',
+    '  function g(\n    execFile: typeof execFileSync\n      =\n      execFileSync,\n  ) { return execFile("git", [], { timeout: 1 }); }',
+  ]) {
+    assert.equal(wallClockChildArms({ name: "x", file: "x", body }, names), 0, body);
+  }
+
+  // Beside today's tree, which the census has already read: each planted form is the only refusal.
+  const fns = topLevelFunctions({ objectLiterals: true });
+  assert.deepEqual(refusals(fns, WALL_CLOCK_CHILD_LOOP_BASELINE), []);
+  for (const form of ["across lines", "a seam by type, across lines", "a timed abort"] as const) {
+    const planted = fns.map((f) => (f.name === "sweepLandingSteps" ? { ...f, body: `${f.body}\n${forms[form]}` } : f));
+    const named = refusals(planted, WALL_CLOCK_CHILD_LOOP_BASELINE);
+    assert.equal(named.length, 1, form);
+    assert.match(named[0]!, /^sweepLandingSteps arms 1 wall-clock bound/, form);
+  }
+  assert.deepEqual(refusals(fns, WALL_CLOCK_CHILD_LOOP_BASELINE), [], "a planted body leaves nothing behind for the tree it was not in");
 });
 
 test("a row above its real count is refused and names the row to delete", () => {

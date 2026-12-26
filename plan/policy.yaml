@@ -817,6 +817,10 @@ sweep:
     value: true
     origin: "net-new"
 
+  armWipeTestAttemptDisposition:
+    value: false
+    origin: "net-new"
+
   # W1-T905: "repair the instance, FILE THE CLASS" (fb-1784842083584-6cc22a, second half). A
   # `sweep.disposed` row already NAMES a classified surface on its own `disposition` field
   # (mergeable/blocked-fixable/stale/blocked-ambiguous/dep-review/post-review/conflicted/wait —
@@ -1853,6 +1857,13 @@ risk:
     max: 1
   verifyHumanReleaseEnabled:
     value: true
+    origin: "net-new"
+  # W1-T19157: the judge also rules on this repository's pull requests that no fleet run handed off (opened by hand, by a
+  # session or by Dependabot). "record": the ruling is asked for after the merge, logged (risk_judge.recorded) and holds nothing.
+  # "block": such a pull request merges only once its exact head has a ruling, and a stop holds it. The operator chose "record" on
+  # 2026-12-26, so that no such pull request ever waits. A fleet pull request is held in either mode.
+  pullRequestsOutsideRuns:
+    value: "record"
     origin: "net-new"
 
 # THE DAEMON'S HEAP GROWTH AND MEMORY-PRESSURE SHARES, read at daemon entry by

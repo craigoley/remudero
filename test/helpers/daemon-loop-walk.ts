@@ -198,6 +198,14 @@ export function topLevelFunctions(opts: { objectLiterals?: boolean } = {}): Fn[]
   return out;
 }
 
+const bodyNames = new Map<string, readonly string[]>();
+/** The identifiers a body holds, each once, in the order they first appear. A census walks the same bodies many times. */
+function namesIn(body: string): readonly string[] {
+  let names = bodyNames.get(body);
+  if (names === undefined) bodyNames.set(body, names = [...new Set(body.match(/[A-Za-z_$][\w$]*/g) ?? [])]);
+  return names;
+}
+
 /** Name-based fixed point: a function is reachable when its identifier appears in a reachable body. */
 export function loopReachable(fns: Fn[], seed: string): Set<string> {
   const byName = new Map<string, Fn[]>();
@@ -207,7 +215,7 @@ export function loopReachable(fns: Fn[], seed: string): Set<string> {
   while (queue.length) {
     const name = queue.pop()!;
     for (const f of byName.get(name) ?? []) {
-      for (const id of f.body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
+      for (const id of namesIn(f.body)) {
         if (byName.has(id) && !reached.has(id)) {
           reached.add(id);
           queue.push(id);
@@ -222,6 +230,16 @@ export function loopReachable(fns: Fn[], seed: string): Set<string> {
  *  expressions are kept). The name walk reads every identifier-shaped word, so "origin/main" in a git argument or a
  *  comment reaches the CLI's `main`, and through it every function in src. A seeded reach only separates once they go. */
 export function codeOnly(body: string): string {
+  let code = codeOnlyTexts.get(body);
+  if (code === undefined) codeOnlyTexts.set(body, code = blankedText(body));
+  return code;
+}
+const codeOnlyTexts = new Map<string, string>();
+
+/** A run of characters that mean nothing to {@link blankedText}: no quote, slash or brace. */
+const PLAIN_RUN = /[^"'`/{}]+/y;
+
+function blankedText(body: string): string {
   let out = "";
   const braces: number[] = [];
   let inTemplate = false;
@@ -256,7 +274,10 @@ export function codeOnly(body: string): string {
     } else {
       if (braces.length > 0 && c === "{") braces[braces.length - 1]!++;
       if (braces.length > 0 && c === "}") braces[braces.length - 1]!--;
-      out += c;
+      PLAIN_RUN.lastIndex = i;
+      const run = PLAIN_RUN.exec(body)?.[0] ?? c;
+      out += run;
+      i += run.length - 1;
     }
   }
   return out;

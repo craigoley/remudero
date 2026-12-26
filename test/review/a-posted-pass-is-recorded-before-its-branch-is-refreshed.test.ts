@@ -37,7 +37,7 @@ test("W1-T18108 criterion 1: the light pass records a pass that stands on GitHub
   assert.equal(await f.refresh(), undefined);
   assert.deepEqual(f.updated, [], "the passed head keeps its pass");
   assert.equal(f.rows.filter((row) => row.step === "review.posted" && row.review_source === "github-comment").length, 1);
-  const other = fixture(async () => record, ["src/mine.ts", "package.json"]);
+  const other = fixture(async () => record, ["src/mine.ts", "tsconfig.json"]);
   await other.refresh();
   assert.deepEqual(other.updated, [PR], "another cause still refreshes the recorded head");
 });

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, unlinkSync, writeFileSync, utimesSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
@@ -102,6 +102,10 @@ test("keyed sync read never opens an archive its key manifest rules out", async 
   appendFileSync(skipped, fragment);
   assert.equal((await ledgerRowsFor(dir, taskQuery)).manifestsBuilt, 2);
 
+  // This process remembers both manifests. Rewritten ones are read again.
+  for (const file of [matched, skipped]) {
+    utimesSync(join(ledgerKeyManifestDirectory(dir), `${basename(file)}.json`), new Date(day(6)), new Date(day(6)));
+  }
   const manifestReads = t.mock.method(realLedgerKeyManifestFs, "readFileSync");
   const opened: string[] = [];
   const result = ledgerRowsForSync(dir, taskQuery, {}, {

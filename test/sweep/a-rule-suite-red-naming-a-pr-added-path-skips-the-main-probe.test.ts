@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BASE_PROBE_RUNNING_REASON, DEFAULT_SWEEP_POLICY, prFileStatusesFromPullFiles, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { BASE_PROBE_RUNNING_REASON, DEFAULT_SWEEP_POLICY, drainDetachedSweepActions, prFileStatusesFromPullFiles, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { ciFailureRegionReducer } from "#src/lib/tick-read-worker.js";
 
 type Row = Record<string, unknown>;
@@ -72,6 +72,7 @@ async function sweepOnce(ciFailures: Failures, readPrFileStatuses: SweepDeps["re
     { step: "main.health.observed", ts, sha: MAIN, state: "green", failing_checks: [], decided_by_sha: "0".repeat(40) }, ...history(MAIN)];
   const dispatched: number[] = [];
   const probed: string[][] = [];
+  const unanswered: Array<(result: BaseProbeResult) => void> = [];
   const view = (over: Partial<OpenPrView>): OpenPrView => ({
     prNumber: 9724, prUrl: "https://github.com/o/r/pull/9724", taskId: "W1-T9724", reviewState: "pending", checksState: "red", unmetCriteria: [],
     priorStrikes: 0, createdAt: new Date(NOW - 90 * 60_000).toISOString(), lastActivityAt: new Date(NOW - 60_000).toISOString(), headSha: HEAD,
@@ -83,12 +84,15 @@ async function sweepOnce(ciFailures: Failures, readPrFileStatuses: SweepDeps["re
     readLedger: () => [...rows], appendLine: (_path, row) => { rows.push(row); }, readMainTip: () => MAIN,
     // The light pass's own setting, over a probe that is still building its tree when the pass ends.
     detachBaseProbe: true,
-    reproduceFailingTestsOnMain: (_pr, suites) => { probed.push([...suites]); return new Promise<BaseProbeResult>(() => {}); },
+    reproduceFailingTestsOnMain: (_pr, suites) => { probed.push([...suites]); return new Promise<BaseProbeResult>((resolve) => { unanswered.push(resolve); }); },
     ...(readPrFileStatuses === undefined ? {} : { readPrFileStatuses }),
   };
   await runSweep([view({ ciFailures, ...over }), view({ prNumber: 6000, taskId: "W1-T6000", headSha: "e".repeat(40), checksState: "green", reviewState: "success" })],
     deps, DEFAULT_SWEEP_POLICY);
   const disposed = rows.findLast((row) => row.step === "sweep.disposed" && row.pr_number === 9724)!;
+  // Answered once the pass is read: a daemon that restarts waits for every running probe, and the daemon tests share this process.
+  for (const answer of unanswered) answer([]);
+  await new Promise((resolve) => { setImmediate(resolve); });
   return { main: MAIN, dispatched, probed, disposed, standDown: String(disposed.stand_down_reason ?? "") };
 }
 
@@ -158,4 +162,10 @@ test("W1-T17605: a head whose changed paths are known and hold none the output n
 test("W1-T17605: a file list that cannot be read is named on the pass's row", async () => {
   const pass = await sweepOnce([OWN_RED()], () => { throw new Error("HTTP 502"); });
   assert.deepEqual(pass.disposed.read_errors, ["file statuses: HTTP 502"]);
+});
+
+test("W1-T19083: no made-up probe of main is left running for a later test's daemon to wait on", async () => {
+  const pass = await sweepOnce([OWN_RED()], undefined);
+  assert.deepEqual(pass.probed, [[SUITE]], "the pass did start a probe");
+  assert.deepEqual(await drainDetachedSweepActions({ boundMs: 0 }), []);
 });

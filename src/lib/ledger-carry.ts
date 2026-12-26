@@ -91,6 +91,69 @@ export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
   return matches !== undefined && prUrlKey(row.pr_url) !== undefined && matches(row);
 }
 
+/** What risk-judgment-gate.ts reads to decide whether an open PR's head may merge: a PR's hand-off, each ruling, each stop
+ *  and a person's release. */
+const RISK_GATE_STEPS: ReadonlySet<string> = new Set([
+  "risk_judge.decision", "risk_judge.escalated", "automerge.risk_override_observed", "automerge.capped_override_granted",
+]);
+
+/** W1-T19157 — why a head is due a judgment when no run handed it off: a person, a session or Dependabot opened it. */
+export const OPENED_OUTSIDE_A_RUN = "opened_outside_a_run";
+
+/** W1-T19157 — in `record` mode a ruling is kept under a step of its own, which no merge gate reads. */
+export const RISK_RECORDED_STEP = "risk_judge.recorded";
+
+/** W1-T19157 — one row per stopped pull request that no run handed off and that has merged: did it merge as the judge
+ *  stopped it (`unchanged`), or at another head (`changed`)? The share of unchanged merges is the judge's false-alarm rate. */
+export const RISK_STOP_OUTCOME_STEP = "risk_judge.stop_outcome";
+
+/** Is this row a stop, or a stop kept for the record, of a pull request no run handed off? */
+export function isOutsideRunStop(row: Readonly<Record<string, unknown>>): boolean {
+  return (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) && row.action === "escalate" &&
+    row.availability !== "unavailable" && row.handoff === OPENED_OUTSIDE_A_RUN;
+}
+
+/** How long after its merge a pull request may still get its ruling for the record (sweep.ts's `recordMergedRulings`). */
+export const RISK_RECORD_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * W1-T19157 — which of `rows` the count of stopped pull requests still needs, as a test over one row: a stop until its pull
+ * request has its outcome row or is closed unmerged, and a ruling for the record while its merge is recent enough to be
+ * ruled on again. Under the newest-N cap alone, a pull request that stays open past 200 later rulings gets no outcome.
+ */
+export function riskOutcomeRowTest(rows: Iterable<CarriedRow>, nowMs: number): (row: Record<string, unknown>) => boolean {
+  const settled = new Set<unknown>();
+  for (const { json } of rows) {
+    if (json?.step === RISK_STOP_OUTCOME_STEP) settled.add(json.pull_request);
+    if (json?.step === PR_TERMINAL_STEP && json.state === "closed") settled.add(prUrlKey(json.pr_url));
+  }
+  return (row) => {
+    if (row.step === RISK_RECORDED_STEP && Date.parse(String(row.ts)) >= nowMs - RISK_RECORD_WINDOW_MS) return true;
+    const key = isOutsideRunStop(row) ? prUrlKey(row.pr_url) : undefined;
+    return key !== undefined && !settled.has(key);
+  };
+}
+
+/**
+ * W1-T19072 — which of `rows` the merge gate still needs, as a test over one row. Such a row is under no newest-N cap: with
+ * its stop or its hand-off gone, a PR reads as one the risk judge never covered, and merges. A PR counts as open while the
+ * sweep's own `sweep.disposed` rows of it are carried, which leave at its merge or close. A row of any other PR keeps its
+ * step's cap, so nothing here is kept for good and a finished run's `handed_off` verdict stays in its history as before.
+ */
+export function riskGateRowTest(rows: Iterable<CarriedRow>): (row: Record<string, unknown>) => boolean {
+  const open = new Set<unknown>();
+  for (const { json } of rows) {
+    // A reversibly closed PR's `keep_head_branch` row is carried at any age, so it is no sign of an open PR.
+    if (json?.step === "sweep.disposed" && typeof json.keep_head_branch !== "string") open.add(json.pr_number);
+  }
+  return (row) => {
+    const gated = RISK_GATE_STEPS.has(String(row.step)) || (row.step === "verdict" && row.verdict === "handed_off");
+    if (!gated) return false;
+    const key = prUrlKey(row.pr_url);
+    return open.has(key === undefined ? row.pr_number : Number(key.slice(key.lastIndexOf("#") + 1)));
+  };
+}
+
 /** A ledger row that records a PR MERGE: `verdict.merged`, a `verdict` row reading `merged`, or a sweep
  *  `pr.terminal` row reading `merged` — most merges are ledgered only as the last. */
 export function isMergedLedgerRow(row: Record<string, unknown>): boolean {

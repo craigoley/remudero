@@ -155,6 +155,8 @@ type Site = { file: string; line: number; kind: string; env: Env };
 const SHARE = /^(?:\w+\.)?SHARE_ENV$/;
 
 function workerSites(file: string, src: string): Site[] {
+  // Blanking only removes text, so a file that nowhere holds either name as a word has no spawn to find.
+  if (!/\b(?:Worker|startWorker)\b/.test(src)) return [];
   const masked = mask(src);
   const sites: Site[] = [];
   for (const m of masked.matchAll(/\b(?:new\s+Worker\s*(?:<[^>(]*>)?|(?<!function\s+)startWorker)\s*\(/g)) {
@@ -240,7 +242,9 @@ function tsFiles(dir: string): string[] {
 }
 
 const rel = (path: string): string => relative(root, path).replaceAll("\\", "/");
-const recorded = (): Site[] => tsFiles(join(root, "src")).flatMap((p) => workerSites(rel(p), readFileSync(p, "utf8")));
+let recordedSites: readonly Site[] | undefined;
+/** The tree's own spawns, read once: no test here changes src/. */
+const recorded = (): Site[] => [...(recordedSites ??= tsFiles(join(root, "src")).flatMap((p) => workerSites(rel(p), readFileSync(p, "utf8"))))];
 
 test("the lexer counts only real Worker spawns, never comments, strings or templates", () => {
   const text = [
@@ -260,6 +264,25 @@ test("the lexer counts only real Worker spawns, never comments, strings or templ
     { file: "src/x.ts", line: 8, kind: "opaque-options", env: "opaque" },
     { file: "src/x.ts", line: 9, kind: "Z", env: "absent" },
   ]);
+});
+
+test("W1-T19064: a worker spawn is found in every form the rule accepts, though a file without the name is skipped", () => {
+  const forms = {
+    "plain": "const w = new Worker(url, { workerData: { kind: K } });",
+    "across lines": "const w = new\n  Worker\n  (url, {\n    workerData: {\n      kind: K,\n    },\n  });",
+    "wide spacing": "const w = new   Worker   (  url,  {  workerData:  {  kind:  K  }  }  );",
+    "a comment inside": "const w = new /* a thread */ Worker(url, { workerData: { kind: K } });",
+    "a type argument": "const w = new Worker<Reply>(url, { workerData: { kind: K } });",
+    "the helper": "const w = startWorker(url, { workerData: { kind: K } });",
+    "after text that only names it": "// Worker\nconst s = \"new Worker(a)\";\nconst w = new Worker(url, { workerData: { kind: K } });",
+  };
+  for (const [form, text] of Object.entries(forms)) {
+    const sites = workerSites("src/lib/new-thing.ts", text);
+    assert.deepEqual(sites.map((s) => [s.kind, s.env]), [["K", "absent"]], form);
+    assert.equal(censusFailures([...recorded(), ...sites], EXEMPTIONS).length, 1, `${form} is refused beside today's tree`);
+  }
+  // A longer word that only holds the name is no spawn, with or without the skip.
+  assert.deepEqual(workerSites("src/x.ts", "const w = new WorkerPool(url); restartWorkers(url);"), []);
 });
 
 test("the census fails by file and kind on a Worker spawn with neither env SHARE_ENV nor an exemption row", () => {

@@ -333,3 +333,92 @@ test("W1-T13396 criterion 5: covered, home-clone, live and protected trees are n
     assert.match(refused.stderr, new RegExp(`FATAL ${SWITCH} must be 0 or 1`));
   } finally { drop(r); }
 });
+
+/**
+ * W1-T16476: the fleet links a derived node_modules from scratch folders under tmpdir (fix preflight, merge probe), so
+ * the link scan reads the configured temporary roots too. A planted folder under the fixture root stands for one.
+ */
+function temporaryRoot(r: Rig, name = "tmp-folder"): string {
+  const root = join(r.fx.root, name);
+  mkdirSync(root);
+  return root;
+}
+/** A GitHub origin whose pull requests are all finished, as criterion 4 of W1-T13396 plants it. */
+function finishedOrigin(r: Rig, shim: ReturnType<typeof ghShim>) {
+  const github = "https://github.com/craigoley/remudero.git";
+  git(r.repo, "remote", "set-url", "origin", github);
+  git(r.repo, "config", `url.file://${join(r.fx.root, "origin.git")}.insteadOf`, github);
+  shim.addRoute({ when: "--jq length", exit: 1 });
+  shim.addRoute({ when: "select(.state", stdout: "1 1" });
+}
+const temporaryEnv = (shim: ReturnType<typeof ghShim>, root: string, extra: Record<string, string> = {}) => ({
+  [SWITCH]: "1", RMD_CLEANUP_TMP_ROOTS: root, GH_TOKEN: "fixture-token", PATH: `${shim.dir}:${process.env.PATH}`, ...extra,
+});
+
+test("W1-T16476 criterion 1: a link in a temporary root keeps the derived tree it points into, with a KEEP line naming the link", () => {
+  const r = rig();
+  const shim = ghShim();
+  try {
+    finishedOrigin(r, shim);
+    const lent = tree(r, "wt-lent");
+    age(lent);
+    const root = temporaryRoot(r);
+    const link = join(root, "rmd-fix-preflight-abc", "node_modules");
+    mkdirSync(dirname(link));
+    symlinkSync(join(lent, "node_modules"), link);
+
+    const out = pass(r, temporaryEnv(shim, root));
+    has(out, `KEEP ${lent}: held unit linked from ${link}`);
+    assertDepsKept(lent, out);
+    assert.equal(registered(r.repo, lent), true, out);
+  } finally { drop(r); rmSync(shim.dir, { recursive: true, force: true }); }
+});
+
+test("W1-T16476 criterion 2: an unreadable temporary root keeps every derived tree", () => {
+  const r = rig();
+  const shim = ghShim();
+  try {
+    finishedOrigin(r, shim);
+    const first = tree(r, "wt-first");
+    const second = tree(r, "wt-second");
+    for (const p of [first, second]) age(p);
+    const root = temporaryRoot(r);
+    // The link walk of the planted root fails as a find on an unreadable folder does; every other walk is the real one.
+    const find = executable(join(r.fx.root, "shims", "find-unreadable"), `case "$*" in
+  *"${root}"*"-type l"*) echo "find: '${root}': Input/output error" >&2; exit 1 ;;
+esac
+args=(); for arg; do if [ "$arg" = -cmin ]; then args+=(-mmin); else args+=("$arg"); fi; done
+exec find "\${args[@]}"`);
+
+    const out = pass(r, temporaryEnv(shim, root, { RMD_CLEANUP_FIND: find }));
+    for (const wt of [first, second]) {
+      has(out, `KEEP ${wt}: linked consumer scan failed (unknown)`);
+      assertDepsKept(wt, out);
+      assert.equal(registered(r.repo, wt), true, out);
+    }
+  } finally { drop(r); rmSync(shim.dir, { recursive: true, force: true }); }
+});
+
+test("W1-T16476 criterion 3: the temporary-root scan keeps only the tree a link names and still reclaims the idle tree it does not", () => {
+  const r = rig();
+  const shim = ghShim();
+  try {
+    finishedOrigin(r, shim);
+    const lent = tree(r, "wt-lent");
+    const idle = tree(r, "wt-idle");
+    for (const p of [lent, idle]) age(p);
+    const root = temporaryRoot(r);
+    const link = join(root, "rmd-merged-typecheck-xyz", "node_modules");
+    mkdirSync(dirname(link));
+    symlinkSync(join(lent, "node_modules"), link);
+
+    const out = pass(r, temporaryEnv(shim, root));
+    has(out, `KEEP ${lent}: held unit linked from ${link}`);
+    assertDepsKept(lent, out);
+    assert.equal(registered(r.repo, lent), true, out);
+    has(out, `PRUNE ${join(idle, "node_modules")}: `);
+    assert.equal(existsSync(join(idle, "node_modules")), false, out);
+    assert.equal(existsSync(idle), false, out);
+    assert.equal(registered(r.repo, idle), false, out);
+  } finally { drop(r); rmSync(shim.dir, { recursive: true, force: true }); }
+});

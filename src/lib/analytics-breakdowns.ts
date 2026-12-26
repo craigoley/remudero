@@ -1,3 +1,4 @@
+import { endedBeforeWorkerAssignment } from "./non-worker-verdict.js";
 import type { OperatorAgentTaskOutcomeSignal } from "./operator-agent-outcomes.js";
 
 export interface AnalyticsBreakdownBucket {
@@ -35,7 +36,11 @@ const SUCCESS_VERDICTS = new Set(["merged", "already_satisfied"]);
 const WORK_CATEGORY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 type StartedRun = Record<string, never>;
-type TerminalRun = { verdict?: string; success?: boolean };
+type TerminalRun = { verdict?: string; success?: boolean; endedBeforeWorker?: boolean };
+
+/** W1-T16741: a run that ended before worker assignment is counted in its own bucket, beside the outcome
+ *  buckets, and left out of the outcome denominator: the success share is taken over runs that had a worker. */
+const ENDED_BEFORE_WORKER = "ended-before-worker";
 
 export interface AnalyticsBreakdownAccumulator {
   add(line: Record<string, unknown>): void;
@@ -78,16 +83,22 @@ function buildFromAccumulator(
   terminals: Map<string, TerminalRun>,
   startsWithoutRunId: number,
   terminalsWithoutRunId: number,
+  endedBeforeWorkerWithoutRunId: number,
   workCategories: Map<string, number>,
   operatorAgentOutcomes: OperatorAgentTaskOutcomeSignal | undefined,
 ): AnalyticsBreakdowns {
   if (state !== "observed") return emptyBreakdowns(state);
 
   const outcomeCounts = new Map<string, number>();
+  let endedBeforeWorker = 0;
   for (const runId of starts.keys()) {
     const terminal = terminals.get(runId);
     if (!terminal) {
       addCount(outcomeCounts, "missing-terminal-receipt");
+      continue;
+    }
+    if (terminal.endedBeforeWorker) {
+      endedBeforeWorker += 1;
       continue;
     }
     const isSuccessfulTerminal = SUCCESS_VERDICTS.has(terminal.verdict ?? "") && terminal.success !== false;
@@ -96,9 +107,14 @@ function buildFromAccumulator(
     else addCount(outcomeCounts, "failure");
   }
   for (let index = 0; index < startsWithoutRunId; index += 1) addCount(outcomeCounts, "missing-terminal-receipt");
-  for (let index = 0; index < terminalsWithoutRunId; index += 1) addCount(outcomeCounts, "unknown");
+  for (let index = 0; index < terminalsWithoutRunId - endedBeforeWorkerWithoutRunId; index += 1) addCount(outcomeCounts, "unknown");
+  endedBeforeWorker += endedBeforeWorkerWithoutRunId;
   for (const [runId, terminal] of terminals) {
     if (starts.has(runId)) continue;
+    if (terminal.endedBeforeWorker) {
+      endedBeforeWorker += 1;
+      continue;
+    }
     if (terminal.verdict) addCount(outcomeCounts, SUCCESS_VERDICTS.has(terminal.verdict) && terminal.success !== false ? "success" : "failure");
     else addCount(outcomeCounts, "unknown");
   }
@@ -115,9 +131,13 @@ function buildFromAccumulator(
   const outcome = {
     key: "outcome" as const,
     label: "Outcome",
-    state: outcomeDenominator > 0 ? ("observed" as const) : ("empty" as const),
+    state: outcomeDenominator + endedBeforeWorker > 0 ? ("observed" as const) : ("empty" as const),
     denominator: outcomeDenominator,
-    buckets: [...bucketRows(outcomeCounts, outcomeDenominator, ["success", "failure", "missing-terminal-receipt", "unknown"]), ...attributedRows],
+    buckets: [
+      ...bucketRows(outcomeCounts, outcomeDenominator, ["success", "failure", "missing-terminal-receipt", "unknown"]),
+      ...bucketRows(new Map([[ENDED_BEFORE_WORKER, endedBeforeWorker]]), outcomeDenominator),
+      ...attributedRows,
+    ],
   };
   const categories = [...workCategories.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]));
   const boundedCategories = categories.slice(0, MAX_WORK_CATEGORY_BUCKETS);
@@ -144,6 +164,7 @@ export function createAnalyticsBreakdownAccumulator(): AnalyticsBreakdownAccumul
   const workCategories = new Map<string, number>();
   let startsWithoutRunId = 0;
   let terminalsWithoutRunId = 0;
+  let endedBeforeWorkerWithoutRunId = 0;
   return {
     add(line) {
       if (line.step === "run.start") {
@@ -163,16 +184,18 @@ export function createAnalyticsBreakdownAccumulator(): AnalyticsBreakdownAccumul
       const terminal: TerminalRun = {
         verdict: text(line.verdict),
         ...(typeof line.success === "boolean" ? { success: line.success } : {}),
+        ...(endedBeforeWorkerAssignment(line) ? { endedBeforeWorker: true } : {}),
       };
       if (!runId) {
         terminalsWithoutRunId += 1;
+        if (terminal.endedBeforeWorker) endedBeforeWorkerWithoutRunId += 1;
         return;
       }
       terminals.set(runId, terminal);
     },
     build(options = {}) {
       const state = options.sourceState ?? "observed";
-      return buildFromAccumulator(state, starts, terminals, startsWithoutRunId, terminalsWithoutRunId, workCategories, options.operatorAgentOutcomes);
+      return buildFromAccumulator(state, starts, terminals, startsWithoutRunId, terminalsWithoutRunId, endedBeforeWorkerWithoutRunId, workCategories, options.operatorAgentOutcomes);
     },
   };
 }

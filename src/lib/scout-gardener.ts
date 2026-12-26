@@ -22,6 +22,7 @@ import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { readScoutLedgerRows } from "./scout-ledger-rows.js";
 import { exchangeRepeats, isAttemptEnd, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatHeld, type RepeatPorts } from "./scout-repeats.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
@@ -70,8 +71,6 @@ const EXPECTED_RECOVERY_STEP = "inbox.draft_escalated";
 const DRAFT_ERROR_STEPS = new Set(["inbox.draft_error", "inbox.draft_escalation_error"]);
 /** W1-T12842: the author preflight's own verdict rows (scripts/preflight-author.mjs), named so a rename cannot drop them. */
 export const AUTHOR_PREFLIGHT_SYMPTOM_STEPS: readonly string[] = ["author_preflight.refused", "author_preflight.failed"];
-/** A raw-line prefilter for the ledger read, so only failure-shaped rows are ever parsed. */
-const FAILURE_ROW = /"step":"(?:inbox\.draft_(?:escalation_)?error|[^"]*(?:failed|refused|unavailable|escalated|unhealthy|over_(?:target|budget|limit|ceiling|bound|cap))[^"]*)"|"target_[a-z0-9_]+":/;
 
 /** W1-T17991: a step named for a value above its own limit. A word such as "exceeded" is left out: a wait that ran out is often healthy. */
 const OVER_LIMIT_STEP = /(?:^|[._])over_(?:target|budget|limit|ceiling|bound|cap)$/;
@@ -162,8 +161,8 @@ export interface ScoutSources {
   plan: () => PlanInventory;
   /** The ops catalog, where the scout's records are filed. Absent: the configured plan destination's; undefined when there is none. */
   opsSnapshot?: () => Promise<OpsCatalogSnapshot | undefined> | OpsCatalogSnapshot | undefined;
-  /** Task id → the instant its merge reached main, for merges since the given instant. */
-  mergedTasks: (sinceIso: string) => ReadonlyMap<string, number>;
+  /** Task id → the instant its merge reached main, for merges since the given instant. `credited` holds the tasks whose plan record says merged. */
+  mergedTasks: (sinceIso: string, credited: ReadonlySet<string>) => ReadonlyMap<string, number>;
   mergedLastDay: () => number;
   /** Steps a gardener's own scorecard already prices: covered by definition. */
   pricedSteps: () => ReadonlySet<string>;
@@ -595,6 +594,9 @@ function withRepeatRows(ledger: ScoutSources["ledger"]): ScoutSources["ledger"] 
   };
 }
 
+/** How long a merged task covers an error step that its text only mentions: a day, in which the daemons take up the fix. */
+const MENTION_COVERAGE_MS = 24 * 3_600_000;
+
 /** The open and recently merged tasks that name a repeated ending in their title or rationale, or were filed for it. */
 function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: ReadonlyMap<string, number>, nowMs: number): string[] {
   const open = new Set(plan.open.map((t) => t.id));
@@ -606,7 +608,14 @@ function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: Readonl
     const text = `${t.title}\n${t.rationale ?? ""}`.replace(/\s+/g, " ").toLowerCase();
     return words.every((word) => text.includes(word));
   };
-  return plan.all.filter((t) => (open.has(t.id) || (merged.get(t.id) ?? -Infinity) >= nowMs - SCOUT_MERGED_COVERAGE_MS) &&
+  // An error step lands all day, so a day after a merge its rows tell whether that task was about them. A task may only
+  // report a step as an example. OBSERVED 2026-12-26: the record that taught the scout to file such steps named one that
+  // still landed 3,361 times a day on one daemon, and so kept it from being filed.
+  const covers = (t: Task): boolean => {
+    const about = t.origin === scoutOrigin(fault.cause) || t.title.toLowerCase().includes(fault.step.toLowerCase());
+    return (merged.get(t.id) ?? -Infinity) >= nowMs - (isAttemptEnd(fault.step) || about ? SCOUT_MERGED_COVERAGE_MS : MENTION_COVERAGE_MS);
+  };
+  return plan.all.filter((t) => (open.has(t.id) || covers(t)) &&
     (t.origin === scoutOrigin(fault.cause) || names(t))).map((t) => t.id);
 }
 
@@ -618,7 +627,8 @@ const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: numbe
 export function scoutInventory(sources: ScoutSources): ScoutInventory {
   const nowMs = sources.clock.now();
   const plan = sources.plan();
-  const merged = sources.mergedTasks(iso(nowMs - Math.max(SCOUT_MERGED_COVERAGE_MS, 4 * SCOUT_SURVIVAL_WINDOW_MS)));
+  const merged = sources.mergedTasks(iso(nowMs - Math.max(SCOUT_MERGED_COVERAGE_MS, 4 * SCOUT_SURVIVAL_WINDOW_MS)),
+    new Set(plan.all.flatMap((t) => (t.status === "merged" ? [t.id] : []))));
   const symptoms = scoutSymptoms(withoutScoutWaits(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS))), nowMs, sources.fileExists).map((s) => {
     if (s.files.length > 0) return s;
     const files = scoutInvestigatedWriters(sources, plan, merged, s.step);
@@ -788,8 +798,16 @@ export async function readSettledRecords(repoRoot: string, paths: readonly strin
   return new Set(held.filter((path) => !changed.has(path)));
 }
 
-/** Tasks that reached main in `sinceIso..`, by their `Remudero-Task:` trailer, with the instant they merged. */
-export function readMergedTasks(repoRoot: string, sinceIso: string): Map<string, number> {
+/** A squash title that ends with the task it built and its pull request. A revert quotes the title it undoes, so it never matches. */
+const TITLED_MERGE = /\(([A-Z][A-Z0-9]*-T\d+)\) \(#\d+\)$/;
+
+/**
+ * Tasks that reached main in `sinceIso..`, with the instant they merged: by their `Remudero-Task:` trailer, and for a
+ * `credited` task without one by a title that ends with its id, on a commit that changed a path outside `plan/`.
+ * OBSERVED 2026-12-26: 57 builds merged in 7 days with the trailer in the pull request's text alone, and the scout
+ * filed again what one of them had fixed.
+ */
+export function readMergedTasks(repoRoot: string, sinceIso: string, credited: ReadonlySet<string> = new Set()): Map<string, number> {
   const git = (args: string[]) => hostWorktreeGit(repoRoot, args, { maxBuffer: 64 * 1024 * 1024 });
   let ref = "HEAD";
   try {
@@ -799,8 +817,10 @@ export function readMergedTasks(repoRoot: string, sinceIso: string): Map<string,
     // origin/main is absent here (a fresh clone or a fixture repo): the scout reads HEAD's history instead.
   }
   let stdout: string;
+  let titles = "";
   try {
     stdout = git(["log", ref, `--since=${sinceIso}`, "--grep=^Remudero-Task:", "--format=%x01%cI%n%B"]);
+    if (credited.size > 0) titles = git(["log", ref, `--since=${sinceIso}`, "--format=%cI %s", "--", ".", ":(exclude)plan"]);
   } catch (error) {
     throw new Error(`scout gardener: git log ${ref} failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -814,7 +834,13 @@ export function readMergedTasks(repoRoot: string, sinceIso: string): Map<string,
       if (!merged.has(id) || at < merged.get(id)!) merged.set(id, at);
     }
   }
-  return merged;
+  const titled = new Map<string, number>();
+  for (const line of titles.split("\n")) {
+    const id = TITLED_MERGE.exec(line)?.[1];
+    // Newest first, so the last one written is the oldest.
+    if (id !== undefined && credited.has(id) && !merged.has(id)) titled.set(id, Date.parse(line.slice(0, line.indexOf(" "))));
+  }
+  return new Map([...merged, ...titled]);
 }
 
 export function scoutGardenSpec(
@@ -827,9 +853,7 @@ export function scoutGardenSpec(
     clock,
     repoRoot: deps.repoRoot,
     ledger: (sinceIso, steps) => {
-      const read = reader(deps.stateDir, steps === undefined
-        ? { sinceTs: sinceIso, pattern: FAILURE_ROW, refuseIncomplete: true }
-        : { sinceTs: sinceIso, step: steps, refuseIncomplete: true });
+      const read = readScoutLedgerRows(reader, deps.stateDir, sinceIso, steps);
       if (!read.ok) throw new Error(`scout gardener: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },
@@ -837,7 +861,7 @@ export function scoutGardenSpec(
       if (planDestinationRepository(deps.stateDir).outcome !== "off") throw new Error("scout gardener: the ops catalog is configured, so the plan needs its awaited read");
       return planInventory(deps.repoRoot, deps.stateDir);
     },
-    mergedTasks: (since) => readMergedTasks(deps.repoRoot, since),
+    mergedTasks: (since, credited) => readMergedTasks(deps.repoRoot, since, credited),
     mergedLastDay: () => readMainHistory(deps.repoRoot, iso(clock.now() - 24 * 3_600_000)).filter((c) => /\(#\d+\)$/.test(c.subject)).length,
     pricedSteps: () => new Set(CI_FRICTION_LEDGER_STEPS),
     fileExists: (path) => existsSync(join(deps.repoRoot, path)),

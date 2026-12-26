@@ -60,6 +60,8 @@ export interface BlockerFacts {
   ownRed?: boolean;
   /** A green, reviewed PR an operator merge hold stands over (W1-T1000002): it is waiting on a person, not on arming. */
   operatorHold?: boolean;
+  /** W1-T17135: the risk judge's refusal of this head stands, so it waits for a person's decision, not for its arm. */
+  riskRefusalStands?: boolean;
   /** W1-T17721: why this pass held a fix dispatch at this head, when it did. */
   dispatchHeld?: DispatchHeld;
   /** W1-T9633: the security merge policy refused this head's newest arm attempt. */
@@ -146,9 +148,10 @@ export function finalBlocker(ruleBlocker: PrBlocker, facts: BlockerFacts): PrBlo
   if (facts.dispatchHeld === "retry") return ruleBlocker === "conflict" ? "conflict" : "own-red";
   if (facts.ownRed) return "own-red";
   if (facts.mergeable && facts.operatorHold) return "operator-hold";
-  if (facts.mergeable && !facts.autoMergeArmed && facts.securityArmRefusal) {
-    return facts.securityArmRefusal.state === "blocked" ? "security-alert-hold" : "security-unknown-hold";
-  }
+  const securityRefusal = facts.mergeable && !facts.autoMergeArmed ? facts.securityArmRefusal?.state : undefined;
+  if (securityRefusal === "blocked") return "security-alert-hold";
+  if (facts.mergeable && facts.riskRefusalStands) return "escalated";
+  if (securityRefusal === "unknown") return "security-unknown-hold";
   if (facts.mergeable) return facts.autoMergeArmed ? "armed-idle" : "awaiting-arm";
   return ruleBlocker;
 }
@@ -299,6 +302,17 @@ const MS_PER_UTC_DAY = 86_400_000;
 export const SLO_CLIMBING_BLOCKERS: readonly PrBlocker[] = [
   "awaiting-ci", "strikes-exhausted", "escalated", "conflict", "plan-proof-unrunnable", "other",
 ];
+
+/** W1-T12840 — the blockers that deliberately have no `stageBackstops` bound in sweep.ts, each with what reports it instead.
+ *  A blocker outside both lists can hold a pull request for ever with nobody told. */
+export const BLOCKERS_REPORTED_ELSEWHERE: Partial<Record<PrBlocker, string>> = {
+  "awaiting-ci": "the SLO ladder climbs it at its class's own measured deadline",
+  "strikes-exhausted": "the strike ladder and the SLO ladder climb it",
+  "plan-proof-unrunnable": "the SLO ladder climbs it, and with no repair lane its disposition asks the operator",
+  "armed-idle": "a later full pass completes the merge itself, or the head falls back to awaiting-arm",
+  "escalated": "it has no owner, so the stuck report names it on its first pass",
+  "other": "it has no owner, so the stuck report names it on its first pass",
+};
 
 /** `no-op-hold` is `strikes-exhausted` with the repeated-refusal reason: another fix round adds no
  *  information, so the climb starts at `rebuild`. `ladder-hold` is a `decideStrikeLadderRung` hold. */

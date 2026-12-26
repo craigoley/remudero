@@ -64,7 +64,7 @@ Accepted markers: `-`, `*`, `1.`, `1)`. Any other leading marker is not a bullet
 
 ## `grep:` proofs (`PROOF_DIALECT.grep`)
 
-Form: `grep: <pattern> in <path>`
+Form: `grep: <pattern> in <path>, with an optional >= N clause (a minimum match count, N a positive integer)`
 
 Path requirement: a `grep:` proof must name a FILE (a path whose final segment carries an extension, e.g. src/lib/plan.ts) — a directory target is not a proof of anything specific.
 

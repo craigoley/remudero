@@ -390,6 +390,7 @@ EOF_CYCLE_UPDATES
       cycle_result="$(node --input-type=module -e '
         import * as fs from "node:fs";
         import { execFileSync, spawnSync } from "node:child_process";
+        import { createRequire } from "node:module";
         import { dirname, join, resolve, sep } from "node:path";
         import { pathToFileURL } from "node:url";
 
@@ -430,7 +431,15 @@ EOF_CYCLE_UPDATES
           }
         }
 
+        const CODE = /\.[mc]?[jt]sx?$/;
+        // A test suite is left out only while nothing but a suite names one, so none can be on a ring that starts in src/.
+        const suiteNamed = spawnSync("git", ["--no-replace-objects", "grep", "-qE",
+          "[\"\x27`][.#][^\"\x27`]*[.]test([.][mc]?[jt]sx?)?[\"\x27`]", headRevision, "--",
+          ...["ts", "mts", "cts", "tsx", "js", "mjs", "cjs", "jsx"].map((ext) => `*.${ext}`), ":(exclude,glob)test/**/*.test.*",
+        ]).status !== 1;
+        const isCode = (file) => CODE.test(file) && (suiteNamed || !/^test\/.*\.test\.[mc]?[jt]sx?$/.test(file));
         function snapshot(revision, tree) {
+          // Only code can be on a ring, and only JSON and links help to resolve what it imports.
           // Read raw blobs in bounded batches. Release attributes and checkout filters can alter the files.
           const entries = git(["ls-tree", "-rlz", revision], { encoding: "utf8" }).split("\0").filter(Boolean);
           let batch = [];
@@ -439,6 +448,8 @@ EOF_CYCLE_UPDATES
             const tab = entry.indexOf("\t");
             const [mode, type, oid, length] = entry.slice(0, tab).trim().split(/\s+/);
             if (type !== "blob") continue;
+            const file = entry.slice(tab + 1);
+            if (mode !== "120000" && !isCode(file) && !file.endsWith(".json")) continue;
             const size = Number(length);
             const recordBytes = size + length.length + 2;
             if (batch.length && bytes + recordBytes > 16 * 1024 * 1024) {
@@ -446,22 +457,51 @@ EOF_CYCLE_UPDATES
               batch = [];
               bytes = 0;
             }
-            batch.push({ mode, oid, file: entry.slice(tab + 1), size });
+            batch.push({ mode, oid, file, size });
             bytes += recordBytes;
           }
           if (batch.length) writeBlobs(tree, batch, bytes);
         }
 
-        const changes = git(["diff", "--name-status", "-z", "--find-renames", "--no-ext-diff", "--no-textconv",
+        const changes = git(["diff", "--raw", "-z", "--find-renames", "--no-ext-diff", "--no-textconv",
           baseRevision, headRevision, "--"], { encoding: "utf8" }).split("\0");
         const priorPaths = new Map();
+        const edited = [];
+        let moved = false; // a file or package that comes, goes or moves can resolve an old import differently
         for (let i = 0; i < changes.length - 1;) {
-          const status = changes[i++];
+          const [oldMode, newMode, , , status] = changes[i++].slice(1).split(" ");
           const path = changes[i++];
-          if (status.startsWith("R")) priorPaths.set(changes[i++], path);
+          const now = status.startsWith("R") ? changes[i++] : path;
+          if (now !== path) priorPaths.set(now, path);
+          if (/(?:^|\/)package\.json$/.test(now) || [oldMode, newMode].includes("120000")) moved = true;
+          else if (isCode(path) || isCode(now)) {
+            if (status === "M") edited.push(path);
+            else moved = true;
+          }
         }
         const priorPath = (path) => priorPaths.get(path) ?? path;
-        snapshot(baseRevision, baseTree);
+        const parsedKey = (dep) => JSON.stringify([dep.module, dep.moduleSystem, dep.dependencyTypes?.includes("type-only")]);
+        // Reading both trees cost every push about 30 s of CPU, and four in five add no import. The scanner reads the
+        // edited files alone first: when each keeps to the imports it had, and nothing moved, no edge can be new.
+        async function editsAddAnImport() {
+          const { parseSync } = createRequire(join(installed, "gate.cjs"))("@swc/core");
+          const { default: importsOf } = await import(
+            pathToFileURL(join(installed, "dependency-cruiser/src/extract/swc/extract-swc-deps.mjs"))
+          );
+          const imports = (revision, file) => {
+            const text = git(["show", `${revision}:${file}`], { encoding: "utf8" });
+            if (/\bdefine\s*\(|\brequire\s*\(\s*\[/.test(text)) throw new Error("AMD, which this reader does not list");
+            return importsOf(parseSync(text, {
+              syntax: "typescript", tsx: /x$/.test(file), decorators: true, dynamicImport: true, target: "es2022",
+            }), []).map(parsedKey);
+          };
+          return edited.some((file) => {
+            const before = new Set(imports(baseRevision, file));
+            return imports(headRevision, file).some((key) => !before.has(key));
+          });
+        }
+        // A file this reader cannot judge, or a scanner laid out another way, is left to the full comparison.
+        if (!moved && !(await editsAddAnImport().catch(() => true))) { console.log("NO_ADDED_EDGE"); process.exit(0); }
         snapshot(headRevision, headTree);
 
         function linkPackages(tree) {
@@ -513,13 +553,15 @@ EOF_CYCLE_UPDATES
         }
 
         const head = cruise(headTree, ["src"]);
+        // Only a ring in the pushed tree can be new, so without one the base is never read.
+        if (!head.summary.violations.some(({ rule }) => rule?.name === CYCLE_RULE_NAME)) process.exit(0);
+        snapshot(baseRevision, baseTree);
         // A resolution change can make an existing file reachable for the first time. Compare its old imports too.
         const extraBaseRoots = head.modules.filter(({ dependencies }) => dependencies?.length)
           .map(({ source }) => priorPath(source))
           .filter((source) => !source.startsWith("src/") && inside(baseTree, resolve(baseTree, source)));
         const base = cruise(baseTree, ["src", ...extraBaseRoots]);
         const beforeModules = new Map(base.modules.map(({ source, dependencies }) => [source, dependencies ?? []]));
-        const parsedKey = (dep) => JSON.stringify([dep.module, dep.moduleSystem, dep.dependencyTypes?.includes("type-only")]);
         const edgeKey = (source, target) => JSON.stringify([source, target]);
         const addedEdges = new Set();
         let addedImport = false;

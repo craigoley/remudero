@@ -121,6 +121,8 @@ export interface PolicyValues {
      *  rung's prune pass (or `--archive-stale`) archives each stale held run branch's tip under
      *  `refs/rmd-recovery/reaped/` and deletes the branch in one atomic leased push. Net-new. */
     armStaleBranchArchive: boolean;
+    /** Close and archive measured wipe-test attempts, at most two per pass; absent means off. */
+    armWipeTestAttemptDisposition: boolean;
     /** W1-T1038: the dispatch-path `/proc/meminfo` `MemAvailable` floor (MiB); below it, new
      *  dispatch defers. Ships at 0. See {@link checkMemoryGovernor}. Why:
      *  docs/forensics/policy.md#sweepmemoryfloormib. */
@@ -345,6 +347,7 @@ const EXPECTED_ORIGIN_KIND: Record<string, PolicyOriginKind> = {
   "sweep.armSessionPrs": "net-new",
   "sweep.armAdhocLaneReap": "net-new",
   "sweep.armStaleBranchArchive": "net-new",
+  "sweep.armWipeTestAttemptDisposition": "net-new",
   "sweep.repairFilingThreshold": "net-new",
   "sweep.repairFilingWindowDays": "net-new",
   "sweep.supersessionDisposal": "net-new",
@@ -924,6 +927,8 @@ export function validatePolicy(raw: unknown): Policy {
   const armSessionPrs = booleanField("sweep.armSessionPrs", sweepRaw.armSessionPrs, origin);
   const armAdhocLaneReap = booleanField("sweep.armAdhocLaneReap", sweepRaw.armAdhocLaneReap, origin);
   const armStaleBranchArchive = booleanField("sweep.armStaleBranchArchive", sweepRaw.armStaleBranchArchive, origin);
+  const armWipeTestAttemptDisposition = sweepRaw.armWipeTestAttemptDisposition === undefined ? false :
+    booleanField("sweep.armWipeTestAttemptDisposition", sweepRaw.armWipeTestAttemptDisposition, origin);
   const repairFilingThreshold = numberField("sweep.repairFilingThreshold", sweepRaw.repairFilingThreshold, origin);
   const repairFilingWindowDays = numberField("sweep.repairFilingWindowDays", sweepRaw.repairFilingWindowDays, origin);
   const supersessionDisposal = booleanField("sweep.supersessionDisposal", sweepRaw.supersessionDisposal, origin);
@@ -1142,6 +1147,7 @@ export function validatePolicy(raw: unknown): Policy {
         armSessionPrs,
         armAdhocLaneReap,
         armStaleBranchArchive,
+        armWipeTestAttemptDisposition,
         repairFilingThreshold,
         repairFilingWindowDays,
         supersessionDisposal,
@@ -1252,15 +1258,24 @@ export function parseRunChildMode(sweep: unknown): RunChildMode {
   return found;
 }
 
-/** `sweep.runChild.mode` from the policy at `path` (default: this installation's). A missing or unparseable file throws. */
+/** W1-T19137: the last policy text a mode was read from, and that mode. Only a text that gave a mode is kept. */
+let lastRunChildMode: { readonly text: string; readonly mode: RunChildMode } | undefined;
+
+/** `sweep.runChild.mode` from the policy at `path` (default: this installation's). A missing or unparseable file throws.
+ *  INVARIANT run-child-mode-follows-the-file (W1-T19137): every call reads the file; an unchanged text is not parsed again. */
 export function loadRunChildMode(path: string = installPolicyPath()): RunChildMode {
+  let text: string;
   let raw: unknown;
   try {
-    raw = parseYaml(readFileSync(path, "utf8"));
+    text = readFileSync(path, "utf8");
+    if (text === lastRunChildMode?.text) return lastRunChildMode.mode;
+    raw = parseYaml(text);
   } catch (err) {
     throw new PolicyError(`policy.yaml is not valid YAML (${path}): ${String(err)}`);
   }
-  return parseRunChildMode(isPlainObject(raw) ? raw.sweep : undefined);
+  const mode = parseRunChildMode(isPlainObject(raw) ? raw.sweep : undefined);
+  lastRunChildMode = { text, mode };
+  return mode;
 }
 
 // ── sweep.laneGovernor.mode (W1-T9097, ADR 0007 C) ──────────────────────────────────────────

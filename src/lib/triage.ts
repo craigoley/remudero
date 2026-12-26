@@ -5,7 +5,7 @@ import { closeSync, existsSync, ftruncateSync, openSync, readFileSync, writeSync
 import { join, resolve, sep } from "node:path";
 import { shapeCommitMessage } from "./commit-message.js";
 import { loadPlan } from "./plan.js";
-import { ACCEPTANCE_PROOF_GRAMMAR, GUARD_CRITERION_RULES } from "./proof-grammar.js";
+import { ACCEPTANCE_PROOF_GRAMMAR, EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { diffEmptyAgainstScope } from "./review.js";
 import { feedbackEntryRepoPath, feedbackEntryPath, feedbackReadRoots, feedbackHeld, instanceStateDir, readFeedbackEntry } from "./feedback.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
@@ -177,6 +177,8 @@ export function triagePrompt(
     "  An absent or EMPTY list is fail-closed at dispatch: overlappingPaths reports it as overlapping",
     "  every co-dispatched candidate, so the task can never batch and serialises the lane behind it.",
     "  You have Read/Grep/Glob here — derive the paths, never omit the field and never leave it empty.",
+    "  EVERY new task MUST carry `status: queued`. NEVER write `status: pending`: the plan loader knows no such status,",
+    "  so it refuses the whole filing and you are asked to draft it again.",
     "  MASTER-PLAN.md remains a legitimate target for a plan amendment. Every new or rewired task MUST carry",
     `  \`origin: feedback#${entry.id}\` so the provenance is traceable.`,
     ...(mintedId
@@ -207,6 +209,7 @@ export function triagePrompt(
         ]),
     ...ACCEPTANCE_PROOF_GRAMMAR,
     ...GUARD_CRITERION_RULES.map((line) => `  ${line}`),
+    ...EXISTING_TEST_SCOPE_RULES.map((line) => `  ${line}`),
     "  End your output with a line",
     "  starting exactly `PROPOSED:` with a one-line summary of what changed and why, e.g.",
     "  `PROPOSED: add W1-T200 (origin: feedback#" + entry.id + ") to cover the requested CLI flag`.",

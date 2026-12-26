@@ -28,7 +28,8 @@ const SEVEN_TESTS = [
 const [, , NO_NEW_ROOT, COUNT_NEVER_RISES, , , COMMAND_TEST] = SEVEN_TESTS as [string, string, string, string, string, string, string];
 
 const OWN_ROOT = 'import { join } from "node:path";\nexport const root = join(import.meta.dirname, "..");\n';
-const HELPER_ROOT = 'import { REPO_ROOT } from "#test/helpers/repo-root.js";\nexport const root = REPO_ROOT;\n';
+// It names import.meta in a comment, so it is parsed: a text that names no own location is not.
+const HELPER_ROOT = '// not import.meta\nimport { REPO_ROOT } from "#test/helpers/repo-root.js";\nexport const root = REPO_ROOT;\n';
 
 // The fixture command is the real command with these lines put before it. Each start of the command adds a
 // line to command-runs.log, and each process that loads the module adds its parse count to parse-counts.log.
@@ -192,4 +193,24 @@ test("W1-T12248 criterion 7: the suite keeps its seven tests by name, and all se
   const run = runSuite(fixtureRepo(t));
   assert.equal(run.status, 0, run.output);
   assert.deepEqual(run.results, SEVEN_TESTS.map((name) => [name, true]));
+});
+
+test("a test file that never names its own location is not parsed, and every spelling of one still is", () => {
+  const parsesFor = (source: string): number => {
+    const before = parseCount();
+    analyzeSources([["test/own-location.test.ts", source]]);
+    return parseCount() - before;
+  };
+  const plain = 'import { join } from "node:path";\nexport const metadata = join("a", "..", process.cwd());\n';
+  assert.equal(parsesFor(plain), 0);
+  assert.deepEqual(analyzeSources([["test/own-location.test.ts", plain]]), [analyzeSource(plain, "test/own-location.test.ts")],
+    "the skipped file gets the result a parse gives");
+
+  const joined = (directory: string) => `import { join } from "node:path";\nexport const root = join(${directory}, "..");\n`;
+  for (const directory of ["import.meta.dirname", "import . meta . dirname", "import\n  .meta.dirname"]) {
+    const [result] = analyzeSources([["test/own-location.test.ts", joined(directory)]]);
+    assert.equal(result.computations.length, 1, directory);
+  }
+  assert.equal(parsesFor(joined("__dirname")), 1, "a __dirname binding");
+  assert.equal(parsesFor(joined("\\u005f_dirname")), 1, "an escaped name");
 });

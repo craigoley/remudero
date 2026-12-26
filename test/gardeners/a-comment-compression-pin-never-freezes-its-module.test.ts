@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { test } from "node:test";
 import { renderCommentCompressionShard } from "#src/lib/gate-gardener.js";
+import { pinsThatFailOnceLanded } from "#test/helpers/compression-pin.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // #16082 (operator ruling 2026-11-01) moved the comment-compression pins to a base-relative shape, because a
@@ -125,4 +127,56 @@ test("PR-pins: historical compression evidence stays separate from live serve an
     assert.ok(historical.includes("gunzipSync(Buffer.from("), "historical proofs must read embedded fixtures");
     assert.ok(!historical.includes("readFileSync("), "historical fingerprints must not pin current source");
   }
+});
+
+test("W1-T19119 criterion 1: every compression pin this branch adds or changes still passes once main holds it", () => {
+  const failing = pinsThatFailOnceLanded();
+  assert.deepEqual(failing.map(({ pin }) => pin), [],
+    `these pins would turn main red after the merge; return when compressionPinBase answers undefined\n${failing.map(({ said }) => said.slice(0, 2_000)).join("\n")}`);
+});
+
+test("W1-T19119 criterion 2: a pin that demands its base is named, one that rests is not, and an unchanged pin is not run", (t) => {
+  const pin = (body: string) => `import assert from "node:assert/strict";\nimport { test } from "node:test";\n` +
+    `import { compressionPinBase } from "#test/helpers/compression-pin.js";\ntest("pin", () => {\n  const before = compressionPinBase("src/lib/x.ts", import.meta.url);\n  ${body}\n});\n`;
+  const demands = pin('assert.ok(before, "the pin must compare");'), rests = pin("if (before === undefined) return;\n  assert.ok(before.length > 0);");
+  const repo = gitRepo({ kind: "landed-pin", scope: t });
+  const commit = (files: Record<string, string>, message: string): string => {
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(repo.dir, path, ".."), { recursive: true });
+      writeFileSync(join(repo.dir, path), text);
+      repo.git("add", "--", path);
+    }
+    repo.git("commit", "-q", "-m", message);
+    return repo.git("rev-parse", "HEAD").trim();
+  };
+  const helpers = Object.fromEntries(["test/helpers/compression-pin.ts", "test/helpers/repo-root.ts"].map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
+  const base = commit({ ...helpers, ".gitignore": "node_modules\n", "package.json": `${JSON.stringify({ name: "remudero", type: "module", imports: { "#test/*.js": "./test/*.ts" } })}\n`,
+    "src/lib/x.ts": "// One long comment.\n// Another one.\nexport {};\n", "test/lib/compress-src-lib-old-ts.test.ts": demands }, "base");
+  repo.git("update-ref", "refs/remotes/origin/main", base);
+  symlinkSync(realpathSync(join(REPO_ROOT, "node_modules")), join(repo.dir, "node_modules"), "dir");
+  assert.deepEqual(pinsThatFailOnceLanded(repo.dir), [], "nothing changed, nothing run");
+  commit({ "src/lib/x.ts": "// One comment.\nexport {};\n", "test/lib/compress-src-lib-x-ts.test.ts": demands, "test/lib/compress-src-lib-y-ts.test.ts": rests }, "compress");
+  const failing = pinsThatFailOnceLanded(repo.dir);
+  assert.deepEqual(failing.map(({ pin }) => pin), ["test/lib/compress-src-lib-x-ts.test.ts"], failing.map(({ said }) => said).join("\n"));
+  assert.match(failing[0]!.said, /the pin must compare/);
+  assert.equal(repo.git("rev-parse", "refs/remotes/origin/main").trim(), base, "the checkout's own origin/main is untouched");
+});
+
+test("W1-T19119 criterion 3: the compression shard the gardener mints says what a pin does once main holds it", () => {
+  const rendered = renderCommentCompressionShard({ file: "src/subject.ts", comments: 900 }, "W1-T999903");
+  assert.match(rendered.text, /Return from the test when compressionPinBase answers undefined/);
+});
+
+test("W1-T19119 criterion 4: invariant:the-checkout-is-untouched — running the pins as main will hold them changes no ref and no file of the checkout", (t) => {
+  const repo = gitRepo({ kind: "landed-pin-refs", scope: t });
+  const base = repo.git("commit", "-q", "--allow-empty", "-m", "base") + repo.git("rev-parse", "HEAD").trim();
+  repo.git("update-ref", "refs/remotes/origin/main", base);
+  mkdirSync(join(repo.dir, "test"));
+  writeFileSync(join(repo.dir, "test/compress-x.test.ts"), "throw new Error(\"this pin always fails\");\n");
+  repo.git("add", "--", "test/compress-x.test.ts");
+  repo.git("commit", "-q", "-m", "a pin");
+  const state = (): string[] => [repo.git("show-ref"), repo.git("rev-parse", "HEAD"), repo.git("status", "--porcelain"), repo.git("worktree", "list")];
+  const before = state();
+  assert.deepEqual(pinsThatFailOnceLanded(repo.dir).map(({ pin }) => pin), ["test/compress-x.test.ts"], "the pin was run");
+  assert.deepEqual(state(), before);
 });

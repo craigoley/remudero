@@ -5,7 +5,7 @@ import { Document, isMap, isSeq, parseDocument, type Node, type YAMLMap } from "
 import { runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { checkCommitMessage, shapeCommitMessage } from "./commit-message.js";
 import { writeAtomic } from "./fs-race-safe.js";
-import { ACCEPTANCE_PROOF_GRAMMAR, GUARD_CRITERION_RULES } from "./proof-grammar.js";
+import { ACCEPTANCE_PROOF_GRAMMAR, EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { TASK_TYPES } from "./plan.js";
 import type { Escalation, EscalationOption } from "./escalate.js";
 import { grillChoiceError, parseGrillFalsifier, parseGrillOptions, parseGrillRecommendation } from "./grill-choices.js";
@@ -340,6 +340,7 @@ export function planArchitectPrompt(
     "An absent or EMPTY list is fail-closed at dispatch: overlappingPaths reports it as overlapping",
     "every co-dispatched candidate, so the task can never batch and serialises the lane behind it.",
     "You have Read/Grep/Glob here — derive the paths, never omit the field and never leave it empty.",
+    ...EXISTING_TEST_SCOPE_RULES,
     // impl-FS defect 3 (surfaced by this PR's own aggregate-lint assertion, not by the recon): this
     // prompt named `origin:` NOWHERE, while `provenanceViolation` (lib/task-linter.ts) BLOCKS a task
     // that lacks one. Fixing only the placement rule would have moved the first run's failure from

@@ -13,7 +13,7 @@ import { observeWhyMeFeedback, validWhyMeFeedback, type WhyMeFeedback } from "./
 import { validInboxDismissalAudit, type InboxDismissalAudit } from "./inbox-dismissal-audit.js";
 
 import { declinedWithReceipts } from "./inbox-verdict-receipts.js";
-import { approveStoppedBeforeDraft, draftRefusalReason, isRatifiedInLedger, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
+import { approveStoppedBeforeDraft, draftRefusalReason, ledgerProposalVerdicts, PROPOSAL_VERDICT_STEPS, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
   type DraftCache, type FilingRefusal, type InboxClassification, type Proposal } from "./inbox.js";
 import { parseTasksFromYaml } from "./plan.js";
 import { fleetExecutionEligible, inboxKind, inboxOwner } from "./inbox-owner.js";
@@ -335,11 +335,13 @@ function readJson(path: string): string | undefined {
   return existsSync(path) ? readFileSync(path, "utf8") : undefined;
 }
 
-function readLedger(path: string): Array<Record<string, unknown>> {
+/** The live ledger's rows that decide a proposal ({@link ledgerProposalVerdicts}). No other line is parsed: the file holds
+ *  tens of thousands of them, and this runs on the daemon's loop. */
+function readProposalVerdictRows(path: string): Array<Record<string, unknown>> {
   if (!existsSync(path)) return [];
   const rows: Array<Record<string, unknown>> = [];
   for (const line of readFileSync(path, "utf8").split("\n")) {
-    if (!line.trim()) continue;
+    if (!PROPOSAL_VERDICT_STEPS.some((step) => line.includes(step))) continue;
     try {
       rows.push(JSON.parse(line) as Record<string, unknown>);
     } catch {
@@ -796,8 +798,9 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const { states } = snapshot;
   const generatedMs = snapshot.generatedAt === null ? Number.NaN : Date.parse(snapshot.generatedAt);
   const age = Number.isFinite(generatedMs) ? { classificationAgeMs: now - generatedMs } : {};
-  const ledger = readLedger(deps.ledgerPath);
-  const isDeclined = declinedWithReceipts(ledger as never, deps.stateDir);
+  const verdictRows = readProposalVerdictRows(deps.ledgerPath);
+  const isDeclined = declinedWithReceipts(verdictRows, deps.stateDir);
+  const { isRatified } = ledgerProposalVerdicts(verdictRows);
   const store = readRawStore(deps.stateDir) as DecisionStore;
   const proposals = parseProposalRegistry(readJson(`${deps.stateDir}/inbox-proposals.json`));
   const drafts = parseDraftCache(readJson(`${deps.stateDir}/inbox-drafts.json`));
@@ -835,7 +838,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
       fleetExecutionEligible(p) &&
       OPEN_STATES.has(states[p.id] ?? "") &&
       !existsSync(fleetLaneOffPath(deps.stateDir, inboxKind(p.id))) &&
-      !isRatifiedInLedger(ledger as never, p.id) &&
+      !isRatified(p.id) &&
       isDeclined(p.id) === undefined &&
       !decidedIds.has(p.id),
   );

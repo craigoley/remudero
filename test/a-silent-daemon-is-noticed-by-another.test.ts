@@ -263,6 +263,40 @@ test("an unreadable ledger is logged and never escalated", (t) => {
   assert.match(String(logged[0][1]?.reason), /no ledger is readable under .*console/);
 });
 
+test("a project that is registered but not installed is not logged as an unreadable ledger", (t) => {
+  const f = fleet(t, { live: [] });
+  const logged: string[] = [];
+  const start = () => watch(f, fakeGh().gh, () => NOW, (step) => void logged.push(step));
+  const home = join(f.stateBase, "console");
+  const watched = start();
+  rmSync(home, { recursive: true });
+  watched.tick();
+  assert.deepEqual(logged, [], "no folder: nobody installed it here");
+  rmSync(f.stateBase, { recursive: true });
+  watched.tick();
+  assert.deepEqual(logged, [], "nor on a host where it is the first project, which has no folder for any of them");
+  mkdirSync(home, { recursive: true });
+  watched.tick();
+  assert.deepEqual(logged, ["fleet.instance_unreadable"], "a folder without its state is a fault");
+  mkdirSync(join(home, "state"));
+  writeFileSync(join(home, "state", "ledger.ndjson"), ndjson([sweep("2026-09-23T22:00:00.000Z")]));
+  watched.tick();
+  assert.equal(logged.length, 1, "installed, and read");
+  rmSync(f.stateBase, { recursive: true });
+  watched.tick();
+  assert.equal(logged.length, 2, "an instance that was read has lost its mount");
+  start().tick();
+  assert.equal(logged.length, 3, "and a restarted gateway still knows that it was read");
+});
+
+test("a gateway that cannot remember what it read still judges every instance", (t) => {
+  const f = fleet(t, { live: [] });
+  writeFileSync(join(f.base, "fleet-instances-read"), "a file where the folder belongs");
+  const logged: string[] = [];
+  watch(f, fakeGh().gh, () => NOW, (step) => void logged.push(step)).tick();
+  assert.deepEqual(logged, []);
+});
+
 test("a failed dedup read opens nothing and is retried on the next tick", (t) => {
   const f = fleet(t, { live: [sweep(LAST_SWEEP), ...crashLoop()] });
   let failList = true;

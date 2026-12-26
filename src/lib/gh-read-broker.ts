@@ -1703,6 +1703,7 @@ src/lib/host-identity.ts
 src/lib/ledger-carry.ts
 src/lib/ledger-cold-index.ts
 src/lib/ledger-key-manifest.ts
+src/lib/ledger-line-search.ts
 src/lib/ledger-path.ts
 src/lib/ledger-union.ts
 src/lib/ledger.ts

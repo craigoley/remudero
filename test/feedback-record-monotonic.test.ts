@@ -446,6 +446,7 @@ test("private coverage production: the registered pass joins the real ledger to 
      await pass();`, pathToFileURL(join(REPO_ROOT, "src", "run-task.ts")).href, JSON.stringify(ctx)],
     { cwd: REPO_ROOT, encoding: "utf8" });
   const pending = join(queuedFeedbackDir(inbox), `${f.id}.yaml`);
+  assert.ok(existsSync(pending), `the pass queued nothing; it logged: ${output}`);
   const queued = parseYaml(readFileSync(pending, "utf8"));
   assert.equal(queued.status, "new", output);
   assert.match(queued.raw, /Coverage: 51\/100 joined worker calls \(51.0%\)/);

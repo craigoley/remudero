@@ -108,6 +108,13 @@ test("triagePrompt: carries the feedback id, raw text, and all three verdict mar
   assert.doesNotMatch(prompt, /git push|gh pr create/);
 });
 
+test("W1-T19133 criterion 1: triage prompt states queued is required and pending is forbidden", () => {
+  for (const prompt of [triagePrompt(ENTRY, "r1"), triagePrompt(ENTRY, "r1", "W1-T263", ["W1-T264"])]) {
+    assert.match(prompt, /EVERY new task MUST carry `status: queued`/);
+    assert.match(prompt, /NEVER write `status: pending`/);
+  }
+});
+
 test("triagePrompt: the AMBIGUOUS branch demands OPTION:/RECOMMENDATION: lines and never mentions AskUserQuestion", () => {
   const prompt = triagePrompt(ENTRY, "r1");
   assert.match(prompt, /OPTION:/);
