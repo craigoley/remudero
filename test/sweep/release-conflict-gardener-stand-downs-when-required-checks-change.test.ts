@@ -55,7 +55,7 @@ async function gardenSkips(t: { after: (fn: () => void) => void }, pr: OpenPrVie
       ownerAtHead: async () => ({ headRepoFork: false }), hasFixClaim: () => false, reverted: async () => false,
     },
     rereadPrAtAct: async () => pr,
-    regenerateConflict: async () => ({ outcome: "fell-through", reason: "not under test" }),
+    regenerateConflict: async () => ({ outcome: "fell-through", reason: "not under test", paths: [] }),
     arm: () => {}, close: () => {}, dispatchFix: () => false, escalate: () => {},
   });
   const report = rows.findLast(row => row.step === "conflict_garden.report");
