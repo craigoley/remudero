@@ -10,7 +10,7 @@ import { runGardenAsync, type GardenerDeps, type GardenLandOpts } from "#src/lib
 import { appendLedger } from "#src/lib/ledger.js";
 import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import {
-  classifyCodexReleases, modelAdoptionGardenSpec, withCodexHead, withCodexTrialCandidate, withoutCodexModel, type ModelAdoptionPorts,
+  classifyCodexReleases, modelAdoptionCandidates, modelAdoptionGardenSpec, withCodexHead, withCodexTrialCandidate, withoutCodexModel, type ModelAdoptionPorts,
 } from "#src/lib/model-adoption-gardener.js";
 import {
   CODEX_RELEASE_STATE_FILENAME, MAX_OPENAI_PRICING_BYTES, OPENAI_PRICING_URL, parseOpenAiPricing, readCodexReleaseState, routedModelIdsFromCheckout,
@@ -175,9 +175,11 @@ test("a made-up Codex release at the same price is found, tried, adopted and pru
   assert.equal(await f.day(), undefined, "with nothing released, nothing changes");
 
   // Listed at the incumbent's standard price (a dearer batch price is not read): one PR lists it behind the incumbent in
-  // every row the family leads and registers one trial for them.
-  f.listed.push(SOL);
+  // every row the family leads and registers one trial for them. A dearer, newer release beside it stays the operator's.
+  const dearer = "gpt-1000-sol";
+  f.listed.push(SOL, dearer);
   f.standard[SOL] = PRICE.inputUsdPerMillion;
+  f.standard[dearer] = PRICE.inputUsdPerMillion + 1;
   f.batch[SOL] = 99;
   const noTrial = f.trialsText();
   const trialPr = await f.day();
@@ -232,6 +234,27 @@ test("a made-up Codex release at the same price is found, tried, adopted and pru
     [[second!.id, true], [record!.id, undefined]], "its record stays, closed");
   assert.equal(await f.day(), undefined, "a release that lost its trial is not tried again");
   assert.equal(f.landed.length, 4);
+  assert.doesNotMatch(f.table() + f.trialsText(), new RegExp(dearer), "the dearer release reaches no file");
+});
+
+test("of two same-price Codex releases the newest is tried first, and the older one once that has lost", async (t) => {
+  const f = fleet(t);
+  const newest = "gpt-999-sol";
+  f.listed.push(SOL, newest);
+  f.standard[SOL] = PRICE.inputUsdPerMillion;
+  f.standard[newest] = PRICE.inputUsdPerMillion;
+  assert.ok(await f.day());
+  const [first] = parseCodexModelTrials(f.trialsText());
+  assert.deepEqual(parseCodexModelTrials(f.trialsText()).map((trial) => trial.id), [`${newest}-vs-${f.incumbent}`], "one trial at a time");
+  assert.equal(await f.day(), undefined, "the older one waits while that trial runs");
+  appendLedger(f.ledger, { run_id: "trial", task_id: first!.id, step: "model_trial.result", trial_id: first!.id, status: "concluded",
+    winner: "baseline", default_arm: "baseline" });
+  assert.ok(await f.day());
+  assert.ok(await f.day());
+  assert.deepEqual(parseCodexModelTrials(f.trialsText()).map((trial) => [trial.id, trial.closed]),
+    [[`${SOL}-vs-${f.incumbent}`, undefined], [first!.id, true]]);
+  assert.deepEqual(f.rows().balanced!.high!.slice(0, 2), [f.incumbent, SOL]);
+  assert.doesNotMatch(f.table(), new RegExp(newest));
 });
 
 test("a Codex winner is rolled back when later evidence turns against it", async (t) => {
@@ -413,6 +436,21 @@ test("the Codex row edits keep the incumbent leading until adoption, and a relea
   assert.deepEqual(decide([tier(2, 0.2), tier(4, 0.4)]), ["operator"], "a different tier count is not comparable");
   assert.deepEqual(decide([]), ["wait"]);
   assert.deepEqual(decide([tier(2)], []), ["wait"]);
+
+  // A newer release with no price, or a dearer one, hides no older one that qualifies.
+  const codexReleases = classifyCodexReleases(table, ["gpt-2-sol", "gpt-5-sol", "gpt-4-sol", "gpt-3-sol"],
+    new Map([["gpt-1-sol", [tier(2, 0.2)]], ["gpt-2-sol", [tier(2, 0.2)]], ["gpt-3-sol", [tier(1, 0.1)]], ["gpt-4-sol", [tier(9, 0.9)]]]));
+  assert.deepEqual(codexReleases.map((r) => [r.model, r.decision]),
+    [["gpt-5-sol", "wait"], ["gpt-4-sol", "operator"], ["gpt-3-sol", "trial"], ["gpt-2-sol", "trial"]]);
+  const earlier: ModelTrial = { id: "earlier-trial", capability: "balanced", startedOn: "2027-01-01",
+    arms: { baseline: { modelId: "claude-sonnet-1" }, candidate: { modelId: "claude-sonnet-2" } },
+    decision: { nonInferiorityMargin: 0.1, confidence: 0.9, minPerArm: 2, horizonHours: 1, stopOn: "2027-02-01" } };
+  const starts = (...declined: string[]) => modelAdoptionCandidates(
+    { releases: [], retired: [], mounts: table, trials: [earlier], verdicts: new Map(), probes: new Map(), codexReleases },
+    declined.map((target) => ({ class: "start-trial", target, prNumber: 1, declinedAt: "2027-01-02T00:00:00Z" }))).map((a) => [a.class, a.target]);
+  assert.deepEqual(starts(), [["start-trial", "codex:gpt-3-sol"]], "one trial at a time against an incumbent");
+  assert.deepEqual(starts("codex:gpt-3-sol"), [["start-trial", "codex:gpt-2-sol"]], "a declined release leaves the place to the next");
+  assert.deepEqual(starts("codex:gpt-3-sol", "codex:gpt-2-sol"), []);
 });
 
 test("the price reader takes the standard tier only, across context lengths, links and notes", () => {

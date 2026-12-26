@@ -291,27 +291,28 @@ const codexNoDearer = (price: readonly CodexPriceTier[], incumbent: readonly Cod
 const codexPriceText = (tiers: readonly CodexPriceTier[]): string =>
   tiers.map((tier) => `$${tier.inputUsdPerMillion} in / $${tier.outputUsdPerMillion} out per 1M`).join(", then ");
 
-/** The newest listed successor of each family the Codex rows lead. A human-gated or withheld model is never one. */
+/** Every listed successor of each family the Codex rows lead, newest first and each priced on its own, so a dearer or
+ *  unpriced one hides no older one that qualifies. A human-gated or withheld model is never one. */
 export function classifyCodexReleases(mounts: string, listed: readonly string[], prices: ReadonlyMap<string, CodexPriceTier[]>,
   withheld: (model: string) => boolean = namesWithheldModel): CodexRelease[] {
   return codexLeads(mounts).flatMap(({ capability, family, generation, incumbent }) => {
-    const successor = listed
+    const incumbentPrice = prices.get(incumbent) ?? [];
+    return listed
       .flatMap((model) => {
         const parsed = generationOf(model);
         return parsed?.family === family && parsed.generation > generation && humanGatedFamily(model) === undefined && !withheld(model)
           ? [{ model, generation: parsed.generation }] : [];
       })
-      .sort((a, b) => b.generation - a.generation)[0];
-    if (successor === undefined) return [];
-    const { model } = successor;
-    const price = prices.get(model) ?? [];
-    const incumbentPrice = prices.get(incumbent) ?? [];
-    // The positive control: with no price for the model the fleet runs, nothing is compared.
-    const unpriced = incumbentPrice.length === 0 ? incumbent : price.length === 0 ? model : undefined;
-    const decision = unpriced !== undefined ? "wait" as const : codexNoDearer(price, incumbentPrice) ? "trial" as const : "operator" as const;
-    const reason = unpriced !== undefined ? `the standard-tier table has no price for ${unpriced}`
-      : `${model} costs ${codexPriceText(price)}; ${incumbent} costs ${codexPriceText(incumbentPrice)}`;
-    return [{ model, capability, incumbent, decision, reason, price, incumbentPrice }];
+      .sort((a, b) => b.generation - a.generation)
+      .map(({ model }) => {
+        const price = prices.get(model) ?? [];
+        // The positive control: with no price for the model the fleet runs, nothing is compared.
+        const unpriced = incumbentPrice.length === 0 ? incumbent : price.length === 0 ? model : undefined;
+        const decision = unpriced !== undefined ? "wait" as const : codexNoDearer(price, incumbentPrice) ? "trial" as const : "operator" as const;
+        const reason = unpriced !== undefined ? `the standard-tier table has no price for ${unpriced}`
+          : `${model} costs ${codexPriceText(price)}; ${incumbent} costs ${codexPriceText(incumbentPrice)}`;
+        return { model, capability, incumbent, decision, reason, price, incumbentPrice };
+      });
   });
 }
 
@@ -381,7 +382,7 @@ function codexTrialRecordFor(action: ModelAdoptionAction, templates: readonly Mo
 }
 
 /** The same reconciliation for the Codex rows and trials. */
-function codexAdoptionActions(inv: ModelAdoptionInventory): ModelAdoptionAction[] {
+function codexAdoptionActions(inv: ModelAdoptionInventory, declined: readonly DeclinedGardenTarget<string>[]): ModelAdoptionAction[] {
   const trials = inv.codexTrials ?? [];
   const rows = codexRowsOf(inv.mounts);
   const lists = (model: string): boolean => rows.some((row) => row.models.includes(model));
@@ -397,12 +398,15 @@ function codexAdoptionActions(inv: ModelAdoptionInventory): ModelAdoptionAction[
   }
   const inTrial = new Set(evidence.filter((e) => !e.ended).flatMap((e) => [e.candidate, e.baseline]));
   // A head that this plan moves is no incumbent: its release is compared with the new head on the next pass.
-  const moving = new Set(actions.map((a) => (a.class === "adopt" ? a.other! : a.model)));
+  const taken = new Set(actions.map((a) => (a.class === "adopt" ? a.other! : a.model)));
   for (const { model, capability, incumbent, decision, reason, price, incumbentPrice } of inv.codexReleases ?? []) {
     // One trial at a time on a family's rows: a second would split the same tasks. A release tried once is not tried again.
-    if (inTrial.has(incumbent) || moving.has(incumbent) || decision !== "trial" || inv.trials.length + trials.length === 0) continue;
-    if (trials.some((trial) => trial.arms.candidate.modelId === model)) continue;
-    actions.push({ provider: "codex", class: "start-trial", target: `codex:${model}`, capability, model, other: incumbent, reason,
+    if (inTrial.has(incumbent) || taken.has(incumbent) || decision !== "trial" || inv.trials.length + trials.length === 0) continue;
+    const target = `codex:${model}`;
+    // The newest qualifying release goes first. One the operator declined leaves the place to the next.
+    if (trials.some((trial) => trial.arms.candidate.modelId === model) || declined.some((d) => d.class === "start-trial" && d.target === target)) continue;
+    taken.add(incumbent);
+    actions.push({ provider: "codex", class: "start-trial", target, capability, model, other: incumbent, reason,
       prices: { baseline: incumbentPrice[0]!, candidate: price[0]! } });
   }
   const winners = new Set(evidence.filter((e) => e.won).map((e) => e.candidate));
@@ -449,7 +453,7 @@ export function modelAdoptionCandidates(inv: ModelAdoptionInventory, declined: r
     if (inTrial.has(model) || takingPins.has(model) || !candidatesOf(inv.mounts, capability).includes(model) || stillNamed(inv.mounts, capability, model)) continue;
     actions.push({ class: "prune", target: `${capability}:${model}`, capability, model, reason });
   }
-  actions.push(...codexAdoptionActions(inv));
+  actions.push(...codexAdoptionActions(inv, declined));
   return actions.filter((action, i) => !declined.some((d) => d.class === action.class && d.target === action.target) &&
     actions.findIndex((other) => other.class === action.class && other.target === action.target) === i);
 }
@@ -619,7 +623,8 @@ export function modelAdoptionGardenSpec(deps: GardenerDeps, ports: ModelAdoption
       if (!codexRowsOf(mounts).some((row) => row.models.some((model) => prices.has(model)))) throw new Error("the standard-tier table prices no model the fleet routes");
       return { codexReleases: classifyCodexReleases(mounts, listed, prices, withheld) };
     } catch (error) {
-      return { codexPricesUnread: `Codex price read refused (${OPENAI_PRICING_SOURCE}): ${String((error as Error)?.message ?? error)}` };
+      const reason = `Codex price read refused (${OPENAI_PRICING_SOURCE}): ${String((error as Error)?.message ?? error)}`;
+      return { codexPricesUnread: reason };
     }
   };
   return {
