@@ -47,6 +47,7 @@ named constant are included, because the census reads them. `updatedAt` rows are
 `the-defuse-lane-sees-a-wire-name-stamp` and
 `ci/gates/an-activity-stamp-held-in-a-named-constant-is-measured-by-the-census` hold some of their stamps as source text
 for the census's own tests.
+A literal passed to the field through a default parameter or an argument is not listed in (a) or in the next section.
 
 Three stamps are read against the wall clock, all already past: `plan-resequence-pr-invalidation-wiring`,
 `plan/a-daemon-judges-pull-requests-by-the-plan-it-holds` and `run-task`. **No stamp that is still in the future was
@@ -234,14 +235,22 @@ classes all six as already past. The probe saw no stale-rule read from that suit
 
 ## (c) Template-literal (interpolated) fixed dates
 
-These are the 14 single-line template literals that put an interpolated fixed date into `updated_at`, `updatedAt` or
-`lastActivityAt`. The census does not count 8 of them, because the interpolation falls before the `T`. It counts the
-other 6 and then skips them, because `${...}` does not parse as a date. So none of the 14 is ever judged. Multi-line
-templates, string concatenation and helper-built dates are outside this search, so 14 is a lower bound. `u-${head}`
-values are not dates and are left out.
+These are the template literals that build a fixed date ending up in `updated_at`, `updatedAt` or `lastActivityAt`,
+whether it is written beside the field or passed to it through a default parameter, an argument or an `at()` helper.
+They were found by parsing every file under `test/` that names one of the three fields, then following each template to
+where its value goes. There are 32 lines: 14 written beside the field (first table) and 18 passed to it (second table).
+
+The census judges none of the 32. It counts 6 of them and then skips them, because `${...}` does not parse as a date.
+It does not count the other 26.
+
+Left out: templates whose value only reaches another field (`createdAt`, `merged_at`, a ledger `ts`, check-run times)
+or log text, and `u-${head}` values, which are not dates. Dates built by string concatenation or from
+`Date` arithmetic are not template literals and were not searched.
 
 A **wall-clock aging path** is code that subtracts the value from the real clock. The mark comes from the probe where the
 rule was reached, and otherwise from reading the code the test calls.
+
+### Written beside the field
 
 | File (under `test/`, `.test.ts` omitted) | Line | Template starts | Census | What reads the value | Mark |
 |---|---|---|---|---|---|
@@ -260,5 +269,28 @@ rule was reached, and otherwise from reading the code the test calls.
 | `github/every-ready-pr-has-its-distance-read-each-light-pass` | 14 | `2026-11-04T00:00:0` | counted, not judged | `distanceRefreshProbeTargets`: string ordering only | does-not |
 | `the-retro-shipped-since-read-runs-off-the-loop` | 44 | `2026-10-05T0` | counted, not judged | retro shipped-since read through the board gateway | does-not |
 
-No line is marked **reaches-aging-path**. The four that the stale rule reads are aged against an injected `NOW`, so
-their age does not change with the calendar.
+### Passed to the field
+
+| File (under `test/`, `.test.ts` omitted) | Line | Template starts | How it arrives | Census | What reads the value | Mark |
+|---|---|---|---|---|---|---|
+| `board-snapshot-cache` | 25 | `2026-09-05T00:` | `closed()` default, to `updatedAt` | not counted | `board-snapshot-cache.ts`: version equality, size check | does-not |
+| `board-snapshot-cache` | 39 | `2026-09-05T01:` | `issue()` default, to `updatedAt` | not counted | `board-snapshot-cache.ts`: version equality, size check | does-not |
+| `board-index-open-and-merged-clocks` | 81 | `2026-08-2` | `mergedRow()` argument, to `updated_at` | not counted | board walk through `buildBatchedGithub`: string comparison | does-not |
+| `review-admission-dedup` | 146 | `2026-08-` | `reviewPr()` argument, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `review-admission-dedup` | 173 | `2026-08-` | `reviewPr()` argument, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `a-stalled-escalated-pr-names-its-original-escalation` | 22 | `2026-10-26T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `a-stalled-pr-reads-back-another-lanes-escalation-at-its-head` | 21 | `2026-11-01T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `ledger/a-head-refreshed-before-its-review-keeps-its-place-in-the-review-line` | 17 | `2026-12-` | `at()`, `view()` argument, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `ledger/a-hold-posted-after-a-delivered-verdict-never-hides-it` | 25 | `2026-11-20T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `ledger/rotation-keeps-the-earliest-eligibility-row-of-an-open-pr` | 18 | `2026-11-21T` | `at()`, `pr()` argument, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `review/a-build-waiting-longer-than-a-green-heads-review-outranks-it-for-the-next-free-worker` | 42 | `2026-11-28T` | `at()`, `iso(NOW)`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `review/a-sweep-branch-update-keeps-the-review-queue-place` | 19 | `2026-11-27T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `sweep/a-delivered-review-failure-settles-a-view-that-reads-no-review` | 27 | `2026-11-17T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `sweep/a-head-minted-by-absent-repush-is-queued-by-its-ci-green-time` | 19 | `2026-11-13T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `sweep/a-load-held-review-whose-re-review-failed-to-start-is-released` | 16 | `2026-11-29T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `sweep/a-review-recorded-delivered-behind-a-pending-status-is-acted-on` | 27 | `2026-11-15T` | `at()`, three hours earlier, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+| `sweep/a-view-reads-the-review-state-github-holds-for-its-head` | 7 | `2026-11-15T` | `at()`, a status's `created_at`, to `updated_at` | not counted | stale rule, with an injected `now` | does-not |
+| `sweep/an-older-pr-on-a-new-head-queues-behind-an-earlier-eligible-input` | 16 | `2026-11-20T` | `at()`, to `lastActivityAt` | not counted | stale rule, with an injected `now` | does-not |
+
+No line in either table is marked **reaches-aging-path**. The stale rule reads the value from 19 of the 32 lines, and
+the probe saw an injected `now` on each of those reads, never the real clock.
