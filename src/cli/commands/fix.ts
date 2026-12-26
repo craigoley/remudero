@@ -3545,7 +3545,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   opts = noEditRecoveryOptions(opts);
   const held = await priorFixDispatchHold(opts, host);
   if (held !== undefined) {
-    opts.deps.log("fix.dispatch_held", { run_id: opts.runId, task_id: opts.taskId, branch: opts.branch, pr_url: opts.prUrl, ...held });
+    opts.deps.log("fix.dispatch_held", { run_id: opts.runId, task_id: opts.taskId, branch: opts.branch,
+      pr_number: host.prNumberFromRef(opts.prUrl) ?? null, ...held });
     return { outcome: "stood_down", review: opts.initialReview, strikes: 0, retriggers: 0, reason: held.reason, standDownReason: held.reason };
   }
   host = { ...host, spawnFixWorkerBounded: spawnFixWorkerWithActivity(opts, host) };
