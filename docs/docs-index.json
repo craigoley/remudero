@@ -2114,6 +2114,12 @@
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
     },
     {
+      "path": "docs/research/expiring-updated-at-pairings.md",
+      "title": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read",
+      "summary": "Task W1-T15756. Measured on 2026-12-26 at commit `135383b124`. This is a record of what is in the tree. It names no",
+      "grepHint": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read"
+    },
+    {
       "path": "docs/research/fix-round-weakening-map.md",
       "title": "Fix-round weakening guards: who refuses what (W1-T16503)",
       "summary": "Read at commit `120f8a52cd`. Line numbers drift, so search for the symbol name. The behaviour under",
