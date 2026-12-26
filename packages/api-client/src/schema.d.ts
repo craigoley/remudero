@@ -5263,6 +5263,15 @@ export interface components {
         /** Merges that by their own account repair or take back an earlier pull request, newest first. */
         repairs: (ChangeRow)[];
         unchecked: (ChangeRow)[];
+        /** One entry per finished UTC day with a merge, newest first. The whole text is in that day's body. */
+        written?: ({
+          day: string;
+          /** As in `ChangesWrittenDay`. */
+          state: "waiting" | "nothing" | "failed" | "unreadable" | "written";
+          headline?: string;
+          cited?: number;
+          changes?: number;
+        })[];
       }) | ({
         instance: string;
         repository: string;
@@ -5276,7 +5285,32 @@ export interface components {
       repository: string;
       day: string;
       changes: (ChangeRow)[];
+      /** Only on a finished day. */
+      written?: ChangesWrittenDay;
     };
+    /** The text a small model wrote about one finished day (src/lib/changes-summary.ts; W1-T19254), or why there is none. `waiting`: not written yet. `nothing`: only upkeep and plan records merged. `failed`: the calls gave no usable text or reached the cost limit. `unreadable`: a file is stored that holds no whole text. */
+    ChangesWrittenDay: ({
+      state: "waiting" | "nothing" | "failed" | "unreadable";
+    }) | ({
+      state: "written";
+      headline: string;
+      themes: ({
+        title: string;
+        what: string;
+        prs: (number)[];
+        impact: "noticeable" | "internal";
+      })[];
+      /** What a person can try or look at to see that a change works. */
+      check: ({
+        do: string;
+        why: string;
+        prs: (number)[];
+      })[];
+      /** How many of the day's changes the text names. */
+      cited: number;
+      /** The day's merges of kind `change`. */
+      changes: number;
+    });
     ChangeRow: {
       number: number;
       title: string;

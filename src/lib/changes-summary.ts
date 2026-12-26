@@ -4,14 +4,14 @@
  * A small model reads one finished UTC day of one repository from the saved pull request list and answers in JSON.
  * Code keeps only statements that cite pull requests of that day. The result goes to one file per day under the state
  * directory, with each call's tokens and cost. Each repository's own daemon writes its summary, because no daemon can
- * read another's saved list. This is a trial: no view and no page reads the file.
+ * read another's saved list. The `changes` view (changes-view.ts) hands the stored text on, and calls no model.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import { boardObservationPath, boardSnapshotPath, readRecentMergedRows, recentMergedRowsObservedAt } from "./board-snapshot-cache.js";
-import { changeRow, type ChangeKind, type ChangeRow } from "./changes-view.js";
+import { changeRow, summaryDayPath, summaryDirectory, type ChangeKind, type ChangeRow, type SummaryCheck, type SummaryTheme } from "./changes-view.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -92,6 +92,7 @@ Rules:
 - "noticeable" means a person who uses the product, or who operates the fleet of coding agents, would see a difference. Everything else is "internal".
 - Cite in "prs" every pull request a statement rests on, and only numbers from the list.
 - Say only what the lines say. A merged change is not proven to work and may not be live: never say that a problem is solved, say what the change does. A report or study is a finding, not a change.
+- A time window that ends at 00:00 does not include its last date. Name only the dates it includes.
 - 0 to 4 checks, only for noticeable changes where a mistake would matter. Never invent a screen or a button that the lines do not name.
 - Plain words, active voice, short sentences. No task numbers, file names, function names, setting names or jargon.`;
 
@@ -128,8 +129,6 @@ export function summaryInput(repository: string, day: string, changes: readonly 
   return made(listed.slice(0, low), 0);
 }
 
-export interface SummaryTheme { title: string; what: string; prs: number[]; impact: "noticeable" | "internal" }
-export interface SummaryCheck { do: string; why: string; prs: number[] }
 export interface WrittenSummary {
   headline: string;
   themes: SummaryTheme[];
@@ -178,9 +177,6 @@ export interface StoredDay {
   attempts: SummaryAttempt[];
   summary?: WrittenSummary;
 }
-
-export const summaryDirectory = (stateDir: string): string => join(stateDir, "changes-summary");
-export const summaryDayPath = (stateDir: string, day: string): string => join(summaryDirectory(stateDir), `${day}.json`);
 
 /** The stored day. An unreadable file throws: read as empty it would hide money already spent. */
 export function readSummaryDay(stateDir: string, day: string): StoredDay | undefined {

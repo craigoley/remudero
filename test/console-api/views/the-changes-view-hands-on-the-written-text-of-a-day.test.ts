@@ -1,0 +1,92 @@
+// W1-T19254: the `changes` view hands on the stored text of a finished day, or says why there is none.
+import assert from "node:assert/strict";
+import { mkdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { createBoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
+import { changesDayKey, createChangesView, summaryDayPath, summaryDirectory, writtenDay, type ChangesDay, type ChangesOverview } from "#src/lib/changes-view.js";
+import { fixedClock } from "#src/lib/clock.js";
+import type { BoardPrRest } from "#src/lib/open-prs-rest.js";
+import { summaryInput } from "#src/lib/changes-summary.js";
+import { makeTempDir } from "#src/lib/tmp.js";
+
+const NOW = Date.parse("2026-12-26T17:40:00.000Z");
+const THEME = { title: "Speed", what: "It opens faster.", prs: [1, 2], impact: "noticeable" };
+const TEXT = { headline: "It opens faster now", themes: [THEME], check: [{ do: "Open it", why: "It should be quick", prs: [2] }], dropped: { statements: 0, unknownPrs: [] } };
+
+function pr(number: number, day: number): BoardPrRest {
+  const at = `2026-12-${day}T12:00:00.000Z`;
+  return { number, url: `https://github.com/o/r/pull/${number}`, state: "MERGED", headRefName: "b", headRefOid: "a".repeat(40), body: "", title: `feat: change ${number}`,
+    autoMergeRequest: null, updatedAt: at, mergedAt: at, authorLogin: "someone" };
+}
+
+function setup(t: TestContext, rows: BoardPrRest[]) {
+  const root = makeTempDir("changes-written");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  assert.equal(createBoardSnapshotCache(root, "o", "r", { clock: fixedClock(NOW - 60_000) }).commitClosed(rows), true);
+  const stateDir = join(root, "state");
+  mkdirSync(summaryDirectory(stateDir), { recursive: true });
+  const store = (day: number, over: object = {}): void => writeFileSync(summaryDayPath(stateDir, `2026-12-${day}`),
+    JSON.stringify({ day: `2026-12-${day}`, repository: "o/r", state: "written", attempts: [], input: { listed: [1, 2, 3], leftOut: 1 }, summary: TEXT, ...over }));
+  const view = createChangesView({ instances: [{ name: "core", boardRoot: root, repo: "o/r", ledgerDir: stateDir }] });
+  const read = () => {
+    const bodies = view.materialize({ now: NOW });
+    const [core] = (bodies[0].data as ChangesOverview).repositories;
+    assert.ok(core.state === "ok");
+    return { written: core.written, day: (day: number) => bodies.find(({ key }) => key === changesDayKey("core", `2026-12-${day}`))?.data as ChangesDay };
+  };
+  return { stateDir, store, view, read };
+}
+
+test("W1-T19254 criterion 1: a finished day's stored text is served with its citations and how many changes it names", (t) => {
+  const { store, read } = setup(t, [pr(3, 26), pr(2, 25), pr(1, 25)]);
+  store(25);
+  store(26);
+  const { written, day } = read();
+  assert.deepEqual(written, [{ day: "2026-12-25", state: "written", headline: TEXT.headline, cited: 2, changes: 4 }]);
+  assert.deepEqual(day(25).written, { state: "written", headline: TEXT.headline, themes: TEXT.themes, check: TEXT.check, cited: 2, changes: 4 });
+  assert.equal("written" in day(26), false, "today has no text until it ends");
+});
+
+test("W1-T19254 criterion 2: a day without a text says whether it waits, has nothing to write about, failed or cannot be read", (t) => {
+  const { stateDir, store, read } = setup(t, [pr(5, 25), pr(4, 24), pr(3, 23), pr(2, 22), pr(1, 21)]);
+  store(24, { state: "not_ready" });
+  store(23, { state: "no_changes" });
+  store(22, { state: "over_limit" });
+  store(21, { state: "failed" });
+  store(20);
+  assert.deepEqual(read().written, [["25", "waiting"], ["24", "waiting"], ["23", "nothing"], ["22", "failed"], ["21", "failed"]].map(([day, state]) => ({ day: `2026-12-${day}`, state })), "a day without a merge has no entry");
+  const broken: object[] = [{ day: "2026-12-01" }, { state: "new" }, { summary: undefined }, { input: {} }, { summary: { ...TEXT, headline: "" } }, { summary: { ...TEXT, themes: [] } },
+    { summary: { ...TEXT, themes: [{ ...THEME, prs: [] }] } }, { summary: { ...TEXT, themes: [{ ...THEME, impact: "huge" }] } }, { summary: { ...TEXT, check: [{ do: "Open it", prs: [2] }] } }];
+  for (const over of broken) {
+    store(25, over);
+    assert.deepEqual(writtenDay(stateDir, "2026-12-25"), { state: "unreadable" }, JSON.stringify(over));
+  }
+  writeFileSync(summaryDayPath(stateDir, "2026-12-25"), "{");
+  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), { state: "unreadable" });
+  rmSync(summaryDayPath(stateDir, "2026-12-25"));
+  mkdirSync(summaryDayPath(stateDir, "2026-12-25"));
+  assert.deepEqual(writtenDay(stateDir, "2026-12-25"), { state: "unreadable" });
+});
+
+test("W1-T19254 criterion 3: a new text moves the view without reading the saved pull requests again", (t) => {
+  const { stateDir, store, view, read } = setup(t, [pr(2, 26), pr(1, 25)]);
+  const before = view.inputsFingerprint({ now: NOW });
+  const first = read();
+  assert.equal(first.written?.[0].state, "waiting");
+  assert.equal(read().day(26), first.day(26), "an unchanged body is the same one");
+  store(25);
+  assert.notEqual(view.inputsFingerprint({ now: NOW }), before);
+  assert.equal(read().written?.[0].state, "written");
+  assert.equal(view.reads(), 1);
+  store(25, { summary: { ...TEXT, headline: "It opens slower now" } });
+  utimesSync(summaryDayPath(stateDir, "2026-12-25"), 1, 1);
+  assert.equal((read().written?.[0] as { headline?: string }).headline, "It opens slower now");
+  writeFileSync(join(stateDir, "file"), "");
+  const odd = createChangesView({ instances: [{ name: "core", boardRoot: join(stateDir, ".."), repo: "o/r", ledgerDir: join(stateDir, "file") }] });
+  assert.match(odd.inputsFingerprint({ now: NOW }), /ENOTDIR|=0/);
+});
+
+test("W1-T19254 criterion 4: the writer is told that a window ending at midnight leaves out its last date", () => {
+  assert.match(summaryInput("o/r", "2026-12-25", [], 40_000).text, /ends at 00:00 does not include its last date/);
+});

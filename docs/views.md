@@ -423,7 +423,7 @@ projector applied) instead of a request-time ledger union. A filtered read (`tas
 `GET /v1/views/changes`: what merged in each repository over the last days (W1-T19199, `src/lib/changes-view.ts`).
 Schema: `ChangesView`. Served with no switch entry: no older route answers the same, so there is nothing to compare.
 
-- `""` is the overview: per instance `{ instance, repository, state, hours[], plain[], repairs[], unchecked[] }`. `hours` counts
+- `""` is the overview: per instance `{ instance, repository, state, hours[], plain[], repairs[], unchecked[], written[] }`. `hours` counts
   merges per UTC hour by kind (`change`, `upkeep`, `plan`, `dependencies`), and changes per area their titles name.
   `plain` holds titles that read without knowing the code (at most 4 per half UTC day, one per area first). `repairs`
   holds merges whose own text names the earlier pull request they fix ("Since #N ...") or take back; it misses any other.
@@ -432,6 +432,11 @@ Schema: `ChangesView`. Served with no switch entry: no older route answers the s
 - Kept: today and the seven UTC days before it.
 - Kind and area come from the title by rule. `summary` quotes the pull request: its opening sentences (`from: text`) or
   its first acceptance claim (`from: promise`). `unchecked` quotes what its author wrote was not checked.
+- `written` is the text a small model wrote about a finished UTC day (W1-T19254). The repository's own daemon writes and
+  stores it (`src/lib/changes-summary.ts`); the view only hands it on. The overview has each day's `headline`, and the
+  day's body has `themes` and `check`, each citing its pull requests. `cited` of the day's `changes` are named. A day
+  without a text has a `state` instead: `waiting` (not written yet), `nothing` (only upkeep and plan records merged),
+  `failed` or `unreadable`. Today has none until it ends.
 - **Merged only.** The view does not know whether a change is live, and a reader must not say so.
 - Source: `github:<i>` per instance, `asOf` when its closed list was last seen, `unavailable` with why when the saved
   file cannot be read. It is read in one pass that parses only the kept days' lines (`readRecentMergedRows`): measured on
