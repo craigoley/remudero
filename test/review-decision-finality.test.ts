@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -550,7 +550,7 @@ const noSpace = (): never => {
 };
 
 /** A record-only write over an earlier decision, through the real atomic write with `io` laid over it. */
-async function retryOverEarlierDecision(io: (dir: string) => Partial<WriteAtomicIo>) {
+async function retryOverEarlierDecision(io: Partial<WriteAtomicIo>) {
   const dir = mkdtempSync(join(tmpdir(), "rmd-cleanup-refusal-"));
   const path = join(dir, "pr-7.json");
   writeFileSync(path, EARLIER);
@@ -564,15 +564,13 @@ async function retryOverEarlierDecision(io: (dir: string) => Partial<WriteAtomic
       owner: "o", repo: "r", prNumber: 7, taskId: TASK, inputDigest: "v2:new-request", hashedHeadSha: HEAD,
       freshness: () => ({ status: "unreadable", reason: "fixture" }), log: (_step, extra = {}) => void rows.push(extra),
       exit: { as: () => {} },
-      write: (p, record) => void writeAtomic(p, JSON.stringify(record), { io: { ...realWriteAtomicIo, ...io(dir) } }),
+      write: (p, record) => void writeAtomic(p, JSON.stringify(record), { io: { ...realWriteAtomicIo, ...io } }),
     });
     assert.equal(code, 1);
     assert.equal(rows.length, 1);
-    chmodSync(dir, 0o700);
     return { path, row: rows[0]!, errors, files: readdirSync(dir), earlier: existsSync(path) ? readFileSync(path, "utf8") : undefined };
   } finally {
     console.error = realError;
-    chmodSync(dir, 0o700);
     rmSync(dir, { recursive: true, force: true });
   }
 }
@@ -580,11 +578,11 @@ async function retryOverEarlierDecision(io: (dir: string) => Partial<WriteAtomic
 test("W1-T15922: cleanup refusal names the leftover path and the cleanup error", async () => {
   for (const code of ["EACCES", "EPERM", "EROFS"]) {
     let stage = "";
-    const { row, errors } = await retryOverEarlierDecision(() => ({
+    const { row, errors } = await retryOverEarlierDecision({
       writeFileSync: (p) => void (stage = p),
       renameSync: noSpace,
       rmSync: () => { throw new Error(`${code}: unlink refused`); },
-    }));
+    });
     const refusal = String(row.cleanup_refusal);
     assert.match(refusal, /^cleanup refused: /);
     assert.ok(refusal.includes(stage) && refusal.includes(`${code}: unlink refused`), refusal);
@@ -593,24 +591,26 @@ test("W1-T15922: cleanup refusal names the leftover path and the cleanup error",
   }
 });
 
-test("W1-T15922: cleanup refusal leaves the protected earlier decision intact", async (t) => {
-  if (process.getuid?.() === 0) return t.skip("root bypasses directory permissions");
-  // Real write, rename and removal: the directory turns read-only once the stage is written, so the last two fail.
-  const { path, row, files, earlier } = await retryOverEarlierDecision((dir) => ({
-    writeFileSync: (p, content, mode) => {
-      realWriteAtomicIo.writeFileSync(p, content, mode);
-      chmodSync(dir, 0o500);
-    },
-  }));
+test("W1-T15922: cleanup refusal leaves the protected earlier decision intact", async () => {
+  // The stage is really written; rename and removal are then refused, in the shape Node's `rm` words it, for every uid.
+  const refused: string[] = [];
+  const deny = (target: string): never => {
+    throw Object.assign(new Error(`EACCES, Permission denied: '${target}'`), { code: "EACCES" });
+  };
+  const { path, row, files, earlier } = await retryOverEarlierDecision({
+    renameSync: (_from, to) => deny(to),
+    rmSync: (target) => { refused.push(target); deny(target); },
+  });
   assert.equal(earlier, EARLIER);
   assert.equal(files.length, 2, "the earlier decision and the protected stage both stay");
+  assert.deepEqual(refused, [row.leftover_stage], "cleanup only ever targets the stage, never the earlier decision");
   assert.match(String(row.cleanup_refusal), /^cleanup refused: .*EACCES/);
   assert.ok(String(row.cleanup_refusal).includes(String(row.leftover_stage)));
   assert.ok(String(row.cleanup_refusal).includes(`earlier decision at ${path} was left in place`));
 });
 
 test("W1-T15922: cleanup still removes an unprotected failed-write leftover", async () => {
-  const { row, files, earlier } = await retryOverEarlierDecision(() => ({ renameSync: noSpace }));
+  const { row, files, earlier } = await retryOverEarlierDecision({ renameSync: noSpace });
   assert.deepEqual(files, ["pr-7.json"]);
   assert.equal(earlier, EARLIER);
   assert.equal("leftover_stage" in row, false);
@@ -618,10 +618,10 @@ test("W1-T15922: cleanup still removes an unprotected failed-write leftover", as
 });
 
 test("W1-T15922: a removal that fails for another reason is not called a cleanup refusal", async () => {
-  const { row } = await retryOverEarlierDecision(() => ({
+  const { row } = await retryOverEarlierDecision({
     renameSync: noSpace,
     rmSync: () => { throw new Error("EBUSY: stage held open"); },
-  }));
+  });
   assert.match(String(row.leftover_stage_error), /EBUSY/);
   assert.equal("cleanup_refusal" in row, false);
 });
