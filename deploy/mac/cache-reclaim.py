@@ -520,10 +520,10 @@ def cache_owner(home):
             lock.rmdir()
 
 
-def command(argv, cwd=None):
+def command(argv, cwd=None, timeout=5):
     try:
         return subprocess.run(argv, cwd=cwd, capture_output=True, text=True,
-                              timeout=5, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0",
+                              timeout=timeout, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0",
                               GIT_NO_LAZY_FETCH="1", GIT_TERMINAL_PROMPT="0"))
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Hold("probe-unavailable") from error
@@ -697,8 +697,14 @@ def lsof_stderr_unexplained(stderr, path):
     return False
 
 
-def inactive(workspace, known_file=None):
-    processes = command(["ps", "-axww", "-o", "pid=,command="])
+def inactive(workspace, known_file=None, deadline=None):
+    def probe(argv):
+        timeout = 5 if deadline is None else min(5, deadline - time.monotonic())
+        if timeout <= 0:
+            raise Hold("inspection-budget")
+        return command(argv, timeout=timeout)
+
+    processes = probe(["ps", "-axww", "-o", "pid=,command="])
     if processes.returncode:
         raise Hold("process-query-unavailable")
     commands = {}
@@ -710,7 +716,7 @@ def inactive(workspace, known_file=None):
         raise Hold("process-positive-control-missing")
     if any(str(workspace) in row for pid, row in commands.items() if pid != os.getpid()):
         raise Hold("active-command")
-    cwds = command(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"])
+    cwds = probe(["lsof", "-nP", "-a", "-d", "cwd", "-Fn"])
     if cwds.returncode or lsof_stderr_unexplained(cwds.stderr, workspace):
         raise Hold("cwd-query-unavailable")
     pid, positive = None, False
@@ -724,7 +730,7 @@ def inactive(workspace, known_file=None):
                 # ps and lsof are different snapshots. Resolve this specific
                 # parent owner; a positively observed exited PID has no child
                 # consumer, while an unreadable live owner still holds data.
-                current = command(["ps", "-p", str(pid), "-ww", "-o", "command="])
+                current = probe(["ps", "-p", str(pid), "-ww", "-o", "command="])
                 if current.returncode == 1 and not current.stdout.strip() and not current.stderr.strip():
                     continue
                 if current.returncode or not current.stdout.strip():
@@ -736,10 +742,10 @@ def inactive(workspace, known_file=None):
         raise Hold("cwd-positive-control-missing")
     known_file = known_file or workspace / "package.json"
     with known_file.open("rb"):
-        known = command(["lsof", "-nP", "-p", str(os.getpid()), "-Fn"])
+        known = probe(["lsof", "-nP", "-p", str(os.getpid()), "-Fn"])
         if known.returncode or "n" + str(known_file) not in known.stdout.splitlines():
             raise Hold("open-positive-control-missing")
-    opened = command(["lsof", "-nP", "+D", str(workspace)])
+    opened = probe(["lsof", "-nP", "+D", str(workspace)])
     if opened.returncode != 1 or opened.stdout.strip() or lsof_stderr_unexplained(opened.stderr, workspace):
         raise Hold("active-or-unknown-open-file")
 
@@ -1297,7 +1303,7 @@ def remove_target(workspace, target, kind, metadata, budget, anchor=None):
         raise RemovedUnverified("post-removal-verification-unavailable") from error
 
 
-def node_compile_files(root, budget):
+def node_compile_files(root, budget, deadline):
     """The recognized entries of a Node compile cache, the old files among them, and whether that is the whole cache.
 
     A cache too large for one pass, or one a running test adds to meanwhile, yields the part inspected so far.
@@ -1308,7 +1314,7 @@ def node_compile_files(root, budget):
         if (parent / ".git").exists() or parent.name in {"node_modules", ".ssh", ".claude", "state"} or any((parent / name).exists() for name in KEEP):
             raise Hold("node-cache-protected-parent")
     entries, selected = {}, {}
-    until = time.monotonic() + NODE_BATCH_SECONDS
+    until = min(deadline - 1, time.monotonic() + NODE_BATCH_SECONDS)
     found = walk(root, budget)
     while True:
         try:
@@ -1317,7 +1323,7 @@ def node_compile_files(root, budget):
             return entries, selected, True
         except NamespaceChanged:
             return entries, selected, False
-        if time.monotonic() > until:
+        if time.monotonic() >= until:
             found.close()
             return entries, selected, False
         rel = p.relative_to(root)
@@ -1347,22 +1353,26 @@ def node_compile_files(root, budget):
 
 def reclaim_node_compile(root, budget, apply):
     row = {"path": str(root), "kind": "node-compile", "action": "keep"}
+    deadline = budget.started + MAX_SECONDS - 1
     try:
-        entries, selected, whole = node_compile_files(root, budget)
+        entries, selected, whole = node_compile_files(root, budget, deadline)
         if not whole:
             row["partial"] = True
         if not selected:
             raise Hold("node-cache-no-old-files")
-        inactive(root, next(iter(selected)))
+        inactive(root, next(iter(selected)), deadline)
         if apply:
             if whole:
-                current, eligible, complete = node_compile_files(root, budget)
+                current, eligible, complete = node_compile_files(root, budget, deadline)
                 if complete and (current != entries or eligible != selected):
                     raise Hold("node-cache-namespace-or-metadata-changed")
             # A partial scan has no whole to compare; each file below is still bound to the identity it was inspected with.
-            inactive(root, next(iter(selected)))
+            inactive(root, next(iter(selected)), deadline)
             removed = 0
             for path, expected in selected.items():
+                if time.monotonic() >= deadline:
+                    row["partial"] = True
+                    break
                 # Bind each unlink to its original physical parent. Renaming
                 # first makes replacement races visible before deletion.
                 fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -1398,7 +1408,10 @@ def reclaim_node_compile(root, budget, apply):
             row.update(action="would-remove", selectedFiles=len(selected))
     except (Hold, OSError) as error:
         if apply and locals().get("removed", 0):
-            row.update(action="removed-unverified", removedFiles=removed, reason=str(error))
+            if str(error) == "inspection-budget":
+                row.update(action="removed", partial=True, removedFiles=removed)
+            else:
+                row.update(action="removed-unverified", removedFiles=removed, reason=str(error))
         else:
             row["reason"] = str(error)
     return row

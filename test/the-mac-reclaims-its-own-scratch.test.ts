@@ -942,3 +942,20 @@ test("W1-T19174: a cache too large for one scan, or one still being written, is 
     } finally { rmSync(fx.base, { recursive: true, force: true }); }
   }
 });
+
+test("W1-T19174: a 200,000-file cache pass stays inside the helper deadline", () => {
+  const fx = fixture();
+  try {
+    const slot = slotFolder(fx);
+    const create = spawnSync("python3", ["-c",
+      "import pathlib, sys; root=pathlib.Path(sys.argv[1]); data=bytes.fromhex('b2dbdf8a01020304'); " +
+      "[(root / format(n, '08x')).write_bytes(data) for n in range(200000)]", slot.version], { encoding: "utf8" });
+    assert.equal(create.status, 0, create.stderr);
+    const { out } = reclaim(fx, 40);
+    const receipt = JSON.parse(out.match(/^cache-reclaim: (.+)$/m)?.[1] ?? "null");
+    assert.ok(receipt && receipt.durationMs < 45_000, `helper exceeded its 45-second pass bound: ${out}`);
+    assert.match(out, /"action":"removed"/);
+    assert.ok(slot.kept.every((path) => existsSync(path)), out);
+    assert.ok(existsSync(slot.young), out);
+  } finally { rmSync(fx.base, { recursive: true, force: true }); }
+});
