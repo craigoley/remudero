@@ -1952,6 +1952,12 @@
       "grepHint": "Diagnose the missing spawn callback in the shell-less fix-round test"
     },
     {
+      "path": "docs/recon/slo-ladder-replay-over-refused-escalate-and-held-blocked-fixable-prs.md",
+      "title": "SLO ladder replay over refused-escalate and held blocked-fixable PRs (W1-T10990)",
+      "summary": "Recommendation: do not widen the entry gate. Making both dispositions eligible adds no",
+      "grepHint": "SLO ladder replay over refused-escalate and held blocked-fixable PRs (W1-T10990)"
+    },
+    {
       "path": "docs/recon/source-text-cash-cap-census.md",
       "title": "Cash-cap source-text census finding",
       "summary": "Close the finding as stale. The flagged test is absent from `origin/main`, and the source-text census passes.",

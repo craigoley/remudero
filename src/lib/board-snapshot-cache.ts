@@ -565,6 +565,20 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   const keepLines = Boolean(options.writeBehind);
   // W1-T13665: each row's line as the load read it, so the first commit after a boot reuses unchanged rows' bytes.
   const loadedLines: Record<keyof SnapshotRows, RowLines> = { closed: new Map(), issues: new Map() };
+  /**
+   * W1-T19113: a repository with neither a data file nor a collection receipt has had no closed collection yet, so there is
+   * no snapshot to refuse. A receipt without its data file is a lost snapshot; a path that cannot be examined proves nothing.
+   */
+  const neverWritten = (dataError: unknown): boolean => {
+    if ((dataError as NodeJS.ErrnoException)?.code !== "ENOENT") return false;
+    try {
+      io.stat(boardClosedCollectionPath(root, owner, repo));
+      return false;
+    } catch (receiptError) {
+      // deliberate: only an absent receipt proves nothing was ever collected; the caller logs every other case as a refusal.
+      return (receiptError as NodeJS.ErrnoException)?.code === "ENOENT";
+    }
+  };
   const load = (): SnapshotState => {
     let size = 0;
     try {
@@ -573,6 +587,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       if (!st.isFile) throw new SnapshotRefusal("not_file");
       if (!Number.isSafeInteger(size) || size < 0 || size > maxBytes) throw new SnapshotRefusal("oversized");
     } catch (error) {
+      if (neverWritten(error)) return {};
       const reason = error instanceof SnapshotRefusal ? error.reason : "missing";
       log("board_snapshot.load_refused", "snapshot", 0, size, reason);
       return {};
@@ -1203,7 +1218,7 @@ export function createBoardSnapshotReader(options: SnapshotOptions = {}): BoardS
       const st = io.stat(path);
       return st.mtimeMs === undefined ? undefined : `${st.ino ?? "-"}:${st.mtimeMs}:${st.size}`;
     } catch {
-      // deliberate: an absent file is an identity of its own; the load below logs the refusal with its reason.
+      // deliberate: an absent file is an identity of its own; the load below logs a lost file's refusal with its reason.
       return "missing";
     }
   };

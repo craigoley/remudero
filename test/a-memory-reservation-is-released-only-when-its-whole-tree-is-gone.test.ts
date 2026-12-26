@@ -117,10 +117,10 @@ test("reservation timestamps and foreign-entry ages follow the injected Clock", 
   handle.releaseOccupancy();
   assert.equal(firstReservation(w).occupancyReleasedAt, "2026-10-10T00:00:00.000Z");
 
-  const verifiedAt = openedAt + 1_000;
+  const verifiedAt = openedAt + 60_000;
   sweepMemoryReservations(w.deps({ clock: fixedClock(verifiedAt) }));
   const entry = firstReservation(w);
-  assert.equal(entry.verifiedAt, "2026-10-10T00:00:01.000Z");
+  assert.equal(entry.verifiedAt, "2026-10-10T00:01:00.000Z");
   assert.equal(entry.walk.at, entry.verifiedAt);
   const foreign = w.deps({
     clock: fixedClock(verifiedAt + UNVERIFIED_AFTER_MS + 1),
@@ -128,7 +128,7 @@ test("reservation timestamps and foreign-entry ages follow the injected Clock", 
     inst: { name: "site", hostUnique: true },
   });
   const reading = readMemoryLedger(foreign)?.entries[0];
-  assert.equal(reading?.ageMs, 1_000 + UNVERIFIED_AFTER_MS + 1);
+  assert.equal(reading?.ageMs, 60_000 + UNVERIFIED_AFTER_MS + 1);
   assert.equal(reading?.sinceVerifiedMs, UNVERIFIED_AFTER_MS + 1);
   assert.equal(reading?.status, "uncertain");
   assert.equal(reservationCount(w), 1);
