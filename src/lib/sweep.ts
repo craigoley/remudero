@@ -8208,23 +8208,24 @@ export function riskHoldAtHead(lines: ReadonlyArray<Record<string, unknown>>,
     `not armed until an operator arms it or a re-judgment proceeds: ${said}`;
 }
 
-/** W1-T19179 — the stop a second company's model may settle, or undefined: none stands, its reasons are unreadable, or it is a
- *  STOP verdict, which is a person's to answer. `escalated` rows older than the newest one belong to a settled stop. */
+/** W1-T19179 — the stop a second company's model may settle, or undefined: none stands, its reasons are unreadable, nothing says
+ *  which model gave it, or it is a person's to answer: a STOP verdict, or a branch that no task run owns. `escalated` rows older than the newest one belong to a settled stop. */
 function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): StandingRiskStop | undefined {
   const latest = latestEscalation(lines, pr);
   const decision = latest?.decidedSince === undefined && latest !== undefined ? escalatingDecision(lines, pr, latest.row) : undefined;
   const findings = decision === undefined ? undefined : riskStopFindings(decision);
   const key = prUrlKey(pr.prUrl);
-  if (decision === undefined || findings === undefined || key === undefined || decision.gate_consequence === "STOP") return undefined;
+  const { taskId } = pr;
+  if (decision === undefined || findings === undefined || key === undefined || decision.gate_consequence === "STOP" ||
+    typeof decision.served_model !== "string" || taskId === undefined || !fixHeadAcceptable(pr.headRefName, taskId, false)) return undefined;
   const since = String(latest!.row.ts);
   const said = lines.findLast((line) => line.step === RISK_STOP_CHECKED_STEP && line.decided_by === "second_opinion" &&
     line.pr_number === pr.prNumber && line.head_sha === pr.headSha && String(line.ts) >= since);
-  const owned = pr.taskId !== undefined && fixHeadAcceptable(pr.headRefName, pr.taskId, false);
   return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
     ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
-    ...(owned ? { taskId: pr.taskId } : {}), stoppedBy: typeof decision.model === "string" ? decision.model : "claude",
+    taskId, stoppedBy: decision.served_model,
     ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
-    dropAsked: owned && lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === pr.taskId) };
+    dropAsked: lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === taskId) };
 }
 
 /** W1-T19179 — how long a stop may hold a pull request before the daily summary names it as a fault of the flow. */
@@ -8232,14 +8233,18 @@ export const RISK_STOP_OVERDUE_MS = 2 * 60 * 60 * 1000;
 /** Said again once a day while it stands, so a stop that only a person may end is not forgotten. */
 const RISK_STOP_REMINDER_MS = 24 * 60 * 60 * 1000;
 
-/** W1-T19179 — start the settlement of this head's standing stop beside the pass, and name a stop that has held too long. */
-function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, now: number,
-  appendLine: NonNullable<SweepDeps["appendLine"]>): string {
+/** W1-T19179 — name a stop that has held too long for the daily summary, whoever may end it and whatever else holds the head. */
+function nameOverdueStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView, now: number,
+  appendLine: NonNullable<SweepDeps["appendLine"]>): void {
   const since = Date.parse(String(latestEscalation(lines, pr)?.row.ts));
   if (now - since >= RISK_STOP_OVERDUE_MS && !rowsAtHead(lines, RISK_STOP_OVERDUE_STEP, pr).some((row) => now - Date.parse(String(row.ts)) < RISK_STOP_REMINDER_MS)) {
     appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: RISK_STOP_OVERDUE_STEP, pr_number: pr.prNumber,
       pr_url: pr.prUrl, head_sha: pr.headSha, held_ms: now - since });
   }
+}
+
+/** W1-T19179 — start the settlement of this head's standing stop beside the pass. */
+function settleStop(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView): string {
   const stop = deps.settleStandingStop === undefined ? undefined : standingRiskStop(lines, pr);
   if (stop === undefined) return "";
   const { strikeLadder: notes, withRebuildCloseFence: fence } = deps;
@@ -33738,7 +33743,8 @@ async function runSweepPinned(
         // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
         const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
           deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
-          (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr, now, appendLine) : "";
+          (riskStopFix === undefined || "refused" in riskStopFix) ? settleStop(deps, ledgerLines, pr) : "";
+        if (refused && !armedByGitHub && !deps.dryRun) nameOverdueStop(deps, ledgerLines, pr, now, appendLine);
         if (refused && !armedByGitHub) {
           // Carry the SAME `issue_url` the sibling `risk_judge.escalated` row already holds: the
           // pointer exists one row away, and this only moves it to the row a reader reaches first. Never widens the override — naming the escape is not taking it.

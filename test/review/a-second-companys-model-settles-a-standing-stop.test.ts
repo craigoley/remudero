@@ -13,7 +13,7 @@ import { MAX_RETAINED_LINES_PER_STEP, rotateLedger, type LedgerLine } from "#src
 import { riskStopDropsOf, runMachineFilingJudge, type MachineJudgePorts } from "#src/lib/machine-filing-judge.js";
 import type { OperatorNoteEntry } from "#src/lib/operator-notes.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
-import { RISK_JUDGE_INPUT_VERSION } from "#src/lib/risk-judge.js";
+import { RISK_JUDGE_INPUT_VERSION, realRiskJudge, runRiskJudge, type RiskJudgeInput } from "#src/lib/risk-judge.js";
 import { riskJudgmentHold } from "#src/lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, RISK_STOP_RETRY_MS } from "#src/lib/risk-stop-check.js";
 import { modelCompany, secondOpinionProviders } from "#src/lib/risk-stop-second-opinion.js";
@@ -40,12 +40,12 @@ const view = (n: number, over: Partial<OpenPrView> = {}): OpenPrView => ({ prNum
 const passed = (n: number): Row => ({ ts: iso(AT), run_id: "REVIEW", task_id: TASK, step: "review.posted", pr_url: urlOf(n), pr_number: n, head_sha: headOf(n), state: "success", capped: false, plan_only: false });
 /** A stop after the pull request's one fix round, which left the head as it was. */
 const stopped = (n: number, over: Row = {}): Row[] => [passed(n),
-  { ts: iso(AT), run_id: "JUDGE", task_id: TASK, step: "risk_judge.decision", pr_number: n, head_sha: headOf(n), verdict: "high", reasons: ["the retry never ends"], action: "escalate", model: "claude-haiku-5-5", ...over },
+  { ts: iso(AT), run_id: "JUDGE", task_id: TASK, step: "risk_judge.decision", pr_number: n, head_sha: headOf(n), verdict: "high", reasons: ["the retry never ends"], action: "escalate", model: "claude-haiku-5-5", served_model: "claude-haiku-5-5", ...over },
   { ts: iso(AT), run_id: "JUDGE", task_id: TASK, step: "risk_judge.escalated", pr_number: n, head_sha: headOf(n), issue_url: "https://x.test/1", judge_input_version: RISK_JUDGE_INPUT_VERSION },
   { ts: iso(AT), run_id: "OLD", task_id: TASK, step: "parked_pr.remedy", pr_number: n, head_sha: headOf(n), cause: "risk-judge-escalated", remedy: "fix-on-pr", outcome: "taken" },
   { ts: iso(AT), run_id: "OLD", task_id: TASK, step: "fix.dispatch", pr_number: n, head_sha: headOf(n) }];
 
-type Reply = string | Error | { text: string; model: string };
+type Reply = string | Error | { text: string; servedModel?: string };
 /** The real sweep and settler over one ledger. `replies` are the second model's answers in turn. */
 function harness(t: TestContext, seed: Row[], replies: Reply[], over: { task?: Row; fence?: SweepDeps["withRebuildCloseFence"] | null } = {}) {
   const root = ownedFixtureDir(t, "second-opinion-").dir;
@@ -77,7 +77,7 @@ function harness(t: TestContext, seed: Row[], replies: Reply[], over: { task?: R
             const reply = replies.shift();
             assert.ok(reply !== undefined, "the second model was asked once too often");
             if (reply instanceof Error) throw reply;
-            return { costUsd: 0.05, ...(typeof reply === "string" ? { text: reply, model: "gpt-6.2-sol" } : reply) } as unknown as WorkerResult;
+            return { costUsd: 0.05, ...(typeof reply === "string" ? { text: reply, servedModel: "gpt-6.2-sol" } : reply) } as unknown as WorkerResult;
           }) as never,
           ports: {
             main: { commit: async () => headOf(n), read: async (paths) => new Map(paths.includes("src/a.ts") ? [["src/a.ts", `function a() {\n${LOOP}\n}\n`]] : []) },
@@ -187,7 +187,7 @@ test("W1-T19179 criterion 5: the operator's own task is dropped only when a smal
 test("W1-T19179 criterion 6: only another company's model settles a stop, and without one the stop stands", async (t) => {
   assert.deepEqual([modelCompany("claude-haiku-5-5"), modelCompany("gpt-6.2-sol"), modelCompany("DeepSeek-V4-Flash")], ["anthropic", "openai", "other"]);
   assert.deepEqual([secondOpinionProviders("haiku"), secondOpinionProviders("gpt-6-luna")], [["codex", "cash"], ["claude"]]);
-  const h = harness(t, stopped(1), [new Error("no room"), { text: WRONG, model: "claude-haiku-5-5" }, new Error("no room"), { text: WRONG, model: "gpt-6-luna" }]);
+  const h = harness(t, stopped(1), [new Error("no room"), { text: WRONG, servedModel: "claude-haiku-5-5" }, new Error("no room"), { text: WRONG, servedModel: "gpt-6-luna" }]);
   await h.pass();
   assert.deepEqual(h.asked.map((a) => a.mountProvider), ["codex", "cash"]);
   assert.deepEqual([labels(h), h.armed], [[], []], "the first judge's own company lifts nothing");
@@ -196,9 +196,29 @@ test("W1-T19179 criterion 6: only another company's model settles a stop, and wi
   await h.pass(1, AT + RISK_STOP_RETRY_MS * 2);
   assert.deepEqual(labels(h), [["false_alarm", "second_opinion", "gpt-6-luna"]]);
 
+  // Routing served the first judge from OpenAI though its mount says haiku: the second model is then a Claude one.
+  const routed = harness(t, stopped(1, { model: "haiku", served_model: "gpt-6-luna" }), [{ text: WRONG, servedModel: "claude-haiku-5-5" }]);
+  await routed.pass();
+  assert.deepEqual([routed.asked.map((a) => a.mountProvider), labels(routed)], [["claude"], [["false_alarm", "second_opinion", "claude-haiku-5-5"]]]);
+  const unnamed = harness(t, stopped(1, { served_model: undefined }), []);
+  await unnamed.pass();
+  assert.deepEqual([unnamed.asked, unnamed.armed], [[], []], "a stop whose judge nobody can name is not settled");
+
   const silent = harness(t, stopped(1), ["no line", "no line", "no line", "no line", "no line"]);
   await silent.pass();
   assert.deepEqual([labels(silent), silent.armed, silent.closed], [[], [], []], "an answer nobody can read releases nothing");
+});
+
+test("W1-T19179 criterion 6: a stop names the model that answered, not the one its mount asked for", async () => {
+  for (const [served, name] of [[{ provider: "codex", servedModel: "gpt-6-luna" }, "gpt-6-luna"], [{ provider: "codex", servedModel: null }, "codex"]] as const) {
+    const logged: Row[] = [];
+    await runRiskJudge({ change: { description: "a change" }, gatesState: {}, planContext: {} } as unknown as RiskJudgeInput, {
+      judge: realRiskJudge({ mount: { model: "haiku", effort: "low", maxTurns: 1, contextBudget: 60_000 } as never, cwd: "/", settingsFile: "s", maxAttempts: 1,
+        spawn: (async () => ({ text: "RISK_VERDICT: high\nRISK_CONFIDENCE: 0.9\nRISK_REASON: it retries for good", ...served })) as never }),
+      escalate: () => "issue", log: (step, extra) => logged.push({ step, ...extra }),
+    });
+    assert.equal(logged.find((row) => row.step === "risk_judge.decision")!.served_model, name);
+  }
 });
 
 test("W1-T19179 criterion 7: the hold, a STOP verdict and a branch no task run owns stay with a person", async (t) => {
@@ -210,9 +230,11 @@ test("W1-T19179 criterion 7: the hold, a STOP verdict and a branch no task run o
   await dry.pass(1, AT + 60_000, view(1), { dryRun: true });
   assert.deepEqual([held.asked.length, hard.asked.length, dry.asked.length, held.armed.length + hard.armed.length], [0, 0, 0, 0]);
 
-  const other = harness(t, stopped(1), [REAL]);
-  await other.pass(1, AT + 60_000, view(1, { headRefName: "feature" }));
-  assert.deepEqual([labels(other)[0]![0], other.closed, other.notes], ["confirmed", [], []]);
+  for (const unowned of [view(1, { headRefName: "feature" }), view(1, { taskId: undefined })]) {
+    const other = harness(t, stopped(1), []);
+    for (const minutes of [1, 2]) await other.pass(1, AT + minutes * 60_000, unowned);
+    assert.deepEqual([other.asked, other.armed, other.closed, other.notes], [[], [], [], []]);
+  }
 
   const unfenced = harness(t, stopped(1), [REAL], { fence: null });
   await unfenced.pass();
@@ -229,6 +251,9 @@ test("W1-T19179 criterion 8: the daily summary names each settled stop and each 
   const stop = harness(t, stopped(4, { gate_consequence: "STOP" }), []);
   for (const hours of [1, 3, 20, 28]) await stop.pass(4, AT + hours * 3_600_000);
   assert.deepEqual(stop.rows("risk_stop.overdue").map((row) => row.held_ms), [3 * 3_600_000, 28 * 3_600_000], "a stop only a person may end is named every day");
+  const held = harness(t, [...stopped(5), { ts: iso(AT), run_id: "R", task_id: TASK, step: "automerge.hold_engaged", pr_number: 5, reason: "wait", authority: "interactive-cli", by: "operator" }], []);
+  await held.pass(5, AT + 3 * 3_600_000);
+  assert.deepEqual([held.asked.length, held.rows("risk_stop.overdue").length], [0, 1], "an operator's hold does not hide it");
   const drop = { ts: iso(AT), step: "risk_stop.drop_asked", task_id: TASK, pr_url: urlOf(3), rebuilds: 2, faults: ["src/a.ts:2: it retries\nfor good"], successor_origin: "feedback#x" };
   const text = renderDigest(summarize([...h.lines, drop] as unknown as LedgerLine[], iso(AT - 1000)));
   assert.match(text, /safety stops: .*pull\/1 still held after 3 hours; .*pull\/1 lifted, no real fault/);

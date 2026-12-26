@@ -223,7 +223,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
       "readRetroTriggerLedger triageClaimSweepForPass wipeTestSandboxFetchDurations " +
       "projectDispatchLedgerRow grepAnchorTrue rowsWithArchivedVerifyHumanVerdicts " +
       "rowsWithArchivedVerifyHumanVerdictsAsync skillEffectivenessCommand skillLifecycleCommand run " +
-      "readClaimFlow claimAllowedByFlow",
+      "readClaimFlow claimAllowedByFlow releaseLedgerLines",
   }),
   ...declare("full-history", READ_PORT, {
     "scripts/private-routing-daily-review.mjs": "dailyRoutingReview",

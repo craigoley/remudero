@@ -15,9 +15,9 @@ import { checkRiskStop, type MergedRiskStop, type RiskStopJudge } from "./risk-s
 
 /** A stop that still holds an open pull request, after its one fix round. */
 export interface StandingRiskStop extends MergedRiskStop {
-  /** Unset when no fleet run of a task owns the branch: such a pull request is never closed here. */
-  taskId?: string;
-  /** The model that stopped it; the second opinion is never asked of the same company. */
+  /** The task whose fleet run owns the branch. */
+  taskId: string;
+  /** The model that answered when it was stopped; the second opinion is never asked of the same company. */
   stoppedBy: string;
   /** What the second opinion already said of this head. */
   opinion?: SecondOpinion;
@@ -83,12 +83,10 @@ export async function settleStandingStop(stop: StandingRiskStop, ports: SecondOp
     });
     return "a second company's model found no real fault, so the stop is lifted";
   }
-  return stop.taskId === undefined
-    ? "a second company's model confirms the fault, and no task run owns the branch, so the stop stands"
-    : rebuildOrDrop({ ...stop, taskId: stop.taskId }, opinion.faults, ports);
+  return rebuildOrDrop(stop, opinion.faults, ports);
 }
 
-async function rebuildOrDrop(stop: StandingRiskStop & { taskId: string }, faults: readonly string[], ports: SecondOpinionPorts): Promise<string> {
+async function rebuildOrDrop(stop: StandingRiskStop, faults: readonly string[], ports: SecondOpinionPorts): Promise<string> {
   const { taskId } = stop;
   const found = faults.map((f) => `- ${f}`).join("\n");
   const notes = ports.readNotes(taskId).filter((n) => n.author === RISK_STOP_NOTE_AUTHOR);
@@ -120,7 +118,7 @@ async function rebuildOrDrop(stop: StandingRiskStop & { taskId: string }, faults
 }
 
 /** The operator's own task is not dropped without a successor: triage files a smaller one from this entry. */
-function splitEntry(stop: StandingRiskStop & { taskId: string }, notes: readonly OperatorNoteEntry[]): string {
+function splitEntry(stop: StandingRiskStop, notes: readonly OperatorNoteEntry[]): string {
   return [
     `Task ${stop.taskId} was built three times, and two judges of different companies found a real fault in each build. It is the operator's own task, so its goal must not be lost. ` +
       `Triage: file ONE smaller task that reaches the most useful part of ${stop.taskId}'s goal without these faults. Name ${stop.taskId} as the task it replaces, and carry the faults below into its design as what a build must avoid. ` +

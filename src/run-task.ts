@@ -1663,6 +1663,7 @@ import {
   type RiskJudgeVerdict,
   type RiskPolicy,
   withoutRiskJudgePatches,
+  answeringModel,
 } from "./lib/risk-judge.js";
 import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
@@ -3052,7 +3053,8 @@ export function standingRiskStopSettler(
                   maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, mountProvider, signal });
                 if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
                 spent += result.costUsd ?? 0;
-                const model = result.servedModel ?? result.model;
+                const model = answeringModel(result);
+                if (model === undefined) throw new Error("the answer names no model");
                 if (modelCompany(model) === modelCompany(stop.stoppedBy)) throw new Error(`${model} is of the company that stopped it`);
                 answeredBy = model;
                 return result.text;
