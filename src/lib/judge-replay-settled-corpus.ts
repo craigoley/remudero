@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  constants, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync,
+  constants, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
   realpathSync, renameSync, rmSync, writeFileSync, type Stats,
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 import { withInflightLock } from "./inflight-lock.js";
+import { growRiskCases, parseRiskCase, plantedTwins, type RiskCase } from "./risk-judge-cases.js";
 import { scrubRiskJudgeInput } from "./risk-judge.js";
 import type { TypedAnswerRow } from "./typed-answer-scores.js";
 import { VERDICT_OUTCOME_KINDS, type VerdictOutcomeKind } from "./verdict-calibration.js";
@@ -219,9 +220,9 @@ function parseStoredCase(value: unknown): SettledJudgeCase {
   return { role, question, inputDigest, head, prompt, expected, caseId };
 }
 
-function readPrivateCases(directory: string): SettledJudgeCase[] {
+function readPrivateLines(directory: string, name: string): unknown[] {
   let file: number;
-  try { file = openSync(join(directory, SETTLED_FILENAME), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  try { file = openSync(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
     // The first pass begins with an empty corpus. Unreadable files and links surface as errors.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
@@ -230,12 +231,32 @@ function readPrivateCases(directory: string): SettledJudgeCase[] {
   try {
     const stat = fstatSync(file);
     if (!stat.isFile() || !privateOwned(stat)) throw new Error("settled corpus file must be private and owned");
-    const cases = readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => parseStoredCase(JSON.parse(line)));
-    if (new Set(cases.map(item => item.caseId)).size !== cases.length) throw new Error("settled corpus contains duplicate cases");
-    return cases;
+    return readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as unknown);
   } finally {
     closeSync(file);
   }
+}
+
+function writePrivateLines(directory: string, name: string, items: readonly unknown[]): void {
+  const staged = join(directory, `.settled-corpus-${randomUUID()}`);
+  const file = openSync(staged, "wx", 0o600);
+  try {
+    try {
+      writeFileSync(file, items.map(item => JSON.stringify(item) + "\n").join(""));
+      fsyncSync(file);
+    } finally {
+      closeSync(file);
+    }
+    renameSync(staged, join(directory, name));
+  } finally {
+    rmSync(staged, { force: true });
+  }
+}
+
+function readPrivateCases(directory: string): SettledJudgeCase[] {
+  const cases = readPrivateLines(directory, SETTLED_FILENAME).map(parseStoredCase);
+  if (new Set(cases.map(item => item.caseId)).size !== cases.length) throw new Error("settled corpus contains duplicate cases");
+  return cases;
 }
 
 export function readSettledJudgeCorpus(location: SettledCorpusLocation): SettledJudgeCase[] {
@@ -251,19 +272,7 @@ export function updateSettledJudgeCorpus(
   return withInflightLock(directory, "settled-corpus", () => {
     const grown = growSettledJudgeCorpus(readPrivateCases(directory), evidence, readRecordedPrompt);
     if (grown.added === 0 && grown.replaced === 0) return grown;
-    const staged = join(directory, `.settled-corpus-${randomUUID()}`);
-    const file = openSync(staged, "wx", 0o600);
-    try {
-      try {
-        writeFileSync(file, grown.cases.map(item => JSON.stringify(item) + "\n").join(""));
-        fsyncSync(file);
-      } finally {
-        closeSync(file);
-      }
-      renameSync(staged, join(directory, SETTLED_FILENAME));
-    } finally {
-      rmSync(staged, { force: true });
-    }
+    writePrivateLines(directory, SETTLED_FILENAME, grown.cases);
     return grown;
   }, { run_id: `settled-corpus-${randomUUID()}` });
 }
@@ -371,4 +380,58 @@ export function growCapturedRiskCorpus(location: SettledCorpusLocation, evidence
       ? capturedRiskPrompt(directory, key.inputDigest)
       : undefined
   ));
+}
+
+const RISK_CASES_FILENAME = "risk-cases-v1.ndjson";
+/** How long a captured prompt that no case uses is kept: a healthy change takes a week to settle, and a label can take longer. */
+export const RISK_INPUT_KEPT_MS = 30 * 24 * 60 * 60_000;
+
+/** The risk judge's settled cases (W1-T19186). A stored line this code can't use is an error, never a smaller corpus. */
+export function readRiskCases(location: SettledCorpusLocation): RiskCase[] {
+  const directory = openCorpusDirectory(location, false);
+  return directory === undefined ? [] : readRiskCasesIn(directory);
+}
+
+function readRiskCasesIn(directory: string): RiskCase[] {
+  return readPrivateLines(directory, RISK_CASES_FILENAME).map((line) => {
+    const item = parseRiskCase(line);
+    if (item === undefined) throw new Error("risk cases contain an invalid case");
+    return item;
+  });
+}
+
+/** The exact prompt behind a case, or undefined when it was never captured or its time was over before the case settled. */
+export function riskCasePrompt(location: SettledCorpusLocation, inputDigest: string): string | undefined {
+  const directory = riskInputDirectory(location, false);
+  return directory === undefined || !RISK_INPUT_DIGEST.test(inputDigest) ? undefined : capturedRiskPrompt(directory, inputDigest);
+}
+
+/** Settle every case the rows allow, keep those whose prompt is held, and drop captured prompts that no case will use. */
+export function updateRiskCases(location: SettledCorpusLocation, rows: Iterable<Readonly<Record<string, unknown>>>, nowMs: number): {
+  cases: RiskCase[]; withoutPrompt: number; twins: number; pruned: number;
+} {
+  const directory = openCorpusDirectory(location, true)!;
+  const inputs = riskInputDirectory(location, true)!;
+  return withInflightLock(directory, "settled-corpus", () => {
+    let withoutPrompt = 0;
+    let twins = 0;
+    const cases = growRiskCases(readRiskCasesIn(directory), rows, nowMs).filter((item) => {
+      const prompt = capturedRiskPrompt(inputs, item.inputDigest);
+      if (prompt === undefined) { withoutPrompt++; return false; }
+      if (item.kind === "healthy") twins += plantedTwins(prompt).length;
+      return true;
+    });
+    writePrivateLines(directory, RISK_CASES_FILENAME, cases);
+    const used = new Set(cases.map((item) => item.inputDigest));
+    let pruned = 0;
+    for (const name of readdirSync(inputs)) {
+      if (used.has(name)) continue;
+      const path = join(inputs, name);
+      const stat = lstatSync(path);
+      if (!stat.isFile() || nowMs - stat.mtimeMs < RISK_INPUT_KEPT_MS) continue;
+      rmSync(path, { force: true });
+      pruned++;
+    }
+    return { cases, withoutPrompt, twins, pruned };
+  }, { run_id: `risk-cases-${randomUUID()}` });
 }
