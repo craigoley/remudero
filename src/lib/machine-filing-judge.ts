@@ -646,7 +646,7 @@ export function renderRuledShard(
   ruling: FilingRiskRuling,
   known: { has: (id: string) => boolean } = new Set<string>(),
   /** lint-plan --base's machine-filing admission (W1-T3843), as the landing PR will meet it. Absent: not checked. */
-  admission?: Omit<MachineFilingAdmissionContext, "releasedIds">,
+  admission?: Omit<MachineFilingAdmissionContext, "releasedIds"> & { releasesByRule?: boolean },
 ): { contents: string } | { refused: string; lint?: true } {
   if ((text.match(/^- id:/gm) ?? []).length !== 1) return { refused: `${relPath} does not hold exactly one record` };
   const unknownDep = shardRecord(text, relPath).depends_on.find((d) => !known.has(d));
@@ -685,10 +685,11 @@ export function renderRuledShard(
   if (added.length > 0) return { refused: `${reparsed.id}: at verify: auto it fails lint (${added.join(", ")})`, lint: true };
   // lint-plan --base also runs the machine-filing admission on every changed machine record, and a plain lintTask
   // skips it: at verify: auto it refuses unmerged depends_on, which verify: human parks past. Only what the
-  // rewrite introduces counts, as above, so a reason the record already carried is not the ruling's to answer.
+  // rewrite introduces counts, as above, except a missing declared path on a rule 3 release: the landing preflight
+  // refuses that either way, and by then the release row is written (W1-T19109).
   if (admission !== undefined) {
     const admit = (t: Task) => machineFilingAdmissionViolations(t, { ...admission, releasedIds: new Set() });
-    const held = new Set(admit(before));
+    const held = new Set(admit(before).filter((r) => !(admission.releasesByRule && r.includes("declares file path(s) that exist in neither"))));
     const refusedBy = admit(reparsed).filter((r) => !held.has(r));
     if (refusedBy.length > 0) return { refused: `${reparsed.id}: at verify: auto lint-plan's machine-filing admission refuses it (${refusedBy.join("; ")})`, lint: true };
   }
@@ -1893,7 +1894,8 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         const relPath = shardRelPath(r.task)!;
         const text = readFileIfExists(join(root, relPath));
         const judgedPin = taskRulingPin({ ...r.task, verify: "auto" });
-        const admission = { plan, isMerged: (t: Task) => isMerged(t.id), pathExists: (p: string) => existsSync(join(codeRoot!, p)) };
+        const admission = { plan, isMerged: (t: Task) => isMerged(t.id), pathExists: (p: string) => existsSync(join(codeRoot!, p)),
+          releasesByRule: ws !== undefined && r.byRule !== undefined };
         let out = text === undefined
           ? { refused: `${relPath} is absent from the landing tree` }
           : r.byOperator && operatorReleasePin(shardRecord(text, relPath)) !== operatorReleasePin(r.task)

@@ -34,6 +34,8 @@ async function check(runSuite: Runner, days = 0.5, inherited = false, duplicate 
     readFile: () => text, now: () => NOW, log: (line: string) => output.push(line),
     assertAged: () => undefined, assertComplete: () => undefined,
     recordedPopulationByFile: {}, runSuite,
+    // An ordinary pull request: on a run-main-repair branch the runner's GITHUB_HEAD_REF lets an inherited crossing through.
+    env: {},
   });
   return { code, report: output.join("\n") };
 }

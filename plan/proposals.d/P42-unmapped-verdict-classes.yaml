@@ -20,6 +20,8 @@
 # R143: the merge-state join excludes 21 runs (19 handed_off, 2 failed), and leaves handed_off x4, failed x3, incomplete x7 and
 # blocked x2 unmapped and unnamed. Six post-marker ships on runs ended handed_off (#24284, #24286, #24304, #24306, #24308,
 # #24314) are credited by the discrepancy list but absent from the join's exclusions; thirteen ships are on pre-marker runs.
+# R144: the join excludes 18 handed_off runs and leaves handed_off x10, failed x2 and incomplete x6 unnamed. W1-T16476 #24336
+# (12:39Z) and W1-T16306 #24346 are credited by the discrepancy list but not excluded, though #24343 and #24344 (12:59Z) are.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

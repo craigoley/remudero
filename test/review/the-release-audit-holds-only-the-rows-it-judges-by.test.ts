@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { gzipSync } from "node:zlib";
+
+import type { Config } from "#src/lib/config.js";
+import { buildMeasurementCadenceRow, measurementCadenceChildMain, noteMeasurementCadencePhase, type MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
+import { readLedgerUnionBounded } from "#src/lib/status.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { auditMachineReleases, isReleaseAuditLine } from "#src/lib/verify-human-release.js";
+import { buildMeasurementCadenceDaemonHooks, defaultVerifyHumanCadenceResult, rowsWithArchivedVerifyHumanVerdictsAsync } from "#test/helpers/run-task-test.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+type Row = Record<string, unknown>;
+const NOISE = "fixture.noise";
+const at = (hour: number): string => `2026-12-25T${String(hour).padStart(2, "0")}:00:00.000Z`;
+const row = (step: string, task: string, hour: number, extra: Row = {}): Row => ({ ts: at(hour), run_id: `R-${task}`, task_id: task, step, ...extra });
+
+/** One row of each kind the audit judges by, and what the audit says of them. */
+const JUDGED: Row[] = [
+  row("ratify.approved", "A", 1, { author_class: "machine" }), row("ratify.approved", "B", 1, { author_class: "machine" }),
+  row("verify_human.release_escalated", "C", 1), row("verdict", "A", 3, { verdict: "blocked_ci" }), row("verdict.merged", "B", 3),
+  row("verdict", "D", 3, { verdict: "merged" }), row("verdict.merged", "E", 3), row("verdict", "F", 3, { verdict: "no_pr" }),
+];
+/** Rows of other steps, half of them with the same words in other fields, as the fleet's ledger has them. */
+const OTHERS: Row[] = Array.from({ length: 400 }, (_, i) => row(i % 2 ? NOISE : `${NOISE}.alike`, `N${i}`, 2, { author_class: "machine",
+  text: "x".repeat(200), ...(i % 2 ? {} : { verdict: "merged", reason: "verdict", copied: '"step":"verdict.merged"' }) }));
+
+function scratch(t: TestContext): string {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}release-audit-rows-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+/** A fleet state root whose rows sit in an archive, beside an archive that cannot be read. */
+function fleet(t: TestContext): { root: string; checkout: string; ledger: string } {
+  const root = scratch(t), checkout = join(root, "remudero"), state = join(root, "state");
+  for (const dir of [join(checkout, "plan", "tasks.d"), join(checkout, ".remudero"), state]) mkdirSync(dir, { recursive: true });
+  copyFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(checkout, ".remudero", "mounts.yaml"));
+  // No parked record, so no judge is ever started.
+  writeFileSync(join(checkout, "plan", "tasks.yaml"), "- id: W1-T9002\n  title: t\n  repo: remudero\n  type: implement\n  verify: auto\n  status: queued\n  depends_on: []\n");
+  const lines = [...OTHERS, ...JUDGED].map((r) => JSON.stringify(r));
+  writeFileSync(join(state, "ledger.2026-12-25T06-00-00-000Z.ndjson.gz"), gzipSync(`${lines.join("\n")}\n{"step":"verdict","torn\n`));
+  writeFileSync(join(state, "ledger.2026-12-25T05-00-00-000Z.ndjson.gz"), "not a gzip file");
+  writeFileSync(join(state, "ledger.ndjson"), `${JSON.stringify(row("fixture.live", "L", 7))}\n`);
+  return { root, checkout, ledger: join(state, "ledger.ndjson") };
+}
+
+test("W1-T19056: the release audit holds none of the week's other rows and gives the same answer", async (t) => {
+  const { root, checkout, ledger } = fleet(t);
+  const whole = auditMachineReleases(readLedgerUnionBounded(ledger));
+  assert.equal(whole.audit.releases, 2, "the fixture's rows reach the audit");
+  // The archive's manifest is built once from every line, one at a time. Built here, it is no part of what the run parses.
+  await rowsWithArchivedVerifyHumanVerdictsAsync(ledger, []);
+  const parse = JSON.parse;
+  const statePath = join(root, "state", "measurement-cadence-child.json");
+  // An earlier reader of the same run parses the lookalikes too, so those count from the audit's own step on.
+  const auditing = (): boolean => readFileSync(statePath, "utf8").includes('"release_audit"');
+  const parsed = { other: 0, alike: 0 };
+  JSON.parse = ((text: string, ...rest: []) => {
+    const value = parse(text, ...rest) as unknown;
+    const step = (value as Row | null)?.step;
+    if (step === NOISE) parsed.other += 1;
+    if (step === `${NOISE}.alike` && auditing()) parsed.alike += 1;
+    return value;
+  }) as typeof JSON.parse;
+  t.after(() => { JSON.parse = parse; });
+  let result: Awaited<ReturnType<typeof defaultVerifyHumanCadenceResult>> | undefined;
+  await measurementCadenceChildMain(statePath, "RUN-AUDIT", async () => {
+    result = await defaultVerifyHumanCadenceResult(checkout, { claudeBin: "/unused", root } as Config, "VH-TEST");
+    return {} as MeasurementCadenceRunResult;
+  });
+  JSON.parse = parse;
+  assert.notEqual(result?.status, "refused", result?.refusedReason);
+  assert.deepEqual(parsed, { other: 0, alike: OTHERS.length / 2 },
+    "a row of another step is dropped as text; one that carries a judged step's name is parsed once, to be dropped");
+  assert.deepEqual(readLedgerUnionBounded(ledger, { keep: isReleaseAuditLine }), JUDGED, "the audit is handed its own rows and no others");
+  const { releases, escalations, merged, failed, alerts } = whole.audit;
+  assert.deepEqual(result?.releaseAudit, { releases, escalations, merged, failed, alerts: alerts.map((a) => a.kind) });
+  assert.deepEqual(parse(readFileSync(join(root, "state", "verify-human-release-audit.json"), "utf8")), whole.state);
+  const recorded = parse(readFileSync(statePath, "utf8")) as { phase?: { verb: string } };
+  assert.equal(recorded.phase?.verb, "release_audit", "a run that dies here names the audit");
+});
+
+test("W1-T19056: the audit judges by the rows its filter lets through and by no other", () => {
+  const whole = auditMachineReleases([...OTHERS, ...JUDGED]);
+  for (const judged of JUDGED) {
+    assert.equal(isReleaseAuditLine(JSON.stringify(judged)), true, String(judged.step));
+    assert.notDeepEqual(auditMachineReleases(JUDGED.filter((r) => r !== judged)), whole, `${String(judged.step)} of ${String(judged.task_id)} counts`);
+  }
+  assert.deepEqual(auditMachineReleases(JUDGED), whole, "the others count for nothing");
+  for (const line of [JSON.stringify(OTHERS[0]), '{"step":"verdict","torn', 'null "verdict"', JSON.stringify({ reason: "verdict" })]) assert.equal(isReleaseAuditLine(line), false, line);
+});
+
+test("W1-T19056: a finished run's row holds the highest memory of each step", async (t) => {
+  const statePath = join(scratch(t), "measurement-cadence-child.json");
+  // The committed heap at each boundary, which is the end of the step before it.
+  const heap = [100, 700, 300, 250];
+  let reads = 0;
+  const committedBytes = (): number => heap[Math.min(reads++, heap.length - 1)]! * 1024 * 1024;
+  await measurementCadenceChildMain(statePath, "RUN-STEPS", async () => {
+    for (const step of ["first", "second", "third"]) noteMeasurementCadencePhase(step);
+    return { ruleEfficacy: "kept" } as unknown as MeasurementCadenceRunResult;
+  }, { committedBytes, everyMs: 60_000 });
+  const state = JSON.parse(readFileSync(statePath, "utf8")) as { result: MeasurementCadenceRunResult };
+  assert.deepEqual(buildMeasurementCadenceRow(state.result), { rule_efficacy: "kept", step_heap_peak_mb: { first: 700, second: 300, third: 250 } });
+});
+
+test("W1-T19056: a run that ends before its report names the step it was in and the memory of the steps before", async (t) => {
+  const root = scratch(t), statePath = join(root, "state", "measurement-cadence-child.json");
+  mkdirSync(join(root, "state"));
+  writeFileSync(join(root, "state", "ledger.ndjson"), "");
+  const hooks = buildMeasurementCadenceDaemonHooks({
+    config: { root } as Config, now: () => new Date(at(9)), modelTrials: [],
+    verifyHumanCadenceResult: async () => ({}) as Awaited<ReturnType<typeof defaultVerifyHumanCadenceResult>>,
+    successorWatch: async () => { throw new Error("the run ends here"); },
+  });
+  assert.equal(await measurementCadenceChildMain(statePath, "RUN-ENDS", hooks.runMeasurementCadence), 1);
+  const { phase, error } = JSON.parse(readFileSync(statePath, "utf8")) as { error: string; phase: { verb: string; stepPeaksMb: Record<string, number> } };
+  assert.equal(error, "the run ends here");
+  assert.equal(phase.verb, "successor_watch");
+  assert.deepEqual(Object.keys(phase.stepPeaksMb), ["routing_experiment_results", "model_trial_results", "routing_policy_estimates", "cost_export", "verify_human"]);
+  assert.ok(Object.values(phase.stepPeaksMb).every((mb) => mb > 0));
+});
