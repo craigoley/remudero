@@ -22,6 +22,7 @@ import { readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { readScoutLedgerRows } from "./scout-ledger-rows.js";
 import { exchangeRepeats, isAttemptEnd, isRepeatCause, REPEATS_READ_STEP, repeatFaults, repeatPhrase, repeatRows, type RepeatFault, type RepeatHeld, type RepeatPorts } from "./scout-repeats.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
@@ -70,8 +71,6 @@ const EXPECTED_RECOVERY_STEP = "inbox.draft_escalated";
 const DRAFT_ERROR_STEPS = new Set(["inbox.draft_error", "inbox.draft_escalation_error"]);
 /** W1-T12842: the author preflight's own verdict rows (scripts/preflight-author.mjs), named so a rename cannot drop them. */
 export const AUTHOR_PREFLIGHT_SYMPTOM_STEPS: readonly string[] = ["author_preflight.refused", "author_preflight.failed"];
-/** A raw-line prefilter for the ledger read, so only failure-shaped rows are ever parsed. */
-const FAILURE_ROW = /"step":"(?:inbox\.draft_(?:escalation_)?error|[^"]*(?:failed|refused|unavailable|escalated|unhealthy|over_(?:target|budget|limit|ceiling|bound|cap))[^"]*)"|"target_[a-z0-9_]+":/;
 
 /** W1-T17991: a step named for a value above its own limit. A word such as "exceeded" is left out: a wait that ran out is often healthy. */
 const OVER_LIMIT_STEP = /(?:^|[._])over_(?:target|budget|limit|ceiling|bound|cap)$/;
@@ -827,9 +826,7 @@ export function scoutGardenSpec(
     clock,
     repoRoot: deps.repoRoot,
     ledger: (sinceIso, steps) => {
-      const read = reader(deps.stateDir, steps === undefined
-        ? { sinceTs: sinceIso, pattern: FAILURE_ROW, refuseIncomplete: true }
-        : { sinceTs: sinceIso, step: steps, refuseIncomplete: true });
+      const read = readScoutLedgerRows(reader, deps.stateDir, sinceIso, steps);
       if (!read.ok) throw new Error(`scout gardener: incomplete ledger union: ${read.unread.join(", ")}`);
       return read.rows;
     },

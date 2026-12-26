@@ -817,6 +817,10 @@ sweep:
     value: true
     origin: "net-new"
 
+  armWipeTestAttemptDisposition:
+    value: false
+    origin: "net-new"
+
   # W1-T905: "repair the instance, FILE THE CLASS" (fb-1784842083584-6cc22a, second half). A
   # `sweep.disposed` row already NAMES a classified surface on its own `disposition` field
   # (mergeable/blocked-fixable/stale/blocked-ambiguous/dep-review/post-review/conflicted/wait —

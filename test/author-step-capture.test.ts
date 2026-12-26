@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, fstatSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -33,8 +33,8 @@ test('author step capture refuses malformed native receipts despite a successful
     let captures = 0;
     const result = mod.captureStepSync(process.execPath, ['-e', ''], {
       ...f, cwd: ROOT,
-      spawnCapture(_file: string, _args: string[], options: { input: string }) {
-        const request = JSON.parse(options.input);
+      spawnCapture(_file: string, _args: string[], options: { stdio: number[] }) {
+        const request = JSON.parse(readFileSync(options.stdio[0], 'utf8'));
         assert.equal(request.resultPath, f.resultPath);
         captures++;
         // The transport seam supplies the artifact; production still reads and validates it.
@@ -90,6 +90,50 @@ test('author step capture transports a large file list without packing it into o
   assert.equal(native.processGroup.closed, true);
   assert.ok(Number.isSafeInteger(native.processGroup.pid) && native.processGroup.pid > 0);
   assert.equal((result as { groupClosed?: boolean }).groupClosed, true);
+});
+
+test('W1-T18752 criterion 1: the capture helper gets its settings from a file, also when they exceed a pipe\'s buffer', () => {
+  const f = fixture();
+  const files = Array.from({ length: 3200 }, (_, i) => `test/${'x'.repeat(43)}-${i}.test.ts`);
+  let seen = 0;
+  const result = mod.captureStepSync(process.execPath, ['-e', '', ...files], { ...f, cwd: ROOT,
+    spawnCapture(_file: string, _args: string[], options: { input?: string; stdio: number[] }) {
+      assert.equal(options.input, undefined, 'no pipe carries the settings');
+      const fd = options.stdio[0];
+      assert.ok(fstatSync(fd).isFile(), 'descriptor 0 is a regular file, not a pipe');
+      const text = readFileSync(fd, 'utf8');
+      seen = Buffer.byteLength(text);
+      assert.equal(JSON.parse(text).args.length, 3202);
+      writeFileSync(f.resultPath, JSON.stringify({ version: 1, status: 0, signal: null, outputComplete: true }));
+      return { status: 0, signal: null };
+    } });
+  assert.ok(seen > 65536, 'positive corpus exceeds a pipe buffer');
+  assert.equal(result.error, undefined);
+  // A real helper that never reads still cannot block the writer: the settings sit in a file.
+  const real = fixture();
+  const done = mod.captureStepSync(process.execPath, ['-e', 'process.exitCode=3', ...files], { ...real, cwd: ROOT });
+  assert.equal(done.status, 3);
+});
+
+test('W1-T18752 criterion 2: the settings file is private and does not outlive the helper', () => {
+  const settingsOf = (root: string) => readdirSync(root).filter((name) => name.endsWith('.settings'));
+  for (const kind of ['ok', 'exit', 'throw', 'real']) {
+    const f = fixture();
+    let privateMode = false;
+    const run = () => mod.captureStepSync(process.execPath, ['-e', ''], { ...f, cwd: ROOT,
+      ...(kind === 'real' ? {} : { spawnCapture(_file: string, _args: string[], options: { stdio: number[] }) {
+        const names = settingsOf(f.root);
+        assert.equal(names.length, 1, 'the settings file exists while the helper runs');
+        privateMode = (fstatSync(options.stdio[0]).mode & 0o077) === 0;
+        if (kind === 'throw') throw new Error('spawn refused');
+        if (kind === 'ok') writeFileSync(f.resultPath, JSON.stringify({ version: 1, status: 0, signal: null, outputComplete: true }));
+        return { status: kind === 'exit' ? 9 : 0, signal: null };
+      } }) });
+    const result = run();
+    if (kind !== 'real') assert.ok(privateMode, 'the settings file is private');
+    assert.deepEqual(settingsOf(f.root), [], `no settings file remains (${kind})`);
+    if (kind === 'exit' || kind === 'throw') assert.ok(result.error, 'the failure is still reported');
+  }
 });
 
 test('author step capture treats a receipt without closure proof as an unclosed group', () => {
@@ -193,13 +237,14 @@ test('author step capture parent tracking is opt-in or inherited only from its i
       const result = mod.captureStepSync(process.execPath, ['-e', ''], { ...f, cwd: ROOT,
         // An injected child environment must not activate inheritance in this caller.
         env: { ...process.env, [PARENT_ENV]: String(process.ppid) }, trackParent: entry.option,
-        spawnCapture(_file: string, _args: string[], options: { input: string; detached?: boolean; stdio?: string[] }) {
+        spawnCapture(_file: string, _args: string[], options: { detached?: boolean; stdio: Array<number | string> }) {
           calls++;
-          const config = JSON.parse(options.input);
+          const config = JSON.parse(readFileSync(options.stdio[0] as number, 'utf8'));
           assert.equal(config.trackParent, entry.tracked);
           assert.equal(config.parentPid, entry.tracked ? process.pid : null);
           assert.equal(options.detached, entry.tracked ? true : undefined);
-          assert.deepEqual(options.stdio, entry.tracked ? ['pipe', 'inherit', 'inherit'] : undefined);
+          assert.equal(typeof options.stdio[0], 'number', 'the settings arrive on descriptor 0 as a file');
+          assert.deepEqual(options.stdio.slice(1), entry.tracked ? ['inherit', 'inherit'] : ['pipe', 'pipe']);
           writeFileSync(f.resultPath, JSON.stringify({ version: 1, status: 0, signal: null, outputComplete: true }));
           return { status: 0, signal: null };
         } });
