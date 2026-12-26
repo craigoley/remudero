@@ -6590,8 +6590,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // Capture each terminal report before a repair continuation replaces it.
       const reportText = worker.text || worker.blocks.at(-1) || "";
       const parsed = parseWorkerPapercuts(reportText);
-      if (parsed.tools.length === 0) return worker;
-      const paths = parsed.tools.filter(isPapercutRepositoryPath);
+      if (parsed.papercuts.length === 0) return worker;
+      const paths = parsed.papercuts.map((papercut) => papercut.tool).filter(isPapercutRepositoryPath);
       const identifyTool = paths.length === 0
         ? (knownTools ??= host.papercutTool(installRoot))
         : host.papercutTool(installRoot, await readReportedToolPaths(paths));
@@ -6599,9 +6599,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         taskClass, provider: worker.provider ?? implementMount.provider ?? "claude",
       });
       for (const row of papercuts.rows) {
-        if (countedPapercuts.has(row.tool_fingerprint)) continue;
+        // Once per run for each tool and symptom, so a second, different problem with one tool still counts.
+        const counted = `${row.tool_fingerprint}:${row.symptom}`;
+        if (countedPapercuts.has(counted)) continue;
         log(WORKER_PAPERCUT_STEP, row);
-        countedPapercuts.add(row.tool_fingerprint);
+        countedPapercuts.add(counted);
       }
       return worker;
     };

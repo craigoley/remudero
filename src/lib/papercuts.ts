@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join, relative } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
+import { PAPERCUT_SYMPTOMS, type PapercutSymptom } from "./compaction.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { isLandingRef, stagedTaskFileOrigins } from "./feedback-landing.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
@@ -94,34 +95,50 @@ export function papercutToolResolver(
 }
 
 const fingerprintOf = (name: string): string => createHash("sha256").update(name).digest("hex");
+/** W1-T19086: what makes two reports the same problem. A tool alone does not: two unrelated complaints about it once
+ *  counted as one, and the filed task could not say what to fix. */
+const findingFingerprint = (tool: string, symptom: string): string => fingerprintOf(`${tool}\n${symptom}`);
 const originOf = (fingerprint: string): string => `papercut:${fingerprint}`;
 const filingKey = (fingerprint: string): string => fingerprint.slice(0, 16);
 
+type WorkerPapercutRow = { tool: string; tool_fingerprint: string; symptom: PapercutSymptom; task_class: string; provider: string };
+
 export function workerPapercutRows(
-  parsed: { tools: readonly string[]; missingTool: number },
+  parsed: { papercuts: ReadonlyArray<{ tool: string; symptom: PapercutSymptom }>; missingTool: number },
   identifyTool: PapercutToolResolver,
   context: { taskClass: string; provider: string },
-): { rows: Array<{ tool: string; tool_fingerprint: string; task_class: string; provider: string }>; refused: number } {
-  const rows: Array<{ tool: string; tool_fingerprint: string; task_class: string; provider: string }> = [];
+): { rows: WorkerPapercutRow[]; refused: number } {
+  const rows: WorkerPapercutRow[] = [];
   let refused = parsed.missingTool;
-  for (const name of parsed.tools) {
+  for (const { tool: name, symptom } of parsed.papercuts) {
     const tool = identifyTool(name, context.provider);
     if (tool === undefined) {
       refused++;
       continue;
     }
     rows.push({
-      tool: tool.name, tool_fingerprint: fingerprintOf(tool.name),
+      tool: tool.name, tool_fingerprint: fingerprintOf(tool.name), symptom,
       task_class: context.taskClass, provider: context.provider,
     });
   }
   return { rows, refused };
 }
 
+type ListedSymptom = (typeof PAPERCUT_SYMPTOMS)[number];
+/** The runs behind a finding, each with what its row says about where to look: the provider and the day. */
+type ReportingRuns = Map<string, { provider: string; day: string }>;
 interface Recurrence {
   tool: Pick<PapercutTool, "name">;
+  symptom: ListedSymptom;
+  /** Of the tool and the symptom together. */
   fingerprint: string;
-  runs: Set<string>;
+  runs: ReportingRuns;
+}
+/** A tool that several runs named without any two naming the same symptom: counted, never filed. */
+interface UnsharedReports {
+  tool: string;
+  runs: number;
+  unlisted: number;
 }
 interface EligibleRecurrence extends Recurrence {
   tool: PapercutTool;
@@ -129,6 +146,7 @@ interface EligibleRecurrence extends Recurrence {
 interface PapercutInventory {
   shadow: boolean;
   recurring: Recurrence[];
+  unshared: UnsharedReports[];
   unfiled: EligibleRecurrence[];
 }
 interface PapercutAction extends GardenAction<typeof LANDING_CLASS> {
@@ -157,25 +175,42 @@ function startShadow(stateDir: string, clock: Clock): void {
   writeAtomic(shadowStartPath(stateDir), clock.iso() + "\n");
 }
 
-function findRecurrences(rows: readonly Record<string, unknown>[], identifyTool: PapercutToolResolver): Recurrence[] {
+function findRecurrences(
+  rows: readonly Record<string, unknown>[], identifyTool: PapercutToolResolver,
+): Pick<PapercutInventory, "recurring" | "unshared"> {
   const byFingerprint = new Map<string, Recurrence>();
+  const byTool = new Map<string, { runs: Set<string>; unlisted: Set<string> }>();
   for (const row of rows) {
     if (row.step !== WORKER_PAPERCUT_STEP || typeof row.tool !== "string" || typeof row.run_id !== "string" || !/^[\w.-]+$/.test(row.run_id)) continue;
     const name = row.tool;
     // Path receipts were checked against the install tree at intake. Their historical
     // identity survives removal; filing checks the current owner separately.
     if (!isPapercutRepositoryPath(name) && identifyTool(name)?.name !== name) continue;
-    const fingerprint = fingerprintOf(name);
-    if (row.tool_fingerprint !== fingerprint) continue;
-    let found = byFingerprint.get(fingerprint);
-    if (!found) {
-      found = { tool: { name }, fingerprint, runs: new Set() };
-      byFingerprint.set(fingerprint, found);
+    if (row.tool_fingerprint !== fingerprintOf(name)) continue;
+    const named = byTool.get(name) ?? { runs: new Set(), unlisted: new Set() };
+    byTool.set(name, named);
+    named.runs.add(row.run_id);
+    // A row from before W1-T19086 carries no symptom, and reads like one whose word was not on the list.
+    const symptom = PAPERCUT_SYMPTOMS.find((word) => word === row.symptom);
+    if (symptom === undefined) {
+      named.unlisted.add(row.run_id);
+      continue;
     }
-    found.runs.add(row.run_id);
+    const fingerprint = findingFingerprint(name, symptom);
+    const found = byFingerprint.get(fingerprint) ?? { tool: { name }, symptom, fingerprint, runs: new Map() };
+    byFingerprint.set(fingerprint, found);
+    if (!found.runs.has(row.run_id)) found.runs.set(row.run_id, {
+      provider: typeof row.provider === "string" && /^[\w-]+$/.test(row.provider) ? row.provider : "provider unknown",
+      day: /^\d{4}-\d{2}-\d{2}(?=T)/.exec(String(row.ts))?.[0] ?? "day unknown",
+    });
   }
-  return [...byFingerprint.values()].filter((item) => item.runs.size >= 2)
-    .sort((a, b) => a.tool.name.localeCompare(b.tool.name));
+  const recurring = [...byFingerprint.values()].filter((item) => item.runs.size >= 2)
+    .sort((a, b) => a.tool.name.localeCompare(b.tool.name) || a.symptom.localeCompare(b.symptom));
+  const shared = new Set(recurring.map((item) => item.tool.name));
+  const unshared = [...byTool].filter(([tool, { runs }]) => runs.size >= 2 && !shared.has(tool))
+    .map(([tool, { runs, unlisted }]) => ({ tool, runs: runs.size, unlisted: unlisted.size }))
+    .sort((a, b) => a.tool.localeCompare(b.tool));
+  return { recurring, unshared };
 }
 
 /** Remember accepted shared-lane filings after their spool or rotated ledger can disappear. */
@@ -219,10 +254,10 @@ async function readPapercutInventory(
   if (!evidence.ok) throw new Error("papercuts: the worker report ledger is incomplete");
   if (previousStart === undefined) startShadow(deps.stateDir, clock);
   const identifyCommand = await ports.identifyTool();
-  const recurring = findRecurrences(evidence.rows, identifyCommand);
-  if (shadow) return { shadow, recurring, unfiled: [] };
+  const { recurring, unshared } = findRecurrences(evidence.rows, identifyCommand);
+  if (shadow) return { shadow, recurring, unshared, unfiled: [] };
   const accepted = acceptedFilingKeys(deps.stateDir, evidence.rows);
-  if (recurring.length === 0) return { shadow, recurring, unfiled: [] };
+  if (recurring.length === 0) return { shadow, recurring, unshared, unfiled: [] };
 
   // Public spool entries can disappear as soon as the landing fetches their merged bytes.
   // Read the fetched ref after the staged snapshot, even if this child's checkout still lags.
@@ -234,7 +269,7 @@ async function readPapercutInventory(
     const tool = resolveOwner(item.tool.name);
     if (tool?.name === item.tool.name) eligible.push({ ...item, tool });
   }
-  if (eligible.length === 0) return { shadow, recurring, unfiled: [] };
+  if (eligible.length === 0) return { shadow, recurring, unshared, unfiled: [] };
 
   const ops = await ports.readOpsPlan();
   if (ops.outcome === "unavailable") throw new Error(`papercuts: the ops plan is unavailable (${ops.reason})`);
@@ -243,26 +278,27 @@ async function readPapercutInventory(
   const tasks = ops.outcome === "ok" ? [...plan.tasks, ...ops.tasks] : plan.tasks;
   const alreadyFiled = new Set([...tasks.map((task) => task.origin), ...stagedOrigins]);
   const unfiled = eligible.filter((item) => !accepted.has(filingKey(item.fingerprint)) && !alreadyFiled.has(originOf(item.fingerprint)));
-  return { shadow, recurring, unfiled };
+  return { shadow, recurring, unshared, unfiled };
 }
 
 function renderFiling(state: PapercutAction, taskId: string): string {
-  const { tool, runs, fingerprint } = state.finding;
-  const regressionTitle = `${taskId}: reproduces and resolves the recurring ${tool.name} failure`;
+  const { tool, symptom, runs, fingerprint } = state.finding;
+  const reports = [...runs].sort(([a], [b]) => a.localeCompare(b)).map(([run, { provider, day }]) => `${run} (${provider}, ${day})`);
+  const regressionTitle = `${taskId}: reproduces and resolves the recurring ${tool.name} problem (${symptom})`;
   const preservationTitle = `${taskId}: existing successful use of ${tool.name} is preserved`;
   const regressionFile = newTestPath(`papercut-${fingerprint.slice(0, 16)}`, [tool.owner], "papercuts");
   const rendered = renderMachineShard({
     taskId,
-    title: `Fix the recurring worker tool problem with ${tool.name}`,
+    title: `Fix the recurring worker tool problem with ${tool.name}: ${symptom}`,
     origin: state.origin,
     files: [tool.owner, regressionFile],
     cost: runs.size,
-    design: "Find the original reports through the run IDs, reproduce the shared cause with an isolated regression test, and fix that cause. Return to the plan for rescoping if the observations prove distinct causes or a different owner.",
+    design: `Every cited run reported ${symptom} for ${tool.name}. Reproduce that symptom with an isolated regression test, starting from how the cited runs used the tool, and fix its cause. Return to the plan for rescoping if the observations prove distinct causes or a different owner.`,
     rationale: [
-      `Independent implement runs reporting friction with ${tool.name}: ${[...runs].sort().join(", ")}.`,
-      "The reports establish recurrence; inspect their evidence before choosing a repair.",
+      `Independent implement runs that reported ${symptom} for ${tool.name}: ${reports.join(", ")}.`,
+      "The reports establish recurrence and the symptom; inspect their evidence before choosing a repair.",
     ],
-    acceptance: [{ claim: "The common tool failure in the cited runs is reproduced and repaired", proof: `unit test: ${regressionTitle}` }],
+    acceptance: [{ claim: `The problem the cited runs share, ${symptom}, is reproduced and repaired`, proof: `unit test: ${regressionTitle}` }],
     invariants: { declared: [{
       slug: "successful-tool-use", statement: "The tool still works for its already-supported successful uses.",
       claim: "Existing successful use of the tool is preserved", proof: `unit test: ${preservationTitle}`, guard: true,
@@ -292,7 +328,8 @@ export function papercutGardenSpec(
     inventoryAsync: () => readPapercutInventory(deps, ports, clock),
     fingerprint: (inventory) => JSON.stringify([
       inventory.shadow,
-      inventory.recurring.map((item) => [item.fingerprint, [...item.runs].sort()]),
+      inventory.recurring.map((item) => [item.fingerprint, [...item.runs.keys()].sort()]),
+      inventory.unshared.map((item) => [item.tool, item.runs, item.unlisted]),
       inventory.unfiled.map((item) => item.fingerprint),
     ]),
     unfinished: (inventory) => inventory.unfiled.length > 0,
@@ -300,14 +337,17 @@ export function papercutGardenSpec(
       const refused = new Set(declined.map((target) => target.target));
       return inventory.unfiled.filter((item) => !refused.has(item.fingerprint)).map((finding) => ({
         class: LANDING_CLASS, target: finding.fingerprint, origin: originOf(finding.fingerprint), finding,
-        reason: `${finding.runs.size} independent worker reports named ${finding.tool.name}`,
+        reason: `${finding.runs.size} independent worker reports named ${finding.tool.name}: ${finding.symptom}`,
       }));
     },
     pendingTargets: (plan) => plan.actions.map((action) => ({ class: action.class, target: action.target })),
     scorecard: (inventory) => ({
       mode: inventory.shadow ? "shadow" : "filing",
       recurring_tools: inventory.recurring.map((item) => ({
-        tool: item.tool.name, tool_fingerprint: item.fingerprint, distinct_runs: item.runs.size,
+        tool: item.tool.name, tool_fingerprint: fingerprintOf(item.tool.name), symptom: item.symptom, distinct_runs: item.runs.size,
+      })),
+      unshared_tools: inventory.unshared.map((item) => ({
+        tool: item.tool, distinct_runs: item.runs, unlisted_runs: item.unlisted,
       })),
     }),
     landingRefusal: machineShardLandingGuard(deps),
@@ -326,7 +366,7 @@ export function papercutGardenSpec(
         paths: files.map((file) => file.path),
         title: "chore(plan): file recurring worker tool problems",
         body: [
-          "Independent worker reports establish one recurring problem per tool.",
+          "Independent worker reports establish each recurring problem: one tool with one symptom.",
           "", "## Acceptance", "",
           ...files.flatMap((file) => [
             `- claim: ${file.origin} has one task for the shared root cause`,

@@ -155,7 +155,10 @@ async function fixture(t: TestContext) {
   };
 }
 
-const reported = (tool: string) => `REPORT\nPAPERCUT: tool=${tool} | tried=private-dir/token | expected=ok | happened=secret marker | suggested-fix=private fix`;
+const reported = (tool: string, symptom = "crashed") => `REPORT\nPAPERCUT: tool=${tool} | symptom=${symptom} | tried=private-dir/token | expected=ok | happened=secret marker | suggested-fix=private fix`;
+
+/** The identity a finding is filed under: the tool and the symptom its runs share. */
+const findingOf = (tool: string, symptom = "crashed") => createHash("sha256").update(`${tool}\n${symptom}`).digest("hex");
 
 test("W1-T15815: a PAPERCUT line naming no tool is refused", async t => {
   const f = await fixture(t);
@@ -265,7 +268,7 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
   f.logReport("run-two", reported("git"));
   await f.pass();
   assert.deepEqual(f.scorecards.at(-1)?.recurring_tools, [{
-    tool: "git", tool_fingerprint: JSON.parse(firstRun.split("\n")[0]!).tool_fingerprint,
+    tool: "git", tool_fingerprint: JSON.parse(firstRun.split("\n")[0]!).tool_fingerprint, symptom: "crashed",
     distinct_runs: 2,
   }]);
   assert.equal(f.scorecards.at(-1)?.mode, "shadow");
@@ -286,7 +289,7 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
   assert.match(task!.origin!, /^papercut:[a-f0-9]{64}$/);
   assert.equal(task!.files?.[0], "src/lib/worktree-git.ts");
   assert.equal(task!.verify, "human");
-  assert.match(text, /run-one, run-two/);
+  assert.match(text, /run-one \(claude, \d{4}-\d{2}-\d{2}\),\s+run-two \(claude, \d{4}-\d{2}-\d{2}\)/);
   assert.doesNotMatch(text, /private-dir|secret marker|private fix/);
 
   f.merge(true);
@@ -312,7 +315,7 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
     const path = f.landings[0]!.paths[0]!;
     const [task] = loadPlanFromYaml(readFileSync(join(f.root, path), "utf8"), path).tasks;
     assert.equal(task?.files?.[0], "src/lib/worker-provider.ts");
-    assert.match(task?.title ?? "", /run_check$/);
+    assert.match(task?.title ?? "", /run_check: crashed$/);
   });
 
   await t.test("a tracked script round-trips through the ledger to its own shard", async t => {
@@ -327,7 +330,7 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
     const path = f.landings[0]!.paths[0]!;
     const [task] = loadPlanFromYaml(readFileSync(join(f.root, path), "utf8"), path).tasks;
     assert.equal(task?.files?.[0], BOOT_SCRIPT);
-    assert.match(task?.title ?? "", /scripts\/core-boot-causes\.mts$/);
+    assert.match(task?.title ?? "", /scripts\/core-boot-causes\.mts: crashed$/);
   });
 
   await t.test("removed tools retain their measured recurrence and cannot own a new filing", async t => {
@@ -340,7 +343,7 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
     }
     f.removeTools([BOOT_SCRIPT, REMOVED_WORKFLOW]);
     const forgedAlias = `./${REMOVED_WORKFLOW}`;
-    const baseRow = { step: f.WORKER_PAPERCUT_STEP, task_id: "W1-T1000", provider: "claude", task_class: "src" };
+    const baseRow = { step: f.WORKER_PAPERCUT_STEP, task_id: "W1-T1000", symptom: "crashed", provider: "claude", task_class: "src" };
     const write = (run_id: string, tool: string, tool_fingerprint: string) =>
       appendLedger(f.ledger, { ...baseRow, run_id, tool, tool_fingerprint }, { clock: f.clock });
     write("run-wrong-hash", REMOVED_WORKFLOW, "0".repeat(64));
@@ -428,7 +431,7 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
     f.after(DAY);
     f.logReport("run-one", reported("git"));
     f.logReport("run-two", reported("git"));
-    const { tool_fingerprint: fingerprint } = JSON.parse(readFileSync(f.ledger, "utf8").split("\n")[0]!);
+    const fingerprint = findingOf("git");
     const name = `W1-T9999-papercut-${fingerprint.slice(0, 16)}.yaml`;
     const candidate = `plan/tasks.d/${name}`;
     const apparentReceipt = { branch: "task-files-landing", pr_url: url, files: [candidate] };
@@ -491,6 +494,95 @@ test("W1-T15815: two runs reporting the same tool fingerprint file one task", as
   });
 });
 
+const ledgerRows = (path: string) => readFileSync(path, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
+
+test("tool-symptom criterion 1: a reported symptom from the list reaches its ledger row", async t => {
+  const f = await fixture(t);
+  assert.ok(compaction.PAPERCUT_SYMPTOMS.length > 1);
+  const [example] = /`PAPERCUT: tool=[^`]*`/.exec(compaction.PAPERCUT_REPORT_CONTRACT) ?? [];
+  assert.match(example ?? "", /\| symptom=<word> \|/, "the contract asks for the word on the line itself");
+  for (const symptom of compaction.PAPERCUT_SYMPTOMS) {
+    assert.ok(compaction.PAPERCUT_REPORT_CONTRACT.includes(symptom), `the contract offers ${symptom}`);
+    assert.deepEqual(f.logReport(`run-${symptom}`, reported("git", symptom)), { recorded: 1, refused: 0 });
+    const row = ledgerRows(f.ledger).at(-1);
+    assert.equal(row.symptom, symptom);
+    assert.equal(row.tool, "git");
+  }
+  const lines = "REPORT\nPAPERCUT: tool=git | symptom=crashed\nPAPERCUT: tool=git | Symptom = Too-Slow | tried=x";
+  assert.deepEqual(f.logReport("run-both", lines), { recorded: 2, refused: 0 });
+  assert.deepEqual(ledgerRows(f.ledger).slice(-2).map(row => row.symptom), ["crashed", "too-slow"]);
+});
+
+test("tool-symptom criterion 2: two runs with one symptom file a task that names it", async t => {
+  const f = await fixture(t);
+  await f.pass();
+  f.after(DAY);
+  f.logReport("run-one", reported("git", "wrong-answer"));
+  f.logReport("run-two", reported("git", "wrong-answer"), "codex");
+  f.after(7 * DAY);
+  await f.pass();
+  assert.equal(f.landings.length, 1);
+  assert.equal(f.landings[0]!.paths.length, 1);
+  const path = f.landings[0]!.paths[0]!;
+  const [task] = loadPlanFromYaml(readFileSync(join(f.root, path), "utf8"), path).tasks;
+  assert.equal(task!.origin, `papercut:${findingOf("git", "wrong-answer")}`);
+  assert.equal(task!.title, "Fix the recurring worker tool problem with git: wrong-answer");
+  assert.match(task!.design ?? "", /reported wrong-answer for git/);
+  const day = new Date(START + DAY).toISOString().slice(0, 10);
+  const rationale = (task!.rationale ?? "").replace(/\s+/g, " ");
+  assert.ok(rationale.includes(`that reported wrong-answer for git: run-one (claude, ${day}), run-two (codex, ${day}).`), rationale);
+
+  f.merge(true);
+  f.after(8 * DAY);
+  f.logReport("run-three", reported("git", "timed-out"));
+  f.logReport("run-four", reported("git", "timed-out"));
+  await f.pass();
+  assert.equal(f.landings.length, 2, "a second symptom of a tool that was filed once is its own problem");
+  const second = f.landings[1]!.paths[0]!;
+  assert.match(loadPlanFromYaml(readFileSync(join(f.root, second), "utf8"), second).tasks[0]!.title, /git: timed-out$/);
+});
+
+test("tool-symptom criterion 3: different or missing symptoms file nothing and are counted", async t => {
+  const f = await fixture(t);
+  await f.pass();
+  f.after(DAY);
+  f.logReport("run-one", reported("git", "crashed"));
+  f.logReport("run-two", reported("git", "too-slow"));
+  f.logReport("run-one", "REPORT\nPAPERCUT: tool=gh | tried=x");
+  f.logReport("run-two", "REPORT\nPAPERCUT: tool=gh | tried=x");
+  f.logReport("run-lone", reported("npm", "crashed"));
+  const old = { step: f.WORKER_PAPERCUT_STEP, task_id: "W1-T1000", provider: "claude", task_class: "src",
+    tool: "node", tool_fingerprint: createHash("sha256").update("node").digest("hex") };
+  for (const run_id of ["run-old-one", "run-old-two"]) appendLedger(f.ledger, { ...old, run_id }, { clock: f.clock });
+  f.after(7 * DAY);
+  await f.pass();
+  const scorecard = f.scorecards.at(-1)!;
+  assert.equal(scorecard.mode, "filing");
+  assert.deepEqual(scorecard.recurring_tools, []);
+  assert.deepEqual(scorecard.unshared_tools, [
+    { tool: "gh", distinct_runs: 2, unlisted_runs: 2 },
+    { tool: "git", distinct_runs: 2, unlisted_runs: 0 },
+    { tool: "node", distinct_runs: 2, unlisted_runs: 2 },
+  ]);
+  assert.equal(f.opened(), 0);
+  assert.equal(f.mints(), 0);
+});
+
+test("tool-symptom criterion 4: invariant: symptom text outside the list never leaves the report", async t => {
+  const f = await fixture(t);
+  await f.pass();
+  f.after(DAY);
+  const outside = ["private-word", "crashed at /private-dir/token", "crashed, private-word", "", "constructor", "CRASHED!"];
+  for (const [index, symptom] of outside.entries()) f.logReport(`run-${index}`, reported("git", symptom));
+  const rows = ledgerRows(f.ledger).filter(row => row.step === f.WORKER_PAPERCUT_STEP);
+  assert.deepEqual(rows.map(row => row.symptom), outside.map(() => "unlisted"));
+  assert.doesNotMatch(readFileSync(f.ledger, "utf8"), /private|token|constructor|CRASHED/);
+  f.after(7 * DAY);
+  await f.pass();
+  assert.equal(f.landings.length, 0);
+  assert.doesNotMatch(JSON.stringify(f.scorecards.at(-1)), /private|token/);
+});
+
 test("W1-T15815: a silent report writes no papercut row", async t => {
   const f = await fixture(t);
   assert.deepEqual(f.logReport("run-silent", REPORT), { recorded: 0, refused: 0 });
@@ -535,7 +627,7 @@ test("a staged finding survives its spool cleanup while the Ops read still names
   f.after(2 * DAY);
   f.logReport("run-one", reported("git"));
   f.logReport("run-two", reported("git"));
-  const fingerprint = JSON.parse(readFileSync(f.ledger, "utf8").split("\n")[0]!).tool_fingerprint;
+  const fingerprint = findingOf("git");
   const staged = join(f.stateDir, "task-files-landing-pending", "plan", "tasks.d");
   mkdirSync(staged, { recursive: true });
   const path = join(staged, "W1-T8999-papercut-git.yaml");

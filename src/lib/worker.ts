@@ -91,6 +91,9 @@ import {
   isQualitySuspect,
   type CompactionEvent,
   type CompactionFailure,
+  PAPERCUT_SYMPTOMS,
+  UNLISTED_SYMPTOM,
+  type PapercutSymptom,
 } from "./compaction.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { readBoundedProcessCwdCensus, readContainerId, type ProcessCwdCensus } from "./process-cwd-census.js";
@@ -5728,9 +5731,10 @@ function isWorkerReportHeading(line: string): boolean {
 }
 
 /** Only anchored papercut lines within an implement REPORT are evidence. The four
- * descriptive fields stay in worker output and are never returned for ledgering. */
-export function parseWorkerPapercuts(text: string): { tools: string[]; missingTool: number } {
-  const tools: string[] = [];
+ * descriptive fields stay in worker output and are never returned for ledgering; the
+ * symptom is returned only as a word of the fixed list (W1-T19086). */
+export function parseWorkerPapercuts(text: string): { papercuts: Array<{ tool: string; symptom: PapercutSymptom }>; missingTool: number } {
+  const papercuts: Array<{ tool: string; symptom: PapercutSymptom }> = [];
   let missingTool = 0;
   let inReport = false;
   let fence: string | undefined;
@@ -5752,11 +5756,15 @@ export function parseWorkerPapercuts(text: string): { tools: string[]; missingTo
       const papercut = /^ {0,3}PAPERCUT:[ \t]*(.*)$/i.exec(line);
       if (!papercut) continue;
       const tool = /^tool[ \t]*=[ \t]*([^|]*)/i.exec(papercut[1]!)?.[1]?.trim();
-      if (tool) tools.push(tool);
-      else missingTool++;
+      if (!tool) {
+        missingTool++;
+        continue;
+      }
+      const word = /\|[ \t]*symptom[ \t]*=[ \t]*([^|]*)/i.exec(papercut[1]!)?.[1]?.trim().toLowerCase();
+      papercuts.push({ tool, symptom: PAPERCUT_SYMPTOMS.find((symptom) => symptom === word) ?? UNLISTED_SYMPTOM });
     }
   }
-  return { tools, missingTool };
+  return { papercuts, missingTool };
 }
 
 /** One id a worker's `LEARNINGS_USED` line named that was never injected into ITS run — refused
