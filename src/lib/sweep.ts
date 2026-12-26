@@ -16217,10 +16217,9 @@ export const DISPOSITION_RULES: readonly DispositionRule[] = [
     // W1-T13470 / W1-T12281 — a policy-only red waits for trusted CodeQL evidence. The configuration warning has its own observer.
     disposition: "wait",
     blocker: "security-unknown-hold",
-    when: (pr) => codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlConfigurationWarningWait(pr) ||
-      securityApiUnavailableWait(pr),
-    reason: (pr) => pr.securityMergePolicy?.reason === CODEQL_RESULT_MISSING
-      ? `security-merge-policy unknown at this head: ${CODEQL_RESULT_MISSING} — waiting for trusted CodeQL evidence at this head`
+    when: (pr) => codeqlResultWait(pr) || codeqlConfigurationWarningWait(pr) || securityApiUnavailableWait(pr),
+    reason: (pr) => codeqlResultWait(pr)
+      ? `security-merge-policy unknown at this head: ${pr.securityMergePolicy?.reason} — waiting for trusted CodeQL evidence at this head`
       : pr.securityMergePolicy?.reason === SECURITY_API_UNAVAILABLE ? SECURITY_API_UNAVAILABLE_WAIT_REASON
       : CODEQL_CONFIGURATION_WAIT_REASON,
   },
@@ -22678,6 +22677,7 @@ export const CODE_SCANNING_CONFIGURATION_WARNING_ESCALATED_STEP = "security.code
 const SECURITY_PRODUCER_REDISPATCHED_STEP = "security.producer_redispatched";
 const CODEQL_RESULT_MISSING = "trusted-exact-head-codeql-result-missing";
 const SECURITY_API_UNAVAILABLE = "security-api-unavailable";
+const SECURITY_ANALYSIS_PENDING = "security-analysis-pending";
 /** W1-T17505 — the producer's description on a PENDING status that waits for this head's CodeQL result. */
 const CODEQL_RESULT_MISSING_STATUS = `unknown: ${CODEQL_RESULT_MISSING}`;
 const SECURITY_API_UNAVAILABLE_WAIT_REASON = `security-merge-policy unknown at this head: ${SECURITY_API_UNAVAILABLE} — ` +
@@ -22700,6 +22700,11 @@ export interface SecurityMergeObservation {
 
 export function codeqlConfigurationWarningWait(pr: OpenPrView): boolean {
   return codeqlEvidenceWait(pr, CODEQL_CONFIGURATION_NOT_FOUND);
+}
+
+/** W1-T15960 — this head's CodeQL result is absent or still being analysed. */
+function codeqlResultWait(pr: OpenPrView): boolean {
+  return codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING) || codeqlEvidenceWait(pr, SECURITY_ANALYSIS_PENDING);
 }
 
 /** Hold only a positively named policy-only red with no independent review failure, cancelled check or exact-head alert. */
@@ -33661,11 +33666,11 @@ async function runSweepPinned(
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
         // W1-T14772: the same full-pass gate re-reads a security-api-unavailable wait.
-        // W1-T11776: and a missing CodeQL result, which is settled only once the decision allows the merge or blocks it.
+        // W1-T11776: and a missing or unfinished CodeQL result, settled only once the decision allows the merge or blocks it.
         if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
           if (codeqlConfigurationWarningWait(pr)) reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
           else if (securityApiUnavailableWait(pr)) reason = await observeSecurityApiUnavailable(deps, ledgerLines, pr, reason);
-          else if (codeqlEvidenceWait(pr, CODEQL_RESULT_MISSING)) reason = await redispatchOnSettledRead(deps, ledgerLines, pr, reason,
+          else if (codeqlResultWait(pr)) reason = await redispatchOnSettledRead(deps, ledgerLines, pr, reason,
             (decision) => decision.mergeAllowed || decision.state === "blocked");
         }
         dedupStandDownReason = reason;
