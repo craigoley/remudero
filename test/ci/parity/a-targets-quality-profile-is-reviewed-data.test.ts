@@ -158,10 +158,11 @@ test("W1-T15818: SUITE_REGISTRY entries are read from the profile file", (t) => 
   });
 });
 
-test("W1-T16389: oley-arcade has a reviewed suite and consumer preflight", () => {
+test("oley-arcade has a reviewed target-profiles row with its suite root", () => {
   const rows = targetProfiles().filter((row) => row.owner === "craigoley" && row.repo === "oley-arcade");
   assert.equal(rows.length, 1);
   assert.deepEqual(rows[0]!.suiteRoots, [{ root: "tests/", runner: "vitest" }]);
+  // Beside the suite root: the consumer preflight W1-T18748 requires, the same lint and test v0-word-archipelago runs.
   assert.deepEqual(rows[0]!.preflight, {
     kind: "consumer",
     scripts: { lint: "eslint", test: "vitest run" },
@@ -173,7 +174,7 @@ test("W1-T16389: oley-arcade has a reviewed suite and consumer preflight", () =>
   });
 });
 
-test("W1-T16389: an oley-arcade unit-test proof runs under its own suite", () => {
+test("an oley-arcade unit-test proof runs under its own suite", () => {
   const arcade = { owner: "craigoley", repo: "oley-arcade" };
   const proof = parseWhitelistedProof("unit test: tests/game-picker.test.tsx", arcade);
   assert.ok(proof, "the proof is not refused");
