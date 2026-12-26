@@ -11,12 +11,11 @@ import type { Mount } from "#src/lib/mounts.js";
 import { installPolicyPath, loadPolicy } from "#src/lib/policy.js";
 import { WorkerAbandonedError, type WorkerResult, type WorkerStreamObserver } from "#src/lib/worker.js";
 import { workerMarkerEnv } from "#src/lib/worker-containment.js";
-import { reclaimAbandonedWorker, runFixRung as runProductionFixRung } from "#src/run-task.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { workerResult } from "#test/helpers/pr-open-run.js";
-import { withDefaultTypecheckPort } from "#test/helpers/run-task-test.js";
+import { reclaimAbandonedWorker, runFixRung } from "#test/helpers/run-task-test.js";
 
-type Options = Parameters<typeof runProductionFixRung>[0];
+type Options = Parameters<typeof runFixRung>[0];
 type LedgerRow = Record<string, unknown>;
 
 const taskId = "W1-T15758";
@@ -46,7 +45,7 @@ function fixture(t: TestContext) {
   const rows = (): LedgerRow[] => readFileSync(ledgerPath, "utf8").trim().split("\n").filter(Boolean)
     .map((line) => JSON.parse(line) as LedgerRow);
   let spawns = 0;
-  const run = (runId: string, deps: Partial<Options["deps"]> = {}, runBranch = branch) => runProductionFixRung(withDefaultTypecheckPort({
+  const run = (runId: string, deps: Partial<Options["deps"]> = {}, runBranch = branch) => runFixRung({
     taskId,
     runId,
     task: { id: taskId, title: "fixture needs a fix" },
@@ -76,7 +75,7 @@ function fixture(t: TestContext) {
       account: (result) => result,
       ...deps,
     },
-  }));
+  });
   return { run, log, rows, spawns: () => spawns };
 }
 

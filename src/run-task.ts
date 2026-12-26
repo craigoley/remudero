@@ -8711,7 +8711,7 @@ async function priorFixDispatchHold(subject: FixSpawnSubject, ledger: FixSpawnLe
   const lastActivity = after.reduce((latest, row) => row.step === FIX_SPAWN_LATE_ACTIVITY && onBranch(row) &&
     typeof row.last_activity_ms === "number" ? Math.max(latest, row.last_activity_ms) : latest,
   typeof prior.last_activity_ms === "number" ? prior.last_activity_ms : Date.parse(String(prior.ts)));
-  const expired = typeof prior.bound_ms === "number" && Date.now() - lastActivity > prior.bound_ms;
+  const expired = typeof prior.bound_ms === "number" && systemClock.now() - lastActivity > prior.bound_ms;
   if (!reclaimed && !expired) {
     return { prior_run_id: prior.run_id, reason: "prior abandoned fix worker has no confirmed reclaim and has not passed its activity bound" };
   }
@@ -8753,7 +8753,7 @@ async function spawnFixWorkerForRound(
   let lastActivityMs: number | undefined;
   const noteAbandonment = (fields: Record<string, unknown>) => {
     abandoned = true;
-    deps.log(FIX_SPAWN_ABANDONED, { ...subject, ...fields, last_activity_ms: lastActivityMs ?? Date.now() });
+    deps.log(FIX_SPAWN_ABANDONED, { ...subject, ...fields, last_activity_ms: lastActivityMs ?? systemClock.now() });
   };
   // The main spawn already supplies its tail observer. Follow-ups without an observer keep their provider's default.
   const track: WorkerStreamObserver = (event) => {
@@ -8769,7 +8769,7 @@ async function spawnFixWorkerForRound(
   } catch (error) {
     if (!(error instanceof WorkerAbandonedError)) throw error;
     const evidence = error.evidence;
-    lastActivityMs = evidence.lastStateMs ?? lastActivityMs ?? Date.now() - evidence.elapsedMs;
+    lastActivityMs = evidence.lastStateMs ?? lastActivityMs ?? systemClock.now() - evidence.elapsedMs;
     noteAbandonment({ reason: error.message, reason_class: error.reasonClass,
       elapsed_ms: evidence.elapsedMs, bound_ms: evidence.boundMs });
     throw error;
