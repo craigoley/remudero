@@ -32,6 +32,12 @@ export interface CampaignProgress {
  *  cycle) and exported here as the one list the writer validates against and the projection reads. */
 export { CAMPAIGN_SHARD_EVENTS, type CampaignShardEvent };
 
+/** W1-T16637: pure; whether ledger rows hold a `campaign.promoted` row for the campaign. A campaign with none is still
+ *  shadow. The writer in campaigns.ts gates on the same step, but cannot import this module (it imports campaigns.ts). */
+export function campaignPromoted(rows: readonly Record<string, unknown>[], campaignId: string): boolean {
+  return rows.some((r) => r.campaign_id === campaignId && r.step === "campaign.promoted");
+}
+
 const STATE_OF: Readonly<Record<CampaignShardEvent, CampaignRepoState>> = {
   filed: "filed", pr_open: "pr-open", merged: "merged", refused: "refused",
 };

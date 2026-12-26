@@ -4925,7 +4925,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       try {
         const body = await (deps.fetchPrBody ?? host.fetchPrBodyViaGh)(opts.prUrl);
         const fresh = await deps.runReview({
-          ...opts.reviewBase, prUrl: opts.prUrl, headRefName: opts.branch, task: opts.task, report: body,
+          ...opts.reviewBase, prUrl: opts.prUrl, headRefName: opts.branch, task: withoutOpsCatalogSource(opts.task), report: body,
           reportIsSubstitute: false, reviewInputBody: body, settingsFile: opts.settingsFile,
           config: opts.config, budgetUsd: opts.budgetUsd, log: deps.log, say: deps.say,
           account: deps.account, reviewerClockBoundMs: opts.reviewerClockBoundMs,
@@ -5979,7 +5979,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               ...opts.reviewBase,
               prUrl: opts.prUrl,
               headRefName: opts.branch,
-              task: repairTask,
+              task: withoutOpsCatalogSource(repairTask),
               report: repairedBody,
               reportIsSubstitute: false,
               reviewInputBody: repairedBody,

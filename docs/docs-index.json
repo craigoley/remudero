@@ -794,6 +794,12 @@
       "grepHint": "W1-T15534 authoritative task record"
     },
     {
+      "path": "docs/forensics/followup-w1-t15617-stand-down-map.md",
+      "title": "Conflict-gardener, stand-down and required-checks code map",
+      "summary": "A docs-only map of where the conflict gardener, the stand-down writers and the required-checks readers live. Line numbers are at this HEAD and drift; search by…",
+      "grepHint": "Conflict-gardener, stand-down and required-checks code map"
+    },
+    {
       "path": "docs/forensics/followup-w1-t16705-authoritative-record.md",
       "title": "W1-T16705 authoritative record",
       "summary": "AUTHORITATIVE RECORD FINDING: unresolved. The ops-catalog lookup could not be run from this worker, so",
@@ -2106,6 +2112,12 @@
       "title": "Trace and document the existing escalation close path for sweep reuse",
       "summary": "The sweep closes resolved escalation issues through the async issue gateway.",
       "grepHint": "Trace and document the existing escalation close path for sweep reuse"
+    },
+    {
+      "path": "docs/research/expiring-updated-at-pairings.md",
+      "title": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read",
+      "summary": "Task W1-T15756. Measured on 2026-12-26 at commit `135383b124`. This is a record of what is in the tree. It names no",
+      "grepHint": "Literal `updated_at` stamps, the 14-day stale rule, and the dates the census cannot read"
     },
     {
       "path": "docs/research/fix-round-weakening-map.md",
