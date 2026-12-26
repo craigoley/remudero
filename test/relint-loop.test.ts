@@ -1065,7 +1065,10 @@ test("TRIAGE LANE: an unavailable plan linter records its reason", async () => {
 // ── W1-T19134: the plan lane reads such a refusal the same way ───────────────────────────────────────────────
 
 /** The outcome lintPlanForReview gives for a child that ran and turned the plan down by name. */
-const refusedBy = (reason: string): PlanLintOutcome => ({ ran: false, reason, refused: true });
+function refusedBy(reason: string): PlanLintOutcome {
+  const outcome = { ran: false as const, reason, refused: true as const };
+  return outcome;
+}
 const PENDING_REFUSAL = (id: string): string => `${id}: task ${id}: invalid status 'pending'`;
 
 test("W1-T19134 criterion 1: a plan-lane load refusal naming a reserved id is redrafted, not recorded as unavailable", async () => {
