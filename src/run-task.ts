@@ -413,6 +413,7 @@ import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGarden
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
 import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
+import { sampleChildCpu } from "./lib/run-child-cpu.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenPacingDueAsync, lowYieldGardenPass, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
@@ -28405,7 +28406,9 @@ async function gardenRunCommand(rest: string[], source: { repoRoot?: string }): 
   const opsCatalog = opsCache ? await keptDestinationOpsCatalog(join(config.root, "state")) : undefined;
   const ctx: GardenBuildContext = { config, repoRoot: source.repoRoot ?? repoRoot, owner: self.owner, repo: self.repo, log, raiseDuplicate,
     ...(opsCatalog ? { opsCatalog } : {}) };
-  return await runRegisteredGardenPass(name, rest.slice(2), { ...ctx, ...gardenTargetContext(name, repoFlag, self, config.root, planFlag) });
+  return await sampleChildCpu({ run_id: runId, task_id: "DAEMON", kind: `garden ${name}` },
+    () => runRegisteredGardenPass(name, rest.slice(2), { ...ctx, ...gardenTargetContext(name, repoFlag, self, config.root, planFlag) }),
+    (row) => appendLedger(ledgerPath, row));
 }
 
 export function sweepPrTerminalRung(github: Pick<GitHub, "prByRef">, ledgerPath: string, runId: string, // W1-T5318
