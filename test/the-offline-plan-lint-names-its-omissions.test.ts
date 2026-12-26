@@ -49,7 +49,8 @@ function warmTransformCache(coverage: boolean): string {
   ], {
     cwd: root,
     env: { HOME: root, TMPDIR: root, PATH: process.env.PATH ?? "", LANG: "C", TZ: "UTC",
-      ...(coverage ? { NODE_V8_COVERAGE: join(root, "coverage") } : {}) },
+      // Node forwards its coverage directory if the child environment omits the key.
+      NODE_V8_COVERAGE: coverage ? join(root, "coverage") : "" },
     timeout: 60_000,
   });
   const cache = tsxCachePath(root);
@@ -123,8 +124,8 @@ async function withDependencyCreditFixture(
       LANG: "C", TZ: "UTC", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null",
       GIT_AUTHOR_NAME: FIXTURE_IDENTITY.name, GIT_AUTHOR_EMAIL: FIXTURE_IDENTITY.email,
       GIT_COMMITTER_NAME: FIXTURE_IDENTITY.name, GIT_COMMITTER_EMAIL: FIXTURE_IDENTITY.email,
-      // Preserve only native coverage output routing, not credentials or admission-bypass variables.
-      ...(process.env.NODE_V8_COVERAGE ? { NODE_V8_COVERAGE: process.env.NODE_V8_COVERAGE } : {}),
+      // Keep shard coverage writes out of the timed child. Coverage tests set a private path.
+      NODE_V8_COVERAGE: "",
     };
     checkout.addRemote("origin", "https://github.com/fixture-owner/remudero.git");
     writeFileSync(join(root, "src/value.ts"), "export const fixtureValue = 1;\n");
@@ -331,6 +332,18 @@ for (const source of ["trailer", "head-branch"] as const) {
     });
   });
 }
+
+test("W1-T17572 pins the cause of the intermittent failure", async t => {
+  await withTempDir("offline-lint-shard-coverage", async shardCoverage => {
+    t.mock.property(process, "env", { ...process.env, NODE_V8_COVERAGE: shardCoverage });
+    await withDependencyCreditFixture(t, f => {
+      f.store(nativeFixtureCredit("head-branch"));
+      const result = f.offline();
+      assert.equal(result.code, 0, result.output);
+      assert.deepEqual(readdirSync(shardCoverage), [], "the timed child must not write shard coverage reports");
+    });
+  });
+});
 
 const closedCreditCases: Array<{
   name: string; seed: (f: DependencyCreditFixture) => void; reason: RegExp;
