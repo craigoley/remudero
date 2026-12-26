@@ -8925,7 +8925,7 @@ function deliveredFailureView(
 export const REVIEW_RERUN_CONTRADICTION_STEP = "sweep.review_rerun_contradiction";
 
 /** W1-T12994 — why a review the disposition asked for did not start. */
-export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed";
+export type ReviewDedupCause = "delivered" | "pending-claim" | "refused" | "backoff" | "claimed" | "merged";
 
 const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   delivered: "a verdict is already recorded delivered for this head and input",
@@ -8933,6 +8933,7 @@ const REVIEW_NOT_STARTED_CAUSE: Record<ReviewDedupCause, string> = {
   refused: "a review post was already refused for this head and input",
   backoff: "the review retry is inside its backoff",
   claimed: "a review of this head and input is already claimed",
+  merged: "the ledger records this pull request merged",
 };
 
 /** W1-T12994 — the disposition's sentence once its review did not start: it no longer says a review is being run, and it names
@@ -30633,6 +30634,14 @@ async function runSweepPinned(
     registration.reviewKey = reviewKey;
     try {
       const freshLines = readLedger(deps.ledgerPath);
+      // W1-T9908: a merge is final. It is matched by URL, because two repositories can share a PR number.
+      const prKey = prUrlKey(pr.prUrl);
+      const merge = prKey && freshLines.find(row => isMergedLedgerRow(row) && prUrlKey(row.pr_url) === prKey);
+      if (merge) {
+        claimedReviewKeys.delete(reviewKey);
+        return { ok: false, deduped: true, cause: "merged",
+          reason: `PR #${pr.prNumber} is recorded merged (${merge.step} at ${merge.ts}) — no review is admitted for a merged PR` };
+      }
       const fresh = priorActionsFromLedger(freshLines, openPrs, deps.sampleLoad, now);
       const proofWait = fresh.reviewProofWait.get(reviewKey);
       if (proofWait !== undefined) {
