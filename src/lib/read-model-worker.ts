@@ -1682,7 +1682,14 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     const home = slots[0];
     if (home === undefined || home.db === undefined || home.lease === undefined) return;
     const db = home.db;
-    withWriteTransaction(db, home.lease, () => persistBodyInTransaction(db, entry));
+    const write = (): void => withWriteTransaction(db, home.lease!, () => persistBodyInTransaction(db, entry));
+    try { write(); }
+    catch (error) {
+      // W1-T19112: a competing writer (the projector) that held the file past one busy deadline is transient; one more
+      // deadline's wait ends most of those failures. Every other failure, and a second busy one, still propagates and is logged.
+      if (((error as { errcode?: number }).errcode ?? 0) % 256 !== 5) throw error;
+      write();
+    }
   }
 
   const costKey = (unit: ViewUnit): string => `view_cost:${JSON.stringify([unit.view.name, unit.slot?.instance.name ?? null])}`;
