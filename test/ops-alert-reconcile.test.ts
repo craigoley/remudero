@@ -12,17 +12,22 @@
  * fixture that already carries the state being asserted.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, it } from "node:test";
+import { parse as parseYaml } from "yaml";
 
-import { captureFeedback, feedbackDir, listFeedback } from "../src/lib/feedback.js";
+import { captureFeedback, feedbackDir, listFeedback, stageFeedbackCapture } from "../src/lib/feedback.js";
+import { queuedFeedbackDir, queuedFeedbackLandings } from "../src/lib/feedback-landing.js";
+import { mergeFeedbackRecord } from "../src/lib/feedback-record-merge.js";
+import { DECISION_RELEVANT_LEDGER_STEPS } from "../src/lib/ledger.js";
 import {
   alertFeedbackId,
   pollAlerts,
   priorReconciledAlertFeedbackIds,
   staleAlertFeedbackIds,
+  type OpsPollDeps,
   type RawAlert,
 } from "../src/lib/ops.js";
 
@@ -194,5 +199,173 @@ describe("ops alert reconciliation", () => {
 
     assert.equal(statusOf(root, id), "new", "the LOCAL entry must be untouched — the bridge lands it, not a raw write");
     assert.ok(landed.length > 0, "the bridge must actually have been driven");
+  });
+});
+
+// ── THE CAPTURE FLOOR (W1-T16429) ─────────────────────────────────────────────
+
+/** A root whose policy is the shipped floor, with its own landing queue. */
+function flooredRoot(): { root: string; stateRoot: string } {
+  const root = newRoot();
+  writeFileSync(join(root, "plan", "alert-policy.yaml"), "feedback_capture_severities: [critical, high, unknown]\n");
+  return { root, stateRoot: join(root, "queue") };
+}
+
+function graded(id: number, severity: string): RawAlert {
+  return { ...alert(id), severity } as RawAlert;
+}
+
+function ledgerRows(root: string): Array<Record<string, unknown>> {
+  const path = join(root, "state", "ledger.ndjson");
+  if (!existsSync(path)) return [];
+  return readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+}
+
+/** One poll that stages through the landing queue and reads back every ledger row written so far. */
+function poll(f: { root: string; stateRoot: string }, open: RawAlert[]) {
+  const bag = deps(f.root, open, [], []) as unknown as OpsPollDeps;
+  return pollAlerts(OWNER, REPO, { ...bag, readLedger: () => ledgerRows(f.root), landingStateRoot: f.stateRoot });
+}
+
+function rowsFor(root: string, step: string, id: string): Array<Record<string, unknown>> {
+  return ledgerRows(root).filter((row) => row.step === step && row.feedback_id === id);
+}
+
+function recordText(dir: string, id: string): string {
+  return readFileSync(join(dir, `${id}.yaml`), "utf8");
+}
+
+function queuedRecord(f: { stateRoot: string }, id: string): { status?: string; settled_reason?: string } {
+  return parseYaml(recordText(queuedFeedbackDir(f.stateRoot), id)) as { status?: string; settled_reason?: string };
+}
+
+/** Stand in for a human (or a landing) that moved the checkout's record. */
+function setCheckoutStatus(root: string, id: string, status: string): string {
+  const path = join(feedbackDir(root), `${id}.yaml`);
+  writeFileSync(path, readFileSync(path, "utf8").replace(/^status: \S+$/m, `status: ${status}`));
+  return readFileSync(path, "utf8");
+}
+
+describe("ops alert reconciliation below the capture floor", () => {
+  it("a below-floor alert entry is retired once through the landing bridge", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(70));
+    const before = recordText(feedbackDir(f.root), id);
+
+    const first = await poll(f, [graded(70, "medium")]);
+    assert.deepEqual(first.reconciled, [id]);
+    assert.equal(queuedRecord(f, id).status, "rejected");
+    assert.equal(queuedRecord(f, id).settled_reason, "below the capture floor");
+    assert.equal(recordText(feedbackDir(f.root), id), before, "no working-tree write");
+    assert.deepEqual(rowsFor(f.root, "ops.feedback_reconciled", id).map((r) => r.reason), ["below the capture floor"]);
+
+    const second = await poll(f, [graded(70, "medium")]);
+    assert.deepEqual(second.reconciled, [], "a second poll retires nothing");
+    assert.equal(rowsFor(f.root, "ops.feedback_reconciled", id).length, 1);
+  });
+
+  it("an in-floor open alert entry is kept while its below-floor sibling retires", async () => {
+    const f = flooredRoot();
+    const kept = captureAlertEntry(f.root, alert(71));
+    const unknown = captureAlertEntry(f.root, alert(72));
+    const low = captureAlertEntry(f.root, alert(73));
+
+    const result = await poll(f, [graded(71, "high"), graded(72, "unknown"), graded(73, "low")]);
+
+    assert.deepEqual(result.reconciled, [low]);
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), [`plan/feedback/${low}.yaml`]);
+    for (const id of [kept, unknown]) assert.equal(statusOf(f.root, id), "new");
+  });
+
+  it("a below-floor entry is captured again once its alert rises into the floor", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(74));
+    await poll(f, [graded(74, "medium")]);
+
+    const risen = await poll(f, [graded(74, "critical")]);
+    assert.deepEqual(risen.feedbackCreated, [], "the same entry returns, never a second one");
+    assert.equal(queuedRecord(f, id).status, "new");
+    const queued = recordText(queuedFeedbackDir(f.stateRoot), id);
+    assert.equal(mergeFeedbackRecord(recordText(feedbackDir(f.root), id), queued).kind, "take-local", "the bridge can land it");
+
+    await poll(f, [graded(74, "critical")]);
+    assert.equal(rowsFor(f.root, "ops.feedback_recaptured", id).length, 1, "exactly once");
+    assert.equal(recordText(queuedFeedbackDir(f.stateRoot), id), queued);
+    assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has("ops.feedback_recaptured"), "rotation must keep it");
+
+    const fallen = await poll(f, [graded(74, "low")]);
+    assert.deepEqual(fallen.reconciled, [id], "a recaptured entry can be retired again");
+  });
+
+  it("a capture that exists only in the landing queue is retired and captured again", async () => {
+    const f = flooredRoot();
+    const id = alertFeedbackId(OWNER, REPO, alert(82));
+    stageFeedbackCapture(f.root, f.stateRoot, { id, raw: "queued alert #82", origin: "alert#code-scanning-82" });
+    assert.ok(!existsSync(join(feedbackDir(f.root), `${id}.yaml`)), "fixture: the checkout holds no copy");
+
+    assert.deepEqual((await poll(f, [graded(82, "low")])).reconciled, [id]);
+    await poll(f, [graded(82, "high")]);
+
+    assert.equal(queuedRecord(f, id).status, "new");
+    assert.equal(rowsFor(f.root, "ops.feedback_recaptured", id).length, 1);
+  });
+
+  it("a human-decided below-floor entry is left exactly where it was", async () => {
+    const f = flooredRoot();
+    const decided = captureAlertEntry(f.root, alert(75));
+    const decidedBytes = setCheckoutStatus(f.root, decided, "proposed");
+    const answered = captureAlertEntry(f.root, alert(76)); // the decision still waits in the queue
+    mkdirSync(queuedFeedbackDir(f.stateRoot), { recursive: true });
+    const waiting = recordText(feedbackDir(f.root), answered).replace(/^status: new$/m, "status: accepted");
+    writeFileSync(join(queuedFeedbackDir(f.stateRoot), `${answered}.yaml`), waiting);
+    const sibling = captureAlertEntry(f.root, alert(77));
+
+    const open = [graded(75, "low"), graded(76, "low"), graded(77, "low")];
+    assert.deepEqual((await poll(f, open)).reconciled, [sibling]);
+    await poll(f, open.map((a) => ({ ...a, severity: "critical" }) as RawAlert));
+
+    assert.equal(recordText(feedbackDir(f.root), decided), decidedBytes);
+    assert.ok(!queuedFeedbackLandings(f.stateRoot).includes(`plan/feedback/${decided}.yaml`));
+    assert.equal(recordText(queuedFeedbackDir(f.stateRoot), answered), waiting);
+  });
+
+  it("a human rejection made after the retirement is not recaptured", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(78));
+    await poll(f, [graded(78, "low")]);
+    rmSync(queuedFeedbackDir(f.stateRoot), { recursive: true }); // landed, then a human rejected it on their own terms
+    const bytes = setCheckoutStatus(f.root, id, "rejected");
+
+    await poll(f, [graded(78, "critical")]);
+
+    assert.deepEqual(rowsFor(f.root, "ops.feedback_recaptured", id), []);
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), []);
+    assert.equal(recordText(feedbackDir(f.root), id), bytes);
+  });
+
+  it("a landed retirement the merge rule cannot move back is not ledgered as recaptured", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(79));
+    await poll(f, [graded(79, "low")]);
+    // The landing merged and self-sync pulled it: the checkout now reads what was queued.
+    writeFileSync(join(feedbackDir(f.root), `${id}.yaml`), recordText(queuedFeedbackDir(f.stateRoot), id));
+    rmSync(queuedFeedbackDir(f.stateRoot), { recursive: true });
+
+    await poll(f, [graded(79, "critical")]);
+
+    assert.deepEqual(rowsFor(f.root, "ops.feedback_recaptured", id), []);
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), []);
+  });
+
+  it("an unreadable landing queue or record retires nothing and never fails the poll", () => {
+    const f = flooredRoot();
+    captureAlertEntry(f.root, alert(80));
+    const floor = new Set(["critical", "high"] as const);
+    mkdirSync(queuedFeedbackDir(f.stateRoot), { recursive: true });
+    writeFileSync(join(queuedFeedbackDir(f.stateRoot), "fb-broken.yaml"), "status: [\n");
+    assert.deepEqual(staleAlertFeedbackIds(f.root, OWNER, REPO, [graded(80, "low")], new Set(), floor, f.stateRoot), []);
+
+    mkdirSync(join(feedbackDir(f.root), `${alertFeedbackId(OWNER, REPO, alert(81))}.yaml`));
+    assert.deepEqual(staleAlertFeedbackIds(f.root, OWNER, REPO, [alert(80), graded(81, "low")], new Set(), floor), []);
   });
 });

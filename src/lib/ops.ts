@@ -3,12 +3,16 @@ import { createHash } from "node:crypto";
 import { fixedClock } from "./clock.js";
 import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry } from "./github-transport.js";
 import { join } from "node:path";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { appendLedger } from "./ledger.js";
 import { escalate, NEEDS_HUMAN_LABEL, splitConcatenatedJsonPages, type Escalation, type IssueGateway } from "./escalate.js";
-import type { LandFeedbackOpts } from "./feedback-landing.js";
+import { readQueuedFeedbackRecords, type LandFeedbackOpts, type QueuedFeedbackRecord } from "./feedback-landing.js";
 import { classifyGhFailure, isGhRateLimitError, readLedgerLines } from "./status.js";
-import { feedbackCaptured, feedbackDir, setFeedbackStatus, stageFeedbackCapture, type FeedbackEntry, type FeedbackOrigin } from "./feedback.js";
+import {
+  feedbackCaptured, feedbackDir, feedbackEntryRepoPath, feedbackHeld, readFeedbackEntry, setFeedbackStatus, stageFeedbackCapture,
+  type FeedbackEntry, type FeedbackOrigin,
+} from "./feedback.js";
+import { mergeFeedbackRecord } from "./feedback-record-merge.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 
@@ -556,69 +560,135 @@ async function retireAlertEscalations(
 
 /** The ledger step {@link staleAlertFeedbackIds}'s dedup reads — one line per reconciled entry. */
 export const OPS_FEEDBACK_RECONCILED_STEP = "ops.feedback_reconciled";
+/** One line per below-floor retirement undone because its alert rose into the floor. */
+export const OPS_FEEDBACK_RECAPTURED_STEP = "ops.feedback_recaptured";
+/** Also the record's `settled_reason`, which tells this retirement from a human's rejection. */
+const BELOW_FLOOR_REASON = "below the capture floor";
+const RECAPTURE_REASON = "alert rose into the capture floor";
 
-/**
- * Every alert-feedback id a prior poll already reconciled. THE LEDGER IS THE DEDUP, mirroring
- * {@link priorEscalatedAlertIds} exactly — and it has to be, because the status flip is written
- * through the landing bridge, which by design never touches this checkout's working tree. So the
- * LOCAL `plan/feedback/<id>.yaml` still reads `status: new` until the landing PR merges and
- * self-sync pulls it; without a ledger record, the very next poll would re-reconcile the same
- * entry and force-push another landing branch every tick. This step is registered in
- * `DECISION_RELEVANT_LEDGER_STEPS` for the same reason `sweep.absent_repush` is: rotation
- * archiving it would reset the dedup and reopen the loop it exists to close.
- */
-export function priorReconciledAlertFeedbackIds(lines: Array<Record<string, unknown>>): Set<string> {
-  const ids = new Set<string>();
+/** Each entry's newest retirement or recapture row; `ts` decides, so ledger read order does not. */
+function latestAlertFeedbackRows(lines: Array<Record<string, unknown>>): Map<string, Record<string, unknown>> {
+  const latest = new Map<string, Record<string, unknown>>();
   for (const l of lines) {
-    if (l.step === OPS_FEEDBACK_RECONCILED_STEP && typeof l.feedback_id === "string") ids.add(l.feedback_id);
+    if (l.step !== OPS_FEEDBACK_RECONCILED_STEP && l.step !== OPS_FEEDBACK_RECAPTURED_STEP) continue;
+    if (typeof l.feedback_id !== "string") continue;
+    const held = latest.get(l.feedback_id);
+    if (!held || String(l.ts ?? "") >= String(held.ts ?? "")) latest.set(l.feedback_id, l);
   }
-  return ids;
+  return latest;
 }
 
 /**
- * The alert-origin feedback entries this poll should close: on disk, still `status: new`, and
- * whose alert is NOT in the set this poll just observed as open — i.e. dismissed on GitHub, or
- * fixed by a merge. Those entries are otherwise immortal: nothing has ever closed one, so they
- * age into being the OLDEST `status: new` entry and auto-triage buys a task for an alert nobody
- * can act on. That is exactly what happened on 2026-08-02 (W1-T286, $1.48, alerts #60/#61 —
- * dismissed as false positives eleven days before the task was filed).
+ * Every alert-feedback id that is retired now: reconciled, and not recaptured since. THE LEDGER IS
+ * THE DEDUP, mirroring {@link priorEscalatedAlertIds} — and it has to be, because the status flip is
+ * written through the landing bridge, which by design never touches this checkout's working tree. So
+ * the LOCAL `plan/feedback/<id>.yaml` still reads `status: new` until the landing PR merges and
+ * self-sync pulls it; without a ledger record, the very next poll would re-reconcile the same entry
+ * and force-push another landing branch every tick. Both steps are in
+ * `DECISION_RELEVANT_LEDGER_STEPS`: rotation archiving them would reset the dedup.
+ */
+export function priorReconciledAlertFeedbackIds(lines: Array<Record<string, unknown>>): Set<string> {
+  return new Set([...latestAlertFeedbackRows(lines)]
+    .filter(([, row]) => row.step === OPS_FEEDBACK_RECONCILED_STEP).map(([id]) => id));
+}
+
+/** The queued records, which are newer than the checkout. `undefined` when unreadable: a human decision may wait there. */
+function queuedAlertRecords(stateRoot: string | undefined): ReadonlyMap<string, QueuedFeedbackRecord> | undefined {
+  try {
+    return stateRoot === undefined ? new Map() : readQueuedFeedbackRecords(stateRoot);
+  } catch (error) {
+    console.warn("ops: alert feedback left unchanged: the landing queue is unreadable", error);
+    return undefined;
+  }
+}
+
+/** Entry `id` as the checkout or the plan destination holds it, without the queue. */
+function heldAlertRecord(root: string, id: string): FeedbackEntry | undefined {
+  try {
+    return feedbackHeld(root, id) ? readFeedbackEntry(root, id) : undefined;
+  } catch (error) {
+    console.warn(`ops: alert feedback ${id} left unchanged: it is unreadable`, error);
+    return undefined;
+  }
+}
+
+/**
+ * The alert-origin feedback entries this poll should close: still `status: new`, and either (1) on
+ * disk with an alert that is NOT open (dismissed or fixed), or (2) with an OPEN alert whose severity
+ * is outside `captureSeverities`. No list means every severity is inside it. Without (1) an entry
+ * ages into the OLDEST `status: new` one and auto-triage buys a task for an alert nobody can act on
+ * (2026-08-02, W1-T286, alerts #60/#61).
  *
- * ONLY `status: new` IS TOUCHED. An entry a human already moved to `grilling`/`proposed`/
- * `accepted`/`rejected` is left exactly where they put it — this reconciler closes a backlog, it
- * never overrides a decision.
+ * ONLY `status: new` IS TOUCHED, as the queue or the record reads it: an entry a human moved on is
+ * left exactly where they put it.
  *
- * REOPEN IS SAFE, and it is the trap worth naming. `alertFeedbackId` keys on the alert NUMBER, and
- * a REOPENED alert keeps its number, so it returns to the open set and simply stops being stale —
- * this function no longer names it, and `pollAlerts`'s capture loop finds the file already present
- * and leaves it alone. A REGRESSED finding, by contrast, arrives as a NEW number, so it is a new
- * id and is captured fresh. Neither case is blocked by having reconciled the old entry.
+ * `alertFeedbackId` keys on the alert NUMBER: a REOPENED alert keeps its number, so it simply stops
+ * being stale; a REGRESSED finding arrives as a NEW number and is captured fresh.
  */
 export function staleAlertFeedbackIds(
   root: string,
   owner: string,
   repo: string,
-  openAlerts: ReadonlyArray<Pick<RawAlert, "source" | "id">>,
+  openAlerts: ReadonlyArray<Pick<RawAlert, "source" | "id" | "severity">>,
   alreadyReconciled: ReadonlySet<string> = new Set(),
+  captureSeverities?: ReadonlySet<AlertSeverity>,
+  stateRoot?: string,
 ): string[] {
-  const dir = feedbackDir(root);
-  if (!existsSync(dir)) return [];
-  const openIds = new Set(openAlerts.map((a) => alertFeedbackId(owner, repo, a)));
+  const queued = queuedAlertRecords(stateRoot);
+  if (!queued) return [];
+  const open = new Map(openAlerts.map((a) => [alertFeedbackId(owner, repo, a), a]));
   const out: string[] = [];
-  for (const name of readdirSync(dir)) {
+  const dir = feedbackDir(root);
+  for (const name of existsSync(dir) ? readdirSync(dir) : []) {
     if (!name.endsWith(".yaml")) continue;
     const id = name.slice(0, -".yaml".length);
     if (!id.startsWith("fb-alert-")) continue;
-    if (openIds.has(id) || alreadyReconciled.has(id)) continue;
+    if (open.has(id) || alreadyReconciled.has(id)) continue;
     let text: string;
     try {
       text = readFileSync(join(dir, name), "utf8");
     } catch {
       continue; // unreadable entry — skipped, never a reason to refuse the whole poll
     }
-    if (!/^status:\s*new\s*$/m.test(text)) continue; // never override a human's decision
+    const waiting = queued.get(feedbackEntryRepoPath(id));
+    if (waiting ? waiting.status !== "new" : !/^status:\s*new\s*$/m.test(text)) continue; // never override a human's decision
     out.push(id);
   }
+  // Looked up by each open alert's exact id, so the plan destination's records are reached too.
+  for (const [id, alert] of open) {
+    if (!captureSeverities || captureSeverities.has(alert.severity) || alreadyReconciled.has(id)) continue;
+    if ((queued.get(feedbackEntryRepoPath(id)) ?? heldAlertRecord(root, id))?.status === "new") out.push(id);
+  }
   return out.sort();
+}
+
+/**
+ * The below-floor retirements to undo: the alert is inside the floor again and the record is still
+ * the one this reconciler retired. A record the landing merge rule would refuse to move back to
+ * `new` is warned about and left unledgered, so no line claims a recapture that cannot land.
+ */
+function recapturableAlertFeedbackIds(
+  root: string,
+  ids: readonly string[],
+  lines: Array<Record<string, unknown>>,
+  stateRoot: string | undefined,
+): string[] {
+  const latest = latestAlertFeedbackRows(lines);
+  const retired = ids.filter((id) => latest.get(id)?.step === OPS_FEEDBACK_RECONCILED_STEP && latest.get(id)?.reason === BELOW_FLOOR_REASON);
+  const queued = retired.length > 0 ? queuedAlertRecords(stateRoot) : undefined;
+  if (!queued) return [];
+  return retired.filter((id) => {
+    const held = heldAlertRecord(root, id);
+    const current = queued.get(feedbackEntryRepoPath(id)) ?? held;
+    const untouched = current?.status === "new"
+      || (current?.status === "rejected" && "settled_reason" in current && current.settled_reason === BELOW_FLOOR_REASON);
+    if (!untouched) return false;
+    if (!held) return true;
+    const move = mergeFeedbackRecord(stringifyYaml(held), stringifyYaml({ ...held, status: "new", settled_reason: RECAPTURE_REASON }));
+    if (move.kind !== "refuse") return true;
+    console.warn(`ops: alert feedback ${id} cannot be captured again: ${move.reason}`);
+    return false;
+  });
 }
 
 /**
@@ -678,7 +748,7 @@ export interface OpsPollResult {
   summary: AlertsPollSummary;
   /** New critical/high alerts this poll found (dedup already applied) — populated even under --dry-run, as a preview. */
   newCritical: RawAlert[];
-  /** Alert-feedback ids closed this poll because their alert is no longer open. */
+  /** Alert-feedback ids closed this poll: their alert is no longer open, or is below the capture floor. */
   reconciled?: string[];
   /** Alerts actually escalated this poll — always `[]` under --dry-run (no effects, no ledger line). */
   escalated: Array<{ alert: RawAlert; issueUrl: string }>;
@@ -743,7 +813,6 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
 
   const escalated: Array<{ alert: RawAlert; issueUrl: string }> = [];
   const feedbackCreated: FeedbackEntry[] = [];
-  const reconciledPrior = priorReconciledAlertFeedbackIds(lines);
   const reconciled: string[] = [];
   if (!deps.dryRun) {
     for (const alert of newCritical) {
@@ -756,33 +825,44 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
     }
     await retireAlertEscalations(owner, repo, deps, lines, open, readFailures);
     const captureSeverities = loadFeedbackCaptureSeverities(deps.root);
-    for (const alert of open) {
-      if (captureSeverities && !captureSeverities.has(alert.severity)) continue;
+    const inFloor = open.filter((alert) => !captureSeverities || captureSeverities.has(alert.severity));
+    for (const alert of inFloor) {
       const id = alertFeedbackId(owner, repo, alert);
       if (feedbackCaptured(deps.root, id, deps.landingStateRoot)) continue;
       const capture = { id, raw: renderAlertRaw(owner, repo, alert), origin: `alert#${alertOriginId(alert)}` as const };
       feedbackCreated.push(deps.capture ? deps.capture(deps.root, capture) : stageFeedbackCapture(deps.root, deps.landingStateRoot, capture).entry);
     }
-    // RECONCILE the other direction (impl-EV): the capture loop above only ever ADDS. An entry
-    // whose alert has since been dismissed or fixed was never closed by anything, so it aged into
-    // being the oldest `status: new` entry and auto-triage bought a task for it. Closing it here —
-    // at the poll that already knows which alerts are open — fixes the backlog and keeps it fixed,
-    // rather than teaching the triage selector to skip a class of entry it then leaves rotting.
-    for (const feedbackId of staleAlertFeedbackIds(deps.root, owner, repo, open, reconciledPrior)) {
-      // THROUGH THE BRIDGE, never a raw local write: a raw `writeFileSync` here would dirty the
-      // daemon's own checkout on every poll, which is what has been aborting deploys.
-      setFeedbackStatus(deps.root, feedbackId, "rejected", {
-        land: deps.landingStateRoot === undefined
-          ? (deps.land ?? {})
-          : { ...deps.land, stateRoot: deps.landingStateRoot },
+    // THROUGH THE BRIDGE, never a raw local write: a raw `writeFileSync` here would dirty the
+    // daemon's own checkout on every poll, which is what has been aborting deploys.
+    const land = deps.landingStateRoot === undefined ? (deps.land ?? {}) : { ...deps.land, stateRoot: deps.landingStateRoot };
+    const inFloorIds = inFloor.map((alert) => alertFeedbackId(owner, repo, alert));
+    for (const feedbackId of recapturableAlertFeedbackIds(deps.root, inFloorIds, lines, land.stateRoot)) {
+      setFeedbackStatus(deps.root, feedbackId, "new", { land, settledReason: RECAPTURE_REASON });
+      appendLedger(deps.ledgerPath, {
+        run_id: deps.runId,
+        task_id: "OPS",
+        step: OPS_FEEDBACK_RECAPTURED_STEP,
+        feedback_id: feedbackId,
+        reason: RECAPTURE_REASON,
       });
+    }
+    // RECONCILE the other direction (impl-EV): the capture loop above only ever ADDS. An entry
+    // whose alert has since closed or sits below the floor would otherwise age into being the
+    // oldest `status: new` entry, and auto-triage would buy a task for it.
+    const openIds = new Set(open.map((alert) => alertFeedbackId(owner, repo, alert)));
+    const stale = staleAlertFeedbackIds(
+      deps.root, owner, repo, open, priorReconciledAlertFeedbackIds(lines), captureSeverities, land.stateRoot,
+    );
+    for (const feedbackId of stale) {
+      const belowFloor = openIds.has(feedbackId);
+      setFeedbackStatus(deps.root, feedbackId, "rejected", { land, ...(belowFloor ? { settledReason: BELOW_FLOOR_REASON } : {}) });
       reconciled.push(feedbackId);
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId,
         task_id: "OPS",
         step: OPS_FEEDBACK_RECONCILED_STEP,
         feedback_id: feedbackId,
-        reason: "alert is no longer open (dismissed or fixed)",
+        reason: belowFloor ? BELOW_FLOOR_REASON : "alert is no longer open (dismissed or fixed)",
       });
     }
     appendLedger(deps.ledgerPath, {
