@@ -7276,9 +7276,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // ── PR (worker REPORT or orchestrator fallback).
     let prUrl = parseReport(fullText(impl))?.prUrl;
     const claimedUrl = prUrl;
-    // No PR exists without its head on origin, so GitHub is asked only once the branch is there.
+    // No PR exists without its head on origin, so GitHub is asked only once the branch is there. The ref is read in
+    // `repoDir`: a refused worktree pointer would throw inside the logger and lose the verdict row.
     if (claimedUrl) reportedPrIsOwn = () =>
-      hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`]).status === 0 &&
+      hostWorktreeGitResult(repoDir, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`]).status === 0 &&
       !checkPrOwnership(claimedUrl, branch, ghPrHeadGateway(), costUsd);
     let stagedClosureCatalogFiles: string[] = [];
 

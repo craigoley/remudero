@@ -1956,7 +1956,7 @@ async function verdictRowOfRealRun(
   pr: { state: string; ci: string },
   implement: Partial<WorkerResult>,
   /** The worker commits and pushes, then the harness's trailer push throws; the reported PR is on `prHead`. */
-  pushThrows?: { prHead: "own" | "foreign" },
+  pushThrows?: { prHead: "own" | "foreign"; breakPointer?: boolean },
 ): Promise<Record<string, unknown>> {
   const root = mkdtempSync(join(tmpdir(), "runtask-workstate-root-"));
   const planPath = join(root, "tasks.yaml");
@@ -1975,12 +1975,14 @@ async function verdictRowOfRealRun(
   process.env.PATH = `${fakeBinDir}:${savedPath}`;
 
   let calls = 0;
+  let worktree = "";
   const spawn: typeof spawnWorker = async (spawnOpts) => {
     calls += 1;
     if (calls === 1) {
       return result({ sessionId: "s-recon", text: "RECON REPORT\nOBSERVED: nothing\nINFERRED: nothing\nCOULDN'T-VERIFY: nothing\n" });
     }
     if (calls === 2) {
+      worktree = spawnOpts.cwd;
       if (pushThrows) {
         const git = (...args: string[]) =>
           execFileSync("git", ["-C", spawnOpts.cwd, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
@@ -2008,7 +2010,10 @@ async function verdictRowOfRealRun(
         containmentExec: followupHoldingContainmentExec,
         isolationExec: followupCleanIsolationExec,
         runReview: async () => fakeReview("success", []),
-        ...(pushThrows ? { implementPush: async () => { throw new Error("push failed"); } } : {}),
+        ...(pushThrows ? { implementPush: async () => {
+          if (pushThrows.breakPointer) writeFileSync(join(worktree, ".git"), "gitdir: /nonexistent\n");
+          throw new Error("push failed");
+        } } : {}),
       }),
     );
     if (pushThrows) await assert.rejects(run, /push failed/);
@@ -2064,6 +2069,11 @@ test("nonterminal work remains classified as open work", async (t) => {
   const thrown = await verdictRowOfRealRun(t, 1785000016084, { state: "OPEN", ci: "SUCCESS" }, OPENED_PR_REPORT, { prHead: "own" });
   assert.equal(thrown.verdict, "failed");
   assert.equal(thrown.work_state, "open_work");
+
+  // A worktree whose `.git` pointer host git refuses still gets its row: the branch is read in the main clone.
+  const refused = await verdictRowOfRealRun(t, 1785000016085, { state: "OPEN", ci: "SUCCESS" }, OPENED_PR_REPORT,
+    { prHead: "own", breakPointer: true });
+  assert.equal(refused.work_state, "open_work");
 
   for (const verdict of ["awaiting_merge", "handed_off", "blocked_review", "blocked_inflight", "blocked_transient",
     "blocked_containment", "blocked_isolation", "blocked_external_data"]) {
