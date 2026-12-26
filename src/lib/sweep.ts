@@ -26585,6 +26585,7 @@ export function productionFixMemoryCalm(
  *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
 function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
   const runs = join(stateRoot, "runs");
+  const holder = JSON.stringify(ownerRunId);
   let names: string[];
   try {
     names = fs.readdirSync(runs);
@@ -26594,7 +26595,10 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
   }
   for (const name of names) {
     try {
-      const raw = JSON.parse(readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8")) as { work?: { inputs?: { envelope?: unknown } } };
+      const text = readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8");
+      // Every kept run has a contract, and one names this holder. Parsing them all held core's loop 4.3 s in 30 min on 2026-12-26.
+      if (!text.includes(holder)) continue;
+      const raw = JSON.parse(text) as { work?: { inputs?: { envelope?: unknown } } };
       const spec = parseSpec(raw);
       if (spec.ok && readFixDispatchEnvelope(raw.work?.inputs?.envelope)?.fixAdmissionOwner?.run_id === ownerRunId) {
         return spec.value.reservationId || undefined;
