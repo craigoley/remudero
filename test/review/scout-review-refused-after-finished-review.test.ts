@@ -26,10 +26,10 @@ const FRESH: ReviewerCodeFreshness = { status: "fresh", codeSha: MAIN, originMai
 const staleAt = (originMainSha: string): ReviewerCodeFreshness => ({ status: "stale", codeSha: OLD, originMainSha, changedPaths: ["src/lib/review.ts"] });
 
 /** `rmd review` as an operator runs it (no start reading handed, no `--judge-at-own-start`); main moves after the first read. */
-async function operatorReview() {
+async function operatorReview(start: () => ReviewerCodeFreshness = () => FRESH) {
   const root = makeTempDir("t19230-operator");
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
-  const seen = { readsAtReview: -1, publication: undefined as ReviewerCodeFreshness | undefined, admission: undefined as unknown };
+  const seen = { reviewed: 0, readsAtReview: -1, publication: undefined as ReviewerCodeFreshness | undefined, admission: undefined as unknown };
   let reads = 0;
   const originalLog = console.log;
   console.log = () => {};
@@ -41,8 +41,9 @@ async function operatorReview() {
       fetchHead: () => {},
       materialize: () => ({ worktreePath: undefined, failure: { errorClass: "other", message: "not needed" } }),
       postReviewPending: async () => ({ posted: false }),
-      reviewerCodeFreshness: () => { reads++; return reads === 1 ? FRESH : staleAt(NEXT_MAIN); },
+      reviewerCodeFreshness: () => { reads++; return reads === 1 ? start() : staleAt(NEXT_MAIN); },
       runReview: async (args) => {
+        seen.reviewed++;
         seen.readsAtReview = reads;
         seen.admission = args.admission;
         seen.publication = await args.reviewerCodeFreshness?.();
@@ -62,6 +63,12 @@ test("W1-T19230: review.refused_after_finished_review no longer recurs", async (
   assert.equal(run.admission, "operator");
   assert.equal(run.readsAtReview, 1, "the operator review read the reviewer code's freshness before its reviewer started");
   assert.equal(run.publication?.status, "fresh", "a main that moves during the review does not withhold its verdict");
+});
+
+test("W1-T19230: an operator review stale at its own start ends before its reviewer", async () => {
+  const run = await operatorReview(() => staleAt(MAIN));
+  assert.equal(run.code, 2);
+  assert.equal(run.reviewed, 0, "no reviewer runs to be refused after it finishes");
 });
 
 test("W1-T19230: the symptom is still recorded when its failure occurs", async () => {
