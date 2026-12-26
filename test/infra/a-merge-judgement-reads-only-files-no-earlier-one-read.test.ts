@@ -116,6 +116,13 @@ test("W1-T19059 criterion 1: a judgement searches only the texts that the judgem
   assert.deepEqual(await run({ "test/renamed.test.ts": first }), { imports: [], copies: [] }, "a known text under another name is not searched again");
   assert.deepEqual(await run({ "test/new.test.ts": second }), { imports: [second], copies: [second] }, "a changed suite is searched, alone");
   assert.deepEqual(await run({ "test/new.test.ts": second, "src/b.ts": "export const b = 2;\n" }), { imports: ["export const b = 2;\n"], copies: [] }, "a new module is searched, alone");
+
+  // A merge that crosses the import ceiling is counted against main too: two graphs in one judgement, and both are kept.
+  const crossing = { "test/new.test.ts": usesRunTask, "test/old.test.ts": `${old!}export {};\n`, "src/a.ts": "export const a = 2;\n" };
+  const { imports } = await run(crossing);
+  assert.ok(crossing["src/a.ts"] && imports.includes(crossing["src/a.ts"]) && imports.includes(crossing["test/new.test.ts"]), "control: the crossing merge brings new texts");
+  assert.deepEqual(held(judgeMergedRatchets(merge(crossing))), [["affected-reach", "importerCount", 2]], "control: it crosses");
+  assert.deepEqual(await run(crossing), { imports: [], copies: [] }, "the same crossing again searches neither tree");
 });
 
 test("W1-T19059 criterion 2: with every other file already known, a planted import, a planted copy and a moved text are still counted", { timeout: 240_000 }, async () => {
