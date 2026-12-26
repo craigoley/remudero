@@ -54,7 +54,6 @@
 import { lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { homedir, userInfo as osUserInfo } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { WORKER_SCOPE_ENV } from "./worker-containment.js";
 
 /**
  * Deliberate opt-out for a whole PROCESS (e.g. a future integration run pointed at a
@@ -70,6 +69,9 @@ export const LIVE_WRITE_OVERRIDE_ENV = "RMD_ALLOW_LIVE_WRITES";
  * by name instead of by the CLI's own 401, which reads like an outage.
  */
 export const LIVE_WRITE_SENTINEL_TOKEN = "rmd-test-runner-sentinel-W1-T4805-no-live-github";
+
+/** The marker every process of a worker inherits. It is defined here because this module loads nothing outside Node. */
+export const WORKER_SCOPE_ENV = "REMUDERO_WORKER_SCOPE";
 
 export const LIVE_LEDGER_DENY_ROOT_ENV = "RMD_TEST_LIVE_DENY_ROOT";
 
