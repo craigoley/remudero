@@ -403,15 +403,19 @@ export function cashProbeReplyReadsReachable(reply: { status: number; error?: Ca
     /messages|\binput\b|empty (?:request )?content|content (?:is |must be )?(?:empty|required)/i.test(error?.message ?? "");
 }
 
-/** W1-T16315: a deployment reads reachable, absent, unreadable or TIMED OUT. Only a probe that failed with the shared
- *  startup signal already aborted timed out. */
+/** W1-T14016 PRIMARY CONTROL: the start in a row at which a known deployment that answers HTTP 429 pages as lost. */
+export const CASH_RATE_LIMITED_STARTS_BEFORE_LOST = 3;
+
+/** W1-T16315: a deployment reads reachable, absent, unreadable, TIMED OUT or RATE LIMITED (W1-T14016: HTTP 429, so it
+ *  exists). Only a probe that failed with the shared startup signal already aborted timed out. */
 async function reachableCashDeployments(config: Config, priorDeployments: string[] = []): Promise<{
-  deployments: string[]; unreadableDeployments: string[]; timedOutDeployments: string[];
+  deployments: string[]; unreadableDeployments: string[]; timedOutDeployments: string[]; rateLimitedDeployments: string[];
   confirmedAbsentDeployments: string[]; errors: string[];
 }> {
   const deployments: string[] = [];
   const unreadableDeployments = new Set<string>();
   const timedOutDeployments = new Set<string>();
+  const rateLimitedDeployments = new Set<string>();
   const confirmedAbsentDeployments = new Set<string>();
   const errors = new Set<string>();
   const priorOpenWeightDeployments = priorDeployments.filter((name) => !Object.hasOwn(FOUNDRY_CLAUDE_PRICES, name));
@@ -428,6 +432,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
     // Missing required inference input: routing/validation only, never a completion request.
     const response = await fetch(url, { method: "POST", headers: { "api-key": key, "Content-Type": "application/json" },
       body: JSON.stringify({ messages: [] }), signal });
+    if (response.status === 429) return { status: response.status, error: undefined };
     if (response.status !== 400 && response.status !== 404) {
       throw new Error(`deployment check returned HTTP ${response.status}`);
     }
@@ -452,6 +457,11 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
       }
       if (!await control) throw new Error("account cannot distinguish an absent deployment from request validation");
       const reply = await probe(target.endpoint, target.key, name);
+      if (reply.status === 429) {
+        rateLimitedDeployments.add(name);
+        errors.add(`cash deployment ${name}: rate limited (HTTP 429)`);
+        return;
+      }
       if (reply.status === 404 && reply.error?.code === "DeploymentNotFound") {
         confirmedAbsentDeployments.add(name);
         return;
@@ -502,6 +512,11 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
               throw new Error("Foundry account cannot distinguish an absent deployment from request validation");
             }
             const reply = await probeFoundry(name);
+            if (reply.status === 429) {
+              rateLimitedDeployments.add(name);
+              errors.add(`Foundry Claude deployment ${name}: rate limited (HTTP 429)`);
+              continue;
+            }
             if (reply.status === 404 && (reply.error?.code === "DeploymentNotFound" || reply.error?.type === "not_found_error")) {
               confirmedAbsentDeployments.add(name);
               continue;
@@ -528,6 +543,7 @@ async function reachableCashDeployments(config: Config, priorDeployments: string
     deployments: deployments.sort(),
     unreadableDeployments: [...unreadableDeployments].sort(),
     timedOutDeployments: [...timedOutDeployments].sort(),
+    rateLimitedDeployments: [...rateLimitedDeployments].sort(),
     confirmedAbsentDeployments: [...confirmedAbsentDeployments].sort(),
     errors: [...errors].sort(),
   };
@@ -555,6 +571,20 @@ export function providerUnreadableEscalation(due: ProviderReadabilityDue): Escal
 /** W1-T16315: the deployments the previous start recorded as unconfirmed; a row without the field reads as none. */
 function previousUnconfirmed(previous: Record<string, unknown> | undefined): string[] {
   return Array.isArray(previous?.cash_unconfirmed_deployments) ? previous.cash_unconfirmed_deployments as string[] : [];
+}
+
+/** W1-T14016: how many starts in a row the previous row saw each known deployment rate limited; no or a bad field reads as none. */
+function previousRateLimitedStarts(previous: Record<string, unknown> | undefined): Record<string, number> {
+  const starts = previous?.cash_rate_limited_starts;
+  if (!starts || typeof starts !== "object" || Array.isArray(starts)) return {};
+  return Object.fromEntries(Object.entries(starts as Record<string, unknown>).filter((entry): entry is [string, number] =>
+    Number.isSafeInteger(entry[1]) && (entry[1] as number) > 0));
+}
+
+/** The cash deployments the previous start knew: read as reachable, or forgiven once for a timeout or a rate limit. */
+function knownCashDeployments(previous: Record<string, unknown>): string[] {
+  return [...new Set([...previous.cash_deployments as string[], ...previousUnconfirmed(previous),
+    ...Object.keys(previousRateLimitedStarts(previous))])];
 }
 
 /** W1-T17652: the provider-loss pages this instance opened and has not closed yet, keyed by issue URL. */
@@ -649,29 +679,35 @@ export async function recordWorkerProvidersAtStart(opts: {
   let cashUnreadable: string[] = [];
   let cashConfirmedAbsent: string[] = [];
   let cashTimedOut: string[] = [];
+  let cashRateLimited: string[] = [];
   const cashErrors: string[] = [];
   if (enabled.includes("cash")) {
     // Only legacy unreadable rows lack the unreadable list; newer partial snapshots keep confirmed IDs in cash_deployments.
     const previousCashComparable = previous?.cash_read === "readable" ||
       Array.isArray(previous?.cash_unreadable_deployments);
     const priorCash = previousCashComparable && Array.isArray(previous?.cash_deployments)
-      ? [...new Set([...previous.cash_deployments as string[], ...previousUnconfirmed(previous)])] : [];
+      ? knownCashDeployments(previous) : [];
     const reading = await reachableCashDeployments(opts.config, priorCash);
     cash = reading.deployments;
     cashUnreadable = reading.unreadableDeployments;
     cashConfirmedAbsent = reading.confirmedAbsentDeployments;
     cashTimedOut = reading.timedOutDeployments;
+    cashRateLimited = reading.rateLimitedDeployments;
     cashErrors.push(...reading.errors);
   }
   // Unconfirmed: known at the previous start (reachable or itself unconfirmed) and timed out at this one.
   const knownBefore = previous && (previous.cash_read === "readable" || Array.isArray(previous.cash_unreadable_deployments))
-    ? new Set([...previous.cash_deployments as string[], ...previousUnconfirmed(previous)]) : new Set<string>();
+    ? new Set(knownCashDeployments(previous)) : new Set<string>();
   const cashUnconfirmed = cashTimedOut.filter((name) => knownBefore.has(name));
+  const earlierRateLimited = previousRateLimitedStarts(previous);
+  const cashRateLimitedStarts = Object.fromEntries(cashRateLimited.filter((name) => knownBefore.has(name))
+    .map((name) => [name, (earlierRateLimited[name] ?? 0) + 1]));
   const comparison = comparisonReason ? "skipped" : previous ? "compared" : "first-start";
   opts.log(step, { ts: opts.at, config_file: file, enabled_providers: enabled,
     cash_deployments: cash, cash_read: cashErrors.length ? "unreadable" : "readable",
     cash_unreadable_deployments: cashUnreadable,
     cash_unconfirmed_deployments: cashUnconfirmed,
+    cash_rate_limited_starts: cashRateLimitedStarts,
     cash_confirmed_absent_deployments: cashConfirmedAbsent,
     ...(cashErrors.length ? { cash_read_error: cashErrors.join("; ") } : {}),
     comparison, ...(comparisonReason ? { comparison_reason: comparisonReason } : {}),
@@ -685,22 +721,28 @@ export async function recordWorkerProvidersAtStart(opts: {
     Array.isArray(previous.cash_unreadable_deployments);
   const earlierUnconfirmed = previousUnconfirmed(previous);
   const twice: string[] = [];
+  const stillLimited: string[] = [];
   if (previousCashComparable) {
-    const lostCash = lostWorkerProviders([...(previous.cash_deployments as string[]), ...earlierUnconfirmed], cash);
+    const lostCash = lostWorkerProviders(knownCashDeployments(previous), cash);
     for (const name of lostCash) {
+      if (cashRateLimited.includes(name)) {
+        if ((cashRateLimitedStarts[name] ?? 0) < CASH_RATE_LIMITED_STARTS_BEFORE_LOST) continue;
+        stillLimited.push(`cash:${name}`);
+      }
       if (!cashTimedOut.includes(name)) lost.push(`cash:${name}`);
       else if (earlierUnconfirmed.includes(name)) { lost.push(`cash:${name}`); twice.push(`cash:${name}`); }
     }
   }
   if (lost.length === 0) return;
-  const priorSet = [...earlier, ...[...new Set([...(previous.cash_deployments as string[]), ...earlierUnconfirmed])]
-    .map((name) => `cash:${name}`)].sort();
+  const priorSet = [...earlier, ...knownCashDeployments(previous).map((name) => `cash:${name}`)].sort();
   const key = createHash("sha256").update(JSON.stringify([priorSet, lost.sort()])).digest("hex");
   const restore = "Restore the provider configuration";
   try {
     const url = await opts.raise({ class: "MANUAL", taskId: `DAEMON-PROVIDERS:${key}`,
       summary: `Worker providers lost at startup: ${lost.join(", ")}`,
       detail: `Lost: ${lost.join(", ")}. Config file: ${file}. Last start with these providers: ${previous.ts}. ` +
+        (stillLimited.length ? `Rate limited (HTTP 429) at ${CASH_RATE_LIMITED_STARTS_BEFORE_LOST} starts in a row: ` +
+          `${stillLimited.join(", ")}. These exist: free their quota or raise it. ` : "") +
         (twice.length ? `Unconfirmed at two starts in a row (the startup probe timed out at both): ${twice.join(", ")}. ` : "") +
         "An intentional removal also raises this escalation; close it if the removal was intended.",
       options: [
