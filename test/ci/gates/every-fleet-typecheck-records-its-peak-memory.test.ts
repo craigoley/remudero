@@ -133,8 +133,8 @@ test("W1-T14143 criterion 1 — bwrap's tool loop records both successful and fa
     },
   }, { root: dir, dailyCapUsd: 1, workerProviders: { enabled: ["openweight"], openweightEndpoint: "https://example.test/" } } as Config,
   { model: "gpt-oss-120b", effort: "low" });
-  assert.deepEqual(peaks(dir).map(row => [row.task_id, row.entry, row.warm, row.peak_rss_bytes, row.rechecked_files]), [
-    ["HARNESS", "bwrap", false, 123456, 4], ["HARNESS", "bwrap", true, "unknown", 0],
+  assert.deepEqual(peaks(dir).map(row => [row.task_id, row.entry, row.warm, row.peak_rss_bytes, row.rechecked_files, row.changed_files]), [
+    ["HARNESS", "bwrap", false, 123456, 4, undefined], ["HARNESS", "bwrap", true, "unknown", 0, 0],
   ]);
 });
 

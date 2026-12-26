@@ -10,8 +10,8 @@
  *
  * WHY A SEED NEEDS REBASING. tsc writes every buildinfo path relative to the buildinfo, resolving `node_modules` through
  * its symlink. A fleet worktree at `worktrees/<id>` links the canonical checkout's `node_modules`, so a verbatim seed's
- * `./node_modules/...` names nothing and the first check runs cold. Tree files keep their tree-relative path; anything
- * outside the tree (its `node_modules` and git directory included) keeps its absolute location.
+ * `./node_modules/...` names nothing and the first check runs cold. Tree files keep their tree-relative path; a
+ * package's file goes to the target's own `node_modules`; anything else outside the tree keeps its absolute location.
  *
  * A SEED CAN ONLY COST TIME, NEVER CHANGE A RESULT: tsc discards any cached entry whose hash, options or version differ.
  * Node builtins only, so it loads directly under Node's type stripping.
@@ -188,12 +188,39 @@ function tscRelative(fromDir: string, abs: string): string {
   return rel.startsWith("../") || rel === ".." ? rel : `./${rel}`;
 }
 
-/** Rebase one buildinfo path. A bare name (`lib.es5.d.ts`) is tsc's bundled lib and has no location. */
-function rebasePath(p: string, from: { root: string; dir: string }, to: { root: string; dir: string }): string {
+type Site = { root: string; dir: string };
+
+/** Rebase a path that lies in its own tree, `node_modules` included; any other keeps its place. */
+function rebaseTreePath(abs: string, from: Site, to: Site): string {
+  return tscRelative(to.dir, within(abs, from.root) ? join(to.root, relative(from.root, abs)) : abs);
+}
+
+const PACKAGES = `${sep}node_modules${sep}`;
+
+/** Where `abs` lies in its `node_modules`, or undefined outside one. */
+function inPackages(abs: string): string | undefined {
+  const at = abs.indexOf(PACKAGES);
+  return at < 0 ? undefined : abs.slice(at + PACKAGES.length);
+}
+
+/**
+ * Rebase one buildinfo path. A bare name (`lib.es5.d.ts`) is tsc's bundled lib and has no location.
+ *
+ * A PACKAGE'S FILE IS WHERE THE TARGET'S OWN `node_modules` HOLDS IT. tsc names it by its real path; the `typescript`
+ * package's it names through the tree, since src/lib/typescript-scanner.ts imports it by a relative path. Under any
+ * other name the file reads as removed, and tsc checks again whatever used it: everything, when its names are global.
+ * Only the place is corrected: tsc still compares the hash recorded here with the file it finds, so another version of
+ * a package is a change.
+ */
+function rebasePath(p: string, from: Site, to: Site): string {
   if (p !== "." && p !== ".." && !p.startsWith("./") && !p.startsWith("../") && !isAbsolute(p)) return p;
-  const abs = resolve(from.dir, p);
-  const inTree = within(abs, from.root) && !within(abs, join(from.root, "node_modules")) && !within(abs, join(from.root, ".git"));
-  return tscRelative(to.dir, inTree ? join(to.root, relative(from.root, abs)) : abs);
+  const abs = resolve(from.dir, p), packaged = inPackages(abs);
+  if (packaged === undefined) return within(abs, join(from.root, ".git")) ? tscRelative(to.dir, abs) : rebaseTreePath(abs, from, to);
+  const packages = join(to.root, "node_modules"), target = join(packages, packaged);
+  if (!existsSync(packages)) return tscRelative(to.dir, abs);
+  // `missingPackageJsons` names files that exist nowhere, spelled as tsc looked for them.
+  if (packaged.startsWith(`typescript${sep}`) || !existsSync(target)) return rebaseTreePath(abs, from, to);
+  return tscRelative(to.dir, realpathSync(target));
 }
 
 const PATH_LIST_FIELDS = ["fileNames", "packageJsons", "missingPackageJsons"] as const;
@@ -227,6 +254,11 @@ export function rebaseBuildInfo(
     const opts = options as Record<string, unknown>;
     for (const [key, value] of Object.entries(opts)) {
       if (typeof value === "string") opts[key] = rebasePath(value, src, dst);
+      // A part's config names `typeRoots` through the tree (typecheck-parts.ts). Left at the donor's tree, it reads as a
+      // changed setting and tsc keeps nothing.
+      if (key === "typeRoots" && Array.isArray(value)) {
+        opts[key] = value.map((p) => (typeof p === "string" ? rebaseTreePath(resolve(src.dir, p), src, dst) : p));
+      }
     }
     if (typeof opts.tsBuildInfoFile === "string") opts.tsBuildInfoFile = tscRelative(dst.dir, resolve(to.buildInfo));
   }
@@ -363,11 +395,74 @@ export function prepareWorktreeTypecheck(root: string): { args: string[]; buildI
   return { args: typecheckArgs(buildInfo), buildInfo, seed: seedFromCanonical(root, buildInfo) };
 }
 
+interface SavedResult { settings: Map<string, string>; hashes: Map<string, string>; globals: Set<string> }
+
+/** A buildinfo's settings and files, by their real places; undefined when there is none to read. */
+function savedResult(buildInfo: string): SavedResult | undefined {
+  try {
+    const info = JSON.parse(readFileSync(buildInfo, "utf8")) as {
+      fileNames: string[]; fileInfos: Array<string | { version: string; affectsGlobalScope?: boolean }>; options?: Record<string, unknown>;
+    };
+    const hashes = new Map<string, string>(), globals = new Set<string>();
+    info.fileInfos.forEach((file, i) => {
+      const spelled = info.fileNames[i]!, name = /^\.\.?\/|^\//.test(spelled) ? resolve(dirname(buildInfo), spelled) : spelled;
+      hashes.set(name, typeof file === "string" ? file : file.version);
+      if (typeof file !== "string" && file.affectsGlobalScope) globals.add(name);
+    });
+    const settings = Object.entries(info.options ?? {}).filter(([key]) => key !== "tsBuildInfoFile");
+    return { settings: new Map(settings.map(([key, value]) => [key, JSON.stringify(value)])), hashes, globals };
+  } catch (error) {
+    // No saved result, or not one: a cold check has nothing to lose. Only an unreadable file is worth a word.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") process.stderr.write(`typecheck: reuse not measured: ${String(error).slice(0, 200)}\n`);
+    return undefined;
+  }
+}
+
+/** A package file's package, or `source` for a file of the tree. Bounded, for a ledger row. */
+function reuseLabel(file: string): string {
+  const [scope = "", name = ""] = (inPackages(file) ?? "source").split(sep);
+  return (scope.startsWith("@") ? `${scope}/${name}` : scope).slice(0, 40);
+}
+
+/**
+ * Compares the saved result a check starts from with the one it leaves: call before the compiler, and the answer after
+ * it. WHY: from 2026-12-22 to 12-26 every seeded check ran in full, its rows still said `warm`, and nobody saw it.
+ */
+export function watchTypecheckReuse(buildInfo: string | undefined): () => TypecheckReuse | undefined {
+  const before = buildInfo === undefined ? undefined : savedResult(buildInfo);
+  return () => {
+    const after = before === undefined ? undefined : savedResult(buildInfo!);
+    if (before === undefined || after === undefined) return undefined;
+    const setting = [...new Set([...before.settings.keys(), ...after.settings.keys()])]
+      .find((key) => before.settings.get(key) !== after.settings.get(key));
+    const differs = (file: string): boolean => before.hashes.get(file) !== after.hashes.get(file);
+    const global = [...before.globals, ...after.globals].find(differs);
+    // The same file of a package at another place or with other text; one that no source uses any more is no loss.
+    const kept = new Set([...after.hashes.keys()].map(inPackages));
+    const packaged = [...before.hashes.keys()].find((file) => differs(file) && inPackages(file) !== undefined && kept.has(inPackages(file)));
+    const lost = setting !== undefined ? `settings:${setting.slice(0, 40)}`
+      : global !== undefined ? `globals:${reuseLabel(global)}`
+        : packaged !== undefined ? `packages:${reuseLabel(packaged)}` : undefined;
+    const changed = [...after.hashes.keys()].filter((file) => isAbsolute(file) && inPackages(file) === undefined && differs(file)).length;
+    return { ...(lost === undefined ? {} : { lost }), changed };
+  };
+}
+
 export type TypecheckEntry = "npm" | "preflight" | "merge-probe" | "bwrap";
+
+/** What a check that started from a saved result had to do again, read from the buildinfo before and after it. */
+export interface TypecheckReuse {
+  /** Why more than the changed sources was checked again, as `<kind>:<name>`. `settings` and `globals`: tsc kept nothing.
+   *  `packages`: it checked again whatever uses that package. */
+  lost?: string;
+  /** Files of the tree that are new or changed since the saved result. */
+  changed: number;
+}
 
 export interface TypecheckObservation {
   peak?: number;
   rechecked?: number;
+  reuse?: TypecheckReuse;
   killedAfterGraceMs?: number;
 }
 
@@ -377,6 +472,9 @@ export interface TypecheckPeakRow {
   warm: boolean;
   peak_rss_bytes: number | "unknown";
   rechecked_files?: number;
+  /** W1-T19055: {@link TypecheckReuse} of a warm check: `reuse_lost` only when more than its changed files was checked again. */
+  reuse_lost?: string;
+  changed_files?: number;
   /** W1-T14145: how long the check's memory admission waited before tsc started. */
   waited_ms?: number;
   /** W1-T17963: how many parts the check ran in; absent for one whole program. */
@@ -397,6 +495,9 @@ export function recordTypecheckPeak(
     step: "typecheck.peak", entry, warm,
     peak_rss_bytes: peak !== undefined && Number.isSafeInteger(peak) && peak > 0 ? peak : "unknown",
     ...(Number.isSafeInteger(rechecked) && rechecked >= 0 ? { rechecked_files: rechecked } : {}),
+    ...(warm && observation?.reuse ? {
+      changed_files: observation.reuse.changed, ...(observation.reuse.lost ? { reuse_lost: observation.reuse.lost } : {}),
+    } : {}),
     ...(Number.isSafeInteger(waited) && waited >= 0 ? { waited_ms: waited } : {}),
     ...(parts > 1 ? { parts } : {}),
   };
