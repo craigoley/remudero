@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { reviewerAbandonmentLedgerFields, reviewCommand } from "#src/run-task.js";
 import { WorkerAbandonedError } from "#src/lib/worker.js";
 import { tmpdir } from "node:os";
@@ -29,11 +29,13 @@ import {
   decisionsEntryProvenanceViolations,
   detectTestTheater,
   execWhitelistedProof,
+  execWhitelistedProofAsync,
   failSummary,
   floorDegradedAnnotation,
   isDialectPrefixed,
   isTddStrict,
   judgeReview,
+  judgeReviewAsync,
   judgeRubric,
   judgeCriterion,
   keywordOnlyAnnotation,
@@ -56,10 +58,12 @@ import {
   shardDeclaredFilesInDiff,
   type PriorReviewVerdict,
   type ProofExecutor,
+  type ProofExecContext,
   type ProofSpawner,
   type WhitelistedProof,
 } from "#src/lib/review.js";
 import { inlineJudgedTally } from "#test/helpers/judged-pool-run.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T229: source text of run-task.ts, read once, so the plan-only carve-out
 // falsifier below can verify by STRUCTURE (call-site count) rather than by
@@ -3091,6 +3095,95 @@ const BASE_DIR = "/fake/merge-base/checkout";
 // classifier fails closed (base_unknown) when nothing says so. See
 // test/base-proof-dir-is-a-checkout.test.ts for the real-executor drive of every outcome below.
 const BASE_IS_CHECKOUT = { baseIsCheckout: true } as const;
+
+test("a base run that names an attributed missing export records could_not_link, never discriminates", async t => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-base-outcome-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const head = join(root, "head"), base = join(root, "base");
+  for (const cwd of [head, base]) {
+    mkdirSync(join(cwd, "src"), { recursive: true });
+    mkdirSync(join(cwd, "test", "setup"), { recursive: true });
+    writeFileSync(join(cwd, "package.json"), JSON.stringify({ type: "module", imports: { "#src/*": "./src/*" } }));
+    symlinkSync(join(REPO_ROOT, "node_modules"), join(cwd, "node_modules"));
+    writeFileSync(join(cwd, "test", "setup", "tmp-hygiene.ts"), "export {};\n");
+    writeFileSync(join(cwd, "test", "probe.test.ts"),
+      'import { test } from "node:test"; import assert from "node:assert/strict";\n' +
+      'import { added } from "#src/a.js"; test("added export", () => assert.equal(added, 3));\n');
+    writeFileSync(join(cwd, "src", "a.ts"), cwd === head ? "export const added = 3;\n" : "export const existing = 1;\n");
+  }
+  const verdict = await judgeReviewAsync([{ claim: "the widget is frobnicated", proof: "unit test: test/probe.test.ts" }], {
+    diff: "", report: "", headCheckoutDir: head, baseCheckoutDir: base, baseIsCheckout: true,
+    asyncExecProof: execWhitelistedProofAsync,
+  });
+  const v = verdict.criteria[0]!;
+  assert.equal(v.base_outcome, "could_not_link");
+  assert.equal(v.met, true);
+  assert.equal(v.proof_exec, "executed_pass");
+  assert.equal(v.reason, "proof executed and PASSED on the PR head (test: test/probe.test.ts)" +
+    " — NOTE: re-run against the PR's merge-base, which could not load it: base lacks export(s) added (src/a.ts)" +
+    " that the PR adds — the test cannot link there, a genuine miss");
+});
+
+test("a base run that throws without an attributed missing export records could_not_execute", async () => {
+  for (const loadOutput of [undefined, "# Error [ERR_MODULE_NOT_FOUND]: Cannot find package 'missing-dependency'\n"]) {
+    const verdict = await judgeReviewAsync([{ claim: "the widget is frobnicated", proof: "unit test: test/widget.test.ts" }], {
+      diff: "", report: "", headCheckoutDir: "/tmp/head", baseCheckoutDir: BASE_DIR, ...BASE_IS_CHECKOUT,
+      asyncExecProof: async (_wp, cwd) => {
+        if (cwd === BASE_DIR) throw Object.assign(new Error("base run could not execute"), { loadOutput });
+        return "pass";
+      },
+    });
+    const v = verdict.criteria[0]!;
+    assert.equal(v.base_outcome, "could_not_execute");
+    assert.equal(v.met, true);
+    assert.equal(v.proof_exec, "executed_pass");
+    assert.match(v.reason, /base_unknown, an environment gap/);
+  }
+});
+
+test("the base_outcome field leaves met, proofExec and the reason text byte-identical", () => {
+  const testProof = "unit test: test/widget.test.ts", grepProof = "grep: frobnicate in src/widget.ts";
+  const floor = "proof unmet: report does not substantiate it (matched 0/3 proof keywords)";
+  const pass = (label: string) => `proof executed and PASSED on the PR head (${label})`;
+  const stale = (label: string) => `${floor} — NOTE: proof also matches the PR's merge-base (${label}); ` +
+    "non-discriminating, positive override withdrawn, keyword floor applied";
+  const unknown = (checkout: boolean) => pass("test: test/widget.test.ts") +
+    " — NOTE: re-run against the PR's merge-base for staleness could not complete (base_unknown, an environment gap: " +
+    (checkout ? "the base run itself could not execute" : "no merge-base checkout could be materialised, and a unit test cannot be re-run against blobs") +
+    "); executed_pass stands, downgrade withheld — no discrimination was measured";
+  const cases: { proof: string; ctx?: Partial<ProofExecContext>; result?: "pass" | "fail" | "no-match" | "throw";
+    outcome?: string; met: boolean; proofExec: string; reason: string }[] = [
+    { proof: testProof, result: "pass", outcome: "stale", met: false, proofExec: "executed_stale", reason: stale("test: test/widget.test.ts") },
+    ...(["fail", "no-match"] as const).map(result => ({ proof: testProof, result, outcome: "discriminates", met: true,
+      proofExec: "executed_pass", reason: pass("test: test/widget.test.ts") +
+        " — NOTE: also re-run against the PR's merge-base and did NOT pass there (absent, no-match, or a genuine failure); the proof discriminates, executed_pass stands" })),
+    { proof: testProof, result: "throw", outcome: "could_not_execute", met: true, proofExec: "executed_pass", reason: unknown(true) },
+    { proof: testProof, ctx: { baseIsCheckout: false }, outcome: "could_not_execute", met: true, proofExec: "executed_pass", reason: unknown(false) },
+    { proof: testProof, ctx: { baseCwd: undefined }, met: true, proofExec: "executed_pass", reason: pass("test: test/widget.test.ts") },
+    { proof: grepProof, result: "pass", outcome: "stale", met: false, proofExec: "executed_stale", reason: stale("grep: frobnicate in src/widget.ts") },
+    { proof: grepProof, result: "fail", outcome: "discriminates", met: true, proofExec: "executed_pass", reason: pass("grep: frobnicate in src/widget.ts") },
+    { proof: grepProof, result: "throw", outcome: "could_not_execute", met: true, proofExec: "executed_pass", reason: pass("grep: frobnicate in src/widget.ts") },
+    { proof: grepProof, ctx: { baseUnreadablePaths: new Set(["src/widget.ts"]) }, outcome: "base_unreadable", met: false,
+      proofExec: "base_unreadable", reason: `${floor} — NOTE: proof PASSED on the PR head (grep: frobnicate in src/widget.ts) ` +
+        "but its base blob could not be read, so the merge-base staleness check never ran for THIS proof (the base tree itself exists and other proofs were checked against it); positive override withdrawn, keyword floor applied" },
+    { proof: testProof, ctx: { exec: () => "fail" }, met: false, proofExec: "executed_fail",
+      reason: "proof executed and FAILED on the PR head (test: test/widget.test.ts) — overrides any keyword coverage" },
+  ];
+  for (const c of cases) {
+    const v = judgeCriterion({ claim: "the widget is frobnicated", proof: c.proof }, new Set(), undefined, {
+      cwd: "/tmp/head", baseCwd: BASE_DIR, ...BASE_IS_CHECKOUT,
+      exec: (_wp, cwd) => {
+        if (cwd !== BASE_DIR) return "pass";
+        if (c.result === "throw") throw new Error("base run could not execute");
+        return c.result ?? "no-match";
+      }, ...c.ctx,
+    });
+    assert.deepEqual({ met: v.met, proofExec: v.proof_exec, reason: v.reason },
+      { met: c.met, proofExec: c.proofExec, reason: c.reason });
+    if (c.outcome === undefined) assert.equal(Object.hasOwn(v, "base_outcome"), false);
+    else assert.equal(v.base_outcome, c.outcome);
+  }
+});
 
 test("W1-T362 (i): a `unit test:` proof passing at HEAD and IDENTICALLY at the merge-base is downgraded to executed_stale, with the base outcome recorded", () => {
   const criterion = { claim: "the widget is frobnicated", proof: "unit test: test/widget.test.ts" };
