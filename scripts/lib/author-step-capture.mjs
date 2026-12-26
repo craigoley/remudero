@@ -36,10 +36,12 @@ export function captureStepSync(file, args, { cwd, env = process.env, stdoutPath
   let created = false;
   let transport;
   try {
-    const writer = openSync(settingsPath, 'wx', 0o600);
+    // Opened once: the helper inherits this very descriptor, so nothing can swap the file between a write and a reopen.
+    settingsFd = openSync(settingsPath, 'wx+', 0o600);
     created = true;
-    try { writeFileSync(writer, JSON.stringify(config)); } finally { closeSync(writer); }
-    settingsFd = openSync(settingsPath, 'r');
+    const settings = Buffer.from(JSON.stringify(config));
+    // Each write names its position, so the descriptor's own offset stays at 0 and the helper reads from the start.
+    for (let at = 0; at < settings.length;) at += writeSync(settingsFd, settings, at, settings.length - at, at);
     transport = spawnCapture(process.execPath, heartbeat ? ['--import', 'tsx', SCRIPT] : [SCRIPT], {
       cwd, env: heartbeat ? { ...env, ...heartbeat.coverageEnvironment } : env,
       encoding: 'utf8', maxBuffer: 1024 * 1024,
