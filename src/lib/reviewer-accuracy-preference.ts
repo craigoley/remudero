@@ -12,7 +12,7 @@
 import { dirname } from "node:path";
 import type { Clock } from "./clock.js";
 import { appendLedger } from "./ledger.js";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor } from "./ledger-union.js";
 import { TASK_RISKS, type TaskRisk } from "./plan.js";
 import { LEARNED_REVIEWER_STEP, learnedReviewersFromRows, type LearnedReviewers, type ReviewerRiskPreference } from "./provider-routing-policy.js";
 import { pairScores, REVIEW_SHADOW_PAIR_SCORED_STEP, REVIEW_SHADOW_PAIR_STEP } from "./review-shadow-pairs.js";
@@ -196,19 +196,14 @@ function accuracyRowOf(row: Row): Row {
   return row.step === "review.posted" ? { ts: row.ts, step: row.step, run_id: row.run_id, head_sha: row.head_sha } : row;
 }
 
-const READ_STEPS = new Set(REVIEWER_ACCURACY_READ_STEPS);
-let rotations: LedgerRotationMemo | undefined;
-
-/** The preference's rows off the whole ledger union, a rotation parsed once. An incomplete union throws: a short history
- *  would withdraw a learned reviewer, or log a change that did not happen. */
+/** The preference's rows, read off the daemon loop with each archive's lines kept beside the ledger. An incomplete
+ *  union throws: a short history would withdraw a learned reviewer, or log a change that did not happen. */
 async function readReviewerAccuracyRows(stateDir: string): Promise<Row[]> {
-  rotations ??= createLedgerRotationMemo(
-    (rows) => rows.flatMap((row) => typeof row.step === "string" && READ_STEPS.has(row.step) ? [accuracyRowOf(row)] : []),
-    { holder: "reviewer-accuracy-preference", durableDigest: { reducerVersion: "1" }, writeRetention: appendLedger },
-  );
-  const read = await readLedgerUnionRecordsMemoized(stateDir, rotations, { step: REVIEWER_ACCURACY_READ_STEPS, refuseIncomplete: true });
+  const steps = REVIEWER_ACCURACY_READ_STEPS;
+  const rotationLines = ledgerLineDigests(stateDir, { holder: "reviewer-accuracy-preference", version: "1", steps });
+  const read = await ledgerRowsFor(stateDir, { steps }, { refuseIncomplete: true, rotationLines });
   if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
-  return read.rows.flatMap((row) => Array.isArray(row) ? [] : [accuracyRowOf(row)]);
+  return read.rows.map(accuracyRowOf);
 }
 
 /** Reads the measured cases, logs each level whose learned reviewer changed, and returns the reviewer per level. */
