@@ -27,6 +27,8 @@ const VERSION = buildinfo.installedTypescriptVersion(REPO_ROOT)!;
 /** The fixtures' own imports, spelled in pieces: this file itself imports nothing by location. */
 const from = (name: string): string => ["..", name].join("/");
 const TESTS = 6, PART = 700;
+/** The generated files import a neighbour by its place; spelled apart, since this file itself imports none that way. */
+const HERE = "./";
 const testFile = (i: number): string => `import { width } from "${from("src/shared.js")}";
 import { helped } from "${from("test/helper.js")}";
 import "rmd-ambient";
@@ -40,7 +42,7 @@ const FILES: Record<string, string> = {
     include: ["src/**/*.ts", "scripts/**/*.ts", "test/**/*.ts"],
   }),
   "src/base.ts": "export const base = (n: number): number => n;\n",
-  "src/shared.ts": 'import { base } from "./base.js";\nexport const width = (n: number): number => base(n) * 2;\n',
+  "src/shared.ts": `import { base } from "${HERE}base.js";\nexport const width = (n: number): number => base(n) * 2;\n`,
   "src/only-a-test-uses-it.ts": "export interface OnlyATest { size: number }\n",
   "scripts/tool.ts": `import { width } from "${from("src/shared.js")}";\nexport const tool: number = width(1);\n`,
   "test/helper.ts": `import type { OnlyATest } from "${from("src/only-a-test-uses-it.js")}";\nexport const helped: number = ({ size: 1 } satisfies OnlyATest).size;\n`,
@@ -105,7 +107,7 @@ function hashes(path: string): Map<string, string> {
   return new Map(info.fileNames.map((name, i) => [name, typeof info.fileInfos[i] === "string" ? info.fileInfos[i] as string : (info.fileInfos[i] as { version: string }).version]));
 }
 
-test("W1-T19127 criterion 1: a check reads the shared sources in its first part and in no other", (t) => {
+test("W1-T19127 criterion 1: a check reads the shared sources in its first part, and again in a test part only where that is less", (t) => {
   const dir = tree(t), cold = check(dir);
   assert.deepEqual([cold.status, cold.errors], [0, []]);
   assert.ok(cold.again.length > 2, "the check ran in parts");
@@ -113,7 +115,13 @@ test("W1-T19127 criterion 1: a check reads the shared sources in its first part 
   write(dir, { "src/base.ts": "export const base = (n: number, by = 1): number => n * by;\n" });
   const next = check(dir);
   assert.deepEqual([next.status, next.errors], [0, []]);
-  assert.deepEqual(next.again, [1, ...next.again.slice(1).map(() => 0)], "and a changed one once");
+  assert.deepEqual(next.again, [1, ...next.again.slice(1).map(() => 0)], "and one that declares something new once");
+  write(dir, { "src/base.ts": "export const base = (n: number, by = 1): number => by * n;\n" });
+  const body = check(dir);
+  assert.deepEqual([body.status, body.errors], [0, []]);
+  assert.equal(body.again[0], 1);
+  assert.ok(body.again.every((files) => files <= 1),
+    "one that declares what it did before: a part that keeps its own result checks that file alone, and no other source");
 });
 
 const settled = (t: TestContext): string => {
