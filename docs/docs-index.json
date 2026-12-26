@@ -116,6 +116,12 @@
       "grepHint": "Audit fixtures"
     },
     {
+      "path": "docs/audits/adoption-symbol-no-caller-DEFAULT_SHINGLE_K-recon.md",
+      "title": "Recon: why the adoption scan reports `DEFAULT_SHINGLE_K` as `symbol-no-caller`",
+      "summary": "Task W1-T19245. Read-only trace. No `src` file, detector or constant was changed.",
+      "grepHint": "Recon: why the adoption scan reports `DEFAULT_SHINGLE_K` as `symbol-no-caller`"
+    },
+    {
       "path": "docs/audits/campaign-shard-writers.md",
       "title": "Campaign shard writers and projection vocabulary",
       "summary": "The checkout defines one campaign shard writer and one progress projection, with no production callers of either.",

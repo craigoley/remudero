@@ -81,13 +81,21 @@ export interface SpawnResult {
   sync_ms: number;
 }
 
+/** Which git command `args` runs, such as `git cat-file`: the one word a row may hold, never an argument. */
+export function gitCommandName(args: readonly string[]): string {
+  // `-c` and `-C` are git's only options here that take the next argument.
+  let at = 0;
+  while (at < args.length && args[at]!.startsWith("-")) at += /^-[cC]$/.test(args[at]!) ? 2 : 1;
+  return /^[a-z][a-z-]*$/.test(args[at] ?? "") ? `git ${args[at]}` : "git";
+}
+
 export interface SpawnHelper {
   readonly pid: number | undefined;
   /** Undefined while the helper can take a request; otherwise why it cannot. */
   unhealthy(): string | undefined;
   run(request: SpawnRequest): Promise<SpawnResult>;
   /** Writes the `spawn.routed` row of a spawn the caller ran directly without asking the helper, naming why. */
-  noteDirect(file: string, syncMs: number, reason: string): void;
+  noteDirect(file: string, syncMs: number, reason: string, args?: readonly string[]): void;
   stop(): void;
 }
 
@@ -101,7 +109,8 @@ export interface SpawnHelperEnd {
 }
 
 export interface SpawnHelperOptions {
-  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms and any fallback reason. */
+  /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms, any fallback reason, and a git child's
+   *  command as `kind` ({@link gitCommandName}). */
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** The helper's old-space ceiling, in MB. Its resident size is what it touches, not this bound. */
   heapMb?: number;
@@ -307,18 +316,20 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     });
   }
   refs();
-  function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined): void {
+  function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined, args: readonly string[] | undefined): void {
     try {
-      options.log?.("spawn.routed", { via, sync_ms: Math.round(syncMs * 100) / 100, command: file.split("/").pop(),
+      const command = file.split("/").pop();
+      options.log?.("spawn.routed", { via, sync_ms: Math.round(syncMs * 100) / 100, command,
+        ...(command === "git" && args !== undefined ? { kind: gitCommandName(args) } : {}),
         ...(reason === undefined ? {} : { reason }) });
     } catch (error) {
       void error; // Reason: the row is observability; a throwing logger must never cost the spawn's result.
     }
   }
-  function routed(result: Promise<SpawnResult>, file: string): Promise<SpawnResult> {
+  function routed(result: Promise<SpawnResult>, { file, args }: SpawnRequest): Promise<SpawnResult> {
     if (!options.log) return result;
     return result.then((settledResult) => {
-      row(file, settledResult.via, settledResult.sync_ms, settledResult.reason);
+      row(file, settledResult.via, settledResult.sync_ms, settledResult.reason, args ?? []);
       return settledResult;
     });
   }
@@ -330,7 +341,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     run(request) {
       const began = now();
       const why = unhealthy();
-      if (why !== undefined) return routed(runDirect(request, clock, why), request.file);
+      if (why !== undefined) return routed(runDirect(request, clock, why), request);
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
         env: request.env ?? process.env, files: request.files, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
@@ -346,9 +357,9 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
         child.stdin?.write(`${line}\n`);
         release = onStop(request.stop, () => { child.stdin?.write(`${JSON.stringify({ id, stop: true })}\n`); });
         waiting.syncMs = now() - began;
-      }), request.file);
+      }), request);
     },
-    noteDirect: (file, syncMs, reason) => row(file, "direct", syncMs, reason),
+    noteDirect: (file, syncMs, reason, args) => row(file, "direct", syncMs, reason, args),
     stop() {
       stopped = true;
       die("helper_stopped");
@@ -421,8 +432,8 @@ export function keepSpawnHelper(
       startAgain();
       return answer;
     },
-    noteDirect(file, syncMs, reason) {
-      current.noteDirect(file, syncMs, reason);
+    noteDirect(file, syncMs, reason, args) {
+      current.noteDirect(file, syncMs, reason, args);
       startAgain();
     },
     stop() {
@@ -559,7 +570,7 @@ export function execFileRouted(file: string, args: readonly string[], options: E
   if (why !== undefined) {
     const began = performance.now();
     const direct = loopBoundedDirect(file, args, options);
-    helper.noteDirect(file, performance.now() - began, why);
+    helper.noteDirect(file, performance.now() - began, why, args);
     return direct;
   }
   return helper.run({ file, args, cwd: options.cwd === undefined ? undefined : String(options.cwd), env: options.env,

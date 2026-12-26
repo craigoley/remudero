@@ -34,6 +34,8 @@ import {
 } from "./verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, pendingFixLineageCases } from "./fix-lineage-replay.js";
+import { readGoldenReplayLedger } from "./replay-harness.js";
 import { appendLedger } from "./ledger.js";
 import { WorkerNotStartedError } from "./worker.js";
 import { finishedUtcDays, isSpendPerMergedInput, paidSpendPerMergedDay, SPEND_PER_MERGED_DAILY_STEP } from "./spend-per-merged.js";
@@ -1482,6 +1484,114 @@ export function mintAdoptionProposals(
   return { status: "backlog", mintedProposalIds, excludedMechanisms };
 }
 
+// ── W1-T16370: the fix-lineage replay (W1-T16367) on the cadence. A recommendation only: nothing routes on its rows.
+
+/** PRIMARY CONTROL: an arm pair files its proposal only when its exact McNemar p-value is below this. */
+export const FIX_LINEAGE_SIGNIFICANCE_P = 0.05;
+/** The direction last filed for a pair, so a proposal the operator has since retired is not filed again. */
+const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
+/** The one step a run enters after its report, so a finished run ends on this or on `spend_per_merged`. */
+const FIX_LINEAGE_PHASE = "fix_lineage_replay";
+
+export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
+  pendingCases: number;
+  mintedProposalIds: string[];
+  supersededProposalIds: string[];
+}
+
+export interface FixLineageCadencePorts {
+  stateDir: string;
+  /** The `rmd fix-lineage-replay` entry over its production ports. */
+  replay: (argv: string[]) => number | Promise<number>;
+}
+
+function mintFixLineageProposals(rows: readonly Record<string, unknown>[], stateDir: string) {
+  const completed = completedFixLineageRows(rows);
+  const costs = (arm: Parameters<typeof fixLineageArmMedians>[1]) => {
+    const m = fixLineageArmMedians(completed, arm);
+    return `arm ${arm} median tokens ${m.tokens}, notional USD ${m.notionalCostUsd}, wall ms ${m.wallMs}`;
+  };
+  const filed = new Map(rows.flatMap(row => row.step === FIX_LINEAGE_PROPOSAL_STEP ? [[row.pair, row.proposal_id] as const] : []));
+  const everFiled = new Set(rows.flatMap(row => row.step === FIX_LINEAGE_PROPOSAL_STEP ? [row.proposal_id] : []));
+  const found = fixLineagePairs(completed).flatMap(p => {
+    const pair = `${p.left}/${p.right}`, last = filed.get(pair), significant = p.pValue < FIX_LINEAGE_SIGNIFICANCE_P;
+    if (p.pairs === 0 || (!significant && last === undefined)) return [];
+    // A readout that is no longer significant files no direction; it only restates the one already filed.
+    const leftWins = significant ? p.paidOnly > p.controlOnly : last === `fix-lineage:${p.left}-over-${p.right}`;
+    const [winner, loser, wins, losses] = leftWins
+      ? [p.left, p.right, p.paidOnly, p.controlOnly] as const : [p.right, p.left, p.controlOnly, p.paidOnly] as const;
+    const id = `fix-lineage:${winner}-over-${loser}`, reverse = `fix-lineage:${loser}-over-${winner}`;
+    const summary = `fix-lineage: arm ${winner} over arm ${loser}. Discordant pairs: ${winner} alone passed ${wins}, ` +
+      `${loser} alone passed ${losses}, of ${p.pairs}; exact McNemar p=${Number(p.pValue.toPrecision(12))}` +
+      `${significant ? "" : `, no longer below ${FIX_LINEAGE_SIGNIFICANCE_P}`}. ${costs(winner)}; ` +
+      `${costs(loser)}. A recommendation only: fix routing is unchanged until an operator adopts a lineage default.` +
+      (everFiled.has(reverse) ? ` Supersedes ${reverse}.` : "");
+    return [{ pair, id, reverse, summary, unfiled: last !== id }];
+  });
+  const mintedProposalIds: string[] = [];
+  const supersededProposalIds: string[] = [];
+  if (found.length === 0) return { mintedProposalIds, supersededProposalIds };
+  updateProposalRegistry(join(stateDir, "inbox-proposals.json"), (current) => {
+    let next = current;
+    for (const { id, reverse, summary, unfiled } of found) {
+      if (next.some(p => p.id === reverse)) {
+        next = next.filter(p => p.id !== reverse);
+        supersededProposalIds.push(reverse);
+      }
+      const open = next.find(p => p.id === id);
+      // New cases under the same winner move the numbers, so an open proposal always states the current readout.
+      if (open && open.summary !== summary) next = next.map(p => p === open ? { ...p, summary } : p);
+      if (open || !unfiled) continue;
+      next = [...next, { id, summary, evidenceAnchors: [{ description: "the lineage replay that measured it is in the tree",
+        pattern: "fixLineageReplayCommand", path: "src/lib/fix-lineage-replay.ts" }] }];
+      mintedProposalIds.push(id);
+    }
+    return next === current ? null : next;
+  });
+  for (const { pair, id, unfiled } of found) {
+    if (unfiled) appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `FIX-LINEAGE-${systemClock.now()}`, task_id: "measurement-cadence",
+      lane: "measurement-cadence", step: FIX_LINEAGE_PROPOSAL_STEP, pair, proposal_id: id });
+  }
+  return { mintedProposalIds, supersededProposalIds };
+}
+
+/** Replay every case with no case row, then file what the readout over all case rows supports. Never throws: a failure
+ *  is named on this member, so the fire's other measurements still reach their row. */
+export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promise<FixLineageCadenceResult> {
+  const read = () => readGoldenReplayLedger(ports.stateDir, [...FIX_LINEAGE_REPLAY_STEPS, FIX_LINEAGE_PROPOSAL_STEP]);
+  let pendingCases = 0;
+  try {
+    let rows = await read();
+    pendingCases = pendingFixLineageCases(rows, 0, []).length;
+    let code = 0;
+    if (pendingCases > 0) {
+      // The cadence is the opt-in: it sets the flag a hand run must pass.
+      code = await ports.replay(["--since", "1970-01-01", "--confirm-spend"]);
+      rows = await read();
+    }
+    return { status: code === 0 ? "measured" : "refused",
+      ...(code === 0 ? {} : { refusedReason: `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
+      pendingCases, ...mintFixLineageProposals(rows, ports.stateDir) };
+  } catch (error) {
+    return { status: "refused", refusedReason: String((error as Error)?.message ?? error), pendingCases,
+      mintedProposalIds: [], supersededProposalIds: [] };
+  }
+}
+
+/** Runs {@link runFixLineageCadence} after a fire's other measurements: a replay is long, and they must not wait on it. */
+export function withFixLineageCadence(
+  hooks: { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> },
+  ports: () => FixLineageCadencePorts,
+): { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> } {
+  return {
+    runMeasurementCadence: async () => {
+      const result = await hooks.runMeasurementCadence();
+      noteMeasurementCadencePhase(FIX_LINEAGE_PHASE);
+      return { ...result, fixLineage: await runFixLineageCadence(ports()) };
+    },
+  };
+}
+
 // ── proof-queue-audit's offenders — a second producer into the same minter, never a second rung.
 // Schedule `proofQueueAudit` offenders: `proof` becomes anchor `pattern`, the plan record its `path`.
 // Why: docs/forensics/measurement-cadence.md#proof-queue-audits-offenders (the measured backlog).
@@ -2053,6 +2163,8 @@ export interface MeasurementCadenceRunResult {
   knowledge?: KnowledgeMeasurementResult;
   /** W1-T19056: the child's largest committed heap (MB) while each step ran, so the step that grows is on the row. */
   stepHeapPeakMb?: Record<string, number>;
+  /** W1-T16370: the fix-lineage replay this fire ran, set by {@link withFixLineageCadence}. */
+  fixLineage?: FixLineageCadenceResult;
 }
 
 /** The verdict-calibration/autonomy-rate git join's only I/O — same shallow-clone refusal as
@@ -3086,10 +3198,13 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
     ...(digests ? { ...readsThroughDigests(opts, digests.ledgerUnion), stepsSeen: opts.stepsSeen ?? await ledgerStepsSeen(opts.stateDir) } : {}),
     shipDateFor: (c, file, needle) => resolved.get(keyOf(file, needle)) ?? fallback(c, file, needle),
   });
-  if (opts.escalate) result.refusalClusters = await clusterRefusalReasons({
-    cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
-    windowMs: DAY_MS, ports: opts.refusalClusters,
-  });
+  if (opts.escalate) {
+    noteMeasurementCadencePhase("refusal_clusters");
+    result.refusalClusters = await clusterRefusalReasons({
+      cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
+      windowMs: DAY_MS, ports: opts.refusalClusters,
+    });
+  }
   shipDates?.finish();
   noteMeasurementCadencePhase("spend_per_merged");
   await writeSpendPerMergedDays(opts, opts.now ?? systemClock.date());
@@ -4461,7 +4576,12 @@ export interface MeasurementCadencePhase {
   at: string;
   /** W1-T19056: the largest committed heap (MB) while each earlier step ran. */
   stepPeaksMb?: Record<string, number>;
+  /** W1-T19228: when each step began, this one included. */
+  stepStartedAt?: Record<string, string>;
 }
+
+/** W1-T19228: one row as each step of a measurement run ends. `kind` names the step. */
+export const MEASUREMENT_CADENCE_STEP_ENDED = "measurement_cadence.step_ended";
 
 let cadencePhaseSink: ((verb: string) => void) | undefined;
 
@@ -4553,10 +4673,12 @@ function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletio
 
 function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
-  if (state.status !== "done" || state.phase?.verb !== "spend_per_merged"
-    || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
-  // The report reaches spend_per_merged after writing its knowledge result.
-  return parseMeasurementCompletion({ ...state, reportedAt: state.phase.at });
+  // The report reaches spend_per_merged after writing its knowledge result; steps follow the report (W1-T19056).
+  // The cadence wrapper adds fix_lineage_replay after the report; preserve the report's own start time.
+  const reportedAt = state.phase?.verb === "spend_per_merged" ? state.phase.at
+    : state.phase?.stepStartedAt?.spend_per_merged ?? (state.phase?.verb === FIX_LINEAGE_PHASE ? state.phase.at : undefined);
+  if (state.status !== "done" || reportedAt === undefined || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
+  return parseMeasurementCompletion({ ...state, reportedAt });
 }
 
 function previousMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
@@ -4725,6 +4847,21 @@ export async function measurementCadenceChildMain(
   let peakHeapCommittedMb = 0;
   let step: string | undefined;
   const stepPeaksMb: Record<string, number> = {};
+  const stepStartedAt: Record<string, string> = {};
+  // W1-T19228: written as the step ends, so a run that dies later still says how long each step before it took.
+  const recordStepEnd = (outcome: "ended" | "failed") => {
+    if (step === undefined) return;
+    try {
+      appendLedger(join(dirname(statePath), LEDGER_FILENAME), {
+        run_id: runId, task_id: "measurement-cadence", lane: "measurement-cadence", step: MEASUREMENT_CADENCE_STEP_ENDED,
+        kind: step, outcome, attempt: recordedChildState(statePath, runId).attempt,
+        duration_ms: systemClock.now() - Date.parse(stepStartedAt[step]!), heap_peak_mb: stepPeaksMb[step],
+      });
+    } catch (e) {
+      process.stderr.write(`measurement cadence step row not written: ${String(e)}\n`); // costs the row, never the run
+    }
+    step = undefined;
+  };
   const sampleCommitted = () => {
     const committedMb = mb(committedBytes());
     peakHeapCommittedMb = Math.max(peakHeapCommittedMb, committedMb);
@@ -4734,14 +4871,23 @@ export async function measurementCadenceChildMain(
   sampler.unref?.();
   cadencePhaseSink = (verb) => {
     sampleCommitted(); // the end of the step before this one, whose synchronous work no timer could sample
+    recordStepEnd("ended");
     step = verb;
+    stepStartedAt[verb] = systemClock.iso();
     const stats = getHeapStatistics();
-    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: systemClock.iso(), stepPeaksMb } });
+    writeChildState(statePath, { ...recordedChildState(statePath, runId), peakHeapCommittedMb, phase: { verb, heapUsedMb: mb(stats.used_heap_size), heapLimitMb: mb(stats.heap_size_limit), at: stepStartedAt[verb]!, stepPeaksMb, stepStartedAt } });
   };
   const measured = async (): Promise<MeasurementCadenceRunResult> => {
-    const result = await run();
-    sampleCommitted();
-    return { ...result, stepHeapPeakMb: stepPeaksMb };
+    try {
+      const result = await run();
+      sampleCommitted();
+      recordStepEnd("ended");
+      return { ...result, stepHeapPeakMb: stepPeaksMb };
+    } catch (e) {
+      sampleCommitted();
+      recordStepEnd("failed");
+      throw e;
+    }
   };
   try {
     return await cadenceChildMain(statePath, runId, measured, () => {

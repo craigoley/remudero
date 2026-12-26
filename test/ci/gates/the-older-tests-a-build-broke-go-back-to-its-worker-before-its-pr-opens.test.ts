@@ -63,7 +63,7 @@ async function gate({ world = {}, rows = HOSTED_DECIDES, host = HOST_PASS, extra
   let now = NOW;
   const result = await runPreopenGate("/nowhere", {
     clock: clockFromMillisFn(() => (now += 1_000)), scanProcfsWrites: () => [], env: {},
-    runPushGate: async () => ({ kind: "pass", reused: true, key: { ...KEY, head: HEAD } }),
+    runPushGate: async (_cwd, onScanned) => { const key = { ...KEY, head: HEAD }; onScanned?.(key); return { kind: "pass", reused: true, key }; },
     history: { stateDir: "/nowhere", readRows: () => rows }, hosted: async () => hosted.run, hostedLooks: { firstLookMs: 0, lookEveryMs: 0 },
     runGate: async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => setImmediate(resolve)); return host; }, ...extra,
   });
@@ -240,7 +240,8 @@ test("hosted suites: a gate that throws leaves no wait behind it", async () => {
   const world = hostedWorld({ zip: onHead(), ...going(), suites: parts() });
   let asked = 0;
   await assert.rejects(gate({ extra: { hosted: async () => world.run,
-    runPushGate: async () => { if ((asked += 1) > 1) throw new Error("no push gate"); return { kind: "pass", reused: true, key: { ...KEY, head: HEAD } }; } } }), /no push gate/);
+    runPushGate: async (_cwd, onScanned) => { asked += 1; onScanned?.({ ...KEY, head: HEAD }); throw new Error("no push gate"); } } }), /no push gate/);
+  assert.equal(asked, 2, "checks that threw are asked again, and the gate throws with them");
   // A read that had begun may still end; no other begins.
   await new Promise((resolve) => setTimeout(resolve, 20));
   const left = world.events.length;

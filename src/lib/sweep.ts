@@ -8429,7 +8429,7 @@ function deadClaimReviewable(pr: SweepPrView): boolean {
  *  minute ago and is under the ceiling, no exact-input attempt, no refusal and readable contexts. */
 function alongsideCiReviewDue(pr: OpenPrView, policy: SweepPolicy, now: number): boolean {
   const age = pendingAgeMinutes(pr, now);
-  return pr.checksState === "pending" &&
+  return pr.checksState === "pending" && (pr as SweepPrView).reviewCappedPassHeld !== true &&
     pr.requiredContextsUnreadable !== true && pr.reviewPostRefused !== true &&
     (pr.priorReviewAttemptsForInput ?? 0) === 0 &&
     age !== undefined && age >= 1 && age < policy.pendingCeilingMinutes;
@@ -9731,6 +9731,10 @@ export const COMMAND_REGISTRY = Object.freeze({ path: "src/run-task.ts", literal
 
 export const VERB_REGISTRATION_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
   .filter((row) => "prVerbsOnly" in row).map((row) => row.path);
+
+/** The lists of old exceptions a pull request may take rows out of, and never add to or edit ({@link isAdditiveRegistrationChange}). */
+export const SHRINKING_LIST_PATHS: readonly string[] = ADDITIVE_REGISTRATION_SURFACES
+  .filter((row) => "shrinkOnly" in row).map((row) => row.path);
 
 /** `prAddedVerbs` is set only by {@link withPrAddedVerbs} from git, never from a worker's report. */
 export type RegistrationChange = { path: string; before?: string; after?: string; error?: string; prAddedVerbs?: readonly string[] };
@@ -21943,9 +21947,11 @@ function promiseHarvestRetryView(
   return ladder === undefined ? result : { ...result, reviewWithheld: ladder };
 }
 
-/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input. */
+/** The hold row omits the digest; its run's newest exact-input post binds it to this PR and input.
+ *  W1-T15997: a list read before that pending post shows no review; while checks run, the hold still binds. */
 function cappedPassHeldForInput(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
-  if (pr.reviewState !== "pending" || pr.reviewInputDigest === undefined) return false;
+  const unseen = pr.reviewState === "none" && pr.checksState === "pending";
+  if ((pr.reviewState !== "pending" && !unseen) || pr.reviewInputDigest === undefined) return false;
   const key = reviewOutcomeTaskIdFor(pr);
   if (cappedOverrideFromLedger(lines, key, pr.headSha, pr.prUrl) !== undefined) return false;
   const newest = lines.findLast(row => (row.step === "review.posted" || row.step === "review.pending_posted") &&
@@ -30408,6 +30414,29 @@ async function runSweepPinned(
     }
     return { repaired: false, reason: `; plan repair (${decision.signature}) did not take: ${result.outcome}${result.reason ? ` — ${result.reason}` : ""}` };
   };
+  // A plan PR whose every red is a failing test main also fails gets no round: its worker can only find nothing to change.
+  // Main's recorded health names checks, and lags its tip, so the tests themselves run at the tip, as before a code round.
+  // The wait is the one `decidePlanRepair` records and ends, with a refresh once main is green. A green main is not probed.
+  const planRoundHeldByMainRed = async (pr: OpenPrView): Promise<string | undefined> => {
+    const head = `${pr.prNumber}@${pr.headSha}`;
+    if (mainLatestRun?.state === "green" || planRepairHistory.has(`${head}@base-red`) ||
+        isMainRepairPrIn(pr, baseRedHistory.mainRepairPrUrls)) return undefined;
+    const failures = withoutDownstreamGateFailure(pr.ciFailures ?? []);
+    const check = failures.map((failure) => failure.name).join(", ");
+    if (planRepairHistory.has(`${head}@base-red-wait`)) return `${check} failed on main too, and main is not green yet`;
+    const files = baseReproductionFiles(failures);
+    if (mainTipSha === undefined || !deps.reproduceFailingTestsOnMain || files.length === 0 ||
+        !failures.every((failure) => baseReproductionFiles([failure]).length > 0)) return undefined;
+    const probe = await probeMain(pr, files, mainTipSha, deps.reproduceFailingTestsOnMain);
+    if (probe === undefined) return `${BASE_PROBE_RUNNING_REASON} at main ${mainTipSha}: ${files.join(", ")}`;
+    const overruled = ciContradictedProbeFiles([...ledgerLines, { ...probe, step: "sweep.base_reproduction" }]);
+    if (probe.verdict !== "reproduced" || files.every((file) => overruled.has(file))) return undefined;
+    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
+      head_sha: pr.headSha, step: PLAN_REPAIR_STEP, signature: "base-red", action: "wait", check_name: check, cause: "main-red",
+      main_sha: mainTipSha });
+    planRepairHistory.add(`${head}@base-red-wait`);
+    return `${files.join(", ")} fail at main ${mainTipSha}`;
+  };
   // W1-T13347, W1-T13559: a plan filing red only on title/body checks, commitlint or acceptance-author-gate among them, gets the
   // title/body repair the metadata arm gives every other PR, once per head. It edits no plan file; the check re-judges the edit.
   const tryPlanMetadataRepair = async (pr: OpenPrView, prior: { repaired: boolean; reason: string }) => {
@@ -32436,13 +32465,24 @@ async function runSweepPinned(
         from_head: pr.headRefName, head_sha: pr.headSha };
       const otherReds = [...(pr.redRequiredChecks ?? []), ...(pr.ciFailures ?? []).map(f => f.name)]
         .filter(name => name !== "head-identity-gate" && name !== "ci-gate");
+      // W1-T19149: a hold is recorded when its kind starts or changes on this head, not once per sweep pass.
+      // The kind drops the detail after the colon (judge scores, pending check names), which differs between passes.
+      const holdKind = (reason: string): string =>
+        reason.split(":", reason.startsWith("quietness not established:") ? 2 : 1).join(":");
+      const recordHold = (reason: string): void => {
+        const last = readLedger(deps.ledgerPath).findLast(r => r.step === "pr.identity_trailer.refused" &&
+          r.from_pr === pr.prNumber && r.head_sha === pr.headSha);
+        if (holdKind(String(last?.reason)) !== holdKind(reason)) {
+          appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason });
+        }
+      };
       const acceptanceGate = "acceptance-author-gate";
       const pairedRed = otherReds.length > 0 && otherReds.every(name => name === acceptanceGate) &&
         derived.blocker === "own-red" && disposition === "blocked-fixable" && deps.repairMetadata !== undefined &&
         (pr.ciFailures ?? []).every(f => f.outsidePrRange !== true && (f.sha === undefined || f.sha === pr.headSha)) &&
         metadataOnlyRed({ ...pr, redRequiredChecks: otherReds, ciFailures: pr.ciFailures?.filter(f => f.name === acceptanceGate) }) !== undefined;
       if ((otherReds.length && !pairedRed) || pr.reviewState === "failure") {
-        if (!deps.dryRun) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: "other reds present" });
+        if (!deps.dryRun) recordHold("other reds present");
       } else {
         const key = `${pr.prUrl}@${pr.headSha}`;
         let trailered = false;
@@ -32490,7 +32530,7 @@ async function runSweepPinned(
               } else if (plan.action !== "trailer") {
                 trailerReason = plan.reason;
                 waitForGate = !pairedRed;
-                appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: plan.reason });
+                recordHold(plan.reason);
               } else if (liveAcceptanceRed) {
                 const job = pr.ciFailures?.find(f => f.name === acceptanceGate)?.jobId ?? null;
                 if (priorEdit) {
@@ -32505,7 +32545,7 @@ async function runSweepPinned(
                   trailerReason = repair.repaired ? `${repair.reason}; awaiting the edited body gate verdict before repairing head identity`
                     : `acceptance body repair did not take: ${repair.reason}`;
                 }
-                if (!waitForGate) appendLine(deps.ledgerPath, { ...row, step: "pr.identity_trailer.refused", reason: trailerReason });
+                if (!waitForGate) recordHold(trailerReason);
               } else {
                 if (await ports.readHead(pr) !== pr.headSha) throw new Error("head moved before identity commit");
                 const started = history.findLast(r => r.step === "pr.identity_trailer.started" && sameHead(r));
@@ -32926,8 +32966,13 @@ async function runSweepPinned(
               undefined, undefined, false, undefined, priorRoundHoldFields(hold));
             continue;
           }
-          const claimed = claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) });
-          if (!claimed.ok) {
+          const mainRed = planConflictRound ? undefined : await planRoundHeldByMainRed(pr);
+          const claimed = mainRed === undefined ? claimFixDispatch({ ...pr, taskId: escalationTaskIdFor(pr) }) : undefined;
+          if (claimed === undefined) {
+            baseRedStandDownPrs.add(pr.prNumber);
+            repair.reason = `plan-scoped round waits on base red: ${mainRed}`;
+          }
+          else if (!claimed.ok) {
             refusedFixHolder = claimed.holder;
             repair.reason = claimed.reason;
             if (claimed.reason.includes("refused twice")) {
@@ -42411,7 +42456,7 @@ interface PrTerminalLiveCursor {
   /** W1-T19157 — `pr@head` of every ruling that names its PR. */
   riskRuled: Set<string>;
   /** W1-T19073 — the newest stop per PR, whoever opened it, and the PRs whose stop has its label. */
-  riskFindings: Map<string, { headSha: string; findings: string[] }>;
+  riskFindings: Map<string, Pick<MergedRiskStop, "headSha" | "findings" | "inputDigest">>;
   riskChecked: Set<string>;
 }
 
@@ -42431,7 +42476,8 @@ function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Reco
     if (key === undefined) continue;
     if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
     const findings = riskStopFindings(row);
-    if (findings !== undefined) cursor.riskFindings.set(key, { headSha: String(row.head_sha), findings });
+    if (findings !== undefined) cursor.riskFindings.set(key, { headSha: String(row.head_sha), findings,
+      ...(typeof row.input_digest === "string" ? { inputDigest: row.input_digest } : {}) });
     if (isOutsideRunStop(row)) cursor.riskStops.set(key, (cursor.riskStops.get(key) ?? new Set()).add(String(row.head_sha)));
     const seq = cursor.seq++;
     if (row.step === PR_TERMINAL_STEP) {
