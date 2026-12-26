@@ -13,7 +13,11 @@
  * a HELD profile, and the sampler then STAYS ON between stalls: every later start finds it open and skips the walk.
  * The held profile is replaced every {@link LOOP_STALL_HELD_PROFILE_MS}, the new one opened before the old one closes,
  * so its samples stay bounded and no walk returns. That goes on inside a stall, which can outlast the period: only a
- * single native call that holds the main thread delays it, as it delays every inspector command. Nothing reads it.
+ * single native call that holds the main thread delays it, as it delays every inspector command.
+ *
+ * WHERE THE MAIN THREAD'S CPU GOES (W1-T19097): V8 hands each closed held profile to this session, stalls and all. A loop
+ * whose steps name a `cpu` row adds them up ({@link foldThreadUse}) and writes one row every {@link THREAD_USE_ROW_MS}.
+ * A stall comes first: while one is open a closed profile waits, and only the newest waits (`unread_ms` counts the rest).
  *
  * A STUCK SAMPLER IS LET GO (W1-T17892): V8's sampler thread can find a sample ordered after a code event it never got.
  * It then spins on that sample, a whole core, and every later profile is empty. It ends only when no profile is open,
@@ -353,6 +357,56 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
   return into;
 }
 
+/** W1-T19097: how often a loop's CPU row is written. Core often restarts within the hour, and an unwritten sum is lost. */
+export const THREAD_USE_ROW_MS = 1_800_000;
+/** W1-T19097: how many frames each ranking of a CPU row names. */
+export const THREAD_USE_FRAMES = 25;
+
+/** W1-T19097: held profiles added up. */
+export interface ThreadUse {
+  /** Everything the thread ran, attributed as a stall is. */
+  ran: StallFold;
+  /** Garbage collection only, each sample at the code that ran just before it: V8 takes no stack while it collects. */
+  collected: StallFold;
+  /** V8's (program): native code with no JavaScript frame above it. */
+  nativeUs: number;
+  /** Time in profiles dropped because a stall held the watchdog. */
+  unreadUs: number;
+}
+
+/**
+ * W1-T19097: add one held profile to `use`. The watchdog worker runs this from its source text, as it does
+ * {@link foldStallChunk}, so the same trap holds: nothing from outside, no named inner function.
+ */
+export function foldThreadUse(use: ThreadUse | undefined, profile: CpuProfile, forwarding: readonly RegExp[],
+  fold: typeof foldStallChunk, sourceOf?: (url: string, line: number) => string | undefined): ThreadUse {
+  const named = new Map<number, string>();
+  let root = 0;
+  for (const node of profile.nodes) {
+    named.set(node.id, node.callFrame.functionName);
+    if (node.callFrame.functionName === "(root)") root = node.id;
+  }
+  const samples = profile.samples ?? [];
+  const deltas = profile.timeDeltas ?? [];
+  const collecting: number[] = [];
+  let nativeUs = 0;
+  let last = root;
+  for (let i = 0; i < samples.length; i++) {
+    const name = named.get(samples[i]!);
+    // A sample lasts until the next one, as in foldStallChunk; the last one's rest is under one interval.
+    const us = Math.max(0, deltas[i + 1] ?? 0);
+    if (name === "(program)") nativeUs += us;
+    collecting.push(name === "(garbage collector)" ? last : root);
+    if (name !== "(garbage collector)") last = samples[i]!;
+  }
+  return {
+    ran: fold(use?.ran, profile, forwarding, sourceOf),
+    collected: fold(use?.collected, { ...profile, samples: collecting }, forwarding, sourceOf),
+    nativeUs: (use?.nativeUs ?? 0) + nativeUs,
+    unreadUs: use?.unreadUs ?? 0,
+  };
+}
+
 /** W1-T9361: what a `daemon.loop_stall_profile` row names from a stall's fold. */
 export interface StallSummary {
   /** The summed span of every folded chunk: how much of the stall the row attributes. */
@@ -388,6 +442,34 @@ export function summarizeStallFold(fold: StallFold, n = LOOP_STALL_TOP_FRAMES): 
   };
 }
 
+/** W1-T19097: a loop thread's CPU row. Function and file names and times only. */
+export interface ThreadUseSummary {
+  profiled_ms: number;
+  profiles: number;
+  /** The samples that ran something. A profile without samples adds nothing here, so a stuck sampler never reads as busy. */
+  busy_ms: number;
+  native_ms: number;
+  gc_ms: number;
+  unread_ms: number;
+  top_frames: StallFrame[];
+  top_inclusive: StallInclusiveFrame[];
+  top_callers: StallCaller[];
+  /** The code that ran just before each collection: over many samples, the code that makes the garbage. */
+  gc_callers: StallCaller[];
+}
+
+export function summarizeThreadUse({ ran, collected, nativeUs, unreadUs }: ThreadUse, n = THREAD_USE_FRAMES): ThreadUseSummary {
+  const { profiled_ms, chunks, top_frames, top_inclusive, top_callers } = summarizeStallFold(ran, n);
+  let ranUs = 0;
+  let gcUs = 0;
+  for (const { frame, us } of ran.self.values()) {
+    ranUs += us;
+    if (frame.function === "(garbage collector)") gcUs += us;
+  }
+  return { profiled_ms, profiles: chunks, busy_ms: toMs(ranUs + nativeUs), native_ms: toMs(nativeUs), gc_ms: toMs(gcUs),
+    unread_ms: toMs(unreadUs), top_frames, top_inclusive, top_callers, gc_callers: summarizeStallFold(collected, n).top_callers };
+}
+
 /** The top self-time frames over a stall's profile chunks, each with its caller: {@link foldStallChunk} over every
  *  chunk, read by {@link summarizeStallFold}. */
 export function topSelfFrames(profiles: readonly CpuProfile[], n = LOOP_STALL_TOP_FRAMES): StallFrame[] {
@@ -410,6 +492,7 @@ const { parentPort, workerData } = process.getBuiltinModule("node:worker_threads
 const inspector = process.getBuiltinModule("node:inspector");
 const shared = new Int32Array(workerData.shared);
 const heldMs = workerData.heldMs;
+const cpuMs = workerData.cpuMs;
 let session;
 let timer;
 let attached = false;
@@ -419,10 +502,15 @@ let stall;
 let held = 0;
 let holding = false;
 let heldAt = 0;
+let use;
+let useAt = performance.now();
+let unread;
+let unreadUs = 0;
 let lastBeat = Atomics.load(shared, ${BEAT});
 let lastChangeAt = performance.now();
 const forwarding = [${LOOP_STALL_FORWARDING_FRAMES.join(", ")}];
 ${foldStallChunk}
+${foldThreadUse}
 ${bundleSourceModules}
 ${bundleModuleAt}
 const bundles = new Map();
@@ -466,6 +554,17 @@ const hold = async () => {
   await evaluate("console.profile(" + title(held) + ");" + close);
   holding = true;
   heldAt = performance.now();
+};
+// W1-T19097: runs between stalls only, so a stall's own profile never waits behind it.
+const readHeld = () => {
+  const profile = unread;
+  unread = undefined;
+  use = foldThreadUse(use, profile, forwarding, foldStallChunk, sourceOf);
+  if (performance.now() - useAt < cpuMs) return;
+  parentPort.postMessage({ kind: "use", use: { ...use, unreadUs } });
+  use = undefined;
+  useAt = performance.now();
+  unreadUs = 0;
 };
 // W1-T17892: called with no stall profile open, so this closes the last one and V8 ends its sampler thread.
 const letGo = async () => {
@@ -513,6 +612,7 @@ const tick = () => {
     lastChangeAt = now;
     if (stall) run(() => finish(now));
     else if (holding && now - heldAt >= heldMs) run(hold);
+    else if (unread) readHeld();
     return;
   }
   const bound = Atomics.load(shared, ${BOUND});
@@ -525,6 +625,10 @@ tick();
 try {
   session = new inspector.Session();
   session.connectToMainThread();
+  if (cpuMs) session.on("Profiler.consoleProfileFinished", ({ params: { profile } }) => {
+    if (unread) unreadUs += unread.endTime - unread.startTime;
+    unread = profile;
+  });
   attached = true;
   parentPort.postMessage({ kind: "ready" });
 } catch (error) {
@@ -533,16 +637,19 @@ try {
 }
 `;
 
-/** The two rows a profiler writes: the stall's profile, and the failure that disabled it for the boot. */
+/** The rows a profiler writes: the stall's profile, the failure that disabled it for the boot, and the thread's CPU. */
 export interface LoopStallSteps {
   profile: string;
   failed: string;
+  /** W1-T19097: the row that says what the loop's thread spends its CPU on; absent, no such row is written. */
+  cpu?: string;
 }
 
 /** The daemon's rows, the default. */
 export const DAEMON_LOOP_STALL_STEPS: LoopStallSteps = {
   profile: "daemon.loop_stall_profile",
   failed: "daemon.loop_stall_profile_failed",
+  cpu: "daemon.main_thread_cpu",
 };
 
 export interface LoopStallProfilerOptions {
@@ -553,7 +660,7 @@ export interface LoopStallProfilerOptions {
   /** Numeric-only fallback when takeSyncSpawn is absent: one heartbeat's share of W1-T7745's window. */
   takeSyncSpawnMs?: () => number;
   /** Seam: start the watchdog from its source. Defaults to an eval worker that does not hold the process open. */
-  spawn?: (source: string, workerData: { shared: SharedArrayBuffer; heldMs: number }) => Worker;
+  spawn?: (source: string, workerData: { shared: SharedArrayBuffer; heldMs: number; cpuMs?: number }) => Worker;
 }
 
 export interface LoopStallProfiler {
@@ -578,7 +685,7 @@ interface ProfileMessage {
   /** W1-T17892: the sampler returned no sample for a whole chunk, so every profile was closed to end its thread. */
   sampler_reset?: true;
 }
-type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | ProfileMessage;
+type WatchdogMessage = { kind: "ready" } | { kind: "failed"; reason: string } | { kind: "use"; use: ThreadUse } | ProfileMessage;
 
 export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): LoopStallProfiler {
   const steps = options.steps ?? DAEMON_LOOP_STALL_STEPS;
@@ -657,7 +764,8 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
     lastBeatAtMs = performance.now();
     heartbeat = setTimeout(beat, period());
     heartbeat.unref();
-    const workerData = { shared: shared.buffer as SharedArrayBuffer, heldMs: LOOP_STALL_HELD_PROFILE_MS };
+    const workerData = { shared: shared.buffer as SharedArrayBuffer, heldMs: LOOP_STALL_HELD_PROFILE_MS,
+      ...(steps.cpu === undefined ? {} : { cpuMs: THREAD_USE_ROW_MS }) };
     const held = options.spawn?.(LOOP_STALL_WATCHDOG_SOURCE, workerData)
       ?? new Worker(LOOP_STALL_WATCHDOG_SOURCE,
         { eval: true, name: threadName("loopStallWatchdog"), execArgv: [], workerData, env: SHARE_ENV });
@@ -667,6 +775,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       try {
         if (message.kind === "ready") resolveReady(true);
         else if (message.kind === "failed") disable(message.reason);
+        else if (message.kind === "use") sink?.(steps.cpu!, { ...summarizeThreadUse(message.use) });
         else record(message);
       } catch (error) {
         // Reason: a row that cannot be written ends profiling for the boot; disable() records why.
