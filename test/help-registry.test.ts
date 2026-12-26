@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { COMMANDS, HANDLERS, USAGE, commandHelp } from "#src/run-task.js";
 
@@ -84,4 +84,41 @@ test("`rmd <cmd> --help` is checked BEFORE any verb's business-logic dispatch, s
   assert.ok(helpCheckIdx >= 0, "main() must look up the command spec for per-command help");
   assert.ok(dispatchIdx >= 0, "main() must still call dispatchCommand for its business-logic dispatch");
   assert.ok(helpCheckIdx < dispatchIdx, "the --help intercept must run before the registry dispatch call");
+});
+
+/** One dispatched verb's exit code and everything it printed to stderr. */
+async function refusal(t: TestContext, verb: string, rest: string[]): Promise<{ code: number | void; err: string }> {
+  const error = t.mock.method(console, "error", () => {});
+  const code = await HANDLERS.get(verb)!(rest);
+  const err = error.mock.calls.map((call) => call.arguments.join(" ")).join("\n");
+  error.mock.restore();
+  return { code, err };
+}
+
+test("an argument error prints that command's own usage, not every command's", async (t) => {
+  // Report-only verbs, so a regression that accepts the argument prints a report and changes nothing.
+  for (const verb of ["census-membership", "caller-sweep", "board", "rule-efficacy"]) {
+    const { code, err } = await refusal(t, verb, ["--no-such-flag"]);
+    assert.equal(code, 2, verb);
+    assert.match(err, /unexpected argument '--no-such-flag'/, verb);
+    assert.ok(err.includes(`usage:\n  ${COMMANDS.find((c) => c.name === verb)!.syntax}\n`), `${verb} prints its own syntax`);
+    assert.ok(err.includes(`rmd ${verb} --help`), `${verb} names where its arguments are explained`);
+    assert.equal(err.split("\n").filter((line) => /^ {2}rmd /.test(line)).length, 1, `${verb} lists no other command`);
+  }
+});
+
+test("a verb called without its required argument prints its own usage", async (t) => {
+  for (const verb of ["run-task", "review", "receipt"]) {
+    const { code, err } = await refusal(t, verb, []);
+    assert.equal(code, 2, verb);
+    assert.ok(err.includes(COMMANDS.find((c) => c.name === verb)!.syntax), verb);
+    assert.ok(!err.includes(USAGE), verb);
+  }
+});
+
+test("every usageOf call names a registered command, so an argument error can never throw instead of explaining itself", () => {
+  const named = [...runTaskSrc.matchAll(/usageOf\("([^"]+)"\)/g)].map((m) => m[1]!);
+  assert.ok(named.length > 100, `read ${named.length} usageOf call(s)`);
+  const known = new Set<string>(COMMANDS.map((c) => c.name));
+  assert.deepEqual([...new Set(named)].filter((name) => !known.has(name)), []);
 });

@@ -351,10 +351,21 @@ export function rowAppliesTo(row, text) {
   return (!row.consumers || row.consumers.some((c) => text.includes(c))) && (row.readsWithRealClock?.(text) ?? true);
 }
 
+/** The one spelling of a date that the census counts: a literal stamp holds it, and a derived stamp is reckoned from such a string in
+ *  its own file. Every pattern below is built from it, so a file that is skipped for holding none is one they could not match. */
+const DATE_SOURCE = String.raw`\d{4}-\d{2}-\d{2}T`;
+const WRITTEN_DATE = new RegExp(DATE_SOURCE);
+const DATE_AT_START = new RegExp(`^${DATE_SOURCE}`);
+
+/** False only for a text that can hold no stamp. An escape can spell a part of a date, so a text with one is read. */
+function mayHoldStamp(text) {
+  return WRITTEN_DATE.test(text) || /\\[xu\dT\r\n-]/.test(text);
+}
+
 /** A row's key, bare, quoted or JSON-escaped inside a string, after a left word boundary, then an
  *  ISO stamp in any quote: `field: "…"`, `"field":"…"`, `\"field\":\"…\"`. */
 function stampRe(field) {
-  return new RegExp(`(?:^|[^\\w$])\\\\?["'\u0060]?${field}\\\\?["'\u0060]?\\s*:\\s*\\\\?["'\u0060](\\d{4}-\\d{2}-\\d{2}T[^"'\u0060\\\\]*)`);
+  return new RegExp(`(?:^|[^\\w$])\\\\?["'\u0060]?${field}\\\\?["'\u0060]?\\s*:\\s*\\\\?["'\u0060](${DATE_SOURCE}[^"'\u0060\\\\]*)`);
 }
 
 const MAX_ALIAS_HOPS = 8;
@@ -479,7 +490,7 @@ function fixedInstant(node, bindings, hops) {
   }
   const stamp = node.type === "StringLiteral" ? node.value
     : node.type === "TemplateLiteral" && node.expressions.length === 0 ? node.quasis[0].cooked : undefined;
-  if (!/^\d{4}-\d{2}-\d{2}T/.test(stamp ?? "")) return undefined;
+  if (!DATE_AT_START.test(stamp ?? "")) return undefined;
   const value = Date.parse(stamp);
   return Number.isFinite(value) ? { value, type: "string", instant: true } : undefined;
 }
@@ -558,15 +569,15 @@ const EXPRESSION_ENDS = new Set([
 
 /** Mask comments for literal matching, preserving strings, template text and source offsets. */
 function literalFixtureText(text) {
-  const chars = text.split("");
+  const parts = [];
+  let kept = 0;
   const scanner = createScanner(false, undefined, text);
   const braces = [];
   let previous = K.Unknown;
   for (let kind = scanner.scan(); kind !== K.EndOfFile; kind = scanner.scan()) {
     if (kind === K.SingleLineCommentTrivia || kind === K.MultiLineCommentTrivia) {
-      for (let i = scanner.getTokenStart(); i < scanner.getTokenEnd(); i++) {
-        if (chars[i] !== "\n" && chars[i] !== "\r") chars[i] = " ";
-      }
+      parts.push(text.slice(kept, scanner.getTokenStart()), scanner.getTokenText().replace(/[^\n\r]/g, " "));
+      kept = scanner.getTokenEnd();
       continue;
     }
     if (kind === K.WhitespaceTrivia || kind === K.NewLineTrivia) continue;
@@ -580,22 +591,24 @@ function literalFixtureText(text) {
     if (scanner.getTokenEnd() <= scanner.getTokenStart()) scanner.resetTokenState(scanner.getTokenStart() + 1);
     previous = kind;
   }
-  return chars.join("");
+  return parts.join("") + text.slice(kept);
 }
 
 function* fixtureLines(text, json = false) {
   if (json) {
     // Keep each JSON property visible even when several rows share one physical line.
     const names = [...new Set(AGED_FIELDS.map((row) => row.field))].join("|");
-    for (const match of text.matchAll(new RegExp(`"(?:${names})"\\s*:\\s*"\\d{4}-\\d{2}-\\d{2}T[^"\\n]*"`, "g"))) {
+    for (const match of text.matchAll(new RegExp(`"(?:${names})"\\s*:\\s*"${DATE_SOURCE}[^"\\n]*"`, "g"))) {
       yield { index: text.slice(0, match.index).split("\n").length - 1, line: match[0], offset: Buffer.byteLength(text.slice(0, match.index)) };
     }
     return;
   }
-  const literalLines = literalFixtureText(text).split("\n");
+  // Masking only turns text into spaces, so a line without a date holds no literal stamp, masked or not. Most files need no mask.
+  let literalLines;
   let offset = 0;
   for (const [index, line] of text.split("\n").entries()) {
-    yield { index, line, literalLine: literalLines[index], offset };
+    const literalLine = WRITTEN_DATE.test(line) ? (literalLines ??= literalFixtureText(text).split("\n"))[index] : line;
+    yield { index, line, literalLine, offset };
     offset += Buffer.byteLength(line) + 1;
   }
 }
@@ -1184,10 +1197,14 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   const jsonRowsByFile = new Map();
   const testTexts = new Map(files.filter(file => file.endsWith(".test.ts")).map(file => [file, readFile(file)]));
 
+  // A suite that names a JSON fixture holds this ending, and few suites do.
+  const jsonReaders = [...testTexts].filter(([, source]) => source.includes(".json"));
+
   for (const file of new Set(files)) {
     const text = testTexts.get(file) ?? readFile(file);
+    if (!mayHoldStamp(text)) continue;
     const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
-    const readers = json ? [...testTexts].filter(([suite, source]) =>
+    const readers = json ? jsonReaders.filter(([suite, source]) =>
       source.includes(file) || source.includes(posix.relative(posix.dirname(suite), file))) : [];
     const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
