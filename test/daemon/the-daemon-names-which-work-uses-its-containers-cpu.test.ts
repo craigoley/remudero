@@ -151,6 +151,13 @@ test("a program is named without its arguments", () => {
   assert.equal(cpuProgramName([]), "unknown");
 });
 
+test("W1-T19183: a file that Node loads before the program is not the program", () => {
+  const named = (line: string): string => cpuProgramName(line.split(" "));
+  assert.deepEqual(["node --import tsx --import ./test/setup/tmp-hygiene.ts test/a.test.ts", "node --import tsx --import ./test/setup/tmp-hygiene.ts --test test/a.test.ts",
+    "node --require ./setup.js src/run-task.ts sweep", "node --import /r/node_modules/tsx/dist/loader.mjs scripts/census.mjs", "node --import ./setup.ts -e code"].map(named),
+    ["test file", "node --test", "rmd sweep", "census.mjs", "node -e"]);
+});
+
 test("the process listing carries each process's own CPU and that of the children it waited for", () => {
   const cpu = (): { own: number; waited: number } => defaultListProcesses(DEFAULT_WALK_LIMITS).rows.find((row) => row.pid === process.pid)!.cpu!;
   const before = cpu();
