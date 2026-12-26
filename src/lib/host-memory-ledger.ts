@@ -109,6 +109,8 @@ export interface ProcessRow {
   pid: number;
   parent: number;
   start: string;
+  /** The process's CPU so far in clock ticks: its own, and that of the ended children it waited for. */
+  cpu?: { own: number; waited: number };
 }
 
 export interface ProcessListing {
@@ -260,13 +262,16 @@ function recordError(deps: HostMemoryLedgerOptions, op: string, error: unknown):
   }
 }
 
-/** Parse `/proc/<pid>/stat`: parent, start time, and whether the process is a zombie (terminated). */
-export function parseProcStat(raw: string): { parent: number; start: string; zombie: boolean } | undefined {
+/** Parse `/proc/<pid>/stat`: parent, start time, CPU times, and whether the process is a zombie (terminated). */
+export function parseProcStat(raw: string): { parent: number; start: string; zombie: boolean; cpu?: ProcessRow["cpu"] } | undefined {
   const close = raw.lastIndexOf(") ");
   if (close < 0) return undefined;
   const fields = raw.slice(close + 2).trim().split(/\s+/);
   if (!/^[0-9]+$/.test(fields[1] ?? "") || !/^[0-9]+$/.test(fields[19] ?? "")) return undefined;
-  return { parent: Number(fields[1]), start: `proc:${fields[19]}`, zombie: fields[0] === "Z" };
+  // proc(5) fields 14 to 17: utime, stime, cutime and cstime. fields[0] is field 3.
+  const [utime, stime, cutime, cstime] = fields.slice(11, 15).map(Number);
+  const cpu = { own: utime! + stime!, waited: cutime! + cstime! };
+  return { parent: Number(fields[1]), start: `proc:${fields[19]}`, zombie: fields[0] === "Z", ...(Number.isFinite(cpu.own + cpu.waited) ? { cpu } : {}) };
 }
 
 function errnoOf(error: unknown): string | undefined {
@@ -328,7 +333,7 @@ export function defaultListProcesses(
     try {
       const stat = parseProcStat(readStat(`/proc/${name}/stat`));
       if (!stat) return { rows, complete: false, reason: `process ${name} stat unreadable` };
-      if (!stat.zombie) rows.push({ pid: Number(name), parent: stat.parent, start: stat.start });
+      if (!stat.zombie) rows.push({ pid: Number(name), parent: stat.parent, start: stat.start, ...(stat.cpu ? { cpu: stat.cpu } : {}) });
     } catch (error) {
       // Two errors prove a harmless process-exit race: ENOENT, the process ended before its file was opened, and ESRCH, it
       // ended between the open and the read (W1-T18604). EACCES, I/O errors, etc. make the listing incomplete; they must

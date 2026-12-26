@@ -1163,6 +1163,16 @@ const SEED_ROWS: readonly SeedRow[] = [
     writer: ["untrackedMemoryNamer"],
     outcomes: ["named"],
   },
+  {
+    step: "daemon.container_cpu",
+    meaning:
+      "What the processes of the daemon's container used the CPU for during the last `window_ms`. Each of `lines` names the " +
+      "`work` a process belongs to, the `program` and `cpu_ms`; `omitted_ms` is what the row leaves out. `container_ms` is the " +
+      "kernel's total for the container, and `unattributed_ms` the part no process was seen to use. A program with " +
+      "\"(ended children)\" is the time of children too short to be listed. Read it with the log request form `container_cpu`.",
+    writer: ["createContainerCpuCensus"],
+    outcomes: ["counted"],
+  },
 ];
 
 /** THE REGISTRY — every step this task has decoded so far, `family` derived from `step` (never
