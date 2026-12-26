@@ -100,6 +100,17 @@ const daily = (from: number, to: number, count: number, minutes: number, event?:
 const mergedDaily = (from: number, to: number, count: number) =>
   Array.from({ length: to - from + 1 }, (_, d) => Array.from({ length: count }, () => ({ repo: "acme/app", atMs: nov(from + d, 12) }))).flat();
 
+/** Rewrites the saved count as the version before free minutes were kept wrote it. */
+function savedByEarlierVersion(stateDir: string): void {
+  const file = join(stateDir, ACTIONS_MINUTES_STATE_FILE);
+  const state = JSON.parse(readFileSync(file, "utf8")) as { slices: Array<{ jobs?: Record<string, number[]>; allRunners?: true }> };
+  for (const slice of state.slices) {
+    delete slice.allRunners;
+    if (slice.jobs) slice.jobs = Object.fromEntries(Object.entries(slice.jobs).filter(([, [cost]]) => cost! > 0).map(([key, spend]) => [key, spend.slice(0, 3)]));
+  }
+  writeFileSync(file, JSON.stringify(state));
+}
+
 test("W1-T18358 criterion 1: each attempt is rounded up and a skipped job is free", async (t) => {
   const started = "2026-11-10T01:00:00Z";
   assert.equal(billedMinutes({ conclusion: "SUCCESS", startedAt: started, completedAt: "2026-11-10T01:00:05Z" }), 1);
@@ -179,6 +190,33 @@ test("a job that comes back from our own machine is not growth, unless it also t
   await grew.pass(nov(11, 1));
   assert.equal(grew.incidents.length, 1);
   assert.match(grew.incidents[0]!.raw, /1800 standard minutes in 24 hours; 600 is usual/);
+
+  // The days were saved by the version that left a free job out, so they are read once more before they say what is usual.
+  for (const [count, incidents] of [[20, 0], [60, 1]] as const) {
+    const h = world(t, [...own(daily(1, 9, 20, 30)), ...daily(10, 10, count, 30)], { merges });
+    await h.pass(nov(10, 1));
+    savedByEarlierVersion(h.stateDir);
+    await h.pass(nov(11, 1));
+    assert.equal(h.incidents.length, incidents, `${count} runs after the move back`);
+    const reads = h.hub.reads.length;
+    await h.pass(nov(11, 5));
+    assert.ok(h.hub.reads.length - reads < 10, "the saved days are read again once, not in every pass");
+  }
+});
+
+test("an open notice does not close while saved days are being read again", async (t) => {
+  // 9,000 minutes a day until November 6, then quiet: the amount is used up, and only the first days say so.
+  const h = world(t, [...daily(1, 6, 20, 450), ...daily(7, 12, 2, 3)]);
+  await h.pass(nov(1, 6));
+  await h.pass(nov(10, 1));
+  assert.equal(h.notices.length, 1);
+  savedByEarlierVersion(h.stateDir);
+  await runActionsMinutesPass({ ...h.ports(nov(11, 1)), readsPerPass: 40 });
+  const part = h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!;
+  assert.ok(Number(part.unread_slots) > 0 && Number(part.used) < 45_000, "the count is short of days it already had");
+  await h.pass(nov(11, 2));
+  assert.equal(h.fields(ACTIONS_MINUTES_REPORT_STEP).at(-1)!.unread_slots, 0);
+  assert.deepEqual([h.closed, h.notices.length], [[], 1]);
 });
 
 test("a repository whose commits have no workflow files is counted, not unread", async (t) => {
