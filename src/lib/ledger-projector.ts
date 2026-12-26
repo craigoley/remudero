@@ -152,6 +152,11 @@ export interface LedgerRowProjection {
   ddl: string;
   markers: readonly string[];
   apply(db: ReadModelDb, line: string, id: { ts: string; tsMs: number; h: bigint }, parse: () => Record<string, unknown> | undefined): void;
+  /**
+   * For a table of which `apply` reads and writes no row but the one that its line names: the key columns, which are also
+   * the line's own fields. The oracle then copies only the named rows (read-model-consistency.ts). The greatest `seq` may be read as well.
+   */
+  rowKeys?: Readonly<Record<string, readonly string[]>>;
   /** Runs once per transaction after its rows are applied, before its checkpoint. */
   settle?(db: ReadModelDb): void;
 }
@@ -218,6 +223,7 @@ export const TASK_ACTIVITY_PROJECTION: LedgerRowProjection = {
   name: "task_activity",
   version: 2,
   tables: ["task_activity", "task_activity_sweep"],
+  rowKeys: { task_activity: ["task_id"], task_activity_sweep: ["pr_number"] },
   ddl: `CREATE TABLE IF NOT EXISTS task_activity(task_id TEXT PRIMARY KEY, ts_ms INTEGER NOT NULL, ts TEXT NOT NULL) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS task_activity_sweep(pr_number INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, disposition TEXT NOT NULL) WITHOUT ROWID;`,
   markers: ['"task_id":"', '"step":"sweep.disposed"'],
@@ -266,6 +272,7 @@ export const RUN_ACTIVITY_PROJECTION: LedgerRowProjection = {
   name: "run_activity",
   version: 1,
   tables: ["run_activity"],
+  rowKeys: { run_activity: ["task_id", "run_id"] },
   ddl: `CREATE TABLE IF NOT EXISTS run_activity(task_id TEXT NOT NULL, run_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, ts TEXT NOT NULL,
     seq INTEGER NOT NULL, PRIMARY KEY(task_id, run_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS run_activity_seq ON run_activity(seq);`,
@@ -302,6 +309,7 @@ export const RUN_WORKER_PROJECTION: LedgerRowProjection = {
   name: "run_worker",
   version: 1,
   tables: ["run_worker"],
+  rowKeys: { run_worker: ["task_id", "run_id"] },
   ddl: `CREATE TABLE IF NOT EXISTS run_worker(task_id TEXT NOT NULL, run_id TEXT NOT NULL, ts_ms INTEGER NOT NULL, ts TEXT NOT NULL,
     body TEXT NOT NULL, fields TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(task_id, run_id)) WITHOUT ROWID;
     CREATE INDEX IF NOT EXISTS run_worker_seq ON run_worker(seq);`,
