@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { dirname, join as joinPath } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { join as joinPath } from "node:path";
+import { pathToFileURL } from "node:url";
 import { parse as parseYaml } from "yaml";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T5826 — A FIXTURE CROSSING ON MAIN WARNS AHEAD INSTEAD OF REDDENING CI.
 //
@@ -16,7 +17,6 @@ import { parse as parseYaml } from "yaml";
 //
 // `scripts/**` sits OUTSIDE tsconfig's `include`, so the REAL module is loaded through a dynamic
 // specifier, as test/the-census-watches-its-own-base.test.ts does.
-const REPO_ROOT = joinPath(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = joinPath(REPO_ROOT, "scripts", "expiring-fixture-census.mjs");
 const CI_YAML_PATH = joinPath(REPO_ROOT, ".github", "workflows", "ci.yml");
 
@@ -178,4 +178,41 @@ test("W1-T5826: ci.yml's main lane passes the push's parent to the fixture-date 
   const invocation = /CENSUS_MAIN_BRANCH_RUN=1[^\n]*node scripts\/expiring-fixture-census\.mjs --base HEAD\^/.exec(script);
   assert.ok(invocation, "the push lane must hand the census its parent commit as the base to attribute against");
   assert.ok(guardIndex >= 0 && invocation!.index > guardIndex, "and only behind the push-only guard");
+});
+
+test("an inherited crossing report names the defuse lane as the repair owner", async () => {
+  for (const current of [CROSSING_FILE, `${CROSSING_FILE}  lastActivityAt: "${at(-12 * DAY)}",\n`]) {
+    const { output, summary } = await runMainLane(CROSSING_FILE, { current });
+    for (const report of [output.join("\n"), summary.join("")]) {
+      assert.match(report, /Repair owner: the gate gardener's defuse lane \(src\/lib\/gate-gardener\.ts\)/);
+      assert.match(report, /judges each inherited crossing\s+with a shifted run/);
+      assert.match(report, /files the repair when that run calls for one; a passing shifted run files nothing/);
+      assert.match(report, /No per-branch follow-up is needed\./);
+      assert.match(report, /fix it THERE, in one change/);
+    }
+  }
+});
+
+test("a report with only introduced crossings names no defuse lane owner", async () => {
+  const inherited = await runMainLane(CROSSING_FILE);
+  assert.match(inherited.output.join("\n"), /Repair owner: the gate gardener's defuse lane/,
+    "the inherited control must emit the owner guidance that introduced crossings must not receive");
+  const { code, output, summary } = await runMainLane(undefined);
+  assert.equal(code, 1);
+  for (const report of [output.join("\n"), summary.join("")]) {
+    assert.match(report, /BLOCKED -- 1 fixture/);
+    assert.match(report, /TO FIX: stamp the fixture from the clock/);
+    assert.doesNotMatch(report, /defuse lane|src\/lib\/gate-gardener\.ts|No per-branch follow-up/);
+  }
+});
+
+test("an inherited crossing report never prints a defuse lane origin string", async () => {
+  const coveredOrigin = /expiring-fixture:test\/[^\s"'`]+\.test\.ts/;
+  assert.match(`expiring-fixture:${FILE}`, coveredOrigin, "the pattern must recognize a covered test origin");
+  const { output, summary } = await runMainLane(CROSSING_FILE);
+  for (const report of [output.join("\n"), summary.join("")]) {
+    assert.match(report, /Repair owner: the gate gardener's defuse lane/,
+      "the new owner guidance must be present while remaining safe to quote in a PR body");
+    assert.doesNotMatch(report, coveredOrigin);
+  }
 });

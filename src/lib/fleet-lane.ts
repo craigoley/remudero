@@ -27,6 +27,8 @@ import { appendPanelLedger } from "./panel-actions.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { ledgerLineDigests, readLedgerUnionRecords, readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { stripMintedFollowupAffix } from "./followup-dedup-census.js";
+import { workerSpawnRetiredBy, WorkerSpawnRetiredError } from "./worker-provider.js";
+import { WorkerNotStartedError } from "./worker.js";
 
 /**
  * lib/fleet-lane.ts (W1-T4089) — the fleet triages its own findings.
@@ -81,6 +83,7 @@ export interface FleetLaneDeps<R extends number | Promise<number> = number> {
   /** W1-T9103: whether the later follow-up's text restates the earlier's (both with the minted affix stripped). Absent,
    *  only the shared-path rule merges follow-ups. An unavailable answer delays the next attempt for that pair. */
   sameFinding?: (earlier: string, later: string) => Sameness | Promise<Sameness>;
+  retiredBy?: () => string | undefined;
 }
 
 /** W1-T9103: the judge's answer for a pair of follow-ups; "unavailable" is a third value, never read as "distinct". */
@@ -416,6 +419,11 @@ function readRawStore(stateDir: string): Record<string, unknown> {
   return raw === undefined ? {} : (JSON.parse(raw) as Record<string, unknown>);
 }
 
+function refuseIfRetired(deps: FleetLaneDeps<number | Promise<number>>): void {
+  const reason = (deps.retiredBy ?? workerSpawnRetiredBy)();
+  if (reason !== undefined) throw new WorkerSpawnRetiredError(reason);
+}
+
 function decide(deps: FleetLaneDeps<number | Promise<number>>, store: DecisionStore, proposalId: string, decision: FleetLaneDecision, extra: Record<string, unknown> = {},
   draftFingerprintOf?: (proposalId: string) => string | undefined): void {
   const reason = PLAIN_REASON[decision];
@@ -737,11 +745,12 @@ function* mergeFollowupRestatements(deps: FleetLaneDeps<number | Promise<number>
             return await ask(earlier.text, later.text);
           } catch (e) {
             // W1-T14916: a judge a retired daemon withheld ends the pass, storing no verdict and filing nothing.
-            if ((e as { name?: unknown } | undefined)?.name === "WorkerNotStartedError") throw e;
+            if (e instanceof WorkerNotStartedError || e instanceof WorkerSpawnRetiredError) throw e;
             // deliberate: a judge that threw answered nothing; "unavailable" is its own value, written as a row below.
             return "unavailable";
           }
         });
+        refuseIfRetired(deps);
         if (verdict === "unavailable") {
           const delayMs = retry ? Math.min(retry.delayMs * 2, MAX_SAMENESS_RETRY_MS) : FIRST_SAMENESS_RETRY_MS;
           pendingRetries.set(pair, { at: clock.now() + delayMs, delayMs });
@@ -753,6 +762,7 @@ function* mergeFollowupRestatements(deps: FleetLaneDeps<number | Promise<number>
         }
       }
       if (verdict !== "same") continue;
+      refuseIfRetired(deps);
       decide(deps, store, earlier.proposal.id, "merge", { into: later.proposal.id });
       appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", earlier.proposal.id, ORIGIN, { reason: `${PLAIN_REASON.merge} (${later.proposal.id})` });
       merged.push(earlier.proposal.id);
@@ -840,6 +850,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
     const subject = findingSubject(p.id);
     const keeper = subject ? keeperBySubject.get(subject) : undefined;
     if (subject && keeper) {
+      refuseIfRetired(deps);
       decide(deps, store, p.id, "merge", { into: keeper });
       appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", p.id, ORIGIN, { reason: `${PLAIN_REASON.merge} (${keeper})` });
       merged.push(p.id);
@@ -871,6 +882,7 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const work = drafted.filter((p) => {
     const question = wasRestoredFromNote(store[p.id]) ? undefined : noteOnlyQuestion(p, drafts[p.id]!.fragmentYaml);
     if (question === undefined) return true;
+    refuseIfRetired(deps);
     appendPanelLedger(deps.ledgerPath, "panel.proposal_declined", p.id, ORIGIN, { reason: `${PLAIN_REASON.note} Question: ${question}` });
     decide(deps, store, p.id, "note", { question });
     notes.push(p.id);
@@ -882,10 +894,14 @@ function* triageFleetLaneSteps(deps: FleetLaneDeps<number | Promise<number>>, re
   const waiting = approveEach !== undefined && handedLately ? Math.min(room, work.length) : 0;
   for (const p of waiting > 0 ? [] : work.slice(0, Math.min(room, approveEach ? FILING_RUN_SIZE : 1))) {
     const refusedBefore = store[p.id]?.refused?.count;
+    refuseIfRetired(deps);
     decide(deps, store, p.id, "file", refusedBefore ? { refused_before: refusedBefore } : {}, fingerprintOf);
     filed.push(p.id);
   }
-  if (filed.length > 0) approveEach ? approveEach(filed) : deps.approve(filed[0]!);
+  if (filed.length > 0) {
+    refuseIfRetired(deps);
+    approveEach ? approveEach(filed) : deps.approve(filed[0]!);
+  }
   return { filed, merged, ...(notes.length > 0 ? { notes } : {}), room: room - filed.length, ...(waiting > 0 ? { waitingForCompany: waiting } : {}), ...age, ...(whyMeObservation ? { whyMeObservation } : {}),
     ...(heldForRefusal.size > 0 ? { heldRefused: heldForRefusal.size } : {}) };
 }

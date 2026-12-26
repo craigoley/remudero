@@ -136,7 +136,7 @@ supports low/medium/high/xhigh/max API reasoning. The adapter preserves encrypte
 function-call items, executes the same bounded tools, and reports failed or incomplete responses.
 A failed local tool ends the Sol chain. Missing usage or the Responses `cache_write_tokens`
 counter leaves the conservative reservation charged ([cache accounting](https://developers.openai.com/api/docs/guides/prompt-caching));
-an unknown transport outcome does too, while a definite 404 settles to zero. Actual served identity
+an unknown transport outcome does too, while a definite 404 or 410 settles to zero. Actual served identity
 comes from the response, never from the deployment name. Per-turn cache reads/writes, output,
 duration, cost estimate and assignment identity feed the existing worker-attempt/Field Trials path.
 
@@ -435,6 +435,21 @@ chat-completions and Responses reply, success or failure, carries `x-ratelimit-l
 Raising a deployment's quota is the operator's portal step; the next response reports the new limit
 and the ceiling follows it.
 
+## Muse Ember 1.1
+
+`muse-ember-1.1` is a cash deployment on the Responses route (`/openai/v1/responses`).
+
+- **Efforts.** It takes `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. `none` is refused
+  before any request is sent. The API reads an omitted effort as `max`, so the adapter always sends
+  one, and the default effort is `medium`, as for each Responses deployment.
+- **Price.** $0.07 input, $0.002 cached input and $0.35 output per million tokens, with no
+  long-context tier (readAt 2026-12-25). The context window is 1,048,576 tokens. The names of its
+  Azure meters are not known yet, so the invoice check reads `no export rows` for it.
+- **It leads no row.** No cash row in `.remudero/mounts.yaml` and no code fallback names it. It is
+  priced, shaped and ready, so the measurement cadence's bake-off tries it, and `shadow: auto` can
+  draw it once its judge replay passes the pool bar.
+- **Retirement.** Azure retires this version on 2027-03-18, so no row may lead with it.
+
 ## Model surfaces
 
 One model id can have two surfaces. The **text** surface is a Responses or chat reply with output
@@ -444,7 +459,9 @@ that gives a probability for each declared option and no output text, at its own
 both surfaces, for example `gpt-6-luna`.
 
 - **State is keyed by model id and surface.** `openWeightAbsenceKey` in
-  `src/lib/worker-provider.ts` is the one key of the 404 absence mark. A 404 on the decisions
+  `src/lib/worker-provider.ts` is the one key of the 404 absence mark. A 410 Gone, which a
+  retired deployment answers, counts the same as a 404: it costs nothing and sets the same mark, and
+  any other failure stays charged and leaves the deployment ready. A 404 on the decisions
   surface never takes the worker deployment of the same name out of selection, and a worker 404
   never stops decision requests. A caller that names no surface uses the text surface, so each
   worker path marks, reads and clears absence as before. The per-minute token limit stays keyed by

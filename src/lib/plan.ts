@@ -8,7 +8,7 @@ import { parse as parseYaml, type DocumentOptions } from "yaml";
 import { RmdError } from "./errors.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 import { readFileIfExists } from "./fs-race-safe.js";
-import { enterKeptRead } from "./kept-reads.js";
+import { enterKeptRead, taskItems } from "./kept-reads.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { RepoLayout } from "./repo-layout.js";
@@ -1670,7 +1670,7 @@ function validatedPlan(tasks: Task[], dependencyMode: "strict" | "preserve-exter
     }    assertSupersededByResolves(t, byId);
   }
   // W1-T18932: every reader's plan passes here. The memory census sizes it by its tasks, so no bytes are named.
-  return enterKeptRead("plan-read", { tasks, byId }, { entries: tasks.length, bytes: 0 });
+  return enterKeptRead("plan-read", { tasks, byId }, { entries: tasks.length, bytes: 0 }, taskItems(tasks));
 }
 
 /** W1-T16243: the checkout this module runs from (two levels above it, as PRECONDITION_RMD_BIN reads it). */
