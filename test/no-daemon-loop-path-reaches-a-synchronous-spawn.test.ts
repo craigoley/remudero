@@ -312,6 +312,7 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   judgeDispatchBreak: 1,
   ledgerClassTier: 1,
   ledgerRotationDigests: 1,
+  ledgerRowsForSync: 1, // W1-T16079: review replay's keyed read, in place of its whole-union read
   lightPassHeadContractRefresh: 1,
   looseObject: 1,
   measurementCadenceDigestUnion: 1,
@@ -337,6 +338,7 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readFlakeIncidentRows: 1,
   readFlowLedger: 2,
   readLadderRecords: 1,
+  readLedgerKeyManifestSync: 1, // W1-T16079: the keyed read's manifest, built once per archive
   readLedgerUnionBounded: 2,
   readLedgerUnionRawLinesSync: 1,
   readLedgerUnionRecordsMemoized: 1,
