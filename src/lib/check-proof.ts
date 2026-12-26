@@ -1018,7 +1018,13 @@ export function checkProofCommand(
   if (w.kind === "grep" && outcome !== "pass") {
     // W1-T1224: check-proof calls the classifier rather than deriving a cause of its own —
     // classifyGrepZeroHit( in src/lib/check-proof.ts, above, is the wiring this line exercises.
-    const causeLine = grepZeroHitCauseLine();
+    // W1-T16683: a `>= N` proof that found SOME lines but fewer than N is short of its minimum, not a zero-hit read — the
+    // classifier is consulted only for zero hits. The count is the one the `hits:` line above printed.
+    const observedHits = diag ? diag.stdout.split("\n").filter((l) => l.trim() !== "").length : 0;
+    const belowMinimum = w.minMatches !== undefined && observedHits > 0 && observedHits < w.minMatches;
+    const causeLine = belowMinimum
+      ? `cause:      below-minimum — ${observedHits} matching line(s) found; the proof requires >= ${w.minMatches}.`
+      : grepZeroHitCauseLine();
     if (causeLine) console.log(causeLine);
     if (grepPatternHasBlockingMetachar) console.log(GREP_METACHAR_NOTE);
   }
