@@ -18,7 +18,7 @@ const label = (n: number, value: string, ts = SECOND, source = "main_check") => 
   step: "risk_judge.stop_checked", ts, pull_request: `acme/app#${n}`, label: value, decided_by: source,
 });
 const ruling = (action: string, ts = SECOND, more: Record<string, unknown> = {}) => ({
-  step: "risk_judge.decision", ts, action, verdict: action === "escalate" ? "high" : "low", model: "judge", ...more,
+  step: "risk_judge.decision", ts, action, verdict: action === "escalate" ? "high" : "low", model: "judge", head_sha: "a".repeat(40), ...more,
 });
 const options = { asOf: SECOND, labels: { labels: [] } };
 
@@ -29,6 +29,8 @@ test("W1-T19187 criterion 1: each week shows its share of false alarms beside th
     ruling("escalate", SECOND, { availability: "unavailable" }),
     label(2, "false_alarm"), label(3, "confirmed"), label(4, "confirmed"), label(5, "unproven"), label(6, "other"),
     label(7, "confirmed", "no time"),
+    // The judge's ruling on a plan record that a machine filed is about no change.
+    ruling("escalate", SECOND, { head_sha: undefined, task_id: "W1-T1", evidence_tier: "filing", family: "retro" }),
   ], options).riskStops;
   assert.deepEqual(report.weeks, [
     { week: "2026-12-14", rulings: 2, stops: 1, labelled: { false_alarm: 1, confirmed: 0, unproven: 0 }, falseAlarmShare: 1,
