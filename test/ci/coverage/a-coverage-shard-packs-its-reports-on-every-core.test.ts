@@ -110,6 +110,7 @@ function corpus(directory: string) {
   const { lineChunks, reportChunks, hitChunks, ...counts } = manifest;
   return {
     counts, lines: read(lineChunks, "lines"), reports: read(reportChunks, "reports"),
+    places: read(reportChunks, "places") as number[][],
     hits: (read(hitChunks, "hits") as Array<{ url: string }>).sort((a, b) => a.url.localeCompare(b.url)),
   };
 }
@@ -160,7 +161,7 @@ test("W1-T17138 criterion 2: invariant one-corpus-per-shard, the folded parts ar
   const parted = pack(whole, 4);
   assert.deepEqual(corpus(parted.output), single);
   assert.deepEqual(single.counts.definePlanters, [SPAWNER], "a part still reads which suite spawned a report");
-  assert.equal(single.reports.length, 4);
+  assert.deepEqual([...new Set(single.places.map(([report]) => report))].sort(), [0, 1, 2, 3]);
   assert.deepEqual(readdirSync(root).filter((name) => name.includes("-parts-")), []);
 
   // The fixture is worth folding: a later process wrote other counts, and tsx ignores type lines that plain node ran.
