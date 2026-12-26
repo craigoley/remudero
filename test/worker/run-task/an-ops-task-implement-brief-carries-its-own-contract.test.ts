@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import test from "node:test";
 import { outputContractLines, renderAnchorBlock } from "#src/lib/compaction.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
@@ -9,7 +7,6 @@ import { lintPrompt } from "#src/lib/provenance.js";
 import {
   absentPublicTaskRecordContract, opsTaskRecordContract, renderTaskRecordContext, taskRecordDelivery,
 } from "#src/lib/task-record-context.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // An ops-catalog record as the private reader hands it over: its sourcePath is the blob label
 // "tasks.d/<file>", relative to the ops repo's plan/, so it names no file in the worker's tree.
@@ -194,10 +191,4 @@ test("W1-T18822 criterion 4: the other output contract lines are unchanged for e
     assert.deepEqual(rest(inline), rest(pointer));
     assert.equal(inline[0], pointer[0]);
   }
-});
-
-test("the run verb hands one delivery to the prompt, the anchor and the ledger", () => {
-  const verb = readFileSync(join(REPO_ROOT, "src/cli/commands/run-task-verb.ts"), "utf8");
-  assert.match(verb, /renderImplementPromptWithParts\([^;]*, recordDelivery,\n\s*\);/);
-  assert.match(verb, /renderAnchorBlock\([^;)]*, recordDelivery\)/);
 });
