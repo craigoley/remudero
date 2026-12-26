@@ -27842,7 +27842,7 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
               ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
           ]),
         });
-        await runCpuWaste({ stateDir, log, ...cpuHistory(repoRoot, { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), ghJson: ghJsonAsync }) });
+        await runCpuWaste({ stateDir, log, ...cpuHistory(gitMemoryHistory(repoRoot, async () => []), { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), github: ghJsonAsync }) });
       };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.

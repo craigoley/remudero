@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { cpuHistory, runCpuWaste, type CpuDay, type CpuWastePorts } from "#src/lib/cpu-waste.js";
+import { cpuHistory, runCpuWaste, SERVE_THREAD_FLOOR_CORES, type CpuDay, type CpuWastePorts } from "#src/lib/cpu-waste.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
-import { MEMORY_WASTE_OFF } from "#src/lib/memory-waste.js";
+import { gitMemoryHistory, MEMORY_WASTE_OFF } from "#src/lib/memory-waste.js";
+import { SERVE_CPU_BUDGET_THREAD_FLOOR_CORES } from "#src/lib/serve-supervisor.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -177,6 +178,7 @@ test("W1-T19182: a day is judged once, and a ledger that was not read whole, a r
   await runCpuWaste(ports);
   lock.release();
   assert.deepEqual(steps("cpu_waste.declined").at(-1), { reason: "another CPU pass is running", failed: false });
+  assert.equal(SERVE_THREAD_FLOOR_CORES, SERVE_CPU_BUDGET_THREAD_FLOOR_CORES, "the loop restates the floor and the switch below");
   writeFileSync(join(stateDir, MEMORY_WASTE_OFF), "");
   await runCpuWaste(ports);
   assert.equal(steps("cpu_waste.found").length, 1);
@@ -209,9 +211,9 @@ test("W1-T19182: a landed cut, an open CPU task or an open CPU pull request on t
   const second = commit("b.ts", "perf: b costs less");
   const calls: string[] = [];
   const asked = (path: string): boolean => calls.some((call) => call.includes(path));
-  const { changed, underWay } = cpuHistory(repo.dir, { repo: "o/r",
+  const { changed, underWay } = cpuHistory(gitMemoryHistory(repo.dir, async () => []), { repo: "o/r",
     tasks: async () => [{ id: "W1-T1", title: "Rename a", files: ["a.ts"] }, { id: "W1-T2", title: "Less CPU in c", files: ["c.ts"] }, { id: "W1-T3", title: "CPU, no files" }],
-    ghJson: async (args) => {
+    github: async (args) => {
       calls.push(args[1]!);
       return args[1]!.includes("/files") ? [{ filename: "d.ts" }] : [{ number: 7, title: "fix: words", body: null }, { number: 8, title: "perf(x): d", body: "" }];
     } });

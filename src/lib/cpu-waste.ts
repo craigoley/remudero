@@ -27,16 +27,13 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { CONTAINER_CPU_STEP } from "./container-cpu-census.js";
-import { quantile } from "./daemon-memory-census.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { GARDEN_PASS_STEP } from "./garden-registry.js";
 import { openLedgerUnion } from "./ledger-union.js";
 import { framePlace } from "./log-request.js";
 import { DAEMON_LOOP_STALL_STEPS, THREAD_USE_FRAMES, THREAD_USE_ROW_MS } from "./loop-stall-profiler.js";
-import { gitMemoryHistory, MEMORY_WASTE_OFF, TOTAL_PART } from "./memory-waste.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_ONE_IN, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
-import { SERVE_CPU_BUDGET_THREAD_FLOOR_CORES } from "./serve-supervisor.js";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -56,6 +53,11 @@ export const STEADY_CORES = 0.1;
 /** A move within this share of the level is no finding, however steady the days were. */
 const MIN_SHARE = 0.1;
 const PARTS_KEPT = 40;
+const TOTAL_PART = "total";
+/** The efficiency garden's switch, and the least a thread costs to be listed in serve's row. Restated from memory-waste.ts and
+ *  serve-supervisor.ts, which lead back to the CLI, so that importing them would close an import circle; the falsifier holds them equal. */
+const EFFICIENCY_OFF = "EFFICIENCY_OFF";
+export const SERVE_THREAD_FLOOR_CORES = 0.005;
 const SHOWN = 12;
 
 const MAIN_THREAD_STEP = DAEMON_LOOP_STALL_STEPS.cpu!;
@@ -117,15 +119,20 @@ export interface CpuWastePorts {
 export interface OpenWork {
   repo: string;
   tasks: () => Promise<ReadonlyArray<{ id: string; title: string; rationale?: string; design?: string; files?: readonly string[] }>>;
-  ghJson: (args: string[]) => Promise<unknown>;
+  github: (args: string[]) => Promise<unknown>;
 }
 
 /** A file such as the CLI is named by many open tasks, so work counts as under way on a part only when its text is about CPU too. */
 const ABOUT_CPU = /\bCPU\b|^perf[(:!]/m;
 
-/** Both history ports from a checkout whose origin/main is current. A failed read is thrown, so a pass that could not look says so. */
-export function cpuHistory(repoRoot: string, { repo, tasks, ghJson }: OpenWork): Pick<CpuWastePorts, "changed" | "underWay"> {
-  const git = gitMemoryHistory(repoRoot, async () => []);
+/** What the memory loop's history reads of a checkout whose origin/main is current. */
+export interface CommitHistory {
+  changed: (from: string, to: string, by: { files: readonly string[] }) => Promise<boolean>;
+  cut: (since: string, files: readonly string[]) => Promise<string | undefined>;
+}
+
+/** Both history ports. A failed read is thrown, so a pass that could not look says so. */
+export function cpuHistory(git: CommitHistory, { repo, tasks, github }: OpenWork): Pick<CpuWastePorts, "changed" | "underWay"> {
   return {
     changed: (from, to, files) => git.changed(from, to, { files }),
     underWay: async (_finding, files, since) => {
@@ -135,9 +142,9 @@ export function cpuHistory(repoRoot: string, { repo, tasks, ghJson }: OpenWork):
       const touches = (named: readonly string[] | undefined): boolean => named?.some((file) => files.includes(file)) === true;
       const task = (await tasks()).find((open) => touches(open.files) && ABOUT_CPU.test([open.title, open.rationale, open.design].join("\n")));
       if (task !== undefined) return task.id;
-      for (const { number, title, body } of await ghJson(["api", `repos/${repo}/pulls?state=open&per_page=100`]) as Array<{ number: number; title: string; body: string | null }>) {
+      for (const { number, title, body } of await github(["api", `repos/${repo}/pulls?state=open&per_page=100`]) as Array<{ number: number; title: string; body: string | null }>) {
         if (!ABOUT_CPU.test(`${title}\n${body ?? ""}`)) continue;
-        const changed = await ghJson(["api", `repos/${repo}/pulls/${number}/files?per_page=100`]) as Array<{ filename: string }>;
+        const changed = await github(["api", `repos/${repo}/pulls/${number}/files?per_page=100`]) as Array<{ filename: string }>;
         if (touches(changed.map((file) => file.filename))) return `#${number}`;
       }
       return undefined;
@@ -150,6 +157,11 @@ const dayOf = (ms: number): string => iso(ms).slice(0, 10);
 const startOf = (day: string): number => Date.parse(`${day}T00:00:00.000Z`);
 const num = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
 const list = (value: unknown): Row[] => Array.isArray(value) ? value.filter((v): v is Row => typeof v === "object" && v !== null) : [];
+/** The value that this share of the readings lies under, between the two nearest ones. */
+function quantile(values: readonly number[], share: number): number {
+  const sorted = [...values].sort((a, b) => a - b), at = (sorted.length - 1) * share, low = Math.floor(at);
+  return sorted[low]! + (sorted[Math.ceil(at)]! - sorted[low]!) * (at - low);
+}
 const round = (value: number): number => Math.round(value * 100) / 100;
 
 /** Folds a stream of rows into days and keeps no row, so a week's read costs no more heap than a day's. */
@@ -196,7 +208,7 @@ export async function foldCpuDays(rows: AsyncIterable<Row>, fromDay: string, thr
       // A start ends the processes that did the hour's work, so its row books nearly all of the hour to "children".
       if (cores === undefined || hours === 0 || num(row.boot_ms)) continue;
       add("serve", "hour", hours, cores * hours * HOUR_MS, list(row.threads).map((t): [string, number] => [`thread: ${String(t.name)}`, (num(t.cores) ?? 0) * hours * HOUR_MS]),
-        SERVE_CPU_BUDGET_THREAD_FLOOR_CORES * hours * HOUR_MS);
+        SERVE_THREAD_FLOOR_CORES * hours * HOUR_MS);
     } else if (row.step === RUN_CHILD_CPU_STEP) {
       const own = num(row.cpu_ms), started = num(row.children_cpu_ms) ?? 0;
       if (own === undefined) continue;
@@ -402,7 +414,7 @@ async function pass(ports: CpuWastePorts): Promise<void> {
 
 /** One look per ended UTC day; every other call returns at once. Shares the efficiency garden's off switch. */
 export async function runCpuWaste(ports: CpuWastePorts): Promise<void> {
-  if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return;
+  if (existsSync(join(ports.stateDir, EFFICIENCY_OFF))) return;
   try {
     const lock = acquireDrainLock(join(ports.stateDir, "cpu-waste-state.lock"));
     try { await pass(ports); }
