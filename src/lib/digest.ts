@@ -1390,8 +1390,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
     lines: [
       `token waste by task class, week since ${sinceIso} (estimates, patterns overlap; report only):`,
       ...(missing > 0 ? ["  INCOMPLETE READ — some runs of this week may be missing"] : []),
-      renderTranscriptBudgetLine(report),
-      ...renderTokenWasteReport(report),
+      renderTranscriptBudgetLine(report), ...renderTokenWasteReport(report),
     ],
     measured: true,
   };
