@@ -58,6 +58,13 @@ export function maskLiterals(content: string, opts: { conservative?: boolean } =
   return scanSource(content, true, false, opts.conservative === true);
 }
 
+/** Runs that `scanSource` copies whole, because no character in them changes what the scan does next: legacy code up to
+ *  a comment, literal or brace; blanks in conservative code; a word; and template text up to an escape, `$` or its end. */
+const PLAIN_CODE_RUN = /[^/`"'{}]+/y;
+const BLANK_RUN = /[ \t\n]+/y;
+const WORD_RUN = /[\w$]+/y;
+const TEMPLATE_TEXT_RUN = /[^\\`$]+/y;
+
 /** `scanSource` walks CODE; a template literal's text is a literal, but each `${...}` substitution inside
  *  it is code again (W1-T6158) — nested strings, templates, comments, regexes and braces are scanned until
  *  the matching `}`, so a backtick inside a substitution cannot close the outer template.
@@ -69,6 +76,13 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
   let out = "";
   let last = "";
   const n = content.length;
+
+  /** The end of the unbroken run of `run` characters from `from`. Text is copied a run at a time: a character at a
+   *  time costs a string node for each one, which dominated the memory of every caller that scans the whole tree. */
+  const runEnd = (run: RegExp, from: number): number => {
+    run.lastIndex = from;
+    return run.test(content) ? run.lastIndex : from;
+  };
 
   /** Scan a template literal whose opening backtick is at `start`; returns the index after its close. */
   const scanTemplate = (start: number, generator: boolean | undefined): number => {
@@ -96,8 +110,9 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
         if (i < n) out += "}";
         i += 1;
       } else {
-        text += d;
-        i += 1;
+        const end = runEnd(TEMPLATE_TEXT_RUN, i + 1);
+        text += content.slice(i, end);
+        i = end;
       }
     }
     flush();
@@ -119,6 +134,15 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
     const scopes: { fn: boolean; generator?: boolean; arrow?: number; object: boolean }[] = [];
     const unknown = () => new Error(`lexical context unknown at line ${content.slice(0, i).split("\n").length} after ${last}`);
     while (i < n) {
+      const run = runEnd(conservative ? BLANK_RUN : PLAIN_CODE_RUN, i);
+      if (run > i) {
+        const text = content.slice(i, run);
+        out += text;
+        if (conservative) lineBreak ||= text.includes("\n");
+        else last = text.trimEnd().at(-1) ?? last;
+        i = run;
+        continue;
+      }
       const c = content[i]!;
       const next = content[i + 1];
       if (c === "/" && next === "/") {
@@ -154,8 +178,7 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
         } else {
           if (c === "/") throw unknown();
           if (/[A-Za-z_$]/.test(c)) {
-            let end = i + 1;
-            while (end < n && /[\w$]/.test(content[end]!)) end++;
+            const end = runEnd(WORD_RUN, i + 1);
             const word = content.slice(i, end);
             returnType.operand = /^(?:extends|keyof|typeof|infer|readonly|new|is|asserts)$/.test(word);
             out += word;
@@ -190,8 +213,7 @@ function scanSource(content: string, mask: boolean, keepLines: boolean, conserva
         arrowPending = false;
       }
       if (conservative && /[A-Za-z_$]/.test(c)) {
-        let end = i + 1;
-        while (end < n && /[\w$]/.test(content[end]!)) end++;
+        const end = runEnd(WORD_RUN, i + 1);
         const word = content.slice(i, end), property = last === "." || last === "#";
         if (!property && ((last === "*" && (word === "function" || CONTROL_KEYWORDS.test(word))) ||
             (generator === true && scopes.at(-1)?.object && CONTROL_KEYWORDS.test(word)))) throw unknown();
