@@ -57,6 +57,7 @@ test("W1-T13697 criterion 2: a per-tick source recovers from unreadable and stay
   let source: OpsCatalogShadowInput = { outcome: "unreadable" };
   let reads = 0;
   const run = await drive({
+    secondaryPlanForShadow: secondary(),
     secondaryCatalogShadowSource: () => { reads++; return source; },
     primaryPlanCommit: () => "1".repeat(40),
   }, () => {
@@ -67,6 +68,13 @@ test("W1-T13697 criterion 2: a per-tick source recovers from unreadable and stay
     ["unreadable", 1, null, null, null],
     ["compared", 1, 1, 1, 1],
   ], "the refusal is unavailable, then the higher-priority ops task is compared");
+  assert.deepEqual(run.shadow[0], {
+    outcome: "unreadable", basis: "cached_projection", primary_candidate_count: 1,
+    combined_candidate_count: null, secondary_candidate_count: null, displaced_primary_count: null,
+    revision_key_digest: null,
+  }, "an unreadable per-tick source cannot fall back to the fixed snapshot");
+  assert.match(run.shadow[1].revision_key_digest as string, /^[a-f0-9]{64}$/,
+    "the recovered comparison is keyed to the completed source revision");
   assert.deepEqual(run.ran, ["A", "B"], "only public tasks enter the claim/worker pipeline");
   assert.deepEqual(run.summary.attempted, ["A", "B"]);
   assert.deepEqual(run.summary.merged, ["A", "B"]);
