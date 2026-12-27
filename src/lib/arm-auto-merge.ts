@@ -1677,7 +1677,7 @@ function* directMergePreflightSteps(
       };
     }
     if (priorHeadSha !== undefined && observedHead !== priorHeadSha) {
-      return headMovedRefusal(prUrl, deps, priorHeadSha, observedHead, rereads > 0 ? "re-read" : "merge", context);
+      return headMovedRefusal(prUrl, deps, priorHeadSha, observedHead, "re-read", context);
     }
   }
   let facts: ArmMergeFacts;
