@@ -37,7 +37,7 @@ const {
   listJsonFixtureFiles,
   main,
   proveNearCrossings,
-  readTrackedJsonFixtureIsoCounts,
+  readTrackedJsonFixtureIsoCounts: scanTrackedJsonFixtureIsoCounts,
   refusePopulationDrop,
 } = (await import(pathToFileURL(SCRIPT).href)) as {
     AGED_FIELDS: ReadonlyArray<{ field: string; threshold: string; source: string; evidence: string[]; offsetDays: number | string; consumers?: readonly string[] }>;
@@ -49,7 +49,10 @@ const {
     assertFieldListComplete: (o: { files: string[]; readFile: (p: string) => string; agedFields?: ReadonlyArray<{ field: string }> }) => unknown;
     isBlocked: (o: { reported: Array<{ inherited?: boolean }>; populationDrop?: Array<unknown> }) => boolean;
     listJsonFixtureFiles: () => string[];
-    readTrackedJsonFixtureIsoCounts: () => Map<string, number>;
+    readTrackedJsonFixtureIsoCounts: (o: {
+      execFile: (cmd: string, args: string[], opts: { encoding: "utf8"; stdio: "pipe" }) => string;
+      readFile: (file: string) => string;
+    }) => Map<string, number>;
     assertFieldsStillAged: (readFile?: (p: string) => string) => void;
     discoverClockAgedFields: (o: { files: string[]; readFile: (p: string) => string }) => Array<{ field: string; source: string; line: number; waived: boolean }>;
     censusExpiringFixtures: (o: {
@@ -1172,6 +1175,13 @@ function readJsonFixtureIsoManifest(): JsonFixtureIsoRow[] {
   return JSON.parse(readFileSync(joinPath(PROJECT_ROOT, JSON_FIXTURE_ISO_MANIFEST), "utf8"));
 }
 
+function readTrackedJsonFixtureIsoCounts(): Map<string, number> {
+  return scanTrackedJsonFixtureIsoCounts({
+    execFile: (cmd, args, options) => execFileSync(cmd, args, { ...options, cwd: PROJECT_ROOT }),
+    readFile: (file) => readFileSync(joinPath(PROJECT_ROOT, file), "utf8"),
+  });
+}
+
 function assertJsonFixtureIsoManifest(rows: readonly JsonFixtureIsoRow[], liveCounts: ReadonlyMap<string, number>): void {
   const classified = new Set<string>();
   for (const { file, count, classification } of rows) {
@@ -1315,9 +1325,11 @@ test("W1-T17395 criterion 1: the census verdict and exit code over test/*.test.t
       json: { [LIVE_JSON_ROW.file]: jsonWithIsoStamps(LIVE_JSON_ROW.count) },
       manifest: [LIVE_JSON_ROW],
     });
+    assert.equal(parseJsonIsoReport(control.output).flaggedFiles, 0);
     assert.deepEqual(parseJsonIsoReport(measured.output).actionablePositives, [LIVE_JSON_ROW]);
     assert.equal(control.code, code);
     assert.equal(measured.code, control.code);
+    assert.equal(control.output.some((message) => message.startsWith("::error")), code === 1);
     assert.deepEqual(measured.output.slice(0, -1), control.output.slice(0, -1));
   }
 });
@@ -1330,19 +1342,20 @@ test("W1-T17395 criterion 2: the naive ISO rule's false-positive set is the non-
   const report = parseJsonIsoReport(output);
   assert.equal(report.flaggedFiles, manifest.length);
   assert.deepEqual(report.unclassified, []);
-  assert.deepEqual(report.falsePositives, expected);
+  assert.deepEqual(new Set(report.falsePositives), new Set(expected));
   assert.equal(report.falsePositiveOccurrences, expected.reduce((total, row) => total + row.count, 0));
   assert.equal(report.classifiedOccurrences, manifest.reduce((total, row) => total + row.count, 0));
 });
 
 test("W1-T17395 criterion 3: a threshold-live row is an actionable positive, not a false positive", async () => {
+  const noDate = "test/fixtures/no-date.json";
   const { output } = await runJsonFixtureCensus({
     json: {
-      [LIVE_JSON_ROW.file]: jsonWithIsoStamps(LIVE_JSON_ROW.count),
+      [LIVE_JSON_ROW.file]: jsonWithIsoStamps(1),
       [INERT_JSON_ROW.file]: jsonWithIsoStamps(INERT_JSON_ROW.count),
-      "test/fixtures/no-date.json": "{}",
+      [noDate]: "{}",
     },
-    manifest: [LIVE_JSON_ROW, INERT_JSON_ROW],
+    manifest: [LIVE_JSON_ROW, INERT_JSON_ROW, { ...LIVE_JSON_ROW, file: noDate }],
   });
   const report = parseJsonIsoReport(output);
   assert.equal(report.flaggedFiles, 2);

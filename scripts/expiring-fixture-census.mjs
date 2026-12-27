@@ -1528,8 +1528,11 @@ export function listJsonFixtureFiles(root = "test/fixtures") {
 }
 
 /** Tracked ISO-bearing JSON population checked against the classification manifest. */
-export function readTrackedJsonFixtureIsoCounts({ execFile = execFileSync, readFile = (p) => readFileSync(p, "utf8") } = {}) {
-  const files = execFile("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], { encoding: "utf8" });
+export function readTrackedJsonFixtureIsoCounts({ execFile, readFile }) {
+  const files = execFile("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], {
+    encoding: "utf8",
+    stdio: "pipe",
+  });
   const counts = new Map();
   for (const file of files.split("\0").filter(Boolean)) {
     const count = readFile(file).match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g)?.length ?? 0;
@@ -1547,6 +1550,7 @@ function formatJsonFixtureIsoReport({ execFile, readFile }) {
     const actionablePositives = [];
     const falsePositives = [];
     const unclassified = [];
+    // The scan decides which files are flagged. Classified totals use the manifest's counts.
     for (const [file, observedCount] of flagged) {
       const row = byFile.get(file);
       if (!row) {
@@ -1588,8 +1592,8 @@ function loadGateGardener() {
 
 export async function main({
   execFile = execFileSync,
-  // Read from disk, not `git ls-files`: a gitFree suite runs main with git absent, and every command main runs
-  // goes through `execFile`, whose exact calls W1-T3272 pins.
+  // The aging scan keeps its filesystem population. The separate ISO report reads tracked paths
+  // through execFile, whose exact calls W1-T3272 pins.
   listJsonFixtures = () => listJsonFixtureFiles(),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
