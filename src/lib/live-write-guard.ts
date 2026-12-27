@@ -154,7 +154,14 @@ export function assertConfigPathNotLive(
   if (resolve(path) === resolve(operatorConfig)) {
     throw new LiveWriteBlockedError("instance-config", `W1-T14116: ${path} is the operator's own config`);
   }
-  const candidate = canonicalCandidate(path);
+  let candidate: string;
+  try {
+    candidate = canonicalCandidate(path);
+  } catch (error) {
+    // A file stands where a folder of this path should be, so no config can be read or written there.
+    if ((error as NodeJS.ErrnoException)?.code === "ENOTDIR") return;
+    throw error;
+  }
   let canonicalOperatorConfig: string;
   try {
     canonicalOperatorConfig = canonicalCandidate(operatorConfig);
