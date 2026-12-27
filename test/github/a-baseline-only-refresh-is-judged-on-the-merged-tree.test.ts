@@ -324,32 +324,32 @@ test("W1-T15505 criterion 2: the light pass and the distance refresh both leave 
   const w = world(t);
   await insideWorld(w, async (shim) => {
     const { pr, ...maps } = await sweepView(w);
-    const picks = (view: OpenPrView, over: { extra?: Row[]; behind?: number; base?: string[]; source?: string } = {}) => {
+    const picks = async (view: OpenPrView, over: { extra?: Row[]; behind?: number; base?: string[]; source?: string } = {}) => {
       const deps = { ledgerPath: w.ledgerPath, readLedger: () => [...w.rows(), ...over.extra ?? []], behindMainByPr: new Map([[PR, over.behind ?? 1]]),
         baseChangedFilesByPr: over.base ? new Map([[PR, { files: over.base, truncated: false }]]) : maps.baseChangedFilesByPr,
         ...(over.source === undefined ? {} : { readPrFileSource: () => over.source }) };
-      return selectLightPassReadyOverlap([view], deps, POLICY).selected.map((c) => [c.updateReason, c.matchingBaseFiles]);
+      return (await selectLightPassReadyOverlap([view], deps, POLICY)).selected.map((c) => [c.updateReason, c.matchingBaseFiles]);
     };
     const kept = [["ready-overlap", [BASELINE]]];
-    assert.deepEqual(picks(pr), [], "left to the merge step");
+    assert.deepEqual(await picks(pr), [], "left to the merge step");
     assert.equal(await runLightPassReadyRefresh([pr], { ...sweepDeps(w, maps) }, POLICY), undefined);
     assert.deepEqual(updatesIn(shim), [], "the light pass asks for no update");
-    assert.deepEqual(picks(pr, { source: "reads src/lib/mine.ts only" }), []);
+    assert.deepEqual(await picks(pr, { source: "reads src/lib/mine.ts only" }), []);
 
     // A PR the merge step would not act on keeps the sweep's own refresh, so it never waits unseen.
     const at = { pr_number: PR, head_sha: w.headSha };
-    assert.deepEqual(picks({ ...pr, headSha: "e".repeat(40) }), kept, "no verdict recorded for this head");
-    assert.deepEqual(picks(pr, { extra: [{ step: "risk_judge.escalated", ...at }] }), kept, "a risk escalation stands");
-    assert.deepEqual(picks(pr, { extra: [{ step: "automerge.rearm_exhausted", ...at }] }), kept, "its re-arms are spent");
-    assert.deepEqual(picks(pr, { extra: [{ step: "sweep.disposed", ...at, disposition: "refused-escalate" }] }), kept, "held for a person at this head");
-    assert.deepEqual(picks(pr, { extra: [{ step: "sweep.disposed", ...at, disposition: "mergeable", acted: true, arm_outcome: "arm-error-ignored", arm_failure_class: "unknown" }] }),
+    assert.deepEqual(await picks({ ...pr, headSha: "e".repeat(40) }), kept, "no verdict recorded for this head");
+    assert.deepEqual(await picks(pr, { extra: [{ step: "risk_judge.escalated", ...at }] }), kept, "a risk escalation stands");
+    assert.deepEqual(await picks(pr, { extra: [{ step: "automerge.rearm_exhausted", ...at }] }), kept, "its re-arms are spent");
+    assert.deepEqual(await picks(pr, { extra: [{ step: "sweep.disposed", ...at, disposition: "refused-escalate" }] }), kept, "held for a person at this head");
+    assert.deepEqual(await picks(pr, { extra: [{ step: "sweep.disposed", ...at, disposition: "mergeable", acted: true, arm_outcome: "arm-error-ignored", arm_failure_class: "unknown" }] }),
       kept, "its last arm failed in a way the sweep does not retry");
 
     // A changed test that reads another main-changed file is another cause, and the row names that file (W1-T17853).
     const readOf = (path: string) => `${["read", "FileSync"].join("")}("${path}")`; // apart, so this file holds no source read
     const withTest = { ...pr, changedFiles: [...pr.changedFiles!, "test/mine.test.ts"] };
-    assert.deepEqual(picks(withTest, { source: readOf("src/lib/mine.ts") }), []);
-    assert.deepEqual(picks(withTest, { source: readOf("src/lib/theirs.ts") }), [["ready-overlap", [BASELINE, "src/lib/theirs.ts"]]]);
+    assert.deepEqual(await picks(withTest, { source: readOf("src/lib/mine.ts") }), []);
+    assert.deepEqual(await picks(withTest, { source: readOf("src/lib/theirs.ts") }), [["ready-overlap", [BASELINE, "src/lib/theirs.ts"]]]);
 
     const distance = (behind: number, base?: string[]) => openPrsBehindMain([pr], new Map([[PR, behind]]), POLICY, new Set(),
       base ? new Map([[PR, { files: base, truncated: false }]]) : maps.baseChangedFilesByPr,

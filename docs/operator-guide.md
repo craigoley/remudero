@@ -1941,6 +1941,8 @@ already the daemon's own job — it exits 75 and the entrypoint re-fetches, tens
 seconds. A *recycle* for a new image has no other actor, because nothing inside a container can
 replace the image it is running on. So on a healthy fleet the tick runs
 `rmd deploy-run --image-drift-only`, which is blind to mount staleness and awake to image drift.
+A core tick that puts this off, because workers run on a tree without the newest deploy code, still
+runs `rmd deploy-run --serve-only`: it changes no daemon and only keeps the console on its policy and image.
 
 It is **drift-driven, not clock-driven**: a tick with no image drift does nothing at all, and the
 five-minute cadence only sets how often the question is asked. The supervisor still owns the idle

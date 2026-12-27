@@ -434,6 +434,8 @@ export type ReadModelWorkerMessage =
   | { type: "view_unit"; view: string; instance?: string; phase: "start" | "end" }
   | ({ type: "view_lane"; view: string } & ReadModelLaneMove)
   | { type: "shadow_prepared"; request: ShadowRequest }
+  /** W1-T19201: the view thread starts or ends a comparison's old side, `at` its own clock. */
+  | { type: "shadow_legacy"; phase: "start" | "end"; at: number }
   /** W1-T18973: the fast lane's answer to `old_saves`: the units it handed over whose saved state the running code cannot use. */
   | { type: "old_saves"; units: Array<{ view: string; instance?: string }> }
   /** W1-T5480: the heaps of the threads this worker spawned, answering serve's memory sample. */
@@ -482,6 +484,8 @@ export interface ReadModelView {
   /** Work ahead of `materialize`, one bounded step per `more()`; false while some remains, and no body is built before it is done. */
   prepare?(ctx: ReadModelViewContext, more: () => boolean): boolean;
   stages?(ctx: ReadModelViewContext): Record<string, number> | undefined;
+  /** W1-T19201: reads ahead, off the caller's turn, what {@link legacy} would otherwise read on it; undefined when there is nothing to read. */
+  loadLegacy?(key: string, data: unknown): Promise<void> | undefined;
   /** The shadow comparator's legacy side for one key, computed in the worker beside the view's body. */
   legacy?(key: string, now: number, data: unknown): ShadowLegacy | undefined;
   heldSizes?(): ReadModelViewHolds;
@@ -1120,6 +1124,8 @@ export interface ReadModelTicker {
   /** Compares one sampled shadow request against the latest body; false when there was nothing to compare. */
   shadow(request: ShadowRequest): boolean;
   prepareShadow(request: ShadowRequest): ShadowRequest | undefined;
+  /** W1-T19201: {@link prepareShadow} after the view has read ahead, for the body of this call; undefined for a view that reads nothing ahead. */
+  loadShadow(request: ShadowRequest): Promise<ShadowRequest | undefined> | undefined;
   /** W1-T18574: asks each view that can to keep its fold. Announced as a unit, so the lane is not ended in the middle. */
   saveViews(): void;
   /** Releases every held lease and closes every DB; returns how many leases were released. */
@@ -2320,15 +2326,33 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       releaseBoardSnapshots();
     }
   }
-  function legacyOf(name: string, key: string, now: number, data: unknown): ShadowLegacy | undefined {
+  function madeViews(name: string): ReadModelView[] {
     const spec = views.find((view) => view.name === name);
-    if (!spec) return undefined;
-    const made = isViewFactory(spec) ? units.flatMap((unit) => (unit.view === spec && unit.made ? [unit.made] : [])) : [spec];
-    for (const view of made) {
+    if (!spec) return [];
+    return isViewFactory(spec) ? units.flatMap((unit) => (unit.view === spec && unit.made ? [unit.made] : [])) : [spec];
+  }
+  function legacyOf(name: string, key: string, now: number, data: unknown): ShadowLegacy | undefined {
+    for (const view of madeViews(name)) {
       const legacy = view.legacy?.(key, now, data);
       if (legacy) return { ...legacy, ...(view.qualificationGeneration === undefined ? {} : { qualificationGeneration: view.qualificationGeneration }) };
     }
     return undefined;
+  }
+  const comparableEntry = (request: ShadowRequest) => {
+    const entry = latest.get(`${request.view}\u0000${request.key}`);
+    return carriesIdleSource(entry?.body) ? undefined : entry;
+  };
+  const shadowFailure = (request: ShadowRequest, error: unknown) => ({ view: request.view, key: request.key, error: (error as Error).message });
+  /** `request` with `entry`'s body and the old side computed for it. */
+  function pairShadow(request: ShadowRequest, entry: ReturnType<typeof comparableEntry>): ShadowRequest | undefined {
+    try {
+      const body = entry?.body;
+      const legacy = body ? legacyOf(request.view, request.key, clock.now(), body.data) : undefined;
+      return body && legacy ? { ...request, paired: { body, legacy, ...(entry?.qualificationGeneration === undefined ? {} : { qualificationGeneration: entry.qualificationGeneration }) } } : undefined;
+    } catch (error) {
+      log("view.shadow_failed", shadowFailure(request, error));
+      return undefined;
+    }
   }
   function reportHolds(lane: "fast" | "heavy"): void {
     const holds: ReadModelViewHolds = {};
@@ -2530,15 +2554,17 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         return false;
       }
     },
-    prepareShadow(request: ShadowRequest): ShadowRequest | undefined {
-      const entry = latest.get(`${request.view}\u0000${request.key}`), body = carriesIdleSource(entry?.body) ? undefined : entry?.body;
-      try {
-        const legacy = body ? legacyOf(request.view, request.key, clock.now(), body.data) : undefined;
-        return body && legacy ? { ...request, paired: { body, legacy, ...(entry?.qualificationGeneration === undefined ? {} : { qualificationGeneration: entry.qualificationGeneration }) } } : undefined;
-      } catch (error) {
-        log("view.shadow_failed", { view: request.view, key: request.key, error: (error as Error).message });
+    prepareShadow: (request) => pairShadow(request, comparableEntry(request)),
+    loadShadow(request) {
+      // The body is the one shown now: a build that ends during the load must not be paired with rows read before it.
+      const entry = comparableEntry(request);
+      if (!entry) return undefined;
+      let loading: Promise<void> | undefined;
+      for (const view of madeViews(request.view)) loading ??= view.loadLegacy?.(request.key, entry.body.data);
+      return loading?.then(() => pairShadow(request, entry), (error: unknown) => {
+        log("view.shadow_failed", shadowFailure(request, error));
         return undefined;
-      }
+      });
     },
     buildNow(view: string, key?: string): void {
       const now = clock.now();
@@ -2751,6 +2777,27 @@ export function runReadModelViewWorker(
   let stopped = false;
   const early: ReadModelViewsInput[] = [];
   const catalogs = createWorkerBoardCatalogClient(data.catalogBridgeVersion === BOARD_CATALOG_WIRE_VERSION, post, clock);
+  /** W1-T19201: the comparisons whose view is still reading ahead, by view and key. */
+  const loads = new Map<string, ShadowRequest>();
+  /** Adds a sample to the comparison of its key that is already being loaded; false when there is none. */
+  const joinLoad = (request: ShadowRequest): boolean => {
+    const running = loads.get(`${request.view}\u0000${request.key}`);
+    if (running) running.requests += request.requests;
+    return running !== undefined;
+  };
+  /** Pairs `request` once its view has read ahead, then calls `done`; false, with nothing called, for a view that reads nothing ahead. */
+  const loadThen = (request: ShadowRequest, done: (paired: ShadowRequest | undefined) => void): boolean => {
+    if (joinLoad(request)) return true;
+    const own = { ...request }, id = `${request.view}\u0000${request.key}`;
+    const loading = ticker!.loadShadow(own);
+    if (!loading) return false;
+    loads.set(id, own);
+    void loading.then((paired) => {
+      loads.delete(id);
+      if (!stopped) done(paired);
+    });
+    return true;
+  };
   const handle = (msg: ReadModelViewsInput): void => {
     if (isBoardCatalogReply(msg)) { catalogs.accept(msg); return; }
     if (msg.type === "stop") {
@@ -2762,10 +2809,16 @@ export function runReadModelViewWorker(
     }
     if (!ticker) return void early.push(msg);
     if (msg.type === "state") ticker.observe(msg.instances);
-    else if (msg.type === "shadow") ticker.shadow(msg.request);
-    else if (msg.type === "shadow-prepare") {
-      const request = ticker.prepareShadow(msg.request);
-      if (request) post({ type: "shadow_prepared", request });
+    else if (msg.type === "shadow") {
+      if (msg.request.paired || msg.request.legacy || !loadThen(msg.request, (request) => request && ticker!.shadow(request))) ticker.shadow(msg.request);
+    } else if (msg.type === "shadow-prepare") {
+      const prepared = (request: ShadowRequest | undefined): void => {
+        post({ type: "shadow_legacy", phase: "end", at: clock.now() });
+        if (request) post({ type: "shadow_prepared", request });
+      };
+      if (joinLoad(msg.request)) return;
+      post({ type: "shadow_legacy", phase: "start", at: clock.now() });
+      if (!loadThen(msg.request, prepared)) prepared(ticker.prepareShadow(msg.request));
     }
     else if (msg.type === "want") {
       // A new key is built in a pass of its own, now: main is waiting on it for 300 ms.
@@ -2886,6 +2939,10 @@ interface ComparisonWake {
   keys: Map<string, boolean>;
   /** Samples offered before their key was built, sent on once it is: the sampler offers a key once a minute. */
   held: Map<string, ShadowRequest>;
+  /** What the old sides of its comparisons took so far, and since when at least one of `legacyOpen` is being computed. */
+  legacyMs?: number;
+  legacySince?: number;
+  legacyOpen: number;
   cpuMs?: number;
   /** The largest committed heap any reading saw; readings are taken at each watch and at the end. */
   peakHeapBytes?: number;
@@ -2998,6 +3055,10 @@ export function threadViews(opts: {
         const { view, key, paired } = msg.request;
         if (lane === heavy && lane.worker === spawned && paired && !paired.legacy.unready && !unreadySources(paired.body.sources)) noteCompared(view, key);
         return fast.worker?.postMessage({ type: "shadow", request: msg.request } satisfies ReadModelViewsInput);
+      }
+      if (msg.type === "shadow_legacy") {
+        if (lane === heavy && lane.worker === spawned && comparison) noteLegacy(comparison, msg.phase, msg.at);
+        return;
       }
       if (msg.type === "old_saves") {
         oldSaves = msg.units.map(({ view, instance }) => JSON.stringify([view, instance])).filter((id) => heavyUnits.has(id));
@@ -3148,7 +3209,8 @@ export function threadViews(opts: {
     askedPaths.clear();
     if (wake) {
       comparison = undefined;
-      return void endComparison(running, wake, { ...row, reason: wake.rebuild ? (compared ? "rebuilt" : "rebuild time limit") : compared ? "compared" : "comparison time limit", awakeMs });
+      return void endComparison(running, wake, { ...row, reason: wake.rebuild ? (compared ? "rebuilt" : "rebuild time limit") : compared ? "compared" : "comparison time limit", awakeMs,
+        ...(wake.legacySince === undefined ? wake.legacyMs === undefined ? {} : { legacyMs: wake.legacyMs } : { legacyMs: (wake.legacyMs ?? 0) + now - wake.legacySince, legacyUnfinished: true }) });
     }
     compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
     stopThread(running);
@@ -3211,7 +3273,7 @@ export function threadViews(opts: {
     const ids = oldSaves.splice(0).filter((id) => !handed.has(id));
     if (ids.length > 0 && heavy.worker) return handHeavy(ids);
     if (ids.length === 0 || restartHeavy(ids, "board saved by other code") !== undefined) return;
-    comparison = { startedAt: now, rebuild: true, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map() };
+    comparison = { startedAt: now, rebuild: true, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map(), legacyOpen: 0 };
   };
   /**
    * W1-T18498: once an hour, starts an ended lane on the units of its sampled views that are not proven ready. W1-T19222: a lane
@@ -3228,7 +3290,16 @@ export function threadViews(opts: {
     compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
     if (heavy.worker) return handHeavy(ids);
     if (restartHeavy(ids, "comparison") !== undefined) return;
-    comparison = { startedAt: now, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map() };
+    comparison = { startedAt: now, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map(), legacyOpen: 0 };
+  };
+  /** Two keys' old sides can overlap; their shared time counts once. */
+  const noteLegacy = (wake: ComparisonWake, phase: "start" | "end", at: number): void => {
+    if (phase === "start") {
+      if (wake.legacyOpen++ === 0) wake.legacySince = at;
+    } else if (--wake.legacyOpen === 0) {
+      wake.legacyMs = (wake.legacyMs ?? 0) + at - wake.legacySince!;
+      wake.legacySince = undefined;
+    }
   };
   const noteCompared = (view: string, key: string): void => {
     if (comparison?.keys.has(sampleId(view, key))) comparison.keys.set(sampleId(view, key), true);

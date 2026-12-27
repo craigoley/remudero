@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  constants, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  appendFileSync, constants, closeSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
   realpathSync, renameSync, rmSync, writeFileSync, type Stats,
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 
 import { withInflightLock } from "./inflight-lock.js";
 import { growRiskCases, parseRiskCase, plantedTwins, type RiskCase } from "./risk-judge-cases.js";
+import { emptyExamState, type ExamAnswer, type ExamPorts, type ExamState } from "./risk-judge-exam.js";
 import { scrubRiskJudgeInput } from "./risk-judge.js";
 import type { TypedAnswerRow } from "./typed-answer-scores.js";
 import { VERDICT_OUTCOME_KINDS, type VerdictOutcomeKind } from "./verdict-calibration.js";
@@ -220,7 +221,8 @@ function parseStoredCase(value: unknown): SettledJudgeCase {
   return { role, question, inputDigest, head, prompt, expected, caseId };
 }
 
-function readPrivateLines(directory: string, name: string): unknown[] {
+/** Every line of a private file. `skipCutOff` leaves out lines that are not JSON, for a file that is appended to. */
+function readPrivateLines(directory: string, name: string, skipCutOff = false): unknown[] {
   let file: number;
   try { file = openSync(join(directory, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
   catch (error) {
@@ -231,7 +233,13 @@ function readPrivateLines(directory: string, name: string): unknown[] {
   try {
     const stat = fstatSync(file);
     if (!stat.isFile() || !privateOwned(stat)) throw new Error("settled corpus file must be private and owned");
-    return readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line) as unknown);
+    return readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap(line => {
+      try { return [JSON.parse(line) as unknown]; }
+      catch (error) {
+        if (skipCutOff) return [];
+        throw error;
+      }
+    });
   } finally {
     closeSync(file);
   }
@@ -434,4 +442,22 @@ export function updateRiskCases(location: SettledCorpusLocation, rows: readonly 
     }
     return { cases, withoutPrompt, twins, pruned };
   }, { run_id: `risk-cases-${randomUUID()}` });
+}
+
+const RISK_EXAM_STATE = "risk-exam-state-v1.ndjson";
+const RISK_EXAM_ANSWERS = "risk-exam-answers-v1.ndjson";
+
+/** The private files of the risk judge's exam (W1-T19189): one state line, and the answers of the round that is open. */
+export function riskExamStore(location: SettledCorpusLocation): Pick<ExamPorts, "readState" | "writeState" | "answers"> {
+  const directory = openCorpusDirectory(location, true)!;
+  return {
+    readState: () => (readPrivateLines(directory, RISK_EXAM_STATE)[0] as ExamState | undefined) ?? emptyExamState(),
+    writeState: (state) => writePrivateLines(directory, RISK_EXAM_STATE, [state]),
+    answers: {
+      read: () => readPrivateLines(directory, RISK_EXAM_ANSWERS, true) as ExamAnswer[],
+      // The line break comes first, so a line that a restart cut off can't spoil the next one.
+      add: (answer) => appendFileSync(join(directory, RISK_EXAM_ANSWERS), "\n" + JSON.stringify(answer), { mode: 0o600 }),
+      clear: () => writePrivateLines(directory, RISK_EXAM_ANSWERS, []),
+    },
+  };
 }

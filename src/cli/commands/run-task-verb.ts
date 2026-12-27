@@ -318,6 +318,7 @@ export interface RunTaskCommandHost {
   reviewerCodeFreshness?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
 }) => Promise<ReviewRunResult>;
   readonly ghLiveState: (prUrl: string) => LiveStateResult;
+  readonly ghLiveStateFresh: (prUrl: string) => LiveStateResult;
   readonly ghLiveHead: (prUrl: string, gh?: (args: string[]) => unknown) => LiveHeadResult;
   readonly captureWorktreeSnapshotViaGit: (worktreePath: string) => WorktreeSnapshot | undefined;
   readonly ghUpdateBranch: (owner: string, repo: string, prNumber: number, exec?: typeof execFileSync, via?: string, record?: BranchUpdateRecorder, expectedHeadSha?: string) => { ok: boolean; error?: string };
@@ -1385,6 +1386,7 @@ type RunTaskHelperHost = Pick<RunTaskCommandHost,
   "waitForCiGreen" |
   "runReview" |
   "ghLiveState" |
+  "ghLiveStateFresh" |
   "ghLiveHead" |
   "captureWorktreeSnapshotViaGit" |
   "ghUpdateBranch" |
@@ -3617,11 +3619,13 @@ async function normalizeOpsRunPrPublication(
       throw new Error("ops publication has no matching public PR identity");
     }
     const fetchBody = async (): Promise<string> => {
-      const value = await ghJsonAsync(["pr", "view", prUrl, "--json", "body"], undefined, undefined, { fresh: true });
-      if (typeof value !== "object" || value === null || !("body" in value) || typeof value.body !== "string") {
+      // Read over REST, like the write below. `gh pr view` spends the GraphQL limit, which ran out on 2026-12-27 and failed
+      // four finished builds here. REST answers null for an empty body.
+      const value = await ghJsonAsync(["api", `repos/${target.owner}/${target.repo}/pulls/${target.number}`], undefined, undefined, { fresh: true });
+      if (typeof value !== "object" || value === null || !("body" in value) || (typeof value.body !== "string" && value.body !== null)) {
         throw new Error("ops publication body is unreadable");
       }
-      return value.body;
+      return value.body ?? "";
     };
     const body = await fetchBody();
     const publication = opsRunPublication(canonical.taskId, canonical.title, canonical.criteria);
@@ -4156,6 +4160,7 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     waitForCiGreen: host.waitForCiGreen,
     runReview: host.runReview,
     ghLiveState: host.ghLiveState,
+    ghLiveStateFresh: host.ghLiveStateFresh,
     ghLiveHead: host.ghLiveHead,
     captureWorktreeSnapshotViaGit: host.captureWorktreeSnapshotViaGit,
     ghUpdateBranch: host.ghUpdateBranch,
@@ -5032,7 +5037,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     ciGateState,
     waitForCiGreen,
     runReview,
-    ghLiveState,
+    ghLiveStateFresh,
     ghLiveHead,
     captureWorktreeSnapshotViaGit,
     ghUpdateBranch,
@@ -7892,7 +7897,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           account,
           // W1-T177: the SAME live-state reader every fix-rung call site
           // wires — a fresh `gh pr view` read, never this run's own snapshot.
-          readLiveState: ghLiveState,
+          readLiveState: ghLiveStateFresh,
           // W1-T296: the pre-strike branch-authorship check's live-head
           // reader — same fresh-`gh`-read discipline as `readLiveState`.
           readLiveHead: ghLiveHead,
@@ -7901,7 +7906,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           fetchPrDiffFiles: fetchPrDiffFilesViaGh,
           // W1-T1095: the same `ghLiveState` reader, aimed at the prerequisite PR a "blocked on #N" review names; see runFixRung's
           // `readPrerequisiteState` for the not-merged default on a failed read.
-          readPrerequisiteState: (n) => ghLiveState(`https://github.com/${owner}/${task.repo}/pull/${n}`),
+          readPrerequisiteState: (n) => ghLiveStateFresh(`https://github.com/${owner}/${task.repo}/pull/${n}`),
           // W1-T1095 (capability 3): two REST observations and the update-branch write, all pure API because the daemon boots
           // detached, which broke `armAuto`'s `--delete-branch` (W1-T1111).
           readMergeFacts: (n) => fixRebaseMergeFactsFromRest(owner, task.repo, n),

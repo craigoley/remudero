@@ -795,6 +795,7 @@ import { ghIssueListGateway, pollIssues, renderIssuesSummary } from "./lib/issue
 import { type EscalationAnswerGateway } from "./lib/escalation-answers.js";
 import { loadManagedRepos, ManagedReposError, type ManagedRepo } from "./lib/managed-repos.js";
 import { FIX_PUSH_TYPECHECK_STEP, fixPushTypecheckVerdict, mergedHeadTypechecks, type MergedTypecheckPorts } from "./lib/merge-probe.js";
+import { lockfileInstall } from "./lib/merged-head-check.js";
 import { surveyPullRequestBoard, type PullRequestBoard } from "./lib/pr-board.js";
 import {
   captureFeedback,
@@ -1380,6 +1381,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
+import { examineRiskJudge, type RiskExamHost } from "./lib/risk-judge-exam-run.js";
 import { printedReviewTriageScores, reviewMounts, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import { ciRiskReadoutCommand } from "./lib/ci-risk-readout.js";
 import {
@@ -1652,6 +1654,7 @@ import {
   resolveRiskJudgeMount,
   resolveRiskJudgeRoleMount,
   riskJudgeDiffInputBudget,
+  recordedOperatorRuling,
   riskJudgePlanContext,
   riskJudgePlanContextDigest,
   riskJudgePlanContextDigestFor,
@@ -1668,7 +1671,7 @@ import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
-import { modelCompany, secondOpinionProviders, settleStandingStop, type SecondOpinionPorts } from "./lib/risk-stop-second-opinion.js";
+import { modelCompany, secondOpinionCalls, settleStandingStop, type SecondOpinionPorts } from "./lib/risk-stop-second-opinion.js";
 import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
@@ -1698,7 +1701,7 @@ import {
 import { buildBundle, renderBundle, verifyBundlePolicyProposalsPin } from "./lib/bundle.js";
 import { parse as parseYaml, parseDocument, isSeq, isMap, isScalar, stringify as stringifyYaml } from "yaml";
 import { probeContainment, type ProbeExecutor } from "./lib/containment.js";
-import { OPENWEIGHT_FUNCTIONS, providerEligibility, readCodexCapacity, type ProviderCapacity } from "./lib/worker-provider.js";
+import { OPENWEIGHT_FUNCTIONS, ProviderCapacityBlockedError, providerEligibility, readCodexCapacity, type ProviderCapacity } from "./lib/worker-provider.js";
 import {
   buildHeadlineIndex,
   loadLearningsIndex,
@@ -2604,6 +2607,8 @@ export function buildBaseReproductionProbe(
   deps: Pick<SweepDeps, "readLedger"> & {
     git?: (args: string[], timeoutMs: number) => Promise<void>;
     link?: typeof linkWorktreeNodeModules;
+    /** W1-T19287: installs the probe tree's own locked packages; false when it could not. */
+    install?: typeof lockfileInstall;
     readFile?: (path: string) => Promise<unknown>;
     remove?: typeof rmAsync;
     execute?: typeof execWhitelistedProofAsync;
@@ -2633,7 +2638,7 @@ export function buildBaseReproductionProbe(
       }
       const missing = files.filter((file) => !results.has(file));
       if (missing.length === 0) return files.map((file) => results.get(file)!);
-      const worktreePath = join(worktreesDir(config),
+      let worktreePath = join(worktreesDir(config),
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
       const clock = deps.clock ?? systemClock;
       const started = clock.now();
@@ -2670,7 +2675,16 @@ export function buildBaseReproductionProbe(
           await treeGit(worktreePath, ["-c", "user.name=remudero trial merge", "-c", "user.email=trial-merge@remudero.invalid",
             "merge", "--no-edit", "--no-ff", "--no-verify", pr.headSha], timeoutMs);
         }
-        const linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
+        let linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
+        if (linked === "linked-lockfile-mismatch" && existsSync(join(worktreePath, "package-lock.json"))) {
+          // This checkout's install lags the probed commit until the next restart, so the tree gets its own, as the merge check's
+          // does. A path is installed once per process and this commit may be probed again, so the tree moves to a new one.
+          const own = `${worktreePath}-own-${process.pid}-${clock.now()}`;
+          await hostWorktreeGitAsync(repoDir, ["worktree", "move", worktreePath, own], { stdio: "ignore", timeout: timeoutMs, killSignal: "SIGKILL" });
+          worktreePath = own;
+          await remove(join(worktreePath, "node_modules"), { force: true });
+          if (await (deps.install ?? lockfileInstall)(worktreePath)) linked = "linked";
+        }
         if (linked !== "linked" && linked !== "already-present") throw new Error(`probe node_modules: ${linked}`);
         const read = deps.readFile ?? readFileAsync;
         await read(join(worktreePath, "node_modules", "tsx", "package.json"));
@@ -3021,14 +3035,17 @@ const standingStops = newRiskStopCheckLane();
 /**
  * W1-T19179 — the sweep's settler of standing stops: the change and the head's files over GitHub, and a model of another
  * company than the one that stopped the pull request. A provider that is off, has no room, or serves the first judge's
- * company gives no answer; with none left, the stop is asked about again on a later pass. A test needs a `spawn` of its own.
+ * company gives no answer; with none left, the stop is asked about again on a later pass. When every start fails twice in a row
+ * for a reason that waiting does not end, one issue says so: until it is repaired, each stop holds its pull request. A test
+ * needs a `spawn` of its own.
  */
 export function standingRiskStopSettler(
   config: Config, plan: Plan, ledgerPath: string, runId: string, log: (step: string, extra?: Record<string, unknown>) => void,
-  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<SecondOpinionPorts>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<SecondOpinionPorts>; lane?: RiskStopCheckLane; clock?: Clock; escalate?: typeof escalateAsync } = {},
 ): NonNullable<SweepDeps["settleStandingStop"]> {
   return (stop, hands) => {
     if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+    const lane = over.lane ?? standingStops;
     startRiskStopCheck([stop], {
       covers: () => true,
       mainHoldsMerge: async () => true,
@@ -3041,28 +3058,51 @@ export function standingRiskStopSettler(
         const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
         let spent = 0;
         let answeredBy = "";
-        const said = await settleStandingStop(stop, {
+        const operatorRuling = recordedOperatorRuling(plan.byId.get(stop.taskId));
+        const said = await settleStandingStop({ ...stop, ...(operatorRuling === undefined ? {} : { operatorRuling }) }, {
           view: (prUrl) => changeViewAsync(prUrl, over.github ?? ghJsonAsync),
           main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
           ask: async (prompt) => {
             const refused: string[] = [];
-            for (const mountProvider of secondOpinionProviders(stop.stoppedBy)) {
+            let waits = false;
+            for (const { provider, model } of secondOpinionCalls(stop.stoppedBy, mount, mounts.capabilities)) {
               try {
-                const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
-                  maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, mountProvider, signal });
+                const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model, effort: mount.effort,
+                  maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, mountProvider: provider, signal,
+                  // Pinned, so that cash neither picks another model nor hands the ask to a subscription.
+                  ...(provider === "cash" ? { routingTrial: { id: "risk-second-opinion", arm: "cash", reason: "the second model is named", models: [model] } } : {}) });
                 if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
                 spent += result.costUsd ?? 0;
-                const model = answeringModel(result);
-                if (model === undefined) throw new Error("the answer names no model");
-                if (modelCompany(model) === modelCompany(stop.stoppedBy)) throw new Error(`${model} is of the company that stopped it`);
-                answeredBy = model;
+                lane.unstartable = 0;
+                lane.alerted = false;
+                if (result.isError) {
+                  waits = true;
+                  throw new Error(`it started and failed: ${(result.stderr || result.text).slice(-300)}`);
+                }
+                const answered = answeringModel(result);
+                if (answered === undefined) throw new Error("the answer names no model");
+                if (modelCompany(answered) === modelCompany(stop.stoppedBy)) throw new Error(`${answered} is of the company that stopped it`);
+                answeredBy = answered;
                 return result.text;
               } catch (error) {
                 if (signal.aborted) throw error;
-                refused.push(`${mountProvider}: ${String((error as Error)?.message ?? error)}`);
+                waits ||= error instanceof WorkerNotStartedError || error instanceof ProviderCapacityBlockedError || error instanceof OpenWeightAllowanceExhaustedError;
+                refused.push(`${provider} ${model}: ${String((error as Error)?.message ?? error)}`);
               }
             }
-            throw new Error(`no model of another company answered (${refused.join("; ")})`);
+            const why = refused.length === 0 ? "the model table names none" : refused.join("; ");
+            lane.unstartable = waits ? 0 : (lane.unstartable ?? 0) + 1;
+            if (lane.unstartable >= 2 && lane.alerted !== true) {
+              const [owner = "", repo = ""] = stop.key.split("#")[0]!.split("/");
+              await (over.escalate ?? escalateAsync)({ class: "BLOCKED", taskId: "RISK-SECOND-OPINION", runId, headSha: stop.headSha,
+                summary: "the second safety judge cannot be started, so every stopped pull request waits",
+                detail: `Two tries in a row found no model of another company that starts, for reasons that waiting does not end: ${why}. First seen on ${stop.key}.`,
+                options: [{ label: "repair-the-start", detail: "correct the model table or the start named above; each held stop is then asked about again by itself." }],
+                recommendation: "repair-the-start",
+              }, { issues: ghIssueGatewayAsync(owner, repo), ledgerPath, runId });
+              lane.alerted = true;
+            }
+            throw new Error(`no model of another company answered (${why})`);
           },
           judgeModel: () => answeredBy, spentUsd: () => spent, log, ...hands,
           task: (taskId) => {
@@ -3074,7 +3114,7 @@ export function standingRiskStopSettler(
         });
         console.log(`### rmd: ${stop.key}: ${said}`);
       },
-    }, over.lane ?? standingStops, over.clock);
+    }, lane, over.clock);
   };
 }
 
@@ -7673,8 +7713,14 @@ function ciEvidenceDisagreementObservation(args: {
  * task's rationale. `prUrlTarget` parses owner/repo/number from the URL every call site here already passes; a URL that fails to parse is treated exactly
  * like a failed fetch (`ok:false`), never a crash, mirroring the pre-existing catch-and-fail-open contract.
  */
-function ghLiveState(prUrl: string): LiveStateResult {
-  return runStepsSync(liveStateSteps(prUrl, ghJson));
+function ghLiveState(prUrl: string, fresh?: true): LiveStateResult {
+  // W1-T15876: `fresh` asks the broker to revalidate; absent, the read is the one it always was.
+  return runStepsSync(liveStateSteps(prUrl, args => ghJson(args, undefined, undefined, undefined, fresh === true ? { fresh: true } : {})));
+}
+
+/** W1-T15876: the fix-rung spend reader — {@link ghLiveState} with forced revalidation (W1-T177: a terminal state is re-read fresh). */
+export function ghLiveStateFresh(prUrl: string): LiveStateResult {
+  return ghLiveState(prUrl, true);
 }
 
 export function ghLiveStateAsync(prUrl: string, fresh?: true): Promise<LiveStateResult> {
@@ -8680,11 +8726,12 @@ export async function runFixRung(opts: FixRungOptions): ReturnType<RunTaskComman
 
 function asyncFixRungOptions(opts: FixRungOptions, git: typeof hostWorktreeGitAsync) {
   // Upgrade the extracted run verb's production readers while preserving injected readers.
-  const daemonReaders = opts.deps.readLiveState === ghLiveState;
+  const freshReaders = opts.deps.readLiveState === ghLiveStateFresh;
+  const daemonReaders = freshReaders || opts.deps.readLiveState === ghLiveState;
   const deps: typeof opts.deps = {
     ...opts.deps,
-    ...(daemonReaders ? { readLiveState: ghLiveStateAsync,
-      readPrerequisiteState: (n: number) => ghLiveStateAsync(new URL(String(n), opts.prUrl).href) } : {}),
+    ...(daemonReaders ? { readLiveState: (prUrl: string) => ghLiveStateAsync(prUrl, freshReaders ? true : undefined),
+      readPrerequisiteState: (n: number) => ghLiveStateAsync(new URL(String(n), opts.prUrl).href, freshReaders ? true : undefined) } : {}),
     ...(opts.deps.readRoundCommits === readFixRoundCommitsViaGit
       ? { readRoundCommits: (wt: string, since: string) => readFixRoundCommitsViaGitAsync(wt, since, git) } : {}),
   };
@@ -15333,6 +15380,7 @@ export function censusMembershipCommand(
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
     if (report.candidateCoverage.length > 0) {
       console.log("  CANDIDATE census suite(s), unmodelled but population-walking:");
+      console.log("    These are repository-wide discoveries, not suites this diff was matched to; compare each walk with the changed-path count and entries above.");
       sayCensusList(report.candidateCoverage, full, (c) => console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`));
     }
     const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
@@ -21494,11 +21542,16 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       const nowMs = clock.now();
       judgedCorpusKey = ledgerCorpusKey(pressure, sized, nowMs);
-      // Names, sizes and gzip trailers only; kept so a pass the pricing declines is remembered under what it selected.
+      judgedSelectionKey = undefined;
+      const seen = { corpusKey: judgedCorpusKey, lastNothingEligible, lastDeclined };
+      const unselected = decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER, seen);
+      // The key opens every archive for its gzip trailer, and it can only turn a pass that would fire into a wait.
+      if (!unselected.fire) return unselected;
+      // Kept so a pass the pricing declines is remembered under what it selected.
       judgedSelectionKey = ledgerCompactionSelectionKey(stateDir, pressure, nowMs,
         { readdir: readdirSync, sizeOf: (path) => statSync(path).size });
       return decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER,
-        { corpusKey: judgedCorpusKey, lastNothingEligible, selectionKey: judgedSelectionKey, lastDeclined });
+        { ...seen, selectionKey: judgedSelectionKey });
     });
   const run =
     deps.run ??
@@ -21992,6 +22045,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
   reviewerCalibration?: (config: Config, clock: Clock) => ReviewerCalibrationPorts;
   /** W1-T15448: the cadence's live-and-shadow pair scoring; defaults to the ledger beside `config`. */
   scoreShadowPairs?: (ledgerPath: string, runId: string, clock: Clock) => Promise<number>;
+  /** W1-T19189: how the risk judge's exam asks its questions and reads the subscription's use. A fixture injects fakes. */
+  riskJudgeExam?: RiskExamHost;
   /** W1-T17917: the registered model trials. Production passes none and the committed registrations govern. */
   modelTrials?: readonly ModelTrial[];
   /** False on a restarted child attempt: its run already recorded this fire. */
@@ -22168,6 +22223,10 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
       noteMeasurementCadencePhase("shadow_pairs");
       await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
+      // W1-T19189: last, because a pass of the risk judge's exam can take 20 minutes. It changes no live judge.
+      noteMeasurementCadencePhase("risk_judge_exam");
+      await examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
+        spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) });
       return { ...report, successorWatch: successorWatchReading };
     });
   return { checkMeasurementCadence: check, runMeasurementCadence: run };
@@ -28938,7 +28997,7 @@ async function deployCommand(rest: string[]): Promise<number> {
  */
 async function deployRunCommand(rest: string[]): Promise<number> {
   markLedgerProcessActor("host_automation");
-  const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only"]);
+  const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only", "--serve-only"]);
   if (badArg) {
     console.error(badArg + "\n" + usageOf("deploy-run"));
     return 2;
@@ -29012,11 +29071,13 @@ async function deployRunCommand(rest: string[]): Promise<number> {
   };
   // W1-T3245: `--image-drift-only` is the WATCHDOG TICK's reading — recycle for a new image,
   // never restart for mount staleness, which the daemon's own freshness exit already owns.
-  const result = runDeployCycle(deps, {
+  // W1-T19292: `--serve-only` is that tick while it puts the deploy off: only the serve step below runs.
+  const serveOnly = rest.includes("--serve-only");
+  const result = serveOnly ? undefined : runDeployCycle(deps, {
     dryRun: rest.includes("--dry-run"),
     imageDriftOnly: rest.includes("--image-drift-only"),
   });
-  console.log(`### rmd deploy-run — ${result.deployed ? "DEPLOYED" : "no-op"}: ${result.reason}`);
+  if (result) console.log(`### rmd deploy-run — ${result.deployed ? "DEPLOYED" : "no-op"}: ${result.reason}`);
   const serve = runServePolicyCycle({ ...deps, ...realServePolicyDeps({ installPath: assessment.installRoot, stateRoot: effectiveConfig.root,
     selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
       settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
@@ -29024,10 +29085,10 @@ async function deployRunCommand(rest: string[]): Promise<number> {
     } : undefined,
   }, lifecycleExec) }, {
     dryRun: rest.includes("--dry-run"),
-    imageDriftOnly: rest.includes("--image-drift-only"),
+    imageDriftOnly: serveOnly || rest.includes("--image-drift-only"),
   });
   console.log(`### rmd deploy-run — serve ${serve.replaced ? "REPLACED" : "no-op"}: ${serve.reason}`);
-  if (result.blocker) {
+  if (result?.blocker) {
     // W1-T3694 — legible without tailing a ledger: a stale-running daemon the tick declined to
     // act on names both shas right here, in the one place an operator or an alarm already reads.
     console.log(
@@ -29035,7 +29096,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
         `(running ${result.blocker.runningHead}, origin/main ${result.blocker.originMain})`,
     );
   }
-  return /^(?:dirty-tree-conflict|health-check-failed)/.test(result.reason) ? 1 : 0;
+  return result && /^(?:dirty-tree-conflict|health-check-failed)/.test(result.reason) ? 1 : 0;
 }
 
 /**
@@ -45160,6 +45221,7 @@ function runTaskCommandHost(): RunTaskCommandHost {
     waitForCiGreen,
     runReview,
     ghLiveState,
+    ghLiveStateFresh,
     ghLiveHead,
     captureWorktreeSnapshotViaGit,
     ghUpdateBranch,

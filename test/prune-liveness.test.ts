@@ -414,10 +414,10 @@ test("reapStaleWorktrees: a removal failure on one aged, terminal entry is best-
   assert.ok(summary.reaped.includes("run-W1-T916-ok"), "the pass continues past the failed entry");
 });
 
-test("runWorktreeReapRung: a malformed config (worktreesDir throws) is caught and ledgered as worktree.reap.error, never thrown to the caller", () => {
+test("runWorktreeReapRung: a malformed config (worktreesDir throws) is caught and ledgered as worktree.reap.error, never thrown to the caller", async () => {
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const log = (step: string, extra?: Record<string, unknown>) => logs.push({ step, extra });
-  const summary = runWorktreeReapRung({} as Config, log); // no `root` — `join(undefined, ...)` throws
+  const summary = await runWorktreeReapRung({} as Config, log); // no `root` — `join(undefined, ...)` throws
   assert.deepEqual(summary, { reaped: [], reapedLocks: [], kept: [] }, "the pre-declared empty summary survives the throw");
   assert.ok(
     logs.some((l) => l.step === "worktree.reap.error" && typeof l.extra?.error === "string"),
