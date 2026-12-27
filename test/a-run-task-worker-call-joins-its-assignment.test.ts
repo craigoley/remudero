@@ -214,7 +214,7 @@ async function fixRung(raw: (args: SpawnWorkerArgs) => Promise<WorkerResult>): P
       taskId: "W1-T4639X", runId: "DAEMON-4639",
       task: { id: "W1-T4639X", title: "the fix lands", files: ["src/run-task.ts"] },
       prUrl: "https://github.com/acme/remudero/pull/4639", branch: "run-W1-T4639X-1",
-      worktreePath: process.cwd(), initialSessionId: "initial-session", mount: MOUNT,
+      worktreePath: gitRepo({ kind: "fix-worktree" }).dir, initialSessionId: "initial-session", mount: MOUNT,
       settingsFile: join(root, "settings.json"), config: { root } as Config, budgetUsd: 10, strikeCap: 1,
       initialReview: failedReview(),
       reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: root, reviewerMount: MOUNT },
