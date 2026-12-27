@@ -24,7 +24,7 @@ import { ledgerPathFor } from "./ledger-path.js";
 import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
 import { createChangedFilesCache } from "./changed-files-cache.js";
 import { readFileIfExists } from "./fs-race-safe.js";
-import { escalationListingIsRouted, escalationTaskId, issueGatewayRepository, issueUrlRepository, pooledIssueIsCodeRepositorys, ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, type AsyncIssueGateway, type IssueGateway, type OpenIssue, prReferentFromIssueText, escalationHeadSha } from "./escalate.js";
+import { escalationIssueClass, escalationListingIsRouted, escalationRecommendedNoEffect, escalationTaskId, issueGatewayRepository, issueUrlRepository, pooledIssueIsCodeRepositorys, ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, type AsyncIssueGateway, type IssueGateway, type OpenIssue, prReferentFromIssueText, escalationHeadSha } from "./escalate.js";
 import { checkRunsRestArgs, rememberCheckRunPages, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate, headRepositoryRefusal, ownHeadRows, type LeftToPerson, type RestPullRow } from "./open-prs-rest.js";
 import { leftToPersonRecorder } from "./left-to-person.js";
 import { peekChangedHeads, pruneAcknowledgedChangedHeads } from "./github-event-wake.js";
@@ -52,7 +52,8 @@ import { runStepsAsync, runStepsSync, step, type Steps } from "./git-push.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { repoRoot, resolveOwnerRepo } from "./repo-location.js";
 import { OwnerRepoUnresolvableError } from "./owner-repo.js";
-import { isFleetAuthoredText } from "./escalation-answers.js";
+import { isFleetObservationText, recordFleetDefaultAnswer } from "./escalation-answers.js";
+import { dueFleetDefault, installFleetDefaultAnswerSink, isPrimaryShadowEpisodeTask } from "./sweep.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { isPlanOnlyFilingPr, PR_PENDING_PLACEHOLDER, resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
@@ -444,10 +445,11 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     const creditCandidates = credit();
     lap("credit_settled");
     let escalationIntake: EscalationIntake | undefined;
-    const escalationCandidates = await attachEscalationConditions(owner, repo, await buildEscalationReconcileCandidatesAsync(owner, repo, plan, ledgerPath, log, {
+    const escalationCandidates = await buildEscalationReconcileCandidatesAsync(owner, repo, plan, ledgerPath, log, {
       github, issues: io.issues, evidenceRootFor, creditIo, opsStateDir: join(config.root, "state"),
       onIntake: (intake) => { escalationIntake = intake; },
-    }), openPrRows, fetchAsync);
+      openPrRows, read: fetchAsync,
+    });
     lap("escalation_reads");
     const boardItems = openPrRows ? defaultBoardReviewItems(config, {
       resolveOwnerRepo: () => ({ owner, repo }), fetchOpenPrs: () => openPrRows,
@@ -3577,6 +3579,9 @@ export async function buildEscalationReconcileCandidatesAsync(
   injected: Omit<NonNullable<Parameters<typeof buildEscalationReconcileCandidates>[5]>, "issues"> & {
     issues?: AsyncIssueGateway;
     opsStateDir?: string;
+    openPrRows?: readonly EscalationConditionPr[];
+    read?: GhApiFetcher;
+    nowMs?: number;
   } = {},
 ): Promise<EscalationReconcileCandidate[]> {
   let open: OpenIssue[];
@@ -3601,9 +3606,16 @@ export async function buildEscalationReconcileCandidatesAsync(
     const taskId = escalationTaskId(issue.body);
     return taskId !== undefined && !plan.byId.has(taskId);
   }) ? await readEscalationOpsSnapshot(opsStateDir) : undefined;
-  return buildEscalationReconcileCandidates(owner, repo, catalogReferentPlan(plan, opsSnapshot), ledgerPath, log, {
+  const candidates = buildEscalationReconcileCandidates(owner, repo, catalogReferentPlan(plan, opsSnapshot), ledgerPath, log, {
     ...injected, issues: { listOpen: () => open }, routed, listedFrom,
   });
+  // A supplied listing without a reader is an offline snapshot. Live reconciliation pairs the
+  // listing with the thread transport, including for issues whose listing omitted creation time.
+  const read: GhApiFetcher | undefined = injected.read ??
+    (injected.issues === undefined ? (args, budget) => ghJsonAsync(args, undefined, budget) : undefined);
+  if (read === undefined) return candidates;
+  const guarded = candidates.map((candidate) => ({ ...candidate, thread: {} }));
+  return attachEscalationConditions(owner, repo, guarded, injected.openPrRows, read, injected.nowMs);
 }
 
 export function buildEscalationReconcileCandidates(
@@ -3663,6 +3675,20 @@ export function buildEscalationReconcileCandidates(
       continue; // no named task — leave untouched (human territory)
     }
     const task = plan.byId.get(taskId);
+    const issueClass = escalationIssueClass(issue.body);
+    const fleetDefault = task ? undefined : storedFleetDefault(issue, taskId, issueClass);
+    const gateAccessAsk = /^\[BLOCKED\] PR-\d+: the task-files landing .* holds: the plan destination gate failed/.test(issue.title ?? "");
+    const requiresOperator = task?.verify === "human" || taskId === "MAIN-HEALTH" || /^dep-review-refused-PR\d+$/.test(taskId) || gateAccessAsk ||
+      (issueClass === "MANUAL" && !isPrimaryShadowEpisodeTask(taskId)) || issueClass === "GRILL" ||
+      (issueClass === "HARD_STOP" && fleetDefault === undefined);
+    const identity = {
+      issueUrl: issue.url, issueNumber: issue.number, taskId,
+      ...(requiresOperator ? { requiresOperator: true as const } : {}),
+    };
+    if (fleetDefault) {
+      candidates.push({ ...identity, fleetDefault, derived: { merged: false } });
+      continue;
+    }
     // Synthetic PR-<n> referents have no plan entry (dropping them left 53 issues unretirable); resolve them via the
     // batched gateway's prByRef. Unreadable PRs stay open.
     if (!task) {
@@ -3677,9 +3703,7 @@ export function buildEscalationReconcileCandidates(
       const ref = deps.github.prByRef(prNumber);
       const state = ref?.state?.toUpperCase();
       candidates.push({
-        issueUrl: issue.url,
-        issueNumber: issue.number,
-        taskId,
+        ...identity,
         ...escalatedCondition(owner, repo, issue.body),
         derived: {
           merged: state === "MERGED",
@@ -3699,9 +3723,7 @@ export function buildEscalationReconcileCandidates(
     // W1-T162: closed without merge is terminal too; fromPrState makes closed and merged exclusive.
     const closedWithoutMerge = !proj.merged && proj.prState?.toUpperCase() === "CLOSED";
     candidates.push({
-      issueUrl: issue.url,
-      issueNumber: issue.number,
-      taskId,
+      ...identity,
       ...escalatedCondition(owner, repo, issue.body),
       ...taskRetirement(task, proj, issue.title),
       derived: {
@@ -3725,6 +3747,24 @@ export function buildEscalationReconcileCandidates(
     /* observability only — never fatal */
   }
   return candidates;
+}
+
+// run-task imports this assembler for both one-shot reconciliation and detached tick reads.
+installFleetDefaultAnswerSink(recordFleetDefaultAnswer);
+
+/** The catalogue's two observation-only waits and the host memory rung's already-running remedy. */
+function storedFleetDefault(issue: OpenIssue, taskId: string, issueClass: string | undefined): EscalationReconcileCandidate["fleetDefault"] {
+  const option = escalationRecommendedNoEffect(issue.body);
+  const openedAtMs = Date.parse(issue.createdAt ?? "");
+  if (option === undefined || !Number.isFinite(openedAtMs)) return undefined;
+  const title = issue.title ?? "";
+  if (taskId === "daemon" && issueClass === "HARD_STOP" && option === "wait for reset" &&
+    /^\[HARD_STOP\] daemon: (?:(?:session|weekly).* headroom reserve reached|gh api rate_limit (?:core|graphql) bucket )/.test(title)) {
+    return { option, openedAtMs };
+  }
+  if (taskId === "MEMORY-BUDGET" && issueClass === "BLOCKED" && option === "let the starvation rung run" &&
+    title.startsWith("[BLOCKED] MEMORY-BUDGET: memory budget: ")) return { option, openedAtMs };
+  return undefined;
 }
 
 /** W1-T18684: the withdrawal or retirement on the task's own record, when the issue asks only about that task. A pull
@@ -3779,60 +3819,82 @@ function checksGreenAtHead(pr: EscalationConditionPr, names: readonly string[]):
   });
 }
 
-/** Whether any person commented on the issue, at any time. A failed or full page counts as a reply. */
-async function personCommented(owner: string, repo: string, issueNumber: number, read: GhApiFetcher): Promise<boolean> {
-  let rows: unknown;
+type ThreadAuthor = { login?: unknown; type?: unknown };
+
+/** An absent author is unreadable, with the same polarity as a person's reply. */
+function canBePerson(user: ThreadAuthor | null | undefined): boolean {
+  return typeof user?.login !== "string" || !user.login ||
+    (String(user.type ?? "").toLowerCase() !== "bot" && !/\[bot\]$/i.test(user.login));
+}
+
+async function issueReplyPage<T>(path: string, read: GhApiFetcher): Promise<T[] | undefined> {
   try {
-    rows = await read(["api", `repos/${owner}/${repo}/issues/${issueNumber}/comments?per_page=100`]);
-  } catch {
-    // deliberate: an unread thread may hold a person's reply, so it counts as one and the issue stays open.
-    return true;
+    const rows = await read(["api", `${path}?per_page=100`]);
+    return Array.isArray(rows) && rows.length < 100 ? rows as T[] : undefined;
+  } catch (error) {
+    // Transport failure leaves the reply page unreadable.
+    void error;
+    return undefined;
   }
-  if (!Array.isArray(rows) || rows.length >= 100) return true;
-  for (const row of rows as Array<{ created_at?: unknown; body?: unknown; user?: { login?: unknown; type?: unknown } | null } | null>) {
+}
+
+/** A person's comment always holds the issue open, even after another fleet observation. */
+async function personCommented(path: string, read: GhApiFetcher): Promise<boolean> {
+  const rows = await issueReplyPage<{ created_at?: unknown; body?: unknown; user?: ThreadAuthor | null } | null>(`${path}/comments`, read);
+  if (!rows) return true;
+  for (const row of rows) {
     const at = typeof row?.created_at === "string" ? Date.parse(row.created_at) : NaN;
-    if (!row || !Number.isFinite(at)) return true;
-    const login = typeof row.user?.login === "string" ? row.user.login : "";
-    const bot = String(row.user?.type ?? "").toLowerCase() === "bot" || /\[bot\]$/i.test(login);
-    if (!bot && !(typeof row.body === "string" && isFleetAuthoredText(row.body))) return true;
+    if (!row || !Number.isFinite(at) || typeof row.body !== "string" || typeof row.user?.login !== "string" || !row.user.login) return true;
+    if (canBePerson(row.user) && !isFleetObservationText(row.body)) return true;
   }
   return false;
 }
 
-/** W1-T13995: pair escalations naming an open PR with its head and named checks' state. Comments are read (capped per
- *  pass) only when the head moved and checks are green, or the task was withdrawn or retired (W1-T18684); an
- *  unread escalation never reads as cleared. */
+/** The answer reader also accepts +1 and -1 on the issue itself. Hold a default while a vote could be an answer. */
+async function personVoted(path: string, read: GhApiFetcher): Promise<boolean> {
+  const rows = await issueReplyPage<{ content?: unknown; user?: ThreadAuthor | null } | null>(`${path}/reactions`, read);
+  return rows === undefined || rows.some((row) => typeof row?.content !== "string" ||
+    ((row.content === "+1" || row.content === "-1") && canBePerson(row.user)));
+}
+
+/** Pair escalations with named checks and read the thread only when there would otherwise be a close. */
 export async function attachEscalationConditions(
   owner: string, repo: string, candidates: EscalationReconcileCandidate[],
   openPrRows: readonly EscalationConditionPr[] | undefined, read: GhApiFetcher,
+  nowMs = systemClock.now(),
 ): Promise<EscalationReconcileCandidate[]> {
   const rows = new Map((openPrRows ?? []).map((pr) => [pr.number, pr]));
   let reads = 0;
   // W1-T14998: the issue's thread lives where it was filed, named by its own URL (the escalation repository).
-  const replied = (issueUrl: string, issueNumber: number): Promise<boolean> => {
+  const replied = async (issueUrl: string, issueNumber: number, checkVotes: boolean): Promise<boolean> => {
     reads++;
-    const [issueOwner, issueRepo] = (issueUrlRepository(issueUrl) ?? `${owner}/${repo}`).split("/") as [string, string];
-    return personCommented(issueOwner, issueRepo, issueNumber, read);
+    const issueRepo = issueUrlRepository(issueUrl) ?? `${owner}/${repo}`;
+    const path = `repos/${issueRepo}/issues/${issueNumber}`;
+    return await personCommented(path, read) || (checkVotes && await personVoted(path, read));
   };
   const out: EscalationReconcileCandidate[] = [];
   for (const c of candidates) {
-    if (c.retirement !== undefined && !c.derived.merged && !c.derived.closed && !c.derived.indeterminate &&
-      c.issueNumber !== undefined && reads < MAX_ESCALATION_CLOSES_PER_CYCLE) {
-      out.push({ ...c, retirement: { ...c.retirement, personReplied: await replied(c.issueUrl, c.issueNumber) } });
-      continue;
-    }
     const pr = c.condition && rows.get(c.condition.prNumber);
-    if (!c.condition || !pr || c.issueNumber === undefined) {
-      out.push(c);
+    const condition: EscalationConditionEvidence | undefined = pr && c.condition ? {
+      ...c.condition, prUrl: pr.url, currentHead: pr.headRefOid, checksGreen: checksGreenAtHead(pr, c.condition.checks),
+    } : c.condition;
+    const candidate = condition === c.condition ? c : { ...c, condition };
+    const terminal = c.derived?.merged || c.derived?.closed;
+    const retiring = !terminal && c.retirement !== undefined;
+    const cleared = !terminal && condition?.checksGreen === true && condition.currentHead !== condition.escalatedHead;
+    const fleetDefaultDue = dueFleetDefault(c, nowMs) !== undefined;
+    const eligible = (terminal && c.thread !== undefined) || retiring || cleared || fleetDefaultDue;
+    if (!eligible || c.requiresOperator || isPrimaryShadowEpisodeTask(c.taskId) || c.derived?.indeterminate || c.issueNumber === undefined || reads >= MAX_ESCALATION_CLOSES_PER_CYCLE) {
+      out.push(candidate);
       continue;
     }
-    const condition: EscalationConditionEvidence = {
-      ...c.condition, prUrl: pr.url, currentHead: pr.headRefOid, checksGreen: checksGreenAtHead(pr, c.condition.checks),
-    };
-    if (condition.currentHead !== condition.escalatedHead && condition.checksGreen && reads < MAX_ESCALATION_CLOSES_PER_CYCLE) {
-      condition.personReplied = await replied(c.issueUrl, c.issueNumber);
-    }
-    out.push({ ...c, condition });
+    const personReplied = await replied(c.issueUrl, c.issueNumber, fleetDefaultDue);
+    out.push({
+      ...candidate,
+      thread: { personReplied },
+      ...(retiring ? { retirement: { ...c.retirement!, personReplied } } : {}),
+      ...(cleared && condition ? { condition: { ...condition, personReplied } } : {}),
+    });
   }
   return out;
 }
