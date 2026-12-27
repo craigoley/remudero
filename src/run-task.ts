@@ -40024,9 +40024,20 @@ function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: 
     `Remudero-Task: ${taskId}`,
   ].join("\n");
 }
+/** W1-T19293: the merge base of a revert worktree's HEAD with origin/main; undefined when git cannot name one. */
+export async function revertMergeBaseOf(worktreePath: string): Promise<string | undefined> {
+  try {
+    return (await hostWorktreeGitAsync(worktreePath, ["merge-base", "origin/main", "HEAD"])).trim() || undefined;
+  } catch (e) {
+    void e; // the caller names the unreadable merge base in its refusal
+    return undefined;
+  }
+}
+
 /** W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off origin/main, the branch pushed (never forced, never
  * to main) and the PR opened over REST through `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
- * A surviving proof candidate is required before the branch is pushed, graded or not. Inconclusive proofs retain their criteria. */
+ * A surviving proof candidate is required before the branch is pushed, graded or not. Inconclusive proofs retain their criteria.
+ * With no readable merge base there is no diff to prove the revert by, so it is refused as retryable, ungraded (W1-T19293). */
 export async function openMainRepairRevertPr(
   owner: string,
   repo: string,
@@ -40037,6 +40048,7 @@ export async function openMainRepairRevertPr(
   fetch: GhApiFetcher = (args) => ghJsonAsync(args),
   testFiles: readonly string[] = [],
   repairProofGrader?: (worktreePath: string) => BaseProofGrader | undefined,
+  readMergeBase: (worktreePath: string) => Promise<string | undefined> | string | undefined = revertMergeBaseOf,
 ): Promise<MainRepairRevertOutcome> {
   const taskId = mainRepairTaskId(request.offendingSha);
   const log = (step: string, extra: Record<string, unknown> = {}) =>
@@ -40062,6 +40074,9 @@ export async function openMainRepairRevertPr(
         refused: `git revert of ${request.offendingSha} did not apply cleanly on origin/main: ${String((error as Error)?.message ?? error).split("\n")[0]}`,
         conflictPaths,
       };
+    }
+    if ((await readMergeBase(worktreePath)) === undefined) {
+      return { refused: `the merge base of the revert of ${request.offendingSha} with origin/main could not be read`, retryable: true };
     }
     const grade = repairProofGrader
       ? repairProofGrader(worktreePath)

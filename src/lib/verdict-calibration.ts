@@ -308,11 +308,19 @@ function addCitedTokens(padded: string, into: Set<string>): void {
   }
 }
 
+export const REVERTED_SHA_RE = /This reverts commit\s+([0-9a-f]{7,40})/i;
+export const REVERT_TYPE_RE = /^revert\b/i;
+export const FIX_TYPE_RE = /^fix(\(|:)/i;
+
 /** One report's commits, prepared ONCE: lowercased+padded text, parsed timestamps, and the
  *  token → citing-commit-indices map. `citing(taskId)` is memoized per task id. */
 interface CommitIndex {
   readonly commits: readonly GitCommitEvent[];
   readonly tsMs: readonly number[];
+  /** Every commit whose body names a reverted sha, or whose subject is `Revert`-typed: the only ones a revert check can match. */
+  readonly reverts: readonly { readonly at: number; readonly sha?: string; readonly typed: boolean }[];
+  /** Every `fix`-typed commit. */
+  readonly fixes: readonly number[];
   citing(taskId: string): { order: readonly number[]; set: ReadonlySet<number> };
 }
 
@@ -320,7 +328,15 @@ function buildCommitIndex(commits: readonly GitCommitEvent[]): CommitIndex {
   const lowered: Array<{ subject: string; body: string }> = [];
   const byToken = new Map<string, number[]>();
   const tsMs: number[] = [];
+  const reverts: { at: number; sha?: string; typed: boolean }[] = [];
+  const fixes: number[] = [];
   commits.forEach((c, i) => {
+    // Once per commit, not once per commit for every verdict: 18,796 commits against 6,416 verdicts took 28 s.
+    const sha = REVERTED_SHA_RE.exec(c.body)?.[1];
+    const title = c.subject.trim();
+    const typed = REVERT_TYPE_RE.test(title);
+    if (sha !== undefined || typed) reverts.push({ at: i, sha, typed });
+    if (FIX_TYPE_RE.test(title)) fixes.push(i);
     const subject = ` ${c.subject.toLowerCase()} `;
     const body = ` ${c.body.toLowerCase()} `;
     lowered.push({ subject, body });
@@ -338,6 +354,8 @@ function buildCommitIndex(commits: readonly GitCommitEvent[]): CommitIndex {
   return {
     commits,
     tsMs,
+    reverts,
+    fixes,
     citing(taskId) {
       const hit = memo.get(taskId);
       if (hit) return hit;
@@ -397,16 +415,12 @@ function wasReverted(index: CommitIndex, mergeIdx: number, taskId: string, windo
   const mergedMs = index.tsMs[mergeIdx]!;
   const windowEndMs = mergedMs + windowDays * 24 * 60 * 60 * 1000;
   const cites = index.citing(taskId).set;
-  return index.commits.some((c, i) => {
-    const ts = index.tsMs[i]!;
+  return index.reverts.some(({ at, sha, typed }) => {
+    const ts = index.tsMs[at]!;
     if (!(ts > mergedMs && ts <= windowEndMs)) return false;
-    const bodyMatch = /This reverts commit\s+([0-9a-f]{7,40})/i.exec(c.body);
-    if (bodyMatch && shaNames(bodyMatch[1]!, merge.sha)) return true;
-    return /^revert\b/i.test(c.subject.trim()) && cites.has(i);
+    return (sha !== undefined && shaNames(sha, merge.sha)) || (typed && cites.has(at));
   });
 }
-
-const FIX_TYPE_RE = /^fix(\(|:)/i;
 
 function filesOverlap(a: readonly string[], b: readonly string[]): boolean {
   if (a.length === 0 || b.length === 0) return false;
@@ -421,11 +435,10 @@ function hasFollowupFix(index: CommitIndex, mergeIdx: number, taskId: string, wi
   const mergedMs = index.tsMs[mergeIdx]!;
   const windowEndMs = mergedMs + windowDays * 24 * 60 * 60 * 1000;
   const cites = index.citing(taskId).set;
-  return index.commits.some((c, i) => {
-    if (!FIX_TYPE_RE.test(c.subject.trim())) return false;
-    const ts = index.tsMs[i]!;
+  return index.fixes.some((at) => {
+    const ts = index.tsMs[at]!;
     if (!(ts > mergedMs && ts <= windowEndMs)) return false;
-    return filesOverlap(c.files, merge.files) || cites.has(i);
+    return filesOverlap(index.commits[at]!.files, merge.files) || cites.has(at);
   });
 }
 
