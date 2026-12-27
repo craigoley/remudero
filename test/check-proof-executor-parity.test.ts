@@ -4,9 +4,10 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { execWhitelistedProof, parseWhitelistedProof } from "#src/lib/review.js";
+import { defaultProofSpawner, execWhitelistedProof, parseWhitelistedProof, type ProofSpawner } from "#src/lib/review.js";
 import { COMMANDS } from "#src/run-task.js";
-import { checkProofCommand, CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
+import { checkProofCommand, checkProofTimeoutMs, CHECK_PROOF_EXIT } from "#src/lib/check-proof.js";
+import { loadDefaultPolicy } from "#src/lib/policy.js";
 
 // ── W1-T387: check-proof and the reviewer's executor CANNOT be two different programs ───────────
 //
@@ -145,7 +146,7 @@ function resolvedCandidateFiles(out: string): string[] {
 
 // ── Acceptance #1: SAME verdict as the review executor, never a green exit code ─────────────────
 
-test("ACCEPTANCE #1 baseline: the review executor itself reports no-match for the rationale's exact fixture, confirming the divergence is still live at this sha", () => {
+function assertBaselineNoMatch(spawn?: ProofSpawner): void {
   const w = parseWhitelistedProof(NO_MATCH_PROOF);
   assert.ok(w, "must parse as a name-filtered unit test proof");
   assert.ok(w!.nameFiltered);
@@ -154,11 +155,34 @@ test("ACCEPTANCE #1 baseline: the review executor itself reports no-match for th
   const saved = process.env.NODE_TEST_CONTEXT;
   delete process.env.NODE_TEST_CONTEXT;
   try {
-    const outcome = execWhitelistedProof(w!, REPO_ROOT, 60_000);
+    const outcome = execWhitelistedProof(w!, REPO_ROOT, checkProofTimeoutMs(), spawn);
     assert.equal(outcome, "no-match", "zero tests are literally titled with this fixture's name in the resolved file");
   } finally {
     if (saved !== undefined) process.env.NODE_TEST_CONTEXT = saved;
   }
+}
+
+test("ACCEPTANCE #1 baseline: the review executor itself reports no-match for the rationale's exact fixture, confirming the divergence is still live at this sha", () => {
+  assertBaselineNoMatch();
+});
+
+test("W1-T18616 criterion 1: the parity baseline passes the live proof timeout, not a literal 60_000", () => {
+  // @source-text-subject The baseline call's third argument is the subject of this proof.
+  const source = readFileSync(new URL(import.meta.url), "utf8");
+  const callStart = ["const outcome = ", "execWhitelistedProof(w!, REPO_ROOT, "].join("");
+  const call = source.split("\n").find((line) => line.includes(callStart));
+  assert.ok(call, "the baseline executor call must exist");
+  assert.ok(!call.includes(["60", "_000"].join("")), "the baseline must not hard-code the old timeout");
+  assert.ok(call.includes(callStart + ["checkProofTimeoutMs", "()"].join("")), "the baseline must pass the policy reader's result");
+});
+
+test("W1-T18616 criterion 2: the baseline child is spawned with the loaded policy proof timeout", () => {
+  const timeouts: number[] = [];
+  assertBaselineNoMatch((command, args, cwd, timeoutMs) => {
+    timeouts.push(timeoutMs);
+    return defaultProofSpawner(command, args, cwd, timeoutMs);
+  });
+  assert.deepEqual(timeouts, [loadDefaultPolicy().values.proofTimeoutMs]);
 });
 
 test("ACCEPTANCE #1: check-proof reports the SAME no-match verdict as the review executor — never a green (pass) exit — for a proof that resolves to a real file but matches no test title", () => {
