@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {classifyCodeScanningMergePolicy, CODE_SCANNING_MAX_CHANGED_FILES, CODEQL_CONFIGURATION_NOT_FOUND,
-  isCodeqlConfigurationWarning} from './code-scanning-merge-policy.mjs';
+  CODEQL_SUMMARY_WORDING_UNRECOGNIZED, isCodeqlConfigurationWarning} from './code-scanning-merge-policy.mjs';
 import {changesSemgrepRuntime, semgrepRuntimeMetadataRequests} from './semgrep-runtime-merge-policy.mjs';
 
 export const SECURITY_MERGE_CONTEXT = 'security-merge-policy';
@@ -10,9 +10,9 @@ const sha = value => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value);
 export const CODEQL_WARNING_SUMMARY_MAX_CHARS = 8192; // BACKSTOP: the verbatim receipt is bounded per ledger row and job log.
 const digest = text => createHash('sha256').update(text).digest('hex');
 
-/** W1-T13470 — GitHub's own check text for the configuration-not-found shape, never a token or a header: the summary
- *  verbatim up to its BACKSTOP with the whole summary's sha256, and the "View all branch alerts" target or null. */
-function configurationWarning(headSha, check) {
+/** W1-T13470 — GitHub's own check text, never a token or a header: the summary verbatim up to its BACKSTOP with the
+ *  whole summary's sha256, and the "View all branch alerts" target or null. */
+function summaryReceipt(headSha, check) {
   const summary = typeof check.output?.summary === 'string' ? check.output.summary : null;
   return {checkId: check.id, headSha, completedAt: check.completed_at ?? null, conclusion: check.conclusion, title: check.output.title,
     summary: summary === null ? null : summary.slice(0, CODEQL_WARNING_SUMMARY_MAX_CHARS),
@@ -22,7 +22,7 @@ function configurationWarning(headSha, check) {
 }
 
 /** Diagnostic receipt only; the classifier remains the sole permission decision. */
-function codeqlObservation(headSha, checks, checksComplete) {
+function codeqlObservation(headSha, checks, checksComplete, reason) {
   const trusted = checks.filter(check => check?.name === 'CodeQL' && check.head_sha === headSha &&
     check.app?.slug === 'github-advanced-security' && check.app?.id === 57789 && check.app?.owner?.login === 'github');
   const identitiesKnown = trusted.every(check => Number.isSafeInteger(check.id) && check.id > 0) &&
@@ -33,7 +33,8 @@ function codeqlObservation(headSha, checks, checksComplete) {
       title: latest.output?.title ?? null,
       summarySha256: typeof latest.output?.summary === 'string' ? digest(latest.output.summary) : null,
       startedAt: latest.started_at ?? null, completedAt: latest.completed_at ?? null},
-    ...(isCodeqlConfigurationWarning(latest) ? {configurationWarning: configurationWarning(headSha, latest)} : {})} : {})};
+    ...(isCodeqlConfigurationWarning(latest) ? {configurationWarning: summaryReceipt(headSha, latest)} : {}),
+    ...(reason === CODEQL_SUMMARY_WORDING_UNRECOGNIZED ? {unrecognizedSummary: summaryReceipt(headSha, latest)} : {})} : {})};
 }
 
 /** Shared runtime trusted API metadata ONLY. Caller supplies an authenticated, bounded HTTP reader;
@@ -86,7 +87,7 @@ export function* securityMergeMetadataRequests(target) {
     if (last?.head?.sha !== headSha || last.state !== 'open' || last.base?.sha !== first.base.sha || last.changed_files !== first.changed_files ||
         last.base?.repo?.full_name !== first.base.repo.full_name || last.base.ref !== first.base.ref)
       return {headSha,baseSha,decision:unknown('head-or-base-changed-during-observation')};
-    return {headSha,baseSha,decision,observation:codeqlObservation(headSha,checks,checksComplete)};
+    return {headSha,baseSha,decision,observation:codeqlObservation(headSha,checks,checksComplete,decision.reason)};
   } catch {
     return {headSha,baseSha,decision:unknown('security-api-unavailable')};
   }

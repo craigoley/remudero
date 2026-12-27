@@ -1,0 +1,450 @@
+# Every src/ module the verdict-row census grep hits, with one classification row each (W1-T17074):
+#   grep -rEn 'step === "(verdict|run\.start)"|verdictsByRun|verdictByRun' src/
+# A new hit needs a row here; a row whose module no longer matches is removed.
+# class: unaffected | needs-change | needs-operator, judged against W1-T12154's runs that ended before worker assignment.
+# use: what the row feeds, one of state | join | lifecycle | rate | total | other. A module with several uses records
+#   the counted one. A verdict reached only through a worker assignment is a join.
+# source: s13 (MASTER-PLAN §13's class) or per-module-read (evidence quotes census-matching lines of the module).
+# outside_census: per-module reads of modules that use verdict rows but no longer match the grep, so their evidence
+#   cannot match it either. `modules:` stays exactly the grep's hit set; a row moves there if its module matches again.
+modules:
+  - module: src/cli/commands/run-task-verb.ts
+    source: per-module-read
+    class: unaffected
+    use: other
+    evidence:
+      - 'if (step === "verdict") {'
+      - 'log(row.step, row.step === "verdict" ? { ...fields, cost_usd: costUsd, ...terminalVerdictFields(impl) } : fields);'
+    reason: 'The module writes the verdict rows, flushing a pending run.start first and adding cost and terminal fields, and these hits count nothing.'
+  - module: src/lib/analytics-breakdowns.ts
+    source: s13
+    class: needs-change
+    use: rate
+    evidence: []
+    reason: 'A run with no worker lands as a failure and deflates the success share of the outcome denominator.'
+  - module: src/lib/analytics-route.ts
+    source: s13
+    class: needs-change
+    use: rate
+    evidence: []
+    reason: 'The checkpoint outcome counts and per-run wall-clock list pair every run.start with a verdict, so a run with no worker enters them.'
+  - module: src/lib/analytics-timeseries.ts
+    source: s13
+    class: unaffected
+    use: total
+    evidence: []
+    reason: 'Runs that ended before worker assignment are already counted apart from completedRuns.'
+  - module: src/lib/benchmark-aa.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'const target = row.step === "verdict" ? terminals : attempts;'
+    reason: 'A verdict is kept only as the terminal of a worker assignment with the same assignment id.'
+  - module: src/lib/benchmark-cohort.ts
+    source: s13
+    class: unaffected
+    use: join
+    evidence: []
+    reason: 'Terminals are keyed by selection_assignment_id and the cohort counts assignments, not runs.'
+  - module: src/lib/benchmark-run.ts
+    source: per-module-read
+    class: needs-operator
+    use: total
+    evidence:
+      - 'if (row.step === "run.start") starts += 1;'
+    reason: 'The attemptNumber covariate counts every run.start of the task, and only the operator can say whether an attempt means a dispatch or a worker attempt.'
+  - module: src/lib/board-projection.ts
+    source: per-module-read
+    class: unaffected
+    use: other
+    evidence:
+      - '{ reader: `${reader}: each run''s first verdict in the window`, steps: ["verdict"], fields: ["run_id", "ts", "cost_usd", "task_id"], kind: "first", window, key: (row) => (row.step === "verdict" ? runKey(row) : undefined) },'
+      - 'if (row.step === "run.start") {'
+    reason: 'The module selects which rows the board readers keep and does no counting itself; the spend and merge totals belong to the modules that read them.'
+  - module: src/lib/breaker-release.ts
+    source: per-module-read
+    class: needs-change
+    use: total
+    evidence:
+      - 'else if (line.step === "run.start") {'
+    reason: 'Each run.start since the reset is a strike, and a pre-assignment failure nonWorkerVerdictClass does not name is a strike with no cause.'
+  - module: src/lib/cash-trial.ts
+    source: s13
+    class: needs-change
+    use: total
+    evidence: []
+    reason: 'The per-arm runs counter counts a harness refusal after assignment and before work against its arm.'
+  - module: src/lib/cost-anomaly.ts
+    source: s13
+    class: needs-change
+    use: total
+    evidence: []
+    reason: 'The settled-run median and cost sample still count a run with no worker whose verdict carries a cost.'
+  - module: src/lib/daemon.ts
+    source: per-module-read
+    class: needs-operator
+    use: rate
+    evidence:
+      - 'if (row.step === "run.start") starts.set(row.run_id, { at, taskId: typeof row.task_id === "string" ? row.task_id : undefined });'
+    reason: 'The refill bound is the mean start-to-verdict time of every run, and only the operator can say whether it should measure dispatch time or worker time.'
+  - module: src/lib/digest.ts
+    source: s13
+    class: needs-operator
+    use: total
+    evidence: []
+    reason: 'The operator has not decided whether a no-worker refusal is listed apart from the blocked-task list and cost sum.'
+  - module: src/lib/dispatch-claim.ts
+    source: per-module-read
+    class: needs-operator
+    use: rate
+    evidence:
+      - 'const into = row.step === "dispatch.claim" && row.outcome === "created" ? claimedAt : row.step === "verdict" ? verdictAt : undefined;'
+    reason: 'The claim-silence p90 takes a claim-to-verdict sample from every run, so a run with no worker holds a claim but also shortens the window.'
+  - module: src/lib/dispatch-starvation.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'const merged = row.step === "verdict.merged" || (row.step === "verdict" && row.verdict === "merged");'
+    reason: 'Merged verdicts only record when a task merged, to satisfy dependencies.'
+  - module: src/lib/dispatch-value.ts
+    source: s13
+    class: needs-change
+    use: rate
+    evidence: []
+    reason: 'The per-class tally counts each run.start as a run, so a run with no worker deflates the merged share.'
+  - module: src/lib/escalation-catalogue.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - 'const verdict = rows.findLast((row) => row.step === "verdict" && row.task_id === id);'
+      - 'if (l.step === "run.start") lastDispatchIdx = i;'
+    reason: 'The rows give a blocked task''s latest reason, mark the last dispatch and end host-headroom wait episodes, so the unit measured is a wait rather than a run.'
+  - module: src/lib/escalation-debounce.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - 'if (row.step === "run.start") {'
+    reason: 'A run.start only marks that an open starvation episode saw a dispatch.'
+  - module: src/lib/evidence-coverage-gardener.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - '} else if (row.step === "worker.attempt" || (row.step === "verdict" && (str(row.selection_assignment_id) || str(row.model)))) {'
+    reason: 'A verdict is counted only when it names an assignment or a model, and joins to its assignment by id.'
+  - module: src/lib/field-trials-controlled-release.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - '} else if (receiptId !== undefined && (step === "worker.attempt" || step === "verdict") && nonEmpty(row.served_model) !== undefined) {'
+    reason: 'A verdict with a receipt id and served model only annotates the served arm of an existing assignment.'
+  - module: src/lib/field-trials-flow.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - ': rows.some((row) => row.step === "verdict") ? { state: "not-reached" } : { state: "censored" };'
+      - 'if ((row.step === "worker.attempt" || row.step === "verdict") && row.assignmentId !== null) calls.set(row.assignmentId, row);'
+    reason: 'A verdict marks a funnel stage of one task as reached or not reached, and the funnel counts tasks rather than runs.'
+  - module: src/lib/fix-lane-gardener.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'const runs = records.filter(r => (r.task_id === task || r.task === task) && (r.step === "verdict" || r.step === "verdict.merged") &&'
+    reason: 'The task''s last fleet verdict is joined to a human-merged PR to explain it, and the counted unit is the PR.'
+  - module: src/lib/fix-round-economics.ts
+    source: s13
+    class: needs-change
+    use: rate
+    evidence: []
+    reason: 'A run with no worker is a build in the buildMergeRate denominator.'
+  - module: src/lib/goals.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'const terminals = new Set(rows.filter((r) => r.step === "verdict" || r.step === "worker.attempt" || SPEND_STEP_ROLES[r.step ?? ""] === "produced").map((r) => r.selection_assignment_id).filter((id) => typeof id === "string"));'
+    reason: 'The terminal-missing percentage matches verdicts to observed assignments by id, so a run with no assignment is in neither side.'
+  - module: src/lib/knowledge-gaps.ts
+    source: s13
+    class: needs-change
+    use: rate
+    evidence: []
+    reason: 'A run with no worker is scored as a failed run for its area.'
+  - module: src/lib/knowledge-outcome.ts
+    source: s13
+    class: needs-change
+    use: rate
+    evidence: []
+    reason: 'A run with no worker is an exposed run with a failed outcome, which biases the hurts verdict.'
+  - module: src/lib/ledger-carry.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'if (step === "verdict.merged" || step === PR_TERMINAL_STEP || (step === "verdict" && row.verdict === "merged")) return sweepPrKey(row);'
+      - 'return row.step === "verdict.merged" || (row.step === "verdict" && row.verdict === "merged")'
+    reason: 'Merged and handed-off verdicts only decide which ledger rows are retained.'
+  - module: src/lib/ledger-day-rows.ts
+    source: per-module-read
+    class: unaffected
+    use: other
+    evidence:
+      - 'return row.step === "verdict" || typeof row.cost_usd === "number" || spendRoleOf(row) === "produced";'
+    reason: 'The module keeps verdict rows as inputs to the day reductions and computes no total itself; windowCostRows in sweep.ts does.'
+  - module: src/lib/lifetime-identity-index.ts
+    source: per-module-read
+    class: needs-change
+    use: total
+    evidence:
+      - 'if (row.step === "verdict") {'
+    reason: 'Each started run is charged to its task''s lifetime tally unless the caller''s streakRefusal exclusion names it.'
+  - module: src/lib/luna-build-canary.ts
+    source: per-module-read
+    class: needs-operator
+    use: rate
+    evidence:
+      - 'else if (row.step === "verdict") opened.set(runId, typeof row.pr_url === "string" && row.pr_url.length > 0 && row.verdict !== "failed");'
+    reason: 'Every armed run with a verdict is in the first-attempt PR rate, and only the operator can say whether that rate covers arm admission or implement attempts.'
+  - module: src/lib/mechanical-rulings.ts
+    source: s13
+    class: unaffected
+    use: state
+    evidence: []
+    reason: 'The rows only decide whether a task is busy, with no total, rate or denominator.'
+  - module: src/lib/non-worker-verdict.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'if (row.step === "run.start") started = true;'
+      - 'if (line.step === "run.start" && typeof line.ts === "string" && !startTsByRunId.has(line.run_id)) {'
+    reason: 'This is the shared predicate that finds runs with no worker or no further rows so that callers can leave them out.'
+  - module: src/lib/now-view.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'const merged = (row.step === "verdict" && row.verdict === "merged") || row.step === "verdict.merged";'
+    reason: 'Merged verdicts join to their PR and are deduplicated by task and PR, so the total counts merges rather than runs.'
+  - module: src/lib/onboarding-golive.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'if (row.step === "verdict" && typeof row.run_id === "string" && typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0) {'
+    reason: 'A verdict only supplies the cost of a run that a shadow.verdict row already put in the population.'
+  - module: src/lib/queue-judge-gardener.ts
+    source: per-module-read
+    class: needs-change
+    use: rate
+    evidence:
+      - 'const starts = rows.filter((r) => r.step === "run.start" && typeof r.task_id === "string" && PLAN_TASK_ID.test(r.task_id) && Number.isFinite(tsMs(r)));'
+      - 'const closed = new Set(rows.filter((r) => (r.step === "verdict" || r.step === "verdict.merged") && typeof r.run_id === "string").map((r) => r.run_id as string));'
+    reason: 'measuredStartsPerHour counts tasks with any run.start per hour, including runs that never had a worker.'
+  - module: src/lib/reader-agreement.ts
+    source: per-module-read
+    class: needs-change
+    use: total
+    evidence:
+      - 'const excluded = new Set(own.filter(row => row.step === "verdict" && infrastructureRefusal(row) !== undefined)'
+      - 'if (row.step === "run.start" && !excluded.has(row.run_id) &&'
+    reason: 'The independent streak counts run.start rows and excludes only what infrastructureRefusal and the orphan reading name.'
+  - module: src/lib/refusal-amendment.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - '} else if (line.step === "verdict") {'
+      - 'if (row.step === "verdict") verdict = row;'
+    reason: 'The latest verdict and start of a task decide whether a refusal is still a live hold.'
+  - module: src/lib/refusal-clusters.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - 'if (row.step === "run.start" || isDispatchStreakReset(row)) {'
+      - 'const isMergeRow = (row: Row): boolean => row.step === "verdict.merged" || (row.step === "verdict" && row.verdict === "merged");'
+    reason: 'A run.start ends a hold episode and merged verdicts close it, and no run is counted as a unit.'
+  - module: src/lib/refused-build-head.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - '} else if (row.step === "pr.opened" || (row.step === "verdict" && row.pr_url)) refused = undefined;'
+    reason: 'A verdict carrying a PR only retires a kept refused head.'
+  - module: src/lib/remedy-effect.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'const merged = r.step === "verdict.merged" || (r.step === "pr.terminal" && r.state === "merged") || (r.step === "verdict" && r.verdict === "merged");'
+    reason: 'Merged verdicts are one source of the time a remedy merged.'
+  - module: src/lib/repo-dashboard-route.ts
+    source: per-module-read
+    class: needs-change
+    use: total
+    evidence:
+      - '} else if (row.step === "verdict") {'
+      - 'if (isMergeCreditLine(row) || (row.step === "verdict" && SUCCESS_VERDICTS.has(verdict))) {'
+    reason: 'The seven-day failed list counts a failed or no_pr verdict by name, including one written before any worker was assigned.'
+  - module: src/lib/report-commands.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'if (line.step === "verdict" && line.merged === true) {'
+    reason: 'Verdicts with merged true only build the local merged set for the stall check.'
+  - module: src/lib/retro.ts
+    source: per-module-read
+    class: needs-change
+    use: rate
+    evidence:
+      - 'const start = lines.find((l) => l.step === "run.start");'
+      - 'const verdictLine = lines.find((l) => l.step === "verdict");'
+    reason: 'gatherRuns makes one run per run.start, and the per-class merge rate and cost averages divide by those runs.'
+  - module: src/lib/review.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'if (liveOnly && row.task_id === args.taskId && (row.step === "run.start" || row.step === "dispatch.claim") &&'
+    reason: 'A run.start only dates the earliest live run of a task for the follow-up read.'
+  - module: src/lib/risk-judgment-gate.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'if (line.step === "verdict" && line.verdict === "handed_off" && line.pr_url === head.prUrl) {'
+    reason: 'A handed_off verdict only records why the PR''s head was handed off.'
+  - module: src/lib/routing-experiment-result.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'if (row.step === "verdict.merged" || (row.step === "verdict" && row.verdict === "merged")) return { pipeline: "build", positive: 1 };'
+      - 'if (row.step === "verdict" && ["failed", "refused", "abandoned", "no_pr"].includes(text(row.verdict))) return { pipeline: "build", positive: 0 };'
+    reason: 'A verdict''s outcome enters a cohort only through a registered worker assignment.'
+  - module: src/lib/routing-experiments.ts
+    source: per-module-read
+    class: needs-operator
+    use: rate
+    evidence:
+      - 'if (task && row.step === "verdict") lastVerdict.set(task, { at: stamp(row), verdict: row.verdict });'
+      - 'if (task && row.step === "run.start") lastStart.set(task, stamp(row));'
+    reason: 'A later failed or no_pr verdict settles an enrolled task in the Sol comparison, and only the operator can say whether a run with no worker should.'
+  - module: src/lib/routing-policy-estimate.ts
+    source: s13
+    class: unaffected
+    use: join
+    evidence: []
+    reason: 'A verdict is only credited to an already-joined worker.assignment.'
+  - module: src/lib/skill-workshop.ts
+    source: s13
+    class: needs-change
+    use: total
+    evidence: []
+    reason: 'The harm comparison counts every terminal run as an arm member, so a no-worker verdict is a failed member.'
+  - module: src/lib/status-stream-publisher.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'if (line.step === "run.start") {'
+      - 'if (line.step === "verdict") {'
+    reason: 'run.start and verdict only open and close the in-flight spend display.'
+  - module: src/lib/status.ts
+    source: per-module-read
+    class: needs-change
+    use: total
+    evidence:
+      - 'if (line.step === "run.start" && line.task_id === taskId) {'
+      - '} else if (line.step === "run.start") {'
+    reason: 'The streak and lifetime counts count run.start rows, and their refusal filter misses some failures from before worker assignment.'
+  - module: src/lib/sweep.ts
+    source: per-module-read
+    class: needs-change
+    use: total
+    evidence:
+      - 'const verdictLine = runLines.find((l) => l.step === "verdict");'
+      - 'if (row.step === "verdict" && (row.verdict === "merged" || active.pr === undefined)) active = undefined;'
+    reason: 'windowCostRows adds each run''s verdict cost to the day and week spend totals, including a run that ended before worker assignment.'
+  - module: src/lib/task-card.ts
+    source: per-module-read
+    class: unaffected
+    use: other
+    evidence:
+      - 'if (line.step === "verdict" && typeof line.verdict === "string") verdict = line.verdict;'
+    reason: 'The verdict and its cost are displayed per run.'
+  - module: src/lib/task-case-file.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'if (row.step === "verdict") run.verdict = string(row.verdict);'
+    reason: 'The verdict is recorded on its own run''s case file for later joins.'
+  - module: src/lib/trace.ts
+    source: per-module-read
+    class: unaffected
+    use: other
+    evidence:
+      - 'if (line.step === "verdict" && typeof line.verdict === "string") verdict = line.verdict;'
+    reason: 'The verdict is displayed in the dispatch history beside PR facts.'
+  - module: src/lib/usage-telemetry.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'else if (step === "verdict") addVerdict(state, line, ts);'
+    reason: 'A verdict settles only a run already enrolled by a worker assignment.'
+  - module: src/lib/verify-human-release.ts
+    source: per-module-read
+    class: needs-change
+    use: rate
+    evidence:
+      - 'return row.step === "verdict" ? verdictClass(row.verdict) : undefined;'
+    reason: 'Every decisive failed verdict is in the release failure rate, including a no_pr written before any worker was assigned.'
+  - module: src/lib/work-integrity.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'if (row.step === "run.start" && runId && str(row.task_class)) fold.taskClassByRun.set(runId, str(row.task_class)!);'
+    reason: 'A run.start only supplies the task class of the run''s worker assignments.'
+  - module: src/lib/worker-home.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - 'if (rec.step === "verdict" && rec.run_id === runId) return true;'
+    reason: 'A run''s terminal verdict only lets its worker home be reaped.'
+  - module: src/lib/workstreams-projection-reuse.ts
+    source: per-module-read
+    class: unaffected
+    use: state
+    evidence:
+      - 'if (row.step === "run.start" && taskId !== undefined && ms > (lastRunStartMs.get(taskId) ?? Number.NEGATIVE_INFINITY)) lastRunStartMs.set(taskId, ms);'
+    reason: 'The newest run.start of a task only invalidates a cached status projection.'
+  - module: src/run-task.ts
+    source: per-module-read
+    class: needs-change
+    use: total
+    evidence:
+      - 'row.step === "verdict" && streakRefusal(row) !== undefined),'
+      - 'const terminalRows = taskRows.filter((row) => row.step === "verdict");'
+    reason: 'Lifetime accounting and lifetime-pressure evidence count a task''s runs and terminal verdicts, excluding only what streakRefusal names without run context.'
+outside_census:
+  - module: src/lib/auto-triage.ts
+    source: per-module-read
+    class: unaffected
+    use: lifecycle
+    evidence:
+      - 'const TRIAGE_PROGRESS_STEPS = ["pr.opened", "triage.grill_opened", "triage.closure_queued", "verdict"] as const;'
+      - '} else if (row.task_id === taskId && TRIAGE_PROGRESS.has(row.step)) {'
+    reason: 'A verdict row for the triage task ends its run of failed fires for backoff, and the row itself is never counted.'

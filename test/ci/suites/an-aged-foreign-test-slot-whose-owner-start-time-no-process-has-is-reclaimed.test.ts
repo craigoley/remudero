@@ -34,6 +34,7 @@ function fakeHost(extra: Partial<ReservedTreeProbeHost> = {}, files: Record<stri
   };
   return {
     platform: "linux", bootId: "boot", list: () => ["self", "1", "42"],
+    mountinfo: () => "22 1 0:21 / /proc rw - proc proc rw\n",
     read: path => {
       const value = proc[path];
       if (value instanceof Error) throw value;
