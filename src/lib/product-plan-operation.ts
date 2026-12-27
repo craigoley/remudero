@@ -1703,7 +1703,7 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     try {
       const { operationId, from, to } = planAnswerWindowSchema.parse(JSON.parse(readFileSync(answersPath, "utf8")));
       return operationId === marker.operationId ? { from, to } : atStart;
-    } catch (error) { void error; return atStart; }
+    } catch (error) { void error; return atStart; /* absent or damaged: counting from the run's start may repeat an answer, never lose one */ }
   };
   const runState = (marker: DrainedMarker) => planRunState(
     { ledgerPath: options.ledgerPath, ports: [options.gateway, options.expand], isAlive: options.isAlive }, marker);
