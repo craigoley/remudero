@@ -309,6 +309,7 @@ function testRepoRootViolations({ changed, readHead, readBase }) {
 export function evaluateCensusPrecheck(input) {
   return [
     ...negativeReachabilityViolations(input),
+    ...catchErasureViolations(input),
     ...clockViolations(input),
     ...commentLoadViolations(input),
     ...fixtureCopyViolations(input),
@@ -319,6 +320,53 @@ export function evaluateCensusPrecheck(input) {
     ...boundKindViolations(input),
     ...writeOnlyLedgerStepViolations({ changed: input.changed, readHead: input.readHead, runRatchet: input.runWriteOnlyLedgerStep }),
   ];
+}
+
+// Match the bare-catch arm of test/catch-erasure-ratchet.test.ts before saved edits leave the worker.
+function bareCatchCount(source) {
+  const bodies = [];
+  const slice = (start, open, close) => {
+    let depth = 1, end = start;
+    for (; end < source.length && depth > 0; end++) {
+      if (source[end] === open) depth++;
+      else if (source[end] === close) depth--;
+    }
+    return source.slice(start, end - 1);
+  };
+  for (const match of source.matchAll(/(?<!\.)\bcatch\b\s*(\([^)]*\))?\s*\{/g)) {
+    bodies.push(slice(source.indexOf("{", match.index) + 1, "{", "}"));
+  }
+  for (const match of source.matchAll(/\.catch\(\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*/g)) {
+    const start = match.index + match[0].length;
+    bodies.push(source[start] === "{" ? slice(start + 1, "{", "}") : slice(start, "(", ")"));
+  }
+  return bodies.filter(body => {
+    if (/\bthrow\b/.test(body) || /\b(console\.(error|warn|log|info|debug)|logger\.\w+|log\.\w+|log|process\.stderr\.write|recordError|captureException|reportError)\s*\(/.test(body) ||
+        /\b(ok|kind|status|reason|error|corrupt|unreadable|refused|measured|failed|success)\s*:/i.test(body) ||
+        /\/\/[^\n]*|\/\*[\s\S]*?\*\//.test(body)) return false;
+    const name = /\bconst\s+(ok|kind|status|reason|error|corrupt|unreadable|refused|measured|failed|success)\b\s*=/i.exec(body)?.[1];
+    return !name || (body.match(new RegExp(`\\b${name}\\b`, "g"))?.length ?? 0) < 2;
+  }).length;
+}
+
+function catchErasureViolations({ changed, readHead, readBase }) {
+  const suite = "test/catch-erasure-ratchet.test.ts";
+  const paths = changed.filter(path => /^src\/.*\.ts$/.test(path));
+  if (paths.length === 0 || readHead(suite) === null) return [];
+  const table = (read) => {
+    const text = read(suite);
+    if (text === null) return {};
+    const body = /const BASELINE_BARE_CATCH_COUNTS[^=]*=\s*\{([^}]+)\}/.exec(text)?.[1];
+    if (!body) throw new Error("catch-erasure: bare-catch baseline could not be read");
+    return Object.fromEntries([...body.matchAll(/"([^"]+)":\s*(\d+)/g)].map(m => [m[1], Number(m[2])]));
+  };
+  const head = table(readHead), base = table(readBase);
+  return paths.flatMap(path => {
+    const actual = bareCatchCount(readHead(path) ?? ""), before = bareCatchCount(readBase(path) ?? "");
+    if (!caused(actual, Math.min(head[path] ?? 0, base[path] ?? 0), before, base[path] ?? 0)) return [];
+    return [`catch-erasure: ${path}: ${actual} bare catch(es) > baseline ${Math.min(head[path] ?? 0, base[path] ?? 0)} — ` +
+      "bind the error and carry its reason, record or rethrow it; do not raise the census baseline"];
+  });
 }
 
 const NEGATIVE_REACHABILITY_SUITE = "test/negative-reachability-ratchet.test.ts";
