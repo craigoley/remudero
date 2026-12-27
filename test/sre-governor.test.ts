@@ -15,6 +15,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { INVARIANT_TEMPLATE_IDS, invariantFindingLedgerLine } from "#src/lib/incident-invariants.js";
+import { FAST_BURN_PER_HOUR, FAST_BURN_RECENT_MS, isFastBurn } from "#src/lib/sre-governor.js";
+
 import type { Escalation } from "../src/lib/escalate.js";
 import { SRE_GOVERNOR_GLOBAL_HOLD_TEXT, runDaemon, stepSreGovernor } from "../src/lib/daemon.js";
 import { loadPlan, type Plan } from "../src/lib/plan.js";
@@ -143,6 +146,75 @@ function scriptedRunbook(calls: string[]): SreRunbook {
 }
 
 // ── the verdict ──────────────────────────────────────────────────────────────────────────────
+
+test("W1-T18029 criterion 1: fingerprint survives conversion and matching fingerprints participate in loop detection", () => {
+  const actAt = NOW - 30 * MIN;
+  const row = {
+    ...invariantFindingLedgerLine({ ruleId: "serve-cpu-budget", message: "cpu budget exceeded", longMs: HOUR, shortMs: 5 * MIN }, actAt + 10 * MIN),
+    ts: new Date(actAt + 10 * MIN).toISOString(),
+  };
+  assert.equal(typeof row.fingerprint, "string");
+  const converted = governorIncidentFromLedgerRow(row);
+  assert.ok(converted);
+  assert.deepEqual(converted, { fingerprint: row.fingerprint, kind: "invariant", name: "serve-cpu-budget", ts: actAt + 10 * MIN });
+
+  const base = earned(A, FC, NOW - 3 * DAY);
+  const receipts = [...base.receipts, receipt(A, converted.fingerprint, "cleared", actAt)];
+  assert.equal(sreGovernorVerdict(receipts, base.incidents, {}, NOW)[A].tier, "live");
+  const verdict = sreGovernorVerdict(receipts, [...base.incidents, converted], {}, NOW)[A];
+  assert.equal(verdict.tier, "shadow");
+  assert.deepEqual(verdict.evidence, [`loop: ${converted.fingerprint.slice(0, 12)} re-fired after ${A} cleared it`]);
+  assert.equal(verdict.escalate, undefined);
+
+  const unrelated = governorIncidentFromLedgerRow({
+    ...invariantFindingLedgerLine({ ruleId: "loop-lag", message: "lag exceeded", longMs: HOUR, shortMs: 5 * MIN }, converted.ts),
+    ts: row.ts,
+  });
+  assert.ok(unrelated);
+  assert.notEqual(unrelated.fingerprint, converted.fingerprint);
+  assert.equal(sreGovernorVerdict(receipts, [...base.incidents, unrelated], {}, NOW)[A].tier, "live");
+});
+
+test("W1-T18029 criterion 2: only the two fleet stall invariant names qualify for fast burn", () => {
+  for (const name of [...Object.keys(INVARIANT_TEMPLATE_IDS), "unknown-invariant"]) {
+    const expected = name === "dispatch-stall" || name === "no-merges-with-green-queue";
+    for (const burnPerHour of [1, FAST_BURN_PER_HOUR, 1_000]) {
+      assert.equal(isFastBurn({ kind: "invariant", name, lastSeenMs: NOW, burnPerHour }, NOW), expected, `${name} at ${burnPerHour}/hour`);
+    }
+    assert.equal(isFastBurn({ kind: "invariant", name, lastSeenMs: NOW - FAST_BURN_RECENT_MS - 1, burnPerHour: 1_000 }, NOW), false, `${name} is stale`);
+  }
+});
+
+test("W1-T18029 criterion 3: existing governor verdicts and fast-burn tiers are unchanged", () => {
+  const base = earned(A, FC, NOW - 3 * DAY);
+  assert.equal(sreGovernorVerdict(base.receipts, base.incidents, {}, NOW)[A].tier, "live");
+  assert.deepEqual(sreGovernorVerdict([], [], {}, NOW, [A])[A], NEW_RUNBOOK_VERDICT);
+  const repeats = [...base.receipts, receipt(A, FA, "failed", NOW - 40 * MIN), receipt(A, FA, "failed", NOW - 20 * MIN)];
+  const slow = sreGovernorVerdict(repeats, base.incidents, {}, NOW)[A];
+  assert.equal(slow.tier, "slow");
+  assert.match(slow.reason, /acted on again inside its backoff/);
+  assert.deepEqual(sreGovernorVerdict(repeats, base.incidents, { pause: "operator hold" }, NOW)[A], {
+    tier: "stopped", reason: "pause holds: operator hold", global: true,
+  });
+
+  const first = NOW - 5 * HOUR;
+  const second = NOW - 50 * MIN;
+  const firstAct = receipt(A, FA, "cleared", first);
+  const harm = sreGovernorVerdict([...base.receipts, firstAct], [...base.incidents, ...burn(FB, first + 5 * MIN)], {}, NOW)[A];
+  assert.equal(harm.tier, "shadow");
+  assert.match(harm.reason, /^harm: fast burn/);
+  const stopped = sreGovernorVerdict([firstAct, receipt(A, FC, "failed", second)], [...burn(FB, first + 5 * MIN), ...burn(FD, second + 5 * MIN)], {}, NOW)[A];
+  assert.equal(stopped.tier, "stopped");
+  assert.equal(stopped.escalate, true);
+  assert.equal(stopped.evidence?.length, 2);
+
+  for (const kind of ["http_5xx", "latency"]) {
+    assert.equal(isFastBurn({ kind, name: "GET /v1/board", lastSeenMs: NOW, burnPerHour: FAST_BURN_PER_HOUR - 1 }, NOW), false);
+    assert.equal(isFastBurn({ kind, name: "GET /v1/board", lastSeenMs: NOW - FAST_BURN_RECENT_MS, burnPerHour: FAST_BURN_PER_HOUR }, NOW), true);
+    assert.equal(isFastBurn({ kind, name: "GET /v1/board", lastSeenMs: NOW - FAST_BURN_RECENT_MS - 1, burnPerHour: FAST_BURN_PER_HOUR }, NOW), false);
+  }
+  assert.equal(isFastBurn({ kind: "runtime", name: "dispatch-stall", lastSeenMs: NOW, burnPerHour: 1_000 }, NOW), false);
+});
 
 test("an incident that returns after a successful act moves its runbook to shadow", () => {
   const actAt = NOW - 30 * MIN;
