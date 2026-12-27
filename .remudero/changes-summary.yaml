@@ -1,7 +1,8 @@
 # The short daily summary of what merged in each repository, written by a small model (src/lib/changes-summary.ts).
 # Each daemon reads this file again before it writes, so a merged edit needs no source change.
 #
-# state: `off` writes nothing. `trial` writes and stores a summary for each finished UTC day, and no page shows it.
+# state: `off` writes nothing. `trial` writes and stores a summary for each finished UTC day.
+# The Console's What changed page shows the stored text through the `changes` view.
 state: trial
 model: claude-haiku-5-5
 provider: claude

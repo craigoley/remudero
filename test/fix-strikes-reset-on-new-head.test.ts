@@ -5,6 +5,7 @@ import { deriveStrikeHistory, priorStrikesFor, runFixRung } from "./helpers/run-
 import type { Config } from "../src/lib/config.js";
 import type { ReviewVerdict } from "../src/lib/review.js";
 import type { WorkerResult } from "../src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // W1-T4226: the fix rung reads the live PR body after CI goes green; every runFixRung below
 // injects it through `deps.fetchPrBody` so the rung judges a real body, not the substitute.
@@ -64,7 +65,7 @@ test("W1-T2788: both worker dispatch and its review retain the pre-push input he
     task: { id: TASK, title: "Reset strikes by PR head" },
     prUrl: "https://github.com/acme/remudero/pull/2788",
     branch: `run-${TASK}-1`,
-    worktreePath: process.cwd(),
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "author-session",
     mount: { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 20_000 },
     settingsFile: "/tmp/rmd-fix-strikes-settings.json",
