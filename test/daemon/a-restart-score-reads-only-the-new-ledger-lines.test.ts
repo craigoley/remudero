@@ -12,6 +12,7 @@ import { runDaemon, RESTART_SCORE_LINE, type DaemonDeps, type DaemonSummary } fr
 import { createLiveLedgerLineTail } from "#src/lib/live-ledger-tail.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { trackInFlightReview } from "#src/lib/sweep.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 
@@ -119,6 +120,7 @@ test("a restart decision counts the withheld reviews without reading the whole l
   const decisions: Record<string, unknown>[] = [];
   let waits = 0;
   await runDaemon(loadPlan(planPath), {
+    ...hostIndependentDaemonDeps(),
     refreshMerged: () => () => true,
     runOne: async (id) => ({ taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" }),
     now: () => fixedClock(Date.parse(AT)).date(),
