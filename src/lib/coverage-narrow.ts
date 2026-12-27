@@ -14,6 +14,10 @@
  * THE DIFF'S OWN SUITES RUN ALONE FIRST. One hub file has more direct importers than the ceiling, so its diff ran nothing:
  * 283 of the 294 source diffs from 2026-12-22 to 26 read `unavailable` for width, and 5 got an answer. The one to four
  * suites a diff brings covered every added line of 10 of 14 merged pull requests.
+ *
+ * WHAT THAT RUN SETTLED IS NOT ASKED AGAIN. The wider run still held the importers of files whose added lines were all
+ * covered: on 2026-12-26 and 27, 12 of 105 build pushes waited 7 to 28 minutes for it, 2.7 hours together, and got no
+ * answer. In the longest one, 28 of the 37 suites belonged to such a file.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -183,6 +187,9 @@ export interface CoverageJudgement {
   rerun?: (suites: string[], at: "head" | "merge-base") => Promise<SuiteRerun>;
   /** What {@link judgeOwnSuites} already ran, so a narrow run of the same suites is not made twice. */
   own?: OwnSuitesRun;
+  /** A build's push: the pre-open gate has just judged this commit, so a narrow run that can only advise
+   *  holds the importers of the files whose added lines the own suites left uncovered, and no others. */
+  onlyGaps?: boolean;
 }
 
 /** One run of the diff's own suites that decided nothing. */
@@ -196,6 +203,18 @@ function namedFailures(output: string, among: readonly string[]): { suites: stri
   const named = (s: string) => failing.filter((t) => t.file === s || t.file.endsWith(`/${s}`));
   const suites = among.filter((s) => named(s).length > 0);
   return { suites, lines: suites.flatMap((s) => named(s).map((t) => `  - ${s}: ${t.title}`)) };
+}
+
+/** The listed files of a refusal text. */
+const gapFilesOf = (text: string): Set<string> =>
+  new Set(text.split("\n").flatMap((line) => /^\s+[-!] (\S+?):\d+/.exec(line)?.[1] ?? []));
+
+/** `narrow` without the importers and readers of any changed file outside `files`; a listing with no known groups is kept. */
+function listingFor(narrow: string[], files: ReadonlySet<string>): string[] {
+  const groups = NARROW_GROUPS.get(narrow);
+  if (groups === undefined) return narrow;
+  const kept = (of: ReadonlyMap<string, readonly string[]> | undefined) => new Map([...(of ?? [])].filter(([file]) => files.has(file)));
+  return narrowListing({ own: groups.own, importers: kept(groups.importers), readers: kept(groups.readers) });
 }
 
 type Attribution = { head: string[]; main: string[]; lines: string[]; unjudged: string[] };
@@ -278,19 +297,26 @@ export async function judgeOwnSuites(
  */
 export async function judgeCoverage(j: CoverageJudgement): Promise<CoverageVerdict> {
   let narrowGap: string | undefined;
-  const run = narrowRun(j.narrow, j.ceiling);
+  const { own, selection } = j;
+  // A reach that cannot run leaves the narrow pass nothing but advice to give.
+  const adviceOnly = selection.fullRun || (j.passes[0]?.length ?? 0) > j.ceiling;
+  const narrow = j.onlyGaps === true && adviceOnly && own !== undefined && j.isUncovered(own.r.output)
+    ? listingFor(j.narrow, gapFilesOf(own.r.output)) : j.narrow;
+  // The narrow pass holds the diff's own suites, so it cannot end inside a bound that they alone ran over.
+  const ownCut = own?.r.timedOut === true && own.suites.every((suite) => narrow.includes(suite));
+  const run = ownCut ? undefined : narrowRun(narrow, j.ceiling);
   const ran = run?.suites ?? [];
-  const unmeasured = run?.measured === undefined ? 0 : [...NARROW_GROUPS.get(j.narrow)!.importers.keys()].filter((f) => !run.measured!.has(f)).length;
-  const skippedNarrow = run === undefined && j.narrow.length > j.ceiling
-    ? `; ${j.narrow.length} own and direct-importer suite(s) were not measured (over preflight's scoped ceiling of ${j.ceiling})`
+  const unmeasured = run?.measured === undefined ? 0 : [...NARROW_GROUPS.get(narrow)!.importers.keys()].filter((f) => !run.measured!.has(f)).length;
+  const skippedNarrow = ownCut ? `; the diff's ${own.suites.length} own suite(s) ${unrun(own.r, own.boundMs)}` : run === undefined && narrow.length > j.ceiling
+    ? `; ${narrow.length} own and direct-importer suite(s) were not measured (over preflight's scoped ceiling of ${j.ceiling})`
     : unmeasured > 0 ? `; ${unmeasured} changed source file(s) had too many direct-importer suites to measure (over preflight's scoped ceiling of ${j.ceiling})` : "";
   let mainNote = "";
   let cutNote = "";
   const unavailable = (reason: string): Extract<CoverageVerdict, { outcome: "unavailable" }> => ({ outcome: "unavailable", reason: `${reason}${mainNote}${cutNote}${skippedNarrow}` });
   const failed = failureJudge((note) => { mainNote = note; });
   if (run !== undefined) {
-    const same = j.own?.suites.length === ran.length && j.own.suites.every((suite) => ran.includes(suite));
-    const { boundMs, r } = same ? j.own! : await j.bounded(ran);
+    const same = own?.suites.length === ran.length && own.suites.every((suite) => ran.includes(suite));
+    const { boundMs, r } = same ? own! : await j.bounded(ran);
     const cut = unrun(r, boundMs);
     if (cut !== undefined) cutNote = `; the ${ran.length} own and direct-importer suite(s) ${cut}`;
     if (!r.timedOut && r.spawnError === undefined) {
@@ -312,7 +338,6 @@ export async function judgeCoverage(j: CoverageJudgement): Promise<CoverageVerdi
     }
     return { outcome: "uncovered-narrow", reason: `${ran.length} own and direct-importer suite(s) leave added src lines uncovered; ${why}`, text: narrowGap, suites: ran.length, head };
   };
-  const { selection } = j;
   if (selection.fullRun) {
     const why = selection.reasons[0] ?? "a changed file forces the full suite";
     return (await advisory(why)) ?? unavailable(why);
