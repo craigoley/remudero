@@ -42,6 +42,8 @@
 # W1-T19188, W1-T19315 and W1-T19317; the tasks of five (W1-T15876, W1-T18323, W1-T19188, W1-T19315, W1-T19317) shipped anyway.
 # R150: the gather names 13 recons without a spec (R149: 9); the tasks of six (W1-T17080, W1-T17133, W1-T17145, W1-T17266, W1-T19185,
 # W1-T19198) shipped anyway, and six harvest items (W1-T15876, W1-T16018, W1-T18212, W1-T18323, W1-T18740, W1-T19188) ask for their own record.
+# R151: the gather names 8 recons without a spec (R150: 13); the tasks of six (W1-T19101, W1-T19323, W1-T19341,
+# W1-T19383, W1-T19384, W1-T19389) shipped anyway, and W1-T19190 and W1-T19378 did not.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

@@ -28,7 +28,7 @@ export function mutationVerdictArtifactZipRestArgs(owner: string, repo: string, 
   return ["api", `repos/${owner}/${repo}/actions/artifacts/${artifactId}/zip`];
 }
 
-/** The artifact-zip read the sweep uses by default: the transport its JSON reads already ride. */
+/** The artifact-zip read of a garden pass. It waits for the download, so the sweep reads through its own async reader. */
 export function readMutationVerdictZip(args: string[]): Buffer {
   return ghExec(args, { maxBuffer: 1 << 26 });
 }
@@ -134,10 +134,10 @@ export interface MutationVerdictPullInput {
   recorded: ReadonlySet<string>;
   /** Artifact ids already read and fully accounted for, owned by the caller so it outlives a pass. */
   settled: Set<number>;
-  /** The sweep's paced JSON read. */
-  readJson: (args: string[]) => unknown;
-  /** The sweep's paced binary read, for the artifact zip. */
-  readZip: (args: string[]) => Buffer;
+  /** The sweep's paced JSON read, off the daemon's loop. */
+  readJson: (args: string[]) => Promise<unknown>;
+  /** The sweep's paced binary read, for the artifact zip, off the daemon's loop. */
+  readZip: (args: string[]) => Promise<Buffer>;
 }
 
 export interface MutationVerdictPullResult {
@@ -150,15 +150,15 @@ export interface MutationVerdictPullResult {
 /** Pull un-recorded `mutation-verdict-ledger` artifacts and return their new verdict rows. The
  *  artifact LIST failing is thrown: the sweep logs it and the pass goes on, rather than reading as
  *  "nothing to ingest". */
-export function pullMutationVerdicts(deps: MutationVerdictPullInput): MutationVerdictPullResult {
+export async function pullMutationVerdicts(deps: MutationVerdictPullInput): Promise<MutationVerdictPullResult> {
   const rows: LedgerLine[] = [];
   const unread: MutationVerdictPullResult["unread"] = [];
   const seen = new Set(deps.recorded);
-  const artifacts = pullableArtifacts(deps.readJson(mutationVerdictArtifactsRestArgs(deps.owner, deps.repo)), seen, deps.settled);
+  const artifacts = pullableArtifacts(await deps.readJson(mutationVerdictArtifactsRestArgs(deps.owner, deps.repo)), seen, deps.settled);
   for (const { id } of artifacts.slice(0, MUTATION_VERDICT_PULL_MAX_DOWNLOADS)) {
     let zip: Buffer;
     try {
-      zip = deps.readZip(mutationVerdictArtifactZipRestArgs(deps.owner, deps.repo, id));
+      zip = await deps.readZip(mutationVerdictArtifactZipRestArgs(deps.owner, deps.repo, id));
     } catch (e) {
       unread.push({ artifactId: id, reason: `download: ${String((e as Error)?.message ?? e)}` });
       continue; // a transient read: NOT settled, so the next pass tries it again
