@@ -4,14 +4,14 @@ import { promisify } from "node:util";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { commitWorkerEdits, worktreeHasUncommittedChanges, restoreBoundaryCheckpoint, runTask } from "#src/run-task.js";
+import { commitWorkerEdits, worktreeHasUncommittedChanges, runTask } from "#test/helpers/run-task-test.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 
-import { runTaskCommandHelpers, type RunTaskCommandHost } from "#src/cli/commands/run-task-verb.js";
+import { restoreBoundaryCheckpoint, runTaskCommandHelpers, type RunTaskCommandHost } from "#src/cli/commands/run-task-verb.js";
 
 const { commitAndPushRestartCheckpoint } = runTaskCommandHelpers({
   commitWorkerEdits, worktreeHasUncommittedChanges, execFilePromise: promisify(execFile),
