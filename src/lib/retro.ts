@@ -33,7 +33,8 @@ import { lintTask, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
 import { notionalSpendUsd } from "./spend-rows.js";
-import { openLedgerUnion, readLedgerUnionRawLinesSync, realLedgerFs, type LedgerGrepFsDeps } from "./ledger-union.js";
+import { ledgerRowsForSync, openLedgerUnion, readLedgerUnionRawLinesSync, realLedgerFs, type LedgerGrepFsDeps, type LedgerRowsForSyncResult } from "./ledger-union.js";
+import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
 /** Hold the retro lane through async synthesis and publication; re-query pending sync PRs after acquisition.
@@ -3050,6 +3051,54 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
     });
   }
   return { candidates, deduped, harvestLines };
+}
+
+/** W1-T17172: the ledger half of {@link FollowupEvidence}; an unread ledger is never an empty one. */
+export type FollowupRetryRows =
+  | { outcome: "found"; rows: Array<Record<string, unknown>> }
+  | { outcome: "unreadable"; reason: string };
+
+/** W1-T17172: what a follow-up harvest may read about one retry. Each half keeps its own outcome and reason. */
+export interface FollowupEvidence {
+  /** findTaskInCatalogs' answer for the task id, untouched (an unavailable record keeps its `reason`). */
+  record: TaskLookupResult;
+  /** The catalog that held the record, or undefined when no record was found. */
+  catalog?: "public" | "ops";
+  /** The retry run's ledger rows: found (possibly empty) or unreadable with the reader's reason. */
+  rows: FollowupRetryRows;
+}
+
+export interface FollowupEvidenceDeps {
+  lookup?: typeof findTaskInCatalogs;
+  readRows?: typeof ledgerRowsForSync;
+  lookupSources?: TaskLookupOptions;
+}
+
+/**
+ * W1-T17172: resolve the task record and the retry run's ledger rows for a follow-up harvest, read-only. The two reads
+ * are independent: a failed record read keeps its reason and leaves readable rows in place, and an unreadable ledger
+ * is `unreadable`, never `found` with no rows. A readable ledger with no row for the run is `found` with an empty list.
+ */
+export async function resolveFollowupEvidence(
+  input: { taskId: string; retryRunId: string; stateDir: string; byId?: Map<string, Task> },
+  deps: FollowupEvidenceDeps = {},
+): Promise<FollowupEvidence> {
+  const lookup = deps.lookup ?? findTaskInCatalogs;
+  const readRows = deps.readRows ?? ledgerRowsForSync;
+  let record: TaskLookupResult;
+  try {
+    record = await lookup(input.taskId, { ...deps.lookupSources, stateDir: input.stateDir, byId: input.byId ?? new Map() });
+  } catch (error: unknown) {
+    record = { outcome: "unreadable", reason: error instanceof Error ? "task-lookup-error" : "task-lookup-thrown" };
+  }
+  let rows: FollowupRetryRows;
+  try {
+    const read: LedgerRowsForSyncResult = readRows(input.stateDir, { runIds: [input.retryRunId] }, { refuseIncomplete: true });
+    rows = read.ok ? { outcome: "found", rows: read.rows } : { outcome: "unreadable", reason: "ledger-unread" };
+  } catch (error: unknown) {
+    rows = { outcome: "unreadable", reason: error instanceof Error ? "ledger-read-error" : "ledger-read-thrown" };
+  }
+  return { record, ...(record.outcome === "found" ? { catalog: record.catalog } : {}), rows };
 }
 
 /** Append harvest lines so neither candidate nor dedup match re-mints. Real retros only. */
