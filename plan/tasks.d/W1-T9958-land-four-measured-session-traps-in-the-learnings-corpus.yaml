@@ -61,6 +61,13 @@
   budget_usd: 2.00
   files:
     - learnings/testing.yaml
+    # The prompt-surface gate refuses a learnings change that brings no golden verdict (2026-12-27, #24610).
+    - test/golden-verdicts.test.ts
+    - test/fixtures/golden-verdicts/testing-source-map-explicit-staging-lesson/checkout/learnings/testing.yaml
+    - test/fixtures/golden-verdicts/testing-source-map-explicit-staging-lesson/criteria.yaml
+    - test/fixtures/golden-verdicts/testing-source-map-explicit-staging-lesson/diff.patch
+    - test/fixtures/golden-verdicts/testing-source-map-explicit-staging-lesson/golden.yaml
+    - test/fixtures/golden-verdicts/testing-source-map-explicit-staging-lesson/report.md
   origin: "feedback#fb-1789601878740-3711ab"
   plan_refs: ["W1-T3709", "W1-T3712"]
   status: queued
