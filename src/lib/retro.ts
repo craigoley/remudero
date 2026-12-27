@@ -23,7 +23,7 @@ import {
   type PlanCoherenceFinding,
   type PlanCoherenceShardEntry,
 } from "./plan-coherence.js";
-import { parseTasksFromYaml, type Task, type SymptomQuery } from "./plan.js";
+import { parseTasksFromYaml, type Task } from "./plan.js";
 import { systemClock } from "./clock.js";
 import { findExportDefinition, isExportReachable } from "./reachability.js";
 import { REPLAY_RESULT_STEP } from "./replay.js";
@@ -33,7 +33,8 @@ import { lintTask, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
 import { notionalSpendUsd } from "./spend-rows.js";
-import { openLedgerUnion, readLedgerUnionRawLinesSync, realLedgerFs, type LedgerGrepFsDeps } from "./ledger-union.js";
+import { ledgerRowsForSync, openLedgerUnion, type LedgerRowsForSyncResult } from "./ledger-union.js";
+import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
 /** Hold the retro lane through async synthesis and publication; re-query pending sync PRs after acquisition.
@@ -1826,15 +1827,8 @@ export function buildGather(opts: {
     opts.planCoherence?.shards ?? { ok: false,
       reason: "buildGather's opts.planCoherence was not supplied (no caller has wired plan/tasks.yaml + plan/tasks.d/ reads in yet)" },
   );
-  if (planCoherence.kind !== "unexamined" && opts.planCoherence?.shards.ok && opts.github) {
-    const blobs = [opts.planCoherence.monolith, ...opts.planCoherence.shards.entries];
-    const tasks = blobs.flatMap(({ path, text }) => {
-      const raw = parseYaml(text) as unknown[];
-      return parseTasksFromYaml(JSON.stringify(raw.filter((entry) => entry !== null &&
-        typeof entry === "object" && "symptom_query" in entry)), path);
-    });
-    if (tasks.length > 0) followups.fixRemeasurement = { tasks, github: opts.github, now: opts.now ?? systemClock.now() };
-  }
+  const publicById = publicPlanById(opts.planCoherence);
+  if (publicById !== undefined) publicPlanByHarvest.set(followups, publicById);
   return {
     sinceTs: opts.sinceTs,
     totalRuns: scoped.length,
@@ -2829,101 +2823,8 @@ export interface FollowupHarvest {
   candidates: FollowupCandidate[];
   deduped: FollowupCandidate[];
   harvestLines: LedgerLine[];
-  fixRemeasurement?: { tasks: Task[]; github: ShippedGithub; now: number };
-}
-
-// Equal windows around merge compare event counts; 1–7 days is the task's observation window.
-const FIX_REMEASURE_DAY_MS = 86_400_000;
-
-function readFixCorpus(stateDir: string, query: SymptomQuery, from: number, merged: number, now: number,
-  deps: Parameters<typeof recordFollowupHarvest>[1]): { rows: Array<{ row: LedgerRecord; matched: boolean }>; reason?: string } {
-  const fs = deps.symptomFs ?? realLedgerFs;
-  const problems = new Set<string>();
-  const pattern = new RegExp(query.pattern);
-  let horizon = false, afterControl = false, retainedRows = 0, bytes = 0;
-  const read = readLedgerUnionRawLinesSync(stateDir, {
-    since: msToIso(from), requireArchives: true, refuseIncomplete: true,
-    keep: (line) => {
-      let row: LedgerRecord;
-      try { row = JSON.parse(line) as LedgerRecord; }
-      catch (error) {
-        const reason = `malformed-row: ${String(error)}`;
-        problems.add(reason);
-        return false;
-      }
-      const ts = typeof row?.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-      if (!Number.isFinite(ts) || ts > now) { problems.add("invalid-or-future-timestamp"); return false; }
-      if (ts <= from) horizon = true;
-      if (ts >= merged) afterControl = true;
-      if (ts < from || (row.step !== "fix.remeasured" && !pattern.test(line))) return false;
-      bytes += Buffer.byteLength(line);
-      retainedRows++;
-      // PRIMARY CONTROL: a broad symptom query cannot retain more than the retro's existing budgets.
-      if (retainedRows > (deps.maxFixRows ?? RETRO_LEDGER_MAX_ROWS) || bytes > (deps.maxFixBytes ?? RETRO_LEDGER_MAX_BYTES)) {
-        problems.add("retention-budget"); return false;
-      }
-      return true;
-    },
-  }, { ...fs, readFileSync: (path) => {
-    try { return fs.readFileSync(path); }
-    catch (error) { problems.add(`unreadable-ledger: ${String(error)}`); throw error; }
-  } });
-  if (!read.ok || !read.liveFileRead || read.unclassified.length > 0) problems.add("incomplete-ledger-corpus");
-  if (!horizon || !afterControl) problems.add("window-positive-control-missing");
-  return { rows: read.rawLines.map((line) => ({ row: JSON.parse(line) as LedgerRecord, matched: pattern.test(line) })),
-    ...(problems.size > 0 ? { reason: [...problems].sort().join("; ") } : {}) };
-}
-
-function remeasureFixes(harvest: FollowupHarvest, deps: Parameters<typeof recordFollowupHarvest>[1]): void {
-  const context = harvest.fixRemeasurement;
-  if (context === undefined) return;
-  const write = deps.writeLedger ?? appendLedger;
-  const report = deps.reportFix ?? ((message: string) => console.log(message));
-  for (const task of context.tasks) {
-    const query = task.symptom_query;
-    if (query === undefined) continue;
-    try {
-      const unavailable = context.github.unavailable?.();
-      if (unavailable !== undefined) throw new Error(unavailable);
-      const pr = context.github.findMergedByTrailer(task.id);
-      if (pr === null) continue;
-      const raw = deps.readMergedPr ? deps.readMergedPr(pr.url) : JSON.parse(ghExec([
-        "pr", "view", pr.url, "--json", "state,mergedAt,body,headRefName",
-      ], { encoding: "utf8" }));
-      const receipt = raw as { state?: string; mergedAt?: string; body?: string; headRefName?: string } | null;
-      if (receipt?.state !== "MERGED" || typeof receipt.mergedAt !== "string" ||
-        !(receipt.body?.split("\n").some((line) => line.trim() === `Remudero-Task: ${task.id}`) ||
-          receipt.headRefName?.startsWith(`run-${task.id}-`))) throw new Error("PR merge identity is not confirmed");
-      // expiring-fixture: exempt -- merge fixtures age against the injected retro clock, fixed in tests.
-      const merged = Date.parse(receipt.mergedAt);
-      if (!Number.isFinite(merged)) throw new Error("PR merge timestamp is invalid");
-      const age = context.now - merged;
-      if (age < FIX_REMEASURE_DAY_MS || age > 7 * FIX_REMEASURE_DAY_MS) continue;
-      const key = JSON.stringify([task.repo, task.id, pr.url, receipt.mergedAt, query]);
-      const corpus = readFixCorpus(dirname(deps.ledgerPath), query, merged - age, merged, context.now, deps);
-      if (corpus.reason !== undefined) throw new Error(corpus.reason);
-      if (corpus.rows.some(({ row }) => row.step === "fix.remeasured" && row.key === key)) continue;
-      let before = 0, after = 0;
-      for (const { row, matched } of corpus.rows) {
-        if (row.step === "fix.remeasured" || row.step === "fix.unmeasured" || !matched) continue;
-        if (Date.parse(row.ts!) < merged) before++; else after++;
-      }
-      const moved = query.direction === "decrease" ? after < before : after > before;
-      const observation: LedgerLine = { run_id: `RETRO-${context.now}`, task_id: task.id, step: "fix.remeasured",
-        task: task.id, repo: task.repo, before, after, moved, key, pr_url: pr.url, merged_at: receipt.mergedAt,
-        ts: msToIso(context.now), symptom_query: query, window_ms: age };
-      write(deps.ledgerPath, observation);
-      const text = `${task.id}: symptom ${before} -> ${after} (${query.direction}); ${moved ? "worked" : "unmoved"}`;
-      report(`[retro] ${text}`);
-      if (!moved) harvest.candidates.push({ entryId: `fix:${key}`, type: "task", taskId: task.id,
-        runId: observation.run_id, prUrl: pr.url, text: `Investigate another remedy for ${text}` });
-    } catch (error) {
-      const reason = String((error as Error)?.message ?? error);
-      write(deps.ledgerPath, { run_id: `RETRO-${context.now}`, task_id: task.id, task: task.id,
-        step: "fix.unmeasured", reason, ts: msToIso(context.now) });
-      report(`[retro] ${task.id}: symptom unmeasured (${reason})`);
-    }
-  }
+  /** W1-T17172: each candidate's {@link FollowupEvidence}, by entryId; set only by {@link attachFollowupEvidence}. */
+  evidence?: Record<string, FollowupEvidence>;
 }
 
 /** Significant words only (>=3 chars), so "a"/"is"/"to" noise cannot inflate overlap. */
@@ -3052,17 +2953,103 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
   return { candidates, deduped, harvestLines };
 }
 
+/** W1-T17172: the ledger half of {@link FollowupEvidence}; an unread ledger is never an empty one. */
+export type FollowupRetryRows =
+  | { outcome: "found"; rows: Array<Record<string, unknown>> }
+  | { outcome: "unreadable"; reason: string };
+
+/** W1-T17172: what a follow-up harvest may read about one retry. Each half keeps its own outcome and reason. */
+export interface FollowupEvidence {
+  /** findTaskInCatalogs' answer for the task id, untouched (an unavailable record keeps its `reason`). */
+  record: TaskLookupResult;
+  /** The catalog that held the record, or undefined when no record was found. */
+  catalog?: "public" | "ops";
+  /** The retry run's ledger rows: found (possibly empty) or unreadable with the reader's reason. */
+  rows: FollowupRetryRows;
+}
+
+export interface FollowupEvidenceReaders {
+  lookup?: typeof findTaskInCatalogs;
+  readRows?: typeof ledgerRowsForSync;
+  lookupSources?: TaskLookupOptions;
+}
+
+/**
+ * W1-T17172: resolve the task record and the retry run's ledger rows for a follow-up harvest, read-only. The two reads
+ * are independent: a failed record read keeps its reason and leaves readable rows in place, and an unreadable ledger
+ * is `unreadable`, never `found` with no rows. A readable ledger with no row for the run is `found` with an empty list.
+ */
+export async function resolveFollowupEvidence(
+  input: { taskId: string; retryRunId: string; stateDir: string; byId?: Map<string, Task> },
+  readers: FollowupEvidenceReaders = {},
+): Promise<FollowupEvidence> {
+  const lookup = readers.lookup ?? findTaskInCatalogs;
+  const readRows = readers.readRows ?? ledgerRowsForSync;
+  let record: TaskLookupResult;
+  try {
+    record = await lookup(input.taskId, { ...readers.lookupSources, stateDir: input.stateDir, byId: input.byId ?? new Map() });
+  } catch (error: unknown) {
+    record = { outcome: "unreadable", reason: error instanceof Error ? "task-lookup-error" : "task-lookup-thrown" };
+  }
+  let rows: FollowupRetryRows;
+  try {
+    const read: LedgerRowsForSyncResult = readRows(input.stateDir, { runIds: [input.retryRunId] }, { refuseIncomplete: true });
+    rows = read.ok ? { outcome: "found", rows: read.rows } : { outcome: "unreadable", reason: "ledger-unread" };
+  } catch (error: unknown) {
+    rows = { outcome: "unreadable", reason: error instanceof Error ? "ledger-read-error" : "ledger-read-thrown" };
+  }
+  return { record, ...(record.outcome === "found" ? { catalog: record.catalog } : {}), rows };
+}
+
+/** W1-T17172: the public plan each harvest was mined beside, kept off the enumerable harvest so no serializer sees it. */
+const publicPlanByHarvest = new WeakMap<FollowupHarvest, Map<string, Task>>();
+
+/** The public plan's tasks by id, off the same plan bytes the census reads; undefined when none were supplied. */
+function publicPlanById(input: { monolith: { path: string; text: string }; shards: PlanCoherenceShardListing } | undefined): Map<string, Task> | undefined {
+  if (input === undefined || !input.shards.ok) return undefined;
+  const byId = new Map<string, Task>();
+  for (const { path, text } of [input.monolith, ...input.shards.entries]) {
+    try {
+      for (const task of parseTasksFromYaml(text, path, undefined, {}, "preserve-external")) byId.set(task.id, task);
+    } catch (error: unknown) {
+      // A blob that does not parse contributes no task; the lookup then answers from the catalogs it can read.
+      void error;
+    }
+  }
+  return byId;
+}
+
+/** One line naming what a candidate's evidence read found, never a verdict; a refusal keeps its reason. */
+export function followupEvidenceSummary(evidence: FollowupEvidence): string {
+  const record = evidence.record.outcome === "found" ? `${evidence.catalog} catalog`
+    : evidence.record.outcome === "unreadable" ? `unreadable (${evidence.record.reason})` : "absent";
+  const rows = evidence.rows.outcome === "found" ? `${evidence.rows.rows.length} row(s)` : `unreadable (${evidence.rows.reason})`;
+  return `record: ${record}; retry rows: ${rows}`;
+}
+
+/**
+ * W1-T17172: supply each unharvested candidate's retry-specific evidence, resolved from its own task and run ids. One
+ * resolution per distinct (task, run); a failed half never stops the harvest, and nothing is written.
+ */
+export async function attachFollowupEvidence(harvest: FollowupHarvest, stateDir: string,
+  readers: FollowupEvidenceReaders = {}): Promise<void> {
+  const resolved = new Map<string, Promise<FollowupEvidence>>();
+  const evidence: Record<string, FollowupEvidence> = {};
+  for (const candidate of harvest.candidates) {
+    const key = `${candidate.taskId}\0${candidate.runId}`;
+    if (!resolved.has(key)) {
+      resolved.set(key, resolveFollowupEvidence({ taskId: candidate.taskId, retryRunId: candidate.runId, stateDir,
+        byId: publicPlanByHarvest.get(harvest) }, readers));
+    }
+    evidence[candidate.entryId] = await resolved.get(key)!;
+  }
+  if (harvest.candidates.length > 0) harvest.evidence = evidence;
+}
+
 /** Append harvest lines so neither candidate nor dedup match re-mints. Real retros only. */
-export function recordFollowupHarvest(harvest: FollowupHarvest, deps: LedgerWriterDeps & {
-  readMergedPr?: (url: string) => unknown;
-  reportFix?: (message: string) => void;
-  symptomFs?: LedgerGrepFsDeps;
-  maxFixRows?: number;
-  maxFixBytes?: number;
-}): void {
+export function recordFollowupHarvest(harvest: FollowupHarvest, deps: LedgerWriterDeps): void {
   const writeLedger = deps.writeLedger ?? appendLedger;
   for (const line of harvest.harvestLines) writeLedger(deps.ledgerPath, line);
-  remeasureFixes(harvest, deps);
 }
 
 /** Each line a CANDIDATE citing its origin, never a filing instruction (§12 rule 27, W1-T2456). */
@@ -3391,7 +3378,8 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
           id: followupProposalId(c),
           summary:
             `follow-up harvest [${c.type}]: ${c.text} — from ${c.taskId} (run ${c.runId}` +
-            `${c.prUrl ? `, ${c.prUrl}` : ""}${c.headSha ? `, head ${c.headSha}` : ""})`,
+            `${c.prUrl ? `, ${c.prUrl}` : ""}${c.headSha ? `, head ${c.headSha}` : ""})` +
+            (harvest.evidence?.[c.entryId] ? ` [${followupEvidenceSummary(harvest.evidence[c.entryId]!)}]` : ""),
           // Stated, never synthesized — see this function's own doc for why a fabricated
           // git-grep pattern would be worse than an honest empty set.
           evidenceAnchors: [] as EvidenceAnchor[],
@@ -3424,8 +3412,10 @@ export async function withRetroPublicationCancellation<T>(run: (signal: AbortSig
 /** As synchronous publication, but lock acquisition yields; outcomes and marks stay private until committed. */
 export async function publishFollowupHarvestAsync(harvest: FollowupHarvest,
   deps: Omit<Parameters<typeof routeFollowupsToRegistry>[1], "updateRegistry"> & Parameters<typeof recordFollowupHarvest>[1],
-  wait: UpdateProposalRegistryOpts): Promise<FollowupRouteOutcome[]> {
+  wait: UpdateProposalRegistryOpts, evidenceReaders?: FollowupEvidenceReaders): Promise<FollowupRouteOutcome[]> {
   const pending: LedgerLine[] = [];
+  // W1-T17172: the instance state dir is the ledger's own directory; the reads are read-only and never block publication.
+  await attachFollowupEvidence(harvest, dirname(deps.ledgerPath), evidenceReaders);
   recordFollowupHarvest(harvest, { ...deps, writeLedger: (_path, line) => { pending.push(line); } });
   let update: ((current: Proposal[]) => Proposal[] | null) | undefined;
   const outcomes = routeFollowupsToRegistry(harvest, { ...deps,

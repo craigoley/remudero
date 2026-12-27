@@ -121,6 +121,16 @@ const bundleNames = (script: BuildScript, dir: string): string[] => {
   return [...(manifest.entries as { bundle: string }[]), ...storedWorkers(manifest)].map((e) => String(e.bundle));
 };
 
+/**
+ * Copy the build in `from` into the directory `to`. bundlemain: each bundle's linked map travels with it (a recipe-5 build
+ * writes one), so a main started from a copied bundle keeps its source maps. A build without maps has none to copy.
+ */
+function copyBuild(script: BuildScript, from: string, to: string): void {
+  const bundles = bundleNames(script, from);
+  const maps = bundles.map((bundle) => `${bundle}.map`).filter((file) => existsSync(join(from, file)));
+  for (const file of [...bundles, script.MANIFEST_NAME, ...maps]) copyFileSync(join(from, file), join(to, file), MATERIALIZE_COPY_MODE);
+}
+
 function touch(path: string): void {
   const now = systemClock.date();
   utimesSync(path, now, now);
@@ -199,14 +209,7 @@ export function materializeFromStore(
     mkdirSync(parent, { recursive: true });
     const stage = mkdtempSync(join(parent, ".child-entries-stage-"));
     try {
-      for (const file of [...bundleNames(script, stored), script.MANIFEST_NAME]) {
-        copyFileSync(join(stored, file), join(stage, file), MATERIALIZE_COPY_MODE);
-      }
-      // bundlemain: each bundle's linked map travels with it (a recipe-5 build writes one), so a main started from a
-      // materialized bundle keeps its source maps. A build without maps has none to copy.
-      for (const map of bundleNames(script, stored).map((bundle) => `${bundle}.map`).filter((file) => existsSync(join(stored, file)))) {
-        copyFileSync(join(stored, map), join(stage, map), MATERIALIZE_COPY_MODE);
-      }
+      copyBuild(script, stored, stage);
       const stagedRefusal = storedBuildRefusal(script, stage, treeRoot, hash);
       if (stagedRefusal) return { outcome: "miss", reason: `staged-${stagedRefusal}`, hash };
       publishDir(stage, target, `${stage}-old`);
@@ -363,12 +366,17 @@ export const SOURCE_CHANGED_DURING_BUILD = "src/ changed while the child entries
 /** W1-T18727: reruns allowed after a moved source; a tree still moving after them fails as before, ledgered. */
 export const SOURCE_CHANGED_RERUNS = 2;
 
+/** A private directory in the store for a build of `hash`, named after its builder. */
+function buildDir(storeRoot: string, hash: string): string {
+  mkdirSync(storeRoot, { recursive: true });
+  const tag = builderTag();
+  return mkdtempSync(join(storeRoot, `.build-${hash.slice(0, 12)}-${tag ? `${tag}-` : ""}`));
+}
+
 async function buildAndPublish(
   script: string, run: RunBuildScript, validator: BuildScript, treeRoot: string, hash: string, stored: string, storeRoot: string, elapsedMs: () => number,
 ): Promise<StoreBuildResult> {
-  mkdirSync(storeRoot, { recursive: true });
-  const tag = builderTag();
-  const temp = mkdtempSync(join(storeRoot, `.build-${hash.slice(0, 12)}-${tag ? `${tag}-` : ""}`));
+  const temp = buildDir(storeRoot, hash);
   try {
     const built = sourceHashFrom(await run(script, ["--root", treeRoot, "--out", temp], treeRoot));
     if (built !== hash) return { kind: "failed", reason: `source-moved-during-build (${built ?? "no hash"})`, hash };
@@ -427,6 +435,35 @@ function publishStored(script: BuildScript, temp: string, stored: string, treeRo
     }
   }
   throw new Error(`publish-contended: ${hash.slice(0, 12)} changed under ${PUBLISH_ATTEMPTS} attempts`);
+}
+
+/**
+ * W1-T19327: leave the build in `<treeRoot>/dist/child-entries/` in the store, for the next tree with this source. A serve
+ * slot that found no stored build has just built one; the container that replaces serve then copies it. The copy is judged
+ * like any stored build and published whole. Never throws: a failure costs only the sharing.
+ */
+export function storeTreeBuild(treeRoot: string, storeRoot: string): StoreBuildResult {
+  let temp: string | undefined;
+  try {
+    const script = loadBuildScript();
+    const hash = script.sourceHash(treeRoot);
+    const started = performance.now();
+    const stored = join(storeRoot, hash);
+    if (existsSync(stored) && storedBuildRefusal(script, stored, treeRoot, hash) === null) {
+      touch(stored);
+      return { kind: "present", hash };
+    }
+    temp = buildDir(storeRoot, hash);
+    copyBuild(script, resolve(treeRoot, script.OUT_DIR), temp);
+    const refusal = storedBuildRefusal(script, temp, treeRoot, hash);
+    if (refusal) return { kind: "failed", reason: `own-${refusal}`, hash };
+    publishStored(script, temp, stored, treeRoot, hash);
+    return { kind: "built", hash, ms: Math.round(performance.now() - started), bytes: dirBytes(stored) };
+  } catch (err) {
+    return { kind: "failed", reason: `store-error: ${errorText(err)}` };
+  } finally {
+    if (temp !== undefined) rmSync(temp, { recursive: true, force: true });
+  }
 }
 
 /** Retention after a build; a failure to prune is ledgered and changes nothing else. */

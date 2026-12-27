@@ -55,7 +55,6 @@ const SYNC_GIT_LEAF_LOOP_BASELINE: Readonly<Record<string, number>> = {
   feedbackStatusOnMain: 1,
   fillDerivedBody: 3,
   finishPrivateTriagePublication: 3,
-  fleetRatifyGateway: 1,
   gitProbe: 1,
   harvestFollowupsFromReport: 1,
   headIsInWorktree: 1,

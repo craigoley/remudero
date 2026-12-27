@@ -1,0 +1,4 @@
+- claim: the active testing lessons record source-map coverage measurement
+  proof: "grep: measure coverage with --enable-source-maps in learnings/testing.yaml"
+- claim: the active testing lessons record explicit-path staging
+  proof: "grep: stage by explicit path in learnings/testing.yaml"

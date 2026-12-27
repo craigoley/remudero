@@ -148,7 +148,7 @@ async function readClosure(gitText: ClosureGit, sha: string, entry: string, stop
     for (let at = 0; at < frontier.length; at += GRAPH_SLICE) {
       await new Promise<void>((resolve) => setImmediate(resolve));
       const slice = new Map(frontier.slice(at, at + GRAPH_SLICE).map((file) => [file, files.get(file) ?? ""] as const));
-      const { directImports, namedDependencies } = buildAffectedSuitesGraph(slice, paths);
+      const { directImports, namedDependencies } = buildAffectedSuitesGraph(slice, paths, undefined, { cutTexts: true });
       for (const file of slice.keys()) {
         const named = [...namedDependencies.get(file) ?? []].filter((dep) => !spawned.has(dep) && !dep.startsWith("scripts/"));
         for (const dep of [...directImports.get(file) ?? [], ...named]) {

@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { affectedGraphFileParses } from "#src/lib/affected-suites.js";
 import type { AffectedSuitesInput } from "../src/lib/affected-suites.js";
 import type { AsyncIssueGateway } from "../src/lib/escalate.js";
 // A namespace import, so at a base without the brief this file still loads and each test fails on its own.
@@ -316,4 +317,25 @@ test("W1-T9665: past the brief's budget, whole non-reaching merges are cut first
 
   assert.match(rung.renderMainRepairMergesSinceGreen(undefined), /not read/);
   assert.match(rung.renderMainRepairMergesSinceGreen({ merges: [], unreadable: "this observation read no last green main" }), /unread \(this observation read no last green main\)/);
+});
+
+test("the red-main rung lets the loop turn while it parses the tree for a merge's reach", async () => {
+  // Each text is longer than one turn's share, so a turn passes after each file.
+  const files = new Map([...AFFECTED_FILES].map(([path, text]) => [path, `${text}void "${"x".repeat(300_000)}";\n`]));
+  let seen: Set<number> | undefined;
+  let done = false;
+  const look = (): void => {
+    if (done) return;
+    seen?.add(affectedGraphFileParses());
+    setImmediate(look);
+  };
+  setImmediate(look);
+  let before = 0;
+  const request = await replayFix({ readAffectedInput: async () => {
+    if (seen === undefined) [seen, before] = [new Set(), affectedGraphFileParses()];
+    return { files, pathReaders: [] };
+  } }).finally(() => { done = true; });
+  assert.equal(request.mergesSinceGreen?.merges.find((merge) => merge.pr === 11997)?.reachesFailingTests, true);
+  assert.equal(affectedGraphFileParses() - before, files.size, "control: every file was parsed, once");
+  assert.ok([...seen!].some((parsed) => parsed > before && parsed < before + files.size), "the loop turned between two parses");
 });

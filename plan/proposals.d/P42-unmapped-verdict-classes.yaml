@@ -27,6 +27,11 @@
 # are excluded while W1-T16683, W1-T16634 and W1-T19112 (-44s/-45s) are not, so run start does not define the join either.
 # R146: verdicts read `handed_off`x32, `failed`x5, `no_pr`x2 and `incomplete`x1; the join excludes 19 merged runs (one `failed`)
 # and still leaves `handed_off`x14, `failed`x4 and `incomplete`x1 unnamed, beside a single mapped `verification` pair.
+# R148: the join excludes 21 merged runs (20 handed_off, W1-T16320's failed) and leaves handed_off x12, incomplete x3 and
+# failed x1 unnamed; nine post-marker ships (W1-T14224, W1-T17074, W1-T17075, W1-T17174, W1-T17188, W1-T19194, W1-T19252,
+# W1-T19272, W1-T19285) are credited by the discrepancy list but not excluded, so the unmapped failed is W1-T17074 (#24593 merged).
+# R149: the join excludes 20 merged runs (18 handed_off, 2 failed) and leaves failed x2, handed_off x6 and incomplete x8 unnamed; the
+# 13 ships on pre-marker runs are absent from it, so it cannot say whether W1-T16320's failed run (#24591 merged) is an unmapped one.
 id: P42
 title: 'A verdict class can own most of a cycle and the gather cannot name one member of it'
 status: open

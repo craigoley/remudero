@@ -187,6 +187,9 @@ export async function brokerGhRead(
   };
 }
 
+/** W1-T15876: the argv token that tells the sync client entry to send its broker request with `fresh`. */
+export const GH_BROKER_FRESH_FLAG = "--rmd-broker-fresh";
+
 const CLIENT_MAIN = fileURLToPath(new URL("../gh-read-broker-client-main.ts", import.meta.url));
 
 /**
@@ -219,8 +222,11 @@ export function ghBrokerClientSpawn(
   args: readonly string[],
   cls: GhBrokerClass,
   execArgv: readonly string[] = process.execArgv,
+  opts: { fresh?: boolean } = {},
 ): { file: string; args: string[] } {
   const loader = loaderExecArgv(execArgv);
   const preload = loader.length > 0 ? loader : ["--import", NO_LOADER_PRELOAD];
-  return { file: process.execPath, args: [...preload, CLIENT_MAIN, socketPath, cls, ...args] };
+  // W1-T15876: a forced revalidation rides as one marker token between the class and the gh argv.
+  const fresh = opts.fresh === true ? [GH_BROKER_FRESH_FLAG] : [];
+  return { file: process.execPath, args: [...preload, CLIENT_MAIN, socketPath, cls, ...fresh, ...args] };
 }

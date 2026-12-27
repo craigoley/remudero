@@ -66,7 +66,7 @@ import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
 import { loadManagedRepos } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
-import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, restartHistoryDigests, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
+import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, RESTART_SCORE_LINE, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, restartHistoryDigests, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
 import { startReviewerTreeReap } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
@@ -129,7 +129,7 @@ import { applyDaemonMemoryPolicy, createDaemonMemoryGovernor, createDaemonSlackR
 import { workerThreads } from "../../lib/worker-heaps.js";
 import { enterKeptRead, keptLedgerReads, keptReads } from "../../lib/kept-reads.js";
 import { githubHttpReadStoreSize } from "../../lib/github-http-read.js";
-import { sharedLiveLedgerRowsSize } from "../../lib/live-ledger-tail.js";
+import { createLiveLedgerLineTail, sharedLiveLedgerRowsSize } from "../../lib/live-ledger-tail.js";
 import { readCiGateRequiredChecks } from "../../lib/ci-gate-required.js";
 import { renderWorkerSettings, activeWorkerCount, inProcessWorkerOwners, resolveClaudeExecutable, claudeExecutableCache, taskInputAnswerWithLedger, currentWorkerSpawnScope, runInWorkerSpawnScope, type WorkerSpawnScope } from "../../lib/worker.js";
 import { publishingFootprintIo, sharedDaemonFootprintPath } from "../../lib/shared-daemon-footprint.js";
@@ -3233,6 +3233,7 @@ export async function daemonCommand(
         isCreditIndeterminate,
         // W1-T3216: the producer on the dispatching lane (omitted as in W1-T534/W1-T916 and #4715).
         readLedgerLines: () => readReleaseLedgerLines(ledgerPathFor(config)),
+        readRestartScoreLines: createLiveLedgerLineTail(ledgerPathFor(config), RESTART_SCORE_LINE),
         // W1-T10348: the operator releases rotation cannot shed, beside the ledger they were written to.
         readDurableReleases: () => readOperatorReleaseRecords(dirname(ledgerPathFor(config))),
         readReviewHeartbeats: () => readRunningReviewHeartbeats(ledgerPathFor(config), systemClock.now()),
