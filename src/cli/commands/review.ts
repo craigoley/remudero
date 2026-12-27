@@ -34,6 +34,7 @@ import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
 import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { CALIBRATION_HEAD_FLAG, isCalibrationCaseOf, reviewerModelPin } from "../../lib/reviewer-calibration.js";
+import { recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
 import { reviewerPreferenceAt } from "../../lib/reviewer-accuracy-preference.js";
 import { withTempDir } from "../../lib/tmp.js";
@@ -2766,7 +2767,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   const laneAbortedResult = (phase: "proofs" | "reviewer" | "plan-lint" | "posting", lint?: PlanLintOutcome): ReviewRunResult | undefined => {
     const lintAborted = lint !== undefined && !lint.ran && lint.aborted === true;
     if (signal?.aborted !== true && !lintAborted) return undefined;
-    const reason = lintAborted ? lint.reason : "lane signal aborted";
+    const reason = lintAborted ? lint.reason : args.shadow && typeof signal?.reason === "string" ? signal.reason : "lane signal aborted";
     log(REVIEW_LANE_ABORTED_STEP, {
       pr_number: reviewPrNumber(prUrl), pr_url: prUrl, head_sha: headSha, phase, reason,
       review_decision_digest: decisionDigest, ...(args.shadow ? { shadow: true } : {}),
@@ -4222,6 +4223,8 @@ export interface ReviewCommandDeps {
   reviewStartFreshness?: ReviewerCodeFreshness;
   /** W1-T9727: set by `--judge-at-own-start` (the fresh-tree child); names its admission on the refusal row. */
   judgeAtOwnStart?: boolean;
+  /** W1-T19296: ends a comparison review when a container restart waits. A review that publishes never has one. */
+  comparisonRestart?: AbortSignal;
 }
 
 type ReviewSubjectFailureReason =
@@ -4579,6 +4582,13 @@ export function reviewerCodeFreshnessAtHarness(deps: ReviewerCodeFreshnessOption
   return checkHarnessReviewerCodeFreshnessAsync(process.env, { loadedCodeSha: REVIEW_CODE_SHA_AT_LOAD, ...deps });
 }
 
+/** W1-T19296: a comparison review gates nothing, so it ends when a container restart waits for it. A review that posts its
+ *  verdict, here or through a record another host posts, reads no such signal. `release` ends the polling with the review. */
+export function comparisonRestartSignal(rest: string[], root: () => string, release: AbortSignal): AbortSignal | undefined {
+  if (!rest.includes(REVIEWER_SHADOW_FLAG) || flagValue(rest, REVIEW_RECORD_ONLY_FLAG) !== undefined) return undefined;
+  return recycleYieldSignal(root(), { release });
+}
+
 export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest: string[] = [], deps: ReviewCommandDeps = {}, exit?: ReviewExit): Promise<number> {
   // W1-T15438 C4: a record-only review reads the sha of the code this process loaded FIRST, before any await, and
   // carries the value: a checkout fast-forwarded during any later read is then recorded as moved, never as the judge.
@@ -4588,15 +4598,20 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   }
   if (exit === undefined) {
     let releaseReview: (() => void) | undefined;
+    const ended = new AbortController();
     try {
+      const comparisonRestart = deps.comparisonRestart ?? comparisonRestartSignal(rest, () => (deps.loadConfig ?? loadConfig)().root, ended.signal);
       return await reportingReviewExit(rest, (opened) => reviewCommand(host, prArg, rest,
-        { ...deps, onReviewClaim: (release) => { releaseReview = release; deps.onReviewClaim?.(release); } }, opened));
+        { ...deps, ...(comparisonRestart === undefined ? {} : { comparisonRestart }), onReviewClaim: (release) => { releaseReview = release; deps.onReviewClaim?.(release); } }, opened));
     } finally {
+      ended.abort();
       releaseReview?.();
     }
   }
   const { acceptedReviewAttemptId, materializeReviewWorktree, realDeps, reviewPostedDescription } = host;
-  const signal = currentReviewSignal();
+  const laneSignal = currentReviewSignal();
+  const restart = deps.comparisonRestart;
+  const signal = laneSignal && restart ? AbortSignal.any([laneSignal, restart]) : laneSignal ?? restart;
   // W1-T11261: time every step before the first ledger row; a step that throws still records its elapsed time and error class.
   const commandStartedAt = systemClock.now();
   const startPhases: Record<string, unknown> = {};
@@ -5399,6 +5414,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         withMaterialized(worktreePath, subjectRepoDir, () => whileWorkerRunLive(host, runId, () =>
           runReviewDep({
             onPhase: deps.onPhase,
+            ...(restart === undefined ? {} : { signal: restart }),
             ...(deps.planLintRetryHead === undefined ? {} : { planLintRetryHead: deps.planLintRetryHead }),
             reviewReplaySetupInput: replaySetupInput,
             criteriaFromTaskRecord: headTaskResolved && !criteriaFromBody,
