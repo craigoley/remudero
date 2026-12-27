@@ -3330,8 +3330,8 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
   };
   const resolveLedgerUnionFromDigests: MeasurementCadenceLedgerUnion = (dir, pattern, callFs, opts = {}) => {
     const { since, sinceTs, ...rest } = opts;
-    if (!(pattern instanceof RegExp)) return resolveLedgerUnion(dir, pattern, callFs, opts);
-    const own = pattern.flags === "" ? groups.find(({ served }) => served.has(pattern.source)) : undefined;
+    const servedPattern = pattern instanceof RegExp && pattern.flags === "" ? pattern : undefined;
+    const own = servedPattern && groups.find(({ served }) => served.has(servedPattern.source));
     if (!own || dir !== stateDir || callFs !== undefined || Object.values(rest).some((value) => value !== undefined)) {
       return resolveLedgerUnion(dir, pattern, callFs, opts);
     }
@@ -3352,7 +3352,7 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
     const seen = new Set<string>();
     const matches: string[] = [];
     const take = (line: string): void => {
-      if (!pattern.test(line) || seen.has(line)) return;
+      if (!servedPattern.test(line) || seen.has(line)) return;
       seen.add(line);
       matches.push(line);
     };
