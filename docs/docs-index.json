@@ -404,6 +404,12 @@
       "grepHint": "CI friction remedies"
     },
     {
+      "path": "docs/ci-timing/timed-out-shard-per-test-timings.md",
+      "title": "Timed-out shard per-test timings",
+      "summary": "Whether the slowdown extended beyond the named tests: UNKNOWN. The specified head has no timed-out CI or coverage shard jobs, so it supplies no timed-out per-t…",
+      "grepHint": "Timed-out shard per-test timings"
+    },
+    {
       "path": "docs/cli-reference.md",
       "title": "rmd CLI reference",
       "summary": "Every `rmd <command>` this binary dispatches, rendered from the same `COMMANDS` registry `rmd --help` and `rmd <cmd> --help` render from (W1-T47) -- this file…",

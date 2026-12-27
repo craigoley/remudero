@@ -1898,6 +1898,7 @@ export interface DaemonDeps {
   secondaryCatalogShadowSource?: () => OpsCatalogShadowInput | undefined;
   /** W1-T11769: the origin/main commit of the primary plan, read once per tick. `undefined` means the commit is unknown. */
   primaryPlanCommit?: () => string | undefined;
+  repositoryMaintenanceRunning?: () => boolean;
   repositoryMaintenance?: (context: { activeLanes: number; disk: "healthy" | "low" | "unknown"; queueBusy: boolean }) => Promise<void>;
   /** W1-T15897: plans the next tasks of a drained target. Absent: a drained daemon idles as before. */
   drainedQueuePlan?: (queue: DrainedQueue) => Promise<DrainedQueueReport>;
@@ -5427,6 +5428,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
   };
   /** Gardens, inbox drafts and detached actions belong to this process, so a live one keeps it up. */
   const workInThisProcess = (): string | undefined => {
+    if (deps.repositoryMaintenanceRunning?.()) return "running:repository-maintenance";
     if (sweepLiveness.inFlight) return "pass_running";
     const unit = pauseInFlightCensus().units[0];
     if (unit !== undefined) return `running:${unit.kind}`;
