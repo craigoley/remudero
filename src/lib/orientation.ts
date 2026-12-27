@@ -11,7 +11,7 @@
  */
 
 import { hostWorktreeGit } from "./worktree-git.js";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { extractStandingRules, renderOrientation, type RetroGather } from "./retro.js";
 import type { Task } from "./plan.js";
@@ -42,6 +42,15 @@ export interface RegenerateOrientationResult {
 
 const REL_PATH = "docs/ORIENTATION.md";
 const NEXT_TASK_HEADING = "## Next runnable task";
+
+function readExistingPage(path: string): string {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return "";
+    throw error;
+  }
+}
 
 /** The page's `## … recovered record` sections, verbatim: hand-recovered text no regeneration input can rebuild. */
 function recoveredRecordSections(page: string): string[] {
@@ -79,7 +88,7 @@ export function regenerateOrientation(opts: RegenerateOrientationOpts): Regenera
   const { worktreePath, generatedAt, gather, nextTask } = opts;
   const standingRules = extractStandingRules(readFileSync(join(worktreePath, "MASTER-PLAN.md"), "utf8"));
   const pagePath = join(worktreePath, REL_PATH);
-  const previous = existsSync(pagePath) ? readFileSync(pagePath, "utf8") : "";
+  const previous = readExistingPage(pagePath);
   const recovered = recoveredRecordSections(previous).map((section) => {
     // Add a separator only where missing; existing line endings and blank lines belong to the record.
     if (section.endsWith("\n\n") || section.endsWith("\r\n\r\n")) return section;

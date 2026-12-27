@@ -189,6 +189,18 @@ test("regenerateOrientation: an UNCHANGED gather/next-task on the next pass comm
   assert.equal(log.length, 2); // seed + the ONE real regeneration commit, no duplicate
 });
 
+test("regenerateOrientation: an existing directory at the page path surfaces the read error", () => {
+  const worktreePath = makeWorktree();
+  mkdirSync(pagePathOf(worktreePath));
+  const inputs = {
+    worktreePath,
+    generatedAt: "SAME",
+    gather: buildGather({ ledgerNdjson: LEDGER_PASS_1, learningsMd: "# L\n" }),
+  };
+
+  assert.throws(() => regenerateOrientation(inputs), { code: "EISDIR" });
+});
+
 // W1-T17181: the shape W1-T16516 added by hand and a later retro dropped. It carries a `###` child, a
 // fenced `## ` line and a `$&`, each of which a careless section cut or string replace would mangle.
 const RECOVERED_RECORD = [
