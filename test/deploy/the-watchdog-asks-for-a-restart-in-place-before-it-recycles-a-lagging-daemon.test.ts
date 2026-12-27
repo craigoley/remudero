@@ -93,6 +93,16 @@ test("W1-T19450 criterion 2: a request the daemon has not answered in time is fo
   assert.equal(host.recycles(), 1);
   assert.equal(host.requests().length, 1, "the timed-out request is not sent a second time");
   assert.match(host.mark(), / recycled$/);
+
+  {
+    // The same timeout when the ask was recorded by an earlier watchdog generation: this tick wrote no request at all.
+    const host = laggingHost(t);
+    host.setMark(`${host.since} ${DAEMON_HEAD} asked ${nowS() - 1801}`);
+    assert.match(host.tick(), /the daemon never restarted onto it; recycling remudero-daemon/);
+    assert.equal(host.recycles(), 1);
+    assert.deepEqual(host.requests(), [], "the timed-out request is not sent a second time");
+    assert.match(host.mark(), / recycled$/);
+  }
 });
 
 test("W1-T19450 criterion 3: a changed launch file, an unwritten request and an unreadable mark each recycle at once", (t) => {
