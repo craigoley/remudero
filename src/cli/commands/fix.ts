@@ -283,6 +283,15 @@ export function rankFixSuites(suites: readonly string[], changed: ReadonlySet<st
   return [...suites].sort((a, b) => tier(a) - tier(b) || (tier(a) === 2 ? cost(a) - cost(b) : 0) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
+/** How long the suites that only import the change still need, when that is past `leftMs`; undefined when they fit. CI runs
+ *  them all in that time, so starting on a part of them delays the push and gives no whole answer. Each suite is priced at
+ *  its measured cost plus `overheadMs`, what the round's finished suites took beyond theirs; an unmeasured one adds only that. */
+export function importersPastBudgetMs(pending: readonly string[], costs: ReadonlyMap<string, number>,
+  overheadMs: number, leftMs: number): number | undefined {
+  const needed = Math.ceil(pending.reduce((sum, suite) => sum + (costs.get(suite) ?? 0) + overheadMs, 0));
+  return needed > leftMs ? needed : undefined;
+}
+
 /** The paths of a `-z` name list that the commit preflight judges: source and test modules. */
 const fixScopePaths = (list: string): string[] =>
   list.split("\0").filter(path => /^(?:src|scripts|bin|test)\/.*\.(?:ts|mts|mjs|js|cjs)$/.test(path));
@@ -311,8 +320,15 @@ export async function fixRoundOwnPaths(
   return { own, tests: [...pullRequest].filter(path => /^test\/.*\.test\.ts$/.test(path)), fromMain: changed.length - kept.length, merged };
 }
 
+/** The suites a round runs, in order, the ones among them that only import a changed file, and every measured cost. */
+type FixSuiteSelection = { suites: string[]; importers: ReadonlySet<string>; costs: ReadonlyMap<string, number> };
+
 /** Select changed suites and importers of the diff, traversing only through test helpers. */
 export function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
+  return selectFixSuites(root, tracked, changed).suites;
+}
+
+function selectFixSuites(root: string, tracked: string, changed: string[]): FixSuiteSelection {
   const files = new Map<string, string>();
   for (const path of tracked.split("\0")) {
     const file = join(root, path);
@@ -346,16 +362,24 @@ export function fixAffectedSuites(root: string, tracked: string, changed: string
     if (sourceTextReaderOf(path, text, roots).walks.some(walk => changedSet.has(walk))) readers.add(path);
   }
   const suites = [...new Set([...affected, ...readers])].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path));
-  return rankFixSuites(suites, changedSet, readers, fixSuiteCosts(root));
+  const costs = fixSuiteCosts(root);
+  return { suites: rankFixSuites(suites, changedSet, readers, costs), costs,
+    importers: new Set(suites.filter(suite => !changedSet.has(suite) && !readers.has(suite))) };
 }
 
 /** W1-T17260: the suites a round runs, in order: the pull request's own suites that the merge reaches (no CI has run them on
  *  this main), then what the round's own paths reach. */
 export function fixRoundSuites(root: string, tracked: string, changed: string[], round: FixRoundPaths): string[] {
-  const reached = round.own.length === 0 ? [] : fixAffectedSuites(root, tracked, round.own);
+  return selectRoundSuites(root, tracked, changed, round).suites;
+}
+
+function selectRoundSuites(root: string, tracked: string, changed: string[], round: FixRoundPaths): FixSuiteSelection {
+  const reached: FixSuiteSelection = round.own.length === 0 ? { suites: [], importers: new Set(), costs: fixSuiteCosts(root) }
+    : selectFixSuites(root, tracked, round.own);
   if (round.tests.length === 0) return reached;
   const first = fixAffectedSuites(root, tracked, [...new Set([...changed, ...round.own])]).filter(suite => round.tests.includes(suite));
-  return [...first, ...reached.filter(suite => !first.includes(suite))];
+  return { suites: [...first, ...reached.suites.filter(suite => !first.includes(suite))], costs: reached.costs,
+    importers: new Set([...reached.importers].filter(suite => !first.includes(suite))) };
 }
 
 function passedFixTests(tap: string): Set<string> {
@@ -405,10 +429,13 @@ async function fixSuiteTap(root: string, suite: string, remaining: () => number,
   }
 }
 
-/** W1-T18453: what the writer of an unpushed commit is told when that commit fails the typecheck. */
-const typecheckRepairLines = (detail: string): string[] => ["",
-  "YOUR COMMIT IS NOT PUSHED YET: it fails the typecheck (typecheck-red).", detail,
-  "Fix these type errors now, inside the same files contract, without removing tests or weakening assertions.",
+/** W1-T18453, W1-T19175: what the writer of an unpushed commit is told when the preflight refuses that commit. */
+const preflightRepairLines = ({ reason, detail }: FixPreflightRefusal): string[] => ["",
+  ...(reason === "typecheck-red"
+    ? ["YOUR COMMIT IS NOT PUSHED YET: it fails the typecheck (typecheck-red).", detail,
+      "Fix these type errors now, inside the same files contract, without removing tests or weakening assertions."]
+    : ["YOUR COMMIT IS NOT PUSHED YET: it turns a passing test red (affected-suite-red).", detail,
+      "Fix that failure now, inside the same files contract, without removing or skipping tests or weakening assertions."]),
   "End with the same FIX_OUTCOME and COMMIT_MESSAGE lines."];
 
 /** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
@@ -497,18 +524,31 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     };
     const candidate = await checkout("head", head);
     const tracked = await git(candidate, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]);
-    const suites = fixRoundSuites(candidate, tracked, changed, round);
+    const { suites, importers, costs } = selectRoundSuites(candidate, tracked, changed, round);
     if (suites.length > 0) onSuitesStart(suites.length);
     selected = suites;
     const baselines = new Map<string, string>();
+    const overheads: number[] = [];
     let unmeasured: string | undefined;
     const reported = (tap: string, reason: string): boolean =>
       /^# tests [1-9]\d*$/m.test(tap) || (unmeasured ??= reason, false);
     for (const [index, suite] of suites.entries()) {
       ran = index;
+      if (importers.has(suite)) {
+        const left = remaining();
+        const needed = importersPastBudgetMs(suites.slice(index), costs,
+          overheads.reduce((sum, ms) => sum + ms, 0) / Math.max(1, overheads.length), left);
+        if (needed !== undefined) {
+          return { ...budgetEndedFixPreflight(`${suites.length - index} suite(s) that only import the change need about ${needed}ms, ` +
+            `past the ${left}ms left${ciAnswerMs === budget ? " before CI's own answer" : ""}`, suites, index), ...confirmationFields() };
+        }
+      }
       const moved = await movedHead();
       if (moved) return moved;
+      const suiteStarted = performance.now();
       const tap = await fixSuiteTap(candidate, suite, remaining, signal);
+      const measuredCost = costs.get(suite);
+      if (measuredCost !== undefined) overheads.push(Math.max(0, performance.now() - suiteStarted - measuredCost));
       completed = index + 1;
       if (!reported(tap, `${suite} did not report a completed test run`)) continue;
       // A cancelled test (a timeout, or a throwing hook cancelling its children) is attributed like a failed one.
@@ -7571,15 +7611,15 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       strikes = attempt;
       logFixDone(undefined, "commit_refused");
     };
-    // W1-T18453: before a typecheck-red refusal, the writer that made the commit gets its diagnostics once, in session.
+    // W1-T18453, W1-T19175: before a preflight refusal, the writer that made the commit gets its diagnostics once, in session.
     // `undefined` leaves the refusal standing; "refused" means the repair commit was itself refused and recorded.
-    const healRedTypecheck = async (head: string, detail: string): Promise<{ head: string } | "refused" | undefined> => {
+    const healRedPreflight = async (head: string, refusal: FixPreflightRefusal): Promise<{ head: string } | "refused" | undefined> => {
       if (!fixResult.sessionId || fixResult.isError) return undefined;
       try {
-        const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-typecheck`,
+        const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-${refusal.reason}`,
           systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
         const turn = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
-          ...fixArgs, promptTemplate: undefined, prompt: [prompt, ...typecheckRepairLines(detail)].join("\n"),
+          ...fixArgs, promptTemplate: undefined, prompt: [prompt, ...preflightRepairLines(refusal)].join("\n"),
           resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
         }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
         if (turn.kind !== "spawned" || turn.result.notStarted !== undefined) return undefined;
@@ -7607,13 +7647,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (await refuseRemovedProofAssertionsForNextStrike(repaired)) return "refused";
         return { head: repaired };
       } catch (error) {
-        // A repair turn that threw repaired nothing: `undefined` keeps the typecheck-red refusal, which records the diagnostics.
-        deps.say(`fix rung: the typecheck repair turn failed; refusing ${head.slice(0, 12)}: ${String(error).slice(0, 500)}`);
+        // A repair turn that threw repaired nothing: `undefined` keeps the refusal, which records the diagnostics.
+        deps.say(`fix rung: the ${refusal.reason} repair turn failed; refusing ${head.slice(0, 12)}: ${String(error).slice(0, 500)}`);
         return undefined;
       }
     };
     const refuseRedCandidate = async (head: string | undefined, scopeTypecheck?: PartialRepairTypecheck,
-      heal?: typeof healRedTypecheck): Promise<boolean> => {
+      heal?: typeof healRedPreflight): Promise<boolean> => {
       // A refused, unpublished commit stays in the checkout for the next worker to repair. Keep comparing
       // against the start before that commit so its newly red tests cannot become the retry's baseline.
       const start = preflightRefusedBaseSha ?? roundStartHeadSha;
@@ -7625,9 +7665,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         opts.fixPreflightBudgetMs,
         scopeTypecheck, opts.partialRepairTypecheck);
       let result = await preflight(head);
-      if (heal && result.outcome === "refused" && result.reason === "typecheck-red") {
+      if (heal && result.outcome === "refused") {
+        const refusal = result;
         const fields = { round_id: roundId, strike: attempt, head_sha: priorHeadSha, candidate_head_sha: head };
-        const healed = await heal(head, result.detail);
+        const healed = await heal(head, refusal);
         if (healed === "refused") {
           preflightRefusedBaseSha = start;
           return true;
@@ -7636,13 +7677,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           head = healed.head;
           expectedHeadShaForPush = head;
           result = await preflight(head);
+          // W1-T19175: only a full pass shows the red test green again; a re-check that ran short of it keeps the refusal.
+          if (refusal.reason === "affected-suite-red" && (result.outcome === "skipped" || result.outcome === "partial")) {
+            result = refusal;
+          }
           // The acceptance run measured the commit the repair replaced.
           if (result.outcome !== "refused" && outcome?.kind === "FIXED") {
             workerProofResults = await runWorkerAcceptanceProofs({ worktreePath: opts.worktreePath, headSha: head,
               criteria: unmet }, opts.workerProofIo);
           }
         }
-        deps.log("fix.typecheck_self_heal", { ...fields, repaired_head_sha: healed?.head,
+        deps.log(refusal.reason === "typecheck-red" ? "fix.typecheck_self_heal" : "fix.affected_suite_self_heal", { ...fields, repaired_head_sha: healed?.head,
           outcome: !healed ? "no-commit" : result.outcome === "refused" ? "still-red" : "healed" });
       }
       commitPreflight = { ...result, start_head_sha: start, head_sha: head };
@@ -8577,7 +8622,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       continue;
     }
     if (await refuseRemovedProofAssertionsForNextStrike(expectedHeadShaForPush)) continue;
-    if (await refuseRedCandidate(expectedHeadShaForPush, undefined, healRedTypecheck)) {
+    if (await refuseRedCandidate(expectedHeadShaForPush, undefined, healRedPreflight)) {
       if (preflightStandDown) return preflightStandDown;
       continue;
     }
