@@ -40,7 +40,9 @@ function executable(path: string, body: string): void {
 }
 
 /** A busy daemon at sha 1 that lacks the deploy logic of the install checkout at sha 2, three hours into its lag. */
-function laggingHost(t: TestContext, opts: { launchFileChanged?: boolean; requestFails?: boolean; launcher?: string } = {}) {
+function laggingHost(t: TestContext, opts: { launchFileChanged?: boolean; changedLaunchFile?: string; requestFails?: boolean; launcher?: string } = {}) {
+  // Only that one path differs between the daemon tree and the install head; the diff sees it only if the watchdog lists it.
+  const changedOnly = opts.changedLaunchFile === undefined ? "" : `case " \${*:6} " in *' ${opts.changedLaunchFile} '*) exit 1 ;; esac; `;
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}lag-restart-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, "state-root"), daemon = join(state, "remudero"), install = join(state, "daemon-install"), stubs = join(root, "stubs");
@@ -58,7 +60,7 @@ case "$1" in
   merge-base|merge) exit 1 ;;
   symbolic-ref) echo main ;;
   rev-parse) if [ "$2" = --show-toplevel ]; then echo "$tree"; elif [ "$tree" = '${daemon}' ]; then printf '%040d\\n' 1; else printf '%040d\\n' 2; fi ;;
-  diff) case "$*" in *' -- deploy/recycle-container.sh '*|*' -- deploy/runtime-env-vars.sh '*) printf '%s\\n' "\${@:6}" > '${compared}'; exit ${opts.launchFileChanged ? 1 : 0} ;; *--name-only*) : ;; *) exit 1 ;; esac ;;
+  diff) case "$*" in *' -- deploy/recycle-container.sh'*|*' -- deploy/runtime-env-vars.sh '*) printf '%s\\n' "\${@:6}" > '${compared}'; ${changedOnly}exit ${opts.launchFileChanged ? 1 : 0} ;; *--name-only*) : ;; *) exit 1 ;; esac ;;
   *) exit 2 ;;
 esac`);
   executable(join(stubs, "docker"), `case "$1" in
@@ -138,6 +140,23 @@ test("W1-T19450 criterion 3: a changed launch file, an unwritten request and an 
     assert.equal(host.recycles(), 1, `${why}\n${output}`);
     assert.deepEqual(host.requests(), [], why);
   }
+
+  // An ordinary merge that changes only deploy/runtime-env-vars.sh, which recycle-container.sh loads through a path
+  // variable. The launcher keeps the real script's own lines that load it, so the walk meets the shape it meets on a host.
+  const realLoad = readFileSync(join(REPO_ROOT, "deploy/recycle-container.sh"), "utf8").split("\n").filter((line) => line.includes("RUNTIME_ENV_VARS_FILE"));
+  assert.ok(realLoad.some((line) => /^\s*source\s+"\$\{RUNTIME_ENV_VARS_FILE\}"/.test(line)), "recycle-container.sh loads runtime-env-vars.sh through RUNTIME_ENV_VARS_FILE");
+  for (const [why, load] of [
+    ["runtime-env-vars.sh, as recycle-container.sh loads it", `${realLoad.join("\n")}\nfi`],
+    ["a helper loaded after then", 'HELPER="${SCRIPT_DIR}/runtime-env-vars.sh"\nif [ -f "${HELPER}" ]; then source "${HELPER}"; fi'],
+    ["a helper loaded inside braces", '[ -f "${SCRIPT_DIR}/runtime-env-vars.sh" ] && { . "${SCRIPT_DIR}/runtime-env-vars.sh"; }'],
+  ] as const) {
+    const host = laggingHost(t, { changedLaunchFile: "deploy/runtime-env-vars.sh", launcher: `#!/usr/bin/env bash\necho ran >> "$RMD_TEST_RECYCLED"\n${load}\nexit 0\n` });
+    const output = host.tick();
+    assert.ok(host.compared().includes("deploy/runtime-env-vars.sh"), `${why}: the watchdog diffs it\n${host.compared().join(" ")}`);
+    assert.equal(host.recycles(), 1, `${why}: a changed launch file recycles at once\n${output}`);
+    assert.deepEqual(host.requests(), [], `${why}: no restart in place is asked for`);
+    assert.match(host.mark(), / recycled$/);
+  }
 });
 
 test("W1-T19450 criterion 4: the launch files are recycle-container.sh and every script it loads", (t) => {
@@ -150,6 +169,11 @@ test("W1-T19450 criterion 4: the launch files are recycle-container.sh and every
   host.tick();
   assert.equal(host.requests().length, 1);
   assert.deepEqual(host.compared(), ["deploy/recycle-container.sh", ...[...expected, "deploy/late-loaded-helper.sh"].sort()]);
+  // Named by hand, not re-derived: the helpers recycle-container.sh loads only through a path variable.
+  for (const helper of ["deploy/runtime-env-vars.sh", "deploy/claude-directory.sh", "deploy/registry-shadow.sh"]) {
+    assert.ok(existsSync(join(REPO_ROOT, helper)), `${helper} is a real launch helper`);
+    assert.ok(host.compared().includes(helper), `the watchdog checks ${helper}, which recycle-container.sh loads through a variable`);
+  }
 
   const unreadable = laggingHost(t, { launcher: "#!/usr/bin/env bash\necho ran >> \"$RMD_TEST_RECYCLED\"\n" });
   unreadable.tick();

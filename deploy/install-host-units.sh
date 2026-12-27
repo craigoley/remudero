@@ -726,14 +726,15 @@ deploy_logic_lag_cleared() {
 # ships only by recycle. Fails when nothing it loads can be read.
 deploy_launch_paths() {
   local script="$CHECKOUT/deploy/recycle-container.sh" loaded
-  # Walk actual `source`/`.` commands, not every SCRIPT_DIR-looking token: helpers can be
-  # loaded through a path variable (runtime-env-vars.sh, claude-directory.sh, registry-shadow.sh).
+  # Walk actual `source`/`.` commands (after `&&`, `;`, `{`, `then`, `else`, `do` too): helpers can be loaded
+  # through a path variable (runtime-env-vars.sh, claude-directory.sh). A load it cannot resolve fails the walk.
   loaded="$(awk '
     { line[NR] = $0 }
     END {
       for (n = 1; n <= NR; n++) {
         command = line[n]
-        if (command !~ /(^[[:space:]]*|[;&|][[:space:]]*)(source|\.)[[:space:]]/) continue
+        if (command ~ /^[[:space:]]*#/) continue
+        if (command !~ /(^[[:space:]]*|[;&|][[:space:]]*|[{(][[:space:]]+|(^|[[:space:]])(then|else|do)[[:space:]]+)(source|\.)[[:space:]]/) continue
         if (match(command, /[A-Za-z0-9_-]+[.]sh/)) {
           print "deploy/" substr(command, RSTART, RLENGTH)
           continue
@@ -741,7 +742,7 @@ deploy_launch_paths() {
         sub(/^.*(source|\.)[[:space:]]+/, "", command)
         split(command, words, /[[:space:]]+/)
         variable = words[1]
-        gsub(/[{}\"]/, "", variable)
+        gsub(/[{}\";)]/, "", variable)
         if (substr(variable, 1, 1) == "$") {
           variable = substr(variable, 2)
           found = 0
