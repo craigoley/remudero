@@ -60,6 +60,7 @@ import {
   type LedgerUnionRecordReadOptions,
   ledgerStepsSeen,
   type LedgerStepsSeen,
+  ledgerLineDigests,
 } from "./ledger-union.js";
 import { noteLedgerColdReach } from "./ledger-cold-index.js";
 import {
@@ -2804,8 +2805,15 @@ export async function writeSpendPerMergedDays(opts: MeasurementCadenceReportOpts
   const days = finishedUtcDays(now.getTime(), SPEND_PER_MERGED_DAYS);
   const sinceTs = `${days.at(-1)!}T00:00:00.000Z`;
   let unread = 0;
-  const read = await readLedgerUnionRecords(opts.stateDir, { since: sinceTs, where: isSpendPerMergedInput,
-    onUnreadArchive: () => { unread++; }, onUnreadLive: () => { unread++; } });
+  const onUnread = { onUnreadArchive: () => { unread++; }, onUnreadLive: () => { unread++; } };
+  // OBSERVED 2026-12-27: each of four runs a day read seven days of archives for 384 to 627 s, also when every finished
+  // day had its row. So only the days' own rows are read first, and each archive keeps them.
+  const steps = [SPEND_PER_MERGED_DAILY_STEP];
+  const daily = await readLedgerUnionRecords(opts.stateDir, { since: sinceTs, step: steps, ...onUnread,
+    rotationLines: ledgerLineDigests(opts.stateDir, { holder: "spend-per-merged-days", version: "1", steps }) });
+  const have = new Set(daily.filter(row => typeof row.ts === "string" && row.ts >= sinceTs).map(row => row.day));
+  if (unread > 0 || days.every(day => have.has(day))) return [];
+  const read = await readLedgerUnionRecords(opts.stateDir, { since: sinceTs, where: isSpendPerMergedInput, ...onUnread });
   if (unread > 0) return [];
   const rows = read.filter(row => typeof row.ts === "string" && row.ts >= sinceTs);
   const recorded = new Set(rows.filter(row => row.step === SPEND_PER_MERGED_DAILY_STEP).map(row => row.day));
