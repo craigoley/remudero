@@ -15394,6 +15394,7 @@ export function censusMembershipCommand(
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
     if (report.candidateCoverage.length > 0) {
       console.log("  CANDIDATE census suite(s), unmodelled but population-walking:");
+      console.log("    These are repository-wide discoveries, not suites this diff was matched to; compare each walk with the changed-path count and entries above.");
       sayCensusList(report.candidateCoverage, full, (c) => console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`));
     }
     const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
