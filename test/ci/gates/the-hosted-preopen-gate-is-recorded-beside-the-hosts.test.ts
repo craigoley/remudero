@@ -6,6 +6,7 @@
  * and reads the fields of the `implement.preopen_gate` row it would write.
  */
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -18,7 +19,7 @@ import {
   HOSTED_GATE_ARTIFACT_MAX_BYTES, HOSTED_GATE_EVENT, HOSTED_GATE_JOB, HOSTED_GATE_REF_MAX_AGE_MS, HOSTED_GATE_REF_PREFIX, HOSTED_GATE_WORKFLOW,
   findSecretInNewCommits, hostedGateLedgerFields, hostedGateTarget, hostedSuitesArtifact, leakGrepPatterns, startHostedGate, type HostedGatePorts,
 } from "#src/lib/preopen-gate-hosted.js";
-import { HOSTED_LIMITS } from "#src/lib/nearby-suites.js";
+import { emptyReport, HOSTED_LIMITS } from "#src/lib/nearby-suites.js";
 import { hostedGateStanding } from "#src/lib/preopen-gate-health.js";
 import { classifyHostedGate, PREOPEN_GATE_STEP, preopenGateLedgerFields, runPreopenGate, type GateRun, type PreopenGateOptions, type PreopenGateResult } from "#src/lib/preopen-gate.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -26,6 +27,7 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 import {
   at, failedAt, HEAD, HOST_FAIL, HOST_PASS, hostedWorld, KEY, NOW, OTHER_HEAD, passed, storedZip, suiteJob, TARGET, zipOf, type Files, type World,
 } from "#test/helpers/hosted-gate-world.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function gateDeps(host: GateRun, extra: PreopenGateOptions = {}): PreopenGateOptions {
@@ -396,7 +398,7 @@ test("W1-T17962 criterion 5: the build's own ports push, list and delete the ref
   assert.ok((await run.readZip(["api", "repos/acme/core/actions/artifacts/9/zip"])).equals(zip), "a binary body survives the transport byte for byte");
 });
 
-interface Step { id?: string; uses?: string; run?: string; if?: string; with?: Record<string, unknown>; "continue-on-error"?: boolean; "timeout-minutes"?: number }
+interface Step { id?: string; uses?: string; run?: string; if?: string; with?: Record<string, unknown>; "continue-on-error"?: boolean; "timeout-minutes"?: number; "working-directory"?: string }
 
 test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret and saves no cache", () => {
   const text = readFileSync(join(REPO_ROOT, ".github/workflows", HOSTED_GATE_WORKFLOW), "utf8");
@@ -428,7 +430,7 @@ test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret
   // One part is the light gate, found by its job's name. The others never run its steps, nor it theirs.
   assert.deepEqual([job.name, job.strategy["fail-fast"]], ["${{ matrix.check }}", false]);
   assert.deepEqual(job.strategy.matrix.include.map(({ part, check }) => [part, check]), [
-    ["gate", HOSTED_GATE_JOB], ...["1/3", "2/3", "3/3"].map((part) => [part, `preopen-suites-hosted (${part})`]),
+    ["gate", HOSTED_GATE_JOB], ...["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"].map((part) => [part, `preopen-suites-hosted (${part})`]),
   ], "a harness that reads the first job reads the gate's");
   const only = (condition: string) => job.steps.filter((step) => step.if?.includes(`matrix.part ${condition} 'gate'`)).map((step) => step.id);
   assert.deepEqual([only("=="), only("!=")], [["gate", "collect"], ["plan", "suites", "report"]]);
@@ -442,7 +444,7 @@ test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret
     `${HOSTED_GATE_EVENT}-\${{ github.event.client_payload.gate_id }}`, `${HOSTED_GATE_EVENT}-\${{ github.event.client_payload.gate_id }}-suites-\${{ strategy.job-index }}`,
   ]);
   // The harness finds each part's report by the place of its job, which the workflow gives as strategy.job-index.
-  assert.deepEqual(job.strategy.matrix.include.slice(1).map(({ part }) => hostedSuitesArtifact("id", part)), [1, 2, 3].map((place) => `${HOSTED_GATE_EVENT}-id-suites-${place}`));
+  assert.deepEqual(job.strategy.matrix.include.slice(1).map(({ part }) => hostedSuitesArtifact("id", part)), [1, 2, 3, 4, 5, 6].map((place) => `${HOSTED_GATE_EVENT}-id-suites-${place}`));
   for (const step of [scripts.find((script) => script.includes("receipt.json"))!, job.steps.find((step) => step.id === "report")!.run!]) {
     assert.match(step, /! -L "\$file" \] && \[ "\$\(stat -c %s "\$file"\)" -le 1048576 \]/, "no link and no large file is uploaded");
   }
@@ -451,6 +453,54 @@ test("W1-T17962 criterion 6: the workflow has a read-only token, names no secret
   for (const step of job.steps) assert.equal(step["continue-on-error"], true);
   for (const step of job.steps.slice(1)) assert.match(step.if ?? "", /steps\.\w+\.outcome == 'success'/, "no step runs past a failed one");
   assert.ok(job.steps.every((step) => (step["timeout-minutes"] ?? 0) < 15), "a gate cut off still uploads its step log");
+});
+
+const hostedSteps = (): Step[] => {
+  const workflow = parse(readFileSync(join(REPO_ROOT, ".github/workflows", HOSTED_GATE_WORKFLOW), "utf8")) as { jobs: Record<string, { steps: Step[] }> };
+  return Object.values(workflow.jobs)[0]!.steps;
+};
+
+test("the hosted pre-open run fetches every commit, but not the old versions of its files", () => {
+  const head = hostedSteps().find((step) => step.id === "head")!;
+  assert.deepEqual([head.with?.["fetch-depth"], head.with?.filter], [0, "blob:none"]);
+});
+
+test("the hosted pre-open run fetches the versions its checks compare with before a check needs them", (t) => {
+  const origin = gitRepo({ scope: t, seedCommit: false, kind: "hosted-compared" });
+  const commit = (path: string, text: string): string => {
+    writeFileSync(join(origin.dir, path), text);
+    origin.git("add", path);
+    origin.git("commit", "-qm", `${path} is ${text}`);
+    return origin.git("rev-parse", `HEAD:${path}`).trim();
+  };
+  const old = commit("shared.txt", "first");
+  const atMergeBase = commit("shared.txt", "at the merge base");
+  origin.git("switch", "-qc", "run-build");
+  commit("shared.txt", "the build's");
+  origin.git("switch", "-q", "main");
+  const onMain = commit("later.txt", "main's own, after the branch");
+  origin.git("config", "uploadpack.allowFilter", "true");
+
+  const checkout = join(ownedFixtureDir(t, "hosted-compared-checkout").dir, "head");
+  execFileSync("git", ["clone", "-q", "--filter=blob:none", "--branch", "run-build", `file://${origin.dir}`, checkout], { stdio: "pipe" });
+  const isHere = (blob: string): boolean => execFileSync("git", ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], { cwd: checkout, encoding: "utf8" }).includes(blob);
+  assert.deepEqual([old, atMergeBase, onMain].map(isHere), [false, false, false], "positive control: the light checkout lacks them all");
+  const step = hostedSteps().find(({ id }) => id === "compared")!;
+  assert.equal(step["working-directory"], "head");
+  execFileSync("bash", ["-euo", "pipefail", "-c", step.run!], { cwd: checkout, stdio: "pipe" });
+  assert.deepEqual([old, atMergeBase, onMain].map(isHere), [false, true, true], "what a check compares with is here, and nothing older");
+});
+
+test("the hosted pre-open run spreads its suites over six parts, and the harness reads every part's report", async () => {
+  const workflow = parse(readFileSync(join(REPO_ROOT, ".github/workflows", HOSTED_GATE_WORKFLOW), "utf8")) as { jobs: Record<string, { strategy: { matrix: { include: Array<{ part: string; check: string }> } } }> };
+  const parts = Object.values(workflow.jobs)[0]!.strategy.matrix.include.map(({ part }) => part).filter((part) => part !== "gate");
+  assert.deepEqual(parts, ["1/6", "2/6", "3/6", "4/6", "5/6", "6/6"]);
+  const reports = Object.fromEntries(parts.map((part) => [part, (id: string) =>
+    storedZip({ "suites.json": JSON.stringify({ ...emptyReport(id, { head_sha: HEAD, base_sha: KEY.base, part, predicted_ms: 1, left_out: [] }, "x"), result: "pass", reason: undefined }) })]));
+  const { row } = await gateBeside({ suites: reports, suiteJobs: parts.map((part) => suiteJob(part)) });
+  assert.equal(row.suites_outcome, "passed", String(row.suites_reason));
+  const oneMissing = await gateBeside({ suites: Object.fromEntries(Object.entries(reports).slice(0, 5)), suiteJobs: parts.map((part) => suiteJob(part)) });
+  assert.match(String(oneMissing.row.suites_reason), /part 6\/6/);
 });
 
 test("W1-T17962 criterion 7: invariant:host-decides: every check the host runs today still runs and the host's answer alone decides", async () => {
