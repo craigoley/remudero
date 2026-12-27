@@ -213,6 +213,17 @@ test("W1-T9092: the process entry is its argv[1] relative to the repository", ()
   tree.cleanup();
 });
 
+test("a comment opened on a line that names a file hides none of the imports below it", async () => {
+  const tree = seedTree();
+  writeFileSync(join(tree.dir, ENTRY),
+    '/** Reads the words "src/lib/unloaded.ts" holds,\n * line by line. */\nimport { loaded } from "./lib/loaded.js";\nexport const run = () => loaded();\n');
+  tree.git("commit", "--quiet", "-am", "open a comment beside a path");
+  const closure = await daemonProcessClosure(daemonClosureGit(tree.dir), tree.git("rev-parse", "HEAD"), ENTRY);
+  assert.ok(closure.status === "read" && closure.paths.has("src/lib/loaded.ts"), "the import below the comment is in the closure");
+  assert.ok(closure.status === "read" && !closure.paths.has("src/lib/unloaded.ts"), "a path named only in the comment is not");
+  tree.cleanup();
+});
+
 test("W1-T9092: the closure contains every metafile input", async () => {
   // The oracle: esbuild bundles the daemon's real entry and lists each module it loads. The closure, read from HEAD
   // by git alone, must hold all of them, or a change to a loaded module would read as immaterial.

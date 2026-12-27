@@ -6,6 +6,12 @@ import { buildAffectedSuitesGraphInTurns } from "./affected-suites.js";
 const MODULE_EDGE_LINE = "(from[[:space:]]*['\"]|import[[:space:]]*\\(|import[[:space:]]+['\"]|require[[:space:]]*\\(|['\"`](src|scripts|bin|test)/)";
 const CLOSURE_ROOTS = ["src", "scripts", "bin", "test"];
 
+/** Whether a line opens a block comment and leaves it open. A `git grep` for edge lines hands over that line without the
+ *  ones that close the comment, so joined with the rest it would hide every import below it (#24696). */
+export function onlyOpensAComment(line: string): boolean {
+  return /^\s*\/\*(?!.*\*\/)/.test(line);
+}
+
 type GitText = (args: string[]) => Promise<string>;
 /** Each file of one commit, with the files it imports or names. */
 type ImportGraph = ReadonlyMap<string, readonly string[]>;
@@ -27,6 +33,7 @@ async function readImportGraph(gitText: GitText, rev: string): Promise<ImportGra
     const at = rest?.indexOf(":") ?? -1;
     if (rest === undefined || at < 0) continue;
     const text = rest.slice(at + 1);
+    if (onlyOpensAComment(text)) continue;
     const reread = [...text.matchAll(/\bfrom\s*["']([^"']+)["']/g)].map((m) => `import "${m[1]}";`).join("\n");
     files.set(rest.slice(0, at), `${files.get(rest.slice(0, at)) ?? ""}${text}\n${reread}\n`);
   }

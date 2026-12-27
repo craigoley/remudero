@@ -68,3 +68,10 @@ test("a failed read and a name that can move are read again", async () => {
   for (let ask = 0; ask < 2; ask++) assert.deepEqual(await importClosureAt("/repo-four", git.text, ["origin/main"], ASKED), REACHED);
   assert.deepEqual(git.listed, [sha("c"), sha("c"), "origin/main", "origin/main"]);
 });
+
+test("a comment opened on an edge line hides none of the imports below it in a test's import graph", async () => {
+  const git = fakeGit();
+  const commented = async (args: string[]): Promise<string> =>
+    (await git.text(args)).replace(/^([^:\n]+:src\/a\.ts:)/m, '$1/** Reads the words "src/gone.ts" holds,\n$1');
+  assert.deepEqual(await importClosureAt("/repo-six", commented, [sha("e")], ASKED), REACHED);
+});
