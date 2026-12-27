@@ -189,7 +189,7 @@ import {
   writeProviderRoutingPolicyOverride,
   type ProviderRoutingPolicyOverrideInput,
 } from "./provider-routing-policy.js";
-import { appendLedger, setLedgerRotationRole, type LedgerRotationRole } from "./ledger.js";
+import { appendLedger, holdLedgerRotationBackstop } from "./ledger.js";
 import { createServeDemand, recordServeRequest, type ServeDemandOptions } from "./serve-demand.js";
 import { committedViewBody, createReadDeadline, readDeadlineConfig, withReadDeadline } from "./serve-read-deadline.js";
 import { startServeThreadLoad, type ServeThreadLoadOptions } from "./serve-thread-load.js";
@@ -3530,15 +3530,9 @@ export function startIncidentInvariantsMonitor(
   }, { stallProfiler });
 }
 
-let activeServeAssemblies = 0;
-let priorRotationRole: LedgerRotationRole;
-
 function assembleServeServer(deps: ServeDeps): ServeServerAssembly {
   // W1-T13236: standby can append during assembly, before the main listener starts.
-  if (activeServeAssemblies++ === 0) priorRotationRole = setLedgerRotationRole("backstop-only");
-  const releaseRotationRole = (): void => {
-    if (--activeServeAssemblies === 0) setLedgerRotationRole(priorRotationRole);
-  };
+  const releaseRotationRole = holdLedgerRotationBackstop();
   try {
     return wireServeServer(deps, releaseRotationRole);
   } catch (error) {

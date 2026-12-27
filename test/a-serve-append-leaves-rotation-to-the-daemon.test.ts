@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { daemonBoot } from "#src/lib/daemon.js";
-import { appendLedger, LEDGER_ROTATION_BACKSTOP_MULTIPLIER, ledgerRotationRole, setLedgerRotationRole } from "#src/lib/ledger.js";
+import { appendLedger, holdLedgerRotationBackstop, LEDGER_ROTATION_BACKSTOP_MULTIPLIER, ledgerRotationRole } from "#src/lib/ledger.js";
 import { buildReadyServeServer, buildServeServer, CONSOLE_SHA_UNKNOWN, type ServeDeps } from "#src/lib/serve.js";
 import { withTempDir } from "#src/lib/tmp.js";
 
@@ -23,8 +23,7 @@ function fillPast(path: string, bytes: number): void {
 }
 
 test("W1-T13236 criterion 1: a backstop-only process rotates past the backstop, not at the ceiling", async (t) => {
-  const prior = setLedgerRotationRole("backstop-only");
-  t.after(() => setLedgerRotationRole(prior));
+  t.after(holdLedgerRotationBackstop());
   await withTempDir("rotation-role", async (dir) => {
     const path = join(dir, "ledger.ndjson");
     fillPast(path, CEILING * 2);
