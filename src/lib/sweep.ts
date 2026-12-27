@@ -2570,6 +2570,7 @@ export const SWEEP_EFFECT_SURFACE = [
   // W1-T3390 — the plan-only shard-repair rung, dispatched once the body-repair budget above is spent and the caller has wired it (see planCappedRepair, classify.ts).
   "dispatchPlanOnlyRepair",
   "escalate",
+  "escalateRepeat",
   "fixOwnerReclaimableAtHold", // W1-T7998
   "fixDispatchFleetHold", // W1-T11168
   "fixDispatchCauseProbe", // W1-T13750
@@ -3349,6 +3350,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "dispatchFix"
   | "dispatchPlanOnlyRepair"
   | "escalate"
+  | "escalateRepeat"
   | "fixOwnerReclaimableAtHold"
   | "fixDispatchFleetHold"
   | "fixDispatchCauseProbe"
@@ -5358,6 +5360,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // An unreadable owner has the remedy a kept one has: the hold and its single escalation stand.
         return false;
       }
+    },
+    escalateRepeat: async (pr, disposition, reason, streak, bound) => {
+      const question = renderRepeatEscalationQuestion(pr, disposition, reason, streak, bound);
+      const summary = `PR ${pr.prUrl} repeat disposition: ${disposition}`;
+      const issues = issuesImpl ?? ghIssueGatewayAsync(owner, repo);
+      await escalateAsync({
+        class: "MANUAL", taskId: escalationTaskIdFor(pr), runId, headSha: pr.headSha, cause: "stage-stall",
+        summary, detail: question.question,
+        options: question.resolutions.map(r => ({ label: r.label, detail: r.detail })),
+        recommendation: question.resolutions[1].label,
+      }, { issues: { ...issues,
+        // Repeat questions never join repair questions or another disposition's thread.
+        ...(issues.listOpen ? { listOpen: async (label: string) => (await issues.listOpen!(label))
+          .filter(issue => issue.title === `[MANUAL] ${escalationTaskIdFor(pr)}: ${summary}`) } : {}),
+      }, ledgerPath, runId });
     },
     escalate: (pr, reason, question) => {
       const logged = appendQuestion(repoRoot, toQuestionEntry(question, new Date().toISOString()));
@@ -18445,8 +18462,7 @@ export function repeatDispositionStreaksFromLedger(lines: ReadonlyArray<Record<s
 
 /** Render the repeat-bound trip as a {@link ClarificationQuestion}: with no single unmet criterion
  *  to point at, the two resolutions name the honest outcomes of a verdict that is not disputed,
- *  only stuck repeating. W1-T2381: NO PRODUCTION CALLER — retained because it is exported and
- *  pinned by a test. */
+ *  only stuck repeating. */
 export function renderRepeatEscalationQuestion(
   pr: OpenPrView,
   disposition: Disposition,
@@ -21162,6 +21178,8 @@ export interface SweepDeps {
    *  {@link ClarificationQuestion}: the real wiring logs it to the §2 backlog AND uses `escalate()`
    *  as the notification transport, carrying the same two resolutions as its options. */
   escalate: (pr: OpenPrView, reason: string, question: ClarificationQuestion) => void | Promise<void>;
+  /** Notify the operator about an unchanged disposition independently of repair questions. */
+  escalateRepeat?: (pr: OpenPrView, disposition: Disposition, reason: string, streak: number, bound: number) => void | Promise<void>;
   /** W1-T7998: re-asks the claim path's local owner decision for a held decline; true = recoverable now. */
   fixOwnerReclaimableAtHold?: (pr: OpenPrView, decline: Record<string, unknown>) => boolean | Promise<boolean>;
   /** W1-T1223 — re-queue ONE cancelled required check's JOB
@@ -33814,15 +33832,11 @@ async function runSweepPinned(
     // already fired this run's escalation, the "stays quiet until the head moves" half of the acceptance criteria.
     if (repeatBoundTripped && !repeatAlreadyEscalated && !deps.dryRun && !isContradictory) {
       try {
-        // W1-T2381: THE LEDGER ROW IS THE WHOLE OUTPUT — no `deps.escalate()` call. The dedup key
-        // is task+head+cause and never the repeat condition, so routing the trip to the issue surface landed comments on issues titled for a different cause. THE SURFACE IS
-        // `digest.ts`. // Why: measured over eight trips — docs/forensics/sweep.md.
+        await deps.escalateRepeat?.(pr, disposition, reason, repeatStreak, policy.repeatDispositionBound);
         log("sweep.repeat_escalated", { pr_number: pr.prNumber, disposition, streak: repeatStreak, head_sha: pr.headSha });
         repeatEscalatedNow = true;
       } catch (e) {
-        // W1-T254 per-PR throw containment, KEPT after the escalate call was removed: the remaining
-        // `log` is a real ledger append and can still throw on I/O, and one PR's failed write must
-        // never take the whole pass. `repeatEscalatedNow` stays false, so the next pass tries again.
+        // Failed delivery or logging stays retryable without aborting other PRs.
         log("sweep.repeat_escalate_failed", { pr_number: pr.prNumber, error: String((e as Error)?.message ?? e) });
       }
     }
