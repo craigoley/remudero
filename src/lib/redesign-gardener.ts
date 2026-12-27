@@ -728,7 +728,9 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   const proofLines = [...next.matchAll(/^ {6}proof:.*$/gm)];
   if (proofLines.length !== (before[0]!.acceptance ?? []).length && edit.proofs.length > 0) return { refused: "a proof is not on one line" };
   for (const { criterion, proof } of [...edit.proofs].sort((a, b) => b.criterion - a.criterion)) {
-    const line = proofLines[criterion - 1]!;
+    const line = proofLines[criterion - 1];
+    // The inventory dry run reaches this before redesignEditRefusal range-checks the judge's answer.
+    if (line === undefined) return { refused: `proof for criterion ${criterion}, which the task does not have` };
     next = next.slice(0, line.index) + `      proof: ${JSON.stringify(proof)}` + next.slice(line.index + line[0].length);
   }
   // The reason is one line of the scalar: a newline in it would end the block and start a new key.
