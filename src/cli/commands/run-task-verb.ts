@@ -3617,11 +3617,13 @@ async function normalizeOpsRunPrPublication(
       throw new Error("ops publication has no matching public PR identity");
     }
     const fetchBody = async (): Promise<string> => {
-      const value = await ghJsonAsync(["pr", "view", prUrl, "--json", "body"], undefined, undefined, { fresh: true });
-      if (typeof value !== "object" || value === null || !("body" in value) || typeof value.body !== "string") {
+      // Read over REST, like the write below. `gh pr view` spends the GraphQL limit, which ran out on 2026-12-27 and failed
+      // four finished builds here. REST answers null for an empty body.
+      const value = await ghJsonAsync(["api", `repos/${target.owner}/${target.repo}/pulls/${target.number}`], undefined, undefined, { fresh: true });
+      if (typeof value !== "object" || value === null || !("body" in value) || (typeof value.body !== "string" && value.body !== null)) {
         throw new Error("ops publication body is unreadable");
       }
-      return value.body;
+      return value.body ?? "";
     };
     const body = await fetchBody();
     const publication = opsRunPublication(canonical.taskId, canonical.title, canonical.criteria);
