@@ -30,11 +30,12 @@ import { systemClock, type Clock } from "./clock.js";
 import type { Config } from "./config.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { JUDGE_REPLAY_DECISION_ROLE_PREFIX } from "./judge-replay-batch.js";
-import { growCapturedRiskCorpus, hasCapturedRiskInputs, TYPED_ANSWER_OUTCOME_MAP } from "./judge-replay-settled-corpus.js";
+import { growCapturedRiskCorpus, hasCapturedRiskInputs, TYPED_ANSWER_OUTCOME_MAP, updateRiskCases } from "./judge-replay-settled-corpus.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { JUDGE_PRIMARY_ANSWERED_STEP } from "./judge-primary-step.js";
+import { RISK_CASE_KINDS, RISK_CASE_STEPS } from "./risk-judge-cases.js";
 import { JUDGE_SHADOW_COMPARED_KEY } from "./risk-judge.js";
 import {
   emptyRiskStopFold, foldRiskStopRow, isOwnRiskRuling, RISK_STOP_LABEL_STEP, riskStopFoldFromJson, riskStopFoldToJson, riskStopReport,
@@ -58,18 +59,27 @@ export async function growPrivateRiskReplayAtMeasurement(config: Config, clock: 
     if (!hasCapturedRiskInputs(location)) return;
     const read = await readLedgerUnionRawLinesAsync(location.stateDir, {
       refuseIncomplete: true,
-      step: ["shadow_judge.paired", VERDICT_OUTCOME_STEP],
+      step: [...RISK_CASE_STEPS],
     });
     if (!read.ok) { record({ status: "refused", reason: "ledger-unavailable" }); return; }
     const evidence = emptyJudgeVerdictFold();
+    const rows: Record<string, unknown>[] = [];
     for (const line of read.rawLines) {
       const row = JSON.parse(line) as Record<string, unknown>;
+      rows.push(row);
       if (row.step === VERDICT_OUTCOME_STEP || (row.step === "shadow_judge.paired" && row.surface === "risk")) {
         foldJudgeVerdictRow(evidence, row);
       }
     }
     const grown = growCapturedRiskCorpus(location, evidence);
     summary = { status: "measured", added: grown.added, replaced: grown.replaced, skipped: grown.skipped, cases: grown.cases.length };
+    // W1-T19186: the cases a new instruction or limit for the risk judge is tried on. Counts only, with no pull request.
+    const risk = updateRiskCases(location, rows, clock.now());
+    const kinds = risk.cases.map(item => item.kind);
+    summary.risk_cases = {
+      ...Object.fromEntries(RISK_CASE_KINDS.map(kind => [kind, kinds.filter(k => k === kind).length])),
+      planted_twins: risk.twins, without_prompt: risk.withoutPrompt, prompts_pruned: risk.pruned,
+    };
   } catch {
     // The private path, input and filesystem error never become part of a public report.
     summary = { status: "refused", reason: "private-corpus-unavailable" };

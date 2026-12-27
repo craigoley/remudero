@@ -153,7 +153,7 @@ test("W1-T18641 criterion 2: the next sample after the lane rebuilt the view is 
   await f.paint(HOST.view, HOST.key);
   f.sleepLane();
   f.lanes.shadow(served(2));
-  f.lanes.want("wake", "");
+  f.lanes.read(`/v1/views/${HOST.view}`);
   f.lanes.shadow(served(3));
   f.lanes.shadow(FAST);
   await until(() => f.rows("fixture.shadow").some((row) => row.view === FAST.view));

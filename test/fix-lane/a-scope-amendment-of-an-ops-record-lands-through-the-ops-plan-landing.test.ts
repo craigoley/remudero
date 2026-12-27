@@ -5,8 +5,10 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
-import type { TaskFilesLandingResult, TaskFileInput } from "#src/lib/feedback-landing.js";
+import { landTaskFilesAsync, stagedTaskFiles, type TaskFilesLandingResult, type TaskFileInput } from "#src/lib/feedback-landing.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import type { OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
+import { readOpsCheckoutAtMain } from "#src/lib/ops-checkout-at-main.js";
 import { readScopeVoidedApprovals, SCOPE_VOIDED_APPROVALS_FILE } from "#src/lib/machine-filing-judge.js";
 import { operatorReleasePin } from "#src/lib/operator-release.js";
 import { mergePlanBlobs, parseTasksFromYaml } from "#src/lib/plan.js";
@@ -170,7 +172,7 @@ function fixture(t: TestContext, { opsText = record(), requested = [shared] } = 
     const result = await runFixRung(options);
     return { result, task: options.task };
   };
-  return { root, repo, ops, opsDir, head, pin, state, round, rows, inputs, publicWrites, mergedReads,
+  return { root, repo, ops, opsDir, opsOrigin, publisher, head, pin, state, round, rows, inputs, publicWrites, mergedReads,
     mergeReads, updates, observedWorkerFiles, scopeRows: () => rows.filter((row) => row.step === "fix.scope_amendment") };
 }
 
@@ -215,6 +217,37 @@ test("W1-T15229 criterion 1: the fix round lands the pinned ops record and recor
   assert.deepEqual([created?.catalog, created?.amendmentUrl, created?.amendmentNumber, created?.recovery_status],
     ["ops", opsUrl, 17, "saved"]);
   assert.deepEqual(f.publicWrites, []);
+});
+
+test("an ops scope amendment built on a record ops main moved after its read lands nothing through the real plan landing", async t => {
+  const f = fixture(t);
+  const movedText = record().replace("title: scope fixture", "title: moved after the read");
+  const ghCalls: string[][] = [];
+  const reads: string[] = [];
+  let moved = "";
+  await f.round({
+    io: { readRecord: async (at) => {
+      const { sha, files } = await readOpsCheckoutAtMain(at.checkoutDir, { paths: [recordPath] },
+        (args) => hostWorktreeGitAsync(at.checkoutDir, args));
+      reads.push(sha);
+      put(f.publisher.dir, recordPath, movedText);
+      moved = commit(f.publisher, "move the ops record after the read");
+      f.publisher.git("push", "--quiet", "origin", "main");
+      return { path: recordPath, text: files.get(recordPath)!.text, pin: sha };
+    } },
+    // The real landing, with GitHub recorded. Live writes are allowed so a missing guard would push to the fixture origin.
+    landTaskFiles: (dir, inputs, opts) => withLiveWritesAllowed(() => landTaskFilesAsync(dir, inputs, {
+      ...opts, gh: (args) => { ghCalls.push(args); return args[1] === "create" ? opsUrl : "[]"; },
+    })),
+  });
+  assert.deepEqual(reads, [f.pin]);
+  const row = f.scopeRows().at(-1);
+  assert.deepEqual([row?.outcome, row?.reason, row?.detail], ["refused", "ops-landing-failed", "ops-status-source-moved"]);
+  assert.ok(f.scopeRows().every((entry) => entry.identity_key === undefined));
+  assert.deepEqual(ghCalls, []);
+  assert.equal(f.opsOrigin.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"), `refs/heads/main ${moved}`);
+  assert.equal(f.opsOrigin.git("show", `main:${recordPath}`), movedText.trim());
+  assert.deepEqual(stagedTaskFiles(f.root), []);
 });
 
 test("W1-T15229 criterion 2: merged ops scope waits for the catalog and restores work on the same head", async t => {

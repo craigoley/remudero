@@ -20,6 +20,8 @@
 # and both tasks merged on sibling runs (#23391, #23497), so both fires are retries, not verdicts.
 # R139: W1-T18853's recon reports measureGateFireRates counting a run cancelled by a newer push as red minutes, so the
 # scout files remedy tasks for a non-execution no code can fix (a cancelled run is no observation).
+# R147: W1-T19175's recon reports `fix.typecheck_self_heal` writing `healed` when its second typecheck was skipped: a pass
+# on its own non-execution, this record's mirror. The degraded-success miner printed nothing that cycle.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open

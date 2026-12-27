@@ -135,7 +135,7 @@ test("W1-T11937 criterion 2: the first read after the lane ended restarts it, is
   await until(() => r.heavyThreads().length === 0, "the idle lane ended");
   const started = r.said("fixture.started").filter((row) => row.lane === "heavy").length;
 
-  assert.deepEqual(r.lanes.read("/v1/now"), { woke: "restarted" }, "the read tells its caller it restarted the lane");
+  assert.deepEqual(r.lanes.read("/v1/views/now"), { woke: "restarted" }, "the read tells its caller it restarted the lane");
   r.advance(250);
   await until(() => r.rows("read_model.view_lane_restarted").length === 1, "the restart's first paint was logged");
   assert.deepEqual(r.rows("read_model.view_lane_restarted"), [{ lane: "heavy", firstPaintMs: 250, units: 1 }]);
@@ -143,8 +143,8 @@ test("W1-T11937 criterion 2: the first read after the lane ended restarts it, is
   assert.equal(r.heavyThreads().length, 1);
   // The stand-in paints BEFORE it logs the unit it was handed, so the paint's row can be seen first.
   await until(() => r.said("fixture.lane").filter((row) => row.lane === "heavy").length >= 2, "the restarted lane is handed the units it held");
-  await until(() => r.said("fixture.read").some((row) => row.lane === "heavy" && row.path === "/v1/now"), "the restarted lane is sent the read");
-  assert.deepEqual(r.lanes.read("/v1/now"), { woke: "none" }, "a read of a running lane restarts nothing");
+  await until(() => r.said("fixture.read").some((row) => row.lane === "heavy" && row.path === "/v1/views/now"), "the restarted lane is sent the read");
+  assert.deepEqual(r.lanes.read("/v1/views/now"), { woke: "none" }, "a read of a running lane restarts nothing");
 });
 
 test("W1-T11937 criterion 3: a heavy lane mid-build is never ended, and the idle window is the declared ten-minute constant", async (t) => {
@@ -196,7 +196,7 @@ test("W1-T11937 criterion 4: a lane that fails to restart reports it to the call
 
   // A restart that cannot construct its thread fails in the read's own call.
   r.options.workerUrl = new URL("http://invalid.example/lane.mjs");
-  const refused = r.lanes.read("/v1/now");
+  const refused = r.lanes.read("/v1/views/now");
   assert.equal(refused.woke, "failed");
   assert.match((refused as { error: string }).error, /scheme/i, "the caller is told why the restart failed");
   assert.deepEqual(r.rows("read_model.view_lane_restart_failed").map((row) => row.lane), ["heavy"]);
@@ -204,13 +204,13 @@ test("W1-T11937 criterion 4: a lane that fails to restart reports it to the call
 
   // A restart whose thread dies before its first paint is ledgered, and leaves the lane to the next read.
   r.options.workerUrl = r.dyingUrl;
-  assert.deepEqual(r.lanes.read("/v1/now"), { woke: "restarted" });
+  assert.deepEqual(r.lanes.read("/v1/views/now"), { woke: "restarted" });
   await until(() => r.rows("read_model.view_lane_restart_failed").length === 2, "the dying restart was reported");
   assert.deepEqual(r.rows("read_model.view_lane_restart_failed")[1], { lane: "heavy", code: 5 });
   assert.deepEqual(r.rows("read_model.views_exited"), [], "a failed restart is not scheduled as a death's respawn");
 
   r.options.workerUrl = r.laneUrl;
-  assert.deepEqual(r.lanes.read("/v1/now"), { woke: "restarted" }, "the next read retries the restart");
+  assert.deepEqual(r.lanes.read("/v1/views/now"), { woke: "restarted" }, "the next read retries the restart");
   await until(() => r.rows("read_model.view_lane_restarted").length === 1, "the retried restart painted");
   assert.equal(r.heavyThreads().length, 1);
 });
@@ -361,7 +361,7 @@ test("W1-T18498 criterion 2: a comparison wake is no Console read, and a read du
   r.check();
   await until(() => r.handed().length === 1, "the wake built its view");
   r.advance(READ_MODEL_SWITCH_RECHECK_MS);
-  assert.deepEqual(r.lanes.read("/v1/now"), { woke: "none" }, "the lane is awake already");
+  assert.deepEqual(r.lanes.read("/v1/views/versions"), { woke: "none" }, "the lane is awake already");
   await until(() => r.handed().length === 4, "the read hands it the units it slept on");
   assert.deepEqual(r.handed().slice(1), ["now@core", "now@site", "agent@core"]);
   await until(() => r.rows("read_model.view_lane_restarted").length === 2, "their first paint is logged");
