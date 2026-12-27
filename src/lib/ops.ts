@@ -664,8 +664,8 @@ export function staleAlertFeedbackIds(
 
 /**
  * The below-floor retirements to undo: the alert is inside the floor again and the record is still
- * the one this reconciler retired. A record the landing merge rule would refuse to move back to
- * `new` is warned about and left unledgered, so no line claims a recapture that cannot land.
+ * the one this reconciler retired. A move to `new` the landing merge rule refuses is warned about and
+ * left unledgered; it is judged on the checkout's copy, so a landed, unsynced retirement is missed.
  */
 function recapturableAlertFeedbackIds(
   root: string,
