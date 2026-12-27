@@ -24,8 +24,8 @@ export function modelTrialFaults(trial: ModelTrial, today: ModelTrialResult, ear
   const faults: string[] = [];
   const daysBefore = (day: string): number => (Date.parse(today.day) - Date.parse(day)) / DAY_MS;
   const arms = [today.arms.baseline, today.arms.candidate];
-  // Past its stop date a trial takes no new task by design; it only waits for the last ones to settle.
-  if (today.day <= trial.decision.stopOn && daysBefore(trial.startedOn) >= STARVED_DAYS) {
+  // Past its stop date, or once it has handed its tasks over, a trial takes no new one by design; it only waits for the last ones to settle.
+  if (today.handed_over === undefined && today.day <= trial.decision.stopOn && daysBefore(trial.startedOn) >= STARVED_DAYS) {
     // A trial that waits for another has only sealed builds, so those are its tasks until the first live one.
     const waiting = trial.after !== undefined && live(today) === 0;
     const taken = waiting ? trialPairs : live;

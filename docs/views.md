@@ -33,6 +33,33 @@ envelope (`generatedAt`, `asOf`, `sources[].asOf`); a consumer derives a duratio
 time in `data` that moves only when its event does (a run's `startedAt`). Otherwise every
 re-materialize and every restart would look like a change to every open console.
 
+## Retirement reports
+
+While listening, Serve checks retirement evidence hourly and appends `view.retirement_gate` to its
+ledger once per UTC day per retirement, and sooner when the answer or missing conditions change.
+A same-day restart reads the previous reports to avoid repeating them. Changing only a last-read
+timestamp does not repeat an unchanged answer.
+
+| Retirement | Replacement views | Old paths checked |
+|---|---|---|
+| W1-T5061, Console snapshot cache | now, inbox, feedback, host, repositories, workstreams | status, recent, inbox, daemon-health, repos, repos/summary, feedback, operator-activity |
+| W1-T5062, Serve rotation memos | agent, actions, workstreams, inbox, host | action-results, operator-activity, inbox/attention-census, self-measurement, operator-agent/* |
+| W1-T5063, repository ledger index | repositories | repos, repos/summary |
+| W1-T5065, analytics caches | analytics (including stored usage) | analytics |
+
+Paths in the table have the `/v1/` prefix. Per-instance copies also count. `met` requires seven
+days of effective serving without a demotion, at least one Console read of **each** replacement
+inside that same window, and no Console reads of any old path. Fleet reads do not affect that
+answer. The evidence comes from mode-change ledger rows and the route rollup's per-consumer
+`lastAt`, including the active hour and each view answered within a batch request.
+
+`not_met` names every missing condition with its view or path, reason and `lastSeenAt` (`null`
+when never observed). `unknown` means evidence could not be read or cannot establish the full
+seven days. Missing or damaged rollup files, unreadable ledger sources, gaps in the hourly
+coverage and missing mode history never establish a measured zero. Reports contain `asOf` and
+`windowStart` so their window can be checked. These rows describe evidence; they change no
+switch, remove no route and release no hold.
+
 ## Source freshness (Phase 4)
 
 Each `sources[]` entry carries structured fields beside `name`, `asOf`, `state` and `reason` (all optional,
