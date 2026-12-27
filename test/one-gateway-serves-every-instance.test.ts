@@ -15,10 +15,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { daemonInstanceRegistryPath } from "#src/lib/deployer.js";
+import { daemonInstanceRegistryPath, type DeployDeps } from "#src/lib/deployer.js";
 import { DEFAULT_INSTANCE_STATE_BASE, instancePath, probeInstanceState, type InstanceGatewayOptions } from "#src/lib/instance-gateway.js";
 import { buildServeServer, type ServeDeps } from "#src/lib/serve.js";
 import { loadPlan } from "#src/lib/plan.js";
+import { runServePolicyCycle, SERVE_REPLACE_HELD_EXIT } from "#src/lib/serve-policy-convergence.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { createGardenerRuntimeWriter } from "#src/lib/gardener-runtime.js";
@@ -707,7 +708,8 @@ function foreignGatewayLauncher(t: { after: (fn: () => void) => void }, options:
   const mount = (source: string, destination: string, type = "bind") => ({ Type: type, Source: source, Destination: destination });
   const mounts = [mount(site, "/home/node/Remudero"), mount(repos, "/home/node/Remudero/repos")];
   writeFileSync(mountsFile, JSON.stringify(mounts));
-  const config = { mountsFile, calls, inspect: "ok", replace: !!options.replace, alternate, changeOnPull: false, replaceDirectoryOnPull: false };
+  const config = { mountsFile, calls, inspect: "ok", replace: !!options.replace, alternate, changeOnPull: false, replaceDirectoryOnPull: false,
+    inspectAfterPull: "", inspectAfterStop: "" };
   writeFileSync(configFile, JSON.stringify(config)); writeFileSync(calls, "");
   const docker = join(bin, "docker");
   writeFileSync(docker, [
@@ -723,11 +725,14 @@ function foreignGatewayLauncher(t: { after: (fn: () => void) => void }, options:
     '  process.stdout.write(fs.readFileSync(c.mountsFile)); process.exit(0);',
     '}',
     'if (a[0] === "inspect" && a[1] === "remudero-serve" && a.length === 2) process.exit(c.replace ? 0 : 1);',
+    'const inspectNow = answer => fs.writeFileSync(configPath, JSON.stringify({ ...c, inspect: answer }));',
     'if (a[0] === "pull") {',
+    '  if (c.inspectAfterPull) inspectNow(c.inspectAfterPull);',
     '  if (c.changeOnPull) { const m = JSON.parse(fs.readFileSync(c.mountsFile)); m[1].Source = c.alternate; fs.writeFileSync(c.mountsFile, JSON.stringify(m)); }',
     '  if (c.replaceDirectoryOnPull) { const m = JSON.parse(fs.readFileSync(c.mountsFile)); fs.renameSync(m[1].Source, m[1].Source + ".old"); fs.mkdirSync(m[1].Source); }',
     '  process.exit(0);',
     '}',
+    'if (c.inspectAfterStop && (a[0] === "stop" || a[0] === "rm")) { inspectNow(c.inspectAfterStop); process.exit(0); }',
     'if (a[0] === "stop" || a[0] === "run") process.exit(42);',
     'process.exit(1);', "",
   ].join("\n"), { mode: 0o755 });
@@ -841,6 +846,46 @@ test("W1-T12126 criterion 2: replacing a repos directory at the same path is det
   assert.ok(f.calls().some(a => a[0] === "pull"));
   assert.match(String(r.stderr), /repos.*changed|changed.*repos/i);
   assert.ok(!f.calls().some(a => ["stop", "rm", "run"].includes(a[0]!)), JSON.stringify(f.calls()));
+});
+
+test("a daemon container swapped during a console replace holds the replace and stops nothing", async (t) => {
+  for (const [name, before, after] of [["it goes", "ok", "unreadable"], ["it comes back", "unreadable", "ok"]] as const) await t.test(name, (t) => {
+    const f = foreignGatewayLauncher(t, { replace: true });
+    f.config.inspect = before; f.config.inspectAfterPull = after; f.configure();
+    const r = f.run();
+    assert.equal(r.status, SERVE_REPLACE_HELD_EXIT, String(r.stdout) + r.stderr);
+    assert.match(String(r.stderr), /HELD \(instance_swap\) — the site daemon's container was absent .*remudero-serve was left untouched/);
+    assert.ok(f.calls().some(a => a[0] === "pull"), "the replacement reached its real image-pull boundary");
+    assert.ok(!f.calls().some(a => ["stop", "rm", "run"].includes(a[0]!)), JSON.stringify(f.calls()));
+  });
+});
+
+test("a daemon container gone after the old console stopped is a failure, not a hold", (t) => {
+  const f = foreignGatewayLauncher(t, { replace: true });
+  f.config.inspectAfterStop = "unreadable"; f.configure();
+  const r = f.run();
+  assert.equal(r.status, 1, String(r.stdout) + r.stderr);
+  assert.match(String(r.stderr), /REFUSING — instance site repos placement changed or became unavailable/);
+  assert.doesNotMatch(String(r.stderr), /HELD/);
+  assert.ok(f.calls().some(a => a[0] === "stop"), "the old console was stopped first");
+});
+
+test("a replace held by a container swap records no failure and names the swap", () => {
+  const rows: Array<[string, Record<string, unknown>]> = [];
+  const failures: string[] = [];
+  const result = runServePolicyCycle({
+    servePolicyDrift: () => [{ field: "CpuShares", expected: 1024, actual: 512 }], serveHealthy: () => true,
+    stopPresent: () => false, pausePresent: () => false, serveHandoffInProgress: () => false, servePolicyLastFailedAtMs: () => undefined,
+    now: () => new Date("2026-12-27T00:08:10Z"), log: (step: string, extra: Record<string, unknown>) => { rows.push([step, extra]); },
+    replaceServe: () => ({ held: "instance_swap", detail: "the site daemon's container was absent at one of two readings" }),
+    recordServePolicyFailure: (reason: string) => { failures.push(reason); }, escalate: (reason: string) => { failures.push(reason); },
+  } as unknown as DeployDeps, { imageDriftOnly: true });
+  assert.equal(result.replaced, false);
+  const held = rows.find(([step]) => step === "deploy.serve_policy_held")![1];
+  assert.equal(held.hold, "instance_swap");
+  assert.match(String(held.reason), /but another daemon's container was being replaced \(instance_swap: the site daemon/);
+  assert.doesNotMatch(String(held.reason), /pressure/);
+  assert.deepEqual([failures, rows.filter(([step]) => step === "deploy.serve_policy_failed")], [[], []]);
 });
 
 test("W1-T12126 criterion 3: scratch-on legacy placement without a declared daemon is unavailable instead of guessed", (t) => {
