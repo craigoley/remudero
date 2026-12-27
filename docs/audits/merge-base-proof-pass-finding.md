@@ -5,6 +5,10 @@ The ledger identifies W1-T13212 criterion 2 as the refused filed proof. It recor
 that this proof passed at the merge base. No merge-base pass can be named with
 certainty from the supplied evidence.
 
+The [2026-12-27 live verification](w1-t13212-ops-record-live-verification.md)
+subsequently confirmed that the live ops record's criterion 2 proof still
+matches this refusal. The evidence limits below describe this earlier finding.
+
 ## Evidence and coverage
 
 This finding measures the host-ledger extract supplied in
