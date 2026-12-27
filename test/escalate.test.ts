@@ -5,6 +5,7 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import { matchDuplicateEscalation } from "#src/lib/escalate.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { planCommand } from "../src/run-task.js";
 import {
@@ -1085,6 +1086,35 @@ test("W1-T345: distinct classes on the same taskId, no PR, never dedup against e
 
   assert.notEqual(second, first, "a different class on the same taskId is a different operator ask");
   assert.equal(issues.calls.length, 2);
+});
+
+test("an escalation without an alias matches exactly as before", () => {
+  const issueFor = (e: Escalation) => ({
+    number: 41, url: "https://github.com/craigoley/remudero/issues/41",
+    title: escalationIssueTitle(e), body: renderIssueBody(e),
+  });
+  const keyed = escalation({
+    summary: "blocked — https://github.com/craigoley/remudero/pull/40",
+    headSha: "aaaa", cause: "ci", contractRevision: "b".repeat(64),
+  });
+  const keyedIssue = issueFor(keyed);
+  assert.equal(matchDuplicateEscalation(keyed, [keyedIssue]), keyedIssue);
+  for (const change of [
+    { headSha: "bbbb" }, { cause: "review" }, { contractRevision: "c".repeat(64) },
+    { summary: "blocked — https://github.com/craigoley/remudero/pull/42" },
+  ] satisfies Partial<Escalation>[]) {
+    assert.equal(matchDuplicateEscalation({ ...keyed, ...change }, [keyedIssue]), undefined);
+  }
+
+  const plain = escalation({ summary: "shared visible prefix ".repeat(24) + "first condition" });
+  const plainIssue = issueFor(plain);
+  assert.equal(matchDuplicateEscalation(plain, [plainIssue]), plainIssue);
+  assert.equal(matchDuplicateEscalation({ ...plain, summary: plain.summary + " changed" }, [plainIssue]), undefined);
+  const renamed = { ...plain, taskId: "W1-T42" };
+  assert.equal(matchDuplicateEscalation(renamed, [plainIssue]), undefined);
+  const aliased = { ...renamed, taskIdAliases: [plain.taskId] };
+  assert.equal(matchDuplicateEscalation(aliased, [plainIssue])?.number, plainIssue.number);
+  assert.equal(matchDuplicateEscalation({ ...aliased, summary: plain.summary + " changed" }, [plainIssue]), undefined);
 });
 
 // ── W1-T974: a bare CR/U+2028/U+2029 inside a candidate issue body must not forge an optional

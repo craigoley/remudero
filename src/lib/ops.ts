@@ -708,6 +708,7 @@ export function buildAlertEscalation(alert: RawAlert, owner: string, repo: strin
   return {
     class: "MANUAL",
     taskId: repoAlertTaskId(owner, repo, alert),
+    taskIdAliases: [alertTaskId(alert)],
     summary: `new ${alert.severity} ${alert.source} alert: ${alert.summary}`,
     detail: [
       `GitHub opened ${alert.source} alert #${alert.id} (severity: ${alert.severity}, created ${alert.createdAt}).`,
