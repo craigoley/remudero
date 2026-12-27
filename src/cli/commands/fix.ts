@@ -12,6 +12,7 @@ import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
 import { sourceTextReaderOf } from "../../lib/source-text-readers.js";
 import { authorTestRunnerArgs } from "../../lib/test-run-timeout.js";
+import { fixLaneCompiledSourceStore, withCompiledSources } from "../../lib/compiled-source-store.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
@@ -282,6 +283,15 @@ export function rankFixSuites(suites: readonly string[], changed: ReadonlySet<st
   return [...suites].sort((a, b) => tier(a) - tier(b) || (tier(a) === 2 ? cost(a) - cost(b) : 0) || (a < b ? -1 : a > b ? 1 : 0));
 }
 
+/** How long the suites that only import the change still need, when that is past `leftMs`; undefined when they fit. CI runs
+ *  them all in that time, so starting on a part of them delays the push and gives no whole answer. Each suite is priced at
+ *  its measured cost plus `overheadMs`, what the round's finished suites took beyond theirs; an unmeasured one adds only that. */
+export function importersPastBudgetMs(pending: readonly string[], costs: ReadonlyMap<string, number>,
+  overheadMs: number, leftMs: number): number | undefined {
+  const needed = Math.ceil(pending.reduce((sum, suite) => sum + (costs.get(suite) ?? 0) + overheadMs, 0));
+  return needed > leftMs ? needed : undefined;
+}
+
 /** The paths of a `-z` name list that the commit preflight judges: source and test modules. */
 const fixScopePaths = (list: string): string[] =>
   list.split("\0").filter(path => /^(?:src|scripts|bin|test)\/.*\.(?:ts|mts|mjs|js|cjs)$/.test(path));
@@ -310,8 +320,15 @@ export async function fixRoundOwnPaths(
   return { own, tests: [...pullRequest].filter(path => /^test\/.*\.test\.ts$/.test(path)), fromMain: changed.length - kept.length, merged };
 }
 
+/** The suites a round runs, in order, the ones among them that only import a changed file, and every measured cost. */
+type FixSuiteSelection = { suites: string[]; importers: ReadonlySet<string>; costs: ReadonlyMap<string, number> };
+
 /** Select changed suites and importers of the diff, traversing only through test helpers. */
 export function fixAffectedSuites(root: string, tracked: string, changed: string[]): string[] {
+  return selectFixSuites(root, tracked, changed).suites;
+}
+
+function selectFixSuites(root: string, tracked: string, changed: string[]): FixSuiteSelection {
   const files = new Map<string, string>();
   for (const path of tracked.split("\0")) {
     const file = join(root, path);
@@ -345,16 +362,24 @@ export function fixAffectedSuites(root: string, tracked: string, changed: string
     if (sourceTextReaderOf(path, text, roots).walks.some(walk => changedSet.has(walk))) readers.add(path);
   }
   const suites = [...new Set([...affected, ...readers])].filter(path => /^test\/.*\.test\.ts$/.test(path) && files.has(path));
-  return rankFixSuites(suites, changedSet, readers, fixSuiteCosts(root));
+  const costs = fixSuiteCosts(root);
+  return { suites: rankFixSuites(suites, changedSet, readers, costs), costs,
+    importers: new Set(suites.filter(suite => !changedSet.has(suite) && !readers.has(suite))) };
 }
 
 /** W1-T17260: the suites a round runs, in order: the pull request's own suites that the merge reaches (no CI has run them on
  *  this main), then what the round's own paths reach. */
 export function fixRoundSuites(root: string, tracked: string, changed: string[], round: FixRoundPaths): string[] {
-  const reached = round.own.length === 0 ? [] : fixAffectedSuites(root, tracked, round.own);
+  return selectRoundSuites(root, tracked, changed, round).suites;
+}
+
+function selectRoundSuites(root: string, tracked: string, changed: string[], round: FixRoundPaths): FixSuiteSelection {
+  const reached: FixSuiteSelection = round.own.length === 0 ? { suites: [], importers: new Set(), costs: fixSuiteCosts(root) }
+    : selectFixSuites(root, tracked, round.own);
   if (round.tests.length === 0) return reached;
   const first = fixAffectedSuites(root, tracked, [...new Set([...changed, ...round.own])]).filter(suite => round.tests.includes(suite));
-  return [...first, ...reached.filter(suite => !first.includes(suite))];
+  return { suites: [...first, ...reached.suites.filter(suite => !first.includes(suite))], costs: reached.costs,
+    importers: new Set([...reached.importers].filter(suite => !first.includes(suite))) };
 }
 
 function passedFixTests(tap: string): Set<string> {
@@ -373,15 +398,17 @@ function passedFixTests(tap: string): Set<string> {
 
 async function fixSuiteTap(root: string, suite: string, remaining: () => number, signal: AbortSignal): Promise<string> {
   const setup = "./test/setup/tmp-hygiene.ts";
-  const args = authorTestRunnerArgs(["--test", "--test-reporter=tap", "--import", "tsx",
+  const plain = authorTestRunnerArgs(["--test", "--test-reporter=tap", "--import", "tsx",
     ...(existsSync(join(root, setup)) ? ["--import", setup] : []), "./" + suite], [suite], undefined);
   const home = await mkdtemp(join(dirname(root), "proof-home-"));
   try {
     const sandbox = proofSandboxStatus();
     if (sandbox.mode === "unavailable") throw new Error(sandbox.reason);
-    const child = proofChildCommand(process.execPath, args);
+    // Only a sandboxed suite reads main's compiled sources: the read-only bind keeps the round's code from writing there.
+    const compiledSources = sandbox.mode === "bwrap" ? fixLaneCompiledSourceStore() : undefined;
+    const child = proofChildCommand(process.execPath, compiledSources === undefined ? plain : withCompiledSources(plain, compiledSources));
     const command = sandbox.mode === "bwrap"
-      ? { file: sandbox.binary, args: [...proofSandboxArgv({ cwd: root, home }), child.file, ...child.args] }
+      ? { file: sandbox.binary, args: [...proofSandboxArgv({ cwd: root, home, compiledSources }), child.file, ...child.args] }
       : child;
     const admission = await acquireProofCpuAdmission({ sleep: async ms => {
       await delay(Math.min(ms, remaining()), undefined, { signal });
@@ -494,18 +521,31 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
     };
     const candidate = await checkout("head", head);
     const tracked = await git(candidate, ["ls-files", "-z", "--", "src", "scripts", "bin", "test"]);
-    const suites = fixRoundSuites(candidate, tracked, changed, round);
+    const { suites, importers, costs } = selectRoundSuites(candidate, tracked, changed, round);
     if (suites.length > 0) onSuitesStart(suites.length);
     selected = suites;
     const baselines = new Map<string, string>();
+    const overheads: number[] = [];
     let unmeasured: string | undefined;
     const reported = (tap: string, reason: string): boolean =>
       /^# tests [1-9]\d*$/m.test(tap) || (unmeasured ??= reason, false);
     for (const [index, suite] of suites.entries()) {
       ran = index;
+      if (importers.has(suite)) {
+        const left = remaining();
+        const needed = importersPastBudgetMs(suites.slice(index), costs,
+          overheads.reduce((sum, ms) => sum + ms, 0) / Math.max(1, overheads.length), left);
+        if (needed !== undefined) {
+          return { ...budgetEndedFixPreflight(`${suites.length - index} suite(s) that only import the change need about ${needed}ms, ` +
+            `past the ${left}ms left${ciAnswerMs === budget ? " before CI's own answer" : ""}`, suites, index), ...confirmationFields() };
+        }
+      }
       const moved = await movedHead();
       if (moved) return moved;
+      const suiteStarted = performance.now();
       const tap = await fixSuiteTap(candidate, suite, remaining, signal);
+      const measuredCost = costs.get(suite);
+      if (measuredCost !== undefined) overheads.push(Math.max(0, performance.now() - suiteStarted - measuredCost));
       completed = index + 1;
       if (!reported(tap, `${suite} did not report a completed test run`)) continue;
       // A cancelled test (a timeout, or a throwing hook cancelling its children) is attributed like a failed one.

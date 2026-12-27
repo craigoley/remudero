@@ -1360,7 +1360,6 @@ import {
 import { withWhyMeJudgmentInput } from "./lib/inbox-why-me.js";
 import { readPersistedInbox } from "./lib/fleet-lane.js";
 import { EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, releaseAutomatedShard, runReleaseAudit, type ReleaseAuditState } from "./lib/verify-human-release.js";
-import { censusHandRuns } from "./lib/hand-run-census.js";
 import { gunzipSync } from "node:zlib";
 import { getHeapStatistics } from "node:v8";
 import {
@@ -1469,7 +1468,7 @@ import {
 import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { closingStepOnce, decideMeasurementCadence, measurementCadenceCheck, measurementReportOnce, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
@@ -12623,6 +12622,9 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     // a stop files the judge's own issue.
     if (armOutcome === "risk-refused") {
       console.log(`dep-review: the merge waits for the risk judge's ruling on this head: ${view.url}`);
+    } else if (armOutcome === "direct-merge-updated") {
+      // W1-T19314: the update made a new head, and the sweep brings that one here again.
+      console.log(`dep-review: the branch was updated, so the new head is reviewed next: ${view.url}`);
     } else if (!armOutcomeArmed(armOutcome)) {
       const stuck = buildDepReviewArmUnreachableEscalation({
         prUrl: view.url,
@@ -14955,54 +14957,6 @@ export function worktreeCommand(rest: string[], opts: { repoDir?: string } = {})
 // imported/re-exported below.
 
 /**
- * `rmd hand-runs` (W1-T2697) — print the hand-run census on demand: which exact verb sequence has the OPERATOR (never a worker, never the daemon —
- * `src/lib/ledger.ts`'s `actor` stamp) hand-typed on at least the policy floor of distinct days, over the ledger UNION (never the live file alone —
- * W1-T1013). READ-ONLY: this is `censusHandRuns` (src/lib/hand-run-census.ts) alone, never the writer half (`handRunCensus`, wired into
- * `runMeasurementCadenceReport`'s own cadence instead) — printing a census must never itself propose a routine.
- */
-export function handRunsCommand(rest: string[], opts: { stateDir?: string } = {}): number {
-  const badArg = unknownArgError("hand-runs", rest, [], []);
-  if (badArg) {
-    console.error(badArg);
-    console.error(`usage: ${commandSyntax("hand-runs")}\n` + usageOf("hand-runs"));
-    return 2;
-  }
-
-  // Same injected-and-defaulted seam `ledgerGrepCommand`/`emissionsCommand` use, for the same
-  // reason: a test drives this against a synthetic state root instead of this host's real one.
-  const stateDir =
-    opts.stateDir ??
-    (() => {
-      try {
-        return join(loadConfig().root, "state");
-      } catch {
-        // unreadable config — reported by name just below, never guessed at.
-        return undefined;
-      }
-    })();
-  if (stateDir === undefined) {
-    console.error("rmd hand-runs: cannot resolve a state dir — unreadable config");
-    return 1;
-  }
-
-  const result = censusHandRuns(stateDir);
-  if (result.status === "refused") {
-    console.error(`rmd hand-runs: refused — ${result.refusedReason}`);
-    return 1;
-  }
-
-  console.log(`operator rows: ${result.operatorRowCount}`);
-  console.log(`recurrences:   ${result.recurrences.length}`);
-  for (const r of result.recurrences) {
-    console.log("");
-    console.log(`sequence: ${r.sequence.join(" → ")}`);
-    console.log(`days (${r.distinctDays.length}): ${r.distinctDays.join(", ")}`);
-    console.log(`sessions: ${r.sessionCount}`);
-  }
-  return 0;
-}
-
-/**
  * `rmd rule-efficacy [--no-escalate]` — W1-T418's repeat-incident rate: for each rule in lib/rule-efficacy.ts's signature table, the count of same-class
  * ledger rows strictly AFTER the rule's effective (citing) date, over the ledger UNION (lib/ledger-grep.ts) — never the live file alone. HOST-SIDE ONLY:
  * the ledger lives on the daemon host, so this is meaningless off-host (a fresh checkout with no `state/ledger.*.gz` reads every measurable rule
@@ -15265,7 +15219,7 @@ export interface BoardCommandOptions {
 /** The repository set `rmd board` surveys when no `--repo` flag narrows it: `config.fleetRepos`
  *  when the operator configured one (design (i) — "a fourth repo must need no code change"),
  *  else {@link DEFAULT_FLEET_REPOS}. An unreadable config (the empty-checkout CI shape every
- *  other diagnostic verb here already guards — see `handRunsCommand`'s own note) is not a fleet
+ *  other diagnostic verb here already guards) is not a fleet
  *  with no repos; it falls back the same as an absent field, never crashing a report-only verb. */
 function defaultFleetRepos(deps: BoardCommandOptions): readonly string[] {
   try {
@@ -22116,7 +22070,6 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
   bakeoff?: { rawSpawn?: typeof spawnWorker; repoClone?: (args: string[]) => void | Promise<void> };
   /** Keep the production escalation path injectable so cadence fixtures never create GitHub issues. */
   successorEscalate?: typeof tryEscalate;
-  handRunCensus?: MeasurementCadenceReportOpts["handRunCensus"];
   measurementReport?: typeof runMeasurementCadenceReportAsync;
   /** W1-T12145: the calibration pass's ports. Production builds the live ones; a fixture injects fakes and starts no reviewer. */
   reviewerCalibration?: (config: Config, clock: Clock) => ReviewerCalibrationPorts;
@@ -22152,12 +22105,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         now: deps.now?.(),
       });
     });
-  const run =
-    deps.run ??
-    (async () => {
-      const config = configFor();
+  const measureAndReport = async (config: Config, cadenceClock: Clock) => {
       const root = config.root;
-      const cadenceClock = clockFromDateFn(deps.now);
       // RECORD THE FIRE FIRST, deliberately — the SAME crash-safety discipline
       // `buildAutoTriageDaemonHooks`'s `runAutoTriage` uses: if the report run throws or the
       // process dies mid-run, the marker has already advanced and the interval/cap bounds still
@@ -22257,12 +22206,6 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         // on a tick this function's own caller (daemon.ts) already decided `fire: true` for.
         proofDebt: deps.proofDebtInput ? deps.proofDebtInput() : defaultProofDebtCadenceInput(repoRoot),
         ...planReconcileOption,
-        handRunCensus: {
-          ...deps.handRunCensus,
-          root: repoRoot,
-          ledgerPath: ledgerPathFor(configFor()),
-          runId: coverageRunId,
-        },
         coverageImprovement: {
           root: repoRoot,
           ledgerPath: ledgerPathFor(configFor()),
@@ -22299,18 +22242,27 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       await planReconcile?.settled();
       noteMeasurementCadencePhase("risk_replay");
       await growPrivateRiskReplayAtMeasurement(config, cadenceClock, repoRoot);
+      return { ...report, successorWatch: successorWatchReading };
+  };
+  const run =
+    deps.run ??
+    (async () => {
+      const config = configFor();
+      const cadenceClock = clockFromDateFn(deps.now);
+      // W1-T19261: a second attempt keeps the first one's report and starts at the closing step that was cut off.
+      const result = await measurementReportOnce(() => measureAndReport(config, cadenceClock));
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
-      noteMeasurementCadencePhase("reviewer_calibration");
-      await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
+      await closingStepOnce("reviewer_calibration", () =>
+        scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock)));
       // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
-      noteMeasurementCadencePhase("shadow_pairs");
-      await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
+      await closingStepOnce("shadow_pairs", () =>
+        (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock));
       // W1-T19189: last, because a pass of the risk judge's exam can take 20 minutes. It changes no live judge.
-      noteMeasurementCadencePhase("risk_judge_exam");
-      await examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
-        spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) });
-      return { ...report, successorWatch: successorWatchReading };
+      await closingStepOnce("risk_judge_exam", () =>
+        examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
+          spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) }));
+      return result;
     });
   return { checkMeasurementCadence: check, runMeasurementCadence: run };
 }
@@ -26244,11 +26196,12 @@ export function planReloader(
   const planRelativePath = relative(planRepoRoot, target.planPath) || "plan/tasks.yaml";
   const repoDirForGit = planRepoRoot;
   // W1-T7743: AWAITED children, never `execFileSync` — the tick awaits this reload, so a slow git (10.7 s measured)
-  // no longer parks the daemon's event loop.
+  // no longer parks the daemon's event loop. It runs on every tick, so the spawn helper starts it: a direct start copies
+  // this process's memory map on the loop each time. An answer lost with the helper fails the tick, which asks again.
   const treeSha =
     deps.treeSha ??
     (async () =>
-      (await execFilePromise("git", ["-C", repoDirForGit, "rev-parse", "origin/main:plan"], { encoding: "utf8" })).stdout.trim());
+      (await execFileRouted("git", ["-C", repoDirForGit, "rev-parse", "origin/main:plan"], { encoding: "utf8" })).stdout.trim());
   const load = deps.load ?? (() => loadPlanAtRefAsync(planRepoRoot, planRelativePath, "origin/main"));
   let lastSha: string | undefined;
   return async () => {
@@ -26310,7 +26263,7 @@ export function dedicatedTargetPlanReloader(
   const fetch =
     deps.fetch ??
     (async () => {
-      await execFilePromise("git", ["-C", repoDirForGit, "fetch", "--quiet", "origin"]);
+      await execFileRouted("git", ["-C", repoDirForGit, "fetch", "--quiet", "origin"], { encoding: "utf8" });
     });
   // W1-T14585: `ls-tree`, not `rev-parse origin/main:plan`, so ABSENCE is a distinct answer. For a
   // target with no plan, rev-parse failed every tick and each failure became one
@@ -26319,7 +26272,7 @@ export function dedicatedTargetPlanReloader(
   const treeSha =
     deps.treeSha ??
     (async () => {
-      const { stdout } = await execFilePromise("git", ["-C", repoDirForGit, "ls-tree", "origin/main", "--", "plan"], { encoding: "utf8" });
+      const { stdout } = await execFileRouted("git", ["-C", repoDirForGit, "ls-tree", "origin/main", "--", "plan"], { encoding: "utf8" });
       const entry = stdout.trim();
       // `<mode> <type> <sha>\tplan` — the sha is the third space-separated field.
       return entry === "" ? null : entry.split(/\s+/)[2]!;
@@ -43285,12 +43238,6 @@ const COMMANDS: readonly CommandSpec[] = [
     detail: "W1-T16040: reads every ci_risk.scored row (W1-T16022) in the ledger union, keeps each head's newest scored row, and joins it to that head's first ci.yml run that is still going or ended success or failure, the label the history table was fitted on (a cancelled, skipped or timed-out run is passed over). It prints the heads counted apart (diff unreadable, CI still running, no CI run, CI unreadable), then AUC with a seeded 1,000-draw bootstrap interval, the top score decile's failure rate beside the base rate, and the Brier score; below 20 heads in either class it says insufficient. --since limits rows to that ISO time on; --json prints the raw shape. It writes nothing of its own (no ledger row, no state file; the dispatcher's one cli.invoked row per invocation is every verb's), and no gate or route reads it. Exit 0 printed, 1 no instance config, 2 bad usage.",
   },
   {
-    name: "hand-runs",
-    syntax: "rmd hand-runs",
-    summary: "Print which verb sequence the operator keeps hand-running, on demand.",
-    detail: "W1-T2697: the ledger records every rmd verb but never who ran it — a worker subprocess, the daemon's own in-process loop, and an operator's bare `./bin/rmd` are now distinguished by the `actor` field every appendLedger call stamps at write time (a pre-stamp row reads `unknown`, never guessed). This prints the hand-run census: over the archive+live ledger UNION (never the live file alone — W1-T1013), operator rows are grouped into sessions by their writing process and a thirty-minute gap, each session reduced to its ordered step sequence, and any sequence of length >= 2 recurring across at least the policy floor of DISTINCT CALENDAR DAYS (never session count) is printed with its days and session count. The same census, when the daemon's own cadence supplies a run id, additionally proposes each unproposed recurrence as ONE `plan/feedback/` entry (deduped by sequence signature against the ledger union, `hand_run.census_proposed`) — this command never does that itself. READ-ONLY: writes no ledger line, no feedback entry, no state file.",
-  },
-  {
     name: "decisions",
     syntax: "rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores",
     summary: "Ask one decision model one question set about one input, and print the row it wrote.",
@@ -44538,7 +44485,6 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
   ["ci-risk-readout", async (rest) => await ciRiskReadoutCommand(rest, { resolveStateDir: instanceStateDirIfConfigured, syntax: commandSyntax("ci-risk-readout"), resolveSelf: resolveOwnerRepo })],
-  ["hand-runs", (rest) => handRunsCommand(rest)],
   ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
   ["board", (rest) => boardCommand(rest)],

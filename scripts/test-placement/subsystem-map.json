@@ -105,7 +105,7 @@
   },
   {
    "subsystem": "ci-parity",
-   "basename_regex": "^(ci-.*|census.*|.*-census|.*-ratchet|hand-run-census|test-.*|typecheck.*|affected-suites|coverage-.*|diff-coverage.*|source-text-readers|source-size-followup|wipe-test|grep-zero-cause|changed-files-cache|preopen-gate|merge-probe|gate-.*|select-affected-suites|list-rule-suites|check|diff-class|flake-.*|pure-test-pool|pool-run-.*|run-with-deadline|lcov|mkdtemp-callsite-check|unwired-gate-check|baseline-monotonic-check|claims-check|tracked-source-write-check|no-hand-rolled-fetch-check|state-citation-check|read-map-.*|instrument-surface-census|inherited-violation|semgrep-.*|lint-plan-.*|rule\\d+-precheck|bundled-gate-report|credit-surface-gate|prompt-surface-gate|head-identity-gate|worker-branch-shape|node-pin-follows-the-image|arch-remeasure|forensics-split|git-spawn-shapes|author-.*|calibrate-author-runtime|native-author-runtime|preflight-author)$"
+   "basename_regex": "^(ci-.*|census.*|.*-census|.*-ratchet|test-.*|typecheck.*|affected-suites|coverage-.*|diff-coverage.*|source-text-readers|source-size-followup|wipe-test|grep-zero-cause|changed-files-cache|preopen-gate|merge-probe|gate-.*|select-affected-suites|list-rule-suites|check|diff-class|flake-.*|pure-test-pool|pool-run-.*|run-with-deadline|lcov|mkdtemp-callsite-check|unwired-gate-check|baseline-monotonic-check|claims-check|tracked-source-write-check|no-hand-rolled-fetch-check|state-citation-check|read-map-.*|instrument-surface-census|inherited-violation|semgrep-.*|lint-plan-.*|rule\\d+-precheck|bundled-gate-report|credit-surface-gate|prompt-surface-gate|head-identity-gate|worker-branch-shape|node-pin-follows-the-image|arch-remeasure|forensics-split|git-spawn-shapes|author-.*|calibrate-author-runtime|native-author-runtime|preflight-author)$"
   },
   {
    "subsystem": "ledger",
@@ -403,7 +403,6 @@
   "golden-corpus": "learning",
   "grep-zero-cause": "ci-parity",
   "grill-choices": "inbox-operator",
-  "hand-run-census": "ci-parity",
   "hand-worktree": "worker-run",
   "head-rehome": "sweep",
   "headroom": "memory-budget",

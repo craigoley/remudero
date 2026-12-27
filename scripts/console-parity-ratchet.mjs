@@ -177,7 +177,6 @@ export const CLI_ONLY = {
       // W1-T3083: a terminal exit-code verb over one PR head's rollup, scripted from a shell; the console
       // reads the same rollup through its own cached board surface.
       "pr-checks",
-      "hand-runs",
       // W1-T16040: a read-only measurement joining the host ledger's ci_risk.scored rows with GitHub CI history.
       "ci-risk-readout",
       // W1-T16367: an opt-in, spend-confirmed paired experiment run from a shell against the host ledger; its
