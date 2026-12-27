@@ -12,7 +12,18 @@ const RECORD = "plan/feedback/evidence-coverage-served-model.yaml";
 /** Non-ASCII, so a read that counts characters where git counts bytes shifts every record after it. */
 const RECORD_TEXT = stringify({ id: "evidence-coverage-served-model", status: "accepted", raw: "Coverage: 49/61 — naïve ✓" });
 
-function planned(scope: TestContext, records: number) {
+/** GitHub with one merged pull request per task, so every task that names the record is closed and the next one is asked. */
+function mergedPullRequests(args: string[]): string {
+  const url = decodeURIComponent(args[1]!);
+  const searched = /W1-T(\d+)/.exec(url);
+  if (searched) return JSON.stringify({ incomplete_results: false, total_count: 1, items: [{ number: Number(searched[1]) }] });
+  const number = Number(/pulls\/(\d+)$/.exec(url)![1]);
+  return JSON.stringify({ number, state: "closed", merged_at: "2026-12-27T00:00:00Z", body: `Remudero-Task: W1-T${number}`,
+    base: { repo: { full_name: "o/r" } }, head: { ref: `run-W1-T${number}-1` } });
+}
+
+/** `naming` tasks, counted from the last one back, name the coverage record. */
+function planned(scope: TestContext, records: number, naming = 1, gh: (args: string[]) => string = () => { throw new Error("no search answer in this fixture"); }) {
   const origin = gitRepo({ bare: true, scope });
   const source = gitRepo({ scope });
   const root = source.dir;
@@ -21,7 +32,7 @@ function planned(scope: TestContext, records: number) {
   writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
   for (let n = 1; n <= records; n++) {
     writeFileSync(join(root, "plan", "tasks.d", `W1-T${n}-a.yaml`), stringify([{ id: `W1-T${n}`, title: `é record ${n}`, status: "queued", repo: "remudero",
-      depends_on: [], type: "implement", risk: "low", acceptance: [{ claim: n === records ? "see evidence-coverage-served-model" : "it works", proof: "unit test: x" }] }]));
+      depends_on: [], type: "implement", risk: "low", acceptance: [{ claim: n > records - naming ? "see evidence-coverage-served-model" : "it works", proof: "unit test: x" }] }]));
   }
   writeFileSync(join(root, RECORD), RECORD_TEXT);
   source.git("add", "plan");
@@ -30,10 +41,10 @@ function planned(scope: TestContext, records: number) {
   source.git("push", "-q", "origin", "main");
   let calls = 0;
   const context = prepareEvidenceRecordContext(root, {
-    repository: "o/r",
-    gh: () => { throw new Error("no search answer in this fixture"); },
+    gh,
     git: (args, input, opts) => {
       calls++;
+      if (args[0] === "config") return "https://github.com/o/r.git\n"; // The fixture's own origin is a folder.
       return execFileSync("git", ["-C", root, ...args], { encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"], maxBuffer: opts?.maxBuffer ?? 1 << 26 });
     },
   });
@@ -41,9 +52,15 @@ function planned(scope: TestContext, records: number) {
 }
 
 test("an evidence pass starts the same number of git reads however many tasks the plan holds", (t) => {
-  const small = planned(t, 2).calls();
-  const large = planned(t, 30).calls();
-  assert.equal(large, small);
+  // The whole pass, as the filer runs it: the plan is read, then the record's closure asks about each task that names it.
+  const passOver = (records: number): number => {
+    const { context, calls } = planned(t, records, records, mergedPullRequests);
+    const closed = context.closure("evidence-coverage-served-model", "accepted");
+    assert.equal(closed.eligible, true);
+    assert.equal(closed.tasks?.length, records);
+    return calls();
+  };
+  assert.equal(passOver(30), passOver(2));
 });
 
 test("an evidence pass reads each record and the whole plan as main holds them", (t) => {

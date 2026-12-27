@@ -85,6 +85,7 @@ export function prepareEvidenceRecordContext(root: string, ports: EvidenceContex
   const records = new Map(recordPaths.map((path, index) => [path, texts[planPaths.length + index]!]));
   const gh = ports.gh ?? ((args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
   const facts = new Map<string, ReturnType<typeof taskClosure>>();
+  let repository = ports.repository;
   return { mainSha, expectedPlan, records,
     wasDeleted: (path) => !records.has(path) && git(["log", "-1", "--format=%H", mainSha, "--", path]).trim() !== "",
     closure: (id, status, pr) => {
@@ -94,7 +95,8 @@ export function prepareEvidenceRecordContext(root: string, ports: EvidenceContex
     for (const task of tasks) {
       let state = facts.get(task.id);
       if (state === undefined) {
-        const repository = ports.repository ?? git(["config", "--get", "remote.origin.url"]).trim()
+        // Read once for the pass: a read per task would start one git for every task that names the record.
+        repository ??= git(["config", "--get", "remote.origin.url"]).trim()
           .replace(/^.*github\.com[:/]/, "").replace(/\.git$/, "");
         state = taskClosure(task.id, repository, gh);
         facts.set(task.id, state);
