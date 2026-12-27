@@ -314,23 +314,41 @@ export function legacyRepositories(
  * W1-T15661: `resolveAgainst` names the public plan (core's). Another instance's plan resolves its depends_on against
  * itself plus that plan, as the release path composes them (an ops task may depend on a core task by design), and its
  * stamp carries the public plan's stamp too. An id neither plan holds is still refused.
+ * W1-T19032: the Workstreams view reads its plans here too, with `io` for its own stamp and quarantining loads. When only the
+ * public plan moved, the instance's held parse is checked again and not parsed again.
  */
-function planReader(): {
+export function planReader(io: {
+  stamp?: (path: string) => string;
+  /** Reads a plan whose every depends_on is its own. */
+  own?: (path: string) => Plan;
+  /** Reads a plan and keeps each depends_on id that it does not hold. */
+  keepingUnseen?: (path: string) => Plan;
+} = {}): {
   read: (path: string) => Plan; held: (path: string) => PlanRead | undefined; fresh: (path: string) => boolean;
   resolveAgainst: (publicPath: string | undefined) => void;
 } {
   const memo = new Map<string, { stamp: string; plan: Plan; error?: undefined } | { stamp: string; plan?: undefined; error: unknown }>();
+  const unresolved = new Map<string, { stamp: string; plan: Plan }>();
   let publicPath: string | undefined;
-  const ownStamp = (path: string): string => threadPlanPin(path) + [path, join(dirname(path), "tasks.d")].map((p) => {
+  const own = io.own ?? threadStrictPlan;
+  const keepingUnseen = io.keepingUnseen ?? ((path: string) => loadPlanKeepingUnseenDependencies(path, () => true));
+  const ownStamp = io.stamp ?? ((path: string): string => threadPlanPin(path) + [path, join(dirname(path), "tasks.d")].map((p) => {
     try {
       return String(statSync(p).mtimeMs);
     } catch {
       // deliberate: an absent tasks.d is part of the stamp; loadPlan reports an unreadable plan itself.
       return "absent";
     }
-  }).join("|");
+  }).join("|"));
   const composed = (path: string): boolean => publicPath !== undefined && path !== publicPath;
   const stampOf = (path: string): string => composed(path) ? `${ownStamp(path)}+${ownStamp(publicPath!)}` : ownStamp(path);
+  const readUnresolved = (path: string): Plan => {
+    const stamp = ownStamp(path), hit = unresolved.get(path);
+    if (hit?.stamp === stamp) return hit.plan;
+    const plan = keepingUnseen(path);
+    unresolved.set(path, { stamp, plan });
+    return plan;
+  };
   const read = (path: string): Plan => {
     const stamp = stampOf(path);
     const hit = memo.get(path);
@@ -340,7 +358,7 @@ function planReader(): {
     }
     let plan: Plan;
     try {
-      plan = composed(path) ? planResolvedAgainst(path, read(publicPath!)) : threadStrictPlan(path);
+      plan = composed(path) ? planResolvedAgainst(readUnresolved(path), () => read(publicPath!)) : own(path);
     } catch (error) {
       memo.set(path, { stamp, error });
       throw error;
@@ -359,12 +377,11 @@ function planReader(): {
   };
 }
 
-/** W1-T15661: loadPlan's strict read of `path`, except that a depends_on `publicPlan` holds resolves. */
-function planResolvedAgainst(path: string, publicPlan: Plan): Plan {
-  const plan = loadPlanKeepingUnseenDependencies(path, () => true);
+/** W1-T15661: `plan`, refused as loadPlan refuses it unless `publicPlan`, read only if it is needed, holds each depends_on that `plan` does not. */
+function planResolvedAgainst(plan: Plan, publicPlan: () => Plan): Plan {
   for (const task of plan.tasks) {
     for (const dep of task.depends_on) {
-      if (!plan.byId.has(dep) && !publicPlan.byId.has(dep)) throw new PlanError(`task ${task.id}: depends_on unknown task '${dep}'`);
+      if (!plan.byId.has(dep) && !publicPlan().byId.has(dep)) throw new PlanError(`task ${task.id}: depends_on unknown task '${dep}'`);
     }
   }
   return plan;

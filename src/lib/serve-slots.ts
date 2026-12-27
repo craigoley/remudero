@@ -6,6 +6,7 @@
  * Preparing one fetches main only, checks out its newest sha, and makes the slot's `node_modules`
  * match its lockfile BEFORE any swap:
  *   - the slot already matches its lockfile hash: reused as is;
+ *   - W1-T19328: only scripts changed that an install never runs: reused as is, and marked with the new hash;
  *   - the active slot has the same hash: hard-linked from it in seconds (a real tree, never a symlink,
  *     which `ensureInstallFresh` refuses);
  *   - otherwise: `npm ci` in the inactive slot, while the active generation serves.
@@ -18,13 +19,14 @@
  * W1-T9421: after its install, a slot builds its precompiled child entries and worker bundles
  * (scripts/build-child-entries.mjs) in a child process, so serve's workers can start from them (W1-T9370).
  * W1-T10058: unless that tree's existing build is verified current, in a child too, as a memory-deferred retry's is.
+ * W1-T19327: or the instance's store (src/lib/child-entry-store.ts) holds this source's build, which is copied instead.
  */
 import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { reclaimStaleGitLocks, type StaleLockReclaimOptions } from "./git-lock-reclaim.js";
-import { hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
+import { hashInstallEffect, hashInstallInputs, installHashMarkerPath } from "./install-hash.js";
 import type { PreparedSlot, ServeSupervisorOptions } from "./serve-supervisor.js";
 
 export const SLOT_NAMES = ["a", "b"] as const;
@@ -55,11 +57,28 @@ function readMarker(dir: string): string | undefined {
   }
 }
 
+function replaceFile(path: string, text: string): void {
+  const staged = `${path}.${process.pid}.tmp`;
+  writeFileSync(staged, text);
+  renameSync(staged, path);
+}
+
+/** W1-T19328: beside the marker, `<marker hash> <hashInstallEffect at that moment>`: what the marked install depended on. */
+const effectPath = (dir: string): string => `${installHashMarkerPath(dir)}-effect`;
+
+/** Marks `dir`'s node_modules as the install of its present package files. */
 function writeMarker(dir: string, hash: string): void {
-  const marker = installHashMarkerPath(dir);
-  const staged = `${marker}.${process.pid}.tmp`;
-  writeFileSync(staged, hash);
-  renameSync(staged, marker);
+  replaceFile(installHashMarkerPath(dir), hash);
+  replaceFile(effectPath(dir), `${hash} ${hashInstallEffect(dir)}`);
+}
+
+/**
+ * Whether `dir`'s marked install is also the one its package files ask for now. An install that another program marked since
+ * has another marker, and proves nothing.
+ */
+function sameInstall(dir: string): boolean {
+  const marker = readMarker(dir);
+  return marker !== undefined && existsSync(effectPath(dir)) && readFileSync(effectPath(dir), "utf8") === `${marker} ${hashInstallEffect(dir)}`;
 }
 
 /** Recreate `from` at `to` with every file hard-linked and every symlink copied as a link. */
@@ -77,7 +96,14 @@ export function linkTree(from: string, to: string): void {
 /** Make `dir`'s node_modules match its own lockfile; returns how. */
 export async function prepareSlotDeps(dir: string, activeDir: string, run: RunCommand = runCommand, link: (from: string, to: string) => void = linkTree): Promise<"reused" | "linked" | "installed"> {
   const want = hashInstallInputs(dir);
-  if (readMarker(dir) === want) return "reused";
+  if (readMarker(dir) === want) {
+    if (!sameInstall(dir)) writeMarker(dir, want);
+    return "reused";
+  }
+  if (sameInstall(dir)) {
+    writeMarker(dir, want);
+    return "reused";
+  }
   const modules = join(dir, "node_modules");
   await run("rm", ["-rf", modules], dir);
   if (resolve(activeDir) !== resolve(dir) && hashInstallInputs(activeDir) === want && readMarker(activeDir) === want) {
@@ -111,8 +137,12 @@ export interface SlotChildEntries {
   /** `absent`: the tree predates the script (an older sha). `failed`: the build exited non-zero; `reason` is its first line. */
   outcome: "built" | "absent" | "failed";
   reason?: string;
-  /** W1-T10058, on `built` only: true when the existing build was verified current and not rebuilt. */
+  /** W1-T10058, on `built` only: true when a build was verified current and nothing was compiled. */
   reused?: boolean;
+  /** W1-T19327: `hit` when the build was copied from the store, else why the store had none for this tree. */
+  store?: string;
+  /** W1-T19327: what became of leaving this tree's own new build in the store. */
+  stored?: string;
   /** W1-T10058: why the existing build could not be reused, when it was rebuilt. */
   stale?: string;
   ms: number;
@@ -165,22 +195,60 @@ export async function qualifySlotChildEntries(dir: string, run: RunCommand = run
   return { current: false, reason: typeof verdict?.reason === "string" ? verdict.reason.slice(0, 200) : "check-output-malformed" };
 }
 
+/** The store's module in a tree. A tree from before it has none, and its slot builds for itself. */
+const STORE_MODULE = "src/lib/child-entry-store.ts";
+/** W1-T19327: run in a child, in the tree, by its OWN store module: `take` a stored build or `leave` this tree's build there. */
+const STORE_SLOT_BUILD = `
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(resolve(${JSON.stringify(STORE_MODULE)})).href);
+const [verb, root = m.defaultChildEntryStoreRoot()] = process.argv.slice(1);
+const answer = verb === "take" ? m.materializeMainEntryFromStore(process.cwd(), root).lookup : m.storeTreeBuild(process.cwd(), root);
+process.stdout.write("\\n" + JSON.stringify(answer) + "\\n");
+`;
+
+/**
+ * `hit`, `built` or `present`, else the reason; undefined for a tree without the store's module. A build holds some 100 MB,
+ * so a child copies it and serve's loop never waits.
+ */
+async function askStore(verb: "take" | "leave", dir: string, storeRoot: string | undefined, run: RunCommand): Promise<string | undefined> {
+  if (!existsSync(join(dir, STORE_MODULE))) return undefined;
+  try {
+    const argv = ["--import", "tsx", "--input-type=module", "-e", STORE_SLOT_BUILD, verb, ...(storeRoot === undefined ? [] : [storeRoot])];
+    const answer = JSON.parse((await run(process.execPath, argv, dir)).trim().split("\n").at(-1) ?? "") as { outcome?: string; kind?: string; reason?: string };
+    return answer.reason ?? answer.outcome ?? answer.kind ?? "store-answer-malformed";
+  } catch (err) {
+    return `store-child-failed: ${firstLine(err)}`; // Reason: without the store the slot builds, or keeps its build to itself.
+  }
+}
+
 /**
  * W1-T9421: builds `dir`'s child entries and worker bundles with its own build script, in a child process so its memory is
- * never serve's. W1-T10058: a build the tree's own validators find wholly current is reused, not rebuilt. Never throws: a tree without the script, or a failed build, leaves the workers on their .ts source, and the
- * build removes its manifest before it writes, so a failed build never leaves a stale bundle vouched for.
+ * never serve's. W1-T10058: a build the tree's own validators find wholly current is reused, not rebuilt. W1-T19327: so is
+ * one copied from the store, once the same validators find the copy current: the compiler holds more than 1 GiB beside the
+ * serving generation. A build made here is left in the store. Never throws: a tree without the script, or a failed build,
+ * leaves the workers on their .ts source, and the build removes its manifest before it writes, so a failed build never
+ * leaves a stale bundle vouched for.
  */
-export async function buildSlotChildEntries(dir: string, run: RunCommand = runCommand, clock: Clock = systemClock): Promise<SlotChildEntries> {
+export async function buildSlotChildEntries(dir: string, run: RunCommand = runCommand, clock: Clock = systemClock, storeRoot?: string): Promise<SlotChildEntries> {
   const started = clock.now();
   if (!existsSync(join(dir, CHILD_ENTRY_BUILD_SCRIPT))) return { outcome: "absent", ms: clock.now() - started };
-  const qualified = await qualifySlotChildEntries(dir, run);
-  if (qualified.current) return { outcome: "built", reused: true, ms: clock.now() - started };
+  const own = await qualifySlotChildEntries(dir, run);
+  if (own.current) return { outcome: "built", reused: true, ms: clock.now() - started };
+  let store = await askStore("take", dir, storeRoot, run);
+  if (store === "hit") {
+    const copy = await qualifySlotChildEntries(dir, run);
+    if (copy.current) return { outcome: "built", reused: true, stale: own.reason, store, ms: clock.now() - started };
+    store = `copy-not-current: ${copy.reason}`;
+  }
+  const asked = store === undefined ? {} : { store };
   try {
     await run(process.execPath, [CHILD_ENTRY_BUILD_SCRIPT], dir);
-    return { outcome: "built", reused: false, stale: qualified.reason, ms: clock.now() - started };
   } catch (err) {
-    return { outcome: "failed", reason: firstLine(err), ms: clock.now() - started };
+    return { outcome: "failed", reason: firstLine(err), ...asked, ms: clock.now() - started };
   }
+  const stored = await askStore("leave", dir, storeRoot, run);
+  return { outcome: "built", reused: false, stale: own.reason, ...asked, ...(stored === undefined ? {} : { stored }), ms: clock.now() - started };
 }
 
 /**

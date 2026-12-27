@@ -16,7 +16,7 @@ import type { RundownLine } from "./drain.js";
 import { RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OVERDUE_STEP, RISK_STOP_REBUILT_STEP } from "./ledger-carry.js";
 import { renderGateFireRates, summarizeGateFireRates, type GateFireRateSummary } from "./gate-fire-rate.js";
 import { flagAnomalousLedgerWriters, topLedgerWriters, type LedgerWriterFlag } from "./ledger.js";
-import { isRiskWeekRow, riskExamWeekLine, riskStopWeekLine } from "./risk-judge-week.js";
+import { isRiskWeekRow, riskExamWeekLine, riskLearnedWeekLine, riskStopWeekLine } from "./risk-judge-week.js";
 import type { LastSeenStore } from "./last-seen.js";
 import {
   decideMeasurementCadence,
@@ -1415,7 +1415,7 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
     }
   }
   const riskRows = read.lines.filter(isRiskWeekRow);
-  const riskLines = [riskStopWeekLine(riskRows, sinceIso), riskExamWeekLine(riskRows)].filter((line) => line !== undefined); // W1-T19187, W1-T19189
+  const riskLines = [riskStopWeekLine(riskRows, sinceIso), riskExamWeekLine(riskRows), riskLearnedWeekLine(riskRows)].filter((line) => line !== undefined); // W1-T19187, W1-T19189, W1-T19191
   // A week without a run or a session still says what the safety judge did.
   if (runs.size === 0 && sessionIds.size === 0) return { lines: riskLines, measured: riskLines.length > 0 };
   const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds });

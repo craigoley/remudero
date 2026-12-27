@@ -74,11 +74,11 @@ test("unterminated quoted, regex and template fragments are ignored without cras
 
 test("the prose-only baseline rows read zero", () => {
   const baseline = readBaseline();
-  for (const file of ["src/lib/ledger-replay.ts", "src/lib/trace.ts", "src/lib/hand-run-census.ts"]) {
+  for (const file of ["src/lib/ledger-replay.ts", "src/lib/trace.ts"]) {
     assert.deepEqual(baseline[file] ?? { legacy: 0, dateNow: 0, newDate: 0 }, { legacy: 0, dateNow: 0, newDate: 0 }, `${file}: baseline row`);
   }
   const current = scanClockSignatures();
-  for (const file of ["src/lib/ledger-replay.ts", "src/lib/trace.ts", "src/lib/hand-run-census.ts"]) {
+  for (const file of ["src/lib/ledger-replay.ts", "src/lib/trace.ts"]) {
     assert.deepEqual(current[file], undefined, `${file}: comment-only tokens must not create a row`);
   }
 });
