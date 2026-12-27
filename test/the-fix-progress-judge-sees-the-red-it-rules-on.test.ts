@@ -16,6 +16,7 @@ import { buildFixProgressInput as buildBase, failureEvidenceOf, resolveFixProgre
 import { buildFixProgressInput, productionFixProgressJudge, redCheckNames, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { cleanTypecheckPort } from "#test/helpers/run-task-test.js";
 
 const TAIL = [
   "2026-10-13T19:04:01.000Z # Subtest: coverage floor",
@@ -169,6 +170,7 @@ test("the extracted fix rung gives its judge the current CI or semantic evidence
       initialSessionId: "controlled-session", mount, settingsFile: "/unused/settings", config: {} as Config,
       budgetUsd: 1, strikeCap: 1, initialReview: review,
       ...(mode === "ci" ? { ciFailures: [{ name: "ci", logTail: TAIL }] } : {}),
+      partialRepairTypecheck: { typecheck: cleanTypecheckPort },
       reviewBase: { owner: "o", repo: "r", headCheckoutDir: process.cwd(), reviewerMount: mount },
       deps: { spawn: async () => { throw Error("no worker may run without a judgment"); },
         waitForCiGreen: async () => { throw Error("no CI wait expected"); },
