@@ -1,3 +1,5 @@
+import { deriveFixLineageInput, readFixLineageLines } from "./field-trials-fix-lineage.js";
+import type { SiteFixLineageSource } from "./field-trials-site-import.js";
 /**
  * lib/field-trials-flow.ts — W1-T4574: FIELD TRIALS FROM OUR OWN FLOW.
  *
@@ -1918,6 +1920,7 @@ function fieldNoteMode(args: { outDir: string; out: string; nowIso: string; json
  */
 async function siteImportPass(args: { outDir: string; nowIso: string; consent: FieldTrialsConsent | string | null; offline: boolean;
   cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
+  fixLineage?: (consent: FieldTrialsConsent) => Promise<SiteFixLineageSource>;
   crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>;
   modelTrials?: (consent: FieldTrialsConsent) => Promise<SiteModelTrialsSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
   const outcome: SiteImportOutcome = args.consent === null ? { state: "withheld", reason: "no-consent-receipt" }
@@ -1929,6 +1932,7 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
       // W1-T15907: the Decision models aggregate, from the consenting sources only.
       ...(args.decisionModels === undefined ? {} : { decisionModels: await args.decisionModels(args.consent) }),
       // W1-T16225: the Cross-lab review aggregate, from the consenting sources only.
+      ...(args.fixLineage === undefined ? {} : { fixLineage: await args.fixLineage(args.consent) }),
       ...(args.crossLabReview === undefined ? {} : { crossLabReview: await args.crossLabReview(args.consent) }),
       // W1-T17712: the registered model trials, from core's own ledger only.
       ...(args.modelTrials === undefined ? {} : { modelTrials: await args.modelTrials(args.consent) }),
@@ -1966,10 +1970,16 @@ export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlo
 }
 
 /**
- * W1-T16225: the Cross-lab review source of one pass: core's own ledger only, under core's own live aggregate grant
- * ({@link coreVerifiedOutcomeReceipts}). The preference is a core review-lane behaviour, so another repository's ledger
- * or receipt never enters it; without a core grant the derivation reads nothing.
+ * Core's fix replay rows under its own live aggregate grant; without that grant nothing is read.
  */
+export async function fixLineageSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
+  consent: FieldTrialsConsent }): Promise<SiteFixLineageSource> {
+  const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
+  const core = args.sources.find(source => source.repo.toLowerCase() === VERIFIED_OUTCOME_SOURCE_REPO);
+  const lines = receipts.length > 0 && core?.dir !== undefined ? await readFixLineageLines(core.dir) : [];
+  return { receipts, derivation: deriveFixLineageInput(lines) };
+}
+
 export async function crossLabReviewSource(args: { sources: readonly { label: string; repo: string; dir: string | undefined }[];
   consent: FieldTrialsConsent; readLines?: (dir: string) => Promise<Record<string, unknown>[]> }): Promise<SiteCrossLabReviewSource> {
   const receipts = coreVerifiedOutcomeReceipts(args.consent.repos);
@@ -2237,6 +2247,8 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
     const siteImport = await siteImportPass({ outDir, nowIso, consent, offline: values.offline === true, deps: input.siteImport,
       cohortIndexPath: join(defaultLedgers.get("core") ?? join(config.root, "state"), "benchmark-cohort-index.json"),
       decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
+        sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
+      fixLineage: (granted) => fixLineageSource({ consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
       crossLabReview: (granted) => crossLabReviewSource({ consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),
