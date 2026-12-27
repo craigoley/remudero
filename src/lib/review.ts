@@ -11890,6 +11890,9 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
     "model unasked (W1-T4332, isOperatorOnlyMacroTable); operator-only rows reach no worker or judge. " +
     "The gate is the rule and is tracked on INSTRUMENT_SURFACE above; this file is what it measures, " +
     "the same shape as openapi/daemon.yaml directly above.",
+  "scripts/json-fixture-iso-classification.json":
+    "the hand-kept classes of JSON fixtures that carry an ISO stamp (W1-T17394). scripts/expiring-fixture-census.mjs joins them to " +
+    "a report-only line (W1-T17395); the census verdict and exit code never read them.",
   "plan/claims.yaml": "claim DATA the claims gate validates, not the checker's rule logic",
   "scripts/node-pin-follows-the-image.mjs":
     "W1-T6064's Dependabot sync: it rewrites .nvmrc to the Node version a /deploy image bump already chose and " +
