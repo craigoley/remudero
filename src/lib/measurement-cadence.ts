@@ -3202,7 +3202,7 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
     noteMeasurementCadencePhase("refusal_clusters");
     result.refusalClusters = await clusterRefusalReasons({
       cwd: opts.cwd, stateDir: opts.stateDir, now: opts.now ?? systemClock.date(),
-      windowMs: DAY_MS, ports: opts.refusalClusters,
+      windowMs: DAY_MS, ports: opts.refusalClusters, onPart: (part) => noteMeasurementCadencePhase(`refusal_${part}`),
     });
   }
   shipDates?.finish();
