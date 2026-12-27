@@ -1,6 +1,6 @@
 // @census-reads: src/ scripts/ — the census walks both trees inside an imported function, so its reads cannot be derived.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -13,6 +13,7 @@ import {
   ledgerColdReaderFindings,
   type LedgerColdReaderRow,
 } from "#src/lib/ledger-cold-readers.js";
+import { readerJoins, sourceTextReaderOf } from "#src/lib/source-text-readers.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function tree(t: TestContext, files: Record<string, string>): string {
@@ -80,4 +81,13 @@ test("the census counts a default seam and a renamed reader, and not a mention",
     ].join("\n"),
   });
   assert.deepEqual(findLedgerColdReaderSites(root).map(({ file, site }) => `${file} ${site}`), ["src/renamed.ts ", "src/seam.ts seam"]);
+});
+
+test("a change under src/ or scripts/ selects this census before a push", () => {
+  const self = "test/ledger/every-ledger-archive-reader-declares-what-it-does-with-cold-archives.test.ts";
+  const reader = sourceTextReaderOf(self, readFileSync(join(REPO_ROOT, self), "utf8"), new Set(["src", "scripts", "test"]));
+  assert.equal(reader.censusShaped, true);
+  for (const path of ["src/lib/panel-graph.ts", "scripts/census-precheck.mjs"]) {
+    assert.equal(readerJoins(reader, path), true, `${path} did not select it: ${JSON.stringify(reader.walks)}`);
+  }
 });
