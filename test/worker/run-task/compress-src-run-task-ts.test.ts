@@ -14,6 +14,16 @@ function snapshot(source: string) {
   const parsed = parse(source, {
     sourceType: "module", plugins: ["typescript"], tokens: true, attachComment: false,
   });
+  const commentGroups: Array<{ type: string; end: number; value: string }> = [];
+  for (const comment of parsed.comments!) {
+    const previous = commentGroups.at(-1);
+    if (previous && previous.type === comment.type && source.slice(previous.end, comment.start!).trim() === "") {
+      previous.end = comment.end!;
+      previous.value += ` ${comment.value}`;
+    } else {
+      commentGroups.push({ type: comment.type, end: comment.end!, value: comment.value });
+    }
+  }
   return {
     tokens: parsed.tokens!.filter(token => typeof token.type !== "string")
       .map(token => [token.type.label, source.slice(token.start, token.end)]),
@@ -21,6 +31,7 @@ function snapshot(source: string) {
       (key, value) => ["start", "end", "loc", "extra"].includes(key) ? undefined : value)).digest("hex"),
     commentLines: parsed.comments!.reduce((n, c) => n + source.slice(c.start!, c.end!).split("\n").length, 0),
     commentBytes: parsed.comments!.reduce((n, c) => n + Buffer.byteLength(source.slice(c.start!, c.end!)), 0),
+    commentRecord: commentGroups.map(comment => [comment.type, comment.value.replace(/\s+/g, " ").trim()]),
   };
 }
 
@@ -152,6 +163,8 @@ test("W1-T19453: comment compression preserves executable code", ({ name }) => {
   assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
   assert.ok(actual.commentLines < original.commentLines, "comment lines decrease from the PR base");
   assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
+  assert.deepEqual(actual.commentRecord, original.commentRecord,
+    "cited history, comment markers, and test-matched phrases survive compression");
 });
 
 test("W1-T19453: the compressed file keeps its executable tokens", ({ name }) => {
