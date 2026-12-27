@@ -8,11 +8,12 @@ import { test } from "node:test";
 import "#src/lib/live-analytics-snapshot-cache.js";
 import { compositeCatalogRevisionKey, runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 import { mergePlanBlobs, type Plan, type Task } from "#src/lib/plan.js";
-import { type OpsCatalogShadowInput } from "#src/lib/ops-catalog-source.js";
+import { defaultOpsCatalogApi, type OpsCatalogShadowInput } from "#src/lib/ops-catalog-source.js";
 
 // W1-T11769 criterion 1: the shadow reads its source on every tick and keys each row by both commits.
-// Each case drives `runDaemon` over several ticks with fake seams and no network, clock or file.
+// Each case drives `runDaemon` over several ticks with fake seams and no network or live clock.
 
 const PRIMARY_YAML = ["A:", "B:A", "C:B", "D:"].map((spec) => {
   const [id, dep] = spec.split(":");
@@ -187,18 +188,26 @@ test("W1-T11769 criterion 4: compositeCatalogRevisionKey( in src/lib/daemon.ts n
   assert.equal(text.includes(compositeCatalogRevisionKey(PUBLIC_1, OPS_1)), false, "the key is never logged");
 });
 
-test("W1-T11769 criterion 1: the per-tick source replaces the fixed snapshot and the one-shot target read", async () => {
+test("W1-T11769 criterion 1: the per-tick source replaces the fixed snapshot without a snapshot read", async () => {
   const plan = planOf([opsTask("OPS-1")]);
-  let targetReads = 0;
-  const run = await drive({
-    secondaryCatalogShadowSource: () => okSource(plan),
-    primaryPlanCommit: () => PUBLIC_1,
-    secondaryPlanForShadow: null,
-    opsCatalogTarget: { repository: "acme/ops" },
-    opsCatalogApi: async () => { targetReads++; throw new Error("the tick must not fetch"); },
-  });
-  assert.deepEqual(run.rows.map((row) => row.outcome), ["compared"]);
-  assert.equal(targetReads, 0, "a tick with a per-tick source never awaits a snapshot read");
+  const shim = ghShim([{ when: "api repos/acme/ops", stdout: "{}" }]);
+  const priorPath = process.env.PATH;
+  try {
+    process.env.PATH = `${shim.dir}:${priorPath ?? ""}`;
+    await defaultOpsCatalogApi()("repos/acme/ops");
+    assert.equal(shim.calls().length, 1, "positive control: the default transport's reads are recorded");
+    const run = await drive({
+      secondaryCatalogShadowSource: () => okSource(plan),
+      primaryPlanCommit: () => PUBLIC_1,
+      secondaryPlanForShadow: null,
+    });
+    assert.deepEqual(run.rows.map((row) => row.outcome), ["compared"]);
+    assert.equal(shim.calls().length, 1, "a tick with a per-tick source never awaits a snapshot read");
+  } finally {
+    if (priorPath === undefined) delete process.env.PATH;
+    else process.env.PATH = priorPath;
+    fs.rmSync(shim.dir, { recursive: true, force: true });
+  }
 });
 
 test("W1-T11769 criterion 1: a fixed snapshot with no per-tick source keeps its W1-T11600 row shape", async () => {

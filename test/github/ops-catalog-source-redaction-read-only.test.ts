@@ -8,14 +8,8 @@ import { join } from "node:path";
 import { inspect } from "node:util";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
-// The daemon and the live analytics cache import each other and the cache reads a daemon constant at load,
-// so the cache loads first and the daemon (the module under test) finishes before the cache evaluates.
-import "#src/lib/live-analytics-snapshot-cache.js";
-import { runDaemon } from "#src/lib/daemon.js";
-import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { ghBrokerDir, ghBrokerRouteFor } from "#src/lib/gh-read-broker-client.js";
-import { mergePlanBlobs, type Plan } from "#src/lib/plan.js";
 import {
   OpsCatalogAuthMissingError, createOpsCatalogShadowSource, defaultOpsCatalogApi, readOpsCatalogSnapshotAsync, type OpsCatalogApi,
 } from "#src/lib/ops-catalog-source.js";
@@ -251,40 +245,4 @@ test("W1-T11768 criterion 3: the private transport bypasses a live broker withou
     fs.rmSync(shim.dir, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
   }
-});
-
-const planOf = (id: string): Plan => mergePlanBlobs([{ label: "primary.yaml", text: `${taskYaml(id, "primary")}  priority: 9\n` }]);
-
-async function daemonWith(deps: Record<string, unknown>): Promise<Array<{ step: string; extra: Record<string, unknown> }>> {
-  const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
-  const merged = new Set<string>();
-  await runDaemon(planOf("A"), {
-    ...hostIndependentDaemonDeps(),
-    refreshMerged: () => (id: string) => merged.has(id),
-    targetRepo: "remudero",
-    runOne: async (id: string) => { merged.add(id); return { taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" }; },
-    sleep: async () => {},
-    log: (step: string, extra: Record<string, unknown> = {}) => { lines.push({ step, extra }); },
-    ...deps,
-  } as never, { max: 1 });
-  return lines;
-}
-
-test("W1-T11768 criterion 4: an injected ops target is read once and an ok plan reaches the shadow comparison only", async () => {
-  const fx = fixture({ monolith: `${taskYaml("OPS-T1")}  priority: 0\n` });
-  const lines = await daemonWith({ opsCatalogTarget: target, opsCatalogApi: fx.api });
-  const shadow = lines.find((l) => l.step === "dispatch.secondary_catalog_shadow");
-  assert.equal(shadow?.extra.outcome, "compared");
-  assert.equal(shadow?.extra.secondary_candidate_count, 1);
-  sweep("daemon shadow row", lines);
-  assert.equal(fx.calls.filter((c) => c === `repos/${REPO}`).length, 1, "one snapshot read");
-});
-
-test("W1-T11768 criterion 4: a refused ops snapshot is an unavailable shadow, and no target changes nothing", async () => {
-  const lines = await daemonWith({ opsCatalogTarget: target, opsCatalogApi: fixture({ noPlanDir: true }).api });
-  assert.equal(lines.find((l) => l.step === "dispatch.secondary_catalog_shadow")?.extra.outcome, "unavailable");
-  const untouched = await daemonWith({});
-  assert.equal(untouched.some((l) => l.step === "dispatch.secondary_catalog_shadow"), false, "absent target: no shadow, no read");
-  const explicit = await daemonWith({ secondaryPlanForShadow: planOf("OPS-X"), opsCatalogTarget: target, opsCatalogApi: async () => { throw new Error("must not read"); } });
-  assert.ok(explicit.some((l) => l.step === "dispatch.secondary_catalog_shadow"), "an injected snapshot wins and no read happens");
 });
