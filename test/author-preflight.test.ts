@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { getPriority } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { readHostLoad, type HostLoad } from '#src/lib/test-slot.js';
 import { makeTempDir } from '#src/lib/tmp.js';
 import { gitRepo } from '#test/helpers/git-repo.js';
 
@@ -717,17 +718,34 @@ test('author preflight records spawn errors and incomplete summaries instead of 
   assert.match(readFileSync(join(f.root, step.diagnostics.stderr), 'utf8'), /buffer limit witness/);
 });
 
-test('author preflight leaves a running receipt and live private logs when its waiting parent is killed', async () => {
+function loadScaledWaitMs(baseMs: number, load: HostLoad): number {
+  const load1 = Number.isNaN(load.load1) ? 0 : load.load1;
+  return Math.round(baseMs * Math.max(1, load1 / Math.max(1, load.cores)));
+}
+
+test('W1-T18214 criterion 1: the waiting-parent wait budget stretches with host load and never drops below its base', () => {
+  assert.equal(loadScaledWaitMs(10_000, { cores: 4, load1: 2 }), 10_000);
+  assert.equal(loadScaledWaitMs(10_000, { cores: 4, load1: 12 }), 30_000);
+  assert.equal(loadScaledWaitMs(10_000, { cores: 1, load1: 0 }), 10_000);
+  assert.equal(loadScaledWaitMs(10_000, { cores: 4, load1: NaN }), 10_000);
+  assert.equal(loadScaledWaitMs(10_000, { cores: 0, load1: 3 }), 30_000);
+});
+
+test('W1-T18214 criterion 3: author preflight leaves a running receipt and private logs at mode 0600 when its waiting parent is force-stopped', async () => {
   const f = fixture();
   const release = join(f.root, 'coverage/release');
   writeFileSync(join(f.root, 'src/run-task.ts'), `import {existsSync} from 'node:fs'; console.log('live static witness'); console.error('live static stderr'); const timer=setInterval(()=>{if(existsSync(${JSON.stringify(release)})){clearInterval(timer);process.exitCode=7}},10);\n`);
   f.git('add', '.'); f.git('commit', '-m', 'test: hold native static step');
+  const waitMs = loadScaledWaitMs(10_000, readHostLoad());
   const parent = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e',
     `import {main} from ${JSON.stringify(pathToFileURL(SCRIPT).href)}; process.exit(main([], {root:${JSON.stringify(f.root)}}));`],
   { cwd: ROOT, stdio: 'ignore', env: { ...process.env, RMD_TEST_SLOT_DIR: join(f.root, 'coverage/test-slots') } });
   const closed = new Promise<string | null>((resolve) => parent.once('close', (_code, signal) => resolve(signal)));
   const waitFor = async (predicate: () => boolean) => {
-    for (let turn = 0; turn < 1000 && !predicate(); turn++) await new Promise((resolve) => setTimeout(resolve, 10));
+    const deadline = performance.now() + waitMs;
+    while (performance.now() < deadline && !predicate()) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     assert.ok(predicate(), 'bounded native author witness never arrived');
   };
   let logRoot = '';

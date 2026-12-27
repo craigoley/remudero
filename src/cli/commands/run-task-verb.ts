@@ -21,6 +21,7 @@ import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup, type TaskLookupResult } from "../../lib/task-lookup.js";
 import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { taskRecordMarker } from "../../lib/task-record-marker.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
@@ -6289,6 +6290,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
         recon = account(await spawnRecon());
         log("recon.done", {
+          ...taskRecordMarker(recordPath, workerContract),
           session_id: recon.sessionId,
           cost_usd: recon.costUsd,
           num_turns: recon.numTurns,
@@ -6310,6 +6312,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           log("recon.retry", { subtype: recon.subtype, num_turns: recon.numTurns });
           recon = account(await spawnRecon());
           log("recon.done", {
+            ...taskRecordMarker(recordPath, workerContract),
             session_id: recon.sessionId,
             cost_usd: recon.costUsd,
             num_turns: recon.numTurns,
@@ -6472,7 +6475,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
     // W1-T71: the prompt's sha256, so `rmd receipt <pr>` (buildReceipt, src/lib/receipt.ts) has a ground-truth field. It rides
     // the same `prompt.linted` line, never a second ledger step.
-    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery });
+    log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery, ...taskRecordMarker(recordPath, workerContract) });
     say("prompt provenance-linted: clean");
     // W1-T2297: ledger the exact parts the render returned, including skills (a second calculation once marked a supplied
     // skill absent). buildPromptManifest records hashes, bytes and `present: false`; prompt text stays out of the ledger.

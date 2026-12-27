@@ -20795,6 +20795,8 @@ export interface SweepDeps {
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal, asked?: JudgmentAsked) => Promise<HandedOffHeadJudgment>;
   /** The daemon's passes set it: ask {@link judgeHandedOffHead} beside a reviewed head's CI ({@link askJudgeBesideChecks}). */
   judgeBesideChecks?: true;
+  /** The daemon's passes set it: checks a reviewed head's merge with main beside its CI ({@link checkMergeBesideChecks}). */
+  checkMergeBesideCi?: (pr: OpenPrView, mainSha: string | undefined) => Promise<void>;
   /** W1-T19179 — settle a stop that holds this head after its fix round, beside the pass. Omitted, the stop stands. */
   settleStandingStop?: (stop: StandingRiskStop, hands: Pick<SecondOpinionPorts, "readNotes" | "appendNote" | "close">) => void;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
@@ -22580,6 +22582,27 @@ async function holdHandedOffHeadForRiskJudgment(
   return settledHold(judgment);
 }
 
+/** Nothing but its running checks holds this head: its newest review is a full pass (a capped one is never armed), and no
+ *  hold, draft or conflict stands. */
+function onlyChecksRemain(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState !== "success" || pr.checksState !== "pending" || pr.isDraft === true || pr.mergeState === "dirty") return false;
+  if (automergeHoldFromLedger(lines, pr.prNumber) !== undefined) return false;
+  const reviewed = lines.findLast((line) => line.step === "review.posted" && line.pr_url === pr.prUrl && line.head_sha === pr.headSha);
+  return reviewed?.state === "success" && reviewed.capped !== true;
+}
+
+/** Starts the check of a passed head's merge with main while its CI runs, and never waits for it. The merge step decides at
+ *  green as before, and finds the answer there. A plan pull request is never merged on that check, and one only its owner merges
+ *  or the risk judge stopped may never merge here, so none of them is checked early. */
+function checkMergeBesideChecks(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, deps: SweepDeps, mainSha: string | undefined): void {
+  if (deps.checkMergeBesideCi === undefined || deps.dryRun === true || pr.isPlanFiling === true) return;
+  if (isOwnerMergeOnlyHead(pr.headRefName) || !onlyChecksRemain(pr, lines) || riskJudgmentAtHead(lines, pr).state === "stopped") return;
+  deps.checkMergeBesideCi(pr, mainSha).catch((error: unknown) => {
+    // Reason: the merge step asks for its own check at green, so a lost early one costs only the time it would have saved.
+    console.error(`(merge check beside CI: PR #${pr.prNumber}: ${String((error as Error)?.message ?? error)})`);
+  });
+}
+
 /** Asks the risk judge about a head that passed its review while its required checks still run, so the ruling is there when
  *  they pass. Asked only at green, it came a median 2 minutes after CI and the review were both done (merges of 2026-12-27),
  *  and more than half of those heads had their review first. It holds and decides nothing here: the arm reads it at green.
@@ -22587,13 +22610,8 @@ async function holdHandedOffHeadForRiskJudgment(
 async function askJudgeBesideChecks(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, deps: SweepDeps,
   log: (step: string, extra?: Record<string, unknown>) => void, pool: HandedOffHeadJudgmentPool): Promise<void> {
   if (deps.judgeBesideChecks !== true || deps.judgeHandedOffHead === undefined || deps.dryRun === true) return;
-  if (pr.reviewState !== "success" || pr.checksState !== "pending" || pr.isDraft === true || pr.mergeState === "dirty") return;
-  if (automergeHoldFromLedger(lines, pr.prNumber) !== undefined) return;
   const key = `${pr.prNumber}@${pr.headSha}`;
-  if (pool.flights.size + 1 >= pool.limit || pool.flights.has(key) || pool.settled.has(key)) return;
-  // The newest review of this head must be a full pass: a capped one is never armed, so its ruling would go unread.
-  const reviewed = lines.findLast((line) => line.step === "review.posted" && line.pr_url === pr.prUrl && line.head_sha === pr.headSha);
-  if (reviewed?.state !== "success" || reviewed.capped === true) return;
+  if (pool.flights.size + 1 >= pool.limit || pool.flights.has(key) || pool.settled.has(key) || !onlyChecksRemain(pr, lines)) return;
   const handoff = await headAwaitingJudgment(pr, lines, deps.outsideRunMode);
   if (handoff !== undefined) startHandedOffHeadJudgment(pr, handoff, deps.judgeHandedOffHead, log, pool);
 }
@@ -24208,6 +24226,13 @@ export function fixSeedRead(
     // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
     earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
       line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
+    // An in-process pre-strike stop can write on either side of its seed and never writes fix.dispatch.
+    // A CLOSED read from that repair is stale now that this same PR and head are in the open list.
+    if (earlyStandDown === undefined && seed.runId !== undefined) {
+      const ownStandDown = window.findLast(line => line.step === "fix.stood_down" && atHead(line) && line.run_id === seed.runId);
+      if (ownStandDown?.site === "rung.strike" && ownStandDown.outcome !== "handed_off" &&
+          ownStandDown.reason === terminalStateReason("CLOSED")) return { kind: "ended", seed };
+    }
     // W1-T15837: a child that died without writing any row is confirmed gone only by a LATER complete adoption census
     // that adopted no child naming this task; a missing row alone proves nothing, and an adopted or uncertain census keeps it live.
     if (earlyStandDown === undefined &&
@@ -34143,7 +34168,10 @@ async function runSweepPinned(
     // W1-T473: set true ONLY when a real `postReview` dep is wired and eligible, deferring this
     // PR's finalize call to the bounded concurrent batch after the loop rather than running inline.
     let deferredReview = false;
-    if (disposition === "wait") await askJudgeBesideChecks(pr, ledgerLines, deps, log, judgmentPool);
+    if (disposition === "wait") {
+      checkMergeBesideChecks(pr, ledgerLines, deps, mainTipSha);
+      await askJudgeBesideChecks(pr, ledgerLines, deps, log, judgmentPool);
+    }
 
     // W1-T11171: a light pass that denies "conflicted" still lets in a conflict whose resolution needs no worker
     // (and that has not been attempted at this head and main), and only for that route.
