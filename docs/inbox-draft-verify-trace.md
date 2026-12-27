@@ -58,10 +58,13 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
    (`src/lib/task-linter.ts:3712`, `src/lib/task-linter.ts:3717`). Readiness uses the
    same promotion with the base-task comparison (`src/lib/inbox.ts:1368`).
 8. Separately, `lintDraftedFragment` blocks ordinary `verify: human` as
-   `draft-human-ask-repeated` (`src/lib/inbox.ts:2946`). Its exception is
-   `declaresWorkflowPath`: a declared file, trimmed and with a leading `./` removed,
-   starts with `.github/workflows/` (`src/lib/inbox.ts:2901`). This exception permits
-   human verification; it does not itself rewrite the value.
+   `draft-human-ask-repeated` (`src/lib/inbox.ts:2850`). Its exception is the workflow-path
+   predicate `workflowPaths`, defined at `src/lib/task-linter.ts:1642` (a file's trimmed path,
+   with a leading `./` removed, starts with `.github/workflows/`). `src/lib/inbox.ts:19`
+   imports it, and the check tests `workflowPaths(task).length === 0`. Inbox keeps no local
+   copy of the predicate; the inbox-side pin is
+   `test/inbox/inbox-reuses-the-workflowpaths-export-from-drain-without-an-import-cycle.test.ts`.
+   This exception permits human verification; it does not itself rewrite the value.
 9. The current draft path can actually rewrite verification. `runDraftRung` calls
    `lintDraftedFragmentWithRepair` with autofix enabled unless explicitly false
    (`src/lib/inbox.ts:3115`). The wrapper lints, repairs, applies ratification repair,
@@ -72,6 +75,11 @@ the separate RELEASE path for an existing parked task (`src/lib/inbox.ts:2238`).
    checks can also change it to `human` (`src/lib/draft-repair.ts:361`). The guard
    requires a scalar with a source range, so this repair does not insert a missing key.
    An ordinary valid `human` value is not automatically changed by these branches.
+   `src/lib/draft-repair.ts:223` holds a SEPARATE `declaresWorkflowPath` copy, not imported
+   from `task-linter`. Its body matches `workflowPaths`, but it is a duplicate, not inbox's
+   predicate. It is used at `:250` (the declarable-proof-paths filter), at `:400` (the
+   workflow flag) and at `:402` (the shard-shape verify rewrite). The ruling-verify and
+   rule15-filing human branch is `:403`.
 
 ## Cache, approval and the written shard
 
