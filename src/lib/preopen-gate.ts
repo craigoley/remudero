@@ -807,8 +807,16 @@ const { typecheckStep, defaultPreflightSpawn } = await import(process.argv[1]);
 const cache = mkdtempSync(join(process.env.HOME, "typecheck-"));
 const result = typecheckStep(process.cwd(), (file, args, options) =>
   defaultPreflightSpawn(file, [...args, "--incremental", "--tsBuildInfoFile", join(cache, "recheck.tsbuildinfo")], options), {}, () => false);
+if (!result.ok) process.stdout.write(result.detail);
 process.exitCode = result.ok ? 0 : 1;
 `;
+
+/** Redact the gate's private paths and secrets before bounding diagnostic output. */
+function retainedGateDetail(detail: string, home: string): string {
+  const hostHome = homedir();
+  const redacted = redactProofOutput(detail).split(home).join("$GATE_HOME");
+  return gateDetailTail(hostHome === "/" ? redacted : redacted.split(hostHome).join("$HOME"));
+}
 
 const LINT_PLAN_STEP = "lint-plan";
 const LINT_PLAN_ARGS = ["--import", "tsx", "scripts/lint-plan-offline.mjs"];
@@ -907,10 +915,19 @@ export function defaultRunGate(
       }
       const paths = summary.unwritableTypecheckBuildInfo;
       if (paths === undefined || paths.some((path) => !isOwnTypecheckBuildInfo(cwd, path))) return result;
-      const rechecked = await launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
+      return launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
         "--input-type=module", "-e", RECHECK_TYPECHECK, pathToFileURL(join(harnessRoot, "src/lib/commit-message.ts")).href])
-        .then(() => true, () => false); // A refused or interrupted recheck leaves the original failure intact.
-      return rechecked && !stopped() ? { ...result, typecheckRecovered: true } : result;
+        .then<GateRun, GateRun>(
+          () => stopped() ? result : { ...result, typecheckRecovered: true },
+          (error: { code?: unknown; stdout?: string }) => {
+            const output = error.stdout;
+            if (stopped() || error.code !== 1 || typeof output !== "string" || !output.startsWith("typecheck: ") ||
+              !result.summary || "unreadable" in result.summary) return result;
+            const { failedDetail } = result.summary;
+            const typecheck = retainedGateDetail(`${failedDetail?.typecheck ?? ""}\n${output}`, home);
+            return { ...result, summary: { ...result.summary, failedDetail: { ...failedDetail, typecheck } } };
+          },
+        );
     });
   };
   let env: NodeJS.ProcessEnv = {};
@@ -948,7 +965,6 @@ export function readGateSummary(
   const failed = steps.filter((s) => s && s.ok === false);
   // W1-T10920: the summary sits in the gate's throwaway HOME; its path names nothing the row should keep.
   const home = dirname(summaryFile);
-  const hostHome = homedir();
   const failedDetail: Record<string, string> = {};
   const environmentSteps: string[] = [];
   const offlineSteps: string[] = [];
@@ -965,9 +981,7 @@ export function readGateSummary(
       }
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
       else if (name !== "project:unavailable" && gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
-      let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
-      if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
-      failedDetail[name] = gateDetailTail(detail);
+      failedDetail[name] = retainedGateDetail(s.detail, home);
     }
     return name;
   });
