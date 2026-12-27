@@ -3722,13 +3722,13 @@ export class CodexJsonlAccumulator {
 }
 
 /** W1-T10763: the wrapper codex runs every command in, `<shell> -lc <script>`. */
-export const CODEX_SHELL_WRAPPER_RE = /^(?:\/(?:usr\/)?bin\/)?(?:bash|sh|zsh|dash) +-l?c +([\s\S]+)$/;
+export const CODEX_SHELL_WRAPPER_RE = /^(?:\/(?:[^/]+\/)*|)(?:bash|sh|zsh|dash) +-l?c +([\s\S]+)$/;
 /** One character a shell word may hold unquoted and still mean only itself. */
 export const UNQUOTED_LITERAL_RE = /[A-Za-z0-9_./:@%+,=-]/;
 /** The characters a backslash escapes inside double quotes; before any other, the backslash is literal. */
 const DOUBLE_QUOTE_ESCAPABLE = "$`\"\\\n";
 
-/** W1-T10763: codex reports a command as its whole shell wrapper, `/bin/bash -lc '<script>'`, and the script is
+/** W1-T10763: codex reports a command as its whole shell wrapper, `<absolute-path>/bash -lc '<script>'`, and the script is
  *  the command the worker ran. It is returned only when the line is a known shell, `-c`/`-lc` and ONE word whose
  *  quoting expands nothing; any other line (a variable, a second argument, an unterminated quote) is returned as
  *  it came, never guessed at. */

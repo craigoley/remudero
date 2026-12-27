@@ -1671,7 +1671,7 @@ import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
-import { modelCompany, secondOpinionProviders, settleStandingStop, type SecondOpinionPorts } from "./lib/risk-stop-second-opinion.js";
+import { modelCompany, secondOpinionCalls, settleStandingStop, type SecondOpinionPorts } from "./lib/risk-stop-second-opinion.js";
 import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
 import { originMainReader, readMergedTaskProjection, riskJudgeComputedFacts } from "./lib/risk-judge-facts.js";
 import { runShadowJudge, SHADOW_JUDGE_MAX_BUDGET_USD } from "./lib/shadow-judge.js";
@@ -1701,7 +1701,7 @@ import {
 import { buildBundle, renderBundle, verifyBundlePolicyProposalsPin } from "./lib/bundle.js";
 import { parse as parseYaml, parseDocument, isSeq, isMap, isScalar, stringify as stringifyYaml } from "yaml";
 import { probeContainment, type ProbeExecutor } from "./lib/containment.js";
-import { OPENWEIGHT_FUNCTIONS, providerEligibility, readCodexCapacity, type ProviderCapacity } from "./lib/worker-provider.js";
+import { OPENWEIGHT_FUNCTIONS, ProviderCapacityBlockedError, providerEligibility, readCodexCapacity, type ProviderCapacity } from "./lib/worker-provider.js";
 import {
   buildHeadlineIndex,
   loadLearningsIndex,
@@ -3035,14 +3035,17 @@ const standingStops = newRiskStopCheckLane();
 /**
  * W1-T19179 — the sweep's settler of standing stops: the change and the head's files over GitHub, and a model of another
  * company than the one that stopped the pull request. A provider that is off, has no room, or serves the first judge's
- * company gives no answer; with none left, the stop is asked about again on a later pass. A test needs a `spawn` of its own.
+ * company gives no answer; with none left, the stop is asked about again on a later pass. When every start fails twice in a row
+ * for a reason that waiting does not end, one issue says so: until it is repaired, each stop holds its pull request. A test
+ * needs a `spawn` of its own.
  */
 export function standingRiskStopSettler(
   config: Config, plan: Plan, ledgerPath: string, runId: string, log: (step: string, extra?: Record<string, unknown>) => void,
-  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<SecondOpinionPorts>; lane?: RiskStopCheckLane; clock?: Clock } = {},
+  over: { spawn?: typeof spawnWorker; github?: (args: string[]) => Promise<unknown>; ports?: Partial<SecondOpinionPorts>; lane?: RiskStopCheckLane; clock?: Clock; escalate?: typeof escalateAsync } = {},
 ): NonNullable<SweepDeps["settleStandingStop"]> {
   return (stop, hands) => {
     if (over.spawn === undefined && deriveLedgerActor() === "test") return;
+    const lane = over.lane ?? standingStops;
     startRiskStopCheck([stop], {
       covers: () => true,
       mainHoldsMerge: async () => true,
@@ -3060,23 +3063,45 @@ export function standingRiskStopSettler(
           main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
           ask: async (prompt) => {
             const refused: string[] = [];
-            for (const mountProvider of secondOpinionProviders(stop.stoppedBy)) {
+            let waits = false;
+            for (const { provider, model } of secondOpinionCalls(stop.stoppedBy, mount, mounts.capabilities)) {
               try {
-                const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model: mount.model, effort: mount.effort,
-                  maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, mountProvider, signal });
+                const result = await spawn({ cwd: config.root, permissionMode: "bypassPermissions", settingsFile, prompt, model, effort: mount.effort,
+                  maxTurns: mount.maxTurns, tools: RISK_JUDGE_TOOLS, mountProvider: provider, signal,
+                  // Pinned, so that cash neither picks another model nor hands the ask to a subscription.
+                  ...(provider === "cash" ? { routingTrial: { id: "risk-second-opinion", arm: "cash", reason: "the second model is named", models: [model] } } : {}) });
                 if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
                 spent += result.costUsd ?? 0;
-                const model = answeringModel(result);
-                if (model === undefined) throw new Error("the answer names no model");
-                if (modelCompany(model) === modelCompany(stop.stoppedBy)) throw new Error(`${model} is of the company that stopped it`);
-                answeredBy = model;
+                lane.unstartable = 0;
+                lane.alerted = false;
+                if (result.isError) {
+                  waits = true;
+                  throw new Error(`it started and failed: ${(result.stderr || result.text).slice(-300)}`);
+                }
+                const answered = answeringModel(result);
+                if (answered === undefined) throw new Error("the answer names no model");
+                if (modelCompany(answered) === modelCompany(stop.stoppedBy)) throw new Error(`${answered} is of the company that stopped it`);
+                answeredBy = answered;
                 return result.text;
               } catch (error) {
                 if (signal.aborted) throw error;
-                refused.push(`${mountProvider}: ${String((error as Error)?.message ?? error)}`);
+                waits ||= error instanceof WorkerNotStartedError || error instanceof ProviderCapacityBlockedError || error instanceof OpenWeightAllowanceExhaustedError;
+                refused.push(`${provider} ${model}: ${String((error as Error)?.message ?? error)}`);
               }
             }
-            throw new Error(`no model of another company answered (${refused.join("; ")})`);
+            const why = refused.length === 0 ? "the model table names none" : refused.join("; ");
+            lane.unstartable = waits ? 0 : (lane.unstartable ?? 0) + 1;
+            if (lane.unstartable >= 2 && lane.alerted !== true) {
+              const [owner = "", repo = ""] = stop.key.split("#")[0]!.split("/");
+              await (over.escalate ?? escalateAsync)({ class: "BLOCKED", taskId: "RISK-SECOND-OPINION", runId, headSha: stop.headSha,
+                summary: "the second safety judge cannot be started, so every stopped pull request waits",
+                detail: `Two tries in a row found no model of another company that starts, for reasons that waiting does not end: ${why}. First seen on ${stop.key}.`,
+                options: [{ label: "repair-the-start", detail: "correct the model table or the start named above; each held stop is then asked about again by itself." }],
+                recommendation: "repair-the-start",
+              }, { issues: ghIssueGatewayAsync(owner, repo), ledgerPath, runId });
+              lane.alerted = true;
+            }
+            throw new Error(`no model of another company answered (${why})`);
           },
           judgeModel: () => answeredBy, spentUsd: () => spent, log, ...hands,
           task: (taskId) => {
@@ -3088,7 +3113,7 @@ export function standingRiskStopSettler(
         });
         console.log(`### rmd: ${stop.key}: ${said}`);
       },
-    }, over.lane ?? standingStops, over.clock);
+    }, lane, over.clock);
   };
 }
 
@@ -21561,11 +21586,16 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       const nowMs = clock.now();
       judgedCorpusKey = ledgerCorpusKey(pressure, sized, nowMs);
-      // Names, sizes and gzip trailers only; kept so a pass the pricing declines is remembered under what it selected.
+      judgedSelectionKey = undefined;
+      const seen = { corpusKey: judgedCorpusKey, lastNothingEligible, lastDeclined };
+      const unselected = decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER, seen);
+      // The key opens every archive for its gzip trailer, and it can only turn a pass that would fire into a wait.
+      if (!unselected.fire) return unselected;
+      // Kept so a pass the pricing declines is remembered under what it selected.
       judgedSelectionKey = ledgerCompactionSelectionKey(stateDir, pressure, nowMs,
         { readdir: readdirSync, sizeOf: (path) => statSync(path).size });
       return decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER,
-        { corpusKey: judgedCorpusKey, lastNothingEligible, selectionKey: judgedSelectionKey, lastDeclined });
+        { ...seen, selectionKey: judgedSelectionKey });
     });
   const run =
     deps.run ??
