@@ -94,6 +94,7 @@ import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
 import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
 import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
+import { lockfileInstall } from "../../lib/merged-head-check.js";
 import { recordHeadProviderAfterPush } from "../../lib/review-provider-provenance.js";
 import { headProviderClaimsOf, noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
 import { ghRequiredStatusCheckContexts, readLedgerLines, taskIdFromRunBranch } from "../../lib/status.js";
@@ -3655,10 +3656,13 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
 
 /** W1-T19152: a sweep worktree borrows the donor's node_modules by whole-directory symlink; when the lockfile moved past
  * that donor the pre-push dependency precheck refuses every round and names the remedy (replace the link by a primed install).
- * The refusal is about the checkout, not the commit, so apply the remedy once and push again. */
+ * The refusal is about the checkout, not the commit, so apply the remedy once and push again.
+ * W1-T19466: the install is core's own step, because the named tool is a host's: core's container does not have it. */
 const BORROWED_MODULES_REFUSAL = /node_modules is a whole-directory symlink\. Remedy: rm (\S+) \(the link only[^)]*\), then (\S+) prime (\S+)/;
 export async function repairBorrowedModules(worktree: string, modulesPath: string, tool: string, top: string,
-  prime: (tool: string, top: string) => Promise<unknown> = (file, dir) => execFileRouted(file, ["prime", dir], { cwd: dir, encoding: "utf8", timeout: 600_000 })): Promise<true | string> {
+  prime: (tool: string, top: string) => Promise<unknown> = async (_tool, dir) => {
+    if (!await lockfileInstall(dir)) throw new Error("no install matches this worktree's lockfile");
+  }): Promise<true | string> {
   const root = await realpath(worktree);
   if (modulesPath !== join(root, "node_modules") || top !== root || !isAbsolute(tool)) return "remedy names a path outside this worktree";
   if (!(await lstat(modulesPath)).isSymbolicLink()) return "node_modules is not a symlink";
@@ -4509,7 +4513,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const text = (e.refusal?.text ?? e.detail).slice(0, 2000);
       roundPushFailure = { landed: false, outcome: e.refusal ? "refused" : "failed", cause: e.pushCause, reason: text.slice(0, 500) };
       if (e.refusal) {
-        deps.log("fix.push_refused", { site, strike: strikes, censuses: e.refusal.censuses, refusal: text, head_sha: headSha, pr_head_sha: review.headSha });
+        deps.log("fix.push_refused", { site, strike: strikes, censuses: e.refusal.censuses, refusal: text, head_sha: headSha, pr_head_sha: review.headSha,
+          repair_refused: (e as { repairRefused?: string }).repairRefused });
         const next = site === "rung.needs_design" ? "the design handoff keeps the refusal" : "the next strike gets the refusal";
         deps.say(`fix rung: strike ${strikes}/${opts.strikeCap} push REFUSED by the pre-push census (${e.refusal.censuses.join(", ")}) — ${next}`);
         pushRefusal = e.refusal;

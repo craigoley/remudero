@@ -894,6 +894,7 @@ import {
   type CiParityStepResult,
   type PreflightFastDeps,
 } from "./lib/ci-parity.js";
+import { startAheadChecks } from "./lib/preflight-ahead.js";
 import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from "./lib/source-text-readers.js";
 // W1-T4434 — `rmd census fix`'s own orchestrator: applies each census red's registered
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
@@ -19179,7 +19180,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
  * `preflightSummaryPath(repoRoot)`, read by {@link preflightFailureNotice}. */
 /** Shared validator and registry flags keep preflight help in sync (W1-T2646, test/preflight-help-is-derived-not-retyped.test.ts). */
 export const PREFLIGHT_VALUE_FLAGS = ["--from", "--to", "--summary-file", "--step-log"] as const;
-export const PREFLIGHT_BOOL_FLAGS = ["--ci-parity", "--fast", "--coverage", "--no-fast", "--proofs", "--sandbox-metrics", "--light"] as const;
+export const PREFLIGHT_BOOL_FLAGS = ["--ci-parity", "--fast", "--coverage", "--no-fast", "--proofs", "--sandbox-metrics", "--light", "--ahead"] as const;
 
 /** W1-T3738 — what {@link runPreflightProofs} needs, all injected so a test drives it without a
  *  base worktree, a real test run or a git call. */
@@ -19619,6 +19620,7 @@ export type PreflightCommandDeps = PreflightDeps & {
   coverageFreeBytes?: (path: string) => number;
   /** Fake nested parity fixtures use a distinct lock while the outer real gate owns its lock. */
   coverageLockDiscriminator?: string;
+  startAhead?: typeof startAheadChecks;
 };
 
 /** Where `preflightCommand` writes its summary, or `undefined` for "write none" — the W1-T455 containment rule as a pure function: an explicit
@@ -19684,6 +19686,9 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
     const planned = preflightStepLogPlan(rest, core);
     stepLog.plan(planned.phases, planned.fastJobs, planned.lightSkipped);
   }
+  // The fast checks without a cost bound start now, beside the type check, and are judged in their own place below.
+  const ahead = core && !fullTier && rest.includes("--ahead") && !rest.includes("--no-fast")
+    ? (deps.startAhead ?? startAheadChecks)(root, { spawn, light: rest.includes("--light"), ...(stepLog ? { stepLog } : {}) }) : undefined;
   const result = phase("default", () => core
     ? runPreflight(root, { ...deps, range, spawn, onPhase, ...(slotLog ? { slotLog } : {}) })
     // Preserve the executor identity that selects the bounded subprocess, including with metrics.
@@ -19697,7 +19702,9 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   const fastProfile = core ? undefined : fastProfileFor(project.repository);
   const fast = fastProfile !== undefined && !rest.includes("--no-fast")
     ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository, onPhase: reportPhase }))
-    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, onPhase: reportPhase, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn: ahead?.spawn ?? spawn, onPhase: reportPhase, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+  const beside = ahead?.stop() ?? [];
+  if (beside.length > 0) console.error(`preflight: ran beside the type check: ${beside.map(({ command, ms }) => `${command} (${ms} ms)`).join(", ")}`);
   // W1-T4108 — RIDE THE SAME `--no-fast` ESCAPE AS `fast` ABOVE. Both are further, GitHub-free
   // additions to the same default tier that #6677/#6687/#6690/#6693 (2026-09-23) show CI, not
   // preflight, was catching: console-parity/the two census suites cost seconds like every other
@@ -31194,6 +31201,7 @@ export async function harnessCommitForShellLessWorker(
   // An injected `commit` without an injected `docsIndex` stands in for a tree that is not real: nothing to read or run.
   if (deps.commit === undefined || deps.docsIndex !== undefined) {
     await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
+    await removeUnusedImportsBeforeCommit(input);
   }
   // W1-T15954: only a fix round (it names its PR's task or guards its round head) may ask for a deletion.
   const wantedDeletions = input.prTaskId !== undefined || input.priorHeadSha !== undefined ? declaredFileDeletions(input.report) : [];
@@ -31307,26 +31315,28 @@ export type DocsIndexRegenerator = (repoDir: string) => Promise<void>;
 export function harnessDocsIndexGenerator(
   generatorPath: string = fileURLToPath(new URL("../scripts/generate-docs-index.mjs", import.meta.url)),
 ): DocsIndexRegenerator {
-  return async (repoDir) => {
-    const args = [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH];
-    const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
-    const bound = boundChildByLoopTime(command.child, 60_000);
-    const label = [process.execPath, ...args].join(" ");
-    try {
-      const result = await command;
-      if (bound.timedOut) {
-        throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
-      }
-    } catch (error) {
-      if (!bound.timedOut) throw error;
-      const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
-      throw bound.timeoutError(label, {
-        exitCode: typeof failure.code === "number" ? failure.code : null,
-        stdout: failure.stdout,
-        stderr: failure.stderr,
-      });
+  return async (repoDir) => { await runHarnessScript(repoDir, [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH]); };
+}
+
+/** Runs one of THIS checkout's scripts on `repoDir`, off the event loop and bounded. Rejects with the script's own failure. */
+async function runHarnessScript(repoDir: string, args: readonly string[]): Promise<void> {
+  const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
+  const bound = boundChildByLoopTime(command.child, 60_000);
+  const label = [process.execPath, ...args].join(" ");
+  try {
+    const result = await command;
+    if (bound.timedOut) {
+      throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
     }
-  };
+  } catch (error) {
+    if (!bound.timedOut) throw error;
+    const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    throw bound.timeoutError(label, {
+      exitCode: typeof failure.code === "number" ? failure.code : null,
+      stdout: failure.stdout,
+      stderr: failure.stderr,
+    });
+  }
 }
 
 /** Before the commit: when the worker left a changed doc inside its declared surface, regenerate the index it makes
@@ -31343,6 +31353,31 @@ async function refreshDocsIndexBeforeCommit(
     if (docs.length > 0) await regenerate(input.worktreePath);
   } catch (error) {
     input.log("implement.docs_index_regeneration_failed", { reason: String((error as Error)?.message ?? error).slice(0, 400) });
+  }
+}
+
+const UNUSED_IMPORTS_SCRIPT = "scripts/unused-imports.mjs";
+
+/** W1-T19441, before the commit: take the unused imports out of the source files the worker changed, so no push is refused
+ *  and no fix round spent on them. Only in a tree that carries the check: another repository has no such rule. An unused
+ *  local is named and stays for its author, because removing one can change what the code does. A check that could not run is
+ *  said and leaves the commit as it was; the count before the push then still names what is left. */
+async function removeUnusedImportsBeforeCommit(
+  input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "say">,
+): Promise<void> {
+  if (!existsSync(join(input.worktreePath, UNUSED_IMPORTS_SCRIPT))) return;
+  try {
+    const status = await hostWorktreeGitAsync(input.worktreePath, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
+    const sources = workerChangedPaths(status).filter((path) => /\.(?:ts|mjs)$/.test(path) && pathIsUnderDeclaredSurface(path, input.declaredPaths));
+    if (sources.length === 0) return;
+    await runHarnessScript(input.worktreePath, [fileURLToPath(new URL(`../${UNUSED_IMPORTS_SCRIPT}`, import.meta.url)),
+      "--root", input.worktreePath, "--fix", ...sources.map((path) => `--only=${path}`)]);
+  } catch (error) {
+    // Exit 1 with names on stdout is the check's answer; exit 1 without them is a script that never started.
+    const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+    const left = code === 1 ? String(stdout ?? "").split("\n").filter((line) => /:\d+ /.test(line)) : [];
+    input.say(left.length > 0 ? `unused names left for the worker: ${left.join("; ").slice(0, 300)}`
+      : `could not check the changed files for unused imports: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
   }
 }
 
@@ -42108,12 +42143,12 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "preflight",
-    syntax: "rmd preflight [--from <ref>] [--to <ref>] [--no-fast] [--fast] [--ci-parity] [--coverage] [--proofs] [--summary-file <path>] [--step-log <path>] [--sandbox-metrics] [--light]",
+    syntax: "rmd preflight [--from <ref>] [--to <ref>] [--no-fast] [--fast] [--ci-parity] [--coverage] [--proofs] [--summary-file <path>] [--step-log <path>] [--sandbox-metrics] [--light] [--ahead]",
     summary: "The HAND route's commit gate: commitlint, tsc --noEmit, commit-message checks.",
     detail:
       "W1-T221: the HAND route's commit gate — runs commitlint, `tsc --noEmit`, and lib/commit-message.ts's own header/body checks as three INDEPENDENT steps (each names its own pass/fail, never chained with &&) over the commit range not yet on origin/main; --from/--to override the default origin/main..HEAD range; --ci-parity (W1-T294) ADDS one or more named steps per .github/workflows/ci.yml job (lib/ci-parity.ts), computed against a freshly refreshed origin/main and CI's own coverage/diff-scoping flags, with a dedicated ci-parity:drift step that fails if a ci.yml job has no parity entry, but shells the FULL test:ci suite as part of its `ci` job mirror; --fast (W1-T373) ADDS every FAST_GATE_STEPS entry (lib/ci-parity.ts) — RENDERED here from that table, never retyped, so a later row changes this line with no edit to this string: " +
       renderFastGateScriptList(FAST_GATE_STEPS) +
-      " — none of them shells the full test:ci suite, though the four census:* entries above each spawn `node --test` on their own one named file; that spawn is timed, and an outlier is refused as RUNAWAY — not by a fixed millisecond ceiling, but by a bound derived from THIS SAME run's own cheapest census entry (W1-T2478 admitted the class under a measured bound, W1-T2545 made that bound relative so a growing corpus cannot outgrow it) — the one failure mode unique to --fast; W1-T2734's source-size signal is the one networked member, refreshing origin/main before a PR-relative measurement, and every other member stays network-free; --coverage (W1-T1074) ADDS runPreflightCoverage's diff-coverage gate alone, at author-time on its own freshly self-derived origin/main...HEAD base — never a caller-supplied diff — opt-in and slow by construction (minutes, not seconds: it shells the same full instrumented suite --ci-parity's coverage-ratchet job runs, because a coverage lcov needs the full suite and --fast can never carry one, by design), and REFUSES rather than reports on an empty diff, a tree left dirty in a diffed file, or a changed file with no lcov SF: instrumentation record (reported as UNPROVEN, naming the file); any subset of --ci-parity/--fast/--coverage may be passed; exits non-zero if any step fails, after every step has run and reported. EVERY run also writes a machine-readable verdict to `<repoRoot>/coverage/preflight-summary.json` (override with --summary-file <path>) — ok, the head sha, duration, pass/fail counts and every step — so an eight-minute result survives the container that produced it; written on FAIL as well as PASS, and a write failure never changes the exit code; --step-log <path> (W1-T11105) appends one JSON line per finished phase and fast-gate job as each finishes, so a run killed part-way still records what finished",
+      " — none of them shells the full test:ci suite, though the four census:* entries above each spawn `node --test` on their own one named file; that spawn is timed, and an outlier is refused as RUNAWAY — not by a fixed millisecond ceiling, but by a bound derived from THIS SAME run's own cheapest census entry (W1-T2478 admitted the class under a measured bound, W1-T2545 made that bound relative so a growing corpus cannot outgrow it) — the one failure mode unique to --fast; W1-T2734's source-size signal is the one networked member, refreshing origin/main before a PR-relative measurement, and every other member stays network-free; --coverage (W1-T1074) ADDS runPreflightCoverage's diff-coverage gate alone, at author-time on its own freshly self-derived origin/main...HEAD base — never a caller-supplied diff — opt-in and slow by construction (minutes, not seconds: it shells the same full instrumented suite --ci-parity's coverage-ratchet job runs, because a coverage lcov needs the full suite and --fast can never carry one, by design), and REFUSES rather than reports on an empty diff, a tree left dirty in a diffed file, or a changed file with no lcov SF: instrumentation record (reported as UNPROVEN, naming the file); --ahead starts the fast checks that have no cost bound beside the type check, a few at a time, and judges each in its usual place (for a machine that runs nothing else); any subset of --ci-parity/--fast/--coverage may be passed; exits non-zero if any step fails, after every step has run and reported. EVERY run also writes a machine-readable verdict to `<repoRoot>/coverage/preflight-summary.json` (override with --summary-file <path>) — ok, the head sha, duration, pass/fail counts and every step — so an eight-minute result survives the container that produced it; written on FAIL as well as PASS, and a write failure never changes the exit code; --step-log <path> (W1-T11105) appends one JSON line per finished phase and fast-gate job as each finishes, so a run killed part-way still records what finished",
   },
   {
     name: "pr-checks",
@@ -42882,7 +42917,7 @@ import { RUN_CHILD_FALLBACK_STEP, createDetachedWorkHost, decideReviewPath, revi
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
 import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
-import { classEstimate, classTypical } from "./lib/host-memory-learning.js";
+import { classEstimate, classSurvival, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
@@ -44036,7 +44071,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
       activeWorkers: activeWorkerCount(), readActiveWorkers: activeWorkerCount, reviewReservations: 0,
       readPressure: ports.readFixPressure ?? (() => productionFixPressure(DEFAULT_SWEEP_POLICY.memoryFloorMib, ledgerPath(), classEstimate("fix").estimateMib)),
-      readEstimate: classEstimate, readTypical: classTypical, readResidents: () => productionFixAdmissionResidents(cfg().root),
+      readEstimate: classEstimate, readTypical: classTypical, readSurvival: classSurvival, readResidents: () => productionFixAdmissionResidents(cfg().root),
       log: ports.log ?? log,
     }).claim(pr)),
     ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),

@@ -17,9 +17,11 @@ import {
 import type { Config } from "#src/lib/config.js";
 import { CapabilityGrantRefusedError, spawnOpenWeightWorker } from "#src/lib/worker-provider.js";
 
-// A shared test process can reach these tests minutes after it loads this file, so one minute had already passed.
-const FUTURE = new Date(Date.now() + 86_400_000).toISOString();
-const APPROVAL = { approvedBy: "operator:alice", approvedAt: new Date(Date.now() - 1_000).toISOString() };
+// A shared test process can reach these tests minutes after it loads this file.
+const ONE_HOUR_MS = 60 * 60 * 1_000;
+const FIXTURE_LOAD_TIME_MS = Date.now();
+const FUTURE = new Date(FIXTURE_LOAD_TIME_MS + ONE_HOUR_MS).toISOString();
+const APPROVAL = { approvedBy: "operator:alice", approvedAt: new Date(FIXTURE_LOAD_TIME_MS - 1_000).toISOString() };
 
 function baseInput(overrides: Partial<Parameters<typeof createCapabilityGrant>[0]> = {}) {
   return {
@@ -32,6 +34,15 @@ function baseInput(overrides: Partial<Parameters<typeof createCapabilityGrant>[0
     ...overrides,
   };
 }
+
+test("W1-T18233 criterion 2: fixture grant expires one hour after file load", () => {
+  assert.equal(Date.parse(FUTURE), FIXTURE_LOAD_TIME_MS + ONE_HOUR_MS);
+});
+
+test("W1-T18233 criterion 3: a created grant retains the fixture expiry timestamp", () => {
+  const grant = createCapabilityGrant(baseInput());
+  assert.equal(grant.expiresAt, FUTURE);
+});
 
 test("W1-T3880 (1): a grant carries operation allowlist, target, audience, expiry, use limit, approval receipt and revocation link", () => {
   const grant = createCapabilityGrant(baseInput({ operations: ["repo.read", "repo.list"], useLimit: 3 }));
