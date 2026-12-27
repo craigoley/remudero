@@ -42,7 +42,7 @@ function fixture(t: { after(fn: () => void): void }) {
   const pr: OpenPrView = {
     prNumber: 123, prUrl: "https://github.com/acme/core/pull/123", taskId: "W1-T123",
     headSha: "aaaa1111", reviewState: "success", checksState: "green", unmetCriteria: [],
-    priorStrikes: 0, lastActivityAt: new Date().toISOString(),
+    priorStrikes: 0, lastActivityAt: new Date().toISOString(), autoMergeArmed: false,
   };
   const pass = (target = pr, dryRun = false) => runSweep([target], { ...deps, dryRun },
     { ...DEFAULT_SWEEP_POLICY, repeatDispositionBound: 2 });
