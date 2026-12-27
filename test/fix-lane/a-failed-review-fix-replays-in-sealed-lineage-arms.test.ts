@@ -4,16 +4,18 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from
 import { join } from "node:path";
 import { test } from "node:test";
 import {
-  findBuilderTranscript, fixLineageCases, fixLineageReplayCommand, lineageSpawn, lineageWorkerArgs, withLineageWorktree, withStagedFork,
+  findBuilderTranscript, fixLineageCases, fixLineageReplayCommand, lineageSpawn, lineageWorkerArgs, otherLabFixModel, withLineageWorktree, withStagedFork,
   type FixLineagePorts, type LineageArmRequest,
 } from "#src/lib/fix-lineage-replay.js";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { HOST_MEMORY_PRIORITY_PROPOSAL } from "#src/lib/host-memory-priority.js";
 import { ledgerLivePath } from "#src/lib/ledger-union.js";
+import { loadMounts, mountsPath, resolveMount } from "#src/lib/mounts.js";
 import { readGoldenReplayLedger } from "#src/lib/replay-harness.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 type Row = Record<string, unknown>;
 const taskId = "W1-T42";
@@ -298,4 +300,22 @@ test("W1-T19364 criterion 4: every worker of a replay waits for memory behind li
   assert.equal(seen[0]!.config, config);
   const weights = HOST_MEMORY_PRIORITY_PROPOSAL.classWeight;
   assert.ok(weights.garden < Math.min(weights.review, weights.fix, weights.implement));
+});
+
+test("W1-T19443 criterion 4: arm D is pinned to the exact model the other lab serves for the repair", async () => {
+  const table = loadMounts(mountsPath(REPO_ROOT));
+  const mount = resolveMount(table, "fix", "medium");
+  const config = { claudeBin: "claude", root: "/root-of-host" } as never;
+  const claude = await otherLabFixModel("claude", mount, table.capabilities, config);
+  assert.equal(claude, table.capabilities?.claudeAliasLead?.balanced, "the alias 'sonnet' never equals the id that served");
+  const asked: unknown[] = [];
+  const codex = (model?: string) => (async (_config: unknown, deps: Row) => {
+    asked.push([deps.requestedModel, deps.requestedEffort, deps.capabilities]);
+    return { provider: "codex", readable: model !== undefined, windows: [], model };
+  }) as never;
+  assert.equal(await otherLabFixModel("codex", mount, table.capabilities, config, codex("gpt-6-sol")), "gpt-6-sol");
+  assert.deepEqual(asked, [[mount.model, mount.effort, table.capabilities]], "chosen as for a live repair, with no configured default");
+  assert.equal(await otherLabFixModel("codex", mount, table.capabilities, config, codex()), undefined);
+  assert.equal(await otherLabFixModel("codex", { ...mount, provider: "codex", model: "gpt-own" }, table.capabilities, config, codex("other")), "gpt-own");
+  assert.equal(await otherLabFixModel("openweight" as never, mount, table.capabilities, config, codex("other")), undefined);
 });

@@ -189,7 +189,8 @@ const filled = (value: unknown): value is string => typeof value === "string" &&
  *   check_acceptance:  a present acceptance is a non-empty Array; each item is a Hash with a String claim that strips
  *                      non-empty; a present satisfied_by must be non-empty text and stands in place of the proof;
  *                      otherwise the proof is non-empty text, a stripped proof matching DEMONSTRATION_RE needs
- *                      verify: human, and any other proof starts (unstripped) with one of PROOF_PREFIXES.
+ *                      verify: human, and any other proof starts (unstripped) with one of PROOF_PREFIXES;
+ *                      a grep-absent proof names a pattern and one path after `in`.
  */
 export function opsGateShapeProblems(task: Json): string[] {
   const problems: string[] = [];
@@ -224,6 +225,8 @@ export function opsGateShapeProblems(task: Json): string[] {
       if (task.verify !== "human") problems.push(`acceptance item ${n} has a 'demonstration:' proof on a task that is not 'verify: human'`);
     } else if (!hasPlanGateProofPrefix(proof)) {
       problems.push(`acceptance item ${n} has a 'proof' that does not start with 'unit test:' or 'grep:'`);
+    } else if (proof.startsWith("grep-absent:") && !/^grep-absent:\s*\S.*\s+in\s+\S+\s*$/.test(proof)) {
+      problems.push(`acceptance item ${n} has a 'grep-absent:' proof that names no file`);
     }
   });
   return problems;

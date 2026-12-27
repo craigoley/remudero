@@ -29,8 +29,8 @@ export const CHECKOUT_ACTION = "actions/checkout@3d3c42e5aac5ba805825da76410c181
 /** W1-T13321's low-speed env, which both steps keep. */
 export const CHECKOUT_LOW_SPEED_ENV = { GIT_HTTP_LOW_SPEED_LIMIT: "1000", GIT_HTTP_LOW_SPEED_TIME: "120" };
 
-/** The only `with:` inputs either step may carry: the full history, nothing that picks another ref or repository. */
-export const CHECKOUT_WITH = { "fetch-depth": 0 };
+/** The only `with:` inputs either step may carry: the full history without old file versions, nothing that picks another ref or repository. */
+export const CHECKOUT_WITH = { "fetch-depth": 0, filter: "blob:none" };
 /** The only jobs whose pair is admitted, as `<workflow file>:<job id>`. Every other job answers to the guards in full. */
 export const CHECKOUT_RETRY_JOBS: ReadonlySet<string> = new Set(["ci.yml:ci", "ci.yml:coverage-ratchet"]);
 
@@ -44,7 +44,7 @@ function isFullPinnedCheckout(step: WorkflowStep | undefined): boolean {
 /** The index of the first step of an admitted pair, or -1. Admitted only when the first step is `id: checkout` with
  *  timeout-minutes 3, continue-on-error true and no if:, and the next step checks out with the same inputs, only on
  *  `steps.checkout.outcome == 'failure'`, with timeout-minutes 5 and no continue-on-error. Both must use the pinned
- *  action, `with: { fetch-depth: 0 }` and nothing else, and the W1-T13321 env, and the job must be one of
+ *  action, {@link CHECKOUT_WITH} and nothing else, and the W1-T13321 env, and the job must be one of
  *  CHECKOUT_RETRY_JOBS. The two steps must be the job's only checkouts, carry no key beyond FIRST_KEYS and
  *  RETRY_KEYS, and the retry must be named CHECKOUT_RETRY_NAME. */
 export function checkoutRetryPairIndex(job: string, steps: readonly WorkflowStep[]): number {
