@@ -123,6 +123,8 @@ const NAMED: Record<string, string> = {
   AUTOMERGE_HOLD_ENGAGED_STEP: "automerge.hold_engaged", AUTOMERGE_HOLD_RELEASED_STEP: "automerge.hold_released", COST_ANOMALY_STEP,
   IMAGE_DRIFT_STEP, TOKEN_REFRESHED_STEP, TOKEN_REFRESH_FAILED_STEP, SPEND_PER_MERGED_DAILY_STEP, SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP,
 };
+// @source-text-subject: the last test is a census of the steps the board's source compares against. No run of the board
+// can show a read of a step that has no rows yet; the tests above assert the behaviour.
 /** Steps `source` compares a row's step with that the filter drops. A constant this test does not know is named too. */
 function droppedSteps(source: string): string[] {
   const steps = [...source.matchAll(/\bstep\)?\s*[!=]==\s*(?:"([^"]+)"|(?:\w+\.)?([A-Z][A-Z_]+))/g)].map((m) => m[1] ?? NAMED[m[2]!] ?? m[2]!);
