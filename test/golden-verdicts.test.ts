@@ -478,6 +478,29 @@ test("GOLDEN — SQLITE FIXTURE CLEANUP LESSON: diagnostic publication guidance 
   }
 });
 
+test("GOLDEN — SOURCE MAP AND EXPLICIT STAGING LESSONS: both active testing lessons reach their work paths", () => {
+  const { verdict, golden } = judgeCase("testing-source-map-explicit-staging-lesson");
+  assert.equal(golden.violation, "none");
+  assertGolden(verdict, golden);
+
+  const learningsDir = join(REPO_ROOT, "learnings");
+  for (const taskFile of ["scripts/diff-coverage.mjs", "scripts/coverage-ratchet.mjs"]) {
+    const entries = loadLearningsForTaskFiles(learningsDir, [taskFile]);
+    const selected = selectLearnings(entries, [taskFile]).selected;
+    const lesson = selected.find((entry) => entry.id === "coverage-line-numbers-need-source-maps");
+    assert.ok(lesson, taskFile);
+    assert.equal(lesson.lifecycle, "active");
+    assert.match(lesson.fact, /measure coverage with --enable-source-maps/);
+  }
+
+  const entries = loadLearningsForTaskFiles(learningsDir, ["src/run-task.ts"]);
+  const lesson = selectLearnings(entries, ["src/run-task.ts"]).selected
+    .find((entry) => entry.id === "worker-commits-stage-by-explicit-path");
+  assert.ok(lesson, "the explicit staging lesson reaches src/run-task.ts");
+  assert.equal(lesson.lifecycle, "active");
+  assert.match(lesson.fact, /stage by explicit path/);
+});
+
 test("GOLDEN — SESSION RETRO 2026-10-17: the five component-scoped rules execute from their active shards", () => {
   const { verdict, golden } = judgeCase("session-retro-2026-10-17");
   assert.equal(golden.violation, "none");
