@@ -26723,6 +26723,18 @@ export function productionFixMemoryCalm(
   return memory.someAvg10 <= policy.psiSomeAvg10Max && (memory.fullAvg10 ?? 0) <= policy.psiFullAvg10Max;
 }
 
+/** The admission holder each kept run's contract names, or `null` for none, by runs folder and run. A contract is only ever
+ *  written again with another engine, so its holder does not change. */
+const runContractHolders = new Map<string, Map<string, string | null>>();
+
+/** The one holder a contract's text names, as JSON writes it; `null` for none, `undefined` when the text does not settle it. */
+function contractHolderIn(text: string): string | null | undefined {
+  if (!text.endsWith("}\n")) return undefined;
+  if (!text.includes("fixAdmissionOwner")) return null;
+  const named = [...text.matchAll(/"fixAdmissionOwner":\{"run_id":("(?:[^"\\]|\\.)*")/g)];
+  return named.length === 1 && text.split("fixAdmissionOwner").length === 2 ? named[0]![1]! : undefined;
+}
+
 /** W1-T15702: the memory entry id named by the run contract of the fix child that adopts admission `ownerRunId`: the
  *  spec whose envelope carries that holder. `undefined` while no readable contract names one. */
 function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefined {
@@ -26735,10 +26747,19 @@ function fixChildEntryId(stateRoot: string, ownerRunId: string): string | undefi
     void error; // No readable run directory: the child is not identified, so its hand-off stays charged whole.
     return undefined;
   }
+  const kept = runContractHolders.get(runs) ?? new Map<string, string | null>();
+  runContractHolders.set(runs, kept);
+  const present = new Set(names);
+  for (const name of kept.keys()) if (!present.has(name)) kept.delete(name);
   for (const name of names) {
+    const known = kept.get(name);
+    if (known !== undefined && known !== holder) continue;
     try {
       const text = readFileSync(join(runs, name, RUN_CHILD_SPEC_FILE), "utf8");
-      // Every kept run has a contract, and one names this holder. Parsing them all held core's loop 4.3 s in 30 min on 2026-12-26.
+      // Every kept run has a contract, and one names this holder. Reading them all for each lookup held core's loop 10.4 s
+      // in 2.4 h on 2026-12-27, so each is read until its holder is known.
+      const named = contractHolderIn(text);
+      if (named !== undefined) kept.set(name, named);
       if (!text.includes(holder)) continue;
       const raw = JSON.parse(text) as { work?: { inputs?: { envelope?: unknown } } };
       const spec = parseSpec(raw);
