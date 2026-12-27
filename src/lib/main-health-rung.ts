@@ -1536,6 +1536,8 @@ export function escalationFor(observation: MainHealthObservation, branch: string
 /** What a revert's culprit is proven against: main's push run history and ci-gate's required checks. */
 interface RepairEvidence {
   readonly runHistory?: readonly MainHealthRunHistoryEntry[];
+  /** The same history with the run that decided this red read as red, though its other jobs are still going. */
+  readonly decidedHistory?: readonly MainHealthRunHistoryEntry[];
   readonly required: ReadonlySet<string>;
   /** W1-T9678: the workflows learned to carry the required checks, as the first-red boundary reads them. */
   readonly requiredWorkflows?: ReadonlySet<string>;
@@ -2176,9 +2178,13 @@ export function buildMainHealthRung(
     }
     const history = evidence === undefined ? undefined : evidence.runHistory;
     if (history === undefined) return { proven: false, reason: "main's push run history was not read" };
+    // A run still going has proven nothing yet, and a withheld revert is never tried again: ask at the next observation.
+    const stillGoing = (commitSha: string): boolean => history.some((run) => run.headSha === commitSha && mainRunIsInProgress(run) &&
+      (run.workflowName === undefined || !evidence!.requiredWorkflows || evidence!.requiredWorkflows.has(run.workflowName)));
     try {
       const own = await concludedRunOf(sha, history, evidence!.required);
       if (!own) {
+        if (stillGoing(sha)) return { unreadable: `\`${sha}\`'s own run is still going` };
         return { proven: false, reason: `\`${sha}\` has no completed run carrying the required checks in main's push run history (a cancelled run concluded nothing)` };
       }
       if (own.verdict.state !== "red") return { proven: false, reason: `\`${sha}\`'s own completed run ${own.run.runId} is ${own.verdict.state}, not red` };
@@ -2199,6 +2205,7 @@ export function buildMainHealthRung(
       if (typeof parent !== "string") return { unreadable: `GitHub's read of \`${sha}\` named no first parent` };
       const before = await concludedRunOf(parent, history, evidence!.required);
       if (!before) {
+        if (stillGoing(parent)) return { unreadable: `its first parent \`${parent}\`'s run is still going` };
         return { proven: false, reason: `its first parent \`${parent}\` has no completed run carrying the required checks (cancelled, or outside the run-history window)` };
       }
       if (before.verdict.state !== "green") return { proven: false, reason: `its first parent \`${parent}\`'s completed run ${before.run.runId} is ${before.verdict.state}, not green` };
@@ -2880,7 +2887,7 @@ export function buildMainHealthRung(
     const alreadyOwned = active.find((r) => r.offendingSha === located.sha);
     if (alreadyOwned) return advanceRepair(lane, alreadyOwned, ctx);
     // The backstop for any path that hands the writer a commit whose CI never concluded red.
-    const refusal = locatedWriterRefusal(located.sha, ctx.evidence?.runHistory, located.probeVerdicts);
+    const refusal = locatedWriterRefusal(located.sha, ctx.evidence?.decidedHistory ?? ctx.evidence?.runHistory, located.probeVerdicts);
     if (refusal) {
       repairRow("main.repair.unlocated", { head_sha: sha, failing_checks: observation.failingChecks, first_red_sha: first.headSha, refused_sha: located.sha, reason: refusal });
       return false;
@@ -3431,7 +3438,7 @@ export function buildMainHealthRung(
       if (learned && learned.carries.size === 0) {
         for (const run of runHistory!) {
           const workflow = run.workflowName;
-          if (run.headSha !== decidedBySha || workflow === undefined || mainRunIsInProgress(run) || learned.carriesNone.has(workflow)) continue;
+          if (run.headSha !== decidedBySha || workflow === undefined || learned.carriesNone.has(workflow)) continue;
           try {
             learnWorkflow(learned, run, await jobsOf(run, required), required);
           } catch (error) {
@@ -3478,8 +3485,14 @@ export function buildMainHealthRung(
         metPrCache = { sha: decidedBySha, lookup };
       }
       const metLookup = observation.state === "red" ? metPrCache?.lookup : undefined;
+      // A required check that failed is final, so its commit is red before the rest of its run ends. On 2026-12-27 the
+      // repair waited 18 minutes for a run whose verdict could no longer change.
+      const redWhileGoing = (run: MainHealthRunHistoryEntry): boolean => ciState === "red" && run.headSha === ciSha &&
+        mainRunIsInProgress(run) && (run.workflowName === undefined || workflowEvidence?.carries.has(run.workflowName) === true);
+      const decidedHistory = runHistory?.map((run) => redWhileGoing(run) ? { ...run, conclusion: "failure" } : run);
       repairEvidence = {
         ...(runHistory ? { runHistory } : {}),
+        ...(decidedHistory ? { decidedHistory } : {}),
         required,
         ...(workflowEvidence && workflowEvidence.carries.size > 0 ? { requiredWorkflows: workflowEvidence.carries } : {}),
       };
@@ -3581,7 +3594,7 @@ export function buildMainHealthRung(
           requiredWorkflows: workflowEvidence?.carries ?? new Set<string>(),
           ...(failures ? { ciFailures: failures } : {}),
           ...(ciFailuresUnavailable ? { ciFailuresUnavailable } : {}),
-          ...(runHistory ? { runHistory } : {}),
+          ...(decidedHistory ? { runHistory: decidedHistory } : {}),
           ...(runHistoryUnavailable ? { runHistoryUnavailable } : {}),
         });
         const failingNames = [...observation.failingChecks].sort();
@@ -3677,10 +3690,13 @@ export function buildMainHealthRung(
           }
           const shardNames = shards.map((entry) => entry.name ?? entry.context ?? "unknown");
           repairFailures = [...repairFailures, ...shardFailures];
-          currentRed = mainRedSignature(
-            [...observation.failingChecks, ...shardNames],
-            shards.length > 0 && shardFailures.length > 0 ? shardFailures : failures,
-          );
+          currentRed = {
+            ...mainRedSignature(
+              [...observation.failingChecks, ...shardNames],
+              shards.length > 0 && shardFailures.length > 0 ? shardFailures : failures,
+            ),
+            ...(runHistory?.some(redWhileGoing) ? { partial: true } : {}),
+          };
         }
         repairedSignature = undefined;
         if (headReproduction === "pending") reproduceRedAtHead(sha, decidedBySha, baseReproductionFiles(repairFailures));

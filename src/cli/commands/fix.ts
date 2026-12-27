@@ -7858,7 +7858,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       logFixDone(undefined, "commit_refused");
       return finish({ outcome: "stood_down", review, strikes: unlandedStrikes(), retriggers, reason, standDownReason: reason });
     };
-    // The strike push site refuses the way a rename refusal does: the strike is spent and the next one is told what was removed.
+    // A refused removal spends its strike; only a remaining strike may repair it.
     const refuseRemovedProofAssertionsForNextStrike = async (head: string | undefined): Promise<boolean> => {
       if ((await readRemovedProofAssertions(head)).length === 0) return false;
       renameDodgeBaseSha ??= roundStartSha;
@@ -7866,6 +7866,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       harnessCommitRefused = true;
       strikes = attempt;
       logFixDone(undefined, "commit_refused");
+      if (attempt >= opts.strikeCap) {
+        const reason = ASSERTION_REMOVED_REASON;
+        deps.log("fix.stood_down", { site: "rung.strike", round_id: roundId, head_sha: priorHeadSha, strike: attempt, round, mode: fixMode, reason });
+        preflightStandDown = finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason });
+      }
       return true;
     };
     const notLandedOutcome = (landing: Extract<FixRoundLanding, { landed: false }>): FixRungOutcome => ({ outcome: "stood_down", review,
@@ -8691,7 +8696,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       refuseRename(renameRefusal);
       continue;
     }
-    if (await refuseRemovedProofAssertionsForNextStrike(expectedHeadShaForPush)) continue;
+    if (await refuseRemovedProofAssertionsForNextStrike(expectedHeadShaForPush)) {
+      if (preflightStandDown) return preflightStandDown;
+      continue;
+    }
     if (await refuseRedCandidate(expectedHeadShaForPush, undefined, healRedPreflight)) {
       if (preflightStandDown) return preflightStandDown;
       continue;

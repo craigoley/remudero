@@ -13136,6 +13136,8 @@ export function describeRedCause(cause: RedCause, pr: OpenPrView, allPrs: readon
 export interface MainRedSignature {
   readonly checks: readonly string[];
   readonly detail?: readonly string[];
+  /** Read while its run was still going: the finished run is red on these checks and may add more. */
+  readonly partial?: true;
 }
 
 const ACTIONS_LOG_TIMESTAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z ?/;
@@ -13161,8 +13163,10 @@ export function mainRedSignature(failingChecks: readonly string[], failures: rea
   return { checks, detail: [...detail].sort() };
 }
 
-/** One red, or not: the same failing checks, and the same log detail wherever both sides read one. */
+/** One red, or not: the same failing checks, and the same log detail wherever both sides read one. A partial red is
+ *  the same red as any that covers it. */
 export function mainRedSignaturesMatch(a: MainRedSignature, b: MainRedSignature): boolean {
+  if ((a.partial && mainRedCovers(a, b)) || (b.partial && mainRedCovers(b, a))) return true;
   const same = (x: readonly string[], y: readonly string[]) => x.length === y.length && x.every((v, i) => v === y[i]);
   return same(a.checks, b.checks) && (a.detail === undefined || b.detail === undefined || same(a.detail, b.detail));
 }
@@ -13183,11 +13187,13 @@ export function mainRedOfRow(line: Record<string, unknown>): MainRedSignature | 
   return {
     checks: line.red_checks.map(String),
     ...(Array.isArray(line.red_detail) ? { detail: line.red_detail.map(String) } : {}),
+    ...(line.red_partial === true ? { partial: true } : {}),
   };
 }
 
 export function mainRedFields(red: MainRedSignature): Record<string, unknown> {
-  return { red_signature: describeMainRed(red), red_checks: [...red.checks], red_detail: red.detail ? [...red.detail] : null };
+  return { red_signature: describeMainRed(red), red_checks: [...red.checks], red_detail: red.detail ? [...red.detail] : null,
+    ...(red.partial ? { red_partial: true } : {}) };
 }
 
 /** The ledger row that hands a shared red to main repair. main-health-rung.ts folds an `opened` row into
@@ -33476,7 +33482,8 @@ async function runSweepPinned(
     // W1-T10339 — A STOOD-DOWN REPAIR IS NOT RE-DISPATCHED ON INPUTS THAT HAVE NOT CHANGED. The newest `fix.stood_down`
     // recorded the head, task-contract revision and (taskless) body digest it read; while all three stand, a dispatch
     // would stand down again with no worker. It escalates once through the exact-head escalation route and holds.
-    if ((disposition === "conflicted" || disposition === "blocked-fixable") && terminalDesignHold === undefined &&
+    const exhaustedFix = disposition === "blocked-ambiguous" && isFixStrikeJudgedExhausted(pr, policy);
+    if ((disposition === "conflicted" || disposition === "blocked-fixable" || exhaustedFix) && terminalDesignHold === undefined &&
         !designReleasedByBody && prior.fixed.has(`${pr.prNumber}@${pr.headSha}`) &&
         !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr) ?? ""}@${pr.headSha}`) &&
         !dispatchCauseHolds.get(pr.prNumber)) {
@@ -33500,6 +33507,7 @@ async function runSweepPinned(
           `main is now ${mainTipSha!.slice(0, 7)}, so the rung re-reads this head's mergeability (W1-T11173)`;
       }
       if (held?.kind === "held" && held.hold !== undefined && !conflictHandoff && !conflictHoldReleased &&
+          (!exhaustedFix || held.hold.site === "rung.strike" && held.hold.reason === "assertion-removed") &&
           !(designHoldKept && (held.hold.site === "rung.needs_design" || held.hold.site === "rung.needs_design_amendment"))) {
         standDownHold = held.hold;
         heldEscalationAt = held.hold.at;
