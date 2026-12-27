@@ -92,11 +92,11 @@ test("W1-T18973 criterion 1: a start with no reader does not run the heavy lane"
   assert.deepEqual(s.said("read_model.view_lane_idle_ended"), [], "so there is none to end");
 });
 
-test("W1-T18973 criterion 2: the first read after a start runs the heavy lane with every view it was handed", async (t) => {
+test("W1-T18973 criterion 2: the first read after a start runs the heavy lane with the view it needs", async (t) => {
   const s = await started(t, "start-first-read");
   assert.deepEqual(s.lanes.read("/v1/views/now"), { woke: "restarted" });
-  await until(() => s.built().length === 2, "both views were built");
-  assert.deepEqual(s.built(), ["now", "workstreams"]);
+  await until(() => s.built().length > 0, "its view was built");
+  assert.deepEqual(s.built(), ["now"]);
   assert.deepEqual(s.said("read_model.view_lane_restarted").map((row) => row.reason), ["first read since the start"]);
   assert.equal(s.heavyThreads(), 1);
   assert.deepEqual(s.lanes.read("/v1/views/now"), { woke: "none" }, "the next read finds it running");

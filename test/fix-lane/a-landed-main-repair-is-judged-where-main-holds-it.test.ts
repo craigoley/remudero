@@ -36,11 +36,13 @@ interface Main {
   /** Commits whose own CI run completed red; every other commit above GREEN has a cancelled run. */
   redRuns: string[];
   fix: { state: "open" | "closed"; merged: boolean };
+  /** False while a fix run never reports back, as when its daemon stops. */
+  fixReports: boolean;
 }
 
 /** A red main whose head is judged by an older run, with GitHub routed at the fetch level and a fake local test runner. */
 function rig(t: TestContext, atHead: BaseProbeOutcome, judge?: FixProgressJudge) {
-  const main: Main = { chain: [RED, GREEN], redRuns: [RED], fix: { state: "open", merged: false } };
+  const main: Main = { chain: [RED, GREEN], redRuns: [RED], fix: { state: "open", merged: false }, fixReports: true };
   const ledger = writeLedger([], { scope: t });
   const fixes: MainRepairFixRequest[] = [];
   const reverts: MainRepairRevertRequest[] = [];
@@ -73,10 +75,10 @@ function rig(t: TestContext, atHead: BaseProbeOutcome, judge?: FixProgressJudge)
     if (path === "pulls/12") return { state: "open", merged: false, head: { sha: "e".repeat(40) } };
     throw new Error(`unrouted: ${path}`);
   }) as GhApiFetcher;
-  const rung = buildMainHealthRung("o", "r", {
+  const start = (runId: string) => buildMainHealthRung("o", "r", {
     fetch,
     ledgerPath: ledger.path,
-    runId: "daemon-1",
+    runId,
     now: () => clock,
     log: (step, fields) => void logged.push({ step, ...fields }),
     issues: { create: async () => "issue", listOpen: async () => [], comment: async () => {}, closeWithComment: async () => {} },
@@ -91,12 +93,17 @@ function rig(t: TestContext, atHead: BaseProbeOutcome, judge?: FixProgressJudge)
     },
     reproduceAt: async (_sha, files) => files.map((file) => ({ file, outcome: atHead, cached: false, duration_ms: 1 })),
     repair: {
-      openFixPr: async (request) => { fixes.push(request); return FIX_PR; },
+      openFixPr: (request) => {
+        fixes.push(request);
+        return main.fixReports ? Promise.resolve(FIX_PR) : new Promise<never>(() => {});
+      },
       openRevertPr: async (request) => { reverts.push(request); return { prUrl: REVERT_PR }; },
     },
   });
+  let rung = start("daemon-1");
   return {
     main, fixes, reverts,
+    restart: () => { rung = start("daemon-2"); },
     observe: async (ms = 60_000) => {
       clock += ms;
       await rung();
@@ -140,6 +147,19 @@ test("a red that another merge may have repaired costs no new attempt until its 
   assert.equal(h.reverts.length, 0, "a stalled fix is not followed by a revert while the head has not answered");
   assert.deepEqual(asked, []);
   assert.equal((await h.observe()).head_reproduction, "cleared");
+});
+
+test("a fix run lost at a restart is not repeated until the red's tests answer at the head", async (t) => {
+  const h = rig(t, "fails");
+  h.main.fixReports = false;
+  await h.observe();
+  h.restart();
+  h.main.chain.unshift(LATER);
+  assert.equal((await h.observe()).head_reproduction, "pending");
+  assert.equal(h.fixes.length, 1, "the head has not answered yet");
+  assert.equal((await h.observe()).head_reproduction, "held");
+  assert.equal(h.fixes.length, 2, "the red holds at the head, so the lost run is repeated");
+  assert.equal(h.rows("main.repair.fix_refused").filter((row) => row.lost === true).length, 1);
 });
 
 test("a merged main repair whose tests still fail at the head goes on to the revert", async (t) => {

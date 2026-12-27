@@ -1691,6 +1691,11 @@ export function buildMainHealthRung(
   // W1-T9930: re-judge older reds locally at the head; track per-file outcomes, red files and in-flight
   // files for the current head only. A new head is a new question.
   let headRepro: { head: string; outcomes: Map<string, BaseProbeFile>; filesBy: Map<string, readonly string[]>; running: Set<string>; noted: Set<string> } | undefined;
+  // The newest head re-run that finished, while it passed. Main can move faster than the rung looks, so a pass read only
+  // at its own head was never read: on 2026-12-26 five passes in a row were dropped and a revert opened over a repaired main.
+  let headStarts = 0;
+  let headPass: { decided: string; head: string; files: readonly string[] } | undefined;
+  let newestHeadResult = 0;
   const headReproFor = (head: string) => {
     if (headRepro?.head !== head) headRepro = { head, outcomes: new Map(), filesBy: new Map(), running: new Set(), noted: new Set() };
     return headRepro;
@@ -1719,6 +1724,7 @@ export function buildMainHealthRung(
     const missing = files.filter((file) => !state.outcomes.has(file) && !state.running.has(file));
     if (missing.length === 0) return;
     missing.forEach((file) => state.running.add(file));
+    const start = ++headStarts;
     void Promise.resolve().then(() => reproduce!(head, missing))
       .catch((error: unknown) => {
         // A runner that threw ran nothing: every file is unrunnable at the head, and the row carries why.
@@ -1730,6 +1736,11 @@ export function buildMainHealthRung(
         const why = boundedBaseProbeReason(result.setup_error ?? result.reason ?? "the runner returned no outcome for it");
         const outcomes = missing.map((file): BaseProbeFile => byFile.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0, cached: false, reason: why });
         for (const outcome of outcomes) state.outcomes.set(outcome.file, outcome);
+        if (key === decided && start > newestHeadResult) {
+          newestHeadResult = start;
+          const read = files.flatMap((file) => state.outcomes.get(file) ?? []);
+          headPass = localProbeVerdict(files, read) === "green" ? { decided, head, files: [...files] } : undefined;
+        }
         const failed = { ...(result.setup_error ? { setup_error: result.setup_error } : {}), ...(result.reason ? { reason: result.reason } : {}) };
         deps.log("main.health.head_reproduction", { ...row, files: [...missing], outcomes,
           verdict: localProbeVerdict(missing, Object.assign([...outcomes], failed)), ...failed });
@@ -2334,6 +2345,7 @@ export function buildMainHealthRung(
       // daemon run that never reported was lost with that process: record it, and dispatch it again.
       const last = record.attempts.at(-1);
       if (last && last.outcome === undefined && last.runId !== undefined && last.runId !== deps.runId) {
+        if (ctx.headUnanswered) return true; // the same wait as below, before the lost run is repeated
         const reason = `the fix run was lost: daemon run ${last.runId} ended before it reported`;
         repairRow("main.repair.fix_refused", {
           offending_sha: record.offendingSha, offending_pr: record.offendingPr, head_sha: sha, lost: true, reason,
@@ -3227,7 +3239,16 @@ export function buildMainHealthRung(
       // there. All passing reads undetermined, never green: only a completed run says green. Any failing stands.
       const redBelowHead = observation.state === "red" && decidedBySha !== sha && guardFailures.length === 0;
       const headReading = redBelowHead ? headReproductionAt(sha, decidedBySha) : undefined;
-      if (headReading?.verdict === "green") {
+      // While this head's re-run is still going, the newest finished one answers; this head is still re-run.
+      const passedBelow = redBelowHead && headReading === undefined && headPass?.decided === decidedBySha ? headPass : undefined;
+      if (passedBelow) {
+        reproduceRedAtHead(sha, decidedBySha, passedBelow.files);
+        observation = {
+          ...observation,
+          state: "undetermined",
+          reason: `red at ${decidedBySha} cleared at the later main commit ${passedBelow.head} by its own failing tests; the head's own re-run is going (${observation.reason})`,
+        };
+      } else if (headReading?.verdict === "green") {
         observation = {
           ...observation,
           state: "undetermined",
@@ -3242,7 +3263,7 @@ export function buildMainHealthRung(
             : `${observation.reason}; its failing tests could not be run at the head ${sha}, so the red stands`,
         };
       }
-      const headReproduction = !redBelowHead ? undefined : headReading === undefined ? "pending"
+      const headReproduction = !redBelowHead ? undefined : passedBelow ? "cleared" : headReading === undefined ? "pending"
         : headReading.verdict === "green" ? "cleared" : headReading.verdict === "red" ? "held" : "unrunnable";
       // W1-T9690: a red head never walked back, so its own completed runs teach the set the boundary reads.
       const learned = observation.state === "red" && runHistory ? learnedFor(required) : undefined;

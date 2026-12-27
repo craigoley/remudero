@@ -352,7 +352,7 @@ test("a fix worker's assignment carries the fix lane's task shape", async () => 
       taskId: "W1-T4618X", runId: "DAEMON-4618",
       task: { id: "W1-T4618X", title: "the fix lands", files: ["src/run-task.ts"],
         acceptance: [{ claim: "the fix lands", proof: "unit test: the fix lands" }] },
-      prUrl: "https://github.com/acme/remudero/pull/4618", branch: "run-W1-T4618X-1", worktreePath: process.cwd(),
+      prUrl: "https://github.com/acme/remudero/pull/4618", branch: "run-W1-T4618X-1", worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
       initialSessionId: "initial-session", mount: MOUNT, settingsFile: join(root, "settings.json"),
       config: { root } as Config, budgetUsd: 10, strikeCap: 1, initialReview: failedReview(),
       reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: root, reviewerMount: MOUNT },

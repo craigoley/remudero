@@ -116,8 +116,9 @@ reads no file and no SQLite.
   - The wake builds only those views. It ends as soon as each key it built has been compared, and within three
     minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way finishes first). Its thread then exits and its
     memory goes back.
-  - It does not count as a read. A Console read during the wake takes the lane over: the other views are built too, and
-    the 10 minutes apply again.
+  - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
+    too, and the 10 minutes apply again.
+  - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
     `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
     `peakHeapBytes`.
@@ -305,8 +306,15 @@ answers from memory. Schema: `InboxView` in `openapi/daemon.yaml`.
 - A start of serve is no read (W1-T18973), and neither are the supervisor's smoke requests: the lane waits for the first read.
   Until then the last committed body answers and says that it was carried across the start. That first read writes
   `read_model.view_lane_restarted` with `reason: "first read since the start"`.
+- A read hands the lane only the views its page needs (W1-T19222): `/v1/i/<x>/views/now` needs that project's board, the badge needs
+  every project's. A path that needs none of them does not start it. Two views are also read by routes that do not name them:
+  `/v1/registry` needs `instances`, and an operator agent GET that takes its rows from the read model needs `operator-agent-rows`
+  (`READ_MODEL_UNNAMED_VIEW_READS` lists both). Its other routes need neither. A view no read asked for keeps its last body, as while
+  the lane is ended, until a read asks for it. When a read starts the lane for fewer units than it owns (`units`),
+  `read_model.view_lane_restarted` names how many in `handed`.
 - Two things run without a read ten minutes after such a start, when the old generation is gone. One is the first comparison. The
-  other is the rebuild of a board that other code saved, so that no reader waits for it (`reason: "board saved by other code"`).
+  other is the rebuild of a board that other code saved and no read asked for, so that no reader waits for it
+  (`reason: "board saved by other code"`, when it starts the lane).
 
 `data`: `{ instance, board{ counts, spendTodayUsd, taskProjection, tasks[], groups{ running,
 needsYou, blocked, queued } }, prQueue, actions[], recent{ entries[], mergedToday{ count, day } }, health{

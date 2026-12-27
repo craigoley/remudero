@@ -31711,6 +31711,39 @@ function wrapLongBodyLines(message: string): string {
     line.length > CONVENTIONAL_LIMITS.bodyMaxLineLength ? wrapBodyLines(line) : [line])].join("\n");
 }
 
+/** W1-T15954: the paths a shell-less fix round's report asked the harness to delete, each from an anchored
+ *  `DELETE_FILE: <path>` line (optionally backticked), in report order, once each. */
+function declaredFileDeletions(report: string): string[] {
+  const paths = [...report.matchAll(/^[ \t]*DELETE_FILE:[ \t]*`?([^`\r\n]+?)`?[ \t]*$/gim)].map((match) => match[1]!);
+  return [...new Set(paths)];
+}
+
+/** W1-T15954: apply a fix round's declared deletions BEFORE the harness commits. All-or-nothing: a path outside the round's
+ *  authorized file scope (or one that is not a plain relative path to a file inside the worktree) refuses the whole set and
+ *  nothing is removed. The ordinary commit then stages each removal like any other declared edit. */
+function applyDeclaredDeletions(
+  worktreePath: string,
+  declaredPaths: readonly string[],
+  requested: readonly string[],
+): { deleted: string[]; refused: string[] } {
+  const root = realpathSync(worktreePath);
+  const refused = requested.filter((path) => {
+    const clean = normalize(path);
+    if (isAbsolute(path) || path.includes("\0") || clean.startsWith("..") || clean === "." || clean !== path.replace(/^\.\//, "")) return true;
+    if (!pathIsUnderDeclaredSurface(clean, declaredPaths)) return true;
+    const stat = lstatSync(join(worktreePath, clean), { throwIfNoEntry: false });
+    if (stat === undefined) return false;
+    return stat.isDirectory() || relative(root, join(realpathSync(dirname(join(worktreePath, clean))), basename(clean))).startsWith("..");
+  });
+  if (refused.length > 0) return { deleted: [], refused };
+  const deleted = requested.map((path) => normalize(path)).filter((path) => {
+    if (lstatSync(join(worktreePath, path), { throwIfNoEntry: false }) === undefined) return false;
+    unlinkSync(join(worktreePath, path));
+    return true;
+  });
+  return { deleted, refused: [] };
+}
+
 export async function harnessCommitForShellLessWorker(
   input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
   deps: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[1] = {},
@@ -31758,6 +31791,17 @@ export async function harnessCommitForShellLessWorker(
   // An injected `commit` without an injected `docsIndex` stands in for a tree that is not real: nothing to read or run.
   if (deps.commit === undefined || deps.docsIndex !== undefined) {
     await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
+  }
+  // W1-T15954: only a fix round (it names its PR's task or guards its round head) may ask for a deletion.
+  const wantedDeletions = input.prTaskId !== undefined || input.priorHeadSha !== undefined ? declaredFileDeletions(input.report) : [];
+  if (wantedDeletions.length > 0) {
+    const deletion = applyDeclaredDeletions(input.worktreePath, input.declaredPaths, wantedDeletions);
+    if (deletion.refused.length > 0) {
+      const reason = `DELETE_FILE outside the authorized file scope: ${deletion.refused.join(", ")}; nothing was deleted`;
+      input.log("implement.harness_commit_refused", { reason, undeclared: deletion.refused, ...prior });
+      return refused(reason, deletion.refused);
+    }
+    input.log("fix.harness_deletion", { deleted: deletion.deleted });
   }
   const ledgerEdit = deps.commit === undefined ? await judgeAuthorLedgerRow(input) : {};
   const committed = commit(input.worktreePath, input.declaredPaths, message, {}, input.acceptance, {
@@ -34461,7 +34505,20 @@ function worktreeMergeBase(worktreePath: string): string {
 /** Paths that differ from HEAD, untracked ones included. Reads HEAD, not a base, so a moved origin/main adds nothing. */
 function uncommittedPaths(checkoutRoot: string): string[] {
   return [["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]]
-    .flatMap((args) => hostWorktreeGit(checkoutRoot, args).split("\n")).filter(Boolean);
+    .flatMap((args) => hostWorktreeGit(checkoutRoot, args).split("\n")).filter(Boolean)
+    .filter((path) => !isDeviceEntry(checkoutRoot, path));
+}
+
+/** A sandbox placeholder (char device, fifo, socket) is no change a builder made; a deleted path (no entry) stays. */
+export function isDeviceEntry(checkoutRoot: string, path: string): boolean {
+  try {
+    const st = lstatSync(join(checkoutRoot, path));
+    return st.isCharacterDevice() || st.isBlockDevice() || st.isFIFO() || st.isSocket();
+  } catch (e) {
+    // No entry (a deletion) or unreadable: a real change, so keep it — the path is reported, never dropped.
+    void e;
+    return false;
+  }
 }
 
 export function worktreeChangedFiles(worktreePath: string): string[] {

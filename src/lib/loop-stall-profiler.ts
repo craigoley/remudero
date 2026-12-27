@@ -34,11 +34,16 @@
  * `daemon.loop_stall_profile_failed` with its reason and disables the watchdog for the boot.
  * W1-T10074: serve runs the same profiler under its own step names ({@link LoopStallProfilerOptions.steps}).
  *
+ * RAN OR WAITED: a sample says where the thread was, not that it ran. A thread that waits for a CPU, or for a page to
+ * come back from disk, is sampled in whatever it was doing, so a starved loop reads as many slightly slow functions. The
+ * row therefore holds the thread's own CPU and its wait for a CPU over the stall ({@link readThreadTime}).
+ *
  * A V8 LIMIT: a frame on-stack-replaced BEFORE the profile began has its samples credited to its caller.
  * A spin that keeps calling functions is named correctly, which is the shape of a scanner spin.
  */
 
 import { threadName } from "./thread-names.js";
+import { readFileSync } from "node:fs";
 import { SHARE_ENV, Worker } from "node:worker_threads";
 import { performance } from "node:perf_hooks";
 
@@ -87,6 +92,40 @@ export type StallLog = (step: string, extra?: Record<string, unknown>, recovered
 export interface LoopLagReading {
   lagMs: number;
   intervalMs: number;
+}
+
+/** What the calling thread has used and waited for since it started. A stall's share is the difference of two readings. */
+export interface ThreadTime {
+  cpuMs: number;
+  /** Ready to run, with no CPU free. Undefined where the kernel does not say. */
+  queuedMs?: number;
+  /** Pages read back from disk or swap, by EVERY thread of the process: Linux gives Node no count for one thread. */
+  majorFaults: number;
+}
+
+/** The calling thread's {@link ThreadTime}. A reading takes about 3 microseconds. `schedstat` holds the thread's time on a CPU
+ *  and its time in the run queue, in nanoseconds; macOS has no such file, and some Linux kernels leave it at zero. */
+export function readThreadTime(schedstat = "/proc/thread-self/schedstat"): ThreadTime {
+  const { user, system } = process.threadCpuUsage();
+  const time: ThreadTime = { cpuMs: (user + system) / 1000, majorFaults: process.resourceUsage().majorPageFault };
+  try {
+    const [ranNs, queuedNs] = readFileSync(schedstat, "utf8").trim().split(" ").map(Number);
+    if (ranNs! > 0 && queuedNs! >= 0) time.queuedMs = queuedNs! / 1e6;
+  } catch (error) {
+    // Reason: no such file means the wait is unknown. The field stays out, so it is never read as a wait of zero.
+    void error;
+  }
+  return time;
+}
+
+/** The fields a stall row takes from the readings on either side of it. They span one heartbeat gap, so up to one ordinary
+ *  heartbeat period of running is inside them. */
+function threadTimeFields(before: ThreadTime, after: ThreadTime): Record<string, number> {
+  return {
+    cpu_ms: Math.round(after.cpuMs - before.cpuMs),
+    ...(before.queuedMs === undefined || after.queuedMs === undefined ? {} : { run_queue_ms: Math.round(after.queuedMs - before.queuedMs) }),
+    process_major_faults: after.majorFaults - before.majorFaults,
+  };
 }
 
 /** The share of observed lags that counts as ordinary. A stall must outlast this quantile of them. */
@@ -704,6 +743,8 @@ export interface LoopStallProfilerOptions {
   takeSyncSpawn?: () => LagIntervalReading;
   /** Numeric-only fallback when takeSyncSpawn is absent: one heartbeat's share of W1-T7745's window. */
   takeSyncSpawnMs?: () => number;
+  /** Seam: the loop thread's own time. Defaults to {@link readThreadTime}. */
+  threadTime?: () => ThreadTime;
   /** Seam: start the watchdog from its source. Defaults to an eval worker that does not hold the process open. */
   spawn?: (source: string, workerData: { shared: SharedArrayBuffer; heldMs: number; cpuMs?: number }) => Worker;
 }
@@ -736,12 +777,15 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
   const steps = options.steps ?? DAEMON_LOOP_STALL_STEPS;
   const shared = new Int32Array(new SharedArrayBuffer(4 * Int32Array.BYTES_PER_ELEMENT));
   const lags: number[] = [];
-  const beats = new Map<number, { lagMs: number; recoveredAtMs: number; syncSpawnMs: number; syncSpawn?: LagIntervalReading }>();
+  const threadTime = options.threadTime ?? (() => readThreadTime());
+  const beats = new Map<number, { lagMs: number; recoveredAtMs: number; syncSpawnMs: number; syncSpawn?: LagIntervalReading;
+    thread: Record<string, number> }>();
   let intervalMs: number | undefined;
   let sink: StallLog | undefined;
   let worker: Worker | undefined;
   let heartbeat: ReturnType<typeof setTimeout> | undefined;
   let lastBeatAtMs = 0;
+  let lastThreadTime: ThreadTime;
   let off = false;
   let resolveReady: (attached: boolean) => void = () => {};
   const readiness = new Promise<boolean>((resolve) => { resolveReady = resolve; });
@@ -770,7 +814,9 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       const count = Atomics.add(shared, BEAT, 1) + 1;
       const syncSpawn = options.takeSyncSpawn?.();
       const syncSpawnMs = syncSpawn?.sync_spawn_ms ?? options.takeSyncSpawnMs?.() ?? 0;
+      const thread = threadTime();
       beats.set(count, {
+        thread: threadTimeFields(lastThreadTime, thread),
         lagMs: Math.max(0, nowMs - lastBeatAtMs - period()),
         recoveredAtMs: Math.round(performance.timeOrigin + nowMs),
         syncSpawnMs,
@@ -778,6 +824,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       });
       beats.delete(count - BEATS_KEPT);
       lastBeatAtMs = nowMs;
+      lastThreadTime = thread;
       heartbeat = setTimeout(beat, period());
       heartbeat.unref();
     } catch (error) {
@@ -800,6 +847,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
       unattributed_ms: Math.max(0, lagMs - syncSpawnMs - summary.profiled_ms),
       bound_ms: Atomics.load(shared, BOUND),
       unprofiled_ms: message.unprofiled_ms,
+      ...closing?.thread,
       ...(message.bundle_unreadable === undefined ? {} : { bundle_unreadable: message.bundle_unreadable }),
       ...(message.sampler_reset === undefined ? {} : { sampler_reset: true }),
       ...summary,
@@ -807,6 +855,7 @@ export function startLoopStallProfiler(options: LoopStallProfilerOptions = {}): 
   };
   const start = (): void => {
     lastBeatAtMs = performance.now();
+    lastThreadTime = threadTime();
     heartbeat = setTimeout(beat, period());
     heartbeat.unref();
     const workerData = { shared: shared.buffer as SharedArrayBuffer, heldMs: LOOP_STALL_HELD_PROFILE_MS,
