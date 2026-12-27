@@ -5128,6 +5128,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         log("sweep.ci_gate_reaggregate.no_job_id", { pr_number: pr.prNumber, sibling_name: transition.siblingName });
         return;
       }
+      // W1-T19423: CI keeps one run per pull request, so a re-run on an old head cancels the new head's run. The head is read
+      // past the stored copy. An unreadable one re-runs: this restart is ledgered already, and no later pass makes it again.
+      let liveHead: unknown;
+      try {
+        const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as { head?: { sha?: unknown } } | undefined;
+        liveHead = live?.head?.sha;
+      } catch (e) {
+        log("sweep.ci_gate_reaggregate.rollup_error", { pr_number: pr.prNumber, sibling_name: transition.siblingName,
+          error: `the pull request's head could not be read, so the gate is re-run: ${String((e as Error)?.message ?? e)}` });
+      }
+      if (typeof liveHead === "string" && liveHead !== pr.headSha) {
+        log("sweep.ci_gate_reaggregate.error", { pr_number: pr.prNumber, sibling_name: transition.siblingName,
+          error: `not re-run: the pull request's head moved from ${pr.headSha} to ${liveHead}` });
+        return;
+      }
       for (const jobId of jobIds) {
         try {
           ghRunImpl("gh", ["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${jobId}/rerun`]);
