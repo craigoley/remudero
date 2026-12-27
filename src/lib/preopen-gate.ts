@@ -802,11 +802,11 @@ export function lightGateLedgerFields(light: LightGateShadow | undefined): Recor
 /** The unmeasured reason of a gate its caller stopped. */
 export const GATE_STOPPED_EARLY = "the fast gate was stopped before it finished";
 
-/** #10645 recorded TS5033 on the gitdir build info. Only compiler output consisting entirely of these write errors qualifies. */
+/** A build-info path can reject writes even when the parent directory passes the write probe. */
 function unwritableTypecheckBuildInfo(detail: string): string[] | undefined {
   const [header, ...diagnostics] = detail.trimEnd().split("\n");
   if (header !== "typecheck: FAIL — tsc -p tsconfig.json --noEmit" || diagnostics.length === 0) return undefined;
-  const paths = diagnostics.map((line) => /^error TS5033: Could not write file '([^']+)': .*\b(?:EACCES|EPERM|EROFS|permission denied|read-only file system)\b/i.exec(line)?.[1]);
+  const paths = diagnostics.map((line) => /^error TS5033: Could not write file '([^']+)': .*\b(?:EACCES|EPERM|EROFS|EISDIR|permission denied|read-only file system|is a directory)\b/i.exec(line)?.[1]);
   return paths.every((path) => path !== undefined) ? paths : undefined;
 }
 
@@ -823,8 +823,16 @@ const { typecheckStep, defaultPreflightSpawn } = await import(process.argv[1]);
 const cache = mkdtempSync(join(process.env.HOME, "typecheck-"));
 const result = typecheckStep(process.cwd(), (file, args, options) =>
   defaultPreflightSpawn(file, [...args, "--incremental", "--tsBuildInfoFile", join(cache, "recheck.tsbuildinfo")], options), {}, () => false);
+if (!result.ok) process.stdout.write(result.detail);
 process.exitCode = result.ok ? 0 : 1;
 `;
+
+/** Redact the gate's private paths and secrets before bounding diagnostic output. */
+function retainedGateDetail(detail: string, home: string): string {
+  const hostHome = homedir();
+  const redacted = redactProofOutput(detail).split(home).join("$GATE_HOME");
+  return gateDetailTail(hostHome === "/" ? redacted : redacted.split(hostHome).join("$HOME"));
+}
 
 const LINT_PLAN_STEP = "lint-plan";
 const LINT_PLAN_ARGS = ["--import", "tsx", "scripts/lint-plan-offline.mjs"];
@@ -925,10 +933,19 @@ export function defaultRunGate(
       }
       const paths = summary.unwritableTypecheckBuildInfo;
       if (paths === undefined || paths.some((path) => !isOwnTypecheckBuildInfo(cwd, path))) return result;
-      const rechecked = await launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
+      return launch(process.execPath, ["--import", join(harnessRoot, "node_modules/tsx/dist/loader.mjs"),
         "--input-type=module", "-e", RECHECK_TYPECHECK, pathToFileURL(join(harnessRoot, "src/lib/commit-message.ts")).href])
-        .then(() => true, () => false); // A refused or interrupted recheck leaves the original failure intact.
-      return rechecked && !stopped() ? { ...result, typecheckRecovered: true } : result;
+        .then<GateRun, GateRun>(
+          () => stopped() ? result : { ...result, typecheckRecovered: true },
+          (error: { code?: unknown; stdout?: string }) => {
+            const output = error.stdout;
+            if (stopped() || error.code !== 1 || typeof output !== "string" || !output.startsWith("typecheck: ") ||
+              !result.summary || "unreadable" in result.summary) return result;
+            const { failedDetail } = result.summary;
+            const typecheck = retainedGateDetail(`${failedDetail?.typecheck ?? ""}\n${output}`, home);
+            return { ...result, summary: { ...result.summary, failedDetail: { ...failedDetail, typecheck } } };
+          },
+        );
     });
   };
   let env: NodeJS.ProcessEnv = {};
