@@ -35,7 +35,7 @@
 import { spawnSync } from "node:child_process";
 import { parse, parseExpressionAt } from "acorn";
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, appendFileSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, realpathSync, renameSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { availableParallelism, homedir, loadavg, tmpdir } from "node:os";
 import { basename, delimiter, dirname, join, posix, resolve } from "node:path";
@@ -516,6 +516,20 @@ const PRECHECK_MODULE_IMPORTS = {
   "rule-suites.ts": () => import("../src/lib/rule-suites.ts"),
 };
 
+function configureTsxCache() {
+  if (process.env.TSX_DISABLE_CACHE) return;
+  const directory = tmpdir();
+  try {
+    if (statSync(directory).isDirectory()) {
+      accessSync(directory, constants.W_OK | constants.X_OK);
+      return;
+    }
+  } catch (error) {
+    if (!["EACCES", "EPERM", "ENOENT", "ENOTDIR", "EROFS"].includes(error?.code)) throw error;
+  }
+  process.env.TSX_DISABLE_CACHE = "1";
+}
+
 async function importPrecheckModule(moduleName) {
   const url = pathToFileURL(join(SCRIPT_REPO, "src", "lib", moduleName)).href;
   // An active tsx resolver remaps the graph's .js imports to .ts, including API-registered loaders.
@@ -526,6 +540,8 @@ async function importPrecheckModule(moduleName) {
   return tsImport(url, import.meta.url);
 }
 
+// tsx chooses its cache on import. A worker with an unusable TMPDIR can still compile in memory.
+configureTsxCache();
 // Use one source-map shape for the census scanners even when the precheck starts under plain Node.
 const { isTrustRootPath, scanTrustRootText, trustRootFor } = await importPrecheckModule("trust-root-text.ts");
 const { isRuleSuitePath } = await importPrecheckModule("rule-suites.ts");
