@@ -1628,6 +1628,12 @@
       "grepHint": "Origin of `wt-sbx-7`"
     },
     {
+      "path": "docs/gate-garden-filing-failed-post-fix.md",
+      "title": "Gate filing failures after the scout regression",
+      "summary": "Evidence checked on 2026-12-27 at `d551d6d67a46774accb38898b0acb1660d062b52`.",
+      "grepHint": "Gate filing failures after the scout regression"
+    },
+    {
       "path": "docs/gate-garden-log.md",
       "title": "Gate garden log",
       "summary": "Each section is one pass of the gate gardener (W1-T4116).",
