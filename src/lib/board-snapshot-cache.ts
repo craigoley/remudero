@@ -13,8 +13,7 @@ const DEFAULT_MAX_LINE_BYTES = 512 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
 const OPEN_SNAPSHOT_SCHEMA = 1;
 export const OPEN_SNAPSHOT_RESAVE_MS = 60_000;
-/** W1-T18789: a write takes seconds, so a stage file that nothing wrote to for a day has lost its writer. The process id in
- *  its name proves nothing, because each container numbers its own processes. */
+/** W1-T18789: sidecar stages have a one-day expiry. */
 export const STALE_STAGE_MS = 24 * 60 * 60_000;
 export const STALE_STAGES_REMOVED_STEP = "board_snapshot.stale_stages_removed";
 const OBSERVATION_SCHEMA = 1;
@@ -759,37 +758,44 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   if (readerOnly) readerOnly.prior = undefined;
   reobserve();
 
-  /**
-   * W1-T18789: remove the stage files of this repository that a dead writer left, once, at this cache's first commit.
-   * OBSERVED 2026-12-24: 49 files, 2,319 MiB. Each writer removes only its own stage, and only if it lives to see the
-   * failure. A writer that is still alive after a day loses nothing: its rename fails and its next commit writes again.
-   */
+  // The first successful publish supersedes older data stages, even across containers with separate PID namespaces.
   let stagesSwept = false;
   const sweepStaleStages = async (): Promise<void> => {
     if (stagesSwept) return;
     stagesSwept = true;
     const dir = dirname(path), prefix = `${basename(path, ".ndjson")}.`;
-    let removed = 0, bytes = 0, failed = 0;
-    const names = await fs.promises.readdir(dir).catch((error: unknown) => {
-      // Before the first write there is no folder; any other failure is counted in the row.
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failed += 1;
-      return [] as string[];
-    });
-    for (const name of names) {
-      if (!name.startsWith(prefix) || !STAGE_NAME.test(name.slice(prefix.length))) continue;
-      const stage = join(dir, name);
-      try {
-        const st = await fs.promises.lstat(stage);
-        if (!st.isFile() || clock.now() - st.mtimeMs < STALE_STAGE_MS) continue;
-        await fs.promises.unlink(stage);
-        removed += 1;
-        bytes += st.size;
-      } catch (error) {
-        // Another cache of this repository may have removed or published it first; anything else is counted in the row.
-        if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failed += 1;
+    const dataPrefix = `${basename(path)}.tmp-`;
+    let removed = 0, bytes = 0;
+    const failures: Array<{ path: string; reason: string }> = [];
+    try {
+      const [published, names] = await Promise.all([fs.promises.stat(path), fs.promises.readdir(dir)]);
+      for (const name of names) {
+        if (!name.startsWith(prefix) || !STAGE_NAME.test(name.slice(prefix.length))) continue;
+        const stage = join(dir, name);
+        try {
+          const st = await fs.promises.lstat(stage);
+          if (!st.isFile()) continue;
+          // Sidecar stages retain their existing expiry because this rename only publishes the data file.
+          const stale = name.startsWith(dataPrefix) ? st.mtimeMs < published.mtimeMs : clock.now() - st.mtimeMs >= STALE_STAGE_MS;
+          if (!stale) continue;
+          await fs.promises.unlink(stage);
+          removed += 1;
+          bytes += st.size;
+        } catch (error) {
+          // Another cache of this repository may have removed or published it first.
+          if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") failures.push({ path: stage, reason: String(error) });
+        }
       }
+    } catch (error) {
+      failures.push({ path: (error as NodeJS.ErrnoException)?.path ?? path, reason: String(error) });
     }
-    if (removed > 0 || failed > 0) emit(STALE_STAGES_REMOVED_STEP, { repository, removed, bytes, failed });
+    if (removed === 0 && failures.length === 0) return;
+    const row = { repository, removed, bytes, failed: failures.length, ...(failures.length ? { failures } : {}) };
+    try {
+      emit(STALE_STAGES_REMOVED_STEP, row);
+    } catch (error) {
+      console.error(`${STALE_STAGES_REMOVED_STEP}: logging failed: ${String(error)}`, row);
+    }
   };
 
   /** A successful complete read that matched the held rows: persist WHEN it was seen, never the rows again. */
@@ -881,6 +887,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
           if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") log("board_snapshot.observation_refused", "closed", next.rows, 0, "write_failed");
         }
         log("board_snapshot.committed", next.channel, next.rows, bytes);
+        void sweepStaleStages();
       }
     } finally {
       writing = false;
@@ -1049,6 +1056,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         }
       }
       log("board_snapshot.committed", channel, rows.length, writtenBytes);
+      void sweepStaleStages();
       return true;
     } catch (error) {
       safeClose(io, fd);
@@ -1129,11 +1137,9 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       return state.issues ? new Map([...state.issues].map(([url, row]) => [url, { ...row }])) : undefined;
     },
     commitClosed(rows) {
-      void sweepStaleStages();
       return commit("closed", rows);
     },
     commitIssues(rows) {
-      void sweepStaleStages();
       return commit("issues", rows);
     },
   };
