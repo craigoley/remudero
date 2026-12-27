@@ -34505,7 +34505,20 @@ function worktreeMergeBase(worktreePath: string): string {
 /** Paths that differ from HEAD, untracked ones included. Reads HEAD, not a base, so a moved origin/main adds nothing. */
 function uncommittedPaths(checkoutRoot: string): string[] {
   return [["diff", "--name-only", "HEAD"], ["ls-files", "--others", "--exclude-standard"]]
-    .flatMap((args) => hostWorktreeGit(checkoutRoot, args).split("\n")).filter(Boolean);
+    .flatMap((args) => hostWorktreeGit(checkoutRoot, args).split("\n")).filter(Boolean)
+    .filter((path) => !isDeviceEntry(checkoutRoot, path));
+}
+
+/** A sandbox placeholder (char device, fifo, socket) is no change a builder made; a deleted path (no entry) stays. */
+export function isDeviceEntry(checkoutRoot: string, path: string): boolean {
+  try {
+    const st = lstatSync(join(checkoutRoot, path));
+    return st.isCharacterDevice() || st.isBlockDevice() || st.isFIFO() || st.isSocket();
+  } catch (e) {
+    // No entry (a deletion) or unreadable: a real change, so keep it — the path is reported, never dropped.
+    void e;
+    return false;
+  }
 }
 
 export function worktreeChangedFiles(worktreePath: string): string[] {
