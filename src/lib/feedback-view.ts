@@ -74,9 +74,9 @@ export function feedbackViewBodies(entries: readonly ReconciledFeedbackEntry[], 
  * its status, a queue-only capture is listed); an unreadable queue serves the checkout's entries and names
  * the reason in a second, unavailable source (a readable queue adds none) — never "nothing queued".
  */
-function feedbackBodies(input: FeedbackProjectionInput & { stateRoot: string }, github: GitHub, clock: Clock): FeedbackViewBody[] {
+function feedbackBodies(input: FeedbackProjectionInput & { stateRoot: string }, github: GitHub, clock: Clock, compose?: (plan: Plan) => Plan): FeedbackViewBody[] {
   const { stateRoot, ...projectionInput } = input;
-  const { entries, filedTasks } = computeFeedbackProjectionSync(projectionInput) as Extract<FeedbackProjectionOutcome, { ok: true }>;
+  const { entries, filedTasks } = computeFeedbackProjectionSync(projectionInput, compose) as Extract<FeedbackProjectionOutcome, { ok: true }>;
   const asOf = clock.iso();
   const sources: ViewSource[] = [{ name: `feedback-store:${FEEDBACK_VIEW_INSTANCE}`, asOf, state: "fresh" }];
   let overlaid: FeedbackEntry[] = entries;
@@ -90,8 +90,8 @@ function feedbackBodies(input: FeedbackProjectionInput & { stateRoot: string }, 
 }
 
 /** One slow-lane pass: read every entry and the plan's filed tasks, project, and page. */
-export function materializeFeedbackView(input: { root: string; planPath: string; stateRoot: string }, github: GitHub, clock: Clock = systemClock): FeedbackViewBody[] {
-  return feedbackBodies(input, github, clock);
+export function materializeFeedbackView(input: FeedbackProjectionInput & { stateRoot: string }, github: GitHub, clock: Clock = systemClock, compose?: (plan: Plan) => Plan): FeedbackViewBody[] {
+  return feedbackBodies(input, github, clock, compose);
 }
 
 /**
@@ -107,7 +107,7 @@ export function feedbackLegacyView(deps: PanelGraphDeps, readPlanSnapshot?: () =
       const status = params.get("status");
       if (status !== null && !(FEEDBACK_STATUSES as readonly string[]).includes(status)) return { error: `status must be one of ${FEEDBACK_STATUSES.join(", ")}` };
       const snapshot = readPlanSnapshot?.();
-      const input = { root: deps.root, planPath: deps.planPath, stateRoot: deps.inboxRoot, ...(snapshot ? { taskOrigins: taskOriginsOf(snapshot) } : {}) };
+      const input = { root: deps.root, planPath: deps.planPath, ledgerPath: deps.ledgerPath, stateRoot: deps.inboxRoot, ...(snapshot ? { taskOrigins: taskOriginsOf(snapshot) } : {}) };
       const body = feedbackBodies(input, deps.statusGithub, clock).find((b) => b.key === viewKey(params));
       return body ? { data: body.data, sources: body.sources } : { error: `no such page: ${viewKey(params)}` };
     },
