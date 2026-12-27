@@ -1040,6 +1040,7 @@ export function escalateHeadroomReserve(
       options: [
         {
           label: "wait for reset",
+          effect: "none",
           detail: `Dispatch resumes on its own once the window resets at ${info.resetsAt} — no action needed.`,
         },
         {
@@ -1314,6 +1315,7 @@ function quotaExhaustionNotice(
     options: [
       {
         label: "wait for reset",
+        effect: "none",
         detail: `The bucket refills on its own at ${info.resetsAt} — no action needed.`,
       },
       {

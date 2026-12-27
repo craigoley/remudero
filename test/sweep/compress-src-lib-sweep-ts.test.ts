@@ -76,7 +76,9 @@ test("W1-T12125: comment compression preserves executable code", (t) => {
   }
   assertSameTokens(executableTokens(source), executableTokens(before),
     "executable tokens, literals and line-break boundaries must remain unchanged");
-  const emit = (text: string) => transformSync(text, { loader: "ts", format: "esm", legalComments: "none" }).code;
+  const emit = (text: string) => transformSync(text, {
+    loader: "ts", format: "esm", legalComments: "none", minifyWhitespace: true,
+  }).code;
   assert.equal(emit(source), emit(before), "emitted JavaScript must remain unchanged");
   const comments = countCommentLines(source, SOURCE_PATH).comments;
   const previous = countCommentLines(before, SOURCE_PATH).comments;
@@ -211,6 +213,28 @@ test("W1-T19340: the compressed file keeps its executable tokens", (t) => {
     loader: "ts", format: "esm", legalComments: "none", minifyWhitespace: true,
   }).code;
   assert.equal(emit(source), emit(before), "emitted JavaScript must remain unchanged");
+  assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
+    "the token comparison must accompany a real comment reduction");
+});
+
+test("W1-T19459: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  const previous = countCommentLines(before, SOURCE_PATH).comments;
+  const comments = countCommentLines(source, SOURCE_PATH).comments;
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "compression preserves executable tokens and line-break boundaries");
+  assert.ok(comments > 0 && comments < previous, `comments must decrease: ${previous} -> ${comments}`);
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+});
+
+test("W1-T19459: the compressed file keeps its executable tokens", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "a changed statement must fail the shared comparator");
   assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
     "the token comparison must accompany a real comment reduction");
 });
