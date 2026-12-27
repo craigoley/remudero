@@ -76,6 +76,43 @@ test("W1-T3409: a reachable imported call clears the no-caller finding", () => {
   );
 });
 
+test("W1-T18215 criterion 1: a called imported function used as a nullish fallback clears the no-caller finding", () => {
+  withFindings(
+    {
+      "src/lib/fallbacks.ts": [
+        "export function calledFallback(): void {}",
+        "export function uncalledFallback(): void {}",
+      ].join("\n"),
+      "src/run-task.ts": [
+        'import { calledFallback as fallback, uncalledFallback } from "./lib/fallbacks.js";',
+        "const ignore = (_callback: () => void) => () => {};",
+        "export function run(deps: { override?: () => void }): void {",
+        "  (deps.override ?? fallback)();",
+        "  ignore(deps.override ?? uncalledFallback)();",
+        "}",
+        "export function runShadowed(uncalledFallback: () => void, override?: () => void): void {",
+        "  (override ?? uncalledFallback)();",
+        "}",
+      ].join("\n"),
+    },
+    (findings) => assert.deepEqual([...findings], ["uncalledFallback"]),
+  );
+});
+
+test("an incomplete fallback caller still allows direct-call evidence from the same file", () => {
+  withFindings(
+    {
+      "src/lib/fallbacks.ts": "export function called(): void {}\nexport function pending(): void {}\n",
+      "src/run-task.ts": [
+        'import { called, pending } from "./lib/fallbacks.js";',
+        "called();",
+        "(override ?? pending)(",
+      ].join("\n"),
+    },
+    (findings) => assert.deepEqual([...findings], ["pending"]),
+  );
+});
+
 test("W1-T4441: an exported constant read by a reachable importing module is not reported as symbol-no-caller", () => {
   withFindings(
     {
