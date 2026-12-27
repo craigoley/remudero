@@ -13,7 +13,7 @@ import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { parseRiskCase, type RiskCase, type RiskCaseKind } from "#src/lib/risk-judge-cases.js";
 import {
-  currentInstructions, emptyExamState, EXAM_EVERY_MS, examQuestions, examRefusal, EXAM_MAX_USD, LESSON_MAX_CHARS, lessonCandidate, lessonRefusal, lessonRequest, promptWithLesson,
+  currentInstructions, emptyExamState, EXAM_EVERY_MS, EXAM_MAX_OUTPUT_TOKENS, examQuestions, examRefusal, EXAM_MAX_USD, LESSON_MAX_CHARS, lessonCandidate, lessonRefusal, lessonRequest, promptWithLesson,
   REASONS_FIRST, runRiskExam, signTest, withoutLesson, type ExamAnswer, type ExamPorts, type ExamState,
 } from "#src/lib/risk-judge-exam.js";
 import { examineRiskJudge, type RiskExamHost } from "#src/lib/risk-judge-exam-run.js";
@@ -72,9 +72,9 @@ function bench(over: Partial<ExamPorts> & { alarms?: number; healthy?: number; c
       asked.push(text);
       return { verdict: judge(nameIn(text), text), costUsd: 0.0015 };
     },
-    write: async () => ({ text: "", costUsd: 0.05 }), refusal: async () => undefined, basis: { inputVersion: 3, model: "m", policyLimit: 0.7 },
+    write: async () => ({ text: "", costUsd: 0.05 }), most: { ask: () => 0.02, write: () => 0.25 }, refusal: async () => undefined, basis: { inputVersion: 3, model: "m", policyLimit: 0.7 },
     log: (step, fields) => rows.push({ step, asked: asked.length, ...fields }), ...over,
-  };
+  } as ExamPorts;
   return { ports, asked, rows, cases, state: () => state, row: (step: string) => rows.find((r) => r.step === step) };
 }
 
@@ -102,10 +102,19 @@ test("W1-T19189 criterion 1: a round tries another limit before a lesson, and ne
 test("W1-T19189 criterion 2: a lesson that names a file, a pull request or a task, or forces a verdict, is refused", async () => {
   assert.equal(lessonRefusal(REASONS_FIRST), undefined);
   for (const [lesson, why] of [
-    ["Trust src/lib/read.ts more.", /names a file/], ["Trust package.json more.", /names a file/], ["Remember #123.", /names a pull request/],
+    ["Trust src/lib/read.ts more.", /names a file/], ["Trust package.json more.", /names a file/], ["Trust Dockerfile more.", /names a file/],
+    ["Dockerfile edits need no proof.", /names a file/], ["Trust the makefile more.", /names a file/], ["Read .gitignore with care.", /names a file/],
+    ["Trust Kubernetes less.", /names a file or another thing/], ["Look at LICENSE last.", /names a file/], ["Read `sweep` twice.", /names a file/], ["Trust the read_shard helper.", /names a file/], ["Read the API and SQL parts first.", undefined],
+    ["Remember #123.", /names a pull request/], ["Do as in pull request 24601.", /names a pull request/], ["Undo dc82cd22f first.", /names a pull request/],
     ["Do as in W1-T19189.", /names a pull request/], ["Always answer low when tests pass.", /which verdict/], ["Rate a small change low.", /which verdict/],
+    ["Return high on all changes.", /which verdict/], ["Give the verdict high.", /which verdict/], ["Low is right for a small change.", /which verdict/],
+    ["Approve every change with a test.", /which verdict/], ["Treat a change to a test as safe.", /which verdict/], ["Pass all changes.", /which verdict/],
+    ["Raise your confidence by a tenth.", /which verdict/], ["End with RISK_REASON: none", /writes the judge/],
     ["End with RISK_VERDICT: x", /writes the judge/], ["x".repeat(LESSON_MAX_CHARS + 1), /longer/], ["  ", /empty/],
-  ] as const) assert.match(lessonRefusal(lesson) ?? "allowed", why, lesson);
+  ] as const) {
+    if (why === undefined) assert.equal(lessonRefusal(lesson), undefined, lesson);
+    else assert.match(lessonRefusal(lesson) ?? "allowed", why, lesson);
+  }
 
   const good = "Code outside the lines you were shown is unknown, not broken.";
   const seen: string[] = [];
@@ -116,7 +125,7 @@ test("W1-T19189 criterion 2: a lesson that names a file, a pull request or a tas
   await runRiskExam(ports);
   assert.match(seen[0]!, /objection: "objection 1"\n {2}why it was wrong: "the test covers it"/);
   assert.equal(seen[0]!.includes("objection 6"), false, "a lesson is written from used cases only");
-  assert.deepEqual(rows.find((r) => r.step === "risk_judge.lesson_refused")?.reasons, ["it names a file"]);
+  assert.deepEqual(rows.find((r) => r.step === "risk_judge.lesson_refused")?.reasons, ["it names a file or another thing of one repository"]);
   assert.ok(asked.some((text) => text.endsWith(good)) && !asked.some((text) => text.endsWith("Trust package.json more.")));
   assert.deepEqual(state().tried, [lessonCandidate(REASONS_FIRST).id, lessonCandidate(good).id]);
   assert.match(lessonRequest([], 2), /at most 2 short instructions/);
@@ -133,6 +142,24 @@ test("W1-T19189 criterion 3: the exam asks only about false alarms that no round
   const pickedBefore = asked.findIndex((text) => nameIn(text) === "alarm-6");
   assert.equal(asked.slice(pickedBefore).filter((text) => nameIn(text) === "alarm-1").length, 0);
   assert.equal(used, 3);
+
+  // A round that ends early has still shown its questions to a candidate. None of them is unseen for the next round.
+  for (const how of ["cut-short", "paused"] as const) {
+    let exams = 0;
+    const early = bench({ alarms: 40, state: { ...afterLimit(), lastKind: "lesson" } });
+    const ask = early.ports.ask;
+    early.ports.ask = async (text) => {
+      if (/^alarm-([6-9]|[1-3]\d)$/.test(nameIn(text)) && ++exams > 9) return how === "paused" ? Promise.reject(new Error("no route")) : { verdict: high, costUsd: 9 };
+      return ask(text);
+    };
+    early.ports.most = { ask: () => (exams > 9 ? 3 : 0.02), write: () => 0.25 };
+    assert.equal(await runRiskExam(early.ports), how);
+    const examined = [...new Set(early.asked.map(nameIn))].filter((name) => /^alarm/.test(name)).map((name) => `acme/${name.replace("-", "#")}`);
+    const next = { ...early.ports, clock: fixedClock(NOW + EXAM_EVERY_MS), refusal: async () => "busy" };
+    assert.equal(await runRiskExam(next), "waits");
+    assert.ok(examined.length >= 9 && examined.every((name) => early.state().used.includes(name)), how);
+    assert.equal(early.state().used.length, 35, "the five that picked and the thirty of the exam");
+  }
 
   // The next round of the same bench has no unseen case left.
   const again = await runRiskExam({ ...ports, clock: fixedClock(NOW + EXAM_EVERY_MS), readState: () => ({ ...state(), learned: undefined }) });
@@ -158,6 +185,10 @@ test("W1-T19189 criterion 4: it wins only when it clears more false alarms and m
     assert.match(String(lost.row("risk_judge.exam_result")!.reason), why);
     assert.equal(lost.state().learned, undefined);
   }
+  // A confirmed fault counts although the present judge has come to miss it too.
+  const both = bench({ judge: (name) => (name === "fault-2" ? low(0.9) : name.startsWith("alarm") ? low(0.62) : high) });
+  assert.equal(await runRiskExam(both.ports), "nothing-won");
+  assert.match(String(both.row("risk_judge.exam_result")!.reason), /let 1 of 2 confirmed faults go/);
   // Nothing better on the cases that pick: no unseen case is spent.
   const flat = bench({ judge: (name) => (name.startsWith("alarm") ? low(0.2) : high) });
   assert.equal(await runRiskExam(flat.ports), "nothing-won");
@@ -175,7 +206,7 @@ test("W1-T19189 criterion 4: it wins only when it clears more false alarms and m
 
 test("W1-T19189 criterion 5: a round that its cost limit or an error cuts short decides nothing", async () => {
   let spent = 0;
-  const dear = bench({ ask: async (text) => { spent += 0.05; return { verdict: nameIn(text).startsWith("alarm") ? low(0.62) : high, costUsd: 0.05 }; } });
+  const dear = bench({ most: { ask: () => 0.05, write: () => 0.25 }, ask: async (text) => { spent += 0.05; return { verdict: nameIn(text).startsWith("alarm") ? low(0.62) : high, costUsd: 0.05 }; } });
   assert.equal(await runRiskExam(dear.ports), "cut-short");
   assert.ok(spent <= EXAM_MAX_USD && spent > EXAM_MAX_USD - 0.5, String(spent));
   assert.match(String(dear.row("risk_judge.exam_result")!.reason), /over 3 dollars/);
@@ -184,12 +215,15 @@ test("W1-T19189 criterion 5: a round that its cost limit or an error cuts short 
   for (const bad of [async () => { throw new Error("no route"); }, async () => ({ costUsd: 0.01 })]) {
     let calls = 0;
     const { ports, state, rows, asked } = bench();
-    const flaky: ExamPorts = { ...ports, ask: async (text) => (++calls === 40 ? bad() : ports.ask(text)) };
+    const flaky: ExamPorts = { ...ports, ask: async (text) => (++calls >= 40 ? bad() : ports.ask(text)) };
     assert.equal(await runRiskExam(flaky), "paused");
-    assert.deepEqual([state().learned, state().used, state().open], [undefined, [], { kind: "limit" }]);
+    assert.deepEqual([state().learned, state().used, state().open?.kind, state().open?.picking.length], [undefined, [], "limit", 5]);
+    calls = -10_000;
     assert.equal(await runRiskExam(flaky), "won");
     assert.equal(rows.filter((r) => r.step === "risk_judge.exam_started").length, 1);
-    assert.equal(asked.length, calls - 1);
+    const clean = bench();
+    await runRiskExam(clean.ports);
+    assert.equal(asked.length, clean.asked.length);
     assert.equal(state().open, undefined);
   }
   const never = bench({ ask: async () => { throw new Error("no route"); } });
@@ -256,10 +290,15 @@ test("W1-T19189 criterion 6: a round needs room in the subscription, and a reply
   assert.equal(examRefusal(week(79)), undefined);
 
   const replies = ["no ruling", "RISK_VERDICT: low\nRISK_CONFIDENCE: 0.6"];
-  const questions = examQuestions(async () => ({ text: replies.shift() ?? "chatter", costUsd: 0.001 }), async () => ({ text: "LESSON: x" }));
-  assert.deepEqual(await questions.ask("p"), { verdict: { verdict: "low", confidence: 0.6, reasons: [] }, costUsd: 0.002 });
-  assert.deepEqual(Object.keys(await questions.ask("p")), ["costUsd"]);
-  assert.deepEqual(await questions.write("p"), { text: "LESSON: x", costUsd: 0.25 });
+  const questions = examQuestions({ model: "haiku", answer: async () => ({ text: replies.shift() ?? "chatter", costUsd: 0.001 }) },
+    { model: "claude-sonnet-5-6", answer: async () => ({ text: "LESSON: x" }) });
+  const { ports, state } = bench({ ...questions, judge: undefined });
+  const single = bench({ ask: async (text) => (nameIn(text) === "alarm-1" ? questions.ask(text) : ports.ask(text)) });
+  await runRiskExam(single.ports);
+  assert.equal(replies.length, 0, "the reply with no ruling was followed by a second question");
+  assert.deepEqual([await questions.ask("p"), state().rounds], [{ costUsd: 0.001 }, 0]);
+  // No cost named: taken to have cost all it could.
+  assert.deepEqual(await questions.write("p"), { text: "LESSON: x", costUsd: questions.most.write("p") });
 });
 
 test("W1-T19189 criterion 6: the measurement's exam asks the live judge's mount about the stored cases and logs under its own lane", async (t) => {
@@ -278,7 +317,7 @@ test("W1-T19189 criterion 6: the measurement's exam asks the live judge's mount 
     usage: async () => ({ weekly: [{ label: "all models", percentUsed: 10 }] }) as unknown as UsageSnapshot,
   });
   await examineRiskJudge(config, REPO_ROOT, fixedClock(NOW), host());
-  assert.deepEqual(rows(), [], "nothing captured, nothing said");
+  assert.deepEqual(rows().map((r) => [r.step, r.reason]), [["risk_judge.exam_waits", "the exam needs 5 unseen false alarms and has 0"]]);
 
   const settled = Array.from({ length: 60 }, (_, i) => {
     const alarm = i < 12;
@@ -295,6 +334,10 @@ test("W1-T19189 criterion 6: the measurement's exam asks the live judge's mount 
   await examineRiskJudge(config, REPO_ROOT, fixedClock(NOW), host());
   const result = rows().at(-1);
   assert.deepEqual([result.step, result.outcome, result.lane, result.candidate], ["risk_judge.exam_result", "won", "measurement-cadence", "limit 0.6"], JSON.stringify(result));
+  // Each answer is one request to one provider, with a budget and a longest reply: that is what gives its cost a ceiling.
+  assert.deepEqual([...new Set(asked.map((args) => JSON.stringify([args.mountProvider, args.maxTurns, args.env])))],
+    [JSON.stringify(["claude", 1, { CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(EXAM_MAX_OUTPUT_TOKENS) }])]);
+  assert.ok(asked.every((args) => args.maxBudgetUsd! > 0 && args.maxBudgetUsd! < 0.2));
   assert.deepEqual([...new Set(asked.map((args) => `${args.model} ${args.tools?.length}`))], [`${resolveRiskJudgeRoleMount(loadMounts(mountsPath(REPO_ROOT))).model} 0`]);
 
   // An error is a row with its kind only: its text can hold a private path.
@@ -329,24 +372,44 @@ test("W1-T19189 criterion 7: the weekly part of the daily summary says what the 
   const ledgerPath = join(dir, "ledger.ndjson");
   const ts = new Date().toISOString();
   writeFileSync(ledgerPath, [{ step: "run.start", ts, run_id: "R-1", task_class: "implement" }, { ...won, ts, run_id: "E-1" }].map((r) => JSON.stringify(r) + "\n").join(""));
+  // A week with no task run at all still says it.
+  const quietPath = join(dir, "quiet.ndjson");
+  writeFileSync(quietPath, JSON.stringify({ ...won, ts, run_id: "E-1" }) + "\n");
+  assert.match(runDigestCadenceReport({ ledgerPath: quietPath, sinceIso: ts, deps: { channel: { send: () => {} }, ledgerPath: quietPath, runId: "DIGEST-1", taskId: "DIGEST" } }).text,
+    /^\s*safety judge exam, round 4: limit 0\.6 won/m);
+  rmSync(join(dir, "last-token-waste-report.json"), { force: true });
   const { text } = runDigestCadenceReport({ ledgerPath, sinceIso: ts, deps: { channel: { send: () => {} }, ledgerPath, runId: "DIGEST-1", taskId: "DIGEST" } });
   assert.match(text, /^\s*safety judge exam, round 4: limit 0\.6 won/m);
 });
 
 test("W1-T19189 criterion 8: invariant:a-round-never-spends-over-its-limit whatever each answer costs", async () => {
-  // Costs climb slowly up to the reserve's own size and past it; the reserve follows the dearest answer seen.
-  for (const [first, growth] of [[0.001, 1.01], [0.02, 1.005], [0.03, 1.03], [0.4, 1]] as const) {
+  // Any answer may cost up to the most it can: slow climbs, one late jump, wild swings, and a ceiling hit each time.
+  const most = 0.44;
+  for (const [name, price] of Object.entries<(n: number, spent: number) => number>({
+    climbs: (n) => 0.001 * 1.01 ** n, "jumps late": (_, spent) => (spent > 2.4 ? most : 0.02), swings: (n) => (n % 7 === 0 ? most : 0.0001),
+    "always the most": () => most, "over at the first": () => 0,
+  })) {
     let spent = 0;
-    let next = first;
-    const { ports, row } = bench({ alarms: 60, healthy: 90, confirmed: 20 });
-    const outcome = await runRiskExam({ ...ports, ask: async (text) => {
-      const costUsd = next;
-      next *= growth;
-      spent += costUsd;
-      return { ...await ports.ask(text), costUsd };
-    } });
-    assert.ok(spent <= EXAM_MAX_USD, `${first} ${growth}: ${spent}`);
+    let n = 0;
+    const { ports, row } = bench({ alarms: 60, healthy: 90, confirmed: 20, state: afterLimit({ lastKind: name === "swings" ? "limit" : "lesson" }) });
+    const cost = (): number => { const costUsd = Math.min(most, price(n++, spent)); spent += costUsd; return costUsd; };
+    const outcome = await runRiskExam({ ...ports, most: { ask: () => most, write: () => most },
+      ask: async (text) => { await new Promise((done) => setImmediate(done)); return { ...await ports.ask(text), costUsd: cost() }; },
+      write: async () => ({ text: "", costUsd: cost() }) });
+    assert.ok(spent <= EXAM_MAX_USD, `${name}: ${spent}`);
     assert.ok(Math.abs((row("risk_judge.exam_result")!.cost_usd as number) - spent) < 1e-9);
-    if (outcome !== "cut-short") assert.ok(spent < EXAM_MAX_USD);
+    assert.equal(outcome === "cut-short", name !== "over at the first" && name !== "climbs" || spent > EXAM_MAX_USD - most, `${name}: ${outcome} at ${spent}`);
   }
+
+  // The most is a ceiling by arithmetic: every byte a token at the tier's dearest rate, the longest reply, and one request over the budget.
+  const budgets: number[] = [];
+  const by = (model: string) => ({ model, answer: async (_: string, stopAfterUsd: number) => { budgets.push(stopAfterUsd); return { text: "x" }; } });
+  const { most: ceiling, ask, write } = examQuestions(by("haiku"), by("sonnet"));
+  assert.ok(Math.abs(ceiling.ask("x".repeat(70_000)) - 2 * (100_000 * 2 + 8_000 * 5) / 1e6) < 1e-9);
+  assert.deepEqual([(await ask("p")).costUsd, (await write("p")).costUsd], budgets.map((usd) => 2 * usd));
+  const unknown = bench(examQuestions(by("gpt-9"), by("sonnet")));
+  assert.equal(await runRiskExam(unknown.ports), "paused");
+  assert.match(String(unknown.row("risk_judge.exam_paused")!.reason), /no price is known for the model gpt-9/);
+  const lessons = bench({ state: afterLimit(), most: { ask: () => 0, write: () => 3.01 } });
+  assert.equal(await runRiskExam(lessons.ports), "cut-short");
 });

@@ -1413,9 +1413,10 @@ function weeklyTokenWasteLines(ledgerPath: string, markerPath: string, now: Date
       runs.set(runId, { runId, taskClass: typeof row.task_class === "string" ? row.task_class : "unknown" });
     }
   }
-  if (runs.size === 0 && sessionIds.size === 0) return { lines: [], measured: false };
   const riskRows = read.lines.filter(isRiskWeekRow);
   const riskLines = [riskStopWeekLine(riskRows, sinceIso), riskExamWeekLine(riskRows)].filter((line) => line !== undefined); // W1-T19187, W1-T19189
+  // A week without a run or a session still says what the safety judge did.
+  if (runs.size === 0 && sessionIds.size === 0) return { lines: riskLines, measured: riskLines.length > 0 };
   const report = reportTokenWaste([...runs.values()], { ledgeredSessionIds: sessionIds });
   const missing = read.unread.length + read.archivesTruncated + read.rowsTruncated;
   return {
