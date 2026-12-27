@@ -165,7 +165,7 @@ test("W1-T18585 criterion 5: a dry run's fleet-transcripts line is never publish
   const absent = await publish(dry.stdout);
   assert.equal(absent.janitor_last_ts, "unknown");
   assert.equal(absent.janitor_fleet_mode, undefined);
-  assert.deepEqual(rows, []);
+  assert.equal(rows.length, 0);
   const applied = go(w).stdout;
   const laterDry = go(w, { DRY_RUN: "1", RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT: "" }).stdout;
   const fields = await publish(applied + laterDry);
