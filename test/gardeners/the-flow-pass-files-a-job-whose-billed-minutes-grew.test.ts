@@ -400,6 +400,28 @@ test("W1-T18358 criterion 5: invariant:report-survives-an-unread-repository, an 
   assert.deepEqual(dead.fields(ACTIONS_MINUTES_FAILED_STEP), [{ stage: "pass", error: "HTTP 403" }]);
 });
 
+test("W1-T18707 criterion 1: a notice that could not be raised is raised by the next pass", async (t) => {
+  const h = world(t, [...daily(1, 9, 20, 20), ...daily(10, 14, 20, 250)], { merges: mergedDaily(1, 30, 10) });
+  const kept = () => (JSON.parse(readFileSync(join(h.stateDir, ACTIONS_MINUTES_STATE_FILE), "utf8")) as { notice?: { url: string } }).notice;
+  const outcomes = () => h.fields(ACTIONS_MINUTES_NOTICE_STEP).map((row) => [row.outcome, row.issue_url]);
+  await h.pass(nov(11, 1));
+  assert.equal(h.notices.length, 0, "one busy day is not enough for a notice");
+  // escalate() answers with an empty address when the list of open issues cannot be read.
+  await runActionsMinutesPass({ ...h.ports(nov(12, 1)), escalate: () => "" });
+  assert.equal(kept(), undefined, "the month keeps no notice");
+  assert.deepEqual(outcomes(), [["undelivered", undefined]]);
+  await h.pass(nov(12, 5));
+  assert.equal(h.notices.length, 1, "the next pass raises it");
+  assert.equal(kept()!.url, "https://github.com/acme/private/issues/1");
+  assert.deepEqual(outcomes().at(-1), ["raised", "https://github.com/acme/private/issues/1"]);
+
+  // An empty address an earlier version saved is no notice either: it is neither closed nor taken for the month's.
+  const file = join(h.stateDir, ACTIONS_MINUTES_STATE_FILE);
+  writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), notice: { month: "2026-11", url: "" } }));
+  await h.pass(nov(13, 1));
+  assert.deepEqual([h.notices.length, h.closed], [2, []]);
+});
+
 test("W1-T18358 criterion 6: one notice names the run-out day, and it closes when the month recovers", async (t) => {
   // 400 usual minutes a day, then 5,000: 20 runs of 250 minutes from November 10 to 14, then quiet.
   const h = world(t, [...daily(1, 9, 20, 20), ...daily(10, 14, 20, 250)], { merges: mergedDaily(1, 30, 10) });
