@@ -57,6 +57,7 @@ function scene(over: Partial<ArmDeps<true>> = {}) {
 }
 
 const merges = (calls: string[]) => calls.filter((call) => call.startsWith("merge:"));
+const admitted = (msg: string) => msg.includes("automerge.direct_merge_settled");
 
 /** A code PR GitHub refuses to arm because it can merge now: the direct REST fallback. */
 const codePr = (refusal: string): Partial<ArmDeps<true>> => ({
@@ -128,7 +129,47 @@ test("a direct merge retried after GitHub refused it still names the head it was
 test("a green re-read at the snapshot head reads the live head before it admits a merge", async () => {
   const s = scene();
   assert.equal((await armAutoMergeDetailedAsync(PR_URL, TASK, s.deps)).outcome, "direct-merged");
-  assert.deepEqual(s.calls.slice(s.calls.indexOf(`checks:${HEAD}`)), [`checks:${HEAD}`, "head:asked-github", `merge:${HEAD}`]);
+  // Asked once before the merge is admitted, and again before the write.
+  assert.deepEqual(s.calls.slice(s.calls.indexOf(`checks:${HEAD}`)),
+    [`checks:${HEAD}`, "head:asked-github", "head:asked-github", `merge:${HEAD}`]);
+  assert.ok(s.said.some(admitted), "positive control: an admitted merge says it settled");
+
+  const moved = scene();
+  moved.deps.readChecksGreenReviewed = () => {
+    moved.live.head = MOVED;
+    return true;
+  };
+  await armAutoMergeDetailedAsync(PR_URL, TASK, moved.deps);
+  assert.ok(!moved.said.some(admitted), "a head that moved during the re-read is never admitted");
+});
+
+test("a branch whose head moved is refused for the next pass, never updated", async () => {
+  const behind = () => ({ mergeable: "MERGEABLE", behindBy: 2, mergeableState: "blocked" });
+  const crossing = { verdict: "crossing" as const, rows: [], counted: [], uncounted: [], mainSha: "3".repeat(40), headSha: HEAD, reason: "over" };
+  /** Each case names the read during which the push lands; `push` is a no-op for the unmoved control. */
+  const cases: Array<[string, (push: () => void) => Partial<ArmDeps<true>>]> = [
+    ["during the green re-read", (push) => ({ readMergeFacts: behind, readChecksGreenReviewed: () => (push(), true) })],
+    ["after the merge is admitted", (push) => {
+      let reads = 0;
+      return { readMergeFacts: behind, readChecksGreenReviewed: () => (++reads === 2 && push(), true) };
+    }],
+    ["while main's ratchets are counted", (push) => ({ readPlanTouch: () => "untouched", readMergeFacts: behind,
+      readMergedRatchets: () => (push(), crossing) })],
+  ];
+  for (const [kind, over] of cases) {
+    const same = scene(over(() => {}));
+    assert.equal((await armAutoMergeDetailedAsync(PR_URL, TASK, same.deps)).outcome, "direct-merge-updated", `${kind}: control`);
+    assert.ok(same.calls.includes("updateBranch"), `${kind}: control`);
+
+    const moved = scene();
+    Object.assign(moved.deps, over(() => void (moved.live.head = MOVED)));
+    const refused = await armAutoMergeDetailedAsync(PR_URL, TASK, moved.deps);
+    assert.equal(refused.outcome, "direct-merge-preflight-refused", kind);
+    assert.equal(refused.directMergePreflight?.remedy, "retry-later", kind);
+    assert.match(String(refused.directMergePreflight?.error), new RegExp(`head moved from ${HEAD} to ${MOVED}`), kind);
+    assert.ok(!moved.calls.includes("updateBranch"), kind);
+    assert.deepEqual(merges(moved.calls), [], kind);
+  }
 });
 
 test("every arm, enqueue and merge write of a reviewed head reads the live head first, whatever GitHub reports", async () => {
@@ -147,7 +188,7 @@ test("every arm, enqueue and merge write of a reviewed head reads the live head 
     assert.ok(same.calls.includes("head:asked-github"), `${kind}: the live head is asked of GitHub`);
     if (write.startsWith("merge:")) assert.deepEqual(merges(same.calls), [write], kind);
 
-    // The push lands after the snapshot read, and the facts name no head: only the read before the write can see it.
+    // The push lands after the snapshot read, and the facts name no head: only a read of the live head can see it.
     const moved = scene(over);
     let reads = 0;
     moved.deps.headSha = () => (reads++ === 0 ? HEAD : MOVED);

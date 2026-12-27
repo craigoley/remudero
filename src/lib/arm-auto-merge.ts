@@ -1617,7 +1617,10 @@ function* armDetailedSteps(
  * armAutoMergeAtOpen} share the EXACT same completion logic rather than duplicating it.
  */
 type DirectMergePreflightDeps = Pick<ArmDeps<true>, "say"> &
-  Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "isMerged" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync">>;
+  Partial<Pick<ArmDeps<true>, "headSha" | "ledgerLines" | "readMergeFacts" | "updateBranch" | "isMerged" | "readPlanTouch" | "readPlanMergeSafety" | "readOwnFiles" | "readMergedRatchets" | "judgeWriteOnlyBaseline" | "judgeMergedHead" | "mergedHeadMoved" | "checksGreenReviewed" | "readChecksGreenReviewed" | "sleep" | "sleepSync">> & JudgedArm;
+
+/** W1-T16320: set by the gated arm alone, the one production source of a snapshot head: every check behind its write names it. */
+type JudgedArm = { judgedHead?: string };
 
 type DirectMergePreflightDecision =
   | { proceed: true; evidence?: DirectMergePreflightEvidence; checked?: CheckedMerge }
@@ -1629,7 +1632,7 @@ function headMovedRefusal(
   deps: Pick<ArmDeps<true>, "say">,
   judgedHead: string,
   liveHead: string,
-  before: "re-read" | "merge" | "arm",
+  before: "re-read" | "merge" | "arm" | "update",
   context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
 ): { proceed: false; result: ArmAttemptResult } {
   const moved = `head moved from ${judgedHead} to ${liveHead} before the ${before}`;
@@ -1857,6 +1860,8 @@ function* updateBehindBranchSteps(
     return { proceed: false, result: { outcome: "direct-merge-preflight-refused", ...context, directMergePreflight } };
   }
 
+  const moved = yield* movedHeadBeforeWriteSteps(prUrl, deps, context, "update");
+  if (moved) return { proceed: false, result: moved };
   let update: { ok: boolean; error?: string };
   try {
     update = yield* step(() => deps.updateBranch!(prUrl));
@@ -2158,6 +2163,8 @@ function* ratchetCollisionSteps(
     deps.say(refusal.say);
     return { hold: { outcome: "direct-merge-preflight-refused", ...context, directMergePreflight: { ...evidence, ...refusal.evidence } } };
   }
+  const moved = yield* movedHeadBeforeWriteSteps(prUrl, deps, context, "update");
+  if (moved) return { hold: moved };
   let update: { ok: boolean; error?: string };
   try {
     update = deps.updateBranch ? yield* step(() => deps.updateBranch!(prUrl)) : { ok: false, error: "update-branch is not wired" };
@@ -2426,13 +2433,13 @@ function* holdsBeforeWriteSteps(
   return (yield* taskHoldRefusalSteps(prUrl, deps)) ?? operatorHoldRefusal(prUrl, deps) ?? (yield* movedHeadBeforeWriteSteps(prUrl, deps));
 }
 
-/** W1-T16320: set by the gated arm alone, the one production source of a snapshot head: every check behind its write names it. */
-type JudgedArm = { judgedHead?: string };
-
-/** W1-T16320 — the live head, asked of GitHub rather than a saved copy, must still be the judged one when a write is admitted. */
+/** W1-T16320 — the live head, asked of GitHub rather than a saved copy, must still be the judged one when a merge is
+ *  admitted, a branch is updated, or a write is made. */
 function* movedHeadBeforeWriteSteps(
   prUrl: string,
   deps: Pick<ArmDeps<true>, "say"> & Partial<Pick<ArmDeps<true>, "headSha">> & JudgedArm,
+  context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
+  before: "merge" | "update" = "merge",
 ): Steps<ArmAttemptResult | undefined> {
   const { judgedHead } = deps;
   if (judgedHead === undefined || !deps.headSha) return undefined;
@@ -2442,9 +2449,9 @@ function* movedHeadBeforeWriteSteps(
   } catch (e) {
     const error = String((e as Error)?.message ?? e);
     deps.say(`automerge.direct_merge_preflight_head_unavailable (W1-T16320): ${error} — nothing armed or merged: ${prUrl}`);
-    return { outcome: "direct-merge-preflight-refused", directMergePreflight: { priorHeadSha: judgedHead, remedy: "retry-later", error } };
+    return { outcome: "direct-merge-preflight-refused", ...context, directMergePreflight: { priorHeadSha: judgedHead, remedy: "retry-later", error } };
   }
-  return live === judgedHead ? undefined : headMovedRefusal(prUrl, deps, judgedHead, live, "merge").result;
+  return live === judgedHead ? undefined : headMovedRefusal(prUrl, deps, judgedHead, live, before, context).result;
 }
 
 /** W1-T14902: the production reading — the task the live PR names, from one broker-revalidated read at act time (a
@@ -2743,7 +2750,7 @@ function* attemptArmSteps(
         deps.say(`automerge.rate_limited_rest_merge_refused (W1-T1255): ${msg3} — ${prUrl}`);
       }
       return { outcome: "arm-error-ignored", error: msg, rateLimit: quota };
-      });
+      }, { error: msg, rateLimit: quota });
     }
     deps.say(`automerge.arm_error_ignored (W1-T1079, ${armFailureAction(msg)}): ${msg} — ${prUrl}`);
     return { outcome: "arm-error-ignored", error: msg };
@@ -2851,9 +2858,13 @@ function admitDirectMerge(prUrl: string, headSha: string | undefined):
 function* admittedDirectMergeSteps(
   prUrl: string,
   priorHeadSha: string | undefined,
-  deps: Pick<ArmDeps<true>, "say">,
+  deps: Pick<ArmDeps<true>, "say"> & Partial<Pick<ArmDeps<true>, "headSha">> & JudgedArm,
   body: () => Steps<ArmAttemptResult>,
+  context: Pick<ArmAttemptResult, "error" | "rateLimit"> = {},
 ): Steps<ArmAttemptResult> {
+  // W1-T16320: before admission, so checks read at the judged head never admit a merge of a head pushed since.
+  const moved = yield* movedHeadBeforeWriteSteps(prUrl, deps, context);
+  if (moved) return moved;
   const admission = admitDirectMerge(prUrl, priorHeadSha);
   if ("refused" in admission) {
     deps.say(`automerge.direct_merge_admission_refused (W1-T11503): ${admission.refused === "freshness_latch"
