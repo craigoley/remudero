@@ -22,7 +22,7 @@
 // pacing and gateway already are.
 
 import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt, rollupProducerKey, type RollupCheckEntry } from "./sweep.js";
-import { checkRunsRestArgs, combinedStatusRestArgs, rollupFromRest } from "./open-prs-rest.js";
+import { checkRunListingSteps, combinedStatusRestArgs, rollupFromRest, runGhReadSteps } from "./open-prs-rest.js";
 import type { LedgerLine } from "./ledger.js";
 
 /** A gate's identity is its check-run NAME or its status CONTEXT — `remudero-review` is the latter,
@@ -286,7 +286,7 @@ export function collectCiFailureCorpus(input: CiFailureCorpusInput): CiFailureCo
   return { status, prsScanned: input.prs.length, ...(windowComplete ? {} : { windowComplete: false }), ...(input.unreadablePrs?.length ? { unreadablePrs: input.unreadablePrs } : {}), unreadableShas, pairs, fullyObservedGatePrs };
 }
 
-/** Read one gate rollup at `sha`, as the two endpoints that together see every gate. `undefined`
+/** Read one gate rollup at `sha`, as the two endpoints that together see every gate, on every page. `undefined`
  *  when either read fails — never a partial rollup, which would read as "these gates were green".
  *  The fetcher is INJECTED: this module opens no socket and the caller owns pacing. */
 export function rollupAtSha(
@@ -296,11 +296,11 @@ export function rollupAtSha(
   fetch: (args: string[]) => unknown,
 ): RollupCheckEntry[] | undefined {
   try {
-    const runs = fetch(checkRunsRestArgs(owner, repo, sha)) as { check_runs?: unknown[] } | undefined;
+    const runs = runGhReadSteps(checkRunListingSteps(owner, repo, sha, fetch));
     const combined = fetch(combinedStatusRestArgs(owner, repo, sha)) as { statuses?: unknown[] } | undefined;
     if (!runs || !combined) return undefined;
     return rollupFromRest(
-      (runs.check_runs ?? []) as Parameters<typeof rollupFromRest>[0],
+      runs.check_runs ?? [],
       (combined.statuses ?? []) as Parameters<typeof rollupFromRest>[1],
     );
   } catch {

@@ -11630,11 +11630,14 @@ export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, a
     REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunAttempt(c) === attempt).map((c) => c.name ?? c.context ?? ""));
 }
 
+/** W1-T19425: a matrix job cancelled before it starts is one check whose name keeps the expression, `coverage-shard (${{ matrix.shard }}/24)`. */
+const UNEXPANDED_MATRIX = /\$\{\{[^}]*\}\}/g;
+
 /** True when `name` is red only as a consequence of the jobs in `names`: `ci-gate`, or the matrix aggregator of a shard among them.
  *  A shard red in its own right is itself a failed job outside `names`, so it still keeps its run from a whole re-run. */
 function failsBecauseOf(name: string, names: ReadonlySet<string>): boolean {
   return name === CI_GATE_CHECK_NAME ||
-    CI_MATRIX_AGGREGATORS.some((a) => a.aggregator === name && [...names].some((n) => a.constituent.test(n)));
+    CI_MATRIX_AGGREGATORS.some((a) => a.aggregator === name && [...names].some((n) => a.constituent.test(n.replace(UNEXPANDED_MATRIX, "0"))));
 }
 
 /** W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt, its

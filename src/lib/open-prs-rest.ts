@@ -129,7 +129,7 @@ export function readingEveryCheckRunAttempt<O>(owner: string, repo: string, sha:
 }
 
 /** One page of a head's check-runs listing, as REST answers it. */
-interface CheckRunListing { total_count?: number; check_runs?: RestCheckRun[] }
+export interface CheckRunListing { total_count?: number; check_runs?: RestCheckRun[] }
 
 const CHECK_RUN_PAGE_SIZE = 100;
 
@@ -440,11 +440,26 @@ export function rollupFor(owner: string, repo: string, sha: string, fetch: GhApi
   return runGhReadSteps(rollupSteps(owner, repo, sha, fetch));
 }
 
-function* rollupSteps(owner: string, repo: string, sha: string, fetch: GhApiFetcher): GhReadSteps<RestRollupEntry[]> {
-  let runs = (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as CheckRunListing;
-  for (let page = 2; hasMoreCheckRuns(runs); page += 1) {
+/** Every check run GitHub lists for `sha`, page by page. A listing that ends short of GitHub's own count throws. */
+export function* checkRunListingSteps(owner: string, repo: string, sha: string, fetch: GhApiFetcher): GhReadSteps<CheckRunListing | undefined> {
+  let runs = (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as CheckRunListing | undefined;
+  for (let page = 2; runs !== undefined && hasMoreCheckRuns(runs); page += 1) {
     runs = joinCheckRunPage(runs, (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha, { page }))) as CheckRunListing, sha);
   }
+  return runs;
+}
+
+/** {@link checkRunListingSteps} over a reader that answers with promises. */
+export async function checkRunListingAsync(owner: string, repo: string, sha: string,
+  fetch: (args: string[]) => unknown): Promise<CheckRunListing | undefined> {
+  const steps = checkRunListingSteps(owner, repo, sha, fetch);
+  let next = steps.next();
+  while (!next.done) next = steps.next(await next.value());
+  return next.value;
+}
+
+function* rollupSteps(owner: string, repo: string, sha: string, fetch: GhApiFetcher): GhReadSteps<RestRollupEntry[]> {
+  const runs = yield* checkRunListingSteps(owner, repo, sha, fetch);
   const combined = (yield* ghRead(fetch, combinedStatusRestArgs(owner, repo, sha))) as { statuses?: RestStatus[] };
   const checks = runs?.check_runs ?? [];
   const listing = needsWorkflowIdentity(checks)
@@ -459,10 +474,7 @@ export async function rollupForAsync(
   sha: string,
   fetch: (args: string[]) => unknown,
 ): Promise<RestRollupEntry[]> {
-  let runs = (await fetch(checkRunsRestArgs(owner, repo, sha))) as CheckRunListing;
-  for (let page = 2; hasMoreCheckRuns(runs); page += 1) {
-    runs = joinCheckRunPage(runs, (await fetch(checkRunsRestArgs(owner, repo, sha, { page }))) as CheckRunListing, sha);
-  }
+  const runs = await checkRunListingAsync(owner, repo, sha, fetch);
   const combined = (await fetch(combinedStatusRestArgs(owner, repo, sha))) as { statuses?: RestStatus[] };
   const checks = runs?.check_runs ?? [];
   const listing = needsWorkflowIdentity(checks)

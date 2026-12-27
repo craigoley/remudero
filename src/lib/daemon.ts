@@ -235,8 +235,7 @@ import {
 } from "./dispatch-frontier-summary.js";
 import { CLAIM_SILENCE_FLOOR_MS, claimSilenceWindow, dispatchClaimRef, type DispatchClaimListing } from "./dispatch-claim.js";
 import {
-  OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, readOpsCatalogSnapshotAsync, type OpsCatalogApi, type OpsCatalogOutcome, type OpsCatalogShadowInput,
-  type OpsCatalogTarget,
+  OPS_CATALOG_OUTCOMES, opsCatalogRefusalStage, type OpsCatalogOutcome, type OpsCatalogShadowInput,
 } from "./ops-catalog-source.js";
 import { ghJsonAsync, ghTextAsync, GhJsonUnreadableResponseError, takeGhPaceLoopWaits, takeGhReadCadenceTally, type GhReadCadenceTally } from "./github-transport.js";
 import { watchReadBrokerHeartbeat, type ReadBrokerWatchState } from "./gh-read-broker-watch.js";
@@ -1895,13 +1894,8 @@ export interface DaemonDeps {
   /** W1-T11600: an optional, already-parsed second catalog used only for shadow comparison. No source reader is installed here; absence preserves the
    * single-plan path exactly, and this snapshot can never contribute work to the actual dispatch set. */
   secondaryPlanForShadow?: Plan | null;
-  /** W1-T11768: an optional internal ops target, absent by default. Only an explicitly injected target causes one
-   *  pinned snapshot read whose `ok` Plan feeds the same shadow comparison; no flag or config reaches it. */
-  opsCatalogTarget?: OpsCatalogTarget;
-  /** The GET-only seam for {@link opsCatalogTarget}; omitted, the reader's paced default is used. */
-  opsCatalogApi?: OpsCatalogApi;
   /** W1-T11769: the daemon reads this source once per tick and never awaits it. It returns already-completed state.
-   *  When set, it replaces {@link secondaryPlanForShadow} and {@link opsCatalogTarget}. It feeds the shadow row only. */
+   *  When set, it replaces {@link secondaryPlanForShadow}. It feeds the shadow row only. */
   secondaryCatalogShadowSource?: () => OpsCatalogShadowInput | undefined;
   /** W1-T11769: the origin/main commit of the primary plan, read once per tick. `undefined` means the commit is unknown. */
   primaryPlanCommit?: () => string | undefined;
@@ -7202,8 +7196,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     holdOpsDispatch(latest.outcome === "unavailable" ? latest.reason : "selection_changed", latest);
     return false;
   };
-  // W1-T11768: the one snapshot of an injected ops target; `null` is any refusal (never a partial Plan).
-  let opsCatalogShadowPlan: Plan | null | undefined;
   let bootFirstDispatchWritten = false;
   const noteBootFirstDispatch = (outcome: { startedAtMs: number; admitted: number } | { heldReason: string }): void => {
     if (bootFirstDispatchWritten) return;
@@ -10965,14 +10957,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
           lastSecondaryCatalogShadowSignature = sourceShadow.signature;
         }
       }
-      let secondaryForShadow = shadowSource === undefined ? deps.secondaryPlanForShadow : undefined;
-      if (shadowSource === undefined && secondaryForShadow === undefined && deps.opsCatalogTarget !== undefined && budget > 0) {
-        if (opsCatalogShadowPlan === undefined) {
-          const snapshot = await held("read_ops_catalog_snapshot_async", readOpsCatalogSnapshotAsync(deps.opsCatalogTarget, deps.opsCatalogApi));
-          opsCatalogShadowPlan = snapshot.outcome === "ok" && snapshot.plan ? snapshot.plan : null;
-        }
-        secondaryForShadow = opsCatalogShadowPlan;
-      }
+      const secondaryForShadow = shadowSource === undefined ? deps.secondaryPlanForShadow : undefined;
       if (secondaryForShadow !== undefined && budget > 0) {
         const secondaryShadow = compareSecondaryCatalogShadow(
           planForBatch, secondaryForShadow, candidates, tickMerged, budget, frontierOpts,
