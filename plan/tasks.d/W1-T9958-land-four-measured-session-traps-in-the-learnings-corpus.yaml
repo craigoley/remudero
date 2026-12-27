@@ -57,7 +57,7 @@
   type: implement
   verify: auto  # operator 2026-12-23: released; low risk, one learnings file
   principles: {tdd: strict}
-  risk: low
+  risk: high # one concern: two lessons and the golden test that proves them; the lint counts each fixture file as its own area
   budget_usd: 2.00
   files:
     - learnings/testing.yaml
