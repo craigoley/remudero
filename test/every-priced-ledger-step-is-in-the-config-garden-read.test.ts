@@ -53,6 +53,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "risk_stop.rebuilt": A_LANE_RUN_ID, // W1-T19179: a confirmed stop sent back to be built again, under the sweep's run_id
   "risk_stop.drop_asked": A_LANE_RUN_ID, // W1-T19179: a task to withdraw after two rebuilds, under the sweep's run_id
   "risk_stop.overdue": A_LANE_RUN_ID, // W1-T19179: a stop that stood for two hours, under the sweep's run_id
+  "risk_judge.exam_result": A_LANE_RUN_ID, // W1-T19189: what an exam round spent, under a RISK-JUDGE-EXAM- run_id
   "ci_judge.spend": DONE_STEPS_PRICE_THE_RUN,
   "budget.warning": DONE_STEPS_PRICE_THE_RUN,
   "pr.open_deferred_to_existing": DONE_STEPS_PRICE_THE_RUN, // W1-T5520: the run's restated total, its verdict row follows
