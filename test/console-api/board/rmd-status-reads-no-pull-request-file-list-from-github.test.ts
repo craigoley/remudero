@@ -21,13 +21,20 @@ function mergedRow(number: number): BoardPrRest {
   };
 }
 
+/** The same merged pull request as GitHub's own list reports it. */
+const restRow = (n: number): object => {
+  const { url, headRefName, title, updatedAt, mergedAt } = mergedRow(n);
+  return { number: n, html_url: url, state: "closed", merged_at: mergedAt, updated_at: updatedAt, title, body: "", auto_merge: null, head: { ref: headRefName, sha: HEAD } };
+};
+
 const taskRow = (n: number): string =>
   [`- id: W1-T${n}`, `  title: task ${n}`, "  repo: remudero", "  type: implement", "  verify: auto", "  depends_on: []", "  status: queued", ""].join("\n");
 
-/** Run the real text status over the real gateway. `gh` is a shim that records each call and answers an empty list. */
-async function textStatus(merged: number[], saved: number[]): Promise<{ text: string; calls: string[]; creditSaved: boolean }> {
+/** Run the real text status over the real gateway. `gh` is a shim that records each call; it lists the `listed` pull
+ *  requests as closed and answers everything else with an empty list. */
+async function textStatus(merged: number[], saved: number[], listed: number[] = []): Promise<{ text: string; calls: string[]; creditSaved: boolean }> {
   const root = mkdtempSync(join(tmpdir(), "rmd-status-saved-lists-"));
-  const shim = ghShim([{ when: "", stdout: "[]" }], { kind: "status-saved-lists" });
+  const shim = ghShim([{ when: "state=closed", stdout: JSON.stringify(listed.map(restRow)) }, { when: "", stdout: "[]" }], { kind: "status-saved-lists" });
   const oldPath = process.env.PATH;
   try {
     const repo = join(root, "repo");
@@ -62,7 +69,7 @@ async function textStatus(merged: number[], saved: number[]): Promise<{ text: st
 const fileCalls = (calls: string[]): string[] => calls.filter((c) => /pulls\/\d+\/files/.test(c));
 
 test("W1-T19304 criterion 1: a saved file list costs no GitHub call", async () => {
-  const { text, calls } = await textStatus([901, 902, 903], [901, 902, 903]);
+  const { text, calls } = await textStatus([901, 902, 903], [901, 902, 903], [901, 902, 903]);
   assert.ok(calls.some((c) => /pulls\?/.test(c)), `the real gateway must have run: ${calls.join(" | ")}`);
   assert.deepEqual(fileCalls(calls), []);
   assert.doesNotMatch(text, /FILE LISTS NOT READ/);
