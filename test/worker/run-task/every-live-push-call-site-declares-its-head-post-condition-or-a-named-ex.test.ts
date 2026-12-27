@@ -18,12 +18,12 @@ function unguardedPushes(sources: ReadonlyMap<string, string>): string[] {
       attachComment: false,
     });
     const lines = source.split(/\r?\n/);
-    const exemptions = new Set<number>();
+    const exemptions = new Map<number, boolean>();
     for (const comment of file.comments ?? []) {
       const { line, column } = comment.loc!.start;
       if (comment.type === "CommentLine" && lines[line - 1].slice(0, column).trim() === "" &&
-          /^\s*head-postcondition-exempt:\s*(worker-commit|filing|publication)\s*$/.test(comment.value)) {
-        exemptions.add(line);
+          /^\s*head-postcondition-exempt(?=$|[\s:])/.test(comment.value)) {
+        exemptions.set(line, /^\s*head-postcondition-exempt:\s*(worker-commit|filing|publication)\s*$/.test(comment.value));
       }
     }
     traverseFast(file, (node) => {
@@ -33,12 +33,12 @@ function unguardedPushes(sources: ReadonlyMap<string, string>): string[] {
       const name = (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") && !callee.computed
         ? callee.property : callee;
       if (name.type !== "Identifier" || (name.name !== "gitPushRunBranch" && name.name !== "gitPushRunBranchAsync")) return;
-      const { line } = name.loc!.start;
-      if (exemptions.has(line - 1)) return;
-      const hasExpectedHead = node.arguments.some((arg) => traverseFast(arg, (part) => {
+      const { line } = node.loc!.start;
+      const exemption = exemptions.get(line - 1);
+      const declared = exemption ?? node.arguments.some((arg) => traverseFast(arg, (part) => {
         if (part.type === "Identifier" && part.name === "expectedHeadSha") return traverseFast.stop;
       }));
-      if (!hasExpectedHead) violations.push(`${path}:${line}: ${name.name}`);
+      if (!declared) violations.push(`${path}:${line}: ${name.name}`);
     });
   }
   return violations;
@@ -57,13 +57,16 @@ test("an exemption marker with no reason or an unknown reason fails the census",
     ["src/bare.ts", "gitPushRunBranch(tree);"],
     ["src/missing.ts", "// head-postcondition-exempt:\nawait gitPushRunBranchAsync(tree);"],
     ["src/unknown.ts", "// head-postcondition-exempt: retry\nawait (deps.push ?? gitPushRunBranchAsync)(tree);"],
+    ["src/guarded-with-invalid-marker.ts", "// head-postcondition-exempt: retry\ngitPushRunBranch(tree, { expectedHeadSha });"],
     ["src/separated.ts", "// head-postcondition-exempt: filing\n\ngitPushRunBranch(tree);"],
     ["src/valid.ts", "// head-postcondition-exempt: publication\nawait (deps.push ?? gitPushRunBranchAsync)(tree);"],
+    ["src/multiline.ts", "// head-postcondition-exempt: worker-commit\nawait (\n  deps.push ?? gitPushRunBranchAsync\n)(tree);"],
   ]);
   assert.deepEqual(unguardedPushes(sources), [
     "src/bare.ts:1: gitPushRunBranch",
     "src/missing.ts:2: gitPushRunBranchAsync",
     "src/unknown.ts:2: gitPushRunBranchAsync",
+    "src/guarded-with-invalid-marker.ts:2: gitPushRunBranch",
     "src/separated.ts:3: gitPushRunBranch",
   ]);
 });
