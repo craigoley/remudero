@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
 import { discoverSourceTextReaders } from "#src/lib/source-text-readers.js";
-import { censusMembershipCommand } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { censusMembershipCommand } from "#test/helpers/run-task-test.js";
 
 const source = "src/subject.ts";
 const reader = "test/subject-reader.test.ts";
