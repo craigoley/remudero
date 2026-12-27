@@ -130,7 +130,7 @@ export async function mergedHeadMoved(clone: string, target: MergedHeadTarget, m
 const INSTALL_INPUTS = ["package.json", "package-lock.json"];
 
 /** The install reviews give a checkout: the stored one for its lockfile, else a new one with no package script run. */
-async function lockfileInstall(wt: string): Promise<boolean> {
+export async function lockfileInstall(wt: string): Promise<boolean> {
   registerReviewerCheckout(wt);
   return await ensureDepsAsync(wt, undefined, { proofTree: true }) && existsSync(join(wt, "node_modules"));
 }

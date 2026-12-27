@@ -795,6 +795,7 @@ import { ghIssueListGateway, pollIssues, renderIssuesSummary } from "./lib/issue
 import { type EscalationAnswerGateway } from "./lib/escalation-answers.js";
 import { loadManagedRepos, ManagedReposError, type ManagedRepo } from "./lib/managed-repos.js";
 import { FIX_PUSH_TYPECHECK_STEP, fixPushTypecheckVerdict, mergedHeadTypechecks, type MergedTypecheckPorts } from "./lib/merge-probe.js";
+import { lockfileInstall } from "./lib/merged-head-check.js";
 import { surveyPullRequestBoard, type PullRequestBoard } from "./lib/pr-board.js";
 import {
   captureFeedback,
@@ -2605,6 +2606,8 @@ export function buildBaseReproductionProbe(
   deps: Pick<SweepDeps, "readLedger"> & {
     git?: (args: string[], timeoutMs: number) => Promise<void>;
     link?: typeof linkWorktreeNodeModules;
+    /** W1-T19287: installs the probe tree's own locked packages; false when it could not. */
+    install?: typeof lockfileInstall;
     readFile?: (path: string) => Promise<unknown>;
     remove?: typeof rmAsync;
     execute?: typeof execWhitelistedProofAsync;
@@ -2634,7 +2637,7 @@ export function buildBaseReproductionProbe(
       }
       const missing = files.filter((file) => !results.has(file));
       if (missing.length === 0) return files.map((file) => results.get(file)!);
-      const worktreePath = join(worktreesDir(config),
+      let worktreePath = join(worktreesDir(config),
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
       const clock = deps.clock ?? systemClock;
       const started = clock.now();
@@ -2671,7 +2674,16 @@ export function buildBaseReproductionProbe(
           await treeGit(worktreePath, ["-c", "user.name=remudero trial merge", "-c", "user.email=trial-merge@remudero.invalid",
             "merge", "--no-edit", "--no-ff", "--no-verify", pr.headSha], timeoutMs);
         }
-        const linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
+        let linked = (deps.link ?? linkWorktreeNodeModules)(repoDir, worktreePath);
+        if (linked === "linked-lockfile-mismatch" && existsSync(join(worktreePath, "package-lock.json"))) {
+          // This checkout's install lags the probed commit until the next restart, so the tree gets its own, as the merge check's
+          // does. A path is installed once per process and this commit may be probed again, so the tree moves to a new one.
+          const own = `${worktreePath}-own-${process.pid}-${clock.now()}`;
+          await hostWorktreeGitAsync(repoDir, ["worktree", "move", worktreePath, own], { stdio: "ignore", timeout: timeoutMs, killSignal: "SIGKILL" });
+          worktreePath = own;
+          await remove(join(worktreePath, "node_modules"), { force: true });
+          if (await (deps.install ?? lockfileInstall)(worktreePath)) linked = "linked";
+        }
         if (linked !== "linked" && linked !== "already-present") throw new Error(`probe node_modules: ${linked}`);
         const read = deps.readFile ?? readFileAsync;
         await read(join(worktreePath, "node_modules", "tsx", "package.json"));
