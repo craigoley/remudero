@@ -70,7 +70,7 @@ usage:
   rmd coverage-improve [--lcov <path> | --from-ci]   # File feedback ranking files by uncovered branches.
   rmd verdict-calibration   # Compare review verdicts with revert and fix rates.
   rmd autonomy-rate   # Report the zero-touch merge rate for filed tasks.
-  rmd fix-lineage-replay --since <iso> [--task <id>]... --confirm-spend | --readout   # Compare first-strike fix lineages.
+  rmd fix-lineage-replay (--since <iso> [--task <id>]... | --sample) --confirm-spend | --readout   # Compare first-strike fix lineages.
   rmd replay-goldens --confirm-spend --ledger <path> [--limit N] [--models a,b]   # Replay goldens and compare two Codex models on graded pairs.
   rmd skill-eval <proposal-id> --confirm-spend   # Attempt a staged skill draft with and without it on held-out tasks; record the verdict.
   rmd procedures [--days <n>] [--json]   # Report which tool-call steps clean merged runs repeat, per task type, against repaired runs.
@@ -713,10 +713,10 @@ W1-T437: the QUANTITY figure beside W1-T424's correctness join — the zero-touc
 Compare first-strike fix lineages.
 
 ```
-rmd fix-lineage-replay --since <iso> [--task <id>]... --confirm-spend | --readout
+rmd fix-lineage-replay (--since <iso> [--task <id>]... | --sample) --confirm-spend | --readout
 ```
 
-Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.
+Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --sample is what the measurement run passes: at most three cases a run, with a failed review from the last seven days, partly run cases first and then the newest, until 120 cases have a full set of verdicts or 180 have been started. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.
 
 ### `rmd replay-goldens`
 

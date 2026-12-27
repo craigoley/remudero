@@ -1569,7 +1569,7 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageWorkerArgs, withLineageWorktree,
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -13295,16 +13295,7 @@ function fixLineageProductionInput(): FixLineagePorts {
   }>();
   // W1-T4615: each arm's assignment is receipted like every auxiliary worker's; for the memory budget an arm is a fix worker.
   const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawnWorker);
-  const spawnPinned: typeof spawnWorker = (args) => {
-    const activeConfig = args.config ?? config();
-    return receiptedSpawn({
-      ...args, workerClass: args.workerClass ?? "fix",
-      env: { ...args.env, GH_TOKEN: "", GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "", SSH_AUTH_SOCK: "" },
-      config: args.mountProvider === "codex"
-        ? { ...activeConfig, workerProviders: { ...activeConfig.workerProviders, codexModel: args.model } }
-        : activeConfig,
-    });
-  };
+  const spawnPinned = lineageSpawn(receiptedSpawn, config);
   return {
     readRows: steps => readGoldenReplayLedger(stateDir(), steps),
     writeRow: row => {
@@ -13316,7 +13307,6 @@ function fixLineageProductionInput(): FixLineagePorts {
       rows.filter(row => row.review_decision_digest === trial.review.review_decision_digest),
       trial.taskId, trial.prUrl, trial.failedHead),
     reservePercent,
-    timing: () => workerHeadroomTiming(systemClock.now()),
     capacity: provider => provider === "claude" ? readClaudeProviderCapacity(config())
       : provider === "codex" ? readCodexCapacity(config(), { reservePercent: reservePercent() }) : Promise.resolve(undefined),
     otherModel: (provider, prepared) => {
@@ -43326,9 +43316,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "fix-lineage-replay",
-    syntax: "rmd fix-lineage-replay --since <iso> [--task <id>]... --confirm-spend | --readout",
+    syntax: "rmd fix-lineage-replay (--since <iso> [--task <id>]... | --sample) --confirm-spend | --readout",
     summary: "Compare first-strike fix lineages.",
-    detail: "Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.",
+    detail: "Replay first-strike fixes in disposable worktrees and judge each local head with a pinned semantic shadow review. Runs require measured provider headroom and --confirm-spend. --sample is what the measurement run passes: at most three cases a run, with a failed review from the last seven days, partly run cases first and then the newest, until 120 cases have a full set of verdicts or 180 have been started. --readout prints paired verdicts, exact McNemar p-values, and median tokens, cost, and wall time.",
   },
   {
     name: "replay-goldens",
