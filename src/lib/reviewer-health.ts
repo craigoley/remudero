@@ -246,7 +246,12 @@ export interface ReviewerIncident {
   /** The offending sha whose healed child's death before judging was escalated for THIS incident
    *  ({@link claimHealedDeathEscalation}): once per incident and blamed merge, across main advances and restarts. */
   healedDeathEscalatedFor?: string;
+  /** W1-T16400: why the baseline route could not close this open incident at its last live evaluation
+   *  ({@link closeBlockedReason}); absent when nothing blocks it. No close, reopen or raise reads it. */
+  closeBlockedReason?: ReviewerCloseBlockedReason;
 }
+
+export type ReviewerCloseBlockedReason = "no-counted-outcomes";
 
 /** Why an incident closed. `no-heal-not-regressed` (W1-T13393): no heal was in effect and today's reviewer did not read
  *  regressed on its run. Absent on a record written before W1-T13902: returned to baseline. */
@@ -1295,6 +1300,13 @@ export function todaysReviewerNotRegressed(state: ReviewerHealthState, sha: stri
   if (rec === undefined || rec.healed || rec.regressedAt !== undefined || shaCounts(rec).n === 0) return { notRegressed: false, judgment: judgeReviewerSha(state, sha) };
   const judgment = judgeForClosing(state, sha);
   return { notRegressed: judgment.state !== "regressed", judgment };
+}
+
+/** W1-T16400 — `no-counted-outcomes` when `sha`, today's reviewer, has no record, a healed one or no counted outcome:
+ *  it has shown nothing the baseline route can close `_incident` on. Null otherwise. */
+export function closeBlockedReason(state: ReviewerHealthState, _incident: ReviewerIncident, sha: string): ReviewerCloseBlockedReason | null {
+  const rec = state.shas[sha];
+  return rec === undefined || rec.healed || shaCounts(rec).n === 0 ? "no-counted-outcomes" : null;
 }
 
 /** The pooled outcomes of every healed sha recorded since the incident opened, and of its regressed shas. */
@@ -3549,12 +3561,22 @@ export async function evaluateReviewerHealthNow(
       reason: incident.revertRefused.reason, conflict_paths: incident.revertRefused.paths });
   };
 
+  /** W1-T16400: record a change of `incident`'s close blocker, a clear included, and log it once. */
+  const recordCloseBlocker = (incident: ReviewerIncident, blocked: ReviewerCloseBlockedReason | null, current: string | null): void => {
+    if (blocked === (incident.closeBlockedReason ?? null)) return;
+    if (blocked === null) delete incident.closeBlockedReason;
+    else incident.closeBlockedReason = blocked;
+    log("reviewer.regression_close_blocked", { incident_id: incident.id, reason: blocked, current_reviewer_code_sha: current });
+  };
+
   // W1-T14427: whether this evaluation closed an incident live, and the issues its close closed.
   let closedLive = false;
   const issuesClosedHere = new Set<string>();
   const closeIncident = async (judgment: ReviewerShaJudgment, live: boolean, cleared?: ReviewerBlameEvidence, unhealed?: true,
     test?: ReviewerCloseTest): Promise<void> => {
     const incident = state.incident!;
+    // A closed incident is blocked on nothing. The check after the close passes no longer sees it, so clear it here.
+    recordCloseBlocker(incident, null, input.originMainSha);
     const closedReason: ReviewerIncidentCloseReason | undefined = cleared !== undefined ? "blame-cleared" : unhealed ? "no-heal-not-regressed" : undefined;
     // The closed record keeps its signature either way, so a recurrence is matched as before.
     state.closed = [...state.closed, { ...incident, closedAt: clock.iso(),
@@ -3820,6 +3842,10 @@ export async function evaluateReviewerHealthNow(
         await closeIncident(blame.evidence.judgment, live, blame.evidence);
       }
     }
+    // W1-T16400: judged after every close pass, so only an incident left open is named blocked. The seed has effects
+    // off: it records nothing, so the first live evaluation still logs.
+    if (!live || state.incident === null || current === null) return;
+    recordCloseBlocker(state.incident, closeBlockedReason(state, state.incident, current), current);
   };
 
   const seedRun = state.cursor === null;

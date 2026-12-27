@@ -39,7 +39,7 @@ import { CODE_HEALTH_VIEW_NAME, createCodeHealthView, type CodeHealthViewData } 
 import { codeHealthRepositoryStateDir, publishCodeHealthSnapshot } from "#src/lib/code-health-store.js";
 import type { CodeHealthProjectionInput } from "#src/lib/code-health-projection.js";
 import { createActionsView, type ActionsData } from "#src/lib/actions-view.js";
-import { changesDayKey, createChangesView, type ChangesDay, type ChangesOverview } from "#src/lib/changes-view.js";
+import { changesDayKey, createChangesView, summaryDayPath, summaryDirectory, type ChangesDay, type ChangesOverview } from "#src/lib/changes-view.js";
 import { createTaskView, taskViewKey, type TaskViewData } from "#src/lib/task-view.js";
 import { createDemandBook, TASK_VIEW_NAME } from "#src/lib/view-demand.js";
 import { createInboxThreadView, INBOX_THREAD_VIEW_NAME, inboxThreadViewKey } from "#src/lib/inbox-thread-view.js";
@@ -165,7 +165,13 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
   const cache = createBoardSnapshotCache(root, "craigoley", "remudero", { clock });
   cache.recordClosedAttempt!({ ok: true, persisted: cache.commitClosed([{ number: 1, url: "https://github.com/craigoley/remudero/pull/1", state: "MERGED",
     headRefName: "run-W1-T1-1234567890123", headRefOid: "a".repeat(40), body: "Remudero-Task: W1-T1", title: "Repair",
-    autoMergeRequest: null, updatedAt: iso(0), mergedAt: iso(4 * 3_600_000) }]) });
+    autoMergeRequest: null, updatedAt: iso(0), mergedAt: iso(4 * 3_600_000) },
+    { number: 2, url: "https://github.com/craigoley/remudero/pull/2", state: "MERGED", headRefName: "b", headRefOid: "c".repeat(40), body: "", title: "feat: an earlier one",
+      autoMergeRequest: null, updatedAt: "2026-09-28T12:00:00.000Z", mergedAt: "2026-09-28T12:00:00.000Z" }]) });
+  // W1-T19254: the text stored for that finished day.
+  mkdirSync(summaryDirectory(stateDir), { recursive: true });
+  writeFileSync(summaryDayPath(stateDir, "2026-09-28"), JSON.stringify({ day: "2026-09-28", repository: "craigoley/remudero", state: "written", attempts: [], input: { listed: [2], leftOut: 0 },
+    summary: { headline: "It opens faster now", themes: [{ title: "Speed", what: "It opens faster.", prs: [2], impact: "internal" }], check: [], dropped: { statements: 0, unknownPrs: [] } } }));
   const db = openReadModel({ stateDir, instance: "daily-fixture", schemaVersion: 1 });
   try {
     const lease = acquireLease(db, { clock }); assert.ok(lease.ok);
@@ -189,7 +195,7 @@ async function materializeAll(root: string, stateDir: string, deps: ServeDeps): 
   const workstreams = createWorkstreamsView({ instances: [{ name: "core", ledgerDir: stateDir, repo: "craigoley/remudero", planPath: deps.panelGraph.planPath }], ledgerSource });
   const actions = createActionsView({ instances: [{ name: "core", ledgerDir: stateDir }], ledgerSource });
   // W1-T19199: what merged, from the closed rows saved above; served with no switch entry.
-  const changes = createChangesView({ instances: [{ name: "core", boardRoot: root, repo: "craigoley/remudero" }, { name: "site", boardRoot: root, repo: "craigoley/site" }] });
+  const changes = createChangesView({ instances: [{ name: "core", boardRoot: root, repo: "craigoley/remudero", ledgerDir: stateDir }, { name: "site", boardRoot: root, repo: "craigoley/site" }] });
   const agent = createAgentView({ instances: [{ name: "core", ledgerDir: stateDir, repo: "craigoley/remudero" }], ledgerSource });
   // W1-T5054: one incident record in core's lifecycle store, so the incidents view's store items are validated.
   writeIncidentLifecycleStore(stateDir, { fp1: { fingerprint: "fp1", title: "t", source: "daemon", kind: "invariant", status: "filed", firstSeenMs: NOW - 60_000, lastSeenMs: NOW, count24h: 2, feedbackId: null, pr: null } });
@@ -305,6 +311,9 @@ test("every registered view body validates against its declared schema", async (
   const day = await (await fetch(`${url}/v1/views/changes?${changesDayKey("core", "2026-09-30")}`, { headers: READ })).json() as { data: ChangesDay };
   assert.deepEqual(day.data.changes.map((change) => [change.number, change.taskId]), [[1, "W1-T1"]]);
   assert.deepEqual(violations(day, declaredBody("/v1/views/changes", "GET", 200)), []);
+  const finished = await (await fetch(`${url}/v1/views/changes?${changesDayKey("core", "2026-09-28")}`, { headers: READ })).json() as { data: ChangesDay };
+  assert.equal(finished.data.written?.state, "written");
+  assert.deepEqual(violations(finished, declaredBody("/v1/views/changes", "GET", 200)), []);
   assert.equal((await fetch(`${url}/v1/views/changes?${changesDayKey("core", "2026-09-29")}`, { headers: READ })).status, 404);
   assert.equal((await fetch(`${url}/v1/views/changes?limit=5`, { headers: READ })).status, 400);
 

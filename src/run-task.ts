@@ -1436,7 +1436,7 @@ import {
 import { prStateCommand } from "./lib/pr-state.js";
 import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
-import { auditLedgerUnion, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
 // (W1-T2888), which imports it directly.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
@@ -1864,7 +1864,7 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, creditScanDigests, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
 import { fleetAnswerAtHead, recordFleetAnswer, readLiveLedgerRows } from "./lib/sweep.js";
 import { createLiveLedgerTail, isUnterminatedLedgerRow } from "./lib/live-ledger-tail.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
@@ -15185,8 +15185,17 @@ export function boardCommand(rest: string[], deps: BoardCommandOptions = {}): nu
   return 0;
 }
 
+/** W1-T19193: how many names `rmd census-membership` prints per list before it counts the rest; `--full` lifts it. */
+const CENSUS_NAMES_SHOWN = 10;
+
+function sayCensusList<T>(items: readonly T[], full: boolean, say: (item: T) => void, note: (line: string) => void = console.log): void {
+  const shown = full ? items : items.slice(0, CENSUS_NAMES_SHOWN);
+  shown.forEach(say);
+  if (shown.length < items.length) note(`    … and ${items.length - shown.length} more (\`--full\` names them)`);
+}
+
 /**
- * `rmd census-membership [--base <ref>] [--files]` — W1-T2969: which population-walking suites does this diff enter? `censusSuiteMembership` has answered
+ * `rmd census-membership [--base <ref>] [--files] [--full]` — W1-T2969: which population-walking suites does this diff enter? `censusSuiteMembership` has answered
  * that since W1-T2523 and nothing could ask it. MEASURED 2026-09-06: four census-baseline CI failures across #4283/#4290, none naming a symbol either diff
  * touched, so the mandated caller sweep was blind to all four with the rule in context throughout — CLAUDE.md's own header says prose-only rules are
  * "violated silently and repeatedly". REPORT-ONLY: names suites, runs none, gates nothing, exits 0 whatever it finds.
@@ -15201,7 +15210,7 @@ export function censusMembershipCommand(
     readers?: () => readonly SourceTextReader[];
   } = {},
 ): number {
-  const badArg = unknownArgError("census-membership", rest, ["--base"], ["--files"]);
+  const badArg = unknownArgError("census-membership", rest, ["--base"], ["--files", "--full"]);
   if (badArg) {
     console.error(badArg + "\n" + usageOf("census-membership"));
     return 2;
@@ -15241,6 +15250,7 @@ export function censusMembershipCommand(
   const joinedReaders = (deps.readers ?? (() => discoverSourceTextReaders(root)))().filter((r) => changed.some((p) => readerJoins(r, p)));
   const censusReaders = joinedReaders.filter((r) => r.censusShaped).map((r) => r.testFile);
   const textReaders = joinedReaders.filter((r) => !r.censusShaped).map((r) => r.testFile);
+  const full = rest.includes("--full");
   if (rest.includes("--files")) {
     // W1-T3059 — ONE PREDICATE, NEVER TWO. The pre-push hook that RUNS these suites reads this
     // list; it does not carry its own copy of the table. A second copy is the drift this repo has
@@ -15259,20 +15269,19 @@ export function censusMembershipCommand(
     }
     for (const file of censusReaders) files.add(file);
     for (const file of [...files].sort()) console.log(file);
-    for (const file of textReaders) if (!files.has(file)) console.error(`reads-as-text: ${file}`);
+    sayCensusList(textReaders.filter((f) => !files.has(f)), full, (file) => console.error(`reads-as-text: ${file}`), console.error);
     // STDOUT stays a clean file list a caller can splice; INCOMPLETENESS goes to stderr, so a
     // partial enumeration cannot be mistaken for a complete one. An unmodelled census is a suite
     // this diff may join and this cannot run — the caller must say so rather than imply coverage.
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
-    for (const candidate of report.candidateCoverage) {
+    sayCensusList(report.candidateCoverage, full, (candidate) => {
       // Preserve the established incompleteness sentinel for callers while adding the new
       // population-walk evidence on its own line.
       console.error(`unmodelled: ${candidate.testFile}`);
       console.error(`candidate: ${candidate.testFile} walks ${candidate.walks.join(", ")}`);
-    }
-    for (const unknown of report.unknownCoverage) {
-      if (!candidates.has(unknown)) console.error(`unmodelled: ${unknown}`);
-    }
+    }, console.error);
+    const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
+    sayCensusList(unmodelled, full, (unknown) => console.error(`unmodelled: ${unknown}`), console.error);
     return 0;
   }
   console.log(`rmd census-membership — ${changed.length} changed path(s) against ${base}${uncommitted > 0 ? `, ${uncommitted} of them not committed` : ""}`);
@@ -15281,16 +15290,25 @@ export function censusMembershipCommand(
     // A MEASURED ABSENCE, not a bare zero: say which corpus was read (P48).
     console.log(`  joins no known census (${CENSUS_MEMBERSHIP_SUITES.length} modelled)`);
   }
+  // Paths that join the same suites share one block: repeating the suites under every path was most of the report.
+  const blocks = new Map<string, { suites: readonly string[]; paths: string[] }>();
   for (const e of joining) {
-    console.log(`  ${e.path}`);
-    for (const s of e.suites) console.log(`    -> ${s}`);
+    const key = e.suites.join("\n");
+    const block = blocks.get(key) ?? { suites: e.suites, paths: [] };
+    block.paths.push(e.path);
+    blocks.set(key, block);
+  }
+  for (const block of blocks.values()) {
+    sayCensusList(block.paths, full, (path) => console.log(`  ${path}`));
+    for (const s of block.suites) console.log(`    -> ${s}`);
   }
   if (censusReaders.length > 0) {
     console.log(`  SOURCE-TEXT census suite(s) that read a changed path (${censusReaders.length}):`);
-    for (const file of censusReaders) console.log(`    -> ${file}`);
+    sayCensusList(censusReaders, full, (file) => console.log(`    -> ${file}`));
   }
   if (textReaders.length > 0) {
-    console.log(`  also reads a changed path as text (${textReaders.length}): ${textReaders.join(" ")}`);
+    console.log(`  also reads a changed path as text (${textReaders.length}):`);
+    sayCensusList(textReaders, full, (file) => console.log(`    ${file}`));
   }
   if (report.unknownCoverage.length > 0) {
     // NAMED, never dropped: a suite the model cannot place is the difference between "joins
@@ -15298,14 +15316,16 @@ export function censusMembershipCommand(
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
     if (report.candidateCoverage.length > 0) {
       console.log("  CANDIDATE census suite(s), unmodelled but population-walking:");
-      for (const c of report.candidateCoverage) console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`);
+      sayCensusList(report.candidateCoverage, full, (c) => console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`));
     }
     const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
     if (unmodelled.length > 0) {
       console.log("  UNMODELLED census suite(s), which this cannot place and will not guess:");
-      for (const u of unmodelled) console.log(`    ? ${u}`);
+      sayCensusList(unmodelled, full, (u) => console.log(`    ? ${u}`));
     }
   }
+  // The pointer to the runnable list: a capped report must not be read as the whole set to run.
+  if (!full && censusReaders.length > CENSUS_NAMES_SHOWN) console.log("  `--files` prints every suite to run, one path per line");
   return 0;
 }
 
@@ -20126,8 +20146,8 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   // W1-T15966: a repository with a registered fast profile (the sandbox) runs that profile, chosen by the identity resolved above.
   const fastProfile = core ? undefined : fastProfileFor(project.repository);
   const fast = fastProfile !== undefined && !rest.includes("--no-fast")
-    ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository }))
-    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+    ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository, onPhase: reportPhase }))
+    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, onPhase: reportPhase, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
   // W1-T4108 — RIDE THE SAME `--no-fast` ESCAPE AS `fast` ABOVE. Both are further, GitHub-free
   // additions to the same default tier that #6677/#6687/#6690/#6693 (2026-09-23) show CI, not
   // preflight, was catching: console-parity/the two census suites cost seconds like every other
@@ -21744,17 +21764,23 @@ export async function defaultVerifyHumanCadenceResult(
     const plan = source.plan;
     const ledgerPath = ledgerPathFor(config);
     const rows = await readLiveLedgerRowsOffLoop(ledgerPath);
+    // Each part is a step of the run, so its rows say which part the time goes to.
+    noteMeasurementCadencePhase("verify_human_verdicts");
     const judgedRows = await rowsWithArchivedVerifyHumanVerdictsAsync(ledgerPath, rows);
     const registryPath = join(config.root, "state", "inbox-proposals.json");
-    const credited = readMergeCreditedTaskIds(ledgerPath).credited;
+    noteMeasurementCadencePhase("verify_human_credit");
+    const { credited } = readMergeCreditedTaskIds(ledgerPath, { rotationRecords: creditScanDigests(dirname(ledgerPath)) });
+    noteMeasurementCadencePhase("verify_human_shards");
     const shards = withWhyMeJudgmentInput(await parkedVerifyHumanShardsAsync(plan, repoRoot, clock, credited, {}, source), join(config.root, "state"), readPersistedInbox(join(config.root, "state")), clock.now(), { repository: githubRepoSlugOfCheckout(repoRoot), instance: process.env.RMD_INSTANCE_NAME });
     const releasedIds = resolveReleasedIds(releaseReadersFor(ledgerPath), plan);
+    noteMeasurementCadencePhase("verify_human_rules");
     // W1-T10371: the operator's four rulings decide what they can; the machine-filing judge's landing owns the write.
     const ruledByRules = mechanicalDecisions({
       port: productionMechanicalPort({ repoRoot, stateDir: join(config.root, "state"), clock }), plan,
       candidates: shards.flatMap((shard) => plan.byId.get(shard.id) ?? []), released: releasedIds, isMerged: (id) => credited.has(id),
       log: (step, fields) => appendLedger(ledgerPath, { run_id: runId, step, ...fields } as LedgerLine),
     });
+    noteMeasurementCadencePhase("verify_human_judge");
     const result = await verifyHumanCadence({
       shards,
       decidedByRules: (shard) => ruledByRules.get(shard.id),
@@ -37716,7 +37742,10 @@ export function rowsWithArchivedVerifyHumanVerdicts(ledgerPath: string, live: re
 
 /** W1-T12753: {@link rowsWithArchivedVerifyHumanVerdicts} off the daemon loop, through the keyed async reader. */
 export async function rowsWithArchivedVerifyHumanVerdictsAsync(ledgerPath: string, live: readonly Record<string, unknown>[]): Promise<Record<string, unknown>[]> {
-  const archived = await ledgerRowsFor(dirname(ledgerPath), { steps: [VERIFY_HUMAN_JUDGED_STEP] });
+  const stateDir = dirname(ledgerPath);
+  // The caller is a fresh process each time, so an archive's rows are kept on disk, never in memory only.
+  const archived = await ledgerRowsFor(stateDir, { steps: [VERIFY_HUMAN_JUDGED_STEP] }, {
+    rotationLines: ledgerLineDigests(stateDir, { holder: "verify-human-verdicts", version: "1", steps: [VERIFY_HUMAN_JUDGED_STEP] }) });
   return [...archived.rows, ...live];
 }
 
@@ -43156,9 +43185,9 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "census-membership",
-    syntax: "rmd census-membership [--base <ref>] [--files]",
+    syntax: "rmd census-membership [--base <ref>] [--files] [--full]",
     summary: "List census suites affected by this diff.",
-    detail: "W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set.",
+    detail: "W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set. W1-T19193: each list stops at ten names and counts the rest, and paths that join the same suites are listed together; `--full` prints every name. The `--files` stdout list is never cut.",
   },
   {
     name: "caller-sweep",
