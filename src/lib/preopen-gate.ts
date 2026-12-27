@@ -36,6 +36,7 @@ import { ledgerPathFor } from "./ledger-path.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { PROOF_ENV_ALLOWLIST, PROOF_SANDBOX_BINARY, parseWhitelistedProof, proofChildEnv, proofLinkedModuleRoots, proofSandboxArgv, type SuiteRegistryTarget } from "./review.js";
 import type { AcceptanceCriterion } from "./plan.js";
+import { SAVED_EDITS_COUNTS_COMMAND } from "./compaction.js";
 import type { AsyncOpenPullRequestProofRunner } from "./pr-open.js";
 import { redactProofOutput } from "./proofExecutor.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
@@ -1255,6 +1256,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
  * W1-T18788: `leftOut` names the worker's changes the commit does not hold, while the worker can still act on them.
  * W1-T18884: it asks for `--light`, the check the harness itself repeats, and names any failed step that check leaves out.
  * An older test the build broke ({@link BROKEN_SUITE_STEP}) is listed by itself, with the choice between the change and the test.
+ * W1-T19382: a failed count names the command that also counts files the worker has not committed.
  * W1-T19217: `mayAskForTests` says the harness will ask for such a test when the task does not declare it (build-test-scope.ts).
  */
 export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessOwnsGit: boolean, failedDetail: Readonly<Record<string, string>> = {}, leftOut: readonly string[] = [], mayAskForTests = false): string {
@@ -1296,6 +1298,7 @@ export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessO
     "Fix each one in your own change (never by lowering a baseline your change did not move). Then run",
     "`rmd preflight --fast --light` until it passes: it is the check the harness runs again after you. Do not run it",
     "without `--light`: the rule suites it would add run on the pull request.",
+    ...(steps.includes("census-precheck") ? [`It does not count a file you add now, so run \`${SAVED_EDITS_COUNTS_COMMAND}\` as well.`] : []),
     ...(notInLight.length === 0 ? [] : [
       `\`--light\` leaves out ${notInLight.join(" and ")}, which failed above: re-run what its output names as well, by itself.`,
     ]),
