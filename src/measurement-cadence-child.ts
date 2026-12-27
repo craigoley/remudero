@@ -4,6 +4,7 @@
 import { dirname } from "node:path";
 import type { Clock } from "./lib/clock.js";
 import { startInstallationTokenRefresh } from "./lib/github-app.js";
+import { fixLineageReplayCommand } from "./lib/fix-lineage-replay.js";
 import { installGhHeldTokenGuard } from "./lib/github-transport.js";
 import { appendLedger, type LedgerLine } from "./lib/ledger.js";
 import { ledgerPathFor } from "./lib/ledger-path.js";
@@ -11,7 +12,7 @@ import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measure
 import { loadConfig, type Config } from "./lib/config.js";
 import { refreshReviewPublisherToken } from "./lib/review.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
-import { buildMeasurementCadenceDaemonHooks, HANDLERS } from "./run-task.js";
+import { buildMeasurementCadenceDaemonHooks, fixLineageProductionInput } from "./run-task.js";
 
 const ledgerNamedIn = (env: NodeJS.ProcessEnv) => (row: LedgerLine): void =>
   appendLedger(ledgerPathFor(namedMeasurementCadenceChildConfig(env) ?? loadConfig()), row);
@@ -60,10 +61,10 @@ export function fixLineageCadencePorts(named: Config | undefined): FixLineageCad
   const config = named ?? loadConfig();
   return {
     stateDir: dirname(ledgerPathFor(config)),
-    replay: async (argv) => {
+    replay: async (argv, onStopped) => {
       const own = loadConfig();
       if (config.root !== own.root) throw new Error(`the replay reads ${own.root}, not the cadence's root ${config.root}`);
-      return await HANDLERS.get("fix-lineage-replay")!(argv);
+      return await fixLineageReplayCommand(argv, { ...fixLineageProductionInput(), onStopped });
     },
   };
 }

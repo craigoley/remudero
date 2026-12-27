@@ -773,7 +773,9 @@ test("W1-T13867 criterion 1: every cohort row carries its calls' verified task o
     assert.equal(luna.reasons["open-at-cutoff"], 1, "a censored call names why it is not completed");
     assert.equal(byModel["claude-opus"]!.assignments, 3, "positive control: the row holds the assignment that made no call");
     assert.deepEqual(byModel["claude-opus"]!.verifiedOutcome, { assignments: 2, completed: 2, endedWithoutCompletion: 0,
-      censored: 0, unavailable: 0, reasons: {} }, "an assignment with no worker call is not a call, so no outcome counts it");
+      censored: 0, unavailable: 0, reasons: {},
+      cost: { apiCostUsd: 0.04, subscriptionNotionalUsd: 0, pricedCalls: 2, pricedCompleted: 2 } },
+      "an assignment with no worker call is not a call, so no outcome counts it");
     agrees(joined, "joined");
     const totals = joined.verifiedTaskOutcome as Exclude<typeof joined.verifiedTaskOutcome, string>;
     assert.equal(totals.coverage.completed, 4, "the cohort-level join is unchanged: it counts assignments, the no-call one included");

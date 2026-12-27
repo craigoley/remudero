@@ -1,3 +1,4 @@
+import { SITE_FIX_LINEAGE_FILE, type FixLineageDerivation } from "./field-trials-fix-lineage.js";
 /**
  * lib/field-trials-site-import.ts — W1-T10832: THE DAILY FIELD NOTE REACHES THE SITE AS ONE OWNER-REVIEWED PR.
  *
@@ -84,16 +85,16 @@ export interface SiteRelease { releaseId: string; windowStart: string; windowEnd
 
 export type SiteImportOutcome =
   | { state: "withheld"; reason: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
-      crossLabReview?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
+      crossLabReview?: DecisionModelsWrite; fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
   | { state: "refused"; by: "exporter" | "site" | "withheld-models"; reason: string; releaseId?: string }
   | { state: "site-checkout-failed"; reason: string }
   | { state: "site-stage-mode-unavailable"; releaseId: string }
   | { state: "unchanged"; releaseId: string; verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite;
-      crossLabReview?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
+      crossLabReview?: DecisionModelsWrite; fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
   | { state: "stage-failed"; releaseId: string; reason: string }
   | { state: "staged"; releaseId: string; pr: "opened" | "updated"; prUrl: string; prNumber: number; files: string[];
       verifiedOutcome?: VerifiedOutcomeWrite; decisionModels?: DecisionModelsWrite; crossLabReview?: DecisionModelsWrite;
-      modelTrials?: DecisionModelsWrite }
+      fixLineage?: DecisionModelsWrite; modelTrials?: DecisionModelsWrite }
   | { state: "site-grant-missing"; releaseId: string; reason: string; missing: string[]; grant: string }
   | { state: "publish-failed"; releaseId: string; reason: string; grant: string };
 
@@ -113,6 +114,18 @@ export interface SiteImportInput {
   crossLabReview?: SiteCrossLabReviewSource;
   /** W1-T17712: the registered model trials' input (lib/field-trials-model-trials.ts) and the receipts that authorise it. */
   modelTrials?: SiteModelTrialsSource;
+  fixLineage?: SiteFixLineageSource;
+}
+
+export interface SiteFixLineageSource { derivation: FixLineageDerivation; receipts: readonly string[] }
+
+function writeFixLineage(siteDir: string, source: SiteFixLineageSource, nowIso: string): DecisionModelsWrite {
+  if (source.derivation.state !== "derived") return { state: "not-written", reason: source.derivation.reason };
+  if (source.receipts.length === 0) return { state: "not-written", reason: "no-aggregate-consent" };
+  const consent = consentAtFromReceipts(source.receipts, nowIso);
+  if ("reason" in consent) return { state: "not-written", reason: consent.reason };
+  writeFileSync(join(siteDir, SITE_FIX_LINEAGE_FILE), JSON.stringify(source.derivation.input, null, 2) + "\n");
+  return { state: "written", consentAt: consent.at, withheldRows: source.derivation.withheldRows };
 }
 
 /** W1-T17712: the site's own derivation of data/model-trials.json (PORTAL-T98). */
@@ -491,13 +504,17 @@ export async function syncFieldNoteSiteImport(input: SiteImportInput,
       // W1-T17712: the registered model trials, derived by the site's own script.
       const modelTrials = input.modelTrials === undefined ? undefined
         : deriveFromInput(spawn, siteDir, workDir, { script: SITE_MODEL_TRIALS_SCRIPT, file: SITE_MODEL_TRIALS_FILE }, input.modelTrials, input.nowIso);
-      const written = [verifiedOutcome, decisionModels, crossLabReview, modelTrials].some((write) => write?.state === "written");
-      return { written, verifiedOutcome, decisionModels, crossLabReview, modelTrials,
-        fields: { ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }),
+      const fixLineage = input.fixLineage === undefined ? undefined : writeFixLineage(siteDir, input.fixLineage, input.nowIso);
+      const written = [verifiedOutcome, decisionModels, crossLabReview, modelTrials, fixLineage].some((write) => write?.state === "written");
+      return { written, verifiedOutcome, decisionModels, crossLabReview, modelTrials, fixLineage,
+        fields: { ...(fixLineage === undefined ? {} : { fixLineage }), ...(verifiedOutcome === undefined ? {} : { verifiedOutcome }), ...(decisionModels === undefined ? {} : { decisionModels }),
           ...(crossLabReview === undefined ? {} : { crossLabReview }), ...(modelTrials === undefined ? {} : { modelTrials }) } };
     };
     const withAggregateLines = (head: string, aggregates: ReturnType<typeof deriveAggregates>): string => {
-      const lines = [aggregates.verifiedOutcome === undefined ? undefined : verifiedOutcomeLine(aggregates.verifiedOutcome),
+      const lines = [aggregates.fixLineage === undefined ? undefined : aggregates.fixLineage.state === "written"
+        ? `- Fix lineage: ${SITE_FIX_LINEAGE_FILE} derived from consented core replays (consent at ${aggregates.fixLineage.consentAt}).\n`
+        : `- Fix lineage: not written (${aggregates.fixLineage.reason}).\n`,
+        aggregates.verifiedOutcome === undefined ? undefined : verifiedOutcomeLine(aggregates.verifiedOutcome),
         aggregates.decisionModels === undefined ? undefined : decisionModelsLine(aggregates.decisionModels),
         aggregates.crossLabReview === undefined ? undefined : crossLabReviewLine(aggregates.crossLabReview),
         aggregates.modelTrials === undefined ? undefined : modelTrialsLine(aggregates.modelTrials)];

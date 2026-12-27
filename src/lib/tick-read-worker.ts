@@ -3850,14 +3850,19 @@ export function tickReadWorkerUrl(): URL {
 /** The global the worker's boot counts loaded modules on, read once by its start row. */
 const LOADED_MODULES = "__rmdTickReadLoadedModules";
 
+/** A string as a literal inside generated code. JSON alone leaves characters that can end the code around it. */
+function codeString(value: string): string {
+  return JSON.stringify(value).replace(/[<>\u2028\u2029]/g, (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 /**
  * The worker's eval-stub boot: count modules loaded (registerHooks), register tsx first only for a TypeScript entry
  * (its main-thread loader skips workers, W1-T4075), then import the entry.
  */
 export function tickReadWorkerBoot(entry: string): string {
-  const selectedEntry = JSON.stringify(entry);
+  const selectedEntry = codeString(entry);
   const tsx = /\.[cm]?tsx?$/.test(new URL(entry).pathname)
-    ? `const { register } = await import(${JSON.stringify(import.meta.resolve("tsx/esm/api"))}); register();`
+    ? `const { register } = await import(${codeString(import.meta.resolve("tsx/esm/api"))}); register();`
     : "";
   return [
     "const { registerHooks } = require('node:module');",

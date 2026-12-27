@@ -499,7 +499,7 @@ export const DEFUSE_VERDICTS_FILE = "gate-gardener-defuse-verdicts.json";
 const DEFUSE_RUN_TIMEOUT_MS = 15 * 60_000;
 type DefuseVerdict = "confirmed" | "shifted_passed" | "control_failed";
 
-export interface ShiftedSuiteMeasurement { passed: boolean; pass: number; tests: number }
+export interface ShiftedSuiteMeasurement { passed: boolean; pass: number; tests: number; failing?: string[] }
 interface ShiftedSuiteOptions {
   execFile?: (command: string, args: string[], options: {
     cwd: string; env: NodeJS.ProcessEnv; encoding: "utf8"; stdio: "pipe"; timeout: number; maxBuffer: number;
@@ -611,7 +611,7 @@ export function runSuiteShifted(repoRoot: string, file: string, shiftDays: numbe
   if (!verdict.complete && (status === 0 || verdict.reported !== verdict.given)) {
     throw new Error(`the run reaches no verdict: ${judge.describeJudgedRun("defuse", verdict, { prefix: "test-judge" })}`);
   }
-  const measurement = { passed: status === 0, pass, tests };
+  const measurement = { passed: status === 0, pass, tests, failing: topLevelTapFailures(output).map((failure) => failure.test) };
   return measure ? measurement : measurement.passed;
 }
 
