@@ -94,11 +94,12 @@ export function runGhReadSteps<R>(steps: GhReadSteps<R>): R {
 /** Check-runs for a head SHA. GitHub can return multiple same-name runs on this endpoint,
  *  including runs whose start timestamps are identical. Consumers must select the latest id.
  *  With no filter GitHub lists only each check's newest run; `allAttempts` asks for every attempt
- *  (W1-T14053), and `page` names a later page of that listing. */
+ *  (W1-T14053), `page` names a later page of that listing, and `again` its first page read once more under a path of its
+ *  own, so a kept answer for the first read is never served for the second. */
 export function checkRunsRestArgs(owner: string, repo: string, sha: string,
-  opts: { allAttempts?: boolean; page?: number } = {}): string[] {
+  opts: { allAttempts?: boolean; page?: number; again?: boolean } = {}): string[] {
   const filter = opts.allAttempts === true ? "&filter=all" : "";
-  const page = opts.page !== undefined && opts.page > 1 ? `&page=${opts.page}` : "";
+  const page = opts.page !== undefined && (opts.page > 1 || opts.again === true) ? `&page=${opts.page}` : "";
   return ["api", `repos/${owner}/${repo}/commits/${sha}/check-runs?per_page=100${filter}${page}`];
 }
 
@@ -113,18 +114,14 @@ export function readingEveryCheckRunAttempt<O>(owner: string, repo: string, sha:
   const newestOnly = checkRunsRestArgs(owner, repo, sha)[1];
   return async (args, readOpts) => {
     if (args.length !== 2 || args[1] !== newestOnly) return read(args, readOpts);
-    const runs: RestCheckRun[] = [];
-    // GitHub's own total_count ends the listing; an empty page before it means a short listing, never a rollup.
-    for (let page = 1; ; page += 1) {
-      const listing = await read(checkRunsRestArgs(owner, repo, sha, { allAttempts: true, page }), readOpts) as
-        { total_count?: number; check_runs?: RestCheckRun[] } | undefined;
-      const batch = listing?.check_runs ?? [];
-      runs.push(...batch);
-      const total = listing?.total_count;
-      if (typeof total !== "number" || runs.length >= total) return { total_count: total ?? runs.length, check_runs: runs };
-      if (batch.length === 0) break;
+    // GitHub's own total_count ends the listing; a listing that stays short of it throws, never a rollup.
+    let walk = startCheckRunWalk(await read(checkRunsRestArgs(owner, repo, sha, { allAttempts: true }), readOpts) as CheckRunListing, true);
+    while (walk.next !== undefined) {
+      const listing = await read(checkRunsRestArgs(owner, repo, sha, { allAttempts: true, ...walk.next }), readOpts) as CheckRunListing;
+      walk = walkCheckRuns(walk, listing, `check-run attempts for ${sha}`);
     }
-    throw new Error(`check-run attempts for ${sha}: read ${runs.length}, fewer than GitHub's total_count`);
+    const runs = walk.listing?.check_runs ?? [];
+    return { total_count: walk.listing?.total_count ?? runs.length, check_runs: runs };
   };
 }
 
@@ -144,20 +141,41 @@ function withCheckRunPage(sofar: CheckRunListing | undefined, next: CheckRunList
   };
 }
 
-/** Whether GitHub counts more runs than are in hand. Only a full page can have another one behind it. */
-function hasMoreCheckRuns(listing: CheckRunListing | undefined): boolean {
-  const held = listing?.check_runs?.length ?? 0;
-  return held >= CHECK_RUN_PAGE_SIZE && typeof listing?.total_count === "number" && held < listing.total_count;
+/** A listing being read page by page: what is in hand, and the page to ask for next, absent once it is whole. */
+interface CheckRunWalk {
+  listing: CheckRunListing | undefined;
+  next?: { page: number; again?: boolean };
 }
 
-/** `sofar` with one more page. A page that adds no run while GitHub still counts more throws: a partial set of checks is
- *  unreadable, never a rollup, because a required check it lacks reads as one that never started. */
-function joinCheckRunPage(sofar: CheckRunListing, next: CheckRunListing | undefined, sha: string): CheckRunListing {
-  const joined = withCheckRunPage(sofar, next);
-  if (joined.check_runs!.length === sofar.check_runs!.length && hasMoreCheckRuns(joined)) {
-    throw new Error(`check runs for ${sha}: read ${joined.check_runs!.length}, fewer than GitHub's total_count`);
-  }
-  return joined;
+/** Whether GitHub counts more runs than are in hand. */
+function countsMoreCheckRuns(listing: CheckRunListing | undefined): boolean {
+  return typeof listing?.total_count === "number" && (listing.check_runs?.length ?? 0) < listing.total_count;
+}
+
+/** The walk after the first page. Only a full page can have another one behind it; `strict` also reads on after a short
+ *  one that GitHub counts more runs than, so it ends whole or throws. */
+function startCheckRunWalk(first: CheckRunListing | undefined, strict = false): CheckRunWalk {
+  const more = countsMoreCheckRuns(first) && (strict || (first?.check_runs?.length ?? 0) >= CHECK_RUN_PAGE_SIZE);
+  return { listing: first, ...(more ? { next: { page: 2 } } : {}) };
+}
+
+/**
+ * The walk after one more page. GitHub lists the newest run first, so a check registered between two reads pushes an older
+ * run onto the next page, where it is met twice, and is itself on a page already read. The last page therefore does not
+ * end a short listing: the walk starts again at the first page and goes on while a pass adds runs. OBSERVED 2026-12-25 to
+ * 12-27: this read failed 82 times, 53 of them the main health check, on commits whose checks were still registering.
+ * A first page read again that adds no run while GitHub still counts more throws: a partial set of checks is unreadable,
+ * never a rollup, because a required check it lacks reads as one that never started.
+ */
+function walkCheckRuns(walk: CheckRunWalk, page: CheckRunListing | undefined, what: string): CheckRunWalk {
+  const at = walk.next!;
+  const listing = withCheckRunPage(walk.listing, page);
+  if (!countsMoreCheckRuns(listing)) return { listing };
+  const held = listing.check_runs!.length;
+  const added = held - (walk.listing?.check_runs?.length ?? 0);
+  if (at.again === true && added === 0) throw new Error(`${what}: read ${held}, fewer than GitHub's total_count`);
+  const last = (page?.check_runs?.length ?? 0) < CHECK_RUN_PAGE_SIZE;
+  return { listing, next: last ? { page: 1, again: true } : { page: at.page + 1 } };
 }
 
 /** Keep a check-runs response under its first page's path, with later pages joined in the order the rollup holds them:
@@ -442,11 +460,11 @@ export function rollupFor(owner: string, repo: string, sha: string, fetch: GhApi
 
 /** Every check run GitHub lists for `sha`, page by page. A listing that ends short of GitHub's own count throws. */
 export function* checkRunListingSteps(owner: string, repo: string, sha: string, fetch: GhApiFetcher): GhReadSteps<CheckRunListing | undefined> {
-  let runs = (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as CheckRunListing | undefined;
-  for (let page = 2; runs !== undefined && hasMoreCheckRuns(runs); page += 1) {
-    runs = joinCheckRunPage(runs, (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha, { page }))) as CheckRunListing, sha);
+  let walk = startCheckRunWalk((yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha))) as CheckRunListing | undefined);
+  while (walk.next !== undefined) {
+    walk = walkCheckRuns(walk, (yield* ghRead(fetch, checkRunsRestArgs(owner, repo, sha, walk.next))) as CheckRunListing | undefined, `check runs for ${sha}`);
   }
-  return runs;
+  return walk.listing;
 }
 
 /** {@link checkRunListingSteps} over a reader that answers with promises. */

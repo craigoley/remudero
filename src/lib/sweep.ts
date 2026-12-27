@@ -1,3 +1,4 @@
+import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { neutralizeFenceMarkers } from "./fix-fence.js";
@@ -528,7 +529,7 @@ import {
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
 import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrObserved, type ParkedPrTarget } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrObserved, type ParkedPrShard, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -2649,6 +2650,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readMainChangedPaths",
   "readOpenEscalations",
   "reconcilePrimaryShadowAlert",
+  "recordFlowBacklog", // W1-T8707
   "reviewProductPlanPulls",
   "deferToLiveFixRound", // W1-T13991
   "fixAdmissionLockDir", // W1-T13991
@@ -3041,7 +3043,7 @@ const reviewIsExpedited: ReviewExpedited = (pr) => reviewExpediteReason(pr) !== 
 
 /** W1-T13865: the checks a PR's base branch requires, each pinned to an App id or null; `complete` is false when one of
  *  its requirement sources could not be read. */
-type BaseRequiredChecks = { checks: ReadonlyMap<string, number | null>; complete: boolean };
+type BaseRequiredChecks = { checks: ReadonlyMap<string, number | null>; complete: boolean; evidenceComplete?: boolean };
 
 const PRIMARY_SHADOW_EPISODE_LINE = /primary_shadow\.(observation|issue_published)|PRIMARY-SHADOW-/;
 const isPrimaryShadowEpisodeRow = (row: Record<string, unknown>): boolean =>
@@ -3312,6 +3314,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readReviewReuseReach"
   | "reproduceFailingTestsOnMerge"
   | "arm"
+  | "recordFlowBacklog"
   | "readArmFacts"
   | "close"
   | "closeSupersededMainRepair"
@@ -3626,20 +3629,24 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // A 404 answers "no classic protection"; any other failed read leaves the base's requirements partly unknown.
     const protectionUnknown = protection.kind === "unreadable" && !/not protected|HTTP 404/i.test(protection.reason);
     const required = new Map<string, number | null>();
+    let evidenceComplete = protection.kind !== "unreadable" || /Branch not protected/i.test(protection.reason);
     const addRuleRequirement = (name: string, pin: number | null) => {
       const prior = required.get(name);
+      if (prior !== undefined && prior !== pin && prior !== -1 && pin !== -1) evidenceComplete = false;
       required.set(name, prior === null || pin === null ? null : prior ?? pin);
     };
     if (protection.kind === "contexts") for (const name of protection.contexts) required.set(name, null);
     for (const check of checks) required.set(check.context, check.app_id);
     for (const rule of rules ?? []) {
       if (rule?.type !== "required_status_checks") continue;
+      if (Array.isArray(rule.parameters?.required_status_checks) === false) evidenceComplete = false;
       for (const check of rule.parameters?.required_status_checks ?? []) {
-        if (typeof check?.context !== "string" || check.context.length === 0) continue;
+        if (typeof check?.context !== "string" || check.context.length === 0) { evidenceComplete = false; continue; }
         addRuleRequirement(check.context, typeof check.integration_id === "number" ? check.integration_id : null);
       }
     }
-    return { checks: required, complete: !protectionUnknown && rules !== undefined };
+    return { checks: required, complete: !protectionUnknown && rules !== undefined,
+      evidenceComplete: evidenceComplete && rules !== undefined };
   };
   /** One GitHub read that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
   const readOffLoop = async (args: string[]): Promise<unknown> => deps.ghJsonImpl ? ghJsonForBuild(args) : readJsonImpl(args);
@@ -3656,15 +3663,20 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   };
   /** The protection of the PR's own base branch, read fresh from the PR: undefined when the PR or its protection is
    *  unreadable, so only ci-gate's own required list can release a hold. */
-  const readPrBaseRequiredChecks = async (pr: OpenPrView, liveBase?: { ref?: unknown }): Promise<BaseRequiredChecks | undefined> => {
+  const readPrBaseRequiredChecks = async (pr: OpenPrView, liveBase?: { ref?: unknown },
+    observe?: (base: string, at: string) => void): Promise<BaseRequiredChecks | undefined> => {
     if (deps.readRequiredContextsImpl) {
       return { checks: new Map((deps.readRequiredContextsImpl(owner, repo) ?? []).map(name => [name, null])), complete: true };
     }
     let base: string | undefined;
     try {
-      const branch = liveBase ?? (await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
-        { base?: { ref?: unknown } } | undefined)?.base;
+      const fresh = liveBase ? undefined : await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as
+        { number?: number; state?: string; head?: { sha?: string }; base?: { ref?: unknown } } | undefined;
+      const branch = liveBase ?? fresh?.base;
       base = typeof branch?.ref === "string" && branch.ref.length > 0 ? branch.ref : undefined;
+      if (base && fresh?.number === pr.prNumber && fresh.state === "open" && fresh.head?.sha === pr.headSha) {
+        observe?.(base, fixedClock(nowMsImpl()).iso());
+      }
     } catch (error) {
       log("sweep.prior_round_hold.base_unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, error: String(error) });
       return undefined;
@@ -3677,8 +3689,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     if (read === undefined) branchRequiredChecks.set(base, read = readBranchRequiredChecks(base));
     return await read;
   };
-  const readRequiredCheckCompletions = async (pr: OpenPrView): Promise<{ name: string; completedAt: string }[]> => {
-    const base = await readPrBaseRequiredChecks(pr);
+  const readRequiredCheckCompletions = async (pr: OpenPrView, captureFlow = false): Promise<{ name: string; completedAt: string }[]> => {
+    let observed: { base: string; at: string } | undefined;
+    const base = await readPrBaseRequiredChecks(pr, undefined, (ref, at) => { observed = { base: ref, at }; });
     const branchChecks = base?.checks;
     // W1-T13865: ci-gate's list is required only through ci-gate, so it joins the set only when the PR's own base
     // requires ci-gate, or when no readable source names any requirement of that base. A partly unreadable base whose
@@ -3705,12 +3718,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       }
       return botAppIds.get(login);
     };
+    type CheckPage = { total_count?: number; check_runs: {
+      id?: number; name: string; status: string; conclusion?: string; completed_at: string | null;
+      head_sha?: string; app?: { id?: number; slug?: string } | null;
+    }[] };
+    let checkPages: CheckPage[] | undefined;
     try {
       // Match ci-gate's paginated check-runs read. Any completed attempt can release this hold.
       const pages = await readJsonImpl(["api", `repos/${owner}/${repo}/commits/${pr.headSha}/check-runs?per_page=100&filter=all`,
-        "--paginate", "--slurp"], { fresh: true }) as { check_runs: {
-          name: string; status: string; completed_at: string | null; app?: { id?: number; slug?: string } | null;
-        }[] }[];
+        "--paginate", "--slurp"], { fresh: true }) as CheckPage[];
+      checkPages = pages;
       for (const run of pages.flatMap(page => page.check_runs)) {
         if (typeof run.app?.id === "number" && typeof run.app.slug === "string") appBots.set(run.app.id, `${run.app.slug}[bot]`.toLowerCase());
       }
@@ -3728,9 +3745,10 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     const statusContexts = new Map([...(branchChecks ?? [])].map(([name, pin]) => [name, pin]));
     if (statusContexts.size === 0) return runs;
     try {
-      const statuses = (await readJsonImpl(["api", `repos/${owner}/${repo}/commits/${pr.headSha}/statuses?per_page=100`,
-        "--paginate", "--slurp"], { fresh: true }) as { context: string; state: string; created_at?: string; updated_at?: string;
-          creator?: { login?: string } | null }[][]).flat();
+      const pages = await readJsonImpl(["api", `repos/${owner}/${repo}/commits/${pr.headSha}/statuses?per_page=100`,
+        "--paginate", "--slurp"], { fresh: true }) as { id?: number; context: string; state: string;
+          created_at?: string; updated_at?: string; creator?: { login?: string } | null }[][];
+      const statuses = pages.flat();
       const completed: { name: string; completedAt: string }[] = [...runs];
       for (const status of statuses) {
         const completedAt = status.updated_at ?? status.created_at;
@@ -3739,6 +3757,38 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const creator = status.creator?.login?.toLowerCase();
         if (pin == null || pin === -1 || (creator !== undefined && await appIdOfBot(creator) === pin)) {
           completed.push({ name: status.context, completedAt });
+        }
+      }
+      if (observed && base?.evidenceComplete && checkPages?.length && captureFlow && deps.productionProgressJudge) {
+        try {
+          const allRuns = checkPages.flatMap(page => page.check_runs);
+          const statusAttempts = statuses.map(status => {
+            const login = status.creator?.login?.toLowerCase();
+            const app = login === undefined ? undefined : botAppIds.get(login) ?? [...appBots].find(([, bot]) => bot === login)?.[0];
+            return { id: status.id, name: status.context, app, channel: "status" as const,
+              state: status.state, endedAt: status.updated_at ?? status.created_at };
+          });
+          const complete = checkPages.every(page => page.total_count === allRuns.length) &&
+            allRuns.every(run => run.head_sha === pr.headSha && Number.isSafeInteger(run.id) && typeof run.name === "string") &&
+            new Set(allRuns.map(run => run.id)).size === allRuns.length && pages.length > 0 &&
+            pages.slice(0, -1).every(page => Array.isArray(page) && page.length === 100) &&
+            statusAttempts.every(status => {
+              const pin = statusContexts.get(status.name);
+              return Number.isSafeInteger(status.id) && typeof status.name === "string" &&
+                (pin == null || pin === -1 || status.app !== undefined);
+            }) && new Set(statuses.map(status => status.id)).size === statuses.length;
+          const reason = recordRepositoryFlowChecks(dirname(ledgerPath), `${owner}/${repo}`, {
+            prNumber: pr.prNumber, head: pr.headSha, base: observed.base, observedAt: observed.at,
+            requirements: base.checks, complete, attempts: [
+              ...allRuns.filter(run => Number.isSafeInteger(run.id)).map(run => ({ id: run.id!, name: run.name, app: run.app?.id,
+                channel: "check" as const, state: run.status === "completed" ? run.conclusion ?? "" : run.status,
+                endedAt: run.completed_at ?? undefined })),
+              ...statusAttempts.filter(status => Number.isSafeInteger(status.id)).map(status => ({ ...status, id: status.id! })),
+            ],
+          });
+          if (reason) log("sweep.repository_flow_check_history_refused", { reason });
+        } catch (error) {
+          log("sweep.repository_flow_check_history_refused", { reason: "invalid_source", kind: error instanceof Error ? error.name : "unknown" });
         }
       }
       return completed;
@@ -4164,21 +4214,26 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     if (!union.ok) return undefined;
     const rows = union.rows;
     const facts = { taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha, ...contractRevisionFor(pr) };
-    return await readPriorRoundHold(rows, facts, { readAmendmentMergedAt, readCheckCompletions: () => readRequiredCheckCompletions(pr) });
+    return await readPriorRoundHold(rows, facts, { readAmendmentMergedAt, readCheckCompletions: () => readRequiredCheckCompletions(pr, true) });
   };
   const planRepairGitAsync = (dir: string) => async (args: string[]) =>
     (deps.planRepairGitImpl ?? defaultGitCaptureAsync)("git", ["-C", dir, ...args]);
   // W1-T14215: an ops task file is read at its snapshot's bound commit; with no binding, at origin/main (W1-T14617).
-  const opsShardsRead = new Map<string, { relPath: string; text: string }>();
+  const opsShardsRead = new Map<string, ParkedPrShard>();
+  // Track each draft's shard even if another pass reads the same path before this one checks it.
+  const opsEditBases = new WeakSet<ParkedPrShard>();
   const readOpsShard = async (checkoutDir: string, taskId: string, bound: OpsBoundShard | undefined) => {
     const shard = await (bound ? readOpsShardAtBoundCommit(checkoutDir, bound, planRepairGitAsync(checkoutDir))
       : readTaskShardAtMain(checkoutDir, taskId, planRepairGitAsync(checkoutDir)));
-    if (shard) opsShardsRead.set(join(checkoutDir, shard.relPath), shard);
+    if (shard) {
+      opsEditBases.add(shard);
+      opsShardsRead.set(join(checkoutDir, shard.relPath), shard);
+    }
     return shard;
   };
-  const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[]) => {
+  const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[], editBase?: ParkedPrShard) => {
     for (const relPath of relPaths) {
-      const read = opsShardsRead.get(join(checkoutDir, relPath));
+      const read = editBase?.relPath === relPath ? editBase : opsShardsRead.get(join(checkoutDir, relPath));
       const moved = read && await opsMainMovedSince(checkoutDir, read, planRepairGitAsync(checkoutDir));
       if (moved) return moved;
     }
@@ -4233,7 +4288,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       } } : {}),
     };
   };
+  let lastFlowList: number | null | undefined;
   return {
+    recordFlowBacklog: deps.productionProgressJudge ? (views, listObservedAt) => {
+      const generation = listObservedAt ?? null;
+      if (lastFlowList === generation) return;
+      const reason = recordRepositoryFlowHistory(config.root, dirname(ledgerPath), `${owner}/${repo}`, nowMsImpl(), views, listObservedAt);
+      if (!reason) lastFlowList = generation;
+      else if (reason !== "missing_source") log("sweep.repository_flow_backlog_refused", { reason });
+    } : undefined,
     fixAdmissionLockDir: join(config.root, "state", "fix-admission"),
     // W1-T13991: a caller that wires no branch-claim key takes no branch claims, so it has no live round to defer to.
     deferToLiveFixRound: deps.fixBranchClaimKeyImpl === undefined ? undefined : (pr, lines) => deferToLiveFixRound(pr, lines, {
@@ -5126,6 +5189,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       }
       if (jobIds.length === 0) {
         log("sweep.ci_gate_reaggregate.no_job_id", { pr_number: pr.prNumber, sibling_name: transition.siblingName });
+        return;
+      }
+      // W1-T19423: CI keeps one run per pull request, so a re-run on an old head cancels the new head's run. The head is read
+      // past the stored copy. An unreadable one re-runs: this restart is ledgered already, and no later pass makes it again.
+      let liveHead: unknown;
+      try {
+        const live = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`], { fresh: true }) as { head?: { sha?: unknown } } | undefined;
+        liveHead = live?.head?.sha;
+      } catch (e) {
+        log("sweep.ci_gate_reaggregate.rollup_error", { pr_number: pr.prNumber, sibling_name: transition.siblingName,
+          error: `the pull request's head could not be read, so the gate is re-run: ${String((e as Error)?.message ?? e)}` });
+      }
+      if (typeof liveHead === "string" && liveHead !== pr.headSha) {
+        log("sweep.ci_gate_reaggregate.error", { pr_number: pr.prNumber, sibling_name: transition.siblingName,
+          error: `not re-run: the pull request's head moved from ${pr.headSha} to ${liveHead}` });
         return;
       }
       for (const jobId of jobIds) {
@@ -6950,6 +7028,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             reason: `the task file cannot be read at ${at} in ${target.owner}/${target.repo}: ${String((error as Error)?.message ?? error)}` };
         }
       },
+      staleEditBeforeReserve: async (target, shard) => opsEditBases.has(shard)
+        ? staleOpsEdit(target.checkoutDir, [shard.relPath], shard) : undefined,
       // Task ids are one global sequence: the id is minted in the public repository, held by the target's landing branch.
       // W1-T13830: the reservation is awaited (W1-T13183), so its git runs off the daemon loop.
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
@@ -11630,11 +11710,14 @@ export function failedJobNamesOfRun(rollup: RollupCheckEntry[], runId: number, a
     REQUIRED_CHECK_FAIL.has(rollupState(c)) && rollupRunAttempt(c) === attempt).map((c) => c.name ?? c.context ?? ""));
 }
 
+/** W1-T19425: a matrix job cancelled before it starts is one check whose name keeps the expression, `coverage-shard (${{ matrix.shard }}/24)`. */
+const UNEXPANDED_MATRIX = /\$\{\{[^}]*\}\}/g;
+
 /** True when `name` is red only as a consequence of the jobs in `names`: `ci-gate`, or the matrix aggregator of a shard among them.
  *  A shard red in its own right is itself a failed job outside `names`, so it still keeps its run from a whole re-run. */
 function failsBecauseOf(name: string, names: ReadonlySet<string>): boolean {
   return name === CI_GATE_CHECK_NAME ||
-    CI_MATRIX_AGGREGATORS.some((a) => a.aggregator === name && [...names].some((n) => a.constituent.test(n)));
+    CI_MATRIX_AGGREGATORS.some((a) => a.aggregator === name && [...names].some((n) => a.constituent.test(n.replace(UNEXPANDED_MATRIX, "0"))));
 }
 
 /** W1-T17350: re-queue a pass's targets on one PR head, one CI cycle per workflow run. A group of two or more that is EVERY failed job of a run attempt, its
@@ -12368,6 +12451,9 @@ export function staleCiGateTransition(rollup: RollupCheckEntry[] | undefined): S
     if (run !== undefined && gateRuns.has(run)) continue;
     const state = (c.state ?? c.conclusion ?? c.status ?? "").toUpperCase();
     if (state !== "SUCCESS") continue;
+    // W1-T19419: the gate reads check runs only, so a commit status (remudero/ci-judge posts one on every red head) can't
+    // change its answer. A restart for one only made the repair wait.
+    if (c.context !== undefined && c.name === undefined) continue;
     if (!c.startedAt || c.startedAt <= gate.startedAt!) continue;
     if (!latest || c.startedAt > (latest.startedAt ?? "")) latest = c;
   }
@@ -18168,7 +18254,9 @@ async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<stri
     }
     if (parked) {
       const outcome = await parked();
-      record(next.remedy, "taken", { parked_pr_remedy: outcome.remedy, ...(outcome.heldTaskId ? { held_task_id: outcome.heldTaskId } : {}) });
+      if (outcome.staleEdit !== true) {
+        record(next.remedy, "taken", { parked_pr_remedy: outcome.remedy, ...(outcome.heldTaskId ? { held_task_id: outcome.heldTaskId } : {}) });
+      }
       return { kind: "hold", reason: `${stalledOn}; ${outcome.reason}` };
     }
     const reason = `${stalledOn}; tried ${tried.map(r => `${r.remedy} (${r.outcome})`).join(", ")}; the operator is asked once`;
@@ -21083,7 +21171,7 @@ export interface SweepDeps {
    *  to; `[]` is the reader's unreadable answer. Omitted, that list is the unfiltered rollup. */
   readCiGateRequired?: () => readonly string[];
   /** Terminal completions required by branch protection or ci-gate for this exact head. */
-  readRequiredCheckCompletions?: (pr: OpenPrView) => Promise<readonly { name: string; completedAt: string }[]>;
+  readRequiredCheckCompletions?: (pr: OpenPrView, captureFlow?: boolean) => Promise<readonly { name: string; completedAt: string }[]>;
   /** W1-T13865: an amendment PR's live merge time; null when unmerged, undefined when unreadable. */
   readAmendmentMergedAt?: (url: string) => Promise<string | null | undefined>;
   /** W1-T4586: whether another CI run for this PR's head is still queued or in progress. Omitted, the
@@ -21136,6 +21224,7 @@ export interface SweepDeps {
   snapshotPublishedAtMs?: number;
   /** W1-T15341 — when the read of the open-PR list this pass decides from STARTED. `sweep.disposed` rows
    *  record `list_age_ms` against it; omitted, `list_age_ms` is null. */
+  recordFlowBacklog?: (views: readonly OpenPrView[], listObservedAt?: number) => void;
   listReadStartedAtMs?: number;
   markPrelude?: FullPreludeTimer["mark"];
   /** W1-T16879 — a light pass's reserved review's start timer, opened at its reservation. runReview marks its walk and
@@ -29040,6 +29129,7 @@ async function runSweepPinned(
         "so the rebuild carries no needs_input question",
     });
   };
+  if (!deps.dryRun && deps.repairAdmissionSurface !== "light") deps.recordFlowBacklog?.(deps.snapshotOpenPrs ?? openPrs, deps.listReadStartedAtMs);
   const now = deps.now ? deps.now() : Date.now();
   const repairDemandMark = repairMemoryDemandMark(); // W1-T9706: what this pass did not refuse again, it clears at its end.
   const log = deps.log ?? (() => {});
@@ -30225,7 +30315,7 @@ async function runSweepPinned(
     const readCompletions = deps.readRequiredCheckCompletions;
     return await readPriorRoundHold(priorRoundHistory, { taskId, prNumber: pr.prNumber, headSha: pr.headSha, contractRevision },
       { readAmendmentMergedAt,
-        readCheckCompletions: readCompletions === undefined ? undefined : () => readCompletions(pr) });
+        readCheckCompletions: readCompletions === undefined ? undefined : () => readCompletions(pr, !deps.dryRun) });
   };
   const priorRoundHoldFields = (hold: PriorRoundHold) => ({ [PRIOR_ROUND_HOLD_FIELD]: hold.hold, prior_round_hold_since: hold.since,
     ...(hold.contractRevision !== undefined ? { prior_round_hold_contract_revision: hold.contractRevision } : {}),
@@ -39334,6 +39424,7 @@ async function runSweepLightPassPinned(
   policy: SweepPolicy,
   memoryPass: SharedHostMemoryPass,
 ): Promise<SweepSummary[]> {
+  if (!deps.dryRun) deps.recordFlowBacklog?.(deps.snapshotOpenPrs ?? openPrs, deps.listReadStartedAtMs);
   const passId = randomUUID();
   const passScope = deps.lightPassScope ?? "idle";
   const planMergeReport: LightPassPlanMergeReport = { turns: 0, attempts: 0, merged: 0, spentMs: 0 };
@@ -39551,7 +39642,7 @@ async function runSweepLightPassCore(
     // ledger-read-intent: live — the snapshot folds the live rows into its own history; it never reads rotations.
     publishPassFlowSnapshot(deps.snapshotOpenPrs ?? [], (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath), deps, passId);
     note({ step: "walk" });
-    return [await runSweep([], { ...deps, sharedMemoryPass: memoryPass }, policy)];
+    return [await runSweep([], { ...deps, recordFlowBacklog: undefined, sharedMemoryPass: memoryPass }, policy)];
   }
   // A light pass fans out into one runSweep per PR; their issue snapshot belongs to this pass.
   const readOpenEscalations = deps.readOpenEscalations;

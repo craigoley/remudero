@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parse } from "yaml";
 
@@ -21,7 +21,7 @@ export function resolveCiGateRequiredSource(
   return { repository, isSelf, checkoutRoot };
 }
 
-type WorkflowRead = { kind: "names"; names: string[] } | { kind: "unreadable"; path: string; reason: string };
+type WorkflowRead = { kind: "names"; names: string[] } | { kind: "unreadable"; path: string; reason: string; missing?: true };
 
 function readRequiredWorkflow(root: string, read: CiGateWorkflowReader): WorkflowRead {
   const path = join(root, ".github", "workflows", "ci-gate.yml");
@@ -39,9 +39,18 @@ function readRequiredWorkflow(root: string, read: CiGateWorkflowReader): Workflo
     }
     return { kind: "names", names: [...new Set(names)] };
   } catch (error) {
-    return { kind: "unreadable", path, reason: String(error) };
+    const missing = (error as NodeJS.ErrnoException).code === "ENOENT";
+    return { kind: "unreadable", path, reason: String(error), ...(missing ? { missing } : {}) };
   }
 }
+
+/**
+ * A managed repository may have no ci-gate: its workflow folder is there and holds no `ci-gate.yml`. That was read as a
+ * failure on every pass. OBSERVED 2026-12-27: 3,549 rows in twelve hours on three daemons, all of them this normal state.
+ * A checkout with no workflow folder at all stays unreadable, because nothing there says what the repository requires.
+ */
+const hasNoCiGate = (result: { missing?: true }, root: string): boolean =>
+  result.missing === true && existsSync(join(root, ".github", "workflows"));
 
 const readWorkflowFile: CiGateWorkflowReader = (path) => readFileSync(path, "utf8");
 
@@ -55,7 +64,8 @@ export function readCiGateRequiredContract(
 ): CiGateRequiredRead {
   const result = readRequiredWorkflow(source.checkoutRoot, read);
   if (result.kind === "names") return result;
-  return source.isSelf ? { kind: "names", names: [] } : { ...result, repository: source.repository };
+  return source.isSelf || hasNoCiGate(result, source.checkoutRoot) ? { kind: "names", names: [] }
+    : { kind: "unreadable", path: result.path, reason: result.reason, repository: source.repository };
 }
 
 export function readCiGateRequiredNames(

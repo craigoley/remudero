@@ -26,7 +26,6 @@ async function checkpointFor(t: TestContext, rows: ReturnType<typeof row>[]) {
     assert.ok(saved);
     ledger.append(tail);
     const resumed = await deriveAnalyticsSnapshotFromCheckpointedLedger(ledger.dir, clock, undefined, saved);
-    assert.equal(resumed.scan?.mode, "resume");
     return { saved, resumed };
   }
 
@@ -42,7 +41,7 @@ function outcome(snapshot: AnalyticsCheckpoint["snapshot"]) {
   };
 }
 
-test("a resumed checkpoint keeps the ended-before-worker flag of each terminal", async (t) => {
+test("W1-T18267 criterion 2: a checkpoint carrying the flag on every terminal resumes and keeps each flag", async (t) => {
   const { resume } = await checkpointFor(t, [
     row("early", "run.start"),
     row("early", "verdict", { verdict: "failed", success: false, worker_assigned: false }),
@@ -51,6 +50,7 @@ test("a resumed checkpoint keeps the ended-before-worker flag of each terminal",
     row("assigned", "verdict", { verdict: "merged", success: true }),
   ]);
   const { saved, resumed } = await resume();
+  assert.equal(resumed.scan?.mode, "resume");
   const expected = [
     ["early", { verdict: "failed", success: false, endedBeforeWorker: true }],
     ["assigned", { verdict: "merged", success: true, endedBeforeWorker: false }],
@@ -59,7 +59,7 @@ test("a resumed checkpoint keeps the ended-before-worker flag of each terminal",
   assert.deepEqual(resumed.checkpoint.state.breakdowns.terminals, expected);
 });
 
-test("the checkpoint outcome counts a run that ended before worker assignment apart from failure", async (t) => {
+test("W1-T18267 criterion 3: a resumed flagged checkpoint keeps its ended-before-worker and failure bucket counts", async (t) => {
   const { resume } = await checkpointFor(t, [
     row("early", "run.start"),
     row("early", "verdict", { verdict: "failed", success: false, worker_assigned: false }),
@@ -68,6 +68,7 @@ test("the checkpoint outcome counts a run that ended before worker assignment ap
     row("assigned", "worker.assignment"),
   ]);
   const { resumed } = await resume([row("assigned", "verdict", { verdict: "failed", success: false })]);
+  assert.equal(resumed.scan?.mode, "resume");
   assert.deepEqual(outcome(resumed.snapshot), {
     denominator: 3,
     buckets: {
@@ -77,20 +78,32 @@ test("the checkpoint outcome counts a run that ended before worker assignment ap
   });
 });
 
-test("a checkpoint written before the flag restores with its outcome counts unchanged", async (t) => {
+test("W1-T18267 criterion 1: a checkpoint predating the ended-before-worker flag rescans in full and sets the flag from its rows", async (t) => {
   const { checkpoint, resume } = await checkpointFor(t, [
     row("early", "run.start"),
     row("early", "verdict", { verdict: "failed", success: false, worker_assigned: false }),
+    row("assigned", "run.start"),
+    row("assigned", "worker.assignment"),
+    row("assigned", "verdict", { verdict: "failed", success: false }),
   ]);
-  checkpoint.state.breakdowns.terminals = [["early", { verdict: "failed", success: false }]];
+  checkpoint.state.breakdowns.terminals = [
+    ["early", { verdict: "failed", success: false }],
+    ["assigned", { verdict: "failed", success: false }],
+  ];
   const { saved, resumed } = await resume();
-  assert.deepEqual(saved.state.breakdowns.terminals, [["early", { verdict: "failed", success: false }]]);
+  assert.deepEqual(saved.state.breakdowns.terminals, checkpoint.state.breakdowns.terminals);
+  assert.equal(resumed.scan?.mode, "full");
+  assert.equal(resumed.scan?.reason, "checkpoint-predates-ended-before-worker");
   assert.deepEqual(resumed.checkpoint.state.breakdowns.terminals, [
-    ["early", { verdict: "failed", success: false, endedBeforeWorker: false }],
+    ["early", { verdict: "failed", success: false, endedBeforeWorker: true }],
+    ["assigned", { verdict: "failed", success: false, endedBeforeWorker: false }],
   ]);
   assert.deepEqual(outcome(resumed.snapshot), {
     denominator: 1,
-    buckets: { failure: { count: 1, denominator: 1 } },
+    buckets: {
+      failure: { count: 1, denominator: 1 },
+      "ended-before-worker": { count: 1, denominator: 1 },
+    },
   });
 });
 
@@ -103,6 +116,7 @@ test("a checkpoint run that assigned a worker keeps its success or failure outco
     row("failure", "worker.assignment"),
   ]);
   const { resumed } = await resume([row("failure", "verdict", { verdict: "blocked_transient", success: false })]);
+  assert.equal(resumed.scan?.mode, "resume");
   assert.deepEqual(resumed.checkpoint.state.breakdowns.terminals, [
     ["success", { verdict: "already_satisfied", success: true, endedBeforeWorker: false }],
     ["failure", { verdict: "blocked_transient", success: false, endedBeforeWorker: false }],

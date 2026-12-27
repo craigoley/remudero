@@ -359,7 +359,7 @@ export function repairDraftedFragment(
       const design = stringOf(node, "design") ?? "";
       const creates = new Set(designCreatedPaths(design));
       const misnamed = files.filter((path) => NEW_TEST_PATH.test(path) && path !== expected && !facts.pathExists(path)
-        && (path === stale || !creates.has(path) || !isPlacedTestPath(path)));
+        && (path === stale || !creates.has(path) || !isPlacedTestPath(path) || checks.has("draft-test-unplaced")));
       const filesNode = node.get("files", true);
       if (misnamed.length === 1 && !files.includes(expected) && isSeq(filesNode)) {
         const from = misnamed[0];

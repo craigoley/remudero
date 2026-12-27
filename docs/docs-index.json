@@ -182,6 +182,12 @@
       "grepHint": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22"
     },
     {
+      "path": "docs/audits/plan-move-ownership-inputs.md",
+      "title": "Plan-move ownership inputs",
+      "summary": "The plan mover reads each open PR's changed files, but ownership compares them with the task record's own path, not its declared `files:`.",
+      "grepHint": "Plan-move ownership inputs"
+    },
+    {
       "path": "docs/audits/pr-20794-stage-timing.md",
       "title": "PR #20794 flow gardener stage timing",
       "summary": "GitHub timestamps give 117.5 minutes open to merge. The reported 300-minute total is UNVERIFIED from the daemon ledger.",
@@ -2274,6 +2280,12 @@
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
       "grepHint": "Review-reuse follow-up (W1-T14745)"
+    },
+    {
+      "path": "docs/research/w1-t14813-record-locate.md",
+      "title": "W1-T14813 refusal-cluster acceptance record",
+      "summary": "The `craigoley/remudero-ops` catalog holds the authoritative W1-T14813 record and all six acceptance criteria.",
+      "grepHint": "W1-T14813 refusal-cluster acceptance record"
     },
     {
       "path": "docs/research/w1-t15250-authoritative-task-record.md",
