@@ -22,6 +22,9 @@ import type { Mount } from "#src/lib/mounts.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
+// Built at load: each round mocks `execFileSync`, which the fixture needs to run git.
+const FIXTURE_CHECKOUT = gitRepo({ kind: "fix-worktree" }).dir;
+
 const CHANGED_NOTHING = "the worker changed nothing";
 const MISSING_LINE = "no anchored COMMIT_MESSAGE line in the report";
 const NO_LINE_REPORT = "REPORT\nI looked at the task and stopped.";
@@ -85,7 +88,7 @@ async function fixRound(t: TestContext, options: { report: string; edits: boolea
   const outcome = await runFixRung({
     taskId: TASK, runId: `${TASK}-fix`, task: { id: TASK, title: "repair the check", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/1", branch: `run-${TASK}-1`,
-    worktreePath: process.cwd(), initialSessionId: "writer-session", mount,
+    worktreePath: FIXTURE_CHECKOUT, initialSessionId: "writer-session", mount,
     settingsFile: join(root, "settings.json"), config: { root, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 1, initialReview: review,
     ciFailures: [{ name: "ci-gate", logTail: "the check failed" }],

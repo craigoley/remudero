@@ -69,7 +69,7 @@ function fixRung(opts: { root?: string; runId?: string; answer?: string; edits?:
     task: { id: "W1-T4450X", title: "the fix lands", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/4450",
     branch: "run-W1-T4450X-1",
-    worktreePath: process.cwd(),
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "initial-session",
     mount: MOUNT,
     settingsFile: join(root, "settings.json"),

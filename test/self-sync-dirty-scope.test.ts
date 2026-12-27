@@ -59,7 +59,7 @@ function spies(localDir: string, countFetches = false) {
   const warnCalls: string[] = [];
   let fetchCalls = 0;
   const realGit: GitRunner = (args) => {
-    if (countFetches && args[0] === "fetch") fetchCalls += 1;
+    if (countFetches && args.includes("fetch")) fetchCalls += 1;
     return execFileSync("git", ["-C", localDir, ...args], { encoding: "utf8" });
   };
   return {

@@ -18,6 +18,10 @@ import { gzipSync } from "node:zlib";
 import { realLedgerFs, resolveLedgerUnion, rotationStampIso, type LedgerGrepFsDeps, type LedgerUnionOptions, type LedgerUnionResult } from "#src/lib/ledger-union.js";
 import * as cadence from "#src/lib/measurement-cadence.js";
 import type { MeasurementCadenceDigestUnion, MeasurementCadenceReportOpts, MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
+import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines } from "#src/lib/autonomy.js";
+import { HAND_RUN_OPERATOR_LEDGER_PATTERN } from "#src/lib/hand-run-census.js";
+import { ruleEfficacyLedgerPattern, ruleEfficacyReport } from "#src/lib/rule-efficacy.js";
+import { mineVerdictRows, VERDICT_MINING_LEDGER_PATTERN } from "#src/lib/verdict-calibration.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -38,6 +42,12 @@ const SERVED_SOURCES = [
   String.raw`"step":"hand_run\.census_proposed"`,
   String.raw`"step":"coverage\.improvement\.filed"`,
 ];
+const MERGE_HISTORY_DIR = join("cache", "rotation-digests", "measurement-cadence-merge-history");
+/** W1-T19259: rule efficacy, verdict calibration and autonomy rate, kept in a digest set of their own. */
+const MERGE_HISTORY_SOURCES = [ruleEfficacyLedgerPattern()!.source, VERDICT_MINING_LEDGER_PATTERN.source, AUTONOMY_LEDGER_PATTERN.source];
+/** W1-T19260: the hand-run count's operator rows, in the same set. */
+const HAND_RUN_SOURCE = HAND_RUN_OPERATOR_LEDGER_PATTERN.source;
+const ALL_SERVED_SOURCES = [...SERVED_SOURCES, ...MERGE_HISTORY_SOURCES, HAND_RUN_SOURCE];
 const ROTATIONS = {
   old: "ledger.2026-10-20T00-00-00-000Z.ndjson.gz",
   nov: "ledger.2026-11-20T06-00-00-000Z.ndjson.gz",
@@ -303,7 +313,7 @@ function recording(seam: MeasurementCadenceDigestUnion): { seam: MeasurementCade
       counts: seam.counts,
       ledgerUnion: (dir, pattern, fsDeps, o) => {
         const source = pattern instanceof RegExp ? pattern.source : pattern;
-        calls.push({ source, served: SERVED_SOURCES.includes(source), keep: o?.keep !== undefined, sinceTs: o?.sinceTs });
+        calls.push({ source, served: ALL_SERVED_SOURCES.includes(source), keep: o?.keep !== undefined, sinceTs: o?.sinceTs });
         return seam.ledgerUnion(dir, pattern, fsDeps, o);
       },
     },
@@ -358,7 +368,7 @@ test("W1-T16867 criterion 1: a second cadence run answers every archived rotatio
   assert.deepEqual(counted.rotationReads, [], "no served read opens an archived rotation's own file");
   assert.equal(counted.gunzips(), 0);
   const served = calls.filter((call) => call.served && !call.keep);
-  assert.deepEqual([...new Set(served.map((call) => call.source))].sort(), [...SERVED_SOURCES].sort(),
+  assert.deepEqual([...new Set(served.map((call) => call.source))].sort(), [...ALL_SERVED_SOURCES].sort(),
     "every served read (previous metrics, blocked-CI verdicts, outcomes, shape 4, wipe test, knowledge, hand-run proposals, coverage filings) goes through the seam");
   const opened = (call: RecordedCall): number => rotations.filter((name) =>
     call.sinceTs === undefined || Date.parse(rotationStampIso(name)!) >= Date.parse(call.sinceTs)).length;
@@ -414,7 +424,7 @@ test("W1-T16867 criterion 2: plain reads, a digest-writing run and a digest-read
     // Read by read: each served pattern answers as resolveLedgerUnion does, the torn line kept and the replay deduped.
     const seam = digestUnionBuilder()(c.stateDir);
     const knowledgeSince = new Date(NOW.getTime() - 30 * 86_400_000).toISOString();
-    for (const source of SERVED_SOURCES) {
+    for (const source of ALL_SERVED_SOURCES) {
       for (const o of source.includes("learnings") ? [{ sinceTs: knowledgeSince }, {}] : [{}]) {
         const pattern = new RegExp(source);
         const expected = resolveLedgerUnion(c.stateDir, pattern, undefined, o);
@@ -505,4 +515,64 @@ test("W1-T16867 criterion 3: an unusable digest is parsed from its rotation, and
   await h.run({ ledgerDigestUnion: recorded } as Partial<MeasurementCadenceReportOpts>);
   assert.ok(calls.filter((call) => !call.served).every((call) => call.keep), JSON.stringify(calls.filter((call) => !call.served)));
   assert.ok(calls.some((call) => call.keep), "positive control: the operator census read went through the seam");
+});
+
+/** Rows the merge-history reads act on, added to an archived rotation before any run. */
+function addMergeHistory(c: Corpus): void {
+  const rows = [
+    ...armed("W1-T9101", sha("d"), "2026-11-18T12:00:00.000Z", "full-pass"),
+    fleet("2026-11-18T12:30:00.000Z", "FIX-1", "W1-T9101", "fix.resolved", { strike: 1 }, "fix"),
+    fleet("2026-12-04T05:00:00.000Z", "DAEMON-1", "daemon", "ci.stalled", { pr: 24000 }, "daemon"),
+    fleet("2026-12-05T05:00:00.000Z", "DAEMON-1", "daemon", "deploy.idle_ceiling_forced", { waited_ms: 7_200_000 }, "daemon"),
+  ];
+  appendFileSync(join(c.stateDir, ROTATIONS.dec), ndjson(rows));
+}
+
+test("W1-T19259: rule efficacy, verdict calibration and autonomy rate open no archived rotation once their digests are kept", async (t) => {
+  const c = corpus(t);
+  addMergeHistory(c);
+  const h = harness(c, t, false);
+  await h.run();
+  assert.deepEqual(existsSync(join(c.stateDir, MERGE_HISTORY_DIR)) ? readdirSync(join(c.stateDir, MERGE_HISTORY_DIR)).sort() : [],
+    archivedRotations(c.stateDir).map((name) => `${name}.json`));
+  const counted = countingFs(c.stateDir);
+  const { seam, calls } = recording(digestUnionBuilder()(c.stateDir, counted.fs));
+  await h.run({ ledgerDigestUnion: seam } as Partial<MeasurementCadenceReportOpts>);
+  assert.deepEqual(calls.map((call) => call.source).filter((source) => MERGE_HISTORY_SOURCES.includes(source)), MERGE_HISTORY_SOURCES,
+    "each of the three steps asks through the digests, once");
+  assert.deepEqual(counted.rotationReads, []);
+  assert.equal(counted.gunzips(), 0);
+});
+
+test("W1-T19259: the three steps report from their digests what plain reads of the whole history report", async (t) => {
+  for (const unreadable of [false, true]) {
+    const c = corpus(t, { unreadable });
+    addMergeHistory(c);
+    const h = harness(c, t, false);
+    const plain = await h.run({ ledgerUnion: resolveLedgerUnion });
+    const writing = await h.run();
+    const reading = await h.run();
+    assert.equal(existsSync(join(c.stateDir, MERGE_HISTORY_DIR)), true, "the digests answered");
+    for (const run of [writing, reading]) assert.deepEqual(run, plain, `unreadable=${unreadable}`);
+    if (!unreadable) {
+      assert.ok(plain.result.verdictCalibration.totalVerdicts! >= 4, "positive control: the armed rows are read");
+      const union = digestUnionBuilder()(c.stateDir).ledgerUnion;
+      const rules = ruleEfficacyReport(c.stateDir);
+      assert.ok(rules.rules.some((rule) => rule.recurrences.length === 2), "positive control: both rule rows are read");
+      assert.deepEqual(ruleEfficacyReport(c.stateDir, undefined, undefined, undefined, union), rules);
+      const touches = mineAutonomyLedgerLines(c.stateDir).linesByTaskId;
+      assert.ok(touches.get("W1-T9101")?.some((row) => row.step === "fix.resolved"), "positive control: the touch rows are read");
+      assert.deepEqual(mineAutonomyLedgerLines(c.stateDir, undefined, undefined, union).linesByTaskId, touches);
+      assert.deepEqual(mineVerdictRows(c.stateDir, undefined, union).rows, mineVerdictRows(c.stateDir).rows);
+    }
+  }
+});
+
+test("W1-T19259: the narrow reads keep their own digests, without the merge-history rows", async (t) => {
+  const c = corpus(t);
+  await harness(c, t, false).run();
+  const rows = (dir: string) => readdirSync(join(c.stateDir, dir)).flatMap((name) =>
+    ((JSON.parse(readFileSync(join(c.stateDir, dir, name), "utf8")) as { read: { rows: Array<{ line: string }> } }).read.rows.map((row) => row.line)));
+  assert.ok(rows(MERGE_HISTORY_DIR).some((line) => line.includes('"step":"review.posted"')), "positive control");
+  assert.ok(!rows(HOLDER_DIR).some((line) => line.includes('"step":"review.posted"')));
 });

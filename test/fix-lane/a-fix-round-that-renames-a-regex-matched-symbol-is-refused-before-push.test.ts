@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -7,9 +8,9 @@ import { classifyGateRepair } from "#src/lib/gate-gardener.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
 import type { RunTaskCommandHost } from "#src/cli/commands/run-task-verb.js";
-import { gitRepo } from "#test/helpers/git-repo.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-const { runFixRung, harnessCommitForShellLessWorker } = await import(["#src", "run-task.js"].join("/"));
+const { runFixRung, harnessCommitForShellLessWorker, carriedSourceEditDigests, commitGeneratorOutputViaGit } = await import(["#src", "run-task.js"].join("/"));
 
 const OLD = "publishReviewStatusLocked";
 const NEXT = "publishReviewStatusImpl";
@@ -276,6 +277,9 @@ async function fixRung(t: TestContext, kind: RoundKind,
   source: { before: string; after: string; path?: string; reader?: string; reproduction?: boolean } = { before: BEFORE, after: AFTER }) {
   const branch = `run-${TASK}-1`;
   const repo = gitRepo({ scope: t, branch, kind: "rename-dodge" });
+  // The real generator commit runs `git commit` through the host runner, which reads the repository's own identity.
+  repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
+  repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
   const put = (path: string, text: string) => writeFileSync(join(repo.dir, path), text);
   mkdirSync(join(repo.dir, "src"));
   mkdirSync(join(repo.dir, "test"));
@@ -310,21 +314,24 @@ async function fixRung(t: TestContext, kind: RoundKind,
     packageScripts: { "docs-index": "node scripts/docs-index.mjs", "docs-index:check": "node scripts/docs-index.mjs --check" },
     runGeneratorScript: async (script: string) => {
       if (script.endsWith(":check")) return { status: ++checks === 1 ? 1 : 0, stdout: "", stderr: checks === 1 ? "stale" : "" };
+      // The first attempt writes nothing (its `:check` fails stale), so the retry's pre-generator snapshot has no generated path in it.
+      if (checks === 0) return { status: 0, stdout: "", stderr: "" };
       mkdirSync(join(repo.dir, "docs"), { recursive: true });
       put("docs/index.json", `{"run":${checks}}\n`);
       return { status: 0, stdout: "", stderr: "" };
     },
-    commitGeneratorOutput: ({ message }: { cwd: string; message: string }) => {
-      const changed = repo.git("status", "--porcelain") !== "";
-      repo.git("add", "-A");
-      if (changed) repo.git("commit", "-q", "-m", message);
-      const sha = repo.git("rev-parse", "HEAD");
-      if (changed) generatorCommits.push(sha);
-      return { sha, changed };
+    // W1-T15825: the real digest snapshot and the real commit, so a carried refused edit stays out of the generator's commit.
+    carriedSourceEditDigests: (cwd: string) => carriedSourceEditDigests(cwd),
+    commitGeneratorOutput: (o: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => {
+      const result = commitGeneratorOutputViaGit(o);
+      if (result.changed) generatorCommits.push(result.sha);
+      return result;
     },
   } : {};
   const outcome = await runFixRung({
     ...(kind.endsWith("-generator") ? { ciFailures: [GENERATOR_RED] } : {}),
+    // A pushed generator commit reaches the CI wait, which reads the required set; name it so no round shells out to gh.
+    requiredContexts: ["ci-gate"],
     taskId: TASK, runId: "rename-dodge-run", task: { id: TASK, title: "fix the census", files: [producer, READER] },
     prUrl: "https://github.com/craigoley/remudero/pull/21071", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
@@ -393,7 +400,7 @@ async function fixRung(t: TestContext, kind: RoundKind,
       }),
     },
   });
-  return { outcome, rows, prompts, pushes, harnessCommits, generatorCommits };
+  return { outcome, rows, prompts, pushes, harnessCommits, generatorCommits, dir: repo.dir };
 }
 
 test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and tell the next strike how to rework it", async (t) => {
@@ -405,7 +412,8 @@ test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and te
   for (const kind of ["harness", "worker", "worker-dirty-reader", "worker-needs-design-commit", "worker-needs-design-shell",
     "harness-generator", "worker-generator"] as const) {
     const run = await fixRung(t, kind);
-    assert.deepEqual(run.pushes, [], kind);
+    // W1-T15825: the generator publishes only its own path, so that one commit is the sole push.
+    assert.deepEqual(run.pushes, kind === "harness-generator" ? run.generatorCommits : [], kind);
     assert.deepEqual(run.harnessCommits, [], kind);
     const refusals = run.rows.filter((row) => row.step === "fix.commit_refused");
     // A NEEDS_DESIGN round whose remedy continues the rung records the refusal too, and the next round still sees
@@ -414,10 +422,12 @@ test("W1-T15207 criterion 4: both commit ownership modes refuse the dodge and te
       assert.ok(refusals.length >= 2, `${kind}: ${refusals.length}`);
       assert.ok(run.rows.some((row) => row.step === "fix.needs_design_routed"), kind);
     } else if (kind === "harness-generator") {
-      // The generator's own commit carries the refused change on top (git add -A takes a dirty one): never pushed.
+      // W1-T15825: the carried refused edit stays out of the generator's commit, which holds only the generated path.
       assert.equal(run.generatorCommits.length, 1, kind);
-      const held = refusals.filter((row) => row.site === "rung.generator_fix");
-      assert.deepEqual(held.map((row) => [row.head_sha, row.reason]), [[run.generatorCommits[0], expected]], kind);
+      assert.equal(run.rows.some((row) => row.step === "fix.generator_fix_carried_overlap"), false, kind);
+      assert.deepEqual(execFileSync("git", ["-C", run.dir, "show", "--name-only", "--format=", run.generatorCommits[0]!], { encoding: "utf8" }).trim().split("\n"),
+        ["docs/index.json"], kind);
+      assert.equal(refusals.filter((row) => row.site === "rung.generator_fix").length, 0, kind);
     } else if (kind === "worker-generator") {
       // W1-T15822: the worker's refused commit is unpushed, so the generator stands down and commits nothing on it.
       assert.deepEqual(run.generatorCommits, [], kind);

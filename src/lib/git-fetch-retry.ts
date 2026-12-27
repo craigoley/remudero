@@ -101,10 +101,18 @@ function readTrace(path: string): { region: string; running?: string } {
   return { region: last ?? `unavailable (${unavailable})`, ...(running ? { running } : {}) };
 }
 
-function fetchArgs(scope: "all" | "main"): string[] {
-  return scope === "main"
-    ? ["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"]
-    : ["fetch", "--quiet", "origin"];
+/** Git's automatic cleanup, off for one call. */
+const NO_AUTO_CLEANUP = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"] as const;
+
+/** `main-no-cleanup` is for a fetch at the start of a command a worker runs: cleanup after it needs to lock refs of other
+ *  worktrees, which the worker sandbox mounts read-only, and git prints those errors into the command's output (W1-T19241).
+ *  The other scopes keep cleanup, so the shared store does not only grow when scheduled maintenance is put off. */
+export type FetchScope = "all" | "main" | "main-no-cleanup";
+
+function fetchArgs(scope: FetchScope): string[] {
+  if (scope === "all") return ["fetch", "--quiet", "origin"];
+  return [...(scope === "main" ? [] : NO_AUTO_CLEANUP),
+    "fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"];
 }
 
 const REF_LOCK_FAILURE = /cannot lock ref|unable to update local ref/i;
@@ -123,7 +131,7 @@ function timerSleep(ms: number): Promise<void> {
 }
 
 /** `git fetch origin`, retried briefly on a transient ref lock (#8017 lost ~1h to one); anything else throws. */
-export function fetchOriginRetryingRefLock(git: GitRunner, sleep: (ms: number) => void = blockingSleep, attempts = 3, scope: "all" | "main" = "all"): void {
+export function fetchOriginRetryingRefLock(git: GitRunner, sleep: (ms: number) => void = blockingSleep, attempts = 3, scope: FetchScope = "all"): void {
   const args = fetchArgs(scope);
   for (let attempt = 1; ; attempt++) {
     try {
@@ -154,7 +162,7 @@ export async function fetchOriginRetryingRefLockAsync(
   sleep: (ms: number) => Promise<void> = timerSleep,
   attempts = 3,
   timeoutMs = GATEWAY_FETCH_TIMEOUT_MS,
-  scope: "all" | "main" = "all",
+  scope: FetchScope = "all",
 ): Promise<void> {
   const args = fetchArgs(scope);
   for (let attempt = 1; ; attempt++) {
@@ -306,7 +314,7 @@ function* danglingRefRepairPlan(error: Record<string, unknown>, bounds: Dangling
     const kept = group.filter((r) => has.has(`refs/heads/${r.branch}`));
     if (kept.length > 0) {
       const fetched = yield {
-        args: ["-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "--refetch", "--no-tags", remote,
+        args: [...NO_AUTO_CLEANUP, "fetch", "--refetch", "--no-tags", remote,
           ...kept.map((r) => `+refs/heads/${r.branch}:${r.ref}`)],
         timeoutMs: until(start, bounds.repairMs),
       };
