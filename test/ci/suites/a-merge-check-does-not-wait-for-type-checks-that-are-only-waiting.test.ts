@@ -38,10 +38,11 @@ function fixture(t: TestContext) {
   const dir = makeTempDir("t19350-slots");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   publishStaticWorkProjection(4000, Date.now() - 1_000, dir, { pidNs: ROOT_NS, bootId: "boot", host: HOST });
-  /** Another type check's record: a live process of this container, only waiting, unless `extra` says otherwise. */
+  /** Another type check's record: a live process of this container, only waiting, unless `extra` says otherwise. One second old: a record older
+   * than the machine is taken for an earlier boot's, and a CI runner is minutes old. */
   const plant = (extra: Partial<TestSlotHolder & { admittedAt: string }> = {}): string => {
     const path = join(dir, `static-${randomUUID()}.json`);
-    writeFileSync(path, JSON.stringify({ pid: 424_242, host: HOST, bootId: "boot", pidNs: ROOT_NS, startedAt: ago(600_000), heartbeatAt: ago(600_000),
+    writeFileSync(path, JSON.stringify({ pid: 424_242, host: HOST, bootId: "boot", pidNs: ROOT_NS, startedAt: ago(1_000), heartbeatAt: ago(1_000),
       label: "typecheck:preflight", memoryBytes: PEAK, ...extra }), { mode: 0o644 });
     return path;
   };
