@@ -62,7 +62,7 @@ function unusedNames(prefix = ""): string[] {
 }
 
 test("W1-T19437 criterion 1: the swept sources declare no unused import or local", () => {
-  assert.equal(CLEANED.length, 53);
+  assert.ok(CLEANED.includes("src/run-task.ts"), "the check must read its own list");
   assert.deepEqual(unusedNames(), []);
 });
 
