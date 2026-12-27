@@ -110,7 +110,7 @@ export interface SpawnHelperEnd {
 
 export interface SpawnHelperOptions {
   /** Each routed spawn's row: `spawn.routed` with `via`, its synchronous loop ms, any fallback reason, and a git child's
-   *  command as `kind` ({@link gitCommandName}). */
+   *  command as `kind` ({@link gitCommandName}). A start that `caller` names carries it as `asked_by`. */
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** The helper's old-space ceiling, in MB. Its resident size is what it touches, not this bound. */
   heapMb?: number;
@@ -120,6 +120,9 @@ export interface SpawnHelperOptions {
   source?: string;
   /** W1-T19146: called once when the process has ended without {@link SpawnHelper.stop}. */
   onEnd?: (end: SpawnHelperEnd) => void;
+  /** W1-T19278: names what asked for a program, or undefined to leave this start's row without a name. Read as the start is
+   *  asked for, while the callers are still on the stack. */
+  caller?: () => string | undefined;
   /** W1-T18527: the niceness a routed child running `file` starts at; absent or undefined, it keeps the helper's. */
   niceness?: (file: string) => number | undefined;
 }
@@ -316,20 +319,20 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     });
   }
   refs();
-  function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined, args: readonly string[] | undefined): void {
+  function row(file: string, via: SpawnVia, syncMs: number, reason: string | undefined, args: readonly string[] | undefined, by: string | undefined): void {
     try {
       const command = file.split("/").pop();
       options.log?.("spawn.routed", { via, sync_ms: Math.round(syncMs * 100) / 100, command,
         ...(command === "git" && args !== undefined ? { kind: gitCommandName(args) } : {}),
-        ...(reason === undefined ? {} : { reason }) });
+        ...(reason === undefined ? {} : { reason }), ...(by === undefined ? {} : { asked_by: by }) });
     } catch (error) {
       void error; // Reason: the row is observability; a throwing logger must never cost the spawn's result.
     }
   }
-  function routed(result: Promise<SpawnResult>, { file, args }: SpawnRequest): Promise<SpawnResult> {
+  function routed(result: Promise<SpawnResult>, { file, args }: SpawnRequest, by: string | undefined): Promise<SpawnResult> {
     if (!options.log) return result;
     return result.then((settledResult) => {
-      row(file, settledResult.via, settledResult.sync_ms, settledResult.reason, args ?? []);
+      row(file, settledResult.via, settledResult.sync_ms, settledResult.reason, args ?? [], by);
       return settledResult;
     });
   }
@@ -339,9 +342,10 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     pid: child.pid,
     unhealthy,
     run(request) {
+      const by = options.caller?.();
       const began = now();
       const why = unhealthy();
-      if (why !== undefined) return routed(runDirect(request, clock, why), request);
+      if (why !== undefined) return routed(runDirect(request, clock, why), request, by);
       const id = nextId++;
       const line = JSON.stringify({ id, file: request.file, args: request.args ?? [], cwd: request.cwd,
         env: request.env ?? process.env, files: request.files, timeoutMs: request.timeoutMs, killSignal: request.killSignal,
@@ -357,9 +361,9 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
         child.stdin?.write(`${line}\n`);
         release = onStop(request.stop, () => { child.stdin?.write(`${JSON.stringify({ id, stop: true })}\n`); });
         waiting.syncMs = now() - began;
-      }), request);
+      }), request, by);
     },
-    noteDirect: (file, syncMs, reason, args) => row(file, "direct", syncMs, reason, args),
+    noteDirect: (file, syncMs, reason, args) => row(file, "direct", syncMs, reason, args, options.caller?.()),
     stop() {
       stopped = true;
       die("helper_stopped");

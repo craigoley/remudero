@@ -35,6 +35,9 @@
 # for their own record from the ops catalog, and W1-T15859 asks to grep the plan for its own prerequisites.
 # R147: the gather names 14 recons without a spec (R146: 12); W1-T15825, W1-T15954, W1-T15972 and W1-T18855 each ask a
 # later rung for their own record from the ops catalog.
+# R148: the gather names 2 recons without a spec (W1-T16439, W1-T18309; R147: 14), yet fourteen harvest items from this window's
+# recons (W1-T14835, W1-T16422, W1-T16438, W1-T16439, W1-T16440, W1-T16453, W1-T16836, W1-T17172, W1-T19192, W1-T19249, W1-T19252,
+# W1-T19273, W1-T19274, W1-T19285) ask a later rung for their own ops-catalog record, so the counter reads a narrower population.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open

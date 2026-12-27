@@ -86,9 +86,8 @@ test("an ops run body carries its record's guard kinds", async t => {
     { when: base, stdout: JSON.stringify({ id: 42, full_name: "fixture-private/ops", default_branch: "main" }) },
     { when: "pulls?", stdout: "[]" },
     { when: "PATCH repos/", stdout: "{}" },
-    { when: "--json body", stdout: JSON.stringify({ body: oldBody }) },
     { when: "pr view", stdout: JSON.stringify({ headRefName: branch, body: oldBody, number: 7 }) },
-    { when: "/pulls/7", stdout: JSON.stringify({ number: 7, state: "open", merged: false, head: { sha: "c".repeat(40) } }) },
+    { when: "/pulls/7", stdout: JSON.stringify({ number: 7, state: "open", merged: false, head: { sha: "c".repeat(40) }, body: oldBody }) },
     { when: "/check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "queued" }] }) },
     { when: "/status", stdout: JSON.stringify({ statuses: [] }) },
   ]);

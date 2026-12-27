@@ -17,7 +17,7 @@
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { buildAffectedSuitesGraph } from "./affected-suites.js";
+import { buildAffectedSuitesGraphInTurns } from "./affected-suites.js";
 import { parseCiFailingTests } from "./ci-incidents.js";
 import { sourceTextReaderOf } from "./source-text-readers.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
@@ -96,7 +96,7 @@ export async function coverageNarrowSuites(wt: string, changed: string[]): Promi
     files.set(f, readFileSync(join(wt, f), "utf8"));
   }
   // W1-T10820: the aliases come from the measured worktree's own package.json, never this module's checkout.
-  const { directImports } = buildAffectedSuitesGraph(files, srcChanged, { root: wt });
+  const { directImports } = await buildAffectedSuitesGraphInTurns(files, srcChanged, { root: wt });
   const importers = new Map(srcChanged.map((s) => [s, [...files.keys()].filter((f) => directImports.get(f)?.has(s)).sort()]));
   // W1-T16406: a suite that reads a changed src file as text imports nothing from it, so only its read can join it,
   // as W1-T16376 joins it for the fix preflight: exact-file walks only.
