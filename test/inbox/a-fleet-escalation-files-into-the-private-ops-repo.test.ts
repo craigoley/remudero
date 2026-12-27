@@ -41,6 +41,13 @@ const PR_URL = "https://github.com/craigoley/remudero/pull/20986";
 const toOps: EscalationDestinationRead = () => ({ outcome: "named", repository: OPS });
 const nowhere: EscalationDestinationRead = () => ({ outcome: "unfiled", reason: "no-private-escalation-repository", unrouted: true });
 const isVisibilityRead = (args: string[]) => args[0] === "api" && /^repos\/[^/]+\/[^/]+$/.test(args[1] ?? "");
+const registryFor = (repository: string) => () => [
+  "instances:",
+  "  core:",
+  `    repo: ${CODE.repo}`,
+  `    github_repo: ${CODE.owner}/${CODE.repo}`,
+  `    escalation_repository: ${repository}`,
+].join("\n");
 
 function escalation(over: Partial<Escalation> = {}): Escalation {
   return {
@@ -155,14 +162,18 @@ test("W1-T14998: an unreadable engine origin leaves unrouted gateways ledger-onl
   }
 });
 
-test("W1-T14998 criterion 1: a fleet escalation opens its issue in the private ops repository", (t) => {
-  const gh = fakeGh();
+test("W1-T14998 criterion 1: a fleet escalation opens its issue in the private ops repository" +
+  " (W1-T18170 criterion 1: legacy routed escalation fixtures answer private and file in the configured destination)", (t) => {
+  // Visibility is cached by repository, including across files in a pooled run.
+  const registryOps = "craigoley/legacy-fleet-escalation-ops";
+  const gh = fakeGh({ [registryOps]: true });
   const { path, rows } = ledger(t);
-  const issues = ghIssueGateway(CODE.owner, CODE.repo, { exec: gh.exec, destination: toOps });
-  assert.equal(issueGatewayRepository(issues), OPS);
+  const issues = ghIssueGateway(CODE.owner, CODE.repo, { exec: gh.exec, destination: nowhere, registryText: registryFor(registryOps) });
+  assert.equal(issueGatewayRepository(issues), registryOps);
   const url = withLiveWritesAllowed(() => escalate(escalation(), { issues, ledgerPath: path, runId: "RUN-1" }));
-  assert.match(url, /^https:\/\/github\.com\/craigoley\/remudero-ops\/issues\/1$/);
-  assert.deepEqual(gh.issues.map((issue) => issue.repo), [OPS], "the one issue is on the ops repository");
+  assert.equal(url, `https://github.com/${registryOps}/issues/1`);
+  assert.deepEqual(gh.calls[0], ["api", `repos/${registryOps}`, "--jq", ".private"]);
+  assert.deepEqual(gh.issues.map((issue) => issue.repo), [registryOps], "the one issue is on the registry's ops repository");
   assert.equal(gh.calls.some((args) => args.includes(`${CODE.owner}/${CODE.repo}`)), false, "no gh call names public core");
   assert.match(gh.issues[0]!.body, /https:\/\/github\.com\/craigoley\/remudero\/pull\/20986/, "the body names the public PR");
   assert.equal(rows().find((row) => row.step === "escalation.issue_opened")?.issue_url, url);
@@ -191,6 +202,35 @@ test("W1-T14998 criterion 1: a fleet escalation opens its issue in the private o
   assert.deepEqual(escalationIssueRepository(CODE.owner, CODE.repo, nowhere), [CODE.owner, CODE.repo]);
   assert.equal(issueUrlRepository("https://github.com/craigoley/remudero-ops/issues/12"), OPS);
   assert.equal(issueUrlRepository("https://github.com/craigoley/remudero/pull/12"), undefined);
+});
+
+test("W1-T18170 criterion 3: public and unreadable routed destinations file nowhere with their visibility reasons", async (t) => {
+  const { path, rows } = ledger(t);
+  const cases = [
+    ["craigoley/legacy-public-ops", false, "escalation-repository-public"],
+    ["craigoley/legacy-unreadable-ops", undefined, "escalation-repository-visibility-unreadable"],
+  ] as const;
+  for (const [repository, visibility, reason] of cases) {
+    const gh = fakeGh(visibility === undefined ? {} : { [repository]: visibility });
+    const visibilityRead = ["api", `repos/${repository}`, "--jq", ".private"];
+    const route = { destination: nowhere, registryText: registryFor(repository) };
+    const issues = ghIssueGateway(CODE.owner, CODE.repo, { ...route, exec: gh.exec });
+    assert.equal(issueGatewayUnfiled(issues), reason);
+    const url = withLiveWritesAllowed(() => escalate(escalation(), { issues, ledgerPath: path, runId: repository }));
+    assert.equal(url, "");
+    assert.deepEqual(gh.calls, [visibilityRead]);
+
+    const asyncIssues = ghIssueGatewayAsync(CODE.owner, CODE.repo, { ...route, exec: async (args) => gh.exec(args) });
+    await assert.rejects(async () => withLiveWritesAllowed(() => asyncIssues.create("title", "body", [])), {
+      message: `no escalation issue is filed: ${reason}`,
+    });
+    assert.deepEqual(gh.calls, [visibilityRead, visibilityRead]);
+    assert.deepEqual(gh.issues, []);
+  }
+  const receipts = rows();
+  assert.deepEqual(receipts.filter((row) => row.step === "escalation.not_filed").map((row) => [row.run_id, row.reason]),
+    cases.map(([repository, , reason]) => [repository, reason]));
+  assert.equal(receipts.some((row) => row.step === "escalation.issue_opened"), false);
 });
 
 test("W1-T14998 criterion 2: the engine repository records an unrouted escalation without opening an issue" +

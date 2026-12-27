@@ -829,9 +829,9 @@ export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintVio
 }
 
 /** W1-T18828: what a proof starts with for remudero-ops' ops-gate (its PROOF_PREFIXES): the one copy core reads. */
-export const PLAN_GATE_PROOF_PREFIXES = ["unit test:", "grep:"] as const;
+export const PLAN_GATE_PROOF_PREFIXES = ["unit test:", "grep:", "grep-absent:"] as const;
 
-/** Whether the plan PR's gate reads `proof` as executable: it starts, letter for letter, with one of the two prefixes. */
+/** Whether the plan PR's gate reads `proof` as executable: it starts, letter for letter, with one of the supported prefixes. */
 export const hasPlanGateProofPrefix = (proof: string): boolean => PLAN_GATE_PROOF_PREFIXES.some((prefix) => proof.startsWith(prefix));
 
 /** W1-T18828 — this linter runs prose naming one test file, but ops-gate reads the prefix alone
@@ -842,7 +842,7 @@ export function planGateProofViolations(task: Task): LintViolation[] {
     if (criterion.satisfied_by || isDemonstrationProof(proof) || hasPlanGateProofPrefix(proof) || !parseWhitelistedProof(proof)) return [];
     return [{ check: "proof-dialect", severity: "block", message:
       `criterion ${i + 1} ("${(criterion.claim ?? "").slice(0, 60)}") proof "${proof.trim().slice(0, 80)}" does not start with ` +
-      "`unit test:` or `grep:`, so the plan PR's gate refuses it: rewrite as `unit test: <path-or-test-title>` or `grep: <pattern> in <path>`" }];
+      "`unit test:` or `grep:`, so the plan PR's gate refuses it: rewrite as `unit test: <path-or-test-title>`, `grep: <pattern> in <path>` or `grep-absent: <pattern> in <path>`" }];
   });
 }
 

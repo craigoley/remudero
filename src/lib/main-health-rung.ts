@@ -413,10 +413,14 @@ export function reviewerRegressionRevertText(
   };
 }
 
-/** A revert PR opened, or the revert refused (a conflicting `git revert`, or a failed push or open). */
+/** A revert PR opened, or the revert refused (a conflicting `git revert`, or a failed push or open). `retryable` marks
+ *  a refusal that judged nothing, because git could not read the revert's merge base (W1-T19293). */
 export type MainRepairRevertOutcome =
   | { readonly prUrl: string }
-  | { readonly refused: string; readonly conflictPaths?: readonly string[] };
+  | { readonly refused: string; readonly conflictPaths?: readonly string[]; readonly retryable?: true };
+
+/** BACKSTOP: the unreadable revert attempts one offending merge gets before its refusal is recorded for good (W1-T19293). */
+export const MAIN_REPAIR_REVERT_UNREADABLE_LIMIT = 3;
 
 /** A red main that crossed only ratified ceilings: which writers record it, and what main read. */
 export interface MainRatchetRecordRequest {
@@ -832,6 +836,8 @@ export interface MainRepairRecord {
   judgement?: { attempt: number; verdict: FixProgressVerdict };
   revertPrUrl?: string;
   revertRefused?: string;
+  /** Revert attempts refused only because their merge base could not be read (W1-T19293). */
+  revertUnreadable?: number;
   /** Why the revert was withheld: the located merge was not proven to be the culprit. */
   revertWithheld?: string;
   redAtParent?: string;
@@ -978,6 +984,7 @@ export function mainRepairRecordsFromLedger(lines: readonly Record<string, unkno
       record.redAtParent = line.reason;
     } else if (line.step === "main.repair.revert_opened") record.revertPrUrl = String(line.pr_url);
     else if (line.step === "main.repair.revert_refused") record.revertRefused = String(line.reason);
+    else if (line.step === "main.repair.revert_unreadable") record.revertUnreadable = (record.revertUnreadable ?? 0) + 1;
     else if (line.step === "main.repair.revert_withheld") record.revertWithheld = String(line.reason);
     else if (line.step === "main.repair.resolved") {
       record.resolved = true;
@@ -2462,8 +2469,18 @@ export function buildMainHealthRung(
       repairRow("main.repair.revert_opened", { ...at, pr_url: outcome.prUrl, fix_pr_url: record.fixPrUrl, reason: stalled, proof: proof.detail });
       return true;
     }
-    repairRow("main.repair.revert_refused", { ...at, reason: outcome.refused, conflict_paths: outcome.conflictPaths ?? [] });
-    withheldNote = `the repair lane withheld its revert of \`${record.offendingSha}\`: ${outcome.refused}`;
+    let refused = outcome.refused;
+    if (outcome.retryable) {
+      // A failed git read says nothing about the revert, so the red stays owned and the next pass tries again.
+      const attempt = (record.revertUnreadable ?? 0) + 1;
+      if (attempt < MAIN_REPAIR_REVERT_UNREADABLE_LIMIT) {
+        repairRow("main.repair.revert_unreadable", { ...at, attempt, limit: MAIN_REPAIR_REVERT_UNREADABLE_LIMIT, reason: refused });
+        return true;
+      }
+      refused = `${refused} (attempt ${attempt} of ${MAIN_REPAIR_REVERT_UNREADABLE_LIMIT})`;
+    }
+    repairRow("main.repair.revert_refused", { ...at, reason: refused, conflict_paths: outcome.conflictPaths ?? [] });
+    withheldNote = `the repair lane withheld its revert of \`${record.offendingSha}\`: ${refused}`;
     return false;
   };
   let restProbes: MainRepairProbes | undefined;
@@ -2969,7 +2986,8 @@ export function buildMainHealthRung(
     if (fixInFlight.has(record.offendingSha)) return false;
     const fix = record.fixPrUrl ? await readRepairPr(record.fixPrUrl) : undefined;
     const revert = record.revertPrUrl ? await readRepairPr(record.revertPrUrl) : undefined;
-    if (evidence && ((record.fixPrUrl && !fix) || (record.revertPrUrl && !revert))) return false;
+    // W1-T15333: an unread PR may still be open, so its repair waits for a green pass that can read and close it.
+    if ((record.fixPrUrl && !fix) || (record.revertPrUrl && !revert)) return false;
     const by = revert?.state === "merged" ? "revert" : fix?.state === "merged" ? "fix" : "other";
     const closed: string[] = [];
     // A merged revert removed the cause, and an inherited red closes on its own evidence.
