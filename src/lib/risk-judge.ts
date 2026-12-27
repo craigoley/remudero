@@ -1181,6 +1181,8 @@ export interface RiskPolicy {
   /** W1-T19157 — what a ruling on a pull request no run handed off does, in the repository this checkout is of. `record`
    *  (the default): the ruling is logged and holds nothing. `block`: its merge waits for the ruling, and a stop holds it. */
   pullRequestsOutsideRuns?: OutsideRunMode;
+  /** W1-T19191 — may a judge that won its exam rule? `false` keeps the judge as this file states it, and no exam runs. */
+  learnedJudge?: boolean;
 }
 
 export type OutsideRunMode = "block" | "record";
@@ -1192,6 +1194,7 @@ export const DEFAULT_RISK_POLICY: RiskPolicy = {
   verifyHumanReleaseEnabled: true,
   borderlineBand: 0,
   pullRequestsOutsideRuns: "record",
+  learnedJudge: true,
 };
 
 function outsideRunModeRow(path: string, raw: unknown): OutsideRunMode {
@@ -1254,6 +1257,7 @@ export function parseRiskPolicy(raw: unknown): RiskPolicy {
     ),
     borderlineBand: boundedNumberRow("risk.borderlineBand", section.borderlineBand, DEFAULT_RISK_POLICY.borderlineBand ?? 0),
     pullRequestsOutsideRuns: outsideRunModeRow("risk.pullRequestsOutsideRuns", section.pullRequestsOutsideRuns),
+    learnedJudge: booleanRow("risk.learnedJudge", section.learnedJudge, true),
   };
 }
 
@@ -1490,8 +1494,15 @@ export interface RiskJudgeOrchestratorDeps extends RiskJudgeDeps {
   headFiles?: (paths: readonly string[]) => Promise<ReadonlyMap<string, string>>;
   /** W1-T19178 — keep the prompt of the ruling that decided, privately, and return its digest, so that a labelled stop can be
    *  replayed. A capture that is refused or fails changes no ruling. */
-  captureInput?: () => string | undefined;
+  captureInput?: (prompt?: string) => string | undefined;
+  /** W1-T19191 — the learned judge's word beside a ruling of this judge. It answers in every case. `readDiff` is given when this
+   *  judge let the change go without its diff: the prompt with the diff, for a judge that objects without it. `prompt` comes back
+   *  when the deciding ruling was made on another prompt than this judge's last. */
+  learned?: (old: { verdict: RiskJudgeVerdict; action: RiskJudgeAction }, readDiff?: LearnedDiffPrompt) =>
+    Promise<{ verdict: RiskJudgeVerdict; action: RiskJudgeAction; fields: Record<string, unknown>; prompt?: string }>;
 }
+
+export type LearnedDiffPrompt = (first: RiskJudgeVerdict) => Promise<string | undefined>;
 
 function capturedInput(capture: () => string | undefined): Record<string, unknown> {
   try {
@@ -1545,6 +1556,34 @@ type DiffTierOutcome =
   | { kind: "judged"; verdict: RiskJudgeVerdict; evidence: RiskJudgeDiffEvidence }
   | { kind: "unread"; why: string };
 
+/** The diff within the mount's input budget, or why the judge can't be shown it. */
+async function diffEvidence(input: RiskJudgeInput, source: RiskJudgeDiffSource): Promise<{ evidence: RiskJudgeDiffEvidence; view: RiskJudgeChangeView } | { why: string }> {
+  try {
+    const view = await source.read();
+    if (view.truncated) {
+      return { why: `diff not read: the change touches more than ${RISK_JUDGE_CHANGE_VIEW_FILE_CAP} files, so the diff is incomplete` };
+    }
+    const firstHigh = input.change.firstHigh;
+    const reasonsChars = firstHigh === undefined ? 0 : secondLookLines(firstHigh, computedFactsLines(input.computedFacts).length > 0).join("\n").length;
+    const evidence = boundRiskJudgeDiff(view, source.inputBudgetChars(buildRiskJudgePrompt(input).length + reasonsChars));
+    return evidence.full.length === 0 ? { why: "diff not read: no file's patch was available within the judge's input budget" } : { evidence, view };
+  } catch (err) {
+    // Not thrown: the caller lets the ruling made without the diff stand, and its row says why.
+    return { why: `diff not read: ${err instanceof Error ? err.message : String(err)}` };
+  }
+}
+
+const withFirstHigh = (input: RiskJudgeInput, first: RiskJudgeVerdict): RiskJudgeInput =>
+  (first.verdict === "high" ? { ...input, change: { ...input.change, firstHigh: { confidence: first.confidence, reasons: first.reasons } } } : input);
+
+/** W1-T19191: the exact prompt this judge would get in its second look, for a learned judge that objects where this one did not look. */
+const learnedDiffPrompt = (input: RiskJudgeInput, source: RiskJudgeDiffSource): LearnedDiffPrompt => async (first) => {
+  const asked = withFirstHigh(input, first);
+  const read = await diffEvidence(asked, source);
+  if ("why" in read) return undefined;
+  return buildRiskJudgePrompt(scrubRiskJudgeInput({ ...asked, change: { ...asked.change, changeView: withoutRiskJudgePatches(read.view), diff: read.evidence } }).input);
+};
+
 /** W1-T7724 — the second judgment: read the diff (no new GitHub call, the source returns the read the caller
  *  already made), bound it to the mount's input budget, and judge again. Anything that stops it — a failed
  *  read, a truncated view, no file shown in full, an unavailable second judge — is `unread` with its reason,
@@ -1554,22 +1593,9 @@ async function judgeWithDiff(
   deps: RiskJudgeOrchestratorDeps,
   source: RiskJudgeDiffSource,
 ): Promise<DiffTierOutcome> {
-  let evidence: RiskJudgeDiffEvidence;
-  try {
-    const view = await source.read();
-    if (view.truncated) {
-      return { kind: "unread", why: `diff not read: the change touches more than ${RISK_JUDGE_CHANGE_VIEW_FILE_CAP} files, so the diff is incomplete` };
-    }
-    const firstHigh = input.change.firstHigh;
-    const reasonsChars = firstHigh === undefined ? 0 : secondLookLines(firstHigh, computedFactsLines(input.computedFacts).length > 0).join("\n").length;
-    const budget = source.inputBudgetChars(buildRiskJudgePrompt(input).length + reasonsChars);
-    evidence = boundRiskJudgeDiff(view, budget);
-  } catch (err) {
-    return { kind: "unread", why: `diff not read: ${err instanceof Error ? err.message : String(err)}` };
-  }
-  if (evidence.full.length === 0) {
-    return { kind: "unread", why: "diff not read: no file's patch was available within the judge's input budget" };
-  }
+  const read = await diffEvidence(input, source);
+  if ("why" in read) return { kind: "unread", why: read.why };
+  const { evidence } = read;
   const verdict = await assessRisk({ ...input, change: { ...input.change, diff: evidence } }, deps);
   if (verdict.availability === "unavailable") {
     return { kind: "unread", why: `diff re-judgment unavailable: ${verdict.reasons.join("; ") || "no reason given"}` };
@@ -1667,11 +1693,7 @@ export async function runRiskJudge(
   let actionConfig = config;
   let diffUnread: string | undefined;
   if (deps.diffSource !== undefined && needsDiffTier(tier1, config)) {
-    const asked: RiskJudgeInput =
-      tier1.verdict === "high"
-        ? { ...input, change: { ...input.change, firstHigh: { confidence: tier1.confidence, reasons: tier1.reasons } } }
-        : input;
-    const second = await judgeWithDiff(asked, deps, deps.diffSource);
+    const second = await judgeWithDiff(withFirstHigh(input, tier1), deps, deps.diffSource);
     if (deps.signal?.aborted) return cancelledRiskJudgeResult();
     if (second.kind === "judged") {
       verdict = second.verdict;
@@ -1692,13 +1714,21 @@ export async function runRiskJudge(
     verdict = fault === undefined || look.faultAt === "" ? look.verdict
       : { ...look.verdict, reasons: [`${fault.path}:${look.faultAt} — ${fault.breaks}`, ...look.verdict.reasons] };
   }
-  const action =
+  let action: RiskJudgeAction =
     verdict.availability === "unavailable" && config.judgeUnavailableAction === "proceed"
       ? {
           kind: "proceed" as const,
           reason: "risk judge unavailable — retaining the deterministic gate behavior; no LLM risk decision was made",
         }
       : planRiskJudgeAction(verdict, actionConfig);
+  let learnedFields: Record<string, unknown> = {};
+  let learnedPrompt: string | undefined;
+  // Without the diff, a stop stands as it is. A go-ahead is one that a judge on trial may still object to.
+  const readDiff = evidence === undefined && action.kind === "proceed" && deps.diffSource !== undefined ? learnedDiffPrompt(input, deps.diffSource) : undefined;
+  if (deps.learned !== undefined && (evidence !== undefined || readDiff !== undefined) && verdict.availability !== "unavailable") {
+    ({ verdict, action, fields: learnedFields, prompt: learnedPrompt } = await deps.learned({ verdict, action }, readDiff));
+    if (deps.signal?.aborted) return cancelledRiskJudgeResult();
+  }
 
   // Read once, after assessRisk's own spawning is done, onto the same row (keys OMITTED when unwired).
   const spent = deps.spend?.total();
@@ -1728,7 +1758,8 @@ export async function runRiskJudge(
     // W1-T19178: did the objection name a fault that the head holds, and what was it shown before it ruled.
     ...(look === undefined ? {} : { fault_named: look.faultAt !== "", evidence_rounds: look.rounds, evidence_supplied: look.supplied,
       ...(look.unread === undefined ? {} : { evidence_unread: look.unread }) }),
-    ...(deps.captureInput === undefined || (action.kind !== "escalate" && evidence === undefined && look === undefined) ? {} : capturedInput(deps.captureInput)),
+    ...(deps.captureInput === undefined || (action.kind !== "escalate" && evidence === undefined && look === undefined) ? {} : capturedInput(() => deps.captureInput!(learnedPrompt))),
+    ...learnedFields,
     ...digest,
     ...(spent === undefined
       ? {}

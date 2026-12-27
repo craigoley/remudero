@@ -1865,6 +1865,11 @@ risk:
   pullRequestsOutsideRuns:
     value: "record"
     origin: "net-new"
+  # W1-T19191: may a judge that won an exam on unseen cases rule? It starts on trial, where a stop of the old judge stands, and
+  # goes back by itself. false: the judge rules as this section states it, and no exam runs.
+  learnedJudge:
+    value: true
+    origin: "net-new"
 
 # THE DAEMON'S HEAP GROWTH AND MEMORY-PRESSURE SHARES, read at daemon entry by
 # src/lib/daemon-memory-policy.ts's `readDaemonMemoryPolicy` (OPTIONAL: absent rows read as the

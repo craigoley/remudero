@@ -1382,7 +1382,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
-import { examineRiskJudge, type RiskExamHost } from "./lib/risk-judge-exam-run.js";
+import { examineRiskJudge, learnedJudgeForHead, type RiskExamHost } from "./lib/risk-judge-exam-run.js";
 import { printedReviewTriageScores, reviewMounts, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import { ciRiskReadoutCommand } from "./lib/ci-risk-readout.js";
 import {
@@ -3139,6 +3139,17 @@ export function handedOffHeadRiskJudge(
   return riskJudgeHandedOffHead((pr, signal) => {
     const task = pr.taskId === undefined ? undefined : plan.byId.get(pr.taskId);
     const spend = riskJudgeSpendCollector();
+    const settingsFile = () => renderWorkerSettings({
+      templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
+      hooksDir: join(resolveInstallRoot(config), "hooks"),
+      outPath: join(config.root, "tmp", `risk-judge-settings-${runId}.json`),
+    });
+    // W1-T14916: a withheld spawn (either tier) throws rather than parsing its empty text as unparseable.
+    const guarded: typeof spawnWorker = async (args) => {
+      const result = await (spawn ?? benchmarkNonDispatchSpawn("risk-judge"))(mergeHoldingJudgeStart(args));
+      if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+      return result;
+    };
     let viewRead: Promise<RiskJudgeChangeView> | undefined;
     const readViewOnce = (): Promise<RiskJudgeChangeView> => (viewRead ??= (async () => readChangeView(pr.prUrl))());
     let ruledOn: string | undefined;
@@ -3167,7 +3178,12 @@ export function handedOffHeadRiskJudge(
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
         headFiles,
-        captureInput: () => (ruledOn === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOn)),
+        captureInput: (prompt = ruledOn) => (prompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, prompt)),
+        // W1-T19191: a judge that won its exam, beside this one.
+        learned: learnedJudgeForHead({
+          location: { stateDir: dirname(ledgerPath), repoRoot }, policy: () => readRiskPolicy(policyPath(repoRoot)),
+          mount: () => resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot))), headSha: pr.headSha, prompt: () => ruledOn, spawn: guarded, at: () => ({ cwd: config.root, settingsFile: settingsFile(), signal }), spend,
+        }),
         computedFacts: async () => riskJudgeComputedFacts({
           view: await readViewOnce(),
           dependsOn: task?.depends_on ?? [],
@@ -3175,21 +3191,9 @@ export function handedOffHeadRiskJudge(
           mergedTasks: () => readMergedTaskProjection(join(config.root, "state", "status.json")),
         }),
         judge: async (input) => {
-          const settingsFile = renderWorkerSettings({
-            templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
-            hooksDir: join(resolveInstallRoot(config), "hooks"),
-            outPath: join(config.root, "tmp", `risk-judge-settings-${runId}.json`),
-          });
           const mount = resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot)));
           const judged = { ...input, change: { ...input.change, changeView: withoutRiskJudgePatches(await readViewOnce()) } };
-          // W1-T14916: a withheld spawn (either tier) throws rather than parsing its empty text as unparseable.
-          const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
-          const guarded: typeof spawnWorker = async (args) => {
-            const result = await raw(mergeHoldingJudgeStart(args));
-            if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
-            return result;
-          };
-          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log, onRuled: (prompt) => { ruledOn = prompt; } })(judged);
+          return realRiskJudge({ mount, cwd: config.root, settingsFile: settingsFile(), spawn: guarded, spend, signal, shadowLog: log, onRuled: (prompt) => { ruledOn = prompt; } })(judged);
         },
         escalate: (verdict, action) =>
           escalateImpl(
