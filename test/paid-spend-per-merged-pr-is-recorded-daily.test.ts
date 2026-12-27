@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
 import { runMeasurementCadenceReportAsync, writeSpendPerMergedDays } from "#src/lib/measurement-cadence.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
@@ -129,6 +131,48 @@ describe("test/paid-spend-per-merged-pr-is-recorded-daily.test.ts", () => {
       assert.equal(written.paid_usd_per_merged_pr, 0.875);
       await run();
       assert.equal(daily().length, first.length, "a day that already has a row gets no second one");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("W1-T19452 criterion 2: a run opens no archive again while every finished day has its row, and a missing day is still measured", async () => {
+    const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}spend-per-merged-once-`));
+    try {
+      const stateDir = join(root, "state");
+      mkdirSync(stateDir, { recursive: true });
+      const recorded = [...FINISHED_BEFORE_17, "2026-11-17", DAY].map((day): Row => ({ ts: at(5, "2026-11-19"), step: SPEND_PER_MERGED_DAILY_STEP, day }));
+      const archive = join(stateDir, "ledger.2026-11-19T05-30-00-000Z.ndjson.gz");
+      const store = (rows: Row[]) => {
+        writeFileSync(archive, gzipSync(rows.map(row => `${JSON.stringify(row)}\n`).join("")));
+        utimesSync(archive, 1_700_000_000, 1_700_000_000);
+      };
+      const run = () => writeSpendPerMergedDays({ stateDir, cwd: REPO_ROOT, escalate: false, writeLedgerLine: () => {} }, NOW);
+      store([...bill(), ...recorded]);
+      writeFileSync(join(stateDir, LEDGER_FILENAME), "");
+      assert.deepEqual(await run(), []);
+      let opened = 0;
+      const { createReadStream, openSync } = fs;
+      const note = (path: unknown) => { if (path === archive) opened++; };
+      fs.createReadStream = ((...args: Parameters<typeof createReadStream>) => { note(args[0]); return createReadStream(...args); }) as typeof createReadStream;
+      fs.openSync = ((...args: Parameters<typeof openSync>) => { note(args[0]); return openSync(...args); }) as typeof openSync;
+      syncBuiltinESMExports();
+      try {
+        assert.deepEqual(await run(), []);
+        assert.equal(opened, 0, "the kept rows answer without the archive");
+        // Control: the counter sees a read that needs the archive again.
+        utimesSync(archive, 1_700_000_050, 1_700_000_050);
+        await run();
+        assert.ok(opened > 0);
+      } finally {
+        Object.assign(fs, { createReadStream, openSync });
+        syncBuiltinESMExports();
+      }
+      const written: Row[] = [];
+      store([...bill(), ...recorded.slice(0, -1)]);
+      utimesSync(archive, 1_700_000_100, 1_700_000_100);
+      await writeSpendPerMergedDays({ stateDir, cwd: REPO_ROOT, escalate: false, writeLedgerLine: row => { written.push(row); } }, NOW);
+      assert.deepEqual(written.map(row => [row.day, row.paid_usd]), [[DAY, 1.75]], "the missing day is measured from the full rows");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

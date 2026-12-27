@@ -514,8 +514,7 @@ export interface DeriveDeps {
   /** Process-start-time probe for the holder's `startedAt` comparison, forwarded to
    *  {@link isHolderStale}. Injectable so a test can assert the pid-reuse arm without a real wrap. */
   getProcessStartTime?: (pid: number) => number | null;
-  /** W1-T485: opt-in search per UNMERGED task; omitted=no work on 250ms console hot path.
-   *  See buildGitLogSupersessionSearch. */
+  /** W1-T485: opt-in search per UNMERGED task; omitted=no work on 250ms console hot path. See buildGitLogSupersessionSearch. */
   supersessionSearch?: SupersessionSearch;
   /** W1-T951: injectable store location, defaultCreditStorePath; permits sharing across ledger directories. */
   creditStorePath?: string;
@@ -955,12 +954,11 @@ export const STATUS_BOARD_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 export const STATUS_BOARD_MIN_ROTATIONS = 24;
 
 /**
- * Every task id the ledger has EVER recorded merge credit for, across all three ledger forms, newest-first,
- * stopping as soon as every candidate resolves. NO FILE CAP: a credit it misses re-credits the task, and a
- * count of archives says nothing about how far back they reach. WHY THIS EXISTS: asking the same question of the live file
- * alone assumes registering a credit step stops rotation dropping it. THAT BELIEF IS FALSE — registration stops
- * a step being shed COMPLETELY and says nothing about the per-step row cap, so older credit leaves the live
- * file, the task is re-credited, and the fresh row evicts another. Why: docs/forensics/status.md
+ * Every task id the ledger has EVER recorded merge credit for, across all three ledger forms, newest-first, stopping as soon as every
+ * candidate resolves. NO FILE CAP: a credit it misses re-credits the task, and a count of archives says nothing about how far back they
+ * reach. WHY THIS EXISTS: asking the same question of the live file alone assumes registering a credit step stops rotation dropping it.
+ * THAT BELIEF IS FALSE — registration stops a step being shed COMPLETELY and says nothing about the per-step row cap, so older credit
+ * leaves the live file, the task is re-credited, and the fresh row evicts another. Why: docs/forensics/status.md
  */
 export function readMergeCreditedTaskIds(
   path: string,
@@ -999,10 +997,9 @@ export function readMergeCreditedTaskIds(
   // ledger-read-intent: live — this function's own seed, extended with rotations below.
   const live = opts.readLive ? opts.readLive(path) : readLedgerLines(path, ledgerFs);
   const fsDeps = statusLedgerUnionFsDeps(ledgerFs, opts);
-  // A rotation is written once, so its credit rows are parsed once and answered from a memo; an unmemoized
-  // or changed rotation is parsed inline, exactly as before. Each open PR's resequence check
-  // (buildOpenPrViews) used to re-parse the whole corpus per PR. Its own memo, not the async scan's: a
-  // memo this warmed would let that scan skip the load that gives the event loop its turn.
+  // A rotation is written once, so its credit rows are parsed once and answered from a memo; an unmemoized or changed rotation is parsed
+  // inline, exactly as before. Each open PR's resequence check (buildOpenPrViews) used to re-parse the whole corpus per PR. Its own memo,
+  // not the async scan's: a memo this warmed would let that scan skip the load that gives the event loop its turn.
   const pass = syncCreditScanMemo.pass({ parseMissing: true });
   const read = readLedgerUnionRecordsSync(
     dirname(path),
@@ -1233,8 +1230,7 @@ function parseLedgerContent(path: string, content: string, onTorn?: (raw: string
   return enterKeptRead("live-read", withReadMeta(out, torn, true), { entries: out.length, bytes });
 }
 
-/** W1-T6358: the rows and index one selection pass shares. Its rows can be another reader's (W1-T18962), so they are
- *  read-only. */
+/** W1-T6358: the rows and index one selection pass shares. Its rows can be another reader's (W1-T18962), so they are read-only. */
 export interface LedgerSnapshot {
   readonly lines: ReadonlyArray<Readonly<Record<string, unknown>>>;
   readonly index: LedgerIndex;
@@ -1411,11 +1407,10 @@ function fromPrState(state: string): { status: TaskStatus; merged: boolean } {
 }
 
 /**
- * ONE PASS OVER THE LEDGER, SHARED BY EVERY PER-TASK HELPER (R-23). The ledger is already read once (W1-T187),
- * but each of the ten helpers then walks that whole array once per task. BUCKETED ON THE TWO ID FIELDS, NOT
- * ONE: nine helpers filter on `task_id` but one filters on `task`. Each helper re-filters its own bucket, so
- * the bucket need only be a SUPERSET in ledger order — which makes the substitution an identity, and a drifted
- * index falls back to a full scan. Why: 776 ms per projection at 1,393 tasks x 29,567 rows
+ * ONE PASS OVER THE LEDGER, SHARED BY EVERY PER-TASK HELPER (R-23). The ledger is already read once (W1-T187), but each of the ten helpers
+ * then walks that whole array once per task. BUCKETED ON THE TWO ID FIELDS, NOT ONE: nine helpers filter on `task_id` but one filters on
+ * `task`. Each helper re-filters its own bucket, so the bucket need only be a SUPERSET in ledger order — which makes the substitution an
+ * identity, and a drifted index falls back to a full scan. Why: 776 ms per projection at 1,393 tasks x 29,567 rows
  */
 export interface LedgerIndex {
   /** The exact array this index was built over — identity-compared, never re-read. */
@@ -2062,9 +2057,8 @@ export function evaluateDispatchBreakerDetailed(
   if (ledgerState !== "tripped" || !("openHeadBranches" in opts)) {
     return { ...base, state: ledgerState, ledgerState };
   }
-  // W1-T2318: RESOLVED HERE, PAST THE GUARD — the only line that may read the list, reached only for a task
-  // already tripped. Resolving the thunk at the call site would evaluate it on every call, clear tasks
-  // included. An array, null or undefined passes through untouched.
+  // W1-T2318: RESOLVED HERE, PAST THE GUARD — the only line that may read the list, reached only for a task already tripped. Resolving the
+  // thunk at the call site would evaluate it on every call, clear tasks included. An array, null or undefined passes through untouched.
   const branches = resolveOpenHeadBranches(opts.openHeadBranches);
   const corroboration = corroboratesForwardProgress(branches, taskId);
   return { ...base, ledgerState, corroboration, state: corroboration === "corroborated" ? "clear" : "tripped" };
@@ -2187,11 +2181,10 @@ function latestActualPrUrl(
 export { taskIdFromRunBranch };
 
 /**
- * Extract the task id a SLUG branch declares in its own name — the shape {@link taskIdFromRunBranch} cannot
- * read, having no `run-` prefix (W1-T2629). PURE: the caller decides whether the id is credited. TRAP 1,
- * REUSED RATHER THAN REINVENTED: a bare prefix match would let `W1-T15` credit from a `W1-T152` branch, so
- * normalisation DELETES the hyphen boundary and one check replaces it — a candidate matches at the START of the
- * normalised head AND the next character is NOT A DIGIT. LONGEST MATCH WINS, the candidates being unordered.
+ * Extract the task id a SLUG branch declares in its own name — the shape {@link taskIdFromRunBranch} cannot read, having no `run-` prefix
+ * (W1-T2629). PURE: the caller decides whether the id is credited. TRAP 1, REUSED RATHER THAN REINVENTED: a bare prefix match would let
+ * `W1-T15` credit from a `W1-T152` branch, so normalisation DELETES the hyphen boundary and one check replaces it — a candidate matches at
+ * the START of the normalised head AND the next character is NOT A DIGIT. LONGEST MATCH WINS, the candidates being unordered.
  */
 export function taskIdFromSlugBranch(
   head: string | undefined,
@@ -2441,11 +2434,10 @@ function isBareRunBranch(head: string, taskId: string): boolean {
 }
 
 /**
- * The SLUG run-branch form — the task's own branch under a descriptive name rather than a timestamp. Third
- * accepted claim form: the old rule refused merged, correctly-trailered PRs whose branches "lacked only the
- * `-<epochMs>` suffix", so such a PR vetoed its own credit permanently, a merged PR's head never changing. THE
- * TRAILING `-` IS THE ENTIRE PREFIX-COLLISION GUARD (TRAP 1), KEPT OUT OF `ownsBranch`: widening that would
- * reach the corroboration rungs and grant credit the ruling deliberately refused.
+ * The SLUG run-branch form — the task's own branch under a descriptive name rather than a timestamp. Third accepted claim form: the old
+ * rule refused merged, correctly-trailered PRs whose branches "lacked only the `-<epochMs>` suffix", so such a PR vetoed its own credit
+ * permanently, a merged PR's head never changing. THE TRAILING `-` IS THE ENTIRE PREFIX-COLLISION GUARD (TRAP 1), KEPT OUT OF `ownsBranch`:
+ * widening that would reach the corroboration rungs and grant credit the ruling deliberately refused.
  */
 function isOwnedSlugBranch(head: string, taskId: string): boolean {
   return head.startsWith(`run-${taskId}-`);
@@ -2460,19 +2452,17 @@ function isOwnedSlugBranch(head: string, taskId: string): boolean {
 function branchClaimsOtherTask(head: string | undefined, taskId: string): boolean {
   if (!head) return false; // unresolved head ref carries no claim — cannot veto
   if (!head.startsWith("run-")) return false; // no task claim encoded at all
-  // `run-unfiled-<…>` is the head-identity gate's shape for a code PR that names NO task, so it claims
-  // none. Read as `run-<id>-<epoch>` it vetoed every trailer credit on such a PR: W1-T3991 (#6569)
-  // was re-dispatched four times as already_satisfied (measured 2026-09-22).
+  // `run-unfiled-<…>` is the head-identity gate's shape for a code PR that names NO task, so it claims none. Read as `run-<id>-<epoch>` it
+  // vetoed every trailer credit on such a PR: W1-T3991 (#6569) was re-dispatched four times as already_satisfied (measured 2026-09-22).
   if (head.startsWith("run-unfiled-")) return false;
   return !ownsBranch(head, taskId) && !isBareRunBranch(head, taskId) && !isOwnedSlugBranch(head, taskId);
 }
 
 /**
- * RUNG (c) ACCEPT TEST — the operator's 2026-07-30 ruling, implemented verbatim: an exactly-anchored trailer on
- * a MERGED PR is sufficient evidence and the head-branch NAME may no longer veto it, WITH a guard that a branch
- * clearly belonging to a different task can never credit. TRAP 2 — NO NON-MERGED CREDIT PATH: `state` is
- * asserted MERGED **here**, from the PrRef, not trusted from a method name a fixture may implement with any
- * state. Why: the old assert refused seven merged, correctly-trailered PRs — docs/forensics/status.md
+ * RUNG (c) ACCEPT TEST — the operator's 2026-07-30 ruling, implemented verbatim: an exactly-anchored trailer on a MERGED PR is sufficient
+ * evidence and the head-branch NAME may no longer veto it, WITH a guard that a branch clearly belonging to a different task can never
+ * credit. TRAP 2 — NO NON-MERGED CREDIT PATH: `state` is asserted MERGED **here**, from the PrRef, not trusted from a method name a fixture
+ * may implement with any state. Why: the old assert refused seven merged, correctly-trailered PRs — docs/forensics/status.md
  */
 export function creditsByAnchoredTrailer(
   state: string,
@@ -2509,11 +2499,10 @@ export function isBookkeepingOnlyChangeset(files: readonly string[]): boolean {
 }
 
 /**
- * Prefer the merged PR that IMPLEMENTED `taskId` over a later bookkeeping close (W1-T441). ONE LAYER, AND
- * NEWEST-WINS SURVIVES AS THE FALLBACK, so this can only NARROW. A candidate whose files cannot be read is
- * KEPT: unreadable is missing information, not evidence. A SECOND LAYER (prefer a candidate touching `src/`)
- * WAS BUILT, MEASURED AND REMOVED — it changed the chosen PR in ZERO of the 16 multi-hit ids.
- * Why: this isolates 8 of the 16, including 5/5 generators
+ * Prefer the merged PR that IMPLEMENTED `taskId` over a later bookkeeping close (W1-T441). ONE LAYER, AND NEWEST-WINS SURVIVES AS THE
+ * FALLBACK, so this can only NARROW. A candidate whose files cannot be read is KEPT: unreadable is missing information, not evidence. A
+ * SECOND LAYER (prefer a candidate touching `src/`) WAS BUILT, MEASURED AND REMOVED — it changed the chosen PR in ZERO of the 16 multi-hit
+ * ids. Why: this isolates 8 of the 16, including 5/5 generators
  */
 export function preferImplementingPr(
   candidates: readonly PrRef[],
@@ -2550,11 +2539,10 @@ export function refusesAsPlanOnly(task: Pick<Task, "id" | "files">, files: reado
 }
 
 /**
- * Persist a VERIFIED already_satisfied credit where deriveStatus reads first (the durable store's
- * `trailer` entry), applying rung (c)'s plan-only refusal first. Without it the worker's verified
- * verdict credited only its own run, the dispatcher's projection disagreed, and the task looped:
- * W1-T3990 re-dispatched four times for $526 against #6492 (measured 2026-09-22). An unreadable file
- * list records nothing, never a guess.
+ * Persist a VERIFIED already_satisfied credit where deriveStatus reads first (the durable store's `trailer` entry), applying rung (c)'s
+ * plan-only refusal first. Without it the worker's verified verdict credited only its own run, the dispatcher's projection disagreed, and
+ * the task looped: W1-T3990 re-dispatched four times for $526 against #6492 (measured 2026-09-22). An unreadable file list records nothing,
+ * never a guess.
  */
 export function persistVerifiedCredit(
   ledgerPath: string,
@@ -2752,11 +2740,10 @@ function derivePrPrecedence(
 ): StatusProjection {
   const localMergePaths = (prNumber: number) =>
     deps.mergedPathsByPr?.get(prNumber) ?? deps.github.localMergedPaths?.(prNumber);
-  // SUPREMACY (MASTER-PLAN P9 / W1-T75): an operator correction is checked FIRST, above rungs (a)/(b)/(c). It
-  // is DECLARED credit, not INFERRED evidence, so it is EXEMPT from the ownership-assert, which guards the
-  // fuzzy search and not a human declaration. SUPREME OFFLINE (W1-T130): `applyCorrection` already resolved the
-  // ref through a real gateway call at WRITE time, so this returns BEFORE any `deps.github` call and no read
-  // result may demote it. Why: under quota exhaustion this rung re-dispatched a satisfied task
+  // SUPREMACY (MASTER-PLAN P9 / W1-T75): an operator correction is checked FIRST, above rungs (a)/(b)/(c). It is DECLARED credit, not
+  // INFERRED evidence, so it is EXEMPT from the ownership-assert, which guards the fuzzy search and not a human declaration. SUPREME
+  // OFFLINE (W1-T130): `applyCorrection` already resolved the ref through a real gateway call at WRITE time, so this returns BEFORE any
+  // `deps.github` call and no read result may demote it. Why: under quota exhaustion this rung re-dispatched a satisfied task
   const ledgerIndex = deps.ledgerIndex;
   const readCreditStore = deps.readCreditStore ?? (() => loadCreditStore(deps.creditStorePath ?? defaultCreditStorePath(deps.ledgerPath)));
   const writeCreditStore =
@@ -2780,9 +2767,8 @@ function derivePrPrecedence(
     };
   }
 
-  // W1-T951 DURABLE CREDIT RUNG — directly UNDER `correction`, which must still override a stale entry, and
-  // ABOVE every rung that reads a live PR record. That ordering is DELIVERABLE A's point: once credit is
-  // durable, resolving it again costs NO PR-record read.
+  // W1-T951 DURABLE CREDIT RUNG — directly UNDER `correction`, which must still override a stale entry, and ABOVE every rung that reads a
+  // live PR record. That ordering is DELIVERABLE A's point: once credit is durable, resolving it again costs NO PR-record read.
   const durableCredit = creditStore[task.id];
   // W1-T5552: PRs quarantined under EITHER source — no rung below may credit or re-persist one.
   const quarantinedUrls = quarantinedCreditUrls(durableCredit);
@@ -2806,11 +2792,10 @@ function derivePrPrecedence(
         (reviewedPr?.headRefOid !== undefined &&
           isPlanOnlyFilingPr(ledgerLines, entry.prUrl, ledgerIndex, reviewedPr.headRefOid));
       if (isRevalidatedPlanOnly) {
-        // durable-credit-plan-only: SUBTRACT ONLY, tied to the EXACT recorded PR — never inferred from the
-        // branch name, a task status field, or an operator override. Persisted so a LATER call with no path
-        // map in hand (the ordinary case: the map is one bounded `git log` per PASS, not every derivation)
-        // reads this mark instead of re-deriving it, and so `corroborateByBranch` and rung (c) below — reached
-        // in THIS very call once the durable rung declines — cannot silently re-persist the same known-bad PR.
+        // durable-credit-plan-only: SUBTRACT ONLY, tied to the EXACT recorded PR — never inferred from the branch name, a task status
+        // field, or an operator override. Persisted so a LATER call with no path map in hand (the ordinary case: the map is one bounded
+        // `git log` per PASS, not every derivation) reads this mark instead of re-deriving it, and so `corroborateByBranch` and rung (c)
+        // below — reached in THIS very call once the durable rung declines — cannot silently re-persist the same known-bad PR.
         creditStore = invalidateDurableCredit(creditStore, task.id, entry.source, {
           prUrl: entry.prUrl,
           prNumber: entry.prNumber,
@@ -2828,14 +2813,12 @@ function derivePrPrecedence(
         prUrl: entry.prUrl,
         prNumber: entry.prNumber,
         prState: entry.prState,
-        // DELIVERABLE B: the discoverable signal (design (iii)) — a task credited by exactly one
-        // of the two durable paths says so right here, in the SAME projection every existing
-        // caller of `merged`/`source` already reads, no second query required.
+        // DELIVERABLE B: the discoverable signal (design (iii)) — a task credited by exactly one of the two durable paths says so right
+        // here, in the SAME projection every existing caller of `merged`/`source` already reads, no second query required.
         ...(isSinglePathCredited(creditStore, task.id) ? { singlePathCredit: true as const } : {}),
       };
-      // W1-T119/W1-T179 PARITY: the durable record proves the MERGE beyond doubt, but `indeterminate` asks
-      // whether THIS cycle's read succeeded, so a dark cycle is still surfaced — from cheap flags the gateway
-      // already computed, never a NEW PR-record read.
+      // W1-T119/W1-T179 PARITY: the durable record proves the MERGE beyond doubt, but `indeterminate` asks whether THIS cycle's read
+      // succeeded, so a dark cycle is still surfaced — from cheap flags the gateway already computed, never a NEW PR-record read.
       if (deps.github.readFailed?.() || deps.github.readTruncated?.()) {
         const previous = deps.previousProjection?.(task.id);
         const now = deps.now ?? Date.now;
@@ -2904,10 +2887,9 @@ function derivePrPrecedence(
     }
   };
 
-  // (a) ledger `pr.opened` -> query that PR. A MERGED resolution returns immediately; a NON-merged one is
-  // stashed rather than returned — SIBLING CREDIT (P29(i)): a later redispatch's own closed or open PR must
-  // never permanently mask an earlier sibling run's already-merged credit found at rung (c).
-  // Why: this was the W1-T1 spin's mechanism — docs/forensics/status.md#second-pass-2026-09-06
+  // (a) ledger `pr.opened` -> query that PR. A MERGED resolution returns immediately; a NON-merged one is stashed rather than returned —
+  // SIBLING CREDIT (P29(i)): a later redispatch's own closed or open PR must never permanently mask an earlier sibling run's already-merged
+  // credit found at rung (c). Why: this was the W1-T1 spin's mechanism — docs/forensics/status.md#second-pass-2026-09-06
   let ownResult: StatusProjection | undefined;
   const openedUrl = lastPrOpened(ledgerLines, task.id, ledgerIndex);
   if (openedUrl) {
@@ -2922,10 +2904,9 @@ function derivePrPrecedence(
     }
   }
 
-  // (b) explicit `pr:` field — W1-T116: ALWAYS consulted, even when (a) captured a non-merged result. THE
-  // INVARIANT: an open-PR ledger claim is the WEAKEST evidence in the system and must never outrank a
-  // VERIFIED-MERGED credit found anywhere else. A non-merged (b) result still never displaces an existing one.
-  // Why: docs/forensics/status.md#second-pass-2026-09-06
+  // (b) explicit `pr:` field — W1-T116: ALWAYS consulted, even when (a) captured a non-merged result. THE INVARIANT: an open-PR ledger
+  // claim is the WEAKEST evidence in the system and must never outrank a VERIFIED-MERGED credit found anywhere else. A non-merged (b)
+  // result still never displaces an existing one. Why: docs/forensics/status.md#second-pass-2026-09-06
   if (task.pr !== undefined) {
     const pr = deps.github.prByRef(task.pr);
     if (pr) {
@@ -2938,13 +2919,12 @@ function derivePrPrecedence(
     }
   }
 
-  // (c) a merged PR carrying the anchored `Remudero-Task:` trailer — ownership-asserted and correction-aware
-  // (P16 / W1-T69). deriveStatus GATES DISPATCH, so a false credit makes the daemon BUILD against an unmet dep.
-  // SIBLING CREDIT (P29(i)): reached even when (a)/(b) captured a non-merged result, ownership assert UNCHANGED.
-  // (c2) HEAD-BRANCH CORROBORATION (W1-T256): rung (c) reads the eventually-consistent BODY index, where an
-  // exit-0 EMPTY result is INDETERMINATE rather than "not merged", so corroborate deterministically by head
-  // branch and RE-ASSERT ownership. null on FAILURE and [] on a genuine miss keep the two apart.
-  // Why: one body-index miss caused four spurious 07-24 re-dispatches
+  // (c) a merged PR carrying the anchored `Remudero-Task:` trailer — ownership-asserted and correction-aware (P16 / W1-T69). deriveStatus
+  // GATES DISPATCH, so a false credit makes the daemon BUILD against an unmet dep. SIBLING CREDIT (P29(i)): reached even when (a)/(b)
+  // captured a non-merged result, ownership assert UNCHANGED. (c2) HEAD-BRANCH CORROBORATION (W1-T256): rung (c) reads the
+  // eventually-consistent BODY index, where an exit-0 EMPTY result is INDETERMINATE rather than "not merged", so corroborate
+  // deterministically by head branch and RE-ASSERT ownership. null on FAILURE and [] on a genuine miss keep the two apart. Why: one
+  // body-index miss caused four spurious 07-24 re-dispatches
   const changedFilesByPr = new Map<string, string[] | undefined>();
   const changedFiles = (pr: PrRef): string[] | undefined => {
     if (!changedFilesByPr.has(pr.url)) changedFilesByPr.set(pr.url, deps.github.changedFiles?.(pr.url));
@@ -2965,10 +2945,9 @@ function derivePrPrecedence(
     const cands = deps.mergedHeadBranches?.(task.id) ?? deps.github.findMergedByHeadBranch?.(task.id);
     if (!cands) return undefined; // null (read failed → W1-T119) or method absent (fixture) — skip
     const debunked = debunkedTrailerUrls(ledgerLines, task.id, ledgerIndex);
-    // W1-T3996: the durable rung above may have JUST quarantined this exact PR this very call (or on a
-    // previous one) — without this, a plan-only filing whose ledger row carries no `plan_only` marker
-    // would sail past `isPlanOnlyFilingPr` below and get re-persisted in the SAME projection that just
-    // refused it, undoing the revalidation before this function even returns. W1-T5552: under EITHER source.
+    // W1-T3996: the durable rung above may have JUST quarantined this exact PR this very call (or on a previous one) — without this, a
+    // plan-only filing whose ledger row carries no `plan_only` marker would sail past `isPlanOnlyFilingPr` below and get re-persisted in
+    // the SAME projection that just refused it, undoing the revalidation before this function even returns. W1-T5552: under EITHER source.
     const planOnlyByDiff = (pr: PrRef): boolean => {
       const files = localMergePaths(pr.number) ?? changedFiles(pr);
       return files !== undefined && refusesAsPlanOnly(task, files);
@@ -2981,9 +2960,8 @@ function derivePrPrecedence(
         !quarantinedUrls.has(pr.url) &&
         // W1-T5353: an overridden pairing neither credits nor persists.
         !overrides.excludes(pr.number) &&
-        // W1-T1004: this rung had NO plan-only guard at all before — a filing PR dispatched from this task's
-        // OWN worktree, which the retro, triage and plan flows reuse, would otherwise credit the task it just
-        // filed unconditionally.
+        // W1-T1004: this rung had NO plan-only guard at all before — a filing PR dispatched from this task's OWN worktree, which the retro,
+        // triage and plan flows reuse, would otherwise credit the task it just filed unconditionally.
         !isPlanOnlyFilingPr(ledgerLines, pr.url, ledgerIndex, reviewHead(pr)) &&
         !planOnlyByDiff(pr),
     );
@@ -3016,16 +2994,14 @@ function derivePrPrecedence(
       : undefined;
   };
 
-  // W1-T3763: projectPlan captures the batched gateway's merged rows once before its task loop. Using that
-  // lookup here keeps body-first/commit-fallback credit semantics while avoiding one full merged-body scan per
-  // task. Standalone derivations and non-batched gateways have no captured lookup, so their established path
-  // remains the direct query.
+  // W1-T3763: projectPlan captures the batched gateway's merged rows once before its task loop. Using that lookup here keeps
+  // body-first/commit-fallback credit semantics while avoiding one full merged-body scan per task. Standalone derivations and non-batched
+  // gateways have no captured lookup, so their established path remains the direct query.
   const firstTrailerPr = deps.mergedTrailerLookup ? deps.mergedTrailerLookup(task.id) : deps.github.findMergedByTrailer(task.id);
-  // W1-T5353: an OVERRIDDEN trailer hit is not this task's answer, but a later merge carrying the same trailer may
-  // be — so widen to every trailered candidate (newest first) and take the first pairing the override leaves
-  // standing. Paid ONLY when an override actually names the first hit. None standing reads as no hit at all.
-  // W1-T5552: a QUARANTINED hit is skipped the same way, so an older build behind it still answers
-  // (W1-T2318: build #2972, then plan-only amendment #3059).
+  // W1-T5353: an OVERRIDDEN trailer hit is not this task's answer, but a later merge carrying the same trailer may be — so widen to every
+  // trailered candidate (newest first) and take the first pairing the override leaves standing. Paid ONLY when an override actually names
+  // the first hit. None standing reads as no hit at all. W1-T5552: a QUARANTINED hit is skipped the same way, so an older build behind it
+  // still answers (W1-T2318: build #2972, then plan-only amendment #3059).
   const skipsTrailerPr = (pr: PrRef): boolean => overrides.excludes(pr.number) || quarantinedUrls.has(pr.url);
   const trailerPr =
     firstTrailerPr && skipsTrailerPr(firstTrailerPr)
@@ -3042,8 +3018,7 @@ function derivePrPrecedence(
     // `ownsOwnRunBranch`, unlike the diff-based refusal below — a filing PR dispatched from this task's OWN run
     // branch sits on that branch too, so that test would wave it through by construction.
     const planOnlyFilingRefusal = wouldCredit && isPlanOnlyFilingPr(ledgerLines, trailerPr.url, ledgerIndex, reviewHead(trailerPr));
-    // W1-T413: the DIFF-BASED plan-only refusal, for any hit that would otherwise credit and that the ledger
-    // check did not refuse.
+    // W1-T413: the DIFF-BASED plan-only refusal, for any hit that would otherwise credit and that the ledger check did not refuse.
     const planOnlyDiffRefusal =
       wouldCredit && !planOnlyFilingRefusal
         ? (() => {
@@ -3051,12 +3026,11 @@ function derivePrPrecedence(
             // definition, so the one-git-log map answers for exactly the population that matters.
             const local = localMergePaths(trailerPr.number);
             if (local && local.length > 0) return refusesAsPlanOnly(task, local);
-            // ⚠ NO LOCAL ANSWER: FALL BACK TO EXACTLY THE PRE-W1-T3067 BEHAVIOUR, INCLUDING THE
-            // SHORTCUT. That shortcut is a TESTED COST GUARANTEE, not an oversight — "a worker's own
-            // run- branch credits without ever reading the changed-file list" is an existing test,
-            // and `deriveStatus` runs once per plan task (~1,400 a pass). Paying a GitHub call here
-            // would trade a rare wrong credit for 1,400 requests. So the fix is NARROW: the shortcut
-            // no longer decides when free local evidence exists, and is untouched when it does not.
+            // ⚠ NO LOCAL ANSWER: FALL BACK TO EXACTLY THE PRE-W1-T3067 BEHAVIOUR, INCLUDING THE SHORTCUT. That shortcut is a TESTED COST
+            // GUARANTEE, not an oversight — "a worker's own run- branch credits without ever reading the changed-file list" is an existing
+            // test, and `deriveStatus` runs once per plan task (~1,400 a pass). Paying a GitHub call here would trade a rare wrong credit
+            // for 1,400 requests. So the fix is NARROW: the shortcut no longer decides when free local evidence exists, and is untouched
+            // when it does not.
             if (ownsOwnRunBranch(head, task.id)) return false;
             if (changedFilesByPr.has(trailerPr.url)) return refusesAsPlanOnly(task, changedFilesByPr.get(trailerPr.url) ?? []);
             const files = deps.github.changedFiles?.(trailerPr.url);
@@ -3103,18 +3077,16 @@ function derivePrPrecedence(
     }
   }
 
-  // (c2, continued) The trailer search credited nothing — empty, debunked, or foreign with an own PR — so
-  // corroborate by head branch first. A merged, ownership-asserted branch hit is a sibling credit exactly like
-  // rung (c)'s, and WINS over (a)/(b)'s non-merged `ownResult`.
+  // (c2, continued) The trailer search credited nothing — empty, debunked, or foreign with an own PR — so corroborate by head branch first.
+  // A merged, ownership-asserted branch hit is a sibling credit exactly like rung (c)'s, and WINS over (a)/(b)'s non-merged `ownResult`.
   const branchCredit = corroborateByBranch();
   if (branchCredit) return branchCredit;
 
   // No merged sibling credit found: fall back to (a)/(b)'s own non-merged resolution.
   if (ownResult) return ownResult;
 
-  // (c3) Nothing merged anywhere and NO association of this task's own — the one state in which an open PR the
-  // ledger never recorded is the best evidence available. Strictly BELOW every rung above, so it only ever
-  // fills a hole.
+  // (c3) Nothing merged anywhere and NO association of this task's own — the one state in which an open PR the ledger never recorded is the
+  // best evidence available. Strictly BELOW every rung above, so it only ever fills a hole.
   const openCredit = corroborateOpenByBranch();
   if (openCredit) return openCredit;
 
@@ -3137,8 +3109,7 @@ function derivePrPrecedence(
         githubUnobservableSince: previous.githubUnobservableSince ?? new Date(now()).toISOString(),
       };
     }
-    // No prior observation to fall back on (this task has never been seen) — nothing to keep monotonic, so the
-    // pre-W1-T179 shape stands.
+    // No prior observation to fall back on (this task has never been seen) — nothing to keep monotonic, so the pre-W1-T179 shape stands.
     return {
       taskId: task.id,
       status: "queued",
@@ -3526,8 +3497,7 @@ function environmentChangedSince(
       afterShas.push(line.head_sha);
     }
   }
-  // No known code at block time (its boot may have rotated away): only the host or the cooldown can
-  // release it, never a guess.
+  // No known code at block time (its boot may have rotated away): only the host or the cooldown can release it, never a guess.
   return before !== undefined && afterShas.some((sha) => sha !== before.sha);
 }
 
@@ -3739,8 +3709,7 @@ export function independentFailureLatch(
 ): { blocked: boolean; release?: IndependentBlockRelease; retryAtMs?: number; hold?: "identical-refusal" } {
   let retryAtMs: number | undefined;
   let last: "run" | "blocked" | "admission_refused" | "inflight_deferral" | "credit_refused" | undefined;
-  // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental
-  // blocks, and when the latest one landed.
+  // W1-T4597: the stage each run's verdict named, the current streak of consecutive environmental blocks, and when the latest one landed.
   const stageByRun = new Map<string, unknown>();
   const causeByRun = new Map<string, unknown>();
   const environmentalRuns = new Set<string>();
@@ -4123,11 +4092,10 @@ export function deriveStatus(task: Task, deps: DeriveDeps): StatusProjection {
     projection.armedAwaitingMerge = true;
   }
 
-  // W1-T507: the OTHER reason a row needs a person — a task filed `verify: human`. Three call sites treat that
-  // as an EXCLUSION from machine attention and nothing else, so nothing before this point tells a person such a
-  // task is theirs. COMPUTED HERE rather than at the projectPlan level: a pure function of `task` plus this
-  // call's own resolved state, which keeps every caller DERIVATION-EQUIVALENT. `merged` is always false here,
-  // so only `indeterminate` needs checking — flagging off an unread state is the fail-open direction W1-T119
+  // W1-T507: the OTHER reason a row needs a person — a task filed `verify: human`. Three call sites treat that as an EXCLUSION from machine
+  // attention and nothing else, so nothing before this point tells a person such a task is theirs. COMPUTED HERE rather than at the
+  // projectPlan level: a pure function of `task` plus this call's own resolved state, which keeps every caller DERIVATION-EQUIVALENT.
+  // `merged` is always false here, so only `indeterminate` needs checking — flagging off an unread state is the fail-open direction W1-T119
   // prevents.
   if (task.verify === "human" && !projection.indeterminate) {
     projection.verifyHumanPending = true;
@@ -4198,12 +4166,11 @@ export function prOwningTaskIds(pr: Pick<PrRef, "headRefName" | "body">): string
 }
 
 /**
- * A task's proof-derived symbols paired with every path the task declared. W1-T506 WIDENED THIS FROM
- * `grep:`-ONLY, which was dialect-gated and getting worse as convention moves proofs to `unit test:`, whose
- * body carries a TITLE and never a path; `files:` supplies one for EVERY task. WHY THE PROOF TEXT AND NOT THE
- * FILE PATH ALONE: the cheap predicate was measured and REJECTED — a task naming a busy file is flagged by a
- * file that moves daily, while a proof pattern is forced by the linter to be distinctive.
- * Why: both motivating cases were all-`unit test:` and invisible to the old predicate
+ * A task's proof-derived symbols paired with every path the task declared. W1-T506 WIDENED THIS FROM `grep:`-ONLY, which was dialect-gated
+ * and getting worse as convention moves proofs to `unit test:`, whose body carries a TITLE and never a path; `files:` supplies one for
+ * EVERY task. WHY THE PROOF TEXT AND NOT THE FILE PATH ALONE: the cheap predicate was measured and REJECTED — a task naming a busy file is
+ * flagged by a file that moves daily, while a proof pattern is forced by the linter to be distinctive. Why: both motivating cases were
+ * all-`unit test:` and invisible to the old predicate
  */
 export function proofGrepTargets(task: Task): Array<{ symbol: string; path: string }> {
   const declared = task.files ?? [];
@@ -4231,12 +4198,11 @@ export function proofGrepTargets(task: Task): Array<{ symbol: string; path: stri
 }
 
 /**
- * The evidence that this task's substance shipped under a DIFFERENT task's trailer, or `undefined`. FOUR
- * OUTCOMES ARE DELIBERATELY COLLAPSED TO "NO EVIDENCE": `opts.merged` contradicts a stronger signal — and THIS
- * GUARD LIVES HERE, NOT ONLY AT THE CALL SITE (W1-T506); a commit with THIS task's trailer is CREDIT; one with
- * NO trailer is W1-T458's territory; and a `null` search is a FAILED READ. THE OLDEST QUALIFYING COMMIT WINS,
- * the search returning newest-first, so the first hit would credit whichever task most recently touched the
- * symbol rather than the one that introduced it.
+ * The evidence that this task's substance shipped under a DIFFERENT task's trailer, or `undefined`. FOUR OUTCOMES ARE DELIBERATELY
+ * COLLAPSED TO "NO EVIDENCE": `opts.merged` contradicts a stronger signal — and THIS GUARD LIVES HERE, NOT ONLY AT THE CALL SITE (W1-T506);
+ * a commit with THIS task's trailer is CREDIT; one with NO trailer is W1-T458's territory; and a `null` search is a FAILED READ. THE OLDEST
+ * QUALIFYING COMMIT WINS, the search returning newest-first, so the first hit would credit whichever task most recently touched the symbol
+ * rather than the one that introduced it.
  */
 export function findSupersessionEvidence(
   task: Task,
@@ -4447,8 +4413,7 @@ export function buildCommitTrailerIndex(opts: {
       const token = (body ?? "").match(TRAILER_RE)?.[1];
       const taskId = token && TASK_ID_TRAILER_RE.test(token) ? token : undefined;
       if (commit) records.push({ sha: commit, subject, body: body ?? "", ...(taskId ? { taskId } : {}) });
-      // THE GRAMMAR CHECK IS LOAD-BEARING, not defensive tidiness: without it every run-id trailer becomes an
-      // indexed "task".
+      // THE GRAMMAR CHECK IS LOAD-BEARING, not defensive tidiness: without it every run-id trailer becomes an indexed "task".
       if (!taskId) continue;
       const number = prNumberFromSquashSubject(subject);
       if (number === undefined) continue;
@@ -4604,10 +4569,9 @@ export function projectPlan(
   const readsEndedAt = phaseNow?.() ?? 0;
   let githubReadMs = 0;
   let githubReadRecords = 0;
-  // BATCHED rung (c2) CORROBORATION (W1-T257): the per-task corroboration fires for EVERY uncredited task on
-  // EVERY projection — the 07-23 GraphQL-exhaustion multiplier. Fetch every merged PR's head ref ONCE and match
-  // CLIENT-SIDE, on the STRUCTURED ref. A FAILED batch yields `null` for every task, so derivation falls back
-  // per-task and, failing that, W1-T119 defers.
+  // BATCHED rung (c2) CORROBORATION (W1-T257): the per-task corroboration fires for EVERY uncredited task on EVERY projection — the 07-23
+  // GraphQL-exhaustion multiplier. Fetch every merged PR's head ref ONCE and match CLIENT-SIDE, on the STRUCTURED ref. A FAILED batch
+  // yields `null` for every task, so derivation falls back per-task and, failing that, W1-T119 defers.
   const mergedReadAt = phaseNow?.() ?? 0;
   const allMerged = effectiveDeps.github.listMergedHeadBranches?.();
   if (phaseNow) { githubReadMs += phaseNow() - mergedReadAt; githubReadRecords += allMerged?.length ?? 0; }
@@ -4650,11 +4614,10 @@ export function projectPlan(
   const allOpen = effectiveDeps.github.listOpenHeadBranches?.();
   if (phaseNow) { githubReadMs += phaseNow() - openReadAt; githubReadRecords += allOpen?.length ?? 0; }
   if (allOpen !== undefined) {
-    // W1-T3144: one board read, two consumers. Dispatch's WIP governor needs every open PR, while
-    // the projection below intentionally indexes only plan tasks. Hand the already-fetched batch
-    // outward before grouping; never reconstruct board depth from the smaller task-indexed Map.
-    // W1-T4465: the FULL rows, not merely their count, so the governor's ownership split (design
-    // (i)) can read each PR's `headRefName` off this SAME fetch.
+    // W1-T3144: one board read, two consumers. Dispatch's WIP governor needs every open PR, while the projection below intentionally
+    // indexes only plan tasks. Hand the already-fetched batch outward before grouping; never reconstruct board depth from the smaller
+    // task-indexed Map. W1-T4465: the FULL rows, not merely their count, so the governor's ownership split (design (i)) can read each PR's
+    // `headRefName` off this SAME fetch.
     effectiveDeps.observeOpenPrCount?.(allOpen === null ? undefined : allOpen);
     let openByTask: Map<string, PrRef[]> | null = null;
     if (allOpen !== null) {
@@ -4677,10 +4640,9 @@ export function projectPlan(
     openForSiblings = allOpen ?? undefined;
   }
   const byId = new Map<string, StatusProjection>();
-  // W1-T17686: the open-sibling check asks every open PR's changed files for every task, so one pass asked
-  // tasks x open PRs times (169,280 calls for 2,800 tasks and 40 open PRs, each a cross-thread round trip in
-  // the board worker). The answer is a property of the PR, not the task: held per url for this pass, as
-  // deriveStatus's changedFilesByPr is, and asked again by the next pass.
+  // W1-T17686: the open-sibling check asks every open PR's changed files for every task, so one pass asked tasks x open PRs times (169,280
+  // calls for 2,800 tasks and 40 open PRs, each a cross-thread round trip in the board worker). The answer is a property of the PR, not the
+  // task: held per url for this pass, as deriveStatus's changedFilesByPr is, and asked again by the next pass.
   const passChangedFiles = siblingChangedFilesOf(effectiveDeps.github);
   const creditedMergedPhase: ProjectPlanPhase = { ms: 0, records: 0 };
   const openPhase: ProjectPlanPhase = { ms: 0, records: 0 };
@@ -4737,11 +4699,10 @@ export function projectPlan(
       if (evidence) byId.set(task.id, { ...projection, supersededBy: evidence });
     }
   }
-  // TASK-LESS ESCALATIONS (W1-T283): the loop above is a function of plan.tasks ALONE, so an escalation whose
-  // `task_id` names no plan task had no row to attach to — the panel read "nothing needs you" while dozens were
-  // open. A SECOND, INDEPENDENT source. An id the plan DOES own is skipped.
-  // An in-place selection edit rebinds the same issue URL to its delivered digest.
-  // Pending observations must not change what an operator acknowledges on the board.
+  // TASK-LESS ESCALATIONS (W1-T283): the loop above is a function of plan.tasks ALONE, so an escalation whose `task_id` names no plan task
+  // had no row to attach to — the panel read "nothing needs you" while dozens were open. A SECOND, INDEPENDENT source. An id the plan DOES
+  // own is skipped. An in-place selection edit rebinds the same issue URL to its delivered digest. Pending observations must not change
+  // what an operator acknowledges on the board.
   const primaryShadowCurrent = new Map<string, string>();
   // A published edit follows its issue's actual creation; each bucket preserves append order.
   for (const row of [...indexedStepRows(ledgerLinesOnce, "escalation.issue_opened", ledgerIndex),
@@ -4778,10 +4739,9 @@ export function projectPlan(
       note: "Machine-owned projection derived from GitHub. tasks.yaml is never rewritten.",
       tasks: Object.fromEntries([...byId].map(([id, p]) => [id, p])),
     };
-    // ATOMIC WRITE: four call sites share this path and a 250ms-polled reader can land mid-write. A torn read
-    // parses as garbage and the reader fails soft to `undefined`, silently discarding the very "last
-    // successfully observed projection" W1-T179 depends on. Temp file then rename, salted by pid and a random
-    // suffix so two writers never collide.
+    // ATOMIC WRITE: four call sites share this path and a 250ms-polled reader can land mid-write. A torn read parses as garbage and the
+    // reader fails soft to `undefined`, silently discarding the very "last successfully observed projection" W1-T179 depends on. Temp file
+    // then rename, salted by pid and a random suffix so two writers never collide.
     const tmpPath = `${cachePath}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
     fs.writeFileSync(tmpPath, JSON.stringify(projection, null, 2) + "\n");
     fs.renameSync(tmpPath, cachePath);
@@ -4804,10 +4764,9 @@ function readCachedProjections(cachePath: string): Map<string, StatusProjection>
 }
 
 /**
- * W1-T2399 — THE THREE READINGS THAT USED TO COLLAPSE INTO ONE `undefined`: no required contexts, an empty
- * list, and a read that FAILED OUTRIGHT. The caller sets one boolean from it, so a repo-wide outage was
- * reported as a claim about the PR's own checks. The same split W1-T2370 made between `unverifiable` and
- * `refuted`. FAIL-SOFT IS UNCHANGED (W1-T176 (ii) is NOT reopened).
+ * W1-T2399 — THE THREE READINGS THAT USED TO COLLAPSE INTO ONE `undefined`: no required contexts, an empty list, and a read that FAILED
+ * OUTRIGHT. The caller sets one boolean from it, so a repo-wide outage was reported as a claim about the PR's own checks. The same split
+ * W1-T2370 made between `unverifiable` and `refuted`. FAIL-SOFT IS UNCHANGED (W1-T176 (ii) is NOT reopened).
  */
 export type RequiredContextsRead =
   | { kind: "contexts"; contexts: string[] }
@@ -4956,9 +4915,8 @@ export function ghGateway(
 ): GitHub {
   const slug = `${owner}/${repo}`;
   const localPathsCwd = opts.cwd ?? (opts.exec === undefined ? process.cwd() : undefined);
-  // W1-T2387 — THE COMMIT SURFACE, MEMOIZED AND LAZY: built at most ONCE per gateway instance and only once a
-  // task has missed on the body surface. NOT TTL'd, commits being append-only, so a stale index can only LACK a
-  // very recent merge — the case the body surface answers.
+  // W1-T2387 — THE COMMIT SURFACE, MEMOIZED AND LAZY: built at most ONCE per gateway instance and only once a task has missed on the body
+  // surface. NOT TTL'd, commits being append-only, so a stale index can only LACK a very recent merge — the case the body surface answers.
   const trailerSource = opts.commitTrailerIndex ?? buildCommitTrailerIndex({ slug });
   let commitIndex: Map<string, PrRef[]> | null | undefined;
   const commitTrailerFallback = (taskId: string): PrRef[] => {
@@ -5089,9 +5047,8 @@ export function ghGateway(
       return commitTrailerFallback(taskId).slice(0, TRAILER_ALL_LIMIT);
     },
     findMergedByHeadBranch(taskId) {
-      // W1-T256's STRUCTURED qualifier. Fuzzy, since a prefix can over-match, so the head ref rides along and
-      // the caller re-asserts ownership. REST's search result carries no head field, being an Issue shape, so
-      // each bounded hit pays one more read to recover it.
+      // W1-T256's STRUCTURED qualifier. Fuzzy, since a prefix can over-match, so the head ref rides along and the caller re-asserts
+      // ownership. REST's search result carries no head field, being an Issue shape, so each bounded hit pays one more read to recover it.
       const hits = searchMergedPrs(`head:run-${taskId}-`, 10);
       if (hits === null) return null;
       return hits.map((h) => {
@@ -5164,9 +5121,8 @@ export function ghGateway(
       if (!attempted) return "not_attempted";
       return failed ? "failed" : "ok";
     },
-    // Shares the same sticky flag as `readFailed()` (W1-T119's "one outage taints every read since"
-    // discipline): this per-task gateway makes one call per query, so there is no separate batched issue fetch
-    // to distinguish.
+    // Shares the same sticky flag as `readFailed()` (W1-T119's "one outage taints every read since" discipline): this per-task gateway
+    // makes one call per query, so there is no separate batched issue fetch to distinguish.
     issueReadFailed() {
       return failed;
     },
@@ -5225,11 +5181,10 @@ function reviewStateFromCombinedStatus(raw: { statuses?: Array<{ context?: strin
 }
 
 /**
- * W1-T1005: the process-lifetime {@link GhCallPacer} every gateway shares when its caller omits `opts.pacer`.
- * Module scope, not function scope, is what makes "shared" true — a pacer per construction gives each gateway
- * its own gap state, which is the defect under a new name. ITS BLOCKING WAIT IS REAL EVERYWHERE EXCEPT UNDER
- * THE NODE TEST RUNNER: measured on test/status.test.ts alone, 1.3s before this existed, 64.4s with a plain
- * default.
+ * W1-T1005: the process-lifetime {@link GhCallPacer} every gateway shares when its caller omits `opts.pacer`. Module scope, not function
+ * scope, is what makes "shared" true — a pacer per construction gives each gateway its own gap state, which is the defect under a new name.
+ * ITS BLOCKING WAIT IS REAL EVERYWHERE EXCEPT UNDER THE NODE TEST RUNNER: measured on test/status.test.ts alone, 1.3s before this existed,
+ * 64.4s with a plain default.
  */
 let defaultGhCallPacer: GhCallPacer | undefined;
 
@@ -5241,10 +5196,9 @@ export function resetDefaultGhCallPacerForTest(pacer?: GhCallPacer): void {
 }
 
 // ── W1-T2440 — THE PRE-WARM'S WALK, OFF THE REQUEST-SERVING THREAD ──────────────────────────
-// `GitHub.warm?(): void` is fire-and-forget. The two index builders can block the process for 18-22s,
-// and widening the signature to a promise reaches unowned implementers and callers. Move the walk to an
-// OS thread and reuse the exported fetch helpers. This file loads twice; `isMainThread`/`workerData`
-// selects the branch, and structured-cloned `workerData` keeps injected execs on the sync path.
+// `GitHub.warm?(): void` is fire-and-forget. The two index builders can block the process for 18-22s, and widening the signature to a
+// promise reaches unowned implementers and callers. Move the walk to an OS thread and reuse the exported fetch helpers. This file loads
+// twice; `isMainThread`/`workerData` selects the branch, and structured-cloned `workerData` keeps injected execs on the sync path.
 /** W1-T14998 — needs-human issues filed by the fleet and legacy issues on the code repository. Each
  *  repository walks its own delta from `known` rows whose URL names it, so equal issue numbers never share a stop test. */
 export function fetchEscalationIssuesRest(owner: string, repo: string, fetch: Parameters<typeof fetchLabelledIssuesRest>[3],
@@ -5350,9 +5304,8 @@ function withHeldClosed(outcome: PrewarmChannelOutcome<BoardPrRest>, held: Reado
  *  calls it on the main thread, which keeps that fallback binary-aware and gives every line real coverage. */
 function runPrewarmChannelsSync(req: PrewarmWorkerRequest): PrewarmWorkerResponse {
   if (!isMainThread && req.budget !== undefined) configureGithubInstallationBudget(installationBudgetForThread(req.budget, systemClock));
-  // Its OWN pacer, not the main thread's module-scoped default — a `Worker` has its own heap, so the two cannot
-  // share one gap-tracking object. Priced, not hidden: a narrower rate-limit exposure, worth a follow-up, never
-  // a reason to keep the walk on the serving thread.
+  // Its OWN pacer, not the main thread's module-scoped default — a `Worker` has its own heap, so the two cannot share one gap-tracking
+  // object. Priced, not hidden: a narrower rate-limit exposure, worth a follow-up, never a reason to keep the walk on the serving thread.
   const walkPacer = createGhCallPacer(isTestRunner() ? { sleepSync: () => {} } : {});
   const runSync = (args: string[]): string =>
     ghExecFile(req.ghBin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: GH_CALL_TIMEOUT_MS });
@@ -5464,8 +5417,7 @@ export function buildBatchedGithub(
     exec?: (args: string[]) => string;
     /** W1-T2387: injectable stand-in for the real `git log` read; mirrors {@link ghGateway}'s own seam. */
     commitTrailerIndex?: CommitTrailerIndexReader;
-    /** Observability hook: changes and failures keep full rows; every successful read is counted
-     *  in a five-minute rollup (W1-T4480). */
+    /** Observability hook: changes and failures keep full rows; every successful read is counted in a five-minute rollup (W1-T4480). */
     log?: (event: string, extra?: Record<string, unknown>) => void;
     /** INJECTABLE stand-in for the batched escalation-issue fetch (W1-T182), mirroring `fetchAll`'s role for
      *  PRs — a fixture array or a throwing fake proves the join is O(1) and fails closed, without shelling. */
@@ -5496,12 +5448,10 @@ export function buildBatchedGithub(
   } = {},
 ): GitHub {
   const ttlMs = opts.ttlMs ?? 15_000;
-  // W1-T2323: A CACHE MUST SERVE FOR AT LEAST AS LONG AS IT COST TO BUILD. WHAT IT DOES NOT BUY, SAID PLAINLY:
-  // the expensive walks are the FULL ones, and they come from COLD GATEWAY INSTANCES, not from TTL expiry, so
-  // this DOES NOT REDUCE THAT COUNT. ONE FLOOR PER HALF, NOT ONE PER GATEWAY: a SHARED floor would let the
-  // merged walk's duration govern the open clock. `ttlMs === 0` IS EXEMPT ON BOTH HALVES, being the suite's
-  // never-cache idiom (#2998's carve-out). Why: the measured per-half walk costs are in
-  // docs/forensics/status.md
+  // W1-T2323: A CACHE MUST SERVE FOR AT LEAST AS LONG AS IT COST TO BUILD. WHAT IT DOES NOT BUY, SAID PLAINLY: the expensive walks are the
+  // FULL ones, and they come from COLD GATEWAY INSTANCES, not from TTL expiry, so this DOES NOT REDUCE THAT COUNT. ONE FLOOR PER HALF, NOT
+  // ONE PER GATEWAY: a SHARED floor would let the merged walk's duration govern the open clock. `ttlMs === 0` IS EXEMPT ON BOTH HALVES,
+  // being the suite's never-cache idiom (#2998's carve-out). Why: the measured per-half walk costs are in docs/forensics/status.md
   const mergedTtlMs = opts.mergedTtlMs ?? ttlMs;
   let openFetchDurationMs = 0;
   let mergedFetchDurationMs = 0;
@@ -5532,9 +5482,8 @@ export function buildBatchedGithub(
       writtenFetches.set(half, { mode, truncated });
     }
   };
-  // W1-T4771: off-loop mode (serve). The pacer it runs under refuses rather than sleeping the thread, and a due
-  // read is only ever REQUESTED of the background walk, at most once per `warmRetryGapMs`, so a walk that keeps
-  // failing is not respawned by every board read.
+  // W1-T4771: off-loop mode (serve). The pacer it runs under refuses rather than sleeping the thread, and a due read is only ever REQUESTED
+  // of the background walk, at most once per `warmRetryGapMs`, so a walk that keeps failing is not respawned by every board read.
   let offLoop = opts.offLoop ?? false;
   const offLoopPacer = createNonBlockingGhCallPacer();
   const activePacer = (injected: boolean): GhCallPacer => (offLoop && !injected ? offLoopPacer : pacer);
@@ -5574,20 +5523,18 @@ export function buildBatchedGithub(
     if (!openOutcome && !mergedOutcome) return "not_attempted";
     return lastFetchFailed() ? "failed" : "ok";
   };
-  // W1-T415: set on every fetch this default performs; an INJECTED `opts.fetchAll` never touches it, leaving it
-  // `false`. W1-T2323: retained PER HALF, since a later untruncated refresh of one must not clear a truncation
-  // the other still carries. The accessor reports their OR.
+  // W1-T415: set on every fetch this default performs; an INJECTED `opts.fetchAll` never touches it, leaving it `false`. W1-T2323: retained
+  // PER HALF, since a later untruncated refresh of one must not clear a truncation the other still carries. The accessor reports their OR.
   let lastOpenTruncated = false;
   let lastClosedTruncated = false;
   let lastClosedFloor: string | undefined;
   const lastFetchTruncated = (): boolean => lastOpenTruncated || lastClosedTruncated;
   const run =
     opts.exec ??
-    // 3rd fd is `pipe` (W1-T119), not `ignore` — the stderr-capture fix, so this gateway's failure reason is
-    // real rather than always "unknown". maxBuffer is 64 MiB (W1-T181), and `timeout` bounds the call the
-    // 2026-08-13 hour-long sweep was parked on. W1-T2440: the binary comes from `opts.ghBin`, since this
-    // closure is EVERY synchronous call made OUTSIDE the warm worker — a test that sets it must get the SAME
-    // fake binary here, or a read landing between warms reaches the real one.
+    // 3rd fd is `pipe` (W1-T119), not `ignore` — the stderr-capture fix, so this gateway's failure reason is real rather than always
+    // "unknown". maxBuffer is 64 MiB (W1-T181), and `timeout` bounds the call the 2026-08-13 hour-long sweep was parked on. W1-T2440: the
+    // binary comes from `opts.ghBin`, since this closure is EVERY synchronous call made OUTSIDE the warm worker — a test that sets it must
+    // get the SAME fake binary here, or a read landing between warms reaches the real one.
     ((args: string[]) =>
       ghExecFile(opts.ghBin ?? "gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: GH_CALL_TIMEOUT_MS }));
   // W1-T265: the cross-refresh row cache the REST delta stops against, held at gateway scope rather than inside
@@ -5615,11 +5562,10 @@ export function buildBatchedGithub(
    *  per gateway rather than once per task. */
   const changedFilesByUrl = new Map<string, string[] | null>();
   /**
-   * W1-T914: per-URL memo for {@link GitHub.reviewState}, TTL-matched to the index's own clock for an OPEN row.
-   * W1-T2217 tried memoising a terminal row forever; W1-T2235 found that memo UNREACHABLE for exactly those
-   * rows, the guard consulting the cached state only on a cache HIT, so a terminal row fell through to a call
-   * keyed on a branch name GitHub deletes on merge — a 404 the catch never cached. The fix: a MERGED or CLOSED
-   * row never reaches this cache at all.
+   * W1-T914: per-URL memo for {@link GitHub.reviewState}, TTL-matched to the index's own clock for an OPEN row. W1-T2217 tried memoising a
+   * terminal row forever; W1-T2235 found that memo UNREACHABLE for exactly those rows, the guard consulting the cached state only on a
+   * cache HIT, so a terminal row fell through to a call keyed on a branch name GitHub deletes on merge — a 404 the catch never cached. The
+   * fix: a MERGED or CLOSED row never reaches this cache at all.
    */
   const reviewStateCache = new Map<string, { at: number; state: ReviewStateValue }>();
   const reviewsWarmInFlight = new Set<string>();
@@ -5628,10 +5574,9 @@ export function buildBatchedGithub(
    *  `opts.fetchAll` never reaches it. Why: welded together, `listOpenHeadBranches` paid a 26-request closed
    *  walk for the 1 request it reads */
   const restFetchHalf = (half: BoardFetchHalf): BatchedPr[] => {
-      // W1-T265: REST, not the CLI's all-states list verb, which is implemented over GraphQL and MEASURED at 12
-      // GraphQL points and 2,888,862 bytes per call for this repo's 687 PRs — at a 15 s TTL, one console tab
-      // drove ~58% of the account's whole GraphQL budget, and when it ran out long-merged tasks stayed pinned
-      // at the head of UP NEXT. The three decoration fields still ride the SAME fetch.
+      // W1-T265: REST, not the CLI's all-states list verb, which is implemented over GraphQL and MEASURED at 12 GraphQL points and
+      // 2,888,862 bytes per call for this repo's 687 PRs — at a 15 s TTL, one console tab drove ~58% of the account's whole GraphQL budget,
+      // and when it ran out long-merged tasks stayed pinned at the head of UP NEXT. The three decoration fields still ride the SAME fetch.
       let bytes = 0;
       const fetchJson = (args: string[]): unknown => {
         const raw = runBoardApiRead(() => run(args), pacer.sleepSync);
@@ -5649,10 +5594,9 @@ export function buildBatchedGithub(
         const persisted = !fetched.truncated && snapshotCache?.commitClosed(fetched.rows) === true;
         snapshotCache?.recordClosedAttempt?.({ ok: true, truncated: fetched.truncated, persisted });
       }
-      // W1-T415: ledgered on every successful fetch and RETAINED so `readTruncated()` can surface it — a
-      // truncated view is a SUCCESS that still hit the page ceiling, distinct from a failure, which the catch
-      // sets only on a THROW. W1-T2323: recorded against the half that produced it. Only the two real halves
-      // reach here, so a third arm would be dead code no fixture could exercise.
+      // W1-T415: ledgered on every successful fetch and RETAINED so `readTruncated()` can surface it — a truncated view is a SUCCESS that
+      // still hit the page ceiling, distinct from a failure, which the catch sets only on a THROW. W1-T2323: recorded against the half that
+      // produced it. Only the two real halves reach here, so a third arm would be dead code no fixture could exercise.
       if (half === "open") lastOpenTruncated = fetched.truncated;
       else {
         lastClosedTruncated = fetched.truncated;
@@ -5667,10 +5611,9 @@ export function buildBatchedGithub(
    *  keeps the single combined clock it has always had. Real gateways go down the split path. */
   const splitHalves = opts.fetchAll === undefined;
 
-  // W1-T182: an INDEPENDENT batched fetch and cache pair for escalation issues, deliberately not folded into
-  // the PR fetch — a PR-fetch outage and an issue-fetch outage are different failures with different classified
-  // reasons, and the fail-closed escalation join needs its OWN signal. Scoped to the needs-human label:
-  // MEASURED 2026-08-24, that set is 523-524 rows (~3.04 MB).
+  // W1-T182: an INDEPENDENT batched fetch and cache pair for escalation issues, deliberately not folded into the PR fetch — a PR-fetch
+  // outage and an issue-fetch outage are different failures with different classified reasons, and the fail-closed escalation join needs
+  // its OWN signal. Scoped to the needs-human label: MEASURED 2026-08-24, that set is 523-524 rows (~3.04 MB).
   let lastIssueFetchFailed = false;
   let lastIssueFetchFailureReason: GhFailureReason | undefined;
   const fetchAllIssues =
@@ -5816,10 +5759,9 @@ export function buildBatchedGithub(
         console.error(`board gateway: batched PR fetch failed (${lastFetchFailureReason()}): ${e?.message ?? String(err)}`);
         failedChannels.add(channel);
         log("board_gateway.fetch_failed", { reason: lastFetchFailureReason(), message: e?.message ?? String(err), channel });
-        // W1-T181 design (v): a bare [] here is what converted "I could not read GitHub" into "GitHub says there
-        // are zero PRs". The [] below is now always PAIRED with the failure flags, which
-        // `readFailed()`/`readFailureReason()` surface to `derivePrPrecedence`: a caller that consults those
-        // BEFORE trusting an empty result sees a MARKED failure, never a bare absence.
+        // W1-T181 design (v): a bare [] here is what converted "I could not read GitHub" into "GitHub says there are zero PRs". The []
+        // below is now always PAIRED with the failure flags, which `readFailed()`/`readFailureReason()` surface to `derivePrPrecedence`: a
+        // caller that consults those BEFORE trusting an empty result sees a MARKED failure, never a bare absence.
         all = [];
       } finally {
         fetchInFlight = false;
@@ -5852,11 +5794,10 @@ export function buildBatchedGithub(
       // here would be a second, weaker opinion about a question the query already settled.
       openHalf = { at: now(), rows: fetched };
       openEpoch += 1;
-      // W1-T2323: WHAT SEPARATE CLOCKS COST, AND THE ONE LINE THAT PAYS MOST OF IT BACK. The merged half can now
-      // be older, so the merged searches can answer "not merged" about a PR that has in fact merged — and the
-      // consumer acting on that decides a task's disposition, not a display. A PR IN THIS REPO ALWAYS MERGES
-      // OUT OF THE OPEN SET, so a successful open pass returning without a number the previous one had IS the
-      // merge or close, observed, and expiring the merged clock here makes the miss window ZERO. GUARDED ON A
+      // W1-T2323: WHAT SEPARATE CLOCKS COST, AND THE ONE LINE THAT PAYS MOST OF IT BACK. The merged half can now be older, so the merged
+      // searches can answer "not merged" about a PR that has in fact merged — and the consumer acting on that decides a task's disposition,
+      // not a display. A PR IN THIS REPO ALWAYS MERGES OUT OF THE OPEN SET, so a successful open pass returning without a number the
+      // previous one had IS the merge or close, observed, and expiring the merged clock here makes the miss window ZERO. GUARDED ON A
       // SUCCESSFUL FETCH: a failed pass's `[]` read as "every open PR just merged" is the W1-T181 hazard again.
       if (!lastFetchFailed() && previouslyOpen) {
         const stillOpen = new Set(openHalf.rows.map((p) => p.number));
@@ -5942,11 +5883,10 @@ export function buildBatchedGithub(
   };
 
   /**
-   * R-24 — THE PER-TICK VERDICT RESET; see {@link GitHub.resetFailureFlags} for the contract. PER HALF,
-   * mirroring the outcome split (W1-T2323): a half whose last attempt SUCCEEDED keeps verdict and rows, so a
-   * reset never costs a re-fetch it did not have to pay, while a FAILED half loses both together — the verdict
-   * AND the stamped EMPTY half it is the only safe pairing for. The delta caches are DELIBERATELY UNTOUCHED:
-   * they are the reason a caller holds one gateway across ticks.
+   * R-24 — THE PER-TICK VERDICT RESET; see {@link GitHub.resetFailureFlags} for the contract. PER HALF, mirroring the outcome split
+   * (W1-T2323): a half whose last attempt SUCCEEDED keeps verdict and rows, so a reset never costs a re-fetch it did not have to pay, while
+   * a FAILED half loses both together — the verdict AND the stamped EMPTY half it is the only safe pairing for. The delta caches are
+   * DELIBERATELY UNTOUCHED: they are the reason a caller holds one gateway across ticks.
    */
   const resetFailureFlags = (): void => {
     if (openOutcome?.failed) {
@@ -6179,10 +6119,9 @@ export function buildBatchedGithub(
     try {
       worker = startWorker(import.meta.url, { name: threadName("statusChannels"), workerData: req }, { override: opts.workerUrl });
     } catch (err) {
-      // Spawning itself failed (e.g. no worker_threads support) — fall back to the SAME channel walk
-      // synchronously on THIS thread, applied through the SAME bookkeeping a landed message uses. The ONE place
-      // this fix degrades to a blocking call on the request-serving thread, and even degraded it stays
-      // binary-aware.
+      // Spawning itself failed (e.g. no worker_threads support) — fall back to the SAME channel walk synchronously on THIS thread, applied
+      // through the SAME bookkeeping a landed message uses. The ONE place this fix degrades to a blocking call on the request-serving
+      // thread, and even degraded it stays binary-aware.
       finish();
       const elapsedMs = Math.max(0, now() - startedAt);
       if (offLoop) {
@@ -6204,10 +6143,9 @@ export function buildBatchedGithub(
       return;
     }
     prewarmWorker = worker;
-    // EVERY TERMINAL PATH MUST REACH `finish()` EXACTLY ONCE, AND `exit` IS A TERMINAL PATH. `message` and
-    // `error` are not exhaustive — an in-worker exit emits neither — and before this guard that left the handle
-    // SET, so every LATER warm became a permanent no-op. The latch is not three independent handlers, because
-    // `error` and `exit` BOTH fire for a crashed worker.
+    // EVERY TERMINAL PATH MUST REACH `finish()` EXACTLY ONCE, AND `exit` IS A TERMINAL PATH. `message` and `error` are not exhaustive — an
+    // in-worker exit emits neither — and before this guard that left the handle SET, so every LATER warm became a permanent no-op. The
+    // latch is not three independent handlers, because `error` and `exit` BOTH fire for a crashed worker.
     let settled = false;
     const settle = (apply: () => void, msg?: PrewarmWorkerResponse): void => {
       if (settled) return;
@@ -6328,10 +6266,9 @@ export function buildBatchedGithub(
     },
     ...(revertSource ? { revertedMergePr: (prNumber: number) => (revertIndex === undefined ? (revertIndex = revertSource()) : revertIndex)?.get(prNumber) } : {}),
     changedFiles(prUrl, snapshotPr) {
-      // W1-T413, AND THE O(N) QUESTION ANSWERED RATHER THAN DODGED. The REST PR *list* does not carry changed
-      // files at any page size, so this cannot ride the one fetch the way body, head ref and title do. It is
-      // O(1) per PR that reaches the refusal, MEMOISED for the gateway's lifetime, and pre-filtered by the free
-      // own-run-branch test.
+      // W1-T413, AND THE O(N) QUESTION ANSWERED RATHER THAN DODGED. The REST PR *list* does not carry changed files at any page size, so
+      // this cannot ride the one fetch the way body, head ref and title do. It is O(1) per PR that reaches the refusal, MEMOISED for the
+      // gateway's lifetime, and pre-filtered by the free own-run-branch test.
       if (opts.changedFilesCache) {
         const row = snapshotPr ?? cache?.byUrl.get(prUrl);
         return opts.changedFilesCache.lookup(prUrl, row?.state, row?.headRefOid);
@@ -6379,10 +6316,9 @@ export function buildBatchedGithub(
       // BRANCH NAME, already on this index at zero cost, rather than its sha: the endpoint accepts any git ref.
       const entry = index().byUrl.get(prUrl);
       if (!entry) return undefined; // this prUrl isn't in the current index -> undetermined
-      // W1-T2235: a MERGED or CLOSED row has NO live check state to show, full stop — checked FIRST, ahead of
-      // any cache lookup and any call. That ordering was the whole defect: the head ref is a branch name GitHub
-      // deletes on merge, so the call below 404s for every terminal row, and the catch caches nothing, so the
-      // row re-failed on every paint forever.
+      // W1-T2235: a MERGED or CLOSED row has NO live check state to show, full stop — checked FIRST, ahead of any cache lookup and any
+      // call. That ordering was the whole defect: the head ref is a branch name GitHub deletes on merge, so the call below 404s for every
+      // terminal row, and the catch caches nothing, so the row re-failed on every paint forever.
       if (entry.state !== "OPEN") return "not-applicable";
       const headRef = entry.headRefName;
       if (!headRef) return undefined; // open PR with no resolvable head ref -> undetermined
@@ -6404,11 +6340,10 @@ export function buildBatchedGithub(
       const i = lookupIssue(url);
       return i ? { state: i.state, title: i.title } : null;
     },
-    // W1-T154: forces a fetch NOW. Boot calls this once with an empty cache, and a background timer paced to
-    // `ttlMs` calls it again every tick — by construction the cache is always at or past its TTL when that
-    // fires, so no separate force branch is needed. W1-T182: warms the issue index on the same cadence.
-    // W1-T2440: an INJECTED gateway keeps calling the index builders directly and SYNCHRONOUSLY, since a
-    // `Worker` cannot receive a closure; the real, unconfigured default takes `runPrewarmWorker`.
+    // W1-T154: forces a fetch NOW. Boot calls this once with an empty cache, and a background timer paced to `ttlMs` calls it again every
+    // tick — by construction the cache is always at or past its TTL when that fires, so no separate force branch is needed. W1-T182: warms
+    // the issue index on the same cadence. W1-T2440: an INJECTED gateway keeps calling the index builders directly and SYNCHRONOUSLY, since
+    // a `Worker` cannot receive a closure; the real, unconfigured default takes `runPrewarmWorker`.
     warm() {
       if (opts.fetchAll || opts.fetchAllIssues || (opts.exec && !offLoop)) {
         index();
@@ -6417,11 +6352,10 @@ export function buildBatchedGithub(
       }
       runPrewarmWorker();
     },
-    // W1-T18811: a run child reads the board once and then waits for its agent, often for an hour, holding every closed
-    // PR's text twice (rows and snapshot lines). Those rows are past their TTL when it reads again, so all they still save
-    // is the delta's starting point, and the snapshot file has that. A missing or refused file gives no starting point:
-    // the next read is then the full walk, never an empty board. The halves go with the rows, so no emptied half can be
-    // served as "GitHub has no PRs".
+    // W1-T18811: a run child reads the board once and then waits for its agent, often for an hour, holding every closed PR's text twice
+    // (rows and snapshot lines). Those rows are past their TTL when it reads again, so all they still save is the delta's starting point,
+    // and the snapshot file has that. A missing or refused file gives no starting point: the next read is then the full walk, never an
+    // empty board. The halves go with the rows, so no emptied half can be served as "GitHub has no PRs".
     releaseHeldRows() {
       if (!seededFromInstance || offLoop || prewarmWorker) return;
       snapshotCache = undefined;
@@ -6444,11 +6378,10 @@ export function buildBatchedGithub(
       knownBoardPrs ??= cache.closedSeed();
       knownIssues ??= issueSeedRows(cache.issueSeed());
     },
-    // W1-T2219: these accessors no longer force a fetch. Pre-fix, EITHER alone did, so asking "did the read
-    // fail" PERFORMED the read and blocked the caller while reporting the PREVIOUS attempt's verdict
-    // throughout. Every real caller reaches these AFTER a query method that fetches, so the reported verdict is
-    // UNCHANGED; only a caller that asks FIRST changes, and it now gets the honest "not attempted" reading
-    // rather than a forced, blocking fetch.
+    // W1-T2219: these accessors no longer force a fetch. Pre-fix, EITHER alone did, so asking "did the read fail" PERFORMED the read and
+    // blocked the caller while reporting the PREVIOUS attempt's verdict throughout. Every real caller reaches these AFTER a query method
+    // that fetches, so the reported verdict is UNCHANGED; only a caller that asks FIRST changes, and it now gets the honest "not attempted"
+    // reading rather than a forced, blocking fetch.
     readFailed() {
       return unreadable();
     },
@@ -6478,10 +6411,9 @@ export function buildBatchedGithub(
       issueIndex();
       return lastIssueFetchFailed || (offLoop && !opts.fetchAllIssues && !issueCache);
     },
-    // W1-T2219: closes rationale (2)(c) — the issue-channel failure reason was already classified and logged
-    // but had no accessor, so it was reachable only by reading the ledger, never by a caller. Non-forcing, like
-    // `readFailureReason()` above: a caller consults this only after `issueReadFailed()`, which already forces
-    // the issue index, is `true`.
+    // W1-T2219: closes rationale (2)(c) — the issue-channel failure reason was already classified and logged but had no accessor, so it was
+    // reachable only by reading the ledger, never by a caller. Non-forcing, like `readFailureReason()` above: a caller consults this only
+    // after `issueReadFailed()`, which already forces the issue index, is `true`.
     issueReadFailureReason() {
       return lastIssueFetchFailureReason ?? (offLoop && !opts.fetchAllIssues && !issueCache ? "not_yet_collected" : undefined);
     },
@@ -6527,11 +6459,10 @@ function proseNamesTaskId(text: string | undefined, taskId: string): boolean {
 }
 
 /**
- * W1-T2392 — THE SCAN IS INVERTED, AND THAT IS A COST DECISION RATHER THAN A STYLE ONE. The naive shape asks,
- * per task, "does any merged PR name me?" — roughly 2,400 merged PRs times roughly 900 plan tasks over
- * multi-kilobyte bodies, tens of gigabytes per projection. So this walks the merged set ONCE. Titles AND bodies
- * are read because the measurement says so: of the 19 uncredited builds naming an id at head, only 5 name it
- * in the TITLE.
+ * W1-T2392 — THE SCAN IS INVERTED, AND THAT IS A COST DECISION RATHER THAN A STYLE ONE. The naive shape asks, per task, "does any merged PR
+ * name me?" — roughly 2,400 merged PRs times roughly 900 plan tasks over multi-kilobyte bodies, tens of gigabytes per projection. So this
+ * walks the merged set ONCE. Titles AND bodies are read because the measurement says so: of the 19 uncredited builds naming an id at head,
+ * only 5 name it in the TITLE.
  */
 export function indexProseNamedTaskIds(prs: readonly PrRef[]): Map<string, UncreditedBuildWarning[]> {
   const ID = /W1-T[0-9]+/g;
@@ -6554,13 +6485,12 @@ export function indexProseNamedTaskIds(prs: readonly PrRef[]): Map<string, Uncre
 }
 
 /**
- * W1-T2392 — DOES THIS TASK HAVE A MERGED BUILD NOBODY CREDITED? THE CREDIT CHECK IS NOT RE-IMPLEMENTED HERE:
- * this is consulted only on a projection that is NOT merged, and "not merged" already means all three paths
- * came back empty. THE PLAN-ONLY REFUSAL IS LOAD-BEARING, not hygiene: the largest naming population is shard
- * FILINGS, whose titles name their own id by convention, so without it every filed task would warn about the
- * PR that filed it. When a task declares files, the merged diff must overlap that scope; tasks without a declared
- * scope retain the historical fail-open warning because there is no safe way to infer ownership. It fails OPEN,
- * exactly as rung (c)'s own plan-only refusal does (W1-T413).
+ * W1-T2392 — DOES THIS TASK HAVE A MERGED BUILD NOBODY CREDITED? THE CREDIT CHECK IS NOT RE-IMPLEMENTED HERE: this is consulted only on a
+ * projection that is NOT merged, and "not merged" already means all three paths came back empty. THE PLAN-ONLY REFUSAL IS LOAD-BEARING, not
+ * hygiene: the largest naming population is shard FILINGS, whose titles name their own id by convention, so without it every filed task
+ * would warn about the PR that filed it. When a task declares files, the merged diff must overlap that scope; tasks without a declared
+ * scope retain the historical fail-open warning because there is no safe way to infer ownership. It fails OPEN, exactly as rung (c)'s own
+ * plan-only refusal does (W1-T413).
  */
 export function uncreditedBuildWarning(
   taskId: string,
@@ -6589,11 +6519,10 @@ export function uncreditedBuildWarning(
 // ── W1-T2397 — AN OPEN, UNMERGED BUILD OF THIS TASK, OBSERVED AND NEVER ACTED ON ─────────────
 
 /**
- * W1-T2397 — WHAT AN OPEN SIBLING BUILD LOOKS LIKE, AND WHY IT IS ONLY EVER A REPORT. THE ASYMMETRY THIS
- * NAMES: the eligibility check already sees open PRs but attributes them by {@link ownsBranch} alone — ONE
- * surface, where the merged side now has three — so an operator-briefed build on a `fix/` branch is invisible
- * and the task is dispatched again. A WARN, AND THE MEASUREMENT IS WHY: the naive predicate fired four times in
- * 72 hours and THREE OF THOSE MERGED, and no staleness bound rescues it. IT MUST NEVER FEED THE ELIGIBILITY
+ * W1-T2397 — WHAT AN OPEN SIBLING BUILD LOOKS LIKE, AND WHY IT IS ONLY EVER A REPORT. THE ASYMMETRY THIS NAMES: the eligibility check
+ * already sees open PRs but attributes them by {@link ownsBranch} alone — ONE surface, where the merged side now has three — so an
+ * operator-briefed build on a `fix/` branch is invisible and the task is dispatched again. A WARN, AND THE MEASUREMENT IS WHY: the naive
+ * predicate fired four times in 72 hours and THREE OF THOSE MERGED, and no staleness bound rescues it. IT MUST NEVER FEED THE ELIGIBILITY
  * SIGNAL. Why: the time-to-merge distribution is in docs/forensics/status.md
  */
 export interface OpenSiblingBuild {
@@ -6615,11 +6544,10 @@ export function siblingChangedFilesOf(github: Pick<GitHub, "changedFiles">): ((p
 }
 
 /**
- * W1-T2397 — IS THERE AN OPEN PR BUILDING THIS TASK THAT IS NOT ITS OWN RUN BRANCH? FILE OVERLAP IS THE SIGNAL,
- * NOT THE PROSE, and that is what makes it quiet: of the four naive firings, two siblings were plan FILINGS and
- * two were builds of DIFFERENT tasks mentioning the id in passing, and requiring a path in the dispatched
- * task's own declared `files:` drops both classes by construction. THE TASK'S OWN RUN BRANCH IS EXCLUDED.
- * `changedFiles` UNREADABLE ⇒ NO OBSERVATION, never a guess.
+ * W1-T2397 — IS THERE AN OPEN PR BUILDING THIS TASK THAT IS NOT ITS OWN RUN BRANCH? FILE OVERLAP IS THE SIGNAL, NOT THE PROSE, and that is
+ * what makes it quiet: of the four naive firings, two siblings were plan FILINGS and two were builds of DIFFERENT tasks mentioning the id
+ * in passing, and requiring a path in the dispatched task's own declared `files:` drops both classes by construction. THE TASK'S OWN RUN
+ * BRANCH IS EXCLUDED. `changedFiles` UNREADABLE ⇒ NO OBSERVATION, never a guess.
  */
 export function openSiblingBuild(
   taskId: string,

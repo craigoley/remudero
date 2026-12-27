@@ -1,3 +1,4 @@
+import { logText } from "./log-text.js";
 import { isDeepStrictEqual } from "node:util";
 import { saveCodeHealthCoverageSource } from "./code-health-store.js";
 import { validateCodeHealthProvenance } from "./code-health-projection.js";
@@ -190,7 +191,7 @@ export async function refreshTestImpactMap(opts: {
       run_id: String(opts.run.id), head_sha: opts.run.head_sha, ...result,
     }, { clock });
   } catch (error) {
-    (opts.log ?? ((line: string) => console.error(line)))(`coverage-nightly impact map row was not written: ${error instanceof Error ? error.message : String(error)}`);
+    (opts.log ?? ((line: string) => console.error(logText(line))))(`coverage-nightly impact map row was not written: ${error instanceof Error ? error.message : String(error)}`);
   }
   return result;
 }
@@ -229,7 +230,7 @@ export async function readCoverageNightlySummary(opts: {
   const clock = opts.clock ?? systemClock;
   const stateDir = dirname(opts.ledgerPath);
   const markerPath = join(stateDir, "last-coverage-nightly-intake.json");
-  const log = opts.log ?? ((line: string) => console.error(line));
+  const log = opts.log ?? ((line: string) => console.error(logText(line)));
   const saveSource = (summary: Record<string, unknown>): void => {
     if (summary.code_health === undefined) return;
     const saved = saveCodeHealthCoverageSource({ stateDir, repository: `${opts.owner}/${opts.repo}`, provenance: summary.code_health, clock });
