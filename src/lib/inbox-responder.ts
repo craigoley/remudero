@@ -572,6 +572,8 @@ export async function answerThread(threadId: string, deps: InboxResponderDeps): 
     const read = readAllThreads({ threadStorePath: deps.threadStorePath });
     if (read.status === "unresolved") throw new Error(read.reason);
     const stored = read.threads.get(threadId) ?? [];
+    // The registry's history can only take replies away from this list, so an empty one needs no read of the items.
+    if (!causalThreadInputs(stored, scope, proposalId).pending.some(message => !hasThreadEvent(message.extra))) return undefined;
     const item = deps.readItems().find(candidate => candidate.proposalId === proposalId);
     if (!item) return undefined;
     const inputMessage = causalThreadInputs(stored, scope, proposalId, item.reframeHistory).pending.find(message => !hasThreadEvent(message.extra));
@@ -700,12 +702,14 @@ export function startInboxResponder(
 /** The daemon's reading of the operator items: the registry, the plain store, and whether the ledger
  *  has the item declined. The console's routes use the full classification instead; the responder
  *  needs only open-or-declined, because an approve is only ever offered, and the approve route
- *  itself refuses an item that is not ready. */
+ *  itself refuses an item that is not ready. The ledger is read when an item's state is first asked for: every reply that
+ *  can no longer be acted on is looked at again each minute, and none of those looks asks. */
 export function registryThreadItems(stateDir: string, ledgerPath: string, causalScope?: InboxCausalScope): InboxThreadItem[] {
   const proposals = parseProposalRegistry(existsSync(`${stateDir}/inbox-proposals.json`) ? readFileSync(`${stateDir}/inbox-proposals.json`, "utf8") : undefined);
   const plainStore = readPlainStore(plainStorePath(stateDir));
-  const lines = readLedgerLines(ledgerPath);
-  const verdicts = proposalVerdictsWithReceipts(lines, readVerdictReceipts(stateDir));
+  let verdicts: ReturnType<typeof proposalVerdictsWithReceipts> | undefined;
+  const isDeclined = (id: string): boolean =>
+    (verdicts ??= proposalVerdictsWithReceipts(readLedgerLines(ledgerPath), readVerdictReceipts(stateDir))).isDeclined(id) !== undefined;
   return proposals
     .filter((p) => inboxOwner(p) === "operator" || isAgeOnlyInboxInformation(p))
     .map((p) => ({
@@ -715,7 +719,7 @@ export function registryThreadItems(stateDir: string, ledgerPath: string, causal
       ...(p.reframeHistory ? { reframeHistory: p.reframeHistory } : {}),
       summary: p.summary,
       plain: plainInboxMessage(p, plainStore),
-      state: verdicts.isDeclined(p.id) !== undefined ? ("declined" as const) : ("ready" as const),
+      get state() { return isDeclined(p.id) ? ("declined" as const) : ("ready" as const); },
     }));
 }
 
