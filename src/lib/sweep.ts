@@ -528,7 +528,7 @@ import {
 import { landTaskFilesAsync, landingIdentity, stagedTaskFiles, type LandTaskFilesOpts } from "./feedback-landing.js";
 import { readOpsCheckoutAtMain } from "./ops-checkout-at-main.js";
 import { withPlanPrRefusalMemo } from "./plan-pr-refusal-memo.js";
-import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrObserved, type ParkedPrTarget } from "./parked-pr-remedy.js";
+import { PARKED_PR_REMEDY_STEP, openEscalationRelease, actOnParkedPr, designHoldCoverage, heldFollowUpOf, heldFollowUpParents, heldFollowUpsOfTaskText, heldRebuildOf, heldRebuildsOfTaskText, parkedPrFacts, parkedPrRemedy, planPreflightRefusalChecks, planRoundExhaustedRemedy, boundOpsShard, opsMainMovedSince, readOpsShardAtBoundCommit, readParkedPrShard, remedyStalledCriterion, standDownHoldRemedied, standDownHoldRemedy, takeParkedPrRemedy, type HeldFollowUp, type HeldRebuild, type OpsBoundShard, type ParkedPrHost, type ParkedPrObserved, type ParkedPrShard, type ParkedPrTarget } from "./parked-pr-remedy.js";
 
 /** W1-T6434: the bounded, already-scrubbed view of a preserved fix-owner patch. */
 export interface PriorPartialWork {
@@ -4171,17 +4171,17 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const planRepairGitAsync = (dir: string) => async (args: string[]) =>
     (deps.planRepairGitImpl ?? defaultGitCaptureAsync)("git", ["-C", dir, ...args]);
   // W1-T14215: an ops task file is read at its snapshot's bound commit; with no binding, at origin/main (W1-T14617).
-  const opsShardsRead = new Map<string, { relPath: string; text: string }>();
+  const opsShardsRead = new Map<string, ParkedPrShard>();
   const readOpsShard = async (checkoutDir: string, taskId: string, bound: OpsBoundShard | undefined) => {
     const shard = await (bound ? readOpsShardAtBoundCommit(checkoutDir, bound, planRepairGitAsync(checkoutDir))
       : readTaskShardAtMain(checkoutDir, taskId, planRepairGitAsync(checkoutDir)));
     if (shard) opsShardsRead.set(join(checkoutDir, shard.relPath), shard);
     return shard;
   };
-  const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[]) => {
+  const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[], editBase?: ParkedPrShard) => {
     for (const relPath of relPaths) {
       const read = opsShardsRead.get(join(checkoutDir, relPath));
-      const moved = read && await opsMainMovedSince(checkoutDir, read, planRepairGitAsync(checkoutDir));
+      const moved = read && await opsMainMovedSince(checkoutDir, editBase ?? read, planRepairGitAsync(checkoutDir));
       if (moved) return moved;
     }
     return undefined;
@@ -6952,6 +6952,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             reason: `the task file cannot be read at ${at} in ${target.owner}/${target.repo}: ${String((error as Error)?.message ?? error)}` };
         }
       },
+      staleEditBeforeReserve: (target, shard) => staleOpsEdit(target.checkoutDir, [shard.relPath], shard),
       // Task ids are one global sequence: the id is minted in the public repository, held by the target's landing branch.
       // W1-T13830: the reservation is awaited (W1-T13183), so its git runs off the daemon loop.
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
@@ -18164,7 +18165,9 @@ async function takeStallRemedy(pr: OpenPrView, ledgerLines: readonly Record<stri
     }
     if (parked) {
       const outcome = await parked();
-      record(next.remedy, "taken", { parked_pr_remedy: outcome.remedy, ...(outcome.heldTaskId ? { held_task_id: outcome.heldTaskId } : {}) });
+      if (outcome.staleEdit !== true) {
+        record(next.remedy, "taken", { parked_pr_remedy: outcome.remedy, ...(outcome.heldTaskId ? { held_task_id: outcome.heldTaskId } : {}) });
+      }
       return { kind: "hold", reason: `${stalledOn}; ${outcome.reason}` };
     }
     const reason = `${stalledOn}; tried ${tried.map(r => `${r.remedy} (${r.outcome})`).join(", ")}; the operator is asked once`;

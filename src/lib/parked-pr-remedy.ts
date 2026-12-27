@@ -179,6 +179,7 @@ export interface ParkedPrHost {
   planFilingTarget?: ParkedPrTarget;
   /** W1-T13048: the task file from the repository that holds it (readParkedPrShard). */
   readTaskShard(taskId: string): Promise<ParkedPrShardRead>;
+  staleEditBeforeReserve?(target: ParkedPrTarget, shard: ParkedPrShard): Promise<string | undefined>;
   /**
    * W1-T14344: `resolvePlanDestination("task", ...)` on this host, read on each call. A NEW held task file follows it; an
    * edit stays in the repository that holds its file. Absent, a new file is filed beside its parent, as before.
@@ -544,10 +545,11 @@ export function parkedPrUnchanged(ledger: readonly Record<string, unknown>[], pr
 }
 
 /**
- * W1-T13830: `unchanged` is set when a split or rebuild was refused by the plan preflight at this same input, so the
- * remedy reserved nothing, landed nothing and wrote no row. actOnParkedPr takes the ladder's next remedy.
+ * An unchanged outcome leaves the remedy unapplied. The plan preflight verdict advances the ladder, while a stale
+ * edit waits for a new task file read on the next pass.
  */
 export interface ParkedPrOutcome { remedy: ParkedPrRemedy; reason: string; heldTaskId?: string; error?: string; unchanged?: true;
+  staleEdit?: true;
   /** W1-T14042: the plan preflight checks whose verdict on the draft refused this landing; the remedy is spent for the call. */
   refusalChecks?: readonly string[];
   /** W1-T16834: the live head a close-and-rebuild found in place of the one it was decided at; nothing was filed or closed. */
@@ -755,6 +757,10 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       const reason = `the ${decision.remedy} draft was refused by the plan preflight: ${refusals.join("; ")}`;
       ctx.append({ ...row, outcome: "refused", reason, input_digest: inputDigest, refusal_checks: checks });
       return { remedy: decision.remedy, unchanged: true, reason, refusalChecks: checks };
+    }
+    if (split && host.staleEditBeforeReserve !== undefined) {
+      const reason = await host.staleEditBeforeReserve(target, read.shard);
+      if (reason !== undefined) return { remedy: decision.remedy, unchanged: true, staleEdit: true, reason };
     }
     const claim = claimRoot === undefined ? undefined
       : takeHeldFollowUpClaims(claimRoot, claimParent, split ? moving.inputCriteria.map(c => c.claim) : claimKeys, checked);
@@ -1217,6 +1223,7 @@ export async function actOnParkedPr(pr: ParkedPrSubject, decision: ParkedPrDecis
       : actOnParkedPr(pr, next, facts, ledger, host, ctx, nowSpent);
   }
   const outcome = await takeParkedPrRemedy(pr, decision, ledger, host, ctx);
+  if (outcome.staleEdit === true) return { ...outcome, disposition: "wait", blocker: "other" };
   // W1-T13830, invariant:never-parked: a split or rebuild refused at this same input is spent for this pass.
   // W1-T14042, invariant:a-verdict-moves-the-ladder: so is one whose landing the plan preflight refused on the draft.
   if (outcome.unchanged === true || (outcome.refusalChecks?.length ?? 0) > 0) {
