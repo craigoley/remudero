@@ -3576,6 +3576,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
     }
     dropTierRowsBeforePush(cwd, log);
     try {
+      // head-postcondition-exempt: worker-commit
       await gitPushRunBranchAsync(cwd);
     } catch (err) {
       const next = censusPushRefusal(err) ?? prePushGateRefusal(err);
@@ -7608,6 +7609,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       try {
         if (coverageRefusal) throw new FixRoundPushError("run-error", coverageRefusal, coverageRefusal.text);
+        // head-postcondition-exempt: worker-commit
         await onPushedTree(() => (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath));
       } catch (err) {
         const refusal = err instanceof FixRoundPushError ? err.refusal : censusPushRefusal(err) ?? prePushGateRefusal(err);
@@ -7678,6 +7680,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T1012: append the `Remudero-Task:` trailer to the tip commit after both push paths above and before either PR path
     // reads it. `appendTaskTrailerToCommit` amends only when the trailer is missing.
     if (appendTaskTrailerToCommit(worktreePath, taskId)) {
+      // head-postcondition-exempt: worker-commit
       await onPushedTree(() => (opts.implementPush ?? gitPushRunBranchAsync)(worktreePath, { force: true }));
     }
     if (!prUrl) {
