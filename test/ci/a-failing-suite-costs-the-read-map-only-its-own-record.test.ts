@@ -50,7 +50,7 @@ function runStep(root: string, name: string) {
   assert.ok(step?.run, `coverage-nightly.yml has no step named ${name}`);
   const values: Record<string, string> = { "runner.temp": root, "github.workspace": root, "matrix.shard": "3" };
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: [join(root, "bin"), process.env.PATH].join(delimiter),
-    GITHUB_STEP_SUMMARY: join(root, "summary"), GITHUB_OUTPUT: join(root, "output") };
+    GITHUB_STEP_SUMMARY: join(root, "summary"), GITHUB_OUTPUT: join(root, "output"), NODE_V8_COVERAGE: "" };
   for (const [key, value] of Object.entries(step.env ?? {})) {
     env[key] = value.replace(/\$\{\{ (\S+) \}\}/g, (_, expression: string) => values[expression]!);
   }
