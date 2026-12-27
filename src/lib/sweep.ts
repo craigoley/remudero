@@ -25118,6 +25118,8 @@ const lightPassActionLengths: number[] = [];
 /** W1-T17813: how long each light-pass action this process finished took, one number per action. The restart drain predicts
  *  the actions in flight from them; with none finished, or one older than all of them, the wait stays unmeasured. */
 export function lightPassActionLengthsMs(): readonly number[] { return lightPassActionLengths; }
+/** Forgets every measured light-pass action, as a fresh process has none. For tests. */
+export function resetLightPassActionLengths(): void { lightPassActionLengths.length = 0; }
 const detachedPhaseListeners = new Set<() => void>();
 const detachedDescriptors = new WeakMap<DetachedSweepActionDescriptor, Promise<void>>();
 const fixAdmissionSince = new Map<string, number>();
