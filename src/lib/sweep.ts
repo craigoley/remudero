@@ -11990,25 +11990,19 @@ export function mainHealthFirstRedCommitFromRunHistory(
       : allHistory;
   if (!history.some(mainRunConcludedRed)) return undefined;
   if (!history.some((run) => mainHealthSuccessConclusion(run.conclusion))) return "window-exhausted";
-  let greenSha: string | undefined;
-  for (const run of [...history].reverse()) {
-    if (mainHealthSuccessConclusion(run.conclusion)) {
-      greenSha = run.headSha;
-      continue;
-    }
-    if (greenSha && mainRunConcludedRed(run)) {
-      const [pullRequest] = run.pullRequests ?? [];
-      const boundary = { headSha: run.headSha, afterGreenSha: greenSha };
-      const span = options.firstParentOrder ? mainHealthUnattributedSpan(options.firstParentOrder, boundary, history) : undefined;
-      return {
-        ...boundary,
-        ...(run.url ? { runUrl: run.url } : {}),
-        ...(pullRequest ? { pullRequest } : {}),
-        ...(span ? { span } : {}),
-      };
-    }
-  }
-  return undefined;
+  // `history` is newest first. A red before the LAST green ended there, so it is never this red's start.
+  const lastGreen = history.findIndex((run) => mainHealthSuccessConclusion(run.conclusion));
+  const run = history.slice(0, lastGreen).findLast(mainRunConcludedRed);
+  if (!run) return undefined;
+  const [pullRequest] = run.pullRequests ?? [];
+  const boundary = { headSha: run.headSha, afterGreenSha: history[lastGreen]!.headSha };
+  const span = options.firstParentOrder ? mainHealthUnattributedSpan(options.firstParentOrder, boundary, history) : undefined;
+  return {
+    ...boundary,
+    ...(run.url ? { runUrl: run.url } : {}),
+    ...(pullRequest ? { pullRequest } : {}),
+    ...(span ? { span } : {}),
+  };
 }
 
 export function enrichMainHealthObservation(
