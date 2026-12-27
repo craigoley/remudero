@@ -131,7 +131,7 @@ jobs:
             as_nobody npm --prefix head ci
           fi
           code=0
-          as_nobody harness/bin/rmd preflight --fast --light --repo-root "$GATE_ROOT/head" \
+          as_nobody harness/bin/rmd preflight --fast --light --ahead --repo-root "$GATE_ROOT/head" \
             --summary-file "$GATE_ROOT/out/summary.json" --step-log "$GATE_ROOT/out/steps.ndjson" || code=$?
           echo "::$stop::"
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"

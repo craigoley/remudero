@@ -13,11 +13,11 @@
  * restart resumes from the committed pair; a refused commit keeps the in-memory fold and the last whole pair,
  * so no fact is discarded. The nav badge counts from the same fold ({@link AGENT_FOLDS}).
  */
-import { dirname, join } from "node:path";
-import { analyticsSource, analyticsSourceBodies, snapshotInputs, ANALYTICS_SOURCE_CONSOLE_V1, ANALYTICS_SOURCE_SIGNALS, type AnalyticsConsoleSource, type AnalyticsInstanceInput } from "./analytics-view.js";
+import { join } from "node:path";
+import { analyticsSource, snapshotInputs, ANALYTICS_SOURCE_CONSOLE_V1, ANALYTICS_SOURCE_SIGNALS, type AnalyticsConsoleSource, type AnalyticsInstanceInput } from "./analytics-view.js";
 import type { AnalyticsSnapshot } from "./analytics-route.js";
 import { AUTOMATION_ACTION_VERSION } from "./automation-action.js";
-import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, type Clock } from "./clock.js";
 import { DELEGATION_PROFILE_VERSION, projectDelegationProfile } from "./delegation-profile.js";
 import { followUpHistoryFromRows } from "./follow-up-policy.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -36,7 +36,6 @@ import {
   withOperatorAgentRows,
 } from "./operator-agent.js";
 import { AGENT_FOLDS, readSourceSnapshotBody, sourceSnapshotStates, type AgentFolds, type AgentFoldSlot, type ReadModelDb, type ReadModelLease } from "./read-model-db.js";
-import { describeSource } from "./view-freshness.js";
 import type { ShadowLegacy } from "./view-shadow.js";
 import { viewKey, type ViewDefinition, type ViewRequestFailure, type ViewSource } from "./views.js";
 

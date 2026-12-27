@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { getHeapStatistics } from "node:v8";
-import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { basename, dirname, join, posix, relative } from "node:path";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
@@ -126,7 +126,6 @@ import { slug as kebabSlug } from "./feedback-docket.js";
 import {
   judgeVerifyHumanShard,
   observedStateKey,
-  automationProposalFromJudgedShard,
   proposalFromJudgedShard,
   verifyHumanVerdictRow,
   applyAutomateVerdict,
@@ -717,7 +716,7 @@ function* adoptionShipDateStore(
       throw new Error("invalid ship-date store shape");
     }
     const sameCheckout = raw.checkoutDir === checkoutDir;
-    let sameRepository = sameCheckout;
+    let sameRepository: boolean;
     if (repository === undefined) {
       sameRepository = sameCheckout && (raw.version === 2 || existsSync(checkoutDir));
     } else if (raw.version === 2) {
@@ -4200,7 +4199,6 @@ export function mintCiLearningShards(
       excludedFindings.push(c.firstId); // the CAUSE is named, never dropped
       continue;
     }
-    const prList = c.prs.map((n) => `#${n}`).join(", ");
     // Most-repaired first, file path breaking ties so one window ranks the same way twice.
     const rankedFiles = [...c.repairFilePrs].map(([file, prs]) => [file, prs.size] as const).sort((a, b) =>
       b[1] !== a[1] ? b[1] - a[1] : a[0].localeCompare(b[0]),

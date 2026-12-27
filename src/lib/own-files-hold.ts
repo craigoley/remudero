@@ -25,7 +25,7 @@
  * is at stake, so a PR nobody has passed never makes a passed one wait. It still settles a lap, is a lap
  * sample and counts toward the refresh bound; as the PR's newest refresh it replaces an earlier hold.
  */
-import { OWN_FILE_REFRESH_STEP, PR_TERMINAL_STEP, settledRefreshLaps } from "./ledger-carry.js";
+import { OWN_FILE_REFRESH_STEP, settledRefreshLaps } from "./ledger-carry.js";
 import { quantileOf } from "./daemon-memory-policy.js";
 
 export { droppedSettledLaps, OWN_FILES_LAP_STEP, settledLapRow, settledRefreshLaps, type SettledRefreshLap } from "./ledger-carry.js";

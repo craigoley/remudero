@@ -463,7 +463,7 @@ import { realThreadDecider, type ThreadDecisionContext } from "./lib/inbox-respo
 import { realRecommendationWriter } from "./lib/inbox-recommendation.js";
 import { buildPromptManifest } from "./lib/prompt-manifest.js";
 import { buildWorkerEnv, billingMode, readBinaryPin } from "./lib/env.js";
-import { bodyVsDiffContractLines, commitMessageContractLines, renderAnchorBlock } from "./lib/compaction.js";
+import { bodyVsDiffContractLines, commitMessageContractLines } from "./lib/compaction.js";
 import { createGateSandboxMetrics } from "./lib/gate-sandbox-metrics.js";
 import { composeRealDeps, realReviewWorktreeAsync, type ComposedRealGraph, type ReviewWorktreeDeps } from "./lib/composition-root.js";
 export type { ReviewWorktreeDeps } from "./lib/composition-root.js";
@@ -880,7 +880,6 @@ import {
   runContextLine,
   FAST_GATE_STEPS,
   CENSUS_MEMBERSHIP_SUITES,
-  preflightFailureNotice,
   preflightSummaryPath,
   runCiParityAdmitted,
   runPreflightCoverage,
@@ -895,6 +894,7 @@ import {
   type CiParityStepResult,
   type PreflightFastDeps,
 } from "./lib/ci-parity.js";
+import { startAheadChecks } from "./lib/preflight-ahead.js";
 import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from "./lib/source-text-readers.js";
 // W1-T4434 — `rmd census fix`'s own orchestrator: applies each census red's registered
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
@@ -1090,7 +1090,6 @@ import {
   gitGrepAnchorTrueAsync,
   createAnchorGrepCache,
   readOriginMainSha,
-  inboxDraftPrompt,
   checkoutRepoFacts,
   isRatifiedInLedger,
   ledgerProposalVerdicts,
@@ -1705,15 +1704,13 @@ import {
   parseRuleBodyPointer,
   parseRuleHeadlines,
   projectLearningsHome,
-  renderHeadlineOnlyIndex,
   resolveRuleBodyPointer,
   retrieveRuleBodyOrDegrade,
-  verifyBundlePin,
 } from "./lib/learnings.js";
 import type { LearningEntry, LearningsIndex, RuleHeadline } from "./lib/learnings.js";
 import { doctrineCitationFactsAt } from "./lib/doctrine-citation-facts.js";
 import type { DoctrineCitationFacts } from "./lib/doctrine-citations.js";
-import { assertProvenance, citation } from "./lib/provenance.js";
+import { citation } from "./lib/provenance.js";
 import { certainStaleProofs, isDialectGrepProof } from "./lib/proof-base-stale.js";
 import { loadOperatorNotesForTask, loadOperatorNoteRows, operatorNoteStore, appendOperatorNote, type OperatorNoteStore } from "./lib/operator-notes.js";
 import {
@@ -1740,7 +1737,6 @@ import {
 } from "./lib/wipe-test.js";
 import {
   REVIEW_CONTEXT,
-  applyVerdictStability,
   fetchPrLifecycle,
   judgeRubric,
   acceptanceBlockDiagnostics,
@@ -1788,7 +1784,6 @@ import {
 // W1-T3506: the pure write-boundary refusal (W1-T3389) `runFixRung`'s acceptance-gate body repair
 // must actually CALL before `updatePrBody`, not merely a capability sitting next to it unwired.
 import {
-  repairedProofsAreSafeToPush,
   diagnoseUnrunnableProofs,
   renderBodyDefects,
   replaceBodyProofs,
@@ -1866,14 +1861,13 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, creditScanDigests, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, creditScanDigests, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
 import { fleetAnswerAtHead, recordFleetAnswer, readLiveLedgerRows } from "./lib/sweep.js";
 import { createLiveLedgerTail, isUnterminatedLedgerRow } from "./lib/live-ledger-tail.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
 import { fixRoundsInFlight, gateRefusalClass, reviewOnlyStandDownReason, UPDATE_BRANCH_HELD_BY_REVIEW } from "./lib/sweep.js";
-import { isReviewLaneDisposition, readRuntimeImageSha,
-  terminalUnionScans } from "./lib/sweep.js";
+import { isReviewLaneDisposition, terminalUnionScans } from "./lib/sweep.js";
 import { type DaemonFootprint } from "./lib/daemon-footprint.js";
 import { reclaimLedgerFields } from "./lib/daemon-memory-policy.js";
 import { workerThreads, type TrackedWorker } from "./lib/worker-heaps.js";
@@ -3219,7 +3213,7 @@ export function handedOffHeadRiskJudge(
 }
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
-import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, dispatchLaneWriteFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, dispatchLaneWriteFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
 import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory,
@@ -3227,7 +3221,6 @@ import {
 } from "./lib/quiet-worker-watchdog.js";
 import { codexHarnessCommits, isCodexWorkerOutputLimitError, type CodexHarnessCommit } from "./lib/worker-provider.js";
 import { aliasRewriteFields, mergeHeadPresent, rewriteAddedTestImports, type AddedTestAliasRewrite, type TestAliasRewriter } from "./lib/added-test-alias-rewrite.js";
-import { toolStepSignature } from "./lib/tool-step-signature.js";
 
 export function reviewerAbandonmentLedgerFields(error: Pick<WorkerAbandonedError, "reasonClass" | "evidence">): Record<string, unknown> {
   return reviewerAbandonmentLedgerFieldsFromModule(error);
@@ -3262,7 +3255,7 @@ import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
 // runaway-turns bound below — see `deriveRunawayTurnBound`'s own doc for why this borrows that
 // row rather than inventing a second, duplicate "N times median" knob just because the unit is
 // turns instead of dollars (this task's own declared `files:` list does not include `plan/policy.yaml`, so no new policy row is added here).
-import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "./lib/cost-anomaly.js";
+import { type CostAnomalyPolicy } from "./lib/cost-anomaly.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, scannedPushArgs, secretScanArgs, WorktreePointerRefusedError, type HostWorktreeGitOptions } from "./lib/worktree-git.js";
 import { observeComputedPlacement } from "./lib/test-path-resolver.js";
 import {
@@ -3304,7 +3297,6 @@ import {
   type AttemptOutcome,
   type FailureSignal,
 } from "./lib/classify.js";
-import { reversibilityFactor, type DiffFileChange } from "./lib/risk-score.js";
 import {
   assertLiveWriteAllowed,
   assertClaimRefPushAllowed,
@@ -19188,7 +19180,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
  * `preflightSummaryPath(repoRoot)`, read by {@link preflightFailureNotice}. */
 /** Shared validator and registry flags keep preflight help in sync (W1-T2646, test/preflight-help-is-derived-not-retyped.test.ts). */
 export const PREFLIGHT_VALUE_FLAGS = ["--from", "--to", "--summary-file", "--step-log"] as const;
-export const PREFLIGHT_BOOL_FLAGS = ["--ci-parity", "--fast", "--coverage", "--no-fast", "--proofs", "--sandbox-metrics", "--light"] as const;
+export const PREFLIGHT_BOOL_FLAGS = ["--ci-parity", "--fast", "--coverage", "--no-fast", "--proofs", "--sandbox-metrics", "--light", "--ahead"] as const;
 
 /** W1-T3738 — what {@link runPreflightProofs} needs, all injected so a test drives it without a
  *  base worktree, a real test run or a git call. */
@@ -19628,6 +19620,7 @@ export type PreflightCommandDeps = PreflightDeps & {
   coverageFreeBytes?: (path: string) => number;
   /** Fake nested parity fixtures use a distinct lock while the outer real gate owns its lock. */
   coverageLockDiscriminator?: string;
+  startAhead?: typeof startAheadChecks;
 };
 
 /** Where `preflightCommand` writes its summary, or `undefined` for "write none" — the W1-T455 containment rule as a pure function: an explicit
@@ -19693,6 +19686,9 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
     const planned = preflightStepLogPlan(rest, core);
     stepLog.plan(planned.phases, planned.fastJobs, planned.lightSkipped);
   }
+  // The fast checks without a cost bound start now, beside the type check, and are judged in their own place below.
+  const ahead = core && !fullTier && rest.includes("--ahead") && !rest.includes("--no-fast")
+    ? (deps.startAhead ?? startAheadChecks)(root, { spawn, light: rest.includes("--light"), ...(stepLog ? { stepLog } : {}) }) : undefined;
   const result = phase("default", () => core
     ? runPreflight(root, { ...deps, range, spawn, onPhase, ...(slotLog ? { slotLog } : {}) })
     // Preserve the executor identity that selects the bounded subprocess, including with metrics.
@@ -19706,7 +19702,9 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   const fastProfile = core ? undefined : fastProfileFor(project.repository);
   const fast = fastProfile !== undefined && !rest.includes("--no-fast")
     ? phase("fast", () => runPreflightFast(root, { spawn, repository: project.repository, onPhase: reportPhase }))
-    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn, onPhase: reportPhase, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+    : !core || rest.includes("--no-fast") ? undefined : phase("fast", () => runPreflightFast(root, { spawn: ahead?.spawn ?? spawn, onPhase: reportPhase, ...(stepLog ? { stepLog } : {}), ...(rest.includes("--light") ? { light: true } : {}) }));
+  const beside = ahead?.stop() ?? [];
+  if (beside.length > 0) console.error(`preflight: ran beside the type check: ${beside.map(({ command, ms }) => `${command} (${ms} ms)`).join(", ")}`);
   // W1-T4108 — RIDE THE SAME `--no-fast` ESCAPE AS `fast` ABOVE. Both are further, GitHub-free
   // additions to the same default tier that #6677/#6687/#6690/#6693 (2026-09-23) show CI, not
   // preflight, was catching: console-parity/the two census suites cost seconds like every other
@@ -31203,6 +31201,7 @@ export async function harnessCommitForShellLessWorker(
   // An injected `commit` without an injected `docsIndex` stands in for a tree that is not real: nothing to read or run.
   if (deps.commit === undefined || deps.docsIndex !== undefined) {
     await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
+    await removeUnusedImportsBeforeCommit(input);
   }
   // W1-T15954: only a fix round (it names its PR's task or guards its round head) may ask for a deletion.
   const wantedDeletions = input.prTaskId !== undefined || input.priorHeadSha !== undefined ? declaredFileDeletions(input.report) : [];
@@ -31316,26 +31315,28 @@ export type DocsIndexRegenerator = (repoDir: string) => Promise<void>;
 export function harnessDocsIndexGenerator(
   generatorPath: string = fileURLToPath(new URL("../scripts/generate-docs-index.mjs", import.meta.url)),
 ): DocsIndexRegenerator {
-  return async (repoDir) => {
-    const args = [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH];
-    const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
-    const bound = boundChildByLoopTime(command.child, 60_000);
-    const label = [process.execPath, ...args].join(" ");
-    try {
-      const result = await command;
-      if (bound.timedOut) {
-        throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
-      }
-    } catch (error) {
-      if (!bound.timedOut) throw error;
-      const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
-      throw bound.timeoutError(label, {
-        exitCode: typeof failure.code === "number" ? failure.code : null,
-        stdout: failure.stdout,
-        stderr: failure.stderr,
-      });
+  return async (repoDir) => { await runHarnessScript(repoDir, [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH]); };
+}
+
+/** Runs one of THIS checkout's scripts on `repoDir`, off the event loop and bounded. Rejects with the script's own failure. */
+async function runHarnessScript(repoDir: string, args: readonly string[]): Promise<void> {
+  const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
+  const bound = boundChildByLoopTime(command.child, 60_000);
+  const label = [process.execPath, ...args].join(" ");
+  try {
+    const result = await command;
+    if (bound.timedOut) {
+      throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
     }
-  };
+  } catch (error) {
+    if (!bound.timedOut) throw error;
+    const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    throw bound.timeoutError(label, {
+      exitCode: typeof failure.code === "number" ? failure.code : null,
+      stdout: failure.stdout,
+      stderr: failure.stderr,
+    });
+  }
 }
 
 /** Before the commit: when the worker left a changed doc inside its declared surface, regenerate the index it makes
@@ -31352,6 +31353,31 @@ async function refreshDocsIndexBeforeCommit(
     if (docs.length > 0) await regenerate(input.worktreePath);
   } catch (error) {
     input.log("implement.docs_index_regeneration_failed", { reason: String((error as Error)?.message ?? error).slice(0, 400) });
+  }
+}
+
+const UNUSED_IMPORTS_SCRIPT = "scripts/unused-imports.mjs";
+
+/** W1-T19441, before the commit: take the unused imports out of the source files the worker changed, so no push is refused
+ *  and no fix round spent on them. Only in a tree that carries the check: another repository has no such rule. An unused
+ *  local is named and stays for its author, because removing one can change what the code does. A check that could not run is
+ *  said and leaves the commit as it was; the count before the push then still names what is left. */
+async function removeUnusedImportsBeforeCommit(
+  input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "say">,
+): Promise<void> {
+  if (!existsSync(join(input.worktreePath, UNUSED_IMPORTS_SCRIPT))) return;
+  try {
+    const status = await hostWorktreeGitAsync(input.worktreePath, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
+    const sources = workerChangedPaths(status).filter((path) => /\.(?:ts|mjs)$/.test(path) && pathIsUnderDeclaredSurface(path, input.declaredPaths));
+    if (sources.length === 0) return;
+    await runHarnessScript(input.worktreePath, [fileURLToPath(new URL(`../${UNUSED_IMPORTS_SCRIPT}`, import.meta.url)),
+      "--root", input.worktreePath, "--fix", ...sources.map((path) => `--only=${path}`)]);
+  } catch (error) {
+    // Exit 1 with names on stdout is the check's answer; exit 1 without them is a script that never started.
+    const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+    const left = code === 1 ? String(stdout ?? "").split("\n").filter((line) => /:\d+ /.test(line)) : [];
+    input.say(left.length > 0 ? `unused names left for the worker: ${left.join("; ").slice(0, 300)}`
+      : `could not check the changed files for unused imports: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
   }
 }
 
@@ -42114,12 +42140,12 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "preflight",
-    syntax: "rmd preflight [--from <ref>] [--to <ref>] [--no-fast] [--fast] [--ci-parity] [--coverage] [--proofs] [--summary-file <path>] [--step-log <path>] [--sandbox-metrics] [--light]",
+    syntax: "rmd preflight [--from <ref>] [--to <ref>] [--no-fast] [--fast] [--ci-parity] [--coverage] [--proofs] [--summary-file <path>] [--step-log <path>] [--sandbox-metrics] [--light] [--ahead]",
     summary: "The HAND route's commit gate: commitlint, tsc --noEmit, commit-message checks.",
     detail:
       "W1-T221: the HAND route's commit gate — runs commitlint, `tsc --noEmit`, and lib/commit-message.ts's own header/body checks as three INDEPENDENT steps (each names its own pass/fail, never chained with &&) over the commit range not yet on origin/main; --from/--to override the default origin/main..HEAD range; --ci-parity (W1-T294) ADDS one or more named steps per .github/workflows/ci.yml job (lib/ci-parity.ts), computed against a freshly refreshed origin/main and CI's own coverage/diff-scoping flags, with a dedicated ci-parity:drift step that fails if a ci.yml job has no parity entry, but shells the FULL test:ci suite as part of its `ci` job mirror; --fast (W1-T373) ADDS every FAST_GATE_STEPS entry (lib/ci-parity.ts) — RENDERED here from that table, never retyped, so a later row changes this line with no edit to this string: " +
       renderFastGateScriptList(FAST_GATE_STEPS) +
-      " — none of them shells the full test:ci suite, though the four census:* entries above each spawn `node --test` on their own one named file; that spawn is timed, and an outlier is refused as RUNAWAY — not by a fixed millisecond ceiling, but by a bound derived from THIS SAME run's own cheapest census entry (W1-T2478 admitted the class under a measured bound, W1-T2545 made that bound relative so a growing corpus cannot outgrow it) — the one failure mode unique to --fast; W1-T2734's source-size signal is the one networked member, refreshing origin/main before a PR-relative measurement, and every other member stays network-free; --coverage (W1-T1074) ADDS runPreflightCoverage's diff-coverage gate alone, at author-time on its own freshly self-derived origin/main...HEAD base — never a caller-supplied diff — opt-in and slow by construction (minutes, not seconds: it shells the same full instrumented suite --ci-parity's coverage-ratchet job runs, because a coverage lcov needs the full suite and --fast can never carry one, by design), and REFUSES rather than reports on an empty diff, a tree left dirty in a diffed file, or a changed file with no lcov SF: instrumentation record (reported as UNPROVEN, naming the file); any subset of --ci-parity/--fast/--coverage may be passed; exits non-zero if any step fails, after every step has run and reported. EVERY run also writes a machine-readable verdict to `<repoRoot>/coverage/preflight-summary.json` (override with --summary-file <path>) — ok, the head sha, duration, pass/fail counts and every step — so an eight-minute result survives the container that produced it; written on FAIL as well as PASS, and a write failure never changes the exit code; --step-log <path> (W1-T11105) appends one JSON line per finished phase and fast-gate job as each finishes, so a run killed part-way still records what finished",
+      " — none of them shells the full test:ci suite, though the four census:* entries above each spawn `node --test` on their own one named file; that spawn is timed, and an outlier is refused as RUNAWAY — not by a fixed millisecond ceiling, but by a bound derived from THIS SAME run's own cheapest census entry (W1-T2478 admitted the class under a measured bound, W1-T2545 made that bound relative so a growing corpus cannot outgrow it) — the one failure mode unique to --fast; W1-T2734's source-size signal is the one networked member, refreshing origin/main before a PR-relative measurement, and every other member stays network-free; --coverage (W1-T1074) ADDS runPreflightCoverage's diff-coverage gate alone, at author-time on its own freshly self-derived origin/main...HEAD base — never a caller-supplied diff — opt-in and slow by construction (minutes, not seconds: it shells the same full instrumented suite --ci-parity's coverage-ratchet job runs, because a coverage lcov needs the full suite and --fast can never carry one, by design), and REFUSES rather than reports on an empty diff, a tree left dirty in a diffed file, or a changed file with no lcov SF: instrumentation record (reported as UNPROVEN, naming the file); --ahead starts the fast checks that have no cost bound beside the type check, a few at a time, and judges each in its usual place (for a machine that runs nothing else); any subset of --ci-parity/--fast/--coverage may be passed; exits non-zero if any step fails, after every step has run and reported. EVERY run also writes a machine-readable verdict to `<repoRoot>/coverage/preflight-summary.json` (override with --summary-file <path>) — ok, the head sha, duration, pass/fail counts and every step — so an eight-minute result survives the container that produced it; written on FAIL as well as PASS, and a write failure never changes the exit code; --step-log <path> (W1-T11105) appends one JSON line per finished phase and fast-gate job as each finishes, so a run killed part-way still records what finished",
   },
   {
     name: "pr-checks",

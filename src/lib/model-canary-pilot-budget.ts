@@ -1,6 +1,5 @@
 /** Private, process-local authority for the bounded one-shot cash-canary sublimit. */
 import { AsyncLocalStorage } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -166,7 +165,7 @@ export function reserveCurrentCanaryPilotRequest(input: {
         || row.phase !== scope.binding.phase || row.reserved_micros !== reservedMicros
         || row.state !== "held" || row.committed_micros !== reservedMicros || row.settlement_actual_usd !== null)
         throw new Error("canary-pilot-budget-request-duplicate");
-      db.exec("COMMIT"); begun = false;
+      db.exec("COMMIT");
       return;
     }
     if (prior) throw new Error("canary-pilot-budget-request-row-missing");

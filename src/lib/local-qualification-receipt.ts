@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, sep } from "node:path";
 import { z } from "zod";
 import { resolveProjectPreflight } from "./ci-project-preflight.js";
 import { MAX_RETAINED_SUCCESS_OUTPUT_CHARS } from "./ci-parity.js";

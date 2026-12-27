@@ -8,7 +8,7 @@ import { ghExec } from "../github-transport.js";
 import fs from "node:fs";
 import { join } from "node:path";
 import type { GhExec, Known } from "./inventory.js";
-import { isReadOnlyToolset, SPECIALIST_TOOLS, type SpecialistName } from "../specialist-panel.js";
+import { SPECIALIST_TOOLS, type SpecialistName } from "../specialist-panel.js";
 import type { Mount } from "../mounts.js";
 import { spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "../worker.js";
 import { benchmarkNonDispatchSpawn } from "../benchmark-run.js";

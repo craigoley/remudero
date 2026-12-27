@@ -43,7 +43,7 @@ import { isInPlanScope } from "./plan-scope.js";
 import { recordNotesOnly } from "./record-notes.js";
 import { RECORD_NOTES_REVIEWER_OUTCOME } from "./required-semantic-review.js";
 import { defaultGitRunnerAsync, loadPlanAtRef, MOVED_FROM_VALUE, withoutOneMovedFromLine, loadPlanAtRefAsync, readBlobsAtRef, readBlobsAtRefAsync, visibleCriteria, type AcceptanceCriterion, type GitBlobRunner, type KeepsUnseenDependency, type Task, type TaskRisk } from "./plan.js";
-import { scanUnreachedExports, type UnreachedExport } from "./reachability.js";
+import { scanUnreachedExports } from "./reachability.js";
 import { baseLacksPrAddedExports } from "./proof-missing-export.js";
 import { sourceCanHoldTitle } from "./proof-test-titles.js";
 import { loadDefaultPolicy, type ArmCalibrationBandRow } from "./policy.js";
