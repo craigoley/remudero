@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmodSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { AFTER_CHECK_STATE_FILE, afterCheckPass, afterCheckDigestValue } from "#src/lib/after-check.js";
@@ -62,14 +62,12 @@ test("after-check digest criterion 2: the line is the same after a ledger rotati
   const { dir, ledgerPath, line } = await scenario(t);
   const before = line();
   assert.match(before, /did not fall since yesterday: W1-T1/);
-  // The rotation: every row moves into an archive nobody can open, and the live file holds none of them.
-  const archive = join(dir, `ledger.${iso(NOW).replace(/[:.]/g, "-")}.ndjson`);
-  writeFileSync(archive, LEDGER_ROWS.map((r) => JSON.stringify(r)).join("\n") + "\n");
-  chmodSync(archive, 0o000);
+  // The rotation: every row moves into an archive nobody can open (a directory at the archive's path, EISDIR for every uid),
+  // and the live file holds none of them.
+  mkdirSync(join(dir, `ledger.${iso(NOW).replace(/[:.]/g, "-")}.ndjson`));
   writeFileSync(ledgerPath, "");
   assert.equal(line(), before);
   assert.equal(afterCheckDigestValue(dir, NOW), before.replace(/^\[FIGURE\] after-checks: /, "").replace(/ {2}\(query: .*$/, ""));
-  chmodSync(archive, 0o600);
 });
 
 test("after-check digest criterion 3: invariant:report-only, a missing state file or a failed pass is named and never read as zero", async (t) => {
