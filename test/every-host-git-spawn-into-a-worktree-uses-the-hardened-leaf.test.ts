@@ -252,15 +252,14 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
       "in the default spawn; NOT GIT: codexExecArgs's -C is codex's",
   },
   "src/lib/worker.ts": {
-    count: 26,
+    count: 25,
     reason:
       "CHECKOUT (W1-T6133 converted the WORKTREE sites; W1-T6158 made five more visible): defaultLaneListGit " +
       "lists the managed checkout's registration (cwd: repoDir); the rest are worktreeAdd, pruneStaleRuns's " +
       "prune and branch reads, and other branch reads of the managed checkout (every `worktree remove` runs " +
       "through the hardened leaf), plus defaultReadRemoteHead, " +
       "readLocalOriginRefHead, defaultCountBehind and ensureWorktreeConfigEnabled (2), which read/configure " +
-      "the managed source checkout (-C repoDir); and reapGitRead, the awaited reaper's one runner for the list, " +
-      "ls-remote and prune its synchronous twin already makes of the parent checkout",
+      "the managed source checkout (-C repoDir)",
   },
   "src/cli/commands/run-task-verb.ts": {
     count: 1,

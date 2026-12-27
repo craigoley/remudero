@@ -275,7 +275,6 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import {
   GITDIR_RECORD_PREFIX,
   HOST_GIT_CONFIG,
-  HOST_GIT_MAX_BUFFER,
   hostWorktreeGit,
   hostWorktreeGitAsync,
   originUrlAtCut,
@@ -8024,14 +8023,14 @@ export function listRegisteredWorktrees(repoDir: string): RegisteredWorktree[] {
 /** How long the awaited reaper waits for one `git` read. A read stopped here is no answer, so the tree is kept. */
 const REAP_GIT_READ_TIMEOUT_MS = 60_000;
 
-async function reapGitRead(repoDir: string, args: string[]): Promise<string> {
-  return (await execFileRouted("git", ["-C", repoDir, ...args],
-    { encoding: "utf8", maxBuffer: HOST_GIT_MAX_BUFFER, timeout: REAP_GIT_READ_TIMEOUT_MS, env: process.env })).stdout;
+function reapGitRead(repoDir: string, args: string[]): Promise<string> {
+  return hostWorktreeGitAsync(repoDir, args, { timeout: REAP_GIT_READ_TIMEOUT_MS });
 }
 
 /** {@link listRegisteredWorktrees} off the event loop. Git's own refusal is still an empty list. A read that git never
  * finished is `undefined`: it proves no tree unregistered. */
 async function listRegisteredWorktreesAsync(repoDir: string): Promise<RegisteredWorktree[] | undefined> {
+  if (!existsSync(join(repoDir, ".git"))) return []; // the clone is gone, and every registration with it
   try {
     return parseRegisteredWorktrees(await reapGitRead(repoDir, ["worktree", "list", "--porcelain"]));
   } catch (e) {

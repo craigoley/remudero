@@ -220,7 +220,7 @@ test("a tree somebody else removes during an awaited read is neither reaped nor 
 test("a branch pushed after the pass listed the remote keeps its tree", async (t) => {
   const f = lanes(t, ["run-pushed"]);
   const calls = gitAhead(t, `*" ls-remote --heads origin "*) @git "$@"; status=$?; ` +
-    `@git -C '${f.origin.dir}' update-ref refs/heads/run-pushed main; exit $status ;;`);
+    `env -i @git -C '${f.origin.dir}' update-ref refs/heads/run-pushed main; exit $status ;;`);
   const summary = await reapStaleWorktreesAsync(f.trees, opts);
   assert.deepEqual(summary.keptReasons, [{ name: "run-pushed", reason: "live-branch" }]);
   assert.equal(existsSync(f.paths[0]), true);
