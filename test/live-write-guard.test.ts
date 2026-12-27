@@ -598,8 +598,9 @@ test("W1-T14116 criterion 2: scratch HOME and non-test operator config remain us
     assert.doesNotThrow(() => assertConfigPathNotLive(join(os.homedir(), ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
     assert.doesNotThrow(() => assertConfigPathNotLive(join(operatorHome(), ".config", "remudero", "config.json"), { NODE_TEST_CONTEXT: "" }, { operatorHome, argv1: "rmd.js" }));
     // A HOME that is a file holds no config, so it is not the operator's either.
-    await writeFile(join(home, "a-file"), "not a directory\n");
-    assert.doesNotThrow(() => assertConfigPathNotLive(join(home, "a-file", ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
+    const fileHome = () => join(home, "a-file");
+    await writeFile(fileHome(), "not a directory\n");
+    assert.doesNotThrow(() => assertConfigPathNotLive(join(fileHome(), ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
   } finally {
     if (originalHome === undefined) delete process.env.HOME;
     else process.env.HOME = originalHome;
