@@ -453,7 +453,7 @@ test("the placeholder forms are inert against BOTH readers, driven rather than r
 // Driven through the real CLI as a subprocess against scratch git repos, never by importing the
 // .mjs — the same convention the tests above use.
 function planRepo(shards: Record<string, string>): string {
-  const dir = mkdtempSync(join(tmpdir(), "t2324-plan-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-t2324-plan-"));
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir, env });
   execFileSync("git", ["config", "user.email", "t@example.com"], { cwd: dir, env });
