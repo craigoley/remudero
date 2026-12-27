@@ -12,13 +12,15 @@ import { renderDigest, summarize } from "#src/lib/digest.js";
 import { MAX_RETAINED_LINES_PER_STEP, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { riskStopDropsOf, runMachineFilingJudge, type MachineJudgePorts } from "#src/lib/machine-filing-judge.js";
 import type { OperatorNoteEntry } from "#src/lib/operator-notes.js";
+import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
 import { RISK_JUDGE_INPUT_VERSION, realRiskJudge, runRiskJudge, type RiskJudgeInput } from "#src/lib/risk-judge.js";
 import { riskJudgmentHold } from "#src/lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, RISK_STOP_RETRY_MS } from "#src/lib/risk-stop-check.js";
-import { modelCompany, secondOpinionProviders } from "#src/lib/risk-stop-second-opinion.js";
+import { modelCompany, secondOpinionCalls } from "#src/lib/risk-stop-second-opinion.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { standingRiskStopSettler } from "#test/helpers/run-task-test.js";
 import * as sweep from "#test/helpers/sweep-test.js";
@@ -186,13 +188,17 @@ test("W1-T19179 criterion 5: the operator's own task is dropped only when a smal
 
 test("W1-T19179 criterion 6: only another company's model settles a stop, and without one the stop stands", async (t) => {
   assert.deepEqual([modelCompany("claude-haiku-5-5"), modelCompany("gpt-6.2-sol"), modelCompany("DeepSeek-V4-Flash")], ["anthropic", "openai", "other"]);
-  assert.deepEqual([secondOpinionProviders("haiku"), secondOpinionProviders("gpt-6-luna")], [["codex", "cash"], ["claude"]]);
-  const h = harness(t, stopped(1), [new Error("no room"), { text: WRONG, servedModel: "claude-haiku-5-5" }, new Error("no room"), { text: WRONG, servedModel: "gpt-6-luna" }]);
+  const table = loadMounts(mountsPath(REPO_ROOT));
+  const calls = secondOpinionCalls("haiku", table.risk_second_opinion!, table.capabilities);
+  assert.deepEqual([...new Set(calls.map((call) => call.provider))], ["codex", "cash"]);
+  assert.deepEqual(secondOpinionCalls("gpt-6-luna", table.risk_second_opinion!, table.capabilities), [{ provider: "claude", model: "opus" }]);
+  const full = calls.slice(0, -1).map(() => new Error("no room"));
+  const h = harness(t, stopped(1), [...full, { text: WRONG, servedModel: "claude-haiku-5-5" }, ...full, { text: WRONG, servedModel: "gpt-6-luna" }]);
   await h.pass();
-  assert.deepEqual(h.asked.map((a) => a.mountProvider), ["codex", "cash"]);
+  assert.deepEqual(h.asked.map((a) => [a.mountProvider, a.model]), calls.map((call) => [call.provider, call.model]));
   assert.deepEqual([labels(h), h.armed], [[], []], "the first judge's own company lifts nothing");
   await h.pass(1, AT + 120_000);
-  assert.equal(h.asked.length, 2, "asked again only after a while");
+  assert.equal(h.asked.length, calls.length, "asked again only after a while");
   await h.pass(1, AT + RISK_STOP_RETRY_MS * 2);
   assert.deepEqual(labels(h), [["false_alarm", "second_opinion", "gpt-6-luna"]]);
 
