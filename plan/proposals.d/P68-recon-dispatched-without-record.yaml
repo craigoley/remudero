@@ -40,6 +40,8 @@
 # W1-T19273, W1-T19274, W1-T19285) ask a later rung for their own ops-catalog record, so the counter reads a narrower population.
 # R149: the gather names 9 recons without a spec (R148: 2): W1-T15876, W1-T18212, W1-T18323, W1-T19085, W1-T19106, W1-T19175,
 # W1-T19188, W1-T19315 and W1-T19317; the tasks of five (W1-T15876, W1-T18323, W1-T19188, W1-T19315, W1-T19317) shipped anyway.
+# R150: the gather names 13 recons without a spec (R149: 9); the tasks of six (W1-T17080, W1-T17133, W1-T17145, W1-T17266, W1-T19185,
+# W1-T19198) shipped anyway, and six harvest items (W1-T15876, W1-T16018, W1-T18212, W1-T18323, W1-T18740, W1-T19188) ask for their own record.
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
 status: open
