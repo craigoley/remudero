@@ -1,4 +1,4 @@
-// lib/doctrine-lifecycle.ts — DOCTRINE THAT CAN CHANGE, AND A RULE THAT STOPS BEING PROSE (W1-T4097).
+// lib/doctrine-lifecycle.ts — DOCTRINE REWORDING AND MERGED-RULE ALIASES (W1-T4097).
 //
 // THE GAP THIS CLOSES. `test/fixtures/doctrine-pre-migration-W1-T3323.json` froze each of the 56
 // pre-migration rules' headline and body VERBATIM, with a comment saying an edit "should say why"
@@ -7,18 +7,8 @@
 // corrected as long as the row records WHY ({@link verifyDoctrineReword}) and the meaning did not
 // silently drift too. (iv): {@link resolveCanonicalRuleId} is the alias table a merge (folding
 // investigation-discipline's (a)-(k) into one rule) writes once so every old id still resolves.
-// (iii): `rule-efficacy.ts`'s `escalateRepeatingRules` only ever DRAFTS a proposal for a human to
-// notice — this task's worked example (bound-fires-on-healthy-condition, effective 2026-08-06) kept
-// recurring past that. {@link risingRecurrenceRuleIds}/{@link draftInstrumentTaskProposal} are what
-// its new `promoteRecurringRules` calls when a rule's recurrence count RISES across two passes —
-// already flagged once, got worse anyway — still through the same reviewed registry, on its own
-// distinct id, never a raw `plan/` write (Law 5).
-//
-// PURE THROUGHOUT: nothing here touches a filesystem or a registry; `rule-efficacy.ts` owns the one
-// sanctioned write and calls into these functions for the decision.
 
 import { createHash } from "node:crypto";
-import type { EvidenceAnchor, Proposal } from "./inbox.js";
 
 // ── (i)+(ii): freeze the id and the meaning, not the wording ──────────────────────────────────
 
@@ -120,62 +110,4 @@ export function resolveCanonicalRuleId(groups: readonly MergedRuleGroup[], id: s
     if (group.canonicalId === id || group.aliasIds.includes(id)) return group.canonicalId;
   }
   return id;
-}
-
-// ── (iii): a rule that keeps failing becomes an instrument, automatically ─────────────────────
-
-export interface RuleRecurrenceSnapshot {
-  ruleId: string;
-  recurrenceCount: number;
-}
-
-/**
- * Rules whose recurrence count is RISING between two rule-efficacy passes: at or above `threshold`
- * BOTH times, and strictly higher THIS pass than last. A rule seen for the first time this pass (no
- * `previous` entry) is never "rising" here — there is nothing yet to compare it against, and a
- * first-time crossing is `escalateRepeatingRules`'s own job, not this one's.
- */
-export function risingRecurrenceRuleIds(
-  previous: readonly RuleRecurrenceSnapshot[],
-  current: readonly RuleRecurrenceSnapshot[],
-  threshold: number,
-): string[] {
-  const prevById = new Map(previous.map((r) => [r.ruleId, r.recurrenceCount]));
-  const out: string[] = [];
-  for (const c of current) {
-    if (c.recurrenceCount < threshold) continue;
-    const prev = prevById.get(c.ruleId);
-    if (prev !== undefined && prev >= threshold && c.recurrenceCount > prev) out.push(c.ruleId);
-  }
-  return out;
-}
-
-/** The proposal id a rule's instrument-task promotion is filed under — deterministic, and
- *  DISTINCT from `rule-efficacy.ts`'s own `ruleEfficacyProposalId`, so a rule that already carries
- *  an open (or declined) plain escalation and then gets WORSE mints a SECOND, more urgent proposal
- *  rather than silently upgrading the first — an operator who already saw and declined the mild ask
- *  still sees the stronger one on its own id. */
-export function instrumentTaskProposalId(ruleId: string): string {
-  return `instrument-task:${ruleId}`;
-}
-
-/** Draft the {@link Proposal} `rule-efficacy.ts`'s `promoteRecurringRules` files for a rule whose
- *  recurrences kept RISING across two passes — "prose restated it and the count went up anyway" is
- *  evidence that an instrument (a mechanized gate), not more prose, is what is missing. PURE:
- *  returns a value and writes nothing — the caller owns the single-writer registry call. */
-export function draftInstrumentTaskProposal(
-  rule: { ruleId: string; citation: string; description: string; recurrences: readonly { ts: string; step: string }[] },
-  priorRecurrenceCount: number,
-): Proposal {
-  const dates = rule.recurrences.map((r) => r.ts).join(", ");
-  const anchors: EvidenceAnchor[] = [];
-  return {
-    id: instrumentTaskProposalId(rule.ruleId),
-    summary:
-      `turn-into-instrument: "${rule.ruleId}" (${rule.citation}) recurred ${priorRecurrenceCount} time(s) at the ` +
-      `PRIOR rule-efficacy pass and now ${rule.recurrences.length} — RISING, not falling, after already being ` +
-      `flagged (rmd rule-efficacy). Dates: ${dates}. The rule stayed prose across an escalation that named it ` +
-      `once already; the ask now is a plan task that turns it into an enforced instrument, not another restatement.`,
-    evidenceAnchors: anchors,
-  };
 }

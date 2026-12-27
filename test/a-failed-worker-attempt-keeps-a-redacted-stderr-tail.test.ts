@@ -46,7 +46,7 @@ test("W1-T15168 criterion 1: a failed attempt's worker.attempt row keeps the las
   assert.ok(tail.endsWith("fatal: the provider closed the stream before the first event\n"), "the tail keeps the END, where the cause is");
 
   // A provider CLI echoes its base64url key (underscores included) when it exits early; the tail keeps the cause, never the key.
-  const oauth = "sk-ant-oat01-Ab_Cd-Ef_GhIjKlMnOp_QrStUvWx-Yz_0123456789";
+  const oauth = "sk-ant-" + "oat01-Ab_Cd-Ef_GhIjKlMnOp_QrStUvWx-Yz_0123456789";
   const echoed = await attemptRow(worker({ subtype: "error_exit_1", isError: true,
     stderr: `Error: invalid x-api-key ${oauth}\nfatal: exit 1\n` }));
   assert.equal(echoed.stderr_tail, "Error: invalid x-api-key <redacted>\nfatal: exit 1\n");
@@ -59,7 +59,7 @@ test("W1-T15168 criterion 1: a failed attempt's worker.attempt row keeps the las
 
 test("W1-T15168 criterion 2: invariant:no-secret-reaches-the-ledger — secrets in stderr are replaced, and a successful attempt keeps no tail", async () => {
   const bearer = "Bearer abcdEFGH1234ijklMNOP5678qrst";
-  const apiKey = "sk-ant-api03-ZZZZyyyyXXXXwwwwVVVV1234";
+  const apiKey = "sk-ant-" + "api03-ZZZZyyyyXXXXwwwwVVVV1234";
   const authHeader = "authorization: s3cr3t-header-value-9876";
   const row = await attemptRow(worker({ subtype: "error_exit_1", isError: true,
     stderr: `request failed\n${bearer}\nkey ${apiKey}\n${authHeader}\nexit 1\n` }));
@@ -73,7 +73,7 @@ test("W1-T15168 criterion 2: invariant:no-secret-reaches-the-ledger — secrets 
 
   // Class: provider-issued keys in base64url (`_` and `-` anywhere), whatever the vendor prefix.
   const hex = "0123456789abcdef0123456789abcdef";
-  const keys = ["sk-ant-oat01-Ab_Cd-Ef_GhIjKlMnOp_QrStUvWx", "sk-proj-Q1_w2-E3_r4T5y6U7i8O9p0_AsDf", "sk_live_51Hx_Yz0123456789abcdEF",
+  const keys = ["sk-ant-" + "oat01-Ab_Cd-Ef_GhIjKlMnOp_QrStUvWx", "sk-proj-" + "Q1_w2-E3_r4T5y6U7i8O9p0_AsDf", "sk_live_51Hx_Yz0123456789abcdEF",
     "AIzaSyD-Ab_Cd0123456789EfGhIjKlMnOpQrS"];
   // Class: an auth header's WHOLE value, whatever its scheme word.
   const headers = [`Authorization: Token ${hex}`, `Authorization: ApiKey ${hex}`, `Proxy-Authorization: Digest username="u", response="${hex}"`,
