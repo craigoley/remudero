@@ -679,7 +679,6 @@
     "model.successor.alerted",
     "model.successor.catalog_account_unreadable",
     "model.successor.refused",
-    "model_canary.coding_execution",
     "mount.class_fallback",
     "mount.exploration",
     "mount.exploration.error",
