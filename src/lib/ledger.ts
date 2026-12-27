@@ -422,7 +422,7 @@ export function appendLedgerWhole(path: string, line: LedgerLine, opts: AppendLe
   if (behind.length > 0) reappendBehindSeal(path, behind);
   // W1-T209: check growth here via stat/sidecar; read and rewrite only above the effective ceiling.
   // W1-T13236: a backstop-only process (serve) rotates only past the backstop; below it the daemon rotates.
-  const due = rotationRole === "backstop-only"
+  const due = ledgerRotationRole() === "backstop-only"
     ? ledgerExceedsRotationBackstop(path, opts.ceilingBytes)
     : ledgerExceedsRotationCeiling(path, opts.ceilingBytes);
   if (due) {
@@ -446,18 +446,25 @@ function isChildAdmissionYield(parsed: ParsedLedgerLine): boolean {
  * because rotation blocks the caller's thread, which there is the request loop.
  */
 export type LedgerRotationRole = "rotator" | "backstop-only";
-let rotationRole: LedgerRotationRole = "rotator";
+/** Everything in this process that has asked for "backstop-only" and not let go of it. */
+const rotationBackstopHolders = new Set<symbol>();
 
-/** W1-T13236: sets this process's {@link LedgerRotationRole} and returns the one it replaces. */
-export function setLedgerRotationRole(role: LedgerRotationRole): LedgerRotationRole {
-  const prior = rotationRole;
-  rotationRole = role;
-  return prior;
+/** W1-T13236: makes this process {@link LedgerRotationRole} "backstop-only" until the returned release is called. The
+ *  role lasts while anyone holds it. A release that comes late or twice ends only its own hold. */
+export function holdLedgerRotationBackstop(): () => void {
+  const holder = Symbol("backstop-only");
+  rotationBackstopHolders.add(holder);
+  return () => { rotationBackstopHolders.delete(holder); };
 }
 
 /** W1-T13236: this process's {@link LedgerRotationRole}. */
 export function ledgerRotationRole(): LedgerRotationRole {
-  return rotationRole;
+  return rotationBackstopHolders.size > 0 ? "backstop-only" : "rotator";
+}
+
+/** Forgets every hold, as a fresh process has none. For tests: a closed server lets go only once its connections end. */
+export function resetLedgerRotationRole(): void {
+  rotationBackstopHolders.clear();
 }
 
 /** W1-T13236: true iff `path` is past the backstop, ceiling x {@link LEDGER_ROTATION_BACKSTOP_MULTIPLIER}. */

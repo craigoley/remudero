@@ -10,6 +10,8 @@
 # answers about the wrong tree. Distinct from P92 (a file is outside declared scope): both files were in scope.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R152: W1-T17365 (#24750) and W1-T19378's fix round (#24742) each ask for a rerun of test/fixture-copy-census.test.ts
+# after the harness commits, because its population is Git's tracked tree; a third and fourth task in two cycles.
 id: P101
 title: 'A census that reads the git index cannot be satisfied by a worker whose commit the harness makes'
 status: open

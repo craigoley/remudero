@@ -279,11 +279,11 @@ test("W1-T9962: a ratchet counter that throws, or a blob read that fails, is unr
   assert.match(counter.reason ?? "", /^clock-signature: a ratchet counter threw: counter blew up/);
 
   const sha = (c: string) => c.repeat(40);
-  let fetched = "";
   const run = (args: readonly string[]) => {
     const [verb] = args;
-    if (verb === "rev-parse") return { status: 0, stdout: args[1] === "FETCH_HEAD" ? `${sha(fetched === "main" ? "a" : "b")}\n` : ".git\n" };
-    if (verb === "fetch") { fetched = args[args.length - 1] === "main" ? "main" : "head"; return { status: 0, stdout: "" }; }
+    if (verb === "rev-parse") return { status: 0, stdout: ".git\n" };
+    if (verb === "ls-remote") return { status: 0, stdout: `${sha("a")}\trefs/heads/main\n${sha("b")}\trefs/pull/7/head\n` };
+    if (verb === "cat-file" && args[1] === "-e") return { status: 0, stdout: "" };
     if (verb === "merge-base") return { status: 0, stdout: `${sha("c")}\n` };
     if (verb === "merge-tree") return { status: 0, stdout: `${sha("d")}\n` };
     if (verb === "diff") return { status: 0, stdout: `${FILE}\n` };

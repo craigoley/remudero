@@ -164,7 +164,7 @@ import { automaticBranchReapStateFileName, orphanRunBranchEvidenceReader } from 
 import { repoRoot, resolveOwnerRepo, writeDaemonTargetRecord } from "../../lib/repo-location.js";
 import { resolveRepoLayout } from "../../lib/repo-layout.js";
 import { flagValue, unknownArgError } from "../../lib/cli-args.js";
-import { createOpsCatalogShadowSource, defaultOpsCatalogApi, servedAsLastGood, type OpsCatalogApi, type OpsCatalogShadowInput } from "../../lib/ops-catalog-source.js";
+import { createOpsCatalogShadowSource, defaultOpsCatalogApi, servedAsLastGood, type OpsCatalogApi, type OpsCatalogShadowInput, type OpsCatalogShadowSource } from "../../lib/ops-catalog-source.js";
 import { liveInflightRuns, readCheckoutDepth } from "../../lib/report-commands.js";
 import { createSharedRunFailureWatch } from "../../lib/shared-run-failure.js";
 import { adoptRunChildren, createAdmittedPlanSlot, decideReviewPath, runChildAdoptableAt, runChildModeIsOn, startRunChildProbe, tapPlanSnapshot, type AdoptedRunChild } from "../../lib/run-child.js";
@@ -1500,7 +1500,7 @@ export function recentOpsFullRefreshes(rows: readonly unknown[], ownRunId?: stri
 }
 
 export function opsCatalogShadowFeed(
-  source: { refresh(): Promise<OpsCatalogShadowInput> }, clock: Clock = systemClock,
+  source: OpsCatalogShadowSource, clock: Clock = systemClock,
   opts: {
     refreshEveryMs?: number; log?: (step: string, fields: Record<string, unknown>) => void;
     /** W1-T14218: told each settled refresh, after it is the evidence and its row is written. */
@@ -1513,7 +1513,7 @@ export function opsCatalogShadowFeed(
   stop(): void;
 } {
   let latest: OpsCatalogShadowInput | undefined;
-  /** W1-T14564: the newest ok evidence and the start of the read that produced it; served while a later one fails. */
+  /** W1-T14564: the newest ok evidence and its age origin, kept while a later refresh fails. */
   let latestOk: { input: OpsCatalogShadowInput; at: number } | undefined;
   let inFlight: Promise<void> | undefined;
   // Only closed labels and numbers are copied: the input's private plan handle never reaches the row.
@@ -1537,12 +1537,13 @@ export function opsCatalogShadowFeed(
   };
   const start = (): void => {
     if (inFlight) return;
-    // Age counts from the start of the read that produced the evidence, never from its slow answer.
     const startedAt = clock.now();
+    let finalRefStartedAt = startedAt;
     // refresh() answers failure as an outcome; an unexpected rejection remains unreadable.
-    inFlight = source.refresh().then((input) => {
+    inFlight = source.refresh(() => { finalRefStartedAt = clock.now(); }).then((input) => {
       latest = input;
-      if (input.outcome === "ok") latestOk = { input, at: startedAt };
+      // A failed closing ref cannot refresh the age of a last-good answer.
+      if (input.outcome === "ok") latestOk = { input, at: input.lastGood ? startedAt : finalRefStartedAt };
     }, (error: unknown) => {
       latest = { outcome: "unreadable", refusalStage: "source_refresh" }; void error;
     }).then(() => {
@@ -1579,7 +1580,7 @@ export function opsCatalogShadowFeed(
 /** Warms filing history off-loop on settled ops snapshots, so the first post-boot selection can date tasks
  *  (W1-T14214, W1-T14218). */
 export function opsCatalogFilingFeeds(
-  source: { refresh(): Promise<OpsCatalogShadowInput> } | undefined, clock: Clock,
+  source: OpsCatalogShadowSource | undefined, clock: Clock,
   feed: { refreshEveryMs?: number; log?: (step: string, fields: Record<string, unknown>) => void },
   filing: Omit<CatalogFilingReaderOpts, "ops"> & { ops: (latest: OpsCatalogShadowInput | undefined) => OpsFilingBinding | undefined },
 ) {
@@ -3047,10 +3048,10 @@ export async function daemonCommand(
       if (opsShadow === undefined) {
         const repository = current.repository;
         const source = createOpsCatalogShadowSource({ repository }, deps.opsCatalogApi);
-        opsShadow = filingFeeds.startSource({ refresh: () => {
+        opsShadow = filingFeeds.startSource({ refresh: (onFinalRefStart) => {
           const selection = readOpsSelection();
           return selection.outcome === "on" && selection.repository === repository
-            ? source.refresh() : Promise.resolve({ outcome: "stale" as const });
+            ? source.refresh(onFinalRefStart) : Promise.resolve({ outcome: "stale" as const });
         } });
       }
       opsShadow.current();

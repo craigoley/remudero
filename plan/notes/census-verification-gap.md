@@ -1,0 +1,39 @@
+# Census caller verification map
+
+CENSUS-CALLER-MAP — inspected at `6d70c989572ca590d3cf477e601ca44477220c0b`.
+
+The population is every file returned by `grep -rl -- 'census-precheck' src/`:
+16 files, one row each below. This deliberately retains command producers,
+indirect callers, metadata and comment-only mentions alongside direct execution
+sites. The test column names inspected tests, not a coverage measurement or a
+claim that every branch runs. `NONE` means no census path test is identified for
+that row; the explanation distinguishes a missing assertion from a file with no
+executable census path. Line numbers refer to the inspected commit.
+
+| File in `src/` | Census path or mention | Test under `test/`, or NONE | What the evidence exercises and its limit |
+| --- | --- | --- | --- |
+| `src/lib/ci-parity.ts` | `censusPrecheckLeaf` (3851), dispatched by `runPreflightFast` (4013) | `test/preflight-runs-the-pre-push-precheck.test.ts`; `test/ci/parity/a-light-gate-asks-its-census-counts-first.test.ts`; `test/ci/parity/the-author-static-step-reuses-its-own-precheck-answer.test.ts` | Injected spawns check the command, success/refusal, exit 2 as UNMEASURED, killed children, light-mode counts-first ordering and matching-HEAD answer reuse. These tests do not execute the census script through the default spawn. |
+| `src/run-task.ts` | `checkFixCensusSnapshot` (10343) and `checkFixCensusSnapshotAsync` (10355) share `fixCensusSnapshotSteps` (10384); children run at 10399 and 10424 | `test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts`; `test/ci/a-timed-out-fix-round-precheck-child-is-not-measured.test.ts` | Real Git snapshots and real census children check clean/refused edits in the synchronous path and inherited reach drift in the async path, including a passing merge-main control. The timeout suite combines real bounded/signalled children and the real budget inspector with injected census/reach outcomes. Fixture populations and stand-in suites are not a host measurement. |
+| `src/cli/commands/fix.ts` | Inherited-drift precheck (6524), post-worker check (7006–7008), and recheck (7216) delegate to the async snapshot checker | `test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts` | `runFixRung` cases exercise inherited refresh before another worker and saved-edit refusal/retry with the real checker; refused edits are neither committed nor pushed. Worker and publication ports are fixtures. |
+| `src/cli/commands/run-task-verb.ts` | `repairCensusRefusedPush` calls the async checker after a worker (3524) | `test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts` | “a pre-open census repair stops on newly witnessed inherited drift before its second worker” enters through the exported harness wrapper, runs the real checker and asserts one worker, one strike and the inherited refusal. |
+| `src/lib/gate-gardener.ts` | `loadGateProbes` (708) imports census rule metadata into `fp` (713–714) | `test/a-gate-that-fired-wrongly-is-filed-against-the-gate.test.ts` | Inventory fixtures call the real loader; ownership and token-reconstruction cases inspect production `GATE_REPAIR_RULES`. Inspected inventory cases explicitly supply `repairRules`, so they do not establish that the loaded `fp` default drives inventory. No precheck command is executed by this loader. |
+| `src/lib/prompt-render.ts` | `renderFixPrompt` emits snapshot-bound counts and reach commands (694–697) | `test/a-fix-round-checks-its-edits-from-a-harness-git-snapshot.test.ts` | The read-only-snapshot case asserts the rendered snapshot environment and counts command (225–229). It separately invokes the harness checker; it does not execute the rendered prompt as a worker command. |
+| `src/lib/compaction.ts` | `SAVED_EDITS_COUNTS_COMMAND` (240), emitted by `harnessCheckLines` through `outputContractLines` | `test/ci/gates/ci-friction-remedy-3b9618c0e6bceb64.test.ts` | A simulated build worker extracts and executes the real command from its prompt. Tests assert prevention, an unhealed failure returning to the worker, new untracked files being counted and preservation of the index. |
+| `src/lib/preopen-gate.ts` | Census-failure continuation adds the saved-edits reminder (1375) | `test/ci/gates/ci-friction-remedy-3b9618c0e6bceb64.test.ts` | The unhealed-remedy case runs `runPreopenGate` with a census failure and continuation, asserting the named count and a repair round. Gap: no assertion protecting the conditional extra saved-edits reminder was identified in this suite. |
+| `src/lib/ci-friction-remedy.ts` | `WORKER_COUNT_SOURCE` (311), census refusal classification (365–367), and owner selection (375 onward) | `test/ci/parity/a-friction-record-names-the-rounds-its-remedy-must-replay.test.ts` | Census pre-open ledger rows feed owner selection and select the count script before the gate. A missing-count control falls back to the gate. This tests routing of census evidence, not census execution. |
+| `src/lib/ci-friction-gardener.ts` | Census-specific remedy title (2385) and shard contract branch (2410) | `test/ci-friction-remedies-file-admission.test.ts` | “a census remedy proves its diagnosed mechanism while retaining healthy refusals and measured costs” renders and parses the census-specific shard and checks its proof title and healthy-finding constraint, with other-refusal controls. It tests generated contracts, not the future remedy's execution. |
+| `src/lib/task-linter.ts` | New rule-suite parity scope (2008, 2022) and amended-record precheck scope (2030–2047) | `test/a-new-shard-whose-test-reads-as-a-rule-suite-is-refused-at-filing.test.ts`; `test/ci/gates/a-filed-test-rules-suite-needs-its-census-precheck-row-in-scope.test.ts` | Tests check missing/present script scope and parity declarations. The amended-record suite also runs offline lint over real code/plan Git fixtures. These are filing checks, not calls to the census executable. |
+| `src/lib/config-schema.ts` | Registry descriptions for author-answer and counts-log environment variables (586–587) | NONE | Metadata naming the producer in `ci-parity.ts`; no executable census path here. The producer's tests are mapped above, not credited as registry-path execution. |
+| `src/lib/ci-risk-model.json` | Risk entries for the script, parity baseline and census tests (86–87, 195–196) | NONE | Model data, not a census invocation. No test exercising these specific risk entries was identified. |
+| `src/lib/fix-progress-judge.ts` | Comment gives census-precheck as an example failing sub-gate (252) | NONE | Comment only; `fixRedClass` folds supplied names and does not invoke a census. |
+| `src/lib/plan-pr-merge-safety.ts` | `MERGED_TREE_SUITES` maps the parity baseline to two enforcement suites (209) | NONE | Suite-selection metadata, not a precheck invocation. The row names `test/every-ci-census-is-asked-before-the-push.test.ts` and `test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts`; that declaration alone does not prove a test exercises this selector's parity-baseline arm. |
+| `src/lib/pre-push-refusal.ts` | Historical census-only routing comment (3) | NONE | The current parser handles any gate refusal and does not invoke the precheck. `test/a-pre-push-refusal-of-any-gate-reaches-the-repair-rung.test.ts` exercises test-tier-manifest parsing and repair, not census-specific execution. |
+
+The named verification limits are the fast-preflight default-spawn connection,
+the gardener's loaded-metadata default, execution of the rendered fix command,
+the conditional pre-open reminder assertion, and the specific metadata arms
+marked `NONE`. These are limits of the inspected evidence, not assertions that
+no other test exists. This map changes no execution path or test baseline.
+
+W1-T10253 owns the Azure bwrap host measurement. This map does not measure that
+host, diagnose bwrap, or claim that the host's census path has been verified.
