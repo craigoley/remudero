@@ -223,7 +223,7 @@ test("W1-T14419 criterion 3: guard timing on and off choose the same candidate, 
   assert.deepEqual(held(on.rows), held(off.rows));
 });
 
-test("W1-T14419 criterion 3: a timeGuard that only observes leaves every pick and onFiltered hold unchanged", () => {
+test("W1-T14419 criterion 4: a timeGuard that only observes leaves every pick and onFiltered hold unchanged", () => {
   const mixed = loadPlanFromYaml([
     "- id: W1-T21\n  title: ok\n  repo: remudero\n  files: [src/a.ts]\n  type: implement\n  status: queued\n",
     "- id: W1-T22\n  title: held\n  repo: remudero\n  files: [src/b.ts]\n  type: implement\n  status: queued\n  dispatch_hold: true\n",

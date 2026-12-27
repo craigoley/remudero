@@ -672,11 +672,25 @@ DEPLOY_LAG_HISTORY="$STATE_DIR/state/deploy-logic-lag-history"
 DEPLOY_LAG_HISTORY_KEEP=20
 DEPLOY_LAG_DEFAULT_BOUND_S=7200
 
+# W1-T19457: prints, in seconds, the daemon's own restart limit from its newest freshness decision; nothing when unreadable.
+daemon_restart_limit_s() {
+  tail -c 2097152 "$STATE_DIR/state/ledger.ndjson" 2>/dev/null | grep -F '"step":"daemon.freshness_decision"' | tail -n 1 |
+    sed -n 's/.*"effective_min_lifetime_ms":\([0-9][0-9]*\)[0-9][0-9][0-9][.,}].*/\1/p'
+}
+
+# Prints "<seconds> <where from>": the larger of the learned lag and the daemon's own limit plus one recycle gap, which covers its quiet window and the work
+# in hand. Below that limit the watchdog would only act first: core's limit read 151 min on 2026-12-27, the learned lag 86.
 deploy_logic_lag_bound_s() {
-  local bound
+  local bound limit
   bound="$(tail -n "$DEPLOY_LAG_HISTORY_KEEP" "$DEPLOY_LAG_HISTORY" 2>/dev/null |
     awk '$2 ~ /^[0-9]+$/ && $2 + 0 > m { m = $2 + 0 } END { if (m > 0) print m }')"
-  printf '%s\n' "${bound:-$DEPLOY_LAG_DEFAULT_BOUND_S}"
+  bound="${bound:-$DEPLOY_LAG_DEFAULT_BOUND_S}"
+  limit="$(daemon_restart_limit_s || true)"
+  if [ -n "$limit" ] && [ "$((limit + WATCHDOG_RECYCLE_GAP_S))" -gt "$bound" ]; then
+    printf '%s its own restart limit and a recycle gap\n' "$((limit + WATCHDOG_RECYCLE_GAP_S))"
+  else
+    printf '%s the longest lag one has cleared in\n' "$bound"
+  fi
 }
 
 # The lag mark is "<since> <head> [recycled]". A recycle this script asked for flags it.
@@ -710,7 +724,8 @@ deploy_logic_lag_cleared() {
 # "drain and restart" at 05:00Z, then waited out its in-flight lanes (45 min), a bounded sweep and a
 # bounded drain. That path is the right one and normally wins -- but nothing here noticed if it
 # never did. So the lag now accrues PRESSURE on the same scale, keyed to the daemon tree's HEAD:
-#   below the learned bound -- defer (W1-T9645: the longest lag a freshness restart has cleared in;
+#   below the bound       -- defer (W1-T9645: the longest lag a freshness restart has cleared in, and
+#                              never less than the daemon's own restart limit, W1-T19457;
 #                              two horizons, 36, until one has been measured).
 #   at or above           -- W1-T19450: first ask the daemon to restart in place, once per lagging head.
 #                            That boots onto origin/main with no PAUSE, and its run children carry on.
@@ -793,7 +808,7 @@ deploy_logic_lag_restarts_in_place() {
 }
 
 deploy_logic_lag_pressure() {
-  local container="$1" daemon_head="$2" install_head="$3" code="$4" mark="$STATE_DIR/state/deploy-logic-lag" now since="" head="" flag="" pressure bound_s bound
+  local container="$1" daemon_head="$2" install_head="$3" code="$4" mark="$STATE_DIR/state/deploy-logic-lag" now since="" head="" flag="" pressure bound_s bound_from bound
   now="$(date -u +%s)"
   { read -r since head flag < "$mark"; } 2>/dev/null || true
   case "$since" in ''|*[!0-9]*) since="" ;; esac
@@ -807,11 +822,11 @@ deploy_logic_lag_pressure() {
     printf '%s %s\n' "$since" "$daemon_head" > "$mark" 2>/dev/null || true
   fi
   # Shown on the daemon's own restart-pressure scale (18 per hour); the bound is the learned lag.
-  bound_s="$(deploy_logic_lag_bound_s)"
+  read -r bound_s bound_from <<< "$(deploy_logic_lag_bound_s)"
   pressure=$(( (now - since) * 18 / 3600 ))
   bound=$(( bound_s * 18 / 3600 ))
   if [ "$((now - since))" -lt "$bound_s" ]; then
-    echo "rmd-relaunch: deploy code -- deploy-logic lag $((now - since))s at ${daemon_head}, pressure ${pressure} < ${bound}; the daemon's own freshness restart has it (bound: the longest lag one has cleared in, ${bound_s}s)." >&2
+    echo "rmd-relaunch: deploy code -- deploy-logic lag $((now - since))s at ${daemon_head}, pressure ${pressure} < ${bound}; the daemon's own freshness restart has it (bound: ${bound_from}, ${bound_s}s)." >&2
     return 0
   fi
   if [ -z "$container" ] || ! declare -F watchdog_recycle >/dev/null; then
