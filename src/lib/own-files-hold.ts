@@ -26,7 +26,7 @@
  * sample and counts toward the refresh bound; as the PR's newest refresh it replaces an earlier hold.
  */
 import { OWN_FILE_REFRESH_STEP, PR_TERMINAL_STEP, settledRefreshLaps } from "./ledger-carry.js";
-import { quantile } from "./model-canary-metrics.js";
+import { quantileOf } from "./daemon-memory-policy.js";
 
 export { droppedSettledLaps, OWN_FILES_LAP_STEP, settledLapRow, settledRefreshLaps, type SettledRefreshLap } from "./ledger-carry.js";
 export const OWN_FILES_HOLD_STEP = OWN_FILE_REFRESH_STEP;
@@ -96,7 +96,7 @@ export function measuredRefreshLapsMs(rows: readonly Row[]): number[] {
 /** The silent-hold expiry the measured laps give, or undefined below {@link OWN_FILES_HOLD_MIN_LAPS}. */
 export function ownFilesHoldExpiryMs(laps: readonly number[]): number | undefined {
   if (laps.length < OWN_FILES_HOLD_MIN_LAPS) return undefined;
-  return quantile(laps, OWN_FILES_HOLD_QUANTILE) ?? undefined;
+  return quantileOf(laps, OWN_FILES_HOLD_QUANTILE);
 }
 
 /** Each PR's newest own-file hold that is still live at `nowMs`. */
