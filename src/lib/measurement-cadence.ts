@@ -8,9 +8,10 @@ import { setPriority as osSetPriority } from "node:os";
 import { promisify } from "node:util";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
 import { getHeapStatistics } from "node:v8";
 import { basename, dirname, join, posix, relative } from "node:path";
-import { parseSync, type CallExpression, type Module } from "@swc/core";
+import type { CallExpression, Module } from "@swc/core";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
@@ -807,6 +808,9 @@ function adoptionTokens(text: string): string[] {
 /** Collect imported bindings invoked as the right operand of a nullish coalescing callee. */
 function calledAdoptionFallbacks(file: AdoptionCorpusFile): Set<string> {
   const called = new Set<string>();
+  // Loaded here, not on import: the package unpacks its native parser into the user's cache folder as it loads, and nearly
+  // every rmd command imports this module, the read-only inspection included.
+  const { parseSync } = createRequire(import.meta.url)("@swc/core") as typeof import("@swc/core");
   let parsed: Module;
   try {
     parsed = parseSync(file.text, { syntax: "typescript", tsx: /\.[jt]sx$/.test(file.rel) });

@@ -648,9 +648,10 @@ export class ProductPlanOperationService {
     this.sync = options.sync ?? fsyncSync;
   }
 
-  /** `nextTasks` marks a drained queue's request: always `create`, led by that text unless a steer note is unanswered. */
-  execute(actor: string, command: unknown, nextTasks?: string): Promise<ProductPlanOperationResult> {
-    const run = this.enqueue(() => this.run(actor, command, nextTasks));
+  /** `nextTasks` marks a drained queue's request: always `create`, led by that text unless a steer note is unanswered. `answered` names the operator's
+   * answers in it: a plan run that only asked moves neither the brief nor the head, so without it the answer would replay that finished run (W1-T18768). */
+  execute(actor: string, command: unknown, nextTasks?: string, answered?: string): Promise<ProductPlanOperationResult> {
+    const run = this.enqueue(() => this.run(actor, command, nextTasks, answered));
     return run;
   }
 
@@ -660,7 +661,7 @@ export class ProductPlanOperationService {
     return run;
   }
 
-  private async run(actor: string, command: unknown, nextTasks?: string): Promise<ProductPlanOperationResult> {
+  private async run(actor: string, command: unknown, nextTasks?: string, answered?: string): Promise<ProductPlanOperationResult> {
     try {
       if (typeof actor !== "string" || !actor.trim() || actor.length > 512) throw new Fault("invalid_identity");
       const parsed = productPlanProposalSchema.safeParse(command);
@@ -668,7 +669,7 @@ export class ProductPlanOperationService {
       // An unbound product cannot have a plan operation: refuse before creating its journal lock directory.
       // The locked path reads the product again, so this early read never replaces the live mutation checks.
       if (!this.readProduct(actor, parsed.data.productId).repository) throw new Fault("repository_missing");
-      return { ok: true, value: await this.mutate(this.paths(actor), () => this.propose(actor, parsed.data, nextTasks)) };
+      return { ok: true, value: await this.mutate(this.paths(actor), () => this.propose(actor, parsed.data, nextTasks, answered)) };
     } catch (error) {
       if (error instanceof Fault) return { ok: false, code: error.code, ...(error.detail ? { detail: error.detail } : {}) };
       return { ok: false, code: error instanceof InflightLockError ? "busy" : "unavailable" };
@@ -690,7 +691,7 @@ export class ProductPlanOperationService {
     return read.value;
   }
 
-  private async propose(actor: string, input: ProductPlanProposal, nextTasks?: string): Promise<{ observation: ProductPlanObservation; replayed: boolean }> {
+  private async propose(actor: string, input: ProductPlanProposal, nextTasks?: string, answered?: string): Promise<{ observation: ProductPlanObservation; replayed: boolean }> {
     const paths = this.paths(actor);
     let journal = this.readJournal(paths);
     const requestKey = digest(input.requestId);
@@ -723,7 +724,7 @@ export class ProductPlanOperationService {
       if (!this.options.bootstrapConfirmed(product, inspected)) throw new Fault("bootstrap_unverified");
       head = inspected.head;
       const briefDigest = digest(productCasePlanText(product.brief));
-      const operationId = digest(`${product.id}\n${product.objectiveRevision}\n${briefDigest}\n${head}${nextTasks === undefined ? "" : "\nnext-tasks"}`);
+      const operationId = digest(`${product.id}\n${product.objectiveRevision}\n${briefDigest}\n${head}${nextTasks === undefined ? "" : "\nnext-tasks"}${answered === undefined ? "" : `\nanswers:${answered}`}`);
       const sameBrief = Object.values(journal.operations).filter((entry) => entry.productId === product.id &&
         entry.objectiveRevision === product.objectiveRevision && entry.briefDigest === briefDigest);
       // The same product, objective and brief never gets a second plan while one is in flight or its fate is unknown.
@@ -1449,9 +1450,37 @@ const WHAT_TO_PLAN = [
   "- If nothing left is worth building, answer CLEAR and say what you checked. No task is better than a filler task.",
 ].join("\n");
 
+/** W1-T18768: one operator answer to a question a plan run asked. `question` is absent when its ledger row is gone. */
+export interface PlanAnswer { issue: number; at: string; answer: string; question?: string }
+
+/** PRIMARY CONTROL: how much answered text one brief holds. The product route refuses a plan whose brief is over its own limit. */
+export const PLAN_ANSWER_LIMITS = { textBytes: 2 * 1024, totalBytes: 12 * 1024, questionDays: 60 } as const;
+
+/** At most `bytes` of `text`, saying so when it was cut. A character the cut splits is dropped whole. */
+const bounded = (text: string, bytes: number): string => {
+  const buffer = Buffer.from(text, "utf8");
+  return buffer.length <= bytes ? text : `${new TextDecoder("utf-8").decode(buffer.subarray(0, bytes), { stream: true })} (cut here; the issue has the rest)`;
+};
+
+/** The settled answers as one brief section, newest first, and indented so that none of it reads as a harness heading. */
+function planAnswersSection(answers: readonly PlanAnswer[]): string {
+  const inside = (text: string) => bounded(text.trim(), PLAN_ANSWER_LIMITS.textBytes).replace(/\r\n?|\n/g, "\n    ");
+  let room: number = PLAN_ANSWER_LIMITS.totalBytes;
+  const shown: string[] = [];
+  for (const { issue, at, answer, question } of answers) {
+    const text = `  Issue #${issue}, answered ${at}\n    Question: ${question === undefined ? "(not on record; read the issue)" : inside(question)}\n    Answer: ${inside(answer)}`;
+    room -= Buffer.byteLength(text);
+    if (room < 0) break;
+    shown.push(text);
+  }
+  const left = answers.slice(shown.length).map(({ issue }) => `#${issue}`);
+  return ["The operator has settled these questions, which earlier plan runs asked. Plan by the answers, and do not ask them again:", ...shown,
+    ...(left.length > 0 ? [`  Also answered, too long to show here. Read these issues before you plan: ${left.join(", ")}`] : [])].join("\n");
+}
+
 /** The brief both routes share. The target's text is indented, so none of it reads as a harness heading. */
 export function drainedQueueBrief(repository: { owner: string; name: string }, direction: PlanDirection | undefined, merged: DrainedQueue["merged"],
-  openPrs: readonly OpenPullRequest[] = []): string {
+  openPrs: readonly OpenPullRequest[] = [], answers: readonly PlanAnswer[] = []): string {
   const base = `https://github.com/${repository.owner}/${repository.name}`;
   const { path, excerpt = "" } = direction ?? {};
   const titles = merged.slice(-DRAINED_QUEUE_BRIEF_LIMITS.mergedTitles).map((task) => `- ${task.id}: ${task.title.replaceAll("\n", " ")}`);
@@ -1459,6 +1488,7 @@ export function drainedQueueBrief(repository: { owner: string; name: string }, d
     `Plan the next tasks for ${repository.owner}/${repository.name}. Its queue has no dispatchable task left: add the work that comes after`,
     "what is already merged. Do not repeat merged work, and never delete a task.",
     WHAT_TO_PLAN,
+    ...(answers.length > 0 ? [planAnswersSection(answers)] : []),
     `Research source, to cite in every new task: ${path === undefined ? base : `${base}/blob/HEAD/${path}`}`,
     `Last merged tasks:\n${titles.join("\n") || "- none yet"}`,
     ...(openPrs.length > 0 ? ["Open pull requests, already in progress. Do not repeat this work, and do not depend on it being merged:\n" +
@@ -1514,6 +1544,9 @@ const drainedMarkerSchema = z.object({
   /** Git id of the roadmap that run was given. */
   roadmap: z.string().optional(),
 }).strict();
+/** W1-T18768: the run `operationId` was given the operator's answers accepted after `from` and up to `to`. A file of its own: the run record is strict,
+ * so an older daemon started by a rollback would refuse a record with a field it does not know, and would never plan again. */
+const planAnswerWindowSchema = z.object({ operationId: z.string(), from: z.string().datetime(), to: z.string().datetime() }).strict();
 type DrainedMarker = z.infer<typeof drainedMarkerSchema>;
 
 export interface DrainedQueuePlannerOptions {
@@ -1523,7 +1556,7 @@ export interface DrainedQueuePlannerOptions {
   checkout: string;
   ledgerPath: string;
   findProduct: () => RegisteredProduct;
-  proposeProduct: (actor: string, command: ProductPlanProposal, nextTasks: string) => Promise<ProductPlanOperationResult>;
+  proposeProduct: (actor: string, command: ProductPlanProposal, nextTasks: string, answered?: string) => Promise<ProductPlanOperationResult>;
   /** The product route's hand-off, read here only for what it still has in flight. */
   gateway: PlanHandoffPort;
   /** The unregistered route's hand-off: its `productPlan` child must run `--mode=expand` ({@link planExpandSpawn}). */
@@ -1561,6 +1594,69 @@ export async function planRunState(source: { ledgerPath: string; ports: readonly
   return typeof pid === "number" && (source.isAlive ?? processAlive)(pid) ? "live" : "failed";
 }
 
+const planIssueOf = (origin: unknown): number | undefined => {
+  const number = typeof origin === "string" ? /^issue#(\d+):/.exec(origin)?.[1] : undefined;
+  return number === undefined ? undefined : Number(number);
+};
+
+/**
+ * W1-T18768: the operator's answers to questions that plan runs asked. The instance's own ledger holds only replies to its own
+ * repository's questions, so an answer for another product cannot be here. A read that is not complete is never "no answer".
+ */
+export function planAnswerReader(ledgerPath: string): {
+  /** Each question answered after `sinceTs`, once, with its newest answer, newest first. */
+  after(sinceTs: string, nowMs: number): Promise<PlanAnswer[] | "unread">;
+} {
+  const stateDir = dirname(ledgerPath);
+  const rowsOf = async (steps: readonly string[], sinceMs: number) => {
+    const read = await readLedgerUnionRawLinesAsync(stateDir, { sinceTs: fixedClock(sinceMs).iso(), refuseIncomplete: true, step: steps, keep: (line) => line.includes("PLAN-") });
+    if (!read.ok || read.unread.length > 0) return "unread" as const;
+    return parseEvidenceLines(read.rawLines).filter((row) => steps.includes(String(row.step)) &&
+      typeof row.task_id === "string" && row.task_id.startsWith("PLAN-") && Date.parse(String(row.ts)) > sinceMs);
+  };
+  const isNewest = ({ issue }: { issue: number }, index: number, all: ReadonlyArray<{ issue: number }>) => all.findIndex((other) => other.issue === issue) === index;
+  /** `answers` with their questions. A plan pull request that needs a person also carries a plan run's id, so a reply to that is left out. */
+  const asked = async (answers: readonly PlanAnswer[]): Promise<PlanAnswer[] | "unread"> => {
+    if (answers.length === 0) return [];
+    const oldest = Math.min(...answers.map(({ at }) => Date.parse(at)));
+    const rows = await rowsOf(["plan.grill_opened", "plan.verdict", "escalation.issue_opened"], oldest - PLAN_ANSWER_LIMITS.questionDays * 86_400_000);
+    if (rows === "unread") return rows;
+    return answers.flatMap((answer) => {
+      const last = (step: string) => rows.filter((row) => row.step === step && typeof row.issue_url === "string" &&
+        row.issue_url.endsWith(`/issues/${answer.issue}`) && Date.parse(String(row.ts)) <= Date.parse(answer.at)).at(-1);
+      const opened = last("plan.grill_opened"), escalated = last("escalation.issue_opened");
+      if (opened === undefined && escalated !== undefined && escalated.class !== "GRILL") return [];
+      const question = opened && rows.find((row) => row.step === "plan.verdict" && row.action === "grill" && row.run_id === opened.run_id)?.detail;
+      return [typeof question === "string" && question.trim() ? { ...answer, question } : answer];
+    });
+  };
+  // The planner asks on every idle poll, so only the time since the last whole read is read again. The minute of overlap catches a
+  // row that was stamped before that read and written after it; an issue counts once however often its answer is read.
+  let kept: { sinceMs: number; readToMs: number; answers: PlanAnswer[]; others: Set<string> } | undefined;
+  return {
+    async after(sinceTs, nowMs) {
+      // With no plan run on record there is no lower end, and one broken archive from long ago must not stop the first plan.
+      const sinceMs = Math.max(Date.parse(sinceTs), nowMs - PLAN_ANSWER_LIMITS.questionDays * 86_400_000);
+      const from = kept !== undefined && kept.sinceMs <= sinceMs ? kept : { sinceMs, readToMs: sinceMs, answers: [], others: new Set<string>() };
+      const rows = await rowsOf(["panel.question_answered"], from.readToMs);
+      if (rows === "unread") return rows;
+      const keyOf = ({ issue, at }: PlanAnswer) => `${issue} ${at}`;
+      const known = new Set([...from.answers.map(keyOf), ...from.others]);
+      const seen = rows.flatMap((row): PlanAnswer[] => {
+        const issue = planIssueOf(row.origin);
+        return issue === undefined || typeof row.answer !== "string" || !row.answer.trim() ? [] : [{ issue, at: String(row.ts), answer: row.answer }];
+      }).filter((answer) => !known.has(keyOf(answer)));
+      const fresh = await asked(seen);
+      if (fresh === "unread") return fresh;
+      const planning = new Set(fresh.map(keyOf));
+      const answers = [...fresh, ...from.answers].sort((a, b) => Date.parse(b.at) - Date.parse(a.at)).filter(isNewest);
+      kept = { sinceMs: from.sinceMs, readToMs: Math.max(from.readToMs, nowMs - 60_000), answers,
+        others: new Set([...from.others, ...seen.map(keyOf).filter((key) => !planning.has(key))]) };
+      return answers.filter(({ at }) => Date.parse(at) > sinceMs);
+    },
+  };
+}
+
 const drainedMarkerPath = (stateDir: string, { owner, name }: { owner: string; name: string }) => join(stateDir, `drained-queue-plan.${owner}.${name}.json`);
 
 /** The drained queue's last recorded run, for another planner of the same repository. An unreadable record starts none itself. */
@@ -1571,15 +1667,18 @@ export function drainedQueueRun(stateDir: string, repository: { owner: string; n
 
 /**
  * One plan run per drained instance, by either route. The marker is the single-flight record; a finished run re-arms
- * only after a newly merged task, a newer steer note or a changed roadmap (W1-T17980), so a plan closed unmerged is not simply asked for again. A run
- * that FAILED gave no plan to close, so it is tried again after the window and from then on once a day (W1-T17979).
+ * only after a newly merged task, a newer steer note, a changed roadmap (W1-T17980) or a new answer to a planning question (W1-T18768), so a plan
+ * closed unmerged is not simply asked for again. A run that FAILED gave no plan to close, so it is tried again after the window and from then on
+ * once a day (W1-T17979), with the answers that run was given.
  */
 export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue: DrainedQueue) => Promise<DrainedQueueReport> {
   const { owner, name } = options.repository;
   const instance = `${owner}/${name}`;
   const clock = options.clock ?? systemClock;
   const markerPath = drainedMarkerPath(options.stateDir, options.repository);
+  const answersPath = markerPath.replace(/\.json$/, ".answers.json");
   let refused: { key: string; reason: string; at: number } | undefined;
+  const answerRows = planAnswerReader(options.ledgerPath);
   // A run read as ended is not read from the ledger again by this process.
   let ended: { operationId: string; failed: boolean } | undefined;
 
@@ -1587,11 +1686,24 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     try { return { marker: drainedMarkerSchema.parse(JSON.parse(readFileSync(markerPath, "utf8"))) }; }
     catch (error) { return errno(error, "ENOENT") ? {} : { reason: `run_marker_unreadable: ${String((error as Error).message).slice(0, 200)}` }; }
   };
-  const writeMarker = (marker: DrainedMarker) => {
+  const save = (path: string, value: unknown) => {
     mkdirSync(options.stateDir, { recursive: true });
-    writeFileSync(`${markerPath}.pending`, JSON.stringify(marker), "utf8");
-    renameSync(`${markerPath}.pending`, markerPath);
+    writeFileSync(`${path}.pending`, JSON.stringify(value), "utf8");
+    renameSync(`${path}.pending`, path);
+  };
+  // The answers first: a crash between the two leaves a window that names no recorded run, and its answers are given again.
+  const writeMarker = (marker: DrainedMarker, given: { from: string; to: string }) => {
+    save(answersPath, { operationId: marker.operationId, ...given });
+    save(markerPath, marker);
     ended = undefined;
+  };
+  /** What that run was given. A run an older daemon started has none, or another run's: then its start is where the answers begin. */
+  const answersGiven = (marker: DrainedMarker): { from: string; to: string } => {
+    const atStart = { from: marker.startedAt, to: marker.startedAt };
+    try {
+      const { operationId, from, to } = planAnswerWindowSchema.parse(JSON.parse(readFileSync(answersPath, "utf8")));
+      return operationId === marker.operationId ? { from, to } : atStart;
+    } catch (error) { void error; return atStart; /* absent or damaged: counting from the run's start may repeat an answer, never lose one */ }
   };
   const runState = (marker: DrainedMarker) => planRunState(
     { ledgerPath: options.ledgerPath, ports: [options.gateway, options.expand], isAlive: options.isAlive }, marker);
@@ -1627,7 +1739,15 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     const direction = await readPlanDirection(options.checkout);
     const roadmap = direction?.path === "README.md" ? undefined : direction?.id;
     const redirected = roadmap !== undefined && roadmap !== marker?.roadmap;
-    const fresh = !marker || steered || redirected || merged.some((id) => !marker.merged.includes(id));
+    const due = !marker || steered || redirected || merged.some((id) => !marker.merged.includes(id));
+    // W1-T18768: a failed run answered nothing, so its answers go to the next one too. Only an answer it was not given makes a run fresh.
+    const lastGiven = marker ? answersGiven(marker) : { from: fixedClock(0).iso(), to: fixedClock(0).iso() };
+    const answersFrom = failures > 0 ? lastGiven.from : lastGiven.to;
+    const answersAskedAt = clock.iso();
+    const answers = await answerRows.after(answersFrom, Date.parse(answersAskedAt));
+    // A plan that is due waits for the read: started without it, it could ask a settled question again.
+    if (answers === "unread") return report("refused", "answers_unreadable: the ledger that holds the operator's answers could not be read whole", due);
+    const fresh = due || answers.some(({ at }) => Date.parse(at) > Date.parse(lastGiven.to));
     if (!fresh && failures === 0) return report("refused", "awaits_merged_task_or_steer");
     const produced = (product?.stageEvidence ?? []).filter((entry) => entry.stage === "plan" && PRODUCED_PLAN_OUTCOMES.has(entry.outcome))
       .map((entry) => Date.parse(entry.observedAt) || 0);
@@ -1635,7 +1755,9 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     if (!steered && clock.now() - lastPlanAt < DRAINED_QUEUE_IDLE_WINDOW_MS) return { ...report("refused", "idle_window", true), dueAtMs: lastPlanAt + DRAINED_QUEUE_IDLE_WINDOW_MS };
     // The daily retry never keeps an idle daemon up: a parked one wakes once a day for upkeep and asks then.
     if (!fresh && failures > 1 && clock.now() - lastPlanAt < DRAINED_QUEUE_FAILED_RETRY_MS) return report("refused", "plan_run_failed_again");
-    const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : []), ...(roadmap !== undefined ? [roadmap] : [])]);
+    const answered = answers.length > 0 ? digest(answers.map(({ issue, at }) => [issue, at])) : undefined;
+    const key = digest([merged, steerAt ?? null, product?.revision ?? null, ...(failures > 0 ? [failures] : []), ...(roadmap !== undefined ? [roadmap] : []),
+      ...(answered !== undefined ? [answered] : [])]);
     if (refused?.key === key && clock.now() - refused.at < DRAINED_QUEUE_IDLE_WINDOW_MS) return report("refused", refused.reason);
     const holdNow = () => options.notesRunRecorded?.() ? "notes_plan_run_live" : queue.admissionHold();
     let held = holdNow();
@@ -1647,22 +1769,28 @@ export function drainedQueuePlanner(options: DrainedQueuePlannerOptions): (queue
     const refuse = (reason: string) => { refused = { key, reason, at: clock.now() }; return report("refused", reason); };
 
     const startedAt = clock.iso();
-    const brief = drainedQueueBrief(options.repository, direction, queue.merged, openPrs);
+    const brief = drainedQueueBrief(options.repository, direction, queue.merged, openPrs, answers);
+    // Answers this run is not given stay waiting for the next one.
+    const given = { from: answersFrom, to: answersAskedAt }, waiting = { from: answersFrom, to: answersFrom };
     const next = { startedAt, merged, ...(steerAt !== undefined ? { steerAt } : {}), ...(failures > 0 ? { failures } : {}),
       ...(roadmap !== undefined ? { roadmap } : {}) };
     if (found.state === "registered") {
       const result = await options.proposeProduct(found.actor, { requestId: `drained_${key.slice(0, 48)}`, productId: found.product.id,
-        expectedRevision: found.product.revision, expectedObjectiveRevision: found.product.objectiveRevision }, brief);
+        expectedRevision: found.product.revision, expectedObjectiveRevision: found.product.objectiveRevision }, brief,
+        // A steer note takes the place of this brief, answers and all.
+        steerAt === undefined ? answered : undefined);
       if (!result.ok) return refuse(result.detail ? `${result.code}: ${result.detail}` : result.code);
       const { observation, replayed } = result.value;
-      writeMarker({ ...next, operationId: observation.operationId, since: observation.requestedAt });
+      // A replay is a run from before this request. One that has ended was given what its own record says.
+      writeMarker({ ...next, operationId: observation.operationId, since: observation.requestedAt },
+        replayed && observation.state !== "pending" ? { from: answersFrom, to: lastGiven.to } : replayed || steerAt !== undefined ? waiting : given);
       if (!replayed) return report("started", "queue_drained", true);
       return observation.state === "pending" ? report("in_flight", "plan_operation_pending", true) : report("refused", `plan_operation_${observation.state}`);
     }
     if (options.expand.productPlan === undefined) return refuse("handoff_unavailable");
     const operationId = digest(`drained-expand\n${instance}\n${startedAt}`);
     // Written before the hand-off: a crash after this line never starts a second run for the same merged work.
-    writeMarker({ ...next, operationId, since: startedAt });
+    writeMarker({ ...next, operationId, since: startedAt }, given);
     // The gateway ledgers the child's fate and is not expected to reject.
     void options.expand.productPlan({ operationId, mode: "create", brief, repoRoot: options.checkout })
       .catch((error: unknown) => { process.stderr.write(`drained-queue plan hand-off rejected: ${String(error)}\n`); });

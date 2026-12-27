@@ -28,6 +28,7 @@ const FIXED_NOW = () => new Date("2026-07-18T12:00:00.000Z");
 const REAL_BASELINES = { coveragePct: 73.4, branchesPct: 68.9, mutationScorePct: 61.2, dupPct: 4.2 };
 const codeql = parse(readFileSync(join(ROOT, ".github", "workflows", "codeql.yml"), "utf8")) as {
   on: { pull_request?: { "paths-ignore"?: string[] }; push?: Record<string, unknown>; schedule?: unknown };
+  jobs: { analyze: { concurrency: { group: string; "cancel-in-progress": unknown } } };
 };
 const ignored: string[] = codeql.on.pull_request?.["paths-ignore"] ?? [];
 
@@ -95,4 +96,12 @@ test("CodeQL is not in the required contexts a skip could strand", () => {
   // supports is conditional: a skip cannot strand a pull request BECAUSE there is a skip and it is
   // not required. Both halves, or the assertion establishes nothing about this PR.
   assert.ok(ignored.length > 0, "there must BE a skip for the not-required fact to matter");
+});
+
+test("W1-T19447 criterion 1: a newer push cancels an older CodeQL run on a pull request only", () => {
+  // On main an alert opens or closes only when a run ends, and merges come faster than one takes.
+  assert.deepEqual(codeql.jobs.analyze.concurrency, {
+    group: "codeql-${{ github.workflow }}-${{ github.ref }}-${{ matrix.language }}",
+    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+  });
 });

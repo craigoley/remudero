@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -6,7 +7,7 @@ import { runFixRung } from "#src/cli/commands/fix.js";
 import type { Config } from "#src/lib/config.js";
 import type { MergedTypecheckPorts } from "#src/lib/merge-probe.js";
 import type { WorkerResult } from "#src/lib/worker.js";
-import { branch, fixture, prUrl, taskId, typedTest, source } from "#test/helpers/fix-preflight-round.js";
+import { branch, fixture, prUrl, runRound, taskId, typedTest, source } from "#test/helpers/fix-preflight-round.js";
 import {
   cleanTypecheckPort, fixCommandHost, rungWithDefaultTypecheck, withDefaultTypecheckPort,
 } from "#test/helpers/run-task-test.js";
@@ -78,6 +79,35 @@ function recordingPorts(status: number, output = "") {
 }
 
 const moveHead: Edit = fx => fx.writeSource("stored", 1);
+
+test("W1-T18230 criterion 1: a runRound typecheck stub answers the commit preflight", async t => {
+  const checked: string[] = [];
+  const red = "export const reviewed: string = 42;\n";
+  const run = await runRound(t, [fx => fx.write(typedTest, red)], {
+    typecheck: async dir => {
+      checked.push(readFileSync(join(dir, typedTest), "utf8"));
+      return { status: 0, output: "", timedOut: false };
+    },
+  });
+  assert.deepEqual(checked, [red]);
+  assert.deepEqual(run.pushes, [run.remoteHead()]);
+  assert.notEqual(run.remoteHead(), run.start);
+  assert.equal(run.repo.git("show", `${run.remoteHead()}:${typedTest}`), red.trim());
+  assert.equal(run.rows.find(row => row.step === "fix.commit_refused"), undefined);
+  assert.equal(existsSync(join(run.repo.dir, "state", "slots")), false,
+    "the injected answer bypasses harness tsc and its slot admission");
+});
+
+test("W1-T18230 criterion 2: a runRound without a typecheck stub still runs the harness tsc and refuses a red candidate", async t => {
+  const run = await runRound(t, [fx => fx.write(typedTest, "export const reviewed: string = 42;\n")]);
+  const refusal = run.rows.find(row => row.step === "fix.commit_refused");
+  assert.equal(refusal?.reason, "typecheck-red");
+  assert.match(String(refusal?.detail), /fix-types\.test\.ts.*TS2322/);
+  assert.equal(refusal?.candidate_head_sha, run.repo.git("rev-parse", "HEAD"));
+  assert.deepEqual(run.pushes, []);
+  assert.equal(run.remoteHead(), run.start);
+  assert.ok(existsSync(join(run.repo.dir, "state", "slots")), "harness tsc uses runRound's fixture slot");
+});
 
 test("W1-T16276 criterion 1: a round's commit preflight calls the injected typecheck port and starts no harness tsc", async t => {
   const rec = recordingPorts(0);

@@ -237,8 +237,7 @@ export const SKILL_EVAL_STANDING_APPROVAL: Readonly<{ ref: string }> = Object.fr
 export interface SkillEvalRunInput {
   selection: HeldOutSelected;
   draftMarkdown: string;
-  /** One dispatcher per held-out task, since the sealed dispatcher caches its base per instance. Production builds
-   *  `sealedPairedAttemptDispatcher` at `baseRef: item.baseSha` with the draft as the with-skill arm's skills part. */
+  /** One dispatcher per held-out task. Both arms start at `item.baseSha`, with the draft in the with-skill arm's skills part. */
   dispatcherFor: (item: GoldenCorpusItem) => PairedAttemptDispatch<SkillEvalArm>;
   /** The one stack both arms run on. */
   stack: Pick<PairedAttemptRequest<SkillEvalArm>, "pin" | "revisions" | "stackEvidence">;
@@ -302,7 +301,7 @@ async function runSkillEvalAttempt(input: SkillEvalRunInput, item: GoldenCorpusI
   if (control?.checkpoint() === false && !reasons.includes("eval-cancelled")) reasons.push("eval-cancelled");
   if (grade?.verdict === "unmeasurable") reasons.push(`ungradeable:${grade.reasons.join("+")}`);
   const verdict: CorpusProofOutcome = grade !== null && reasons.length === 0 ? grade.verdict : "unmeasurable";
-  try { attempt?.cleanup?.(); }
+  try { await attempt?.cleanup?.(); }
   catch (error) {
     const reason = failureReason("cleanup-failed", error);
     reasons.push(reason);
