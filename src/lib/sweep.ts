@@ -3663,6 +3663,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     }
     return { checks: required, complete: !protectionUnknown && rules !== undefined };
   };
+  /** One GitHub read that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
+  const readOffLoop = async (args: string[]): Promise<unknown> => deps.ghJsonImpl ? ghJsonForBuild(args) : readJsonImpl(args);
   const readCiGateRollup = async (pr: OpenPrView, opts: CiGateRollupReadOptions = {}, read = readJsonImpl):
     Promise<RollupCheckEntry[] | undefined> => {
     try {
@@ -4000,7 +4002,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // operation so a contributor push becomes a harmless ordinary-fix fallback, never a write to an obsolete head.
     let live: { headRefName?: unknown; headRefOid?: unknown; body?: unknown };
     try {
-      live = ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
+      live = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
         headRefName?: unknown;
         headRefOid?: unknown;
         body?: unknown;
@@ -5467,7 +5469,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       let claim: InflightLockHandle | undefined;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return { outcome: "refused", reason: "the filing is terminal" };
-        const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login)) {
@@ -5532,7 +5534,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
           updateMetadata: async (metadata: { title: string; body: string }) => {
-            const fresh = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the metadata write");
             ghJsonForBuild(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
               "-f", `title=${metadata.title}`, "-f", `body=${metadata.body}`]);
@@ -5572,7 +5574,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const lint = lintPlanForReview;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return declined("the filing is terminal");
-        const live = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !isPlanFilingHead(live.head.ref)) {
@@ -5603,7 +5605,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return (await git(["rev-parse", "HEAD"])).trim();
           },
           push: async (sha) => {
-            const fresh = ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the repair push");
             await gitPushRunBranchForBuild(root, {
               expectedHeadSha: sha,
@@ -5708,9 +5710,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const headReadStarted = performance.now();
         let headRef: { headRefName?: string; headRefOid?: string; body?: string; files?: { path: string }[] };
         try {
-          headRef = await (deps.ghJsonImpl
-            ? Promise.resolve(ghJsonForBuild(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]))
-            : readJsonImpl(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"])) as typeof headRef;
+          headRef = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]) as typeof headRef;
         } catch (error) {
           if (reviewHoldApplies() && deferForLiveReview()) return false;
           throw error;
@@ -5731,8 +5731,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
-            readPr: async () => deps.ghJsonImpl ? ghJsonForBuild(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`])
-              : readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
+            readPr: () => readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
             readRollup: (sha) => restRollupFor(owner, repo, sha, readJsonImpl),
             readRequiredContexts: () => (deps.readRequiredContextsImpl ?? ghRequiredStatusCheckContexts)(owner, repo),
             requiredQualityChecks: requiredChecks,
@@ -6878,8 +6877,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (prFileSources.has(key)) return prFileSources.get(key);
       try {
         const args = ["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`];
-        // Explicit synchronous fixtures keep their seam; production never blocks the loop here.
-        const file = (deps.ghJsonImpl ? ghJsonForBuild(args) : await readJsonImpl(args)) as { content?: unknown; encoding?: unknown } | undefined;
+        const file = await readOffLoop(args) as { content?: unknown; encoding?: unknown } | undefined;
         if (file?.encoding !== "base64" || typeof file.content !== "string") return undefined;
         if (prFileSources.size >= 256) prFileSources.clear(); // BACKSTOP on memory, not a control
         const source = Buffer.from(file.content, "base64").toString("utf8");
@@ -7680,7 +7678,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (!isMachineLanePlanHead(pr.headRefName) && !filedTaskPlanRepairCandidate(pr)) return facts;
       }
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
-      const row = ghJsonForBuild(["api", pulls]) as {
+      const row = await readOffLoop(["api", pulls]) as {
         user?: { login?: string }; title?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
       };
       facts.authorLogin = row?.user?.login;
@@ -7695,18 +7693,18 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         facts.filedTaskRepairReady = filedPlanTaskReady(plan.tasks.find(task => task.id === pr.taskId));
       }
       if (!gardenRecordRefusalCandidate(pr) || row?.head?.sha !== pr.headSha || row.head.ref !== pr.headRefName) return facts;
-      const files = ghJsonForBuild(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
+      const files = await readOffLoop(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
       if (!Array.isArray(files) || files.length !== 1 || files[0]?.status !== "added" ||
           !/^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(files[0].filename)) return facts;
       const path = files[0].filename;
-      const source = ghJsonForBuild(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
+      const source = await readOffLoop(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
         { content?: string; encoding?: string };
       if (source?.encoding !== "base64" || typeof source.content !== "string") return facts;
       facts.gardenRecordRefusal = gardenRecordRefusalFromSource(pr, Buffer.from(source.content, "base64").toString("utf8"));
       return facts;
     },
-    readPrFileStatuses: (pr) => prFileStatusesFromPullFiles(
-      ghJsonForBuild(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
+    readPrFileStatuses: async (pr) => prFileStatusesFromPullFiles(
+      await readOffLoop(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
     repairPlanPr: async (pr, decision) => {
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
       if (decision.action === "retitle") {
