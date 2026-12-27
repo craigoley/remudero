@@ -31,6 +31,21 @@ import { OPS_CATALOG_BLOBS_OFFERED_STEP, readOfferedOpsCatalogBlobs, runChildMai
 import { ghShim, type GhShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+// W1-T14116: this suite owns its config HOME even without the shared test setup.
+const originalHome = process.env.HOME;
+const suiteHome = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}ops-blob-home-`));
+process.env.HOME = suiteHome;
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(suiteHome, { recursive: true, force: true });
+});
+
+test("W1-T14116 criterion 4: the ops-blob run-child suite writes config only in its own HOME", () => {
+  assert.equal(configPath(), join(suiteHome, ".config", "remudero", "config.json"));
+  assert.equal(process.env.HOME, suiteHome);
+});
+
 const REPOSITORY = "acme-ops/ops-catalog";
 const REPO_ID = 91;
 const OPS_TASK = "OPS-T2";

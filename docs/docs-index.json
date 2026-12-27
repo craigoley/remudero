@@ -1538,6 +1538,12 @@
       "grepHint": "W1-T16553 authoritative record lookup"
     },
     {
+      "path": "docs/forensics/w1-t16604-authoritative-record.md",
+      "title": "W1-T16604 clock-signature growth-check record",
+      "summary": "This note recovers the six acceptance criteria for “Make the clock-signature check judge growth, not serialized text” and compares them with the named tests in…",
+      "grepHint": "W1-T16604 clock-signature growth-check record"
+    },
+    {
       "path": "docs/forensics/w1-t16831-record-location.md",
       "title": "W1-T16831 task record location",
       "summary": "The W1-T16831 task record is in the `craigoley/remudero-ops` catalog, not in this repository's plan.",
@@ -1800,6 +1806,12 @@
       "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
       "summary": "Read-only investigation. No code and no plan record changed.",
       "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
+      "path": "docs/recon/escalation-filing-and-reason-quoting.md",
+      "title": "Escalation filing and reason quoting",
+      "summary": "Private issue routing and quoted refusal evidence use the shared escalation API; public ops review reasons use fixed categories.",
+      "grepHint": "Escalation filing and reason quoting"
     },
     {
       "path": "docs/recon/expedite-yield-filing-fallback.md",
