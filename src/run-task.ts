@@ -3151,7 +3151,7 @@ export function handedOffHeadRiskJudge(
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
         headFiles,
-        captureInput: () => (ruledOn === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOn)),
+        captureInput: (prompt = ruledOn) => (prompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, prompt)),
         // W1-T19191: a judge that won its exam, beside this one.
         learned: learnedJudgeForHead({
           location: { stateDir: dirname(ledgerPath), repoRoot }, policy: () => readRiskPolicy(policyPath(repoRoot)),

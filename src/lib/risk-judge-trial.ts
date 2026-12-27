@@ -12,7 +12,7 @@ import { readRiskExamState, type SettledCorpusLocation } from "./judge-replay-se
 import {
   EXAM_MAX_P, promptWithLesson, signTest, type ExamState, type JudgeBasis, type JudgeSetup, type LearnedJudge,
 } from "./risk-judge-exam.js";
-import { planRiskJudgeAction, RISK_JUDGE_INPUT_VERSION, type RiskJudgeAction, type RiskJudgeVerdict, type RiskPolicy } from "./risk-judge.js";
+import { planRiskJudgeAction, RISK_JUDGE_INPUT_VERSION, type LearnedDiffPrompt, type RiskJudgeAction, type RiskJudgeVerdict, type RiskPolicy } from "./risk-judge.js";
 
 const DAY_MS = 24 * 60 * 60_000;
 export const TRIAL_MIN_MS = 14 * DAY_MS;
@@ -46,13 +46,16 @@ export function learnedJudgeInForce(location: SettledCorpusLocation, basis: Judg
 
 export interface Ruled { verdict: RiskJudgeVerdict; action: RiskJudgeAction }
 /** `verdict` is the one behind `action`, so that whoever settles a stop reads the reasons of the judge that gave it. */
-export interface LearnedRuling extends Ruled { fields: Record<string, unknown> }
+export interface LearnedRuling extends Ruled { fields: Record<string, unknown>; prompt?: string }
 
 const held = (headSha: string): boolean => Number.parseInt(headSha.slice(0, 8), 16) % HELD_ONE_IN === 0;
 
-/** What the gate does, from the old ruling and the learned judge's own. `ask` is one ruling on the exact prompt it gets. */
+/** What the gate does, from the old ruling and the learned judge's own. `ask` is one ruling on the exact prompt it gets.
+ *  With `readDiff`, the old judge let the change go without its diff. A lesson on trial is asked about that too, and looks at the
+ *  diff before it objects, as the old judge does. After the trial, and for a limit, nothing is asked there: a lower limit
+ *  can't stop what a higher one lets go. */
 export async function ruleWithLearnedJudge(
-  learned: LearnedJudge, old: Ruled, at: { headSha: string; prompt: string | undefined }, ask: (prompt: string) => Promise<RiskJudgeVerdict>,
+  learned: LearnedJudge, old: Ruled, at: { headSha: string; prompt: string | undefined; readDiff?: LearnedDiffPrompt }, ask: (prompt: string) => Promise<RiskJudgeVerdict>,
 ): Promise<LearnedRuling> {
   const name = { learned: learned.name, learned_round: learned.round, learned_phase: learned.phase };
   // A STOP names a consequence for a gate; no learned part takes that back.
@@ -66,10 +69,29 @@ export async function ruleWithLearnedJudge(
     }
     return { verdict, action: planRiskJudgeAction(verdict, { confidenceThreshold: setup.limit }) };
   };
+  const says = (action: RiskJudgeAction): RiskJudgeAction => ({ ...action, reason: `${action.reason} (${learned.name}, ${learned.phase === "trial" ? "on trial" : "learned"})` });
   try {
+    if (at.readDiff !== undefined) {
+      const { lesson, limit } = learned.setup;
+      if (learned.phase !== "trial" || lesson === undefined || lesson === learned.before?.setup.lesson) return { ...old, fields: {} };
+      let mine = await ruling(learned.setup);
+      const diff = mine.action.kind === "escalate" && mine.verdict.gateConsequence !== "STOP" ? await at.readDiff(mine.verdict) : undefined;
+      let unread: string | undefined;
+      if (diff !== undefined) {
+        try {
+          const verdict = await ask(promptWithLesson(diff, lesson));
+          mine = { verdict, action: planRiskJudgeAction(verdict, { confidenceThreshold: limit }) };
+        } catch (error) {
+          // It has objected already. A second look that brings no ruling takes nothing back.
+          unread = String((error as Error)?.message ?? error).slice(0, 200);
+        }
+      }
+      const looked = diff !== undefined && unread === undefined;
+      const fields = { ...name, learned_action: mine.action.kind, learned_confidence: mine.verdict.confidence, old_action: old.action.kind, learned_read_diff: looked, ...(unread === undefined ? {} : { learned_diff_unread: unread }) };
+      return mine.action.kind === "escalate" ? { ...mine, action: says(mine.action), fields, ...(looked ? { prompt: diff } : {}) } : { ...old, fields };
+    }
     const mine = await ruling(learned.setup);
     const fields = { ...name, learned_action: mine.action.kind, learned_confidence: mine.verdict.confidence, old_action: old.action.kind };
-    const says = (action: RiskJudgeAction): RiskJudgeAction => ({ ...action, reason: `${action.reason} (${learned.name}, ${learned.phase === "trial" ? "on trial" : "learned"})` });
     const holds = (action: RiskJudgeAction): boolean => action.kind === "proceed" && old.action.kind === "escalate" && held(at.headSha);
     if (learned.phase === "live") {
       if (holds(mine.action)) return { ...old, fields: { ...fields, learned_held: true } };

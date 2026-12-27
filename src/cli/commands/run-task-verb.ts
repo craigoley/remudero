@@ -8144,7 +8144,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         location: { stateDir: dirname(ledgerPath), repoRoot }, policy: () => riskPolicy, mount: () => riskJudgeMount, headSha: review.headSha,
         prompt: () => ruledOnRiskPrompt, spawn, at: () => ({ cwd: worktreePath, settingsFile }), spend: riskJudgeSpend,
       }),
-      captureInput: () => (ruledOnRiskPrompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOnRiskPrompt)),
+      captureInput: (prompt = ruledOnRiskPrompt) => (prompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, prompt)),
       escalate: async (verdict, action) => {
         // W1-T125/W1-T975: withdraw an arm sweep may have raced in after the review posted.
         // W1-T1215/W1-T1056: record the actual withdrawal outcome. #2506 was already merged when GitHub refused.

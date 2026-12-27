@@ -226,22 +226,50 @@ test("W1-T19191 criterion 6: a changed prompt, model or limit, or an unreadable 
 });
 
 /** One live ruling on a change that the old judge is unsure about, over the real store. */
-async function gate(location: { stateDir: string; repoRoot: string }, learnedJudge: boolean, reply = HIGH) {
+async function gate(location: { stateDir: string; repoRoot: string }, learnedJudge: boolean, reply: string | string[] = HIGH, confidence = 0.62, truncated = false) {
   const rows: Array<Record<string, unknown>> = [];
   const asked: string[] = [];
   const spend = riskJudgeSpendCollector();
-  const view = { files: [{ path: "src/read.ts", additions: 1, deletions: 0, patch: "@@ -1 +1,2 @@\n a\n+b" }], truncated: false };
+  const view = { files: [{ path: "src/read.ts", additions: 1, deletions: 0, patch: "@@ -1 +1,2 @@\n a\n+b" }], truncated };
+  const captured: Array<string | undefined> = [];
+  const replies = [reply].flat();
   const result = await runRiskJudge({ change: { description: "d" }, gatesState: {}, planContext: {}, headSha: head(1), prNumber: 1 }, {
-    judge: async () => says("low", 0.62), escalate: () => "url", spend, log: (step, extra) => rows.push({ step, ...extra }),
+    judge: async () => says("low", confidence), escalate: () => "url", spend, captureInput: (prompt) => { captured.push(prompt); return "digest"; }, log: (step, extra) => rows.push({ step, ...extra }),
     diffSource: { read: async () => view, inputBudgetChars: () => 50_000 },
     learned: learnedJudgeForHead({
       location, policy: () => ({ ...DEFAULT_RISK_POLICY, learnedJudge }), mount: () => MOUNT, headSha: head(1), prompt: () => prompt("live"), spend,
-      spawn: (async (args) => { asked.push(args.prompt); return { text: reply, costUsd: 0.002, numTurns: 1, servedModel: "the-model" }; }) as RiskExamHost["spawn"],
+      spawn: (async (args) => { asked.push(args.prompt); return { text: replies.length > 1 ? replies.shift()! : replies[0]!, costUsd: 0.002, numTurns: 1, servedModel: "the-model" }; }) as RiskExamHost["spawn"],
       at: () => ({ cwd: location.stateDir, settingsFile: "s.json" }), clock: fixedClock(NOW),
     }),
   }, { confidenceThreshold: 0.7 });
-  return { action: result.action.kind, row: rows.find((r) => r.step === "risk_judge.decision")!, asked };
+  return { action: result.action.kind, row: rows.find((r) => r.step === "risk_judge.decision")!, asked, captured };
 }
+
+test("W1-T19191 criterion 1: on trial a stop stands also where the old judge let the change go without its diff", async (t) => {
+  const { location, store } = host(t, { learned: learned({ setup: LESSON, name: "lesson a" }) });
+  const LOW = "RISK_VERDICT: low\nRISK_CONFIDENCE: 0.9";
+  // It objects, looks at the diff as the old judge would, and objects still.
+  const stop = await gate(location, true, HIGH, 0.95);
+  assert.deepEqual([stop.action, stop.row.verdict, stop.row.old_action, stop.row.learned_action, stop.row.learned_read_diff], ["escalate", "high", "proceed", "escalate", true]);
+  assert.deepEqual([stop.asked.length, stop.asked[0]], [2, promptWithLesson(prompt("live"), LESSON.lesson)]);
+  assert.match(stop.asked[1]!, /\+b\n/);
+  assert.deepEqual([stop.captured, stop.row.cost_usd], [[withoutLesson(stop.asked[1]!)], 0.004], "the prompt kept for a replay is the one that was ruled on");
+  // The diff settles its doubt; or it has none; or the diff can't be read, and its stop stands as the old judge's would.
+  const settled = await gate(location, true, [HIGH, LOW], 0.95);
+  assert.deepEqual([settled.action, settled.asked.length, settled.row.learned_action], ["proceed", 2, "proceed"]);
+  const agrees = await gate(location, true, LOW, 0.95);
+  assert.deepEqual([agrees.action, agrees.asked.length, agrees.row.learned_read_diff], ["proceed", 1, false]);
+  const unread = await gate(location, true, HIGH, 0.95, true);
+  assert.deepEqual([unread.action, unread.asked.length, unread.row.learned_read_diff], ["escalate", 1, false]);
+  const lost = await gate(location, true, [HIGH, "chatter"], 0.95);
+  assert.deepEqual([lost.action, lost.asked.length, lost.row.learned_read_diff, lost.row.learned_diff_unread], ["escalate", 2, false, "its reply held no ruling"]);
+  // After the trial, and for a limit, nothing is asked there.
+  for (const state of [learned({ setup: LESSON, phase: "live" }), learned()]) {
+    store.writeState({ ...store.readState(), learned: state });
+    const quiet = await gate(location, true, HIGH, 0.95);
+    assert.deepEqual([quiet.action, quiet.asked.length, "learned" in quiet.row], ["proceed", 0, false]);
+  }
+});
 
 test("W1-T19191 criterion 7: the policy switch turns the learned part off", async (t) => {
   assert.equal(readRiskPolicy(policyPath(REPO_ROOT)).learnedJudge, true);

@@ -94,12 +94,12 @@ export function learnedJudgeForHead(opts: {
   location: SettledCorpusLocation; policy: () => RiskPolicy; mount: () => Mount; headSha: string; prompt: () => string | undefined;
   spawn: typeof spawnWorker; at: () => { cwd: string; settingsFile: string; signal?: AbortSignal }; spend: RiskJudgeSpendCollector; clock?: Clock;
 }): NonNullable<RiskJudgeOrchestratorDeps["learned"]> {
-  return async (old) => {
+  return async (old, readDiff) => {
     const policy = opts.policy();
     const mount = opts.mount();
     const learned = learnedJudgeInForce(opts.location, judgeBasis(mount.model, policy), policy, (opts.clock ?? systemClock).now());
     if (learned === undefined) return { ...old, fields: {} };
-    return ruleWithLearnedJudge(learned, old, { headSha: opts.headSha, prompt: opts.prompt() }, async (prompt) => {
+    return ruleWithLearnedJudge(learned, old, { headSha: opts.headSha, prompt: opts.prompt(), ...(readDiff === undefined ? {} : { readDiff }) }, async (prompt) => {
       const reply = await askOnMount(opts.spawn, mount, opts.at())(prompt);
       opts.spend.record({ costUsd: reply.costUsd ?? 0, numTurns: reply.numTurns, model: mount.model, effort: mount.effort, attempts: 1 });
       const outcome = parseRiskJudgeResponse(reply.text);
