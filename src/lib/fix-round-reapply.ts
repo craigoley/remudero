@@ -112,12 +112,10 @@ export async function reapplyFixRoundOnMovedTip(
   if (head !== args.committedSha) {
     return refuse(`the worktree head ${head.slice(0, 7)} is not this round's commit`, { remote_tip: plan.remoteTip });
   }
-  let unread: string | undefined;
-  const addsNothing = await (ports.addsNothing?.(args.wt, plan.remoteTip) ?? Promise.resolve(false)).catch((error: unknown) => {
-    unread = String((error as Error)?.message ?? error).slice(0, 300);
-    return false;
-  });
-  if (addsNothing) {
+  const own: { addsNothing: boolean; unreadable?: string } = await (ports.addsNothing?.(args.wt, plan.remoteTip) ?? Promise.resolve(false)).then(
+    (addsNothing) => ({ addsNothing }),
+    (error: unknown) => ({ addsNothing: false, unreadable: String((error as Error)?.message ?? error).slice(0, 300) }));
+  if (own.addsNothing) {
     const reason = `the branch moved to ${plan.remoteTip.slice(0, 7)}, which already carries everything this round changed; ` +
       "the round stands down for the next sweep to judge the new tip";
     log("fix.round_reapply_superseded", { ...base, remote_tip: plan.remoteTip, conflicted_paths: [], reason });
@@ -134,7 +132,7 @@ export async function reapplyFixRoundOnMovedTip(
   }
   if (!merged.merged) return refuse(merged.reason, { remote_tip: plan.remoteTip });
   log("fix.round_reapplied", { ...base, remote_tip: plan.remoteTip, merged_head_sha: merged.head, reason: plan.reason,
-    ...(unread === undefined ? {} : { own_change_unread: unread }) });
+    ...(own.unreadable === undefined ? {} : { own_change_unread: own.unreadable }) });
   return { reapplied: true, mergedHeadSha: merged.head, remoteTip: plan.remoteTip };
 }
 
