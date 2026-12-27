@@ -311,7 +311,7 @@ export default [{ name: "paired-worker", version: 1, materialize: () => {
   const counters = countersWhenWritten(dir);
   drive();
   await until(() => (counters()?.states["paired-worker"]?.samples ?? 0) > 0, 60_000);
-  const committed = readShadowCounters(viewShadowPath(dir), true)?.states["paired-worker"];
+  const committed = counters()?.states["paired-worker"];
   assert.ok(committed, "the awaited committed counter is readable");
   assert.equal(sent, 1, "one driver offer produces one comparison without a request");
   assert.equal(committed.samples, 1);
