@@ -30,6 +30,7 @@ import {
   type OpsPollDeps,
   type RawAlert,
 } from "../src/lib/ops.js";
+import { readLedgerLines } from "../src/lib/status.js";
 
 const SANDBOX = mkdtempSync(join(tmpdir(), "rmd-ev-reconcile-"));
 after(() => rmSync(SANDBOX, { recursive: true, force: true }));
@@ -215,20 +216,14 @@ function graded(id: number, severity: string): RawAlert {
   return { ...alert(id), severity } as RawAlert;
 }
 
-function ledgerRows(root: string): Array<Record<string, unknown>> {
-  const path = join(root, "state", "ledger.ndjson");
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
-}
-
 /** One poll that stages through the landing queue and reads back every ledger row written so far. */
 function poll(f: { root: string; stateRoot: string }, open: RawAlert[]) {
   const bag = deps(f.root, open, [], []) as unknown as OpsPollDeps;
-  return pollAlerts(OWNER, REPO, { ...bag, readLedger: () => ledgerRows(f.root), landingStateRoot: f.stateRoot });
+  return pollAlerts(OWNER, REPO, { ...bag, readLedger: readLedgerLines, landingStateRoot: f.stateRoot });
 }
 
 function rowsFor(root: string, step: string, id: string): Array<Record<string, unknown>> {
-  return ledgerRows(root).filter((row) => row.step === step && row.feedback_id === id);
+  return readLedgerLines(join(root, "state", "ledger.ndjson")).filter((row) => row.step === step && row.feedback_id === id);
 }
 
 function recordText(dir: string, id: string): string {
@@ -240,7 +235,7 @@ function queuedRecord(f: { stateRoot: string }, id: string): { status?: string; 
 }
 
 /** Stand in for a human (or a landing) that moved the checkout's record. */
-function setCheckoutStatus(root: string, id: string, status: string): string {
+function moveRecordStatus(root: string, id: string, status: string): string {
   const path = join(feedbackDir(root), `${id}.yaml`);
   writeFileSync(path, readFileSync(path, "utf8").replace(/^status: \S+$/m, `status: ${status}`));
   return readFileSync(path, "utf8");
@@ -313,7 +308,7 @@ describe("ops alert reconciliation below the capture floor", () => {
   it("a human-decided below-floor entry is left exactly where it was", async () => {
     const f = flooredRoot();
     const decided = captureAlertEntry(f.root, alert(75));
-    const decidedBytes = setCheckoutStatus(f.root, decided, "proposed");
+    const decidedBytes = moveRecordStatus(f.root, decided, "proposed");
     const answered = captureAlertEntry(f.root, alert(76)); // the decision still waits in the queue
     mkdirSync(queuedFeedbackDir(f.stateRoot), { recursive: true });
     const waiting = recordText(feedbackDir(f.root), answered).replace(/^status: new$/m, "status: accepted");
@@ -334,7 +329,7 @@ describe("ops alert reconciliation below the capture floor", () => {
     const id = captureAlertEntry(f.root, alert(78));
     await poll(f, [graded(78, "low")]);
     rmSync(queuedFeedbackDir(f.stateRoot), { recursive: true }); // landed, then a human rejected it on their own terms
-    const bytes = setCheckoutStatus(f.root, id, "rejected");
+    const bytes = moveRecordStatus(f.root, id, "rejected");
 
     await poll(f, [graded(78, "critical")]);
 

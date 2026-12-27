@@ -561,7 +561,7 @@ async function retireAlertEscalations(
 /** The ledger step {@link staleAlertFeedbackIds}'s dedup reads — one line per reconciled entry. */
 export const OPS_FEEDBACK_RECONCILED_STEP = "ops.feedback_reconciled";
 /** One line per below-floor retirement undone because its alert rose into the floor. */
-export const OPS_FEEDBACK_RECAPTURED_STEP = "ops.feedback_recaptured";
+const OPS_FEEDBACK_RECAPTURED_STEP = "ops.feedback_recaptured";
 /** Also the record's `settled_reason`, which tells this retirement from a human's rejection. */
 const BELOW_FLOOR_REASON = "below the capture floor";
 const RECAPTURE_REASON = "alert rose into the capture floor";
