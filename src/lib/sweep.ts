@@ -13136,6 +13136,8 @@ export function describeRedCause(cause: RedCause, pr: OpenPrView, allPrs: readon
 export interface MainRedSignature {
   readonly checks: readonly string[];
   readonly detail?: readonly string[];
+  /** Read while its run was still going: the finished run is red on these checks and may add more. */
+  readonly partial?: true;
 }
 
 const ACTIONS_LOG_TIMESTAMP = /^\d{4}-\d\d-\d\dT[\d:.]+Z ?/;
@@ -13161,8 +13163,10 @@ export function mainRedSignature(failingChecks: readonly string[], failures: rea
   return { checks, detail: [...detail].sort() };
 }
 
-/** One red, or not: the same failing checks, and the same log detail wherever both sides read one. */
+/** One red, or not: the same failing checks, and the same log detail wherever both sides read one. A partial red is
+ *  the same red as any that covers it. */
 export function mainRedSignaturesMatch(a: MainRedSignature, b: MainRedSignature): boolean {
+  if ((a.partial && mainRedCovers(a, b)) || (b.partial && mainRedCovers(b, a))) return true;
   const same = (x: readonly string[], y: readonly string[]) => x.length === y.length && x.every((v, i) => v === y[i]);
   return same(a.checks, b.checks) && (a.detail === undefined || b.detail === undefined || same(a.detail, b.detail));
 }
@@ -13183,11 +13187,13 @@ export function mainRedOfRow(line: Record<string, unknown>): MainRedSignature | 
   return {
     checks: line.red_checks.map(String),
     ...(Array.isArray(line.red_detail) ? { detail: line.red_detail.map(String) } : {}),
+    ...(line.red_partial === true ? { partial: true } : {}),
   };
 }
 
 export function mainRedFields(red: MainRedSignature): Record<string, unknown> {
-  return { red_signature: describeMainRed(red), red_checks: [...red.checks], red_detail: red.detail ? [...red.detail] : null };
+  return { red_signature: describeMainRed(red), red_checks: [...red.checks], red_detail: red.detail ? [...red.detail] : null,
+    ...(red.partial ? { red_partial: true } : {}) };
 }
 
 /** The ledger row that hands a shared red to main repair. main-health-rung.ts folds an `opened` row into
