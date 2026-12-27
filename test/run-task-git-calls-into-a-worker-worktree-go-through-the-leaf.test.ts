@@ -55,7 +55,6 @@ const HARNESS_SITES: Readonly<Record<string, { count: number; reason: string }>>
   inspectFreshReviewerWorktree: { count: 3, reason: `${FRESH_REVIEWER}; its git is the injected seam` },
   buildFreshTreeReviewRunner: { count: 1, reason: `${FRESH_REVIEWER}: the fetch into repoRoot` },
   buildBaseReproductionProbe: { count: 3, reason: "seam argv for its git seam (prune, add and remove of its origin/main tree), whose default runs the leaf" },
-  buildSweepEffects: { count: 1, reason: `the fresh-tree runner's git seam over repoRoot; ${FRESH_REVIEWER}` },
   syncPlanFromOrigin: { count: 4, reason: CLONE },
   planSyncGitRunnerAsync: { count: 1, reason: CLONE },
   materializeReviewerSnapshot: { count: 1, reason: "the `git clone --shared` of the source top level the leaf has just pinned; the checkout and every read go through the leaf (W1-T6135)" },

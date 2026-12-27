@@ -8,7 +8,7 @@
  * The exam is against the present judge, asked in the same round about the same prompts. The candidate must clear more
  * false alarms, stop every confirmed fault, and lose no planted fault that the present judge finds.
  *
- * A winner goes on trial. A round takes about 460 questions, so it runs in passes and keeps its answers
+ * A winner goes on trial (lib/risk-judge-trial.ts). A round takes about 460 questions, so it runs in passes and keeps its answers
  * between them. A round that its cost limit cuts short, or that is not complete within a week, decides nothing.
  */
 import { createHash } from "node:crypto";
@@ -368,6 +368,30 @@ function usableCases(ports: Pick<ExamPorts, "cases" | "prompt">): Array<RiskCase
 
 const twinsOf = (items: ReadonlyArray<RiskCase & { asked: string }>, picking: boolean, most: number): string[] =>
   items.filter((item) => item.kind === "healthy" && picksWith(item) === picking).flatMap((item) => plantedTwins(item.asked).map((twin) => twin.prompt)).slice(0, most);
+
+export type WeeklyProof = { kind: "none"; reason: string } | { kind: "held" | "lost"; reason: string; counts: FaultCounts; costUsd: number };
+
+/** W1-T19191: the confirmed and the planted faults asked again, of the learned judge and of the one plan/policy.yaml states. */
+export async function askFaultsAgain(ports: ExamPorts, setup: JudgeSetup): Promise<WeeklyProof> {
+  const items = usableCases(ports);
+  const twins = twinsOf(items, false, SIZES.examTwins);
+  if (twins.length < EXAM_MIN_TWINS_CAUGHT) return { kind: "none", reason: `${EXAM_MIN_TWINS_CAUGHT} planted faults are needed, and there are ${twins.length}` };
+  const refusal = await ports.refusal();
+  if (refusal !== undefined) return { kind: "none", reason: refusal };
+  const spent = { usd: 0 };
+  // These questions stand alone, so none of their answers is kept for the round that may be open.
+  const ask = boundedAsker({ ask: ports.ask, most: ports.most, clock: ports.clock, answers: { read: () => [], add: () => {}, clear: () => {} } }, spent);
+  try {
+    const confirmed = items.filter((item) => item.kind === "confirmed").map((item) => item.asked);
+    const counts = await lostFaults(ask, confirmed, twins, { limit: ports.basis.policyLimit }, setup);
+    const reason = faultRefusal(counts);
+    if (counts.confirmedMissed > 0 || counts.twinsLost > 0) return { kind: "lost", reason: reason!, counts, costUsd: spent.usd };
+    return reason === undefined ? { kind: "held", reason: "no fault lost", counts, costUsd: spent.usd } : { kind: "none", reason };
+  } catch (error) {
+    if (error instanceof ExamStopped) return { kind: "none", reason: error.message };
+    throw error;
+  }
+}
 
 /** What the open round has asked about, on top of what earlier rounds used. */
 const usedWith = (state: ExamState): string[] => [...new Set([...state.used, ...(state.open?.picking ?? []), ...(state.open?.examined ?? [])])];
