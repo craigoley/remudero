@@ -120,7 +120,7 @@ test("W1-T4467: a fix round derives its subject from the first failing check and
   await runFixRung({
     taskId: "W1-T4467", runId: "W1-T4467-fix", task: { id: "W1-T4467", title: "repair the check", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/4467", branch: "run-W1-T4467-1",
-    worktreePath: process.cwd(), initialSessionId: "writer-session", mount,
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir, initialSessionId: "writer-session", mount,
     settingsFile: join(root, "settings.json"), config: { root, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 1, initialReview: review,
     ciFailures: [{ name: "ci-gate", logTail: "the check failed" }],

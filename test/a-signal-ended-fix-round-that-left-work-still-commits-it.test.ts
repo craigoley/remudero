@@ -27,6 +27,10 @@ import type { Config } from "../src/lib/config.js";
 import type { IssueGateway } from "../src/lib/escalate.js";
 import type { Mount } from "../src/lib/mounts.js";
 import type { ReviewVerdict } from "../src/lib/review.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+
+// Built at load: each round mocks `execFileSync`, which the fixture needs to run git.
+const FIXTURE_CHECKOUT = gitRepo({ kind: "fix-worktree" }).dir;
 
 const TASK = "W1-T6032X";
 const HEAD = "head-a";
@@ -66,7 +70,7 @@ async function signalEndedFixRound(t: TestContext, left: { edits?: boolean; ahea
   const outcome = await runFixRung({
     taskId: TASK, runId: "DAEMON-1", task: { id: TASK, title: "repair the check", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/8973", branch: "run-W1-T6032X-1",
-    worktreePath: process.cwd(), initialSessionId: "writer-session", mount,
+    worktreePath: FIXTURE_CHECKOUT, initialSessionId: "writer-session", mount,
     settingsFile: join(root, "settings.json"), config: { root, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 2, initialReview: review,
     ciFailures: [{ name: "coverage-shard (8/8)", logTail: "test/review-provider-provenance.test.ts failed" }],

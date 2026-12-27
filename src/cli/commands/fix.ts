@@ -32,7 +32,7 @@ import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFiel
 import { ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { copyFile, lstat, mkdtemp, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -624,6 +624,11 @@ export interface GeneratorFixResult {
   /** The commit this attempt produced, when one did — absent when nothing changed (already fresh) or `applied` is false. */
   commitSha?: string;
   /**
+   * W1-T15825: the carried (pre-generator dirty) paths the generator rewrote, so its commit refused to publish them. Nothing is committed and
+   * `applied` is false with no `escalate`: the caller records the overlap and takes the ordinary strike.
+   */
+  carriedOverlap?: string[];
+  /**
    * Set only when a generator ran clean but its own `--check` still failed: a real failure. Nothing is committed, and the
    * caller falls through to the ordinary fix rung rather than retry this short-circuit forever.
    */
@@ -865,6 +870,37 @@ export function undeclaredPathsLedgerFields(undeclared: readonly string[]): Reco
     undeclared: undeclared.slice(0, COMMIT_REFUSED_PATH_CAP),
     ...(omitted > 0 ? { undeclared_omitted: omitted } : {}),
   };
+}
+
+/**
+ * W1-T15825: every dirty path in `cwd` mapped to the digest `commitGeneratorOutputViaGit` re-takes after the generator ran (`git hash-object`, or
+ * `deleted`, `non-file:*`, `unreadable:*`) — the rung's own snapshot when its caller wired none. A path with no git checkout has nothing to snapshot.
+ */
+async function dirtyPathDigests(cwd: string): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  if (!existsSync(join(cwd, ".git"))) return out;
+  const digest = async (path: string): Promise<string> => {
+    let st;
+    try {
+      st = lstatSync(join(cwd, path));
+    } catch (e) {
+      return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? "deleted" : `unreadable:${(e as NodeJS.ErrnoException)?.code ?? "unknown"}`;
+    }
+    if (!st.isFile()) return `non-file:${st.isDirectory() ? "dir" : "other"}`;
+    return (await hostWorktreeGitAsync(cwd, ["hash-object", "--", path])).trim();
+  };
+  const tokens = (await hostWorktreeGitAsync(cwd, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])).split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i] ?? "";
+    if (entry.length < 4) continue;
+    const path = entry.slice(3);
+    out.set(path, await digest(path));
+    if (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C") {
+      const origin = tokens[++i] ?? "";
+      if (origin.length > 0) out.set(origin, await digest(origin));
+    }
+  }
+  return out;
 }
 
 export function fixCommandHelpers(host: FixCommandHost) {
@@ -1170,7 +1206,9 @@ async function runGeneratorFixForCiFailures(opts: {
   branch: string;
   deps: {
     runScript: (script: string, cwd: string) => Promise<{ status: number; stdout: string; stderr: string }>;
-    commit: (opts: { cwd: string; message: string }) => Promise<{ sha: string; changed: boolean }> | { sha: string; changed: boolean };
+    commit: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => Promise<{ sha: string; changed: boolean }> | { sha: string; changed: boolean };
+    /** W1-T15825: digests of every dirty path before the first generator runs; the commit leaves those paths out and refuses a rewritten one. */
+    carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string> | Promise<ReadonlyMap<string, string>>;
     // W1-T2610: `expectedHeadSha` is the sha `commit` just returned, so `gitPushRunBranch` can confirm the push
     // landed rather than silently no-op'ing a rewound ref.
     push: (opts: { cwd: string; branch: string; expectedHeadSha?: string }) => Promise<void> | void;
@@ -1183,6 +1221,14 @@ async function runGeneratorFixForCiFailures(opts: {
   for (const f of opts.failures) {
     const g = generatorFixFor(f, opts.scripts);
     if (g !== undefined && !generators.includes(g)) generators.push(g);
+  }
+  let carried: ReadonlyMap<string, string> | undefined;
+  try {
+    carried = await opts.deps.carriedSourceEditDigests?.(opts.worktreePath);
+  } catch (error) {
+    // Without the snapshot a dirty worker edit cannot be told from generated output, so nothing runs or commits: the ordinary strike takes the round.
+    return { applied: false, generators,
+      escalate: { generator: generators[0]!, detail: `the pre-generator dirty-path snapshot is unreadable: ${String((error as Error)?.message ?? error).slice(0, 300)}` } };
   }
   for (const generator of generators) {
     const genResult = await opts.deps.runScript(generator, opts.worktreePath);
@@ -1208,12 +1254,23 @@ async function runGeneratorFixForCiFailures(opts: {
       };
     }
   }
-  const commitResult = await opts.deps.commit({
-    cwd: opts.worktreePath,
-    message: `fix(${opts.taskId}): regenerate ${generators.join(", ")}\n\nGenerator-backed gate fix (W1-T2551) — committing\n${generators
-      .map((g) => `'npm run ${g}'`)
-      .join(", ")}'s own output, never a hand edit.\n\nRemudero-Task: ${opts.taskId}`,
-  });
+  let commitResult: { sha: string; changed: boolean };
+  try {
+    commitResult = await opts.deps.commit({
+      cwd: opts.worktreePath,
+      message: `fix(${opts.taskId}): regenerate ${generators.join(", ")}\n\nGenerator-backed gate fix (W1-T2551) — committing\n${generators
+        .map((g) => `'npm run ${g}'`)
+        .join(", ")}'s own output, never a hand edit.\n\nRemudero-Task: ${opts.taskId}`,
+      ...(carried !== undefined && carried.size > 0 ? { carried } : {}),
+    });
+  } catch (error) {
+    // W1-T15825: the commit found the generator's output on a path the worker left dirty — it cannot say whose bytes those are, so nothing is published.
+    const paths = (error as { paths?: unknown } | null)?.paths;
+    if ((error as Error | null)?.name === "GeneratorRecoveryOverlapError" && Array.isArray(paths)) {
+      return { applied: false, generators, carriedOverlap: paths.map(String) };
+    }
+    throw error;
+  }
   if (!commitResult.changed) {
     // Every check is already green with nothing to stage (a race, or a fresh artifact): nothing to push or escalate.
     return { applied: true, generators };
@@ -5417,6 +5474,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             if (conversation === undefined && !noConversationReader) await readGateConversation();
             return runGeneratorScript(script, cwd);
           },
+          // The sweep's fix caller wires only the script and the commit, so the rung snapshots for it: no caller's generator round
+          // commits a dirty worker edit unsnapshotted.
+          carriedSourceEditDigests: deps.carriedSourceEditDigests ?? dirtyPathDigests,
           commit: (o) => commitGeneratorOutput(o),
           push: async (o) => {
             const renamed = renameDodgeBaseSha === undefined ? undefined : await renameDodgeAt(renameDodgeBaseSha, "HEAD");
@@ -5472,6 +5532,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           }
           continue;
         }
+      } else if (generatorResult.carriedOverlap) {
+        // W1-T15825: the generator rewrote an edit the worker left behind, so nothing was committed or pushed; the ordinary strike takes the round.
+        deps.log("fix.generator_fix_carried_overlap", { strike: strikes, attempt: generatorFixAttempts, generators: generatorResult.generators,
+          paths: generatorResult.carriedOverlap });
+        deps.say(`fix rung: generator-fix stood down — the generator rewrote carried edit(s) ${generatorResult.carriedOverlap.join(", ")}; taking the ordinary strike`);
       } else if (generatorResult.escalate) {
         // A generator failing its own check is a real failure: never commit a non-fix or retry forever. Fall through to
         // the ci-log strike; only its existing strike exhaustion opens the BLOCKED issue.

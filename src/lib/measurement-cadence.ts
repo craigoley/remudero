@@ -20,8 +20,9 @@ import {
 } from "./worktree-git.js";
 import { validateConfig, type Config } from "./config.js";
 import { validateConfigShape } from "./config-schema.js";
-import { ruleEfficacyReport, escalateRepeatingRules, type RuleEfficacyReport, type RuleSignature } from "./rule-efficacy.js";
+import { ruleEfficacyLedgerPattern, ruleEfficacyReport, escalateRepeatingRules, type RuleEfficacyReport, type RuleSignature } from "./rule-efficacy.js";
 import {
+  VERDICT_MINING_LEDGER_PATTERN,
   mineVerdictRows,
   verdictCalibrationReport,
   classifyVerdictDrift,
@@ -32,8 +33,10 @@ import {
   DEFAULT_DRIFT_BANDS,
   type DriftBands,
 } from "./verdict-calibration.js";
-import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
+import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./autonomy.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { completedFixLineageRows, FIX_LINEAGE_REPLAY_STEPS, fixLineageArmMedians, fixLineagePairs, pendingFixLineageCases } from "./fix-lineage-replay.js";
+import { readGoldenReplayLedger } from "./replay-harness.js";
 import { appendLedger } from "./ledger.js";
 import { WorkerNotStartedError } from "./worker.js";
 import { finishedUtcDays, isSpendPerMergedInput, paidSpendPerMergedDay, SPEND_PER_MERGED_DAILY_STEP } from "./spend-per-merged.js";
@@ -1482,6 +1485,114 @@ export function mintAdoptionProposals(
   return { status: "backlog", mintedProposalIds, excludedMechanisms };
 }
 
+// ── W1-T16370: the fix-lineage replay (W1-T16367) on the cadence. A recommendation only: nothing routes on its rows.
+
+/** PRIMARY CONTROL: an arm pair files its proposal only when its exact McNemar p-value is below this. */
+export const FIX_LINEAGE_SIGNIFICANCE_P = 0.05;
+/** The direction last filed for a pair, so a proposal the operator has since retired is not filed again. */
+const FIX_LINEAGE_PROPOSAL_STEP = "fix.lineage_replay.proposal";
+/** The one step a run enters after its report, so a finished run ends on this or on `spend_per_merged`. */
+const FIX_LINEAGE_PHASE = "fix_lineage_replay";
+
+export interface FixLineageCadenceResult extends MeasurementCadenceVerbStatus {
+  pendingCases: number;
+  mintedProposalIds: string[];
+  supersededProposalIds: string[];
+}
+
+export interface FixLineageCadencePorts {
+  stateDir: string;
+  /** The `rmd fix-lineage-replay` entry over its production ports. */
+  replay: (argv: string[]) => number | Promise<number>;
+}
+
+function mintFixLineageProposals(rows: readonly Record<string, unknown>[], stateDir: string) {
+  const completed = completedFixLineageRows(rows);
+  const costs = (arm: Parameters<typeof fixLineageArmMedians>[1]) => {
+    const m = fixLineageArmMedians(completed, arm);
+    return `arm ${arm} median tokens ${m.tokens}, notional USD ${m.notionalCostUsd}, wall ms ${m.wallMs}`;
+  };
+  const filed = new Map(rows.flatMap(row => row.step === FIX_LINEAGE_PROPOSAL_STEP ? [[row.pair, row.proposal_id] as const] : []));
+  const everFiled = new Set(rows.flatMap(row => row.step === FIX_LINEAGE_PROPOSAL_STEP ? [row.proposal_id] : []));
+  const found = fixLineagePairs(completed).flatMap(p => {
+    const pair = `${p.left}/${p.right}`, last = filed.get(pair), significant = p.pValue < FIX_LINEAGE_SIGNIFICANCE_P;
+    if (p.pairs === 0 || (!significant && last === undefined)) return [];
+    // A readout that is no longer significant files no direction; it only restates the one already filed.
+    const leftWins = significant ? p.paidOnly > p.controlOnly : last === `fix-lineage:${p.left}-over-${p.right}`;
+    const [winner, loser, wins, losses] = leftWins
+      ? [p.left, p.right, p.paidOnly, p.controlOnly] as const : [p.right, p.left, p.controlOnly, p.paidOnly] as const;
+    const id = `fix-lineage:${winner}-over-${loser}`, reverse = `fix-lineage:${loser}-over-${winner}`;
+    const summary = `fix-lineage: arm ${winner} over arm ${loser}. Discordant pairs: ${winner} alone passed ${wins}, ` +
+      `${loser} alone passed ${losses}, of ${p.pairs}; exact McNemar p=${Number(p.pValue.toPrecision(12))}` +
+      `${significant ? "" : `, no longer below ${FIX_LINEAGE_SIGNIFICANCE_P}`}. ${costs(winner)}; ` +
+      `${costs(loser)}. A recommendation only: fix routing is unchanged until an operator adopts a lineage default.` +
+      (everFiled.has(reverse) ? ` Supersedes ${reverse}.` : "");
+    return [{ pair, id, reverse, summary, unfiled: last !== id }];
+  });
+  const mintedProposalIds: string[] = [];
+  const supersededProposalIds: string[] = [];
+  if (found.length === 0) return { mintedProposalIds, supersededProposalIds };
+  updateProposalRegistry(join(stateDir, "inbox-proposals.json"), (current) => {
+    let next = current;
+    for (const { id, reverse, summary, unfiled } of found) {
+      if (next.some(p => p.id === reverse)) {
+        next = next.filter(p => p.id !== reverse);
+        supersededProposalIds.push(reverse);
+      }
+      const open = next.find(p => p.id === id);
+      // New cases under the same winner move the numbers, so an open proposal always states the current readout.
+      if (open && open.summary !== summary) next = next.map(p => p === open ? { ...p, summary } : p);
+      if (open || !unfiled) continue;
+      next = [...next, { id, summary, evidenceAnchors: [{ description: "the lineage replay that measured it is in the tree",
+        pattern: "fixLineageReplayCommand", path: "src/lib/fix-lineage-replay.ts" }] }];
+      mintedProposalIds.push(id);
+    }
+    return next === current ? null : next;
+  });
+  for (const { pair, id, unfiled } of found) {
+    if (unfiled) appendLedger(join(stateDir, LEDGER_FILENAME), { run_id: `FIX-LINEAGE-${systemClock.now()}`, task_id: "measurement-cadence",
+      lane: "measurement-cadence", step: FIX_LINEAGE_PROPOSAL_STEP, pair, proposal_id: id });
+  }
+  return { mintedProposalIds, supersededProposalIds };
+}
+
+/** Replay every case with no case row, then file what the readout over all case rows supports. Never throws: a failure
+ *  is named on this member, so the fire's other measurements still reach their row. */
+export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promise<FixLineageCadenceResult> {
+  const read = () => readGoldenReplayLedger(ports.stateDir, [...FIX_LINEAGE_REPLAY_STEPS, FIX_LINEAGE_PROPOSAL_STEP]);
+  let pendingCases = 0;
+  try {
+    let rows = await read();
+    pendingCases = pendingFixLineageCases(rows, 0, []).length;
+    let code = 0;
+    if (pendingCases > 0) {
+      // The cadence is the opt-in: it sets the flag a hand run must pass.
+      code = await ports.replay(["--since", "1970-01-01", "--confirm-spend"]);
+      rows = await read();
+    }
+    return { status: code === 0 ? "measured" : "refused",
+      ...(code === 0 ? {} : { refusedReason: `fix-lineage-replay exited ${code}; the child's stderr log says why` }),
+      pendingCases, ...mintFixLineageProposals(rows, ports.stateDir) };
+  } catch (error) {
+    return { status: "refused", refusedReason: String((error as Error)?.message ?? error), pendingCases,
+      mintedProposalIds: [], supersededProposalIds: [] };
+  }
+}
+
+/** Runs {@link runFixLineageCadence} after a fire's other measurements: a replay is long, and they must not wait on it. */
+export function withFixLineageCadence(
+  hooks: { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> },
+  ports: () => FixLineageCadencePorts,
+): { runMeasurementCadence: () => Promise<MeasurementCadenceRunResult> } {
+  return {
+    runMeasurementCadence: async () => {
+      const result = await hooks.runMeasurementCadence();
+      noteMeasurementCadencePhase(FIX_LINEAGE_PHASE);
+      return { ...result, fixLineage: await runFixLineageCadence(ports()) };
+    },
+  };
+}
+
 // ── proof-queue-audit's offenders — a second producer into the same minter, never a second rung.
 // Schedule `proofQueueAudit` offenders: `proof` becomes anchor `pattern`, the plan record its `path`.
 // Why: docs/forensics/measurement-cadence.md#proof-queue-audits-offenders (the measured backlog).
@@ -2053,6 +2164,8 @@ export interface MeasurementCadenceRunResult {
   knowledge?: KnowledgeMeasurementResult;
   /** W1-T19056: the child's largest committed heap (MB) while each step ran, so the step that grows is on the row. */
   stepHeapPeakMb?: Record<string, number>;
+  /** W1-T16370: the fix-lineage replay this fire ran, set by {@link withFixLineageCadence}. */
+  fixLineage?: FixLineageCadenceResult;
 }
 
 /** The verdict-calibration/autonomy-rate git join's only I/O — same shallow-clone refusal as
@@ -2718,7 +2831,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
 
   // ── rule-efficacy: no git needed, escalation is the ONE write in this whole module ──────────
   noteMeasurementCadencePhase("rule_efficacy");
-  const efficacyReport: RuleEfficacyReport = opts.ruleSignatures ? ruleEfficacyReport(opts.stateDir, opts.ruleSignatures) : ruleEfficacyReport(opts.stateDir);
+  const efficacyReport: RuleEfficacyReport = ruleEfficacyReport(opts.stateDir, opts.ruleSignatures, undefined, undefined, opts.ledgerUnion);
   let escalatedProposalIds: string[] = [];
   if (opts.escalate) {
     const drafted = escalateRepeatingRules(efficacyReport, registryPath);
@@ -2748,10 +2861,10 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
 
   // ── verdict-calibration + autonomy-rate share the ONE git dump read ──────────────────────────
   noteMeasurementCadencePhase("verdict_calibration");
-  const verdictMining = mineVerdictRows(opts.stateDir);
+  const verdictMining = mineVerdictRows(opts.stateDir, undefined, opts.ledgerUnion);
   const { rows } = verdictMining;
   noteMeasurementCadencePhase("autonomy_rate");
-  const autonomyLedger = mineAutonomyLedgerLines(opts.stateDir);
+  const autonomyLedger = mineAutonomyLedgerLines(opts.stateDir, undefined, undefined, opts.ledgerUnion);
 
   noteMeasurementCadencePhase("git_log");
   let gitDump = "";
@@ -3148,6 +3261,8 @@ const MEASUREMENT_CADENCE_RAN_PATTERN = /"step":"measurement_cadence\.ran"/;
 // W1-T16867
 const MEASUREMENT_CADENCE_DIGEST_HOLDER = "measurement-cadence-report";
 const MEASUREMENT_CADENCE_DIGEST_VERSION = "1";
+// W1-T19259: its own holder, so the narrow reads above never load these larger rows and their digests stay valid.
+const MERGE_HISTORY_DIGEST_HOLDER = "measurement-cadence-merge-history";
 const HAND_RUN_PROPOSED_UNION_PATTERN = /"step":"hand_run\.census_proposed"/;
 const COVERAGE_FILED_UNION_PATTERN = /"step":"coverage\.improvement\.filed"/;
 
@@ -3182,19 +3297,25 @@ function forEachLedgerLine(buf: Buffer, visit: (line: string) => void): void {
 }
 
 export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGrepFsDeps = realLedgerFs): MeasurementCadenceDigestUnion {
-  const served = new Map<string, RegExp>();
-  for (const pattern of [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
-    ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
-    HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]) served.set(pattern.source, pattern);
-  const rawPattern = new RegExp([...served.keys()].map((source) => `(?:${source})`).join("|"));
-  const digests = ledgerRotationDigests(stateDir, (rows) => rows, {
-    holder: MEASUREMENT_CADENCE_DIGEST_HOLDER,
-    reducerVersion: incrementalLedgerDigestVersion(MEASUREMENT_CADENCE_DIGEST_VERSION, [], rawPattern),
-    rawPattern,
-    projectLine: (_row, line) => ({ line }),
-  }, fsDeps);
+  const group = (holder: string, patterns: ReadonlyArray<RegExp | undefined>) => {
+    const served = new Set(patterns.flatMap((pattern) => pattern?.source ?? []));
+    const rawPattern = new RegExp([...served].map((source) => `(?:${source})`).join("|"));
+    return { served, rawPattern, digests: ledgerRotationDigests(stateDir, (rows) => rows, {
+      holder,
+      reducerVersion: incrementalLedgerDigestVersion(MEASUREMENT_CADENCE_DIGEST_VERSION, [], rawPattern),
+      rawPattern,
+      projectLine: (_row, line) => ({ line }),
+    }, fsDeps) };
+  };
+  type DigestGroup = ReturnType<typeof group>;
+  const groups: DigestGroup[] = [
+    group(MEASUREMENT_CADENCE_DIGEST_HOLDER, [MEASUREMENT_CADENCE_RAN_PATTERN, BLOCKED_CI_VERDICT_PATTERN, VERDICT_OUTCOME_UNION_PATTERN,
+      ...ADOPTION_SHAPE4_PREDICATES.map((p) => p.ledgerLinePattern), WIPE_TEST_PAIR_PATTERN, KNOWLEDGE_MEASUREMENT_PATTERN,
+      HAND_RUN_PROPOSED_UNION_PATTERN, COVERAGE_FILED_UNION_PATTERN]),
+    group(MERGE_HISTORY_DIGEST_HOLDER, [VERDICT_MINING_LEDGER_PATTERN, AUTONOMY_LEDGER_PATTERN, ruleEfficacyLedgerPattern()]),
+  ];
   let fallbacks = 0;
-  const rotationLines = (entry: LedgerCorpusEntry): string[] => {
+  const rotationLines = ({ digests, rawPattern }: DigestGroup, entry: LedgerCorpusEntry): string[] => {
     const read = digests.rotationRecords(entry, () => { throw new Error("a digest hook parses its own rotation"); });
     if (read.rows.every((row) => typeof row.line === "string" && Object.keys(row).length === 1)) {
       return [...read.rows.map((row) => row.line as string), ...read.tornLines];
@@ -3209,7 +3330,8 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
   };
   const resolveLedgerUnionFromDigests: MeasurementCadenceLedgerUnion = (dir, pattern, callFs, opts = {}) => {
     const { since, sinceTs, ...rest } = opts;
-    const own = pattern instanceof RegExp && pattern.flags === "" && served.has(pattern.source);
+    const servedPattern = pattern instanceof RegExp && pattern.flags === "" ? pattern : undefined;
+    const own = servedPattern && groups.find(({ served }) => served.has(servedPattern.source));
     if (!own || dir !== stateDir || callFs !== undefined || Object.values(rest).some((value) => value !== undefined)) {
       return resolveLedgerUnion(dir, pattern, callFs, opts);
     }
@@ -3230,14 +3352,14 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
     const seen = new Set<string>();
     const matches: string[] = [];
     const take = (line: string): void => {
-      if (!pattern.test(line) || seen.has(line)) return;
+      if (!servedPattern.test(line) || seen.has(line)) return;
       seen.add(line);
       matches.push(line);
     };
     for (const entry of rotations) {
       const stamp = rotationStampIso(basename(entry.path));
       if (minimumTs !== undefined && stamp !== undefined && Date.parse(stamp) < minimumTs) continue;
-      const read = readWhole(() => rotationLines(entry));
+      const read = readWhole(() => rotationLines(own, entry));
       if (!read.ok) unread.push(entry.path);
       else for (const line of read.value) take(line);
     }
@@ -3246,7 +3368,17 @@ export function measurementCadenceDigestUnion(stateDir: string, fsDeps: LedgerGr
     const ok = unread.length === 0;
     return result(ok, ok ? matches : []);
   };
-  return { ledgerUnion: resolveLedgerUnionFromDigests, counts: () => ({ ...digests.counts(), fallbacks }) };
+  return { ledgerUnion: resolveLedgerUnionFromDigests, counts: () => {
+    const total = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0, fallbacks };
+    for (const { digests } of groups) {
+      const counts = digests.counts();
+      total.hits += counts.hits;
+      total.parsed += counts.parsed;
+      total.writeFailed += counts.writeFailed;
+      total.pruned += counts.pruned;
+    }
+    return total;
+  } };
 }
 
 function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: MeasurementCadenceLedgerUnion): Partial<MeasurementCadenceReportOpts> {
@@ -4562,7 +4694,9 @@ function parseMeasurementCompletion(value: unknown): MeasurementCadenceCompletio
 function doneMeasurementCompletion(state: CadenceChildState<unknown, unknown>): MeasurementCadenceCompletion | undefined {
   const knowledge = (state.result as Partial<MeasurementCadenceRunResult> | undefined)?.knowledge;
   // The report reaches spend_per_merged after writing its knowledge result; steps follow the report (W1-T19056).
-  const reportedAt = state.phase?.verb === "spend_per_merged" ? state.phase.at : state.phase?.stepStartedAt?.spend_per_merged;
+  // The cadence wrapper adds fix_lineage_replay after the report; preserve the report's own start time.
+  const reportedAt = state.phase?.verb === "spend_per_merged" ? state.phase.at
+    : state.phase?.stepStartedAt?.spend_per_merged ?? (state.phase?.verb === FIX_LINEAGE_PHASE ? state.phase.at : undefined);
   if (state.status !== "done" || reportedAt === undefined || (knowledge?.status !== "measured" && knowledge?.status !== "refused")) return undefined;
   return parseMeasurementCompletion({ ...state, reportedAt });
 }
