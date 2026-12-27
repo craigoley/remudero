@@ -13,6 +13,7 @@ import { makeTempDir } from "#src/lib/tmp.js";
 const NOW = Date.parse("2026-12-26T17:40:00.000Z");
 const THEME = { title: "Speed", what: "It opens faster.", prs: [1, 2], impact: "noticeable" };
 const TEXT = { headline: "It opens faster now", themes: [THEME], check: [{ do: "Open it", why: "It should be quick", prs: [2] }], dropped: { statements: 0, unknownPrs: [] } };
+const TOKENS = { input: 900, output: 100, cacheRead: 0, cacheCreation: 0 };
 const SETTINGS: SummarySettings = { state: "trial", model: "small-model", provider: "claude", effort: "medium", dailyCostLimitUsd: 0.5, repositories: 10, costShareUsd: {}, inputKb: { default: 40 } };
 
 function pr(number: number, day: number, over: Partial<BoardPrRest> = {}): BoardPrRest {
@@ -74,14 +75,22 @@ test("W1-T19254 criterion 2: a day without a text says whether it waits, has not
   rmSync(summaryDayPath(stateDir, "2026-12-25"));
   mkdirSync(summaryDayPath(stateDir, "2026-12-25"));
   assert.deepEqual(writtenDay(stateDir, "2026-12-25"), because("the stored text cannot be read (EISDIR)"));
-  // The same words from the writer itself: a day of dependency updates, of upkeep or of plan records asks no model.
+  // The same words from the writer itself: a day of upkeep or of plan records asks no model, and a day of dependency updates does.
   const real = setup(t, [pr(9, 25, { title: "chore(deps): bump a package", authorLogin: "dependabot[bot]" }), pr(8, 24, { title: "ci: quicker" }), pr(7, 23, { title: "chore(plan): file a task" }), pr(6, 22)]);
+  // An earlier writer passed over such a day. It is written now.
+  real.store(25, { state: "no_changes", summary: undefined, byRule: { kinds: { dependencies: 1 }, titles: [] }, input: { listed: [], leftOut: 0 } });
   const asked: string[] = [];
   const job = { root: real.root, repository: "o/r", readSettings: () => SETTINGS };
-  while (await writeDaySummary(job, async ({ day }) => { asked.push(day); throw new Error("no answer"); }, fixedClock(NOW)) === "wrote");
-  assert.deepEqual([...new Set(asked)], ["2026-12-22"]);
-  assert.deepEqual(real.read().written, [["25", "nothing"], ["24", "nothing"], ["23", "nothing"], ["22", "failed"]].map(([day, state]) => ({ day: `2026-12-${day}`, state })));
-  assert.deepEqual(real.read().day(25).written, { state: "nothing" });
+  while (await writeDaySummary(job, async ({ day, prompt }) => {
+    asked.push(day);
+    if (day !== "2026-12-25") throw new Error("no answer");
+    assert.match(prompt, /^#9 chore\(deps\): bump a package/m);
+    return { started: true, text: JSON.stringify({ headline: "One package was updated", themes: [{ ...THEME, prs: [9] }], check: [] }), costUsd: 0.001, tokens: TOKENS };
+  }, fixedClock(NOW)) === "wrote");
+  assert.deepEqual([...new Set(asked)], ["2026-12-25", "2026-12-22"]);
+  assert.deepEqual(real.read().written, [{ day: "2026-12-25", state: "written", headline: "One package was updated", cited: 1, changes: 1 },
+    ...[["24", "nothing"], ["23", "nothing"], ["22", "failed"]].map(([day, state]) => ({ day: `2026-12-${day}`, state }))]);
+  assert.deepEqual(real.read().day(24).written, { state: "nothing" });
 });
 
 test("W1-T19254 criterion 3: a new text moves the view without reading the saved pull requests again", (t) => {

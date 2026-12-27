@@ -5290,7 +5290,7 @@ export interface components {
       /** Only on a finished day. */
       written?: ChangesWrittenDay;
     };
-    /** The text a small model wrote about one finished day (src/lib/changes-summary.ts; W1-T19254), or why there is none. `waiting`: not written yet. `nothing`: only upkeep, dependency updates or plan records merged. `failed`: the calls gave no usable text or reached the cost limit. `unreadable`: a file is stored that holds no whole text. */
+    /** The text a small model wrote about one finished day (src/lib/changes-summary.ts; W1-T19254), or why there is none. `waiting`: not written yet. `nothing`: only upkeep and plan records merged. `failed`: the calls gave no usable text or reached the cost limit. `unreadable`: a file is stored that holds no whole text. */
     ChangesWrittenDay: ({
       state: "waiting" | "nothing" | "failed";
     }) | ({

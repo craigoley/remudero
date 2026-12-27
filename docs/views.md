@@ -435,7 +435,7 @@ Schema: `ChangesView`. Served with no switch entry: no older route answers the s
 - `written` is the text a small model wrote about a finished UTC day (W1-T19254). The repository's own daemon writes and
   stores it (`src/lib/changes-summary.ts`); the view only hands it on. The overview has each day's `headline`, and the
   day's body has `themes` and `check`, each citing its pull requests. `cited` of the day's `changes` are named. A day
-  without a text has a `state` instead: `waiting` (not written yet), `nothing` (only upkeep, dependency updates or plan records merged),
+  without a text has a `state` instead: `waiting` (not written yet), `nothing` (only upkeep and plan records merged),
   `failed` or `unreadable`. Today has none until it ends.
 - **Merged only.** The view does not know whether a change is live, and a reader must not say so.
 - Source: `github:<i>` per instance, `asOf` when its closed list was last seen, `unavailable` with why when the saved

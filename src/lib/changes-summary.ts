@@ -96,11 +96,13 @@ Rules:
 - 0 to 4 checks, only for noticeable changes where a mistake would matter. Never invent a screen or a button that the lines do not name.
 - Plain words, active voice, short sentences. No task numbers, file names, function names, setting names or jargon.`;
 
-/** What the model reads for one repository and day, at most `maxBytes`. Only changes are listed; plan records, upkeep and dependency updates are counted. */
+/** What the model reads for one repository and day, at most `maxBytes`. Only changes are listed; plan records, upkeep and
+ *  dependency updates are counted. A day without a change lists its dependency updates, so only upkeep and plan records leave nothing to write about. */
 export function summaryInput(repository: string, day: string, changes: readonly ChangeRow[], maxBytes: number): SummaryInput {
   const folded: SummaryInput["folded"] = {};
-  for (const { kind } of changes) if (kind !== "change") folded[kind] = (folded[kind] ?? 0) + 1;
-  const listed = changes.filter((change) => change.kind === "change").sort((a, b) => b.mergedAt.localeCompare(a.mergedAt) || b.number - a.number);
+  const written: ChangeKind = changes.some(({ kind }) => kind === "change") ? "change" : "dependencies";
+  for (const { kind } of changes) if (kind !== written) folded[kind] = (folded[kind] ?? 0) + 1;
+  const listed = changes.filter((change) => change.kind === written).sort((a, b) => b.mergedAt.localeCompare(a.mergedAt) || b.number - a.number);
   const line = (change: ChangeRow, chars: number): string => {
     const words = change.summary?.text ?? "";
     const about = words.length <= chars ? words : `${words.slice(0, chars)}…`;
@@ -199,6 +201,9 @@ export type SummaryAnswer = { started: false; error: string } | { started: true;
 export interface SummaryCall { prompt: string; day: string; maxBudgetUsd: number; settings: SummarySettings }
 export type SummaryWriter = (call: SummaryCall) => Promise<SummaryAnswer>;
 
+/** Stored as a day without changes by a writer that did not list its dependency updates yet. */
+const passedOver = ({ state, byRule, input }: StoredDay): boolean => state === "no_changes" && (byRule?.kinds.dependencies ?? 0) > 0 && input?.leftOut === 0;
+
 /** One daemon's own repository and where its saved pull request list and state directory are. */
 export interface SummaryJob {
   root: string;
@@ -250,7 +255,7 @@ export async function writeDaySummary(job: SummaryJob, write: SummaryWriter, clo
   const stateDir = join(job.root, "state");
   // One day more than is written: a call about it may have used part of today's share.
   const kept = days.map((each) => readSummaryDay(stateDir, each));
-  const at = kept.slice(0, SUMMARY_DAYS_BACK).findIndex((each) => each === undefined || each.state === "trying" || each.state === "not_ready");
+  const at = kept.slice(0, SUMMARY_DAYS_BACK).findIndex((each) => each === undefined || each.state === "trying" || each.state === "not_ready" || passedOver(each));
   if (at < 0) {
     wait.doneDay = days[0];
     return "idle";
