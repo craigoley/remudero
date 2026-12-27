@@ -20899,6 +20899,8 @@ export interface SweepDeps {
   /** W1-T5403 — risk-judge a head whose run ended `handed_off`, once, before the `mergeable` arm.
    *  Production wires {@link riskJudgeHandedOffHead}; omitted, such a head is held, never armed. */
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal, asked?: JudgmentAsked) => Promise<HandedOffHeadJudgment>;
+  /** The daemon's passes set it: ask {@link judgeHandedOffHead} beside a reviewed head's CI ({@link askJudgeBesideChecks}). */
+  judgeBesideChecks?: true;
   /** W1-T19179 — settle a stop that holds this head after its fix round, beside the pass. Omitted, the stop stands. */
   settleStandingStop?: (stop: StandingRiskStop, hands: Pick<SecondOpinionPorts, "readNotes" | "appendNote" | "close">) => void;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
@@ -22409,6 +22411,7 @@ export function riskJudgeHandedOffHead(
         signal: cancel.signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
         log: (step, extra) => {
           const row: Record<string, unknown> = { ...extra, pr_number: pr.prNumber, head_sha: pr.headSha, ...(asked === undefined ? {} : { handoff: asked.handoff, pr_url: pr.prUrl }) };
+          if (step === "risk_judge.decision" && pr.checksState === "pending") row.asked_beside_checks = true;
           if (step === "risk_judge.decision" && asked?.waitedMs !== undefined && row.availability !== "unavailable") row.judge_waited_ms = asked.waitedMs;
           if (asked?.record !== true) log(step, row);
           else if (step === "risk_judge.decision" && row.availability !== "unavailable") log(RISK_RECORDED_STEP, row);
@@ -22678,6 +22681,24 @@ async function holdHandedOffHeadForRiskJudgment(
   const judgment = flight.settled;
   if (judgment === undefined) return inFlight;
   return settledHold(judgment);
+}
+
+/** Asks the risk judge about a head that passed its review while its required checks still run, so the ruling is there when
+ *  they pass. Asked only at green, it came a median 2 minutes after CI and the review were both done (merges of 2026-12-27),
+ *  and more than half of those heads had their review first. It holds and decides nothing here: the arm reads it at green.
+ *  One slot stays free for a head that waits for the judge alone. */
+async function askJudgeBesideChecks(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, deps: SweepDeps,
+  log: (step: string, extra?: Record<string, unknown>) => void, pool: HandedOffHeadJudgmentPool): Promise<void> {
+  if (deps.judgeBesideChecks !== true || deps.judgeHandedOffHead === undefined || deps.dryRun === true) return;
+  if (pr.reviewState !== "success" || pr.checksState !== "pending" || pr.isDraft === true || pr.mergeState === "dirty") return;
+  if (automergeHoldFromLedger(lines, pr.prNumber) !== undefined) return;
+  const key = `${pr.prNumber}@${pr.headSha}`;
+  if (pool.flights.size + 1 >= pool.limit || pool.flights.has(key) || pool.settled.has(key)) return;
+  // The newest review of this head must be a full pass: a capped one is never armed, so its ruling would go unread.
+  const reviewed = lines.findLast((line) => line.step === "review.posted" && line.pr_url === pr.prUrl && line.head_sha === pr.headSha);
+  if (reviewed?.state !== "success" || reviewed.capped === true) return;
+  const handoff = await headAwaitingJudgment(pr, lines, deps.outsideRunMode);
+  if (handoff !== undefined) startHandedOffHeadJudgment(pr, handoff, deps.judgeHandedOffHead, log, pool);
 }
 
 /*
@@ -34192,6 +34213,7 @@ async function runSweepPinned(
     // W1-T473: set true ONLY when a real `postReview` dep is wired and eligible, deferring this
     // PR's finalize call to the bounded concurrent batch after the loop rather than running inline.
     let deferredReview = false;
+    if (disposition === "wait") await askJudgeBesideChecks(pr, ledgerLines, deps, log, judgmentPool);
 
     // W1-T11171: a light pass that denies "conflicted" still lets in a conflict whose resolution needs no worker
     // (and that has not been attempted at this head and main), and only for that route.
