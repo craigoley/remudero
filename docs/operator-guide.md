@@ -1894,6 +1894,8 @@ or writable mount is a failed runtime contract, not successful adoption. This do
 change a Claude OAuth store. `RMD_GH_APP_PRIVATE_KEY_HOST_PATH` provides the same input without a
 registry field.
 
+Run `--instance` without RMD_INSTANCE_REGISTRY and it reads the checked-in `.remudero/daemon-instances.yaml`, which deliberately omits these install-host fields (`service_user`, `max_old_space_mb`, the service, watchdog and launcher names, `revival_log` and the `gh_app_*` fields) and refuses; the operator overlay `/etc/remudero/daemon-instances.yaml` supplies them.
+
 `--instance example` renders only `rmd-example-fleet.*` and `remudero-example-relaunch.sh`; it does
 not check, install, relaunch, or recycle another instance. STOP/PAUSE markers remain under that instance's
 own `state_dir`, so a deliberate example stop blocks only the example revival path. The core daemon's
