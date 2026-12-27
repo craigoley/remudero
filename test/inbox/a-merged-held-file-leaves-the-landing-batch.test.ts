@@ -53,7 +53,10 @@ function world(t: TestContext) {
       },
       gh: args => args[1] === "create" ? PR : "[]",
       log: (step, fields) => {
-        if (step === "task_files_landing.set_aside") setAsideIds.push(fields.id_release);
+        if (step === "task_files_landing.set_aside") {
+          assert.ok(fields);
+          setAsideIds.push(fields.id_release);
+        }
       },
       planPrPreflight: async (_sha, pr) => {
         const paths = files.filter(file => pr.body.includes(file.proof)).map(file => file.relPath);
@@ -77,7 +80,7 @@ function world(t: TestContext) {
     reservation: () => origin.git("for-each-ref", "--format=%(objectname)", ref),
     staged: () => stagedTaskFiles(root).map(file => file.relPath),
     pendingBytes: (path: string) => [path, `${path}.meta.json`].map(rel => existsSync(join(root, "state/task-files-landing-pending", rel))),
-    stage: async (count = files.length) => {
+    stage: async (count: number = files.length) => {
       const staged = await land(files.slice(0, count), true, () => GREEN);
       assert.deepEqual(staged.waiting, files.slice(0, count).map(file => file.relPath), staged.error);
       mainReads.length = 0;
