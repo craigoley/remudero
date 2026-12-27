@@ -10,7 +10,9 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const writer = join(REPO_ROOT, "deploy", "rmd-claude-transcript-writer.sh");
 
-test("W1-T15446 criterion 1: the worker and usage SDK routes select the guarded executable", async (t) => {
+test("W1-T15446 criterion 1: the worker and usage SDK routes select the guarded executable", {
+  skip: process.platform !== "linux" ? "the writer-lock assertion requires GNU stat, lsattr and flock" : false,
+}, async (t) => {
   const { root, home } = fixture();
   const config = join(home, ".claude");
   mkdirSync(config);
@@ -50,13 +52,11 @@ test("W1-T15446 criterion 1: the worker and usage SDK routes select the guarded 
     assert.equal(options.pathToClaudeCodeExecutable, writer);
     assert.equal(options.env?.RMD_CLAUDE_TRANSCRIPT_EXECUTABLE, "/bin/bash");
     assert.equal(options.env?.CLAUDE_CONFIG_DIR, config);
-    if (process.platform === "linux") {
-      const path = options.env?.PATH ?? process.env.PATH;
-      const command = spawnSync(writer, ["-ec", 'test -s "$CLAUDE_CONFIG_DIR/.credentials.json"; exit 37'], {
-        env: { ...options.env, PATH: `${probes}:${path}`, TEST_WRITER_HOST_PATH: path, TEST_WRITER_LOCK: lock, TEST_WRITER_PIN: pin },
-      });
-      assert.equal(command.status, 37, command.stderr?.toString());
-    }
+    const path = options.env?.PATH ?? process.env.PATH;
+    const command = spawnSync(writer, ["-ec", 'test -s "$CLAUDE_CONFIG_DIR/.credentials.json"; exit 37'], {
+      env: { ...options.env, PATH: `${probes}:${path}`, TEST_WRITER_HOST_PATH: path, TEST_WRITER_LOCK: lock, TEST_WRITER_PIN: pin },
+    });
+    assert.equal(command.status, 37, command.stderr?.toString());
   };
   let usageCalls = 0;
   await openUsageProbeSession(({ options }) => {
