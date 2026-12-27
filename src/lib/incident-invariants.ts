@@ -114,6 +114,10 @@ const SERVE_CPU_BUDGET_CADENCE_MS = 60 * 60_000;
  */
 export const SERVE_STEADY_CPU_BUDGET_CORES = 0.3;
 
+/** W1-T19215: serve costs this many times its own level when something broke at once. MEASURED 2026-12-12 to 12-26: 1.5 times its level
+ *  came six times, in hours of many starts; 1.75 times never came. */
+export const SERVE_CPU_JUMP_TIMES = 2;
+
 /** Every step the daemon's own loop writes (`daemon.pulse`, `daemon.loop_lag`, ...) — the prefix
  *  `deriveLastPoll` reads. */
 const DAEMON_STEP_PREFIX = "daemon.";
@@ -383,9 +387,15 @@ const RULES: readonly InvariantRule[] = [
         const entry = (c ?? {}) as Record<string, unknown>;
         return `${String(entry.name)}=${typeof entry.cores === "number" ? entry.cores : "?"}`;
       }) : [];
+      // W1-T19215: serve is compared with itself: a slow rise comes from the daily CPU loop, a jump from two hours at twice its
+      // level. The fixed budget is then the goal the message names, and the bound only while no level is known.
+      const level = typeof last.own_level_cores === "number" ? last.own_level_cores : undefined;
+      const grew = level !== undefined ? stringField(last, "grew") : undefined;
+      const bound = level === undefined ? SERVE_STEADY_CPU_BUDGET_CORES : level * SERVE_CPU_JUMP_TIMES;
+      const own = level === undefined ? "" : `; its own level ${level}${grew === undefined ? "" : `, and it grew: ${grew}`}`;
       return {
-        bad: steady !== undefined && prev !== undefined && steady > SERVE_STEADY_CPU_BUDGET_CORES && prev > SERVE_STEADY_CPU_BUDGET_CORES,
-        message: `steady ${steady ?? "unread"} cores (previous hour ${prev ?? "unread"}), budget ${SERVE_STEADY_CPU_BUDGET_CORES}; top: ${top.join(", ") || "unread"}${threadProfileText(window)}`,
+        bad: grew !== undefined || (steady !== undefined && prev !== undefined && steady > bound && prev > bound),
+        message: `steady ${steady ?? "unread"} cores (previous hour ${prev ?? "unread"}${own}), budget ${SERVE_STEADY_CPU_BUDGET_CORES}; top: ${top.join(", ") || "unread"}${threadProfileText(window)}`,
       };
     },
   },
