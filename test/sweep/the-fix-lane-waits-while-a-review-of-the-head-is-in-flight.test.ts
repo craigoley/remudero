@@ -1535,10 +1535,7 @@ test("W1-T15005 criterion 3: a CodeQL child confirmed after an overlapping revie
             JSON.stringify(d.rows.filter((row) => row.step.startsWith("sweep.fix."))));
         }
         if (ending === "legacy-checkout-refused") {
-          const rows = readLedgerLines(d.ledgerPath);
-          for (const row of rows) {
-            if (row.step === "sweep.fix.checkout_refused") delete row.head_sha;
-          }
+          const rows = readLedgerLines(d.ledgerPath).map((row) => row.step === "sweep.fix.checkout_refused" ? { ...row, head_sha: undefined } : row);
           writeFileSync(d.ledgerPath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
         }
         for (let n = 2; n <= 5; n++) await pass();
