@@ -8,7 +8,7 @@ import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterEach, test, type TestContext } from "node:test";
+import { after, afterEach, test, type TestContext } from "node:test";
 
 import { daemonInstallationRegistry, startDaemonInstallationBudget } from "#src/cli/commands/daemon.js";
 import { configPath } from "#src/lib/config.js";
@@ -27,6 +27,21 @@ import type { RunResult } from "#src/lib/run-result.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { runChildMain } from "#src/run-child-main.js";
 import { assertWallClockBound } from "#test/helpers/wall-clock-bound.js";
+
+// W1-T14116: this suite owns its config HOME even without the shared test setup.
+const originalHome = process.env.HOME;
+const suiteHome = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}registry-home-`));
+process.env.HOME = suiteHome;
+after(() => {
+  if (originalHome === undefined) delete process.env.HOME;
+  else process.env.HOME = originalHome;
+  rmSync(suiteHome, { recursive: true, force: true });
+});
+
+test("W1-T14116 criterion 5: the registry run-child suite writes config only in its own HOME", () => {
+  assert.equal(configPath(), join(suiteHome, ".config", "remudero", "config.json"));
+  assert.equal(process.env.HOME, suiteHome);
+});
 
 const INSTALLATION = "155256285";
 const TARGET = "craigoley/remudero";
