@@ -1760,6 +1760,8 @@ import {
   resolvePlanCriteriaAtHeadAsync,
   type PlanCriteriaAtHeadResult,
   parseWhitelistedProof,
+  grepProofTargetKindAt,
+  type GrepProofTargetReader,
   resolveNameFilteredCandidates,
   execWhitelistedProof,
   execWhitelistedProofAsync,
@@ -19244,7 +19246,8 @@ export function runPreflightProofs(
 
   // W1-T3729: a criterion the plan credits to an earlier merge carries no proof text and is stale
   // BY CONSTRUCTION — the gate skips it, so this does too, on the same truthiness test.
-  const executable = criteria.filter((c) => !c.satisfied_by && parseWhitelistedProof((c.proof ?? "").trim()) !== null);
+  const readGrepTargetKind: GrepProofTargetReader = (path) => (grepProofTargetKindAt(repoRoot, path) === "file" ? "file" : undefined);
+  const executable = criteria.filter((c) => !c.satisfied_by && parseWhitelistedProof((c.proof ?? "").trim(), undefined, readGrepTargetKind) !== null);
   if (executable.length === 0) {
     return {
       ok: true,
@@ -19258,10 +19261,10 @@ export function runPreflightProofs(
     };
   }
 
-  const stale: string[] = certainStaleProofs(executable, repoRoot, mergeBase).map((row) => row.proof);
+  const stale: string[] = certainStaleProofs(executable, repoRoot, mergeBase, {}, readGrepTargetKind).map((row) => row.proof);
   for (const c of executable) {
     const proof = (c.proof ?? "").trim();
-    if (isDialectGrepProof(proof)) continue;
+    if (isDialectGrepProof(proof, readGrepTargetKind)) continue;
     const run = spawn(
       process.execPath,
       checkProofLaunchArgv(proof, mergeBase, deps.childRoot, [], deps.childStore),
