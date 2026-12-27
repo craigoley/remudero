@@ -1,5 +1,5 @@
 /**
- * THE LONG FAST-GATE CHECKS, STARTED BEFORE THE TYPE CHECK (`rmd preflight --ahead`).
+ * THE LIGHT GATE'S LONG CHECKS, STARTED BEFORE THE TYPE CHECK (`rmd preflight --light --ahead`).
  *
  * The gate runs one check after another and blocks on each. MEASURED 2026-12-27 on a hosted runner with four cores: the
  * type check took 70 s and the fast checks 89 s after it, while the type check kept about one and a half cores busy.
@@ -8,6 +8,8 @@
  * second list can differ from it. Each check still runs once, is judged in its own place and by its own code, and only finds
  * its command already ended, or waits for the rest of it. A result that is missing for any reason is measured then, as
  * without this.
+ *
+ * THE LIGHT GATE ONLY. The full gate also runs every rule suite, which fills the machine by itself.
  *
  * LEFT WHERE THEY ARE: the checks with a cost bound. That bound compares their times, which work beside them would change.
  */
@@ -47,7 +49,6 @@ export interface AheadChecks {
 }
 
 export interface AheadOptions {
-  light?: boolean;
   stepLog?: PreflightStepLog;
   /** What runs a command that was not started ahead. */
   spawn?: PreflightSpawn;
@@ -64,13 +65,13 @@ const commandOf = (file: string, args: string[], opts: SpawnOptions, own: NodeJS
   drop: Object.keys(own).filter((name) => !(name in process.env)).sort(),
 });
 
-/** The commands of the fast checks that have no cost bound, in the gate's order: the gate itself runs, with a spawn that only notes. */
+/** The commands of the light gate's fast checks that have no cost bound, in the gate's order: the gate itself runs, with a spawn that only notes. */
 export function aheadCommands(repoRoot: string, opts: AheadOptions = {}): AheadCommand[] {
   const own = { ...process.env }, commands: AheadCommand[] = [];
   const silent = opts.stepLog && { ...opts.stepLog, plan: () => {}, phase: () => {}, job: () => {}, running: () => {}, slotLine: () => {} };
   runPreflightFast(repoRoot, {
-    steps: (opts.steps ?? FAST_GATE_STEPS).filter(({ boundMs, runner }) => boundMs === undefined && runner !== "rule-checks"),
-    ...(opts.light ? { light: true } : {}), ...(silent ? { stepLog: silent } : {}),
+    steps: (opts.steps ?? FAST_GATE_STEPS).filter(({ boundMs }) => boundMs === undefined),
+    light: true, ...(silent ? { stepLog: silent } : {}),
     ...(opts.packageJsonText === undefined ? {} : { packageJsonText: opts.packageJsonText }),
     spawn: (file, args, given) => {
       commands.push(commandOf(file, args, given, own));

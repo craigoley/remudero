@@ -56,13 +56,12 @@ test("the checks started ahead are the gate's own, except those whose cost it co
   const asked: string[] = [], log = createPreflightStepLog(join(ownedFixtureDir(t, "preflight-ahead").dir, "steps.ndjson"));
   const line = (file: string, args: readonly string[]) => [file, ...args].join(" ");
   runPreflightFast(REPO_ROOT, { light: true, spawn: (file, args) => { asked.push(line(file, args)); return { status: 0, stdout: "", stderr: "" }; } });
-  const ahead = aheadCommands(REPO_ROOT, { light: true, stepLog: log });
+  const ahead = aheadCommands(REPO_ROOT, { stepLog: log });
   const compared = FAST_GATE_STEPS.filter(({ boundMs }) => boundMs !== undefined).map(({ script }) => line("npm", ["run", "--silent", script]));
   assert.ok(compared.length > 0 && ahead.length > 5, "both kinds are there");
   assert.deepEqual(ahead.map(({ file, args }) => line(file, args)), asked.filter((command) => !compared.includes(command)));
   assert.deepEqual(ahead[0]!.set, { [CENSUS_COUNTS_LOG_ENV]: log.path }, "the census counts go to the gate's step log");
   assert.equal(existsSync(log.path), false, "asking which commands there are records none of them as run");
-  assert.ok(aheadCommands(REPO_ROOT).every(({ args }) => !args.includes("scripts/list-rule-suites.mjs")), "the rule suites are never among them");
 });
 
 test("a check whose ahead result is missing or unreadable runs in its own place", (t) => {
@@ -99,16 +98,16 @@ test("ending the gate ends the checks still running, and leaves nothing behind",
 });
 
 test("rmd preflight --ahead starts the fast checks before the type check and hands them to the fast tier", async (t) => {
-  t.mock.method(console, "log", () => {});
-  const said: string[] = [], order: string[] = [];
+  const said: string[] = [], order: string[] = [], told: string[] = [];
+  t.mock.method(console, "log", (text: unknown) => { told.push(String(text)); });
   t.mock.method(console, "error", (text: unknown) => { said.push(String(text)); });
   t.mock.method(process.stderr, "write", () => true);
   const answer = { status: 0, stdout: "", stderr: "" };
   const spawn: PreflightSpawn = (file, args) => { order.push(file.endsWith("tsc") ? "type check" : `in place: ${args.at(-1)}`); return answer; };
   const run = async (flags: string[]) => {
     order.length = 0;
-    await preflightCommand(flags, { spawn, projectRoot: REPO_ROOT, startAhead: (_root, opts) => {
-      order.push(`start, light: ${opts?.light}`);
+    await preflightCommand(flags, { spawn, projectRoot: REPO_ROOT, startAhead: () => {
+      order.push("start");
       return {
         spawn: (_file, args) => { order.push(`ahead: ${args.at(-1)}`); return answer; },
         stop: () => { order.push("stop"); return [{ command: "npm run --silent claims", ms: 21_600 }]; },
@@ -117,13 +116,14 @@ test("rmd preflight --ahead starts the fast checks before the type check and han
     return [...order];
   };
   const ran = await run(["--light", "--ahead"]);
-  assert.equal(ran[0], "start, light: true");
+  assert.equal(ran[0], "start");
   assert.ok(ran.indexOf("type check") > 0 && ran.indexOf("type check") < ran.indexOf("ahead: claims"), ran.join(", "));
   assert.ok(ran.indexOf("stop") > ran.indexOf("ahead: claims"));
   assert.ok(said.some((line) => line.includes("npm run --silent claims (21600 ms)")), "and says what ran beside it");
-  for (const flags of [["--light"], ["--ahead", "--no-fast"]]) {
+  for (const flags of [["--light"], ["--light", "--ahead", "--no-fast"], ["--ahead"]]) {
     assert.ok(!(await run(flags)).some((entry) => entry.startsWith("start") || entry.startsWith("ahead")), flags.join(" "));
   }
+  assert.ok(told.includes("rmd preflight: --ahead starts nothing early without --light"), "and the flag alone says so");
 });
 
 test("the hosted pre-open gate asks for its fast checks beside the type check", () => {
