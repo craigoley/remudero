@@ -12,7 +12,7 @@ pass remains held; it is never skipped using an unverified directory offset.
 """
 import argparse
 import errno
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import hashlib
 import hmac
 import json
@@ -220,6 +220,7 @@ def directory_entries(path, budget, parent_fd=None, name=None, expected=None, pr
                     try:
                         child = next(children)
                     except StopIteration:
+                        # The iterator has finished enumerating this directory.
                         break
                     budget.count("childrenEnumerated")
                     budget.check(entries=1)  # Charge every child before inspecting its type.
@@ -272,21 +273,23 @@ class DirectoryProgress:
                     # Existing parents are expected; still bound this path and
                     # validate its no-follow descriptor/type/owner below.
                     budget.check()
-                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-                s = os.fstat(child)
+                parent_fd = fd
+                # Descriptor ownership: this replaces the fd protected by the constructor's finally.
+                fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                os.close(parent_fd)
+                s = os.fstat(fd)
                 if s.st_uid != os.getuid() or part == "cache-reclaim-progress" and stat.S_IMODE(s.st_mode) != 0o700:
-                    os.close(child)
                     raise Hold("progress-directory-not-private-owned")
-                os.close(fd)
-                fd = child
             self.fd, fd = fd, None
             self.directory_id = (os.fstat(self.fd).st_dev, os.fstat(self.fd).st_ino)
             try:
                 self.key = self.read("key", 32)
             except FileNotFoundError:
+                # A new inventory can create a key. An existing one needs its original key.
                 try:
                     os.stat("inventory.json", dir_fd=self.fd, follow_symlinks=False)
                 except FileNotFoundError:
+                    # Neither file exists, so there is no prior inventory to authenticate.
                     self.key = os.urandom(32)
                     key_fd = os.open("key", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self.fd)
                     try:
@@ -302,6 +305,7 @@ class DirectoryProgress:
             try:
                 raw = self.read("inventory.json", MAX_PROGRESS_BYTES)
             except FileNotFoundError:
+                # The first scan starts with the empty inventory initialized above.
                 return
             try:
                 envelope = json.loads(raw)
@@ -499,6 +503,7 @@ def cache_target(path, entry, parent_fd, budget):
             try:
                 observed = os.stat(name, dir_fd=fd, follow_symlinks=False)
             except FileNotFoundError:
+                # Only an existing directory chain identifies a cache target.
                 return None
             if not stat.S_ISDIR(observed.st_mode):
                 return None
@@ -826,6 +831,7 @@ def reference_peers(home, budget):
     try:
         before = path.lstat()
     except FileNotFoundError:
+        # Peer scanning is opt-in. Without an enrollment there are no approved peers.
         return {}
     for parent in [path.parent, *path.parent.parents]:
         if parent == home.parent:
@@ -913,8 +919,10 @@ finally:os.killpg(os.getpgrp(),signal.SIGKILL)
                             try:
                                 offset += os.write(stream.fileno(), packet[offset:])
                             except BlockingIOError:
+                                # Retry the outstanding write when the selector marks it ready.
                                 continue
                             except BrokenPipeError:
+                                # The probe closed its input. Output and exit status are still checked.
                                 offset = len(packet)
                             if offset == len(packet):
                                 selector.unregister(stream)
@@ -923,6 +931,7 @@ finally:os.killpg(os.getpgrp(),signal.SIGKILL)
                             try:
                                 block = os.read(stream.fileno(), 16384)
                             except BlockingIOError:
+                                # Retry the outstanding read when the selector marks it ready.
                                 continue
                             budget.check(read_bytes=len(block))
                             if not block:
@@ -963,6 +972,7 @@ finally:os.killpg(os.getpgrp(),signal.SIGKILL)
                         try:
                             os.killpg(child.pid, 0)  # Observation only after the supervisor is reaped.
                         except ProcessLookupError:
+                            # The owned process group is already gone.
                             break
                         if time.monotonic() >= deadline:
                             raise TimeoutError("owned probe group still present")
@@ -998,6 +1008,7 @@ def resolved_reference(parent, raw, budget):
             try:
                 after = reference_directory_identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
             except FileNotFoundError:
+                # Comparing to the seal below detects a vanished directory.
                 after = None
             if after != expected:
                 raise Hold("scan-directory-changed")
@@ -1006,6 +1017,7 @@ def resolved_reference(parent, raw, budget):
             try:
                 after = identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
             except FileNotFoundError:
+                # Comparing to the seal below detects the loss of a previously observed edge.
                 after = None
             if after != expected:
                 raise Hold("reference-symlink-changed")
@@ -1032,6 +1044,7 @@ def resolved_reference(parent, raw, budget):
             except OSError as error:
                 if error.errno not in (errno.ENOENT, errno.ENOTDIR):
                     raise
+                # Seal this absent edge so a later replacement is detected.
                 seals.setdefault(fd, []).append((part, None))
                 resolved = child
                 continue
@@ -1173,6 +1186,7 @@ def reference_namespace(home, path, depth, candidates, budget, shared, parent_fd
                 try:
                     referent = resolved_reference(path, raw, budget)
                 except PermissionError:
+                    # Report the unresolved reference to the account that requested this peer scan.
                     if allow_peer:
                         raise
                     referral = [str(path), raw]
@@ -1212,6 +1226,7 @@ def references(home, candidates, budget):
         try:
             observed = root.lstat()
         except FileNotFoundError:
+            # A root that vanished before inspection has nothing left to scan.
             budget.current.update(complete=True, absent=True)
             continue
         if not stat.S_ISDIR(observed.st_mode):
@@ -1294,6 +1309,7 @@ def remove_target(workspace, target, kind, metadata, budget, anchor=None):
     unchanged(target, metadata, packages)
     if anchor:
         unchanged(anchor[0], anchor[1], True)
+    removed = False
     try:
         if packages:
             stage.mkdir(mode=0o700)
@@ -1313,8 +1329,9 @@ def remove_target(workspace, target, kind, metadata, budget, anchor=None):
         unchanged(stage, metadata, packages, True)
         inactive(workspace)
         shutil.rmtree(stage)
-    except BaseException:
-        if stage.exists():
+        removed = True
+    finally:
+        if not removed and stage.exists():
             if packages:
                 for child in stage.iterdir():
                     if (target / child.name).exists() or (target / child.name).is_symlink():
@@ -1323,7 +1340,6 @@ def remove_target(workspace, target, kind, metadata, budget, anchor=None):
                 stage.rmdir()
             elif not target.exists():
                 os.rename(stage, target)
-        raise
     try:
         if source_seal(workspace, target, budget) != seal:
             raise RemovedUnverified("post-removal-source-or-evidence-changed")
@@ -1343,41 +1359,42 @@ def node_compile_files(root, budget, deadline):
             raise Hold("node-cache-protected-parent")
     entries, selected = {}, {}
     until = min(deadline - 1, time.monotonic() + NODE_BATCH_SECONDS)
-    found = walk(root, budget)
-    while True:
-        try:
-            p, s = next(found)
-        except StopIteration:
-            return entries, selected, True
-        except NamespaceChanged:
-            return entries, selected, False
-        # One more step of the walk charges at most four entries; stop before the entry limit would hold the whole cache.
-        if time.monotonic() >= until or budget.entries + 4 > MAX_ENTRIES:
-            found.close()
-            return entries, selected, False
-        rel = p.relative_to(root)
-        if s.st_uid != os.getuid() or getattr(s, "st_flags", 0):
-            raise Hold("node-cache-foreign-or-flagged")
-        if p == root:
-            continue
-        if len(rel.parts) == 1 and stat.S_ISDIR(s.st_mode):
-            if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-(?:arm64|x64)-[0-9a-f]{8}(?:-" + str(os.getuid()) + r")?", p.name):
-                raise Hold("node-cache-unrecognized-version")
-        elif len(rel.parts) == 2 and stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and re.fullmatch(r"[0-9a-f]{8}", p.name):
-            fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+    with closing(walk(root, budget)) as found:
+        while True:
             try:
-                before = identity(os.fstat(fd))
-                header = os.read(fd, 4)
-                budget.check(read_bytes=len(header))
-                if header != bytes.fromhex("b2dbdf8a") or identity(os.fstat(fd)) != before:
-                    raise Hold("node-cache-unrecognized-or-changed-payload")
-            finally:
-                os.close(fd)
-            if max(s.st_mtime, s.st_ctime) <= time.time() - AGE_SECONDS:
-                selected[p] = identity(s)
-        else:
-            raise Hold("node-cache-unrecognized-or-special-entry")
-        entries[p] = identity(s)
+                p, s = next(found)
+            except StopIteration:
+                # The walk reached the end without a namespace change.
+                return entries, selected, True
+            except NamespaceChanged:
+                # The partial scan still returns entries for individual identity checks.
+                return entries, selected, False
+            # One more step of the walk charges at most four entries; stop before the entry limit would hold the whole cache.
+            if time.monotonic() >= until or budget.entries + 4 > MAX_ENTRIES:
+                return entries, selected, False
+            rel = p.relative_to(root)
+            if s.st_uid != os.getuid() or getattr(s, "st_flags", 0):
+                raise Hold("node-cache-foreign-or-flagged")
+            if p == root:
+                continue
+            if len(rel.parts) == 1 and stat.S_ISDIR(s.st_mode):
+                if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-(?:arm64|x64)-[0-9a-f]{8}(?:-" + str(os.getuid()) + r")?", p.name):
+                    raise Hold("node-cache-unrecognized-version")
+            elif len(rel.parts) == 2 and stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and re.fullmatch(r"[0-9a-f]{8}", p.name):
+                fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    before = identity(os.fstat(fd))
+                    header = os.read(fd, 4)
+                    budget.check(read_bytes=len(header))
+                    if header != bytes.fromhex("b2dbdf8a") or identity(os.fstat(fd)) != before:
+                        raise Hold("node-cache-unrecognized-or-changed-payload")
+                finally:
+                    os.close(fd)
+                if max(s.st_mtime, s.st_ctime) <= time.time() - AGE_SECONDS:
+                    selected[p] = identity(s)
+            else:
+                raise Hold("node-cache-unrecognized-or-special-entry")
+            entries[p] = identity(s)
 
 
 def reclaim_node_compile(root, budget, apply):
@@ -1406,9 +1423,9 @@ def reclaim_node_compile(root, budget, apply):
                     break
                 # Bind each unlink to its original physical parent. Renaming
                 # first makes replacement races visible before deletion.
-                fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 name = ".rmd-node-cache-stage-" + uuid.uuid4().hex
                 staged = False
+                fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 try:
                     expected_parent = entries[path.parent]
                     if identity(os.fstat(fd))[:4] != expected_parent[:4]:
@@ -1423,17 +1440,18 @@ def reclaim_node_compile(root, budget, apply):
                     os.unlink(name, dir_fd=fd)
                     staged = False
                     removed += 1
-                except BaseException:
-                    if staged:
-                        try:
-                            os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-                        except FileNotFoundError:
-                            os.rename(name, path.name, src_dir_fd=fd, dst_dir_fd=fd)
-                        else:
-                            row["retainedStage"] = str(path.parent / name)
-                    raise
                 finally:
-                    os.close(fd)
+                    try:
+                        if staged:
+                            try:
+                                os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                # Restore the staged file only when its original name is vacant.
+                                os.rename(name, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+                            else:
+                                row["retainedStage"] = str(path.parent / name)
+                    finally:
+                        os.close(fd)
             row.update(action="removed", removedFiles=removed)
         else:
             row.update(action="would-remove", selectedFiles=len(selected))

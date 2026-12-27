@@ -114,6 +114,7 @@ def private_file(path, uid, home):
     try:
         st = os.lstat(path)
     except FileNotFoundError:
+        # A missing config disables retirement.
         return None
     if not path.startswith(home + "/"):
         return False
@@ -136,7 +137,8 @@ def load_config(home, path, temp_base=TEMP_BASE):
     if not ok:
         return None, "refused: config must be an owner-private 0600 file inside the home, below private parents"
     try:
-        raw = json.load(open(path))
+        with open(path) as stream:
+            raw = json.load(stream)
     except (OSError, ValueError) as error:
         return None, f"refused: config unreadable ({error.__class__.__name__})"
     if not isinstance(raw, dict) or set(raw) - set(DEFAULTS):
@@ -209,6 +211,7 @@ def owned_temp_roots(base, patterns):
         try:
             st = os.lstat(m)
         except FileNotFoundError:
+            # A glob match that disappeared is no longer a scan root.
             continue
         if stat.S_ISDIR(st.st_mode) and st.st_uid == uid and os.path.realpath(m) == m:
             out.append(m)
@@ -232,6 +235,7 @@ def keep_here(folder):
         try:
             os.lstat(os.path.join(folder, name))
         except (FileNotFoundError, NotADirectoryError):
+            # This lookup found no keep marker. Other errors hold the folder.
             continue
         except OSError as error:
             return f"keep-inspection-unknown ({name}: {error.__class__.__name__})"
@@ -242,6 +246,7 @@ def keep_here(folder):
         try:
             st = os.lstat(os.path.join(folder, "consumers"))
         except (FileNotFoundError, NotADirectoryError):
+            # Without a consumers entry, this ready.json does not identify a seed.
             continue
         except OSError as error:
             return f"keep-inspection-unknown (consumers: {error.__class__.__name__})"
@@ -373,6 +378,7 @@ def registered_worktrees(home, protected, repos):
                 with open(os.path.join(admin, name, "gitdir")) as stream:
                     text = stream.read().strip()
             except OSError:
+                # An unreadable registration supplies no checkout path to inspect.
                 continue
             path = os.path.dirname(text) if os.path.basename(text) == ".git" else ""
             if (path and os.path.isabs(path) and inside(path, [home]) and path != home
@@ -391,7 +397,8 @@ def resolve_git(repo):
         repo.gitdir = repo.store = os.path.realpath(os.path.join(p, ".git"))
     else:
         try:
-            text = open(os.path.join(p, ".git")).read().strip()
+            with open(os.path.join(p, ".git")) as stream:
+                text = stream.read().strip()
         except OSError:
             repo.hold = "git-file-unreadable"
             return
@@ -407,7 +414,8 @@ def resolve_git(repo):
         common = gd
         cfile = os.path.join(gd, "commondir")
         if os.path.isfile(cfile):
-            c = open(cfile).read().strip()
+            with open(cfile) as stream:
+                c = stream.read().strip()
             common = os.path.realpath(c if os.path.isabs(c) else os.path.join(gd, c))
         if not os.path.isdir(common):
             repo.hold = "history-unrecoverable (common git dir missing)"
@@ -415,15 +423,16 @@ def resolve_git(repo):
         repo.store = common
     alt = os.path.join(repo.store, "objects/info/alternates")
     if os.path.isfile(alt):
-        for line in open(alt, errors="replace"):
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            objdir = line if os.path.isabs(line) else os.path.join(repo.store, "objects", line)
-            if not os.path.isdir(objdir):
-                repo.hold = "history-unrecoverable (alternate object store missing)"
-                return
-            repo.lenders.append(os.path.dirname(os.path.realpath(objdir.rstrip("/"))))
+        with open(alt, errors="replace") as stream:
+            for line in stream:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                objdir = line if os.path.isabs(line) else os.path.join(repo.store, "objects", line)
+                if not os.path.isdir(objdir):
+                    repo.hold = "history-unrecoverable (alternate object store missing)"
+                    return
+                repo.lenders.append(os.path.dirname(os.path.realpath(objdir.rstrip("/"))))
 
 
 def _raise(error):
@@ -440,6 +449,7 @@ def recent_path(repo, cutoff):
             if max(st.st_mtime, st.st_ctime) > cutoff:
                 return h
         except OSError:
+            # An unreadable HEAD counts as activity and keeps the repo.
             return h
     for dirpath, dirs, files in os.walk(repo.path, onerror=_raise):
         if repo.kind != "bare" and dirpath == repo.path:
@@ -450,6 +460,7 @@ def recent_path(repo, cutoff):
             try:
                 st = os.lstat(p)
             except OSError:
+                # Unverified activity on this path keeps the repo.
                 return p
             if max(st.st_mtime, st.st_ctime) > cutoff:
                 return p
@@ -507,12 +518,13 @@ def borrower_census(home, seconds, extra=()):
             dirs[:] = [d for d in dirs if d == "info"]
         if dirpath.endswith("/objects/info") and "alternates" in files:
             store = os.path.realpath(os.path.dirname(os.path.dirname(dirpath)))
-            for line in open(os.path.join(dirpath, "alternates"), errors="replace"):
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    objdir = line if os.path.isabs(line) else os.path.join(store, "objects", line)
-                    lender = os.path.dirname(os.path.realpath(objdir.rstrip("/")))
-                    borrowers.setdefault(lender, set()).add(store)
+            with open(os.path.join(dirpath, "alternates"), errors="replace") as stream:
+                for line in stream:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        objdir = line if os.path.isabs(line) else os.path.join(store, "objects", line)
+                        lender = os.path.dirname(os.path.realpath(objdir.rstrip("/")))
+                        borrowers.setdefault(lender, set()).add(store)
     return borrowers
 
 
@@ -793,7 +805,8 @@ def preserve(repo, published, cfg, home, now):
                 raise Hold("diff-failed")
             if diff.stdout:
                 require_action_authorized()
-                open(os.path.join(work, "uncommitted.patch"), "wb").write(diff.stdout)
+                with open(os.path.join(work, "uncommitted.patch"), "wb") as patch:
+                    patch.write(diff.stdout)
             excl_args = [a for d in SKIP_DIRS for a in ("-x", d)]
             listing = repo.git("ls-files", "-z", "--others", *excl_args)
             if listing.returncode != 0:
@@ -808,9 +821,11 @@ def preserve(repo, published, cfg, home, now):
                 save_tar(repo.path, members, os.path.join(work, "untracked.tar.gz"))
             summary["uncommitted_bytes"], summary["untracked_files"] = len(diff.stdout), len(members)
         require_action_authorized()
-        json.dump(summary, open(os.path.join(work, "manifest.json"), "w"), indent=1)
+        with open(os.path.join(work, "manifest.json"), "w") as manifest:
+            json.dump(summary, manifest, indent=1)
         require_action_authorized()
-        open(os.path.join(work, "MANIFEST.txt"), "w").write(restore_text(summary, final))
+        with open(os.path.join(work, "MANIFEST.txt"), "w") as manifest:
+            manifest.write(restore_text(summary, final))
         if git_snapshot(repo) != snapshot:
             raise Hold("refs-changed-during-preservation")
         require_action_authorized()
@@ -818,6 +833,7 @@ def preserve(repo, published, cfg, home, now):
         return final, summary
     except BaseException:
         require_action_authorized()  # a newly held incomplete copy is retained, not cleaned up
+        # Staging cleanup is best-effort so the original preservation failure is reported.
         shutil.rmtree(work, ignore_errors=True)
         raise
 
@@ -929,7 +945,8 @@ def expire(cfg, now):
         if not re.search(r"@\d{8}T\d{6}Z$", name):
             continue
         try:
-            when = json.load(open(os.path.join(path, "manifest.json")))["preserved_at"]
+            with open(os.path.join(path, "manifest.json")) as manifest:
+                when = json.load(manifest)["preserved_at"]
         except (OSError, ValueError, KeyError):
             continue  # unknown age: keep
         if when < cutoff and os.lstat(path).st_uid == os.getuid():
@@ -958,6 +975,7 @@ def changed_after(top, cutoff):
                     return p
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(dirpath, d))]
     except OSError:
+        # When the walk is incomplete, treat the whole tree as changed.
         return top
     return ""
 
@@ -1080,6 +1098,7 @@ def housekeeping(cfg, protected, repos, snap, now, apply):
             try:
                 st = os.lstat(p)
             except OSError:
+                # An uninspected dump cannot be selected for compression or deletion.
                 continue
             last = max(st.st_mtime, st.st_ctime)
             # Only a large plain file or one already compressed is a dump; a small config or log is not.
@@ -1185,11 +1204,13 @@ def purge_archived_threads(cfg, now, apply, verb):
                 ok = subprocess.run([cli, "delete", "--force", tid], env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
             except (OSError, subprocess.TimeoutExpired):
+                # The CLI may have deleted the thread before failing. Check the database below.
                 ok = False
             if not ok:
                 try:
                     ok = tid not in archived_thread_ids(db, now + 86400)
                 except sqlite3.Error:
+                    # An unreadable database cannot confirm deletion.
                     ok = False
             if not ok:
                 say("HOLD", "codex-thread delete-failed", tid)
@@ -1260,6 +1281,7 @@ def main_authorized():
             try:
                 hit = recent_path(r, cutoff)
             except OSError:
+                # An incomplete activity scan counts as recent activity.
                 hit = r.path
             why = f"active <{cfg['idle_hours']}h" if hit else in_use(r.path, snap)
             if not why and r.kind == "worktree" and os.path.exists(os.path.join(r.gitdir, "locked")):
@@ -1304,6 +1326,7 @@ def main_authorized():
                 if fresh is None or in_use(r.path, fresh) or recent_path(r, cutoff):
                     keep[r.path] = "became-active-before-retire"
             except OSError:
+                # Retain the original and its copy when a final activity check cannot finish.
                 keep[r.path] = "activity-unverified-before-retire"
         keep_closure(repos, keep, borrowers, lenders_ok)
     order = sorted((r for r in repos if r.path not in keep), key=lambda r: (r.kind != "worktree", -r.path.count("/")))
@@ -1351,7 +1374,8 @@ def main_authorized():
         expire(cfg, now)
         require_action_authorized()
         os.makedirs(os.path.dirname(stamp_file), exist_ok=True)
-        open(stamp_file, "w").close()
+        with open(stamp_file, "w"):
+            pass  # Create or truncate the stamp before setting its timestamp.
         os.utime(stamp_file, (now, now))
     say("summary", f"candidates={len(candidates)} retired={retired} held={len(keep)} apply={int(a.apply)}")
     return 0

@@ -11,6 +11,7 @@ the same signal. A refusal or an unreachable broker ends with 75 and starts noth
 The broker socket is named by TRANSCRIPT_ADMISSION_SOCKET. The relay holds no credential and no group.
 """
 import array
+from contextlib import ExitStack
 import json
 import os
 import signal
@@ -29,7 +30,7 @@ def refuse(reason):
     return REFUSED
 
 
-def standard_descriptors():
+def standard_descriptors(handles):
     """The SDK's own 0, 1 and 2; a closed one becomes /dev/null so the writer never inherits a hole."""
     fds = []
     for number in (0, 1, 2):
@@ -37,7 +38,9 @@ def standard_descriptors():
             os.fstat(number)
             fds.append(number)
         except OSError:
-            fds.append(os.open(os.devnull, os.O_RDWR))
+            # Give a missing standard stream a descriptor the broker can pass to the writer.
+            fallback = handles.enter_context(open(os.devnull, "r+b", buffering=0))
+            fds.append(fallback.fileno())
     return fds
 
 
@@ -65,45 +68,45 @@ def finish(event):
 
 def main(argv):
     path = os.environ.get("TRANSCRIPT_ADMISSION_SOCKET") or DEFAULT_SOCKET
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        conn.connect(path)
-    except OSError as error:
-        return refuse("the admission broker is unreachable (%s)" % (error.strerror or error))
-    request = {"op": "launch", "argv": argv[1:], "env": dict(os.environ), "cwd": os.getcwd()}
-    try:
-        send_launch(conn, request, standard_descriptors())
-    except OSError:
-        pass  # a broker that refused us may have closed first: its answer is still readable below
-
-    def forward(number, _frame):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn, ExitStack() as handles:
         try:
-            conn.sendall(json.dumps({"signal": int(number)}).encode("utf-8") + b"\n")
-        except OSError:
-            pass
-
-    for number in FORWARDED:
-        signal.signal(number, forward)
-    buffer = b""
-    while True:
+            conn.connect(path)
+        except OSError as error:
+            return refuse("the admission broker is unreachable (%s)" % (error.strerror or error))
+        request = {"op": "launch", "argv": argv[1:], "env": dict(os.environ), "cwd": os.getcwd()}
         try:
-            chunk = conn.recv(4096)
+            send_launch(conn, request, standard_descriptors(handles))
         except OSError:
-            chunk = b""
-        if not chunk:
-            return refuse("the admission broker closed without an answer")
-        buffer += chunk
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
+            pass  # a broker that refused us may have closed first: its answer is still readable below
+
+        def forward(number, _frame):
             try:
-                event = json.loads(line.decode("utf-8"))
-            except ValueError:
-                return refuse("the admission broker gave an unreadable answer")
-            kind = event.get("event")
-            if kind == "refused":
-                return refuse(str(event.get("reason", "refused")))
-            if kind == "exit":
-                return finish(event)
+                conn.sendall(json.dumps({"signal": int(number)}).encode("utf-8") + b"\n")
+            except OSError:
+                pass  # The relay can still read the broker's final response.
+
+        for number in FORWARDED:
+            signal.signal(number, forward)
+        buffer = b""
+        while True:
+            try:
+                chunk = conn.recv(4096)
+            except OSError:
+                chunk = b""  # A failed read gets the same refusal as EOF.
+            if not chunk:
+                return refuse("the admission broker closed without an answer")
+            buffer += chunk
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                try:
+                    event = json.loads(line.decode("utf-8"))
+                except ValueError:
+                    return refuse("the admission broker gave an unreadable answer")
+                kind = event.get("event")
+                if kind == "refused":
+                    return refuse(str(event.get("reason", "refused")))
+                if kind == "exit":
+                    return finish(event)
 
 
 if __name__ == "__main__":

@@ -139,6 +139,7 @@ def proc_cgroup(cfg, pid):
     try:
         text = proc_text(cfg, pid, "cgroup")
     except OSError:
+        # Admission requires a known cgroup, so an unreadable one cannot pass.
         return None
     for line in text.splitlines():
         if line.startswith("0::"):
@@ -182,6 +183,7 @@ def session_members(cfg, sid):
     try:
         names = os.listdir(cfg["proc"])
     except OSError:
+        # An unavailable proc directory yields no visible session members.
         return found
     for name in names:
         if not name.isdigit():
@@ -190,6 +192,7 @@ def session_members(cfg, sid):
             if proc_stat(cfg, int(name))[1] == sid:
                 found.append(int(name))
         except (OSError, ValueError, IndexError):
+            # A vanished or unreadable process supplies no verified session ID.
             continue
     return found
 
@@ -199,6 +202,7 @@ def command_output(argv, env=None):
     try:
         done = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, check=False, env=env)
     except (OSError, subprocess.TimeoutExpired):
+        # Callers refuse when a required host command produces no evidence.
         return None
     return done.stdout.decode("utf-8", "replace").strip() if done.returncode == 0 else None
 
@@ -208,6 +212,7 @@ def trusted_file(path):
     try:
         meta = os.lstat(path)
     except OSError:
+        # An unreadable file cannot satisfy the trust checks below.
         return False
     if not statmod.S_ISREG(meta.st_mode):
         return False
@@ -247,6 +252,7 @@ def verify_store(cfg):
 def take_store_lock(cfg):
     """The store's SHARED lock, held until the invocation and its descendants are gone."""
     lock_id = verify_store(cfg)
+    # Descriptor ownership: admit transfers the lock to Invocation, and evidence closes it directly.
     fd = os.open(os.path.join(cfg["store"], LOCK_NAME), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         meta = os.fstat(fd)
@@ -258,6 +264,7 @@ def take_store_lock(cfg):
                 fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 break
             except OSError:
+                # Retry the nonblocking lock until the bounded wait expires.
                 if time.monotonic() >= deadline:
                     raise Refused("the archive holds the store's lock")
                 time.sleep(0.1)
@@ -399,6 +406,7 @@ class Invocation:
         try:
             return proc_stat(self.cfg, pid) == (self.start, self.sid) if pid == self.pid else proc_stat(self.cfg, pid)[1] == self.sid
         except (OSError, ValueError, IndexError):
+            # Without identity evidence, this invocation cannot signal the PID.
             return False
 
     def deliver(self, number):
@@ -411,14 +419,14 @@ class Invocation:
             try:
                 os.kill(self.pid, number)
             except OSError:
-                pass
+                pass  # Cancellation tracking can retry if the session is still present.
         elif self.state == "pending":
             self.settle("cancelled", "cancelled before admission")
             if self.process is not None and self.process.poll() is None:
                 try:
                     self.process.send_signal(signal.SIGTERM)
                 except OSError:
-                    pass
+                    pass  # The unadmitted process is still handled by termination and wait.
 
     def kill_session(self):
         for pid in session_members(self.cfg, self.sid):
@@ -426,7 +434,7 @@ class Invocation:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
-                    pass
+                    pass  # Keep scanning and retry any surviving session members on the next pass.
 
     def track(self):
         """Hold the shared lock until the invocation's whole session has exited."""
@@ -492,6 +500,7 @@ def send_line(conn, message):
         conn.sendall(json.dumps(message).encode("utf-8") + b"\n")
         return True
     except OSError:
+        # A failed write means the caller cannot deliver this event to the peer.
         return False
 
 
@@ -531,7 +540,7 @@ def refuse_client(conn, reason):
         while conn.recv(65536):
             pass
     except OSError:
-        pass
+        pass  # The refusal was already attempted. Draining is best-effort.
 
 
 def handle_client(cfg, conn):
@@ -586,8 +595,10 @@ def handle_client(cfg, conn):
             try:
                 chunk = conn.recv(4096)
             except BlockingIOError:
+                # The nonblocking socket has no data to consume now.
                 continue
             except OSError:
+                # A failed read triggers the same cancellation as a disconnected relay.
                 chunk = b""
             if not chunk:
                 inv.deliver(signal.SIGTERM)
@@ -599,6 +610,7 @@ def handle_client(cfg, conn):
                 try:
                     inv.deliver(signal.Signals(int(json.loads(line)["signal"])))
                 except (ValueError, KeyError, TypeError):
+                    # A malformed control message cannot request a signal.
                     continue
         send_line(conn, exit_message(inv.process.wait()))
     except OSError as error:
@@ -607,7 +619,7 @@ def handle_client(cfg, conn):
         try:
             conn.close()
         except OSError:
-            pass
+            pass  # Continue with pending-invocation removal and lock tracking.
         if inv is not None:
             with PENDING_LOCK:
                 PENDING.pop(inv.token, None)
@@ -620,10 +632,11 @@ def terminate_unadmitted(inv):
         try:
             inv.process.send_signal(signal.SIGTERM)
         except OSError:
-            pass
+            pass  # The wait below reaps the child or escalates if it is still alive.
         try:
             inv.process.wait(5)
         except subprocess.TimeoutExpired:
+            # The child did not exit after SIGTERM, so escalate and then reap it.
             inv.process.kill()
             inv.process.wait()
     inv.release_lock()
@@ -679,12 +692,12 @@ def handle_shim(cfg, conn):
         try:
             conn.sendall(("no %s\n" % reason.replace("\n", " ")).encode("utf-8"))
         except OSError:
-            pass
+            pass  # The invocation's refusal has already been recorded for the client.
     finally:
         try:
             conn.close()
         except OSError:
-            pass
+            pass  # The shim exchange is finished and no further reply uses this socket.
 
 
 # --- sockets -----------------------------------------------------------------------------------------
@@ -707,6 +720,7 @@ def accept_loop(cfg, server, handler):
         try:
             conn, _ = server.accept()
         except OSError:
+            # A listener that has closed can no longer accept requests.
             return
         threading.Thread(target=handler, args=(cfg, conn), daemon=True).start()
 
@@ -727,7 +741,7 @@ def serve(cfg):
         try:
             os.unlink(path)
         except OSError:
-            pass
+            pass  # The listener is closed. The next start handles a leftover socket pathname.
 
 
 def evidence(cfg):

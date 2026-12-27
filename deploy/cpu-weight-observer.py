@@ -1,6 +1,6 @@
 """Keep CPU-weight write attribution across host watchdog invocations."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack
 import ctypes
 from datetime import datetime
 import fcntl
@@ -91,7 +91,7 @@ def recent_lines(ledger):
         with open(ledger, "rb") as source:
             yield from filter(relevant, newest_lines(source))
     except FileNotFoundError:
-        pass
+        pass  # The archive scan below still finds a decision moved by rotation.
     # Rotation publishes the archive before replacing the live file. Discover archives after
     # reading live so a concurrent rotation cannot move a decision past both reads.
     directory = os.path.dirname(ledger)
@@ -109,33 +109,34 @@ def recent_lines(ledger):
 def enforced_lanes(ledger):
     allocation = None
     cycle_ms = 0
-    for line in recent_lines(ledger):
-        row = json.loads(line)
-        if not isinstance(row, dict):
-            continue
-        if allocation is None and row.get("step") == "flow.allocation":
-            if row.get("mode") != "enforce" or not row.get("run_id"):
-                return {}
-            allocation = row
-        elif allocation is None and row.get("step") == "daemon.cycle_phases":
-            observed = row.get("total_ms")
-            if type(observed) is int and observed > 0:
-                cycle_ms = observed
-        elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
-            at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
-            interval = row.get("poll_interval_ms")
-            age_ms = (time.time() - at.timestamp()) * 1000
-            freshness_ms = max(2 * interval, 2 * cycle_ms) if type(interval) is int and interval > 0 else 0
-            if freshness_ms <= 0 or not 0 <= age_ms <= freshness_ms:
-                return {}
-            lanes = {}
-            for entry in allocation["instances"]:
-                name = entry["instance"]
-                counts = [entry["shares"][kind] for kind in ("build", "review", "fix")]
-                if not isinstance(name, str) or not name or name in lanes or any(type(n) is not int or n < 0 for n in counts):
+    with closing(recent_lines(ledger)) as lines:
+        for line in lines:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
+            if allocation is None and row.get("step") == "flow.allocation":
+                if row.get("mode") != "enforce" or not row.get("run_id"):
                     return {}
-                lanes[name] = sum(counts)
-            return lanes
+                allocation = row
+            elif allocation is None and row.get("step") == "daemon.cycle_phases":
+                observed = row.get("total_ms")
+                if type(observed) is int and observed > 0:
+                    cycle_ms = observed
+            elif allocation and row.get("step") == "daemon.tick" and row.get("run_id") == allocation["run_id"]:
+                at = datetime.fromisoformat(allocation["ts"].replace("Z", "+00:00"))
+                interval = row.get("poll_interval_ms")
+                age_ms = (time.time() - at.timestamp()) * 1000
+                freshness_ms = max(2 * interval, 2 * cycle_ms) if type(interval) is int and interval > 0 else 0
+                if freshness_ms <= 0 or not 0 <= age_ms <= freshness_ms:
+                    return {}
+                lanes = {}
+                for entry in allocation["instances"]:
+                    name = entry["instance"]
+                    counts = [entry["shares"][kind] for kind in ("build", "review", "fix")]
+                    if not isinstance(name, str) or not name or name in lanes or any(type(n) is not int or n < 0 for n in counts):
+                        return {}
+                    lanes[name] = sum(counts)
+                return lanes
     return {}
 
 
@@ -180,6 +181,7 @@ def process_start(pid):
         # The process name can contain spaces and parentheses. Start time is field 22.
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
     except (FileNotFoundError, ProcessLookupError):
+        # A process that exited before the lookup has no identity to use.
         return None
 
 
@@ -223,6 +225,7 @@ class Observer:
         try:
             saved = json.loads(self.state_path.read_text())
         except FileNotFoundError:
+            # A first run has no saved watches to restore.
             return
         interrupted = tuple(saved["interrupted"]) if saved.get("interrupted") else None
         for path, device, number, revision in saved["watches"]:
@@ -300,6 +303,7 @@ class Observer:
             try:
                 events = os.read(fd, 65536)
             except BlockingIOError:
+                # The nonblocking queue is drained, so persist the consumed events.
                 self.persist()
                 return
             offset = 0
@@ -319,6 +323,7 @@ class Observer:
             try:
                 still_present = inode(watched.stat()) == key
             except FileNotFoundError:
+                # A removed weight file no longer needs a watch.
                 still_present = False
             if not still_present:
                 self.release_queue(queue_name(key), self.queues.pop(key))
@@ -372,8 +377,10 @@ class Observer:
                                 if (int(flags, 8) & os.O_ACCMODE) != os.O_RDONLY:
                                     return True
                             except (FileNotFoundError, ProcessLookupError):
+                                # The descriptor or its process vanished during the scan.
                                 continue
                 except (FileNotFoundError, ProcessLookupError):
+                    # The process exited before its descriptor directory could be read.
                     continue
         return False
 
@@ -446,7 +453,7 @@ class Observer:
                     try:
                         write_at(i, targets[i], live[i])
                     except (OSError, ValueError):
-                        pass
+                        pass  # Roll back the other weights and report the original write failure.
                 raise
 
     def reconcile(self, ownership, fleet, ledger):
@@ -461,6 +468,7 @@ class Observer:
         try:
             saved = json.loads(ownership.read_text())
         except FileNotFoundError:
+            # Without an ownership record there are no earlier tuner writes to restore.
             saved = {}
         if not isinstance(saved, dict) or not all(
             isinstance(record, list) and 3 <= len(record) <= 4 and isinstance(record[0], str)
@@ -525,6 +533,7 @@ def serve(uid):
             try:
                 connection, _ = server.accept()
             except TimeoutError:
+                # An idle listener can wake periodically to check for shutdown.
                 continue
             with connection:
                 connection.settimeout(REQUEST_TIMEOUT)
@@ -620,6 +629,7 @@ def client(op, path, *arguments):
     try:
         result = request(address, message)
     except (FileNotFoundError, ConnectionRefusedError):
+        # Observation may start the observer on demand before retrying the request.
         if op != "observe":
             raise
         start(uid)
