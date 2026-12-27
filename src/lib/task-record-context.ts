@@ -145,7 +145,7 @@ function inlineContract(taskId: string, contract: TaskRecordContract): string {
   const design = contract.taskNarrative?.design;
   if (typeof design === "string") lines.push("    Design:", ...gutter(design, "      "));
   const amendment = contract.pointerUnopenable ? contract.taskNarrative?.amendment : undefined;
-  if (amendment !== undefined) lines.push("    Amendment:", ...gutter(amendment, "      "));
+  if (typeof amendment === "string") lines.push("    Amendment:", ...gutter(amendment, "      "));
   if (contract.taskFalsifier !== undefined) lines.push("    Falsifier:", ...gutter(contract.taskFalsifier, "      "));
   lines.push(
     `    Proof labels: a proof of the form \`grep: ${taskId} criterion N in <test>\` means the test ` +
