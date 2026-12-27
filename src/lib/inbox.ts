@@ -38,7 +38,7 @@ import { fitConventionalTitle } from "./commit-message.js";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
-import { placeTest } from "./test-placement.js";
+import { placeTest, type PlacementConfidence } from "./test-placement.js";
 import { grepPatternReadsAsAbsence, repairDraftedFragment } from "./draft-repair.js";
 import { readInstanceRegistryText } from "./instance-mode.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
@@ -2695,25 +2695,26 @@ function draftCreatedPaths(task: import("./plan.js").Task): Set<string> {
 }
 
 /** W1-T9875: the path a draft's slug-named new test belongs at, computed by placeTest from the src modules it declares. */
-function draftExpectedTestPath(files: readonly string[], slug: string): string {
+function draftExpectedTestPath(files: readonly string[], slug: string): { path: string; confidence: PlacementConfidence } {
   const placed = placeTest({ imports: placementImports(files), name: slug, kind: "unit" }, placementSubsystemMap());
-  return `test/${placed.folder}/${slug}.test.ts`;
+  return { path: `test/${placed.folder}/${slug}.test.ts`, confidence: placed.confidence };
 }
 
 function draftMissingPathViolations(task: import("./plan.js").Task, facts: DraftRepoFacts): DraftLintViolation[] {
   const slug = draftShardSlug(task.title);
   const creates = draftCreatedPaths(task);
-  const expected = draftExpectedTestPath(task.files ?? [], slug);
+  const { path: expected, confidence } = draftExpectedTestPath(task.files ?? [], slug);
   const missing = missingDeclaredPaths(task, { pathExists: facts.moduleExists, pathExistsAtBase: facts.pathExistsAtBase },
     (path) => path === expected || creates.has(path));
   const out: DraftLintViolation[] = missing.map((path) => ({ check: "draft-path-missing", severity: "block",
     message: `${task.id}: files path ${JSON.stringify(path)} exists in neither the checkout nor origin/main; use an existing path, the slug-named test at ${JSON.stringify(expected)}, or a CREATES: declaration` }));
   // A NEW test lands in its computed folder, whether the slug names it or a CREATES: line does; an existing one keeps its path.
   for (const path of task.files ?? []) {
-    if (!/^test\/[\w./-]+\.test\.[mc]?[jt]s$/.test(path) || isPlacedTestPath(path)) continue;
+    if (!/^test\/[\w./-]+\.test\.[mc]?[jt]s$/.test(path)) continue;
+    if (isPlacedTestPath(path) && (confidence === "none" || path === expected)) continue;
     if (facts.moduleExists(path) || facts.pathExistsAtBase?.(path) === true) continue;
     out.push({ check: "draft-test-unplaced", severity: "block",
-      message: `${task.id}: new test ${JSON.stringify(path)} sits directly under test/ or in a folder scripts/test-placement/subsystem-map.json does not name; a new test goes in the folder placeTest computes (here ${JSON.stringify(expected)}; \`rmd test-place\` prints it for an existing test)` });
+      message: `${task.id}: new test ${JSON.stringify(path)} does not match its computed placement; a new test goes in the folder placeTest computes (here ${JSON.stringify(expected)}; \`rmd test-place\` prints it for an existing test)` });
   }
   return out;
 }
@@ -2894,7 +2895,7 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
     pathExists: (path) => moduleExists(path) || atBase(path),
     pathIsDirectory: isDirectory,
     grepProofTargetKind: draftGrepTargetReader(moduleExists, isDirectory),
-    expectedTestPath: (title, files) => draftExpectedTestPath(files, draftShardSlug(title)),
+    expectedTestPath: (title, files) => draftExpectedTestPath(files, draftShardSlug(title)).path,
   });
   const approved = repairRatificationFragment(fixed.fragmentYaml, proposalId);
   const repairedYaml = approved.ok ? approved.fragmentYaml : fixed.fragmentYaml;

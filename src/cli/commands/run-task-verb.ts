@@ -20,7 +20,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
-import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
@@ -2700,8 +2700,10 @@ export interface DispatchTaskRecord<T extends Task> {
   recordPath: string | undefined;
   recordAbsent: boolean;
   opsContract: TaskRecordContract | undefined;
-  reconRecordContract: TaskRecordContract | undefined;
+  /** Standalone record notices keep the absence-only form for a task with no record details. */
   recordContract: TaskRecordContract | undefined;
+  /** Transport used by both workers and the prompt ledger. */
+  workerContract: TaskRecordContract | undefined;
   /** `task` as the implement brief may see it: an inlined record's criteria carry no holdout. */
   promptTask: T;
 }
@@ -2720,33 +2722,33 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
     : undefined);
   const opsContract = ops && { ...ops, criteria: visibleCriteria(ops.criteria) };
 
-  // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
-  // dispatch plan supplies the task's contract, but may have been read from a different tree.
-  const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
-  const workerRecordPath = taskRecordPath(workerPlanPath, task.id);
-  // A daemon launched with --plan may have a record at another worker-visible location.
-  const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
-  const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
-  const alternateWorkerRecordPath = !opsContract && selectedWorkerPlan !== workerPlanPath
-    ? taskRecordPath(selectedWorkerPlan, task.id)
-    : undefined;
-  const alternateRecordPath = workerVisibleRecordPath(selectedWorkerPlan, alternateWorkerRecordPath);
-  // An ops contract travels inline, so it never points at a record file.
-  const candidate = opsContract
-    ? undefined
-    : alternateRecordPath ?? workerVisibleRecordPath(workerPlanPath, workerRecordPath);
-  const recordPath = taskRecordInBase(worktreePath, candidate) === "present" ? candidate : undefined;
+  let workerRecordPath: string | undefined;
+  let alternateWorkerRecordPath: string | undefined;
+  let recordPath: string | undefined;
+  if (!opsContract) {
+    // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery.
+    const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
+    workerRecordPath = taskRecordPath(workerPlanPath, task.id);
+    // A daemon launched with --plan may have a record at another worker-visible location.
+    const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
+    const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
+    if (selectedWorkerPlan !== workerPlanPath) {
+      alternateWorkerRecordPath = taskRecordPath(selectedWorkerPlan, task.id);
+    }
+    const candidate = workerVisibleRecordPath(selectedWorkerPlan, alternateWorkerRecordPath) ??
+      workerVisibleRecordPath(workerPlanPath, workerRecordPath);
+    if (taskRecordInBase(worktreePath, candidate) === "present") recordPath = candidate;
+  }
 
   const recordAbsent = workerRecordPath === undefined && alternateWorkerRecordPath === undefined;
-  const reconRecordContract = !opsContract && recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined;
-  // Recon keeps the public task summary. Implement gives an explicit notice when that summary has no design or proofs.
-  const hasPublicRecordContent = reconRecordContract !== undefined && (reconRecordContract.criteria.length > 0 ||
-    reconRecordContract.taskNarrative?.design !== undefined || reconRecordContract.taskFalsifier !== undefined);
-  const recordContract = opsContract ?? (recordAbsent && hasPublicRecordContent ? reconRecordContract : undefined);
+  const workerContract = taskRecordContractForWorker(task, recordPath, opsContract);
+  const hasPublicRecordContent = workerContract !== undefined && (workerContract.criteria.length > 0 ||
+    workerContract.taskNarrative?.design !== undefined || typeof workerContract.taskNarrative?.amendment === "string" ||
+    workerContract.taskFalsifier !== undefined);
+  const recordContract = opsContract ?? (recordAbsent && hasPublicRecordContent ? workerContract : undefined);
   // The implement prompt also lists proof titles in its file-scope guidance.
-  const promptContract = opsContract ?? reconRecordContract;
-  const promptTask = promptContract ? { ...task, acceptance: promptContract.criteria } : task;
-  return { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask };
+  const promptTask = workerContract ? { ...task, acceptance: workerContract.criteria } : task;
+  return { workerRecordPath, recordPath, recordAbsent, opsContract, recordContract, workerContract, promptTask };
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -6137,10 +6139,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (unresolvedRecord) {
       log("task_record.unresolved", { task: taskId, reason: unresolvedRecord.reason, ...(unresolvedRecord.path ? { path: unresolvedRecord.path } : {}) });
     }
-    const { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask } =
+    const { workerRecordPath, recordPath, recordAbsent, opsContract, workerContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
-    const reconRecordContext = reconRecordContract
-      ? renderTaskRecordContext({ taskId, recordPath, contract: reconRecordContract })
+    const reconRecordContext = workerContract?.pointerUnopenable
+      ? renderTaskRecordContext({ taskId, recordPath, contract: workerContract })
       : "";
     // W1-T11396: the bounded prerequisite-outcome block for DECLARED depends_on only, built once from this run's projection and
     // plan snapshot, bound to the frozen child base. No merge SHA is projected, so applicability renders unknown.
@@ -6196,7 +6198,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsContract) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, workerContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });
@@ -6340,12 +6342,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       });
     }
     const reconContext = reconMasked
-      ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], recordContract, recordAbsent)
+      ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], workerContract, recordAbsent)
       : reusedReconArtifact
-        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, recordContract, recordAbsent)
+        ? reconArtifactToContext(reusedReconArtifact, taskId, recordPath, workerContract, recordAbsent)
         : reconDegradedSubtype
-          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], recordContract, recordAbsent)
-          : reconObservedToContext(recon!, taskId, recordPath, recordContract, recordAbsent);
+          ? reconDegradedContextNote(reconDegradedSubtype, taskId, recordPath, promptTask.acceptance ?? [], workerContract, recordAbsent)
+          : reconObservedToContext(recon!, taskId, recordPath, workerContract, recordAbsent);
     const learningsSelectionText = [
       task.title,
       task.rationale ?? "",
@@ -6422,7 +6424,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (skillsEvent) log("skills.injected", skillsEvent);
     // ONE call yields the worker's text and its parts. The manifest below is ledgered from THESE parts, so it cannot disagree
     // with the prompt (see renderImplementPromptWithParts).
-    const recordDelivery = taskRecordDelivery(recordContract);
+    const recordDelivery = taskRecordDelivery(workerContract);
     const { prompt: renderedImplementPrompt, parts: implementParts } = renderImplementPromptWithParts(
       promptTask, reconContext, runId, matchedLearnings, operatorNotesBlock, ruleHeadlinesPart, skillsPart,
       harnessOwnsGit, "", prerequisiteOutcomeBlock, ledgerEvidenceBlock, recordDelivery,

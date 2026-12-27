@@ -107,7 +107,8 @@ import { buildBatchedGithub, type GhFailureReason, type GitHub } from "./status.
 import { fleetRuntimeHealthTelemetry, readFleetRuntimeHealth, type FleetRuntimeHealth } from "./fleet-runtime-health.js";
 import { buildInstanceGatewayRoutes, CORE_INSTANCE, DEFAULT_INSTANCE_STATE_BASE, instanceStateRoot, livenessInstances, watchInstanceLiveness, type InstanceGatewayOptions } from "./instance-gateway.js";
 import { createReadModelWorker, READ_MODEL_VIEWS, readModelStatusView, versionsReadViews, type ReadModelInstance, type ReadModelWorkerHandle, type ReadModelWorkerOptions } from "./read-model-worker.js";
-import { CONSOLE_CACHED_READ_PATHS, ROUTE_READS_STEP, buildRouteReadsRoute, createRouteReadRollup, type RouteReadRollup } from "./route-read-rollup.js";
+import { createRetirementReadTracker, CONSOLE_CACHED_READ_PATHS, ROUTE_READS_STEP, buildRouteReadsRoute, createRouteReadRollup, type RouteReadRollup } from "./route-read-rollup.js";
+import { startViewRetirementGate, VIEW_RETIREMENT_GATE_STEP } from "./view-retirement-gate.js";
 import { buildOperatorAgentAnswer, buildOperatorAgentAnswerRoute, readInboxAnswerEvidence } from "./operator-agent-answer.js";
 import { buildOperatorAgentActionHandoffRoutes } from "./operator-agent-action-handoff.js";
 import {
@@ -198,6 +199,7 @@ import {
   coldAnalyticsSnapshot,
   createAnalyticsSnapshotCache,
   endAnalyticsWorkers,
+  startAnalyticsAfter,
   type AnalyticsSnapshot,
   type AnalyticsSnapshotCache,
   type AnalyticsSnapshotCacheDeps,
@@ -2943,6 +2945,7 @@ function assembleServeRoutes(
     ...badgeScopes];
   const modelApprovals = deps.modelApprovals ?? [];
   const routeReads = deps.routeReadRollup ?? createRouteReadRollup();
+  const retirementReads = createRetirementReadTracker(routeReads);
   const viewEvents = createViewEvents({ names: [...READ_MODEL_VIEWS.map((view) => view.name), NOW_VIEW_NAME, INSTANCES_VIEW_NAME, INBOX_VIEW_NAME, FEEDBACK_VIEW_NAME, NEEDS_YOU_VIEW_NAME, WORKSTREAMS_VIEW_NAME, ACTIONS_VIEW_NAME, HOST_VIEW_NAME, AGENT_VIEW_NAME, INCIDENTS_VIEW_NAME, TASK_VIEW_NAME, CODE_HEALTH_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME],
     servedByDefault: [readModelStatusView.name, AGENT_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME],
     ...(readModel ? { readModel } : {}), every: deps.readModel?.every, log: deps.log, onSubscribers: (change, n, reason) => routeReads.stream("views", change, n, reason) });
@@ -3111,7 +3114,8 @@ function assembleServeRoutes(
   // The shadow compares the worker's badge with the undecorated legacy one; only the served badge carries decisions.
   // W1-T13455: the inbox-thread view (built on demand by the worker since P4-T10) is mounted and served with no switch entry.
   let viewProbeReader: ViewProbeReader | undefined;
-  const shadowed = withViewShadow(readModel, { readModel, servedByDefault: [readModelStatusView.name, AGENT_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME], onServed: routeReads.served, onAnswer: deps.onViewAnswer,
+  const shadowed = withViewShadow(readModel, { readModel, servedByDefault: [readModelStatusView.name, AGENT_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME], onServed: routeReads.served,
+    onAnswer: (view, ...answer) => { retirementReads.onAnswer(view); deps.onViewAnswer?.(view, ...answer); },
     onProbeReader: (reader) => { viewProbeReader = reader; },
     readModelViews: [...READ_MODEL_VIEWS.map((view) => view.name), NOW_VIEW_NAME, INSTANCES_VIEW_NAME, INBOX_VIEW_NAME, FEEDBACK_VIEW_NAME, NEEDS_YOU_VIEW_NAME, WORKSTREAMS_VIEW_NAME, ACTIONS_VIEW_NAME, HOST_VIEW_NAME, AGENT_VIEW_NAME, INCIDENTS_VIEW_NAME, TASK_VIEW_NAME, CODE_HEALTH_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME],
     demandViews: [...DEMAND_VIEWS, CODE_HEALTH_VIEW_NAME, DAILY_PROGRESS_VIEW_NAME, INBOX_THREAD_VIEW_NAME],
@@ -3157,7 +3161,7 @@ function assembleServeRoutes(
       readPlanSnapshot: readConsolePlan,
     }),
     buildRecentRoute(deps.board),
-    ...buildReadModelViewRoutes(served).map((route): Route => route.path !== "/v1/views/repositories" || selectedRegistryObserver === undefined ? route : { ...route,
+    ...buildReadModelViewRoutes(served).map(retirementReads.wrap).map((route): Route => route.path !== "/v1/views/repositories" || selectedRegistryObserver === undefined ? route : { ...route,
       handler: (req, res, context) => observeSelectedRegistry(selectedRegistryObserver, "repositories-view",
         { instanceName: deps.instances?.coreInstance ?? CORE_INSTANCE, repository: deps.assistantRepository }, () => route.handler(req, res, context)) }),
     ...viewEvents.routes,
@@ -3691,7 +3695,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     memory,
   );
   // W1-T14683: a serve that persists console snapshots (the real one) warms each instance's status off the request path.
-  if (deps.consoleSnapshots) void prewarmReadRoutes(routeAssembly.routes, instanceStatusPrewarmPaths(routeAssembly.routes), deps.log);
+  const firstBuilds = deps.consoleSnapshots ? prewarmReadRoutes(routeAssembly.routes, instanceStatusPrewarmPaths(routeAssembly.routes), deps.log) : undefined;
   // W1-T11817: the deadline counts under the demand window's own families, read only at request time.
   const readDeadline = createReadDeadline({
     ...readDeadlineConfig(process.env), ...deps.demand, log: deps.log, ledgerPath: deps.ledgerPath,
@@ -3749,11 +3753,17 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   server.on("close", stopWakeSummary);
   server.on("close", () => stopDeliveryLog());
   // The demand window starts last, so a test seam that keeps one `every` tick drives serve.demand.
-  server.once("listening", () => { stopRouteReads = routeReads.start(); const stops = [readDeadline.start(), demand.start()]; stopDemand = () => { for (const stop of stops) stop(); }; });
+  server.once("listening", () => {
+    stopRouteReads = routeReads.start();
+    const retirement = startViewRetirementGate({ ledgerPath: deps.ledgerPath, routeReadsDir: join(deps.fleetControlRoot, "state"), routeReads,
+      modeOf: (view) => viewMode(readModel, view), write: (row) => deps.log?.(VIEW_RETIREMENT_GATE_STEP, { ...row }) });
+    const stops = [readDeadline.start(), demand.start(), retirement.stop];
+    stopDemand = () => { for (const stop of stops) stop(); };
+  });
   server.on("close", () => { stopRouteReads(); stopDemand(); });
-  server.once("listening", analyticsCache.start);
+  const analyticsCaches = [analyticsCache, ...routeAssembly.instanceAnalyticsCaches];
   server.on("close", analyticsCache.stop);
-  server.once("listening", () => { for (const cache of routeAssembly.instanceAnalyticsCaches) cache.start(); });
+  server.once("listening", () => startAnalyticsAfter(firstBuilds, analyticsCaches));
   server.on("close", () => {
     routeAssembly.selectedRegistryObserver?.close();
     for (const cache of routeAssembly.instanceAnalyticsCaches) cache.stop();
@@ -3823,7 +3833,6 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   // serve answers from held bodies with their as-of. `pause` is a non-blocking `stop` that also pauses a pending
   // respawn. Each thread's heap is read BEFORE exit, so the reply sizes what was shed.
   // W1-T19390: asked before every fork, so no analytics refresh of this generation runs beside its successor's start.
-  const analyticsCaches = [analyticsCache, ...routeAssembly.instanceAnalyticsCaches];
   const shedWorkers = async (): Promise<WorkerShedOutcome> => {
     for (const cache of analyticsCaches) cache.pause();
     const before = liveThreads();
