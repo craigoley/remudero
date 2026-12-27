@@ -19,6 +19,12 @@ function store(t: TestContext) {
   return gitRepo({ scope: t, kind: "idle-maintenance" });
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function idle(repo: string, sleep: (poll: number) => Promise<void>) {
   const file = join(repo, "tasks.yaml");
   writeFileSync(file, "- id: SITE-T1\n  title: One task\n  repo: remudero-site\n  type: implement\n  verify: auto\n  depends_on: []\n  status: queued\n");
@@ -45,8 +51,8 @@ async function idle(repo: string, sleep: (poll: number) => Promise<void>) {
 
 test("idle maintenance criterion 1: a maintenance git run keeps the daemon up until it ends", async (t) => {
   const repo = store(t).dir;
-  const entered = Promise.withResolvers<void>();
-  const finished = Promise.withResolvers<MaintenanceChild>();
+  const entered = deferred<void>();
+  const finished = deferred<MaintenanceChild>();
   const pending = runRepositoryMaintenance(repo, join(repo, "maintenance.json"), policy, () => {}, {
     clock: fixedClock(100), context, survey: async () => survey,
     run: async (_repo, _args, timeoutMs) => {
@@ -68,10 +74,10 @@ test("idle maintenance criterion 1: a maintenance git run keeps the daemon up un
 test("idle maintenance criterion 2: only the git command counts as running, and a failed one stops counting", async (t) => {
   for (const throws of [false, true]) {
     const repo = store(t).dir;
-    const surveyed = Promise.withResolvers<void>();
-    const allowSurvey = Promise.withResolvers<void>();
-    const entered = Promise.withResolvers<void>();
-    const finish = Promise.withResolvers<void>();
+    const surveyed = deferred<void>();
+    const allowSurvey = deferred<void>();
+    const entered = deferred<void>();
+    const finish = deferred<void>();
     let surveys = 0;
     const rows: string[] = [];
     const pending = runRepositoryMaintenance(repo, join(repo, "maintenance.json"), policy, (step) => rows.push(step), {
@@ -105,12 +111,12 @@ test("idle maintenance criterion 2: only the git command counts as running, and 
 
 test("idle maintenance criterion 3: maintenance with nothing due does not keep the daemon up", async (t) => {
   const repo = store(t).dir;
-  const surveyed = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
+  const surveyed = deferred<void>();
+  const finish = deferred<void>();
   let commands = 0;
   const pending = runRepositoryMaintenance(repo, join(repo, "maintenance.json"), policy, () => {}, {
-    clock: fixedClock(100), context,
-    survey: async () => { surveyed.resolve(); await finish.promise; return { ...survey, disk: "low" }; },
+    clock: fixedClock(100), context: () => ({ ...context(), disk: "low" }),
+    survey: async () => { surveyed.resolve(); await finish.promise; return survey; },
     run: async () => { commands++; return { ok: true, stdout: "" }; },
   });
   t.after(async () => { finish.resolve(); await pending; });
