@@ -5,7 +5,10 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parseDocument } from "yaml";
 import { runAlertLane } from "#src/lib/alert-lane.js";
-import { escalate } from "#src/lib/escalate.js";
+import {
+  escalate, escalationIssueTitle, findDuplicateEscalation, ghIssueGateway, labelledIssuesRestArgs,
+  NEEDS_HUMAN_LABEL, renderIssueBody, withCodeRepositoryField,
+} from "#src/lib/escalate.js";
 import { DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import type { OpsPollDeps } from "#src/lib/ops.js";
@@ -248,6 +251,63 @@ test("buildAlertEscalation names the repository in its task id", () => {
     ["fix", "dismiss"],
   );
   assert.match(e.detail, /SQL injection/);
+});
+
+test("buildAlertEscalation carries its unqualified id as the only alias", () => {
+  const alert = normalizeCodeScanningAlert(CODE_SCANNING_RAW[0]);
+  assert.deepEqual(buildAlertEscalation(alert, "craigoley", "remudero").taskIdAliases, ["alert-code-scanning-5"]);
+});
+
+test("an open pre-change alert issue is matched by its unqualified task id", async (t) => {
+  const root = ownedFixtureDir(t, "ops-legacy-escalation").dir;
+  const ledgerPath = join(root, "ledger.ndjson");
+  const alert = normalizeCodeScanningAlert(CODE_SCANNING_RAW[0]);
+  const legacy = { ...buildAlertEscalation(alert, "craigoley", "remudero"), taskId: "alert-code-scanning-5" };
+  const url = "https://github.com/craigoley/remudero/issues/41";
+  const comments: string[] = [];
+  const issues = {
+    ...fakeIssues(),
+    listOpen: () => [{ number: 41, url, title: escalationIssueTitle(legacy), body: renderIssueBody(legacy) }],
+    comment: (issueUrl: string) => { comments.push(issueUrl); },
+  };
+
+  const result = await pollAlerts("craigoley", "remudero", {
+    alerts: { codeScanning: () => [alert], dependabot: () => [], secretScanning: () => [] },
+    issues, ledgerPath, root, landingStateRoot: root, runId: "OPS-LEGACY", now: () => NOW,
+  });
+
+  assert.deepEqual(result.escalated.map(({ issueUrl }) => issueUrl), [url]);
+  assert.equal(issues.calls.length, 0);
+  assert.deepEqual(comments, [url]);
+  const deduped = readLedgerLines(ledgerPath).find((row) => row.step === "escalation.deduped");
+  assert.equal(deduped?.task_id, "alert-craigoley-remudero-code-scanning-5");
+});
+
+test("a legacy alias never matches another repository's issue", () => {
+  const alert = normalizeCodeScanningAlert(CODE_SCANNING_RAW[0]);
+  const own = buildAlertEscalation(alert, "craigoley", "remudero");
+  const legacy = { ...own, taskId: "alert-code-scanning-5" };
+  const pool = "craigoley/private-ops";
+  const row = {
+    number: 41, state: "open", html_url: `https://github.com/${pool}/issues/41`,
+    title: escalationIssueTitle(legacy),
+    body: withCodeRepositoryField(renderIssueBody(legacy), "craigoley/remudero"),
+  };
+  const gatewayOptions = {
+    destination: () => ({ outcome: "named" as const, repository: pool }),
+    exec: (args: string[]) => {
+      assert.deepEqual(args, labelledIssuesRestArgs(pool, NEEDS_HUMAN_LABEL, "open"));
+      return JSON.stringify([row]);
+    },
+  };
+
+  const other = buildAlertEscalation({
+    ...alert, url: "https://github.com/craigoley/other-repo/security/code-scanning/5",
+  }, "craigoley", "other-repo");
+  const otherIssues = ghIssueGateway("craigoley", "other-repo", gatewayOptions);
+  const ownIssues = ghIssueGateway("craigoley", "remudero", gatewayOptions);
+  assert.equal(findDuplicateEscalation(other, { issues: otherIssues }), undefined);
+  assert.equal(findDuplicateEscalation(own, { issues: ownIssues })?.url, row.html_url);
 });
 
 // ── priorEscalatedAlertIds ────────────────────────────────────────────────
