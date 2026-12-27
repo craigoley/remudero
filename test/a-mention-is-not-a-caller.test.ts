@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -97,6 +98,23 @@ test("W1-T18215 criterion 1: a called imported function used as a nullish fallba
     },
     (findings) => assert.deepEqual([...findings], ["uncalledFallback"]),
   );
+});
+
+test("W1-T19481: loading the measurement module leaves SWC unloaded and the home directory empty", () => {
+  const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}measurement-home-`));
+  try {
+    const module = new URL("../src/lib/measurement-cadence.ts", import.meta.url).href;
+    const script = `await import(${JSON.stringify(module)});
+      console.log(JSON.stringify(process.report.getReport().sharedObjects.filter((path) => path.includes("swc"))));`;
+    const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+      encoding: "utf8", timeout: 60_000, env: { ...process.env, HOME: home, TSX_DISABLE_CACHE: "1" },
+    });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(JSON.parse(child.stdout), [], "no SWC binary is mapped before a file is parsed");
+    assert.deepEqual(readdirSync(home), [], "nothing is unpacked into the home directory");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("an incomplete fallback caller still allows direct-call evidence from the same file", () => {
