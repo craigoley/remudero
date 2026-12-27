@@ -211,6 +211,14 @@ export interface Config {
       minRelativeSuccess?: number;
       windowDays?: number;
     };
+    /** The Kimi build canary's policy (W1-T15859); see src/lib/kimi-build-canary.ts for each default. */
+    kimiBuildCanary?: {
+      enabled?: boolean;
+      sharePercent?: number;
+      minSample?: number;
+      minRelativeSuccess?: number;
+      windowDays?: number;
+    };
   };
   learningsHomes?: { userOverall?: string; global?: string };
 }
@@ -344,6 +352,16 @@ const workerProvidersShape: ValueSchema = {
       fields: [
         configField("enabled", "boolean", true, true, "config.json", "Run the canary at all.", booleanShape),
         configField("sharePercent", "number", true, 25, "config.json", "Share of risk:low src builds whose first attempt starts on Luna.", numberShape),
+        configField("minSample", "number", true, 20, "config.json", "Runs per arm before a relative verdict.", numberShape),
+        configField("minRelativeSuccess", "number", true, 0.8, "config.json", "Hold below this fraction of the control's first-attempt PR rate.", numberShape),
+        configField("windowDays", "number", true, 7, "config.json", "Rolling evidence window; a hold expires with it.", numberShape),
+      ],
+    }),
+    configField("kimiBuildCanary", "object", true, undefined, "config.json", "Kimi build canary policy; defaults in src/lib/kimi-build-canary.ts (W1-T15859).", {
+      kind: "object",
+      fields: [
+        configField("enabled", "boolean", true, true, "config.json", "Run the canary at all.", booleanShape),
+        configField("sharePercent", "number", true, 25, "config.json", "Share of risk:low src builds whose first attempt starts on Kimi.", numberShape),
         configField("minSample", "number", true, 20, "config.json", "Runs per arm before a relative verdict.", numberShape),
         configField("minRelativeSuccess", "number", true, 0.8, "config.json", "Hold below this fraction of the control's first-attempt PR rate.", numberShape),
         configField("windowDays", "number", true, 7, "config.json", "Rolling evidence window; a hold expires with it.", numberShape),

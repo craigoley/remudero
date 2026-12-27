@@ -149,6 +149,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/issue-revalidation-garden.ts": "productionIssueRevalidationPorts",
     "src/lib/judge-calibration.ts": "growPrivateRiskReplayAtMeasurement",
     "src/lib/judge-replay-batch.ts": "recentSettledCorpusGrowth",
+    "src/lib/kimi-build-canary.ts": "readKimiBuildCanaryRows",
     "src/lib/knowledge-gardener.ts": "log",
     "src/lib/ledger-day-rows.ts": "createLedgerDayRowsReader",
     "src/lib/ledger-replay.ts": "resolveReplayLedgerLines",
