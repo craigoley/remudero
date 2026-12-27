@@ -17,6 +17,7 @@
     - scripts/source-size-baseline.json
     - test/deployment-control.test.ts
     - test/deployment-supervisor.test.ts
+    - "test/route-wiring.test.ts"
   origin: "operator-session#automatic-build-to-approved-verified-deploy-2026-09-05"
   plan_refs: ["W1-T1010", "W1-T496", "W1-T1021", "W1-T2841", "W1-T2857", "W1-T2858"]
   status: queued
