@@ -1326,7 +1326,8 @@ test("W1-T17069: the platform reason guard flags every unpinned call when its ma
   const lines = readFileSync(join(REPO_ROOT, "test/worker-home.test.ts"), "utf8").split("\n");
   const needle = ["materializeWorkerHome", "("].join("");
   const unpinned = lines.flatMap((line, index) => line.includes(needle) && !line.includes("platform:") ? [index + 1] : []);
-  assert.ok(unpinned.length > 0, "positive control: the scan sees unpinned calls");
+  // The sixteen audited calls, the later login-shell call, and the two-platform proof below.
+  assert.equal(unpinned.length, 18, "positive control: the scan sees every current unpinned call");
   const unmarked = lines.map((line) => /^\s*\/\/ platform-(?:independent|host):/.test(line) ? "" : line);
   assert.deepEqual(unreasonedMaterializations(unmarked), unpinned);
 });
