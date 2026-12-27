@@ -10248,6 +10248,93 @@ components:
         repairedPrs: {type: [integer, "null"], minimum: 0}
         repairRounds: {type: [integer, "null"], minimum: 0}
 
+    RepositoryFlowFirstPass:
+      description: PRs created within the window, including open PRs. Counts require publication-head evidence.
+      type: object
+      additionalProperties: false
+      required: [reason, cohort, open, coverage, eligible, passing, unknown]
+      properties:
+        reason: {type: string, enum: [missing_initial_head_evidence]}
+        cohort: {type: integer, minimum: 0}
+        open: {type: integer, minimum: 0}
+        coverage: {type: string, enum: [complete, observed, unknown]}
+        eligible: {type: integer, minimum: 0}
+        passing: {type: integer, minimum: 0}
+        unknown: {type: integer, minimum: 0}
+
+    RepositoryFlowRepairLatency:
+      description: Milliseconds from an observed required failure to verified green. Unresolved observations are censored.
+      type: object
+      additionalProperties: false
+      required: [reason, observedAt, samples, censored, openCensored, p50Ms, p90Ms, withExactRound]
+      properties:
+        reason: {type: [string, "null"], enum: [missing_source, invalid_source, over_budget, write_failed, null]}
+        observedAt: {type: [string, "null"], format: date-time}
+        samples: {type: integer, minimum: 0}
+        censored: {type: integer, minimum: 0}
+        openCensored: {type: integer, minimum: 0}
+        p50Ms: {type: [number, "null"], minimum: 0}
+        p90Ms: {type: [number, "null"], minimum: 0}
+        withExactRound: {type: integer, minimum: 0}
+
+    RepositoryFlowBacklogSample:
+      description: One complete observed open inventory. Reasons can overlap. A null reason count means coverage was unavailable.
+      type: object
+      additionalProperties: false
+      required: [observedAt, coveredFrom, open, oldestMs, missingCreatedAt, awaitingReview, requiredRed, conflict, blocked]
+      properties:
+        observedAt: {type: string, format: date-time}
+        coveredFrom: {type: string, format: date-time}
+        open: {type: integer, minimum: 0}
+        oldestMs: {type: [integer, "null"], minimum: 0}
+        missingCreatedAt: {type: integer, minimum: 0}
+        awaitingReview: {type: [integer, "null"], minimum: 0}
+        requiredRed: {type: [integer, "null"], minimum: 0}
+        conflict: {type: [integer, "null"], minimum: 0}
+        blocked: {type: [integer, "null"], minimum: 0}
+
+    RepositoryFlowBacklog:
+      description: Retained daily open inventories. A null sample is a gap.
+      type: object
+      additionalProperties: false
+      required: [reason, days]
+      properties:
+        reason: {type: [string, "null"], enum: [missing_source, invalid_source, over_budget, write_failed, null]}
+        days:
+          type: array
+          maxItems: 30
+          items:
+            type: object
+            additionalProperties: false
+            required: [date, sample]
+            properties:
+              date: {type: string, pattern: '^\d{4}-\d\d-\d\d$'}
+              sample:
+                oneOf:
+                  - $ref: "#/components/schemas/RepositoryFlowBacklogSample"
+                  - type: "null"
+
+    RepositoryFlowEfficiency:
+      description: Observed build-producer coverage by delivered PR merge window. Money figures are separate known-priced subtotals.
+      type: object
+      additionalProperties: false
+      required: [reason, receiptsFrom, deliveredPrs, linkedPrs, unlinkedPrs, linkedReceipts, unlinkedReceipts, pricedReceipts, unpricedReceipts, providerCashUsd, modeledUsd, inputTokens, outputTokens, tokenReceipts]
+      properties:
+        reason: {type: [string, "null"], enum: [missing_source, partial_source, over_budget, null]}
+        receiptsFrom: {type: string, format: date-time}
+        deliveredPrs: {type: [integer, "null"], minimum: 0}
+        linkedPrs: {type: [integer, "null"], minimum: 0}
+        unlinkedPrs: {type: [integer, "null"], minimum: 0}
+        linkedReceipts: {type: [integer, "null"], minimum: 0}
+        unlinkedReceipts: {type: [integer, "null"], minimum: 0}
+        pricedReceipts: {type: [integer, "null"], minimum: 0}
+        unpricedReceipts: {type: [integer, "null"], minimum: 0}
+        providerCashUsd: {type: [number, "null"], minimum: 0}
+        modeledUsd: {type: [number, "null"], minimum: 0}
+        inputTokens: {type: [integer, "null"], minimum: 0}
+        outputTokens: {type: [integer, "null"], minimum: 0}
+        tokenReceipts: {type: [integer, "null"], minimum: 0}
+
     RepositoryFlow:
       description: >
         Optional cached repository-flow-v1. PR events use GitHub clocks and native structured
@@ -10319,6 +10406,10 @@ components:
                   merged: {type: string, enum: [complete, observed, unknown]}
                   repairs: {type: string, enum: [observed, unknown]}
                   partialCounts: {type: string, enum: ["observed lower bounds; not complete historical totals"]}
+              firstPass: {$ref: "#/components/schemas/RepositoryFlowFirstPass"}
+              repairLatency: {$ref: "#/components/schemas/RepositoryFlowRepairLatency"}
+              backlog: {$ref: "#/components/schemas/RepositoryFlowBacklog"}
+              efficiency: {$ref: "#/components/schemas/RepositoryFlowEfficiency"}
               buckets: {type: array, maxItems: 30, items: {$ref: "#/components/schemas/RepositoryFlowBucket"}}
               summary:
                 type: object
