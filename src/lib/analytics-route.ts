@@ -722,6 +722,8 @@ const CHECKPOINT_VERSION = 2 as const;
 const CHECKPOINT_FILENAME = ".analytics-console-v1.checkpoint.json";
 /** A budgeted scan's partial fold: never the checkpoint, whose snapshot a booting serve publishes. */
 const PROGRESS_FILENAME = ".analytics-console-v1.progress.json";
+/** What a boot shows of the checkpoint beside it ({@link readBootSnapshot}). */
+const BOOT_FILENAME = ".analytics-console-v1.boot.json";
 const CHECKPOINT_HISTORY_BUCKETS = 30;
 const CHECKPOINT_DAY_MS = 24 * 60 * 60 * 1000;
 const CHECKPOINT_SUCCESS_VERDICTS = new Set(["merged", "already_satisfied"]);
@@ -2293,13 +2295,16 @@ export function readAnalyticsCheckpoint(stateDir: string): AnalyticsCheckpoint |
   return carried;
 }
 
-function writeJsonAtomic(target: string, value: unknown): void {
+/** True once `target` holds `value`. */
+function writeJsonAtomic(target: string, value: unknown): boolean {
   const temporary = `${target}.tmp-${process.pid}`;
   try {
     writeFileSync(temporary, JSON.stringify(value));
     renameSync(temporary, target);
+    return true;
   } catch {
     try { if (existsSync(temporary)) renameSync(temporary, `${temporary}.discarded`); } catch { /* best effort cleanup */ }
+    return false;
   }
 }
 
@@ -2308,7 +2313,46 @@ export function writeAnalyticsCheckpoint(stateDir: string, checkpoint: Analytics
     top: hiddenFields(checkpoint.snapshot),
     routingTelemetry: hiddenFields(checkpoint.snapshot.routingTelemetry),
   };
-  writeJsonAtomic(checkpointPath(stateDir), { ...checkpoint, snapshotHidden });
+  if (writeJsonAtomic(checkpointPath(stateDir), { ...checkpoint, snapshotHidden })) writeBootSnapshot(stateDir, checkpoint);
+}
+
+interface SavedBootSnapshot {
+  version: number;
+  usageVersions: readonly string[];
+  /** The checkpoint file this was made from; any other one is read itself. */
+  of: { size: number; mtimeMs: number };
+  wire: WireSnapshot;
+}
+const BOOT_USAGE_VERSIONS: readonly string[] = [USAGE_PROJECTION_VERSION, LEGACY_USAGE_PROJECTION_VERSION];
+
+function savedCheckpointIdentity(stateDir: string): SavedBootSnapshot["of"] | undefined {
+  const stat = statSync(checkpointPath(stateDir), { throwIfNoEntry: false });
+  return stat === undefined ? undefined : { size: stat.size, mtimeMs: stat.mtimeMs };
+}
+
+function writeBootSnapshot(stateDir: string, checkpoint: AnalyticsCheckpoint): void {
+  const of = savedCheckpointIdentity(stateDir);
+  // A copy: the boot projection redefines fields that the live snapshot already serves.
+  const { snapshot } = checkpoint;
+  const copy = fromWire({ snapshot: { ...snapshot, ...(snapshot.routingTelemetry && { routingTelemetry: { ...snapshot.routingTelemetry } }) }, hidden: toWire(snapshot).hidden });
+  const booted = bootSnapshot({ ...checkpoint, snapshot: copy });
+  if (of === undefined || booted === undefined) return;
+  writeJsonAtomic(join(stateDir, BOOT_FILENAME), { version: CHECKPOINT_VERSION, usageVersions: BOOT_USAGE_VERSIONS, of, wire: toWire(booted) } satisfies SavedBootSnapshot);
+}
+
+/**
+ * W1-T19399: the snapshot a boot serves until its first refresh. MEASURED 2026-12-27 on core: the checkpoint is 210 MiB,
+ * and a boot parsed all of it on its main thread for a snapshot of a few MiB, while the server it replaces still ran.
+ * The small file answers only for the exact checkpoint file it names; without one the checkpoint is read as before.
+ */
+function readBootSnapshot(stateDir: string): AnalyticsSnapshot | undefined {
+  const saved = readJson(join(stateDir, BOOT_FILENAME)) as Partial<SavedBootSnapshot> | undefined;
+  const of = savedCheckpointIdentity(stateDir);
+  if (of === undefined || saved?.version !== CHECKPOINT_VERSION || saved.wire?.snapshot === undefined || saved.of?.size !== of.size ||
+    saved.of.mtimeMs !== of.mtimeMs || JSON.stringify(saved.usageVersions) !== JSON.stringify(BOOT_USAGE_VERSIONS)) {
+    return bootSnapshot(readAnalyticsCheckpoint(stateDir));
+  }
+  return fromWire(saved.wire);
 }
 
 function progressPath(stateDir: string): string {
@@ -2554,6 +2598,10 @@ export interface AnalyticsSnapshotCache {
   stop(): void;
   shed(): void;
   restore(reason: string): Promise<void>;
+  /** W1-T19390: stops a running refresh and starts none until {@link resume}: a server being replaced shares its memory limit with its successor. */
+  pause(): void;
+  /** Ends a {@link pause}: a refresh it stopped or held back starts now, a scheduled one when it was due. */
+  resume(): void;
 }
 
 function freezeAnalyticsSnapshot(value: AnalyticsSnapshot): AnalyticsSnapshot {
@@ -2995,7 +3043,7 @@ export function createWorkerAnalyticsRefreshEngine(stateDir: string, workerUrl?:
   const run = call;
   return {
     // The worker reads its own copy at its first refresh; this thread keeps only the snapshot, not the checkpoint.
-    boot: () => bootSnapshot(readAnalyticsCheckpoint(stateDir)),
+    boot: () => readBootSnapshot(stateDir),
     refresh: (signal, yieldAtMs) => run({ op: "refresh", stateDir, yieldAtMs }, signal).then((result): AnalyticsRefreshOutcome => {
       if (result.kind === "partial") return result;
       if (result.kind !== "snapshot") throw new Error(`analytics worker answered a refresh with ${result.kind}`);
@@ -3031,6 +3079,9 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
   let started = false;
   let stopped = false;
   let shedPending = false;
+  let paused = false;
+  /** When the next refresh is due, by `clock`: a pause cancels its timer and keeps this. */
+  let dueAt: number | undefined;
   // W1-T13685: the engine holds the checkpoint and the fold. Off the loop, a worker thread holds them and this thread
   // receives only each finished snapshot; serve folded, serialized and wrote the ~85 MB checkpoint on its request loop.
   const engine = deps.offThread === true && deps.readSnapshot === undefined
@@ -3053,6 +3104,8 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
 
   const scheduleNext = (delayMs: number): void => {
     if (!started || stopped) return;
+    dueAt = clock.now() + delayMs;
+    if (paused) return;
     let handle: AnalyticsTimer;
     handle = arm(() => {
       if (timer === handle) timer = undefined;
@@ -3063,13 +3116,15 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
 
   const refresh = (): Promise<void> => {
     if (inFlight) return inFlight;
-    if (stopped) return Promise.resolve();
+    if (paused) dueAt = clock.now(); // asked for during a pause: it runs at the resume
+    if (stopped || paused) return Promise.resolve();
     cancelTimer();
     const refreshController = new AbortController();
     controller = refreshController;
     const beganAt = clock.now();
     let timedOut = false;
     let continueAfterMs: number | undefined;
+    let interrupted = false;
     log("serve.analytics_refresh.started", { retained_as_of: value.asOf, timeout_ms: refreshTimeoutMs });
 
     const safetyTimer = arm(() => {
@@ -3112,9 +3167,10 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
         });
       })
       .catch((error: unknown) => {
-        // Timeout has its own terminal row above. A lifecycle stop is expected cleanup. Every
+        // Timeout has its own terminal row above. A lifecycle stop or a pause is expected cleanup. Every
         // other failure is explicit and retains the prior snapshot.
-        if (!timedOut && !(stopped && refreshController.signal.aborted)) {
+        interrupted = !timedOut && refreshController.signal.aborted;
+        if (!timedOut && !interrupted) {
           log("serve.analytics_refresh.failed", {
             duration_ms: Math.max(0, clock.now() - beganAt),
             retained_as_of: value.asOf,
@@ -3130,7 +3186,7 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
         if (controller === refreshController) controller = undefined;
         if (inFlight === operation) inFlight = undefined;
         // A partial fold continues after a pause as long as its leg, not the 15-minute interval.
-        scheduleNext(continueAfterMs ?? refreshIntervalMs);
+        scheduleNext(interrupted ? 0 : continueAfterMs ?? refreshIntervalMs);
       });
     inFlight = operation;
     return operation;
@@ -3164,6 +3220,18 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
       if (!shedPending) return Promise.resolve();
       log("serve.analytics_restore", { reason });
       return refresh();
+    },
+    pause: () => {
+      if (stopped || paused) return;
+      paused = true;
+      cancelTimer();
+      controller?.abort(new Error("analytics refresh paused while serve is being replaced"));
+    },
+    resume: () => {
+      if (!paused) return;
+      paused = false;
+      // A stopped refresh that has not settled yet schedules its own successor when it does.
+      if (inFlight === undefined && dueAt !== undefined) scheduleNext(Math.max(0, dueAt - clock.now()));
     },
   };
 }
