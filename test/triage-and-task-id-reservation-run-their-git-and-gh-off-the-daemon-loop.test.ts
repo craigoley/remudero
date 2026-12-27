@@ -196,7 +196,7 @@ const FOLD_TEXT = [`id: ${FOLD_ID}`, "ts: '2026-11-16T00:00:00.000Z'", "raw: CLA
 const mainListing = (id: number) =>
   ({ artifacts: [{ id, name: FOLD_DEBT_MAIN_ARTIFACT, expired: false, created_at: "2026-11-16T00:00:00Z", workflow_run: { id: 9000 + id, head_sha: "a".repeat(40) } }] });
 
-/** The sweep effect the daemon builds, over a throwaway checkout; sync gh seams throw so a sync read fails loudly. */
+/** The sweep effect the daemon builds, over a throwaway checkout; the sync gh seam throws so a sync read fails loudly. */
 function foldDebtEffects(extra: Partial<Parameters<typeof buildSweepEffects>[0]>) {
   const root = gitRepo({ kind: "w1-t13183-fold" }).dir;
   const logged: string[] = [];
@@ -204,7 +204,6 @@ function foldDebtEffects(extra: Partial<Parameters<typeof buildSweepEffects>[0]>
     owner: OWNER, repo: REPO, config: { root: REPO } as never, ledgerPath: "/dev/null/ledger.ndjson", runId: "t13183",
     plan: { tasks: [], byId: new Map() } as never, log: (step, fields) => void logged.push(`${step} ${JSON.stringify(fields ?? {})}`), policy: DEFAULT_SWEEP_POLICY, repoRoot: root,
     ghJsonImpl: () => { throw new Error("the sync ghJson seam was read"); },
-    ghBufferImpl: () => { throw new Error("the sync gh buffer seam was read"); },
     landFeedbackImpl: () => ({ landed: true }),
     ...extra,
   });
