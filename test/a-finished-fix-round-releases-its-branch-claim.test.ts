@@ -45,6 +45,7 @@ import type { Plan, Task } from "../src/lib/plan.js";
 import type { SpawnWorkerArgs, WorkerResult } from "../src/lib/worker.js";
 import { commitInsideFixture } from "./helpers/fixture-commit.js";
 import { ghShim } from "./helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const TASK = "W1-T500";
 const PR = 9450;
@@ -206,7 +207,7 @@ function rung(root: string, claim: ReturnType<typeof fixRoundBranchClaim>, waitF
   let commits = 0;
   const run = {
     taskId: "W1-T5955X", runId: "DAEMON-5955", task: { id: "W1-T5955X", title: "release", files: ["src/run-task.ts"] },
-    prUrl: "https://github.com/acme/remudero/pull/9450", branch: "run-W1-T5955X-1", worktreePath: process.cwd(),
+    prUrl: "https://github.com/acme/remudero/pull/9450", branch: "run-W1-T5955X-1", worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "initial-session", mount: MOUNT, settingsFile: join(root, "settings.json"),
     config: { root, workerProviders: { harnessCommitsFix: true } } as Config, budgetUsd: 10, strikeCap: 2,
     initialReview: failedReview(),

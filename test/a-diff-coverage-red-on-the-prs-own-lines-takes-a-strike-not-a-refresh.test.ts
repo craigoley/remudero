@@ -16,6 +16,7 @@ import type { CriterionVerdict, ReviewVerdict } from "../src/lib/review.js";
 import { addedLinesFromPatch, prAddedLinesFromPullFiles } from "../src/lib/sweep.js";
 import type { WorkerResult } from "../src/lib/worker.js";
 import { decideRedBaseRefresh, redBaseRefreshFactsFromRest, runFixRung } from "../src/run-task.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -65,7 +66,7 @@ async function rung(facts: () => Promise<Record<string, unknown>>, ciFailures: R
     task: { id: "W1-T7445", title: "diff-coverage red on the PR's own lines takes a strike" },
     prUrl: "https://github.com/acme/remudero/pull/10250",
     branch: "run-W1-T7445-1791594431288",
-    worktreePath: REPO_ROOT,
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "implement-session",
     mount: MOUNT,
     settingsFile: "/tmp/w1-t7445-settings.json",
