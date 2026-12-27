@@ -12,6 +12,7 @@ import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
 import { sourceTextReaderOf } from "../../lib/source-text-readers.js";
 import { authorTestRunnerArgs } from "../../lib/test-run-timeout.js";
+import { fixLaneCompiledSourceStore, withCompiledSources } from "../../lib/compiled-source-store.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
@@ -373,15 +374,17 @@ function passedFixTests(tap: string): Set<string> {
 
 async function fixSuiteTap(root: string, suite: string, remaining: () => number, signal: AbortSignal): Promise<string> {
   const setup = "./test/setup/tmp-hygiene.ts";
-  const args = authorTestRunnerArgs(["--test", "--test-reporter=tap", "--import", "tsx",
+  const plain = authorTestRunnerArgs(["--test", "--test-reporter=tap", "--import", "tsx",
     ...(existsSync(join(root, setup)) ? ["--import", setup] : []), "./" + suite], [suite], undefined);
   const home = await mkdtemp(join(dirname(root), "proof-home-"));
   try {
     const sandbox = proofSandboxStatus();
     if (sandbox.mode === "unavailable") throw new Error(sandbox.reason);
-    const child = proofChildCommand(process.execPath, args);
+    // Only a sandboxed suite reads main's compiled sources: the read-only bind keeps the round's code from writing there.
+    const compiledSources = sandbox.mode === "bwrap" ? fixLaneCompiledSourceStore() : undefined;
+    const child = proofChildCommand(process.execPath, compiledSources === undefined ? plain : withCompiledSources(plain, compiledSources));
     const command = sandbox.mode === "bwrap"
-      ? { file: sandbox.binary, args: [...proofSandboxArgv({ cwd: root, home }), child.file, ...child.args] }
+      ? { file: sandbox.binary, args: [...proofSandboxArgv({ cwd: root, home, compiledSources }), child.file, ...child.args] }
       : child;
     const admission = await acquireProofCpuAdmission({ sleep: async ms => {
       await delay(Math.min(ms, remaining()), undefined, { signal });

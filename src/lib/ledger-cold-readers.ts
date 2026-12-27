@@ -233,7 +233,6 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/ci-friction-gardener.ts": "readCiFrictionLedgerRecords",
     "src/lib/config-gardener.ts": "readConfigGardenLedgerRows buildConfigInventory",
     "src/lib/field-trials-model-trials.ts": "readModelTrialRows",
-    "src/lib/hand-run-census.ts": "censusHandRuns handRunCensus",
     "src/lib/knowledge-gardener.ts": "readMeasuredLearningOutcomes",
     "src/lib/ledger-evidence.ts": "stageLedgerEvidence",
     "src/lib/measurement-cadence.ts": "ledgerUnion runMeasurementCadenceReport",

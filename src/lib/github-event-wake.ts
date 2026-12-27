@@ -500,26 +500,36 @@ export interface WakeCounters {
   accepted_coalesced: number;
   ignored: number;
   duplicate: number;
+  config_pending: number;
   by_event: Record<string, number>;
 }
 
-export type WakeSummaryRow = { window_start: string; window_end: string } & WakeCounters;
+export type WakeSummaryRow = { window_start: string; window_end: string } & Omit<WakeCounters, "config_pending"> & { config_pending?: number };
 
 /** One summary row a minute: MEASURED 2026-09-23, per-delivery wake rows were 75% of core-ledger writes. */
 export const WAKE_SUMMARY_FLUSH_MS = 60_000;
 
 export function createWakeCounters(): WakeCounters {
-  return { accepted_coalesced: 0, ignored: 0, duplicate: 0, by_event: {} };
+  return { accepted_coalesced: 0, ignored: 0, duplicate: 0, config_pending: 0, by_event: {} };
 }
 
-export function countWake(counters: WakeCounters, kind: GithubDeliveryCount, event?: string, action?: string): void {
+export function countWake(counters: Omit<WakeCounters, "config_pending">, kind: GithubDeliveryCount, event?: string, action?: string): void {
   counters[kind]++;
   const key = `${event ?? "-"}/${action ?? "-"}`;
   counters.by_event[key] = (counters.by_event[key] ?? 0) + 1;
 }
 
 export function wakeSummaryRow(counters: WakeCounters, window: { start: string; end: string }): WakeSummaryRow {
-  return { window_start: window.start, window_end: window.end, ...counters, by_event: { ...counters.by_event } };
+  const row: WakeSummaryRow = {
+    window_start: window.start,
+    window_end: window.end,
+    accepted_coalesced: counters.accepted_coalesced,
+    ignored: counters.ignored,
+    duplicate: counters.duplicate,
+    by_event: { ...counters.by_event },
+  };
+  if (counters.config_pending > 0) row.config_pending = counters.config_pending;
+  return row;
 }
 
 /** Writes the window since the last successful write each interval, then zeroes `counters`; a throwing
@@ -534,7 +544,7 @@ export function startWakeSummaryFlush(opts: {
   const flush = (): void => {
     const end = opts.clock.iso();
     const { counters } = opts;
-    if (counters.accepted_coalesced + counters.ignored + counters.duplicate > 0) {
+    if (counters.accepted_coalesced + counters.ignored + counters.duplicate + counters.config_pending > 0) {
       try {
         opts.write({ start, end });
       } catch (e) {
@@ -796,7 +806,7 @@ export interface GithubEventWakeOptions {
   /** Injectable ONLY for a test — production always gets {@link writeSweepWakeMarkerAtomic}. */
   writeMarker?: ((path: string, record: SweepWakeMarker) => void) | ((path: string, record: SweepWakeMarker) => Promise<void>);
   /** When set, a delivery that arms no marker, an ignored one and a duplicate are counted here, not logged. */
-  counters?: WakeCounters;
+  counters?: Omit<WakeCounters, "config_pending">;
   /** Receives verified, allowlisted and deduplicated `check_run:completed` deliveries. */
   onCheckRunCompleted?: (info: CheckRunCompletedInfo) => void | Promise<void>;
 }
