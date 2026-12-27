@@ -7,8 +7,8 @@ import { test } from "node:test";
 import { sweepCommand } from "#src/cli/commands/sweep.js";
 import { configPath } from "#src/lib/config.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { sweepCommandHost } from "#src/run-task.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { sweepCommandHost } from "#test/helpers/run-task-test.js";
 
 // The one-shot rmd sweep uses its open-PR list read start in list_age_ms.
 test("W1-T16926 criterion 2: the one-shot rmd sweep uses its open-PR list read start for list_age_ms", async (t) => {
