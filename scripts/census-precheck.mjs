@@ -308,6 +308,7 @@ function testRepoRootViolations({ changed, readHead, readBase }) {
  */
 export function evaluateCensusPrecheck(input) {
   return [
+    ...negativeReachabilityViolations(input),
     ...clockViolations(input),
     ...commentLoadViolations(input),
     ...fixtureCopyViolations(input),
@@ -318,6 +319,55 @@ export function evaluateCensusPrecheck(input) {
     ...boundKindViolations(input),
     ...writeOnlyLedgerStepViolations({ changed: input.changed, readHead: input.readHead, runRatchet: input.runWriteOnlyLedgerStep }),
   ];
+}
+
+const NEGATIVE_REACHABILITY_SUITE = "test/negative-reachability-ratchet.test.ts";
+
+/** Ask the fixture-less validator census before a worker returns its edits. Keep the gate's
+ * declaration, marker and assertion-window grammar; no baseline is written by this check. */
+function negativeReachabilityViolations({ changed, readHead, readBase, testFiles, negativePaths }) {
+  if (!changed.some((p) => /^src\/.*\.ts$/.test(p) || /^test\/.*\.(ts|mjs)$/.test(p))) return [];
+  const gate = readHead(NEGATIVE_REACHABILITY_SUITE);
+  if (gate === null) return [];
+  const table = /const BASELINE_RE_FIXTURELESS[^=]*=\s*\{([^}]+)\}/.exec(gate)?.[1];
+  if (!table) throw new Error("negative-reachability: validator baseline could not be read");
+  const baseline = Object.fromEntries([...table.matchAll(/"([^"]+)":\s*(\d+)/g)].map((m) => [m[1], Number(m[2])]));
+  const paths = [...new Set([...(negativePaths ?? testFiles), ...changed])].filter((p) => /^test\/.*\.(ts|mjs)$/.test(p));
+  const outcomes = (corpus) => {
+    const arms = new Map();
+    for (const m of corpus.matchAll(/\b([A-Z][A-Z0-9_]*_RE)\.(test|exec)\(/g)) {
+      let end = m.index + m[0].length;
+      let depth = 1;
+      for (; end < corpus.length && depth > 0; end++) {
+        if (corpus[end] === "(") depth++;
+        else if (corpus[end] === ")") depth--;
+      }
+      const window = corpus.slice(Math.max(0, m.index - 120), end + 200);
+      const previous = arms.get(m[1]) ?? [false, false];
+      arms.set(m[1], [previous[0] || /\bfalse\b|,\s*null\s*\)|===\s*null\b/.test(window),
+        previous[1] || /\btrue\b|!==\s*null\b|\)\??\.\[/.test(window)]);
+    }
+    return arms;
+  };
+  const count = (source, arms) => {
+    const lines = source.split("\n");
+    return lines.flatMap((line, i) => {
+      const symbol = /^(?:export )?const ([A-Z][A-Z0-9_]*_RE)\b\s*=/.exec(line)?.[1];
+      if (!symbol || /structurally total/i.test(lines.slice(Math.max(0, i - 5), i + 1).join("\n"))) return [];
+      return arms.get(symbol)?.every(Boolean) ? [] : [symbol];
+    });
+  };
+  const changedPaths = new Set(changed);
+  const headTexts = new Map(paths.map((p) => [p, readHead(p) ?? ""]));
+  const headTests = outcomes([...headTexts.values()].join("\n"));
+  const baseTests = outcomes(paths.map((p) => changedPaths.has(p) ? readBase(p) ?? "" : headTexts.get(p)).join("\n"));
+  return [...new Set([...(negativePaths ?? []), ...changed])].filter((p) => /^src\/.*\.ts$/.test(p)).flatMap((path) => {
+    const head = count(readHead(path) ?? "", headTests);
+    const base = count((changedPaths.has(path) ? readBase(path) : readHead(path)) ?? "", baseTests);
+    if (head.length <= Math.max(baseline[path] ?? 0, base.length)) return [];
+    return [`negative-reachability: ${path}: ${head.length} fixture-less surface(s) > baseline ${baseline[path] ?? 0} (${head.join(", ")}) — ` +
+      "add fixtures driving the unhealthy and healthy arms and asserting distinct outputs; no allowlist to add it to"];
+  });
 }
 
 /** W1-T19397: a changed source file's bound-shaped constants, and the baseline rows that name it, as the bound-kind census
@@ -3159,6 +3209,8 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
       reportCommentSignal: (finding) => console.log(`comment-load-signal-json: ${JSON.stringify(finding)}`),
       ...readers,
       measuredFiles: snapshot ? snapshotPaths.filter((p) => MEASURED_ROOTS.some((dir) => p.startsWith(`${dir}/`))) : listMeasuredFiles(root),
+      negativePaths: snapshot ? [...new Set([...snapshotPaths, ...snapshot.basePaths])]
+        : gitOut(root, ["ls-files", "-z", "--", "src", "test"]).split("\0").filter(Boolean),
       testFiles: listFixtureCopyFiles(root),
       srcFiles: listHouseLayoutSrcFiles(root),
       runWriteOnlyLedgerStep: snapshot ? () => runSnapshotWriteOnlyLedgerStep(snapshot, snapshotPaths, readers)
