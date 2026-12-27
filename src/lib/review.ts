@@ -640,7 +640,7 @@ export const PROOF_RUN_END_STDERR_BYTES = 500;
  * ended, elapsed vs limit, and redacted last {@link PROOF_RUN_END_STDERR_BYTES} of stderr. Reason text only. */
 export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "executionDurationMs">, fixedLimitMs: number): string {
   if (e === null || typeof e !== "object") return "exec error";
-  const err = e as { message?: unknown; code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown } & ProofRunEndCarrier;
+  const err = e as { message?: unknown; code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown; stdout?: unknown } & ProofRunEndCarrier;
   const first = typeof err.message === "string" ? err.message.split("\n")[0].slice(0, 120) : "exec error";
   if (e instanceof ProofPerTestTimeoutError) return first;
   const elapsedMs = err.proofRunEnd?.elapsedMs ?? proof.executionDurationMs;
@@ -657,9 +657,19 @@ export function proofRunEndCause(e: unknown, proof: Pick<WhitelistedProof, "exec
   const tail = bytes.length > PROOF_RUN_END_STDERR_BYTES
     ? `…${bytes.subarray(bytes.length - PROOF_RUN_END_STDERR_BYTES).toString("utf8")}`
     : bytes.toString("utf8");
+  const stdout = typeof err.stdout === "string" ? err.stdout : Buffer.isBuffer(err.stdout) ? err.stdout.toString("utf8") : "";
+  const completed = [...stdout.matchAll(/^[ \t]*ok[ \t]+\d+\b(?:[ \t]+-[ \t]*(.*))?[ \t]*\r?$/gm)];
+  const last = completed.at(-1);
+  // Cut at a UTF-8 boundary so decoding cannot expand a partial character beyond 200 bytes.
+  let title = "";
+  for (const char of last === undefined ? "" : redactProofOutput(last[1] ?? "")) {
+    if (Buffer.byteLength(title + char, "utf8") > 200) break;
+    title += char;
+  }
+  const progress = last === undefined ? "unrecorded" : `${completed.length} completed subtests; last: ${title}`;
   return `${first}; ended by ${ended.join(", ") || "an unmarked error"}; ` +
     `${elapsedMs === undefined ? "elapsed ms unrecorded" : `ran ${elapsedMs} ms`} of the ${limitMs} ms limit; ` +
-    `stderr tail: ${tail === "" ? "(empty)" : tail}`;
+    `stderr tail: ${tail === "" ? "(empty)" : tail}; TAP progress: ${progress}`;
 }
 
 /** Interrupted-run markers: timeout (ETIMEDOUT, checked first by {@link execWhitelistedProof}), kill signal,

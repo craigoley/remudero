@@ -107,7 +107,6 @@ export const PRODUCER_IDENTITIES: Readonly<Record<string, ProducerIdentity>> = O
   _ledger: producer("_ledger", "Ledger Internals"),
   "coverage-improve": producer("coverage-improve", "Coverage Improvement"),
   "coverage-nightly": producer("coverage-nightly", "Nightly Coverage"),
-  "hand-run-census": producer("hand-run-census", "Hand-Run Census"),
   "knowledge-measurement": producer("knowledge-measurement", "Knowledge Measurement"),
   "measurement-cadence": producer("measurement-cadence", "Measurement Cadence"),
   "field-trials-refresh": producer("field-trials-refresh", "Field Trials Refresh"),

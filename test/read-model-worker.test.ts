@@ -35,6 +35,7 @@ import {
   READ_MODEL_CHECK_SHARE,
   READ_MODEL_LEASE_RENEW_MS,
   READ_MODEL_SWITCH_RECHECK_MS,
+  classifyReadModelWait,
   createReadModelTicker,
   createReadModelWorker,
   ledgerSource,
@@ -59,6 +60,30 @@ import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-
 
 const T0 = Date.parse("2026-09-30T12:00:00.000Z");
 const LIVE = "ledger.ndjson";
+
+test("W1-T17133 criterion 1: a worker that never reported ready classifies as worker-startup", () => {
+  for (const bodyArrived of [false, true]) {
+    assert.equal(classifyReadModelWait({ workerReady: false, bodyArrived, firstEtag: 'W/"first"', refetchEtag: 'W/"next"' }), "worker-startup");
+  }
+});
+
+test("W1-T17133 criterion 2: a ready worker with no body classifies as body-delivery", () => {
+  assert.equal(classifyReadModelWait({ workerReady: true, bodyArrived: false, firstEtag: null, refetchEtag: null }), "body-delivery");
+  assert.equal(classifyReadModelWait({ workerReady: true, bodyArrived: false, firstEtag: 'W/"first"', refetchEtag: 'W/"next"' }), "body-delivery");
+});
+
+test("W1-T17133 criterion 3: a delivered body with no refetch ETag classifies as etag-publication", () => {
+  for (const refetchEtag of [null, undefined, "", 'W/"first"']) {
+    assert.equal(classifyReadModelWait({ workerReady: true, bodyArrived: true, firstEtag: 'W/"first"', refetchEtag }), "etag-publication");
+  }
+  assert.equal(classifyReadModelWait({ workerReady: true, bodyArrived: true, firstEtag: null, refetchEtag: null }), "etag-publication");
+});
+
+test("a read-model wait completes only with a ready worker, delivered body and new refetch ETag", () => {
+  for (const firstEtag of [null, undefined, 'W/"first"']) {
+    assert.equal(classifyReadModelWait({ workerReady: true, bodyArrived: true, firstEtag, refetchEtag: 'W/"next"' }), "ok");
+  }
+});
 
 test("the live Inbox consumer holds mismatched population messages and recovers only on matching evidence", async t => {
   const stateDir = makeTempDir("inbox-population-messages"), repository = "craigoley/remudero", snapshotKey = "b".repeat(64);
@@ -127,7 +152,7 @@ test("W1-T9244: default worker and HTTP serve complete cached proposals without 
   const key = agentViewKey("core", "proposals"), deadline = Date.now() + 30_000;
   while (!worker.body("agent", key) && Date.now() < deadline) await sleep(20);
   const entry = worker.body("agent", key)!;
-  assert.ok(entry, "actual default worker commits the proposals part");
+  assert.ok(entry, `${classifyReadModelWait({ workerReady: messages.some(msg => msg.type === "state"), bodyArrived: !!entry, firstEtag: null, refetchEtag: null })}: actual default worker commits the proposals part`);
   assert.equal(entry.qualificationGeneration, AGENT_QUALIFICATION_GENERATION);
   const body = (entry.body.data as AgentViewData).body as AgentProposalsBody;
   assert.equal(body.proposals?.length, 1, "positive new candidate with empty durable history");

@@ -69,7 +69,7 @@
     - test/fixtures/golden-verdicts/testing-source-map-explicit-staging-lesson/report.md
   origin: "feedback#fb-1789601878740-3711ab"
   plan_refs: ["W1-T3709", "W1-T3712"]
-  status: queued
+  status: merged
   attempts: 0
   note: |
     Add entries with files matching the code each constrains and src citing the feedback id.
