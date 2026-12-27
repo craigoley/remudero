@@ -16,7 +16,7 @@ import { declinedWithReceipts } from "./inbox-verdict-receipts.js";
 import { approveStoppedBeforeDraft, draftRefusalReason, ledgerProposalVerdicts, PROPOSAL_VERDICT_STEPS, parseDraftCache, parseProposalRegistry, updateProposalRegistry, updateProposalRegistryAsync,
   type DraftCache, type FilingRefusal, type InboxClassification, type Proposal } from "./inbox.js";
 import { parseTasksFromYaml } from "./plan.js";
-import { fleetExecutionEligible, inboxKind, inboxOwner } from "./inbox-owner.js";
+import { fleetExecutionEligible, inboxKind } from "./inbox-owner.js";
 import type { AttentionCensus, AttentionJudgment } from "./inbox-responder.js";
 import { classificationSnapshotKey } from "./read-page.js";
 import { createBandMeaningReplayRegistryReader, readBandMeaningReplayStore, replayBandMeaningRefusals, replayBandMeaningRefusalsAsync,

@@ -491,20 +491,25 @@ class DirectoryProgress:
 
 def cache_target(path, entry, parent_fd, budget):
     """Probe .next/cache/turbopack without following any component symlink."""
-    with ExitStack() as stack:
-        fd = stack.enter_context(checked_directory(path, budget, parent_fd, entry.name,
-                                                   identity(entry.stat(follow_symlinks=False))))
-        for name in ("cache", "turbopack"):
-            budget.check(entries=1)
-            try:
-                observed = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            except FileNotFoundError:
-                return None
-            if not stat.S_ISDIR(observed.st_mode):
-                return None
-            path = path / name
-            fd = stack.enter_context(checked_directory(path, budget, fd, name, identity(observed)))
+    with checked_directory(path, budget, parent_fd, entry.name,
+                           identity(entry.stat(follow_symlinks=False))) as fd:
+        return cache_descent(path, fd, ("cache", "turbopack"), budget)
+
+
+def cache_descent(path, fd, names, budget):
+    """`path` followed by `names`, or None at the first one that is no directory. Every parent stays pinned meanwhile."""
+    if not names:
         return path
+    budget.check(entries=1)
+    try:
+        observed = os.stat(names[0], dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(observed.st_mode):
+        return None
+    child = path / names[0]
+    with checked_directory(child, budget, fd, names[0], identity(observed)) as child_fd:
+        return cache_descent(child, child_fd, names[1:], budget)
 
 
 @contextmanager
@@ -1146,8 +1151,9 @@ def scan_reference_tree(home, path, depth, candidates, budget, shared, parent_fd
     """
     for attempt in range(NAMESPACE_RETRIES + 1):
         try:
-            return reference_namespace(home, path, depth, candidates, budget, shared,
-                                       parent_fd, name, expected, allow_peer)
+            reference_namespace(home, path, depth, candidates, budget, shared,
+                                parent_fd, name, expected, allow_peer)
+            return
         except NamespaceChanged as error:
             if attempt == NAMESPACE_RETRIES:
                 raise Hold(str(error)) from error
@@ -1423,17 +1429,17 @@ def reclaim_node_compile(root, budget, apply):
                     os.unlink(name, dir_fd=fd)
                     staged = False
                     removed += 1
-                except BaseException:
-                    if staged:
-                        try:
-                            os.stat(path.name, dir_fd=fd, follow_symlinks=False)
-                        except FileNotFoundError:
-                            os.rename(name, path.name, src_dir_fd=fd, dst_dir_fd=fd)
-                        else:
-                            row["retainedStage"] = str(path.parent / name)
-                    raise
                 finally:
-                    os.close(fd)
+                    try:
+                        if staged:  # the unlink never ran: put the file back unless its name is taken again
+                            try:
+                                os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+                            except FileNotFoundError:
+                                os.rename(name, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+                            else:
+                                row["retainedStage"] = str(path.parent / name)
+                    finally:
+                        os.close(fd)
             row.update(action="removed", removedFiles=removed)
         else:
             row.update(action="would-remove", selectedFiles=len(selected))

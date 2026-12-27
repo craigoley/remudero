@@ -77,7 +77,7 @@ import {
 import { boardPlanOnlyFiling, freshPullRowRead, readPullRequestNamedTaskHold, type PlanOnlyFilingRead, type PullRowRead, type TaskDispatchHoldSources } from "./task-dispatch-hold.js";
 import { describeRatchetRows, judgeMergedRatchets, ratchetJudgeLedgerFields, ratchetUpdateRefusal, ratchetVerdictHolds, mainChangedPathsSteps, readMergedRatchetInputsSteps, writeOnlyBaselineLedgerFields, writeOnlyBaselineOnMergeSteps,
   type MergedRatchetInputs, type MergedRatchetJudgement, type RatchetUpdateWithheldEvidence, type WriteOnlyBaselineJudgement } from "./merged-ratchet-verdict.js";
-import { judgeMergedHead, mergedHeadLedgerFields, mergedHeadMoved, outranJudgement, type MergedHeadJudgement, type MergedHeadMove, type MergedHeadPorts, type MergedHeadTarget } from "./merged-head-check.js";
+import { checkMergedHeadEarly, earlyCheckDue, judgeMergedHead, mergedHeadLedgerFields, mergedHeadMoved, outranJudgement, type MergedHeadJudgement, type MergedHeadMove, type MergedHeadPorts, type MergedHeadTarget } from "./merged-head-check.js";
 import { judgeMergedRatchetsInWorker, judgeWriteOnlyBaselineInWorker, type RatchetWorkerOptions } from "./merged-ratchet-worker.js";
 import {
   closingReferenceGuardSteps,
@@ -1166,7 +1166,7 @@ export function writeOnlyBaselineJudge(loadConfigImpl: typeof loadConfig = loadC
 
 /** W1-T17930 — the merged head check over the managed clone, one at a time per instance. */
 export function mergedHeadDeps(loadConfigImpl: typeof loadConfig = loadConfig, ports?: MergedHeadPorts):
-  Required<Pick<ArmDeps<true>, "judgeMergedHead" | "mergedHeadMoved">> {
+  Required<Pick<ArmDeps<true>, "judgeMergedHead" | "mergedHeadMoved">> & { checkBesideCi: (prUrl: string, headSha: string, mainSha: string | undefined) => Promise<void> } {
   const targetOf = async (prUrl: string, headSha: string): Promise<{ clone: string; root: string; target: MergedHeadTarget }> => {
     const pr = mergeTargetFromPrUrl(prUrl);
     if (!pr) throw new Error(`cannot resolve owner/repo/number from ${prUrl}`);
@@ -1175,16 +1175,22 @@ export function mergedHeadDeps(loadConfigImpl: typeof loadConfig = loadConfig, p
     const { root } = loadConfigImpl();
     return { clone: join(root, "repos", pr.repo), root, target: { prNumber: pr.prNumber, baseRef: row.base.ref, headSha } };
   };
+  // W1-T18348: a fresh read, because the answer that matters is minutes newer than the pass's own list.
+  const endedReader = (prUrl: string) => async (): Promise<boolean> => {
+    const pr = mergeTargetFromPrUrl(prUrl)!;
+    const row = (await ghJsonAsync(singlePrRestArgs(pr.owner, pr.repo, pr.prNumber), undefined, undefined, { fresh: true, alone: true })) as { state?: unknown } | undefined;
+    return row?.state === "closed";
+  };
+  const lockOf = (root: string): string => join(root, "state", "merged-head-check.lock");
   return {
     judgeMergedHead: async (prUrl, headSha, wait) => {
       const { clone, root, target } = await targetOf(prUrl, headSha);
-      // W1-T18348: a fresh read, because the answer that matters is minutes newer than the pass's own list.
-      const pullRequestEnded = async (): Promise<boolean> => {
-        const pr = mergeTargetFromPrUrl(prUrl)!;
-        const row = (await ghJsonAsync(singlePrRestArgs(pr.owner, pr.repo, pr.prNumber), undefined, undefined, { fresh: true, alone: true })) as { state?: unknown } | undefined;
-        return row?.state === "closed";
-      };
-      return judgeMergedHead(clone, target, join(root, "state", "merged-head-check.lock"), wait, { pullRequestEnded, ...ports });
+      return judgeMergedHead(clone, target, lockOf(root), wait, { pullRequestEnded: endedReader(prUrl), ...ports });
+    },
+    checkBesideCi: async (prUrl, headSha, mainSha) => {
+      if (!earlyCheckDue(headSha, lockOf(loadConfigImpl().root), mainSha)) return;
+      const { clone, root, target } = await targetOf(prUrl, headSha);
+      await checkMergedHeadEarly(clone, target, lockOf(root), mainSha, { pullRequestEnded: endedReader(prUrl), ...ports });
     },
     mergedHeadMoved: async (prUrl, judged) => {
       const { clone, target } = await targetOf(prUrl, judged.headSha);

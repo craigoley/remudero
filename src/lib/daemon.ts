@@ -76,7 +76,6 @@ import { overdueRestartHold } from "./overdue-restart-hold.js";
 import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
 import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
-  nextRunnable,
   runnableCandidates,
   runnableCandidateIds,
   passedOverStateKey,
@@ -10133,7 +10132,6 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         } finally {
           release(outcome);
         }
-        outcome;
       }
     }
     const msInCadences = Math.max(0, daemonClock.now() - cadencesStartedAtMs);
@@ -10629,36 +10627,36 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     }
     // One branch sweep per tick, resolved before the options object so the closure below is a set-membership test rather than a round trip per candidate
     // (W1-T916). A failed read refuses nothing, the direction a guard on whether work starts at all must fail.
-      const readRunBranchesFor = (timing: typeof tickTiming, site: "tick" | "lane-refill", fallback: string | undefined) =>
-        readRunBranchListing(timing.wrap("readPushedRunBranches", deps.readPushedRunBranches), (error) => {
-          log("dispatch.run_branch_read_failed", { site, error: String((error as Error)?.message ?? error) });
-          return fallback;
-        });
-      const tickRunBranchRead = readRunBranchesFor(tickTiming, "tick", undefined);
-      const tickRunBranchListing = tickRunBranchRead instanceof Promise ? await held("tick_run_branch_read", tickRunBranchRead) : tickRunBranchRead;
-      // W1-T4002: the last completed full sweep already proved these (W1-T4998), so no second GitHub read; see `planOnlyRunBranchReceipts`.
-      const planOnlyReceiptsThisTick: readonly PlanOnlyRunBranchReceipt[] = sweepCycleOutcome?.planOnlyRunBranchReceipts ?? [];
-      // W1-T14233: resolve the closed-PR read once per selection pass, as the predicate is synchronous. A failed read keeps every ref blocking.
-      const readClosedRowsFor = (timing: typeof tickTiming, site: "tick" | "lane-refill", listing: string | undefined, passPlan: Plan, passMerged: MergedSet) =>
-        timing.probe("aCandidateHoldsARunBranch", () => aCandidateHoldsARunBranch(listing, passPlan, passMerged, deps.isOpenPr))
-          ? readRunBranchListing(timing.wrap("readClosedRunBranchPrs", deps.readClosedRunBranchPrs), (error) => {
-            log("dispatch.run_branch_read_failed", { site: `${site}:closed-prs`, error: String((error as Error)?.message ?? error) });
-            return undefined;
-          })
-          : undefined;
-      const prefetchLive = (timing: typeof tickTiming, passPlan: Plan, passMerged: MergedSet) => {
-        const read = timing.wrap("readLiveState", deps.readLiveState);
-        // The batch is wall time. Individual PR reads can overlap, so their summed time may exceed it.
-        return read ? timing.probe("prefetchLiveStates", () => prefetchLiveStates(passPlan, passMerged, deps.isOpenPr, read))
-          : Promise.resolve(undefined);
-      };
-      const liveStateLogged = (live: Awaited<ReturnType<typeof prefetchLive>>): NextRunnableOpts["readLiveState"] => live
-        ? (taskId, prNumber) => {
-            const state = live.read(taskId, prNumber);
-            if (state === undefined) log("dispatch.live_state_indeterminate", { task: taskId, pr_number: prNumber });
-            return state;
-          }
+    const readRunBranchesFor = (timing: typeof tickTiming, site: "tick" | "lane-refill", fallback: string | undefined) =>
+      readRunBranchListing(timing.wrap("readPushedRunBranches", deps.readPushedRunBranches), (error) => {
+        log("dispatch.run_branch_read_failed", { site, error: String((error as Error)?.message ?? error) });
+        return fallback;
+      });
+    const tickRunBranchRead = readRunBranchesFor(tickTiming, "tick", undefined);
+    const tickRunBranchListing = tickRunBranchRead instanceof Promise ? await held("tick_run_branch_read", tickRunBranchRead) : tickRunBranchRead;
+    // W1-T4002: the last completed full sweep already proved these (W1-T4998), so no second GitHub read; see `planOnlyRunBranchReceipts`.
+    const planOnlyReceiptsThisTick: readonly PlanOnlyRunBranchReceipt[] = sweepCycleOutcome?.planOnlyRunBranchReceipts ?? [];
+    // W1-T14233: resolve the closed-PR read once per selection pass, as the predicate is synchronous. A failed read keeps every ref blocking.
+    const readClosedRowsFor = (timing: typeof tickTiming, site: "tick" | "lane-refill", listing: string | undefined, passPlan: Plan, passMerged: MergedSet) =>
+      timing.probe("aCandidateHoldsARunBranch", () => aCandidateHoldsARunBranch(listing, passPlan, passMerged, deps.isOpenPr))
+        ? readRunBranchListing(timing.wrap("readClosedRunBranchPrs", deps.readClosedRunBranchPrs), (error) => {
+          log("dispatch.run_branch_read_failed", { site: `${site}:closed-prs`, error: String((error as Error)?.message ?? error) });
+          return undefined;
+        })
         : undefined;
+    const prefetchLive = (timing: typeof tickTiming, passPlan: Plan, passMerged: MergedSet) => {
+      const read = timing.wrap("readLiveState", deps.readLiveState);
+      // The batch is wall time. Individual PR reads can overlap, so their summed time may exceed it.
+      return read ? timing.probe("prefetchLiveStates", () => prefetchLiveStates(passPlan, passMerged, deps.isOpenPr, read))
+        : Promise.resolve(undefined);
+    };
+    const liveStateLogged = (live: Awaited<ReturnType<typeof prefetchLive>>): NextRunnableOpts["readLiveState"] => live
+      ? (taskId, prNumber) => {
+          const state = live.read(taskId, prNumber);
+          if (state === undefined) log("dispatch.live_state_indeterminate", { task: taskId, pr_number: prNumber });
+          return state;
+        }
+      : undefined;
     let tickMachineShareRows: Awaited<ReturnType<typeof machineShareRowsFor>>;
     let refillDispatchOpts: NextRunnableOpts;
     const occupiedChildren = new Map<Task, RunChildHandle>();

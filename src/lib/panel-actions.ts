@@ -24,7 +24,6 @@ import {
   consumeOptionLink,
   escalationLinkUsedPath,
   verifyOptionLink,
-  type OptionLinkClaims,
 } from "./escalate.js";
 import { OPERATOR_SESSION_HEADER, verifiedActor, type Route } from "./service.js";
 import {

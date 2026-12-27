@@ -531,7 +531,7 @@ export function fetchMergedCoverageArtifact(deps: FetchMergedCoverageArtifactDep
   let lcovText: string | undefined;
   let lastWithoutArtifact: { prNumber: number; headSha: string; workflowRunId: number } | undefined;
   let newestSkipped: { prNumber: number; headSha: string; workflowRunId: number; artifactId: number } | undefined;
-  let lookingUp: "workflow run" | "artifact list" | "artifact download" = "workflow run";
+  let lookingUp!: "workflow run" | "artifact list" | "artifact download"; // set before the first call that can throw
   let downloading: { prNumber: number; headSha: string; workflowRunId: number; artifactId: number } | undefined;
   try {
     for (const pr of prs) {

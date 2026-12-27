@@ -4,6 +4,7 @@
  * operator's decision): the 40-suite run never passed one, and main's own CI runs them all right after the merge.
  * Only a pass spares the branch update and the CI round behind it.
  * W1-T19116: the merged tree compiles against an install of its own package files, and the suites of each limits file main changed run on it.
+ * A head that passed its review is checked while its own CI still runs, when no other check is in line ({@link checkMergedHeadEarly}).
  * W1-T18270: when main changed the write-only ledger step baseline as well, its gate runs on the merged tree too.
  */
 import { existsSync, rmSync, unlinkSync } from "node:fs";
@@ -34,6 +35,10 @@ export interface MergedHeadJudgement {
   elapsedMs?: number;
   /** W1-T18348: the pull request merged or closed before its check answered, so there is no branch left to update. */
   ended?: true;
+  /** The check ran while the head's own CI did ({@link checkMergedHeadEarly}). */
+  early?: true;
+  /** Main changed nothing this check judges. */
+  unneeded?: true;
 }
 
 export interface MergedHeadTarget { prNumber: number; baseRef: string; headSha: string }
@@ -93,21 +98,31 @@ export interface MergedHeadMove { reason: string; again: boolean }
 
 /** The heads main has already outrun once in this process (W1-T18112). The second time, the branch is updated. */
 const outrunOnce = new Set<string>();
+/** W1-T19461: how to put a head back in line, for each head a pass that does not wait has asked about. */
+const askAgain = new Map<string, () => void>();
 const headKey = (clone: string, target: MergedHeadTarget): string => `${clone}\u0000${target.prNumber}\u0000${target.headSha}`;
 
 /**
  * Why a pass made from `target.headSha` and `mainSha` no longer counts; undefined when it does. W1-T18112: it outlives a
  * main that only moved forward over files which would not refresh this pull request, the merge step's own rule for one
- * main did not touch. Any other move of main, or one that cannot be read, asks the check again once.
+ * main did not touch. Any other move of main, or one that cannot be read, asks the check again once. W1-T19461: for a caller
+ * that does not wait, that is done here. From 12-24 to 12-27 such a head had no place in line until a later pass, 2.6 min p50.
  */
 export async function mergedHeadMoved(clone: string, target: MergedHeadTarget, mainSha: string | undefined): Promise<MergedHeadMove | undefined> {
-  const git = planSafetyGitAsync(clone);
-  const outrun = (reason: string): MergedHeadMove => {
+  return movedSince(clone, target, mainSha, (reason) => {
     const key = headKey(clone, target);
     const again = !outrunOnce.delete(key);
     if (again) outrunOnce.add(key);
+    const ask = askAgain.get(key);
+    askAgain.delete(key);
+    if (again) ask?.();
     return { reason, again };
-  };
+  });
+}
+
+async function movedSince(clone: string, target: MergedHeadTarget, mainSha: string | undefined,
+  outrun: (reason: string) => MergedHeadMove): Promise<MergedHeadMove | undefined> {
+  const git = planSafetyGitAsync(clone);
   const now = await tips(git, target);
   if ("error" in now) return outrun(now.error);
   if (now.headSha !== target.headSha) return { reason: `the head moved from ${target.headSha} to ${now.headSha}`, again: false };
@@ -209,7 +224,9 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`, `refs/pull/${target.prNumber}/head`]);
     const base = (await read(git, ["merge-base", mainSha, headSha])).trim();
     const [prFiles, mainFiles] = [await changedFiles(git, base, headSha), await changedFiles(git, base, mainSha)];
-    if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) throw new NoAnswer(`main ${mainSha} changed more than the PR's own files, the CI workflows, the packages and the limits files it can judge`);
+    if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) {
+      return answer("cannot-run", { unneeded: true, reason: `main ${mainSha} changed more than the PR's own files, the CI workflows, the packages and the limits files it can judge` });
+    }
     const merged = await git(["merge-tree", "--write-tree", "--no-messages", mainSha, headSha]);
     if (merged.status === 1) return answer("refused", { reason: "the merge with main conflicts" });
     const tree = merged.stdout.split("\n")[0]!.trim();
@@ -256,7 +273,8 @@ export function watchMergedHeadPasses(onPass: (headSha: string) => void): () => 
   return () => { passListeners.delete(onPass); };
 }
 
-const checks = new Map<string, { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement }>();
+interface HeadCheck { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement; early?: true; asked?: true }
+const checks = new Map<string, HeadCheck>();
 
 /** The newest check in line for each lock file. A check asked for while another runs here starts when that one ends (W1-T18362):
  *  the sweep asks for every passed pull request in one pass, and one start a pass made each wait for a pass of its own.
@@ -294,6 +312,62 @@ async function checkInTurn(before: Promise<unknown>, clone: string, target: Merg
   }
 }
 
+/** Puts a check in line and in {@link checks}, and says what it is; an answer instead when it can't be put there. */
+function putInLine(clone: string, target: MergedHeadTarget, lockPath: string, wait: boolean, ports: MergedHeadPorts, early?: true): HeadCheck | MergedHeadJudgement {
+  const key = headKey(clone, target);
+  const line = lines.get(lockPath), place = line?.place ?? new StaticPlace();
+  const inLine = { ...ports, place };
+  let done: Promise<MergedHeadJudgement>;
+  if (line === undefined) {
+    const lock = takeLock(lockPath, target.headSha);
+    if (!("verdict" in lock)) done = checkUnderLock(lock, clone, target, inLine);
+    else if (wait || early || lock.verdict !== "running") return lock;
+    else done = checkInTurn((ports.sleep ?? sleepMs)(LOCK_POLL_MS), clone, target, lockPath, inLine);
+  } else done = checkInTurn(line.last, clone, target, lockPath, inLine);
+  const started: HeadCheck = { done, ...(early ? { early } : {}) };
+  lines.set(lockPath, { last: done, place });
+  void done.then((judgement) => {
+    started.settled = judgement;
+    const kept = judgement.verdict === "pass";
+    // An early check that did not pass answers nobody: main may have changed since, so the merge step's own check decides.
+    if (early && !kept) checks.delete(key);
+    if (kept && (!early || started.asked)) for (const listener of passListeners) listener(target.headSha);
+    if (lines.get(lockPath)?.last === done) {
+      lines.delete(lockPath);
+      place.release();
+    }
+    if (early && !kept && started.asked && !judgement.ended) putInLine(clone, target, lockPath, false, ports);
+  });
+  checks.set(key, started);
+  return started;
+}
+
+/** The head commits an early check has judged in this process, and the main at which a head's last one had nothing to judge. */
+const judgedEarly = new Map<string, string | undefined>();
+const JUDGED = "judged";
+const earlyKey = (headSha: string, lockPath: string): string => `${lockPath}\u0000${headSha}`;
+
+/** Whether an early check of `headSha` would start now. Reads nothing, so a pass can ask it for every head that waits. */
+export function earlyCheckDue(headSha: string, lockPath: string, mainSha: string | undefined): boolean {
+  const key = earlyKey(headSha, lockPath), last = judgedEarly.get(key);
+  return !lines.has(lockPath) && !(judgedEarly.has(key) && (last === JUDGED || last === mainSha));
+}
+
+/**
+ * Checks a head that passed its review while its own CI still runs, so the answer is there when CI ends. Asked for only at
+ * green, it added its own run to the wait of 84 of 300 direct merges on 2026-12-27: 103 s at the median, 208 s at the 90th percentile.
+ * It starts only when no other check runs or waits, and it takes a turn in line, so checks still run one at a time. Only a
+ * pass is kept, and {@link judgeMergedHead} uses it only while main has changed nothing it would have to judge again. A head gets
+ * one early check, and until main changes something of its own, one look at each `mainSha`.
+ */
+export async function checkMergedHeadEarly(clone: string, target: MergedHeadTarget, lockPath: string, mainSha: string | undefined, ports: MergedHeadPorts = {}): Promise<void> {
+  if (!earlyCheckDue(target.headSha, lockPath, mainSha) || checks.has(headKey(clone, target))) return;
+  const check = putInLine(clone, target, lockPath, false, ports, true);
+  if ("verdict" in check) return;
+  const judged = await check.done;
+  judgedEarly.set(earlyKey(target.headSha, lockPath), judged.unneeded ? mainSha : JUDGED);
+}
+
 /**
  * The check for one head, one at a time across every process that shares `lockPath`, and in the order asked within this
  * one. With `wait` false the caller gets `running` and asks again on a later pass, so a sweep pass is never held; its
@@ -302,33 +376,28 @@ async function checkInTurn(before: Promise<unknown>, clone: string, target: Merg
  */
 export async function judgeMergedHead(clone: string, target: MergedHeadTarget, lockPath: string, wait: boolean, ports: MergedHeadPorts = {}): Promise<MergedHeadJudgement> {
   const key = headKey(clone, target);
+  if (!wait) askAgain.set(key, () => { void judgeMergedHead(clone, target, lockPath, false, ports); });
   let check = checks.get(key);
   if (check === undefined) {
-    const line = lines.get(lockPath), place = line?.place ?? new StaticPlace();
-    const inLine = { ...ports, place };
-    let done: Promise<MergedHeadJudgement>;
-    if (line === undefined) {
-      const lock = takeLock(lockPath, target.headSha);
-      if (!("verdict" in lock)) done = checkUnderLock(lock, clone, target, inLine);
-      else if (wait || lock.verdict !== "running") return lock;
-      else done = checkInTurn((ports.sleep ?? sleepMs)(LOCK_POLL_MS), clone, target, lockPath, inLine);
-    } else done = checkInTurn(line.last, clone, target, lockPath, inLine);
-    const started: { done: Promise<MergedHeadJudgement>; settled?: MergedHeadJudgement } = { done };
-    lines.set(lockPath, { last: done, place });
-    void done.then((judgement) => {
-      started.settled = judgement;
-      if (judgement.verdict === "pass") for (const listener of passListeners) listener(target.headSha);
-      if (lines.get(lockPath)?.last !== done) return;
-      lines.delete(lockPath);
-      place.release();
-    });
-    checks.set(key, started);
+    const started = putInLine(clone, target, lockPath, wait, ports);
+    if ("verdict" in started) return started;
     check = started;
   }
+  check.asked = true;
   if (!wait && check.settled === undefined) return { verdict: "running", headSha: target.headSha, reason: "the merge with main is being checked" };
   const judged = await check.done;
+  if (check.early) {
+    // Main outrunning an early pass is no outrun of the merge step's own check: that one is asked for now, as if this never ran.
+    const counts = judged.verdict === "pass" && await movedSince(clone, target, judged.mainSha, (reason) => ({ reason, again: true })) === undefined;
+    if (checks.get(key) === check) checks.delete(key);
+    if (judged.ended) askAgain.delete(key);
+    return counts || judged.ended ? { ...judged, early: true } : judgeMergedHead(clone, target, lockPath, wait, ports);
+  }
   checks.delete(key);
-  if (judged.verdict !== "pass") return judged;
+  if (judged.verdict !== "pass") {
+    askAgain.delete(key);
+    return judged;
+  }
   const moved = await mergedHeadMoved(clone, target, judged.mainSha);
   return moved === undefined ? judged : outranJudgement(judged, moved);
 }
@@ -342,5 +411,5 @@ export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMo
 export function mergedHeadLedgerFields(j: MergedHeadJudgement): Record<string, unknown> {
   return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}),
     ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}), ...(j.limitsSuites ? { limits_suites: j.limitsSuites } : {}), ...(j.reason ? { reason: j.reason } : {}),
-    ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}) };
+    ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}), ...(j.early ? { early: true } : {}) };
 }

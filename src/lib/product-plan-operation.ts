@@ -741,7 +741,7 @@ export class ProductPlanOperationService {
       if (reusable) {
         record = reusable;
         replayed = true;
-        journal = this.bind(paths, journal, requestKey, { operationId: reusable.operationId, payloadDigest });
+        this.bind(paths, journal, requestKey, { operationId: reusable.operationId, payloadDigest });
       } else {
         if (Object.keys(journal.operations).length >= PRODUCT_PLAN_OPERATION_LIMITS.operations) throw new Fault("capacity");
         const checkout = await this.options.checkout(subject, head);

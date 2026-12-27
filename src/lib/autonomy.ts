@@ -24,7 +24,7 @@
 // behind these invariants are archived in docs/forensics/autonomy.md#module-header.
 
 import { resolveLedgerUnion, type LedgerGrepFsDeps, type LedgerUnionOptions, type LedgerUnionResult } from "./ledger-grep.js";
-import { parseGitEventDump, type GitCommitEvent, type VerdictClass } from "./verdict-calibration.js";
+import { parseGitEventDump, type VerdictClass } from "./verdict-calibration.js";
 
 export type { VerdictClass };
 

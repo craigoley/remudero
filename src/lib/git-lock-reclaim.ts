@@ -16,7 +16,6 @@
  *
  * Everything here is async (fs/promises and execFile with a timeout): serve's loop never waits on it.
  */
-import { execFile } from "node:child_process";
 import { execFileRouted } from "./spawn-helper.js";
 import { readFile, readdir, rm, stat } from "node:fs/promises";
 import { hostname } from "node:os";

@@ -136,7 +136,8 @@ def load_config(home, path, temp_base=TEMP_BASE):
     if not ok:
         return None, "refused: config must be an owner-private 0600 file inside the home, below private parents"
     try:
-        raw = json.load(open(path))
+        with open(path) as config:
+            raw = json.load(config)
     except (OSError, ValueError) as error:
         return None, f"refused: config unreadable ({error.__class__.__name__})"
     if not isinstance(raw, dict) or set(raw) - set(DEFAULTS):
@@ -391,7 +392,8 @@ def resolve_git(repo):
         repo.gitdir = repo.store = os.path.realpath(os.path.join(p, ".git"))
     else:
         try:
-            text = open(os.path.join(p, ".git")).read().strip()
+            with open(os.path.join(p, ".git")) as git_file:
+                text = git_file.read().strip()
         except OSError:
             repo.hold = "git-file-unreadable"
             return
@@ -407,7 +409,8 @@ def resolve_git(repo):
         common = gd
         cfile = os.path.join(gd, "commondir")
         if os.path.isfile(cfile):
-            c = open(cfile).read().strip()
+            with open(cfile) as common_file:
+                c = common_file.read().strip()
             common = os.path.realpath(c if os.path.isabs(c) else os.path.join(gd, c))
         if not os.path.isdir(common):
             repo.hold = "history-unrecoverable (common git dir missing)"
@@ -415,7 +418,9 @@ def resolve_git(repo):
         repo.store = common
     alt = os.path.join(repo.store, "objects/info/alternates")
     if os.path.isfile(alt):
-        for line in open(alt, errors="replace"):
+        with open(alt, errors="replace") as alternates:
+            lines = alternates.readlines()
+        for line in lines:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -507,7 +512,9 @@ def borrower_census(home, seconds, extra=()):
             dirs[:] = [d for d in dirs if d == "info"]
         if dirpath.endswith("/objects/info") and "alternates" in files:
             store = os.path.realpath(os.path.dirname(os.path.dirname(dirpath)))
-            for line in open(os.path.join(dirpath, "alternates"), errors="replace"):
+            with open(os.path.join(dirpath, "alternates"), errors="replace") as alternates:
+                lines = alternates.readlines()
+            for line in lines:
                 line = line.strip()
                 if line and not line.startswith("#"):
                     objdir = line if os.path.isabs(line) else os.path.join(store, "objects", line)
@@ -793,7 +800,8 @@ def preserve(repo, published, cfg, home, now):
                 raise Hold("diff-failed")
             if diff.stdout:
                 require_action_authorized()
-                open(os.path.join(work, "uncommitted.patch"), "wb").write(diff.stdout)
+                with open(os.path.join(work, "uncommitted.patch"), "wb") as patch:
+                    patch.write(diff.stdout)
             excl_args = [a for d in SKIP_DIRS for a in ("-x", d)]
             listing = repo.git("ls-files", "-z", "--others", *excl_args)
             if listing.returncode != 0:
@@ -808,9 +816,11 @@ def preserve(repo, published, cfg, home, now):
                 save_tar(repo.path, members, os.path.join(work, "untracked.tar.gz"))
             summary["uncommitted_bytes"], summary["untracked_files"] = len(diff.stdout), len(members)
         require_action_authorized()
-        json.dump(summary, open(os.path.join(work, "manifest.json"), "w"), indent=1)
+        with open(os.path.join(work, "manifest.json"), "w") as manifest:
+            json.dump(summary, manifest, indent=1)
         require_action_authorized()
-        open(os.path.join(work, "MANIFEST.txt"), "w").write(restore_text(summary, final))
+        with open(os.path.join(work, "MANIFEST.txt"), "w") as manifest:
+            manifest.write(restore_text(summary, final))
         if git_snapshot(repo) != snapshot:
             raise Hold("refs-changed-during-preservation")
         require_action_authorized()
@@ -929,7 +939,8 @@ def expire(cfg, now):
         if not re.search(r"@\d{8}T\d{6}Z$", name):
             continue
         try:
-            when = json.load(open(os.path.join(path, "manifest.json")))["preserved_at"]
+            with open(os.path.join(path, "manifest.json")) as manifest:
+                when = json.load(manifest)["preserved_at"]
         except (OSError, ValueError, KeyError):
             continue  # unknown age: keep
         if when < cutoff and os.lstat(path).st_uid == os.getuid():
@@ -1351,7 +1362,8 @@ def main_authorized():
         expire(cfg, now)
         require_action_authorized()
         os.makedirs(os.path.dirname(stamp_file), exist_ok=True)
-        open(stamp_file, "w").close()
+        with open(stamp_file, "w"):
+            pass  # an empty file: only its time matters
         os.utime(stamp_file, (now, now))
     say("summary", f"candidates={len(candidates)} retired={retired} held={len(keep)} apply={int(a.apply)}")
     return 0

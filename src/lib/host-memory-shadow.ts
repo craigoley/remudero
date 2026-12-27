@@ -2610,7 +2610,7 @@ export function recordShadowMemoryVerdict(start: ShadowStart, overrides: Partial
     const waitKey = `${instance}\u0000${start.workerClass}`;
     const waitingSinceMs = wouldWaitSince.get(waitKey) ?? now;
     let verdict = evaluateShadowMemory(inputs, policy);
-    let calibration: { model: string; kind: string; reason?: string; quantile?: number } = { model: JOINT_MODEL, kind: "not-measured" };
+    let calibration: { model: string; kind: string; reason?: string; quantile?: number };
     let calibrationForecast: MemoryForecast | undefined;
     try {
       const candidate = inputs.jointClaim ?? jointClaimFor(inputs, ports, policy);
