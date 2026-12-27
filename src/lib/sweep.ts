@@ -7,7 +7,7 @@ import { closeRepairTurn, openRepeatReviewHold, repeatReviewEndedRow, repeatRevi
   type RepairLaneView } from "./repeat-review-hold.js";
 import { registerProcessExitLatch } from "./process-exit-latches.js";
 import { composeSecondaryPlan, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
-import type { OpsCatalogShadowInput } from "./ops-catalog-source.js";
+import { readOpsCatalogSnapshotAsync, type OpsCatalogShadowInput } from "./ops-catalog-source.js";
 import { isUnreadHoldRefusal } from "./task-dispatch-hold.js";
 import { forgetTaskHold, setHoldRetryView, startTaskHoldReads, taskHoldWait, type TaskHoldWatch } from "./held-task-comment.js";
 import { clearanceBound, fixDispatchCauseProbe, fixDispatchRefusalClass } from "./stuck-state-gardener.js";
@@ -410,6 +410,7 @@ import {
   editEscalationMachineFields,
   escalationBodyInLegacyOrder,
   escalationCause,
+  escalationContractRevision,
   escalationHeadSha,
   escalationIssueCause,
   fixEscalationDedupKey,
@@ -2664,6 +2665,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readTaskContractRevision",
   "readTaskContractAtHead",
   "readTaskSemanticRevision",
+  "readFreshTaskContractRevision", // W1-T16018
   "readMergedRatchets", // W1-T9962
   "readMainChangedPaths",
   "readOpenEscalations",
@@ -3431,6 +3433,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readTaskContractRevision"
   | "readTaskContractAtHead"
   | "readTaskSemanticRevision"
+  | "readFreshTaskContractRevision"
   | "readMergedRatchets"
   | "readMainChangedPaths"
   | "readOpenEscalations"
@@ -4144,6 +4147,21 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     const task = readContractTask(taskId);
     return task === undefined ? undefined : taskSemanticRevision(task);
   };
+  // W1-T16018: the held-escalation SLO's recheck. The reloaded public plan answers first; only a task it lacks reads the
+  // destination ops catalog, once per effects instance (rebuilt every poll). Any outcome but ok is unreadable, code only.
+  let freshOpsRead: ReturnType<typeof readOpsCatalogSnapshotAsync> | undefined;
+  const readFreshTaskContractRevision = async (taskId: string): Promise<FreshTaskContractRevision> => {
+    const publicTask = (reloadPlanForFix() ?? plan).byId.get(taskId);
+    if (publicTask !== undefined) return { outcome: "revision", revision: taskContractRevision(publicTask) };
+    if (opsCatalogForContract === undefined) return { outcome: "absent" };
+    if (opsCatalogForContract.repository === undefined) return { outcome: "unreadable", code: "source_absent" };
+    freshOpsRead ??= readOpsCatalogSnapshotAsync({ repository: opsCatalogForContract.repository }, undefined,
+      { stateDir: join(config.root, "state") });
+    const snapshot = await freshOpsRead;
+    if (snapshot.outcome !== "ok") return { outcome: "unreadable", code: snapshot.outcome };
+    const opsTask = snapshot.plan?.byId.get(taskId);
+    return opsTask === undefined ? { outcome: "absent" } : { outcome: "revision", revision: taskContractRevision(opsTask) };
+  };
   // The `**Contract:**` line every escalation this sweep opens about a PR carries: the revision of
   // the task contract the question was asked under. The fix rung's open-escalation probe compares
   // it with the current revision (openEscalationStandDownReason), so a plan amendment re-admits the
@@ -4290,6 +4308,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     readTaskContractAtHead: readTaskContractAdvanceAtHeadImpl ??
       (async () => ({ unreadable: "task contract head reader unavailable" })),
     readTaskSemanticRevision,
+    readFreshTaskContractRevision,
     // W1-T3618: the entrypoint's freshness gate, surfaced so the lib-built and entrypoint-built effect surfaces stay key-identical (W1-T2890).
     reviewerCodeStaleThisPass: reviewerCodeStaleThisPassImpl,
     reviewerCodeAdvance: reviewerCodeAdvanceImpl,
@@ -20821,6 +20840,12 @@ export interface CiGateRollupReadOptions {
   allAttempts?: boolean;
 }
 
+/** W1-T16018: what a fresh ops catalog read said of a task's contract. `code` is a closed ops catalog outcome, never transport text. */
+export type FreshTaskContractRevision =
+  | { outcome: "revision"; revision: string }
+  | { outcome: "absent" }
+  | { outcome: "unreadable"; code: string };
+
 export interface SweepDeps {
   conflictGardenRepository?: {
     prPrefix: string;
@@ -20846,6 +20871,9 @@ export interface SweepDeps {
   /** W1-T3830: the task contract revision committed at a capped PR's head, or why it is unreadable. */
   readTaskContractAtHead?: (pr: OpenPrView) => Promise<{ revision: string } | { unreadable: string }>;
   readTaskSemanticRevision?: (taskId: string) => string | undefined;
+  /** W1-T16018: the task contract revision a fresh ops catalog read holds, asked only for an open escalation past
+   *  {@link HELD_ESCALATION_SLO_MS} whose issue recorded one. Omitted: the pass's own revision stands, as before. */
+  readFreshTaskContractRevision?: (taskId: string) => Promise<FreshTaskContractRevision>;
   headContractRefreshFor?: (pr: OpenPrView) => SweepDeps["updateBranch"];
   headContractOpsScopeRefreshFor?: (pr: OpenPrView) =>
     { revision: string; updateBranch: NonNullable<SweepDeps["updateBranch"]>; isCurrent: () => boolean } | undefined;
@@ -29310,6 +29338,34 @@ async function runSweepPinned(
     }
     return openEscalationStandDownSince(history, taskId, pr.headSha, pr.prNumber);
   };
+  // W1-T16018: the fresh catalog read the held-escalation SLO rechecks against, asked at most once per task in a pass.
+  const freshContractReads = new Map<string, Promise<FreshTaskContractRevision>>();
+  const readFreshContract = (taskId: string): Promise<FreshTaskContractRevision> => {
+    let read = freshContractReads.get(taskId);
+    if (read === undefined) {
+      // A throwing seam reads as unreadable: the stand-down is kept exactly as for an absent revision.
+      read = Promise.resolve().then(() => deps.readFreshTaskContractRevision!(taskId))
+        .catch((): FreshTaskContractRevision => ({ outcome: "unreadable", code: "read_failed" }));
+      freshContractReads.set(taskId, read);
+    }
+    return read;
+  };
+  /** The revision `openEscalationStandDownReason` compares an open escalation's recorded one with, past the SLO. An issue
+   *  recording none skips the read; an unreadable or absent fresh read gives none, keeping the head-only stand-down. */
+  const recheckHeldEscalationRevision = async (pr: OpenPrView, openIssue: OpenIssue | undefined): Promise<string | undefined> => {
+    if (openIssue === undefined) return undefined;
+    const taskId = escalationTaskIdFor(pr);
+    const recorded = escalationContractRevision(openIssue.body);
+    let fresh: FreshTaskContractRevision | undefined;
+    if (recorded !== undefined) fresh = await readFreshContract(taskId);
+    const outcome = fresh === undefined ? "skipped" : fresh.outcome === "revision"
+      ? (fresh.revision === recorded ? "equal" : "changed") : fresh.outcome;
+    appendLine(deps.ledgerPath, { ts: clockFromMillisFn(() => now).iso(), run_id: deps.runId, task_id: taskId,
+      step: "sweep.held_escalation.recheck", pr_number: pr.prNumber, head_sha: pr.headSha,
+      recorded: recorded === undefined ? "missing" : "present", outcome,
+      ...(fresh?.outcome === "unreadable" ? { outcome_code: fresh.code } : {}) });
+    return fresh?.outcome === "revision" ? fresh.revision : undefined;
+  };
   let contractHoldRefreshSpent = false;
   // W1-T10608: at most one design-hold main adoption per pass, so a main fix never fans out update-branch.
   let designMainAdoptionSpent = false;
@@ -33547,10 +33603,15 @@ async function runSweepPinned(
       const openSince = await openEscalationSince(pr);
       if (openSince !== undefined && now - Date.parse(openSince) >= HELD_ESCALATION_SLO_MS) {
         const issues = await readOpenEscalations();
+        // W1-T16018: with the fresh read wired, the issue is matched on everything but its contract, whose recorded revision
+        // is then compared with a fresh catalog read instead of this pass's own (possibly stale) one.
+        const freshWired = deps.readFreshTaskContractRevision !== undefined;
         const key = fixEscalationDedupKey(escalationTaskIdFor(pr), pr.prUrl, pr.headSha,
-          pr.mergeConflict !== undefined, isBlockedCi(pr), readRevisionForConflict());
-        const stillOpen = openEscalationStandDownReason(pr.headSha, matchDuplicateEscalation(key, issues),
-          key.contractRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
+          pr.mergeConflict !== undefined, isBlockedCi(pr), freshWired ? undefined : readRevisionForConflict());
+        const openIssue = matchDuplicateEscalation(key, issues);
+        const currentRevision = freshWired ? await recheckHeldEscalationRevision(pr, openIssue) : key.contractRevision;
+        const stillOpen = openEscalationStandDownReason(pr.headSha, openIssue,
+          currentRevision, { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha,
             ...(conflictAsked ? { conflictRound: true as const } : {}) },
           isBlockedCi(pr) ? redCheckNames(pr) : undefined, pr.pendingAnswer) !== undefined;
         if (stillOpen) {
