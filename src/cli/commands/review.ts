@@ -1933,6 +1933,16 @@ export const REVIEW_NOTES_FAILED_STEP = "review.notes_failed";
 export const REVIEW_FOLLOW_UP_FILED_STEP = "review.follow_up_filed";
 export const REVIEW_FOLLOW_UP_FILING_FAILED_STEP = "review.follow_up_filing_failed";
 
+/** W1-T18309: undefined when the destination's origin/main holds exactly this page, else why that was not shown. A
+ *  re-review that renders a landed page again leaves the landing nothing to push, which is not a failed write. */
+async function destinationPageUnproven(stateDir: string, relPath: string, content: string): Promise<string | undefined> {
+  const named = planDestinationRepository(stateDir);
+  if (named.outcome !== "named") return "no private plan destination is named";
+  return new Promise((resolve) => execFile("git", ["-C", named.checkoutDir, "cat-file", "blob", `origin/main:${relPath}`],
+    { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => resolve(error ? `its main could not be read (${error.message.trim()})`
+      : stdout === content ? undefined : "its main holds a different page")));
+}
+
 export async function publishOpsReviewFindings(stateDir: string, record: OpsReviewRecord,
   target: { prNumber: number | undefined; capped: boolean }, log: (step: string, extra?: Record<string, unknown>) => void,
   land: typeof landReviewFindingsAsync = landReviewFindingsAsync, say?: (line: string) => void): Promise<"landed" | "queued" | "refused" | "not_failed"> {
@@ -1942,8 +1952,8 @@ export async function publishOpsReviewFindings(stateDir: string, record: OpsRevi
     return "refused";
   };
   if (target.prNumber === undefined) return refuse("the review names no pull request number");
-  const landed = await land(stateDir, { prNumber: target.prNumber, headSha: record.head_sha,
-    content: opsReviewFindingsMarkdown(record) }).catch((error: unknown): LandFeedbackResult => ({ landed: false, files: [], error: String(error) }));
+  const content = opsReviewFindingsMarkdown(record);
+  const landed = await land(stateDir, { prNumber: target.prNumber, headSha: record.head_sha, content }).catch((error: unknown): LandFeedbackResult => ({ landed: false, files: [], error: String(error) }));
   const expectedPath = reviewFindingsRelPath(target.prNumber, record.head_sha);
   const pathRefusal = landed.refused?.find(refusal => refusal.path === expectedPath);
   if (pathRefusal !== undefined) return refuse(pathRefusal.reason);
@@ -1951,7 +1961,11 @@ export async function publishOpsReviewFindings(stateDir: string, record: OpsRevi
     say?.(`remudero-review: findings for ${record.head_sha.slice(0, 7)} wait for the daemon's next private landing`);
     return "queued";
   }
-  if (!landed.landed) return refuse(landed.error ?? "the findings landing produced no pull request");
+  if (!landed.landed) {
+    if (landed.error !== undefined) return refuse(landed.error);
+    const unproven = await destinationPageUnproven(stateDir, expectedPath, content);
+    if (unproven !== undefined) return refuse(`the findings landing produced no pull request, and ${unproven}`);
+  }
   say?.(`remudero-review: findings for ${record.head_sha.slice(0, 7)} landed privately${landed.prUrl ? ` (${landed.prUrl})` : ""}`);
   return "landed";
 }
@@ -1975,24 +1989,13 @@ export function writeOpsReviewRecord(stateDir: string, target: Parameters<typeof
   if (path === undefined) return { error: "review record target has an unsafe path segment" };
   try {
     mkdirSync(dirname(path), { recursive: true });
-    // Reviews can write the same head record from multiple worker threads in one process. A PID-only
-    // name lets one writer rename the other's temp file before its own rename runs.
-    const temp = `${path}.${randomUUID()}.tmp`;
+    const temp = `${path}.${process.pid}.tmp`;
     writeFileSync(temp, `${JSON.stringify(record, null, 2)}\n`);
     renameSync(temp, path);
     return { path };
   } catch (error) {
     return { error: String((error as Error)?.message ?? error) };
   }
-}
-
-/** Writes the record and preserves the failure symptom at its production call site. */
-export function writeOpsReviewRecordAndLog(stateDir: string, target: Parameters<typeof opsReviewRecordPath>[1], record: OpsReviewRecord,
-  log: (step: string, extra: Record<string, unknown>) => void): { path: string } | { error: string } {
-  const result = writeOpsReviewRecord(stateDir, target, record);
-  if ("error" in result) log("review.record_write_failed", { pr_number: target.prNumber ?? null,
-    head_sha: target.headSha, reason: result.error });
-  return result;
 }
 
 export type OpsReviewRecordRead = { status: "found"; record: OpsReviewRecord } | { status: "absent" } | { status: "unreadable"; reason: string };
@@ -3816,8 +3819,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   const opsRecordBody = task.catalog !== "ops" ? undefined : opsReviewRecord({ taskId: task.id, prUrl, headSha,
     state: verdict.state, decisionDigest, criteria: verdict.criteria, reasons, findings: findingCapture.findings });
   const opsRecord = opsRecordBody === undefined ? undefined
-    : writeOpsReviewRecordAndLog(dirname(args.ledgerPath), { owner, repo, prNumber: reviewPrNumber(prUrl), headSha }, opsRecordBody,
-      (step, fields) => log(step, fields));
+    : writeOpsReviewRecord(dirname(args.ledgerPath), { owner, repo, prNumber: reviewPrNumber(prUrl), headSha }, opsRecordBody);
+  if (opsRecord !== undefined && "error" in opsRecord) log("review.record_write_failed", { pr_number: reviewPrNumber(prUrl), head_sha: headSha, reason: opsRecord.error });
   const reviewPostedRow = {
     context: REVIEW_CONTEXT,
     state: verdict.state,
