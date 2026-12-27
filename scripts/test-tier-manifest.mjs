@@ -265,8 +265,11 @@ function reportTierDeadline(tier, files, deadlineMs, log) {
  *  artifact, not a completed wall-time measurement. Install and retry time are outside these walls. */
 export const SLOW_TIER_WORKERS = 3;
 
-/** W1-T11206 — the largest predicted shard makespan may use this share of the job ceiling. */
-export const SLOW_TIER_HEADROOM = 0.6;
+/** W1-T11206 — the largest predicted shard makespan may use this share of the job ceiling. The share decides how long a
+ *  pull request waits, not only whether a shard is cancelled: at 0.6 the count was the fewest shards under 21 minutes, so
+ *  the slowest one ran 24 while the next-longest job of the same run took 14 (2026-12-27, run 52115265839). 0.4 plans
+ *  for those 14. The same tests run, so the load on the runners grows only by each extra job's minute of setup. */
+export const SLOW_TIER_HEADROOM = 0.4;
 
 /**
  * W1-T11206 — THE SLOW TIER'S SHARD COUNT IS DERIVED, NOT HARD-CODED. Two shards held 164 serial
