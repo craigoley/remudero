@@ -1261,7 +1261,7 @@ export function main(argv, { spawn = spawnSync, env = process.env, log = (line) 
   // `quiet` is a leak-locating re-run whose output and durations nobody wants. A role other than
   // "rest" writes its durations beside the main file (shard-1.pool.json), because the reporter
   // rewrites its destination and two children would otherwise erase each other's evidence.
-  const spawnTestFiles = (files, { pool = false, quiet = false, role = "rest", bounded = false, deadlineMs, onCut, failures = false } = {}) => {
+  const spawnTestFiles = (files, { pool = false, quiet = false, role = "rest", bounded = false, deadlineMs, onCut, onFailedFiles, failures = false } = {}) => {
     // TAP on stdout always: test-with-retry parses this output, and Node 24 no longer defaults a
     // piped run to TAP. Reporters pair with destinations in order, so the duration reporter follows.
     const testArgs = ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test-reporter=tap", "--test-reporter-destination=stdout"];
@@ -1299,7 +1299,7 @@ export default async function* perAttempt(source) {
     // plan-reading candidates are judged the same way as the pool ladder.
     const prefix = role === "rest" ? "test-tier-manifest" : "pure-test-pool";
     // W1-T9426: a leak-locate probe carries a deadline measured from the full pool run.
-    if (!failures && !onCut) return spawnJudgedRun(files, { spawn, cwd: root, args: testArgs, pool, quiet, role, prefix, log, deadlineMs });
+    if (!failures && !onCut) return spawnJudgedRun(files, { spawn, cwd: root, args: testArgs, pool, quiet, role, prefix, log, deadlineMs, onFailedFiles });
     // W1-T11206: the job-log API keeps only the last ~5,000 lines, so a slow-tier run's failures are
     // named again as its final output. W1-T18318: a fast-tier run names them only when its deadline cut it.
     const failuresDir = mkdtempSync(join(tmpdir(), "rmd-failing-tests-"));
@@ -1317,7 +1317,7 @@ export default async function* perAttempt(source) {
           { cwd: root, stdio: "inherit", env }, { deadlineMs, log });
         status = deadlineMs > 0 && result.error?.code === "ETIMEDOUT" ? RUN_PAST_DEADLINE : result.status ?? 1;
       } else {
-        status = spawnJudgedRun(files, { spawn, cwd: root, args, pool, quiet, role, prefix, log, deadlineMs });
+        status = spawnJudgedRun(files, { spawn, cwd: root, args, pool, quiet, role, prefix, log, deadlineMs, onFailedFiles });
       }
       let text = "";
       try {
