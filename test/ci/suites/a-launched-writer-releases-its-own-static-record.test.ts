@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import fs, { lstatSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { constants, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { spawnWithStaticRecordName } from "#src/lib/static-record-launch.js";
+import { HOST_SCRATCH_RMD_DIR, sharedTestSlotDir, spawnWithStaticRecordName } from "#src/lib/static-record-launch.js";
 import { TEST_SLOT_DIR_ENV, TEST_SLOT_PARENT_ENV } from "#src/lib/test-slot.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -221,4 +221,24 @@ test("the CLI reports usage and an unavailable executable with distinct statuses
   assert.ok(failed.stderr.includes(`static-record-launch: could not start ${JSON.stringify(missing)}`), failed.stderr);
   assert.match(failed.stderr, /ENOENT/);
   assert.deepEqual(readdirSync(f.dir), []);
+});
+
+test("the default slot directory probe falls back on ENOENT and uses host scratch when present", t => {
+  const { dir } = fixture(t);
+  const scratch = join(dir, "host-scratch");
+  const realStat = fs.statSync;
+  // Redirect just the host scratch lookup so the default probe uses real stats on either host.
+  const stat = t.mock.method(fs, "statSync", (...args: Parameters<typeof fs.statSync>) => {
+    const [path, options] = args;
+    return realStat(path === HOST_SCRATCH_RMD_DIR ? scratch : path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(sharedTestSlotDir({}), { dir: "/tmp/rmd-test-slots", scope: "local" });
+    mkdirSync(scratch);
+    assert.deepEqual(sharedTestSlotDir({}), { dir: join(HOST_SCRATCH_RMD_DIR, "test-slots"), scope: "host-scratch" });
+  } finally {
+    stat.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
