@@ -396,6 +396,20 @@ function boundKindViolations({ changed, readHead, readBase }) {
   return findings(readHead, head).filter((finding) => !inherited.has(finding));
 }
 
+const UNUSED_IMPORTS_CHILD = fileURLToPath(new URL("./unused-imports.mjs", import.meta.url));
+
+/** W1-T19441: each unused import and local this branch adds, as CodeQL counts them on main after the merge. The compiler
+ *  loads the changed files' whole import graph, so it runs in a child and only for a diff that changes source: the child
+ *  itself says which files count. */
+export function unusedImportViolations({ root, changed, mergeBase, spawn = spawnSync }) {
+  if (!existsSync(UNUSED_IMPORTS_CHILD) || !changed.some((p) => /^(?:src|scripts|packages)\/.+\.(?:ts|mjs)$/.test(p))) return { violations: [], unmeasured: null };
+  const run = spawn(process.execPath, [UNUSED_IMPORTS_CHILD, "--root", root, "--base", mergeBase], { encoding: "utf8" });
+  if (run.status === 0) return { violations: [], unmeasured: null };
+  if (run.status !== 1) return { violations: [], unmeasured: (run.stderr || String(run.error ?? `exit ${run.status}`)).trim().split("\n").at(-1) };
+  return { unmeasured: null, violations: run.stdout.trim().split("\n")
+    .map((line) => `unused-import: ${line} — remove it; node scripts/unused-imports.mjs --fix removes the imports`) };
+}
+
 const CI_YAML_PATH = ".github/workflows/ci.yml";
 
 /** W1-T5737: a push that edits ci.yml, package.json or the parity baseline must leave every script gate ci.yml runs
@@ -3231,6 +3245,10 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     const reach = values["counts-only"] ? runTaskImporterCount({ root, changed, ...readers, ...(snapshot
       ? { snapshot } : { mainSince: { mergeBase, ref: values.base } }) }) : { violations: [], unmeasured: null };
     violations = [...violations, ...reach.violations];
+    // A snapshot has no history to compare with, and the run it was taken from has already asked.
+    const unused = snapshot ? { violations: [], unmeasured: null } : unusedImportViolations({ root, changed, mergeBase });
+    violations.push(...unused.violations);
+    if (unused.unmeasured !== null) console.error(`census-precheck: unused imports not counted: ${unused.unmeasured}`);
     // A count that was not made leaves no verdict to log, as a precheck that could not measure does.
     if (violations.length > 0 || reach.unmeasured === null) {
       logCensusCounts(process.env.RMD_CENSUS_COUNTS_LOG, violations.length === 0, performance.now() - countsStartedAt);

@@ -74,6 +74,7 @@ export const CALIBRATION_ALPHA = 0.05;
 /** The Wilson interval's z: a 95% interval. */
 const WILSON_Z = 1.96;
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_CASE_ATTEMPTS = 3;
 
 export type CalibrationCaseKind = "escaped-defect" | "control";
 export type CalibrationMetric = "control-false-fail" | "escaped-detection";
@@ -418,6 +419,19 @@ export function calibrationRunFromRow(row: Record<string, unknown>): Calibration
   };
 }
 
+/** Case/model pairs in one epoch that have a verdict or have used all their attempts. */
+export function finishedCalibrationPairs(runs: readonly CalibrationRun[]): Set<string> {
+  const finished = new Set<string>();
+  const attempts = new Map<string, number>();
+  for (const run of runs) {
+    const key = `${run.caseId}\0${modelKey(run)}`;
+    const count = (attempts.get(key) ?? 0) + 1;
+    attempts.set(key, count);
+    if (run.verdict !== null || count >= MAX_CASE_ATTEMPTS) finished.add(key);
+  }
+  return finished;
+}
+
 /** A rate over its count, with a 95% Wilson interval; `rate` and the bounds are null on an empty count. */
 export interface CalibrationRate {
   cases: number;
@@ -621,9 +635,9 @@ export function incidentRoleOf(model: CalibrationModel, incidents: readonly Cali
 }
 
 /**
- * Whether the current epoch must be kept over new escaped defects: a diverged model has a case it has not run, and its
- * pair with a baseline model is undecided on that case's metric. No count or bound is added: once the pair is decided,
- * or the diverged model has run every case, the 20-escaped-defect rule applies as it always did.
+ * Whether the current epoch must be kept over new escaped defects: a diverged model has a case with attempts left
+ * and no verdict, and its pair with a baseline is undecided on that case's metric. Once the pair is decided or all
+ * of the diverged model's cases are finished, the 20-escaped-defect rule applies.
  */
 export function incidentHoldsEpoch(
   epoch: Pick<CalibrationEpoch, "cases">,
@@ -758,7 +772,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   const allRuns = prior.cases.map(calibrationRunFromRow).filter((r): r is CalibrationRun => r !== undefined);
   const recordedAll = (n: number) => decidedFromResultRows(prior.results, n);
   // W1-T16293: a model under an open divergence incident is measured only on the frozen cases, so a new epoch is not frozen
-  // over its unrun cases while its pair with a baseline model is undecided.
+  // over its unfinished cases while its pair with a baseline model is undecided.
   const incidents = deps.capacity === undefined || deps.divergenceIncidents === undefined ? [] : await deps.divergenceIncidents();
   let incidentHold = false;
   if (epoch !== undefined && incidents.length > 0 && newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS) {
@@ -766,7 +780,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
     const heldRuns = allRuns.filter((r) => r.epoch === held.epoch);
     incidentHold = incidentHoldsEpoch(held, models, incidents,
       withRecordedDecisions(calibrationPairDecisions(held, models, heldRuns), recordedAll(held.epoch)),
-      new Set(heldRuns.map((r) => `${r.caseId}\0${r.provider}:${r.model}`)));
+      finishedCalibrationPairs(heldRuns));
   }
   // The pass that freezes an epoch starts none of its cases: the protocol is registered strictly before the first one.
   const frozeThisPass = newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS && !incidentHold;
@@ -781,7 +795,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   }
   const current = epoch;
   const runs = allRuns.filter((r) => r.epoch === current.epoch);
-  const done = new Set(runs.map((r) => `${r.caseId}\0${r.provider}:${r.model}`));
+  const unavailableThisPass = finishedCalibrationPairs(runs);
   const nowMs = deps.clock.now();
   // The evaluator cap spans epochs: every cash case of the last 7 days counts, an unread cost at its reservation.
   let cashSpent = allRuns.filter((r) => billingOf(r) === "cash" && Date.parse(r.at) > nowMs - EVALUATOR_CAP_WINDOW_DAYS * DAY_MS)
@@ -797,7 +811,8 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
       if (ran >= startable) break;
       const billing = billingOf(model);
       const underIncident = billing === "subscription" ? incidentRoleOf(model, incidents) : undefined;
-      if (done.has(`${c.caseId}\0${modelKey(model)}`)) continue;
+      const pairKey = `${c.caseId}\0${modelKey(model)}`;
+      if (unavailableThisPass.has(pairKey)) continue;
       // A refusal blocks its own lane only: an idle-gate refusal never blocks a model under an incident, nor the reverse.
       if (underIncident === undefined ? blocked.has(billing) : blockedIncidentProviders.has(model.provider)) continue;
       if (!modelNeedsMetric(model, metricOf(c.kind), decisions, models)) continue;
@@ -835,7 +850,8 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
       };
       deps.log(calibrationCaseRow(run));
       runs.push(run);
-      done.add(`${c.caseId}\0${modelKey(model)}`);
+      // A retry can start on the next pass, which rebuilds this set from the ledger.
+      unavailableThisPass.add(pairKey);
       ran += 1;
       decisions = withRecordedDecisions(calibrationPairDecisions(current, models, runs), recorded);
     }
