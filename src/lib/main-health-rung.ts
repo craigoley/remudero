@@ -26,6 +26,7 @@ import {
   RATIFIED_BASELINE_RATCHET_REPAIRS,
   type RatifiedBaselineRatchetScript,
   CHECKOUT_STALLED_TWICE,
+  checkJobId,
   classifyCiInfrastructureFailure,
   dedupeRollupByLatestAttempt,
   enrichMainHealthObservation,
@@ -798,7 +799,7 @@ export function restMainProbes(owner: string, repo: string, fetch: GhApiFetcher)
       const runId = run.id as number;
       const runUrl = typeof run.html_url === "string" ? run.html_url : undefined;
       const completed = String(run.status ?? "").toLowerCase() === "completed";
-      const jobs = rollupFromJobs((await fetch(["api", `${repoPath}/actions/runs/${runId}/jobs?per_page=100`])) as WorkflowJobsResponse);
+      const jobs = rollupFromJobs((await fetch(["api", `${repoPath}/actions/runs/${runId}/jobs?per_page=${RUN_JOBS_PAGE_SIZE}`])) as WorkflowJobsResponse);
       return { status: completed ? "completed" : "running", runId, ...(runUrl ? { runUrl } : {}), jobs };
     },
     async release(probe) {
@@ -1452,6 +1453,9 @@ interface WorkflowJobsResponse {
   }>;
 }
 
+/** A run's jobs are read as one page. A full page may leave a failed job out. */
+const RUN_JOBS_PAGE_SIZE = 100;
+
 /** W1-T5490 — one completed run's jobs, shaped as rollup entries so the same judgment and the same
  *  job-id evidence reader ({@link checkJobId} via `externalId`) apply to fallback evidence. */
 function rollupFromJobs(response: WorkflowJobsResponse | undefined): RollupCheckEntry[] {
@@ -1689,18 +1693,22 @@ export function buildMainHealthRung(
   const logPending = (verdict: EscalationConfirmation, extra: Record<string, unknown> = {}): void =>
     deps.log(ESCALATION_CONFIRMATION_PENDING_STEP, { ...verdict, ...extra });
   const stalledRuns = new Map<string, boolean>();
-  /** True when every red required check is a test gate whose failed shards all stalled in checkout, so no code was judged.
-   *  Anything else, an unreadable shard log included, answers false and is handled as a red. */
+  /** A re-run hides what the first attempt failed on, so only a first attempt can show that nothing else failed. */
+  const onFirstAttempt = (run: MainHealthRunHistoryEntry): boolean => (run.runAttempt ?? 1) <= 1;
+  /** True when nothing failed but test gates and the shards that stalled in checkout, so no code was judged. The gates in `failing` are
+   *  the red ones; any other failed job, a shard still running or an unreadable shard log answers false and is handled as a red. */
   const onlyStalledCheckouts = async (sha: string, jobs: readonly RollupCheckEntry[], failing: readonly string[]): Promise<boolean> => {
-    const latest = dedupeRollupByLatestAttempt([...jobs]);
     const conclusionOf = (entry: RollupCheckEntry): string => String(entry.conclusion ?? entry.state ?? "").toUpperCase();
-    const shards = failing.map((name) => {
-      const shardOf = CI_MATRIX_AGGREGATORS.find((a) => a.aggregator === name)?.constituent;
-      return shardOf ? latest.filter((entry) => shardOf.test(entry.name ?? "") && REQUIRED_CHECK_FAIL.has(conclusionOf(entry))) : [];
-    });
-    if (!deps.readCiFailures || shards.length === 0 || shards.some((red) => red.length === 0 || red.some((entry) => conclusionOf(entry) !== "FAILURE"))) return false;
-    const red = shards.flat();
-    const key = `${sha}:${red.map((entry) => `${entry.name}#${entry.checkRunId ?? ""}`).sort().join(",")}`;
+    const gates = CI_MATRIX_AGGREGATORS.filter((gate) => failing.includes(gate.aggregator));
+    if (!deps.readCiFailures || !failing.every((name) => gates.some((gate) => gate.aggregator === name))) return false;
+    const latest = dedupeRollupByLatestAttempt([...jobs]);
+    const failed = latest.filter((entry) => REQUIRED_CHECK_FAIL.has(conclusionOf(entry)));
+    const shardsOf = (gate: (typeof gates)[number], entries: readonly RollupCheckEntry[]) => entries.filter((entry) => gate.constituent.test(entry.name ?? ""));
+    const red = gates.flatMap((gate) => shardsOf(gate, failed));
+    if (gates.some((gate) => shardsOf(gate, failed).length === 0 || shardsOf(gate, latest).some((shard) => conclusionOf(shard) === "")) ||
+      failed.some((entry) => conclusionOf(entry) !== "FAILURE" || (!red.includes(entry) && !failing.includes(entry.name ?? "")))) return false;
+    // An older run's jobs carry a job id and no check-run id: the id tells two runs of one commit apart.
+    const key = `${sha}:${red.map((entry) => `${entry.name}#${checkJobId(entry) ?? entry.checkRunId ?? ""}`).sort().join(",")}`;
     const known = stalledRuns.get(key);
     if (known !== undefined) return known;
     try {
@@ -1708,8 +1716,12 @@ export function buildMainHealthRung(
       // The reader does not throw for a log it could not read: the text is empty, or it is the check's annotations, which can name
       // the stall and leave out another cause. Only text read from every shard's own log answers, and only that answer is kept.
       if (read.length !== red.length || !read.every((failure) => failure.tailSource === "log" && failure.logTail.trim() !== "")) return false;
-      const stalled = read.every((failure) =>
-        classifyCiInfrastructureFailure({ conclusion: failure.conclusion, logTail: failure.logTail }) === CHECKOUT_STALLED_TWICE);
+      // The log alone has to show the stall, and the shard's annotations may name nothing beside it.
+      const stalled = read.every((failure) => {
+        const annotated = [failure.logTail, ...(failure.annotations ?? []).map((annotation) => annotation.message)].join("\n");
+        return [failure.logTail, annotated].every((logTail) =>
+          classifyCiInfrastructureFailure({ conclusion: failure.conclusion, logTail }) === CHECKOUT_STALLED_TWICE);
+      });
       stalledRuns.set(key, stalled);
       return stalled;
     } catch (error) {
@@ -1812,7 +1824,7 @@ export function buildMainHealthRung(
     const cached = runHistoryCache?.jobsByRunId.get(jobsKey);
     if (cached) return cached;
     const jobs = rollupFromJobs(
-      (await deps.fetch(["api", `repos/${owner}/${repo}/actions/runs/${run.runId}/jobs?per_page=100`])) as WorkflowJobsResponse,
+      (await deps.fetch(["api", `repos/${owner}/${repo}/actions/runs/${run.runId}/jobs?per_page=${RUN_JOBS_PAGE_SIZE}`])) as WorkflowJobsResponse,
     );
     if (!mainRunIsInProgress(run) || judgedRollup(jobs, required).every(jobConcluded)) runHistoryCache?.jobsByRunId.set(jobsKey, jobs);
     return jobs;
@@ -2087,7 +2099,7 @@ export function buildMainHealthRung(
       const jobs =
         runHistoryCache?.jobsByRunId.get(jobsKey) ??
         rollupFromJobs(
-          (await deps.fetch(["api", `repos/${owner}/${repo}/actions/runs/${run.runId}/jobs?per_page=100`])) as WorkflowJobsResponse,
+          (await deps.fetch(["api", `repos/${owner}/${repo}/actions/runs/${run.runId}/jobs?per_page=${RUN_JOBS_PAGE_SIZE}`])) as WorkflowJobsResponse,
         );
       runHistoryCache?.jobsByRunId.set(jobsKey, jobs);
       if (judgedRollup(jobs, required).length === 0) continue;
@@ -3109,15 +3121,6 @@ export function buildMainHealthRung(
       const judgedAgainst = required.size > 0 ? required : undefined;
       const judging = { cancelledIsPending: true } as const;
       let observation = mainHealthFromRollup(sha, rollup, judgedAgainst, undefined, judging);
-      if (observation.state === "red" && (await onlyStalledCheckouts(sha, rollup, observation.failingChecks))) {
-        observation = { ...observation, state: "undetermined", failingChecks: [],
-          reason: `no code was judged: ${observation.failingChecks.join(", ")} failed only because a shard's checkout stalled twice` };
-      }
-      // W1-T15908: the head's required checks' own conclusion, before the tripwire (a separate workflow) can turn it red.
-      const headCiState = observation.state === "green" || observation.state === "red" ? observation.state : undefined;
-      // W1-T4472 (ii): apply before `advisoryFailing` so red tripwire counts once, as genuine red,
-      // rather than also as advisory (it is never in `required`).
-      observation = withTripwireOverride(observation, rollup);
       // W1-T5490/W1-T5630: share fallback/guard history with red enrichment; cache per
       // {@link runHistoryCacheKey} until MAIN_HEALTH_RUN_HISTORY_TTL_MS on the injected clock.
       // Negative age or unreadable data refetches.
@@ -3150,6 +3153,17 @@ export function buildMainHealthRung(
           });
         }
       }
+      const headRuns = (runHistory ?? []).filter((run) => run.headSha === sha);
+      if (observation.state === "red" && headRuns.length > 0 && headRuns.every(onFirstAttempt) &&
+        (await onlyStalledCheckouts(sha, rollup, observation.failingChecks))) {
+        observation = { ...observation, state: "undetermined", failingChecks: [],
+          reason: `no code was judged: ${observation.failingChecks.join(", ")} failed only because a shard's checkout stalled twice` };
+      }
+      // W1-T15908: the head's required checks' own conclusion, before the tripwire (a separate workflow) can turn it red.
+      const headCiState = observation.state === "green" || observation.state === "red" ? observation.state : undefined;
+      // W1-T4472 (ii): apply before `advisoryFailing` so red tripwire counts once, as genuine red,
+      // rather than also as advisory (it is never in `required`).
+      observation = withTripwireOverride(observation, rollup);
       // W1-T5490 (a): a head whose required runs were all cancelled by the next push, or are still
       // pending, concluded nothing — the latest COMPLETED main run that carries required checks
       // decides instead. `decidedBySha` names which commit's evidence the verdict rests on.
@@ -3219,7 +3233,8 @@ export function buildMainHealthRung(
             continue;
           }
           const fallback = mainHealthFromRollup(sha, jobs, judgedAgainst, undefined, judging);
-          const stalled = fallback.state === "red" && (await onlyStalledCheckouts(run.headSha, jobs, fallback.failingChecks));
+          const stalled = fallback.state === "red" && onFirstAttempt(run) && jobs.length < RUN_JOBS_PAGE_SIZE &&
+            (await onlyStalledCheckouts(run.headSha, jobs, fallback.failingChecks));
           if (stalled) stalledCheckoutRuns += 1;
           if (fallback.state === "undetermined" || stalled) {
             // A running commit with a required check still going decides nothing YET: remembered, and the

@@ -21,7 +21,7 @@ import test from "node:test";
 import { fetchCiFailures } from "#src/lib/tick-read-worker.js";
 import { buildMainHealthRung, type MainHealthRungDeps } from "../src/lib/main-health-rung.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { BASE_RED_STOOD_DOWN_STEP, mainLatestRunFromLedger, runSweep, type OpenPrView } from "./helpers/sweep-test.js";
+import { BASE_RED_STOOD_DOWN_STEP, mainLatestRunFromLedger, runSweep, type OpenPrView, type RollupCheckEntry } from "./helpers/sweep-test.js";
 
 const HEAD = "a".repeat(40);
 const PARENT = "b".repeat(40);
@@ -30,7 +30,7 @@ const ELDER = "d".repeat(40);
 const NOW = Date.parse("2026-10-10T17:00:00Z");
 const ago = (minutes: number) => new Date(NOW - minutes * 60_000).toISOString();
 
-type Check = { name: string; status: string; conclusion: string | null };
+type Check = { name: string; status: string; conclusion: string | null; id?: number };
 const check = (name: string, conclusion: string | null): Check => ({ name, conclusion, status: conclusion ? "completed" : "in_progress" });
 
 interface Run {
@@ -41,6 +41,7 @@ interface Run {
   conclusion: string | null;
   run_started_at?: string;
   updated_at?: string;
+  run_attempt?: number;
 }
 const run = (id: number, name: string, head_sha: string, conclusion: string | null, times: Partial<Run> = {}): Run => ({
   id, name, head_sha, status: conclusion ? "completed" : "in_progress", conclusion, ...times,
@@ -62,7 +63,7 @@ interface World {
   runs: Run[];
   jobs: Record<number, Check[]>;
   commits: ReadonlyArray<[string, number]>;
-  /** Each red shard's log; a shard left out could not be read. */
+  /** Each red shard's log, by name or by `job:<id>`; a shard left out could not be read. */
   logs?: Record<string, string>;
   /** Replaces the fake reader that answers from {@link logs}. */
   readCiFailures?: MainHealthRungDeps["readCiFailures"];
@@ -98,11 +99,13 @@ function harness(world: World) {
       rows.push({ step, ...extra });
     },
     readRequiredChecks: () => REQUIRED,
-    ...(world.readCiFailures ? { readCiFailures: world.readCiFailures } : world.logs ? { readCiFailures: (rollup: readonly { name?: string; conclusion?: string }[] | undefined) => {
+    ...(world.readCiFailures ? { readCiFailures: world.readCiFailures } : world.logs ? { readCiFailures: (rollup: readonly RollupCheckEntry[] | undefined) => {
       if (world.logReadError !== undefined) throw new Error(world.logReadError);
-      return (rollup ?? []).flatMap(({ name = "" }) => world.logs![name] === undefined ? [] : [{ name, conclusion: "FAILURE", logTail: world.logs![name]!,
-        // The production reader never throws: a log it could not read comes back as an empty tail with its cause.
-        ...(world.logs![name] === "" ? { logUnavailable: { kind: "fetch-failed" as const, detail: "HTTP 502" } } : { tailSource: "log" as const }) }]);
+      // As the production reader answers: one entry a check, and a log it could not read is an empty tail with its cause.
+      return (rollup ?? []).map(({ name = "", conclusion, externalId }) => {
+        const logTail = world.logs![externalId ?? name] ?? world.logs![name] ?? "";
+        return { name, conclusion, logTail, ...(logTail === "" ? { logUnavailable: { kind: "fetch-failed" as const, detail: "HTTP 502" } } : { tailSource: "log" as const }) };
+      });
     } } : {}),
   });
   return {
@@ -305,16 +308,61 @@ test("main stalled checkout criterion 2: an older real red still stands behind a
 
 test("main stalled checkout criterion 3: a run with any other cause or an unread shard log is red as before", async () => {
   const second = [...STALLED_CI, check("coverage-shard (9/24)", "failure")];
+  const both = { "coverage-shard (7/24)": STALLED, "coverage-shard (9/24)": STALLED };
+  const ciShard = check("ci-shard (3/8)", "failure");
+  const without = (name: string) => STALLED_CI.filter((entry) => entry.name !== name);
   for (const [why, over] of [
     ["another shard failed a test", { headChecks: second, logs: { "coverage-shard (7/24)": STALLED, "coverage-shard (9/24)": "not ok 1 - real" } }],
     ["another shard's log could not be read", { headChecks: second, logs: { "coverage-shard (7/24)": STALLED } }],
     ["another gate is red", { headChecks: [...STALLED_CI, check("lint-plan", "failure")] }],
-    ["another shard timed out", { headChecks: [...STALLED_CI, check("coverage-shard (9/24)", "timed_out")] }],
+    ["another shard timed out", { headChecks: [...STALLED_CI, check("coverage-shard (9/24)", "timed_out")], logs: both }],
     ["no shard is named", { headChecks: STALLED_CI.slice(0, 3) }],
+    ["another gate's shard failed while that gate is queued", { headChecks: [...without("ci"), check("ci", null), ciShard] }],
+    ["another gate's shard failed before that gate registered", { headChecks: [...without("ci"), ciShard] }],
+    ["another gate's shard failed and that gate was cancelled", { headChecks: [...without("ci"), check("ci", "cancelled"), ciShard] }],
+    ["a check that is not required failed", { headChecks: [...STALLED_CI, check("test-slow-plan", "failure")] }],
+    ["a sibling shard still runs", { headChecks: [...STALLED_CI, check("coverage-shard (9/24)", null)] }],
+    ["the gate itself timed out", { headChecks: [...without("coverage-ratchet"), check("coverage-ratchet", "timed_out")] }],
+    ["an earlier attempt of the run is hidden", { runs: [{ ...run(3, "CI", HEAD, "failure"), run_attempt: 2 }, run(1, "CI", GRANDPARENT, "success")] }],
+    ["the head's second attempt has unreadable jobs", { jobs: { 1: GREEN_CI }, runs: [{ ...run(3, "CI", HEAD, "failure"), run_attempt: 2 }, run(1, "CI", GRANDPARENT, "success")] }],
+    ["the reader answers nothing", { readCiFailures: () => undefined }],
+    ["the head's run is not in the history", { runs: [run(1, "CI", GRANDPARENT, "success")] }],
   ] as Array<[string, Partial<World>]>) {
     const observed = await observeOnce(stalledWorld(over));
     assert.deepEqual([observed.state, observed.decided_by_sha], ["red", HEAD], why);
   }
+});
+
+test("main stalled checkout criterion 3: an older run that a re-run or a full page of jobs leaves unclear stays red", async () => {
+  const page = [...STALLED_CI, ...Array.from({ length: 100 - STALLED_CI.length }, (_, i) => check(`job ${i}`, "success"))];
+  const again = { runs: [run(3, "CI", HEAD, "failure"), { ...run(2, "CI", PARENT, "failure"), run_attempt: 2 }, run(1, "CI", GRANDPARENT, "success")] };
+  for (const [why, over, state] of [
+    ["a second attempt", again, "red"],
+    ["a full page of jobs", { jobs: { 3: STALLED_CI, 2: page, 1: GREEN_CI } }, "red"],
+    ["control: one job fewer than a page", { jobs: { 3: STALLED_CI, 2: page.slice(0, 99), 1: GREEN_CI } }, "green"],
+  ] as Array<[string, Partial<World>, string]>) {
+    const observed = await observeOnce(stalledWorld(over));
+    assert.deepEqual([observed.state, observed.decided_by_sha], [state, state === "red" ? PARENT : GRANDPARENT], why);
+  }
+});
+
+test("main stalled checkout criterion 3: one run's stall does not answer for another run of the same commit", async () => {
+  const jobs = (id: number) => STALLED_CI.map((entry) => entry.name.startsWith("coverage-shard") ? { ...entry, id } : entry);
+  const observed = await observeOnce(stalledWorld({
+    runs: [run(3, "CI", HEAD, "failure"), run(4, "CI", PARENT, "failure"), run(2, "CI", PARENT, "failure"), run(1, "CI", GRANDPARENT, "success")],
+    jobs: { 3: STALLED_CI, 4: jobs(74), 2: jobs(72), 1: GREEN_CI },
+    logs: { "coverage-shard (7/24)": STALLED, "job:72": "not ok 1 - real" },
+  }));
+  assert.deepEqual([observed.state, observed.decided_by_sha], ["red", PARENT]);
+});
+
+test("main stalled checkout criterion 3: a second cause that only the shard's annotations name keeps the run red", async () => {
+  const lost = "The hosted runner lost communication with the server.";
+  const world = (annotations: string[], logTail = STALLED) => stalledWorld({ readCiFailures: (rollup) => (rollup ?? []).map(({ name = "", conclusion }) =>
+    ({ name, conclusion, logTail, tailSource: "log" as const, annotations: annotations.map((message) => ({ message, from_passing_test: false })) })) });
+  assert.equal((await observeOnce(world([...STALLED.split("\n"), lost]))).state, "red");
+  assert.equal((await observeOnce(world(STALLED.split("\n")))).state, "green", "control: the stall's own annotations");
+  assert.equal((await observeOnce(world(STALLED.split("\n"), STALLED.split("\n")[0]))).state, "red", "a log cut short is not completed from the annotations");
 });
 
 test("main stalled checkout criterion 3: a stalled shard whose log could not be read is red only until the log is read", async () => {
