@@ -117,7 +117,7 @@ if (!isMainThread) {
     return { thread, receive, read: (method = "load") => { thread.postMessage(method); return receive("read"); } };
   }
 
-  test("test/a-thread-parses-a-pinned-plan-only-when-it-first-reads-one.test.ts: only the reader parses and it equals an eager parse", { timeout: 10_000 }, async (t) => {
+  test("W1-T17039 criterion 1: decode count is observed from the second publication's reader message", { timeout: 10_000 }, async (t) => {
     const f = fixture(t);
     const reader = spawn(t, f.path, { kind: "remudero-read-model-views", lane: "fast" });
     const idle = spawn(t, f.path, { kind: "remudero-read-model-integrity" });
@@ -143,7 +143,8 @@ if (!isMainThread) {
     assert.equal(typeof row.extra.parseMs, "number");
     assert.equal((await reader.read("plan")).decodes, 1);
     f.publish("first", texts);
-    assert.equal((await reader.receive("received", "first")).decodes, 1);
+    const republished = await reader.receive("received", "first");
+    assert.equal(republished.decodes, 1);
     assert.equal((await idle.receive("received", "first")).decodes, 0);
     assert.equal((await reader.read()).decodes, 1);
     assert.equal(f.rows.length, 1);

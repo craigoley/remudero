@@ -29,6 +29,8 @@
 # above the window's total; G-17 prints no retro row while calibration counts one retro run at $0.000.
 # R149: the type table holds 40 runs / $36.665 / 677 turns and the class table 37 / $29.744 / 609; the gap of 3 runs, $6.921 and
 # 68 turns names no run the gather prints. The 33 union ships price $48.089 / 600 turns against the window's $36.665.
+# R150: the type and class tables agree (40 runs, $24.756 against $24.755, 106 turns each), the first cycle since R147 without a gap;
+# a quiet window is not a repaired writer (DR-18(i)). The 33 union ships price $31.462 / 229 turns against the window's $24.756.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open

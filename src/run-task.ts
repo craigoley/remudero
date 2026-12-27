@@ -1158,6 +1158,7 @@ import {
   type SkillLifecycleAction,
   fileRatificationBatch,
   fileRatificationDraft,
+  RatificationDraftRefusedError,
   stampDraftedPriority,
   hostInboxDraftIndexMode,
   joinedRatificationPrBody,
@@ -3196,6 +3197,7 @@ export function handedOffHeadRiskJudge(
           inputBudgetChars: (tier1Chars) =>
             riskJudgeDiffInputBudget(resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot))))(tier1Chars),
         },
+        wholeChange: readViewOnce, // W1-T19380
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
         headFiles,
@@ -39662,6 +39664,8 @@ async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<ty
   }
   const ledgerPath = ledgerPathFor(deps.config ?? loadConfig());
   const startedAt = (deps.clock ?? systemClock).iso();
+  const eachRunId = `APPROVE-EACH-${startedAt}`;
+  const refused = new Set<string>();
   const shared = { ...deps, proofAnswers: new Map() satisfies ProofAnswers };
   return approveEach(ids, {
     approve: async (group) => {
@@ -39670,15 +39674,22 @@ async function approveEachCommand(ids: string[], deps: NonNullable<Parameters<ty
         const code = group.length === 1 ? await approveCommand([...group], shared) : await approveBatchCommand([...group], { ...shared, progress });
         return { code, pushed: progress.pushed };
       } catch (error) {
-        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts.
+        // deliberate: the failed run already recorded its own error; the group is tried again in smaller parts. A group's
+        // error row is no one draft's answer, so each draft it names gets its own, as an approve of that draft alone writes.
+        if (group.length > 1 && error instanceof RatificationDraftRefusedError) {
+          for (const [id, reason] of error.refusals) {
+            refused.add(id);
+            appendLedger(ledgerPath, { run_id: eachRunId, task_id: id, step: "approve.error", lane: "approve", error: reason });
+          }
+        }
         console.error(`rmd approve --each: ${JSON.stringify(String((error as Error)?.message ?? error))}`);
         return { code: 1, pushed: progress.pushed };
       }
     },
-    settled: (group) => new Set(readLedgerLines(ledgerPath).flatMap((row) =>
+    settled: (group) => new Set([...group.filter((id) => refused.has(id)), ...readLedgerLines(ledgerPath).flatMap((row) =>
       (row.step === "ratify.approved" || row.step === "ratify.approve_refused") && typeof row.ts === "string" && row.ts >= startedAt &&
-        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])),
-    note: (step, extra) => appendLedger(ledgerPath, { run_id: `APPROVE-EACH-${startedAt}`, task_id: "BATCH", step, lane: "approve", ...extra }),
+        typeof row.task_id === "string" && group.includes(row.task_id) ? [row.task_id] : [])]),
+    note: (step, extra) => appendLedger(ledgerPath, { run_id: eachRunId, task_id: "BATCH", step, lane: "approve", ...extra }),
   });
 }
 

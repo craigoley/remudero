@@ -35,6 +35,7 @@ PATTERNS=(
   'AIza[0-9A-Za-z_-]{35}'                               # Google API key
   'sk_live_[0-9A-Za-z]{24,}'                            # Stripe live secret key
   'npm_[A-Za-z0-9]{36}'                                 # npm access token
+  'sk-(ant-[0-9A-Za-z_-]{12}|proj-[0-9A-Za-z_-]{11})[0-9A-Za-z_-]*' # Claude or OpenAI key, as short as the risk judge's rule
 )
 
 # The trailing comment on a pattern's PATTERNS entry.
