@@ -14,6 +14,26 @@ const INSTALLER = join(REPO_ROOT, "deploy/install-host-units.sh");
 const nowS = (): number => Math.floor(Date.now() / 1000);
 const read = (path: string): string => (existsSync(path) ? readFileSync(path, "utf8") : "");
 
+function loadedDeployScripts(script: string): string[] {
+  const lines = script.split(/\r?\n/);
+  const loaded = new Set<string>();
+  for (const line of lines) {
+    if (!/(?:^\s*|[;&|]\s*)(?:source|\.)\s+/.test(line)) continue;
+    const explicit = line.match(/([A-Za-z0-9_-]+\.sh)/);
+    if (explicit) {
+      loaded.add(`deploy/${explicit[1]}`);
+      continue;
+    }
+    const variable = line.match(/\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?/);
+    assert.ok(variable, `source operand has a statically resolvable file: ${line}`);
+    const assignment = lines.find((candidate) => new RegExp(`^\\s*${variable[1]}=`).test(candidate));
+    const assignedPath = assignment?.match(/([A-Za-z0-9_-]+\.sh)/);
+    assert.ok(assignedPath, `source variable ${variable[1]} is assigned a deploy script`);
+    loaded.add(`deploy/${assignedPath[1]}`);
+  }
+  return [...loaded].sort();
+}
+
 function executable(path: string, body: string): void {
   writeFileSync(path, `#!/usr/bin/env bash\n${body}\n`);
   chmodSync(path, 0o755);
@@ -30,7 +50,7 @@ function laggingHost(t: TestContext, opts: { launchFileChanged?: boolean; reques
   writeFileSync(join(daemon, "src", "run-task.ts"), "export {};\n");
   executable(join(daemon, "bin", "rmd"), `case " $* " in *" --request-restart "*) ${opts.requestFails ? "exit 3" : `echo "$*" >> '${requested}'; echo asked`} ;; esac`);
   const recycle = join(install, "deploy", "recycle-container.sh");
-  executable(recycle, `echo ran >> '${recycled}'\n# loads \${SCRIPT_DIR}/scratch-mounts.sh`);
+  executable(recycle, `echo ran >> '${recycled}'\nsource "\${SCRIPT_DIR}/scratch-mounts.sh"`);
   if (opts.launcher !== undefined) writeFileSync(recycle, opts.launcher);
   executable(join(stubs, "git"), `if [ "$1" = -C ]; then tree="$2"; shift 2; else tree="$PWD"; fi
 case "$1" in
@@ -122,16 +142,14 @@ test("W1-T19450 criterion 3: a changed launch file, an unwritten request and an 
 
 test("W1-T19450 criterion 4: the launch files are recycle-container.sh and every script it loads", (t) => {
   const recycle = readFileSync(join(REPO_ROOT, "deploy/recycle-container.sh"), "utf8");
-  const expected = [...new Set([
-    "deploy/runtime-env-vars.sh",
-    ...[...recycle.matchAll(/\$\{SCRIPT_DIR\}\/([\w-]+\.sh)/g)].map((match) => `deploy/${match[1]}`),
-  ])].sort();
+  const expected = loadedDeployScripts(recycle);
   assert.ok(expected.includes("deploy/resource-policy.sh") && expected.length > 5, "the scripts it loads were found");
 
-  const host = laggingHost(t, { launcher: recycle });
+  const indirectLoad = '\nLATE_HELPER="${SCRIPT_DIR}/late-loaded-helper.sh"\nsource "${LATE_HELPER}"\n';
+  const host = laggingHost(t, { launcher: recycle + indirectLoad });
   host.tick();
   assert.equal(host.requests().length, 1);
-  assert.deepEqual(host.compared(), ["deploy/recycle-container.sh", ...expected]);
+  assert.deepEqual(host.compared(), ["deploy/recycle-container.sh", ...[...expected, "deploy/late-loaded-helper.sh"].sort()]);
 
   const unreadable = laggingHost(t, { launcher: "#!/usr/bin/env bash\necho ran >> \"$RMD_TEST_RECYCLED\"\n" });
   unreadable.tick();

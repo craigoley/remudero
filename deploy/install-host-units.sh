@@ -726,11 +726,43 @@ deploy_logic_lag_cleared() {
 # ships only by recycle. Fails when nothing it loads can be read.
 deploy_launch_paths() {
   local script="$CHECKOUT/deploy/recycle-container.sh" loaded
-  loaded="$(grep -oE '\$\{SCRIPT_DIR\}/[A-Za-z0-9_-]+\.sh' "$script" 2>/dev/null | sed 's|^.*/|deploy/|' | sort -u)" || return 1
+  # Walk actual `source`/`.` commands, not every SCRIPT_DIR-looking token: helpers can be
+  # loaded through a path variable (runtime-env-vars.sh, claude-directory.sh, registry-shadow.sh).
+  loaded="$(awk '
+    { line[NR] = $0 }
+    END {
+      for (n = 1; n <= NR; n++) {
+        command = line[n]
+        if (command !~ /(^[[:space:]]*|[;&|][[:space:]]*)(source|\.)[[:space:]]/) continue
+        if (match(command, /[A-Za-z0-9_-]+[.]sh/)) {
+          print "deploy/" substr(command, RSTART, RLENGTH)
+          continue
+        }
+        sub(/^.*(source|\.)[[:space:]]+/, "", command)
+        split(command, words, /[[:space:]]+/)
+        variable = words[1]
+        gsub(/[{}\"]/, "", variable)
+        if (substr(variable, 1, 1) == "$") {
+          variable = substr(variable, 2)
+          found = 0
+          for (i = 1; i <= NR; i++) {
+            assignment = line[i]
+            if (assignment !~ "^[[:space:]]*" variable "=") continue
+            if (match(assignment, /[A-Za-z0-9_-]+[.]sh/)) {
+              print "deploy/" substr(assignment, RSTART, RLENGTH)
+              found = 1
+            }
+          }
+          if (!found) exit 1
+          continue
+        }
+        exit 1
+      }
+    }
+  ' "$script" 2>/dev/null)" || return 1
+  loaded="$(printf '%s\n' "$loaded" | sort -u)"
   [ -n "$loaded" ] || return 1
-  # runtime-env-vars.sh is sourced through RUNTIME_ENV_VARS_FILE, not SCRIPT_DIR.
-  # It still changes the arguments carried by a replacement container.
-  printf '%s\ndeploy/runtime-env-vars.sh\n' "$loaded" | sort -u | {
+  printf '%s\n' "$loaded" | {
     printf 'deploy/recycle-container.sh\n'
     cat
   }
