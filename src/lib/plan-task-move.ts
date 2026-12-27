@@ -318,23 +318,30 @@ async function readBytes(root: string, spec: string): Promise<string | undefined
   return kind === "blob" ? git(root, ["cat-file", "blob", spec]) : undefined;
 }
 
-/** The tree `treeish` names with `path` set to `blob`, or removed when `blob` is undefined, built with mktree only. */
-async function treeWith(root: string, treeish: string, path: string, blob: string | undefined): Promise<string> {
-  const edit = async (tree: string | undefined, parts: string[]): Promise<string | undefined> => {
-    const entries = tree === undefined ? [] : (await git(root, ["ls-tree", "-z", tree])).split("\0").filter(Boolean);
-    const [name, ...rest] = parts as [string, ...string[]];
-    const kept = entries.filter(entry => entry.slice(entry.indexOf("\t") + 1) !== name);
-    const current = entries.find(entry => entry.slice(entry.indexOf("\t") + 1) === name);
-    let child: string | undefined;
-    if (rest.length === 0) child = blob === undefined ? undefined : `100644 blob ${blob}\t${name}`;
-    else {
-      const sub = await edit(current === undefined ? undefined : /^040000 tree ([0-9a-f]{40})\t/.exec(current)?.[1] ?? unknown("tree_shape"), rest);
-      child = sub === undefined ? undefined : `040000 tree ${sub}\t${name}`;
+/** The tree `treeish` names with every path of `edits` set to its blob, or removed when that is undefined, built with mktree
+ *  only. W1-T18212: each directory is read and written once however many of its entries change, so a full batch costs two git
+ *  calls a directory, not two a record. */
+async function treeWith(root: string, treeish: string, edits: ReadonlyMap<string, string | undefined>): Promise<string> {
+  type Edit = { parts: string[]; blob: string | undefined };
+  const edit = async (tree: string | undefined, changes: Edit[]): Promise<string | undefined> => {
+    const listed = tree === undefined ? [] : (await git(root, ["ls-tree", "-z", tree])).split("\0").filter(Boolean);
+    const entries = new Map(listed.map(entry => [entry.slice(entry.indexOf("\t") + 1), entry] as const));
+    const byName = new Map<string, Edit[]>();
+    for (const { parts: [name, ...parts], blob } of changes) byName.set(name!, [...(byName.get(name!) ?? []), { parts, blob }]);
+    for (const [name, inside] of byName) {
+      const current = entries.get(name);
+      entries.delete(name);
+      const leaf = inside.find(change => change.parts.length === 0);
+      if (leaf !== undefined) {
+        if (leaf.blob !== undefined) entries.set(name, `100644 blob ${leaf.blob}\t${name}`);
+        continue;
+      }
+      const sub = await edit(current === undefined ? undefined : /^040000 tree ([0-9a-f]{40})\t/.exec(current)?.[1] ?? unknown("tree_shape"), inside);
+      if (sub !== undefined) entries.set(name, `040000 tree ${sub}\t${name}`);
     }
-    const next = [...kept, ...(child === undefined ? [] : [child])];
-    return next.length === 0 ? undefined : (await git(root, ["mktree", "-z"], next.map(entry => `${entry}\0`).join(""))).trim();
+    return entries.size === 0 ? undefined : (await git(root, ["mktree", "-z"], [...entries.values()].map(entry => `${entry}\0`).join(""))).trim();
   };
-  return (await edit(treeish, path.split("/"))) ?? unknown("tree_shape");
+  return (await edit(treeish, [...edits].map(([path, blob]) => ({ parts: path.split("/"), blob })))) ?? unknown("tree_shape");
 }
 
 /**
@@ -521,11 +528,11 @@ export async function movePlanTask(args: readonly string[], ports: MovePorts): P
       const evidence = { ...(batched ? { tasks: planned.members.map(m => ({ id: m.id, path: m.path, reason: m.reason ?? null, ...m.evidence })) } : lead.evidence),
         ...(planned.step === "copy" ? { completed } : {}) };
       if (!apply) return report(planned.step, { id: lead.id, ...ids, would: true, repository: planned.repository, path: lead.path, reason: lead.reason ?? null, evidence });
-      let tree = `${parent}^{tree}`;
+      const edits = new Map<string, string | undefined>();
       for (const member of planned.members) {
-        const blob = member.text === undefined ? undefined : (await git(root, ["hash-object", "-w", "--stdin"], member.text)).trim();
-        tree = await treeWith(root, tree, member.path, blob);
+        edits.set(member.path, member.text === undefined ? undefined : (await git(root, ["hash-object", "-w", "--stdin"], member.text)).trim());
       }
+      const tree = await treeWith(root, `${parent}^{tree}`, edits);
       const commit = await commitOn(root, parent, tree, planned.message);
       // A one-task step names its task, which the review requires of a single receipt; a batch's branch names its shape.
       const branch = `${MOVE_BRANCH_PREFIX}${batched ? "batch" : lead.id}-${clock.now()}`;

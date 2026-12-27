@@ -73,7 +73,7 @@ import { consumeSourceSizeFollowup, classifySourceSizeSummary, type ConsumeSourc
 import { decideGatePosture, type GatePostureDecision, type GatePostureFinding, type GatePostureRuntime } from "../../lib/gate-posture.js";
 import { gatherRuns, parseLedger } from "../../lib/retro.js";
 import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
-import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
+import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, keepSuiteProofPasses, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
 import { buildScopeSourceCommit, findTaskShard, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
@@ -7047,7 +7047,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     const runFiledProof: AsyncOpenPullRequestProofRunner = opts.prOpenProofRunner ??
       ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: { log } }));
-    const runProofOnPushedTree = failingWithoutLeftOutFiles(runFiledProof, () => leftOut.paths);
+    const suitePasses = keepSuiteProofPasses(log);
+    const runProofOnPushedTree = failingWithoutLeftOutFiles(suitePasses.reusing(runFiledProof), () => leftOut.paths);
     // W1-T9741: whether the gate judged a committed tree, so the fleet can count dirty-tree gates per day.
     const treeCommittedField = async (): Promise<{ tree_committed: boolean } | { tree_committed_unread: string }> => {
       if (leftOut.paths.length > 0 && leftOut.keptReason === undefined) return { tree_committed: true };
@@ -7252,6 +7253,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       owner, repo: task.repo, worktreePath, reviewerMount, settingsFile, config: implementConfig, budgetUsd, runId, taskId, log,
       writers: implementWriters,
       headSha: async () => (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim(),
+      runProof: (proof, cwd, target, timeoutMs, base) => suitePasses.keeping(proof, base, cwd, () => defaultProofRunnerAsync(proof, base, cwd, target, { timeoutMs })),
       continueWorker: async (lines) => {
         const next = await accountImplement(await spawn({
           cwd: worktreePath, permissionMode: "bypassPermissions", settingsFile, resumeSessionId: impl.sessionId,

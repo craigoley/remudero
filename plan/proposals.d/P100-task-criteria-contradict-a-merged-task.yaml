@@ -9,6 +9,9 @@
 # filed. Distinct from P81 (a record's falsifier and criteria have different readers): here two records disagree.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading).
 # Its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R152: W1-T16441 (#24745) reports that its design's change (c) places holdout filtering in the renderer while
+# test/recon-degrade.test.ts:799-800 holds a merged assertion against it, and that `dispatchTaskRecord` already drops
+# holdouts at run-task-verb.ts:2709; the fix round asks the operator to choose, which is the contradiction this record names.
 id: P100
 title: 'A filed task''s criterion contradicts one a merged task still enforces, and only a fix round finds it'
 status: open

@@ -3855,15 +3855,18 @@ const LOADED_MODULES = "__rmdTickReadLoadedModules";
  * (its main-thread loader skips workers, W1-T4075), then import the entry.
  */
 export function tickReadWorkerBoot(entry: string): string {
+  const selectedEntry = JSON.stringify(entry);
   const tsx = /\.[cm]?tsx?$/.test(new URL(entry).pathname)
     ? `const { register } = await import(${JSON.stringify(import.meta.resolve("tsx/esm/api"))}); register();`
     : "";
   return [
     "const { registerHooks } = require('node:module');",
     "const { workerData } = require('node:worker_threads');",
+    // Only startWorker's selected source or current bundle may be imported by this stub.
+    `if (workerData?.entry !== ${selectedEntry}) throw new Error('untrusted read-plane worker entry');`,
     `globalThis.${LOADED_MODULES} = 0;`,
     `registerHooks({ load(url, context, next) { globalThis.${LOADED_MODULES}++; return next(url, context); } });`,
-    `(async () => { ${tsx} await import(workerData.entry); })();`,
+    `(async () => { ${tsx} await import(${selectedEntry}); })();`,
   ].join("\n");
 }
 

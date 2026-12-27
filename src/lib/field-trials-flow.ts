@@ -1862,7 +1862,7 @@ function checkpointEvery(intervalMs: number, write: () => void, clock: Clock = s
 const USAGE = "usage: rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] "
   + "[--consent <file>] [--case-files <file>] [--finding-evidence <file>] [--finding-evidence-keys <file>] "
   + "[--controlled-registered <epoch-id> | --controlled-epoch <file>] [--controlled-protocol <file>] [--site-parser-commit <sha>] "
-  + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--json] "
+  + "[--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--json] "
   + "[--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]";
 
 /**
@@ -1910,14 +1910,18 @@ function fieldNoteMode(args: { outDir: string; out: string; nowIso: string; json
   return result.state === "refused" ? 1 : 0;
 }
 
+/** W1-T19424: the owner dropped the daily field note on 2026-12-27; `--daily-field-note` brings it back. */
+const DAILY_FIELD_NOTE_DROPPED = "daily-field-note-dropped";
+
 /**
- * W1-T10832: after a good daily refresh, the field-note candidate and its ONE open site import PR. No
+ * W1-T10832: after a good daily refresh, the day's aggregates and, with `--daily-field-note`, the field-note
+ * candidate, in one open site import PR per publication lane. No
  * consent file, an invalid one or an offline pass withholds without touching the site; otherwise
  * {@link syncFieldNoteSiteImport} lets the site's stage mode decide. The outcome is included in
  * the pass's field-trials.refresh row; it never changes the refresh's exit code.
  */
 async function siteImportPass(args: { outDir: string; nowIso: string; consent: FieldTrialsConsent | string | null; offline: boolean;
-  cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
+  fieldNote: boolean; cohortIndexPath: string; decisionModels?: (consent: FieldTrialsConsent) => Promise<SiteDecisionModelsSource>;
   crossLabReview?: (consent: FieldTrialsConsent) => Promise<SiteCrossLabReviewSource>;
   modelTrials?: (consent: FieldTrialsConsent) => Promise<SiteModelTrialsSource>; deps: Parameters<typeof syncFieldNoteSiteImport>[1] | undefined }): Promise<SiteImportOutcome> {
   const outcome: SiteImportOutcome = args.consent === null ? { state: "withheld", reason: "no-consent-receipt" }
@@ -1933,6 +1937,7 @@ async function siteImportPass(args: { outDir: string; nowIso: string; consent: F
       // W1-T17712: the registered model trials, from core's own ledger only.
       ...(args.modelTrials === undefined ? {} : { modelTrials: await args.modelTrials(args.consent) }),
       exportCandidate: (released): FieldNoteExport => {
+        if (!args.fieldNote) return { state: "withheld", reason: DAILY_FIELD_NOTE_DROPPED };
         const result = exportFieldNoteCandidate({ outDir: args.outDir, out: join(args.outDir, "field-note-candidate-latest.json"),
           nowIso: args.nowIso, consent: args.consent, registryPath: undefined, released });
         return result.state === "candidate" ? { state: "candidate", note: result.candidate.note } : { state: result.state, reason: result.reason };
@@ -2045,7 +2050,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
       "controlled-registered": { type: "string" }, "controlled-protocol": { type: "string" }, "site-parser-commit": { type: "string" },
       "refresh-step": { type: "string", multiple: true }, "refresh-script-blob": { type: "string" }, "refresh-record-only": { type: "boolean" },
       offline: { type: "boolean" }, revoke: { type: "string" }, json: { type: "boolean" },
-      "field-note": { type: "string" }, "site-registry": { type: "string" } } }).values;
+      "field-note": { type: "string" }, "daily-field-note": { type: "boolean" }, "site-registry": { type: "string" } } }).values;
   } catch {
     const reason = "arguments-invalid";
     print(`${USAGE} (${reason})`);
@@ -2234,7 +2239,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
     print("  observational only: no causal claim, no routing change, nothing published");
   }
   if (refreshSteps && snapshot.state !== "unavailable") {
-    const siteImport = await siteImportPass({ outDir, nowIso, consent, offline: values.offline === true, deps: input.siteImport,
+    const siteImport = await siteImportPass({ outDir, nowIso, consent, offline: values.offline === true, fieldNote: values["daily-field-note"] === true, deps: input.siteImport,
       cohortIndexPath: join(defaultLedgers.get("core") ?? join(config.root, "state"), "benchmark-cohort-index.json"),
       decisionModels: (granted) => decisionModelsSource({ snapshot, consent: granted,
         sources: repos.map(([label, repo]) => ({ label, repo, dir: defaultLedgers.get(label) })) }),

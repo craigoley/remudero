@@ -8,21 +8,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { Worker } from "node:worker_threads";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { startReadPlane } from "../src/lib/read-plane.js";
-import { startWorker } from "../src/lib/child-entry-argv.js";
-import { loadPlan } from "../src/lib/plan.js";
-import { makeTempDir } from "../src/lib/tmp.js";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { startReadPlane } from "#src/lib/read-plane.js";
+import { startWorker } from "#src/lib/child-entry-argv.js";
+import { loadPlan } from "#src/lib/plan.js";
+import { makeTempDir } from "#src/lib/tmp.js";
 import {
   buildOpenPrViewsAsync, createTickReadProducer, startTickReadWorker, tickReadWorkerBoot, tickReadWorkerStartFacts,
   tickReadWorkerUrl, type TickReadFacts, type TickReadOptions, type TickReadRequest,
-} from "../src/lib/tick-read-worker.js";
-import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
-import { gitRepo } from "./helpers/git-repo.js";
+} from "#src/lib/tick-read-worker.js";
+import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY = "src/lib/tick-read-worker.ts";
 
 const T0 = "2026-10-01T00:00:00Z";
@@ -131,7 +132,7 @@ async function workerAgainstInline(start: (options: TickReadOptions) => ReturnTy
   }
 }
 
-test("W1-T9722: the narrow worker returns the same tick read as the inline producer", async () => {
+test("W1-T17669 criterion 2: the supported TypeScript and bundled entries load in real workers — TypeScript", async () => {
   await withShim(async () => {
     process.env.RMD_BUNDLED_WORKERS = "0"; // the .ts source under tsx: this tree carries no worker bundle
     const { generation, expected, rows, worker, inline } = await workerAgainstInline((options) => startTickReadWorker(options));
@@ -147,8 +148,8 @@ test("W1-T9722: the narrow worker returns the same tick read as the inline produ
   });
 });
 
-test("W1-T9722: a bundled read-plane worker runs under plain node and returns the same tick read", async (t) => {
-  const build = createRequire(import.meta.url)("../scripts/build-child-entries.mjs") as {
+test("W1-T17669 criterion 2: the supported TypeScript and bundled entries load in real workers — bundled", async (t) => {
+  const build = createRequire(import.meta.url)("#scripts/build-child-entries.mjs") as {
     WORKER_ENTRIES: readonly string[]; workerBundleName(module: string): string;
     buildChildEntries(opts: { root: string; entries: never[]; workers: string[]; outDir: string }): Promise<unknown>;
   };
@@ -179,13 +180,33 @@ test("W1-T9722: a bundled read-plane worker runs under plain node and returns th
   });
 });
 
+test("W1-T17669 criterion 1: an untrusted worker entry is rejected before import", async () => {
+  const selected = tickReadWorkerUrl().href;
+  const untrusted = "data:text/javascript," + encodeURIComponent(
+    "import { parentPort } from 'node:worker_threads'; parentPort.postMessage('untrusted entry imported');");
+  for (const entry of [untrusted, `${selected}?untrusted`, `${selected}#untrusted`]) {
+    const worker = new Worker(tickReadWorkerBoot(selected), { eval: true, execArgv: [], workerData: { entry } });
+    const messages: unknown[] = [];
+    let failure: Error | undefined;
+    worker.on("message", (message) => messages.push(message));
+    worker.on("error", (error) => { failure = error; });
+    try {
+      const code = await new Promise<number>((resolve) => worker.once("exit", resolve));
+      assert.equal(messages.length, 0, "the untrusted module must never execute its import side effect");
+      assert.match(failure?.message ?? "", /untrusted read-plane worker entry/);
+      assert.notEqual(code, 0);
+    } finally {
+      await worker.terminate();
+    }
+  }
+});
+
 test("W1-T9722: the boot registers tsx only for a TypeScript entry", () => {
   const ts = tickReadWorkerBoot(pathToFileURL(join(REPO_ROOT, ENTRY)).href);
   assert.match(ts, /tsx/);
   assert.match(ts, /registerHooks/);
   const bundled = tickReadWorkerBoot("file:///tree/dist/child-entries/worker-lib-tick-read-worker.mjs");
   assert.equal(/tsx/.test(bundled), false, "a bundle loads under plain node");
-  assert.match(bundled, /await import\(workerData\.entry\)/);
 });
 
 test("W1-T9722: the start row leaves an uncounted module total absent, never zero", () => {

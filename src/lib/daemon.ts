@@ -4192,7 +4192,7 @@ function startInFlightTicker(
               // W1-T19108: a prepared exit waits only for the pass it found running. One started after that was cut off by the
               // exit: 6 of the 7 daemon.sweep.failed rows of 2026-12-19..26. The wake stays pending; the successor passes at boot.
               const halt = deps.checkStop?.() ?? deps.checkPause?.() ??
-                (sweepRetrigger.exitPrepared?.() ? "a decided restart waits for no new full pass" : undefined);
+                (sweepRetrigger.exitPrepared() ? "a decided restart waits for no new full pass" : undefined);
               if (halt) {
                 log("daemon.sweep.retrigger_held", { phase: owner.phase, detail: halt, trigger });
               } else if (sweepRetrigger.slot.busy()) {
@@ -4208,7 +4208,7 @@ function startInFlightTicker(
                 });
                 // W1-T5366: started, never awaited, so a pass that overruns cannot hold this tick's light pass.
                 sweepRetrigger.slot.adopt(runGatedSweep(deps, pollIntervalMs, sweepRetrigger.sweepWallClockBoundMs, log, diskHeadroomLatch, undefined,
-                  sweepRetrigger.liveness, undefined, sweepRetrigger.latchedAdmission, sweepRetrigger.restartDecided));
+                  sweepRetrigger.liveness, sweepRetrigger.exitPrepared, undefined, sweepRetrigger.latchedAdmission, sweepRetrigger.restartDecided));
                 eventWakePending = false;
               }
             }
@@ -4332,7 +4332,7 @@ interface SweepRetrigger {
   recycleWaitAdmission?: () => RestartAdmission;
   restartDecided?: () => boolean;
   /** W1-T19108: true from the moment a restart's exit is prepared until it is withdrawn. */
-  exitPrepared?: () => boolean;
+  exitPrepared: () => boolean;
 }
 
 /** Share the pass gate across iteration, freshness exit and retrigger (W1-T1272). Pass a continuation that rereads STOP/PAUSE; callers must check the hook
@@ -4357,10 +4357,10 @@ async function runGatedSweep(
   log: (step: string, extra?: Record<string, unknown>) => void,
   diskHeadroomLatch: { escalated: boolean },
   // Threaded to the pass's own ticker. This is the phase that motivated the sampler: it carries the largest spender, and the measured 58-minute blind window
-  // was a pass running long while the account went from 30% used to exhausted. Optional and trailing (W1-T2565).
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode },
-  // The shared liveness flag. Optional and trailing, so existing callers and the W1-T1044 bound tests are unchanged (W1-T2582).
-  liveness?: SweepLiveness,
+  // was a pass running long while the account went from 30% used to exhausted (W1-T2565).
+  headroomSampler: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode } | undefined,
+  liveness: SweepLiveness | undefined,
+  exitPrepared: () => boolean,
   // W1-T5804: a pass run for a recycle PAUSE holds worker admission on the live STOP/PAUSE read even with `deps.workerAdmissionHold` unwired.
   recyclePause?: true,
   // W1-T9808: a pass after a restart latched asks the predicate per review and per fix admission.
@@ -4373,16 +4373,18 @@ async function runGatedSweep(
     log("daemon.sweep.skipped_concurrent", { reason: "a previous sweep pass is still executing" });
     return undefined;
   }
-  // Claim a durable event wake only after the liveness gate accepts this pass. A marker received after an earlier
-  // pass was abandoned-but-still-running belongs to the later pass that actually starts (W1-T2656).
-  deps.acknowledgeSweepWake?.();
   if (liveness) liveness.inFlight = true;
   const stopSweepTicker = startInFlightTicker(deps, pollIntervalMs, log, "sweep", diskHeadroomLatch, undefined, headroomSampler).stop;
   // W1-T3618: the pass's own outcome, captured ONLY when it genuinely settles inside the race below — an abandoned pass's eventual value arrives after this
   // function has already returned to its caller and must never be attributed to a LATER tick's cycle.
   let outcome: SweepCycleOutcome | undefined;
+  let sweepPromise: Promise<SweepCycleOutcome | void | undefined> | undefined;
   try {
     if (deps.claimSweepSettled) await deps.claimSweepSettled;
+    // Claim cleanup can outlast the exit's wait for this queued pass. Check again at the actual start.
+    if (exitPrepared()) return undefined;
+    // Only a pass that starts owns the durable event wake (W1-T2656).
+    deps.acknowledgeSweepWake?.();
     const bound = learnedSweepBound(sweepBound);
     if (sweepBound.seededFrom) log("daemon.sweep.seeded", { samples: bound.samples, source: sweepBound.seededFrom });
     sweepBound.seededFrom = undefined;
@@ -4426,7 +4428,7 @@ async function runGatedSweep(
     const reportLateSettlement = (elapsedMs: number): void => {
       if (elapsedMs > bound.boundMs) reportOverdue(elapsedMs);
     };
-    const sweepPromise: Promise<SweepCycleOutcome | void | undefined> = Promise.resolve().then(() => deps.sweep!(continueReviewAdmissions));
+    sweepPromise = Promise.resolve().then(() => deps.sweep!(continueReviewAdmissions));
     // Clear on settlement, never abandonment: attaching to the pass promise keeps the flag through the abandon-to-settle re-entry window. Use `then(onOk,
     // onErr)`, not `finally`, to avoid a derived unhandled rejection.
     void sweepPromise.then(() => {
@@ -4475,6 +4477,7 @@ async function runGatedSweep(
   } catch (e) {
     log("daemon.sweep.failed", { error: String((e as Error)?.message ?? e) });
   } finally {
+    if (!sweepPromise && liveness) liveness.inFlight = false;
     await stopSweepTicker();
   }
   return outcome;
@@ -9733,8 +9736,8 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
         if (deps.sweep && !backgroundSweep) {
           sweepRetriggerState.lastRunAtMs = daemonClock.now();
           sweepRetrigger.slot.adopt(
-            runGatedSweep(deps, pollIntervalMs, sweepBound, log, diskHeadroomLatch, headroomSampler, sweepLiveness, true, undefined,
-              sweepStopsForRestart),
+            runGatedSweep(deps, pollIntervalMs, sweepBound, log, diskHeadroomLatch, headroomSampler, sweepLiveness,
+              sweepRetrigger.exitPrepared, true, undefined, sweepStopsForRestart),
           );
         }
       }
@@ -9928,7 +9931,7 @@ export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: D
     if (deps.sweep && !backgroundSweep) {
       sweepRetriggerState.lastRunAtMs = daemonClock.now();
       sweepRetrigger.slot.adopt(runGatedSweep(deps, pollIntervalMs, sweepBound, log, diskHeadroomLatch, headroomSampler, sweepLiveness,
-        undefined, undefined, sweepStopsForRestart));
+        sweepRetrigger.exitPrepared, undefined, undefined, sweepStopsForRestart));
     }
     // One scheduler turn, so a pass that settles at once is read by the tick that started it.
     if (deps.sweep) await new Promise<void>((resolve) => setImmediate(resolve));

@@ -940,6 +940,49 @@ export function failingWithoutLeftOutFiles(
   };
 }
 
+/** A build's own passing suite proofs, kept from its self-check for the open that follows (see {@link keepSuiteProofPasses}). */
+export interface SuiteProofPasses {
+  /** Runs `proof` through `run`, and keeps the result when the open could use it. The caller always gets a fresh run. */
+  keeping: (proof: string, mergeBase: string | undefined, repoRoot: string, run: () => Promise<OpenPullRequestProofResult>) => Promise<OpenPullRequestProofResult>;
+  /** `runProof`, answered from a kept pass when the committed files, the proof and its merge base are all unchanged. */
+  reusing: (runProof: AsyncOpenPullRequestProofRunner) => AsyncOpenPullRequestProofRunner;
+}
+
+/** The files a proof reads here, as git's tree id, or undefined when an uncommitted change means no commit names them. */
+async function committedTree(repoRoot: string): Promise<string | undefined> {
+  try {
+    if ((await hostWorktreeGitAsync(repoRoot, ["status", "--porcelain", "--untracked-files=all"])).trim() !== "") return undefined;
+    return (await hostWorktreeGitAsync(repoRoot, ["rev-parse", "HEAD^{tree}"])).trim();
+  } catch (error) { /* git cannot name the files, so nothing is kept or reused and the proof runs as it always did */ return undefined; }
+}
+
+/**
+ * The self-check runs every filed proof minutes before the open runs them again, usually on the same files. A suite proof that
+ * passed there is not run a second time. Only a pass is kept: a failure is always run again, so a refusal carries its own
+ * evidence. The tree id, not the commit id, names the files, because adding the task trailer rewrites only the message.
+ */
+export function keepSuiteProofPasses(log: (step: string, extra: Record<string, unknown>) => void): SuiteProofPasses {
+  const passes = new Map<string, OpenPullRequestProofResult>();
+  const passKey = (tree: string, mergeBase: string | undefined, proof: string): string => JSON.stringify([tree, mergeBase ?? null, proof]);
+  return {
+    keeping: async (proof, mergeBase, repoRoot, run) => {
+      const before = await committedTree(repoRoot);
+      const result = await run();
+      const passed = !proofFailed(result) && !result.signal && /^verdict:\s+pass$/m.test(result.stdout ?? "");
+      // Read again: a file changed while the suite ran leaves nobody able to say which files passed.
+      if (passed && before !== undefined && await committedTree(repoRoot) === before) passes.set(passKey(before, mergeBase, proof), result);
+      return result;
+    },
+    reusing: (runProof) => async (proof, mergeBase, repoRoot, target) => {
+      const tree = passes.size === 0 || parseWhitelistedProof(proof, target)?.kind === "grep" ? undefined : await committedTree(repoRoot);
+      const kept = tree === undefined ? undefined : passes.get(passKey(tree, mergeBase, proof));
+      if (kept === undefined) return runProof(proof, mergeBase, repoRoot, target);
+      log("pr_open.check_proof_child", { kind: "reused", reason: "self-check-pass" });
+      return kept;
+    },
+  };
+}
+
 /**
  * Prepare the exact body an existing PR opener will send. Filed task branches resolve their
  * criteria from plan/tasks.yaml, receive their task trailer, and execute every local proof before
@@ -1195,4 +1238,18 @@ export async function readOtherOpenPrForTask(
     else if (changed.paths.some((path) => !path.startsWith("plan/"))) return { state: "found", ...candidate };
   }
   return filesError === undefined ? { state: "none" } : { state: "unreadable", error: filesError };
+}
+
+/** The owned run-task publication row binds delivery spend to a PR. The same producer can adopt a
+ * PR and reads the local head after publication, so this receipt cannot attest the initial head. */
+export function repositoryFlowPublication(row: Record<string, unknown>) {
+  if (row.step !== "pr.opened" || row.lane !== "run-task" || row.plan_only === true) return undefined;
+  const { pr_url: url, task_id: task, run_id: run } = row;
+  if (typeof url !== "string" || typeof task !== "string" || typeof run !== "string" ||
+      task.length > 160 || !TASK_ID_SHAPE.test(task) || run.length === 0 || run.length > 160) return undefined;
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
+  if (!match || match[1]!.length > 240) return undefined;
+  const prNumber = Number(match[2]);
+  if (!Number.isSafeInteger(prNumber)) return undefined;
+  return { repository: match[1]!, prNumber, task, run };
 }
