@@ -721,16 +721,20 @@ deploy_logic_lag_cleared() {
 #                            the replacement boots onto origin/main. A refusal retries after
 #                            WATCHDOG_RECYCLE_GAP_S, and pressure keeps growing until the tree moves.
 # Any move of the daemon tree's HEAD -- its own restart, an idle fast-forward -- resets the clock.
-# W1-T19450: the script that launches a container and what it sources. A container keeps the arguments it was started
-# with, so a change here ships only by recycle. A test holds this list to recycle-container.sh's own sources.
-DEPLOY_LAUNCH_PATHS=(deploy/recycle-container.sh deploy/acr-login.sh deploy/app-private-key-mount.sh deploy/claude-directory.sh
-  deploy/codex-history-bound.sh deploy/codex-sessions-mount.sh deploy/host-recycle-lock.sh deploy/launch-instance-name.sh
-  deploy/recycle-actions.sh deploy/release-orphan-recycle-pause.sh deploy/resource-policy.sh deploy/scratch-mounts.sh)
+# W1-T19450: prints the script that launches a container and each script it loads, read from the install checkout's own
+# copy so the list cannot fall behind it. A container keeps the arguments it was started with, so a change to one of them
+# ships only by recycle. Fails when nothing it loads can be read.
+deploy_launch_paths() {
+  local script="$CHECKOUT/deploy/recycle-container.sh" loaded
+  loaded="$(grep -oE '\$\{SCRIPT_DIR\}/[A-Za-z0-9_-]+\.sh' "$script" 2>/dev/null | sed 's|^.*/|deploy/|' | sort -u)" || return 1
+  [ -n "$loaded" ] || return 1
+  printf 'deploy/recycle-container.sh\n%s\n' "$loaded"
+}
 
 # Returns 0 when this tick leaves the lag to a restart in place: one was asked for now, or is still inside its wait.
 # $1 the lagging head, $2 when the lag began, $3 the mark's flag, $4 the install head, $5 the daemon's checkout, $6 now.
 deploy_logic_lag_restarts_in_place() {
-  local daemon_head="$1" since="$2" flag="$3" install_head="$4" code="$5" now="$6" asked
+  local daemon_head="$1" since="$2" flag="$3" install_head="$4" code="$5" now="$6" asked listed path paths=()
   case "$flag" in
     'asked '*)
       asked="${flag#asked }"
@@ -742,7 +746,9 @@ deploy_logic_lag_restarts_in_place() {
     '') : ;;
     *) return 1 ;;
   esac
-  GIT_OPTIONAL_LOCKS=0 git -C "$code" diff --quiet "$daemon_head" "$install_head" -- "${DEPLOY_LAUNCH_PATHS[@]}" 2>/dev/null || return 1
+  listed="$(deploy_launch_paths)" || return 1
+  while IFS= read -r path; do paths+=("$path"); done <<< "$listed"
+  GIT_OPTIONAL_LOCKS=0 git -C "$code" diff --quiet "$daemon_head" "$install_head" -- "${paths[@]}" 2>/dev/null || return 1
   request_restart_in_place "deploy-logic-lag head=${daemon_head}" || return 1
   printf '%s %s asked %s\n' "$since" "$daemon_head" "$now" > "$STATE_DIR/state/deploy-logic-lag" 2>/dev/null || return 1
   echo "rmd-relaunch: deploy code -- deploy-logic lag $((now - since))s at ${daemon_head}; restart in place requested, no recycle this tick."

@@ -20,23 +20,25 @@ function executable(path: string, body: string): void {
 }
 
 /** A busy daemon at sha 1 that lacks the deploy logic of the install checkout at sha 2, three hours into its lag. */
-function laggingHost(t: TestContext, opts: { launchFileChanged?: boolean; requestFails?: boolean } = {}) {
+function laggingHost(t: TestContext, opts: { launchFileChanged?: boolean; requestFails?: boolean; launcher?: string } = {}) {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}lag-restart-`));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, "state-root"), daemon = join(state, "remudero"), install = join(state, "daemon-install"), stubs = join(root, "stubs");
-  const recycled = join(root, "recycled"), requested = join(root, "requested"), revivals = join(root, "revivals"), path = join(root, "launcher");
+  const recycled = join(root, "recycled"), requested = join(root, "requested"), revivals = join(root, "revivals"), compared = join(root, "compared"), path = join(root, "launcher");
   for (const dir of [stubs, join(daemon, ".git"), join(daemon, "bin"), join(daemon, "src"), join(install, ".git"), join(install, "deploy"),
     join(state, "state", "inflight"), join(state, "worktrees")]) mkdirSync(dir, { recursive: true });
   writeFileSync(join(daemon, "src", "run-task.ts"), "export {};\n");
   executable(join(daemon, "bin", "rmd"), `case " $* " in *" --request-restart "*) ${opts.requestFails ? "exit 3" : `echo "$*" >> '${requested}'; echo asked`} ;; esac`);
-  executable(join(install, "deploy", "recycle-container.sh"), `echo ran >> '${recycled}'`);
+  const recycle = join(install, "deploy", "recycle-container.sh");
+  executable(recycle, `echo ran >> '${recycled}'\n# loads \${SCRIPT_DIR}/scratch-mounts.sh`);
+  if (opts.launcher !== undefined) writeFileSync(recycle, opts.launcher);
   executable(join(stubs, "git"), `if [ "$1" = -C ]; then tree="$2"; shift 2; else tree="$PWD"; fi
 case "$1" in
   status|fetch|log|show|rev-list) : ;;
   merge-base|merge) exit 1 ;;
   symbolic-ref) echo main ;;
   rev-parse) if [ "$2" = --show-toplevel ]; then echo "$tree"; elif [ "$tree" = '${daemon}' ]; then printf '%040d\\n' 1; else printf '%040d\\n' 2; fi ;;
-  diff) case "$*" in *' -- deploy/recycle-container.sh '*) exit ${opts.launchFileChanged ? 1 : 0} ;; *--name-only*) : ;; *) exit 1 ;; esac ;;
+  diff) case "$*" in *' -- deploy/recycle-container.sh '*) printf '%s\\n' "\${@:6}" > '${compared}'; exit ${opts.launchFileChanged ? 1 : 0} ;; *--name-only*) : ;; *) exit 1 ;; esac ;;
   *) exit 2 ;;
 esac`);
   executable(join(stubs, "docker"), `case "$1" in
@@ -56,10 +58,11 @@ esac`);
     since, stateDir: join(state, "state"),
     mark: () => read(mark).trim(), setMark: (text: string) => writeFileSync(mark, `${text}\n`),
     recycles: () => read(recycled).split("\n").filter(Boolean).length,
+    compared: () => read(compared).split("\n").filter(Boolean),
     requests: () => read(requested).split("\n").filter(Boolean),
     revivals: () => read(revivals),
     tick: () => {
-      const run = spawnSync("bash", [path], { encoding: "utf8", cwd: root, timeout: 30_000, env: { ...process.env, PATH: `${stubs}:${github.dir}:${process.env.PATH}` } });
+      const run = spawnSync("bash", [path], { encoding: "utf8", cwd: root, timeout: 30_000, env: { ...process.env, PATH: `${stubs}:${github.dir}:${process.env.PATH}`, RMD_TEST_RECYCLED: recycled } });
       assert.equal(run.status, 0, run.stdout + run.stderr);
       return run.stdout + run.stderr;
     },
@@ -102,10 +105,18 @@ test("W1-T19450 criterion 3: a changed launch file, an unwritten request and an 
   }
 });
 
-test("W1-T19450 criterion 4: the launch files are recycle-container.sh and every script it loads", () => {
-  const listed = /^DEPLOY_LAUNCH_PATHS=\(([^)]*)\)/m.exec(readFileSync(INSTALLER, "utf8"))?.[1].split(/\s+/).filter(Boolean) ?? [];
+test("W1-T19450 criterion 4: the launch files are recycle-container.sh and every script it loads", (t) => {
   const recycle = readFileSync(join(REPO_ROOT, "deploy/recycle-container.sh"), "utf8");
-  const loaded = [...recycle.matchAll(/\$\{SCRIPT_DIR\}\/([\w-]+\.sh)/g)].map((match) => `deploy/${match[1]}`);
-  assert.ok(loaded.length > 5, "the scripts it loads were found");
-  assert.deepEqual([...listed].sort(), [...new Set(["deploy/recycle-container.sh", ...loaded])].sort());
+  const expected = [...new Set([...recycle.matchAll(/\$\{SCRIPT_DIR\}\/([\w-]+\.sh)/g)].map((match) => `deploy/${match[1]}`))].sort();
+  assert.ok(expected.includes("deploy/resource-policy.sh") && expected.length > 5, "the scripts it loads were found");
+
+  const host = laggingHost(t, { launcher: recycle });
+  host.tick();
+  assert.equal(host.requests().length, 1);
+  assert.deepEqual(host.compared(), ["deploy/recycle-container.sh", ...expected]);
+
+  const unreadable = laggingHost(t, { launcher: "#!/usr/bin/env bash\necho ran >> \"$RMD_TEST_RECYCLED\"\n" });
+  unreadable.tick();
+  assert.deepEqual(unreadable.requests(), [], "a launch script whose loads cannot be read is a doubt, so the tick asks for no restart in place");
+  assert.equal(unreadable.recycles(), 1);
 });
