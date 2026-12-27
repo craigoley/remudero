@@ -1705,10 +1705,12 @@ export function buildMainHealthRung(
     if (known !== undefined) return known;
     try {
       const read = (await deps.readCiFailures(red)) ?? [];
-      const stalled = read.length === red.length && read.every((failure) =>
+      // The reader does not throw for a log it could not read: the text is empty, or it is the check's annotations, which can name
+      // the stall and leave out another cause. Only text read from every shard's own log answers, and only that answer is kept.
+      if (read.length !== red.length || !read.every((failure) => failure.tailSource === "log" && failure.logTail.trim() !== "")) return false;
+      const stalled = read.every((failure) =>
         classifyCiInfrastructureFailure({ conclusion: failure.conclusion, logTail: failure.logTail }) === CHECKOUT_STALLED_TWICE);
-      // The reader answers an unreadable log with an empty tail instead of throwing; keep only an answer read from logs.
-      if (stalled || (read.length === red.length && read.every((failure) => !failure.logUnavailable && failure.logTail.trim() !== ""))) stalledRuns.set(key, stalled);
+      stalledRuns.set(key, stalled);
       return stalled;
     } catch (error) {
       deps.log("main.health.ci_evidence_unreadable", { sha, error: String((error as Error)?.message ?? error) });

@@ -18,7 +18,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { buildMainHealthRung } from "../src/lib/main-health-rung.js";
+import { fetchCiFailures } from "#src/lib/tick-read-worker.js";
+import { buildMainHealthRung, type MainHealthRungDeps } from "../src/lib/main-health-rung.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { BASE_RED_STOOD_DOWN_STEP, mainLatestRunFromLedger, runSweep, type OpenPrView } from "./helpers/sweep-test.js";
 
@@ -63,6 +64,8 @@ interface World {
   commits: ReadonlyArray<[string, number]>;
   /** Each red shard's log; a shard left out could not be read. */
   logs?: Record<string, string>;
+  /** Replaces the fake reader that answers from {@link logs}. */
+  readCiFailures?: MainHealthRungDeps["readCiFailures"];
   /** Set when the read of the shard logs throws. */
   logReadError?: string;
 }
@@ -95,11 +98,11 @@ function harness(world: World) {
       rows.push({ step, ...extra });
     },
     readRequiredChecks: () => REQUIRED,
-    ...(world.logs ? { readCiFailures: (rollup: readonly { name?: string; conclusion?: string }[] | undefined) => {
+    ...(world.readCiFailures ? { readCiFailures: world.readCiFailures } : world.logs ? { readCiFailures: (rollup: readonly { name?: string; conclusion?: string }[] | undefined) => {
       if (world.logReadError !== undefined) throw new Error(world.logReadError);
       return (rollup ?? []).flatMap(({ name = "" }) => world.logs![name] === undefined ? [] : [{ name, conclusion: "FAILURE", logTail: world.logs![name]!,
         // The production reader never throws: a log it could not read comes back as an empty tail with its cause.
-        ...(world.logs![name] === "" ? { logUnavailable: { kind: "fetch-failed" as const, detail: "HTTP 502" } } : {}) }]);
+        ...(world.logs![name] === "" ? { logUnavailable: { kind: "fetch-failed" as const, detail: "HTTP 502" } } : { tailSource: "log" as const }) }]);
     } } : {}),
   });
   return {
@@ -327,6 +330,29 @@ test("main stalled checkout criterion 3: a stalled shard whose log could not be 
     h.cleanup();
   }
 });
+
+test("main stalled checkout criterion 3: annotations that name the stall do not stand in for a shard log that could not be read", async () => {
+  // The production reader over one shard: GitHub annotates both timeouts, and the job log answers only once it is readable.
+  let readable = false;
+  const h = harness(stalledWorld({ readCiFailures: (rollup) =>
+    fetchCiFailures("o", "r", (rollup ?? []).map((entry) => ({ ...entry, detailsUrl: "https://github.com/o/r/actions/runs/3/job/77" })), 60, {
+      fetchAnnotations: () => STALLED.split("\n"),
+      fetchJobLog: () => {
+        if (!readable) throw new Error("gh: HTTP 502");
+        return ["[command]/usr/bin/git version", ...STALLED.split("\n").map((line) => `##[error]${line}`)].join("\n");
+      },
+    }) }));
+  try {
+    const unread = await h.observe();
+    assert.deepEqual([unread.state, unread.decided_by_sha], ["red", HEAD], "the log may name another cause");
+    readable = true;
+    const read = await h.observe();
+    assert.deepEqual([read.state, read.decided_by_sha], ["green", GRANDPARENT], "the shard's own log shows the stall");
+  } finally {
+    h.cleanup();
+  }
+});
+
 test("main stalled checkout criterion 3: a shard log read that throws is logged and leaves the run red", async () => {
   const h = harness(stalledWorld({ logReadError: "gh: HTTP 502" }));
   try {
