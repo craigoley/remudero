@@ -2675,7 +2675,7 @@ export function buildBaseReproductionProbe(
           // This checkout's install lags the probed commit until the next restart, so the tree gets its own, as the merge check's
           // does. A path is installed once per process and this commit may be probed again, so the tree moves to a new one.
           const own = `${worktreePath}-own-${process.pid}-${clock.now()}`;
-          await git(["-C", repoDir, "worktree", "move", worktreePath, own], timeoutMs);
+          await hostWorktreeGitAsync(repoDir, ["worktree", "move", worktreePath, own], { stdio: "ignore", timeout: timeoutMs, killSignal: "SIGKILL" });
           worktreePath = own;
           await remove(join(worktreePath, "node_modules"), { force: true });
           if (await (deps.install ?? lockfileInstall)(worktreePath)) linked = "linked";
