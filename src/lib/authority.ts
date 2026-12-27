@@ -681,13 +681,16 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
     module: "src/lib/branch-reaper.ts",
     symbol: "the prune's `git push origin --delete` chunk loop (the reap-branches executing half)",
     boundary: "git-push",
-    gate: "sweep-rung",
+    gate: "policy",
+    policyField: "sweep.armBranchPrune",
     ledgerSteps: ["branch_reap.pruned"],
     verb: "rmd sweep / daemon full-sweep rung / rmd reap-branches --prune",
     note:
       "W1-T3020 plus the automatic branch-sweep follow-up: the CLI and daemon use the same manifest " +
       "classifier, active-head reread and SHA-preserving chunk pruner. The full-sweep cadence is " +
-      "throttled by a branch-set fingerprint and six-hour bound; the light in-flight pass cannot reach it.",
+      "throttled by a branch-set fingerprint and six-hour bound, and requires sweep.armBranchPrune. " +
+      "Off or unreadable, the automatic pass only classifies; explicit rmd reap-branches --prune remains operator authority. " +
+      "The light in-flight pass cannot reach it.",
   },
   {
     id: "archive-stale-held-branches",

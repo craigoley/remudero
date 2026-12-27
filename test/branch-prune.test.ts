@@ -14,7 +14,16 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parse, stringify } from "yaml";
 import { pruneDeletableBranches, type BranchManifestEntry } from "#src/lib/branch-reaper.js";
+import { loadPolicy } from "#src/lib/policy.js";
+import { reapBranchesCommandAsync, runAutomaticBranchReapRung } from "#src/run-task.js";
+import type { Config } from "#src/lib/config.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 function entries(...names: string[]): BranchManifestEntry[] {
   return names.map((name, i) => ({ name, sha: `${String(i).repeat(40)}`.slice(0, 40), reason: "merged" }));
@@ -202,4 +211,91 @@ test("W1-T3020: the screen only ever REMOVES — it can never add a branch the d
   const names = new Set(manifest.map((e) => e.name));
   for (const e of screen.proceed) assert.ok(names.has(e.name), "every survivor must come from the manifest");
   assert.equal(screen.proceed.length + screen.withheld.length, manifest.length, "and nothing may be lost");
+});
+
+const STALE_BRANCH = "run-SITE-T1-1700000000000";
+const STALE_SHA = "b".repeat(40);
+const MERGED_SHA = "c".repeat(40);
+const REAP_NOW = Date.UTC(2026, 11, 27);
+
+async function automaticPrunePass(arm: boolean | "missing" | "unreadable" | "malformed", explicit = false, prune?: boolean) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}branch-prune-policy-`));
+  try {
+    const policy = parse(readFileSync(join(REPO_ROOT, "plan", "policy.yaml"), "utf8"));
+    assert.equal(policy.sweep.armBranchPrune.value, true, "the committed gate preserves the armed behavior");
+    if (arm === "missing") delete policy.sweep.armBranchPrune;
+    else policy.sweep.armBranchPrune.value = arm;
+    mkdirSync(join(root, "plan"));
+    const policyPath = join(root, "plan", "policy.yaml");
+    if (arm !== "unreadable") writeFileSync(policyPath, stringify(policy));
+    if (typeof arm === "boolean") assert.equal(loadPolicy(policyPath).values.sweep.armBranchPrune, arm);
+    const ledgerPath = join(root, "ledger.ndjson");
+    const calls: string[][] = [];
+    const logs: Array<{ step: string; [key: string]: unknown }> = [];
+    const tips = [["main", "a".repeat(40)], ["finished-feature", MERGED_SHA], [STALE_BRANCH, STALE_SHA]];
+    const exec = (cmd: string, args: string[]): string => {
+      calls.push([cmd, ...args]);
+      if (cmd === "gh") return args[1]?.includes("state=all")
+        ? `finished-feature\tclosed\ttrue\t${MERGED_SHA}\n` : "";
+      if (args[0] === "ls-remote") return args.includes("refs/rmd-dispatch/*") ? ""
+        : tips.map(([name, sha]) => `${sha}\trefs/heads/${name}`).join("\n");
+      if (args[0] === "for-each-ref") return args.includes("--merged=origin/main") ? "origin/main\norigin/finished-feature\n"
+        : args.at(-1) === "refs/rmd-branch-reap/pulls" ? ""
+        : tips.map(([name, sha]) => `origin/${name}\t${sha}\t${(REAP_NOW - 30 * 86400_000) / 1000}`).join("\n");
+      if (args[0] === "grep") throw Object.assign(new Error("no source match"), { status: 1 });
+      if (args[0] === "merge-base") throw Object.assign(new Error("not in main"), { status: 1 });
+      if (args[0] === "rev-parse") return `${args.at(-1)?.includes(STALE_BRANCH) ? STALE_SHA : MERGED_SHA}\n`;
+      if (args[0] === "log") return `${(REAP_NOW - 30 * 86400_000) / 1000}\n`;
+      return "";
+    };
+    const opts = { root, exec, clock: { now: () => REAP_NOW }, plan: () => ({ tasks: [{ id: "SITE-T1" }] }) as never };
+    if (explicit) {
+      await reapBranchesCommandAsync(["--prune", "--archive-stale"], {
+        ...opts, ownerRepo: { owner: "target-owner", repo: "target-repo" }, ledgerPath, quiet: true,
+      });
+    } else {
+      await runAutomaticBranchReapRung("target-owner", "target-repo", { root } as Config, ledgerPath, "SWEEP-POLICY",
+        (step, extra) => logs.push({ step, ...extra }), {}, { ...opts, prune });
+    }
+    const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    return { pushes: calls.filter((call) => call[1] === "push"), rows, logs };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("an unarmed automatic branch reap runs as a dry run and issues no push --delete", async () => {
+  for (const arm of [false, "missing", "unreadable", "malformed"] as const) {
+    const result = await automaticPrunePass(arm, false, true);
+    assert.deepEqual(result.pushes, [], `${arm}: no deletion or archive push even with prune requested`);
+    const started = result.logs.find((row) => row.step === "branch_reap.sweep.started");
+    assert.equal(started?.mode, "dry-run");
+    if (arm === "unreadable" || arm === "malformed") assert.equal(typeof started?.policy_error, "string");
+    assert.equal(result.rows.find((row) => row.step === "branch_reap.dry_run")?.deletable, 1,
+      "a positive control: the classifier found a branch that the armed pass deletes");
+  }
+});
+
+test("an armed automatic branch reap prunes and archives the same branches as before", async () => {
+  const automatic = await automaticPrunePass(true);
+  const explicit = await automaticPrunePass(false, true);
+  assert.deepEqual(automatic.pushes, explicit.pushes, "the automatic passes equal the unchanged explicit command, even when its policy is off");
+  assert.deepEqual(automatic.pushes, [
+    ["git", "push", "--atomic", `--force-with-lease=refs/heads/${STALE_BRANCH}:${STALE_SHA}`, "origin",
+      `${STALE_SHA}:refs/rmd-recovery/reaped/${STALE_BRANCH}/${STALE_SHA}`, `:refs/heads/${STALE_BRANCH}`],
+    ["git", "push", "origin", "--delete", "finished-feature"],
+  ]);
+  assert.equal(automatic.logs.find((row) => row.step === "branch_reap.sweep.started")?.mode, "prune");
+  assert.equal(automatic.rows.find((row) => row.step === "branch_reap.hygiene_archived")?.archived[0].name, STALE_BRANCH);
+  assert.deepEqual((await automaticPrunePass(true, false, false)).pushes, [], "the existing dry-run override still wins");
+});
+
+test("an unarmed automatic branch reap ledgers branch_reap.hygiene_shadow and pushes nothing", async () => {
+  const result = await automaticPrunePass(false);
+  assert.deepEqual(result.pushes, []);
+  const shadow = result.rows.find((row) => row.step === "branch_reap.hygiene_shadow");
+  assert.equal(shadow?.mode, "shadow");
+  assert.equal(shadow?.would_reap, 1, "the stale branch would be archived if armed");
+  assert.deepEqual(shadow?.candidates.map((candidate: { name: string }) => candidate.name), [STALE_BRANCH]);
+  assert.equal(result.rows.some((row) => row.step === "branch_reap.hygiene_archived" || row.step === "branch_reap.pruned"), false);
 });
