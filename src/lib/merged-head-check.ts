@@ -390,6 +390,7 @@ export async function judgeMergedHead(clone: string, target: MergedHeadTarget, l
     // Main outrunning an early pass is no outrun of the merge step's own check: that one is asked for now, as if this never ran.
     const counts = judged.verdict === "pass" && await movedSince(clone, target, judged.mainSha, (reason) => ({ reason, again: true })) === undefined;
     if (checks.get(key) === check) checks.delete(key);
+    if (judged.ended) askAgain.delete(key);
     return counts || judged.ended ? { ...judged, early: true } : judgeMergedHead(clone, target, lockPath, wait, ports);
   }
   checks.delete(key);
