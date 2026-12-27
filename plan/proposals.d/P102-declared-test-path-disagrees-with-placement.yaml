@@ -1,0 +1,17 @@
+# P102 — minted by R152 (RETRO-1798386360264). Highest prior id was P101 across the records and the MASTER-PLAN index.
+# The papercut filer writes a regression-test path into a task's files: (src/lib/papercuts.ts renderFiling, via
+# newTestPath), and the worker later asks the placement tool for a home and gets a different folder. The worker obeys
+# the tool, the declared path stays in scope, and a fix round adds a duplicate test at the declared path.
+# R152 evidence: W1-T19378's fix round (#24742) reports the task declared test/worker/run-task/... while the placement
+# tool chose test/ci/papercut-8920d9fb809d077d.test.ts, "what caused fix round 1 to add a duplicate", and asks that the
+# papercut scope name the folder the tool chooses; a second item expects the deletion guard to refuse DELETE_FILE on the
+# duplicate even though the test survives under its new name.
+# Distinct from P92 (the deliverable is absent from files:): here it is declared, at a path the placement tool rejects.
+# Distinct from P46 (a premise rots between filing and dispatch): no input changed; two callers ask one question differently.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P102
+title: 'A filed test path and the placement tool disagree, so a fix round adds a duplicate test'
+status: open
+falsifier: 'grep: placementAgreesWithDeclared in src/lib/papercuts.ts'
+source: 'R152 mint; DEBT (32)'
