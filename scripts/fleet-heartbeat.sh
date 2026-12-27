@@ -719,7 +719,7 @@ fi
 # Select the newest completed result across Azure and the two Mac jobs.
 JANITOR_LOGS="${RMD_JANITOR_LOGS:-${HOME}/host-cleanup.log:/tmp/remudero-janitor-*.log:${HOME}/Library/Logs/remudero/janitor.log:${HOME}/Library/Logs/remudero/tmp-reclaim.log}"
 JANITOR_LOG=none; JANITOR_TS=unknown; JANITOR_BEFORE=unknown; JANITOR_AFTER=unknown; JANITOR_FREED=unknown
-JANITOR_REMOVED=unknown; JANITOR_BYTES=unknown; JANITOR_PHASE_LINES=""
+JANITOR_REMOVED=unknown; JANITOR_BYTES=unknown; JANITOR_PHASE_LINES=""; JANITOR_FLEET_LINES=""
 JANITOR_STATE="${RMD_ROOT}/state/heartbeat-janitor.txt"
 read_janitor_pass() {
   LC_ALL=C awk '
@@ -742,6 +742,7 @@ read_janitor_pass() {
     function reset(   key) {
       for (key in phase_entries) { delete phase_entries[key]; delete phase_bytes[key] }
       kind = stamp = session_root = ""; dry = 0
+      fleet = " - - - - -"
       before = after = freed = removed = total = "unknown"
       tally_count = tally_bytes = tsx_count = tsx_bytes = 0
       tallied = 0
@@ -749,7 +750,7 @@ read_janitor_pass() {
     function finish(complete,   key, b) {
       if (kind != "" && !dry && (!awaiting_end || complete)) {
         if (kind == "azure" && tallied) { removed = tally_count; total = tally_bytes }
-        saved = line " " (stamp == "" ? "mtime" : stamp) " " before " " after " " freed " " removed " " total "\n"
+        saved = line " " (stamp == "" ? "mtime" : stamp) " " before " " after " " freed " " removed " " total fleet "\n"
         for (key in phase_entries) {
           b = phase_bytes[key]
           saved = saved (b == "unknown" ? -1 : b) "\t" key "|" phase_entries[key] "|" b "\n"
@@ -771,6 +772,9 @@ read_janitor_pass() {
       }
       if (msg ~ /^rmd-host-cleanup: retention idle /) { finish(); awaiting_end = 1 }
       else if (msg ~ /^rmd-host-cleanup: decision-report /) finish(1)
+      else if (msg ~ /^rmd-host-cleanup: fleet-transcripts mode=/) {
+        fleet = " " field("mode", msg) " " field("store_dev", msg) " " field("archive_dev", msg) " " field("state_dev", msg) " " field("scratch_dev", msg)
+      }
       else if (msg ~ /^rmd-host-cleanup: DRY_RUN=1/) dry = 1
       else if (msg ~ /^rmd-host-cleanup: [^ ]+ ([0-9]+%|unknown) -> ([0-9]+%|unknown)( |$)/) {
         start("azure")
@@ -853,7 +857,7 @@ while IFS= read -r _file; do
   [ "$JANITOR_LOG" != none ] || JANITOR_LOG="$_file"
   _result="$(read_janitor_pass "$_file")" || continue
   [ -n "$_result" ] || continue
-  read -r _line _stamp _before _after _freed _removed _bytes <<< "$_result"
+  read -r _line _stamp _before _after _freed _removed _bytes _fleet_mode _fleet_store _fleet_archive _fleet_state _fleet_scratch <<< "$_result"
   _key=""
   case "$_stamp" in
     mtime)
@@ -870,6 +874,10 @@ while IFS= read -r _file; do
   _janitor_latest="$_epoch"; _janitor_key="$_key"; JANITOR_LOG="$_file"
   JANITOR_TS="$_iso"; JANITOR_BEFORE="$_before"; JANITOR_AFTER="$_after"; JANITOR_FREED="$_freed"
   JANITOR_REMOVED="$_removed"; JANITOR_BYTES="$_bytes"
+  JANITOR_FLEET_LINES=""
+  if [ "$_fleet_mode" != - ]; then
+    JANITOR_FLEET_LINES="$(printf 'janitor_fleet_mode=%s\njanitor_fleet_store_dev=%s\njanitor_fleet_archive_dev=%s\njanitor_fleet_state_dev=%s\njanitor_fleet_scratch_dev=%s' "$_fleet_mode" "$_fleet_store" "$_fleet_archive" "$_fleet_state" "$_fleet_scratch")"
+  fi
   JANITOR_PHASE_LINES="$(printf '%s\n' "$_result" | sed '1d' | LC_ALL=C sort -nr | awk 'NR <= 8 { sub(/^[^\t]*\t/, ""); print "janitor_phase_" NR "=" $0 }')"
 done <<< "$_janitor_files"
 if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != 1 ] && [ -n "$_janitor_key" ] && [ "$_janitor_key" != "${_saved_key:-}" ] \
@@ -2347,6 +2355,7 @@ janitor_last_after=${JANITOR_AFTER}
 janitor_last_freed=${JANITOR_FREED}
 janitor_last_removed=${JANITOR_REMOVED}
 janitor_last_freed_bytes=${JANITOR_BYTES}
+${JANITOR_FLEET_LINES}
 ${JANITOR_PHASE_LINES}
 prev_beat_ts=${PREV_BEAT_TS:-none}
 since_prev_beat_s=${SINCE_PREV_S:-unknown}

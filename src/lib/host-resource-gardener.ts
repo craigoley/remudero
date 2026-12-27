@@ -131,6 +131,8 @@ export interface HostSample {
   janitorFreedBytes?: number;
   janitorRemoved?: number;
   janitorPhases?: JanitorPhase[];
+  janitorFleetMode?: string;
+  janitorFleetDevices?: Partial<Record<"store" | "archive" | "state" | "scratch", string>>;
   /** Per whole disk: busy %, await and tps averaged over the beat interval; only devices read. */
   io?: Record<string, IoReading>;
   /** Per daemon container: its memory.high, ceiling and page-cache churn over the beat; only containers read. */
@@ -238,6 +240,10 @@ export function sampleFromPayload(host: string, payload: Record<string, string>)
     ? janitorCount(payload["janitor_last_freed_bytes"])
     : freed === undefined ? undefined : janitorCount(String(freed * 1024));
   const janitorRemoved = janitorCount(payload["janitor_last_removed"]);
+  const janitorFleetDevices = Object.fromEntries(["store", "archive", "state", "scratch"].flatMap((device) => {
+    const value = payload[`janitor_fleet_${device}_dev`];
+    return value === undefined ? [] : [[device, value]];
+  }));
   const janitorPhases: JanitorPhase[] = [];
   for (let i = 1; i <= 8; i++) {
     const [phase, ...fields] = (payload[`janitor_phase_${i}`] ?? "").split("|");
@@ -266,6 +272,8 @@ export function sampleFromPayload(host: string, payload: Record<string, string>)
     ...(janitorFreedBytes !== undefined ? { janitorFreedBytes } : {}),
     ...(janitorRemoved !== undefined ? { janitorRemoved } : {}),
     ...(janitorPhases.length ? { janitorPhases } : {}),
+    ...(payload["janitor_fleet_mode"] !== undefined ? { janitorFleetMode: payload["janitor_fleet_mode"] } : {}),
+    ...(Object.keys(janitorFleetDevices).length ? { janitorFleetDevices } : {}),
     ...(io ? { io } : {}),
     ...(memory ? { memory } : {}),
   };
@@ -1302,6 +1310,8 @@ function janitorPassRow(sample: HostSample): Record<string, unknown> {
     freed_bytes: sample.janitorFreedBytes ?? "unreadable",
     entries_removed: sample.janitorRemoved ?? "unreadable",
     phases: sample.janitorPhases ?? [],
+    ...(sample.janitorFleetMode !== undefined ? { fleet_mode: sample.janitorFleetMode } : {}),
+    ...(sample.janitorFleetDevices ? { fleet_devices: sample.janitorFleetDevices } : {}),
   };
 }
 

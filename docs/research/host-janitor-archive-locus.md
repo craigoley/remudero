@@ -1,9 +1,59 @@
 # Host janitor and transcript archive placement
 
+The 2026-12-27 ledger re-verification below supersedes the earlier runtime verdicts.
 The 2026-12-18 Azure verification found the worker mount and the checkout defaults.
 Live fleet archive enablement, filesystem placement, and execution remain
 **unknown**. The source inventory below was first read on 2026-12-16.
 Switches use `NAME( ... )` notation for reference.
+
+## Azure ledger re-verification, 2026-12-27
+
+**Corpus and boundary.** The supplied extract covers ledger timestamps from
+2026-12-13T13:53:22.141Z inclusive to 2026-12-27T13:53:22.141Z exclusive.
+All 105 parsed rows have host `azure` and step `host_resource.janitor_pass`:
+this is the positive control for the field and phase census. Extraction coverage
+is 1 live, 0 plain and 288 gzip sources, with no unread archives. The newest
+ledger row is 2026-12-27T13:03:45.809Z, recording pass
+`2026-12-27T12:23:41Z`. The extract does not cover a post-instrumentation pass:
+commit `2cf057c5da9d8894b1721215b0d4493171a2b8dd` was committed at
+2026-12-27T13:29:19Z. Its presence in this checkout establishes source support,
+not deployment or runtime success. This checkout is two commits behind the local
+`origin/main` reference; that reference's document also lacks these new verdicts.
+
+**Enablement verdict: unknown.** No row carries `fleet_mode` (0/105), including
+that latest Azure pass. Missing fields do not mean `off` or `delete`. The current
+producer logs `archive` when the fleet archive root is nonempty, otherwise
+`delete` for positive retention and `off` for zero retention
+([mode producer](../../deploy/rmd-host-cleanup.sh#L2040)). The heartbeat reads
+that annotation from the completed non-dry pass and publishes its mode and
+four device fields ([heartbeat producer](../../scripts/fleet-heartbeat.sh#L776),
+[publication](../../scripts/fleet-heartbeat.sh#L878)); the gardener carries them
+into the ledger row ([ledger producer](../../src/lib/host-resource-gardener.ts#L1306)).
+Thus an archive mode annotation would establish selected mode, not successful
+movement past the archive guards.
+
+**Placement verdict: undetermined.** No row carries `fleet_devices` (0/105).
+The archive, store, state and scratch device identities are all unknown; no
+ledgered archive device can be compared to the other three here. The janitor's
+rule refuses an archive device equal to state or scratch, holds a store sharing
+the archive device, and also holds a store on scratch. Unreadable identities
+fail closed ([destination guard](../../deploy/rmd-host-cleanup.sh#L3803),
+[store guard](../../deploy/rmd-host-cleanup.sh#L3939)). The annotation probes the
+archive destination or nearest existing ancestor and the active store root;
+the store guard probes `projects`, so a separate mount there would still need
+host verification. Device inequality alone would not prove the other guards
+passed or verify the older store's placement.
+
+**Execution verdict: unverified; digest verification stays host-only.** No Azure
+pass in this extract carries `claude-fleet-archive`, so there is no latest archive
+pass, entry count or byte count to cite. Zero observed archive phases is not a
+receipt for a zero-entry archive pass, nor evidence that archive mode is off.
+The 13 observed `claude-fleet-transcripts` phases total 5,699 entries and
+570,290,176 bytes. The latest is the pass at 2026-12-27T12:23:41Z, with 375
+entries and 98,344,960 bytes; it is a deletion-phase receipt, not an archive
+receipt. Even a later archive tally would require host-side `MANIFEST` and copy
+digest checks to verify archived content. The heartbeat reports the newest
+completed pass at each beat, rather than an exhaustive pass history.
 
 ## Azure archive verification, 2026-12-18 21:10 UTC
 

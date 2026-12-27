@@ -2164,7 +2164,7 @@
     {
       "path": "docs/research/host-janitor-archive-locus.md",
       "title": "Host janitor and transcript archive placement",
-      "summary": "The 2026-12-18 Azure verification found the worker mount and the checkout defaults.",
+      "summary": "The 2026-12-27 ledger re-verification below supersedes the earlier runtime verdicts.",
       "grepHint": "Host janitor and transcript archive placement"
     },
     {

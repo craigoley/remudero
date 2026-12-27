@@ -82,6 +82,7 @@ import {
 } from "./config.js";
 import { assertModelAllowed, modelAllowed } from "./model-gate.js";
 import { cashTrialPinnedDeployment } from "./cash-trial.js";
+import { KIMI_BUILD_CANARY_ID, KIMI_BUILD_CANARY_MODEL } from "./kimi-build-canary.js";
 import { chooseDraftDeployment, recordDraftRouting, type DraftStats, type DraftChoice, type DraftOutcome } from "./draft-routing.js";
 import { cashAdmission, type CashAdmissionDecision } from "./cash-lane-billing.js";
 import { sdkUsageReadingCase, type HeadroomPolicy } from "./headroom.js";
@@ -3650,7 +3651,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         modelApprovals: config.modelApprovals,
         bakeoffDeployment: cashTrialPinnedDeployment(args.routingTrial, config),
         // W1-T11075: a judge shadow pins its one deployment the same way, outside the capability row's candidates.
-        ...((args.routingTrial?.id === "inbox-bakeoff" || args.routingTrial?.id === JUDGE_SHADOW_TRIAL_ID) &&
+        ...((args.routingTrial?.id === "inbox-bakeoff" || args.routingTrial?.id === JUDGE_SHADOW_TRIAL_ID ||
+          (args.routingTrial?.id === KIMI_BUILD_CANARY_ID && args.routingTrial.models?.[0] === KIMI_BUILD_CANARY_MODEL)) &&
           args.routingTrial.arm === "cash" && args.routingTrial.models?.length === 1
           ? { bakeoffDeployment: args.routingTrial.models[0] } : {}),
         ...(args.routingTrial?.arm === "cash" && args.routingTrial.models ? { only: args.routingTrial.models } : {}),
