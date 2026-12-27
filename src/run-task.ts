@@ -1655,6 +1655,7 @@ import {
   resolveRiskJudgeMount,
   resolveRiskJudgeRoleMount,
   riskJudgeDiffInputBudget,
+  recordedOperatorRuling,
   riskJudgePlanContext,
   riskJudgePlanContextDigest,
   riskJudgePlanContextDigestFor,
@@ -3055,7 +3056,8 @@ export function standingRiskStopSettler(
         const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
         let spent = 0;
         let answeredBy = "";
-        const said = await settleStandingStop(stop, {
+        const operatorRuling = recordedOperatorRuling(plan.byId.get(stop.taskId));
+        const said = await settleStandingStop({ ...stop, ...(operatorRuling === undefined ? {} : { operatorRuling }) }, {
           view: (prUrl) => changeViewAsync(prUrl, over.github ?? ghJsonAsync),
           main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
           ask: async (prompt) => {
