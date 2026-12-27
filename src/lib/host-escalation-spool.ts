@@ -31,6 +31,7 @@ export const ESCALATION_SPOOL_DIRNAME = "escalation-spool";
 /** The daemon's last drain pass: ISO start time on line 1. Plain text, so bash can read it. */
 export const ESCALATION_SPOOL_DRAIN_PASS = ".drain-pass";
 const DELIVERED_DIRNAME = "delivered";
+const WITHDRAWAL_DIRNAME = "escalation-withdrawals";
 /** Not `.json`: the drain and the heartbeat count every `.json` file in the spool as an entry. */
 const NOT_FILED_SUFFIX = ".not-filed";
 const WITHDRAWN_SUFFIX = ".withdrawn";
@@ -97,6 +98,10 @@ function actionKey(kind: SpoolActionKind, url: string, body: string): string {
 
 function withdrawalName(entry: SpoolEntryBase): string {
   return `${entry.key}.${digest(entry.lastAt, String(entry.count), entry.observationId ?? "")}${WITHDRAWN_SUFFIX}`;
+}
+
+function withdrawalDir(stateDir: string): string {
+  return join(stateDir, WITHDRAWAL_DIRNAME);
 }
 
 function sameObservation(current: SpoolEntryBase, posted: SpoolEntryBase): boolean {
@@ -269,7 +274,9 @@ export function withdrawSpooledEscalation(stateDir: string, e: Pick<Escalation, 
   const entry = readJson<SpoolEntry>(pending, true);
   if (entry) {
     // Publish the intent before checking delivery. The drain writes delivery before checking intent.
-    writeAtomic(join(dir, withdrawalName(entry)), `${JSON.stringify(comment)}\n`);
+    const withdrawals = withdrawalDir(stateDir);
+    mkdirSync(withdrawals, { recursive: true });
+    writeAtomic(join(withdrawals, withdrawalName(entry)), `${JSON.stringify(comment)}\n`);
     rmSync(pending, { force: true });
     ledger(stateDir, e.taskId, HOST_ESCALATION_STEPS.withdrawn, { key });
   }
@@ -334,10 +341,16 @@ export async function drainEscalationSpool(stateDir: string, d: SpoolPoster): Pr
   }
   // Each daemon runs one pass at a time. A record can outlive its pending entry when no post was in
   // flight or the daemon stopped, so keep only records that can match an entry in this pass.
-  for (const name of names.filter((n) => n.endsWith(WITHDRAWN_SUFFIX))) {
+  let withdrawalNames: string[] = [];
+  try {
+    withdrawalNames = readdirSync(withdrawalDir(stateDir));
+  } catch {
+    // No withdrawals have been recorded for this state dir.
+  }
+  for (const name of withdrawalNames.filter((n) => n.endsWith(WITHDRAWN_SUFFIX))) {
     const key = name.slice(0, name.indexOf("."));
     const pending = readJson<SpoolEntry>(join(dir, `${key}.json`));
-    if (!pending || withdrawalName(pending) !== name) rmSync(join(dir, name), { force: true });
+    if (!pending || withdrawalName(pending) !== name) rmSync(join(withdrawalDir(stateDir), name), { force: true });
   }
   const startedAt = d.clock.iso();
   for (const name of names.filter((n) => n.endsWith(".json")).sort()) {
@@ -358,7 +371,7 @@ export async function drainEscalationSpool(stateDir: string, d: SpoolPoster): Pr
       let url: string;
       let reopened = false;
       if (entry.kind === "escalate") {
-        const withdrawalPath = join(dir, withdrawalName(entry));
+        const withdrawalPath = join(withdrawalDir(stateDir), withdrawalName(entry));
         const e = { ...entry.escalation, detail: entry.escalation.detail + provenance(entry) };
         const closedPage = recentlyClosedPage(stateDir, entry.escalation, d.clock.now());
         try {

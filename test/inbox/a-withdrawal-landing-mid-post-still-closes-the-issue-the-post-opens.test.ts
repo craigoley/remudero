@@ -38,8 +38,8 @@ function fixture(t: TestContext) {
     }),
     pending: () => readdirSync(spool).filter((name) => name.endsWith(".json"))
       .map((name) => JSON.parse(readFileSync(join(spool, name), "utf8")) as SpoolEntry),
-    withdrawals: () => readdirSync(spool).filter((name) => name.endsWith(".withdrawn"))
-      .map((name) => JSON.parse(readFileSync(join(spool, name), "utf8")) as string),
+    withdrawals: () => readdirSync(join(dir, "escalation-withdrawals")).filter((name) => name.endsWith(".withdrawn"))
+      .map((name) => JSON.parse(readFileSync(join(dir, "escalation-withdrawals", name), "utf8")) as string),
     ledger: (step: string) => {
       const records = readLedgerUnionRecordsSync(dir, { step });
       assert.ok(records.ok);
