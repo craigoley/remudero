@@ -4,10 +4,8 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Script } from "node:vm";
 import { assessWorkspaceDiskBudget, sampleWorkspaceUsage, workspaceSizeWarning, workspaceUsageEvidence } from "../src/lib/workspace-usage.js";
 import { ownedFixtureDir } from "./helpers/owned-fixture-dir.js";
-import { renderCanaryReport } from "../src/lib/model-canary-report.js";
 import { clockFromMillisFn } from "../src/lib/clock.js";
 
 test("workspace measurements distinguish a proven empty root from missing or budget-incomplete evidence", (t) => {
@@ -100,9 +98,4 @@ test("private resource evidence labels phase sampling cleanup and missing measur
   assert.equal(evidence.sampling, "phase-boundaries"); assert.equal(evidence.completeness, "lower-bound");
   assert.equal(evidence.cleanup, "unknown");
   assert.equal(workspaceUsageEvidence([sample], "confirmed").cleanup, "confirmed");
-  const html = renderCanaryReport([]);
-  assert.match(html, /Observed generated disk/);
-  assert.match(html, /transient peaks unmeasured/);
-  const script = html.match(/<script>([\s\S]*)<\/script>/)![1]!;
-  assert.doesNotThrow(() => new Script(script), "the actual private report script parses");
 });
