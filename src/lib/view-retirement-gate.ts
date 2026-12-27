@@ -55,6 +55,17 @@ const answerKey = (report: Pick<ViewRetirementReport, "answer" | "missing">): st
   report.answer, report.missing.map(({ condition, subject, reason }) => [condition, subject, reason]),
 ]);
 
+const record = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
+
+function validReadState(value: unknown): value is { since: string; routes: Record<string, unknown> } {
+  if (!record(value) || value.version !== 1 || !Number.isFinite(stamp(value.since)) || !record(value.routes)) return false;
+  return Object.values(value.routes).every((route) => record(route) && ["console", "fleet"].every((caller) => {
+    const totals = route[caller];
+    return totals === undefined || (record(totals) && typeof totals.reads === "number" && Number.isFinite(totals.reads) && totals.reads >= 0 &&
+      (totals.lastAt === null ? totals.reads === 0 : Number.isFinite(stamp(totals.lastAt))));
+  }));
+}
+
 // Route templates, including per-instance copies, are the keys counted by serve's route wrapper.
 function pathMatches(actual: string, path: string): boolean {
   const base = actual.replace(/^\/v1\/i\/[^/]+\//, "/v1/");
@@ -132,7 +143,7 @@ export function startViewRetirementGate(opts: GateOptions): { ready: Promise<voi
     }
     try {
       const saved = JSON.parse(await readFile(join(opts.routeReadsDir, ROUTE_READS_FILE), "utf8"));
-      if (saved.version !== 1 || !saved.routes || typeof saved.routes !== "object" || !Number.isFinite(stamp(saved.since))) throw new Error("invalid route-read state");
+      if (!validReadState(saved)) throw new Error("invalid route-read state");
       reads = opts.routeReads.summary();
       if (stamp(saved.since) > start || !Number.isFinite(stamp(reads.since)) || stamp(reads.since) > start) source("route-reads", "route-read state does not cover seven days", saved.since);
     } catch (error) {

@@ -129,7 +129,7 @@ test("W1-T18500 criterion 2: each missing condition names its view or route and 
 });
 
 test("W1-T18500 criterion 3: unreadable, missing, malformed or short evidence stays unknown", async (t) => {
-  for (const failure of ["short", "route-missing", "route-malformed", "ledger-missing", "archive-unreadable", "ledger-malformed", "mode-short", "coverage-gap", "cold-window", "cold-unreadable"] as const) {
+  for (const failure of ["short", "route-missing", "route-malformed", "route-array", "route-invalid-lastAt", "ledger-missing", "archive-unreadable", "ledger-malformed", "mode-short", "coverage-gap", "cold-window", "cold-unreadable"] as const) {
     const h = rig(t, { days: failure === "short" ? 6 : 8 });
     const file = join(h.dir, ROUTE_READS_FILE);
     if (failure === "cold-window" || failure === "cold-unreadable") {
@@ -139,6 +139,12 @@ test("W1-T18500 criterion 3: unreadable, missing, malformed or short evidence st
     }
     if (failure === "route-missing") renameSync(file, file + ".saved");
     if (failure === "route-malformed") writeFileSync(file, "{broken");
+    if (failure === "route-array" || failure === "route-invalid-lastAt") {
+      const saved = JSON.parse(readFileSync(file, "utf8"));
+      if (failure === "route-array") saved.routes = [];
+      else saved.routes["/v1/repos"] = { console: { reads: 1, lastAt: "damaged timestamp" } };
+      writeFileSync(file, JSON.stringify(saved));
+    }
     if (failure === "ledger-missing") renameSync(h.ledger.path, h.ledger.path + ".saved");
     if (failure === "archive-unreadable") mkdirSync(join(h.dir, "ledger.2026-01-01T00-00-00-000Z.ndjson.gz"));
     if (failure === "ledger-malformed") writeFileSync(h.ledger.path, readFileSync(h.ledger.path, "utf8") + "broken\n");
