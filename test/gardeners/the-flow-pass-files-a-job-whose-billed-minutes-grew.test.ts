@@ -410,7 +410,7 @@ test("W1-T18707 criterion 1: a notice that could not be raised is raised by the 
   await runActionsMinutesPass({ ...h.ports(nov(12, 1)), escalate: () => "" });
   assert.equal(kept(), undefined, "the month keeps no notice");
   assert.deepEqual(outcomes(), [["undelivered", undefined]]);
-  await h.pass(nov(12, 5));
+  await h.pass(nov(13, 1));
   assert.equal(h.notices.length, 1, "the next pass raises it");
   assert.equal(kept()!.url, "https://github.com/acme/private/issues/1");
   assert.deepEqual(outcomes().at(-1), ["raised", "https://github.com/acme/private/issues/1"]);
@@ -418,7 +418,7 @@ test("W1-T18707 criterion 1: a notice that could not be raised is raised by the 
   // An empty address an earlier version saved is no notice either: it is neither closed nor taken for the month's.
   const file = join(h.stateDir, ACTIONS_MINUTES_STATE_FILE);
   writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), notice: { month: "2026-11", url: "" } }));
-  await h.pass(nov(13, 1));
+  await h.pass(nov(14, 1));
   assert.deepEqual([h.notices.length, h.closed], [2, []]);
 });
 
