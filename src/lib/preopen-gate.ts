@@ -140,8 +140,8 @@ export interface PreopenPushGate {
   key?: { tree: string; head: string; base: string; recipe: string };
 }
 
-/** W1-T10920: why the summary's steps failed, and which of them the gate's sandbox broke. */
-export interface GateStepDetail { failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[] }
+/** W1-T10920: why the summary's steps failed, and which of them the gate's sandbox broke. `environmentLine` is the line that says so. */
+export interface GateStepDetail { failedDetail?: Record<string, string>; environmentSteps?: string[]; environmentLine?: Record<string, string>; offlineSteps?: string[] }
 
 export type PreopenGateResult = (
   | { kind: "pass"; durationMs: number; offlineSteps?: string[]; containment?: GateContainmentMode; pushGate?: PreopenPushGate }
@@ -190,10 +190,12 @@ export const PREOPEN_GATE_MODE_ENV = "RMD_PREOPEN_GATE";
  * ({@link gateDetailTail}); `environmentSteps` are the failed steps the gate's own sandbox broke ({@link gateStepIsEnvironment}),
  * judged on the FULL detail before it is cut; `offlineSteps` are those that need the network it does not have ({@link gateStepNeedsNetwork}).
  */
-export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; offlineSteps?: string[]; unwritableTypecheckBuildInfo?: string[]; lintPlanMergeBase?: string } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
+export type GateSummary = ({ failedSteps: string[]; failedDetail?: Record<string, string>; environmentSteps?: string[]; environmentLine?: Record<string, string>; offlineSteps?: string[]; unwritableTypecheckBuildInfo?: string[]; lintPlanMergeBase?: string } | { unreadable: string }) & { sandboxMetrics?: GateSandboxMeasurement };
 
 /** PRIMARY CONTROL: bound one step's retained detail on a gate row (W1-T10920) — its last lines, never its first. */
 export const GATE_DETAIL_MAX_BYTES = 2048;
+/** How much of the line that made a step an environment one a gate row keeps. */
+const ENVIRONMENT_LINE_MAX_CHARS = 300;
 
 /**
  * W1-T17726: `lines` without the plan lint's advisory warnings, when the lint also printed a blocking line. The lint prints a
@@ -241,6 +243,14 @@ const SANDBOX_START = /^bwrap: /m;
 const SANDBOX_ERRNO = /\b(?:EPERM|EACCES|EROFS|ENOENT)\b/;
 const SANDBOX_PATH = /(?:^|\/)(?:node_modules|\.cache|cache|\.swc|\.npm)(?:\/|$)/;
 
+/** A failed assertion as node:assert, vitest and jest print it. Only a product's own step is asked: core's steps never run its tests. */
+const FAILED_ASSERTION = /^\s*AssertionError\b|\bERR_ASSERTION\b/m;
+
+/** Whether a product's step ran and an assertion in it failed. That is the build's, whatever else the output names. */
+function projectAssertionFailed(name: string, detail: string): boolean {
+  return name.startsWith("project:") && !DID_NOT_RUN.test(detail) && FAILED_ASSERTION.test(detail);
+}
+
 /**
  * W1-T10920 — a failed step its sandbox broke, not the build: a did-not-run marker on its first line, a claims check that
  * only ran out of time, a bwrap error, or a
@@ -248,9 +258,15 @@ const SANDBOX_PATH = /(?:^|\/)(?:node_modules|\.cache|cache|\.swc|\.npm)(?:\/|$)
  * 2026-10-19 every gate's typecheck failed this way while the worker's own `tsc` and CI's passed.
  */
 export function gateStepIsEnvironment(detail: string): boolean {
-  if (TS_DIAGNOSTIC.test(detail)) return false;
-  if (DID_NOT_RUN.test(detail) || CLAIMS_NOT_RUN.test(detail) || SANDBOX_START.test(detail)) return true;
-  return detail.split("\n").some((line) => {
+  return environmentLineOf(detail) !== undefined;
+}
+
+/** The line {@link gateStepIsEnvironment} answers from, or undefined when the step is the build's own. */
+function environmentLineOf(detail: string): string | undefined {
+  if (TS_DIAGNOSTIC.test(detail)) return undefined;
+  const lines = detail.split("\n");
+  if (DID_NOT_RUN.test(detail)) return lines[0];
+  return lines.find((line) => CLAIMS_NOT_RUN.test(line)) ?? lines.find((line) => SANDBOX_START.test(line)) ?? lines.find((line) => {
     const paths = line.match(/(?:\/|(?:\.\/)?node_modules\/)[^\s'"`,;:)\]}]+/g) ?? [];
     const sandboxPath = paths.some((path) => within(path, HARNESS_ROOT.replace(/\/$/, "")) || within(path, "/tmp") || SANDBOX_PATH.test(path));
     const runtimeFailure = /(?:failed|failure|error|cannot|unable)/i.test(line) && /\b(?:swc|tsx)\b/i.test(line) && /\b(?:cache|ipc|listen|pipe)\b/i.test(line);
@@ -838,9 +854,11 @@ function applyLintPlanRecheck(run: GateRun, summary: Exclude<GateSummary, { unre
   const failedSteps = otherSteps(summary.failedSteps);
   const failedDetail = { ...summary.failedDetail };
   delete failedDetail[LINT_PLAN_STEP];
+  const environmentLine = { ...summary.environmentLine };
+  delete environmentLine[LINT_PLAN_STEP];
   return {
     ...run, exitCode: failedSteps.length === 0 ? 0 : 1,
-    summary: { ...summary, failedSteps, failedDetail,
+    summary: { ...summary, failedSteps, failedDetail, environmentLine,
       environmentSteps: otherSteps(summary.environmentSteps ?? []), offlineSteps: otherSteps(summary.offlineSteps ?? []) },
     stepLog: Array.isArray(run.stepLog) ? run.stepLog.map((record) => record.job === LINT_PLAN_STEP && record.ok === false
       ? { ...record, ok: true } : record) : run.stepLog,
@@ -951,6 +969,11 @@ export function readGateSummary(
   const hostHome = homedir();
   const failedDetail: Record<string, string> = {};
   const environmentSteps: string[] = [];
+  const environmentLine: Record<string, string> = {};
+  const scrubbed = (text: string): string => {
+    const redacted = redactProofOutput(text).split(home).join("$GATE_HOME");
+    return hostHome === "/" ? redacted : redacted.split(hostHome).join("$HOME");
+  };
   const offlineSteps: string[] = [];
   let lintPlanMergeBase: string | undefined;
   const typechecks = failed.filter((step) => step.name === "typecheck");
@@ -964,10 +987,14 @@ export function readGateSummary(
         lintPlanMergeBase = /^rmd lint-plan: \d+ task\(s\) checked \(\d+ new\/changed vs origin\/main at merge-base ([a-f0-9]{12})\)/m.exec(s.detail)?.[1];
       }
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
-      else if (name !== "project:unavailable" && gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
-      let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
-      if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
-      failedDetail[name] = gateDetailTail(detail);
+      else if (name !== "project:unavailable" && !projectAssertionFailed(name, s.detail)) {
+        const line = environmentLineOf(s.detail);
+        if (line !== undefined) {
+          environmentSteps.push(name);
+          environmentLine[name] = scrubbed(line).trim().slice(0, ENVIRONMENT_LINE_MAX_CHARS);
+        }
+      }
+      failedDetail[name] = gateDetailTail(scrubbed(s.detail));
     }
     return name;
   });
@@ -975,6 +1002,7 @@ export function readGateSummary(
     failedSteps,
     ...(Object.keys(failedDetail).length > 0 ? { failedDetail } : {}),
     ...(environmentSteps.length > 0 ? { environmentSteps } : {}),
+    ...(Object.keys(environmentLine).length > 0 ? { environmentLine } : {}),
     ...(offlineSteps.length > 0 ? { offlineSteps } : {}),
     ...(unwritableBuildInfo ? { unwritableTypecheckBuildInfo: unwritableBuildInfo } : {}),
     ...(lintPlanMergeBase ? { lintPlanMergeBase } : {}),
@@ -1245,7 +1273,8 @@ export function preopenGateStepDetail(result: PreopenGateResult): GateStepDetail
   if (result.kind === "skipped") return {};
   const offline = result.offlineSteps ? { offlineSteps: result.offlineSteps } : {};
   if (result.kind === "pass") return offline;
-  return { ...offline, ...(result.failedDetail ? { failedDetail: result.failedDetail } : {}), ...(result.environmentSteps ? { environmentSteps: result.environmentSteps } : {}) };
+  return { ...offline, ...(result.failedDetail ? { failedDetail: result.failedDetail } : {}), ...(result.environmentSteps ? { environmentSteps: result.environmentSteps } : {}),
+    ...(result.environmentLine ? { environmentLine: result.environmentLine } : {}) };
 }
 
 /** `rmd check-proof` exit 1: an executed proof failed. The only verdict that blames the worker's tree. */
@@ -1337,7 +1366,8 @@ function classifyGateRun(run: GateRun, durationMs: number): Exclude<PreopenGateR
   if ((offline.length > 0 || run.typecheckRecovered) && asked.length === 0) return { kind: "pass", durationMs, ...noNetwork, ...containment };
   const failedDetail = run.typecheckRecovered && read.failedDetail
     ? Object.fromEntries(Object.entries(read.failedDetail).filter(([name]) => name !== "typecheck")) : read.failedDetail;
-  const detail = { ...noNetwork, ...(failedDetail ? { failedDetail } : {}), ...(environment.length > 0 ? { environmentSteps: environment } : {}) };
+  const detail = { ...noNetwork, ...(failedDetail ? { failedDetail } : {}), ...(environment.length > 0 ? { environmentSteps: environment } : {}),
+    ...(environment.length > 0 && read.environmentLine ? { environmentLine: read.environmentLine } : {}) };
   const own = asked.filter((step) => !environment.includes(step));
   if (asked.length > 0 && own.length === 0) return { kind: "unmeasured", reason: `environment: ${environment.join(", ")}`, durationMs, ...detail, ...containment };
   return { kind: "fail", failedSteps: own.length > 0 ? own : [GATE_FAILED_NO_STEP_NAMED], durationMs, ...detail, ...containment };
@@ -1349,13 +1379,14 @@ function classifyGateRun(run: GateRun, durationMs: number): Exclude<PreopenGateR
  * the reuse rate is read from the ledger.
  */
 export function preopenGateLedgerFields(result: PreopenGateResult): Record<string, unknown> {
-  const { failedDetail, environmentSteps, offlineSteps } = preopenGateStepDetail(result);
+  const { failedDetail, environmentSteps, environmentLine, offlineSteps } = preopenGateStepDetail(result);
   const containment = result.containment === undefined ? {} : { launcher: "harness", containment: result.containment, env_allowlist: PREOPEN_GATE_ENV_ALLOWLIST_NAME };
   const push = "pushGate" in result && result.pushGate ? result.pushGate : undefined;
   return {
     ...(result.backstopMs === undefined ? {} : { backstop_ms: result.backstopMs, backstop_basis: result.backstopBasis, canary: result.canary }),
     ...(failedDetail ? { failed_detail: failedDetail } : {}),
     ...(environmentSteps ? { environment_steps: environmentSteps } : {}),
+    ...(environmentLine ? { environment_line: environmentLine } : {}),
     ...(offlineSteps ? { unmeasured_steps: offlineSteps.map((step) => `${step}: the sandbox has no network`) } : {}),
     ...containment,
     ...(result.sandboxMetrics ?? (result.containment === "sandboxed" ? { sandbox_unmeasured: "the child wrote no sandbox measurement" } : {})),

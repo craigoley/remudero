@@ -296,6 +296,12 @@
       "grepHint": "W1-T13212 task record and the merge base for run 1795056386606"
     },
     {
+      "path": "docs/audits/w1-t13212-restoration-draft.md",
+      "title": "W1-T13212 ops shard restoration draft",
+      "summary": "This draft updates the existing W1-T13212 shard in `craigoley/remudero-ops`.",
+      "grepHint": "W1-T13212 ops shard restoration draft"
+    },
+    {
       "path": "docs/audits/w1-t14642-ops-record-verdict.md",
       "title": "W1-T14642 ops-catalog verdict",
       "summary": "",
@@ -1806,6 +1812,12 @@
       "title": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)",
       "summary": "Read-only investigation. No code and no plan record changed.",
       "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
+    },
+    {
+      "path": "docs/recon/escalation-filing-and-reason-quoting.md",
+      "title": "Escalation filing and reason quoting",
+      "summary": "Private issue routing and quoted refusal evidence use the shared escalation API; public ops review reasons use fixed categories.",
+      "grepHint": "Escalation filing and reason quoting"
     },
     {
       "path": "docs/recon/expedite-yield-filing-fallback.md",

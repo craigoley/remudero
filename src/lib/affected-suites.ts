@@ -1372,6 +1372,12 @@ function* affectedSelectionJob(changed: readonly string[], input: AffectedSuites
   if (input.files.has(errorCensus) && changedSrcTypeScript) {
     pathReaders.push(errorCensus);
   }
+  // W1-T19482: this suite starts the CLI as a child process, and every start loads some 990 src modules. A new import at the
+  // top of one of them changes no function, so #24866 passed a short run without this suite and main went red.
+  const cliStart = suitePath("test/read-only-inspection.test.ts");
+  if (input.files.has(cliStart) && changedSrcTypeScript) {
+    pathReaders.push(cliStart);
+  }
   // This census reads tracked src TypeScript through git ls-files, outside the import/read maps.
   const dependencyCensus = suitePath("test/dependency-declarations-match-use.test.ts");
   if (input.files.has(dependencyCensus) && changedSrcTypeScript) {
