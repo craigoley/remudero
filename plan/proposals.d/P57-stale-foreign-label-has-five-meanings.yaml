@@ -5,6 +5,8 @@
 # Every R123 rejection is a sibling-run shape (same task, other epoch) filed under `stale/foreign trailer`.
 # R149: run W1-T2867-1798345412724 is refused as stale/foreign against #4047, `chore(plan): file verified image deployment control`,
 # the plan PR that filed the task from branch run-W1-T2867-1788586540000; a filing PR is one more meaning of the one label.
+# R151: thirteen task runs are refused against a sibling run's merged PR and credited on that sibling (W1-T14835 x2,
+# W1-T19175, W1-T16452, W1-T17181, W1-T19085, W1-T19185, W1-T17069, W1-T18616, W1-T18639, W1-T17915, W1-T17039, W1-T17395).
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open
