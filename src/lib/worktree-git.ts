@@ -456,6 +456,8 @@ export interface HostWorktreeGitOptions {
   /** For async calls without stdin, stop Git and its subprocesses together at the deadline. */
   processGroup?: boolean;
   signal?: AbortSignal;
+  /** Async calls: runs after the config vet, in the turn that starts git. A throw cancels the call. */
+  beforeSpawn?: () => void;
   /** `latin1` maps each stdout byte to one char, so `Buffer.from(out, "latin1")` is the bytes exactly: a blob read
    *  must reach its reader as a checkout writes it, and a UTF-8 decode rewrites an invalid sequence. Default utf8. */
   encoding?: "utf8" | "latin1";
@@ -613,6 +615,7 @@ export async function hostWorktreeGitAsync(worktreePath: string, args: readonly 
     }
     return opts.stdio === "ignore" ? "" : stdout;
   };
+  opts.beforeSpawn?.();
   try {
     return await run();
   } catch (error) {

@@ -104,6 +104,7 @@ import { defaultOpenFileCountAsync, reapStaleClones, reapStaleClonesAsync, type 
 import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
+import { learnedJudgeForHead } from "../../lib/risk-judge-exam-run.js";
 import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
 import { captureSettledRiskInput, recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "../../lib/pull-request-head-files.js";
@@ -318,6 +319,7 @@ export interface RunTaskCommandHost {
   reviewerCodeFreshness?: () => ReviewerCodeFreshness | Promise<ReviewerCodeFreshness>;
 }) => Promise<ReviewRunResult>;
   readonly ghLiveState: (prUrl: string) => LiveStateResult;
+  readonly ghLiveStateFresh: (prUrl: string) => LiveStateResult;
   readonly ghLiveHead: (prUrl: string, gh?: (args: string[]) => unknown) => LiveHeadResult;
   readonly captureWorktreeSnapshotViaGit: (worktreePath: string) => WorktreeSnapshot | undefined;
   readonly ghUpdateBranch: (owner: string, repo: string, prNumber: number, exec?: typeof execFileSync, via?: string, record?: BranchUpdateRecorder, expectedHeadSha?: string) => { ok: boolean; error?: string };
@@ -765,6 +767,8 @@ export interface GateOutcome {
   reason: string;
   headSha?: string;
   checks?: string[];
+  /** W1-T16080: set only when the poll read the PR as closed unmerged. */
+  prState?: "CLOSED";
 }
 
 export interface PollDeps {
@@ -1385,6 +1389,7 @@ type RunTaskHelperHost = Pick<RunTaskCommandHost,
   "waitForCiGreen" |
   "runReview" |
   "ghLiveState" |
+  "ghLiveStateFresh" |
   "ghLiveHead" |
   "captureWorktreeSnapshotViaGit" |
   "ghUpdateBranch" |
@@ -2267,7 +2272,7 @@ async function pollToGate(
     const row = (await retryPollRead(() => read(singlePrRestArgs(owner, repo, number)), { log, sleep })) as RestPullRow;
     const state = prStateFromRest(row);
     if (state === "MERGED") return { merged: true, reason: "checks green" };
-    if (state === "CLOSED") return { merged: false, verdict: "blocked_ci", reason: "pr closed" };
+    if (state === "CLOSED") return { merged: false, verdict: "blocked_ci", reason: "pr closed", prState: "CLOSED" };
     const sha = mapRestPr(row).headRefOid;
     const roll = await retryPollRead(() => restRollupFor(owner, repo, sha, read), { log, sleep });
     const checks = rollupCheckSummary(roll);
@@ -2445,6 +2450,35 @@ function noPrVerdict(
       ...(terminalClass === "harness_commit_refused" ? { terminal_class: terminalClass } : {}),
     },
   };
+}
+
+/** W1-T16080: what a run's `verdict` row leaves behind. `open_work` can still move; `terminal_failure` cannot. */
+export type RunWorkState = "open_work" | "terminal_failure" | "completed";
+
+/** Each verdict of a run that holds no open PR. A new verdict does not compile until it is classified here. */
+const VERDICT_WORK_STATE: Record<RunResult["verdict"] | typeof EXTERNAL_DATA_VERDICT, RunWorkState> = {
+  merged: "completed", already_satisfied: "completed", task_already_merged: "completed",
+  failed: "terminal_failure", no_pr: "terminal_failure", blocked: "terminal_failure",
+  blocked_budget: "terminal_failure", pr_attribution_failed: "terminal_failure",
+  awaiting_merge: "open_work", handed_off: "open_work", blocked_ci: "open_work", blocked_review: "open_work",
+  blocked_inflight: "open_work", blocked_transient: "open_work", blocked_containment: "open_work",
+  blocked_isolation: "open_work", blocked_git_fetch: "open_work", blocked_illformed: "open_work",
+  [EXTERNAL_DATA_VERDICT]: "open_work",
+};
+
+/** INVARIANT open-work-is-not-terminal. `prOpen` is true once this run holds a PR; the row's `pr_state` is set only
+ *  when the producer read that PR as no longer open. An unknown verdict is left unclassified, never guessed. */
+export function runWorkState(row: Record<string, unknown>, prOpen: boolean): RunWorkState | undefined {
+  if (!Object.hasOwn(VERDICT_WORK_STATE, String(row.verdict))) return undefined;
+  const verdict = row.verdict as keyof typeof VERDICT_WORK_STATE;
+  const withoutPr = VERDICT_WORK_STATE[verdict];
+  if (withoutPr === "completed" || row.pr_state === "MERGED") return "completed";
+  if (row.pr_state === "CLOSED") return "terminal_failure";
+  // A build stopped for more files keeps its committed head and waits on the scope amendment.
+  if (verdict === "no_pr" && row.reason === "scope_needed") return "open_work";
+  // `pr_attribution_failed` means the PR in hand is not this run's own, so it keeps nothing open.
+  if (verdict !== "pr_attribution_failed" && (prOpen || typeof row.pr_url === "string")) return "open_work";
+  return withoutPr;
 }
 
 function parseAlreadySatisfied(text: string): AlreadySatisfiedClaim | undefined {
@@ -3617,11 +3651,13 @@ async function normalizeOpsRunPrPublication(
       throw new Error("ops publication has no matching public PR identity");
     }
     const fetchBody = async (): Promise<string> => {
-      const value = await ghJsonAsync(["pr", "view", prUrl, "--json", "body"], undefined, undefined, { fresh: true });
-      if (typeof value !== "object" || value === null || !("body" in value) || typeof value.body !== "string") {
+      // Read over REST, like the write below. `gh pr view` spends the GraphQL limit, which ran out on 2026-12-27 and failed
+      // four finished builds here. REST answers null for an empty body.
+      const value = await ghJsonAsync(["api", `repos/${target.owner}/${target.repo}/pulls/${target.number}`], undefined, undefined, { fresh: true });
+      if (typeof value !== "object" || value === null || !("body" in value) || (typeof value.body !== "string" && value.body !== null)) {
         throw new Error("ops publication body is unreadable");
       }
-      return value.body;
+      return value.body ?? "";
     };
     const body = await fetchBody();
     const publication = opsRunPublication(canonical.taskId, canonical.title, canonical.criteria);
@@ -4156,6 +4192,7 @@ export function runTaskCommandHelpers(host: RunTaskCommandHost) {
     waitForCiGreen: host.waitForCiGreen,
     runReview: host.runReview,
     ghLiveState: host.ghLiveState,
+    ghLiveStateFresh: host.ghLiveStateFresh,
     ghLiveHead: host.ghLiveHead,
     captureWorktreeSnapshotViaGit: host.captureWorktreeSnapshotViaGit,
     ghUpdateBranch: host.ghUpdateBranch,
@@ -5032,7 +5069,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     ciGateState,
     waitForCiGreen,
     runReview,
-    ghLiveState,
+    ghLiveStateFresh,
     ghLiveHead,
     captureWorktreeSnapshotViaGit,
     ghUpdateBranch,
@@ -5178,6 +5215,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let verdictWritten = false;
   let prOpened = false;
   let openedPrUrl: string | undefined;
+  // W1-T16080: a PR held before `pr.opened`, so a throw there is still open work. A reported URL is only a claim.
+  let createdPrUrl: string | undefined;
+  let reportedPrIsOwn: (() => boolean) | undefined;
   let plannerRecordPath: string | undefined;
   let pendingRunStart: Record<string, unknown> | undefined;
   const writeRunStart = (worktreePath?: string): void => {
@@ -5195,6 +5235,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (step === "verdict") {
       writeRunStart();
       verdictWritten = true;
+      const row = extra ?? {};
+      let workState = runWorkState(row, prOpened || createdPrUrl !== undefined);
+      // The reported PR is checked only when the answer changes the row.
+      if (!prOpened && workState !== runWorkState(row, true) && reportedPrIsOwn?.()) workState = runWorkState(row, true);
+      if (workState !== undefined) extra = { ...extra, work_state: workState };
     }
     if (step === "pr.opened") {
       prOpened = true;
@@ -7238,6 +7283,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── PR (worker REPORT or orchestrator fallback).
     let prUrl = parseReport(fullText(impl))?.prUrl;
+    const claimedUrl = prUrl;
+    // No PR exists without its head on origin, so GitHub is asked only once the branch is there. The ref is read in
+    // `repoDir`: a refused worktree pointer would throw inside the logger and lose the verdict row.
+    if (claimedUrl) reportedPrIsOwn = () =>
+      hostWorktreeGitResult(repoDir, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`]).status === 0 &&
+      !checkPrOwnership(claimedUrl, branch, ghPrHeadGateway(), costUsd);
     let stagedClosureCatalogFiles: string[] = [];
 
     // W1-T9741: a build that ran no pre-open gate is committed here, exactly once; one that ran it commits what its
@@ -7644,9 +7695,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return { taskId, runId, merged: false, costUsd, verdict: "failed" };
       }
       // After the local open checks: a refused open never reads GitHub, and a sibling still stops the create.
-      const deferred = await deferOpenToSiblingPr(ctx, { impl, branch, worktreePath, repoDir, costUsd }, retireQualifiedWorktree);
+      const deferred = await deferOpenToSiblingPr({ ...ctx, log }, { impl, branch, worktreePath, repoDir, costUsd }, retireQualifiedWorktree);
       if (deferred) return deferred;
       prUrl = runGhPrCreate(prCreate, branch, log, say, opts.prCreateExec).prUrl;
+      createdPrUrl = prUrl;
       // A worker may have opened this exact PR without reporting its URL. The generic-422
       // adoption above discovers it only here, after the earlier direct-PR normalization point.
       if (prUrl) await normalizePublishedRunPr(prUrl);
@@ -7892,7 +7944,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           account,
           // W1-T177: the SAME live-state reader every fix-rung call site
           // wires — a fresh `gh pr view` read, never this run's own snapshot.
-          readLiveState: ghLiveState,
+          readLiveState: ghLiveStateFresh,
           // W1-T296: the pre-strike branch-authorship check's live-head
           // reader — same fresh-`gh`-read discipline as `readLiveState`.
           readLiveHead: ghLiveHead,
@@ -7901,7 +7953,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           fetchPrDiffFiles: fetchPrDiffFilesViaGh,
           // W1-T1095: the same `ghLiveState` reader, aimed at the prerequisite PR a "blocked on #N" review names; see runFixRung's
           // `readPrerequisiteState` for the not-merged default on a failed read.
-          readPrerequisiteState: (n) => ghLiveState(`https://github.com/${owner}/${task.repo}/pull/${n}`),
+          readPrerequisiteState: (n) => ghLiveStateFresh(`https://github.com/${owner}/${task.repo}/pull/${n}`),
           // W1-T1095 (capability 3): two REST observations and the update-branch write, all pure API because the daemon boots
           // detached, which broke `armAuto`'s `--delete-branch` (W1-T1111).
           readMergeFacts: (n) => fixRebaseMergeFactsFromRest(owner, task.repo, n),
@@ -7981,9 +8033,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         // W1-T177: a terminal PR stands down before another strike or escalation.
         // W1-T1095: park an out-of-diff blocker without spending a strike or opening an issue.
         const termination = fixRungTerminationVerdict(rung);
+        const endedPrState = (["CLOSED", "MERGED"] as const).find((s) => rung.standDownReason === terminalStateReason(s));
         log("verdict", {
           verdict: "blocked",
           pr_url: prUrl,
+          ...(endedPrState ? { pr_state: endedPrState } : {}),
           reason: termination.reason,
           ...termination.extra,
           cost_usd: costUsd,
@@ -8136,7 +8190,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       },
       // W1-T19178: an objection names a fault of this head, or is shown the code it lacks; the prompt it ruled on is kept.
       headFiles: pullRequestHeadFiles(prUrl, review.headSha),
-      captureInput: () => (ruledOnRiskPrompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOnRiskPrompt)),
+      // W1-T19191: a judge that won its exam, beside this one.
+      learned: learnedJudgeForHead({
+        location: { stateDir: dirname(ledgerPath), repoRoot }, policy: () => riskPolicy, mount: () => riskJudgeMount, headSha: review.headSha,
+        prompt: () => ruledOnRiskPrompt, spawn, at: () => ({ cwd: worktreePath, settingsFile }), spend: riskJudgeSpend,
+      }),
+      captureInput: (prompt = ruledOnRiskPrompt) => (prompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, prompt)),
       escalate: async (verdict, action) => {
         // W1-T125/W1-T975: withdraw an arm sweep may have raced in after the review posted.
         // W1-T1215/W1-T1056: record the actual withdrawal outcome. #2506 was already merged when GitHub refused.
@@ -8284,12 +8343,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       reason: outcome.reason,
       ...(outcome.headSha ? { head_sha: outcome.headSha } : {}),
       ...(outcome.checks ? { checks: outcome.checks } : {}),
+      ...(outcome.prState ? { pr_state: outcome.prState } : {}),
       cost_usd: costUsd,
       billing_mode: billingMode(impl.childEnvKeys),
       account_label: impl.accountLabel,
       ...terminalVerdictFields(impl),
     });
-    say(`verdict: ${terminalVerdict} (${outcome.reason}) — PR left OPEN: ${prUrl}`);
+    say(`verdict: ${terminalVerdict} (${outcome.reason}) — PR ${outcome.prState ?? "left OPEN"}: ${prUrl}`);
     return { taskId, runId, prUrl, merged: false, costUsd, verdict: terminalVerdict };
   } catch (err) {
     // W1-T7807: the quiet-worker watchdog's `end_round` verdict (or a pending recycle) stopped this round AFTER pushing a

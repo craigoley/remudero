@@ -33,10 +33,14 @@ import { JUDGE_REPLAY_DECISION_ROLE_PREFIX } from "./judge-replay-batch.js";
 import { growCapturedRiskCorpus, hasCapturedRiskInputs, TYPED_ANSWER_OUTCOME_MAP, updateRiskCases } from "./judge-replay-settled-corpus.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
-import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { JUDGE_PRIMARY_ANSWERED_STEP } from "./judge-primary-step.js";
 import { RISK_CASE_KINDS, RISK_CASE_STEPS } from "./risk-judge-cases.js";
 import { JUDGE_SHADOW_COMPARED_KEY } from "./risk-judge.js";
+import {
+  emptyRiskStopFold, foldRiskStopRow, isOwnRiskRuling, RISK_STOP_LABEL_STEP, riskStopFoldFromJson, riskStopFoldToJson, riskStopReport,
+  type RiskStopFold, type RiskStopReport,
+} from "./risk-judge-week.js";
 import { appendPanelLedger, bearerTokenId, isRecord, jsonAction, sendJson } from "./panel-actions.js";
 import type { Route } from "./service.js";
 import { decisionAnsweredTypedAnswers, scoreTypedAnswers, type TypedAnswer, type TypedAnswerRow, type TypedAnswerScores } from "./typed-answer-scores.js";
@@ -56,6 +60,8 @@ export async function growPrivateRiskReplayAtMeasurement(config: Config, clock: 
     const read = await readLedgerUnionRawLinesAsync(location.stateDir, {
       refuseIncomplete: true,
       step: [...RISK_CASE_STEPS],
+      // W1-T19333: each archive's lines are kept, so a day's first run streams only the archives cut since the last one.
+      rotationLines: ledgerLineDigests(location.stateDir, { holder: "risk-cases", version: "1", steps: RISK_CASE_STEPS }),
     });
     if (!read.ok) { record({ status: "refused", reason: "ledger-unavailable" }); return; }
     const evidence = emptyJudgeVerdictFold();
@@ -124,10 +130,10 @@ export const JUDGE_CALIBRATION_METHOD = {
 
 type Row = Record<string, unknown>;
 
-const RETAINED_STEPS = new Set(["worker.assignment", "implement.done", "pr.opened", "review.posted", "risk_judge.decision", VERDICT_OUTCOME_STEP]);
+const RETAINED_STEPS = new Set(["worker.assignment", "implement.done", "pr.opened", "review.posted", "risk_judge.decision", "risk_judge.recorded", RISK_STOP_LABEL_STEP, VERDICT_OUTCOME_STEP]);
 const RETAINED_FIELDS = [
   "ts", "step", "run_id", "head_sha", "head_assignment", "pr_url", "state", "reviewer_outcome",
-  "dep_review", "verdict", "availability", "model",
+  "dep_review", "verdict", "availability", "model", "action", "decided_by", "label", "pull_request",
 ];
 
 const str = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
@@ -405,6 +411,7 @@ function reviewJudgment(row: Row): { model: string; pass: boolean } | { excluded
 
 /** Why a risk row is not an LLM judgment, or its judge model and pass bit (low risk passes). */
 function riskJudgment(row: Row): { model: string; pass: boolean } | { excluded: string } {
+  if (!isOwnRiskRuling(row)) return { excluded: "second-opinion-lift" };
   if (row.availability === "unavailable") return { excluded: "judge-unavailable" };
   if (row.verdict !== "low" && row.verdict !== "high") return { excluded: "no-verdict" };
   const model = str(row.model);
@@ -429,10 +436,12 @@ export interface JudgeVerdictFold {
   typedAnswers: TypedAnswerRow[];
   /** W1-T12425: each head's recorded `verdict_calibration.outcome` kinds. */
   outcomes: Map<string, VerdictOutcomeKind[]>;
+  /** W1-T19187: the risk judge's rulings by week and the label of each stop. */
+  riskStops: RiskStopFold;
 }
 
 export function emptyJudgeVerdictFold(): JudgeVerdictFold {
-  return { models: new Map(), headAuthors: new Map(), reviewHeadsByRun: new Map(), candidates: [], excluded: {}, typedAnswers: [], outcomes: new Map() };
+  return { models: new Map(), headAuthors: new Map(), reviewHeadsByRun: new Map(), candidates: [], excluded: {}, typedAnswers: [], outcomes: new Map(), riskStops: emptyRiskStopFold() };
 }
 
 export function foldJudgeVerdictRow(fold: JudgeVerdictFold, row: Row): void {
@@ -447,6 +456,7 @@ export function foldJudgeVerdictRow(fold: JudgeVerdictFold, row: Row): void {
     fold.typedAnswers.push(...typedAnswersOf(row));
     return;
   }
+  foldRiskStopRow(fold.riskStops, row);
   const raw = record(row.worker_assignment);
   const id = str(raw?.id);
   const model = str(record(raw?.selected)?.model);
@@ -486,6 +496,7 @@ export function judgeVerdictFoldToJson(fold: JudgeVerdictFold): Row {
     excluded: { ...fold.excluded },
     typedAnswers: [...fold.typedAnswers],
     outcomes: [...fold.outcomes],
+    riskStops: riskStopFoldToJson(fold.riskStops),
   };
 }
 
@@ -501,6 +512,7 @@ export function judgeVerdictFoldFromJson(json: Row): JudgeVerdictFold {
     excluded: { ...(record(json.excluded) as Record<string, number> | undefined) },
     typedAnswers: Array.isArray(json.typedAnswers) ? json.typedAnswers as TypedAnswerRow[] : [],
     outcomes: new Map(entries<VerdictOutcomeKind[]>(json.outcomes)),
+    riskStops: riskStopFoldFromJson(json.riskStops),
   };
 }
 
@@ -861,6 +873,8 @@ export interface JudgeCalibration {
   sample: Array<JudgeSampleItem & { labelled: boolean }>;
   /** W1-T12414: shadow and decision-model answers, per role and model (lib/typed-answer-scores.ts). */
   typedAnswerScores: TypedAnswerScores;
+  /** W1-T19187: how often the risk judge stops a change for nothing, by week, with the counts behind each share. */
+  riskStops: RiskStopReport;
 }
 
 export interface JudgeCalibrationOptions {
@@ -897,6 +911,7 @@ export function unavailableJudgeCalibration(reason: string, asOf: string | null 
     betweenJudges: [],
     sample: [],
     typedAnswerScores: scoreTypedAnswers([]),
+    riskStops: riskStopReport(emptyRiskStopFold()),
   };
 }
 
@@ -1014,8 +1029,9 @@ export function finishJudgeCalibration(fold: JudgeVerdictFold, options: JudgeCal
     unmatched: latest.size - human.size,
   };
   const typedAnswerScores = scoreTypedAnswers(typedAnswersWithOutcomes(fold));
+  const riskStops = riskStopReport(fold.riskStops);
   if (verdicts.length === 0) {
-    return { ...unavailableJudgeCalibration("no-judge-verdicts-observed", options.asOf), method, labels, excluded, authorUnattributed, typedAnswerScores };
+    return { ...unavailableJudgeCalibration("no-judge-verdicts-observed", options.asOf), method, labels, excluded, authorUnattributed, typedAnswerScores, riskStops };
   }
 
   const sample = drawJudgeSample(verdicts, { seed: method.seed, perStratum: method.samplePerStratum });
@@ -1066,5 +1082,6 @@ export function finishJudgeCalibration(fold: JudgeVerdictFold, options: JudgeCal
     betweenJudges: betweenJudgeAgreement(verdicts, method.minPairedObservations),
     sample: sample.map((item) => ({ ...item, labelled: human.has(item.verdictRef) })),
     typedAnswerScores,
+    riskStops,
   };
 }

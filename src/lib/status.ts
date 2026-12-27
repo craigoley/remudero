@@ -15,6 +15,7 @@ import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { createLedgerRotationMemo, ledgerRotationDigests, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
 import { enterKeptRead } from "./kept-reads.js";
+import { keptLiveLedgerRows } from "./live-ledger-tail.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
@@ -919,8 +920,8 @@ export function isSinglePathCredited(store: CreditStore, taskId: string): boolea
 
 /** {@link readLedgerLines}' return type: a plain array for every existing consumer, PLUS a `torn` count as a
  *  NON-ENUMERABLE own property (W1-T206) — non-enumerable so `assert.deepEqual` against a plain array literal
- *  keeps working, exactly like a real array's own `.length`. */
-export type LedgerLines = Array<Record<string, unknown>> & {
+ *  keeps working, exactly like a real array's own `.length`. The rows are read-only: the daemon's readers share them. */
+export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
   /** Count of unparseable/torn lines dropped THIS read (0 when every line parsed clean). */
   readonly torn: number;
   /**
@@ -1206,6 +1207,10 @@ export function readLedgerLines(
   // `present: false` is the whole point of this early return carrying metadata at all. The empty array itself
   // is unchanged, so no existing consumer moves.
   if (!ledgerFs.existsSync(path)) return withReadMeta(out, 0, false);
+  // The daemon already keeps these rows and reads only what was appended to them. They are shared, so no caller may change
+  // one; the array is the caller's own.
+  const kept = ledgerFs === realLedgerFs && !onTorn && !keep ? keptLiveLedgerRows(path) : undefined;
+  if (kept) return enterKeptRead("live-read", withReadMeta([...kept.rows], kept.torn, true), { entries: kept.rows.length, bytes: 0 });
   return parseLedgerContent(path, ledgerFs.readFileSync(path, "utf8"), onTorn, keep);
 }
 
