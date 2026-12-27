@@ -151,10 +151,12 @@ test("#15046: a census importing its walker or cloning helper through a reposito
     suite("nested/alias-walker", `import { walk } from "${ALIAS_WALKER}";\nwalk(process.cwd());\n`);
     suite("alias-clone", `import { checkoutOf } from "${ALIAS_CHECKOUT}";\nconst co = checkoutOf(REPO_ROOT, "/x");\n`);
     suite("relative-walker", `import { walk } from "${REL}";\nwalk(process.cwd());\n`);
-    // Control: a `.js` subject import keeps its written extension, alias or not, so it is no walker.
-    suite("alias-src-subject", `import { walk } from "${ALIAS_SRC_WALKER}";\nwalk(process.cwd());\n`);
+    // W1-T19248: a `.js` specifier names a `.ts` module, and handing it the repository is a walk (#24511).
+    suite("alias-src-walker", `import { walk } from "${ALIAS_SRC_WALKER}";\nwalk(process.cwd());\n`);
+    // Control: the same module as a subject, walking a fixture, is no census.
+    suite("alias-src-subject", `import { walk } from "${ALIAS_SRC_WALKER}";\nwalk(fixture);\n`);
     assert.deepEqual(censusSuiteFiles(["src/lib/anything.ts"], root), [
-      "test/alias-clone.test.ts", "test/alias-walker.test.ts", "test/nested/alias-walker.test.ts", "test/relative-walker.test.ts",
+      "test/alias-clone.test.ts", "test/alias-src-walker.test.ts", "test/alias-walker.test.ts", "test/nested/alias-walker.test.ts", "test/relative-walker.test.ts",
     ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
