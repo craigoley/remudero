@@ -2,7 +2,7 @@
 // Finds imports and locals that nothing uses, the way CodeQL's js/unused-local-variable counts them, and removes the
 // imports. The compiler alone is not enough: it counts a name spelled only in a doc comment's {@link} as used.
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isImportDeclaration, isNamedImports } from "typescript/ast/is";
 import { serverFS } from "typescript/fs";
@@ -91,7 +91,10 @@ export function unusedDeclarations(root, files, read = path => readFileSync(join
       if (!source) throw new Error(`the compiler did not load ${file}`);
       const found = project.program.getSemanticDiagnostics(path)
         .filter(diagnostic => UNUSED_CODES.has(diagnostic.code))
-        .map(diagnostic => ({ start: diagnostic.pos, end: diagnostic.end, line: text.slice(0, diagnostic.pos).split("\n").length, message: diagnostic.text }));
+        .map(({ pos, end, text: message }) => {
+          const line = text.slice(0, pos).split("\n").length;
+          return { start: pos, end, line, message, code: text.split("\n")[line - 1].trim() };
+        });
       return found.length === 0 ? [] : [{ file, found, fixed: withoutUnusedImports(text, source, found) }];
     });
   } finally {
@@ -101,42 +104,54 @@ export function unusedDeclarations(root, files, read = path => readFileSync(join
 
 const git = (root, args) => execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 });
 
-/** The checked files that differ from where this branch left `base`, with uncommitted and new files. */
+/** The checked files that differ from where this branch left `base`, with uncommitted and new files. A link is left out:
+ *  what it names can lie outside the tree. */
 export function changedSources(root, base) {
   const from = git(root, ["merge-base", base, "HEAD"]).trim();
   const lines = [git(root, ["diff", "--name-only", "--diff-filter=d", from]), git(root, ["ls-files", "--others", "--exclude-standard"])];
-  const paths = lines.join("\n").split("\n").filter(path => isCheckedSource(path) && existsSync(join(root, path)));
+  const paths = lines.join("\n").split("\n").filter(path => isCheckedSource(path) && lstatSync(join(root, path), { throwIfNoEntry: false })?.isFile());
   return { from, files: [...new Set(paths)].sort() };
 }
 
-/** Only what this branch adds: a name that was already unused where the branch started is not its concern. */
-export function addedUnusedDeclarations(root, base) {
-  const { from, files } = changedSources(root, base);
-  const now = unusedDeclarations(root, files);
-  if (now.length === 0) return [];
-  const before = new Map();
-  const old = new Set(git(root, ["ls-tree", "-r", "--name-only", from, "--", ...now.map(({ file }) => file)]).split("\n").filter(Boolean));
-  for (const { file, found } of unusedDeclarations(root, [...old], path => git(root, ["show", `${from}:${path}`]))) {
-    before.set(file, new Set(found.map(({ message }) => message)));
-  }
-  return now.map(entry => ({ ...entry, found: entry.found.filter(({ message }) => !before.get(entry.file)?.has(message)) }))
-    .filter(({ found }) => found.length > 0);
+/** The names in `now` beyond those in `before`. Each earlier name answers for one: first the one on the same line of
+ *  code, then any with the same message, so a second unused `spare` beside an old one still counts. */
+function beyond(now, before) {
+  const left = [...before];
+  const take = same => name => {
+    const at = left.findIndex(old => same(old, name));
+    if (at >= 0) left.splice(at, 1);
+    return at < 0;
+  };
+  return now.filter(take((old, name) => old.message === name.message && old.code === name.code))
+    .filter(take((old, name) => old.message === name.message));
 }
 
-const HELP = `Usage: node scripts/unused-imports.mjs [--base <ref> | --all] [--fix] [--root <dir>]
+/** Only what this branch adds: a name that was already unused where the branch started is not its concern. `only` narrows
+ *  the answer to those files. */
+export function addedUnusedDeclarations(root, base, only) {
+  const { from, files } = changedSources(root, base);
+  const now = unusedDeclarations(root, only ? files.filter(file => only.includes(file)) : files);
+  if (now.length === 0) return [];
+  const old = git(root, ["ls-tree", "-r", "--name-only", from, "--", ...now.map(({ file }) => file)]).split("\n").filter(Boolean);
+  const before = new Map(unusedDeclarations(root, old, path => git(root, ["show", `${from}:${path}`])).map(({ file, found }) => [file, found]));
+  return now.map(entry => ({ ...entry, found: beyond(entry.found, before.get(entry.file) ?? []) })).filter(({ found }) => found.length > 0);
+}
+
+const HELP = `Usage: node scripts/unused-imports.mjs [--base <ref> | --all] [--only <file>]... [--fix] [--root <dir>]
 Names each unused import and local that this branch adds under src/, scripts/ and packages/*/src/.
   --base <ref>  what the branch is compared with (default origin/main)
   --all         every checked file, not only what the branch adds
+  --only <file> only this file; give it again for each further one
   --fix         remove the unused imports of each file it names; an unused local is named and left to you
 Exit 0 clean, 1 a name to remove, 2 could not measure.`;
 
 export function main(argv) {
   const { values, helpRequested } = parseArgv(argv, { base: { type: "string", default: "origin/main" }, all: { type: "boolean" },
-    fix: { type: "boolean" }, root: { type: "string", default: REPO_ROOT } }, { helpText: HELP });
+    only: { type: "string", multiple: true }, fix: { type: "boolean" }, root: { type: "string", default: REPO_ROOT } }, { helpText: HELP });
   if (helpRequested) return 0;
   const root = resolve(values.root);
   const read = () => values.all ? unusedDeclarations(root, git(root, ["ls-files"]).split("\n").filter(isCheckedSource))
-    : addedUnusedDeclarations(root, values.base);
+    : addedUnusedDeclarations(root, values.base, values.only);
   let entries = read();
   if (values.fix && entries.length > 0) {
     for (const { file, fixed } of entries) {

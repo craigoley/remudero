@@ -31203,6 +31203,7 @@ export async function harnessCommitForShellLessWorker(
   // An injected `commit` without an injected `docsIndex` stands in for a tree that is not real: nothing to read or run.
   if (deps.commit === undefined || deps.docsIndex !== undefined) {
     await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
+    await removeUnusedImportsBeforeCommit(input);
   }
   // W1-T15954: only a fix round (it names its PR's task or guards its round head) may ask for a deletion.
   const wantedDeletions = input.prTaskId !== undefined || input.priorHeadSha !== undefined ? declaredFileDeletions(input.report) : [];
@@ -31316,26 +31317,28 @@ export type DocsIndexRegenerator = (repoDir: string) => Promise<void>;
 export function harnessDocsIndexGenerator(
   generatorPath: string = fileURLToPath(new URL("../scripts/generate-docs-index.mjs", import.meta.url)),
 ): DocsIndexRegenerator {
-  return async (repoDir) => {
-    const args = [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH];
-    const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
-    const bound = boundChildByLoopTime(command.child, 60_000);
-    const label = [process.execPath, ...args].join(" ");
-    try {
-      const result = await command;
-      if (bound.timedOut) {
-        throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
-      }
-    } catch (error) {
-      if (!bound.timedOut) throw error;
-      const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
-      throw bound.timeoutError(label, {
-        exitCode: typeof failure.code === "number" ? failure.code : null,
-        stdout: failure.stdout,
-        stderr: failure.stderr,
-      });
+  return async (repoDir) => { await runHarnessScript(repoDir, [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH]); };
+}
+
+/** Runs one of THIS checkout's scripts on `repoDir`, off the event loop and bounded. Rejects with the script's own failure. */
+async function runHarnessScript(repoDir: string, args: readonly string[]): Promise<void> {
+  const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
+  const bound = boundChildByLoopTime(command.child, 60_000);
+  const label = [process.execPath, ...args].join(" ");
+  try {
+    const result = await command;
+    if (bound.timedOut) {
+      throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
     }
-  };
+  } catch (error) {
+    if (!bound.timedOut) throw error;
+    const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    throw bound.timeoutError(label, {
+      exitCode: typeof failure.code === "number" ? failure.code : null,
+      stdout: failure.stdout,
+      stderr: failure.stderr,
+    });
+  }
 }
 
 /** Before the commit: when the worker left a changed doc inside its declared surface, regenerate the index it makes
@@ -31352,6 +31355,28 @@ async function refreshDocsIndexBeforeCommit(
     if (docs.length > 0) await regenerate(input.worktreePath);
   } catch (error) {
     input.log("implement.docs_index_regeneration_failed", { reason: String((error as Error)?.message ?? error).slice(0, 400) });
+  }
+}
+
+const UNUSED_IMPORTS_SCRIPT = "scripts/unused-imports.mjs";
+
+/** W1-T19441, before the commit: take the unused imports out of the source files the worker changed, so no push is refused
+ *  and no fix round spent on them. Only in a tree that carries the check: another repository has no such rule. An unused
+ *  local stays for its author (exit 1), because removing one can change what the code does. A check that could not run is
+ *  said and leaves the commit as it was; the count before the push then still names what is left. */
+async function removeUnusedImportsBeforeCommit(
+  input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "say">,
+): Promise<void> {
+  if (!existsSync(join(input.worktreePath, UNUSED_IMPORTS_SCRIPT))) return;
+  try {
+    const status = await hostWorktreeGitAsync(input.worktreePath, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
+    const sources = workerChangedPaths(status).filter((path) => /\.(?:ts|mjs)$/.test(path) && pathIsUnderDeclaredSurface(path, input.declaredPaths));
+    if (sources.length === 0) return;
+    await runHarnessScript(input.worktreePath, [fileURLToPath(new URL(`../${UNUSED_IMPORTS_SCRIPT}`, import.meta.url)),
+      "--root", input.worktreePath, "--fix", ...sources.map((path) => `--only=${path}`)]);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === 1) return;
+    input.say(`could not check the changed files for unused imports: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
   }
 }
 
