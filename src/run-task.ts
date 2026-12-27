@@ -1571,7 +1571,7 @@ import {
 import { REPLAY_CORPUS_BOUND, ReplayDispatch, boundedCorpus, harnessRunnerOver, replayOptIn,
   modelReplayCommand, readGoldenReplayLedger, readGoldenReplayResults, sealedModelReplayDispatcher, type ModelReplayInput,
   pairedReviewerReplayCommand, replayPairedReviews, type ReviewerReplayCommandInput } from "./lib/replay-harness.js";
-import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, withLineageWorktree,
+import { findBuilderTranscript, fixLineageReplayCommand, LINEAGE_ARM_TOOLS, lineageRisk, lineageSpawn, lineageWorkerArgs, readFixLineageLedger, withLineageWorktree,
   withStagedFork,
   type FixLineageCase, type FixLineagePorts } from "./lib/fix-lineage-replay.js";
 import { judgeInstanceLiveness, readLivenessRows, LIVENESS_WINDOW_MS } from "./lib/fleet-liveness.js";
@@ -13303,7 +13303,7 @@ function fixLineageProductionInput(): FixLineagePorts {
   const receiptedSpawn = benchmarkNonDispatchSpawn("fix-lineage-replay", spawnWorker);
   const spawnPinned = lineageSpawn(receiptedSpawn, config);
   return {
-    readRows: steps => readGoldenReplayLedger(stateDir(), steps),
+    readRows: (steps, inputsSinceMs) => readFixLineageLedger(stateDir(), steps, inputsSinceMs),
     writeRow: row => {
       if (!appendLedgerWhole(ledgerPathFor(config()), { lane: "fix-lineage-replay", ...row })) {
         throw new Error(`short ledger write for ${row.step}`);
