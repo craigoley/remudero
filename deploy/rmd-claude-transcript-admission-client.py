@@ -80,7 +80,7 @@ def main(argv):
         try:
             conn.sendall(json.dumps({"signal": int(number)}).encode("utf-8") + b"\n")
         except OSError:
-            pass
+            pass  # the broker has gone: the read loop below sees that and refuses
 
     for number in FORWARDED:
         signal.signal(number, forward)
