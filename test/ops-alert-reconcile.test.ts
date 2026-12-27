@@ -241,6 +241,12 @@ function moveRecordStatus(root: string, id: string, status: string): string {
   return readFileSync(path, "utf8");
 }
 
+/** The queued record merged and self-sync pulled it: the checkout reads it and the queue lets it go. */
+function land(f: { root: string; stateRoot: string }, id: string): void {
+  writeFileSync(join(feedbackDir(f.root), `${id}.yaml`), recordText(queuedFeedbackDir(f.stateRoot), id));
+  rmSync(join(queuedFeedbackDir(f.stateRoot), `${id}.yaml`));
+}
+
 describe("ops alert reconciliation below the capture floor", () => {
   it("a below-floor alert entry is retired once through the landing bridge", async () => {
     const f = flooredRoot();
@@ -338,18 +344,42 @@ describe("ops alert reconciliation below the capture floor", () => {
     assert.equal(recordText(feedbackDir(f.root), id), bytes);
   });
 
-  it("a landed retirement the merge rule cannot move back is not ledgered as recaptured", async () => {
+  it("a landed retirement is captured again as one successor entry, and can retire and return again", async () => {
     const f = flooredRoot();
     const id = captureAlertEntry(f.root, alert(79));
     await poll(f, [graded(79, "low")]);
-    // The landing merged and self-sync pulled it: the checkout now reads what was queued.
-    writeFileSync(join(feedbackDir(f.root), `${id}.yaml`), recordText(queuedFeedbackDir(f.stateRoot), id));
-    rmSync(queuedFeedbackDir(f.stateRoot), { recursive: true });
+    land(f, id);
+    const landed = recordText(feedbackDir(f.root), id);
+    const successor = `${id}-risen-1`;
 
-    await poll(f, [graded(79, "critical")]);
+    const risen = await poll(f, [graded(79, "critical")]);
+    assert.deepEqual(risen.feedbackCreated.map((e) => e.id), [successor]);
+    assert.equal(queuedRecord(f, successor).status, "new");
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), [`plan/feedback/${successor}.yaml`], "nothing moves backward");
+    assert.equal(recordText(feedbackDir(f.root), id), landed);
+    assert.deepEqual(rowsFor(f.root, "ops.feedback_recaptured", id).map((r) => r.successor_id), [successor]);
 
-    assert.deepEqual(rowsFor(f.root, "ops.feedback_recaptured", id), []);
-    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), []);
+    const again = await poll(f, [graded(79, "critical")]);
+    assert.deepEqual([again.feedbackCreated, again.reconciled], [[], []], "exactly once");
+
+    assert.deepEqual((await poll(f, [graded(79, "low")])).reconciled, [successor]);
+    land(f, successor);
+    const second = await poll(f, [graded(79, "high")]);
+    assert.deepEqual(second.feedbackCreated.map((e) => e.id), [`${id}-risen-2`]);
+  });
+
+  it("a move back to new that the landed retirement overtook is replaced by a successor", async () => {
+    const f = flooredRoot();
+    const id = captureAlertEntry(f.root, alert(83));
+    await poll(f, [graded(83, "low")]);
+    const retired = recordText(queuedFeedbackDir(f.stateRoot), id);
+    await poll(f, [graded(83, "critical")]); // moved back in the queue, then the open retirement PR merged
+    writeFileSync(join(feedbackDir(f.root), `${id}.yaml`), retired);
+
+    await poll(f, [graded(83, "critical")]);
+
+    assert.deepEqual(queuedFeedbackLandings(f.stateRoot), [`plan/feedback/${id}-risen-1.yaml`], "the stuck move is dropped");
+    assert.deepEqual((await poll(f, [graded(83, "critical")])).feedbackCreated, []);
   });
 
   it("an unreadable landing queue or record retires nothing and never fails the poll", () => {

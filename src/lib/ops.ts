@@ -3,16 +3,15 @@ import { createHash } from "node:crypto";
 import { fixedClock } from "./clock.js";
 import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry } from "./github-transport.js";
 import { join } from "node:path";
-import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
+import { parse as parseYaml } from "yaml";
 import { appendLedger } from "./ledger.js";
 import { escalate, NEEDS_HUMAN_LABEL, splitConcatenatedJsonPages, type Escalation, type IssueGateway } from "./escalate.js";
-import { readQueuedFeedbackRecords, type LandFeedbackOpts, type QueuedFeedbackRecord } from "./feedback-landing.js";
+import { queuedFeedbackDir, readQueuedFeedbackRecords, releaseQueuedFeedback, type LandFeedbackOpts, type QueuedFeedbackRecord } from "./feedback-landing.js";
 import { classifyGhFailure, isGhRateLimitError, readLedgerLines } from "./status.js";
 import {
   feedbackCaptured, feedbackDir, feedbackEntryRepoPath, feedbackHeld, readFeedbackEntry, setFeedbackStatus, stageFeedbackCapture,
   type FeedbackEntry, type FeedbackOrigin,
 } from "./feedback.js";
-import { mergeFeedbackRecord } from "./feedback-record-merge.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 
@@ -578,6 +577,17 @@ function latestAlertFeedbackRows(lines: Array<Record<string, unknown>>): Map<str
   return latest;
 }
 
+/** An alert's entry ids, oldest first: its own, then each successor a recapture filed. The last one is current. */
+function alertEntryIds(base: string, latest: ReadonlyMap<string, Record<string, unknown>>): string[] {
+  const ids = [base];
+  let row = latest.get(base);
+  while (row?.step === OPS_FEEDBACK_RECAPTURED_STEP && typeof row.successor_id === "string" && !ids.includes(row.successor_id)) {
+    ids.push(row.successor_id);
+    row = latest.get(row.successor_id);
+  }
+  return ids;
+}
+
 /**
  * Every alert-feedback id that is retired now: reconciled, and not recaptured since. THE LEDGER IS
  * THE DEDUP, mirroring {@link priorEscalatedAlertIds} — and it has to be, because the status flip is
@@ -623,7 +633,8 @@ function heldAlertRecord(root: string, id: string): FeedbackEntry | undefined {
  * left exactly where they put it.
  *
  * `alertFeedbackId` keys on the alert NUMBER: a REOPENED alert keeps its number, so it simply stops
- * being stale; a REGRESSED finding arrives as a NEW number and is captured fresh.
+ * being stale; a REGRESSED finding arrives as a NEW number and is captured fresh. `latest` names the
+ * successors: the current one stands for its alert, and the older ones are left alone while it is open.
  */
 export function staleAlertFeedbackIds(
   root: string,
@@ -633,17 +644,20 @@ export function staleAlertFeedbackIds(
   alreadyReconciled: ReadonlySet<string> = new Set(),
   captureSeverities?: ReadonlySet<AlertSeverity>,
   stateRoot?: string,
+  latest: ReadonlyMap<string, Record<string, unknown>> = new Map(),
 ): string[] {
   const queued = queuedAlertRecords(stateRoot);
   if (!queued) return [];
-  const open = new Map(openAlerts.map((a) => [alertFeedbackId(owner, repo, a), a]));
+  const entries = openAlerts.map((a) => ({ alert: a, ids: alertEntryIds(alertFeedbackId(owner, repo, a), latest) }));
+  const open = new Map(entries.map(({ alert, ids }) => [ids.at(-1)!, alert]));
+  const openIds = new Set(entries.flatMap(({ ids }) => ids));
   const out: string[] = [];
   const dir = feedbackDir(root);
   for (const name of existsSync(dir) ? readdirSync(dir) : []) {
     if (!name.endsWith(".yaml")) continue;
     const id = name.slice(0, -".yaml".length);
     if (!id.startsWith("fb-alert-")) continue;
-    if (open.has(id) || alreadyReconciled.has(id)) continue;
+    if (openIds.has(id) || alreadyReconciled.has(id)) continue;
     let text: string;
     try {
       text = readFileSync(join(dir, name), "utf8");
@@ -662,33 +676,25 @@ export function staleAlertFeedbackIds(
   return out.sort();
 }
 
+/** As this reconciler's below-floor retirement wrote it; a human's own rejection carries no such reason. */
+function isBelowFloorRetirement(record: { status?: unknown; settled_reason?: unknown } | undefined): boolean {
+  return record?.status === "rejected" && record.settled_reason === BELOW_FLOOR_REASON;
+}
+
 /**
- * The below-floor retirements to undo: the alert is inside the floor again and the record is still
- * the one this reconciler retired. A move to `new` the landing merge rule refuses is warned about and
- * left unledgered; it is judged on the checkout's copy, so a landed, unsynced retirement is missed.
+ * How to undo entry `id`'s below-floor retirement. `requeue`: it still waits in the landing queue, so it goes
+ * back to `new` there. `successor`: the checkout holds it, so it has landed, and the merge rule never moves a
+ * record back to `new`: a new entry is filed instead. A landed, unsynced retirement waits for the sync.
  */
-function recapturableAlertFeedbackIds(
-  root: string,
-  ids: readonly string[],
-  lines: Array<Record<string, unknown>>,
-  stateRoot: string | undefined,
-): string[] {
-  const latest = latestAlertFeedbackRows(lines);
-  const retired = ids.filter((id) => latest.get(id)?.step === OPS_FEEDBACK_RECONCILED_STEP && latest.get(id)?.reason === BELOW_FLOOR_REASON);
-  const queued = retired.length > 0 ? queuedAlertRecords(stateRoot) : undefined;
-  if (!queued) return [];
-  return retired.filter((id) => {
-    const held = heldAlertRecord(root, id);
-    const current = queued.get(feedbackEntryRepoPath(id)) ?? held;
-    const untouched = current?.status === "new"
-      || (current?.status === "rejected" && "settled_reason" in current && current.settled_reason === BELOW_FLOOR_REASON);
-    if (!untouched) return false;
-    if (!held) return true;
-    const move = mergeFeedbackRecord(stringifyYaml(held), stringifyYaml({ ...held, status: "new", settled_reason: RECAPTURE_REASON }));
-    if (move.kind !== "refuse") return true;
-    console.warn(`ops: alert feedback ${id} cannot be captured again: ${move.reason}`);
-    return false;
-  });
+function recaptureRoute(
+  root: string, id: string, waiting: QueuedFeedbackRecord | undefined,
+): "requeue" | "successor" | undefined {
+  const held = heldAlertRecord(root, id);
+  if (isBelowFloorRetirement(held)) {
+    const ours = !waiting || isBelowFloorRetirement(waiting) || (waiting.status === "new" && waiting.settled_reason === RECAPTURE_REASON);
+    return ours ? "successor" : undefined;
+  }
+  return isBelowFloorRetirement(waiting) && (!held || held.status === "new") ? "requeue" : undefined;
 }
 
 /**
@@ -826,32 +832,51 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
     await retireAlertEscalations(owner, repo, deps, lines, open, readFailures);
     const captureSeverities = loadFeedbackCaptureSeverities(deps.root);
     const inFloor = open.filter((alert) => !captureSeverities || captureSeverities.has(alert.severity));
+    const file = (alert: RawAlert, id: string, note = ""): void => {
+      const capture = { id, raw: renderAlertRaw(owner, repo, alert) + note, origin: `alert#${alertOriginId(alert)}` as const };
+      feedbackCreated.push(deps.capture ? deps.capture(deps.root, capture) : stageFeedbackCapture(deps.root, deps.landingStateRoot, capture).entry);
+    };
     for (const alert of inFloor) {
       const id = alertFeedbackId(owner, repo, alert);
-      if (feedbackCaptured(deps.root, id, deps.landingStateRoot)) continue;
-      const capture = { id, raw: renderAlertRaw(owner, repo, alert), origin: `alert#${alertOriginId(alert)}` as const };
-      feedbackCreated.push(deps.capture ? deps.capture(deps.root, capture) : stageFeedbackCapture(deps.root, deps.landingStateRoot, capture).entry);
+      if (!feedbackCaptured(deps.root, id, deps.landingStateRoot)) file(alert, id);
     }
     // THROUGH THE BRIDGE, never a raw local write: a raw `writeFileSync` here would dirty the
     // daemon's own checkout on every poll, which is what has been aborting deploys.
     const land = deps.landingStateRoot === undefined ? (deps.land ?? {}) : { ...deps.land, stateRoot: deps.landingStateRoot };
-    const inFloorIds = inFloor.map((alert) => alertFeedbackId(owner, repo, alert));
-    for (const feedbackId of recapturableAlertFeedbackIds(deps.root, inFloorIds, lines, land.stateRoot)) {
-      setFeedbackStatus(deps.root, feedbackId, "new", { land, settledReason: RECAPTURE_REASON });
+    const latest = latestAlertFeedbackRows(lines);
+    const queued = queuedAlertRecords(land.stateRoot);
+    for (const alert of queued ? inFloor : []) {
+      const ids = alertEntryIds(alertFeedbackId(owner, repo, alert), latest);
+      const feedbackId = ids.at(-1)!;
+      const waiting = queued!.get(feedbackEntryRepoPath(feedbackId));
+      const route = recaptureRoute(deps.root, feedbackId, waiting);
+      if (!route) continue;
+      const successorId = route === "successor" ? `${ids[0]}-risen-${ids.length}` : undefined;
+      if (successorId === undefined) {
+        setFeedbackStatus(deps.root, feedbackId, "new", { land, settledReason: RECAPTURE_REASON });
+      } else {
+        file(alert, successorId, `\n\nCaptured again: it rose into the capture floor after ${feedbackId} was retired below it.`);
+        // A queued move back to `new` that the landed retirement overtook can never land.
+        if (land.stateRoot !== undefined && waiting?.status === "new") {
+          const path = join(queuedFeedbackDir(land.stateRoot), `${feedbackId}.yaml`);
+          releaseQueuedFeedback(land.stateRoot, feedbackEntryRepoPath(feedbackId), readFileSync(path, "utf8"));
+        }
+      }
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId,
         task_id: "OPS",
         step: OPS_FEEDBACK_RECAPTURED_STEP,
         feedback_id: feedbackId,
+        ...(successorId === undefined ? {} : { successor_id: successorId }),
         reason: RECAPTURE_REASON,
       });
     }
     // RECONCILE the other direction (impl-EV): the capture loop above only ever ADDS. An entry
     // whose alert has since closed or sits below the floor would otherwise age into being the
     // oldest `status: new` entry, and auto-triage would buy a task for it.
-    const openIds = new Set(open.map((alert) => alertFeedbackId(owner, repo, alert)));
+    const openIds = new Set(open.map((alert) => alertEntryIds(alertFeedbackId(owner, repo, alert), latest).at(-1)!));
     const stale = staleAlertFeedbackIds(
-      deps.root, owner, repo, open, priorReconciledAlertFeedbackIds(lines), captureSeverities, land.stateRoot,
+      deps.root, owner, repo, open, priorReconciledAlertFeedbackIds(lines), captureSeverities, land.stateRoot, latest,
     );
     for (const feedbackId of stale) {
       const belowFloor = openIds.has(feedbackId);
