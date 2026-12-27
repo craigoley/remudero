@@ -229,7 +229,7 @@ test("the ready refresh spends the one update per PR and head", async () => {
   assert.deepEqual(otherHead.updated.map((c) => c.prNumber), [6050], "a new head re-earns its update");
 });
 
-test("the sweep effects read a changed test file's source at the PR head", () => {
+test("the sweep effects read a changed test file's source at the PR head", async () => {
   const calls: string[][] = [];
   let fail = false;
   const effects = buildSweepEffects({
@@ -243,16 +243,16 @@ test("the sweep effects read a changed test file's source at the PR head", () =>
       return { encoding: "base64", content: Buffer.from("see test/fixtures/a/").toString("base64") };
     },
   } as Parameters<typeof buildSweepEffects>[0]) as Record<string, unknown>;
-  const read = effects.readPrFileSource as (p: OpenPrView, path: string) => string | undefined;
+  const read = effects.readPrFileSource as (p: OpenPrView, path: string) => Promise<string | undefined>;
   assert.equal(typeof read, "function");
   const target = pr(6060, { headSha: "sha6060" });
-  assert.equal(read(target, "test/a b.test.ts"), "see test/fixtures/a/");
+  assert.equal(await read(target, "test/a b.test.ts"), "see test/fixtures/a/");
   assert.deepEqual(calls[0], ["api", "repos/acme/remudero/contents/test/a%20b.test.ts?ref=sha6060"]);
-  assert.equal(read(target, "test/a b.test.ts"), "see test/fixtures/a/");
+  assert.equal(await read(target, "test/a b.test.ts"), "see test/fixtures/a/");
   assert.equal(calls.length, 1, "a source at one head is read once");
-  assert.equal(read(target, "test/binary.test.ts"), undefined, "a non-base64 body is unread");
+  assert.equal(await read(target, "test/binary.test.ts"), undefined, "a non-base64 body is unread");
   fail = true;
-  assert.equal(read(target, "test/other.test.ts"), undefined, "a failed read is unread, never empty");
+  assert.equal(await read(target, "test/other.test.ts"), undefined, "a failed read is unread, never empty");
   fail = false;
-  assert.equal(read(target, "test/other.test.ts"), "see test/fixtures/a/", "a failed read is not cached");
+  assert.equal(await read(target, "test/other.test.ts"), "see test/fixtures/a/", "a failed read is not cached");
 });
