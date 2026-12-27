@@ -39,7 +39,7 @@ const MOVED_SOURCE = fileURLToPath(new URL("../src/lib/tick-read-worker.ts", imp
 const DAEMON_MODULE = fileURLToPath(new URL("../src/cli/commands/daemon.ts", import.meta.url));
 
 /** A raw git spawn, or a `-C` argv element, wherever it sits. */
-const RAW_GIT = /"-C",|\b(?:execFileSync|execFile|execFilePromise|spawnSync|spawn|exec|baseReproductionExecFile)\(\s*"git"/g;
+const RAW_GIT = /"-C",|\b(?:execFileSync|execFile|execFilePromise|execFileRouted|spawnSync|spawn|exec|baseReproductionExecFile)\(\s*"git"/g;
 const LEAF_CALL = /\bhostWorktreeGit(?:Async|Result)?\b/;
 const DECL = /^(?:export )?(?:declare )?(?:async )?(?:function\*? |const |let |class |interface |type |enum )([A-Za-z_$][\w$]*)/;
 
@@ -55,7 +55,6 @@ const HARNESS_SITES: Readonly<Record<string, { count: number; reason: string }>>
   inspectFreshReviewerWorktree: { count: 3, reason: `${FRESH_REVIEWER}; its git is the injected seam` },
   buildFreshTreeReviewRunner: { count: 1, reason: `${FRESH_REVIEWER}: the fetch into repoRoot` },
   buildBaseReproductionProbe: { count: 3, reason: "seam argv for its git seam (prune, add and remove of its origin/main tree), whose default runs the leaf" },
-  buildSweepEffects: { count: 1, reason: `the fresh-tree runner's git seam over repoRoot; ${FRESH_REVIEWER}` },
   syncPlanFromOrigin: { count: 4, reason: CLONE },
   planSyncGitRunnerAsync: { count: 1, reason: CLONE },
   materializeReviewerSnapshot: { count: 1, reason: "the `git clone --shared` of the source top level the leaf has just pinned; the checkout and every read go through the leaf (W1-T6135)" },
