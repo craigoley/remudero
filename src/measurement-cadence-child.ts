@@ -7,7 +7,7 @@ import { startInstallationTokenRefresh } from "./lib/github-app.js";
 import { installGhHeldTokenGuard } from "./lib/github-transport.js";
 import { appendLedger, type LedgerLine } from "./lib/ledger.js";
 import { ledgerPathFor } from "./lib/ledger-path.js";
-import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measurementCadenceChildMain, measurementCadenceChildRun, namedMeasurementCadenceChildConfig, withFixLineageCadence, type FixLineageCadencePorts } from "./lib/measurement-cadence.js";
+import { MEASUREMENT_CADENCE_CHILD_FLAG, measurementCadenceChildAttempt, measurementCadenceChildMain, measurementCadenceChildRun, measurementThenFixLineage, namedMeasurementCadenceChildConfig, type FixLineageCadencePorts } from "./lib/measurement-cadence.js";
 import { loadConfig, type Config } from "./lib/config.js";
 import { refreshReviewPublisherToken } from "./lib/review.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
@@ -55,8 +55,7 @@ export async function withMeasurementCadenceChildToken(opts: {
 }
 
 /** The cadence's ledger and the replay verb itself. The verb's ports read $HOME's config, so a fire measuring another
- *  root refuses before it spends (W1-T6495). That config is read inside `replay`, whose failure is named on the result:
- *  a throw from here would lose the fire's other measurements. */
+ *  root refuses before it spends (W1-T6495). That config is read inside `replay`, whose failure is named on the result. */
 export function fixLineageCadencePorts(named: Config | undefined): FixLineageCadencePorts {
   const config = named ?? loadConfig();
   return {
@@ -73,9 +72,9 @@ const [flag, statePath, runId] = process.argv.slice(2);
 if (flag === MEASUREMENT_CADENCE_CHILD_FLAG && statePath && runId) {
   const run = measurementCadenceChildRun(
     process.env,
-    (config, { recordFire }) => withFixLineageCadence(
-      buildMeasurementCadenceDaemonHooks({ ...(config ? { config } : {}), recordFire }), () => fixLineageCadencePorts(config)),
+    (config, { recordFire }) => buildMeasurementCadenceDaemonHooks({ ...(config ? { config } : {}), recordFire }),
     measurementCadenceChildAttempt(statePath, runId),
   );
-  void withMeasurementCadenceChildToken({ runId, run: () => sampledMeasurement(runId, () => measurementCadenceChildMain(statePath, runId, run)) }).then((code) => process.exit(code));
+  void withMeasurementCadenceChildToken({ runId, run: () => sampledMeasurement(runId, () => measurementThenFixLineage(runId,
+    () => measurementCadenceChildMain(statePath, runId, run), () => fixLineageCadencePorts(namedMeasurementCadenceChildConfig(process.env)))) }).then((code) => process.exit(code));
 }

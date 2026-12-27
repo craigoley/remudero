@@ -4,6 +4,11 @@ The ops catalog holds the filed record, and the main reflog identifies the opene
 The criterion 2 proof returned early because its only hit on the refused head
 was a comment.
 
+The [2026-12-27 live verification](w1-t13212-ops-record-live-verification.md)
+subsequently read ops main through the authenticated connection and confirmed
+the same record blob and criterion 2 proof. The snapshot and authentication
+failure below describe this earlier investigation.
+
 ## Task record
 
 record-verdict: FOUND
