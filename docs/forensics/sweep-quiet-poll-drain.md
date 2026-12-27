@@ -8,11 +8,11 @@ With exact 50 ms steps, an in-memory replay caught a start at 1,950 ms and an en
 
 ## fixture-by-fixture
 
-The hook supplies `readOpenPrsForRefill` to `runSweepLightPass`. A lane release can launch the unawaited refill controller, and the pass can also schedule it with `setImmediate`. The callback calls `readViews("refill")`, which can reach `buildOpenPrViewsAsync` and `ghJsonAsync`. On the direct CLI path, transport awaits admission and cadence before spawning with the environment in effect at spawn. A refill that gets that far after restoration can resolve the executable outside the shim. The audit establishes the path and the missing teardown guarantee. Actual late-spawn timing under suite load was unmeasured. [Refill wiring](../../src/cli/commands/sweep.ts#L1902) [Lane release](../../src/lib/sweep.ts#L36180) [Controller](../../src/lib/sweep.ts#L40759) [View transport](../../src/lib/tick-read-worker.ts#L3147) [Async spawn path](../../src/lib/github-transport.ts#L535)
+The hook supplies `readOpenPrsForRefill` to `runSweepLightPass`. A lane release can launch the unawaited refill controller, and the pass can also schedule it with `setImmediate`. The callback calls `readViews("refill")`, which can reach `buildOpenPrViewsAsync` and `ghJsonAsync`. On the direct CLI path, transport awaits admission and cadence before spawning with the environment in effect at spawn. A refill that gets that far after restoration can resolve the executable outside the shim. The audit establishes the path and the missing teardown guarantee. Actual late-spawn timing under suite load was unmeasured. [Refill wiring](../../src/cli/commands/sweep.ts#L1902) [Lane release](../../src/lib/sweep.ts#L39994) [Controller](../../src/lib/sweep.ts#L40759) [View transport](../../src/lib/tick-read-worker.ts#L3147) [Async spawn path](../../src/lib/github-transport.ts#L412)
 
 ### Open-PR views timing
 
-The timing test sets `RMD_GH_SHARED_READ_GAP_MS=0`. Its `finally` watches one shim after the idle hook returns, including the own-view refill when a review frees its lane. A call can start after restoration if the refill or its next read misses the window. The default views pacer has its own gap. The other four tests use in-memory fetches and skip this poll. [Fixture and teardown](../../test/sweep/the-open-pr-views-phase-finishes-in-under-a-minute.test.ts#L125)
+The timing test sets `RMD_GH_SHARED_READ_GAP_MS=0`. Its `finally` watches one shim after the idle hook returns, including the own-view refill when a review frees its lane. A call can start after restoration if the refill or its next read misses the window. The default views pacer has its own gap. The other four tests use in-memory fetches and skip this poll. [Fixture and teardown](../../test/sweep/the-open-pr-views-phase-finishes-in-under-a-minute.test.ts#L179)
 
 ### Idle light pass using tick views
 
@@ -20,7 +20,7 @@ Both hook tests set `RMD_GH_SHARED_READ_GAP_MS=0`. Cleanup watches one shim afte
 
 ### Restart and boot tick-view reuse
 
-The hook fixture sets `RMD_GH_SHARED_READ_GAP_MS=0`. Its `settle()` observes every shim the fixture installed. Cleanup calls it before removing the shims. Tests also use it to observe the refill's own list read and before changing a served generation or switching shim and cache. A call can start after restoration even when the test has awaited review completion. The default views pacer can hold refill reads before they reach any shim. [Fixture and teardown](../../test/sweep/a-restart-reads-each-open-pull-request-once-before-the-first-review.test.ts#L88) [Explicit refill check](../../test/sweep/a-restart-reads-each-open-pull-request-once-before-the-first-review.test.ts#L185)
+The hook fixture sets `RMD_GH_SHARED_READ_GAP_MS=0`. Its `settle()` observes every shim the fixture installed. Cleanup calls it before removing the shims. Tests also use it to observe the refill's own list read and before changing a served generation or switching shim and cache. A call can start after restoration even when the test has awaited review completion. The default views pacer can hold refill reads before they reach any shim. [Fixture and teardown](../../test/sweep/a-restart-reads-each-open-pull-request-once-before-the-first-review.test.ts#L101) [Explicit refill check](../../test/sweep/a-restart-reads-each-open-pull-request-once-before-the-first-review.test.ts#L196)
 
 ### Last-good list after a failed read
 
@@ -50,20 +50,11 @@ Restart runs five fixtures in the missing/old generation test, two in the idle/d
 
 One per named test gives 14 × 1 s + 13 × 2 s = 40 s. Counting every actual invocation gives 57 s in teardown (21 polls at 1 s, 18 at 2 s) and 20 s within tests (4 at 1 s, 8 at 2 s), or 77 s of serial timer waits across the files. An elapsed CI pass can overlap files and pay additional time for work and timer delays.
 
-## requested anchors not matching this head
-
-The ops record asked for these line anchors. At this head they do not name the cited code, so the links above use the verified lines instead:
-
-- `src/cli/commands/sweep.ts#L1894` is not the refill wiring; `readOpenPrsForRefill` is at line 1902.
-- `src/lib/sweep.ts#L40132` is not the refill guard; `if (refillRunning)` is at line 40759.
-- `src/lib/sweep.ts#L25469` is not `drainInFlightReviews`; that function is at line 25798.
-- `src/lib/tick-read-worker.ts#L3145` is not `buildOpenPrViewsAsync`; that function is at line 3147.
-
 ## zero-gap census
 
 Searching `test/` for the env key and its exported alias `GH_SHARED_READ_GAP_ENV` found 35 test files that set it and one setup file. The 35-file count is the measured figure and is unchanged; `github/a-light-pass-names-where-its-time-went.test.ts` is not among those 35 census rows and is listed separately below. The census records explicit fixture cases, including fresh environment objects that omit the key to reach the default. Fixtures using the process environment can inherit a value. The coverage preload supplies `"0"` via `??=` when `NODE_V8_COVERAGE` is set, preserving an existing override. [Coverage preload](../../test/setup/tmp-hygiene.ts#L151)
 
-The schema registers an override. `resolveGhSharedReadGapMs` takes any finite nonnegative override. Unset, blank, or invalid values take `normalGhReadGapMs()`, which uses the installation's `readGapMs()` when it has a consumer count and 1,500 ms otherwise. The separate views pacer also uses that normal gap when no fixed pacer gap is passed, even with a zero shared gap. [Schema](../../src/lib/config-schema.ts#L597) [Budget gap](../../src/lib/github-transport.ts#L781) [Shared-gap resolution](../../src/lib/github-transport.ts#L1143) [Views pacer](../../src/lib/github-transport.ts#L853)
+The schema registers an override. `resolveGhSharedReadGapMs` takes any finite nonnegative override. Unset, blank, or invalid values take `normalGhReadGapMs()`, which uses the installation's `readGapMs()` when it has a consumer count and 1,500 ms otherwise. The separate views pacer also uses that normal gap when no fixed pacer gap is passed, even with a zero shared gap. [Schema](../../src/lib/config-schema.ts#L598) [Budget gap](../../src/lib/github-transport.ts#L806) [Shared-gap resolution](../../src/lib/github-transport.ts#L1176) [Views pacer](../../src/lib/github-transport.ts#L876)
 
 | File under `test/` | Fixture setting in ms |
 | --- | --- |
@@ -109,8 +100,8 @@ All six poll fixtures and the sixth sweep file that sets the key use zero. Acros
 
 ## admissible idle signal
 
-None exists for this teardown at the inspected revision. The hook promise can settle with the refill controller still scheduled or running. The controller's `refillRunning` flag is local. The last-good-list reader can return a fallback while its private own-read promise keeps running. An empty shim event window sees neither pending producer. [Refill scheduling](../../src/lib/sweep.ts#L36764) [Private list read and fallback](../../src/lib/light-pass-open-pr-list.ts#L89)
+None exists for this teardown at the inspected revision. The hook promise can settle with the refill controller still scheduled or running. The controller's `refillRunning` flag is local. The last-good-list reader can return a fallback while its private own-read promise keeps running. An empty shim event window sees neither pending producer. [Refill scheduling](../../src/lib/sweep.ts#L40797) [Private list read and fallback](../../src/lib/light-pass-open-pr-list.ts#L97)
 
-`drainInFlightReviews` is a bounded exit operation that closes refill intake by default and snapshots reviews already in flight. A refill view read can already be running before it registers a review. The exit drain can also suppress the refill whose reads the restart and no-scope tests assert. An empty review count or transport snapshot at one instant leaves future launches unaccounted for. [Exit drain](../../src/lib/sweep.ts#L25798) [Read before refill admission](../../src/lib/sweep.ts#L36555)
+`drainInFlightReviews` is a bounded exit operation that closes refill intake by default and snapshots reviews already in flight. A refill view read can already be running before it registers a review. The exit drain can also suppress the refill whose reads the restart and no-scope tests assert. An empty review count or transport snapshot at one instant leaves future launches unaccounted for. [Exit drain](../../src/lib/sweep.ts#L25798) [Read before refill admission](../../src/lib/sweep.ts#L40472)
 
 The replacement requires a fixture-scoped idle signal that covers scheduled and active refill chains, own-view reads surviving a fallback, and queued and running transport work. It must resolve with the shim still installed and with every producer that could launch another call finished.
