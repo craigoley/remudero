@@ -6,7 +6,7 @@
 // shut under the test runner, and lock them OPEN everywhere else so the daemon is unaffected.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import os, { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
@@ -589,7 +589,7 @@ test("isNetworkRemoteUrl separates a network remote from a filesystem one", () =
   for (const url of ["/abs/origin.git", "file:///abs/origin.git", "./rel.git", "../rel.git", "origin.git", ""]) assert.equal(isNetworkRemoteUrl(url), false, url);
 });
 
-test("W1-T14116 criterion 2: scratch HOME and non-test operator config remain usable", () => {
+test("W1-T14116 criterion 2: scratch HOME and non-test operator config remain usable", async () => {
   const home = mkdtempSync(join(tmpdir(), "rmd-config-controls-"));
   const originalHome = process.env.HOME;
   process.env.HOME = join(home, "scratch");
@@ -598,7 +598,7 @@ test("W1-T14116 criterion 2: scratch HOME and non-test operator config remain us
     assert.doesNotThrow(() => assertConfigPathNotLive(join(os.homedir(), ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
     assert.doesNotThrow(() => assertConfigPathNotLive(join(operatorHome(), ".config", "remudero", "config.json"), { NODE_TEST_CONTEXT: "" }, { operatorHome, argv1: "rmd.js" }));
     // A HOME that is a file holds no config, so it is not the operator's either.
-    writeFileSync(join(home, "a-file"), "not a directory\n");
+    await writeFile(join(home, "a-file"), "not a directory\n");
     assert.doesNotThrow(() => assertConfigPathNotLive(join(home, "a-file", ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
   } finally {
     if (originalHome === undefined) delete process.env.HOME;
