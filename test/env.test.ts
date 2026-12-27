@@ -124,7 +124,7 @@ test("default (no key exported) ⇒ subscription-clean, exactly as before the va
 test("the KEY ALONE (no config intent ⇒ allowApiKey false) is IGNORED — the fleet still bills subscription", () => {
   // The safety guard: an operator who happens to export ANTHROPIC_API_KEY for
   // some OTHER CLI must never silently flip the fleet onto API billing.
-  const parent: NodeJS.ProcessEnv = { PATH: "/usr/bin", HOME: "/home/x", ANTHROPIC_API_KEY: "sk-ant-operator-key" };
+  const parent: NodeJS.ProcessEnv = { PATH: "/usr/bin", HOME: "/home/x", ANTHROPIC_API_KEY: "sk-ant-" + "operator-key" };
   const child = buildWorkerEnv({}, parent); // allowApiKey defaults false
   assert.equal(child.ANTHROPIC_API_KEY, undefined, "the key is stripped without config intent");
   assert.equal(billingMode(Object.keys(child)), "subscription");
@@ -134,13 +134,13 @@ test("overflow valve (allowApiKey + exported key): ANTHROPIC_API_KEY passes thro
   const parent: NodeJS.ProcessEnv = {
     PATH: "/usr/bin",
     HOME: "/home/x",
-    ANTHROPIC_API_KEY: "sk-ant-operator-key",
+    ANTHROPIC_API_KEY: "sk-ant-" + "operator-key",
     ANTHROPIC_BASE_URL: "https://example.invalid", // not allowlisted, not the valve
     ANTHROPIC_MODEL: "whatever",                    // → never reaches the child
   };
   const child = buildWorkerEnv({}, parent, { allowApiKey: true });
 
-  assert.equal(child.ANTHROPIC_API_KEY, "sk-ant-operator-key", "the valve carries the key through");
+  assert.equal(child.ANTHROPIC_API_KEY, "sk-ant-" + "operator-key", "the valve carries the key through");
   assert.equal(child.ANTHROPIC_BASE_URL, undefined, "a non-sanctioned ANTHROPIC_* must not leak");
   assert.equal(child.ANTHROPIC_MODEL, undefined);
   assert.equal(billingMode(Object.keys(child)), "api", "billing_mode is DERIVED as api when the valve is engaged");

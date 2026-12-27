@@ -162,7 +162,7 @@ export interface ZeroTouchMergeRateReport {
 /** Describes what `decideAutoMergeArm` (lib/review.ts) does today; printed alongside the
  *  measured rate. Moving this policy is a reviewed diff to that function, never a side effect of
  *  reading this report. */
-export const CURRENT_ARMING_POSTURE =
+const CURRENT_ARMING_POSTURE =
   "decideAutoMergeArm arms unconditionally on a full-PASS verdict; also arms — naming the partial " +
   "shape in its reason, never asserting a full PASS — on a PARTIAL-PASS verdict (some but not all " +
   "executable criteria observed, partially_executed) rather than refusing; a CAPPED (zero-proof) " +

@@ -25,6 +25,8 @@ const formats = [
   { name: "Google API key", value: "AIza" + "A".repeat(35) },
   { name: "Stripe live key", value: "sk_live_" + "A".repeat(24) },
   { name: "npm token", value: "npm_" + "A".repeat(36) },
+  { name: "Claude token", value: "sk-ant-" + "A".repeat(12) },
+  { name: "OpenAI project key", value: "sk-proj-" + "A".repeat(11) },
 ];
 
 function fixture(contents = "ordinary tracked text\n") {
