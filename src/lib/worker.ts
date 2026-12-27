@@ -125,6 +125,7 @@ import { noteReviewLaneChild } from "./review-lane-children.js";
 import { validateWorkerSettings, validateWorkerSettingsFile, WorkerSettingsError } from "./settings.js";
 import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
+import { removeOwnedTree, RMD_TMP_PREFIX } from "./tmp.js";
 import { claudeScratchRoot, DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
@@ -3870,6 +3871,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   // on runId alone was not enough either: every fix spawn in one run shared a home, so one teardown tore the directory from
   // under a live sibling. runId stays the FIRST path component, so reclamation is unaffected, and only THIS call site opts in
   // (W1-T18, W1-T170, W1-T2463, W1-T2800).
+  let ownScratch: string | undefined; // this spawn's darwin temp base, reaped beside its home
   try {
     // Keychain-unlock gate, macOS only: guarantee the DEDICATED always-unlocked worker keychain before any spawn and point
     // the redirected HOME's slot at it, so a LOCKED login keychain can no longer kill the spawn "Not logged in" at $0. A
@@ -3987,8 +3989,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
     const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
       { root: config.root, operatorHome: realHome });
-    // W1-T16452: the sandboxed command's TMPDIR is the CLI's claude-<uid> root, not this process's TMPDIR.
-    grantWorkerTmpdirUnixSockets(workerPolicy, claudeScratchRoot({ env: childEnv, platform }) ?? undefined, platform);
+    ownScratch = grantOwnTmpdirUnixSockets(workerPolicy, childEnv, platform); // W1-T16452
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -4263,6 +4264,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // The logger is wrapped so a caller-supplied `logHomeReap` can never turn this previously-bulletproof teardown into a new
     // failure mode.
     const homeReapResult = reapWorkerHome(workerHomeRoot, workerHome);
+    if (ownScratch !== undefined) removeOwnedTree(ownScratch); // never throws; a leftover is the stale-scratch sweep's
     try {
       (args.logHomeReap ?? defaultLogHomeReap)(homeReapResult, { runId: args.runId, taskId: args.taskId });
     } catch {
@@ -5373,13 +5375,21 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
-/** W1-T16452: on darwin, grant unix-socket binds under `workerTmpdir` and nowhere else, writing into the caller's own
- * `settings` and returning whether it wrote. Not elsewhere: the SDK ignores `allowUnixSockets` on Linux. */
-function grantWorkerTmpdirUnixSockets(settings: unknown, workerTmpdir: string | undefined, platform: NodeJS.Platform): boolean {
+/** W1-T16452: on darwin, grant unix-socket binds under this spawn's own sandbox TMPDIR and nowhere else, writing into the
+ * caller's own `settings`. The CLI's default `claude-<uid>` root is shared by every worker of one user, so a spawn whose
+ * caller set no CLAUDE_CODE_TMPDIR gets a base of its own inside it (where the stale-scratch sweep reaches a crash's
+ * leftover). Returns the directory made here, for the caller to remove. Not elsewhere: Linux ignores `allowUnixSockets`. */
+function grantOwnTmpdirUnixSockets(settings: unknown, childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
+  if (platform !== "darwin") return undefined;
+  let made: string | undefined;
+  if (!childEnv.CLAUDE_CODE_TMPDIR) {
+    const shared = claudeScratchRoot({ env: childEnv, platform })!;
+    fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
+    made = childEnv.CLAUDE_CODE_TMPDIR = fs.mkdtempSync(join(fs.realpathSync(shared), `${RMD_TMP_PREFIX}w-`));
+  }
   const sandbox = (settings as { sandbox?: { network?: Record<string, unknown> } } | null)?.sandbox;
-  if (platform !== "darwin" || workerTmpdir === undefined || !sandbox) return false;
-  sandbox.network = { ...sandbox.network, allowUnixSockets: [workerTmpdir] };
-  return true;
+  if (sandbox) sandbox.network = { ...sandbox.network, allowUnixSockets: [claudeScratchRoot({ env: childEnv, platform })!] };
+  return made;
 }
 
 /** Render the committed worker-settings TEMPLATE into a concrete settings file, returning its path. The template ships
@@ -5389,11 +5399,9 @@ export function renderWorkerSettings(opts: {
   templatePath: string;
   hooksDir: string;
   outPath: string;
-  workerTmpdir?: string;
-  platform?: NodeJS.Platform;
 }): string {
   const template = readFileSync(opts.templatePath, "utf8");
-  let rendered = template.split("${HOOKS_DIR}").join(opts.hooksDir);
+  const rendered = template.split("${HOOKS_DIR}").join(opts.hooksDir);
   // Validate JSON before writing so a bad substitution fails loud. TRAP: a settings file that fails validation is SILENTLY
   // ignored by `claude -p`.
   try {
@@ -5402,9 +5410,6 @@ export function renderWorkerSettings(opts: {
     if ((parsed as { sandbox?: { network?: { allowAllUnixSockets?: unknown } } } | null)?.sandbox?.network?.allowAllUnixSockets === true) {
       throw new WorkerSettingsError("`sandbox.network.allowAllUnixSockets` must not be true, so this settings file is not rendered.");
     }
-    const platform = opts.platform ?? process.platform; // the spawn re-grants from the child's own env
-    const tmpdir = opts.workerTmpdir ?? claudeScratchRoot({ platform }) ?? undefined;
-    if (grantWorkerTmpdirUnixSockets(parsed, tmpdir, platform)) rendered = JSON.stringify(parsed, null, 2);
   } catch (error) {
     if (runtimeInstanceRegistryPrivateFile() !== undefined) throw new InstanceRegistryRuntimeError("worker_policy_unqualified");
     throw error;
