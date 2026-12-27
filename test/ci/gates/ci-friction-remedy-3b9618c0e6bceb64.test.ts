@@ -9,6 +9,7 @@ import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
+import { outputContractLines, SAVED_EDITS_COUNTS_COMMAND } from "#src/lib/compaction.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readGateSummary, runPreopenGate } from "#src/lib/preopen-gate.js";
 import type { spawnWorker, WorkerResult } from "#src/lib/worker.js";
@@ -121,6 +122,12 @@ test("W1-T19382: a failure the remedy does not heal still goes back to the worke
 
   const left = await build(t, true, false);
   assert.deepEqual(left.gates.map((g) => g.result), ["fail", "fail"], "a count the worker leaves is refused each time, never hidden");
+});
+
+test("only a build the harness commits for is told to count its saved edits", () => {
+  // `outputContractLines` for a worker that commits its own work names the checks it runs before its push instead.
+  assert.ok(outputContractLines("D", true).includes(`    ${SAVED_EDITS_COUNTS_COMMAND}`));
+  assert.ok(!outputContractLines("D").some((line) => line.includes("--uncommitted")));
 });
 
 /** `main` in this process over `repo`, with what it printed. */
