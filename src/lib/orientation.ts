@@ -11,7 +11,7 @@
  */
 
 import { hostWorktreeGit } from "./worktree-git.js";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { extractStandingRules, renderOrientation, type RetroGather } from "./retro.js";
 import type { Task } from "./plan.js";
@@ -41,10 +41,33 @@ export interface RegenerateOrientationResult {
 }
 
 const REL_PATH = "docs/ORIENTATION.md";
+const NEXT_TASK_HEADING = "## Next runnable task";
+
+/** The page's `## … recovered record` sections, verbatim: hand-recovered text no regeneration input can rebuild. */
+function recoveredRecordSections(page: string): string[] {
+  const sections: string[][] = [];
+  let current: string[] | undefined;
+  let fence: string | undefined;
+  for (const line of page.split("\n")) {
+    // A generated heading ends a section even inside an unclosed fence, so a record never swallows the page.
+    const generated = line === NEXT_TASK_HEADING || line.startsWith("## Never-do invariants");
+    if (generated || (!fence && /^##? /.test(line))) {
+      fence = undefined;
+      current = /^## .*\brecovered record\b/i.test(line) ? [] : undefined;
+      if (current) sections.push(current);
+    }
+    current?.push(line);
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (!fence) fence = mark;
+    else if (mark?.startsWith(fence) && line.trim() === mark) fence = undefined;
+  }
+  return sections.map((lines) => lines.join("\n").replace(/\n+$/, ""));
+}
 
 /**
  * Render docs/ORIENTATION.md from `opts.gather`/`opts.nextTask` + the
- * worktree's own MASTER-PLAN.md §12 Standing rules, write it, and — ONLY if
+ * worktree's own MASTER-PLAN.md §12 Standing rules, carry over the existing page's
+ * recovered-record sections ahead of the next task, write it, and — ONLY if
  * the content changed from what's currently committed — stage + commit it
  * as its own labeled commit ("chore(plan): regenerate docs/ORIENTATION.md").
  * Never relies on a caller to remember to `git add` it. Idempotent: calling
@@ -54,10 +77,17 @@ const REL_PATH = "docs/ORIENTATION.md";
 export function regenerateOrientation(opts: RegenerateOrientationOpts): RegenerateOrientationResult {
   const { worktreePath, generatedAt, gather, nextTask } = opts;
   const standingRules = extractStandingRules(readFileSync(join(worktreePath, "MASTER-PLAN.md"), "utf8"));
-  const content = renderOrientation({ generatedAt, gather, nextTask, standingRules });
+  const pagePath = join(worktreePath, REL_PATH);
+  const previous = existsSync(pagePath) ? readFileSync(pagePath, "utf8") : "";
+  const recovered = recoveredRecordSections(previous).map((section) => `${section}\n\n`).join("");
+  // A function replacer: record text holding `$&` must not be read as a replacement pattern.
+  const content = renderOrientation({ generatedAt, gather, nextTask, standingRules }).replace(
+    `\n${NEXT_TASK_HEADING}\n`,
+    () => `\n${recovered}${NEXT_TASK_HEADING}\n`,
+  );
 
   mkdirSync(join(worktreePath, "docs"), { recursive: true });
-  writeFileSync(join(worktreePath, REL_PATH), content);
+  writeFileSync(pagePath, content);
   hostWorktreeGit(worktreePath, ["add", REL_PATH]);
 
   try {

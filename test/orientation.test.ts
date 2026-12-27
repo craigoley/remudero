@@ -184,3 +184,103 @@ test("regenerateOrientation: an UNCHANGED gather/next-task on the next pass comm
   const log = execFileSync("git", ["-C", worktreePath, "log", "--oneline"], { encoding: "utf8" }).trim().split("\n");
   assert.equal(log.length, 2); // seed + the ONE real regeneration commit, no duplicate
 });
+
+// W1-T17181: the shape W1-T16516 added by hand and a later retro dropped. It carries a `###` child, a
+// fenced `## ` line and a `$&`, each of which a careless section cut or string replace would mangle.
+const RECOVERED_RECORD = [
+  "## W1-T15817 recovered record",
+  "",
+  "Source PR #21921  ",
+  "",
+  "### PR #21921 Acceptance block",
+  "",
+  "```text",
+  "## not a heading $& $'",
+  "```",
+  "",
+  "- recovered-criterion evidence: W1-T15817: a run with no per-turn usage is unmeasured",
+].join("\n");
+
+const pagePathOf = (dir: string) => join(dir, "docs", "ORIENTATION.md");
+
+function commitPage(dir: string, page: string): void {
+  writeFileSync(pagePathOf(dir), page);
+  execFileSync("git", ["-C", dir, "add", "docs/ORIENTATION.md"], { encoding: "utf8" });
+  execFileSync("git", ["-C", dir, "commit", "--quiet", "-m", "hand edit"], { encoding: "utf8" });
+}
+
+/** One retro pass, then the record hand-added ahead of the next-task section. */
+function worktreeWithRecoveredRecord() {
+  const worktreePath = makeWorktree();
+  const inputs = {
+    worktreePath,
+    generatedAt: "2026-01-01T12:00:00.000Z",
+    gather: buildGather({ ledgerNdjson: LEDGER_PASS_1, learningsMd: "# L\n" }),
+    nextTask: fixtureTask({ id: "W1-T7", title: "Transient-vs-strike classifier" }),
+  };
+  const { content } = regenerateOrientation(inputs);
+  commitPage(worktreePath, content.replace("## Next runnable task", () => `${RECOVERED_RECORD}\n\n## Next runnable task`));
+  const refreshed = {
+    worktreePath,
+    generatedAt: "2026-01-02T12:00:00.000Z",
+    gather: buildGather({ ledgerNdjson: LEDGER_PASS_2, learningsMd: "# L\n" }),
+    nextTask: fixtureTask({ id: "W1-T8", title: "A different, unrelated later task" }),
+  };
+  return { worktreePath, inputs, refreshed };
+}
+
+test("W1-T17181 criterion 1: a recovered-record section survives the next regeneration byte-for-byte", () => {
+  const { worktreePath, refreshed } = worktreeWithRecoveredRecord();
+  // A second record at the very end of the page, with no trailing newline.
+  const tail = "## Recovered record 4 — W1-T16731\n\nsource locator";
+  commitPage(worktreePath, `${readFileSync(pagePathOf(worktreePath), "utf8")}\n\n${tail}`);
+
+  regenerateOrientation(refreshed);
+
+  const page = readFileSync(pagePathOf(worktreePath), "utf8");
+  assert.ok(page.includes(`\n\n${RECOVERED_RECORD}\n\n${tail}\n\n## Next runnable task\n`), page);
+  assert.equal(page.split(RECOVERED_RECORD).length, 2, "the record appears exactly once");
+  assert.equal(page.split(tail).length, 2, "the trailing record appears exactly once");
+});
+
+test("W1-T17181 criterion 2: current state and next task refresh while the recovered record remains", () => {
+  const { worktreePath, refreshed } = worktreeWithRecoveredRecord();
+
+  const result = regenerateOrientation(refreshed);
+
+  assert.equal(result.committed, true);
+  const page = readFileSync(pagePathOf(worktreePath), "utf8");
+  assert.ok(page.includes(RECOVERED_RECORD), "the record remains");
+  assert.match(page, /^2 run\(s\) since the last retro marker/m);
+  assert.match(page, /W1-T2 → https:\/\/github\.com\/o\/r\/pull\/2/);
+  assert.match(page, /\*\*W1-T8\*\* — A different, unrelated later task/);
+  assert.doesNotMatch(page, /W1-T7/, "the stale next task is gone");
+});
+
+test("W1-T17181 criterion 3: unchanged inputs and preserved record produce no second commit", () => {
+  const worktreePath = makeWorktree();
+  commitPage(worktreePath, `# ORIENTATION\n\n${RECOVERED_RECORD}\n`);
+  const inputs = { worktreePath, generatedAt: "SAME", gather: buildGather({ ledgerNdjson: LEDGER_PASS_1, learningsMd: "# L\n" }) };
+
+  const first = regenerateOrientation(inputs);
+  const second = regenerateOrientation(inputs);
+
+  assert.equal(first.committed, true);
+  assert.equal(second.committed, false);
+  assert.equal(second.content, first.content);
+  assert.ok(readFileSync(pagePathOf(worktreePath), "utf8").includes(RECOVERED_RECORD), "the record is still there");
+});
+
+test("regenerateOrientation: an unclosed fence in a recovered record never swallows the generated sections", () => {
+  const worktreePath = makeWorktree();
+  const open = "## W1-T1 recovered record\n\n```text\nnever closed";
+  commitPage(worktreePath, `${open}\n\n## Next runnable task\n\nstale pick\n`);
+  const inputs = { worktreePath, generatedAt: "SAME", gather: buildGather({ ledgerNdjson: LEDGER_PASS_1, learningsMd: "# L\n" }) };
+
+  const first = regenerateOrientation(inputs);
+  const second = regenerateOrientation(inputs);
+
+  assert.ok(first.content.includes(`${open}\n\n## Next runnable task\n`));
+  assert.doesNotMatch(first.content, /stale pick/);
+  assert.equal(second.committed, false, "the page must not grow on each pass");
+});
