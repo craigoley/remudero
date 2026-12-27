@@ -1,9 +1,10 @@
 /** W1-T16452 — on macOS a worker's sandbox may bind unix sockets under its own TMPDIR, and nowhere else. */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { withInstanceRegistryRuntime } from "#src/lib/instance-registry-selection.js";
 import { WorkerSettingsError, validateWorkerSettings } from "#src/lib/settings.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { createClaudeExecutableCache, renderWorkerSettings, spawnWorker, type SpawnWorkerArgs } from "#src/lib/worker.js";
@@ -97,6 +98,58 @@ test("a darwin spawn whose caller set CLAUDE_CODE_TMPDIR is granted that one and
   assert.deepEqual(settings.sandbox.network.allowUnixSockets, [sandboxTmpdir(own)]);
   assert.deepEqual(fileSettings.sandbox.network.allowUnixSockets, [sandboxTmpdir(own)]);
   assert.equal(existsSync(own), true, "the caller's directory is the caller's to remove");
+});
+
+interface SelectedSpawn { policyFile: unknown; policy: Rendered; tmpBase: string | undefined }
+
+/** A real `spawnWorker` under a selected instance registry, whose policy reaches the SDK as a private file, not the render. */
+async function spawnedSelected(dir: string, platform: NodeJS.Platform): Promise<SelectedSpawn> {
+  const selected = join(dir, "private.yaml"), cwd = join(dir, "checkout"), publicTmp = join(dir, "public-tmp");
+  const settingsFile = join(dir, "settings.json");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(publicTmp, { recursive: true });
+  writeFileSync(selected, "instances:\n  worker:\n    github_repo: owner/repo\n    mode: shadow\n");
+  writeFileSync(settingsFile, JSON.stringify(withNetwork({ allowedDomains: ["api.github.com"] })));
+  const priorHome = process.env.HOME;
+  process.env.HOME = dir;
+  let seen: SelectedSpawn | undefined;
+  try {
+    await withInstanceRegistryRuntime(() => spawnWorker({
+      cwd, settingsFile, permissionMode: "bypassPermissions", prompt: "fixture", mountProvider: "claude", env: { TMPDIR: publicTmp },
+      config: { root: dir, claudeBin: "/unused", workerHomeRoot: join(dir, "worker-home") },
+      egress: { mode: "off", checkVersion: () => "fixture" },
+      claudeExecutable: { cache: createClaudeExecutableCache(), deps: { env: {}, which: () => "/fake/claude", exists: () => true, canExecute: () => true } },
+      keychain: {
+        platform, envToken: "sk-ant-oat01-fixture", exists: () => false, accountId: "fixture",
+        readCredentialFile: () => JSON.stringify({ claudeAiOauth: { accessToken: "stub", expiresAt: 4102444800000 } }),
+      },
+      queryFn: ((params: { options: { settings: unknown; env: NodeJS.ProcessEnv } }) => {
+        const policyFile = params.options.settings;
+        const policy = JSON.parse(readFileSync(policyFile as string, "utf8")) as Rendered;
+        seen = { policyFile, policy, tmpBase: params.options.env.CLAUDE_CODE_TMPDIR };
+        return (async function* () {
+          yield { type: "result", subtype: "success", is_error: false, result: "done", session_id: "fixture", total_cost_usd: 0, num_turns: 1 };
+        })();
+      }) as unknown as SpawnWorkerArgs["queryFn"],
+    } as SpawnWorkerArgs), { envPath: selected });
+  } finally {
+    if (priorHome === undefined) delete process.env.HOME; else process.env.HOME = priorHome;
+  }
+  return seen!;
+}
+
+test("a darwin spawn under a selected registry hands the SDK a policy file granting only its own TMPDIR", async (t) => {
+  const darwin = await spawnedSelected(scratch(t), "darwin");
+  assert.equal(typeof darwin.policyFile, "string", "a selected registry's policy reaches the SDK as a file");
+  assert.ok(darwin.tmpBase !== undefined);
+  assert.equal(dirname(darwin.tmpBase), claudeScratchRoot({ env: {}, platform: "darwin" })!);
+  assert.deepEqual(darwin.policy.sandbox.network.allowUnixSockets, [sandboxTmpdir(darwin.tmpBase)]);
+  assert.equal("allowAllUnixSockets" in darwin.policy.sandbox.network, false);
+  assert.deepEqual(darwin.policy.sandbox.network.allowedDomains, ["api.github.com"], "the rest of the network policy is kept");
+
+  const linux = await spawnedSelected(scratch(t), "linux");
+  assert.equal(typeof linux.policyFile, "string");
+  assert.equal("allowUnixSockets" in linux.policy.sandbox.network, false, "linux gets no unix-socket key");
 });
 
 test("validateWorkerSettings refuses allowAllUnixSockets true", () => {

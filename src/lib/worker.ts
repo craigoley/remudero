@@ -3988,17 +3988,21 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
-    ownScratch = grantOwnTmpdirUnixSockets(undefined, childEnv, platform); // W1-T16452
+    ownScratch = ownDarwinSpawnTmpdir(childEnv, platform); // W1-T16452
+    const ownSocketDir = platform === "darwin" ? claudeScratchRoot({ env: childEnv, platform })! : undefined;
     // W1-T16452: the caller's file is a per-run template. A darwin spawn renders its own copy carrying its own TMPDIR grant,
     // and from here `args.settingsFile` names that copy, so the policy below is read from the file this spawn runs under.
-    if (platform === "darwin" && privateSettings === undefined) {
+    if (ownSocketDir !== undefined && privateSettings === undefined) {
       spawnSettingsFile = renderWorkerSettings({ templatePath: args.settingsFile, hooksDir: "",
-        outPath: `${args.settingsFile}.${randomUUID()}.json`, workerTmpdir: claudeScratchRoot({ env: childEnv, platform })!, platform });
+        outPath: `${args.settingsFile}.${randomUUID()}.json`, workerTmpdir: ownSocketDir, platform });
       args = { ...args, settingsFile: spawnSettingsFile };
     }
     validateWorkerSettingsFile(args.settingsFile);
     const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
       { root: config.root, operatorHome: realHome });
+    // A selected registry's policy is not read from that file; the private policy file the SDK gets is serialized from this
+    // object (createPrivateRegistryWorkerPolicy), so the same one grant is written here. `workerPolicy` is a fresh clone.
+    if (ownSocketDir !== undefined && privateSettings !== undefined) grantUnixSocketsUnder(workerPolicy, ownSocketDir);
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -5386,21 +5390,21 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
-/** W1-T16452: on darwin, grant unix-socket binds under this spawn's own sandbox TMPDIR and nowhere else, writing into the
- * caller's own `settings`. The CLI's default `claude-<uid>` root is shared by every worker of one user, so a spawn whose
- * caller set no CLAUDE_CODE_TMPDIR gets a base of its own inside it (where the stale-scratch sweep reaches a crash's
- * leftover). Returns the directory made here, for the caller to remove. Not elsewhere: Linux ignores `allowUnixSockets`. */
-function grantOwnTmpdirUnixSockets(settings: unknown, childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
-  if (platform !== "darwin") return undefined;
-  let made: string | undefined;
-  if (!childEnv.CLAUDE_CODE_TMPDIR) {
-    const shared = claudeScratchRoot({ env: childEnv, platform })!;
-    fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
-    made = childEnv.CLAUDE_CODE_TMPDIR = fs.mkdtempSync(join(fs.realpathSync(shared), `${RMD_TMP_PREFIX}w-`));
-  }
+/** W1-T16452: on darwin, give this spawn a sandbox TMPDIR of its own. The CLI's default `claude-<uid>` root is shared by
+ * every worker of one user, so a spawn whose caller set no CLAUDE_CODE_TMPDIR gets a base of its own inside it (where the
+ * stale-scratch sweep reaches a crash's leftover). Returns the directory made here, for the caller to remove. Not
+ * elsewhere: Linux ignores `allowUnixSockets`, so no grant is written there. */
+function ownDarwinSpawnTmpdir(childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
+  if (platform !== "darwin" || childEnv.CLAUDE_CODE_TMPDIR) return undefined;
+  const shared = claudeScratchRoot({ env: childEnv, platform })!;
+  fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
+  return childEnv.CLAUDE_CODE_TMPDIR = fs.mkdtempSync(join(fs.realpathSync(shared), `${RMD_TMP_PREFIX}w-`));
+}
+
+/** W1-T16452: replace any unix-socket grant in `settings` with exactly `dir`, so binds are allowed there and nowhere else. */
+function grantUnixSocketsUnder(settings: unknown, dir: string): void {
   const sandbox = (settings as { sandbox?: { network?: Record<string, unknown> } } | null)?.sandbox;
-  if (sandbox) sandbox.network = { ...sandbox.network, allowUnixSockets: [claudeScratchRoot({ env: childEnv, platform })!] };
-  return made;
+  if (sandbox) sandbox.network = { ...sandbox.network, allowUnixSockets: [dir] };
 }
 
 /** Render the committed worker-settings TEMPLATE into a concrete settings file, returning its path. The template ships
@@ -5419,8 +5423,7 @@ export function renderWorkerSettings(opts: {
   let rendered = source;
   if (platform === "darwin" && opts.workerTmpdir !== undefined) {
     const parsed: unknown = JSON.parse(source);
-    const settings = parsed as { sandbox?: { network?: Record<string, unknown> } };
-    if (settings.sandbox) settings.sandbox.network = { ...settings.sandbox.network, allowUnixSockets: [opts.workerTmpdir] };
+    grantUnixSocketsUnder(parsed, opts.workerTmpdir);
     rendered = JSON.stringify(parsed, null, 2) + "\n";
   }
   // Validate JSON before writing so a bad substitution fails loud. TRAP: a settings file that fails validation is SILENTLY
