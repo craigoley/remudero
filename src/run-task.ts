@@ -1360,7 +1360,6 @@ import {
 import { withWhyMeJudgmentInput } from "./lib/inbox-why-me.js";
 import { readPersistedInbox } from "./lib/fleet-lane.js";
 import { EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, releaseAutomatedShard, runReleaseAudit, type ReleaseAuditState } from "./lib/verify-human-release.js";
-import { censusHandRuns } from "./lib/hand-run-census.js";
 import { gunzipSync } from "node:zlib";
 import { getHeapStatistics } from "node:v8";
 import {
@@ -1382,7 +1381,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
-import { examineRiskJudge, type RiskExamHost } from "./lib/risk-judge-exam-run.js";
+import { examineRiskJudge, learnedJudgeForHead, type RiskExamHost } from "./lib/risk-judge-exam-run.js";
 import { printedReviewTriageScores, reviewMounts, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import { ciRiskReadoutCommand } from "./lib/ci-risk-readout.js";
 import {
@@ -1469,7 +1468,7 @@ import {
 import { scoreShadowPairsFromLedger } from "./lib/review-shadow-pairs.js";
 import { mineVerdictRows, verdictCalibrationReport, VERDICT_OUTCOME_STEP, type UnmeasurableCause } from "./lib/verdict-calibration.js";
 import { mineAutonomyLedgerLines, parseTrailerMerges, zeroTouchMergeRate } from "./lib/autonomy.js";
-import { decideMeasurementCadence, measurementCadenceCheck, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
+import { closingStepOnce, decideMeasurementCadence, measurementCadenceCheck, measurementReportOnce, ciLearningCadenceCheck, CI_LEARNING_MINT_CEILING, ciLearningHandFixInput, ciLearningLookbackDays, type HandFixInput, type CiLearningCadencePolicy, type CiLearningCadenceRunResult, measurementCadenceMarkerPath, ciLearningRecordVerdict, ciLearningShardYaml, fileCiLearningShards, mintCiLearningFromPlan, readMeasurementCadenceMarker, recordCiLearningAttempt, recordCiLearningCadenceFire, recordMeasurementCadenceFire, readMeasurementCadenceCompletions, noteMeasurementCadencePhase, createWipeTestEvidenceReader, wipeTestSlotDraw, recordWipeTestCadenceFire, scheduleWipeTestAblation, renderVerbCensusDigestLine, priorVerifyHumanAgeBandKeys, parkedVerifyHumanCandidateTasks, planTaskLanded, verifyHumanFilingHistories, type VerifyHumanOpsRecords, runMeasurementCadenceReportAsync, runVerbCensus, verifyHumanCadence, wipeTestCadenceCheck, wipeTestCadenceMarkerPath, type MeasurementCadenceDecision, buildPlanReconcileCadenceInput, type CreditedMergedIds, type PlanReconcileHeld, type PlanReconcileCadenceOpts, type PlanReconcileCadenceInputOptions, type MeasurementCadenceReportOpts, type MeasurementCadenceRunResult, type VerifyHumanCadenceResult, type WipeTestCadenceDecision, type WipeTestCadencePolicy, type WipeTestCadenceRunResult } from "./lib/measurement-cadence.js";
 import { buildModelReleaseWatch } from "./lib/claude-release-watch.js";
 import { modelAdoptionGardenSpec, probeServedModel } from "./lib/model-adoption-gardener.js";
 import {
@@ -1655,6 +1654,7 @@ import {
   resolveRiskJudgeMount,
   resolveRiskJudgeRoleMount,
   riskJudgeDiffInputBudget,
+  recordedOperatorRuling,
   riskJudgePlanContext,
   riskJudgePlanContextDigest,
   riskJudgePlanContextDigestFor,
@@ -1922,14 +1922,14 @@ export { classifyUpdateBranchFailure, detectReviewFalseBlock, detectCiLogVerdict
 export type FreshTreeReviewSeams = {
   /** `git -C <repoDir> …`, returning stdout. Throws on a non-zero exit, like `execFileSync`.
    *  Used for the FETCH and for proving a prior detached reviewer tree is safe to reuse — the
-   *  worktree itself is still cut by {@link addWorktree} below. */
-  git: (args: string[]) => string;
+   *  worktree itself is still cut by {@link addWorktree} below. Awaited, so the daemon's own seam never holds its loop. */
+  git: (args: string[]) => string | Promise<string>;
   /** THE REVIEW PATH'S OWN DETACHED-WORKTREE HELPER (`ReviewWorktreeDeps.addWorktree`,
    *  composition-root.ts), reused rather than re-spelled. `worktree-sites.ts` pins EXACTLY four
    *  raw `git worktree add` sites and refuses a fifth, correctly: this needs the same throwaway
    *  detached tree that helper already cuts for proof execution, just at the BASE revision instead
    *  of the PR head. One helper, two revisions — not a new hole in the census. */
-  addWorktree: (repoDir: string, worktreePath: string, revision: string) => void;
+  addWorktree: (repoDir: string, worktreePath: string, revision: string) => void | Promise<void>;
   /** Run `rmd review <pr> …` with `cwd` at the fresh worktree. Resolves to the exit code; on a
    *  non-zero exit it first hands `onFailure` the child's bounded stderr tail (W1-T4055). */
   spawnReview: (worktree: string, args: string[], onFailure?: (failure: string) => void,
@@ -1950,7 +1950,7 @@ export type FreshTreeReviewSeams = {
     repoDir: string,
     worktreePath: string,
     revision: string,
-  ) => "absent" | "reusable" | "unsafe";
+  ) => FreshTreeState | Promise<FreshTreeState>;
   /**
    * Make a new or safely reused tree runnable. The production default links the canonical dependency install and records its generated link in git's common
    * exclude. `false` is a preparation refusal, never permission to run an incomplete reviewer tree.
@@ -1961,6 +1961,9 @@ export type FreshTreeReviewSeams = {
   /** W1-T12227: on a store miss, build the tree's compiled entries, ledgered here; W1-T18553: the review waits for them. */
   storeFill?: StoreFill;
 }
+
+/** What sits at a stable reviewer path: nothing registered, an exact clean detached checkout, or anything else. */
+type FreshTreeState = "absent" | "reusable" | "unsafe";
 
 type StoreFill = { log: StoreLog; build?: OwnTreeFillOptions["build"]; waitMs?: number };
 /** W1-T12227: the `source` a fresh-tree review's fill ledgers on child_entry.store_build_requested. */
@@ -1978,12 +1981,12 @@ function selectedRegistryIntentForConfig(config: Config) {
  * `listRegisteredWorktrees`: that helper is correctly fail-soft for the reaper, but it turns an
  * unreadable registry into `[]`. Here an unreadable registry must be a fail-closed skip, not an
  * invitation to repeat `git worktree add` at a path whose ownership we cannot see. */
-function inspectFreshReviewerWorktree(
+async function inspectFreshReviewerWorktree(
   repoDir: string,
   worktreePath: string,
   revision: string,
-  git: (args: string[]) => string,
-): "absent" | "reusable" | "unsafe" {
+  git: FreshTreeReviewSeams["git"],
+): Promise<FreshTreeState> {
   // `git worktree list` canonicalizes its path through a mount/symlink; the configured worktree
   // root need not. Canonicalize the parent when the leaf is absent (the first-run case), otherwise
   // the second process sees its own registered `/private/...` tree as different from `/var/...` and repeats the very collision this recovery exists to prevent.
@@ -1997,14 +2000,14 @@ function inspectFreshReviewerWorktree(
     return leafExists ? canonical : join(canonical, basename(path));
   };
   const expectedPath = canonicalPath(worktreePath);
-  const blocks = git(["-C", repoDir, "worktree", "list", "--porcelain"])
+  const blocks = (await git(["-C", repoDir, "worktree", "list", "--porcelain"]))
     .split("\n\n")
     .map((block) => block.split("\n"));
   const block = blocks.find((lines) => lines.some((line) => line.startsWith("worktree ") && canonicalPath(line.slice("worktree ".length)) === expectedPath));
   if (!block) return "absent";
   // A registered checkout that Git cannot read must skip even when its registered HEAD differs.
-  const actualHead = git(["-C", worktreePath, "rev-parse", "HEAD"]).trim();
-  const porcelain = git(["-C", worktreePath, "status", "--porcelain", "-uno"]);
+  const actualHead = (await git(["-C", worktreePath, "rev-parse", "HEAD"])).trim();
+  const porcelain = await git(["-C", worktreePath, "status", "--porcelain", "-uno"]);
   const listedHead = block.find((line) => line.startsWith("HEAD "))?.slice("HEAD ".length);
   // A `branch` line says it is not detached. A stale reviewer must never make an existing ref its
   // recovery surface even when the ref happens to resolve to the requested commit today.
@@ -2071,9 +2074,9 @@ export function buildFreshTreeReviewRunner(
       if (worktree === undefined) {
         // The fetch is what makes origin/main resolvable here at all; the daemon's own freshness
         // read already fetched, but this must not DEPEND on that having happened.
-        deps.git(["-C", repoDir, "fetch", "--quiet", "origin", "main"]);
+        await deps.git(["-C", repoDir, "fetch", "--quiet", "origin", "main"]);
         try {
-          worktree = prepareFreshOriginMainTree(repoDir, deps, "reviewer", sha);
+          worktree = await prepareFreshOriginMainTree(repoDir, deps, "reviewer", sha);
         } catch (err) {
           // Often another child's cut that is still checking out (the cut race); nothing is cached.
           if (!(err instanceof UnprovenFreshTreeError)) throw err;
@@ -2087,7 +2090,7 @@ export function buildFreshTreeReviewRunner(
       let started = false;
       const run = async () => {
         started = true;
-        if (freshTreeInspector(deps)(repoDir, reviewerTree, sha) !== "reusable") {
+        if (await freshTreeInspector(deps)(repoDir, reviewerTree, sha) !== "reusable") {
           prepared.delete(sha);
           throw new Error(`cached reviewer worktree at ${reviewerTree} is no longer an exact clean detached checkout of ${sha}`);
         }
@@ -2161,20 +2164,39 @@ function makeTreeRunnable(repoDir: string, deps: FreshTreeTools, prefix: string,
  *  A directory at that path which THIS repository does not register (another clone's tree over a shared mount, or
  *  debris a reaper has not reached) is never touched and never re-added over: the tree is cut at a per-attempt
  *  sibling instead, so a leftover cannot block every cut until main moves (the 2026-11-18 W1-T12032 approve). */
-function prepareFreshOriginMainTree(repoDir: string, deps: FreshTreeTools, prefix: string, sha: string): string {
+async function prepareFreshOriginMainTree(repoDir: string, deps: FreshTreeTools, prefix: string, sha: string): Promise<string> {
   const worktree = `${deps.worktreeRoot}/${prefix}-${sha.slice(0, 12)}`;
-  const existing = freshTreeInspector(deps)(repoDir, worktree, sha);
+  // INVARIANT one-cut-at-a-time-per-path: git is awaited, so a second review at this sha can arrive while the first is
+  // still checking the tree out. It waits for that cut and then reads the finished tree, as it did while a cut was one step.
+  const earlier = freshTreeCuts.get(worktree);
+  const own = { done: (async () => {
+    await earlier?.done.catch(() => { /* deliberate: the earlier caller reports its own failure; this one reads the tree afresh */ });
+    return cutFreshOriginMainTree(repoDir, deps, prefix, sha, worktree);
+  })() };
+  freshTreeCuts.set(worktree, own);
+  try {
+    return await own.done;
+  } finally {
+    if (freshTreeCuts.get(worktree) === own) freshTreeCuts.delete(worktree);
+  }
+}
+
+/** The newest cut in this process at each stable reviewer path, until it settles. */
+const freshTreeCuts = new Map<string, { done: Promise<string> }>();
+
+async function cutFreshOriginMainTree(repoDir: string, deps: FreshTreeTools, prefix: string, sha: string, worktree: string): Promise<string> {
+  const existing = await freshTreeInspector(deps)(repoDir, worktree, sha);
   if (existing === "unsafe") {
     throw new UnprovenFreshTreeError(`${prefix} worktree at ${worktree} is not an exact clean detached checkout of ${sha}`);
   }
   if (existing === "absent" && pathOccupied(worktree)) {
     const sibling = perAttemptTreePath(deps, prefix, sha);
     process.stderr.write(`prepareFreshOriginMainTree: ${worktree} is occupied by a directory this repository does not register; cutting ${sibling}\n`);
-    deps.addWorktree(repoDir, sibling, sha);
+    await deps.addWorktree(repoDir, sibling, sha);
     makeTreeRunnable(repoDir, deps, prefix, sibling);
     return sibling;
   }
-  if (existing === "absent") deps.addWorktree(repoDir, worktree, sha);
+  if (existing === "absent") await deps.addWorktree(repoDir, worktree, sha);
   makeTreeRunnable(repoDir, deps, prefix, worktree);
   return worktree;
 }
@@ -2196,11 +2218,11 @@ async function inPerAttemptTree<T>(repoDir: string, deps: FreshTreeTools, prefix
   let cut: string | undefined;
   try {
     const path = perAttemptTreePath(deps, prefix, sha);
-    deps.addWorktree(repoDir, path, sha);
+    await deps.addWorktree(repoDir, path, sha);
     cut = path;
     makeTreeRunnable(repoDir, deps, prefix, path);
     return await (deps.withWorktreeLease ?? withReviewerWorktreeLease)(path, async () => {
-      if (freshTreeInspector(deps)(repoDir, path, sha) !== "reusable") {
+      if (await freshTreeInspector(deps)(repoDir, path, sha) !== "reusable") {
         throw new Error(`${prefix} worktree at ${path} is no longer an exact clean detached checkout of ${sha}`);
       }
       return action(path);
@@ -2259,8 +2281,8 @@ export function fleetRatifyGateway(
       log: (step, fields) => appendLedger(ledgerPath, { run_id: `RATIFY-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields }), ...storeFill }),
     freshTree: freshOriginMainTreeRunner(repoDir, {
       // inspectFreshReviewerWorktree passes `-C <dir>` first; the leaf takes the dir apart.
-      git: (args) => hostWorktreeGit(args[1] ?? repoDir, args.slice(2)),
-      addWorktree: (dir, path, revision) => realDeps().reviewWorktree.addWorktree(dir, path, revision),
+      git: (args) => hostWorktreeGitAsync(args[1] ?? repoDir, args.slice(2)),
+      addWorktree: realReviewWorktreeAsync().addWorktree,
       worktreeRoot: join(repoDir, "..", "worktrees"),
       ...tree,
     }),
@@ -2504,7 +2526,7 @@ export function buildReviewerHealthRoute(
       // A registered checkout can be locked against recovery. Build from the same main on a sibling.
       if (!(error instanceof UnprovenFreshTreeError)) throw error;
       const path = perAttemptTreePath(tree, prefix, sha);
-      tree.addWorktree(repoDir, path, sha);
+      await tree.addWorktree(repoDir, path, sha);
       try {
         makeTreeRunnable(repoDir, tree, prefix, path);
         return path;
@@ -2905,7 +2927,7 @@ export function buildSweepEffects(
 
   export function fixRungTaskFor(
   */
-  return buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).toString() }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
+  return buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => hostWorktreeGitAsync(args[1]!, args.slice(2)) }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
 }
 
 /** W1-T17259: a judgment that holds a reviewed, green head's merge waits for memory with the reviews, not the advisory lanes.
@@ -3058,7 +3080,8 @@ export function standingRiskStopSettler(
         const spawn = over.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
         let spent = 0;
         let answeredBy = "";
-        const said = await settleStandingStop(stop, {
+        const operatorRuling = recordedOperatorRuling(plan.byId.get(stop.taskId));
+        const said = await settleStandingStop({ ...stop, ...(operatorRuling === undefined ? {} : { operatorRuling }) }, {
           view: (prUrl) => changeViewAsync(prUrl, over.github ?? ghJsonAsync),
           main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
           ask: async (prompt) => {
@@ -3137,6 +3160,17 @@ export function handedOffHeadRiskJudge(
   return riskJudgeHandedOffHead((pr, signal) => {
     const task = pr.taskId === undefined ? undefined : plan.byId.get(pr.taskId);
     const spend = riskJudgeSpendCollector();
+    const settingsFile = () => renderWorkerSettings({
+      templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
+      hooksDir: join(resolveInstallRoot(config), "hooks"),
+      outPath: join(config.root, "tmp", `risk-judge-settings-${runId}.json`),
+    });
+    // W1-T14916: a withheld spawn (either tier) throws rather than parsing its empty text as unparseable.
+    const guarded: typeof spawnWorker = async (args) => {
+      const result = await (spawn ?? benchmarkNonDispatchSpawn("risk-judge"))(mergeHoldingJudgeStart(args));
+      if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
+      return result;
+    };
     let viewRead: Promise<RiskJudgeChangeView> | undefined;
     const readViewOnce = (): Promise<RiskJudgeChangeView> => (viewRead ??= (async () => readChangeView(pr.prUrl))());
     let ruledOn: string | undefined;
@@ -3165,7 +3199,12 @@ export function handedOffHeadRiskJudge(
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
         headFiles,
-        captureInput: () => (ruledOn === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOn)),
+        captureInput: (prompt = ruledOn) => (prompt === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, prompt)),
+        // W1-T19191: a judge that won its exam, beside this one.
+        learned: learnedJudgeForHead({
+          location: { stateDir: dirname(ledgerPath), repoRoot }, policy: () => readRiskPolicy(policyPath(repoRoot)),
+          mount: () => resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot))), headSha: pr.headSha, prompt: () => ruledOn, spawn: guarded, at: () => ({ cwd: config.root, settingsFile: settingsFile(), signal }), spend,
+        }),
         computedFacts: async () => riskJudgeComputedFacts({
           view: await readViewOnce(),
           dependsOn: task?.depends_on ?? [],
@@ -3173,21 +3212,9 @@ export function handedOffHeadRiskJudge(
           mergedTasks: () => readMergedTaskProjection(join(config.root, "state", "status.json")),
         }),
         judge: async (input) => {
-          const settingsFile = renderWorkerSettings({
-            templatePath: join(resolveInstallRoot(config), "settings", "worker.json"),
-            hooksDir: join(resolveInstallRoot(config), "hooks"),
-            outPath: join(config.root, "tmp", `risk-judge-settings-${runId}.json`),
-          });
           const mount = resolveRiskJudgeRoleMount(loadMounts(mountsPath(repoRoot)));
           const judged = { ...input, change: { ...input.change, changeView: withoutRiskJudgePatches(await readViewOnce()) } };
-          // W1-T14916: a withheld spawn (either tier) throws rather than parsing its empty text as unparseable.
-          const raw = spawn ?? benchmarkNonDispatchSpawn("risk-judge");
-          const guarded: typeof spawnWorker = async (args) => {
-            const result = await raw(mergeHoldingJudgeStart(args));
-            if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
-            return result;
-          };
-          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log, onRuled: (prompt) => { ruledOn = prompt; } })(judged);
+          return realRiskJudge({ mount, cwd: config.root, settingsFile: settingsFile(), spawn: guarded, spend, signal, shadowLog: log, onRuled: (prompt) => { ruledOn = prompt; } })(judged);
         },
         escalate: (verdict, action) =>
           escalateImpl(
@@ -14927,54 +14954,6 @@ export function worktreeCommand(rest: string[], opts: { repoDir?: string } = {})
 // imported/re-exported below.
 
 /**
- * `rmd hand-runs` (W1-T2697) — print the hand-run census on demand: which exact verb sequence has the OPERATOR (never a worker, never the daemon —
- * `src/lib/ledger.ts`'s `actor` stamp) hand-typed on at least the policy floor of distinct days, over the ledger UNION (never the live file alone —
- * W1-T1013). READ-ONLY: this is `censusHandRuns` (src/lib/hand-run-census.ts) alone, never the writer half (`handRunCensus`, wired into
- * `runMeasurementCadenceReport`'s own cadence instead) — printing a census must never itself propose a routine.
- */
-export function handRunsCommand(rest: string[], opts: { stateDir?: string } = {}): number {
-  const badArg = unknownArgError("hand-runs", rest, [], []);
-  if (badArg) {
-    console.error(badArg);
-    console.error(`usage: ${commandSyntax("hand-runs")}\n` + usageOf("hand-runs"));
-    return 2;
-  }
-
-  // Same injected-and-defaulted seam `ledgerGrepCommand`/`emissionsCommand` use, for the same
-  // reason: a test drives this against a synthetic state root instead of this host's real one.
-  const stateDir =
-    opts.stateDir ??
-    (() => {
-      try {
-        return join(loadConfig().root, "state");
-      } catch {
-        // unreadable config — reported by name just below, never guessed at.
-        return undefined;
-      }
-    })();
-  if (stateDir === undefined) {
-    console.error("rmd hand-runs: cannot resolve a state dir — unreadable config");
-    return 1;
-  }
-
-  const result = censusHandRuns(stateDir);
-  if (result.status === "refused") {
-    console.error(`rmd hand-runs: refused — ${result.refusedReason}`);
-    return 1;
-  }
-
-  console.log(`operator rows: ${result.operatorRowCount}`);
-  console.log(`recurrences:   ${result.recurrences.length}`);
-  for (const r of result.recurrences) {
-    console.log("");
-    console.log(`sequence: ${r.sequence.join(" → ")}`);
-    console.log(`days (${r.distinctDays.length}): ${r.distinctDays.join(", ")}`);
-    console.log(`sessions: ${r.sessionCount}`);
-  }
-  return 0;
-}
-
-/**
  * `rmd rule-efficacy [--no-escalate]` — W1-T418's repeat-incident rate: for each rule in lib/rule-efficacy.ts's signature table, the count of same-class
  * ledger rows strictly AFTER the rule's effective (citing) date, over the ledger UNION (lib/ledger-grep.ts) — never the live file alone. HOST-SIDE ONLY:
  * the ledger lives on the daemon host, so this is meaningless off-host (a fresh checkout with no `state/ledger.*.gz` reads every measurable rule
@@ -15237,7 +15216,7 @@ export interface BoardCommandOptions {
 /** The repository set `rmd board` surveys when no `--repo` flag narrows it: `config.fleetRepos`
  *  when the operator configured one (design (i) — "a fourth repo must need no code change"),
  *  else {@link DEFAULT_FLEET_REPOS}. An unreadable config (the empty-checkout CI shape every
- *  other diagnostic verb here already guards — see `handRunsCommand`'s own note) is not a fleet
+ *  other diagnostic verb here already guards) is not a fleet
  *  with no repos; it falls back the same as an absent field, never crashing a report-only verb. */
 function defaultFleetRepos(deps: BoardCommandOptions): readonly string[] {
   try {
@@ -18647,9 +18626,9 @@ function mergedCatalogStatusBytes(text: string, taskIds: ReadonlySet<string>, mo
 }
 
 /** Match ops core-lint on the pinned record after applying its status flip. */
-function opsPlanReconcileCandidateLintRules(task: Task): string[] {
+function opsPlanReconcileCandidateLintRules(task: Task, opts: LintOpts): string[] {
   if (task.repo !== "remudero" || !/^tasks\.d\/[^/]+\.yaml$/.test(task.sourcePath ?? "")) return [];
-  return lintTask({ ...task, status: "merged" }, { proofResolvability: "warn" }).violations
+  return lintTask({ ...task, status: "merged" }, opts).violations
     .filter(violation => violation.severity === "block")
     .map(violation => violation.check);
 }
@@ -18657,8 +18636,8 @@ function opsPlanReconcileCandidateLintRules(task: Task): string[] {
 /** W1-T15962: the ops gate's core lint (lintTask, proofResolvability warn) holds a record it already blocked at the pinned
  *  base, whatever its repo or source file, when the same rule still blocks after the status flip. A rule only the queued
  *  status trips (an open record's sizing) is gone after the flip and does not hold it. */
-function opsPlanReconcileBaseLintRules(task: Task): string[] {
-  const blocking = (candidate: Task) => new Set(lintTask(candidate, { proofResolvability: "warn" }).violations
+function opsPlanReconcileBaseLintRules(task: Task, opts: LintOpts): string[] {
+  const blocking = (candidate: Task) => new Set(lintTask(candidate, opts).violations
     .filter(violation => violation.severity === "block").map(violation => violation.check));
   const atBase = blocking(task);
   return [...blocking({ ...task, status: "merged" })].filter(rule => atBase.has(rule));
@@ -18753,7 +18732,8 @@ async function buildCatalogPlanReconcileInput(deps: CatalogPlanReconcileProducti
             const prior = rules(before, write.taskId);
             const gained = [...rules(after, write.taskId)].filter(rule => !prior.has(rule));
             const record = opsById.get(write.taskId)!;
-            const blocks = new Set([...opsPlanReconcileCandidateLintRules(record), ...opsPlanReconcileBaseLintRules(record), ...gained]);
+            const opts: LintOpts = { proofResolvability: "warn", requireDesignInvariantDeclaration: declaresDesignInvariant(record) };
+            const blocks = new Set([...opsPlanReconcileCandidateLintRules(record, opts), ...opsPlanReconcileBaseLintRules(record, opts), ...gained]);
             for (const rule of blocks) held.push({ taskId: write.taskId, rule });
             return blocks.size === 0;
           });
@@ -22087,7 +22067,6 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
   bakeoff?: { rawSpawn?: typeof spawnWorker; repoClone?: (args: string[]) => void | Promise<void> };
   /** Keep the production escalation path injectable so cadence fixtures never create GitHub issues. */
   successorEscalate?: typeof tryEscalate;
-  handRunCensus?: MeasurementCadenceReportOpts["handRunCensus"];
   measurementReport?: typeof runMeasurementCadenceReportAsync;
   /** W1-T12145: the calibration pass's ports. Production builds the live ones; a fixture injects fakes and starts no reviewer. */
   reviewerCalibration?: (config: Config, clock: Clock) => ReviewerCalibrationPorts;
@@ -22123,12 +22102,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         now: deps.now?.(),
       });
     });
-  const run =
-    deps.run ??
-    (async () => {
-      const config = configFor();
+  const measureAndReport = async (config: Config, cadenceClock: Clock) => {
       const root = config.root;
-      const cadenceClock = clockFromDateFn(deps.now);
       // RECORD THE FIRE FIRST, deliberately — the SAME crash-safety discipline
       // `buildAutoTriageDaemonHooks`'s `runAutoTriage` uses: if the report run throws or the
       // process dies mid-run, the marker has already advanced and the interval/cap bounds still
@@ -22228,12 +22203,6 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         // on a tick this function's own caller (daemon.ts) already decided `fire: true` for.
         proofDebt: deps.proofDebtInput ? deps.proofDebtInput() : defaultProofDebtCadenceInput(repoRoot),
         ...planReconcileOption,
-        handRunCensus: {
-          ...deps.handRunCensus,
-          root: repoRoot,
-          ledgerPath: ledgerPathFor(configFor()),
-          runId: coverageRunId,
-        },
         coverageImprovement: {
           root: repoRoot,
           ledgerPath: ledgerPathFor(configFor()),
@@ -22270,18 +22239,27 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       await planReconcile?.settled();
       noteMeasurementCadencePhase("risk_replay");
       await growPrivateRiskReplayAtMeasurement(config, cadenceClock, repoRoot);
+      return { ...report, successorWatch: successorWatchReading };
+  };
+  const run =
+    deps.run ??
+    (async () => {
+      const config = configFor();
+      const cadenceClock = clockFromDateFn(deps.now);
+      // W1-T19261: a second attempt keeps the first one's report and starts at the closing step that was cut off.
+      const result = await measurementReportOnce(() => measureAndReport(config, cadenceClock));
       // W1-T12145: the reviewer scored against known answers, after the report wrote this fire's outcome rows. It refuses
       // with a row rather than spend outside the idle gate or the evaluator cap; a shadow case review publishes nothing.
-      noteMeasurementCadencePhase("reviewer_calibration");
-      await scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock));
+      await closingStepOnce("reviewer_calibration", () =>
+        scoreReviewersAgainstKnownAnswers((deps.reviewerCalibration ?? buildReviewerCalibrationPorts)(config, cadenceClock)));
       // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
-      noteMeasurementCadencePhase("shadow_pairs");
-      await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
+      await closingStepOnce("shadow_pairs", () =>
+        (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock));
       // W1-T19189: last, because a pass of the risk judge's exam can take 20 minutes. It changes no live judge.
-      noteMeasurementCadencePhase("risk_judge_exam");
-      await examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
-        spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) });
-      return { ...report, successorWatch: successorWatchReading };
+      await closingStepOnce("risk_judge_exam", () =>
+        examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
+          spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) }));
+      return result;
     });
   return { checkMeasurementCadence: check, runMeasurementCadence: run };
 }
@@ -26215,11 +26193,12 @@ export function planReloader(
   const planRelativePath = relative(planRepoRoot, target.planPath) || "plan/tasks.yaml";
   const repoDirForGit = planRepoRoot;
   // W1-T7743: AWAITED children, never `execFileSync` — the tick awaits this reload, so a slow git (10.7 s measured)
-  // no longer parks the daemon's event loop.
+  // no longer parks the daemon's event loop. It runs on every tick, so the spawn helper starts it: a direct start copies
+  // this process's memory map on the loop each time. An answer lost with the helper fails the tick, which asks again.
   const treeSha =
     deps.treeSha ??
     (async () =>
-      (await execFilePromise("git", ["-C", repoDirForGit, "rev-parse", "origin/main:plan"], { encoding: "utf8" })).stdout.trim());
+      (await execFileRouted("git", ["-C", repoDirForGit, "rev-parse", "origin/main:plan"], { encoding: "utf8" })).stdout.trim());
   const load = deps.load ?? (() => loadPlanAtRefAsync(planRepoRoot, planRelativePath, "origin/main"));
   let lastSha: string | undefined;
   return async () => {
@@ -26281,7 +26260,7 @@ export function dedicatedTargetPlanReloader(
   const fetch =
     deps.fetch ??
     (async () => {
-      await execFilePromise("git", ["-C", repoDirForGit, "fetch", "--quiet", "origin"]);
+      await execFileRouted("git", ["-C", repoDirForGit, "fetch", "--quiet", "origin"], { encoding: "utf8" });
     });
   // W1-T14585: `ls-tree`, not `rev-parse origin/main:plan`, so ABSENCE is a distinct answer. For a
   // target with no plan, rev-parse failed every tick and each failure became one
@@ -26290,7 +26269,7 @@ export function dedicatedTargetPlanReloader(
   const treeSha =
     deps.treeSha ??
     (async () => {
-      const { stdout } = await execFilePromise("git", ["-C", repoDirForGit, "ls-tree", "origin/main", "--", "plan"], { encoding: "utf8" });
+      const { stdout } = await execFileRouted("git", ["-C", repoDirForGit, "ls-tree", "origin/main", "--", "plan"], { encoding: "utf8" });
       const entry = stdout.trim();
       // `<mode> <type> <sha>\tplan` — the sha is the third space-separated field.
       return entry === "" ? null : entry.split(/\s+/)[2]!;
@@ -43256,12 +43235,6 @@ const COMMANDS: readonly CommandSpec[] = [
     detail: "W1-T16040: reads every ci_risk.scored row (W1-T16022) in the ledger union, keeps each head's newest scored row, and joins it to that head's first ci.yml run that is still going or ended success or failure, the label the history table was fitted on (a cancelled, skipped or timed-out run is passed over). It prints the heads counted apart (diff unreadable, CI still running, no CI run, CI unreadable), then AUC with a seeded 1,000-draw bootstrap interval, the top score decile's failure rate beside the base rate, and the Brier score; below 20 heads in either class it says insufficient. --since limits rows to that ISO time on; --json prints the raw shape. It writes nothing of its own (no ledger row, no state file; the dispatcher's one cli.invoked row per invocation is every verb's), and no gate or route reads it. Exit 0 printed, 1 no instance config, 2 bad usage.",
   },
   {
-    name: "hand-runs",
-    syntax: "rmd hand-runs",
-    summary: "Print which verb sequence the operator keeps hand-running, on demand.",
-    detail: "W1-T2697: the ledger records every rmd verb but never who ran it — a worker subprocess, the daemon's own in-process loop, and an operator's bare `./bin/rmd` are now distinguished by the `actor` field every appendLedger call stamps at write time (a pre-stamp row reads `unknown`, never guessed). This prints the hand-run census: over the archive+live ledger UNION (never the live file alone — W1-T1013), operator rows are grouped into sessions by their writing process and a thirty-minute gap, each session reduced to its ordered step sequence, and any sequence of length >= 2 recurring across at least the policy floor of DISTINCT CALENDAR DAYS (never session count) is printed with its days and session count. The same census, when the daemon's own cadence supplies a run id, additionally proposes each unproposed recurrence as ONE `plan/feedback/` entry (deduped by sequence signature against the ledger union, `hand_run.census_proposed`) — this command never does that itself. READ-ONLY: writes no ledger line, no feedback entry, no state file.",
-  },
-  {
     name: "decisions",
     syntax: "rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores",
     summary: "Ask one decision model one question set about one input, and print the row it wrote.",
@@ -44509,7 +44482,6 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
   ["ci-risk-readout", async (rest) => await ciRiskReadoutCommand(rest, { resolveStateDir: instanceStateDirIfConfigured, syntax: commandSyntax("ci-risk-readout"), resolveSelf: resolveOwnerRepo })],
-  ["hand-runs", (rest) => handRunsCommand(rest)],
   ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
   ["board", (rest) => boardCommand(rest)],
@@ -45478,7 +45450,6 @@ export function sweepCommandHost(ports: Pick<SweepCommandHost, "freshTreeGit" | 
     buildFreshTreeReviewRunner,
     buildReviewerCodeFreshnessGate,
     spawnRmdReviewForFreshTree,
-    realDeps,
     reviewCommandHost,
     fixCommandHost,
     materializeReviewWorktree: materializeReviewWorktreeAsync,

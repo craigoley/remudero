@@ -30,10 +30,11 @@ import { LEDGER_FILENAME } from "./ledger-path.js";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo, type LedgerRotationHook } from "./ledger-union.js";
 import { gitPlanBehind, nowPlanPath, planSource, planStamp, snapshotGeneration, snapshotGithub, type NowInstance, type PlanBehind } from "./now-view.js";
 import { buildOperatorActivityProjection, OPERATOR_ACTIVITY_CONTRACT_VERSION, OPERATOR_ACTIVITY_ROTATION_DIGEST, operatorActivityCandidates, type OperatorActivityEnvelope } from "./panel-graph.js";
-import type { Plan } from "./plan.js";
+import { loadPlanQuarantiningDuplicates, type Plan } from "./plan.js";
 import type { ReadModelDb } from "./read-model-db.js";
+import { planReader } from "./repositories-view.js";
 import { defaultCreditOverridePath, defaultCreditStorePath, projectPlan, readLedgerLines, readLedgerUnionBounded, SERVE_KEEPS_CREDITS_IN_MEMORY, STATUS_BOARD_MIN_ROTATIONS, STATUS_BOARD_WINDOW_MS, type LedgerFsDeps, type LedgerLines, type StatusProjection } from "./status.js";
-import { threadPlan, threadPlanPin } from "./thread-plan.js";
+import { planFilesIdentity, threadPlan, threadPlanPin } from "./thread-plan.js";
 import { judgeSource } from "./view-freshness.js";
 import type { ShadowLegacy } from "./view-shadow.js";
 import type { ViewSource } from "./views.js";
@@ -305,10 +306,17 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
     const [owner, repo] = (instance.repo ?? "/").split("/");
     return [owner ?? "", repo ?? ""];
   };
+  // W1-T19032: an ops task may depend on a core task, so another instance's plan is read against core's as well.
+  const plans = planReader({
+    stamp: (path) => threadPlanPin(path) || planFilesIdentity(path), own: threadPlan,
+    keepingUnseen: (path) => loadPlanQuarantiningDuplicates(path, undefined, undefined, () => true).plan,
+  });
+  const core = opts.instances[0]; // serve.ts readModelInstances puts core first
   const readPlan = opts.readPlan ?? ((instance: NowInstance): Plan => {
     const path = nowPlanPath(instance);
     if (!path) throw new Error(`instance ${instance.name} names no repository, so it has no plan`);
-    return threadPlan(path);
+    plans.resolveAgainst(core && nowPlanPath(core));
+    return plans.read(path);
   });
   const planKey = (instance: NowInstance): string => {
     if (opts.readPlan) return "injected";
@@ -392,6 +400,20 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
       if (held.audit) log("workstreams.reuse_audit", { instance: instance.name, ...held.audit });
       w.githubReadFailed = github.readFailed?.() === true;
       w.githubFailureReason = github.readFailureReason?.();
+      const plan = w.plan!;
+      const coreIds = instance === core ? [] : [...new Set(plan.tasks.flatMap((task) => task.depends_on))].filter((id) => !plan.byId.has(id));
+      if (coreIds.length === 0 || w.githubReadFailed) return;
+      // Only core's own entry knows its tasks and which are merged; without it, a task that waits for one is not called blocked.
+      const built = b.entries.get(core!.name);
+      if (!built || built.githubReadFailed) {
+        w.githubReadFailed = true;
+        w.githubFailureReason = `the status of the ${core!.name} tasks that ${instance.name} depends on could not be read`;
+        return;
+      }
+      const withCore = <V>(own: ReadonlyMap<string, V>, cores: ReadonlyMap<string, V>): Map<string, V> =>
+        new Map([...own, ...coreIds.flatMap((id) => cores.has(id) ? [[id, cores.get(id)!] as const] : [])]);
+      w.plan = { ...plan, byId: withCore(plan.byId, built.plan.byId) };
+      w.projection = withCore(w.projection, built.projection);
     }],
     ["assemble", (instance, w, b) => {
       const { ring, plan, projection, live, githubReadFailed, githubFailureReason } = w as Required<Work>;

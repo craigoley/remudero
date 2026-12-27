@@ -33,7 +33,7 @@ import { JUDGE_REPLAY_DECISION_ROLE_PREFIX } from "./judge-replay-batch.js";
 import { growCapturedRiskCorpus, hasCapturedRiskInputs, TYPED_ANSWER_OUTCOME_MAP, updateRiskCases } from "./judge-replay-settled-corpus.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
-import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { JUDGE_PRIMARY_ANSWERED_STEP } from "./judge-primary-step.js";
 import { RISK_CASE_KINDS, RISK_CASE_STEPS } from "./risk-judge-cases.js";
 import { JUDGE_SHADOW_COMPARED_KEY } from "./risk-judge.js";
@@ -60,6 +60,8 @@ export async function growPrivateRiskReplayAtMeasurement(config: Config, clock: 
     const read = await readLedgerUnionRawLinesAsync(location.stateDir, {
       refuseIncomplete: true,
       step: [...RISK_CASE_STEPS],
+      // W1-T19333: each archive's lines are kept, so a day's first run streams only the archives cut since the last one.
+      rotationLines: ledgerLineDigests(location.stateDir, { holder: "risk-cases", version: "1", steps: RISK_CASE_STEPS }),
     });
     if (!read.ok) { record({ status: "refused", reason: "ledger-unavailable" }); return; }
     const evidence = emptyJudgeVerdictFold();

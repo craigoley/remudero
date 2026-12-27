@@ -44,10 +44,12 @@ import {
   type RemedyRound,
   type ReplayStep,
   replayCiFrictionLadder,
+  isPreopenCause,
 } from "./ci-friction-remedy.js";
 import { slug as kebabSlug } from "./feedback-docket.js";
 import { redAttribution } from "./fix-outcome.js";
 import { testSourcePaths } from "./flake-incident-gardener.js";
+import { BROKEN_SUITE_STEP } from "./preopen-gate-health.js";
 import { trailerTaskIds } from "./field-trials-github.js";
 import type { LedgerRecord } from "./retro.js";
 import type { PreventionSourceRegistration } from "./prevention-source-evidence.js";
@@ -84,7 +86,7 @@ export function ciFrictionCostReading(records: readonly LedgerRecord[], key: str
 
 // ── Pricing: rounds → causes, never fire count ──────────────────────────────────────────────
 
-export type CiFrictionCauseKind = "check" | "main_merge" | "conflict" | "fix_refusal" | "hand_fix";
+export type CiFrictionCauseKind = "check" | "main_merge" | "conflict" | "fix_refusal" | "hand_fix" | "preopen";
 
 export type CiFrictionHandFix = { pr: number; at: string; files: string[] };
 export type CiFrictionHandFixRead = { state: "observed"; fixes: CiFrictionHandFix[]; asOf?: string; source?: "cache" | "api" } | { state: "unmeasured"; reason: string; fixes: CiFrictionHandFix[] };
@@ -378,6 +380,8 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
   "pr.opened", "sweep.disposed", "test.flake_retry", "fix.dispatch", "fix.commit_refused",
   "fix.base_refreshed", "ci-friction.remedy_escalated", "ci-friction.scorecard",
   "ci-friction.own_red_dropped",
+  // A check that failed before the pull request opened, and the model round it cost.
+  "implement.preopen_gate", "implement.preopen_continued",
   // W1-T18543: what each measured window says a gate's red runs cost.
   "gate.fire_rate",
   // W1-T13219: the release step's own streak and release rows.
@@ -386,7 +390,7 @@ export const CI_FRICTION_LEDGER_STEPS: readonly string[] = [
 
 /** Bump whenever {@link CI_FRICTION_LEDGER_STEPS} or {@link ciFrictionHeadWitnesses} changes: each keys a durable
  *  per-rotation digest ({@link ledgerRotationDigests}), and a stale one must not answer for the new reduction. */
-export const CI_FRICTION_DIGEST_VERSION = "4";
+export const CI_FRICTION_DIGEST_VERSION = "5";
 
 /** One rotation's head-to-PR witnesses, reduced the way the association recovery below reads them: the first
  *  row per head sha that names a pull request, as `{ step, head_sha, pr_number }`. */
@@ -485,7 +489,8 @@ export function cutLedgerRows(cut: (row: Record<string, unknown>) => Record<stri
 
 /** W1-T18785: the fields {@link ciFrictionRoundsFromLedger} reads of any row but a sweep's. */
 const ROUND_ROW_FIELDS = ["step", "ts", "run_id", "head_sha", "pr_number", "pr_url", "round", "mode", "elapsed_ms", "ci_failures", "conflicted_files",
-  "reason", "matching_base_files", "pr_numbers", "retry_outcome", "source", "shard", "file", "titles"] as const;
+  "reason", "matching_base_files", "pr_numbers", "retry_outcome", "source", "shard", "file", "titles",
+  "result", "failed", "failed_detail", "after_repair", "continued_by"] as const;
 /** ...and of a `sweep.disposed` row, whose `reason` is read only when it lists no red check and names one. */
 const ROUND_SWEEP_FIELDS = ["step", "ts", "run_id", "head_sha", "pr_number", "pr_url", "red_checks"] as const;
 
@@ -1437,7 +1442,45 @@ export function ciFrictionRoundsFromLedger(records: readonly LedgerRecord[]): Ci
       prevTs = boundary.ts;
     }
   }
-  return rounds;
+  return [...rounds, ...preopenRounds(records, prByRun)];
+}
+
+/** The cause a failed pre-open step is priced under: its name, less what one build put after a ": ". */
+const preopenStepName = (step: string): string => kebabSlug(step.split(": ")[0]!, 60) || "unnamed";
+
+/**
+ * The model rounds that failed pre-open checks cost: from the failed check to the check after the repair, or to the end
+ * of the repair turn when no second check ran. A run that never opened a pull request is not priced, as no other round of
+ * one is. The minutes split evenly over the kinds of step that failed. An older test the build broke takes its share but
+ * prices nothing: that is the build's own defect, not a fault of the harness.
+ */
+function preopenRounds(records: readonly LedgerRecord[], prByRun: ReadonlyMap<string, number>): CiFrictionRound[] {
+  const byRun = new Map<string, LedgerRecord[]>();
+  for (const r of records) {
+    if (typeof r.run_id !== "string" || typeof r.ts !== "string" || !prByRun.has(r.run_id)) continue;
+    const isGate = r.step === "implement.preopen_gate";
+    if (!isGate && (r.step !== "implement.preopen_continued" || r.continued_by !== undefined)) continue;
+    byRun.set(r.run_id, [...byRun.get(r.run_id) ?? [], r]);
+  }
+  return [...byRun].flatMap(([runId, rows]) => {
+    rows.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
+    const failedAt = rows.findIndex((r) => r.result === "fail" && r.after_repair !== true);
+    const gate = rows[failedAt];
+    if (gate === undefined || !Array.isArray(gate.failed)) return [];
+    const later = rows.slice(failedAt + 1);
+    const end = later.find((r) => r.after_repair === true) ?? later.find((r) => r.step === "implement.preopen_continued");
+    const minutes = minutesBetween(gate.ts, end?.ts);
+    if (minutes === undefined) return [];
+    const details = (gate.failed_detail ?? {}) as Record<string, unknown>;
+    const failed = gate.failed.filter((step): step is string => typeof step === "string");
+    const own = failed.some((step) => step.startsWith(BROKEN_SUITE_STEP));
+    const steps = new Map<string, string>();
+    for (const step of failed) if (!step.startsWith(BROKEN_SUITE_STEP) && !steps.has(preopenStepName(step))) steps.set(preopenStepName(step), step);
+    return [...steps].map(([name, step]): CiFrictionRound => ({
+      pr: prByRun.get(runId)!, cause: { kind: "preopen", name }, minutes: minutes / (steps.size + (own ? 1 : 0)), at: String(end!.ts),
+      detail: `${step} failed before the pull request opened${typeof details[step] === "string" ? ` — ${details[step]}` : ""}`.slice(0, 1000),
+    }));
+  });
 }
 
 /** The persisted gate-fire-rate report (W1-T4115) — `undefined` when it has never been measured,
@@ -2241,7 +2284,7 @@ export function landedCiFrictionOrigins(records: readonly LedgerRecord[]): strin
   const origins = new Set<string>();
   for (const row of records) {
     if (row.step !== "ci-friction.scorecard" || typeof row.pr_url !== "string" || !PR_URL_RE.test(row.pr_url) ||
-        typeof row.untracked !== "string" || !/^(check|main_merge|conflict|fix_refusal|hand_fix):.+$/.test(row.untracked)) continue;
+        typeof row.untracked !== "string" || !/^(check|main_merge|conflict|fix_refusal|hand_fix|preopen):.+$/.test(row.untracked)) continue;
     origins.add(`ci-friction:${row.untracked}`);
   }
   return [...origins];
@@ -2353,6 +2396,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
   const origin = ciFrictionRungOrigin(key, rung);
   const testPath = newTestPath(ciFrictionShardStem(key), [owner.files[0]!], "ci-friction-gardener");
   const census = key === "fix_refusal:census-precheck";
+  const spending = isPreopenCause(key) ? "spending another model round" : "dispatching a fix round";
   // The shared machine-filing path (operator ruling 2026-09-29): the header, verify and risk are its.
   return renderMachineShard({
     taskId,
@@ -2369,7 +2413,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       // judged every proof of it non-responsive and the fleet parked the PR on a design question.
       { claim: census
         ? `the diagnosed census runner failure owned by ${owner.files[0]!} is prevented or self-healed while healthy branch findings still refuse publication`
-        : `a recorded ${key} round, replayed through the real code path in ${owner.files[0]!}, is prevented or self-healed without dispatching a fix round`,
+        : `a recorded ${key} round, replayed through the real code path in ${owner.files[0]!}, is prevented or self-healed without ${spending}`,
         proof: `unit test: ${ciFrictionRemedyTestTitle(taskId, key)}` },
     ],
     invariants: { declared: [census ? {
@@ -2378,6 +2422,12 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       claim: "a branch finding from a healthy census run is still refused publication by the existing predicate",
       proof: `unit test: ${taskId}: a healthy census finding is still refused publication`,
       guard: true, // W1-T14924: the existing predicate's refusal holds today
+    } : isPreopenCause(key) ? {
+      slug: "unhealed-failures-still-go-back-to-the-worker",
+      statement: "a failed check the remedy neither prevents nor heals still goes back to the build's worker as before; the remedy never opens a pull request over a failure it hid.",
+      claim: "a failed check the remedy does not prevent or heal still goes back to the build's worker",
+      proof: `unit test: ${taskId}: a failure the remedy does not heal still goes back to the worker`,
+      guard: true, // the check hands every failure back today
     } : {
       slug: "unhealed-failures-still-get-a-fix-round",
       statement: "a failure the remedy neither prevents nor heals still dispatches its fix round as before; the remedy never hides a red by skipping the round.",
@@ -2385,7 +2435,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       proof: `unit test: ${taskId}: a failure the remedy does not heal still gets its fix round`,
       guard: true, // W1-T14924: an unhealed failure dispatches its fix round today
     }] },
-    note: `Filed by the ci-friction gardener (W1-T4435) at rung ${rung}. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person. After its build merges, the gardener measures ${key}'s share of all fix rounds in equal windows before and after; a share that does not fall reopens the cause at rung ${rung + 1}.` +
+    note: `Filed by the ci-friction gardener (W1-T4435) at rung ${rung}. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person. After its build merges, the gardener measures ${key}'s share of all ${isPreopenCause(key) ? "pre-open" : "fix"} rounds in equal windows before and after; a share that does not fall reopens the cause at rung ${rung + 1}.` +
       (census ? " The regression must execute the diagnosed failure through the real owner path and retain a control that a healthy branch finding is still refused; class-wide cost observations and after-window measurement remain unchanged."
         : " The regression must replay one recorded round of this cause through the real owner path; the after-window measurement, not the regression, shows the cause's share fell."),
     rationale: [...ciFrictionDraftRationale(draft, key), "", ...(census ? [
@@ -2393,7 +2443,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       "It must retain a control that a healthy branch finding is still refused by the existing predicate.",
       "The class-wide cost observations and after-window measurement remain unchanged; the healthy predicate is not a repair target.",
     ] : [
-      "The regression must replay one recorded round above through the real owner path (the code that decides whether a fix round is dispatched or the failure heals), not assert a label, prompt text or report wording.",
+      `The regression must replay one recorded round above through the real owner path (the code that decides whether ${isPreopenCause(key) ? "another model round is spent" : "a fix round is dispatched"} or the failure heals), not assert a label, prompt text or report wording.`,
       "It need not prove the cause never recurs: the after-window measurement decides that, and reopens the cause one rung up if its share does not fall.",
     ])],
   }).text;

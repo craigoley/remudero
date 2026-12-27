@@ -126,24 +126,6 @@ export const TASK_VERIFY_MODES = ["auto", "human"] as const;
  *  `shardShapeViolations` reports it and the draft repair can reset it. */
 export type VerifyReading = "keep-raw" | "refuse";
 
-export interface SymptomQuery {
-  pattern: string;
-  direction: "increase" | "decrease";
-}
-
-function validateSymptomQuery(value: unknown, id: string): SymptomQuery | undefined {
-  if (value === undefined) return undefined;
-  if (value === null || typeof value !== "object") throw new PlanError(`task ${id}: invalid symptom_query`);
-  const { pattern, direction } = value as Record<string, unknown>;
-  if (typeof pattern !== "string" || !pattern.trim() || pattern.length > 200 ||
-    /\([^()]*[+*][^()]*\)[+*]/.test(pattern) || (direction !== "increase" && direction !== "decrease")) {
-    throw new PlanError(`task ${id}: symptom_query requires a ledger-grep pattern and increase|decrease direction`);
-  }
-  try { new RegExp(pattern); }
-  catch (error) { throw new PlanError(`task ${id}: invalid symptom_query pattern: ${String(error)}`); }
-  return { pattern, direction };
-}
-
 /** A task's `ledger_evidence:`: the ledger rows its report measures and the trailing window, in whole days, the
  *  daemon extracts for the worker before it starts (see lib/ledger-evidence.ts). Rows are selected by exact `steps`,
  *  by a `step_pattern`, or both; W1-T16965 adds `run_ids`, which narrows the selection to rows that name those runs. */
@@ -241,7 +223,6 @@ export interface Task {
   depends_on: string[];
   plan_refs?: string[];
   goal?: string;
-  symptom_query?: SymptomQuery;
   /** Ledger rows the daemon extracts for the worker before it starts; absent for a task that reads none. */
   ledger_evidence?: LedgerEvidenceSpec;
   /** W1-T18047: what the ledger should show less of, or start to show, after this merges; lib/after-check.ts measures it. */
@@ -1104,6 +1085,10 @@ function parsedTasks(
     if (!TASK_TYPES.includes(type as TaskType)) {
       throw new PlanError(`task ${id}: invalid type '${type}' (must be ${TASK_TYPES.join("|")})`);
     }
+    // A record names its outcome check one way; a stale draft is told what to write, never silently accepted.
+    if (e.symptom_query !== undefined) {
+      throw new PlanError(`task ${id}: symptom_query is no longer accepted; name the outcome check with after_check`);
+    }
     const expediteFields = taskExpediteFields(e.expedite, e.origin);
     const replacedPins = readReplacedPins(e.replaces_pinned);
     const task: Task = {
@@ -1112,7 +1097,6 @@ function parsedTasks(
       repo: req(e.repo as string, "repo", id),
       depends_on: Array.isArray(e.depends_on) ? (e.depends_on as string[]) : [],
       goal: typeof e.goal === "string" ? e.goal : undefined,
-      symptom_query: validateSymptomQuery(e.symptom_query, id),
       ledger_evidence: validateLedgerEvidence(e.ledger_evidence, id),
       // Absent stays absent, so a record that declares none hashes as before.
       ...(e.after_check !== undefined ? { after_check: validateAfterCheck(e.after_check, id) } : {}),
