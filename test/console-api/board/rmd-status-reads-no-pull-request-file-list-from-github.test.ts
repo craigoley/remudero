@@ -9,7 +9,7 @@ import { changedFilesCachePath } from "#src/lib/changed-files-cache.js";
 import type { Config } from "#src/lib/config.js";
 import type { BoardPrRest } from "#src/lib/open-prs-rest.js";
 import { statusCommand } from "#src/lib/report-commands.js";
-import { ghShim } from "../../helpers/gh-shim.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 
 const HEAD = "a".repeat(40);
 const urlOf = (n: number): string => `https://github.com/example/remudero/pull/${n}`;
