@@ -33,7 +33,7 @@ import { lintTask, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
 import { notionalSpendUsd } from "./spend-rows.js";
-import { ledgerRowsForSync, openLedgerUnion, readLedgerUnionRawLinesSync, realLedgerFs, type LedgerGrepFsDeps, type LedgerRowsForSyncResult } from "./ledger-union.js";
+import { ledgerRowsForSync, openLedgerUnion, type LedgerRowsForSyncResult } from "./ledger-union.js";
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
