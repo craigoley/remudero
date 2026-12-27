@@ -411,10 +411,12 @@ import {
   buildEscalationJudgePrompt,
   editEscalationMachineFields,
   escalationBodyInLegacyOrder,
+  escalationCheckField,
   escalationCause,
   escalationContractRevision,
   escalationHeadSha,
   escalationIssueCause,
+  issueUrlRepository,
   fixEscalationDedupKey,
   matchDuplicateEscalation,
   openEscalationStandDownReason,
@@ -5470,6 +5472,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           cause,
           ...contractRevisionFor(pr),
           summary: `PR ${pr.prUrl} needs a clarification — ${stallIdentity ?? stalledStageEscalationSummary(reason)}`,
+          ...(question.checks === undefined ? {} : { checks: question.checks }),
           detail:
             `${context}The CLARIFICATION-QUESTION rung (W1-T78, ratifies P22's new rung) reconciled open PR #${pr.prNumber} ` +
             `to BLOCKED-AMBIGUOUS: ${reason}.\n\n${question.question}${ask ? `\n\n${renderClarificationAsk(ask)}` : ""}`,
@@ -18019,6 +18022,8 @@ export interface ClarificationQuestion {
   taskId: string;
   prNumber: number;
   prUrl: string;
+  /** The metadata-only checks the repair rung observed. */
+  checks?: readonly string[];
   /** The single, specific decision the operator must make. */
   question: string;
   /** The unmet criterion's claim text driving the block ("" for the contradictory/terminal rows — no single criterion to point at). */
@@ -20790,6 +20795,8 @@ export interface SweepDeps {
   judgeHandedOffHead?: (pr: OpenPrView, signal?: AbortSignal, asked?: JudgmentAsked) => Promise<HandedOffHeadJudgment>;
   /** The daemon's passes set it: ask {@link judgeHandedOffHead} beside a reviewed head's CI ({@link askJudgeBesideChecks}). */
   judgeBesideChecks?: true;
+  /** The daemon's passes set it: checks a reviewed head's merge with main beside its CI ({@link checkMergeBesideChecks}). */
+  checkMergeBesideCi?: (pr: OpenPrView, mainSha: string | undefined) => Promise<void>;
   /** W1-T19179 — settle a stop that holds this head after its fix round, beside the pass. Omitted, the stop stands. */
   settleStandingStop?: (stop: StandingRiskStop, hands: Pick<SecondOpinionPorts, "readNotes" | "appendNote" | "close">) => void;
   /** W1-T19157 — the merge gate's own answer, so every head it holds as not judged is one the sweep asks
@@ -22575,6 +22582,27 @@ async function holdHandedOffHeadForRiskJudgment(
   return settledHold(judgment);
 }
 
+/** Nothing but its running checks holds this head: its newest review is a full pass (a capped one is never armed), and no
+ *  hold, draft or conflict stands. */
+function onlyChecksRemain(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>): boolean {
+  if (pr.reviewState !== "success" || pr.checksState !== "pending" || pr.isDraft === true || pr.mergeState === "dirty") return false;
+  if (automergeHoldFromLedger(lines, pr.prNumber) !== undefined) return false;
+  const reviewed = lines.findLast((line) => line.step === "review.posted" && line.pr_url === pr.prUrl && line.head_sha === pr.headSha);
+  return reviewed?.state === "success" && reviewed.capped !== true;
+}
+
+/** Starts the check of a passed head's merge with main while its CI runs, and never waits for it. The merge step decides at
+ *  green as before, and finds the answer there. A plan pull request is never merged on that check, and one only its owner merges
+ *  or the risk judge stopped may never merge here, so none of them is checked early. */
+function checkMergeBesideChecks(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, deps: SweepDeps, mainSha: string | undefined): void {
+  if (deps.checkMergeBesideCi === undefined || deps.dryRun === true || pr.isPlanFiling === true) return;
+  if (isOwnerMergeOnlyHead(pr.headRefName) || !onlyChecksRemain(pr, lines) || riskJudgmentAtHead(lines, pr).state === "stopped") return;
+  deps.checkMergeBesideCi(pr, mainSha).catch((error: unknown) => {
+    // Reason: the merge step asks for its own check at green, so a lost early one costs only the time it would have saved.
+    console.error(`(merge check beside CI: PR #${pr.prNumber}: ${String((error as Error)?.message ?? error)})`);
+  });
+}
+
 /** Asks the risk judge about a head that passed its review while its required checks still run, so the ruling is there when
  *  they pass. Asked only at green, it came a median 2 minutes after CI and the review were both done (merges of 2026-12-27),
  *  and more than half of those heads had their review first. It holds and decides nothing here: the arm reads it at green.
@@ -22582,13 +22610,8 @@ async function holdHandedOffHeadForRiskJudgment(
 async function askJudgeBesideChecks(pr: OpenPrView, lines: ReadonlyArray<Record<string, unknown>>, deps: SweepDeps,
   log: (step: string, extra?: Record<string, unknown>) => void, pool: HandedOffHeadJudgmentPool): Promise<void> {
   if (deps.judgeBesideChecks !== true || deps.judgeHandedOffHead === undefined || deps.dryRun === true) return;
-  if (pr.reviewState !== "success" || pr.checksState !== "pending" || pr.isDraft === true || pr.mergeState === "dirty") return;
-  if (automergeHoldFromLedger(lines, pr.prNumber) !== undefined) return;
   const key = `${pr.prNumber}@${pr.headSha}`;
-  if (pool.flights.size + 1 >= pool.limit || pool.flights.has(key) || pool.settled.has(key)) return;
-  // The newest review of this head must be a full pass: a capped one is never armed, so its ruling would go unread.
-  const reviewed = lines.findLast((line) => line.step === "review.posted" && line.pr_url === pr.prUrl && line.head_sha === pr.headSha);
-  if (reviewed?.state !== "success" || reviewed.capped === true) return;
+  if (pool.flights.size + 1 >= pool.limit || pool.flights.has(key) || pool.settled.has(key) || !onlyChecksRemain(pr, lines)) return;
   const handoff = await headAwaitingJudgment(pr, lines, deps.outsideRunMode);
   if (handoff !== undefined) startHandedOffHeadJudgment(pr, handoff, deps.judgeHandedOffHead, log, pool);
 }
@@ -24203,6 +24226,13 @@ export function fixSeedRead(
     // A hosted taskless child can stand down before it writes a dispatch row; only the newest seed's child speaks.
     earlyStandDown = window.findLast((line, index) => index > seedIndex && line.step === "fix.stood_down" &&
       line.outcome !== "handed_off" && atHead(line) && fromFixChild(line));
+    // An in-process pre-strike stop can write on either side of its seed and never writes fix.dispatch.
+    // A CLOSED read from that repair is stale now that this same PR and head are in the open list.
+    if (earlyStandDown === undefined && seed.runId !== undefined) {
+      const ownStandDown = window.findLast(line => line.step === "fix.stood_down" && atHead(line) && line.run_id === seed.runId);
+      if (ownStandDown?.site === "rung.strike" && ownStandDown.outcome !== "handed_off" &&
+          ownStandDown.reason === terminalStateReason("CLOSED")) return { kind: "ended", seed };
+    }
     // W1-T15837: a child that died without writing any row is confirmed gone only by a LATER complete adoption census
     // that adopted no child naming this task; a missing row alone proves nothing, and an adopted or uncertain census keeps it live.
     if (earlyStandDown === undefined &&
@@ -34136,7 +34166,10 @@ async function runSweepPinned(
     // W1-T473: set true ONLY when a real `postReview` dep is wired and eligible, deferring this
     // PR's finalize call to the bounded concurrent batch after the loop rather than running inline.
     let deferredReview = false;
-    if (disposition === "wait") await askJudgeBesideChecks(pr, ledgerLines, deps, log, judgmentPool);
+    if (disposition === "wait") {
+      checkMergeBesideChecks(pr, ledgerLines, deps, mainTipSha);
+      await askJudgeBesideChecks(pr, ledgerLines, deps, log, judgmentPool);
+    }
 
     // W1-T11171: a light pass that denies "conflicted" still lets in a conflict whose resolution needs no worker
     // (and that has not been attempted at this head and main), and only for that route.
@@ -34978,7 +35011,7 @@ async function runSweepPinned(
                     await deps.escalate(
                       pr,
                       `metadata-only required checks ${metadataChecks.join(", ")} need title/body repair: ${result.reason}`,
-                      renderClarificationQuestion(pr, result.reason, pr.strikeHistory ?? []),
+                      { ...renderClarificationQuestion(pr, result.reason, pr.strikeHistory ?? []), checks: metadataChecks },
                     );
                   }
                   acted = false;
@@ -42841,6 +42874,10 @@ export interface EscalationReconcileCandidate {
    *  today's close path byte-identical. */
   askType?: AskType;
   condition?: EscalationConditionEvidence;
+  fleetDefault?: { option: string; openedAtMs: number };
+  /** Live GitHub reads attach a thread, with an unknown reply state until the comments can be read. */
+  thread?: { personReplied?: boolean };
+  requiresOperator?: true;
   /** W1-T18684: the task's own record says it was withdrawn or retired, and the issue asks only about that task. */
   retirement?: TaskRetirementEvidence;
   /** The referent's state, derived by the caller via the #737/#741-corrected deriveStatus. */
@@ -42878,6 +42915,9 @@ export interface EscalationReconcileDeps {
   ledgerPath: string;
   runId: string;
   appendLine?: typeof appendLedger;
+  answerFleetDefault?: FleetDefaultAnswer;
+  readFleetDefaultIssue?: GhApiFetcher;
+  clock?: Pick<Clock, "now">;
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** dryRun leaves no trace (no `gh`, no ledger line) — mirrors runSweep/runCreditBackfill. */
   dryRun?: boolean;
@@ -42887,6 +42927,18 @@ export interface EscalationReconcileDeps {
    *  from "everything open was dropped". Optional and defaulted: a caller that omits it gets
    *  exactly the line it got before, never a crash and never a fabricated zero. */
   intake?: { issuesSeen: number; droppedNoTaskTrailer: number; droppedNoReferent: number };
+}
+
+type FleetDefaultAnswer = (
+  issue: Pick<EscalationReconcileCandidate, "issueUrl" | "issueNumber" | "taskId"> & NonNullable<EscalationReconcileCandidate["fleetDefault"]>,
+  deps: Pick<EscalateDeps, "ledgerPath" | "runId">,
+) => boolean;
+
+let installedFleetDefaultAnswer: FleetDefaultAnswer | undefined;
+
+/** The tick reader wires the answer writer in every process that can build these candidates. */
+export function installFleetDefaultAnswerSink(answer: FleetDefaultAnswer): void {
+  installedFleetDefaultAnswer = answer;
 }
 
 /** The closing citation posted on a reconciled issue — NAMES THE RESOLUTION, the merged PR or the
@@ -42979,7 +43031,10 @@ export function renderTaskRetiredCloseComment(c: EscalationReconcileCandidate, r
 
 /** The checks a metadata-only clarification escalation names, or undefined when they cannot be read exactly. */
 export function escalationNamedChecks(body: string | undefined): string[] | undefined {
-  const lists = [...(body ?? "").matchAll(/metadata-only required checks (.+?) need title\/body repair/g)].map((m) => m[1]!);
+  const field = escalationCheckField(body);
+  const lists = field === undefined
+    ? [...(body ?? "").matchAll(/metadata-only required checks (.+?) need title\/body repair/g)].map((m) => m[1]!)
+    : [field];
   if (lists.length === 0 || lists.some((list) => list !== lists[0])) return undefined;
   const names = lists[0]!.split(", ");
   if (names.some((name) => !/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/.test(name)) || new Set(names).size !== names.length) return undefined;
@@ -43015,6 +43070,41 @@ export function renderConditionClearedCloseComment(
   ].join("\n");
 }
 
+/** The no-op declaration is age-gated independently of the referent's state. */
+export function dueFleetDefault(c: EscalationReconcileCandidate, nowMs: number): EscalationReconcileCandidate["fleetDefault"] {
+  const choice = c.fleetDefault;
+  return choice && nowMs - choice.openedAtMs >= STALE_ESCALATION_REJUDGE_DWELL_MS ? choice : undefined;
+}
+
+/** The instance channel retires its own episode once the whole refused set recovers. */
+export function isPrimaryShadowEpisodeTask(taskId: string): boolean {
+  return /^PRIMARY-SHADOW-[a-f0-9]{64}$/.test(taskId);
+}
+
+async function applyFleetDefault(
+  c: EscalationReconcileCandidate, choice: NonNullable<EscalationReconcileCandidate["fleetDefault"]>,
+  deps: EscalationReconcileDeps, close: () => Promise<void>,
+): Promise<boolean> {
+  const key = createHash("sha256").update(c.issueUrl).digest("hex");
+  const held = acquireInflightLock(join(dirname(deps.ledgerPath), "fleet-default"), key, { run_id: deps.runId });
+  try {
+    const repo = issueUrlRepository(c.issueUrl);
+    if (repo === undefined || c.issueNumber === undefined) return false;
+    // The open-issue listing can predate another reconciliation. Re-read on the issue's own repo under the lock.
+    const read: GhApiFetcher = deps.readFleetDefaultIssue ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+    const issue = await read(["api", `repos/${repo}/issues/${c.issueNumber}`]) as { state?: unknown } | undefined;
+    if (issue?.state === "closed") return false;
+    if (issue?.state !== "open") throw new Error("could not confirm the fleet-default issue is open");
+    const record = deps.answerFleetDefault ?? installedFleetDefaultAnswer;
+    if (!record) throw new Error("fleet default answer sink is unavailable");
+    if (!record({ ...c, ...choice }, deps)) return false;
+    await close();
+    return true;
+  } finally {
+    held.release();
+  }
+}
+
 /** Reconcile OPEN needs-human issues against their referent's CURRENT derived state. A separate
  *  entry point mirroring {@link runCreditBackfill}: its input domain is one OPEN issue per
  *  candidate, disjoint from `runSweep`'s open PRs. Best-effort and per-issue throw-contained, so
@@ -43026,6 +43116,7 @@ export async function runEscalationReconcile(
   const appendLine = deps.appendLine ?? appendLedger;
   const log = deps.log ?? (() => {});
   const maxCloses = deps.maxCloses ?? MAX_ESCALATION_CLOSES_PER_CYCLE;
+  const nowMs = (deps.clock ?? systemClock).now();
 
   const results: EscalationReconcileResult[] = [];
   let closed = 0;
@@ -43037,14 +43128,16 @@ export async function runEscalationReconcile(
       continue;
     }
     // An instance episode owns a set of refusals; a single terminal PR cannot establish its recovery.
-    if (/^PRIMARY-SHADOW-[a-f0-9]{64}$/.test(c.taskId)) {
+    if ((c.requiresOperator && !c.derived.merged && !c.derived.closed) ||
+        (c.thread && c.thread.personReplied !== false) || isPrimaryShadowEpisodeTask(c.taskId)) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }
     // STILL LIVE: the referent is neither merged nor closed-without-merging — leave the escalation untouched (an open PR, or a task with no PR yet, is a live decision).
     const cleared = escalationConditionCleared(c);
     const retired = cleared ? undefined : escalationTaskRetired(c);
-    if (!c.derived.merged && !c.derived.closed && !cleared && !retired) {
+    const fleetDefault = c.thread?.personReplied === false ? dueFleetDefault(c, nowMs) : undefined;
+    if (!c.derived.merged && !c.derived.closed && !cleared && !retired && !fleetDefault) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }
@@ -43061,12 +43154,33 @@ export async function runEscalationReconcile(
     }
     // W1-T347: a question-typed issue is MOOTED by a terminal referent, never resolved by one.
     // Action-typed and untyped (the legacy pre-W1-T346 corpus) issues keep today's comment.
-    const comment = cleared
+    const comment = fleetDefault
+      ? `The fleet recorded the recommended option **${fleetDefault.option}** after the escalation dwell. This option requires no action.`
+      : cleared
       ? renderConditionClearedCloseComment(c, cleared)
       : retired ? renderTaskRetiredCloseComment(c, retired)
       : c.askType === "question" ? renderMootedCloseComment(c) : renderReconcileCloseComment(c);
-    try {
+    const resolution = fleetDefault ? "fleet-default" : c.derived.merged ? "merged" : c.derived.closed ? "closed" : retired ? "task-retired" : "condition-cleared";
+    const prUrl = cleared ? cleared.prUrl : c.derived.prUrl;
+    const prNumber = cleared ? cleared.prNumber : c.derived.prNumber;
+    const close = async () => {
       await deps.closeIssue(c.issueUrl, comment);
+      appendLine(deps.ledgerPath, {
+        run_id: deps.runId, task_id: c.taskId, step: "sweep.escalation_closed", issue_url: c.issueUrl,
+        resolution, pr_url: prUrl, pr_number: prNumber, source: c.derived.source,
+        ...(cleared ? { head_sha: cleared.head, checks: cleared.checks } : {}),
+        ...(retired ? { retirement: retired.reason } : {}),
+      });
+    };
+    try {
+      if (fleetDefault) {
+        if (!await applyFleetDefault(c, fleetDefault, deps, close)) {
+          results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
+          continue;
+        }
+      } else {
+        await close();
+      }
     } catch (e) {
       // PER-ISSUE THROW CONTAINMENT (W1-T99): one failed close never strands the rest, and an uncounted failure retries next cycle rather than consuming a cap slot forever.
       log("sweep.escalation_close_failed", {
@@ -43077,22 +43191,6 @@ export async function runEscalationReconcile(
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "close-failed" });
       continue;
     }
-    // W1-T162: name the resolution kind in the ledger too, not just the GitHub comment — "merged" (or a task credited via correction) vs. "closed" (closed without merging).
-    const resolution = c.derived.merged ? "merged" : c.derived.closed ? "closed" : retired ? "task-retired" : "condition-cleared";
-    const prUrl = cleared ? cleared.prUrl : c.derived.prUrl;
-    const prNumber = cleared ? cleared.prNumber : c.derived.prNumber;
-    appendLine(deps.ledgerPath, {
-      run_id: deps.runId,
-      task_id: c.taskId,
-      step: "sweep.escalation_closed",
-      issue_url: c.issueUrl,
-      resolution,
-      pr_url: prUrl,
-      pr_number: prNumber,
-      source: c.derived.source,
-      ...(cleared ? { head_sha: cleared.head, checks: cleared.checks } : {}),
-      ...(retired ? { retirement: retired.reason } : {}),
-    });
     log("sweep.escalation_closed", {
       issue_url: c.issueUrl,
       task_id: c.taskId,
