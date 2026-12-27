@@ -160,13 +160,13 @@ test("W1-T12942 criterion 4: self keeps its workflow's exact list and an unreada
 
   const path = join(f.checkoutRoot, workflowFile);
   const source = resolveCiGateRequiredSource({ owner, repo }, roots);
-  rmSync(path);
-  const missing = readCiGateRequiredContract(source);
+  const absent = { ...source, checkoutRoot: join(f.config.root, "never-cloned") };
+  const missing = readCiGateRequiredContract(absent);
   assert.equal(missing.kind, "unreadable");
   assert.equal(missing.repository, repository);
-  assert.equal(missing.path, path);
+  assert.equal(missing.path, join(absent.checkoutRoot, workflowFile));
   assert.match(missing.reason, /ENOENT/);
-  assert.deepEqual(readCiGateRequiredContract({ ...source, isSelf: true }), { kind: "names", names: [] });
+  assert.deepEqual(readCiGateRequiredContract({ ...absent, isSelf: true }), { kind: "names", names: [] });
   writeFileSync(path, "jobs: {}");
   assert.equal(readCiGateRequiredContract(source).kind, "unreadable");
   writeFileSync(path, "jobs: { ci-gate: { env: { REQUIRED: '[1]' } } }");
@@ -183,6 +183,19 @@ test("W1-T12942 criterion 4: self keeps its workflow's exact list and an unreada
   assert.equal(diagnostics.length, 1);
   assert.equal(diagnostics[0].repository, repository);
   assert.equal(diagnostics[0].path, path);
+});
+
+test("a managed repository without a ci-gate names no checks and writes no error row", (t) => {
+  const f = fixture(t);
+  const source = { repository, checkoutRoot: f.checkoutRoot, isSelf: false };
+  const steps: string[] = [];
+  const names = () => readCiGateRequiredNames(source, (step) => steps.push(step));
+  assert.ok(names().length > 0, "the fixture's own ci-gate is the positive control");
+  rmSync(join(f.checkoutRoot, workflowFile));
+  assert.deepEqual([names(), steps], [[], []]);
+  assert.deepEqual(readCiGateRequiredContract(source), { kind: "names", names: [] });
+  rmSync(join(f.checkoutRoot, ".github"), { recursive: true });
+  assert.deepEqual([names(), steps], [[], ["ci_gate.required_unreadable"]], "a checkout without workflows is still a failed read");
 });
 
 // @source-text-subject: the census tracks references to the legacy path-based reader across src.
