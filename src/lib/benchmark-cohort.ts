@@ -137,6 +137,8 @@ export interface BenchmarkCohortSnapshot {
     unmatchedTerminals: number; invalidAssignmentRows: number; attemptRowsWithoutAssignmentId: number;
     terminalRowsWithoutAssignmentId: number; conflictingAssignments: number; duplicateRows: number };
   cohorts: BenchmarkCohort[];
+  /** W1-T19435: present on every snapshot derived from ledger rows. */
+  costBasis?: typeof COHORT_COST_BASIS;
   coverage: Record<CoverageField, CohortFieldCoverage>;
   verifiedTaskOutcome: "unavailable-no-github-verification-join" | BenchmarkVerifiedOutcome;
   modelDrift: ModelDriftReport;
@@ -203,7 +205,7 @@ function validFaults(value: unknown): value is SourceFault[] {
 function validLastGood(value: unknown, sources: SourceRecord[], faults: SourceFault[],
   transitionPending: boolean): value is BenchmarkCohortSnapshot {
   const snapshot = object(value);
-  return snapshot?.version === BENCHMARK_COHORT_VERSION
+  return snapshot?.version === BENCHMARK_COHORT_VERSION && snapshot.costBasis === COHORT_COST_BASIS
     && (snapshot.state === "observed" || snapshot.state === "observed-partial")
     && (transitionPending || (faults.length === 0 ? snapshot.state === "observed" : snapshot.state === "observed-partial"))
     && typeof snapshot.asOf === "string" && Array.isArray(snapshot.cohorts)
@@ -658,10 +660,16 @@ function finiteCost(value: unknown): number | null {
 }
 
 /** INVARIANT codex-is-never-free (W1-T14571): a call's comparison cost is its notional price, so a Codex call reads its
- * `notional_cost_usd`, never the billed 0 in `total_cost_usd`, and a Codex call with no notional figure is unpriced. */
+ * `notional_cost_usd`, never the billed 0 in `total_cost_usd`, and a Codex call with no notional figure is unpriced.
+ * W1-T19435: a `worker.attempt` row names no provider, so the row's own `notional_cost_usd` is read first, as model-trial.ts
+ * reads it; a provider test alone found every such Codex call unpriced. */
 function callCost(call: Record<string, unknown> | undefined): number | null {
-  return call ? finiteCost(notionalSpendUsd(call)) : null;
+  return call ? finiteCost(call.notional_cost_usd) ?? finiteCost(notionalSpendUsd(call)) : null;
 }
+
+/** W1-T19435: how a stored snapshot's cohort rows priced their calls. A row whose sources did not change is carried from the
+ * last snapshot, so a snapshot under another basis is dropped and every row is priced again; no ledger file is rescanned. */
+export const COHORT_COST_BASIS = "notional-first-v1" as const;
 
 /** W1-T13867: a snapshot carried past a pass that made no join of its own names the unavailable reason, rows and
  * total alike; an earlier pass's join was made at that pass's cutoff and is never reported as a later one's. */
@@ -1120,6 +1128,7 @@ function deriveSnapshot(
       invalidAssignmentRows, attemptRowsWithoutAssignmentId, terminalRowsWithoutAssignmentId,
       conflictingAssignments, duplicateRows },
     cohorts: withCohortOutcomes(cohorts, joined, caseFiles, verificationCutoff),
+    costBasis: COHORT_COST_BASIS,
     coverage,
     verifiedTaskOutcome: caseFiles ? joinVerifiedTaskOutcomes(joined, caseFiles, verificationCutoff) : "unavailable-no-github-verification-join",
     modelDrift: deriveModelDrift(driftExposures(joined, caseFiles, verificationCutoff), verificationCutoff),

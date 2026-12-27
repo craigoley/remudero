@@ -3343,6 +3343,24 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
   };
 }
 
+/** The longest a first refresh waits for serve's first page builds: a build that never ends must not freeze the figures. */
+export const ANALYTICS_FIRST_REFRESH_WAIT_MS = ANALYTICS_REFRESH_TIMEOUT_MS;
+
+/**
+ * W1-T19433: starts each cache once serve's first page builds end, well or not, or after {@link ANALYTICS_FIRST_REFRESH_WAIT_MS}.
+ * OBSERVED 2026-12-27 16:36Z: in a new container both ran at once and serve reached 4.5 GB, 1.3 GB of it given back the
+ * second the refresh ended. The saved snapshot is served meanwhile. A cache stopped before its start never starts.
+ */
+export function startAnalyticsAfter(firstBuilds: Promise<void> | undefined, caches: readonly Pick<AnalyticsSnapshotCache, "start">[],
+  schedule: NonNullable<AnalyticsSnapshotCacheDeps["schedule"]> = systemSchedule): void {
+  const start = (): void => { for (const cache of caches) cache.start(); };
+  if (firstBuilds === undefined) return start();
+  const latest = schedule(start, ANALYTICS_FIRST_REFRESH_WAIT_MS);
+  latest.unref();
+  const ended = (): void => { latest.cancel(); start(); };
+  firstBuilds.then(ended, ended);
+}
+
 /**
  * `GET /v1/analytics` — read-scoped and synchronously served from process-owned state. It cannot
  * start, join or await a union scan because its inline input exposes only the current value.

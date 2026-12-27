@@ -22,7 +22,10 @@
  *     heads (review-trial-pairs.ts), and the candidate leads or wins only if it is no worse there too; harm there stops it.
  *     A decided trial sends new tasks to its winner. A task keeps the arm it
  *     entered with, except that a harm stop takes every task off the candidate.
- *  6. CODEX: a trial of two Codex models is registered under its own key, {@link CODEX_TRIALS_KEY}, so no reader that runs
+ *  6. HANDOVER ({@link handoverTo}): a trial whose candidate costs too much to win would hold its capability's tasks until its stop
+ *     date. Once both arms have the settled tasks that the trial waiting for it names, it takes no new task, and the waiting one does.
+ *     Tasks it has entered finish in it, and it ends when the last has settled. The rule reads counts and costs, never the success rates.
+ *  7. CODEX: a trial of two Codex models is registered under its own key, {@link CODEX_TRIALS_KEY}, so no reader that runs
  *     Claude (sealed builds, review pairs, the public page) takes one. {@link routeCodexModelTrial} sets its arm ahead of
  *     the Codex row's order; steps 2 to 4 are the same.
  */
@@ -96,6 +99,9 @@ export interface ModelTrial {
   /** The trial of the same capability that this one waits for. Until that one ends, a spawn meets it first, so this trial has
    *  sealed builds only. */
   after?: string;
+  /** The settled tasks per arm at which the trial in {@link after} hands over its new tasks, when its candidate costs too much to win.
+   *  Absent: only that trial's own end frees them. */
+  afterSettled?: number;
   /** Both models also build newly dispatched tasks in sealed copies. */
   pairedBuilds?: boolean;
   /** UTC days, inclusive. No spawn is assigned outside them. */
@@ -183,6 +189,20 @@ export interface ModelTrialResult {
   /** Candidate mean cost per settled task over the baseline's; null when either arm has none. */
   cost_ratio: number | null;
   arms: Record<ModelTrialArm, ModelTrialArmResult>;
+  /** Present once the trial has handed its new tasks over. */
+  handed_over?: ModelTrialHandover;
+}
+
+/** Why a trial stopped taking new tasks before its stop date, as its own result row says it. */
+export interface ModelTrialHandover {
+  /** The trial that takes the new tasks. */
+  to: string;
+  at: string;
+  reason: "candidate-costs-too-much-to-win";
+  cost_ratio: number;
+  /** The most the candidate could have cost and still won. */
+  max_cost_ratio: number;
+  settled: Record<ModelTrialArm, number>;
 }
 
 /** What a trial writes on a spawn's `worker.assignment` row. */
@@ -220,6 +240,8 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : trial.pairedBuilds !== undefined && typeof trial.pairedBuilds !== "boolean" ? "pairedBuilds"
       : trial.after !== undefined && (seen.get(trial.after) !== trial.capability || trial.pairedBuilds !== true)
         ? "after (it names a trial of the same capability listed before it, and needs pairedBuilds)"
+      : trial.afterSettled !== undefined && (trial.after === undefined || !Number.isInteger(trial.afterSettled) || trial.afterSettled < 1)
+        ? "afterSettled (a whole number of tasks, beside after)"
       : trial.reviews === true && ARMS.some((arm) => trial.arms[arm].effort !== undefined) ? "reviews (a review runs at its mount's effort, so the arms may name none)"
       : !routingDayValid(trial.startedOn) ? "startedOn"
       : !between(d.nonInferiorityMargin, 0, 1) ? "decision.nonInferiorityMargin"
@@ -277,12 +299,14 @@ export function modelTrialActive(trial: ModelTrial, latest: ModelTrialResult | u
   return trial.closed !== true && today >= trial.startedOn && today <= trial.decision.stopOn && (latest === undefined || latest.status === "running");
 }
 
+const enteredPath = (stateDir: string, trialId: string, task: string): string => join(stateDir, "model-trials", trialId, `${task}.json`);
+
 type EnteredTask = Pick<ModelTrialAssignment, "arm" | "stage" | "probability">;
 
 /** The arm `task` entered the trial with, drawing and keeping it on its first spawn: the shares change between stages, and
  *  a task in flight must not change model with them. */
 function enteredArm(stateDir: string, trialId: string, task: string, stage: ModelTrialStage): EnteredTask {
-  const path = join(stateDir, "model-trials", trialId, `${task}.json`);
+  const path = enteredPath(stateDir, trialId, task);
   if (existsSync(path)) return JSON.parse(readFileSync(path, "utf8")) as EnteredTask;
   const arm = modelTrialArm(trialId, task, stage);
   const share = baselineShare(stage);
@@ -326,6 +350,8 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
       const stage = latest?.stage ?? "safety";
       if (latest === undefined || latest.status === "running" ? today > trial.decision.stopOn : latest.winner === null) continue;
       if (latest?.winner && followed(trial.id)) continue;
+      // Its new tasks go to the trial that waited; the ones it has entered keep their model.
+      if (latest?.status === "running" && latest.handed_over && !existsSync(enteredPath(spawn.stateDir, trial.id, task))) continue;
       const assignment = assignArm(spawn.stateDir, trial, task, stage, latest?.winner ?? undefined);
       const { effort } = trial.arms[assignment.arm];
       return { model: assignment.assignedModel, ...(effort === undefined ? {} : { effort }), assignment };
@@ -495,10 +521,11 @@ export const MODEL_TRIAL_STEPS: readonly string[] = ["worker.assignment", "worke
 
 /** One trial's result as of `nowMs`, over a whole ledger union, from the stage it had reached. Pure: the same inputs give
  *  the same result. */
-export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowMs: number, reached: ModelTrialStage = "safety"): ModelTrialResult {
+export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowMs: number, reached: ModelTrialStage = "safety",
+  handedOver?: ModelTrialHandover): ModelTrialResult {
   const d = trial.decision;
   const stamp = (row: Row): number => Date.parse(text(row.ts) ?? "");
-  const lastEntry = Date.parse(d.stopOn) + DAY_MS;
+  const lastEntry = Math.min(Date.parse(d.stopOn) + DAY_MS, handedOver ? Date.parse(handedOver.at) : Infinity);
   const ordered = rows.filter((row) => stamp(row) >= Date.parse(trial.startedOn) && stamp(row) <= nowMs).sort((a, b) => stamp(a) - stamp(b));
   const tasks = new Map<string, TrialTask>();
   const attempts = new Map<string, Row>();
@@ -611,7 +638,18 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
     winner: harm ? "baseline" : promote ? "candidate" : null, no_worse: noWorse,
     baseline_model: trial.arms.baseline.modelId, candidate_model: trial.arms.candidate.modelId, capability: trial.capability,
     decision: { ...d }, difference: diff, reviews, builds, cost_ratio: costRatio, arms,
+    ...(handedOver ? { handed_over: handedOver } : {}),
   };
+}
+
+/** The handover that `result` allows today, or undefined: `next` waits for the trial and compares its models now, both arms have the
+ *  settled tasks it names, and the candidate leads nothing and costs more than it may even when it is clearly better. */
+export function handoverTo(next: ModelTrial | undefined, result: ModelTrialResult, nowMs: number): ModelTrialHandover | undefined {
+  const settled = { baseline: result.arms.baseline.settled, candidate: result.arms.candidate.settled };
+  const most = Math.max(promotionCeiling("canaryMaxCostRatio"), result.decision.clearlyBetterMaxCostRatio ?? 0);
+  if (next?.afterSettled === undefined || result.status !== "running" || result.default_arm !== "baseline" || result.cost_ratio === null
+    || result.cost_ratio <= most || ARMS.some((arm) => settled[arm] < next.afterSettled!)) return undefined;
+  return { to: next.id, at: fixedClock(nowMs).iso(), reason: "candidate-costs-too-much-to-win", cost_ratio: result.cost_ratio, max_cost_ratio: most, settled };
 }
 
 /** One result row per trial and UTC day. The latest result is kept beside the ledger, where the next spawn reads its stage
@@ -634,7 +672,10 @@ export async function recordModelTrialResults(opts: { stateDir: string; nowMs?: 
     const earlier = rows.filter((row) => row.step === MODEL_TRIAL_RESULT_STEP && row.trial_id === trial.id) as Array<Row & ModelTrialResult>;
     if (earlier.some((row) => row.day === day)) return [];
     const latest = readModelTrialResult(opts.stateDir, trial.id);
-    const result = latest && latest.status !== "running" ? { ...latest, day } : evaluateModelTrial(rows, trial, nowMs, latest?.stage);
+    const result = latest && latest.status !== "running" ? { ...latest, day } : evaluateModelTrial(rows, trial, nowMs, latest?.stage, latest?.handed_over);
+    const next = trials.find((other) => other.after === trial.id && modelTrialActive(other, readModelTrialResult(opts.stateDir, other.id), day));
+    const handover = result.handed_over ? undefined : handoverTo(next, result, nowMs);
+    if (handover) result.handed_over = handover;
     writeAtomic(modelTrialResultPath(opts.stateDir, trial.id), `${JSON.stringify(result, null, 2)}\n`);
     appendLedger(join(opts.stateDir, LEDGER_FILENAME), { run_id: `MODEL-TRIAL-${trial.id}-${day}`, task_id: trial.id, step: MODEL_TRIAL_RESULT_STEP, ...result });
     opts.onResult?.(trial, result, earlier);

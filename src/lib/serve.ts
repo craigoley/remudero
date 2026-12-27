@@ -199,6 +199,7 @@ import {
   coldAnalyticsSnapshot,
   createAnalyticsSnapshotCache,
   endAnalyticsWorkers,
+  startAnalyticsAfter,
   type AnalyticsSnapshot,
   type AnalyticsSnapshotCache,
   type AnalyticsSnapshotCacheDeps,
@@ -3694,7 +3695,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     memory,
   );
   // W1-T14683: a serve that persists console snapshots (the real one) warms each instance's status off the request path.
-  if (deps.consoleSnapshots) void prewarmReadRoutes(routeAssembly.routes, instanceStatusPrewarmPaths(routeAssembly.routes), deps.log);
+  const firstBuilds = deps.consoleSnapshots ? prewarmReadRoutes(routeAssembly.routes, instanceStatusPrewarmPaths(routeAssembly.routes), deps.log) : undefined;
   // W1-T11817: the deadline counts under the demand window's own families, read only at request time.
   const readDeadline = createReadDeadline({
     ...readDeadlineConfig(process.env), ...deps.demand, log: deps.log, ledgerPath: deps.ledgerPath,
@@ -3760,9 +3761,9 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     stopDemand = () => { for (const stop of stops) stop(); };
   });
   server.on("close", () => { stopRouteReads(); stopDemand(); });
-  server.once("listening", analyticsCache.start);
+  const analyticsCaches = [analyticsCache, ...routeAssembly.instanceAnalyticsCaches];
   server.on("close", analyticsCache.stop);
-  server.once("listening", () => { for (const cache of routeAssembly.instanceAnalyticsCaches) cache.start(); });
+  server.once("listening", () => startAnalyticsAfter(firstBuilds, analyticsCaches));
   server.on("close", () => {
     routeAssembly.selectedRegistryObserver?.close();
     for (const cache of routeAssembly.instanceAnalyticsCaches) cache.stop();
@@ -3832,7 +3833,6 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   // serve answers from held bodies with their as-of. `pause` is a non-blocking `stop` that also pauses a pending
   // respawn. Each thread's heap is read BEFORE exit, so the reply sizes what was shed.
   // W1-T19390: asked before every fork, so no analytics refresh of this generation runs beside its successor's start.
-  const analyticsCaches = [analyticsCache, ...routeAssembly.instanceAnalyticsCaches];
   const shedWorkers = async (): Promise<WorkerShedOutcome> => {
     for (const cache of analyticsCaches) cache.pause();
     const before = liveThreads();
