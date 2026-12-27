@@ -1,4 +1,4 @@
-// @census-reads: package-lock.json — the locked minimatch versions this rule checks.
+// @census-reads: package-lock.json — the locked minimatch and semver versions this rule checks.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ const minimatches = Object.entries(lock.packages)
   .filter(([path]) => /(^|\/)node_modules\/minimatch$/.test(path));
 
 function versionParts(version: string): number[] {
-  assert.match(version, /^\d+\.\d+\.\d+$/, "minimatch must lock a stable numeric version");
+  assert.match(version, /^\d+\.\d+\.\d+$/, "a checked package must lock a stable numeric version");
   return version.split(".").map(Number);
 }
 
@@ -34,4 +34,14 @@ test("W1-T17161 a minimatch below the vulnerable ranges keeps its version", () =
   assert.deepEqual(unaffected, [
     ["node_modules/dotgitignore/node_modules/minimatch", [3, 1, 5]],
   ]);
+});
+
+test("W1-T19440 criterion 1: no locked semver is in a range GHSA-rfgr-cjwv-66j6 names", () => {
+  const semvers = Object.entries(lock.packages).filter(([path]) => /(^|\/)node_modules\/semver$/.test(path))
+    .map(([path, entry]) => ({ path, version: versionParts(entry.version) }));
+  assert.deepEqual([...new Set(semvers.map(({ version }) => version[0]))].sort(), [6, 7], "both major lines must be checked");
+  for (const { path, version: [major, minor, patch] } of semvers) {
+    const patched = major === 6 ? minor > 3 || (minor === 3 && patch >= 2) : minor > 8 || (minor === 8 && patch >= 6);
+    assert.ok(patched, `${path}@${major}.${minor}.${patch} must be at least 6.3.2 or 7.8.6`);
+  }
 });
