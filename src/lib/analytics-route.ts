@@ -728,8 +728,14 @@ const CHECKPOINT_HISTORY_BUCKETS = 30;
 const CHECKPOINT_DAY_MS = 24 * 60 * 60 * 1000;
 const CHECKPOINT_SUCCESS_VERDICTS = new Set(["merged", "already_satisfied"]);
 
+/** Eight bytes end a gzip file: CRC-32 and content length. */
+const GZIP_TRAILER_BYTES = 8;
+
+/** One rotation as a checkpoint saw it. `contentCheck` is absent for a plain file and in checkpoints from before it. */
+interface AnalyticsArchiveIdentity { name: string; size: number; mtimeMs: number; contentCheck?: string }
+
 type AnalyticsCheckpointSource = {
-  archives: Array<{ name: string; size: number; mtimeMs: number }>;
+  archives: AnalyticsArchiveIdentity[];
   live: { size: number; mtimeMs: number; ino?: number } | null;
   lastArchive: string | null;
   liveOffset: number;
@@ -1958,12 +1964,25 @@ function checkpointPath(stateDir: string): string {
   return join(stateDir, CHECKPOINT_FILENAME);
 }
 
+/** The last eight bytes of a gzip file: its own CRC-32 of the content and the content's length. */
+function gzipContentCheck(path: string, size: number): string | undefined {
+  if (!path.includes(".gz") || size < GZIP_TRAILER_BYTES) return undefined;
+  const fd = openSync(path, "r");
+  try {
+    const trailer = Buffer.alloc(GZIP_TRAILER_BYTES);
+    return readSync(fd, trailer, 0, GZIP_TRAILER_BYTES, size - GZIP_TRAILER_BYTES) === GZIP_TRAILER_BYTES ? trailer.toString("hex") : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function checkpointSource(stateDir: string): AnalyticsCheckpointSource | undefined {
   try {
     const rotations = ledgerRotationEntries(readdirSync(stateDir), stateDir);
     const archives = rotations.map((entry) => {
       const stat = statSync(entry.path);
-      return { name: basename(entry.path), size: stat.size, mtimeMs: stat.mtimeMs };
+      const contentCheck = gzipContentCheck(entry.path, stat.size);
+      return { name: basename(entry.path), size: stat.size, mtimeMs: stat.mtimeMs, ...(contentCheck !== undefined ? { contentCheck } : {}) };
     });
     const livePath = join(stateDir, LEDGER_FILENAME);
     const live = existsSync(livePath) ? statSync(livePath) : null;
@@ -1991,6 +2010,26 @@ function supersededArchiveNames(stateDir: string): Set<string> | undefined {
   }
 }
 
+/**
+ * A merge may write its output over a source's own name, and copies that source into the cold store first. True when
+ * such a copy is the very file `prior` describes: same name, size and content check. Its rows were read, and stay in
+ * the merged files. A checkpoint from before the content check proves nothing, so it is refused as before.
+ */
+function mergeKeptCopyOf(stateDir: string, prior: AnalyticsArchiveIdentity, superseded: ReadonlySet<string>): boolean {
+  if (prior.contentCheck === undefined) return false;
+  for (let copy = 0, name = prior.name; superseded.has(name); copy += 1, name = `${prior.name}.${copy}`) {
+    try {
+      const path = join(stateDir, LEDGER_COLD_STORE_DIRNAME, name);
+      const { size } = statSync(path);
+      if (size === prior.size && gzipContentCheck(path, size) === prior.contentCheck) return true;
+    } catch {
+      // Reason: a copy that has left this host proves nothing here; the next copy, or the refusal, decides.
+      continue;
+    }
+  }
+  return false;
+}
+
 /** Why `previous` cannot resume against `current`. Compaction MOVES folded rotations to the cold store and
  *  names its output no later than its newest source, so `afterRotation` skips it; refusing that rescanned
  *  the whole corpus on every refresh, and each one timed out (2026-10-06). */
@@ -2008,16 +2047,19 @@ function checkpointSourceResumeRefusal(previous: AnalyticsCheckpointSource, curr
   if (previous.live !== null && current.live.size < previous.liveOffset && !rotated) return "live-truncated";
   const byName = new Map(current.archives.map((entry) => [entry.name, entry]));
   const missing: string[] = [];
+  const rewritten: AnalyticsArchiveIdentity[] = [];
   for (const prior of previous.archives) {
     const entry = byName.get(prior.name);
     if (entry === undefined) missing.push(prior.name);
-    else if (entry.size !== prior.size || entry.mtimeMs !== prior.mtimeMs) return "archive-rewritten";
+    else if (entry.size !== prior.size || entry.mtimeMs !== prior.mtimeMs) rewritten.push(prior);
   }
-  if (missing.length === 0) return undefined;
+  if (missing.length === 0 && rewritten.length === 0) return undefined;
   const superseded = supersededArchiveNames(stateDir);
+  if (rewritten.length > 0 && (superseded === undefined || !rewritten.every((prior) => mergeKeptCopyOf(stateDir, prior, superseded)))) return "archive-rewritten";
   if (superseded === undefined || !missing.every((name) => superseded.has(name))) return "archive-missing";
   // A compaction that consumed a rotation this fold never read put unread rows behind `afterRotation`.
-  if ([...superseded].some(unread)) return "compaction-consumed-unread";
+  // A second copy of one name carries `.1`; it is the same archive, not a later one.
+  if ([...superseded].some((name) => unread(name.replace(/\.gz\.\d+$/, ".gz")))) return "compaction-consumed-unread";
   return undefined;
 }
 
