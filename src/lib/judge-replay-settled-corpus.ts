@@ -447,11 +447,19 @@ export function updateRiskCases(location: SettledCorpusLocation, rows: readonly 
 const RISK_EXAM_STATE = "risk-exam-state-v1.ndjson";
 const RISK_EXAM_ANSWERS = "risk-exam-answers-v1.ndjson";
 
+/** The exam's state, read without making anything (W1-T19191): a live ruling asks for it. */
+export function readRiskExamState(location: SettledCorpusLocation): ExamState {
+  const directory = openCorpusDirectory(location, false);
+  return directory === undefined ? emptyExamState() : examStateIn(directory);
+}
+
+const examStateIn = (directory: string): ExamState => (readPrivateLines(directory, RISK_EXAM_STATE)[0] as ExamState | undefined) ?? emptyExamState();
+
 /** The private files of the risk judge's exam (W1-T19189): one state line, and the answers of the round that is open. */
 export function riskExamStore(location: SettledCorpusLocation): Pick<ExamPorts, "readState" | "writeState" | "answers"> {
   const directory = openCorpusDirectory(location, true)!;
   return {
-    readState: () => (readPrivateLines(directory, RISK_EXAM_STATE)[0] as ExamState | undefined) ?? emptyExamState(),
+    readState: () => examStateIn(directory),
     writeState: (state) => writePrivateLines(directory, RISK_EXAM_STATE, [state]),
     answers: {
       read: () => readPrivateLines(directory, RISK_EXAM_ANSWERS, true) as ExamAnswer[],

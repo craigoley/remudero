@@ -27,13 +27,14 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, r
 import { basename, dirname, join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { createLedgerRotationMemo, type LedgerRotationMemo, type LedgerRotationHook } from "./ledger-union.js";
+import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo, type LedgerRotationHook } from "./ledger-union.js";
 import { gitPlanBehind, nowPlanPath, planSource, planStamp, snapshotGeneration, snapshotGithub, type NowInstance, type PlanBehind } from "./now-view.js";
-import { buildOperatorActivityProjection, OPERATOR_ACTIVITY_CONTRACT_VERSION, operatorActivityCandidates, type OperatorActivityEnvelope } from "./panel-graph.js";
-import type { Plan } from "./plan.js";
+import { buildOperatorActivityProjection, OPERATOR_ACTIVITY_CONTRACT_VERSION, OPERATOR_ACTIVITY_ROTATION_DIGEST, operatorActivityCandidates, type OperatorActivityEnvelope } from "./panel-graph.js";
+import { loadPlanQuarantiningDuplicates, type Plan } from "./plan.js";
 import type { ReadModelDb } from "./read-model-db.js";
-import { defaultCreditOverridePath, defaultCreditStorePath, projectPlan, readLedgerLines, readLedgerUnionBounded, SERVE_KEEPS_CREDITS_IN_MEMORY, type LedgerFsDeps, type LedgerLines, type StatusProjection } from "./status.js";
-import { threadPlan, threadPlanPin } from "./thread-plan.js";
+import { planReader } from "./repositories-view.js";
+import { defaultCreditOverridePath, defaultCreditStorePath, projectPlan, readLedgerLines, readLedgerUnionBounded, SERVE_KEEPS_CREDITS_IN_MEMORY, STATUS_BOARD_MIN_ROTATIONS, STATUS_BOARD_WINDOW_MS, type LedgerFsDeps, type LedgerLines, type StatusProjection } from "./status.js";
+import { planFilesIdentity, threadPlan, threadPlanPin } from "./thread-plan.js";
 import { judgeSource } from "./view-freshness.js";
 import type { ShadowLegacy } from "./view-shadow.js";
 import type { ViewSource } from "./views.js";
@@ -280,6 +281,7 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
   prepare(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }> }, more: () => boolean): boolean;
   materialize(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }> }): Array<{ key: string; data: WorkstreamsData; sources: ViewSource[] }>;
   inputsFingerprint(ctx: { now: number; instances: ReadonlyArray<{ state: S; db?: ReadModelDb }> }): string;
+  loadLegacy(key: string, data: unknown): Promise<void> | undefined;
   legacy(key: string, now: number, data: unknown): ShadowLegacy | undefined;
   stages(): Record<string, number> | undefined;
   heldSizes(): ThreadHolds;
@@ -304,10 +306,17 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
     const [owner, repo] = (instance.repo ?? "/").split("/");
     return [owner ?? "", repo ?? ""];
   };
+  // W1-T19032: an ops task may depend on a core task, so another instance's plan is read against core's as well.
+  const plans = planReader({
+    stamp: (path) => threadPlanPin(path) || planFilesIdentity(path), own: threadPlan,
+    keepingUnseen: (path) => loadPlanQuarantiningDuplicates(path, undefined, undefined, () => true).plan,
+  });
+  const core = opts.instances[0]; // serve.ts readModelInstances puts core first
   const readPlan = opts.readPlan ?? ((instance: NowInstance): Plan => {
     const path = nowPlanPath(instance);
     if (!path) throw new Error(`instance ${instance.name} names no repository, so it has no plan`);
-    return threadPlan(path);
+    plans.resolveAgainst(core && nowPlanPath(core));
+    return plans.read(path);
   });
   const planKey = (instance: NowInstance): string => {
     if (opts.readPlan) return "injected";
@@ -328,6 +337,11 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
   /** Keyed by the very `data` object a body published, as now-view's `shown`. */
   const shown = new WeakMap<WorkstreamsData, { builtMs: number; entries: Map<string, Built> }>();
   const legacyMemos = new Map<string, LedgerRotationMemo>();
+  const legacyMemoOf = (instance: string): LedgerRotationMemo => {
+    const memo = legacyMemos.get(instance) ?? createLedgerRotationMemo(operatorActivityCandidates, OPERATOR_ACTIVITY_ROTATION_DIGEST);
+    legacyMemos.set(instance, memo);
+    return memo;
+  };
   const legacyCutoffMemos = new Map<string, { cutoff: number; memo: LedgerRotationMemo }>();
   const liveLedgerTail = new Map(opts.instances.map((i) => [i.name, createLiveLedgerTail(join(i.ledgerDir, LEDGER_FILENAME))]));
   const projectionReuse = createWorkstreamsProjectionReuse();
@@ -386,6 +400,20 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
       if (held.audit) log("workstreams.reuse_audit", { instance: instance.name, ...held.audit });
       w.githubReadFailed = github.readFailed?.() === true;
       w.githubFailureReason = github.readFailureReason?.();
+      const plan = w.plan!;
+      const coreIds = instance === core ? [] : [...new Set(plan.tasks.flatMap((task) => task.depends_on))].filter((id) => !plan.byId.has(id));
+      if (coreIds.length === 0 || w.githubReadFailed) return;
+      // Only core's own entry knows its tasks and which are merged; without it, a task that waits for one is not called blocked.
+      const built = b.entries.get(core!.name);
+      if (!built || built.githubReadFailed) {
+        w.githubReadFailed = true;
+        w.githubFailureReason = `the status of the ${core!.name} tasks that ${instance.name} depends on could not be read`;
+        return;
+      }
+      const withCore = <V>(own: ReadonlyMap<string, V>, cores: ReadonlyMap<string, V>): Map<string, V> =>
+        new Map([...own, ...coreIds.flatMap((id) => cores.has(id) ? [[id, cores.get(id)!] as const] : [])]);
+      w.plan = { ...plan, byId: withCore(plan.byId, built.plan.byId) };
+      w.projection = withCore(w.projection, built.projection);
     }],
     ["assemble", (instance, w, b) => {
       const { ring, plan, projection, live, githubReadFailed, githubFailureReason } = w as Required<Work>;
@@ -517,6 +545,22 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
       return holds.read();
     },
     /**
+     * W1-T19201: gets each archive's rows that {@link legacy} is about to use, from the copies an earlier thread left on disk
+     * where it can. The thread ends after each hourly comparison, so without them every comparison parsed a week of archives.
+     */
+    loadLegacy: (_key, data) => {
+      const built = shown.get(data as WorkstreamsData);
+      if (!built) return undefined;
+      return (async () => {
+        for (const [name, { instance }] of built.entries) {
+          // The archives that readLedgerUnionBounded reads; the live file's rows are not needed to load them.
+          await readLedgerUnionRecordsMemoized(instance.ledgerDir, legacyMemoOf(name), {
+            liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS, minRotations: STATUS_BOARD_MIN_ROTATIONS, readLiveRecords: () => [],
+          });
+        }
+      })();
+    },
+    /**
      * The shadow side: what GET /v1/operator-activity answers over the same build's plan half, with its
      * activity read the route's way (the memoized ledger union) up to the ring's newest row, and of the live
      * file only the bytes the projector had applied when the ring was read.
@@ -536,8 +580,7 @@ export function createWorkstreamsView<S extends { instance: string; newestTs: st
         // Keep ordinary bounded archive candidates reusable across frozen cutoffs. Only an
         // archive crossing this cutoff needs a separately qualified reduction; a healthy
         // older archive must not be parsed again just because the ring advanced.
-        const memo = legacyMemos.get(instance) ?? createLedgerRotationMemo(operatorActivityCandidates);
-        legacyMemos.set(instance, memo);
+        const memo = legacyMemoOf(instance);
         const cutoff = b.ringNewestMs;
         const previous = legacyCutoffMemos.get(instance);
         const qualified = previous && Object.is(previous.cutoff, cutoff)

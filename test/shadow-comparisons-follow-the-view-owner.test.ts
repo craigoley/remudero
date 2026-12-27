@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -240,6 +240,23 @@ function nativeShadowDir(t: TestContext): string {
   return dir;
 }
 
+/** Looks at the counter store only when its file changed, or once a second. The worker's writer does not wait for a lock when it
+ *  connects, so a test that opens the store every 5 ms can lock out the one write it waits for (#24610, #24629). */
+function countersWhenWritten(dir: string): () => ReturnType<typeof readShadowCounters> {
+  const path = viewShadowPath(dir);
+  const written = () => statSync(shadowCounterPath(path)).mtimeMs;
+  let seen = written();
+  let looked = Date.now();
+  let last: ReturnType<typeof readShadowCounters>;
+  return () => {
+    const now = written();
+    if (now === seen && Date.now() - looked < 1_000) return last;
+    seen = now;
+    looked = Date.now();
+    return last = readShadowCounters(path, true);
+  };
+}
+
 function initializeNativeShadowCounters(dir: string): void {
   // The heavy lane reads readiness on every cold pass. Finish creating the store before any worker can read it.
   saveShadowCounter(viewShadowPath(dir), {}, "paired-worker", {
@@ -284,7 +301,6 @@ export default [{ name: "paired-worker", version: 1, materialize: () => {
   });
   worker.start();
   worker.noteViewRead?.("/v1/views/paired-worker"); // W1-T18973: a start waits for a reader before it runs the heavy lane.
-  const state = () => readShadowCounters(viewShadowPath(dir), true)?.states["paired-worker"];
   // Native threads load the application under the flake screen's CPU contention before building.
   await until(() => logs.some((row) => row.step === "read_model.view_lane_moved" && row.extra.view === "paired-worker" && row.extra.to === "heavy"), 60_000);
   await until(() => existsSync(marks) && readFileSync(marks, "utf8").includes('"lane":"heavy"'), 60_000);
@@ -292,9 +308,10 @@ export default [{ name: "paired-worker", version: 1, materialize: () => {
   withViewShadow({ shadow: (request) => { sent++; worker.shadow(request); }, driveShadow: (sample) => worker.driveShadow(sample) }, { readModel: worker, legacy: [] });
   const drive = timers.get(READ_MODEL_SWITCH_RECHECK_MS);
   assert.ok(drive, "the real handle registered its shadow driver");
+  const counters = countersWhenWritten(dir);
   drive();
-  await until(() => (state()?.samples ?? 0) > 0, 60_000);
-  const committed = state();
+  await until(() => (counters()?.states["paired-worker"]?.samples ?? 0) > 0, 60_000);
+  const committed = counters()?.states["paired-worker"];
   assert.ok(committed, "the awaited committed counter is readable");
   assert.equal(sent, 1, "one driver offer produces one comparison without a request");
   assert.equal(committed.samples, 1);

@@ -424,7 +424,7 @@ interface FileGraphFacts {
 /** File facts by root, then by {@link textKey}. */
 type GraphFactsByRoot = Map<string, Map<string, FileGraphFacts>>;
 
-/** The parse of each file text the last build to end used. A build reads this and what the builds under way have found,
+/** The parse of each file text the last build to end used, builds of {@link GraphBuildOptions} `cutTexts` aside. A build reads this and what the builds under way have found,
  *  and leaves here what it used itself; anything it did not use is dropped. Concurrent selections' trees share
  *  almost every text, so an unchanged file is scanned once across selections while the cache stays bounded by the trees
  *  of the last build and of those under way. Keyed by the text's own hash, so a changed file can never be answered from a stale parse, and the texts
@@ -614,22 +614,28 @@ async function jobRunInTurns<T>(job: Generator<void, T>): Promise<T> {
   return step.value;
 }
 
+export interface GraphBuildOptions {
+  /** `files` holds lines cut from each file, not its text. No selection can reuse the parse of such a text, so this
+   *  build leaves the whole files' parses in place. MEASURED 2026-12-27: replacing them cost the next selection 2.5 s of CPU. */
+  cutTexts?: boolean;
+}
+
 /** The selector's comment-free graph, shared with the reach census. Extra targets cover deletions. */
 export function buildAffectedSuitesGraph(
-  files: ReadonlyMap<string, string>, extraTargets: readonly string[] = [], aliasSource?: AliasSource,
+  files: ReadonlyMap<string, string>, extraTargets: readonly string[] = [], aliasSource?: AliasSource, opts: GraphBuildOptions = {},
 ): AffectedSuitesGraph {
-  return jobRunNow(affectedSuitesGraphJob(files, extraTargets, aliasSource));
+  return jobRunNow(affectedSuitesGraphJob(files, extraTargets, aliasSource, opts));
 }
 
 /** {@link buildAffectedSuitesGraph} for a caller on the daemon's loop: the same graph, with turns between its files. */
 export function buildAffectedSuitesGraphInTurns(
-  files: ReadonlyMap<string, string>, extraTargets: readonly string[] = [], aliasSource?: AliasSource,
+  files: ReadonlyMap<string, string>, extraTargets: readonly string[] = [], aliasSource?: AliasSource, opts: GraphBuildOptions = {},
 ): Promise<AffectedSuitesGraph> {
-  return jobRunInTurns(affectedSuitesGraphJob(files, extraTargets, aliasSource));
+  return jobRunInTurns(affectedSuitesGraphJob(files, extraTargets, aliasSource, opts));
 }
 
 function* affectedSuitesGraphJob(
-  files: ReadonlyMap<string, string>, extraTargets: readonly string[], aliasSource: AliasSource | undefined,
+  files: ReadonlyMap<string, string>, extraTargets: readonly string[], aliasSource: AliasSource | undefined, opts: GraphBuildOptions = {},
 ): Generator<void, AffectedSuitesGraph> {
   // The alias map is read on the first `#` specifier only: a tree that names none never needs it, and a map
   // this resolver cannot model THROWS there (callers turn that into a named full run).
@@ -672,7 +678,7 @@ function* affectedSuitesGraphJob(
   } finally {
     // The next build reads what this one used, and nothing older.
     graphFactsUnderWay.delete(used);
-    graphFactsBefore = used;
+    if (!opts.cutTexts) graphFactsBefore = used;
   }
   return { dependencies, importers, directImports, namedDependencies };
 }

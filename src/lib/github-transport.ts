@@ -374,6 +374,7 @@ export function ghJson(
     opts: { encoding: "utf8"; maxBuffer: number; timeout: number; killSignal?: NodeJS.Signals | number; env?: NodeJS.ProcessEnv },
   ) => string = execFileSync,
   env?: NodeJS.ProcessEnv,
+  opts: { fresh?: boolean } = {},
 ): unknown {
   // W1-T3297: injected exec reaches no network and must not spend a shared window.
   const isApiCall = args[0] === "api";
@@ -384,7 +385,7 @@ export function ghJson(
     refuseSentinelGhToken("gh", args, env);
     const socket = env === undefined ? ghBrokerSocketFor(execArgs, env) : undefined;
     if (socket === undefined) applyGhReadCadence(args);
-    else spawned = ghBrokerClientSpawn(socket, execArgs, ghBrokerClassOf(env));
+    else spawned = ghBrokerClientSpawn(socket, execArgs, ghBrokerClassOf(env), undefined, { fresh: opts.fresh });
   }
   const execOpts: { encoding: "utf8"; maxBuffer: number; timeout: number; killSignal: NodeJS.Signals; env?: NodeJS.ProcessEnv } =
     { encoding: "utf8", maxBuffer: DEFAULT_GH_MAX_BUFFER, timeout: DEFAULT_GH_CALL_TIMEOUT_MS, killSignal: DEFAULT_GH_SYNC_KILL_SIGNAL,

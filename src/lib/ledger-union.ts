@@ -2752,7 +2752,8 @@ export interface LedgerRotationLineStore {
 }
 
 /** W1-T15628 — {@link ledgerRotationDigests} for the async stream: each rotation's `steps` lines, keyed by size:mtime,
- *  so a garden child streams only rotations it has not seen. Bump `version` when the stored form changes. */
+ *  so a garden child streams only rotations it has not seen. Bump `version` when the stored form changes. W1-T19333: a
+ *  long one is stored packed, and `sum` turns damaged lines into a miss; a file from before has no sum and still answers. */
 export function ledgerLineDigests(
   stateDir: string,
   opts: { holder: string; version: string; steps: readonly string[] },
@@ -2764,6 +2765,7 @@ export function ledgerLineDigests(
   const counts: LedgerRotationDigestCounts = { hits: 0, parsed: 0, writeFailed: 0, pruned: 0 };
   const directory = join(stateDir, "cache", "rotation-digests", encodeURIComponent(opts.holder).replaceAll(".", "%2E"));
   const pathOf = (entry: LedgerCorpusEntry): string => join(directory, `${basename(entry.path)}.lines.json`);
+  const lineSum = (lines: readonly string[]): string => hash("sha256", lines.join("\n"));
   const keys = new Map<string, string>();
   let pruning: Promise<void> | undefined;
   const prune = async (): Promise<void> => {
@@ -2793,7 +2795,8 @@ export function ledgerLineDigests(
       keys.set(entry.path, key);
       let digest: Record<string, unknown>;
       try {
-        digest = JSON.parse(await nodeReadFile(pathOf(entry), "utf8")) as Record<string, unknown>;
+        const stored = await nodeReadFile(pathOf(entry));
+        digest = JSON.parse((isPackedDigest(stored) ? await unpackAsync(stored) : stored).toString("utf8")) as Record<string, unknown>;
       } catch {
         // deliberate: an absent or unparseable store file is a miss, and the rotation itself is streamed.
         return undefined;
@@ -2802,7 +2805,8 @@ export function ledgerLineDigests(
       const valid = digest?.schema === 1 && digest.holder === opts.holder && digest.version === opts.version &&
         digest.archive === basename(entry.path) && digest.key === key &&
         Array.isArray(digest.steps) && digest.steps.join("\n") === steps.join("\n") &&
-        Array.isArray(lines) && lines.every((line) => typeof line === "string");
+        Array.isArray(lines) && lines.every((line) => typeof line === "string") &&
+        (digest.sum === undefined || digest.sum === lineSum(lines as string[]));
       if (!valid) return undefined;
       counts.hits += 1;
       return lines as string[];
@@ -2819,8 +2823,9 @@ export function ledgerLineDigests(
       const temp = `${path}.${randomUUID()}.tmp`;
       try {
         await nodeMkdir(directory, { recursive: true, mode: 0o700 });
-        await nodeWriteFile(temp, JSON.stringify({ schema: 1, holder: opts.holder, version: opts.version,
-          archive: basename(entry.path), key, steps, lines }), { flag: "wx", mode: 0o600 });
+        const text = Buffer.from(JSON.stringify({ schema: 1, holder: opts.holder, version: opts.version,
+          archive: basename(entry.path), key, steps, sum: lineSum(lines), lines }));
+        await nodeWriteFile(temp, text.length >= PACKED_DIGEST_MIN_BYTES ? await packAsync(text, PACK_OPTIONS) : text, { flag: "wx", mode: 0o600 });
         await nodeRename(temp, path);
       } catch {
         // deliberate: an unwritable store costs the next read a stream, never this read its rows.
