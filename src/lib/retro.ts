@@ -563,7 +563,7 @@ export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Moun
   });
   const byModel = new Map<string, RunSummary[]>();
   for (const r of inWeek) {
-    let model = "unresolved";
+    let model: string;
     try {
       model = resolveMountForClass(mounts, r.type, r.risk ?? "unknown", r.taskClass ?? DEFAULT_TASK_CLASS).mount.model;
     } catch {

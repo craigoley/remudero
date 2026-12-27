@@ -3,7 +3,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { dirname, join, relative } from "node:path";
 
 import { systemClock } from "./clock.js";
-import { landingIdentity, landTaskFilesAsync, type LandTaskFilesOpts, type TaskFileInput, type TaskFileRefusal, type TaskFilesLandingResult } from "./feedback-landing.js";
+import { landingIdentity, landTaskFilesAsync, type TaskFileInput, type TaskFileRefusal, type TaskFilesLandingResult } from "./feedback-landing.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { bestNearDuplicate } from "./knowledge-dedup.js";
 import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";

@@ -463,7 +463,7 @@ import { realThreadDecider, type ThreadDecisionContext } from "./lib/inbox-respo
 import { realRecommendationWriter } from "./lib/inbox-recommendation.js";
 import { buildPromptManifest } from "./lib/prompt-manifest.js";
 import { buildWorkerEnv, billingMode, readBinaryPin } from "./lib/env.js";
-import { bodyVsDiffContractLines, commitMessageContractLines, renderAnchorBlock } from "./lib/compaction.js";
+import { bodyVsDiffContractLines, commitMessageContractLines } from "./lib/compaction.js";
 import { createGateSandboxMetrics } from "./lib/gate-sandbox-metrics.js";
 import { composeRealDeps, realReviewWorktreeAsync, type ComposedRealGraph, type ReviewWorktreeDeps } from "./lib/composition-root.js";
 export type { ReviewWorktreeDeps } from "./lib/composition-root.js";
@@ -880,7 +880,6 @@ import {
   runContextLine,
   FAST_GATE_STEPS,
   CENSUS_MEMBERSHIP_SUITES,
-  preflightFailureNotice,
   preflightSummaryPath,
   runCiParityAdmitted,
   runPreflightCoverage,
@@ -1090,7 +1089,6 @@ import {
   gitGrepAnchorTrueAsync,
   createAnchorGrepCache,
   readOriginMainSha,
-  inboxDraftPrompt,
   checkoutRepoFacts,
   isRatifiedInLedger,
   ledgerProposalVerdicts,
@@ -1705,15 +1703,13 @@ import {
   parseRuleBodyPointer,
   parseRuleHeadlines,
   projectLearningsHome,
-  renderHeadlineOnlyIndex,
   resolveRuleBodyPointer,
   retrieveRuleBodyOrDegrade,
-  verifyBundlePin,
 } from "./lib/learnings.js";
 import type { LearningEntry, LearningsIndex, RuleHeadline } from "./lib/learnings.js";
 import { doctrineCitationFactsAt } from "./lib/doctrine-citation-facts.js";
 import type { DoctrineCitationFacts } from "./lib/doctrine-citations.js";
-import { assertProvenance, citation } from "./lib/provenance.js";
+import { citation } from "./lib/provenance.js";
 import { certainStaleProofs, isDialectGrepProof } from "./lib/proof-base-stale.js";
 import { loadOperatorNotesForTask, loadOperatorNoteRows, operatorNoteStore, appendOperatorNote, type OperatorNoteStore } from "./lib/operator-notes.js";
 import {
@@ -1740,7 +1736,6 @@ import {
 } from "./lib/wipe-test.js";
 import {
   REVIEW_CONTEXT,
-  applyVerdictStability,
   fetchPrLifecycle,
   judgeRubric,
   acceptanceBlockDiagnostics,
@@ -1788,7 +1783,6 @@ import {
 // W1-T3506: the pure write-boundary refusal (W1-T3389) `runFixRung`'s acceptance-gate body repair
 // must actually CALL before `updatePrBody`, not merely a capability sitting next to it unwired.
 import {
-  repairedProofsAreSafeToPush,
   diagnoseUnrunnableProofs,
   renderBodyDefects,
   replaceBodyProofs,
@@ -1866,14 +1860,13 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, classifyGhFailure, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, creditScanDigests, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, creditScanDigests, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
 import { fleetAnswerAtHead, recordFleetAnswer, readLiveLedgerRows } from "./lib/sweep.js";
 import { createLiveLedgerTail, isUnterminatedLedgerRow } from "./lib/live-ledger-tail.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
 import { sampleDaemonMemory, workerHeapReadings } from "./lib/daemon-memory-telemetry.js";
 import { fixRoundsInFlight, gateRefusalClass, reviewOnlyStandDownReason, UPDATE_BRANCH_HELD_BY_REVIEW } from "./lib/sweep.js";
-import { isReviewLaneDisposition, readRuntimeImageSha,
-  terminalUnionScans } from "./lib/sweep.js";
+import { isReviewLaneDisposition, terminalUnionScans } from "./lib/sweep.js";
 import { type DaemonFootprint } from "./lib/daemon-footprint.js";
 import { reclaimLedgerFields } from "./lib/daemon-memory-policy.js";
 import { workerThreads, type TrackedWorker } from "./lib/worker-heaps.js";
@@ -3219,7 +3212,7 @@ export function handedOffHeadRiskJudge(
 }
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
-import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, dispatchLaneWriteFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, WorkerStateTracker, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, dispatchLaneWriteFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
 import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory,
@@ -3227,7 +3220,6 @@ import {
 } from "./lib/quiet-worker-watchdog.js";
 import { codexHarnessCommits, isCodexWorkerOutputLimitError, type CodexHarnessCommit } from "./lib/worker-provider.js";
 import { aliasRewriteFields, mergeHeadPresent, rewriteAddedTestImports, type AddedTestAliasRewrite, type TestAliasRewriter } from "./lib/added-test-alias-rewrite.js";
-import { toolStepSignature } from "./lib/tool-step-signature.js";
 
 export function reviewerAbandonmentLedgerFields(error: Pick<WorkerAbandonedError, "reasonClass" | "evidence">): Record<string, unknown> {
   return reviewerAbandonmentLedgerFieldsFromModule(error);
@@ -3262,7 +3254,7 @@ import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
 // runaway-turns bound below — see `deriveRunawayTurnBound`'s own doc for why this borrows that
 // row rather than inventing a second, duplicate "N times median" knob just because the unit is
 // turns instead of dollars (this task's own declared `files:` list does not include `plan/policy.yaml`, so no new policy row is added here).
-import { loadDefaultCostAnomalyPolicy, type CostAnomalyPolicy } from "./lib/cost-anomaly.js";
+import { type CostAnomalyPolicy } from "./lib/cost-anomaly.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, scannedPushArgs, secretScanArgs, WorktreePointerRefusedError, type HostWorktreeGitOptions } from "./lib/worktree-git.js";
 import { observeComputedPlacement } from "./lib/test-path-resolver.js";
 import {
@@ -3304,7 +3296,6 @@ import {
   type AttemptOutcome,
   type FailureSignal,
 } from "./lib/classify.js";
-import { reversibilityFactor, type DiffFileChange } from "./lib/risk-score.js";
 import {
   assertLiveWriteAllowed,
   assertClaimRefPushAllowed,
@@ -31203,6 +31194,7 @@ export async function harnessCommitForShellLessWorker(
   // An injected `commit` without an injected `docsIndex` stands in for a tree that is not real: nothing to read or run.
   if (deps.commit === undefined || deps.docsIndex !== undefined) {
     await refreshDocsIndexBeforeCommit(input, deps.docsIndex ?? harnessDocsIndexGenerator());
+    await removeUnusedImportsBeforeCommit(input);
   }
   // W1-T15954: only a fix round (it names its PR's task or guards its round head) may ask for a deletion.
   const wantedDeletions = input.prTaskId !== undefined || input.priorHeadSha !== undefined ? declaredFileDeletions(input.report) : [];
@@ -31316,26 +31308,28 @@ export type DocsIndexRegenerator = (repoDir: string) => Promise<void>;
 export function harnessDocsIndexGenerator(
   generatorPath: string = fileURLToPath(new URL("../scripts/generate-docs-index.mjs", import.meta.url)),
 ): DocsIndexRegenerator {
-  return async (repoDir) => {
-    const args = [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH];
-    const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
-    const bound = boundChildByLoopTime(command.child, 60_000);
-    const label = [process.execPath, ...args].join(" ");
-    try {
-      const result = await command;
-      if (bound.timedOut) {
-        throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
-      }
-    } catch (error) {
-      if (!bound.timedOut) throw error;
-      const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
-      throw bound.timeoutError(label, {
-        exitCode: typeof failure.code === "number" ? failure.code : null,
-        stdout: failure.stdout,
-        stderr: failure.stderr,
-      });
+  return async (repoDir) => { await runHarnessScript(repoDir, [generatorPath, "--dir", "docs", "--out", DOCS_INDEX_PATH]); };
+}
+
+/** Runs one of THIS checkout's scripts on `repoDir`, off the event loop and bounded. Rejects with the script's own failure. */
+async function runHarnessScript(repoDir: string, args: readonly string[]): Promise<void> {
+  const command = execFilePromise(process.execPath, args, { cwd: repoDir, encoding: "utf8" });
+  const bound = boundChildByLoopTime(command.child, 60_000);
+  const label = [process.execPath, ...args].join(" ");
+  try {
+    const result = await command;
+    if (bound.timedOut) {
+      throw bound.timeoutError(label, { exitCode: 0, stdout: result.stdout, stderr: result.stderr });
     }
-  };
+  } catch (error) {
+    if (!bound.timedOut) throw error;
+    const failure = error as { code?: unknown; stdout?: unknown; stderr?: unknown };
+    throw bound.timeoutError(label, {
+      exitCode: typeof failure.code === "number" ? failure.code : null,
+      stdout: failure.stdout,
+      stderr: failure.stderr,
+    });
+  }
 }
 
 /** Before the commit: when the worker left a changed doc inside its declared surface, regenerate the index it makes
@@ -31352,6 +31346,31 @@ async function refreshDocsIndexBeforeCommit(
     if (docs.length > 0) await regenerate(input.worktreePath);
   } catch (error) {
     input.log("implement.docs_index_regeneration_failed", { reason: String((error as Error)?.message ?? error).slice(0, 400) });
+  }
+}
+
+const UNUSED_IMPORTS_SCRIPT = "scripts/unused-imports.mjs";
+
+/** W1-T19441, before the commit: take the unused imports out of the source files the worker changed, so no push is refused
+ *  and no fix round spent on them. Only in a tree that carries the check: another repository has no such rule. An unused
+ *  local is named and stays for its author, because removing one can change what the code does. A check that could not run is
+ *  said and leaves the commit as it was; the count before the push then still names what is left. */
+async function removeUnusedImportsBeforeCommit(
+  input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "say">,
+): Promise<void> {
+  if (!existsSync(join(input.worktreePath, UNUSED_IMPORTS_SCRIPT))) return;
+  try {
+    const status = await hostWorktreeGitAsync(input.worktreePath, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
+    const sources = workerChangedPaths(status).filter((path) => /\.(?:ts|mjs)$/.test(path) && pathIsUnderDeclaredSurface(path, input.declaredPaths));
+    if (sources.length === 0) return;
+    await runHarnessScript(input.worktreePath, [fileURLToPath(new URL(`../${UNUSED_IMPORTS_SCRIPT}`, import.meta.url)),
+      "--root", input.worktreePath, "--fix", ...sources.map((path) => `--only=${path}`)]);
+  } catch (error) {
+    // Exit 1 with names on stdout is the check's answer; exit 1 without them is a script that never started.
+    const { code, stdout } = error as { code?: unknown; stdout?: unknown };
+    const left = code === 1 ? String(stdout ?? "").split("\n").filter((line) => /:\d+ /.test(line)) : [];
+    input.say(left.length > 0 ? `unused names left for the worker: ${left.join("; ").slice(0, 300)}`
+      : `could not check the changed files for unused imports: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
   }
 }
 

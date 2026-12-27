@@ -2,7 +2,7 @@
 // Record and ratchet the clock-signature census without hand-editing its JSON ledger.
 // Use --fix <src path> before pushing to migrate supported ISO conversions onto the Clock port.
 
-import { closeSync, ftruncateSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, readFileSync, readdirSync, writeFileSync, writeSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";

@@ -188,7 +188,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   pruneStaleRuns: 3,
   publishAbandonedFixOwnerAhead: 1,
   readAffectedListings: 1,
-  readAffectedSuitesInput: 1,
   readCheckoutDepth: 2,
   readCiFrictionHandFixes: 2,
   readCiFrictionPlanState: 1,

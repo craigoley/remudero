@@ -15,7 +15,6 @@ export function withFleetCashAllowanceLock<T>(allowancePath: string, action: () 
     begun = true;
     const result = action();
     db.exec("COMMIT");
-    begun = false;
     return result;
   } catch (error) {
     if (begun) {

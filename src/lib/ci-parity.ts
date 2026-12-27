@@ -1147,7 +1147,7 @@ export function testWithCoverageLeaf(
   if (lockFailure !== undefined) return { ok: false, detail: `FAIL — coverage-ratchet: ${lockFailure.reason}` };
   const nested = activeTmp !== undefined && existsSync(stableScratch) && pathIsWithin(stableScratch, activeTmp);
 
-  let scratchDir = stableScratch;
+  let scratchDir: string;
   let ownedNestedScratch: string | undefined;
   let slot: TestSlotLease | undefined;
   try {

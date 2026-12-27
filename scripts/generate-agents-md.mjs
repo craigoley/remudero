@@ -10,7 +10,6 @@
 //   npm run agents-md:check
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { isMainModule } from "./lib/argv.mjs";
 import { parseRuleHeadlines, renderHeadlineOnlyIndex } from "../src/lib/learnings.ts";

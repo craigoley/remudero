@@ -10,12 +10,16 @@ import { citation } from "./provenance.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { catalogTaskContract, type CatalogTaskContract, type TaskLookupResult } from "./task-lookup.js";
 
-export function taskRecordInBase(worktreePath: string | undefined, recordPath: string | undefined): "present" | "absent" {
+export function taskRecordInBase(
+  worktreePath: string | undefined,
+  recordPath: string | undefined,
+  recordExists: (path: string) => boolean = existsSync,
+): "present" | "absent" {
   if (!worktreePath || !recordPath) return "absent";
   const candidate = resolve(worktreePath, recordPath);
   const rel = relative(worktreePath, candidate);
   if (!rel || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return "absent";
-  return existsSync(candidate) ? "present" : "absent";
+  return recordExists(candidate) ? "present" : "absent";
 }
 
 /** {@link CatalogTaskContract} plus the record fields an implement worker needs and review does not. */
@@ -47,6 +51,7 @@ export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {
   return {
     ...catalogTaskContract({ outcome: "found", catalog: "public", task }),
     taskTitle: task.title,
+    taskFalsifier: task.falsifier,
     criteria: visibleCriteria(task.acceptance ?? []),
     absentInWorktree: true,
   };

@@ -83,7 +83,7 @@ import {
   type WorktreeBaseRow,
 } from "./doctor.js";
 import { OPENWEIGHT_API_KEY_ENV } from "./worker-provider.js";
-import { readProviderRoutingStatus, type ProviderRoutingStatus } from "./provider-routing-status.js";
+import { readProviderRoutingStatus } from "./provider-routing-status.js";
 import { readInflightLock } from "./inflight-lock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { sameHost } from "./host-identity.js";
@@ -1404,7 +1404,7 @@ function caseFileBatchIds(rest: string[]): string[] | string {
 function assembleCaseFile(task: Task, ledger: CaseLedgerRead, asOf: string, root: string, deps: CaseFileCommandInput,
   github: (owner: string, repo: string) => ReturnType<typeof buildBatchedGithub>): TaskCaseFile {
   let projection: StatusProjection | undefined;
-  let prRead: CasePrRead = { state: "unavailable", reason: "github-not-read" };
+  let prRead: CasePrRead;
   let ownerRepo: { owner: string; repo: string } | undefined;
   try {
     ownerRepo = reportOwnerRepo(deps, root);
