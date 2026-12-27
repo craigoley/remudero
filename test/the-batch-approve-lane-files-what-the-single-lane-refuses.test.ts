@@ -22,6 +22,7 @@ import { approveCommand } from "#src/run-task.js";
 import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY, type GitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 // W1-T4706. W1-T4700 routed the SINGLE approve through `fileRatificationDraft` (the stamp and repo
 // re-check, and a PR body naming only the paths written). The BATCH lane still wrote through the
@@ -102,6 +103,26 @@ test("#7608's shape in a batch is refused before anything is minted or written â
   assert.deepEqual(materialized, [], "no member is minted once any member's draft is refused");
   assert.equal(existsSync(join(wt, "plan")), false, "no shard may be written, the valid member's included");
   assert.equal(readFileSync(join(wt, "MASTER-PLAN.md"), "utf8"), masterPlan, "no stamp may be folded");
+});
+
+test("a refused group names every draft that can't be filed, and writes nothing", (t) => {
+  const wt = ownedFixtureDir(t, "t4706-unit").dir;
+  mkdirSync(join(wt, "src", "lib"), { recursive: true });
+  writeFileSync(join(wt, "src", "lib", "ledger.ts"), "");
+  const valid = { proposalId: "P-VALID", ...draftFor("P-VALID", "Rotate the quux ledger for the batch fixture", "src/lib/ledger.ts") };
+  const other = { proposalId: "P-OTHER", ...draftFor("P-OTHER", "Count the snorkel leases for the batch fixture", "src/lib/ledger.ts", "nowhere") };
+  const materialized: string[] = [];
+  let refused: unknown;
+  try {
+    fileRatificationBatch(wt, [other, valid, PAYLOAD_7608], (p) => (materialized.push(p.proposalId), p), { mkdirSync, writeFileSync, readFileSync }, join, KNOWN);
+  } catch (error) {
+    refused = error;
+  }
+  assert.ok(refused instanceof RatificationDraftRefusedError, String(refused));
+  assert.deepEqual([...refused.refusals.keys()], ["P-OTHER", PROPOSAL_7608], "every refused member is named, and the valid one is not");
+  assert.equal(refused.message, [...refused.refusals.values()].join("\n"), "the message holds each member's own answer");
+  assert.deepEqual(materialized, []);
+  assert.equal(existsSync(join(wt, "plan")), false);
 });
 
 test("a joined body keeps every stamp the current body names, adds the joining one once, and ignores other lines", () => {
@@ -354,12 +375,36 @@ test("W1-T18376: one draft that can't be filed is refused by name, and the other
   assert.equal(d.error, undefined, `a refused member is recorded, never thrown; ${String(d.error)}; steps=${steps}`);
   const approved = d.ledger.filter((l) => l.step === "ratify.approved");
   assert.deepEqual(approved.map((l) => l.task_id).sort(), ["P-EACH-A", "P-EACH-B", "P-EACH-C"], `each filed id keeps its own row; steps=${steps}`);
-  const of = (id: string) => approved.find((l) => l.task_id === id)?.branch;
-  assert.equal(of("P-EACH-B"), of("P-EACH-C"), "the half with no bad draft shares one branch");
-  assert.equal(runBranches(d.origin).length, 2, "the bad draft costs one more branch, not one for each id");
+  assert.equal(new Set(approved.map((l) => l.branch)).size, 1, "every good draft shares one branch");
+  assert.equal(runBranches(d.origin).length, 1, "a refused draft costs no extra branch");
   assert.match(String(d.ledger.find((l) => l.task_id === "P-EACH-BAD" && l.step === "approve.error")?.error), /repo "master-plan"/, `the bad one says why; steps=${steps}`);
   const split = d.ledger.filter((l) => l.step === "approve.each_split");
-  assert.deepEqual(split.map((l) => [l.ids, l.groups]), [[4, 2], [2, 2]], `steps=${steps}`);
+  assert.deepEqual(split.map((l) => [l.ids, l.settled, l.groups]), [[4, 1, 1]], `the refused draft is out, and the rest run once more; steps=${steps}`);
+});
+
+test("three drafts that can't be filed are all refused by one run, and the good ones after them still go out in one pull request", async () => {
+  const bad = ["P-BAD-A", "P-BAD-B", "P-BAD-C"], good = ["P-GOOD-A", "P-GOOD-B"];
+  const titles = ["Index the zorble registry", "Trim the wibble cache under a memory squeeze", "Name the frobnicator in its own refusal",
+    "Rotate the quux ledger", "Count the snorkel leases at boot"];
+  const ids = [...bad, ...good];
+  const d = await drive({
+    ids,
+    args: ["--each", ...ids],
+    drafts: Object.fromEntries(ids.map((id, i) => [id, draftFor(id, `${titles[i]!} for the refusals fixture`, "src/lib/ledger.ts", bad.includes(id) ? "master-plan" : "remudero")])),
+    routes: BATCH_ROUTES,
+  });
+  const steps = JSON.stringify(d.ledger.map((l) => [l.step, l.task_id, l.error]));
+  assert.equal(d.error, undefined, `${String(d.error)}; steps=${steps}`);
+  assert.deepEqual(d.ledger.filter((l) => l.step === "ratify.approved").map((l) => l.task_id).sort(), good, `steps=${steps}`);
+  assert.equal(writtenBodies(d.rawCalls, "--method POST").length, 1, "one pull request for all the good drafts");
+  assert.equal(runBranches(d.origin).length, 1, "the refused drafts cost no extra branch");
+  const refusals = d.ledger.filter((l) => l.step === "approve.error" && l.task_id !== "BATCH");
+  assert.deepEqual(refusals.map((l) => l.task_id), bad, `each refused draft has one answer of its own; steps=${steps}`);
+  for (const row of refusals) {
+    assert.ok(String(row.error).startsWith(`rmd approve: refusing to file ${String(row.task_id)} â€” `), String(row.error));
+    for (const other of ids) if (other !== row.task_id) assert.ok(!String(row.error).includes(other), `a draft's answer is about that draft alone; ${String(row.error)}`);
+  }
+  assert.ok(!d.ledger.some((l) => l.step === "approve.each_stopped"), "refused drafts are not read as a fault outside the drafts");
 });
 
 test("W1-T18376: --each takes proposal ids only", async (t) => {
