@@ -1,0 +1,17 @@
+# P101 — minted by R151 (RETRO-1798378741018). Highest prior id was P100 across the records and the MASTER-PLAN index.
+# A census whose corpus is the git index (tracked files only) cannot be satisfied before hand-off by a worker whose
+# commit the harness makes: a new test or a deleted module is invisible to it until after the harness commit, so
+# the worker hands off unverified and asks for a post-commit rerun, and CI is the first reader of the real verdict.
+# R151 evidence (two tasks, one cycle, both merged): W1-T19101 (#24735) asks to "rerun fixture-copy census after the
+# harness commit; its corpus assertions require the new test to be tracked"; W1-T19341 (#24732) asks to "rerun census
+# checks after the harness commits deletions".
+# Distinct from P98 (the branch lags main; the tree is right, the base is old): here the base is current and the
+# verifier reads the index, not the tree. Distinct from P88 (a prescribed verb is unavailable): the verb runs and
+# answers about the wrong tree. Distinct from P92 (a file is outside declared scope): both files were in scope.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
+# its identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P101
+title: 'A census that reads the git index cannot be satisfied by a worker whose commit the harness makes'
+status: open
+falsifier: 'grep: stageBeforeVerify in src/lib/worker.ts'
+source: 'R151 mint; DEBT (31)'
