@@ -35,6 +35,7 @@ function fakeHost(files: Record<string, string | Error> = {}, extra: Partial<Res
   };
   return {
     platform: "linux", list: () => ["1", "42", "self", "sys"],
+    mountinfo: () => "22 1 0:21 / /proc rw - proc proc rw\n",
     read: path => {
       const value = proc[path];
       if (value instanceof Error) throw value;
@@ -148,6 +149,7 @@ test("W1-T12822 criterion 2: the real default /proc scan clears a start no proce
     readFileSync("/proc/self/status", "utf8").match(/^NSpid:[ \t]*(.*)$/m)?.[1]?.trim().split(/[ \t]+/).length === 1;
   // Only a waiter outside the initial namespace has its namespace link and NSpid line injected; every other read is the real /proc.
   const scan = initial ? null : () => scanProcessStarts({
+    mountinfo: () => "22 1 0:21 / /proc rw - proc proc rw\n",
     read: path => path === "/proc/self/ns/pid" ? WAITER_NS : path === "/proc/self/status" ? "NSpid:\t1\n" : readFileSync(path, "utf8"),
   });
   const admission = fixture.admit(scan, { memoryHeadroom: () => 2 * GiB });

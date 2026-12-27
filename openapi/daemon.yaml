@@ -12449,6 +12449,20 @@ components:
                     maxItems: 12
                     items:
                       $ref: "#/components/schemas/ChangeRow"
+                  written:
+                    type: array
+                    description: One entry per finished UTC day with a merge, newest first. The whole text is in that day's body.
+                    maxItems: 7
+                    items:
+                      type: object
+                      required: [day, state]
+                      properties:
+                        day: {type: string, format: date}
+                        state: {type: string, enum: [waiting, nothing, failed, unreadable, written], description: As in `ChangesWrittenDay`.}
+                        reason: {type: string, description: Only for `unreadable`.}
+                        headline: {type: string}
+                        cited: {type: integer, minimum: 1}
+                        changes: {type: integer, minimum: 1}
               - type: object
                 required: [instance, repository, state, reason]
                 properties:
@@ -12469,6 +12483,53 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ChangeRow"
+        written:
+          $ref: "#/components/schemas/ChangesWrittenDay"
+          description: Only on a finished day.
+
+    ChangesWrittenDay:
+      description: >
+        The text a small model wrote about one finished day (src/lib/changes-summary.ts; W1-T19254), or why there is none.
+        `waiting`: not written yet. `nothing`: only upkeep and plan records merged. `failed`: the calls gave no usable text or
+        reached the cost limit. `unreadable`: a file is stored that holds no whole text.
+      oneOf:
+        - type: object
+          required: [state]
+          properties:
+            state: {type: string, enum: [waiting, nothing, failed]}
+        - type: object
+          required: [state, reason]
+          properties:
+            state: {type: string, enum: [unreadable]}
+            reason: {type: string}
+        - type: object
+          required: [state, headline, themes, check, cited, changes]
+          properties:
+            state: {type: string, enum: [written]}
+            headline: {type: string}
+            themes:
+              type: array
+              minItems: 1
+              items:
+                type: object
+                required: [title, what, prs, impact]
+                properties:
+                  title: {type: string}
+                  what: {type: string}
+                  prs: {type: array, minItems: 1, items: {type: integer, minimum: 1}}
+                  impact: {type: string, enum: [noticeable, internal]}
+            check:
+              type: array
+              description: What a person can try or look at to see that a change works.
+              items:
+                type: object
+                required: [do, why, prs]
+                properties:
+                  do: {type: string}
+                  why: {type: string}
+                  prs: {type: array, minItems: 1, items: {type: integer, minimum: 1}}
+            cited: {type: integer, minimum: 1, description: How many of the day's changes the text names.}
+            changes: {type: integer, minimum: 1, description: The day's merges of kind `change`.}
 
     ChangeRow:
       type: object

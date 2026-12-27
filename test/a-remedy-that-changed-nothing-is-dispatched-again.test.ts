@@ -23,6 +23,7 @@ import {
 import { reviewInputDigest, type CriterionVerdict, type ReviewVerdict } from "#src/lib/review.js";
 import type { Config } from "#src/lib/config.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // W1-T4226: the fix rung reads the live PR body after CI goes green; every runFixRung below
 // injects it through `deps.fetchPrBody` so the rung judges a real body, not the substitute.
@@ -165,7 +166,7 @@ test("an ordinary fix.dispatch records its claim set, and its first exact recurr
     task: { id: TASK_ID, title: "ordinary claim-set producer" },
     prUrl: PR_URL,
     branch: `run-${TASK_ID}-ordinary`,
-    worktreePath: process.cwd(),
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "author-session",
     mount: { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 20_000 },
     settingsFile: "/tmp/rmd-w1-t3309-settings.json",
@@ -270,7 +271,7 @@ test("the first entanglement records its structured cause but opens a prerequisi
     task: { id: TASK_ID, title: "Rule-25 producer" },
     prUrl: PR_URL,
     branch: `run-${TASK_ID}-entangled`,
-    worktreePath: process.cwd(),
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "author-session",
     mount: { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 20_000 },
     settingsFile: "/tmp/rmd-w1-t3309-settings.json",

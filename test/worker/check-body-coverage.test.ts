@@ -8,6 +8,7 @@ import type { Config } from "#src/lib/config.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { bodyCoverageSelfHealCriteria, deriveFixMode, renderFixPrompt } from "#src/lib/prompt-render.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // Recorded round shape (PR #13946): every unmet reason is a proof-keyword gap, none executed_fail.
 const unmet = [{
@@ -180,7 +181,7 @@ test("W1-T10661 criterion 1: a recorded body-coverage round repairs the live Acc
     task: { id: "W1-T10511", title: "Recorded body-coverage round", acceptance: [{ claim: criterion.claim, proof: criterion.proof }] },
     prUrl: "https://github.com/acme/remudero/pull/10511",
     branch: "run-W1-T10511-test",
-    worktreePath: process.cwd(),
+    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
     initialSessionId: "body-coverage-review",
     mount: { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 20000 },
     settingsFile: "/tmp/body-coverage-settings.json",

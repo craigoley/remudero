@@ -6,6 +6,7 @@ import { cpuHistory, foldCpuDays, runCpuWaste, SERVE_THREAD_FLOOR_CORES, type Cp
 import { daemonBoot } from "#src/lib/daemon.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
 import { gitMemoryHistory, MEMORY_WASTE_OFF } from "#src/lib/memory-waste.js";
+import { readServeCpuLevel } from "#src/lib/serve-cpu-level.js";
 import { SERVE_CPU_BUDGET_THREAD_FLOOR_CORES } from "#src/lib/serve-supervisor.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -280,4 +281,18 @@ test("W1-T19182: a landed cut, an open CPU task or an open CPU pull request on t
   assert.equal(await ask("a.ts"), undefined);
   assert.ok(asked("/8/files"));
   assert.ok(!asked("/7/files"));
+});
+
+test("W1-T19215: the loop leaves serve's own level for the hourly alarm, and says when serve grew", async (t) => {
+  const { add, ports, next, stateDir } = fleet(t);
+  const now = (): number => ports.clock!.now();
+  for (let i = 0; i < 4; i++) add();
+  await runCpuWaste(ports);
+  assert.equal(readServeCpuLevel(stateDir, now()), undefined, "four days are no level");
+  for (let i = 0; i < 4; i++) await next();
+  assert.deepEqual(readServeCpuLevel(stateDir, now()), { day: "2026-12-08", cores: 0.2 });
+  await next({ serve: 0.3 });
+  assert.equal(readServeCpuLevel(stateDir, now())!.grew, undefined, "one dear day");
+  await next({ serve: 0.3 });
+  assert.deepEqual(readServeCpuLevel(stateDir, now()), { day: "2026-12-10", cores: 0.2, grew: "serve: thread: read-model is dearer, 378.0 s to 540.0 s each hour, 0.05 cores" });
 });

@@ -58,6 +58,13 @@ export interface RiskJudgeVerdict {
   fault?: RiskJudgeFault;
   /** W1-T19178 — the parts of the judged head an objection rests on and was not shown. */
   needs?: EvidenceAsk[];
+  /** W1-T19179 — the model that gave this answer, which is not the mount's own when routing sent the judge elsewhere. */
+  servedModel?: string;
+}
+
+/** W1-T19179 — what answered a spawn, as exactly as it is known: the served model, the routed one, or only the provider. */
+export function answeringModel(result: Pick<WorkerResult, "servedModel" | "routedModel" | "provider">): string | undefined {
+  return result.servedModel ?? result.routedModel ?? result.provider;
 }
 
 export interface RiskJudgeFault { path: string; line: string; breaks: string }
@@ -340,7 +347,9 @@ export interface RiskJudgeInput {
   computedFacts?: RiskJudgeComputedFacts;
 }
 
-export const RISK_JUDGE_INPUT_VERSION = 3;
+/** 4 (W1-T19179): the decision names the model that answered. A stop from before is judged once more, since nobody can say which
+ *  company's model a second opinion must not come from. */
+export const RISK_JUDGE_INPUT_VERSION = 4;
 
 export interface RiskJudgeLinkFact {
   from: string;
@@ -1670,6 +1679,7 @@ export async function runRiskJudge(
     ...(verdict.availability === undefined ? {} : { availability: verdict.availability }),
     reasons: verdict.reasons,
     confidence: verdict.confidence,
+    ...(verdict.servedModel === undefined ? {} : { served_model: verdict.servedModel }),
     ...(verdict.gateConsequence === undefined ? {} : { gate_consequence: verdict.gateConsequence }),
     ...(verdict.unparseableExcerpt === undefined ? {} : { unparseable_excerpt: verdict.unparseableExcerpt }),
     action: action.kind,
@@ -1999,7 +2009,8 @@ export function realRiskJudge(opts: {
             spawn, log: opts.shadowLog, ...(opts.shadowDecisions === undefined ? {} : { decisions: opts.shadowDecisions }),
           });
         }
-        return outcome.verdict;
+        const servedModel = answeringModel(result);
+        return servedModel === undefined ? outcome.verdict : { ...outcome.verdict, servedModel };
       }
       if (attempt === maxAttempts) {
         // W1-T478: keep the LAST attempt's raw text (the one that actually exhausted the

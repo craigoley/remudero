@@ -4,14 +4,14 @@
  * A small model reads one finished UTC day of one repository from the saved pull request list and answers in JSON.
  * Code keeps only statements that cite pull requests of that day. The result goes to one file per day under the state
  * directory, with each call's tokens and cost. Each repository's own daemon writes its summary, because no daemon can
- * read another's saved list. This is a trial: no view and no page reads the file.
+ * read another's saved list. The `changes` view (changes-view.ts) hands the stored text on, and calls no model.
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import { boardObservationPath, boardSnapshotPath, readRecentMergedRows, recentMergedRowsObservedAt } from "./board-snapshot-cache.js";
-import { changeRow, type ChangeKind, type ChangeRow } from "./changes-view.js";
+import { changeRow, summaryDayPath, summaryDirectory, type ChangeKind, type ChangeRow, type SummaryCheck, type SummaryTheme } from "./changes-view.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -92,14 +92,17 @@ Rules:
 - "noticeable" means a person who uses the product, or who operates the fleet of coding agents, would see a difference. Everything else is "internal".
 - Cite in "prs" every pull request a statement rests on, and only numbers from the list.
 - Say only what the lines say. A merged change is not proven to work and may not be live: never say that a problem is solved, say what the change does. A report or study is a finding, not a change.
+- A time window that ends at 00:00 does not include its last date. Name only the dates it includes.
 - 0 to 4 checks, only for noticeable changes where a mistake would matter. Never invent a screen or a button that the lines do not name.
 - Plain words, active voice, short sentences. No task numbers, file names, function names, setting names or jargon.`;
 
-/** What the model reads for one repository and day, at most `maxBytes`. Only changes are listed; plan records, upkeep and dependency updates are counted. */
+/** What the model reads for one repository and day, at most `maxBytes`. Only changes are listed; plan records, upkeep and
+ *  dependency updates are counted. A day without a change lists its dependency updates, so only upkeep and plan records leave nothing to write about. */
 export function summaryInput(repository: string, day: string, changes: readonly ChangeRow[], maxBytes: number): SummaryInput {
   const folded: SummaryInput["folded"] = {};
-  for (const { kind } of changes) if (kind !== "change") folded[kind] = (folded[kind] ?? 0) + 1;
-  const listed = changes.filter((change) => change.kind === "change").sort((a, b) => b.mergedAt.localeCompare(a.mergedAt) || b.number - a.number);
+  const written: ChangeKind = changes.some(({ kind }) => kind === "change") ? "change" : "dependencies";
+  for (const { kind } of changes) if (kind !== written) folded[kind] = (folded[kind] ?? 0) + 1;
+  const listed = changes.filter((change) => change.kind === written).sort((a, b) => b.mergedAt.localeCompare(a.mergedAt) || b.number - a.number);
   const line = (change: ChangeRow, chars: number): string => {
     const words = change.summary?.text ?? "";
     const about = words.length <= chars ? words : `${words.slice(0, chars)}…`;
@@ -128,8 +131,6 @@ export function summaryInput(repository: string, day: string, changes: readonly 
   return made(listed.slice(0, low), 0);
 }
 
-export interface SummaryTheme { title: string; what: string; prs: number[]; impact: "noticeable" | "internal" }
-export interface SummaryCheck { do: string; why: string; prs: number[] }
 export interface WrittenSummary {
   headline: string;
   themes: SummaryTheme[];
@@ -179,9 +180,6 @@ export interface StoredDay {
   summary?: WrittenSummary;
 }
 
-export const summaryDirectory = (stateDir: string): string => join(stateDir, "changes-summary");
-export const summaryDayPath = (stateDir: string, day: string): string => join(summaryDirectory(stateDir), `${day}.json`);
-
 /** The stored day. An unreadable file throws: read as empty it would hide money already spent. */
 export function readSummaryDay(stateDir: string, day: string): StoredDay | undefined {
   const path = summaryDayPath(stateDir, day);
@@ -202,6 +200,9 @@ export type SummaryAnswer = { started: false; error: string } | { started: true;
 
 export interface SummaryCall { prompt: string; day: string; maxBudgetUsd: number; settings: SummarySettings }
 export type SummaryWriter = (call: SummaryCall) => Promise<SummaryAnswer>;
+
+/** Stored as a day without changes by a writer that did not list its dependency updates yet. */
+const passedOver = ({ state, byRule, input }: StoredDay): boolean => state === "no_changes" && (byRule?.kinds.dependencies ?? 0) > 0 && input?.leftOut === 0;
 
 /** One daemon's own repository and where its saved pull request list and state directory are. */
 export interface SummaryJob {
@@ -254,7 +255,7 @@ export async function writeDaySummary(job: SummaryJob, write: SummaryWriter, clo
   const stateDir = join(job.root, "state");
   // One day more than is written: a call about it may have used part of today's share.
   const kept = days.map((each) => readSummaryDay(stateDir, each));
-  const at = kept.slice(0, SUMMARY_DAYS_BACK).findIndex((each) => each === undefined || each.state === "trying" || each.state === "not_ready");
+  const at = kept.slice(0, SUMMARY_DAYS_BACK).findIndex((each) => each === undefined || each.state === "trying" || each.state === "not_ready" || passedOver(each));
   if (at < 0) {
     wait.doneDay = days[0];
     return "idle";

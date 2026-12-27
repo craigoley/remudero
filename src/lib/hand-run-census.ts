@@ -16,14 +16,19 @@
  *
  * Falsifier: test/hand-run-census.test.ts, test/the-hand-run-census-names-the-verb-not-the-step.test.ts.
  */
+import { basename } from "node:path";
 import { appendLedger, type LedgerLine } from "./ledger.js";
 import { resolveLedgerUnion, type LedgerGrepFsDeps, type LedgerUnionOptions, type LedgerUnionResult } from "./ledger-grep.js";
+import { rotationStampIso } from "./ledger-union.js";
 import { captureFeedback, stageFeedbackCapture, type CaptureFeedbackOptions, type FeedbackEntry } from "./feedback.js";
 
 // ── Reading operator rows out of the union ──────────────────────────────────────────────────
 
-/** Read the whole row population so a non-human majority cannot disappear behind a pre-filter. */
-const HAND_RUN_OPERATOR_LEDGER_PATTERN = /"step"\s*:/;
+/** The population: every step row, so a non-human majority cannot disappear behind a pre-filter. */
+const HAND_RUN_POPULATION_LEDGER_PATTERN = /"step"\s*:/;
+
+/** W1-T19260: the operator rows alone, a pattern the measurement run answers from its kept digests. */
+export const HAND_RUN_OPERATOR_LEDGER_PATTERN = /"actor"\s*:\s*"operator_(?:human|ai)"/;
 
 export type HandRunUnionOptions = LedgerUnionOptions & { keep?: (line: string) => boolean };
 export type HandRunLedgerUnion = (stateDir: string, pattern: RegExp, fsDeps?: LedgerGrepFsDeps, opts?: HandRunUnionOptions) => LedgerUnionResult;
@@ -41,31 +46,37 @@ function lineDigest(line: string): [number, number] {
   return [b % DIGEST_SHARDS, a * 2 ** 21 + (b >>> 11)];
 }
 
-/** W1-T11178: count distinct step rows by a 64-shard FNV digest and keep only operator rows, never the whole union. */
-function operatorRowFilter(): { keep: (line: string) => boolean; population: () => number; called: () => boolean } {
+function isStepRow(line: string): boolean {
+  try {
+    const row: unknown = JSON.parse(line);
+    return row !== null && typeof row === "object" && typeof (row as { step?: unknown }).step === "string";
+  } catch {
+    return false; // a torn row cannot establish an actor's share of the population
+  }
+}
+
+/** W1-T11178: count distinct step rows by a 64-shard FNV digest, keeping no line. Undefined when a file could not be read. */
+function stepRowPopulation(read: (keep: (line: string) => boolean) => LedgerUnionResult): number | undefined {
   const seen = Array.from({ length: DIGEST_SHARDS }, () => new Set<number>());
   let population = 0;
   let called = false;
-  const keep = (line: string): boolean => {
+  const union = read((line) => {
     called = true;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return false; // a torn row counts in neither the population nor the operator rows, as before
+    if (!isStepRow(line)) return false;
+    const [shard, value] = lineDigest(line);
+    if (!seen[shard].has(value)) {
+      seen[shard].add(value);
+      population += 1;
     }
-    if (parsed === null || typeof parsed !== "object") return false;
-    const row = parsed as { step?: unknown; actor?: unknown };
-    if (typeof row.step === "string") {
-      const [shard, value] = lineDigest(line);
-      if (!seen[shard].has(value)) {
-        seen[shard].add(value);
-        population += 1;
-      }
-    }
-    return row.actor === "operator_human" || row.actor === "operator_ai";
-  };
-  return { keep, population: () => population, called: () => called };
+    return false;
+  });
+  if (!union.ok) return undefined;
+  return called ? population : union.matches.filter(isStepRow).length;
+}
+
+/** The newest archive's own stamp: a read bounded by it opens that archive and the live file only. */
+function newestRotationStamp(archiveFiles: readonly string[]): string | undefined {
+  return archiveFiles.map((path) => rotationStampIso(basename(path))).filter((stamp) => stamp !== undefined).sort().at(-1);
 }
 
 /** One operator-authored ledger row, narrowed to the fields session-mining needs. `verb` is the
@@ -260,27 +271,28 @@ export function censusHandRuns(
   ledgerUnion: HandRunLedgerUnion = resolveLedgerUnion,
   opts: { dayFloor?: number; fsDeps?: LedgerGrepFsDeps } = {},
 ): HandRunCensusResult {
-  const filter = operatorRowFilter();
-  const union = ledgerUnion(stateDir, HAND_RUN_OPERATOR_LEDGER_PATTERN, opts.fsDeps, { keep: filter.keep });
-  if (!union.ok) {
-    return {
-      status: "refused",
-      refusedReason: `ledger corpus incomplete under ${union.stateDir} (${union.archiveCount} archive(s), ${union.unread.length} unread)`,
-    };
-  }
-  const rows = parseOperatorLedgerRows(union.matches);
+  const incomplete = (union: LedgerUnionResult): HandRunCensusResult => ({
+    status: "refused",
+    refusedReason: `ledger corpus incomplete under ${union.stateDir} (${union.archiveCount} archive(s), ${union.unread.length} unread)`,
+  });
+  const operators = ledgerUnion(stateDir, HAND_RUN_OPERATOR_LEDGER_PATTERN, opts.fsDeps);
+  if (!operators.ok) return incomplete(operators);
+  const rows = parseOperatorLedgerRows(operators.matches);
   if (rows.length === 0) {
     return { status: "refused", refusedReason: "no actor-stamped operator row found in the ledger union yet" };
   }
-  const population = filter.called() ? filter.population() : union.matches.filter((raw) => {
-    try {
-      const line = JSON.parse(raw);
-      return line !== null && typeof line === "object" && typeof line.step === "string";
-    } catch (error) {
-      // A torn row cannot establish an actor's share of the population.
-      return false;
+  // W1-T19260: the newest archive and the live file are part of the population. Once they alone outnumber
+  // twice every operator row there is, no older archive can change the answer, so none is opened.
+  const sinceTs = newestRotationStamp(operators.archiveFiles);
+  if (sinceTs !== undefined) {
+    const recent = stepRowPopulation((keep) => ledgerUnion(stateDir, HAND_RUN_POPULATION_LEDGER_PATTERN, opts.fsDeps, { sinceTs, keep }));
+    if (recent !== undefined && rows.length * 2 < recent) {
+      return { status: "refused", refusedReason: `mostly non-human ledger input: ${rows.length} operator rows of at least ${recent}` };
     }
-  }).length;
+  }
+  let whole: LedgerUnionResult | undefined;
+  const population = stepRowPopulation((keep) => (whole = ledgerUnion(stateDir, HAND_RUN_POPULATION_LEDGER_PATTERN, opts.fsDeps, { keep })));
+  if (population === undefined) return incomplete(whole!);
   if (rows.length * 2 < population) {
     return { status: "refused", refusedReason: `mostly non-human ledger input: ${rows.length} operator rows of ${population}` };
   }

@@ -142,6 +142,7 @@ identity, a test slot, native memory admission and room for the bounded image pl
 output. It runs serially with no discovery/full-suite fallback. A fixed-capacity disk image bounds
 fixture growth, and an inherited native sandbox denies writes outside it, dependency payload
 writes and networking. An incompatible test fails; it is not silently rerun unsandboxed.
+The low-footprint run also judges the branch's commit trailers as the full author path does, after publication identity and before any scratch image or test slot; a refused or unreadable judgment refuses the run.
 
 The separate `coverage/author-low-footprint-*/receipt.json` records `scoped-pass`, never full-author
 PASS. Default static/affected selection and full-author assurance remain NOT RUN; hosted full-suite,

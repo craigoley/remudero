@@ -34,7 +34,7 @@ const LANE_CATEGORIES: Readonly<Record<string, PublicCategory | null>> = {
   triage: "diagnosis-triage", diagnose: "diagnosis-triage",
   containment: null, isolation: null, "worker-smoke": null,
   // Routing-config rows with no public category.
-  recon: null, manual: null, retro: null, architect: null, judge: null, "machine-filing-judge": null,
+  recon: null, manual: null, retro: null, architect: null, judge: null, "machine-filing-judge": null, "risk-second-opinion": null,
 };
 
 /** A mount row is spelled with `_` (inbox_draft) and a ledger lane with `-` (inbox-draft); both read one entry. */
