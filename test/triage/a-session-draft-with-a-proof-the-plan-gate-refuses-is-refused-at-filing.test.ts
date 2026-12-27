@@ -8,7 +8,7 @@ import { readQueuedFeedbackRecords, stagedTaskFiles } from "#src/lib/feedback-la
 import { runSessionDraftPass, type SessionDraftPorts } from "#src/lib/triage-session-drafts.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
-async function pass(t: TestContext, proof = "grep-absent: obsolete counter in src/hud.ts") {
+async function pass(t: TestContext, proof = "manual-free check: the report quotes the title of the test at test/serve-orphan-teardown.test.ts") {
   const { dir: root } = ownedFixtureDir(t, "session-draft-plan-gate");
   mkdirSync(join(root, "plan"), { recursive: true });
   writeFileSync(join(root, "plan/tasks.yaml"), "[]\n");
