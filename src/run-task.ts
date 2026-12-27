@@ -2,7 +2,7 @@ import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementA
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import { copySourceIntoLane } from "./lib/architect-source-copy.js";
 import { copyPlayReportIntoLane } from "./lib/play-reports.js";
-import { readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
+import { defaultOpsCatalogApi, readLastGoodOpsCatalogSnapshot, type OpsCatalogApi, type OpsCatalogBoundsIo, type OpsCatalogSnapshot } from "./lib/ops-catalog-source.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./lib/escalation-referent.js";
 import { catalogOrigins, openFilingOf } from "./lib/catalog-origins.js";
 import { operatorReleaseContractChanged, operatorReleasePin, qualifyReleaseEvidence, readReleaseLedgerLines, releaseContractPins, type ReleaseEvidence } from "./lib/operator-release.js";
@@ -1662,6 +1662,8 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
 } from "./lib/risk-judge.js";
+import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
+import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
 import { newRiskStopCheckLane, settleRiskStop, startRiskStopCheck, type RiskStopCheckLane, type RiskStopCheckPorts, type RiskStopFiling } from "./lib/risk-stop-check.js";
 import { liveReviewFollowUpFilingPorts } from "./lib/review-follow-up-filing.js";
@@ -3033,6 +3035,8 @@ export function handedOffHeadRiskJudge(
     const spend = riskJudgeSpendCollector();
     let viewRead: Promise<RiskJudgeChangeView> | undefined;
     const readViewOnce = (): Promise<RiskJudgeChangeView> => (viewRead ??= (async () => readChangeView(pr.prUrl))());
+    let ruledOn: string | undefined;
+    const headFiles = pullRequestHeadFiles(pr.prUrl, pr.headSha);
     return {
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
@@ -3056,6 +3060,8 @@ export function handedOffHeadRiskJudge(
         },
         // W1-T17543: what the judge would otherwise doubt, checked: the diff's links at origin/main in the code checkout, and
         // the task's dependencies in the merged-task projection the daemon writes. Same change view; no GitHub call.
+        headFiles,
+        captureInput: () => (ruledOn === undefined ? undefined : captureSettledRiskInput({ stateDir: dirname(ledgerPath), repoRoot }, ruledOn)),
         computedFacts: async () => riskJudgeComputedFacts({
           view: await readViewOnce(),
           dependsOn: task?.depends_on ?? [],
@@ -3077,7 +3083,7 @@ export function handedOffHeadRiskJudge(
             if (result.notStarted !== undefined) throw new WorkerNotStartedError(result.notStarted);
             return result;
           };
-          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log })(judged);
+          return realRiskJudge({ mount, cwd: config.root, settingsFile, spawn: guarded, spend, signal, shadowLog: log, onRuled: (prompt) => { ruledOn = prompt; } })(judged);
         },
         escalate: (verdict, action) =>
           escalateImpl(
@@ -24360,7 +24366,9 @@ interface LifetimeReplayWindow {
   seen: Set<string>;
 }
 
-export const MAX_LIFETIME_ARCHIVE_START_IDENTITIES = 4_096; // BACKSTOP: resident joins and per-task identities retain the live-only refusal.
+export const MAX_LIFETIME_ARCHIVE_START_IDENTITIES = 4_096; // BACKSTOP: one task's starts; more of them retain the live-only refusal.
+/** BACKSTOP: every task that ever started, and every ending that waits for its start, across all tasks. */
+export const MAX_LIFETIME_RESIDENT_KEYS = 16_384;
 
 type LifetimeArchiveHistoryUnavailableReason =
   | "archive_unreadable"
@@ -24397,7 +24405,7 @@ function replayedLifetimeLedgerLine(
 }
 
 function lifetimeAccounting(onUnavailable?: (failure: LifetimeIndexFailure) => void) {
-  const indexed = createIndexedLifetimeAccounting(MAX_LIFETIME_ARCHIVE_START_IDENTITIES, { onUnavailable });
+  const indexed = createIndexedLifetimeAccounting(MAX_LIFETIME_ARCHIVE_START_IDENTITIES, { residentKeys: MAX_LIFETIME_RESIDENT_KEYS, onUnavailable });
   return {
     record: (row: Record<string, unknown>) => indexed.record(row, lifetimeStartIdentity(row),
       row.step === "verdict" && streakRefusal(row) !== undefined),
@@ -37013,7 +37021,7 @@ export async function improvementActionCommand(rest: string[], deps: Partial<typ
 }
 
 export async function inboxCommand(rest: string[], deps: { config?: Config; github?: GitHub; draftBatch?: typeof draftProposalBatch;
-  readInboxCatalog?: PanelGraphDeps["readInboxCatalog"] } = {}): Promise<number> {
+  readInboxCatalog?: PanelGraphDeps["readInboxCatalog"]; opsCatalogApi?: OpsCatalogApi } = {}): Promise<number> {
   const badArg = unknownArgError("inbox", rest, [], ["--dry-run"]);
   if (badArg) {
     console.error(badArg + "\n" + usageOf("inbox"));
@@ -37028,7 +37036,14 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
   const { owner, repo } = instancePlan.target ?? resolveOwnerRepo();
 
   // W1-T12715: tasks held for an operator answer come first; the console reads the same gates.
-  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: deps.readInboxCatalog });
+  // W1-T15970: one ops-catalog read per invocation, shared by the task listing and the ask classification below.
+  // Its own reader: serve's shared one answers from a kept read for minutes, so an unreadable catalog would still list.
+  const opsApi = deps.opsCatalogApi ?? defaultOpsCatalogApi();
+  const catalogRead = deps.readInboxCatalog ?? ((pub: () => Plan | undefined) => readBoardCatalogs(pub, dirname(ledgerPath), opsApi));
+  const inboxCatalog = await catalogRead(() => plan);
+  const readInboxCatalogOnce: NonNullable<PanelGraphDeps["readInboxCatalog"]> = async () => inboxCatalog;
+  const tasks = await catalogTasksForVerb(plan, { stateDir: dirname(ledgerPath), readCatalog: readInboxCatalogOnce,
+    api: opsApi, composedRead: deps.readInboxCatalog === undefined });
   const held = renderHeldTaskQuestions([
     ...projectHeldTaskQuestionGates(plan.tasks, taskInputAnswerWithLedger(repoRoot, ledgerPath), `${owner}/${repo}`),
     // An ops answer can stay in instance state without copying it to the public question store.
@@ -37069,7 +37084,7 @@ export async function inboxCommand(rest: string[], deps: { config?: Config; gith
 
   const deriveDeps: DeriveDeps = { ledgerPath, github: deps.github ?? buildBatchedGithub(owner, repo) };
   // W1-T15105: an ask for an ops-catalog task is judged on that task, as serve's Inbox judges it.
-  const askPlan = await readAskTaskPlan(plan, proposals, dirname(ledgerPath), deps.readInboxCatalog);
+  const askPlan = await readAskTaskPlan(plan, proposals, dirname(ledgerPath), readInboxCatalogOnce);
   const { isMerged, depsUnobservable } = buildDepsReadinessAccessors(askPlan, deriveDeps);
   const openProposalIds = new Set(proposals.map((p) => p.id));
   // W1-T190: re-derive "already ratified" from the ledger on every `rmd inbox` pass, never

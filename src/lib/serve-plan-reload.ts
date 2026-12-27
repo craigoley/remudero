@@ -221,6 +221,8 @@ export type BoardCatalogSummary =
 export type BoardCatalogContext = BoardCatalogSummary & {
   readonly plan?: Plan;
   readonly publicPlan?: Plan;
+  /** Ops plan retained only for the legacy task-list projection when composition refuses. */
+  readonly opsPlan?: Plan;
   readonly opsIds: ReadonlySet<string>;
 };
 
@@ -229,8 +231,8 @@ export type BoardCatalogContext = BoardCatalogSummary & {
 const boardCatalogs = new WeakMap<Plan, Map<string, BoardCatalogContext>>();
 
 function catalogContext(summary: BoardCatalogSummary, publicPlan?: Plan, plan = publicPlan,
-  opsIds: ReadonlySet<string> = new Set()): BoardCatalogContext {
-  Object.defineProperties(summary, { plan: { value: plan }, publicPlan: { value: publicPlan }, opsIds: { value: opsIds } });
+  opsIds: ReadonlySet<string> = new Set(), opsPlan?: Plan): BoardCatalogContext {
+  Object.defineProperties(summary, { plan: { value: plan }, publicPlan: { value: publicPlan }, opsPlan: { value: opsPlan }, opsIds: { value: opsIds } });
   return Object.freeze(summary) as BoardCatalogContext;
 }
 
@@ -294,7 +296,8 @@ export async function readBoardCatalogs(readPublic: () => Plan | undefined, stat
 }
 
 function composeBoardCatalog(primary: Plan, ops: Plan, observedAt: string): BoardCatalogContext {
-  const refused = (reason: string): BoardCatalogContext => catalogContext({ outcome: "unreadable", observedAt, reason }, primary);
+  const refused = (reason: string): BoardCatalogContext => catalogContext({ outcome: "unreadable", observedAt, reason }, primary,
+    undefined, new Set(), ops);
   const opsIds = new Set<string>();
   const inFlight = new Set<string>();
   for (const opsTask of ops.tasks) {
