@@ -33,7 +33,7 @@ import {
 } from "./plan.js";
 import { loadPlanIndex, type PlanIndex, type PlanIndexEntry } from "./plan-index.js";
 import { threadPlanPin, threadStrictPlan } from "./thread-plan.js";
-import { readBoardCatalogs, type BoardCatalogContext, type PlanSourceOutcome } from "./serve-plan-reload.js";
+import { readBoardCatalogs, serveBoardCatalogs, type BoardCatalogContext, type PlanSourceOutcome } from "./serve-plan-reload.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import {
   buildLedgerIndex,
@@ -440,8 +440,9 @@ export function buildFeedbackInboxRoute(deps: PanelGraphDeps, readPlanSnapshot?:
       }
       // The entries and a fresh plan parse come off-thread when serve wired a worker (W1-T4454). Fail-soft:
       // an unreadable plan degrades to no discharge flags, never a 500 over a decoration.
-      const snapshot = readPlanSnapshot?.();
-      const input = { root: deps.root, planPath: deps.planPath, ...(snapshot ? { taskOrigins: taskOriginsOf(snapshot) } : {}) };
+      const publicPlan = readPlanSnapshot?.();
+      const snapshot = publicPlan && consolePanelPlan(deps, publicPlan);
+      const input = { root: deps.root, planPath: deps.planPath, ledgerPath: deps.ledgerPath, ...(snapshot ? { taskOrigins: taskOriginsOf(snapshot) } : {}) };
       let projected = deps.projectFeedback ? await deps.projectFeedback(input) : computeFeedbackProjectionSync(input);
       if (!projected.ok) {
         deps.logProjection?.("serve.projection_worker_fallback", { route: "/v1/feedback", reason: projected.reason });
@@ -752,7 +753,7 @@ export function buildTraceRoute(deps: PanelGraphDeps, readPlanSnapshot?: () => P
         return;
       }
 
-      const plan = readPanelPlan(deps, readPlanSnapshot);
+      const plan = consolePanelPlan(deps, readPanelPlan(deps, readPlanSnapshot));
       const ledgerLines = readLedgerLines(deps.ledgerPath);
       const task = plan.byId.get(id);
 
@@ -876,8 +877,12 @@ function parseMaxParam(url: URL): { max?: number } | { error: string } {
   return { max: n };
 }
 
-/** The one read-model boundary shared by the three console routes W1-T3415 owns. The snapshot
- * travels as a separate read-builder capability, never through the write-route dependency bag. */
+function consolePanelPlan(deps: PanelGraphDeps, plan: Plan): Plan {
+  const catalog = serveBoardCatalogs({ plan, ledgerPath: deps.ledgerPath });
+  return catalog?.outcome === "ok" ? catalog.plan ?? plan : plan;
+}
+
+/** The read snapshot stays a separate capability from the write-route dependencies. */
 function readPanelPlan(deps: PanelGraphDeps, readPlanSnapshot?: () => Plan): Plan {
   return readPlanSnapshot?.() ?? loadPlan(deps.planPath);
 }
@@ -1478,7 +1483,7 @@ export function buildOperatorActivityRoute(deps: PanelGraphDeps, readPlanSnapsho
         return;
       }
       try {
-        const plan = readPanelPlan(deps, readPlanSnapshot);
+        const plan = consolePanelPlan(deps, readPanelPlan(deps, readPlanSnapshot));
         const activities = await newestActivityRows(deps.ledgerPath, liveLedger, rotations);
         const projection = projectPlan(plan, {
           ledgerPath: deps.ledgerPath,
@@ -1910,7 +1915,7 @@ export function buildPlanViewRoute(deps: PanelGraphDeps, readPlanSnapshot?: () =
         sendJson(res, 200, { planSource, progress: { unknown: true, unavailableReason: `plan_source_unavailable: ${planSource.failure.reason}` }, sections: [], frontier: [] });
         return;
       }
-      const plan = readPanelPlan(deps, readPlanSnapshot);
+      const plan = consolePanelPlan(deps, readPanelPlan(deps, readPlanSnapshot));
       const projection = projectPlan(plan, { ledgerPath: deps.ledgerPath, github: deps.statusGithub, writeCreditStore: SERVE_KEEPS_CREDITS_IN_MEMORY });
       const isMerged: MergedSet = (id) => projection.get(id)?.merged ?? false;
       const progress = computePlanProgress(plan, projection, deps.statusGithub, progressCache);

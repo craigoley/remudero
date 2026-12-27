@@ -4935,20 +4935,25 @@ export function writeRatificationShards(
 
 /** W1-T4700: `rmd approve` refused a materialized fragment that fails the draft linter WITH its stamp. */
 export class RatificationDraftRefusedError extends RmdError {
-  constructor(proposalId: string, violations: readonly string[]) {
-    super("plan", 1, `rmd approve: refusing to file ${proposalId} — ${violations.join("; ")}`, { proposalId, violations });
+  /** Every draft this run refused, with the words a run over that draft alone would use. */
+  readonly refusals: ReadonlyMap<string, string>;
+  constructor(proposalId: string, violations: readonly string[], others: ReadonlyMap<string, readonly string[]> = new Map()) {
+    const refusals = new Map([[proposalId, violations] as const, ...others].map(([id, why]) =>
+      [id, `rmd approve: refusing to file ${id} — ${why.join("; ")}`]));
+    super("plan", 1, [...refusals.values()].join("\n"), { proposalId, violations });
     this.name = "RatificationDraftRefusedError";
+    this.refusals = refusals;
   }
 }
 
-/** Throws {@link RatificationDraftRefusedError} unless the repaired fragment lints clean WITH its stamp (#7608). */
-export function assertRatificationDraftFileable(
+/** Why the repaired fragment does not lint clean WITH its stamp (#7608); empty when it does. */
+function ratificationDraftViolations(
   fragmentYaml: string,
   proposalId: string,
   stampLine: string,
   knownRepos: ReadonlySet<string> | undefined,
-  worktreePath = process.cwd(),
-): void {
+  worktreePath: string,
+): string[] {
   const facts = checkoutRepoFacts(worktreePath);
   const relinted = relintRatificationFragment(fragmentYaml, proposalId, facts);
   const linted = lintDraftedFragment(relinted.ok ? relinted.fragmentYaml : fragmentYaml, proposalId, stampLine, knownRepos,
@@ -4957,6 +4962,18 @@ export function assertRatificationDraftFileable(
     facts.pathExistsAtBase, facts.baseTestTitles);
   const violations = linted.map((v) => `[${v.check}] ${v.message}`);
   if (!relinted.ok && violations.length === 0) violations.push(relinted.reason);
+  return violations;
+}
+
+/** Throws {@link RatificationDraftRefusedError} unless the draft can be filed as it stands. */
+export function assertRatificationDraftFileable(
+  fragmentYaml: string,
+  proposalId: string,
+  stampLine: string,
+  knownRepos: ReadonlySet<string> | undefined,
+  worktreePath = process.cwd(),
+): void {
+  const violations = ratificationDraftViolations(fragmentYaml, proposalId, stampLine, knownRepos, worktreePath);
   if (violations.length > 0) throw new RatificationDraftRefusedError(proposalId, violations);
 }
 
@@ -4996,7 +5013,7 @@ export function ratificationPrBody(
 }
 
 /** W1-T4706: every batch member is checked before any mint or write, then filed by {@link fileRatificationDraft}.
- *  Returns all paths written. */
+ *  Returns all paths written. One refusal names every member that can't be filed, not only the first. */
 export function fileRatificationBatch(
   worktreePath: string,
   payloads: readonly RatificationPayload[],
@@ -5006,7 +5023,10 @@ export function fileRatificationBatch(
   knownRepos: ReadonlySet<string> | undefined = knownPlanRepos(worktreePath),
   factsRoot = worktreePath,
 ): { writtenPaths: string[]; filedIds: string[] } {
-  for (const p of payloads) assertRatificationDraftFileable(p.fragmentYaml, p.proposalId, p.stampLine, knownRepos, factsRoot);
+  const [firstRefused, ...othersRefused] = payloads
+    .map((p) => [p.proposalId, ratificationDraftViolations(p.fragmentYaml, p.proposalId, p.stampLine, knownRepos, factsRoot)] as const)
+    .filter(([, violations]) => violations.length > 0);
+  if (firstRefused) throw new RatificationDraftRefusedError(...firstRefused, new Map(othersRefused));
   const written = new Set<string>();
   const filedIds: string[] = [];
   for (const payload of payloads) {

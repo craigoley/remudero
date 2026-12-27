@@ -2,14 +2,15 @@
  * W1-T18376: `rmd approve --each <id> <id> …` files what it can in one pull request, and settles every id on its own.
  *
  * A named batch files all or nothing: one draft that can't be filed throws before the push, and the others are not
- * filed either. A person who typed the ids can drop the bad one. The fleet's own lane can't, so here a run that fails
- * before anything is pushed is tried again in two halves, down to one id, whose own approve then records why.
+ * filed either. A person who typed the ids can drop the bad one. The fleet's own lane can't, so here the drafts a failed
+ * run names as refused are settled, and the rest run again together. A run that fails before anything is pushed and
+ * names no draft is tried again in two halves, down to one id, whose own approve then records why.
  */
 
 export interface ApproveEachPorts {
   /** One `rmd approve` over these ids. `pushed` says a branch reached GitHub, so trying again could file an id twice. */
   approve: (ids: readonly string[]) => Promise<{ code: number; pushed: boolean }>;
-  /** Which of these ids this run has already recorded as approved or refused. */
+  /** Which of these ids have a recorded answer already: approved, or refused. */
   settled: (ids: readonly string[]) => ReadonlySet<string>;
   note: (step: string, extra: Record<string, unknown>) => void;
 }
