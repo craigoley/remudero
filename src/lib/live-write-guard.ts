@@ -150,7 +150,21 @@ export function assertConfigPathNotLive(
   }: { operatorHome?: () => string; argv1?: string } = {},
 ): void {
   if (!isTestRunner(env) && !/\.test\.[cm]?[jt]sx?$/.test(basename(argv1 ?? ""))) return;
-  if (canonicalCandidate(path) === canonicalCandidate(join(operatorHome(), ".config", "remudero", "config.json"))) {
+  const operatorConfig = join(operatorHome(), ".config", "remudero", "config.json");
+  if (resolve(path) === resolve(operatorConfig)) {
+    throw new LiveWriteBlockedError("instance-config", `W1-T14116: ${path} is the operator's own config`);
+  }
+  const candidate = canonicalCandidate(path);
+  let canonicalOperatorConfig: string;
+  try {
+    canonicalOperatorConfig = canonicalCandidate(operatorConfig);
+  } catch (error) {
+    // A restricted host may deny stat access to the account config. Direct paths still
+    // compare safely after normalization; canonicalize when the filesystem permits it.
+    if ((error as NodeJS.ErrnoException)?.code !== "EACCES") throw error;
+    canonicalOperatorConfig = resolve(operatorConfig);
+  }
+  if (candidate === canonicalOperatorConfig || candidate === resolve(operatorConfig)) {
     throw new LiveWriteBlockedError("instance-config", `W1-T14116: ${path} is the operator's own config`);
   }
 }
