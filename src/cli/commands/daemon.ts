@@ -243,7 +243,7 @@ export function daemonDrainedQueueDeps(ctx: {
     drainedQueuePlan: drainedQueuePlanner({
       repository, stateDir, notesRunRecorded: () => productNotesRunRecorded(stateDir), checkout: ctx.checkout, ledgerPath: ctx.ledgerPath,
       findProduct: () => findRegisteredProduct(ctx.root, ctx.operatorUserIds().map((id) => `operator:${id}`), repository),
-      proposeProduct: (actor, command, nextTasks) => operations.execute(actor, command, nextTasks),
+      proposeProduct: (...request) => operations.execute(...request),
       gateway: ctx.gateway, expand,
     }),
   };
