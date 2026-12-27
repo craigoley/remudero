@@ -1196,3 +1196,17 @@ export async function readOtherOpenPrForTask(
   }
   return filesError === undefined ? { state: "none" } : { state: "unreadable", error: filesError };
 }
+
+/** The owned run-task publication row binds delivery spend to a PR. The same producer can adopt a
+ * PR and reads the local head after publication, so this receipt cannot attest the initial head. */
+export function repositoryFlowPublication(row: Record<string, unknown>) {
+  if (row.step !== "pr.opened" || row.lane !== "run-task" || row.plan_only === true) return undefined;
+  const { pr_url: url, task_id: task, run_id: run } = row;
+  if (typeof url !== "string" || typeof task !== "string" || typeof run !== "string" ||
+      task.length > 160 || !TASK_ID_SHAPE.test(task) || run.length === 0 || run.length > 160) return undefined;
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)$/.exec(url);
+  if (!match || match[1]!.length > 240) return undefined;
+  const prNumber = Number(match[2]);
+  if (!Number.isSafeInteger(prNumber)) return undefined;
+  return { repository: match[1]!, prNumber, task, run };
+}

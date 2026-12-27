@@ -22,7 +22,7 @@ import { CODE_HEALTH_VIEW_NAME, createCodeHealthView } from "./code-health-view.
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { AGENT_QUALIFICATION_GENERATION, AGENT_VIEW_NAME, createAgentView } from "./agent-view.js";
 import { ANALYTICS_VIEW_NAME, ANALYTICS_SOURCE_CONSOLE_V1, createAnalyticsView, type HostModelApprovalConfig } from "./analytics-view.js";
-import { captureRepositoryFlow } from "./repository-flow.js";
+import { captureRepositoryFlow, unavailableRepositoryFlow, type RepositoryFlow } from "./repository-flow.js";
 import { createGithubKeepWarm, type GithubKeepWarm } from "./github-refresh-pacer.js";
 import { ghIssueGateway, tryEscalate, type EscalateDeps, type Escalation, type IssueGateway } from "./escalate.js";
 import { createHostView, HOST_VIEW_NAME, hostViewConfig, type HostViewConfig } from "./host-view.js";
@@ -3531,7 +3531,13 @@ export function runReadModelWorker(
       if (stopRequested()) return;
       const instance = data.instances.find(i => i.name === write.instance);
       if (!write.ok || !instance || !write.bodies.some(body => body.name === ANALYTICS_SOURCE_CONSOLE_V1)) return views.snapshot(write);
-      const repositoryFlow = await captureRepositoryFlow(dirname(instance.ledgerDir), instance.ledgerDir, instance.repo, clock);
+      let repositoryFlow: RepositoryFlow | undefined;
+      try {
+        repositoryFlow = await captureRepositoryFlow(instance.boardRoot ?? dirname(instance.ledgerDir), instance.ledgerDir, instance.repo, clock);
+      } catch (error) {
+        log("read_model.repository_flow_failed", { instance: instance.name, kind: error instanceof Error ? error.name : "unknown" });
+        if (instance.repo) repositoryFlow = unavailableRepositoryFlow(instance.repo, clock.iso());
+      }
       if (stopRequested()) return;
       views.snapshot({ ...write, bodies: write.bodies.map(body => body.name === ANALYTICS_SOURCE_CONSOLE_V1
         ? { ...body, body: { ...(body.body as object),
