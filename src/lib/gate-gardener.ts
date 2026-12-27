@@ -501,6 +501,8 @@ type DefuseVerdict = "confirmed" | "shifted_passed" | "control_failed";
 
 export interface ShiftedSuiteMeasurement { passed: boolean; pass: number; tests: number; failing?: string[] }
 interface ShiftedSuiteOptions {
+  /** Include the per-test failure names in a measured result. */
+  includeFailing?: boolean;
   execFile?: (command: string, args: string[], options: {
     cwd: string; env: NodeJS.ProcessEnv; encoding: "utf8"; stdio: "pipe"; timeout: number; maxBuffer: number;
   }) => string;
@@ -597,6 +599,7 @@ export function runSuiteShifted(repoRoot: string, file: string, shiftDays: numbe
 export function runSuiteShifted(repoRoot: string, file: string, shiftDays: number, {
   execFile = execFileSync,
   measure = false,
+  includeFailing = false,
 }: ShiftedSuiteOptions & { measure?: boolean } = {}): ShiftedSuiteMeasurement | boolean {
   const { judge, status, output, tap, verdict, agree } = runShiftedChild(repoRoot, [file], shiftDays, () => [], execFile);
   const { tests, pass, fail, cancelled, skipped, todo } = tap;
@@ -611,7 +614,8 @@ export function runSuiteShifted(repoRoot: string, file: string, shiftDays: numbe
   if (!verdict.complete && (status === 0 || verdict.reported !== verdict.given)) {
     throw new Error(`the run reaches no verdict: ${judge.describeJudgedRun("defuse", verdict, { prefix: "test-judge" })}`);
   }
-  const measurement = { passed: status === 0, pass, tests, failing: topLevelTapFailures(output).map((failure) => failure.test) };
+  const measurement: ShiftedSuiteMeasurement = { passed: status === 0, pass, tests };
+  if (includeFailing) measurement.failing = topLevelTapFailures(output).map((failure) => failure.test);
   return measure ? measurement : measurement.passed;
 }
 

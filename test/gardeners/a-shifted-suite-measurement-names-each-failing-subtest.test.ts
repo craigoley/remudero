@@ -12,6 +12,7 @@ function measuredTap(lines: string[], pass: number, fail: number, skipped = 0, t
   const output = ["TAP version 13", ...lines, `# tests ${tests}`, `# pass ${pass}`,
     `# fail ${fail}`, "# cancelled 0", `# skipped ${skipped}`, `# todo ${todo}`, ""].join("\r\n");
   return runSuiteShiftedMeasured(REPO_ROOT, HEARTBEAT, 7, {
+    includeFailing: true,
     execFile: (_command, args, options) => {
       const destination = args.find((arg) => arg.startsWith("--test-reporter-destination=") && arg.endsWith("tally.json"));
       assert.ok(destination);
@@ -43,7 +44,7 @@ test("W1-T17533 criterion 2: an all-green shifted measurement reports failing as
 });
 
 test("W1-T17533 criterion 3: the default executor runs a real shifted heartbeat child", () => {
-  const result = runSuiteShiftedMeasured(REPO_ROOT, HEARTBEAT, 7);
+  const result = runSuiteShiftedMeasured(REPO_ROOT, HEARTBEAT, 7, { includeFailing: true });
   assert.deepEqual(result, { passed: true, pass: 7, tests: 7, failing: [] });
 });
 
