@@ -1,3 +1,4 @@
+import { logText } from "./lib/log-text.js";
 import { isImprovementBoundProposal, isReviewedImprovementDraft, runImprovementAction, type ImprovementPlanReceipt } from "./lib/improvement-thread.js";
 import { compositionHoldEdge, findReleasePlanInCatalogs, findTaskInCatalogs, catalogTaskContract, opsFixTaskContextDigest, loadLocalReleasePlan, readVerifyHumanCadencePlan, type TaskLookupOptions } from "./lib/task-lookup.js";
 import { copySourceIntoLane } from "./lib/architect-source-copy.js";
@@ -12211,14 +12212,14 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
       fetchLifecycle: () => fetchPrLifecycle(view.url, deps.gh ?? ghJson, DEP_REVIEW_ENGINE_REVISION),
     });
     if (!posted.posted) {
-      console.log(`no remudero-review posted (refused: ${posted.reason}): ${view.url}`);
+      console.log(`no remudero-review posted (refused: ${logText(posted.reason)}): ${logText(view.url)}`);
       return 1;
     }
     if (posted.effectiveState !== undefined && posted.effectiveState !== "success") {
       log("review.posted", { context: REVIEW_CONTEXT, state: posted.effectiveState, head_sha: view.headRefOid,
         pr_url: view.url, review_input_digest: inputDigest, review_engine_revision: DEP_REVIEW_ENGINE_REVISION,
         dep_review: true, proof_exec: [], decision_verdict: posted.effectiveVerdict });
-      console.log(`remudero-review=${posted.effectiveState}: ${posted.effectiveVerdict?.summary ?? posted.reason}: ${view.url}`);
+      console.log(`remudero-review=${posted.effectiveState}: ${logText(posted.effectiveVerdict?.summary ?? posted.reason)}: ${logText(view.url)}`);
       return 1;
     }
     // W1-T230: armAutoMerge no longer trusts the live status just posted above
@@ -12310,7 +12311,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
       proof_exec: [],
     });
   } else {
-    console.log(`remudero-review=failure NOT posted (refused: ${postedFailure.reason}) — still escalating: ${view.url}`);
+    console.log(`remudero-review=failure NOT posted (refused: ${logText(postedFailure.reason)}) — still escalating: ${logText(view.url)}`);
   }
   const escalation = buildDepReviewEscalation({
     prUrl: view.url,
@@ -12321,7 +12322,7 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
   });
   const issueUrl = escalate(escalation, { issues: deps.issues ?? ghIssueGateway(owner, repo), ledgerPath, runId });
   log("dep-review.escalated", { issue_url: issueUrl });
-  console.log(`remudero-review=failure posted (no auto-merge); escalated: ${issueUrl}`);
+  console.log(`remudero-review=failure posted (no auto-merge); escalated: ${logText(issueUrl)}`);
   return 1;
 }
 
@@ -17249,7 +17250,7 @@ export async function nextTaskIdCommand(
   try {
     destinationSnapshot = await taskIdDestinationSnapshot(deps, offline);
   } catch (error) {
-    console.error(`### rmd next-task-id: ${(error as Error).message}`);
+    console.error(`### rmd next-task-id: ${logText((error as Error).message)}`);
     return 2;
   }
   if (rest.includes("--audit")) {
@@ -17277,7 +17278,7 @@ export async function nextTaskIdCommand(
       destinationSnapshot: destinationSnapshot ?? null,
     });
   } catch (e) {
-    console.error(`### rmd next-task-id: ${(e as Error).message}`);
+    console.error(`### rmd next-task-id: ${logText((e as Error).message)}`);
     return 2;
   }
   // RESERVE BY DEFAULT; NOT CLAIMING IS THE OPT-OUT (W1-T3091).
