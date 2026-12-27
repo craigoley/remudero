@@ -93,8 +93,10 @@ export function startAheadChecks(repoRoot: string, opts: AheadOptions = {}): Ahe
   runner.unref();
   const answered: Array<{ command: string; ms: number }> = [];
   const taken = new Set<number>();
-  // This process blocks from here on and never reaps the runner, so a runner that died stays listed as a zombie.
-  const alive = (): boolean => runner.pid !== undefined && defaultProbe(runner.pid).state !== "gone";
+  // This process blocks from here on and never reaps the runner, so a runner that died stays listed as a zombie. Without
+  // a /proc (macOS) the probe calls a zombie alive, and only `ps` tells them apart.
+  const alive = (): boolean => runner.pid !== undefined && defaultProbe(runner.pid).state !== "gone" && (existsSync("/proc/self/stat") ||
+    !defaultPreflightSpawn("ps", ["-o", "stat=", "-p", String(runner.pid)], {}).stdout.trim().startsWith("Z"));
   const kept = (index: number): ReturnType<PreflightSpawn> | undefined => {
     const path = join(dir, `${index}.json`);
     while (!existsSync(path)) {

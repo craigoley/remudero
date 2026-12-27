@@ -812,6 +812,9 @@ function calledAdoptionFallbacks(file: AdoptionCorpusFile): Set<string> {
   // SWC initializes its native cache on load. Keep that write off read-only CLI paths.
   const { parseSync } = require("@swc/core") as typeof import("@swc/core");
   const called = new Set<string>();
+  // Loaded here, not on import: the package unpacks its native parser into the user's cache folder as it loads, and nearly
+  // every rmd command imports this module, the read-only inspection included.
+  const { parseSync } = createRequire(import.meta.url)("@swc/core") as typeof import("@swc/core");
   let parsed: Module;
   try {
     parsed = parseSync(file.text, { syntax: "typescript", tsx: /\.[jt]sx$/.test(file.rel) });

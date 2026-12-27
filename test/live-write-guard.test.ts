@@ -6,9 +6,12 @@
 // shut under the test runner, and lock them OPEN everywhere else so the daemon is unaffected.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, rmSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import os, { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { configPath } from "#src/lib/config.js";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ghExec, ghExecFile, ghJson } from "#src/lib/github-transport.js";
@@ -23,6 +26,7 @@ import { formatReservationAnchorMessage, gitRemoteRefReserver } from "#src/lib/t
 import { gitTriageClaimReserver } from "#src/lib/auto-triage.js";
 import { gitDispatchClaimReserver, gitRepairClaimReserver } from "#src/lib/dispatch-claim.js";
 import {
+  assertConfigPathNotLive,
   assertClaimRefPushAllowed,
   assertLedgerPathNotLive,
   assertLiveWriteAllowed,
@@ -583,4 +587,60 @@ test("isNetworkRemoteUrl separates a network remote from a filesystem one", () =
   for (const url of NETWORK_ORIGINS) assert.equal(isNetworkRemoteUrl(url), true, url);
   for (const url of ["https://example.com/r.git", "git://example.com/r.git", "host:path/r.git"]) assert.equal(isNetworkRemoteUrl(url), true, url);
   for (const url of ["/abs/origin.git", "file:///abs/origin.git", "./rel.git", "../rel.git", "origin.git", ""]) assert.equal(isNetworkRemoteUrl(url), false, url);
+});
+
+test("W1-T14116 criterion 2: scratch HOME and non-test operator config remain usable", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rmd-config-controls-"));
+  const originalHome = process.env.HOME;
+  process.env.HOME = join(home, "scratch");
+  try {
+    const operatorHome = () => join(home, "operator");
+    assert.doesNotThrow(() => assertConfigPathNotLive(join(os.homedir(), ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
+    assert.doesNotThrow(() => assertConfigPathNotLive(join(operatorHome(), ".config", "remudero", "config.json"), { NODE_TEST_CONTEXT: "" }, { operatorHome, argv1: "rmd.js" }));
+    // A HOME that is a file holds no config, so it is not the operator's either.
+    const fileHome = () => join(home, "a-file");
+    await writeFile(fileHome(), "not a directory\n");
+    assert.doesNotThrow(() => assertConfigPathNotLive(join(fileHome(), ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
+  } finally {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("W1-T14116 criterion 3: configPath refuses before a writer can create the operator config", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "rmd-config-resolver-"));
+  const originalHome = process.env.HOME;
+  const path = join(home, ".config", "remudero", "config.json");
+  try {
+    t.mock.method(os, "userInfo", () => ({ uid: 1000, gid: 1000, username: "fixture", shell: "/bin/sh", homedir: home }));
+    syncBuiltinESMExports();
+    process.env.HOME = home;
+    mkdirSync(join(home, ".config", "remudero"), { recursive: true });
+    await assert.rejects(async () => writeFile(configPath(), "must not be written"), (error: unknown) => {
+      assert.ok(error instanceof LiveWriteBlockedError);
+      assert.equal(error.boundary, "instance-config");
+      assert.match(error.message, /scratch HOME/);
+      return true;
+    });
+    assert.equal(existsSync(path), false);
+  } finally {
+    if (originalHome === undefined) delete process.env.HOME;
+    else process.env.HOME = originalHome;
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("W1-T14116 criterion 7: census reports config writers without their own HOME", (t) => {
+  // @source-text-subject: this census checks fixture source for explicit HOME containment.
+  const files = readdirSync(join(REPO_ROOT, "test"), { recursive: true, withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".test.ts"))
+    .map((entry) => join(entry.parentPath, entry.name));
+  const writers = files.filter((file) => /writeFile(?:Sync)?\s*\(\s*configPath\s*\(/.test(readFileSync(file, "utf8")));
+  assert.ok(writers.length >= 3, "the census must see the three run-child config writers");
+  const uncontained = writers.filter((file) => !/process\.env\.HOME\s*=/.test(readFileSync(file, "utf8")));
+  for (const file of uncontained) t.diagnostic(`config writer without its own HOME: ${file}`);
+  assert.deepEqual(uncontained.filter((file) => file.startsWith(join(REPO_ROOT, "test", "github") + "/")), []);
 });

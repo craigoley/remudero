@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
-import {readFileSync} from 'node:fs';
+import {copyFileSync,mkdirSync,readFileSync} from 'node:fs';
+import {join} from 'node:path';
 import {test} from 'node:test';
 import {parse} from 'yaml';
+import {gitRepo} from '#test/helpers/git-repo.js';
 
 const auditor=new URL('../.github/semgrep/runtime-compatibility-audit.py',import.meta.url);
 const cases=new URL('../.github/semgrep/test_runtime_compatibility_audit.py',import.meta.url);
@@ -177,3 +179,40 @@ for(const name of ['test_prepare_source_build.py','test_runtime_compatibility_au
   assert.deepEqual(modules.filter((module)=>!new RegExp(`\\b${module}\\b`).test(body)),[]);
  });
 }
+
+test('W1-T19449 criterion 1: the Semgrep audit has git name the bytes it received and refuses altered ones',()=>{
+ const script=String.raw`
+import json, pathlib, subprocess, sys, tempfile, types
+source=pathlib.Path(sys.argv[1]); work=pathlib.Path(sys.argv[2]); head=sys.argv[3]; raw=source.read_bytes()
+p=types.ModuleType("blob_identity_fixture");p.__file__=str(source)
+exec(compile(raw,str(source),"exec"),p.__dict__)
+assert b"hashlib.sha1" not in raw
+real=subprocess.run; names=("build-requirements.txt","requirements.txt")
+def altered(argv,**options):
+    done=real(argv,**options)
+    if "cat-file" in argv and "blob" in argv: done.stdout=done.stdout[:-1]+bytes([done.stdout[-1]^1])
+    return done
+class Stop(Exception): pass
+def stop(root): raise Stop()
+p._bootstrap_pip=stop
+seen=[]
+with tempfile.TemporaryDirectory(prefix="rmd-blob-identity-") as tmp:
+    base=pathlib.Path(tmp); folder=work/".github"/"semgrep"
+    for label,run in (("intact",real),("altered",altered)):
+        root=base/label; root.mkdir(); p.subprocess=types.SimpleNamespace(run=run)
+        path=".github/semgrep/requirements.txt"
+        try: seen.append(p._committed_blob(root,work,head,path,262144)==(folder/"requirements.txt").read_bytes())
+        except p.AuditBlocked as error: seen.append(error.code)
+        try: p.phase_download(root,work,head)
+        except Stop: seen.append(all((root/n).read_bytes()==(folder/n).read_bytes() for n in names))
+        except p.AuditBlocked as error: seen.append(error.code)
+print(json.dumps(seen))
+`;
+ const repo=gitRepo({kind:'blob-identity'}),folder='.github/semgrep/';
+ mkdirSync(join(repo.dir,folder),{recursive:true});
+ for(const name of ['build-requirements.txt','requirements.txt'])copyFileSync(new URL('../'+folder+name,import.meta.url),join(repo.dir,folder,name));
+ repo.git('add','.');repo.git('commit','--quiet','-m','fixture');
+ const run=spawnSync('python3',['-I','-S','-',auditor.pathname,repo.dir,repo.git('rev-parse','HEAD').trim()],{input:script,encoding:'utf8',timeout:20000,maxBuffer:1<<20});
+ assert.equal(run.error,undefined);assert.equal(run.status,0,run.stderr);
+ assert.deepEqual(JSON.parse(run.stdout),[true,true,'SOURCE_GIT_BYTES','LOCK_GIT_BYTES']);
+});
