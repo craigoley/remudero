@@ -38,6 +38,8 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
 }
 
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "src/lib/view-retirement-gate.ts", site: "startViewRetirementGate", cold: "refuses",
+    reason: "onColdExcluded reports unknown when excluded history overlaps the seven-day window or its extent is unreadable" },
   { file: "src/lib/dispatch-claim.ts", site: "ownRunIdsSince", cold: "refuses",
     reason: "onColdExcluded marks the read unread, and it throws" },
   { file: "src/lib/fix-routing-learner.ts", site: "onAcceptedRecord", cold: "full-history",
