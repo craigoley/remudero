@@ -256,7 +256,7 @@ test("the relint doctrine has ONE definition — the inbox prompt is composed fr
 // ── lintFiledTasks: SCOPED to this run's ids ─────────────────────────────────
 
 function planDir(): string {
-  const root = mkdtempSync(join(tmpdir(), "fu-plan-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-fu-plan-"));
   mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
   return root;
 }

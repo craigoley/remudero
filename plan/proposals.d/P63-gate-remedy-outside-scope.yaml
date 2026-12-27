@@ -10,6 +10,8 @@
 # (scripts/bound-kind-baseline.json) each ask for a scope amendment; W1-T15611 asks the operator to pick fixture edits or a weaker invariant.
 # R146: W1-T9876's new suite under test/rules/ needs a PRECHECK_PARITY row in scripts/census-precheck.mjs, outside its
 # scope, so CI census parity fails; W1-T16370's review refuses its edit to src/lib/producer-identity.ts as out of scope.
+# R150: harvest asks scope amendments for census remedies outside the task's files across independent tasks: W1-T19231 and W1-T17172
+# (ledger registration and cold-reader census), W1-T15859 (cold-reader census) and W1-T16931 (mkdtemp callsite census fixtures).
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

@@ -259,7 +259,7 @@ test("W1-T17962 criterion 3: a secret in the new commits, or a scan that fails, 
 
 // Built at run time, so this file holds no line that CI's own leak-grep would refuse.
 const SECRETS = ["AKIA" + "A".repeat(16), "-----BEGIN " + "RSA PRIVATE KEY-----", "ghp" + "_" + "A".repeat(36), "xoxb" + "-" + "1".repeat(10),
-  "AIza" + "A".repeat(35), "sk_live" + "_" + "A".repeat(24), "npm" + "_" + "A".repeat(36)];
+  "AIza" + "A".repeat(35), "sk_live" + "_" + "A".repeat(24), "npm" + "_" + "A".repeat(36), "sk-ant" + "-" + "A".repeat(12)];
 
 test("W1-T17962 criterion 3: the scan reads every new commit's diff and message, with leak-grep's own patterns", async () => {
   const core = gitRepo();

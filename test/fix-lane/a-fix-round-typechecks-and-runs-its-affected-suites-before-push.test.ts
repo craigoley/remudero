@@ -17,14 +17,18 @@ test("W1-T16035 criterion 1: a worker commit with a test-file type error is refu
 });
 
 test("W1-T16035 criterion 2: a green sibling test regresses and the next strike sees the refusal", async t => {
-  const run = await runRound(t, [fx => fx.writeSource("lost", 1), fx => fx.writeSource("lost", 2)], { redAtStart: true });
+  // W1-T19175: each red commit now gets one repair turn in its own session; here that turn commits nothing.
+  const unrepaired = () => {};
+  const run = await runRound(t, [fx => fx.writeSource("lost", 1), unrepaired, fx => fx.writeSource("lost", 2), unrepaired], { redAtStart: true });
   assert.deepEqual(run.pushes, [], JSON.stringify(run.preflightRows));
   assert.equal(run.remoteHead(), run.start);
   assert.equal(run.result.strikes, 2);
   const refusals = run.rows.filter(row => row.step === "fix.commit_refused");
   assert.deepEqual(refusals.map(row => [row.reason, row.detail]), Array.from({ length: 2 }, () =>
     ["affected-suite-red", `${sibling} :: adoption scan > ${passingTitle}`]));
+  assert.equal(run.prompts.length, 4);
   assert.ok(run.prompts[1]?.includes(`${sibling} :: adoption scan > ${passingTitle}`));
+  assert.ok(run.prompts[2]?.includes(`${sibling} :: adoption scan > ${passingTitle}`));
 });
 
 test("W1-T16035 criterion 2: green sibling tests cancelled by a throwing hook are a regression, not an unmeasured suite", async t => {

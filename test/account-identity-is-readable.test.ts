@@ -224,7 +224,7 @@ test("W1-T2434: the reader still projects only identity and usage — no credent
     escapePath,
     JSON.stringify({
       oauthAccount: { emailAddress: "escape@example.com" },
-      accessToken: "sk-ant-should-never-leak",
+      accessToken: "sk-ant-" + "should-never-leak",
       __unexpectedTopLevelField: "marker",
     }),
   );

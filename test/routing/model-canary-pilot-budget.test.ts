@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +10,7 @@ import { openWeightReservationUsd, reserveOpenWeightBudget, settleOpenWeightBudg
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const FEATURE_PATH = "#src/lib/model-canary-pilot-budget.js";
+
 const PILOT_SUFFIX = ".model-canary-pilot.sqlite";
 const DAY1 = "2026-11-03T12:00:00.000Z";
 const DAY2 = "2026-11-04T12:00:00.000Z";
@@ -435,4 +436,25 @@ test("oversized identities and stored rows are refused before the reservation st
     await assert.rejects(reserveWithin(f, "smoke", "blocked-by-oversized-row", 1024), /row-field-too-large/);
     assert.equal(readFileSync(f.shared, "utf8"), globalBeforeNext);
   } finally { f.close(); }
+});
+
+test("model-canary runner deleted criterion 1: no file of the runner remains and the two live files stay", () => {
+  const modules = readdirSync(join(REPO_ROOT, "src/lib")).filter(name => name.startsWith("model-canary"));
+  assert.deepEqual(modules.sort(), ["model-canary-pilot-budget.ts"]);
+  const tests = readdirSync(join(REPO_ROOT, "test"), { recursive: true })
+    .map(String).filter(path => path.split("/").at(-1)!.startsWith("model-canary"));
+  assert.deepEqual(tests.sort(), [
+    "routing/model-canary-pilot-budget.test.ts",
+    "routing/model-canary-provider-exchange-provenance.test.ts",
+  ]);
+});
+
+test("model-canary runner deleted criterion 2: the manifest and the write-only baseline name nothing of the runner", () => {
+  const manifest = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/test-tier-manifest.json"), "utf8"));
+  assert.deepEqual(Object.keys(manifest.files).filter(path => path.includes("model-canary")).sort(), [
+    "test/routing/model-canary-pilot-budget.test.ts",
+    "test/routing/model-canary-provider-exchange-provenance.test.ts",
+  ]);
+  const baseline = JSON.parse(readFileSync(join(REPO_ROOT, "scripts/write-only-ledger-step-baseline.json"), "utf8"));
+  assert.doesNotMatch(JSON.stringify(baseline), /model_canary/);
 });

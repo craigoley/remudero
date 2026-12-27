@@ -278,6 +278,12 @@
       "grepHint": "W1-T12826 authoritative task record and recovered scope"
     },
     {
+      "path": "docs/audits/w1-t13212-ops-record-live-verification.md",
+      "title": "W1-T13212 ops record: live verification before restoration",
+      "summary": "record-verdict: FOUND",
+      "grepHint": "W1-T13212 ops record: live verification before restoration"
+    },
+    {
       "path": "docs/audits/w1-t13212-record-and-evaluated-base.md",
       "title": "W1-T13212 task record and the merge base for run 1795056386606",
       "summary": "The ops catalog holds the filed record, and the main reflog identifies the opener's merge base.",
@@ -1263,9 +1269,9 @@
     },
     {
       "path": "docs/forensics/sweep-quiet-poll-drain.md",
-      "title": "Does the sweep quiet poll still guard late gh calls at zero gap?",
+      "title": "Does the sweep quiet poll still guard late gh calls at zero gap? The restart and views-timing loops wait 20 quiet rounds.",
       "summary": "Yes, within its observation window. All six fixtures already use a zero shared read gap. The poll provides bounded protection and should stay in place.",
-      "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap?"
+      "grepHint": "Does the sweep quiet poll still guard late gh calls at zero gap? The restart and views-timing loops wait 20 quiet rounds."
     },
     {
       "path": "docs/forensics/sweep.md",
@@ -1626,6 +1632,12 @@
       "title": "Origin of `wt-sbx-7`",
       "summary": "The tracked Remudero plan has no `wt-sbx-7` task. Close the missing-record follow-up because the ID belongs to a generated sandbox subject.",
       "grepHint": "Origin of `wt-sbx-7`"
+    },
+    {
+      "path": "docs/gate-garden-filing-failed-post-fix.md",
+      "title": "Gate filing failures after the scout regression",
+      "summary": "Evidence checked on 2026-12-27 at `d551d6d67a46774accb38898b0acb1660d062b52`.",
+      "grepHint": "Gate filing failures after the scout regression"
     },
     {
       "path": "docs/gate-garden-log.md",

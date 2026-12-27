@@ -150,6 +150,12 @@ const hasFacts = <K extends FindingAnswerFacts["kind"]>(row: FindingFlowRow, kin
 
 const criterionKey = (row: FactsRow<"finding" | "answer">) => `${prUrl(row)}|${row.headSha}|${row.answerFacts.criterionIndex}`;
 
+function append<T>(groups: Map<string, T[]>, key: string, row: T): void {
+  const group = groups.get(key);
+  if (group) group.push(row);
+  else groups.set(key, [row]);
+}
+
 /** W1-T17143: the builder is an interested party, so its dispute is a label only once the next review judges the same
  *  criterion. Clearing also needs proof that the cited file did not change; anything unread is `unknown`. */
 function disputeOutcome(row: FindingFlowRow, mine: readonly FactsRow<"answer">[], reviews: readonly FactsRow<"review">[],
@@ -157,7 +163,7 @@ function disputeOutcome(row: FindingFlowRow, mine: readonly FactsRow<"answer">[]
   if (mine.length === 0 || mine.some((answer) => answer.answerFacts.disposition !== "DISPUTED")) return null;
   const answer = mine.reduce((last, item) => (item.ts ?? "") >= (last.ts ?? "") ? item : last);
   const { criterionIndex, evidencePath, roundHeadSha, evidencePathTouched } = answer.answerFacts;
-  const samePr = reviews.filter((review) => prUrl(review) === prUrl(row));
+  const samePr = reviews;
   const disputed = samePr.findLast((review) => review.headSha === row.headSha && (review.ts ?? "") <= (answer.ts ?? ""));
   const next = samePr.find((review) => (review.ts ?? "") > (answer.ts ?? "") &&
     // A later copy of the disputed decision (a re-append, a recovery from a comment) is not a second review.
@@ -179,8 +185,10 @@ function disputeOutcome(row: FindingFlowRow, mine: readonly FactsRow<"answer">[]
 export function deriveReviewFindingOutcomes(rows: readonly FindingFlowRow[], evidence: readonly VerifiedFindingEvidence[] = [],
   changedFiles?: ChangedFilesBetween): FindingOutcomeReport {
   const posted = rows.filter((row) => row.step === "review.posted" && prUrl(row) !== null && row.headSha !== null);
+  const postedByPr = new Map<string, FindingFlowRow[]>();
   const reviews = new Map<string, FindingFlowRow>();
   for (const row of posted) {
+    append(postedByPr, prUrl(row)!, row);
     const key = `${prUrl(row)}|${row.headSha}`;
     if (!reviews.has(key) || (reviews.get(key)!.ts ?? "") < (row.ts ?? "")) reviews.set(key, row);
   }
@@ -194,6 +202,13 @@ export function deriveReviewFindingOutcomes(rows: readonly FindingFlowRow[], evi
     if (findings.has(key)) { duplicateReceipts++; continue; }
     findings.set(key, row);
   }
+  const findingsByPr = new Map<string, FindingFlowRow[]>();
+  const findingCounts = new Map<string, number>();
+  for (const row of findings.values()) {
+    append(findingsByPr, prUrl(row)!, row);
+    const head = `${prUrl(row)}|${row.headSha}`;
+    findingCounts.set(head, (findingCounts.get(head) ?? 0) + 1);
+  }
   const evidenceByKey = new Map<string, VerifiedFindingEvidence[]>();
   let unmatchableEvidence = 0;
   for (const item of evidence) {
@@ -205,6 +220,8 @@ export function deriveReviewFindingOutcomes(rows: readonly FindingFlowRow[], evi
   for (const row of rows) if (hasFacts(row, "answer")) answers.set(criterionKey(row), [...(answers.get(criterionKey(row)) ?? []), row]);
   const matched = new Set<FindingFlowRow>();
   const judged = rows.filter((row) => hasFacts(row, "review")).sort((a, b) => (a.ts ?? "").localeCompare(b.ts ?? ""));
+  const judgedByPr = new Map<string, FactsRow<"review">[]>();
+  for (const row of judged) if (hasFacts(row, "review")) append(judgedByPr, prUrl(row) ?? "", row);
   const labeled = [...findings].map(([key, row]) => {
     const proof = evidenceByKey.get(key) ?? [];
     const positive = proof.some((item) => evidencePolarity(item) === "positive");
@@ -212,10 +229,10 @@ export function deriveReviewFindingOutcomes(rows: readonly FindingFlowRow[], evi
     const repair = proof.some((item) => item.kind === "mechanism-falsifier" && evidencePolarity(item) === "positive");
     const review = reviews.get(`${prUrl(row)}|${row.headSha}`);
     // Flow telemetry only: a later reviewed head either carries the same lineage key or it does not.
-    const laterHeads = new Set(posted.filter((candidate) => prUrl(candidate) === prUrl(row) && candidate.headSha !== row.headSha &&
+    const laterHeads = new Set((postedByPr.get(prUrl(row)!) ?? []).filter((candidate) => candidate.headSha !== row.headSha &&
       (candidate.ts ?? "") > (row.ts ?? "")).map((candidate) => candidate.headSha));
     const lineage: "persisted" | "not-re-raised" | null = !row.lineageKey || laterHeads.size === 0 ? null
-      : [...findings.values()].some((other) => other.lineageKey === row.lineageKey && prUrl(other) === prUrl(row) &&
+      : (findingsByPr.get(prUrl(row)!) ?? []).some((other) => other.lineageKey === row.lineageKey &&
         other.headSha !== null && laterHeads.has(other.headSha)) ? "persisted" : "not-re-raised";
     // Historical receipts used to be counted as superseded whenever a later head existed.
     // Keep those in a separate compatibility bucket because their identity cannot be recovered.
@@ -224,7 +241,7 @@ export function deriveReviewFindingOutcomes(rows: readonly FindingFlowRow[], evi
     const mine = (hasFacts(row, "finding") ? answers.get(criterionKey(row)) ?? [] : []).filter((answer) =>
       !answer.lineageKey || !row.lineageKey || answer.lineageKey === row.lineageKey);
     for (const answer of mine) matched.add(answer);
-    const dispute = proof.length > 0 ? null : disputeOutcome(row, mine, judged, changedFiles);
+    const dispute = proof.length > 0 ? null : disputeOutcome(row, mine, judgedByPr.get(prUrl(row)!) ?? [], changedFiles);
     const outcome: FindingOutcome = dispute ?? (positive && negative ? "conflicting" : row.findingAnchorStatus !== "verified" ? "unknown"
       : repair ? "confirmed-repair" : positive ? "human-accepted" : negative ? "human-rejected"
         : lineage ?? (legacySuperseded ? "legacy-superseded" : "unknown"));
@@ -236,39 +253,51 @@ export function deriveReviewFindingOutcomes(rows: readonly FindingFlowRow[], evi
   const categories = new Set(labeled.map((item) => item.category));
   if (categories.size === 0) categories.add("all");
   const cells: FindingOutcomeCell[] = [];
-  for (const model of [...models].sort()) for (const category of [...categories].sort()) {
-    const units = labeled.filter((item) => item.model === model && (category === "all" || item.category === category));
-    if (units.length === 0 && category !== "all") continue;
-    const modelReviews = [...reviews.values()].filter((row) => (row.reviewModel ?? "unknown") === model);
-    const count = (outcome: FindingOutcome) => units.filter((item) => item.outcome === outcome).length;
+  const reviewsByModel = new Map<string, FindingFlowRow[]>();
+  for (const row of reviews.values()) append(reviewsByModel, row.reviewModel ?? "unknown", row);
+  const unitsByModel = new Map<string, typeof labeled>();
+  for (const item of labeled) append(unitsByModel, item.model, item);
+  const calls = rows.filter((row) => row.step === "review.reviewer" && row.runId !== null);
+  for (const model of [...models].sort()) {
+    const modelReviews = reviewsByModel.get(model) ?? [];
     const missingReceipts = modelReviews.map((review) => {
       const declared = review.findingVerifiedCount === null || review.findingUnverifiedCount === null ? null
         : review.findingVerifiedCount + review.findingUnverifiedCount;
-      const actual = labeled.filter((item) => item.prUrl === prUrl(review) && item.headSha === review.headSha).length;
+      const actual = findingCounts.get(`${prUrl(review)}|${review.headSha}`) ?? 0;
       return declared === null ? 0 : Math.max(0, declared - actual);
     });
-    const reviewerCalls = rows.filter((row) => row.step === "review.reviewer" && row.runId !== null &&
-      modelReviews.some((review) => review.runId === row.runId));
+    const runIds = new Set(modelReviews.map((review) => review.runId));
+    const reviewerCalls = calls.filter((row) => runIds.has(row.runId));
     const knownCost = reviewerCalls.filter((row) => row.costUsd !== null && row.billingMode !== null);
-    const actionTimes = units.map((unit) => unit.actionAt && unit.observedAt ? Date.parse(unit.actionAt) - Date.parse(unit.observedAt) : null)
-      .filter((ms): ms is number => ms !== null && Number.isFinite(ms) && ms >= 0);
-    const labeledCount = count("confirmed-repair") + count("human-accepted") + count("human-rejected");
-    cells.push({ model, category, reviewedPrs: modelReviews.length, capturedFindings: units.length,
-      confirmedUseful: count("confirmed-repair"), humanAccepted: count("human-accepted"), humanRejected: count("human-rejected"),
-      conflicting: count("conflicting"), unknown: count("unknown"), persisted: count("persisted"), notReRaised: count("not-re-raised"),
-      legacySuperseded: count("legacy-superseded"),
-      disputedCleared: count("disputed-cleared"), disputedUpheld: count("disputed-upheld"),
-      captureMissingPrs: modelReviews.filter((row, index) => row.findingCaptureState === null || row.findingCaptureState === "unavailable" || row.findingCaptureState === "partial" || missingReceipts[index]! > 0).length,
-      malformedOrDropped: modelReviews.reduce((sum, row) => sum + (row.findingInvalidCount ?? 0) + (row.findingDroppedCount ?? 0), 0),
-      missingReceiptCount: missingReceipts.reduce((sum, count) => sum + count, 0),
-      unmatchableEvidence,
-      verifiedUsefulPerReviewedPr: modelReviews.length ? count("confirmed-repair") / modelReviews.length : null,
-      knownIssueRecall: null, falsePositiveRateOnLabeled: labeledCount ? count("human-rejected") / labeledCount : null,
-      humanEffortMinutes: null, timeToActionMs: actionTimes.length ? actionTimes.reduce((sum, ms) => sum + ms, 0) / actionTimes.length : null,
-      cashCostUsd: knownCost.length ? knownCost.filter((row) => row.billingMode === "api").reduce((sum, row) => sum + row.costUsd!, 0) : null,
-      notionalCostUsd: knownCost.length ? knownCost.filter((row) => row.billingMode === "subscription").reduce((sum, row) => sum + row.costUsd!, 0) : null,
-      costMissingReviews: modelReviews.length - new Set(knownCost.map((row) => row.runId)).size,
-      winnerClaim: "unsupported" });
+    const captureMissingPrs = modelReviews.filter((row, index) => row.findingCaptureState === null || row.findingCaptureState === "unavailable" || row.findingCaptureState === "partial" || missingReceipts[index]! > 0).length;
+    const malformedOrDropped = modelReviews.reduce((sum, row) => sum + (row.findingInvalidCount ?? 0) + (row.findingDroppedCount ?? 0), 0);
+    const missingReceiptCount = missingReceipts.reduce((sum, count) => sum + count, 0);
+    const cashCostUsd = knownCost.length ? knownCost.filter((row) => row.billingMode === "api").reduce((sum, row) => sum + row.costUsd!, 0) : null;
+    const notionalCostUsd = knownCost.length ? knownCost.filter((row) => row.billingMode === "subscription").reduce((sum, row) => sum + row.costUsd!, 0) : null;
+    const costMissingReviews = modelReviews.length - new Set(knownCost.map((row) => row.runId)).size;
+    const modelUnits = unitsByModel.get(model) ?? [];
+    const unitsByCategory = new Map<string, typeof labeled>();
+    for (const item of modelUnits) append(unitsByCategory, item.category, item);
+    for (const category of [...categories].sort()) {
+      const units = category === "all" ? modelUnits : unitsByCategory.get(category) ?? [];
+      if (units.length === 0 && category !== "all") continue;
+      const count = (outcome: FindingOutcome) => units.filter((item) => item.outcome === outcome).length;
+      const actionTimes = units.map((unit) => unit.actionAt && unit.observedAt ? Date.parse(unit.actionAt) - Date.parse(unit.observedAt) : null)
+        .filter((ms): ms is number => ms !== null && Number.isFinite(ms) && ms >= 0);
+      const labeledCount = count("confirmed-repair") + count("human-accepted") + count("human-rejected");
+      cells.push({ model, category, reviewedPrs: modelReviews.length, capturedFindings: units.length,
+        confirmedUseful: count("confirmed-repair"), humanAccepted: count("human-accepted"), humanRejected: count("human-rejected"),
+        conflicting: count("conflicting"), unknown: count("unknown"), persisted: count("persisted"), notReRaised: count("not-re-raised"),
+        legacySuperseded: count("legacy-superseded"),
+        disputedCleared: count("disputed-cleared"), disputedUpheld: count("disputed-upheld"),
+        captureMissingPrs, malformedOrDropped, missingReceiptCount,
+        unmatchableEvidence,
+        verifiedUsefulPerReviewedPr: modelReviews.length ? count("confirmed-repair") / modelReviews.length : null,
+        knownIssueRecall: null, falsePositiveRateOnLabeled: labeledCount ? count("human-rejected") / labeledCount : null,
+        humanEffortMinutes: null, timeToActionMs: actionTimes.length ? actionTimes.reduce((sum, ms) => sum + ms, 0) / actionTimes.length : null,
+        cashCostUsd, notionalCostUsd, costMissingReviews,
+        winnerClaim: "unsupported" });
+    }
   }
   return { findings: labeled.map(({ observedAt: _observedAt, actionAt: _actionAt, ...item }) => item), cells,
     missingFindingIds, unmatchableEvidence, duplicateReceipts,

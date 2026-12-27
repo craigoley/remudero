@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 
 /**
  * Validate-before-spawn guard for worker settings (WS-0 FIELD FINDING 10a).
@@ -307,6 +307,16 @@ export function validateWorkerSettings(settings: unknown): void {
     const network = sandbox.network;
     if (!isObject(network)) throw new WorkerSettingsError("`sandbox.network` must be an object.");
     checkKeys(network, NETWORK_KEYS, "sandbox.network");
+    // W1-T16452: this key turns the unix-socket block off on every platform, which reaches the daemon's credential socket.
+    if (network.allowAllUnixSockets === true) {
+      throw new WorkerSettingsError(
+        "`sandbox.network.allowAllUnixSockets` must not be true (it disables the unix socket block on every platform).",
+      );
+    }
+    const sockets = network.allowUnixSockets;
+    if (sockets !== undefined && !(Array.isArray(sockets) && sockets.every((path) => typeof path === "string" && isAbsolute(path)))) {
+      throw new WorkerSettingsError("`sandbox.network.allowUnixSockets` must be a list of absolute paths.");
+    }
     if (Array.isArray(network.allowedDomains)) {
       for (const domain of network.allowedDomains) {
         if (typeof domain === "string" && !ALLOWED_NETWORK_DOMAINS_SET.has(domain)) {

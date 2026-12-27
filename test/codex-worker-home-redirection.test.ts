@@ -37,7 +37,7 @@ import { billingMode } from "#src/lib/env.js";
 import type { Config } from "#src/lib/config.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const SENTINEL = "sk-ant-LEAKCANARY-W1T2800-deadbeef";
+const SENTINEL = "sk-ant-" + "LEAKCANARY-W1T2800-deadbeef";
 
 function scratch(): string {
   return mkdtempSync(join(tmpdir(), "rmd-t2800-"));

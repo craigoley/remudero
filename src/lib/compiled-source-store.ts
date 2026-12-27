@@ -4,7 +4,8 @@
 // The daemon now keeps main's compiled sources at `<config.root>/compiled-sources`, keyed by content and compiler
 // settings (scripts/compiled-source-preload.cjs). One process writes there: scripts/fill-compiled-sources.mjs, run from
 // an engine tree. A proof gets the folder only inside its sandbox, through a read-only bind; one without a sandbox gets
-// none, because the pull request's code would then run with the right to write to it.
+// none, because the pull request's code would then run with the right to write to it. The fix lane's check of its own round
+// (W1-T19335) runs its tests in that same sandbox and reads the folder on the same terms.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -22,6 +23,15 @@ export function filledCompiledSourceStore(home: string = homedir()): string | un
   } catch {
     return undefined; // Reason: an unreadable config names no store, and a proof without one compiles as it always did.
   }
+}
+
+/** The fix lane's own off switch: a file of this name beside the store. Review proofs do not read it. */
+export const FIX_LANE_STORE_OFF_NAME = "compiled-sources-fix-lane.off";
+
+/** W1-T19335: the store as a fix round's tests get it, or undefined when it is not filled or the fix lane's switch is off. */
+export function fixLaneCompiledSourceStore(home?: string): string | undefined {
+  const store = filledCompiledSourceStore(home);
+  return store === undefined || existsSync(join(dirname(store), FIX_LANE_STORE_OFF_NAME)) ? undefined : store;
 }
 
 /** `args` with the store's preload ahead of tsx, or `args` itself when they start no tsx. */

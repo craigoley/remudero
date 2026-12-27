@@ -19,7 +19,7 @@ const LANDING = "src/lib/feedback-landing.ts";
 const LEDGER = "src/lib/ledger-union.ts";
 
 /** One day of the fleet: seconds of the daemon's main thread an hour by function, and the runs and passes it started. */
-interface Day { daemon?: Record<string, number>; load?: number; triage?: number; triageMs?: number; garden?: number; container?: Record<string, number>; serve?: number; bootEvery?: number }
+interface Day { daemon?: Record<string, number>; load?: number; triage?: number; triageMs?: number; garden?: number; container?: Record<string, number>; serve?: number; trials?: number; bootEvery?: number }
 const NORMAL = { [`sweep ${LANDING}`]: 300, [`parse ${LEDGER}`]: 600 };
 
 function fleet(t: TestContext) {
@@ -39,7 +39,7 @@ function fleet(t: TestContext) {
     },
   };
   const add = ({ daemon = NORMAL, load = 80, triage = 16, triageMs = 30_000, garden = 60_000, container = { "daemon / daemon": 900, "builds / test file": 1500 },
-    serve = 0.2, bootEvery = 24 }: Day = {}): void => {
+    serve = 0.2, trials = 9_000_000, bootEvery = 24 }: Day = {}): void => {
     const start = FIRST + days * DAY;
     const row = (ms: number, step: string, fields: Row): void => void rows.push({ ts: new Date(start + ms).toISOString(), step, ...fields });
     const frames = (seconds: Record<string, number>, share: number): Row[] => Object.entries(seconds).sort((a, b) => b[1] - a[1])
@@ -65,6 +65,8 @@ function fleet(t: TestContext) {
     row(DAY - HOUR, "garden.pass", { name: "judge", cpuMs: garden, descendantCpuMs: 0 });
     // A garden pass and a measurement write a run child's row too. Both are counted elsewhere, so neither is a kind here.
     for (const kind of ["garden judge", "measurement"]) for (let i = 0; i < 20; i++) row(i * HOUR + 7, "run_child.main_thread_cpu", { kind, cpu_ms: garden, children_cpu_ms: 0, top_callers: [] });
+    row(DAY - 2 * HOUR, "field-trials.refresh", { cpuMs: trials, descendantCpuMs: 60_000, elapsedMs: trials });
+    row(DAY - 2 * HOUR + 1, "field-trials.refresh", { snapshotAsOf: null });
     rows.sort((a, b) => String(a.ts) < String(b.ts) ? -1 : 1);
     days += 1;
   };
@@ -85,7 +87,7 @@ test("W1-T19182: a source file that costs more on two days running is named with
   const day = steps("cpu_waste.day").at(-1) as unknown as CpuDay;
   assert.equal(day.load, 80);
   assert.deepEqual(day.kinds.daemon, { unit: "hour", runs: 24, unseen: 0, shas: ["sha9"], parts: { total: 1_500_000, [LANDING]: 900_000, [LEDGER]: 600_000 } });
-  assert.deepEqual(Object.keys(day.kinds), ["child: triage", "container", "daemon", "garden: judge", "serve"]);
+  assert.deepEqual(Object.keys(day.kinds), ["Field Trials", "child: triage", "container", "daemon", "garden: judge", "serve"]);
 });
 
 test("W1-T19182: a rise that lifts the recent days with it still stands above the best week", async (t) => {
@@ -295,4 +297,13 @@ test("W1-T19215: the loop leaves serve's own level for the hourly alarm, and say
   assert.equal(readServeCpuLevel(stateDir, now())!.grew, undefined, "one dear day");
   await next({ serve: 0.3 });
   assert.deepEqual(readServeCpuLevel(stateDir, now()), { day: "2026-12-10", cores: 0.2, grew: "serve: thread: read-model is dearer, 378.0 s to 540.0 s each hour, 0.05 cores" });
+});
+
+test("W1-T19204: a Field Trials refresh that costs more on two days running is named", async (t) => {
+  const { next, settle } = fleet(t);
+  await settle();
+  // The row of a pass that only recorded a failure carries no CPU, and counts as no pass.
+  await next({ trials: 18_000_000 });
+  assert.deepEqual(grown(await next({ trials: 18_000_000 })).map((line) => line.split(", sha")[0]),
+    ["Field Trials: its own process is dearer, 9000.0 s to 18000.0 s each pass, 0.1 cores"]);
 });
