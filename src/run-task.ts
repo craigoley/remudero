@@ -15394,6 +15394,7 @@ export function censusMembershipCommand(
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
     if (report.candidateCoverage.length > 0) {
       console.log("  CANDIDATE census suite(s), unmodelled but population-walking:");
+      console.log("    These are repository-wide discoveries, not suites this diff was matched to; compare each walk with the changed-path count and entries above.");
       sayCensusList(report.candidateCoverage, full, (c) => console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`));
     }
     const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
@@ -29006,7 +29007,7 @@ async function deployCommand(rest: string[]): Promise<number> {
  */
 async function deployRunCommand(rest: string[]): Promise<number> {
   markLedgerProcessActor("host_automation");
-  const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only"]);
+  const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only", "--serve-only"]);
   if (badArg) {
     console.error(badArg + "\n" + usageOf("deploy-run"));
     return 2;
@@ -29080,11 +29081,13 @@ async function deployRunCommand(rest: string[]): Promise<number> {
   };
   // W1-T3245: `--image-drift-only` is the WATCHDOG TICK's reading — recycle for a new image,
   // never restart for mount staleness, which the daemon's own freshness exit already owns.
-  const result = runDeployCycle(deps, {
+  // W1-T19292: `--serve-only` is that tick while it puts the deploy off: only the serve step below runs.
+  const serveOnly = rest.includes("--serve-only");
+  const result = serveOnly ? undefined : runDeployCycle(deps, {
     dryRun: rest.includes("--dry-run"),
     imageDriftOnly: rest.includes("--image-drift-only"),
   });
-  console.log(`### rmd deploy-run — ${result.deployed ? "DEPLOYED" : "no-op"}: ${result.reason}`);
+  if (result) console.log(`### rmd deploy-run — ${result.deployed ? "DEPLOYED" : "no-op"}: ${result.reason}`);
   const serve = runServePolicyCycle({ ...deps, ...realServePolicyDeps({ installPath: assessment.installRoot, stateRoot: effectiveConfig.root,
     selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
       settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
@@ -29092,10 +29095,10 @@ async function deployRunCommand(rest: string[]): Promise<number> {
     } : undefined,
   }, lifecycleExec) }, {
     dryRun: rest.includes("--dry-run"),
-    imageDriftOnly: rest.includes("--image-drift-only"),
+    imageDriftOnly: serveOnly || rest.includes("--image-drift-only"),
   });
   console.log(`### rmd deploy-run — serve ${serve.replaced ? "REPLACED" : "no-op"}: ${serve.reason}`);
-  if (result.blocker) {
+  if (result?.blocker) {
     // W1-T3694 — legible without tailing a ledger: a stale-running daemon the tick declined to
     // act on names both shas right here, in the one place an operator or an alarm already reads.
     console.log(
@@ -29103,7 +29106,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
         `(running ${result.blocker.runningHead}, origin/main ${result.blocker.originMain})`,
     );
   }
-  return /^(?:dirty-tree-conflict|health-check-failed)/.test(result.reason) ? 1 : 0;
+  return result && /^(?:dirty-tree-conflict|health-check-failed)/.test(result.reason) ? 1 : 0;
 }
 
 /**

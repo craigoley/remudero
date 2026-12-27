@@ -1095,7 +1095,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   // --dry-run takes no effects, matching every other rung in this command.
   let reapSummary: WorktreeReapSummary = { reaped: [], reapedLocks: [], kept: [] };
   if (!dryRun) {
-    reapSummary = runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) });
+    reapSummary = await runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) });
   }
 
   // W1-T448 successor: automatic branch cleanup rides the full sweep. The rung performs a cheap
@@ -1547,7 +1547,7 @@ export function buildSweepHook(
       // run-start trigger never fires) leaving crashed-run debris to grow unbounded. Own
       // try/catch, folded into runWorktreeReapRung (distinct from the shared "sweep.error"
       // below) so a reap hiccup never masks — or is masked by — the rungs above it.
-      await timed("worktree_reap", async () => runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) }));
+      await timed("worktree_reap", () => runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) }));
       // W1-T448 successor: remote branch cleanup is a FULL-sweep rung. The cheap branch-set
       // fingerprint runs each tick; the REST classifier/pruner is bounded by its cadence decision.
       // Existing direct/test callers predate the resolved target-checkout seam and must remain
@@ -1972,7 +1972,7 @@ export function buildSweepLightHook(
           measuredReadyPrs = readyPrs.filter((pr) => facts.behindMainByPr.has(pr.prNumber));
           if (reviewOnly) {
             // The refresh admission's waiters are refreshed by the ordinary pass's admission, which this pass skips.
-            const { selected, waiting } = selectLightPassReadyOverlap(openPrs, { ...effects, ledgerPath, ...facts }, policy);
+            const { selected, waiting } = await selectLightPassReadyOverlap(openPrs, { ...effects, ledgerPath, ...facts }, policy);
             refreshHeld = new Set([...selected.map((c) => c.prNumber),
               ...readyPrs.filter((pr) => waiting.has(`${pr.prNumber}@${pr.headSha}`)).map((pr) => pr.prNumber)]);
           } else {
