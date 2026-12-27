@@ -543,6 +543,8 @@ function spendNotice(p: MonthProjection, repos: ReadonlyArray<{ repo: string; co
 }
 
 async function settleNotice(ports: ActionsMinutesPorts, state: MinutesState, p: MonthProjection, counting: boolean, notice: () => ActionsMinutesNotice): Promise<void> {
+  // An empty address is a notice that was never posted, kept by a version that took it for one.
+  if (state.notice?.url === "") delete state.notice;
   const open = state.notice;
   // Days still to be counted would move the total and the run-out day, so the notice neither opens nor closes on them.
   if (open !== undefined && (open.month !== p.month || (p.recovered && !counting))) {
@@ -553,6 +555,11 @@ async function settleNotice(ports: ActionsMinutesPorts, state: MinutesState, p: 
   }
   if (state.notice !== undefined || !p.confirmed || counting) return;
   const url = ports.escalate(notice());
+  if (url === "") {
+    // The open notices could not be read, so nothing was posted. The next pass raises it.
+    ports.log(ACTIONS_MINUTES_NOTICE_STEP, { outcome: "undelivered", month: p.month, run_out_day: p.runOutDay ?? null });
+    return;
+  }
   state.notice = { month: p.month, url };
   ports.log(ACTIONS_MINUTES_NOTICE_STEP, { outcome: "raised", month: p.month, issue_url: url, run_out_day: p.runOutDay ?? null });
 }
