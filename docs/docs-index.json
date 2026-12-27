@@ -1690,7 +1690,7 @@
     {
       "path": "docs/model-routing.md",
       "title": "Model routing and cost evidence",
-      "summary": "",
+      "summary": "The daily model watch also reads each managed repository's committed `.remudero/mounts.yaml` on its default",
       "grepHint": "Model routing and cost evidence"
     },
     {
