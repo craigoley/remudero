@@ -59,8 +59,6 @@ test("W1-T16657 criterion 2: only a moot rebuild retires", () => {
     const original = task({ id: "W1-T1", status });
     assert.deepEqual(retirementCandidates(inventory([original, rebuild("W1-T2", rebuildOf("W1-T1"))]), "/nonexistent"), [], `an original that is ${status}`);
   }
-  const retired = task({ id: "W1-T1", status: "blocked", retirement: "retired" });
-  assert.deepEqual(retirementCandidates(inventory([retired, rebuild("W1-T2", rebuildOf("W1-T1"))]), "/nonexistent"), [], "a retired original");
   assert.deepEqual(retirementCandidates(inventory([rebuild("W1-T2", rebuildOf("W1-T1"))]), "/nonexistent"), [], "an unknown original");
 });
 

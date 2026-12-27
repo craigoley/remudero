@@ -397,6 +397,14 @@ export async function loadMountHeadroomCells(
   return cells as MountHeadroomCell[];
 }
 
+/** W1-T17188: the refusals that mean a drawn run's cell cannot be compared. Only these are ledgered; an exclusion or a draw outside the fraction stays quiet. */
+const UNCOMPARABLE_CELL_REASONS: ReadonlySet<MountExplorationRefusalReason> = new Set([
+  "missing-cell",
+  "unmatched-arms",
+  "on-policy-arm-missing",
+  "runner-up-unavailable",
+]);
+
 export interface MountExplorationWiringInput {
   taskType: string;
   risk: string;
@@ -452,6 +460,15 @@ export async function resolveMountExplorationDispatch(
     if (exploration.kind === "explore") {
       deps.log("mount.exploration", { run_id: input.runId, ...mountExplorationLedgerFields(exploration) });
       return { mount: exploration.mount, config: configForMountExploration(input.config, exploration) };
+    }
+    if (UNCOMPARABLE_CELL_REASONS.has(exploration.reason)) {
+      deps.log("mount.exploration.refused", {
+        run_id: input.runId,
+        reason: exploration.reason,
+        cell: exploration.cellKey,
+        risk: input.risk,
+        class: input.taskClass,
+      });
     }
     return { mount: input.currentMount, config: input.config };
   } catch (error) {
