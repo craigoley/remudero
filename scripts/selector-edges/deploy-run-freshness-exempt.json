@@ -1,0 +1,37 @@
+{
+  "suite": "test/deploy-run-freshness-exempt.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/config.ts",
+      "recordedBy": "coverage run 52159202381"
+    },
+    {
+      "path": "src/lib/live-write-guard.ts",
+      "recordedBy": "coverage run 52159202381"
+    },
+    {
+      "path": "test/config-guard.test.ts",
+      "recordedBy": "coverage run 52159202381"
+    },
+    {
+      "path": "test/containment.test.ts",
+      "recordedBy": "coverage run 52159202381"
+    },
+    {
+      "path": "test/github/a-run-child-for-an-ops-task-starts-with-the-parents-verified-ops-blobs.test.ts",
+      "recordedBy": "coverage run 52159202381"
+    },
+    {
+      "path": "test/github/a-run-child-reads-the-instance-registry-its-daemon-read.test.ts",
+      "recordedBy": "coverage run 52159202381"
+    },
+    {
+      "path": "test/github/run-children-and-serve-read-within-the-installation-share.test.ts",
+      "recordedBy": "coverage run 52159202381"
+    },
+    {
+      "path": "test/live-write-guard.test.ts",
+      "recordedBy": "coverage run 52159202381"
+    }
+  ]
+}
