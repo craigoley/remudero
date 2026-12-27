@@ -138,11 +138,10 @@ export function recordOperatorRelease(stateDir: string, task: Task, atIso: strin
   if (previous !== undefined && typeof previous !== "string" &&
       (previous === null || typeof previous !== "object" || Array.isArray(previous))) throw new Error("operator release record is malformed");
   const pin = operatorReleasePin(task);
-  const matching = previous !== null && typeof previous === "object" && (previous as Record<string, unknown>).pin === pin;
-  if (matching) return;
-  const legacy = typeof previous === "string" ? previous : previous !== null && typeof previous === "object"
-    ? (previous as Record<string, unknown>).legacy : undefined;
-  records.set(task.id, { ...(previous !== null && typeof previous === "object" ? previous : {}),
+  const before = typeof previous === "object" ? previous as Record<string, unknown> : undefined;
+  if (before?.pin === pin) return;
+  const legacy = typeof previous === "string" ? previous : before?.legacy;
+  records.set(task.id, { ...before,
     at: atIso, pin, ...(legacy === undefined ? {} : { legacy }) });
   writeAtomic(path, JSON.stringify({ releases: Object.fromEntries(records) }) + "\n");
 }

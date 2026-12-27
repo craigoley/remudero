@@ -478,7 +478,7 @@ function rankDraftSelection(proposals: Proposal[], drafts: DraftCache): Proposal
 function draftableProposals(proposals: Proposal[], ctx?: DraftSelectionContext): Proposal[] {
   return proposals.filter((p) => {
     if (isAgeOnlyInboxInformation(p)) {
-      let informational = true;
+      let informational: boolean;
       try {
         const retirement = ctx?.retirement?.(p);
         informational = !retirement || !("unknown" in retirement) && retirement.state !== "restored_for_review";
@@ -2910,7 +2910,7 @@ export function lintDraftedFragmentWithRepair(fragmentYaml: string, proposalId: 
 /** W1-T9307: for each `[call-site]` violation, the callers the TREE holds, since the drafter cannot see it. */
 function draftCallSiteCandidateLines(fragmentYaml: string, violations: DraftLintViolation[], root: string): string[] {
   const lines: string[] = [];
-  let declared: ReadonlyMap<string, string[]> = new Map();
+  let declared: ReadonlyMap<string, string[]>;
   try {
     declared = new Map(parseTasksFromYaml(fragmentYaml, "inbox relint").map((t) => [t.id, t.files ?? []]));
   } catch {

@@ -41,7 +41,7 @@ import { classifyLogFetchFailure, logFetchRetryAtMs, readCheckRunOutputAsync } f
 import { createSizedMemo } from "./ledger-union.js";
 import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { type BoardItem } from "./board-review.js";
-import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type QuarantinedTask, type MergedResolver, type Plan, type Task } from "./plan.js";
+import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type MergedResolver, type Plan, type Task } from "./plan.js";
 import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewClaimUnseenHere, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewRunThrew, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
 import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIds, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
 import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, operatorVerdictEvidence, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
@@ -435,13 +435,13 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     const evidenceRootFor = io.evidenceRootFor ?? (() => checkoutRoot);
     const credit = () => buildCreditCandidates(owner, repo, plan, ledgerPath, log, github, evidenceRootFor, readLedgerLines, creditIo);
     const beforeCreditRead = credits;
-    let creditCandidates = credit();
+    credit();
     lap("credit_warm");
     await files.settle();
     await openFiles.settle();
     lap("credit_file_settle");
     credits = beforeCreditRead;
-    creditCandidates = credit();
+    const creditCandidates = credit();
     lap("credit_settled");
     let escalationIntake: EscalationIntake | undefined;
     const escalationCandidates = await attachEscalationConditions(owner, repo, await buildEscalationReconcileCandidatesAsync(owner, repo, plan, ledgerPath, log, {
@@ -1642,19 +1642,16 @@ function* ciFailuresSteps(
         // W1-T8038: a ceiling-killed job annotates only timeout lines, naming no test; keep them and read the log too.
         if (evidence.length > 0 && evidence.every((m) => RUNNER_TIMEOUT_LINE.test(m))) {
           runnerTimeoutLines = evidence.join("\n").split("\n").slice(-tailLines).join("\n");
-          logTail = runnerTimeoutLines;
           logUnavailable = undefined;
           tailSource = "annotations";
           annotationFallback = { outcome: "runner-timeout-only" };
         } else if (evidence.some((m) => /^Failed to FinalizeArtifact:/.test(m.trim())) &&
             evidence.every((m) => ARTIFACT_FINALIZE_ANNOTATION_LINE.test(m.trim()))) {
           finalizeAnnotation = evidence.join("\n").split("\n").slice(-tailLines).join("\n");
-          logTail = finalizeAnnotation;
           logUnavailable = undefined;
           tailSource = "annotations";
           annotationFallback = { outcome: "artifact-finalize-only" };
         } else if (evidence.length > 0) {
-          logTail = evidence.join("\n").split("\n").slice(-tailLines).join("\n");
           logUnavailable = undefined;
           tailSource = "annotations";
           annotationFallback = { outcome: "recovered" };

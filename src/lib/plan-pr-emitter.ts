@@ -1609,7 +1609,6 @@ export async function planPrPreflightAtCommitAsync(
   }
   const parent = await mkdtemp(join(tmpdir(), `${RMD_TMP_PREFIX}plan-pr-preflight-`));
   const tree = join(parent, "tree");
-  const realTree = join(realpathSync(parent), "tree");
   const budgetMs = (checks.budgetMs ?? (() => inTreeCheckBudgetMs()))();
   let leaveTreeForSafety = false;
   try {

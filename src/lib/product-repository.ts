@@ -331,7 +331,7 @@ export class ProductRepositoryService {
           references: [{ label: "GitHub repository", url: `https://github.com/${receipt.repository.owner}/${receipt.repository.name}` }] }],
       };
       operation = { ...operation, canonicalTransition: transition };
-      journal = this.persist(paths, journal, key, operation);
+      this.persist(paths, journal, key, operation);
     }
     let saved = this.intents.transition(actor, transition);
     // A stale result wrote nothing. One refresh may reconcile another trusted stage, never a changed objective.

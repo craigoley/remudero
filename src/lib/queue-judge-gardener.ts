@@ -925,7 +925,6 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const since = clockFromMillisFn(() => now.getTime() - EVIDENCE_WINDOW_MS).iso();
   const own = sources.ledger(OWN_STEPS);
   const recent = sources.ledger(EVIDENCE_STEPS, since);
-  const rows = [...own, ...recent];
   const openIds = new Set(plan.open.map((t) => t.id));
   const incidents = sources.incidents();
   const openPrs = sources.openPrNumbers();

@@ -2474,8 +2474,6 @@ export function readAffectedSuitesInput(
   changed: readonly string[],
   extra: Pick<AffectedSuitesInput, "recentFailures" | "symbolSuites" | "readMap" | "executed" | "impact"> = {},
 ): AffectedSuitesInput {
-  const run = (cmd: string, args: string[]) =>
-    listingLines(spawnSync(cmd, args, { cwd: repoRoot, encoding: "utf8" }), `${cmd} ${args.join(" ")}`);
   // W1-T6136: coveragePrecheck (run-task.ts) passes a WORKER worktree, so the listing goes through the leaf.
   const tracked = hostWorktreeGit(repoRoot, TRACKED_CODE_ARGS, { maxBuffer: 1 << 26 });
   return { ...jobRunNow(trackedCodeFiles(repoRoot, tracked)), pathReaders: readAffectedListings(repoRoot, changed), packageRoot: repoRoot, ...extra };
