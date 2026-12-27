@@ -53,7 +53,7 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { repoRoot, resolveOwnerRepo } from "./repo-location.js";
 import { OwnerRepoUnresolvableError } from "./owner-repo.js";
 import { isFleetObservationText, recordFleetDefaultAnswer } from "./escalation-answers.js";
-import { dueFleetDefault, installFleetDefaultAnswerSink } from "./sweep.js";
+import { dueFleetDefault, installFleetDefaultAnswerSink, isPrimaryShadowEpisodeTask } from "./sweep.js";
 import { catalogReferentPlan, readEscalationOpsSnapshot } from "./escalation-referent.js";
 import type { OpsCatalogSnapshot } from "./ops-catalog-source.js";
 import { isPlanOnlyFilingPr, PR_PENDING_PLACEHOLDER, resolveReviewTaskId, usesUntaskedReviewMetadata } from "./untasked-review.js";
@@ -3612,8 +3612,11 @@ export async function buildEscalationReconcileCandidatesAsync(
   const candidates = buildEscalationReconcileCandidates(owner, repo, catalogReferentPlan(plan, opsSnapshot), ledgerPath, log, {
     ...injected, issues: { listOpen: () => open }, routed, listedFrom,
   });
-  const read = injected.read ?? (injected.issues ? () => undefined : (args: string[]) => ghJsonAsync(args));
-  return attachEscalationConditions(owner, repo, candidates, injected.openPrRows, read, injected.nowMs);
+  // A supplied listing without a reader is an offline snapshot. Live reconciliation pairs the
+  // listing with the thread transport, including for issues whose listing omitted creation time.
+  const read: GhApiFetcher | undefined = injected.read ??
+    (injected.issues === undefined ? (args, budget) => ghJsonAsync(args, undefined, budget) : undefined);
+  return read === undefined ? candidates : attachEscalationConditions(owner, repo, candidates, injected.openPrRows, read, injected.nowMs);
 }
 
 export function buildEscalationReconcileCandidates(
@@ -3677,10 +3680,10 @@ export function buildEscalationReconcileCandidates(
     const fleetDefault = task ? undefined : storedFleetDefault(issue, taskId, issueClass);
     const gateAccessAsk = /^\[BLOCKED\] PR-\d+: the task-files landing .* holds: the plan destination gate failed/.test(issue.title ?? "");
     const requiresOperator = task?.verify === "human" || taskId === "MAIN-HEALTH" || /^dep-review-refused-PR\d+$/.test(taskId) || gateAccessAsk ||
-      issueClass === "MANUAL" || issueClass === "GRILL" || (issueClass === "HARD_STOP" && fleetDefault === undefined);
+      (issueClass === "MANUAL" && !isPrimaryShadowEpisodeTask(taskId)) || issueClass === "GRILL" ||
+      (issueClass === "HARD_STOP" && fleetDefault === undefined);
     const identity = {
       issueUrl: issue.url, issueNumber: issue.number, taskId,
-      ...(issue.createdAt === undefined ? {} : { thread: {} }),
       ...(requiresOperator ? { requiresOperator: true as const } : {}),
     };
     if (fleetDefault) {
@@ -3876,20 +3879,20 @@ export async function attachEscalationConditions(
     const condition: EscalationConditionEvidence | undefined = pr && c.condition ? {
       ...c.condition, prUrl: pr.url, currentHead: pr.headRefOid, checksGreen: checksGreenAtHead(pr, c.condition.checks),
     } : c.condition;
-    const candidate = condition === undefined ? c : { ...c, condition };
-    const terminal = c.derived.merged || c.derived.closed;
+    const candidate = { ...c, condition, thread: {} };
+    const terminal = c.derived?.merged || c.derived?.closed;
     const retiring = !terminal && c.retirement !== undefined;
     const cleared = !terminal && condition?.checksGreen === true && condition.currentHead !== condition.escalatedHead;
     const fleetDefaultDue = dueFleetDefault(c, nowMs) !== undefined;
-    const eligible = (terminal && c.thread) || retiring || cleared || fleetDefaultDue;
-    if (!eligible || c.requiresOperator || c.derived.indeterminate || c.issueNumber === undefined || reads >= MAX_ESCALATION_CLOSES_PER_CYCLE) {
+    const eligible = terminal || retiring || cleared || fleetDefaultDue;
+    if (!eligible || c.requiresOperator || isPrimaryShadowEpisodeTask(c.taskId) || c.derived?.indeterminate || c.issueNumber === undefined || reads >= MAX_ESCALATION_CLOSES_PER_CYCLE) {
       out.push(candidate);
       continue;
     }
     const personReplied = await replied(c.issueUrl, c.issueNumber, fleetDefaultDue);
     out.push({
       ...candidate,
-      ...(c.thread ? { thread: { personReplied } } : {}),
+      thread: { personReplied },
       ...(retiring ? { retirement: { ...c.retirement!, personReplied } } : {}),
       ...(cleared && condition ? { condition: { ...condition, personReplied } } : {}),
     });

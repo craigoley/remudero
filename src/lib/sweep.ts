@@ -416,6 +416,7 @@ import {
   escalationContractRevision,
   escalationHeadSha,
   escalationIssueCause,
+  issueUrlRepository,
   fixEscalationDedupKey,
   matchDuplicateEscalation,
   openEscalationStandDownReason,
@@ -42905,7 +42906,7 @@ export interface EscalationReconcileCandidate {
   askType?: AskType;
   condition?: EscalationConditionEvidence;
   fleetDefault?: { option: string; openedAtMs: number };
-  /** A GitHub issue's comment thread must be read before any close. */
+  /** Live GitHub reads attach a thread, with an unknown reply state until the comments can be read. */
   thread?: { personReplied?: boolean };
   requiresOperator?: true;
   /** W1-T18684: the task's own record says it was withdrawn or retired, and the issue asks only about that task. */
@@ -42946,6 +42947,7 @@ export interface EscalationReconcileDeps {
   runId: string;
   appendLine?: typeof appendLedger;
   answerFleetDefault?: FleetDefaultAnswer;
+  readFleetDefaultIssue?: GhApiFetcher;
   clock?: Pick<Clock, "now">;
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** dryRun leaves no trace (no `gh`, no ledger line) — mirrors runSweep/runCreditBackfill. */
@@ -43105,6 +43107,11 @@ export function dueFleetDefault(c: EscalationReconcileCandidate, nowMs: number):
   return choice && nowMs - choice.openedAtMs >= STALE_ESCALATION_REJUDGE_DWELL_MS ? choice : undefined;
 }
 
+/** The instance channel retires its own episode once the whole refused set recovers. */
+export function isPrimaryShadowEpisodeTask(taskId: string): boolean {
+  return /^PRIMARY-SHADOW-[a-f0-9]{64}$/.test(taskId);
+}
+
 async function applyFleetDefault(
   c: EscalationReconcileCandidate, choice: NonNullable<EscalationReconcileCandidate["fleetDefault"]>,
   deps: EscalationReconcileDeps, close: () => Promise<void>,
@@ -43112,7 +43119,13 @@ async function applyFleetDefault(
   const key = createHash("sha256").update(c.issueUrl).digest("hex");
   const held = acquireInflightLock(join(dirname(deps.ledgerPath), "fleet-default"), key, { run_id: deps.runId });
   try {
-    if (readLiveLedgerRows(deps.ledgerPath).some((row) => row.step === "sweep.escalation_closed" && row.issue_url === c.issueUrl)) return false;
+    const repo = issueUrlRepository(c.issueUrl);
+    if (repo === undefined || c.issueNumber === undefined) return false;
+    // The open-issue listing can predate another reconciliation. Re-read on the issue's own repo under the lock.
+    const read: GhApiFetcher = deps.readFleetDefaultIssue ?? ((args) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
+    const issue = await read(["api", `repos/${repo}/issues/${c.issueNumber}`]) as { state?: unknown } | undefined;
+    if (issue?.state === "closed") return false;
+    if (issue?.state !== "open") throw new Error("could not confirm the fleet-default issue is open");
     const record = deps.answerFleetDefault ?? installedFleetDefaultAnswer;
     if (!record) throw new Error("fleet default answer sink is unavailable");
     if (!record({ ...c, ...choice }, deps)) return false;
@@ -43146,7 +43159,7 @@ export async function runEscalationReconcile(
       continue;
     }
     // An instance episode owns a set of refusals; a single terminal PR cannot establish its recovery.
-    if (c.requiresOperator || (c.thread && c.thread.personReplied !== false) || /^PRIMARY-SHADOW-[a-f0-9]{64}$/.test(c.taskId)) {
+    if (c.requiresOperator || (c.thread && c.thread.personReplied !== false) || isPrimaryShadowEpisodeTask(c.taskId)) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }

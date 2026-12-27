@@ -16,6 +16,7 @@ import {
   STALE_ESCALATION_REJUDGE_DWELL_MS, type OpenPrView,
 } from "#src/lib/sweep.js";
 import { buildEscalationReconcileCandidatesAsync } from "#src/lib/tick-read-worker.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const OWNER = "o";
@@ -96,13 +97,27 @@ test("W1-T14725 criterion 1: all three no-op recommendations are recorded as fle
   assert.equal((await runEscalationReconcile(stale, { ...now, dryRun: true })).closed, 3);
   assert.deepEqual(closed, []);
   assert.equal(readLiveLedgerRows(f.ledger.path).some((row) => row.step === "panel.question_answered"), false);
-  const retry = await runEscalationReconcile(stale, {
-    ...now, closeIssue: () => { throw new Error("GitHub close failed"); }, maxCloses: 1,
+  const route = (url: string, state: "open" | "closed") => ({
+    when: `api repos/${OWNER}/${REPO}/issues/${url.split("/").at(-1)}`, stdout: JSON.stringify({ state }),
   });
-  assert.equal(retry.closed, 0);
-  assert.equal(retry.results[0]?.outcome, "close-failed");
-  assert.equal((await runEscalationReconcile(stale, now)).closed, 3);
-  assert.equal((await runEscalationReconcile(stale, now)).closed, 0);
+  await withGhShim(f.open.slice(0, 3).map(({ url }) => route(url, "open")), async (shim) => {
+    let attemptedAnswers = 0;
+    const unreadable = await runEscalationReconcile(stale.slice(0, 1), {
+      ...now, readFleetDefaultIssue: () => ({}), answerFleetDefault: () => { attemptedAnswers++; return true; },
+    });
+    assert.equal(unreadable.results[0]?.outcome, "close-failed");
+    assert.equal(attemptedAnswers, 0);
+    const retry = await runEscalationReconcile(stale, {
+      ...now, closeIssue: () => { throw new Error("GitHub close failed"); }, maxCloses: 1,
+    });
+    assert.equal(retry.closed, 0);
+    assert.equal(retry.results[0]?.outcome, "close-failed");
+    assert.equal((await runEscalationReconcile(stale, { ...now, closeIssue: (url) => {
+      reconcile.closeIssue(url);
+      shim.addRoute(route(url, "closed"));
+    } })).closed, 3);
+    assert.equal((await runEscalationReconcile(stale, now)).closed, 0);
+  });
   assert.deepEqual(closed, f.open.slice(0, 3).map((issue) => issue.url));
   const rows = readLiveLedgerRows(f.ledger.path);
   assert.deepEqual(rows.filter((row) => row.step === "panel.question_answered")
@@ -171,6 +186,8 @@ const personComment = { ...fleetComment, created_at: "2026-12-01T02:00:00Z", bod
 test("W1-T14725 criterion 3: a reply or unreadable thread blocks every default, a condition close, and a terminal or retired referent close", async (t) => {
   const f = fixture(t);
   await fileMetadataClarification(f);
+  // Comment protection for a terminal referent does not depend on an issue's creation time.
+  delete f.open[0]!.createdAt;
   await fileDefaultAsks(f);
   const retired = { id: "W1-T1", verify: "auto", retirement: "retired", status: "queued" } as Task;
   const retirementAsk: Escalation = {
@@ -210,6 +227,7 @@ test("W1-T14725 criterion 3: a human vote or an answer already in the ledger tak
   }]);
   const summary = await runEscalationReconcile(await candidates(f, { read }), {
     ...f, clock: fixedClock(OLD_ENOUGH), closeIssue: () => assert.fail("the issue must stay open"),
+    readFleetDefaultIssue: () => ({ state: "open" }),
   });
   assert.deepEqual(summary.results.map(({ outcome }) => outcome), ["left-live", "left-live", "left-live"]);
   assert.equal(readLiveLedgerRows(f.ledger.path).filter((row) => row.step === "panel.question_answered").length, 1);
@@ -253,6 +271,7 @@ test("W1-T14725 criterion 3: operator-owned asks stay open and permitted fleet d
   const summary = await runEscalationReconcile(paired, {
     ...f, clock: fixedClock(OLD_ENOUGH), closeIssue: (url) => { closes.push(url); },
     answerFleetDefault: ({ issueUrl }) => { answers.push(issueUrl); return true; },
+    readFleetDefaultIssue: () => ({ state: "open" }),
   });
   assert.equal(MAX_ESCALATION_CLOSES_PER_CYCLE, 20);
   assert.equal(summary.closed, MAX_ESCALATION_CLOSES_PER_CYCLE);
