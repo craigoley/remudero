@@ -182,16 +182,26 @@ test("W1-T16931 criterion 3: ordinary strings and comments still exclude call-li
   assert.deepEqual(scanFile(text), [{ line: 6, arg, classification: "sanctioned-literal" }]);
 });
 
-test("W1-T16931 criterion 4: a real call outside excluded lexical ranges is still scanned and classified", () => {
+test("W1-T16931 criterion 4: a real call outside excluded lexical ranges is still scanned and classified", (t) => {
+  const file = "test/regex.test.ts";
   const regexArg = `/[/,)']/.test(name) ? local : fallback`;
   const prefixArg = 'join(tmpdir(), "rmd-real-")';
+  const bareArg = 'join(tmpdir(), "bare-")';
   const text = [
     `mkdtempSync(${regexArg}, "utf8");`,
     `const ratio = total / mkdtempSync(${prefixArg}).length / factor;`,
+    `mkdtempSync(${bareArg});`,
   ].join("\n");
   assert.deepEqual(scanFile(text), [
     { line: 1, arg: regexArg, classification: "non-tmpdir" },
     { line: 2, arg: prefixArg, classification: "sanctioned-literal" },
+    { line: 3, arg: bareArg, classification: "bare-literal" },
+  ]);
+
+  const root = makeFixtureRepo({ [file]: text });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  assert.deepEqual(checkMkdtempCallsites(root).refused, [
+    { file, line: 3, arg: bareArg, classification: "bare-literal" },
   ]);
 });
 
