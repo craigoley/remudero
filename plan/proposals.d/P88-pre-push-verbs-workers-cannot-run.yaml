@@ -21,6 +21,9 @@
 # R152: W1-T17396 (#24765) asks for criteria 1 and 4 on a runner that permits local test servers, because the sandbox
 # blocked their consumer runs; W1-T16441 (#24745) and W1-T19378 (#24742) fix rounds say the targeted tests,
 # `comment-load-signal`, `source-size-ratchet` and `rmd census-membership` did not run that round.
+# R154: W1-T14116 (#24807) asks for the hook's named remedy (unlink node_modules, re-prime) to be runnable by a shell-less
+# fix round. #24864 (W1-T19466) merged 20:57Z: a refused push installs the packages its lockfile names. W1-T18181 (#24851)
+# asks for a localhost regression with network permission. The falsifier does not match; no discharge is claimed.
 id: P88
 title: 'The pre-push prompt prescribes verbs the worker environment cannot run'
 status: open

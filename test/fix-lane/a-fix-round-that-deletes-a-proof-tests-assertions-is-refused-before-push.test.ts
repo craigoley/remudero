@@ -143,15 +143,11 @@ test("W1-T15332 criterion 1: a worker commit losing assertions from a proof-name
     assert.notEqual(result.local, result.start, JSON.stringify(result.rows));
     assert.deepEqual(result.pushed, [], kind);
     assert.equal(result.remote, result.start, kind);
-    // W1-T16626: the strike push site spends the strike and goes on; the two routes that end their round stand down.
-    if (kind === "worker") {
-      assert.equal(result.result.outcome, "escalated", kind);
-      assert.equal(result.rows.some((row) => row.step === "fix.stood_down"), false, kind);
-    } else {
-      assert.equal(result.result.outcome, "stood_down", kind);
-      assert.equal(result.result.reason, "assertion-removed", kind);
-      assert.equal(result.rows.find((row) => row.step === "fix.stood_down")?.reason, "assertion-removed", kind);
-    }
+    assert.equal(result.result.outcome, "stood_down", kind);
+    assert.equal(result.result.reason, "assertion-removed", kind);
+    const hold = result.rows.find((row) => row.step === "fix.stood_down");
+    assert.equal(hold?.reason, "assertion-removed", kind);
+    if (kind === "worker") assert.equal(hold?.site, "rung.strike", kind);
     const refusal = result.rows.find((row) => row.step === "fix.commit_refused");
     assert.deepEqual([refusal?.reason, refusal?.file, refusal?.test_title, refusal?.count],
       ["assertion-removed", path, title, 3], kind);

@@ -1159,6 +1159,11 @@ function clearUnchangedGcLog({ path, stat: original }: GcLogFile): boolean {
 }
 
 const maintenanceInFlight = new Set<string>();
+let maintenanceCommandsRunning = 0;
+
+export function repositoryMaintenanceRunning(): boolean {
+  return maintenanceCommandsRunning > 0;
+}
 /** W1-T19167: git older than 2.41 leaves unreachable objects below the prune age loose, so `gc --auto` stays due and every new
  *  worktree, which has no gc.log of its own yet, repeats the whole gc for nothing. `gc.cruftPacks` keeps them in one pack with
  *  their ages, as newer git does by itself. A value that is already there wins; prune age, refs and automatic runs stay git's. */
@@ -1312,7 +1317,13 @@ export async function runRepositoryMaintenance(
     saveMaintenanceState(statePath, state);
     emit("start", decision.reason);
     const passStarted = clock.now();
-    const result = await (deps.run ?? runMaintenanceGit)(repo, maintenanceArgs(kind, prune?.expire), policy.timeoutMs);
+    let result: MaintenanceChild;
+    maintenanceCommandsRunning++;
+    try {
+      result = await (deps.run ?? runMaintenanceGit)(repo, maintenanceArgs(kind, prune?.expire), policy.timeoutMs);
+    } finally {
+      maintenanceCommandsRunning--;
+    }
     const postContext = deps.context();
     after = await survey(repo, postContext.activeLanes, postContext.disk, Math.min(policy.timeoutMs, 30000));
     const oldLog = before.gcLogFile;

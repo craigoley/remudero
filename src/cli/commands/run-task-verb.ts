@@ -172,6 +172,23 @@ import { readWorktreeBase } from "../../lib/worker.js";
 
 export type GitRunner = (args: string[], stdin?: string) => string;
 
+export interface GeneratorCommitOptions {
+  cwd: string;
+  message: string;
+  git?: (cwd: string, args: string[]) => string;
+  /** Digests captured before generation, so carried edits stay out of the commit. */
+  carried?: ReadonlyMap<string, string>;
+  /** Exact paths admitted by the caller after observing the generator output. */
+  paths?: readonly string[];
+  /** Return the refused staged paths. The Git reader exposes staged blobs as HEAD:<path>. */
+  scopeJudge?: (staged: readonly string[], readStagedGit: GitRunner) => readonly string[];
+}
+
+export interface GeneratorCommitResult {
+  sha: string;
+  changed: boolean;
+}
+
 /** W1-T8141: a fix round its spawn ended for a pending recycle. `recoveryRef` holds the whole worktree, `indexRecoveryRef` the
  *  staged work when the index differs. With `keepError` nothing was reset and the worktree is as the worker left it. */
 export interface FixRoundYield {
@@ -359,7 +376,7 @@ export interface RunTaskCommandHost {
 >;
   readonly readFixRoundCommitsViaGit: (worktreePath: string, sinceSha: string) => FixRoundCommit[];
   readonly runNpmScriptViaSpawn: (script: string, cwd: string) => { status: number; stdout: string; stderr: string };
-  readonly commitGeneratorOutputViaGit: (opts: { cwd: string; message: string; git?: (cwd: string, args: string[]) => string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean };
+  readonly commitGeneratorOutputViaGit: (opts: GeneratorCommitOptions) => GeneratorCommitResult;
   readonly carriedSourceEditDigests: (cwd: string, git?: (cwd: string, args: string[]) => string) => Map<string, string>;
   readonly readPackageScriptsFor: (worktreePath: string) => Readonly<Record<string, string>>;
   readonly runFixRung: (opts: {
@@ -516,7 +533,7 @@ export interface RunTaskCommandHost {
     
     runGeneratorScript?: (script: string, cwd: string) => Promise<{ status: number; stdout: string; stderr: string }>;
     
-    commitGeneratorOutput?: (opts: { cwd: string; message: string; carried?: ReadonlyMap<string, string> }) => { sha: string; changed: boolean } | Promise<{ sha: string; changed: boolean }>;
+    commitGeneratorOutput?: (opts: GeneratorCommitOptions) => GeneratorCommitResult | Promise<GeneratorCommitResult>;
     
     carriedSourceEditDigests?: (cwd: string) => ReadonlyMap<string, string>;
     
