@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setImmediate as flush } from "node:timers/promises";
+import { setImmediate as flush, setTimeout as sleep } from "node:timers/promises";
 import type { Plan } from "#src/lib/plan.js";
 import type { RiskJudgeVerdict } from "#src/lib/risk-judge.js";
 import type { WorkerResult } from "#src/lib/worker.js";
@@ -129,10 +129,16 @@ test("both of the daemon's sweeps ask the judge early", async (t) => {
     const root = ownedFixtureDir(t, "early-judge").dir;
     const asked: number[] = [];
     const judge: JudgeStub = async (pr) => { asked.push(pr.prNumber); return { action: "proceed", reason: "narrow" }; };
-    // The same pass also starts the head's merge check, which reads the pull request; this root holds no clone to check in.
-    await withGhShim([{ when: `/pulls/${n}`, stdout: JSON.stringify({ number: n, state: "open", base: { ref: "main" } }) }], () =>
-      runDaemonSweep(name, { root, rows: passedReview(n), judge, prs: [{ ...running(n, { lastActivityAt: new Date().toISOString() }),
-        headRefName: `run-W1-T${n}-1798039664548`, mergeState: "clean", planFilingSource: "not-plan-only" }] }));
+    // The same pass starts the head's merge check and waits for neither. This pull read names no base, so the check ends in one line.
+    const errors = t.mock.method(console, "error", () => {});
+    const ended = (): boolean => errors.mock.calls.some((call) => String(call.arguments[0]).includes(`merge check beside CI: PR #${n}`));
+    await withGhShim([{ when: `/pulls/${n}`, stdout: JSON.stringify({ number: n, state: "open" }) }], async () => {
+      await runDaemonSweep(name, { root, rows: passedReview(n), judge, prs: [{ ...running(n, { lastActivityAt: new Date().toISOString() }),
+        headRefName: `run-W1-T${n}-1798039664548`, mergeState: "clean", planFilingSource: "not-plan-only" }] });
+      for (const deadline = Date.now() + 20_000; !ended() && Date.now() < deadline;) await sleep(5);
+    });
+    errors.mock.restore();
+    assert.ok(ended(), `the ${name} sweep's merge check ended while its gh answered`);
     assert.deepEqual(asked, [n], `the ${name} sweep`);
   }
 });
