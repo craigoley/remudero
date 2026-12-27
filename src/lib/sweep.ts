@@ -23976,7 +23976,8 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
   let stalled = false;
   let standDown: Record<string, unknown> | undefined;
   let dispatched = false;
-  let ciHead: unknown;
+  let silentEndHead: unknown;
+  let silentConflict = false;
   let amendmentNumber: number | undefined;
   let awaitingAmendment: number | undefined;
   for (const line of lines) {
@@ -23987,7 +23988,9 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
       dispatched = true;
       stalled = false;
       awaitingAmendment = undefined;
-      ciHead = line.mode === "ci-log" ? line.head_sha : undefined;
+      // A review round may still be followed by its review; these two modes leave nothing behind a round that pushed nothing.
+      silentEndHead = line.mode === "ci-log" || line.mode === "merge-conflict" ? line.head_sha : undefined;
+      silentConflict = line.mode === "merge-conflict";
     } else if (line.step === "fix.scope_amendment") {
       const n = Number(line.amendmentNumber ?? line.amendment_number);
       if (Number.isSafeInteger(n) && n > 0) amendmentNumber = n;
@@ -24020,8 +24023,11 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
       stalled = true; // W1-T5920: the FLAKE round's requeue never landed — nothing will move this head
     } else if (line.step === "fix.done" && (line.flake_claim === "refuted" || line.flake_claim === "repeated")) {
       stalled = true;
-    } else if (line.step === "fix.done" && line.flake_claim === undefined && ciHead !== undefined && line.head_sha === ciHead &&
-        line.subtype === "success" && (line.pushed_head_sha === undefined || line.pushed_head_sha === ciHead)) {
+    } else if (line.step === "fix.done" && line.base_red_claim === "refuted") {
+      stalled = true; // the worker blamed main, main is green, and the round pushed nothing (#24821 sat in conflict 70 minutes)
+    } else if (line.step === "fix.done" && line.flake_claim === undefined && silentEndHead !== undefined && line.head_sha === silentEndHead &&
+        !(silentConflict && (line.fix_outcome === "NEEDS_DESIGN" || line.fix_outcome === "NEEDS_SCOPE")) && // that question owns the head
+        line.subtype === "success" && (line.pushed_head_sha === undefined || line.pushed_head_sha === silentEndHead)) {
       stalled = true;
     }
   }
