@@ -3068,7 +3068,7 @@ export interface FollowupEvidence {
   rows: FollowupRetryRows;
 }
 
-export interface FollowupEvidenceDeps {
+export interface FollowupEvidenceReaders {
   lookup?: typeof findTaskInCatalogs;
   readRows?: typeof ledgerRowsForSync;
   lookupSources?: TaskLookupOptions;
@@ -3081,13 +3081,13 @@ export interface FollowupEvidenceDeps {
  */
 export async function resolveFollowupEvidence(
   input: { taskId: string; retryRunId: string; stateDir: string; byId?: Map<string, Task> },
-  deps: FollowupEvidenceDeps = {},
+  readers: FollowupEvidenceReaders = {},
 ): Promise<FollowupEvidence> {
-  const lookup = deps.lookup ?? findTaskInCatalogs;
-  const readRows = deps.readRows ?? ledgerRowsForSync;
+  const lookup = readers.lookup ?? findTaskInCatalogs;
+  const readRows = readers.readRows ?? ledgerRowsForSync;
   let record: TaskLookupResult;
   try {
-    record = await lookup(input.taskId, { ...deps.lookupSources, stateDir: input.stateDir, byId: input.byId ?? new Map() });
+    record = await lookup(input.taskId, { ...readers.lookupSources, stateDir: input.stateDir, byId: input.byId ?? new Map() });
   } catch (error: unknown) {
     record = { outcome: "unreadable", reason: error instanceof Error ? "task-lookup-error" : "task-lookup-thrown" };
   }
