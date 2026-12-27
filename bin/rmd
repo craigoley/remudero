@@ -163,4 +163,8 @@ if [ -z "${TSX_DISABLE_CACHE:-}" ] && { [ ! -d "$RMD_TMP_DIR" ] || [ ! -w "$RMD_
   export TSX_DISABLE_CACHE=1
 fi
 unset RMD_TMP_DIR
-exec node --import "$RMD_TSX_LOADER" "$DIR/src/run-task.ts" "$@"
+# W1-T19334: tsx writes its cache in the background, so a command that ends quickly left empty files behind and the next
+# one compiled everything again. The preload finishes each write first. A tree without it starts as before.
+RMD_CACHE_PRELOAD="$DIR/scripts/tsx-cache-write-preload.cjs"
+[ -f "$RMD_CACHE_PRELOAD" ] || RMD_CACHE_PRELOAD=
+exec node ${RMD_CACHE_PRELOAD:+--require "$RMD_CACHE_PRELOAD"} --import "$RMD_TSX_LOADER" "$DIR/src/run-task.ts" "$@"

@@ -63,13 +63,13 @@ const LIVE_LEDGER = [
 ];
 
 test("criterion 2: a healthy idle fleet reads `ok`, not merely absent noise", () => {
-  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("0 5 on-failure running") });
+  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("0 5 on-failure running true 0") });
   assert.equal(beat.status, 0);
   assert.equal(field(beat.published, "restart_verdict"), "ok");
 });
 
 test("criterion 1+2: AT the cap but still running is a DISTINCT verdict from both healthy-idle and stopped", () => {
-  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure running") });
+  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure running true 0") });
   assert.equal(field(beat.published, "restart_verdict"), "AT_LIMIT");
 });
 
@@ -77,7 +77,7 @@ test("criterion 1: an EXHAUSTED, STOPPED container is reported — the fleet-dow
   // The container itself answers `exited`: docker never removes a container's own record on a
   // restart-budget stop (only `docker rm`/`--rm` does, and `--rm` cannot combine with a restart
   // policy at all), so the read succeeds exactly as it would for a running one.
-  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure exited") });
+  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure exited false 134") });
   // THE BEAT ITSELF STILL PUBLISHES AND PUSHES — the surface that survives the daemon being down.
   // The heartbeat runs on the HOST, independent of the container (file header: "THE REPORTER MUST
   // NOT DEPEND ON THE THING IT REPORTS ON"), so a dead container does not stop this beat.
@@ -90,9 +90,9 @@ test("criterion 1: an EXHAUSTED, STOPPED container is reported — the fleet-dow
 });
 
 test("criterion 2: healthy-idle, at-limit and stopped-exhausted are three DISTINCT words, not one collapsed value", () => {
-  const ok = field(runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("0 5 on-failure running") }).published, "restart_verdict");
-  const atLimit = field(runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure running") }).published, "restart_verdict");
-  const stopped = field(runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure exited") }).published, "restart_verdict");
+  const ok = field(runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("0 5 on-failure running true 0") }).published, "restart_verdict");
+  const atLimit = field(runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure running true 0") }).published, "restart_verdict");
+  const stopped = field(runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("5 5 on-failure exited false 134") }).published, "restart_verdict");
   assert.equal(ok, "ok");
   assert.equal(atLimit, "AT_LIMIT");
   assert.equal(stopped, "STOPPED_RETRY_EXHAUSTED");
@@ -101,7 +101,7 @@ test("criterion 2: healthy-idle, at-limit and stopped-exhausted are three DISTIN
 });
 
 test("an UNCAPPED policy still reads `unlimited`, never an exhausted verdict", () => {
-  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("9 0 unless-stopped running") });
+  const beat = runBeat({ ledger: LIVE_LEDGER, dockerStub: runtimeStub("9 0 unless-stopped running true 0") });
   assert.equal(field(beat.published, "restart_verdict"), "unlimited");
 });
 
@@ -128,7 +128,7 @@ test("a STATUS the runtime could not answer, at the cap, defaults to the ALARMIN
 test("MUTANT: dropping the running-status check collapses AT_LIMIT and STOPPED_RETRY_EXHAUSTED into one value", () => {
   const beat = runBeat({
     ledger: LIVE_LEDGER,
-    dockerStub: runtimeStub("5 5 on-failure exited"),
+    dockerStub: runtimeStub("5 5 on-failure exited false 134"),
     mutate: ['if [ "$RESTART_STATE" = "running" ]; then', 'if true; then'],
   });
   // THE MUTANT MUST PRODUCE THE DEFECT: with the status check replaced by an unconditional true,

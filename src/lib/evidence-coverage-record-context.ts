@@ -1,6 +1,6 @@
 import { join, relative } from "node:path";
 import { ghExec } from "./github-transport.js";
-import { mergePlanBlobs } from "./plan.js";
+import { mergePlanBlobs, readBlobsAtRef, type GitBlobRunner } from "./plan.js";
 import type { EvidenceRevision } from "./feedback-evidence-revision.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { hostWorktreeGit } from "./worktree-git.js";
@@ -14,7 +14,7 @@ export interface EvidenceRecordContext {
 }
 
 export interface EvidenceContextPorts {
-  git?: (args: string[]) => string;
+  git?: GitBlobRunner;
   gh?: (args: string[]) => string;
   repository?: string;
 }
@@ -62,7 +62,7 @@ export function taskClosure(taskId: string, repository: string, gh: (args: strin
 
 /** Coverage records and both plan sources come from ONE immutable fetched main object. */
 export function prepareEvidenceRecordContext(root: string, ports: EvidenceContextPorts = {}): EvidenceRecordContext {
-  const git = ports.git ?? ((args: string[]) => hostWorktreeGit(root, args, { maxBuffer: 1 << 26 }));
+  const git: GitBlobRunner = ports.git ?? ((args, input, opts) => hostWorktreeGit(root, args, { input, maxBuffer: opts?.maxBuffer ?? 1 << 26 }));
   git(["fetch", "origin", "+refs/heads/main:refs/remotes/origin/main", "--quiet"]);
   const mainSha = git(["rev-parse", "origin/main"]).trim();
   const layout = resolveRepoLayout(root);
@@ -77,13 +77,15 @@ export function prepareEvidenceRecordContext(root: string, ports: EvidenceContex
   if (!paths.includes(monolith)) throw new Error(`complete evidence plan unavailable: ${monolith} missing`);
   const expectedPlan: Record<string, string> = { [monolith]: monolithEntry.split(/[ \t]/)[2]!,
     [shards]: shardsEntry === "" ? "absent" : shardsEntry.split(/[ \t]/)[2]! };
-  const blobs = paths.filter((path) => path === monolith || (path.startsWith(`${shards}/`) && /\.ya?ml$/.test(path)))
-    .map((path) => ({ label: `${mainSha}:${path}`, text: git(["show", `${mainSha}:${path}`]) }));
-  const plan = mergePlanBlobs(blobs);
-  const records = new Map(paths.filter((path) => /^plan\/feedback\/evidence-coverage-[^/]+\.yaml$/.test(path))
-    .map((path) => [path, git(["show", `${mainSha}:${path}`])]));
+  const planPaths = paths.filter((path) => path === monolith || (path.startsWith(`${shards}/`) && /\.ya?ml$/.test(path)));
+  const recordPaths = paths.filter((path) => /^plan\/feedback\/evidence-coverage-[^/]+\.yaml$/.test(path));
+  // One read for the whole plan: a `git show` per record costs two git starts each, so the pass grew with the plan.
+  const texts = readBlobsAtRef(git, mainSha, [...planPaths, ...recordPaths]);
+  const plan = mergePlanBlobs(planPaths.map((path, index) => ({ label: `${mainSha}:${path}`, text: texts[index]! })));
+  const records = new Map(recordPaths.map((path, index) => [path, texts[planPaths.length + index]!]));
   const gh = ports.gh ?? ((args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
   const facts = new Map<string, ReturnType<typeof taskClosure>>();
+  let repository = ports.repository;
   return { mainSha, expectedPlan, records,
     wasDeleted: (path) => !records.has(path) && git(["log", "-1", "--format=%H", mainSha, "--", path]).trim() !== "",
     closure: (id, status, pr) => {
@@ -93,7 +95,8 @@ export function prepareEvidenceRecordContext(root: string, ports: EvidenceContex
     for (const task of tasks) {
       let state = facts.get(task.id);
       if (state === undefined) {
-        const repository = ports.repository ?? git(["config", "--get", "remote.origin.url"]).trim()
+        // Read once for the pass: a read per task would start one git for every task that names the record.
+        repository ??= git(["config", "--get", "remote.origin.url"]).trim()
           .replace(/^.*github\.com[:/]/, "").replace(/\.git$/, "");
         state = taskClosure(task.id, repository, gh);
         facts.set(task.id, state);
