@@ -331,6 +331,7 @@ test("main stalled checkout criterion 1: another workflow's check or re-run on t
   }
   for (const [why, over] of [
     ["another gate's shard failed in the same run", { headChecks: ofRun(3, [...STALLED_CI, check("test-slow-shard (2/9)", "failure")]) }],
+    ["a failed shard that names no run", { headChecks: [...ofRun(3, STALLED_CI), check("test-slow-shard (2/9)", "failure")] }],
     ["the stalled run itself was re-run", { ...head(), runs: [{ ...runs[0]!, run_attempt: 2 }, ...runs.slice(1)] }],
   ] as Array<[string, Partial<World>]>) {
     const observed = await observeOnce(stalledWorld(over));
