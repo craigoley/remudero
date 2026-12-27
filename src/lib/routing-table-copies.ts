@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, relative, sep } from "node:path";
 import { parse } from "yaml";
 import { ghJsonAsync } from "./github-transport.js";
 import { loadManagedRepos } from "./managed-repos.js";
@@ -54,7 +54,8 @@ export async function watchRoutingTableCopies(opts: RoutingTableCopiesOptions): 
     try {
       // Omitting ref reads the repository's default branch, including repositories whose branch is not main.
       const read = opts.readGithub ?? ((args: string[]) => ghJsonAsync(args, undefined, undefined, { fresh: true }));
-      file = await read(["api", `repos/${repository}/contents/.remudero/mounts.yaml`]) as typeof file;
+      const tablePath = relative(opts.checkoutRoot, mountsPath(opts.checkoutRoot)).split(sep).join("/");
+      file = await read(["api", `repos/${repository}/contents/${tablePath}`]) as typeof file;
       if (!file || typeof file.sha !== "string" || typeof file.content !== "string" || file.encoding !== "base64") {
         throw new Error("GitHub returned no readable routing table blob");
       }

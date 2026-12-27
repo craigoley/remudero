@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { parse, stringify } from "yaml";
 import { watchSuccessorModels } from "#src/lib/model-availability.js";
 import { watchRoutingTableCopies, type RoutingTableCopyAlert } from "#src/lib/routing-table-copies.js";
-import { buildRoutingTableCopyAlertHandler } from "#src/run-task.js";
+import { buildRoutingTableCopyAlertHandler } from "#test/helpers/run-task-test.js";
 import type { Config } from "#src/lib/config.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
