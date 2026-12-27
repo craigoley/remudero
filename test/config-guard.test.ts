@@ -10,11 +10,12 @@ import { assertConfigPathNotLive, LiveWriteBlockedError } from "#src/lib/live-wr
 test("test/config-guard.test.ts — W1-T14116 criterion 1: test signals refuse the operator config without an override", () => {
   const home = mkdtempSync(join(tmpdir(), "rmd-config-guard-"));
   try {
-    const operatorHome = () => join(home, "operator");
+    const homes = { operator: join(home, "operator"), alias: join(home, "alias") };
+    const operatorHome = () => homes.operator;
     mkdirSync(operatorHome());
     const path = join(operatorHome(), ".config", "remudero", "config.json");
-    symlinkSync(operatorHome(), join(home, "alias"), "dir");
-    for (const candidate of [path, join(home, "alias", ".config", "remudero", "config.json")]) {
+    symlinkSync(operatorHome(), homes.alias, "dir");
+    for (const candidate of [path, join(homes.alias, ".config", "remudero", "config.json")]) {
       for (const [env, argv1] of [
         [{ NODE_TEST_CONTEXT: "child-v8" }, "rmd.js"],
         [{ NODE_TEST_CONTEXT: "child-v8", RMD_ALLOW_LIVE_WRITES: "1" }, "rmd.js"],

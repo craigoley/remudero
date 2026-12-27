@@ -595,7 +595,7 @@ test("W1-T14116 criterion 2: scratch HOME and non-test operator config remain us
   process.env.HOME = join(home, "scratch");
   try {
     const operatorHome = () => join(home, "operator");
-    assert.doesNotThrow(() => assertConfigPathNotLive(join(home, "scratch", ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
+    assert.doesNotThrow(() => assertConfigPathNotLive(join(os.homedir(), ".config", "remudero", "config.json"), TEST_RUN, { operatorHome, argv1: "suite.test.ts" }));
     assert.doesNotThrow(() => assertConfigPathNotLive(join(operatorHome(), ".config", "remudero", "config.json"), { NODE_TEST_CONTEXT: "" }, { operatorHome, argv1: "rmd.js" }));
   } finally {
     if (originalHome === undefined) delete process.env.HOME;
