@@ -1389,7 +1389,7 @@ import { DRAIN_READ_STOP_AFTER_MS, ledgerStepPattern, readProgressWatchdogDrain,
 import { impossibleCanaryCommand, runImpossibleCanary } from "./lib/impossible-canary.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand } from "./lib/field-trials-flow.js";
 import { foldTriageLaneOutcomes, triageOutcomesCommand } from "./lib/triage-lane-outcomes.js";
-import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, dispatchFallbackObserver, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader } from "./lib/benchmark-run.js";
+import { benchmarkNonDispatchSpawn, benchmarkRunAssignmentReceipt, benchmarkRunAttemptReceipt, benchmarkRunTerminalReceipt, benchmarkWorkerAttemptResources, executingHarnessRevision, withCallerOwnedReceipt, withReceiptIdentity, type BenchmarkStackEvidence, attemptAssignmentJoin, dispatchFallbackObserver, recordBenchmarkWorkerAttempt, benchmarkEvidenceLedgerPath, nonDispatchBenchmarkWork, observeBenchmarkWork, receiptOrphanedAssignments, sweepInflightLocksWithReceipts, type BenchmarkWorkInput, terminalVerdictFields, namedTaskWork, planTaskBenchmarkWork, type BenchmarkTaskWorkReader, unreportedAttemptCounts } from "./lib/benchmark-run.js";
 export { planTaskBenchmarkWork };
 import { repairReceiptFields, type RepairReceiptContext } from "./lib/repair-cost-evidence.js";
 
@@ -9907,7 +9907,13 @@ export function benchmarkRunLedgerLogger(write: (step: string, fields: Record<st
   const ownRows = workerAssignmentTracker(); // W1-T12154: a verdict with no worker assigned says so, and where
   let work = initialWork;
   return (step: string, rawExtra: Record<string, unknown> = {}): void => {
-    const extra = step === "verdict" ? { ...rawExtra, ...ownRows.verdictFields(rawExtra) } : rawExtra;
+    let extra = rawExtra;
+    if (step === "verdict") {
+      extra = { ...rawExtra, ...ownRows.verdictFields(rawExtra) };
+    } else if (step === "worker.attempt" && rawExtra.served_model_reason === "worker-result-not-reported") {
+      const reason = rawExtra.served_model_reason;
+      extra = { ...rawExtra, ...unreportedAttemptCounts(reason), model_steps: null, model_steps_unreported_reason: reason };
+    }
     work = observeBenchmarkWork(work, step, extra);
     let fields: Record<string, unknown>;
     let durableAssignmentId: string | undefined;
