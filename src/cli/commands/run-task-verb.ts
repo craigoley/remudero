@@ -20,7 +20,7 @@ import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
 import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
-import { absentPublicTaskRecordContract, opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
+import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
@@ -2692,8 +2692,10 @@ export interface DispatchTaskRecord<T extends Task> {
   recordPath: string | undefined;
   recordAbsent: boolean;
   opsContract: TaskRecordContract | undefined;
-  reconRecordContract: TaskRecordContract | undefined;
+  /** Standalone record notices can omit an inline summary when it has no design or proofs. */
   recordContract: TaskRecordContract | undefined;
+  /** Transport used by both workers and the prompt ledger. */
+  workerContract: TaskRecordContract | undefined;
   /** `task` as the implement brief may see it: an inlined record's criteria carry no holdout. */
   promptTask: T;
 }
@@ -2715,7 +2717,7 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   // W1-T16181: share the recon artifact's worker-tree lookup with prompt delivery. The
   // dispatch plan supplies the task's contract, but may have been read from a different tree.
   const workerPlanPath = join(worktreePath, "plan", "tasks.yaml");
-  const workerRecordPath = taskRecordPath(workerPlanPath, task.id);
+  const workerRecordPath = opsContract ? undefined : taskRecordPath(workerPlanPath, task.id);
   // A daemon launched with --plan may have a record at another worker-visible location.
   const selectedPlanRelative = workerVisibleRecordPath(planPath, resolve(planPath));
   const selectedWorkerPlan = selectedPlanRelative ? join(worktreePath, selectedPlanRelative) : workerPlanPath;
@@ -2730,15 +2732,13 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   const recordPath = taskRecordInBase(worktreePath, candidate) === "present" ? candidate : undefined;
 
   const recordAbsent = workerRecordPath === undefined && alternateWorkerRecordPath === undefined;
-  const reconRecordContract = !opsContract && recordPath === undefined ? absentPublicTaskRecordContract(task) : undefined;
-  // Recon keeps the public task summary. Implement gives an explicit notice when that summary has no design or proofs.
-  const hasPublicRecordContent = reconRecordContract !== undefined && (reconRecordContract.criteria.length > 0 ||
-    reconRecordContract.taskNarrative?.design !== undefined || reconRecordContract.taskFalsifier !== undefined);
-  const recordContract = opsContract ?? (recordAbsent && hasPublicRecordContent ? reconRecordContract : undefined);
+  const workerContract = taskRecordContractForWorker(task, recordPath, opsContract);
+  const hasPublicRecordContent = workerContract !== undefined && (workerContract.criteria.length > 0 ||
+    workerContract.taskNarrative?.design !== undefined || workerContract.taskFalsifier !== undefined);
+  const recordContract = opsContract ?? (recordAbsent && hasPublicRecordContent ? workerContract : undefined);
   // The implement prompt also lists proof titles in its file-scope guidance.
-  const promptContract = opsContract ?? reconRecordContract;
-  const promptTask = promptContract ? { ...task, acceptance: promptContract.criteria } : task;
-  return { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask };
+  const promptTask = workerContract ? { ...task, acceptance: workerContract.criteria } : task;
+  return { workerRecordPath, recordPath, recordAbsent, opsContract, recordContract, workerContract, promptTask };
 }
 
 function nonEmptyLines(s: string): string[] {
@@ -6129,10 +6129,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (unresolvedRecord) {
       log("task_record.unresolved", { task: taskId, reason: unresolvedRecord.reason, ...(unresolvedRecord.path ? { path: unresolvedRecord.path } : {}) });
     }
-    const { workerRecordPath, recordPath, recordAbsent, opsContract, reconRecordContract, recordContract, promptTask } =
+    const { workerRecordPath, recordPath, recordAbsent, opsContract, workerContract: recordContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
-    const reconRecordContext = reconRecordContract
-      ? renderTaskRecordContext({ taskId, recordPath, contract: reconRecordContract })
+    const reconRecordContext = recordContract?.pointerUnopenable
+      ? renderTaskRecordContext({ taskId, recordPath, contract: recordContract })
       : "";
     // W1-T11396: the bounded prerequisite-outcome block for DECLARED depends_on only, built once from this run's projection and
     // plan snapshot, bound to the frozen child base. No merge SHA is projected, so applicability renders unknown.
@@ -6188,7 +6188,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
-        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, opsContract) +
+        prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath, recordContract) +
           withPrerequisiteOutcomes("", reconRecordContext) + withPrerequisiteOutcomes("", prerequisiteOutcomeBlock) +
           withPrerequisiteOutcomes("", ledgerEvidenceBlock),
       });

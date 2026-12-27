@@ -23,12 +23,24 @@ export type TaskRecordContract = CatalogTaskContract & {
   taskTitle: string;
   taskFalsifier?: string;
   absentInWorktree?: true;
+  pointerUnopenable?: true;
 };
 
 /** The inline contract for an ops-catalog hit; `undefined` (keep the pointer) for every other lookup. */
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return undefined;
   return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title, taskFalsifier: lookup.task.falsifier };
+}
+
+/** Decide transport from a worker-checked path and the task the dispatcher already loaded. */
+export function taskRecordContractForWorker(
+  task: Task,
+  recordPath: string | undefined,
+  opsContract: TaskRecordContract | undefined,
+): TaskRecordContract | undefined {
+  if (opsContract) return opsContract;
+  if (recordPath) return undefined;
+  return { ...absentPublicTaskRecordContract(task), pointerUnopenable: true };
 }
 
 export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {
@@ -51,7 +63,7 @@ export interface TaskRecordContextInput {
 
 /** Which form {@link renderTaskRecordContext} delivers for this contract (the `prompt.linted` row's `record_delivery`). */
 export function taskRecordDelivery(contract: TaskRecordContract | undefined): "pointer" | "inline" {
-  return contract?.taskCatalog === "ops" || contract?.absentInWorktree ? "inline" : "pointer";
+  return contract?.taskCatalog === "ops" || contract?.absentInWorktree || contract?.pointerUnopenable ? "inline" : "pointer";
 }
 
 export function renderTaskRecordContext({ taskId, recordPath, recordAbsent, criteria, contract }: TaskRecordContextInput): string {
@@ -132,6 +144,8 @@ function inlineContract(taskId: string, contract: TaskRecordContract): string {
   ];
   const design = contract.taskNarrative?.design;
   if (typeof design === "string") lines.push("    Design:", ...gutter(design, "      "));
+  const amendment = contract.pointerUnopenable ? contract.taskNarrative?.amendment : undefined;
+  if (amendment !== undefined) lines.push("    Amendment:", ...gutter(amendment, "      "));
   if (contract.taskFalsifier !== undefined) lines.push("    Falsifier:", ...gutter(contract.taskFalsifier, "      "));
   lines.push(
     `    Proof labels: a proof of the form \`grep: ${taskId} criterion N in <test>\` means the test ` +
