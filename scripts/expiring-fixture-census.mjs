@@ -1191,6 +1191,7 @@ export const KNOWN_UNCOVERED_CLOCK_FIELDS = Object.freeze([
 export function censusExpiringFixtures({ files, readFile, now, thresholdDays, marginDays = MARGIN_DAYS, readBaseFile }) {
   const reported = [];
   const exempt = [];
+  const unread = [];
   const alreadyExpired = [];
   const populationByFile = {};
   let population = 0;
@@ -1206,7 +1207,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
     const json = file.startsWith("test/fixtures/") && file.endsWith(".json");
     const readers = json ? jsonReaders.filter(([suite, source]) =>
       source.includes(file) || source.includes(posix.relative(posix.dirname(suite), file))) : [];
-    const jsonExempt = json && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
+    const jsonExempt = json && readers.length > 0 && readers.every(([, source]) => source.includes(EXEMPT_MARKER));
     const lines = text.split("\n");
     const constants = fileClockConstants(text);
     // A JSON fixture is measured against the same rows as a .ts one; a row scoped by `consumers`
@@ -1245,6 +1246,10 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
           alreadyExpired.push(record);
           continue;
         }
+        if (json && readers.length === 0) {
+          if (daysLeft <= marginDays) unread.push(record);
+          continue;
+        }
         if (jsonExempt) {
           exempt.push(record);
           continue;
@@ -1278,7 +1283,7 @@ export function censusExpiringFixtures({ files, readFile, now, thresholdDays, ma
   for (const r of reported) {
     r.inherited = readBaseFile ? inheritedKeys.has(`${r.file}\u0000${r.field}\u0000${r.threshold}\u0000${inheritanceStampKey(r.stamp)}`) : undefined;
   }
-  return { population, populationByFile, reported, exempt, alreadyExpired };
+  return { population, populationByFile, reported, exempt, unread, alreadyExpired };
 }
 
 /** Refuse any file whose measured fixture population fell below the recorded ledger. */
@@ -1377,7 +1382,7 @@ export function expiryDay(expiresAt) {
   return new Date(expiresAt).toISOString().slice(0, 10);
 }
 
-export function formatReport({ population, reported, exempt, alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
+export function formatReport({ population, reported, exempt, unread = [], alreadyExpired = [], populationDrop = [], mainRepairLane = false }, marginDays = MARGIN_DAYS) {
   const out = [];
   if (populationDrop.length > 0) {
     out.push(`expiring-fixture-census: BLOCKED -- ${populationDrop.length} file(s) dropped below the recorded fixture population:`);
@@ -1439,6 +1444,13 @@ export function formatReport({ population, reported, exempt, alreadyExpired = []
     for (const e of exempt) {
       const measured = e.verification ? `  ${describeProof(e.verification).replace(/\s*\n\s*/g, " ")}` : "";
       out.push(`    - ${e.file}:${e.line}${measured}`);
+    }
+  }
+  if (unread.length > 0) {
+    out.push(`  ${unread.length} fixture stamp(s) unread:`);
+    for (const r of unread) {
+      out.push(`    - ${r.file}:${r.line}  ${r.field}="${r.stamp}"  --  goes red ${expiryDay(r.expiresAt)}`);
+      out.push(`      no suite reads this file -- delete it, or read it from a suite.`);
     }
   }
   return out.join("\n");
@@ -1527,6 +1539,56 @@ export function listJsonFixtureFiles(root = "test/fixtures") {
     .sort();
 }
 
+/** Tracked ISO-bearing JSON population checked against the classification manifest. */
+export function readTrackedJsonFixtureIsoCounts({ execFile, readFile }) {
+  const files = execFile("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], {
+    encoding: "utf8",
+    stdio: "pipe",
+  });
+  const counts = new Map();
+  for (const file of files.split("\0").filter(Boolean)) {
+    const count = readFile(file).match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/g)?.length ?? 0;
+    if (count > 0) counts.set(file, count);
+  }
+  return counts;
+}
+
+function formatJsonFixtureIsoReport({ execFile, readFile }) {
+  const prefix = "expiring-fixture-census: JSON ISO report (report-only)";
+  try {
+    const flagged = readTrackedJsonFixtureIsoCounts({ execFile, readFile });
+    const manifest = JSON.parse(readFile("scripts/json-fixture-iso-classification.json"));
+    const byFile = new Map(manifest.map((row) => [row.file, row]));
+    const actionablePositives = [];
+    const falsePositives = [];
+    const unclassified = [];
+    // The scan decides which files are flagged. Classified totals use the manifest's counts.
+    for (const [file, observedCount] of flagged) {
+      const row = byFile.get(file);
+      if (!row) {
+        unclassified.push({ file, observedCount });
+        continue;
+      }
+      const group = row.classification === "threshold-live" ? actionablePositives : falsePositives;
+      group.push({ file, count: row.count, classification: row.classification });
+    }
+    const countOccurrences = (rows) => rows.reduce((total, row) => total + row.count, 0);
+    const actionablePositiveOccurrences = countOccurrences(actionablePositives);
+    const falsePositiveOccurrences = countOccurrences(falsePositives);
+    return `${prefix} ${JSON.stringify({
+      flaggedFiles: flagged.size,
+      classifiedOccurrences: actionablePositiveOccurrences + falsePositiveOccurrences,
+      actionablePositiveOccurrences,
+      falsePositiveOccurrences,
+      actionablePositives,
+      falsePositives,
+      unclassified,
+    })}`;
+  } catch (error) {
+    return `${prefix} unavailable: ${JSON.stringify(String(error))}`;
+  }
+}
+
 let gateGardener;
 
 /** W1-T9565: the gardener loads as ESM, lazily and once. tsx/cjs/api's require compiled it and its src graph
@@ -1542,8 +1604,8 @@ function loadGateGardener() {
 
 export async function main({
   execFile = execFileSync,
-  // Read from disk, not `git ls-files`: a gitFree suite runs main with git absent, and every command main runs
-  // goes through `execFile`, whose exact calls W1-T3272 pins.
+  // The aging scan keeps its filesystem population. The separate ISO report reads tracked paths
+  // through execFile, whose exact calls W1-T3272 pins.
   listJsonFixtures = () => listJsonFixtureFiles(),
   readFile = (p) => readFileSync(p, "utf8"),
   now = () => Date.now(),
@@ -1609,6 +1671,7 @@ export async function main({
   const blocked = isBlocked({ reported: result.reported, populationDrop, mainRepairLane });
   const warnings = mainLane ? result.reported.filter((r) => r.inherited === true && !r.verification) : [];
   emitCiReport("expiring-fixture-census", report, { blocked, warnings, env, log, append });
+  log(formatJsonFixtureIsoReport({ execFile, readFile }));
   return blocked ? 1 : 0;
 }
 

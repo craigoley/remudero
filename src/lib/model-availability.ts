@@ -7,6 +7,7 @@ import { systemClock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { humanGatedFamily } from "./model-gate.js";
 import { loadMounts, mountsPath } from "./mounts.js";
+import { watchRoutingTableCopies, type RoutingTableCopiesOptions } from "./routing-table-copies.js";
 import {
   OPENWEIGHT_API_KEY_ENV,
   openWeightDeploymentReady,
@@ -51,6 +52,7 @@ export interface SuccessorWatchState {
 
 export interface SuccessorWatchOptions {
   config: Config;
+  routingTables?: Omit<RoutingTableCopiesOptions, "ledger">;
   /** The checkout owns mounts; daemon state roots do not. */
   routedModels?: readonly string[];
   /** Test seam and a useful boundary for a future provider connector. */
@@ -397,6 +399,7 @@ export async function readCodexModelCatalog(
  * catalog must never look like a missing model and trigger a misleading deployment alert.
  */
 export async function watchSuccessorModels(opts: SuccessorWatchOptions): Promise<SuccessorWatchReading> {
+  if (opts.routingTables) await watchRoutingTableCopies({ ...opts.routingTables, ledger: opts.ledger });
   const now = opts.now ?? (() => systemClock.date());
   const statePath = opts.statePath ?? join(opts.config.root, "state", STATE_FILENAME);
   const providers = enabledWorkerProviders(opts.config);

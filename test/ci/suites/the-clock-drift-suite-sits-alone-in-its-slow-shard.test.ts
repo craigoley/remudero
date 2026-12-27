@@ -46,7 +46,7 @@ test("W1-T16917 criterion 3: a manifest with no isolation field packs unchanged"
   const manifest = { thresholdMs: 2, files };
   const entries = Object.keys(files);
   assert.deepEqual(tiers.balanceSlowFilesByDuration(entries, manifest, 2), tiers.balanceFilesByDuration(entries, manifest, 2));
-  assert.deepEqual(tiers.slowTierShardPlan(manifest, { ceilingMs: 100 }), {
+  assert.deepEqual(tiers.slowTierShardPlan(manifest, { ceilingMs: 100, headroom: 0.6 }), {
     count: 2, makespanMs: 15, budgetMs: 60, slowFiles: 3, fits: true,
   });
 });

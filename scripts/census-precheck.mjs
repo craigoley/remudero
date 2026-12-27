@@ -66,6 +66,7 @@ import {
   listMeasuredFiles,
 } from "./comment-load-ratchet.mjs";
 import { DEPS_INTERFACE_BASELINE, DEPS_INTERFACE_CEILING_KEYS, depsInterfaceCounts } from "./deps-interface-census.mjs";
+import { BOUND_KIND_BASELINE, boundDeclarations } from "./bound-kind.mjs";
 import { HOUSE_LITERALS, houseLiteralCounts, listHouseLayoutSrcFiles, qualifiedRunTaskLayoutSplit } from "./house-layout-census.mjs";
 import {
   FIXTURE_COPY_CENSUS_FILENAME,
@@ -314,8 +315,35 @@ export function evaluateCensusPrecheck(input) {
     ...depsInterfaceViolations(input),
     ...scriptRatchetViolations(input),
     ...testRepoRootViolations(input),
+    ...boundKindViolations(input),
     ...writeOnlyLedgerStepViolations({ changed: input.changed, readHead: input.readHead, runRatchet: input.runWriteOnlyLedgerStep }),
   ];
+}
+
+/** W1-T19397: a changed source file's bound-shaped constants, and the baseline rows that name it, as the bound-kind census
+ *  reads them (test/bound-kind-declared.test.ts). A finding the merge base already had is main's. */
+function boundKindViolations({ changed, readHead, readBase }) {
+  const listed = (read) => {
+    const rows = parseOr(read(BOUND_KIND_BASELINE), JSON.parse, null)?.grandfathered;
+    return Array.isArray(rows) ? rows.map(String) : null;
+  };
+  const head = listed(readHead);
+  if (head === null) return [];
+  const base = listed(readBase) ?? [];
+  const files = new Set(changed.filter((p) => p.startsWith("src/") && p.endsWith(".ts")));
+  if (changed.includes(BOUND_KIND_BASELINE)) for (const row of [...head, ...base]) files.add(row.split(":")[0]);
+  const findings = (read, rows) => [...files].flatMap((path) => {
+    const declared = new Map(boundDeclarations(path, read(path) ?? "").map((d) => [`${path}:${d.name}`, d.declaresKind]));
+    return [
+      ...[...declared].filter(([key, kind]) => !kind && !rows.includes(key)).map(([key]) =>
+        `bound-kind: ${key} does not say which kind of bound it is — write BACKSTOP or PRIMARY CONTROL in the comment directly above it, ` +
+        "or, if it bounds nothing, drop its export or rename it"),
+      ...rows.filter((key) => key.startsWith(`${path}:`) && declared.get(key) !== false).map((key) =>
+        `bound-kind: ${BOUND_KIND_BASELINE} lists ${key}, which ${declared.has(key) ? "now says its kind" : "is gone"} — remove that row`),
+    ];
+  });
+  const inherited = new Set(findings(readBase, base));
+  return findings(readHead, head).filter((finding) => !inherited.has(finding));
 }
 
 const CI_YAML_PATH = ".github/workflows/ci.yml";
@@ -1754,6 +1782,20 @@ const censusFixtureSmokeTrigger = closureImportTrigger("scripts/census-precheck.
 /** Suites a diff joins by path with no npm script of their own (W1-T9565): evaluateAdmittedCensusSuites runs each by
  *  testFile and models it in PRECHECK_PARITY as `modeled`. A row is `{ testFile, trigger, remedy }`. */
 export const PRECHECK_PATH_TRIGGERED_SUITES = [
+  { testFile: "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts", gitFree: true,
+    trigger: ({ changed, readHead, readBase }) => {
+      // Keep the load form: moving import('pkg') into import ... from 'pkg' changes
+      // installation requirements even though the package name stays the same.
+      const specifiers = (text) => new Set([...String(text ?? "").matchAll(IMPORT_SPECIFIER_RE)].map((m) => m[0]));
+      return changed.some((p) => {
+        if (p === "test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts" ||
+            /^\.github\/workflows\/.*\.yml$/.test(p)) return true;
+        if (!/^(?:scripts|src|packages)\//.test(p)) return false;
+        const head = specifiers(readHead?.(p)), base = specifiers(readBase?.(p));
+        return head.size !== base.size || [...head].some((spec) => !base.has(spec));
+      }) && readHead?.("test/rules/a-script-ci-runs-before-npm-ci-imports-only-builtins.test.ts") != null;
+    },
+    remedy: "load packages lazily inside functions in CI scripts that can run before installation" },
   // A changed test file with an await can put it below its first test; ask the rule suite before the push.
   { testFile: "test/rules/no-top-level-await-follows-a-registered-test.test.ts",
     // A fixture tree that never had the suite starts no child.

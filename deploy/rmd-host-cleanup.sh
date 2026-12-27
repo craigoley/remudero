@@ -2022,6 +2022,32 @@ fs_id() {
   else stat -c %d "$1" 2>/dev/null || stat -f %d "$1" 2>/dev/null; fi
 }
 
+# Render the placement guard's dev_t as major:minor without changing its comparisons.
+fleet_device_id() {
+  local dev
+  dev="$(fs_id "$1" 2>/dev/null)" || dev=""
+  case "$dev" in
+    '') printf unknown ;;
+    *[!0-9]*) printf '%s' "$dev" ;;
+    *)
+      if [[ "$OSTYPE" = darwin* ]]; then
+        printf '%s:%s' "$(( (dev >> 24) & 255 ))" "$(( dev & 16777215 ))"
+      else
+        printf '%s:%s' "$(( ((dev >> 8) & 4095) | ((dev >> 32) & ~4095) ))" "$(( (dev & 255) | ((dev >> 12) & ~255) ))"
+      fi ;;
+  esac
+}
+log_fleet_transcripts() {
+  local mode=off archive_dev=none probe
+  if [ -n "$CLAUDE_FLEET_ARCHIVE_ROOT" ]; then
+    mode=archive
+    probe="$CLAUDE_FLEET_ARCHIVE_ROOT"
+    while [ ! -e "$probe" ] && [ "$probe" != / ] && [ "$probe" != . ]; do probe="$(dirname "$probe")"; done
+    archive_dev="$(fleet_device_id "$probe")"
+  elif [ "$CLAUDE_FLEET_TRANSCRIPT_DAYS" -gt 0 ]; then mode=delete; fi
+  log "rmd-host-cleanup: fleet-transcripts mode=$mode transcript_days=$CLAUDE_FLEET_TRANSCRIPT_DAYS store_dev=$(fleet_device_id "$CLAUDE_FLEET_STORE") archive_dev=$archive_dev state_dev=$(fleet_device_id "$STATE_DISK") scratch_dev=$(fleet_device_id "$SCRATCH_DISK")"
+}
+
 DOCKER_OK=1
 DOCKER_MOUNTS=""
 DOCKER_IDS=""
@@ -4446,6 +4472,7 @@ phase inflight-locks
 reclaim_host_inflight_locks
 
 if [ "$ONLY_TMP" != 1 ]; then
+  log_fleet_transcripts
   phase worktrees
   for wt in "$CLEAN_HOME"/*/.claude/worktrees/*; do
     [ -d "$wt" ] || continue

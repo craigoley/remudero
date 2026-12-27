@@ -1,12 +1,13 @@
 // W1-T16370, W1-T19364: each measurement-cadence fire replays a few recent failed-review cases with no case row, and files a
 // proposal when the paired readout is significant. The replay entry and the ledger are real; its workers are fakes.
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { FIXTURE_CONFIG_PATH_SEGMENTS, type Config } from "#src/lib/config.js";
 import { acquireDrainLock } from "#src/lib/drain-lock.js";
-import { fixLineageReplayCommand, type FixLineagePorts } from "#src/lib/fix-lineage-replay.js";
+import { FIX_LINEAGE_REPLAY_STEPS, fixLineageInputsSince, fixLineageReplayCommand, fixLineageSample, readFixLineageLedger, type FixLineagePorts } from "#src/lib/fix-lineage-replay.js";
 import { clearFixRoutingEvidenceCache, fixArmEvidence, readFixRoutingRows } from "#src/lib/fix-routing-learner.js";
 import { updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
 import { appendLedger } from "#src/lib/ledger.js";
@@ -50,7 +51,7 @@ function cadence(dir: string, used: { claude: number; codex: number } = { claude
   const spawned: string[] = [];
   let runs = 0;
   const ports: FixLineagePorts = {
-    readRows: steps => readGoldenReplayLedger(dir, steps),
+    readRows: (steps, inputsSinceMs) => readFixLineageLedger(dir, steps, inputsSinceMs),
     writeRow: row => appendLedger(ledgerLivePath(dir), row),
     findings: () => [],
     reservePercent: () => 10,
@@ -99,7 +100,7 @@ test("fix-lineage cadence: a fire replays the recent failed-review cases with no
     seed(dir, [{ step: "fix.lineage_replay.case", run_id: "earlier",
       case_key: JSON.stringify(["https://github.com/example/project/pull/2", "f".repeat(40), "W1-T2"]) }]);
     assert.deepEqual(await f.fire(), { status: "measured", pendingCases: 2,
-      sample: { waitingCases: 0, tooOldCases: 0, startedCases: 2, fullSets: 0 }, mintedProposalIds: [], supersededProposalIds: [] });
+      sample: { waitingCases: 0, tooOldCases: 0, startedCases: 2, fullSets: 0, buildNotReadCases: 0 }, mintedProposalIds: [], supersededProposalIds: [] });
     assert.deepEqual(f.spawned, ["W1-T3:A", "W1-T3:B", "W1-T3:D", "W1-T1:A", "W1-T1:B", "W1-T1:D"]);
     assert.deepEqual((await caseRows(dir)).slice(1).map(row => row.task_id), ["W1-T3", "W1-T1"]);
   });
@@ -127,10 +128,10 @@ test("W1-T19364 criterion 1: a run takes three recent cases, partly run ones fir
     const first = await f.fire();
     assert.deepEqual((await caseRows(dir)).map(row => row.task_id), ["W1-T1", "W1-T5", "W1-T4"]);
     assert.deepEqual(f.spawned.slice(0, 2), ["W1-T1:B", "W1-T1:D"], "the arm already paid for is kept");
-    assert.deepEqual([first.pendingCases, first.sample], [5, { waitingCases: 2, tooOldCases: 1, startedCases: 3, fullSets: 0 }]);
+    assert.deepEqual([first.pendingCases, first.sample], [5, { waitingCases: 2, tooOldCases: 1, startedCases: 3, fullSets: 0, buildNotReadCases: 0 }]);
     const second = await f.fire();
     assert.deepEqual((await caseRows(dir)).slice(3).map(row => row.task_id), ["W1-T3", "W1-T2"]);
-    assert.deepEqual(second.sample, { waitingCases: 0, tooOldCases: 1, startedCases: 5, fullSets: 0 });
+    assert.deepEqual(second.sample, { waitingCases: 0, tooOldCases: 1, startedCases: 5, fullSets: 0, buildNotReadCases: 0 });
     assert.equal((await f.fire()).pendingCases, 0, "a case older than the window is never replayed");
     assert.equal(f.argvs.length, 2);
   });
@@ -169,7 +170,7 @@ test("W1-T19364 criterion 2: the replay stops at 120 full sets, and starts no ca
     };
     const last = await f.fire();
     assert.deepEqual([...new Set(f.spawned.map(name => name.split(":")[0]))], ["W1-T3", "W1-T2"], "the 120th full set ends the run");
-    assert.deepEqual(last.sample, { waitingCases: 1, tooOldCases: 0, startedCases: 121, fullSets: 120 });
+    assert.deepEqual(last.sample, { waitingCases: 1, tooOldCases: 0, startedCases: 121, fullSets: 120, buildNotReadCases: 0 });
     assert.equal((await f.fire()).pendingCases, 0);
     assert.equal(f.argvs.length, 1);
   });
@@ -179,7 +180,7 @@ test("W1-T19364 criterion 2: the replay stops at 120 full sets, and starts no ca
     const f = cadence(dir);
     const last = await f.fire();
     assert.deepEqual([...new Set(f.spawned.map(name => name.split(":")[0]))], ["W1-T2"]);
-    assert.deepEqual(last.sample, { waitingCases: 1, tooOldCases: 0, startedCases: 180, fullSets: 0 });
+    assert.deepEqual(last.sample, { waitingCases: 1, tooOldCases: 0, startedCases: 180, fullSets: 0, buildNotReadCases: 0 });
     assert.equal((await f.fire()).pendingCases, 0);
   });
 });
@@ -391,7 +392,7 @@ test("W1-T19365 criterion 2: the replay writes its own row, and a second replay 
     const rows = await read(dir, "fix.lineage_replay.run");
     assert.deepEqual(rows.map(row => [row.run_id, row.status, row.pending_cases]), [["second", "refused", 0], ["third", "measured", 1], ["fourth", "measured", 0]]);
     assert.equal(rows[0]!.refused_reason, `another replay is working (pid ${process.pid})`);
-    assert.deepEqual(rows[1]!.sample, { waitingCases: 0, tooOldCases: 0, startedCases: 1, fullSets: 0 });
+    assert.deepEqual(rows[1]!.sample, { waitingCases: 0, tooOldCases: 0, startedCases: 1, fullSets: 0, buildNotReadCases: 0 });
     assert.equal(typeof rows[1]!.duration_ms, "number");
     assert.deepEqual([replays, f.spawned], [1, ["W1-T1:A", "W1-T1:B", "W1-T1:D"]]);
   });
@@ -431,5 +432,91 @@ test("fix-lineage cadence: the child's production ports run the replay verb and 
     seed(state, failedCase("W1-T3", 20));
     const broken = await runFixLineageCadence(fixLineageCadencePorts(config));
     assert.deepEqual([broken.status, broken.pendingCases], ["refused", 1]);
+  });
+});
+
+/** Writes `rows` as the ledger archive cut `daysAgo` days ago, and names its file. */
+function archive(dir: string, daysAgo: number, rows: readonly Row[]): string {
+  const file = join(dir, `ledger.${new Date(NOW - daysAgo * 86_400_000).toISOString().replace(/[:.]/g, "-")}.ndjson.gz`);
+  writeFileSync(file, gzipSync(rows.map(row => `${JSON.stringify({ run_id: "seed", ...row })}\n`).join("")));
+  // A whole second, so `garble` can put the same time back.
+  utimesSync(file, 1_700_000_000, 1_700_000_000);
+  return file;
+}
+/** Other bytes of the same length and time: a read that opens the file fails, one that does not cannot tell. */
+function garble(file: string): void {
+  const { size, atime, mtime } = statSync(file);
+  writeFileSync(file, Buffer.alloc(size, "x"));
+  utimesSync(file, atime, mtime);
+}
+const sampleRead = (dir: string) => readFixLineageLedger(dir, FIX_LINEAGE_REPLAY_STEPS, fixLineageInputsSince(NOW));
+/** Two cases finished before the input window and one started inside it, in three archives, and a waiting case. */
+function replayedHistory(dir: string): { early: string; late: string } {
+  const day = (n: number) => new Date(NOW - n * 86_400_000).toISOString();
+  const early = archive(dir, 14.8, ["old-1", "old-2"].flatMap(key => settledCase(key, "builder-provider-is-not-claude"))
+    .map(row => ({ task_id: "seed", ...row, ts: day(14.9), arm_attempted: row.step === "fix.lineage_replay" && row.arm !== "C" })));
+  const late = archive(dir, 2.5, [{ step: "fix.lineage_replay", task_id: "seed", ts: day(2.6), run_id: "r-new", case_key: "new", arm: "A",
+    arm_attempted: true, skipped_reason: null, shadow_verdict: "pass" }]);
+  archive(dir, 2, failedCase("W1-T1", 10));
+  return { early, late };
+}
+
+test("W1-T19396 criterion 1: archives merged during a read cost the replay no row, and none is read twice", async () => {
+  await withTempDir("t19396", async dir => {
+    const parts = [[1.9, "W1-T1"], [1.8, "W1-T2"], [1.7, "W1-T3"]].map(([days, task], i) => archive(dir, days as number, failedCase(task as string, i * 10)));
+    const reading = sampleRead(dir);
+    // The read has listed its files. Compaction now merges the last two into one and takes the originals away.
+    const merged = Buffer.concat(parts.slice(1).map(file => gunzipSync(readFileSync(file))));
+    writeFileSync(join(dir, `ledger.${new Date(NOW - 1.6 * 86_400_000).toISOString().replace(/[:.]/g, "-")}.ndjson.gz`), gzipSync(merged));
+    for (const file of parts.slice(1)) rmSync(file);
+    const rows = await reading;
+    assert.deepEqual(rows.map(row => `${row.task_id}:${row.step}`), ["W1-T1", "W1-T2", "W1-T3"]
+      .flatMap(task => ["implement.done", "review.posted", "fix.done"].map(step => `${task}:${step}`)));
+  });
+});
+
+test("W1-T19396 criterion 2: the replay's totals equal a full read's, and lost or damaged kept rows are read again", async () => {
+  await withTempDir("t19396", async dir => {
+    const { early } = replayedHistory(dir);
+    const full = fixLineageSample(await read(dir, ...FIX_LINEAGE_REPLAY_STEPS), NOW);
+    assert.deepEqual([full.fullSets, full.startedCases, full.recent], [2, 3, 1]);
+    assert.deepEqual(fixLineageSample(await sampleRead(dir), NOW), full);
+    const kept = join(dir, "cache", "rotation-digests", "fix-lineage-rows");
+    const files = readdirSync(kept).map(name => join(kept, name));
+    assert.equal(files.length, 3);
+    for (const file of files) writeFileSync(file, readFileSync(file, "utf8").replaceAll("old-1", "old-2"));
+    assert.deepEqual(fixLineageSample(await sampleRead(dir), NOW), full, "a changed line is not believed");
+    rmSync(kept, { recursive: true });
+    assert.deepEqual(fixLineageSample(await sampleRead(dir), NOW), full, "missing kept rows are read again");
+    // With neither the kept rows nor a readable archive, the read refuses: it never counts from zero.
+    rmSync(kept, { recursive: true });
+    garble(early);
+    await assert.rejects(sampleRead(dir), /unread ledger source\(s\): .*ndjson\.gz/);
+  });
+});
+
+test("W1-T19396 criterion 3: a run opens no archive older than it needs, and a later read opens none again", async () => {
+  await withTempDir("t19396", async dir => {
+    const { early, late } = replayedHistory(dir);
+    garble(archive(dir, 90, failedCase("W1-T9", 0)));
+    const first = await sampleRead(dir);
+    for (const file of [early, late]) garble(file);
+    assert.deepEqual(await sampleRead(dir), first);
+    await assert.rejects(readFixLineageLedger(dir, FIX_LINEAGE_REPLAY_STEPS), /unread ledger source/, "a hand run still reads the whole ledger");
+  });
+});
+
+test("W1-T19396 criterion 4: a case whose build is older than the read is skipped and counted under its own reason", async () => {
+  await withTempDir("t19396", async dir => {
+    const [builder, ...rest] = failedCase("W1-T1", 10);
+    archive(dir, 20, [{ ...builder!, ts: new Date(NOW - 21 * 86_400_000).toISOString() }]);
+    seed(dir, [...rest, ...failedCase("W1-T2", 5)]);
+    const f = cadence(dir);
+    const result = await f.fire();
+    assert.deepEqual(f.spawned, ["W1-T2:A", "W1-T2:B", "W1-T2:D"]);
+    assert.deepEqual(result.sample, { waitingCases: 0, tooOldCases: 0, startedCases: 1, fullSets: 0, buildNotReadCases: 1 });
+    const [skipped] = await caseRows(dir);
+    assert.deepEqual([skipped?.task_id, skipped?.skipped_arms],
+      ["W1-T1", Object.fromEntries(["A", "B", "C", "D"].map(arm => [arm, "build-row-not-read"]))]);
   });
 });

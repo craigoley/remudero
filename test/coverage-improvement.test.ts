@@ -4,8 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { parse as parseYaml } from "yaml";
+import * as coverageImprovement from "#src/lib/coverage-improvement.js";
 import {
-  aggregateBranchesPct,
   alreadyFiledForSignature,
   buildCoverageImprovementFeedback,
   classifyImprovementTier,
@@ -70,18 +70,40 @@ test("parseLcovFileRecords: reads BRF/BRH per SF record, excludes out-of-repo (.
   ]);
 });
 
-// ── aggregateBranchesPct (pure) ──────────────────────────────────────────────────────────────
+test("the coverage-improvement module no longer exports aggregateBranchesPct", () => {
+  assert.equal(Object.hasOwn(coverageImprovement, "aggregateBranchesPct"), false);
+});
 
-test("aggregateBranchesPct: sums BRF/BRH across every record", () => {
+test("injectCoverageImprovementTask reports the BRH over BRF percentage across every record", () => {
   const records: LcovFileRecord[] = [
     { file: "src/a.ts", brf: 10, brh: 9 },
     { file: "src/b.ts", brf: 10, brh: 0 },
   ];
-  assert.equal(aggregateBranchesPct(records), 45);
+  const result = injectCoverageImprovementTask({
+    root: "/root",
+    stateDir: "/state",
+    ledgerPath: "/state/ledger.ndjson",
+    runId: "aggregate-test",
+    lcovText: fixtureLcov(records),
+    capture: () => fakeEntry("fb-aggregate", "x"),
+    ledgerUnion: () => ({ stateDir: "/state", archiveFiles: [], archiveCount: 1, liveFileRead: true, unread: [], ok: true, matches: [] }),
+    writeLedgerLine: () => {},
+  });
+  assert.equal(result.branchesPct, 45);
 });
 
-test("aggregateBranchesPct: zero total BRF reads 100% — no branches means nothing to miss", () => {
-  assert.equal(aggregateBranchesPct([]), 100);
+test("injectCoverageImprovementTask reads zero total BRF as 100 percent", () => {
+  const result = injectCoverageImprovementTask({
+    root: "/root",
+    stateDir: "/state",
+    ledgerPath: "/state/ledger.ndjson",
+    runId: "aggregate-zero-test",
+    lcovText: fixtureLcov([]),
+    capture: () => fakeEntry("fb-zero", "x"),
+    ledgerUnion: () => ({ stateDir: "/state", archiveFiles: [], archiveCount: 1, liveFileRead: true, unread: [], ok: true, matches: [] }),
+    writeLedgerLine: () => {},
+  });
+  assert.equal(result.branchesPct, 100);
 });
 
 // ── classifyImprovementTier (pure) ───────────────────────────────────────────────────────────

@@ -1,6 +1,8 @@
 // scripts/pool-run-tally.mjs — a node:test reporter that writes ONE JSON line once the run has ended:
 // the run's summary counts, the files whose tests reported, and the files whose own child reported a
-// per-file summary. scripts/pure-test-pool.mjs judges a run complete only from this line.
+// per-file summary. scripts/pure-test-pool.mjs judges a run complete only from this line. It also names
+// the files whose tests failed (`failedFiles`), and says whether an error arrived after its test had ended
+// (`strayError`): Node prints that one as a diagnostic, and it belongs to no failing test.
 //
 // Written only at the END of the event stream, on purpose: a run that was cut short — a test calling
 // the real `process.exit(0)` in the shared pool process — never reaches the end, so it leaves no line,
@@ -114,12 +116,17 @@ function fileDiagnostics() {
   }
 }
 
+/** How Node words an error that a finished test's leftover work threw: a diagnostic, never a failed test. */
+const STRAY_ERROR = /generated asynchronous activity after the test ended/;
+
 /** @param {AsyncIterable<{ type: string, data?: Record<string, unknown> }>} source */
 export default async function* poolRunTally(source) {
   const diagnostics = fileDiagnostics();
   let summary = null;
   const testFiles = new Set();
   const fileSummaries = new Set();
+  const failedFiles = new Set();
+  let strayError = false;
   for await (const event of source) {
     diagnostics?.event(event);
     const data = event?.data ?? {};
@@ -130,7 +137,10 @@ export default async function* poolRunTally(source) {
     } else if ((event?.type === "test:pass" || event?.type === "test:fail") && typeof data.file === "string") {
       testFiles.add(data.file);
     }
+    // A failing `todo` test is counted as todo, not as a failure. A failure with no file is kept as "".
+    if (event?.type === "test:fail" && (data.todo === undefined || data.todo === false)) failedFiles.add(typeof data.file === "string" ? data.file : "");
+    if (event?.type === "test:diagnostic" && STRAY_ERROR.test(String(data.message))) strayError = true;
   }
   diagnostics?.end();
-  yield `${JSON.stringify({ version: 1, summary, testFiles: [...testFiles].sort(), fileSummaries: [...fileSummaries].sort() })}\n`;
+  yield `${JSON.stringify({ version: 1, summary, testFiles: [...testFiles].sort(), fileSummaries: [...fileSummaries].sort(), failedFiles: [...failedFiles].sort(), strayError })}\n`;
 }

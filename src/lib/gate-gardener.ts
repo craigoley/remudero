@@ -23,7 +23,7 @@ import { loadPolicy } from "./policy.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { collectCiFailureCorpus, rollupAtSha, type CiFailurePair, type CorpusCommit } from "./ci-failure-corpus.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
-import { checkRunsRestArgs, combinedStatusRestArgs, rollupFromRest } from "./open-prs-rest.js";
+import { checkRunListingAsync, combinedStatusRestArgs, rollupFromRest } from "./open-prs-rest.js";
 import { checkJobId, rollupProducerKey } from "./sweep.js";
 import { actionsJobIdOf, type CheckRunRef } from "./fix-lane-gardener.js";
 import { failingRuleSuitesFromCiFailures, RULE_CHECKS_CHECK, topLevelTapFailures } from "./base-reproduction.js";
@@ -341,7 +341,7 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
     const corpusCommits: CorpusCommit[] = [];
     for (const { sha } of commits) {
       const [checkRuns, statuses] = await Promise.allSettled([
-        readJsonAsync(checkRunsRestArgs(owner, name, sha)), readJsonAsync(combinedStatusRestArgs(owner, name, sha))]);
+        checkRunListingAsync(owner, name, sha, readJsonAsync), readJsonAsync(combinedStatusRestArgs(owner, name, sha))]);
       // An unreadable rollup stays `undefined`, never green: collectCiFailureCorpus names the sha.
       let rollup: CorpusCommit["rollup"];
       if (checkRuns.status === "fulfilled" && statuses.status === "fulfilled") {

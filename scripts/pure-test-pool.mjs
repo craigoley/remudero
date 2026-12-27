@@ -184,10 +184,13 @@ export function partitionPool(files, { fast, root = ".", readFile } = {}) {
 /**
  * Run a shard: the pool in ONE child, everything else as the caller runs it today.
  *
- * `run(files, { pool, quiet, role })` spawns one `node --test` child over `files` (isolation=none when
- * `pool`) and returns its exit status. A pool of fewer than two files is not worth a pool.
+ * `run(files, { pool, quiet, role, onFailedFiles })` spawns one `node --test` child over `files`
+ * (isolation=none when `pool`) and returns its exit status. A pool of fewer than two files is not worth a pool.
  *
- * A pool child that FAILS is re-run isolated once. If that passes, the failure was the pool's own
+ * A pool child that FAILS is re-run isolated once: only the files its failures name, when the run
+ * finished and names a file for every one of them ({@link judgeRun}'s `failedFiles`), else the whole
+ * pool. The other files passed, as they do in a pool that passes. Re-running all of them doubled a
+ * shard: 2 failures in 1 of 476 files cost 6 more minutes (2026-12-27, #24748). If the re-run passes, the failure was the pool's own
  * (a cross-file leak), not a test failure: the leaking file is located and named, the shard is green
  * and the defect is reported. If it fails isolated too, the failure is the tests' own and is returned.
  *
@@ -236,12 +239,17 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run: spawn
   let status = 0;
   let leaked = false;
   const poolStarted = now();
-  const poolStatus = run(pooled, { pool: true, role: "pool" });
+  let failedFiles = [];
+  const poolStatus = run(pooled, { pool: true, role: "pool", onFailedFiles: (names) => { failedFiles = names; } });
   const poolMs = Math.max(1, now() - poolStarted);
   if (unreported) return { status: 1, poolDefect: null, unreported: [...unreported, ...isolated] };
   if (poolStatus !== 0) {
-    log(`pure-test-pool: the pool of ${pooled.length} file(s) failed (status ${poolStatus}); re-running them isolated once.`);
-    const again = run(pooled, { pool: false, role: "rerun" });
+    const suspects = failedFiles.length > 0 ? failedFiles : pooled;
+    log(
+      `pure-test-pool: the pool of ${pooled.length} file(s) failed (status ${poolStatus}); re-running ` +
+        (suspects === pooled ? "them isolated once." : `the ${suspects.length} that failed isolated once: ${suspects.join(" ")}`),
+    );
+    const again = run(suspects, { pool: false, role: "rerun" });
     if (unreported) return { status: 1, poolDefect: null, unreported: [...unreported, ...isolated] };
     if (again !== 0) {
       status = again;
@@ -259,12 +267,15 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run: spawn
     if (status === 0 && handOffLeakSearch(pooled, { poolMs, env, log })) {
       return { status, poolDefect: { leaker: null, victim: null, handedOff: true } };
     }
-    log(`pure-test-pool: every pooled file passes isolated; locating the leak among ${pooled.length} file(s) (shard status ${status} is already final).`);
+    log(`pure-test-pool: ${EVERY_FILE_PASSES}; locating the leak among ${pooled.length} file(s) (shard status ${status} is already final).`);
     const cancelAtMs = Math.min(jobCancelAtMs(env) ?? Infinity, deadlineAt ?? Infinity);
     poolDefect = searchLeak(pooled, { poolMs, run, log, now, cancelAtMs: cancelAtMs === Infinity ? undefined : cancelAtMs });
   }
   return { status, poolDefect, ...(unreported ? { unreported } : {}) };
 }
+
+/** What a passed re-run proves. Its first words are read from CI logs (`pureTestPoolLeak` and its copies in src/lib). */
+const EVERY_FILE_PASSES = "every pooled file passes isolated or passed in the pool";
 
 /** Where a PASSED shard writes its leak search for the job that runs it later (.github/workflows/pool-leak-search.yml). */
 export const LEAK_HANDOFF_ENV = "RMD_POOL_LEAK_HANDOFF";
@@ -286,7 +297,7 @@ export function handOffLeakSearch(pooled, { poolMs, env = process.env, log }) {
     return false;
   }
   log(
-    `pure-test-pool: every pooled file passes isolated; this shard passed, so its result is reported now and ` +
+    `pure-test-pool: ${EVERY_FILE_PASSES}; this shard passed, so its result is reported now and ` +
       `the leak search among ${pooled.length} file(s) is handed to ${path}.`,
   );
   return true;
@@ -327,7 +338,7 @@ export function searchLeak(pooled, { poolMs, run, log, now = Date.now, cancelAtM
     ? `; location stopped, the leak lies among these ${poolDefect.narrowed.length} file(s): ${poolDefect.narrowed.join(" ")}`
     : "";
   log(
-    `pure-test-pool: POOL DEFECT — every pooled file passes isolated but the pool failed; ` +
+    `pure-test-pool: POOL DEFECT — ${EVERY_FILE_PASSES}, but the pool failed; ` +
       `leaking file: ${poolDefect.leaker ?? "not isolated to one file"}` +
       (poolDefect.victim ? ` (first failing alongside it: ${poolDefect.victim})` : "") +
       ` after ${probes} probe(s)${narrowed}. Add the leak to the census in scripts/pure-test-pool.mjs.`,
@@ -496,7 +507,10 @@ const realOrResolved = (path) => {
  * one process. `tallyText`/`markerText` are what {@link prepareJudgedRun}'s files hold afterwards.
  * @returns {{ status: number, childStatus: number, complete: boolean, given: number, reported: number, missing: string[],
  *   tests: number | null, failed: number | null, lastStarted: string | null, exitSite: string | null,
- *   problems: string[] }}
+ *   problems: string[], failedFiles: string[] }}
+ * `failedFiles` are the given files that hold every failure of a run that finished, in the order given. It is
+ * empty when the run did not finish, when a failure names no given file (a test that a shared helper defines),
+ * or when an error arrived after its test had ended: then nothing says which files are sound.
  */
 export function judgeRun(files, { status, pool, root = ".", tallyText = "", markerText = "" }) {
   let tally = null;
@@ -547,6 +561,9 @@ export function judgeRun(files, { status, pool, root = ".", tallyText = "", mark
   }
   if (missing.length > 0) problems.push(`${missing.length} of ${files.length} file(s) never reported (first: ${missing[0]})`);
   const complete = problems.length === 0;
+  const failedIn = new Set((tally?.failedFiles ?? []).map((file) => file && realOrResolved(file)));
+  const holders = files.filter((file) => failedIn.has(realOrResolved(resolve(root, file))));
+  const attributed = failed > 0 && problems.length === 1 && tally.strayError === false && holders.length === failedIn.size;
   const rel = (path) => {
     const base = realOrResolved(resolve(root));
     const real = realOrResolved(path);
@@ -564,6 +581,7 @@ export function judgeRun(files, { status, pool, root = ".", tallyText = "", mark
     lastStarted: whereStart ? `${rel(whereStart.file)} > ${whereStart.name}` : null,
     exitSite,
     problems,
+    failedFiles: attributed ? holders : [],
   };
 }
 
@@ -706,9 +724,10 @@ export function spawnWithinTestDeadline(spawn, args, options, { deadlineMs, pool
  * Spawn ONE judged `node --test` child: `args` are the runner arguments up to the file list (reporters
  * included); the judge's marker and tally are appended. Returns the judged status, which is non-zero
  * for a child that exited 0 without completing every file. Given `deadlineMs`, a child still running
- * then is SIGKILLed and the run returns {@link RUN_PAST_DEADLINE}.
+ * then is SIGKILLed and the run returns {@link RUN_PAST_DEADLINE}. `onFailedFiles` gets the judged
+ * run's `failedFiles`.
  */
-export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, role, prefix = "pure-test-pool", log = (line) => console.error(line), env = process.env, deadlineMs }) {
+export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, role, prefix = "pure-test-pool", log = (line) => console.error(line), env = process.env, deadlineMs, onFailedFiles }) {
   const judged = prepareJudgedRun({ files, root: cwd });
   // The resets put THIS checkout's TypeScript modules back: they load only in its own pools, which all load tsx.
   // A pool of another folder's files (a test's fixture) shares none of those modules.
@@ -727,6 +746,7 @@ export function spawnJudgedRun(files, { spawn, cwd, args, pool, quiet = false, r
     const verdict = judgeRun(files, { status, pool, root: cwd, ...judged.read() });
     log(describeJudgedRun(role, verdict, { prefix, pool }));
     if (pastDeadline) return RUN_PAST_DEADLINE;
+    onFailedFiles?.(verdict.failedFiles);
     return verdict.status;
   } finally {
     judged.cleanup();

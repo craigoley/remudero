@@ -1087,11 +1087,15 @@ export function readImpactArmInput(root: string, mapPath: string, base: string, 
  *  PRIMARY CONTROL: it alone decides whether a changed function adds its suites. */
 export const EXECUTED_SUITE_LIMIT = 200;
 
+/** Changed code the limit withheld, and how many suites ran it. */
+export type OverLimit = ({ constant: string } | { function: string }) & { suites: number };
+
 /** The suites that ran the changed code when the map was taken, or why there is no answer. */
 export interface ExecutedSuites {
   suites: string[];
-  /** W1-T19135: each changed constant whose users more than the limit of suites ran, with that count; it added none for them. */
-  overLimit?: Array<{ constant: string; suites: number }>;
+  /** W1-T19135: each changed constant whose users more than the limit of suites ran, with that count; it added none for them.
+   *  W1-T19401: each changed function that more than the limit ran as well, by the same rule. */
+  overLimit?: OverLimit[];
   problem?: string;
 }
 
@@ -1104,6 +1108,7 @@ export function executedSuites(
   map: ImpactMap,
   text: { base: (path: string) => string | undefined; head: (path: string) => string | undefined },
   limit = EXECUTED_SUITE_LIMIT,
+  withheld?: (skipped: OverLimit) => void,
 ): string[] {
   const picked = new Set<string>();
   const take = (ids: readonly number[]) => {
@@ -1115,8 +1120,21 @@ export function executedSuites(
     if (touch.moduleScope) take(file.loadedBy);
     const edited = new Set(touch.functions);
     for (const row of file.functions) if (edited.has(`${row[0]}:${row[1]}`)) take(row.slice(2));
+    if (!withheld) continue;
+    for (const row of sourceFunctions(file)) {
+      if (!edited.has(`${row[0]}:${row[1]}`) || row.length - 2 <= limit) continue;
+      withheld({ function: functionLabel(touch.path, text.base(touch.path), row[0]!), suites: row.length - 2 });
+    }
   }
   return [...picked].filter((s) => SUITE.test(s)).sort();
+}
+
+/** W1-T19401: `path#name` for the function that starts on `line`, or `path:line` where that line names none. The map
+ *  keeps lines and no names, so the name is read from the text of the map's own commit. */
+function functionLabel(path: string, base: string | undefined, line: number): string {
+  const first = base?.split("\n")[line - 1] ?? "";
+  const name = /\bfunction\s*\*?\s*([\w$]+)/.exec(first)?.[1] ?? /\b(?:const|let|var)\s+([\w$]+)[^=]*=/.exec(first)?.[1];
+  return name === undefined ? `${path}:${line}` : `${path}#${name}`;
 }
 
 /** A top-level variable and the lines of its whole statement, 1-based and inclusive. */
@@ -1195,7 +1213,7 @@ function constantUserSuites(
   uses: (names: readonly string[]) => Array<{ path: string; line: number; text: string }>,
   base: (path: string) => string | undefined,
   limit: number,
-): Required<Pick<ExecutedSuites, "suites" | "overLimit">> {
+): { suites: string[]; overLimit: OverLimit[] } {
   const sources = new Map<string, { text: string; lines: string[]; constants: TopLevelConstant[] } | undefined>();
   const sourceOf = (path: string) => {
     if (!sources.has(path)) {
@@ -1205,7 +1223,7 @@ function constantUserSuites(
     return sources.get(path);
   };
   const picked = new Set<number>();
-  const overLimit: Array<{ constant: string; suites: number }> = [];
+  const overLimit: OverLimit[] = [];
   for (const root of changed) {
     const taken = new Set<number>();
     const withheld = new Set<number>();
@@ -1270,13 +1288,15 @@ export function readExecutedSuites(root: string, mapPath: string, changed: reado
   const diff = gitIn(root, run)(["diff", "-U0", "--no-renames", map.sha, "HEAD", "--", ...code]);
   if (diff.status !== 0) return { suites: [], problem: `git could not compare HEAD with the map's ${map.sha}: ${(diff.stderr ?? "").trim().slice(0, 200)}` };
   const text = { base: textAt(root, run, map.sha), head: textAt(root, run, "HEAD") };
-  const ran = executedSuites(diff.stdout, map, text);
+  const overLimit: OverLimit[] = [];
+  const ran = executedSuites(diff.stdout, map, text, EXECUTED_SUITE_LIMIT, (skipped) => overLimit.push(skipped));
   let lost: string | undefined;
   const users = constantUserSuites(changedConstants(diff.stdout, map, text, EXECUTED_SUITE_LIMIT), map,
     usesAt(root, run, map.sha, (why) => { lost = why; }), text.base, EXECUTED_SUITE_LIMIT);
+  overLimit.push(...users.overLimit);
   return {
     suites: [...new Set([...ran, ...users.suites])].sort(),
-    ...(users.overLimit.length === 0 ? {} : { overLimit: users.overLimit }),
+    ...(overLimit.length === 0 ? {} : { overLimit }),
     ...(lost === undefined ? {} : { problem: lost }),
   };
 }

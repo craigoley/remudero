@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import { cpus, loadavg } from "node:os";
 import { join } from "node:path";
 import {
-  buildHeldForHostMemorySince, cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, readCpuWeightShare, rereadSharedHostMemory,
+  buildHeldForHostMemorySince, cpuWeightShare, HOST_MEMORY_SHARED_STEP, hostMemorySharedPayload, pinnedSharedHostMemory, publishedLaneCpuBound, publishedLanesUseNoCpu, readCpuWeightShare, rereadSharedHostMemory,
   reReviewYieldsToBuild, sharedHostMemory, type SharedHostMemory, type SharedHostMemoryPass,
 } from "./lane-governor.js";
 import {
@@ -105,6 +105,9 @@ export interface ReviewCapacityObservation {
   cpuWeightShare?: number;
   /** W1-T11129 — the lane governor's learned CPU lane bound (`cpuLaneBound`); absent while unlearned or unread. */
   laneCpuBound?: number;
+  /** W1-T19408 — the same reading measured that a build lane uses no CPU, so there is no bound to learn and the number of
+   *  workers costs no review its lane. Absent or false: unlearned or unread, and the policy count applies. */
+  lanesUseNoCpu?: boolean;
   memoryPsiSomeAvg10Pct?: number;
   /** 1-minute load average and core count: attribution only (`pressureSource`), never a gate. */
   hostLoad1?: number;
@@ -357,11 +360,13 @@ export function cpuPressureTier(
 
 /** How many workers may run before the count alone costs a review its lane. The policy row is one worker per core, but most
  *  workers wait on a model. The lane governor's learned CPU bound is what this host was measured to carry, so it lifts the
- *  row; it never lowers it, because a bound below the row already sheds through the CPU verdict. No bound: the row. */
+ *  row; it never lowers it, because a bound below the row already sheds through the CPU verdict. No bound: the row.
+ *  W1-T19408 — a lane measured to use no CPU has no bound either, and there the count alone costs nothing. */
 export function reviewWorkerBudget(
   policy: Pick<ReviewCapacityPolicy, "hostWorkerBudget">,
-  observation: Pick<ReviewCapacityObservation, "laneCpuBound">,
+  observation: Pick<ReviewCapacityObservation, "laneCpuBound" | "lanesUseNoCpu">,
 ): number {
+  if (observation.lanesUseNoCpu === true) return Infinity;
   const row = Math.trunc(policy.hostWorkerBudget);
   return finite(observation.laneCpuBound) ? Math.max(row, Math.trunc(observation.laneCpuBound)) : row;
 }
@@ -1049,6 +1054,8 @@ export interface RuntimeReviewCapacityInput extends ReviewCapacityBounds {
   cpuWeightShare?: number;
   /** W1-T11129 — the governor's learned CPU lane bound; absent, the daemon's last published one is read. */
   laneCpuBound?: number;
+  /** W1-T19408 — whether a build lane was measured to use no CPU; absent, the daemon's last published reading is read. */
+  lanesUseNoCpu?: boolean;
   /** W1-T11149: hands the sample's provider reading to the sweep's provider bound and returns the review phase split the row
    *  records. Absent: no split is recorded. */
   observeReviewPhases?: (provider: ReviewProviderCapacityObservation, width: number, legacyWidth: number) => {
@@ -1088,6 +1095,7 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
     ...host,
     ...(weightShare !== undefined ? { cpuWeightShare: weightShare } : {}),
     ...((input.laneCpuBound ?? publishedLaneCpuBound()) !== undefined ? { laneCpuBound: input.laneCpuBound ?? publishedLaneCpuBound() } : {}),
+    lanesUseNoCpu: input.lanesUseNoCpu ?? publishedLanesUseNoCpu(),
     // W1-T11150 — the review lane's own CPU share: reviews attempted and still inside their CPU phase.
     // Absent from the fold means none were counted: always supplied, so a later rise is visible.
     reviewCpuChildren: settlements.cpuPhaseChildren ?? 0,
@@ -1181,7 +1189,9 @@ export function selectRuntimeReviewWidth(input: RuntimeReviewCapacityInput): num
       // W1-T11129 — the CPU verdict's two learned inputs, so a shed or hold is auditable from its own row.
       cpu_weight_share: observation.cpuWeightShare ?? null,
       lane_cpu_bound: observation.laneCpuBound ?? null,
-      worker_budget: result.decision.evidence.workerBudget,
+      // W1-T19408: null with `lanes_use_no_cpu`: the builds were measured to use no CPU, so no worker count applied.
+      worker_budget: Number.isFinite(result.decision.evidence.workerBudget) ? result.decision.evidence.workerBudget : null,
+      lanes_use_no_cpu: observation.lanesUseNoCpu === true,
       // Which host readings were non-finite. Empty whenever telemetry was complete.
       telemetry_absent: result.decision.evidence.absentHostReadings,
       provider_fresh: result.decision.evidence.providerFresh,

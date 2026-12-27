@@ -1396,6 +1396,45 @@ function w1t4804Scratch(files: Record<string, string>): { dir: string; path: (na
   return { dir, path: (name) => join(dir, name) };
 }
 
+test("W1-T18585 criterion 2: the beat publishes the latest full pass's fleet mode and devices and omits them when no such line exists", () => {
+  const scratch = w1t4804Scratch({ "host-cleanup.log": "" });
+  const path = scratch.path("host-cleanup.log");
+  const retention = "rmd-host-cleanup: retention idle 6 h, scratch 6 h, tsx 6 h (tiered)\n";
+  const pass = (ts: string, mode: string) => retention +
+    (mode ? `rmd-host-cleanup: fleet-transcripts mode=${mode} transcript_days=7 store_dev=8:1 archive_dev=${mode === "archive" ? "8:2" : "none"} state_dev=8:3 scratch_dev=8:4\n` : "") +
+    `${ts} rmd-host-cleanup: / 70% -> 69% (1 MB reclaimed this pass)\n` +
+    "rmd-host-cleanup: reclaim-total tsx /tmp/cache: reclaimed 0 MB (123 bytes) in 2 entries\n" +
+    "rmd-host-cleanup: decision-report /var/log/receipt\n";
+  const read = (log: string) => {
+    writeFileSync(path, log);
+    const beat = runBeat({ env: { RMD_JANITOR_LOGS: path } });
+    assert.equal(beat.status, 0, beat.stderr);
+    return beat.published;
+  };
+  const keys = ["mode", "store_dev", "archive_dev", "state_dev", "scratch_dev"].map(key => `janitor_fleet_${key}`);
+  try {
+    const older = pass("2026-11-23T10:00:00Z", "archive");
+    const latest = pass("2026-11-23T11:00:00Z", "delete");
+    const unfinished = retention + "rmd-host-cleanup: fleet-transcripts mode=off transcript_days=0 store_dev=unknown archive_dev=none state_dev=unknown scratch_dev=unknown\n";
+    const published = read(older + latest + unfinished);
+    assert.deepEqual(keys.map(key => field(published, key)), ["delete", "8:1", "none", "8:3", "8:4"]);
+    assert.equal(field(published, "janitor_last_ts"), "2026-11-23T11:00:00Z");
+    assert.equal(field(published, "janitor_last_removed"), "2");
+    assert.equal(field(published, "janitor_last_freed_bytes"), "123");
+    assert.equal(field(published, "janitor_phase_1"), "tsx|/tmp/cache|2|123");
+    const absent = read(older + pass("2026-11-23T11:00:00Z", "") + unfinished);
+    assert.deepEqual(keys.map(key => field(absent, key)), Array(5).fill(undefined));
+    assert.equal(field(absent, "janitor_last_ts"), "2026-11-23T11:00:00Z");
+    const other = scratch.path("newer.log");
+    writeFileSync(path, older);
+    writeFileSync(other, pass("2026-11-23T12:00:00Z", ""));
+    const acrossLogs = runBeat({ env: { RMD_JANITOR_LOGS: `${path}:${other}` } });
+    assert.equal(acrossLogs.status, 0, acrossLogs.stderr);
+    assert.deepEqual(keys.map(key => field(acrossLogs.published, key)), Array(5).fill(undefined));
+    assert.equal(field(acrossLogs.published, "janitor_last_ts"), "2026-11-23T12:00:00Z");
+  } finally { rmSync(scratch.dir, { recursive: true, force: true }); }
+});
+
 test("W1-T4804: the heartbeat publishes swap inode and janitor fields or unknown", () => {
   const scratch = w1t4804Scratch({
     "meminfo": "MemTotal: 8000000 kB\nSwapTotal: 29360120 kB\nSwapFree: 28500000 kB\n",
