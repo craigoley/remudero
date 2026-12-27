@@ -37407,14 +37407,15 @@ async function runSweepPinned(
     // W1-T11171: only a gated (light) pass has conflict shares to report.
     ...(deps.actionable !== undefined ? { light_conflict_acted: lightConflictActed, light_conflict_deferred: lightConflictDeferred } : {}),
   });
+  // W1-T19179: every open PR, not the mergeable ones alone — a red or conflicting head can hold a stop as well.
+  for (const pr of deps.dryRun ? [] : openPrs) {
+    // Asked first, so a pass with no stop derives no plan digest here.
+    if (pr.autoMergeArmed === true || overriddenStops.has(pr.prNumber) || !prior.riskRefused.has(`${pr.prNumber}@${pr.headSha}`)) continue;
+    if (riskRefusalStands(ledgerLines, prior.riskRefused, pr, deps.planContextDigestFor?.(pr))) nameOverdueStop(deps, ledgerLines, pr, now, appendLine);
+  }
   // W1-T520 — the stall report. One line PER STALLED PR naming both facts, and NOTHING when the
   // set is empty. Emitted through `appendLine`, the durable sink, because `log` is an optional hook
   // a caller may leave unwired. This REPORTS the whole set; the lane below ACTS, on one of them.
-  // W1-T19179: every open PR, not the mergeable ones alone — a red or conflicting head can hold a stop as well.
-  for (const pr of deps.dryRun ? [] : openPrs) {
-    if (pr.autoMergeArmed !== true && !overriddenStops.has(pr.prNumber) &&
-      riskRefusalStands(ledgerLines, prior.riskRefused, pr, deps.planContextDigestFor?.(pr))) nameOverdueStop(deps, ledgerLines, pr, now, appendLine);
-  }
   for (const stalled of armedButStalled(openPrs)) {
     appendLine(deps.ledgerPath, {
       run_id: deps.runId,
