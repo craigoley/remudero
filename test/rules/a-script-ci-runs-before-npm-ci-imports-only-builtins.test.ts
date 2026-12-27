@@ -1,7 +1,7 @@
 // @census-reads: .github/workflows/ scripts/ src/ packages/
 // @source-text-subject: workflow commands and their static import closures are this census's subject.
 import assert from "node:assert/strict";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { builtinModules, stripTypeScriptTypes } from "node:module";
 import { join, posix } from "node:path";
 import { test } from "node:test";
@@ -10,7 +10,6 @@ import { parse as parseYaml, stringify } from "yaml";
 // @ts-ignore the executable .mjs module has no declaration file.
 import * as precheck from "#scripts/census-precheck.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { repoSnapshot } from "#test/helpers/repo-snapshot.js";
 
 type Step = { id?: string; name?: string; if?: unknown; run?: string };
 type Run = { workflow: string; job: string; step: string; script: string };
@@ -137,8 +136,8 @@ function violations(workflows: Record<string, string>, read: Reader): string[] {
       `${workflow} job ${run.job} step "${run.step}" script ${run.script}: ${chain.join(" -> ")}`)));
 }
 
-const sources = repoSnapshot(REPO_ROOT);
-const readSource: Reader = (path) => existsSync(join(REPO_ROOT, path)) ? sources.read(path) : null;
+// Read from disk: this suite's precheck row is gitFree, and repoSnapshot spawns git.
+const readSource: Reader = (path) => existsSync(join(REPO_ROOT, path)) ? readFileSync(join(REPO_ROOT, path), "utf8") : null;
 const realWorkflows = (): Record<string, string> => Object.fromEntries(readdirSync(join(REPO_ROOT, ".github/workflows"))
   .filter((name) => name.endsWith(".yml")).sort().map((name) => [`.github/workflows/${name}`, readSource(`.github/workflows/${name}`)!]));
 const workflow = (...steps: Step[]): string => stringify({ jobs: { gate: { steps } } });
