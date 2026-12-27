@@ -396,10 +396,12 @@ test("preflight fast closes each announced step with a returned or threw event",
 });
 
 test("a remeasured fast census step is announced again on the observer", () => {
-  const { events, result } = observedFastRun({ onPhase: "record", slow: "census:c" });
+  const { order, events, result } = observedFastRun({ onPhase: "record", slow: "census:c" });
   assert.match(result.steps[2]!.detail, /RE-MEASURED/);
+  const once = ["started:census:c", "spawn:census:c", "returned:census:c"];
+  assert.deepEqual(order.filter((entry) => entry.endsWith(":census:c")), [...once, ...once], "the re-run is announced before it spawns, and closed after");
   const slow = events.filter(({ phase }) => phase === "census:c");
-  assert.deepEqual(slow.map(({ event }) => event), ["started", "returned", "started", "returned"]);
+  assert.equal(slow[2]!.phaseId, slow[3]!.phaseId);
   assert.notEqual(slow[0]!.phaseId, slow[2]!.phaseId, "the re-measure is a phase of its own");
 });
 
@@ -431,13 +433,29 @@ async function commandRun(onPhase: PreflightPhaseReporter) {
   }
 }
 
-test("preflightCommand routes fast step progress to the injected observer", async () => {
-  const events: PreflightPhaseEvent[] = [];
-  await commandRun((event) => { events.push(event); });
-  for (const { job } of FAST_GATE_STEPS) {
-    const own = events.filter(({ phase }) => phase === job).map(({ event }) => event);
-    assert.deepEqual(own.slice(0, 2), ["started", "returned"], job);
-  }
+test("preflightCommand routes fast step progress to the injected observer", async (t) => {
+  const stderr: string[] = [];
+  t.mock.method(process.stderr, "write", (chunk: unknown) => { stderr.push(String(chunk)); return true; });
+  /** Every fast step opens and closes inside the command's own `fast` phase, on this observer and nowhere else. */
+  const assertInsideFast = (order: string[], jobs: readonly string[]) => {
+    const fast = order.slice(order.indexOf("started:fast") + 1, order.indexOf("returned:fast"));
+    assert.deepEqual([...new Set(fast.map((entry) => entry.slice(entry.indexOf(":") + 1)))], [...jobs]);
+    for (const job of jobs) assert.deepEqual(fast.filter((entry) => entry.endsWith(`:${job}`)).slice(0, 2), [`started:${job}`, `returned:${job}`]);
+  };
+  const core: string[] = [];
+  await commandRun(({ event, phase }) => { core.push(`${event}:${phase}`); });
+  assertInsideFast(core, FAST_GATE_STEPS.map(({ job }) => job));
+
+  // A repository with its own registered profile reports through the same observer.
+  const f = sandboxFastFixture(t);
+  const sandbox: string[] = [];
+  t.mock.method(console, "log", () => {});
+  await preflightCommand(["--summary-file", join(f.dir, "summary.json")], {
+    projectRoot: f.dir, spawn: recordingSpawn().spawn, projectTestSlot: { memoryHeadroom: () => undefined },
+    onPhase: ({ event, phase }) => { sandbox.push(`${event}:${phase}`); },
+  });
+  assertInsideFast(sandbox, ["sandbox-scripts-syntax"]);
+  assert.deepEqual(stderr.filter((line) => line.includes("preflight.phase")), [], "the default reporter stays unused");
 });
 
 test("preflight fast progress never writes to stdout", async () => {

@@ -3909,8 +3909,8 @@ export function fastProfileFor(repository: string | undefined): FastProfile | un
   return repository === undefined ? undefined : FAST_PROFILES.find((profile) => profile.repository === repository);
 }
 
-function runProfileFast(repoRoot: string, profile: FastProfile, spawn: PreflightSpawn): PreflightFastResult {
-  const steps = profile.steps.map((step) => runStep(step.job, () => step.run(repoRoot, spawn)));
+function runProfileFast(repoRoot: string, profile: FastProfile, spawn: PreflightSpawn, onPhase?: PreflightPhaseReporter): PreflightFastResult {
+  const steps = profile.steps.map((step) => runStep(step.job, () => observeSynchronousPreflightPhase(step.job, () => step.run(repoRoot, spawn), onPhase)));
   return { steps, ok: steps.every((s) => s.ok) };
 }
 
@@ -3922,7 +3922,7 @@ function runProfileFast(repoRoot: string, profile: FastProfile, spawn: Preflight
 export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {}): PreflightFastResult {
   const spawn = deps.spawn ?? defaultPreflightSpawn;
   const profile = deps.steps === undefined ? fastProfileFor(deps.repository) : undefined;
-  if (profile !== undefined) return runProfileFast(repoRoot, profile, spawn);
+  if (profile !== undefined) return runProfileFast(repoRoot, profile, spawn, deps.onPhase);
   const scriptNames = fastGateScriptNames(repoRoot, deps.packageJsonText);
   const now = deps.now ?? Date.now;
   // W1-T12511: the author's static stage (marked by its census answer for this head) runs only the steps no CI job runs.
