@@ -11,6 +11,7 @@ import { runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
 import type { AdoptedRunChild } from "#src/lib/run-child.js";
 import type { RunResult } from "#src/lib/run-result.js";
+import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
 
 const scratch: string[] = [];
 after(() => { for (const dir of scratch) rmSync(dir, { recursive: true, force: true }); });
@@ -37,6 +38,7 @@ async function bootOver(ended: Partial<RunResult>, rows: string[]) {
     settled: Promise.resolve({ taskId: "A", runId: "A-1", merged: false, verdict: "handed_off", costUsd: 0, ...ended }),
     detach: () => {}, acknowledge: () => {}, abort: async () => undefined } as unknown as AdoptedRunChild;
   const run = runDaemon(loadPlan(path), {
+    ...hostIndependentDaemonDeps(),
     now: () => new Date("2026-12-26T19:56:00Z"),
     readLedgerLines: () => rows,
     readPushedRunBranches: () => `${HEAD}\trefs/heads/run-A-123\n`,
