@@ -104,6 +104,19 @@ export const READ_MODEL_SWITCH_RECHECK_MS = 5_000;
 export const READ_MODEL_MAX_BACKOFF_MS = 60_000;
 /** BACKSTOP: how long a stopping serve waits for the worker to release its leases. */
 export const READ_MODEL_STOP_WAIT_MS = 2_000;
+
+/** Classifies the earliest incomplete phase from observations of a read-model request and refetch. */
+export function classifyReadModelWait(facts: {
+  workerReady: boolean;
+  bodyArrived: boolean;
+  firstEtag: string | null | undefined;
+  refetchEtag: string | null | undefined;
+}): "worker-startup" | "body-delivery" | "etag-publication" | "ok" {
+  if (!facts.workerReady) return "worker-startup";
+  if (!facts.bodyArrived) return "body-delivery";
+  if (!facts.refetchEtag || facts.refetchEtag === facts.firstEtag) return "etag-publication";
+  return "ok";
+}
 /**
  * W1-T13205: "on" runs serve's read-model worker as a child process instead of a thread, so its view builds, projector
  * and their garbage collection stop sharing serve's heap and memory lock. Default off: the thread path is unchanged.
