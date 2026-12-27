@@ -43,6 +43,7 @@ function procHost(waiterNs: string, table: Record<string, string | Error>): Rese
   const proc: Record<string, string | Error> = { "/proc/self/ns/pid": waiterNs, "/proc/self/status": "Name:\twaiter\nNSpid:\t77\n", ...table };
   return {
     platform: "linux", bootId: "boot",
+    mountinfo: () => "22 1 0:21 / /proc rw - proc proc rw\n",
     list: () => Object.keys(proc).map(path => path.split("/")[2]!).filter((pid, i, all) => all.indexOf(pid) === i),
     read: path => {
       const value = proc[path];

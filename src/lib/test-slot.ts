@@ -975,7 +975,12 @@ export interface ReservedTreeProbeHost {
   /** W1-T12890: the procfs instance behind every /proc path. Defaults to {@link readProcfsView} unless `read` is a
    *  synthetic /proc, which vouches for its own view. No production caller injects `read`. */
   procfsView?: () => ProcfsView;
+  /** W1-T17075: /proc/self/mountinfo, read by the three scanners that prove a process absent. */
+  mountinfo?: () => string;
 }
+
+/** W1-T17075: whether the /proc listing can stand behind a claim that a process is absent. */
+export type ProcfsListingVerdict = { complete: true } | { complete: false; reason: string };
 
 /** W1-T12890: what the mounted /proc says about itself, read beside (never through) the probe's file reads. */
 export interface ProcfsView {
@@ -1012,8 +1017,37 @@ const unescapeMountPath = (path: string): string =>
  * covering a pid entry, /proc/self or /proc/thread-self. Any multiple mounts at /proc are ambiguous, including
  * stacked mounts whose parent relation appears to leave one visible. /proc/self must name the caller by its own-
  * namespace pid, and its NSpid must hold that one entry. Other mounts under unrelated /proc subtrees are harmless.
+ *
+ * W1-T17075 — given a probe host instead, the narrower question the scanners ask: does a hidepid mount hide processes
+ * from this listing? It adds no other refusal, so an unhidden /proc keeps every scanner verdict.
  */
-export function verifyProcfsView(view: ProcfsView): string | undefined {
+export function verifyProcfsView(view: ProcfsView): string | undefined;
+export function verifyProcfsView(host: ReservedTreeProbeHost): ProcfsListingVerdict;
+export function verifyProcfsView(subject: ProcfsView | ReservedTreeProbeHost): string | undefined | ProcfsListingVerdict {
+  return typeof subject.mountinfo === "string" ? verifyProcfsRoot(subject as ProcfsView)
+    : verifyProcfsListing(subject as ReservedTreeProbeHost);
+}
+
+/** W1-T17075: refuses an unreadable table, no /proc mount, or a hidepid other than off on any mount at /proc. */
+function verifyProcfsListing(host: ReservedTreeProbeHost): ProcfsListingVerdict {
+  const refused = (why: string): ProcfsListingVerdict => ({ complete: false, reason: `procfs view unverified: ${why}` });
+  let table: string;
+  try { table = (host.mountinfo ?? (() => readFileSync("/proc/self/mountinfo", "utf8")))(); }
+  catch (error) { return refused(`mount table unreadable: ${String(error)}`); }
+  // Field 5 is the mount point, field 6 the mount options; the super options end the part after " - ".
+  const roots = table.split("\n").map(line => line.split(" ")).filter(fields => fields[4] === "/proc");
+  if (roots.length === 0) return refused("no mount at /proc");
+  for (const fields of roots) {
+    const separator = fields.indexOf("-");
+    if (separator < 6 || fields.length !== separator + 4) return refused("malformed mountinfo line for /proc");
+    const hidden = [...fields[5]!.split(","), ...fields[separator + 3]!.split(",")]
+      .find(option => option.startsWith("hidepid=") && !/^hidepid=(0|off)$/.test(option));
+    if (hidden !== undefined) return refused(`/proc is mounted with ${hidden}: some processes are invisible`);
+  }
+  return { complete: true };
+}
+
+function verifyProcfsRoot(view: ProcfsView): string | undefined {
   if (view.procMagic !== 0x9fa0) return `/proc is not procfs (f_type 0x${view.procMagic.toString(16)})`;
   const mounts: Array<{ id: string; parent: string; device: string; root: string; point: string; fstype: string;
     mountOptions: string[]; superOptions: string[]; }> = [];
@@ -1198,6 +1232,8 @@ export type ReservationMarkerScan = { complete: true; scanned: number; carriers:
 export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservationMarkerScan {
   const unknown = (reason: string): ReservationMarkerScan => ({ complete: false, reason });
   if ((host.platform ?? process.platform) !== "linux") return unknown("reservation marker scan requires linux");
+  const view = verifyProcfsView(host);
+  if (!view.complete) return unknown(view.reason);
   if (!/^proc:[0-9]+$/.test(held.processStart ?? "")) return unknown("recorded kernel process start missing or invalid");
   const ownerStart = BigInt(held.processStart!.slice(5));
   const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
@@ -1340,6 +1376,8 @@ export type RecordedOwnerScan = { complete: true; live: boolean } | { complete: 
 export function scanRecordedOwner(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): RecordedOwnerScan {
   const unknown = (reason: string): RecordedOwnerScan => ({ complete: false, reason });
   if ((host.platform ?? process.platform) !== "linux") return unknown("recorded owner scan requires linux");
+  const view = verifyProcfsView(host);
+  if (!view.complete) return unknown(view.reason);
   if (!/^proc:[0-9]+$/.test(held.processStart ?? "") || !/^pid:\[[0-9]+\]$/.test(held.pidNs ?? "") ||
       !Number.isSafeInteger(held.pid) || held.pid < 1) return unknown("recorded owner identity missing or invalid");
   const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
@@ -1381,6 +1419,8 @@ export function scanRecordedOwner(held: TestSlotHolder, host: ReservedTreeProbeH
 export function scanProcessStarts(host: ReservedTreeProbeHost = {}): ProcessStartScan {
   const unknown = (reason: string): ProcessStartScan => ({ complete: false, reason });
   if ((host.platform ?? process.platform) !== "linux") return unknown("process start scan requires linux");
+  const view = verifyProcfsView(host);
+  if (!view.complete) return unknown(view.reason);
   const read = host.read ?? ((path: string) => path.endsWith("/ns/pid") ? readlinkSync(path) : readFileSync(path, "utf8"));
   try {
     // W1-T15112: only the initial namespace sees every start on the boot; a sibling container's own /proc does not.
