@@ -116,11 +116,14 @@ reads no file and no SQLite.
   - The wake builds only those views. It ends as soon as each key it built has been compared, and within three
     minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way finishes first). Its thread then exits and its
     memory goes back.
-  - It does not count as a read. A Console read during the wake takes the lane over: the other views are built too, and
-    the 10 minutes apply again.
+  - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
+    too, and the 10 minutes apply again.
+  - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
     `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
-    `peakHeapBytes`.
+    `peakHeapBytes`. `legacyMs` is how long computing the old side took, with `legacyUnfinished` when the wake ended first (W1-T19201).
+  - The Workstreams comparison keeps the few rows that it uses of each ledger archive on disk, beside those of `GET /v1/operator-activity`,
+    so the next wake opens only the archives that are new or changed.
 - **Two ways to be ready.** A view is ready after a full day of samples, one a minute per key, with no real
   difference. It is also ready after matching samples in 72 different hours, with at least one per key per hour
   on average (`SHADOW_READY_HOURS`). Both ask for at least three times the view's daily requests in samples. A real difference
@@ -305,8 +308,15 @@ answers from memory. Schema: `InboxView` in `openapi/daemon.yaml`.
 - A start of serve is no read (W1-T18973), and neither are the supervisor's smoke requests: the lane waits for the first read.
   Until then the last committed body answers and says that it was carried across the start. That first read writes
   `read_model.view_lane_restarted` with `reason: "first read since the start"`.
+- A read hands the lane only the views its page needs (W1-T19222): `/v1/i/<x>/views/now` needs that project's board, the badge needs
+  every project's. A path that needs none of them does not start it. Two views are also read by routes that do not name them:
+  `/v1/registry` needs `instances`, and an operator agent GET that takes its rows from the read model needs `operator-agent-rows`
+  (`READ_MODEL_UNNAMED_VIEW_READS` lists both). Its other routes need neither. A view no read asked for keeps its last body, as while
+  the lane is ended, until a read asks for it. When a read starts the lane for fewer units than it owns (`units`),
+  `read_model.view_lane_restarted` names how many in `handed`.
 - Two things run without a read ten minutes after such a start, when the old generation is gone. One is the first comparison. The
-  other is the rebuild of a board that other code saved, so that no reader waits for it (`reason: "board saved by other code"`).
+  other is the rebuild of a board that other code saved and no read asked for, so that no reader waits for it
+  (`reason: "board saved by other code"`, when it starts the lane).
 
 `data`: `{ instance, board{ counts, spendTodayUsd, taskProjection, tasks[], groups{ running,
 needsYou, blocked, queued } }, prQueue, actions[], recent{ entries[], mergedToday{ count, day } }, health{
@@ -423,7 +433,7 @@ projector applied) instead of a request-time ledger union. A filtered read (`tas
 `GET /v1/views/changes`: what merged in each repository over the last days (W1-T19199, `src/lib/changes-view.ts`).
 Schema: `ChangesView`. Served with no switch entry: no older route answers the same, so there is nothing to compare.
 
-- `""` is the overview: per instance `{ instance, repository, state, hours[], plain[], repairs[], unchecked[] }`. `hours` counts
+- `""` is the overview: per instance `{ instance, repository, state, hours[], plain[], repairs[], unchecked[], written[] }`. `hours` counts
   merges per UTC hour by kind (`change`, `upkeep`, `plan`, `dependencies`), and changes per area their titles name.
   `plain` holds titles that read without knowing the code (at most 4 per half UTC day, one per area first). `repairs`
   holds merges whose own text names the earlier pull request they fix ("Since #N ...") or take back; it misses any other.
@@ -432,6 +442,11 @@ Schema: `ChangesView`. Served with no switch entry: no older route answers the s
 - Kept: today and the seven UTC days before it.
 - Kind and area come from the title by rule. `summary` quotes the pull request: its opening sentences (`from: text`) or
   its first acceptance claim (`from: promise`). `unchecked` quotes what its author wrote was not checked.
+- `written` is the text a small model wrote about a finished UTC day (W1-T19254). The repository's own daemon writes and
+  stores it (`src/lib/changes-summary.ts`); the view only hands it on. The overview has each day's `headline`, and the
+  day's body has `themes` and `check`, each citing its pull requests. `cited` of the day's `changes` are named. A day
+  without a text has a `state` instead: `waiting` (not written yet), `nothing` (only upkeep and plan records merged),
+  `failed` or `unreadable`. Today has none until it ends.
 - **Merged only.** The view does not know whether a change is live, and a reader must not say so.
 - Source: `github:<i>` per instance, `asOf` when its closed list was last seen, `unavailable` with why when the saved
   file cannot be read. It is read in one pass that parses only the kept days' lines (`readRecentMergedRows`): measured on

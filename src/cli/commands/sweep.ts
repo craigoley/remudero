@@ -142,6 +142,7 @@ export interface SweepCommandHost {
   runOneShotSweep(run: (pool: import("../../lib/sweep.js").HandedOffHeadJudgmentPool) =>
     Promise<import("../../lib/sweep.js").SweepSummary>): Promise<import("../../lib/sweep.js").SweepSummary>;
   readonly handedOffHeadRiskJudge: HostFn;
+  readonly standingRiskStopSettler: HostFn;
   readonly checkMergedRiskStops: HostFn;
   readonly codeScanningJudgeDeps: HostFn;
   readonly sweepEscalationReconcile: HostFn;
@@ -955,7 +956,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
     USAGE, buildEscalationTriageRuntime, commandViews: buildOpenPrViews, buildSweepEffects,
     createPlanFilingClassificationTelemetry, sweepPostFixReverification,
     updatedForWorkflowFromLedger, runOneShotSweep,
-    handedOffHeadRiskJudge, codeScanningJudgeDeps,
+    handedOffHeadRiskJudge, standingRiskStopSettler, codeScanningJudgeDeps,
     sweepEscalationReconcile, sweepEscalationTriage, runAutomaticBranchReapRung,
     renderEscalationReconcileSummary, buildRereadPrAtAct,
   } = host;
@@ -1066,6 +1067,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
         views: { planFilingFileCache, onPlanFilingClassification, ciGateSource, log },
       }),
       judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, plan, ledgerPath, runId, log),
+      settleStandingStop: (stop, hands) => standingRiskStopSettler(config, plan, ledgerPath, runId, log)(stop, hands),
       planContextDigestFor: riskJudgePlanContextDigestFor(plan),
       handedOffHeadJudgments,
       ...codeScanningJudgeDeps(owner, repo, config, plan, runId, log),
@@ -1093,7 +1095,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   // --dry-run takes no effects, matching every other rung in this command.
   let reapSummary: WorktreeReapSummary = { reaped: [], reapedLocks: [], kept: [] };
   if (!dryRun) {
-    reapSummary = runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) });
+    reapSummary = await runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) });
   }
 
   // W1-T448 successor: automatic branch cleanup rides the full sweep. The rung performs a cheap
@@ -1248,7 +1250,7 @@ export function buildSweepHook(
     buildEscalationTriageRuntime, refreshEscalationTriageEvidence,
     sweepPostFixReverification, tickReadReverificationDeps, gitCredentialFixSpawn,
     updatedForWorkflowFromLedger,
-    buildRereadPrAtAct, handedOffHeadRiskJudge, checkMergedRiskStops, codeScanningJudgeDeps,
+    buildRereadPrAtAct, handedOffHeadRiskJudge, standingRiskStopSettler, checkMergedRiskStops, codeScanningJudgeDeps,
     sweepEscalationReconcile, sweepEscalationTriage, sweepPrTerminalRung, runAutomaticBranchReapRung,
     runTmpSweepRung, runWorkerTailSweepRung, runInflightLockSweepRung, runWorkerStallDetectorRung,
     DEFAULT_WORKER_STALL_MS, runMountRecommenderRung,
@@ -1508,6 +1510,7 @@ export function buildSweepHook(
           baseChangedFilesByPr,
           reviewerCodeRecovery,
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
+          settleStandingStop: (stop, hands) => standingRiskStopSettler(config, judgePlan, ledgerPath, runId, log)(stop, hands),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, publicPlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),
@@ -1544,7 +1547,7 @@ export function buildSweepHook(
       // run-start trigger never fires) leaving crashed-run debris to grow unbounded. Own
       // try/catch, folded into runWorktreeReapRung (distinct from the shared "sweep.error"
       // below) so a reap hiccup never masks — or is masked by — the rungs above it.
-      await timed("worktree_reap", async () => runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) }));
+      await timed("worktree_reap", () => runWorktreeReapRung(config, log, { configLockRepoDir: join(config.root, "repos", repo) }));
       // W1-T448 successor: remote branch cleanup is a FULL-sweep rung. The cheap branch-set
       // fingerprint runs each tick; the REST classifier/pruner is bounded by its cadence decision.
       // Existing direct/test callers predate the resolved target-checkout seam and must remain
@@ -1969,7 +1972,7 @@ export function buildSweepLightHook(
           measuredReadyPrs = readyPrs.filter((pr) => facts.behindMainByPr.has(pr.prNumber));
           if (reviewOnly) {
             // The refresh admission's waiters are refreshed by the ordinary pass's admission, which this pass skips.
-            const { selected, waiting } = selectLightPassReadyOverlap(openPrs, { ...effects, ledgerPath, ...facts }, policy);
+            const { selected, waiting } = await selectLightPassReadyOverlap(openPrs, { ...effects, ledgerPath, ...facts }, policy);
             refreshHeld = new Set([...selected.map((c) => c.prNumber),
               ...readyPrs.filter((pr) => waiting.has(`${pr.prNumber}@${pr.headSha}`)).map((pr) => pr.prNumber)]);
           } else {

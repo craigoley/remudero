@@ -131,7 +131,7 @@ parentPort.on("message", (msg) => {
   while (heavyThreads().length > 0 && Date.now() < deadline) await sleep(5);
   assert.equal(heavyThreads().length, 0, "control: the idle heavy lane ended");
   assert.deepEqual(marked(), [], "an ending lane marks nothing");
-  assert.deepEqual(views.read("/v1/now"), { woke: "restarted" });
+  assert.deepEqual(views.read("/v1/views/versions"), { woke: "restarted" });
   while (marked().length < 2 && Date.now() < deadline) await sleep(5);
   assert.deepEqual(marked().sort((a, b) => String(a.view).localeCompare(String(b.view))),
     [{ lane: "fast", view: "board", instance: null }, { lane: "fast", view: "now", instance: "core" }], "the fast lane marks exactly the units the heavy lane holds");

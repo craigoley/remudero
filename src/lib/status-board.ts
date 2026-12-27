@@ -64,7 +64,7 @@ import {
   stopFilePath,
   type SharedPauseRead,
 } from "./fleet-control.js";
-import { hostLockSilence, isHostWrittenLock, readInflightLock } from "./inflight-lock.js";
+import { HOST_LOCK_SILENT_STEP, hostLockSilence, isHostWrittenLock, readInflightLock, type InflightLockInfo } from "./inflight-lock.js";
 import { classifyGlobalArtifactRefusal } from "./learnings.js";
 import { DEFAULT_SUPERVISOR_INTERVAL_S } from "./launchd.js";
 import {
@@ -75,6 +75,7 @@ import {
   ledgerProposalVerdicts,
   parseDraftCache,
   parseProposalRegistry,
+  PROPOSAL_VERDICT_STEPS,
   refusalReason,
   warmAnchorGrepCache,
   warmedAnchorGrep,
@@ -94,8 +95,10 @@ import {
   type LedgerIndex,
   DEFAULT_MAX_TASK_DISPATCHES,
   dispatchesWithoutNewOwnedPr,
+  ESCALATION_SIGNAL_STEPS,
   isDispatchBreakerTripped,
   projectPlan,
+  PROJECTION_STEP_READS,
   readLedgerLines,
   type DeriveDeps,
   type GhFailureReason,
@@ -104,8 +107,10 @@ import {
   type StatusProjection,
   readLedgerUnionBounded,
   readSelectorShadowUnreplayable,
+  SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP,
   STATUS_BOARD_WINDOW_MS,
   type SelectorShadowUnreplayable,
+  SERVE_KEEPS_CREDITS_IN_MEMORY,
 } from "./status.js";
 import { taskCardRuns } from "./task-card.js";
 import { latestSpendPerMergedRow, renderSpendPerMergedLine, SPEND_PER_MERGED_DAILY_STEP, type LatestSpendPerMerged } from "./spend-per-merged.js";
@@ -1480,7 +1485,9 @@ function projectPlanOnce(
 ): { projections?: Map<string, StatusProjection>; unknownReason?: string } {
   if (!plan) return { unknownReason: "plan/tasks.yaml is unreadable — dispatch eligibility cannot be resolved" };
   if (!github) return { unknownReason: "no GitHub gateway configured for this read" };
-  const deriveDeps: DeriveDeps = { ledgerPath, github, readLedger: () => lines, now, ...(ledgerIndex ? { ledgerIndex } : {}) };
+  const deriveDeps: DeriveDeps = { ledgerPath, github, readLedger: () => lines, now,
+    // W1-T19304: a report never saves a merge credit: it can rest on a file list the report did not read.
+    writeCreditStore: SERVE_KEEPS_CREDITS_IN_MEMORY, ...(ledgerIndex ? { ledgerIndex } : {}) };
   let projections: Map<string, StatusProjection> | undefined;
   try {
     projections = projectPlan(plan, deriveDeps);
@@ -1720,8 +1727,8 @@ export function deriveBlockedPrSections(
   return { blockedPrs, blockedPrsUnverifiedReason, mergeHeld: deriveMergeHeld(lines) };
 }
 
-function deriveHostLockSilentBlockers(inflightDir: string, lines: Array<Record<string, unknown>>, nowMs: number, myHost: string): HostLockSilentBlocker[] {
-  const out: HostLockSilentBlocker[] = [];
+function readHostWrittenLocks(inflightDir: string, myHost: string): Array<{ taskId: string; lock: InflightLockInfo }> {
+  const out: Array<{ taskId: string; lock: InflightLockInfo }> = [];
   let entries: string[] = [];
   try {
     entries = fs.readdirSync(inflightDir);
@@ -1731,7 +1738,16 @@ function deriveHostLockSilentBlockers(inflightDir: string, lines: Array<Record<s
   for (const entry of entries.filter((name) => name.endsWith(".lock")).sort()) {
     const taskId = entry.slice(0, -".lock".length);
     const lock = readInflightLock(inflightDir, taskId);
-    if (!lock || !isHostWrittenLock(lock, myHost)) continue;
+    if (lock && isHostWrittenLock(lock, myHost)) out.push({ taskId, lock });
+  }
+  return out;
+}
+
+function deriveHostLockSilentBlockers(
+  locks: ReadonlyArray<{ taskId: string; lock: InflightLockInfo }>, lines: ReadonlyArray<Record<string, unknown>>, nowMs: number,
+): HostLockSilentBlocker[] {
+  const out: HostLockSilentBlocker[] = [];
+  for (const { taskId, lock } of locks) {
     const silence = hostLockSilence(lock, lines, nowMs);
     if (silence.silent && silence.boundMs !== undefined) {
       out.push({ kind: "host_lock_silent", taskId, runId: lock.run_id, silentMs: silence.silentMs, boundMs: silence.boundMs });
@@ -2122,6 +2138,92 @@ const EXIT_SUMMARY_CAUSE = {
 } as const satisfies Record<DaemonStopReason, string>;
 const RESTART_STEPS = ["daemon.boot", "daemon.boot_first_dispatch", "daemon.summary", ...Object.keys(EXIT_STEP_CAUSE)];
 const RESTART_HISTORY_NEEDLES = [...RESTART_STEPS, SPEND_PER_MERGED_DAILY_STEP].map((step) => JSON.stringify(step));
+
+/** W1-T19269: the prefixes under which the board reads every row. `daemon.` is not one: only its newest row is read by prefix. */
+const BOARD_STEP_PREFIXES = ["deploy.", "repository_maintenance."] as const;
+/** W1-T19269: every step a section reads by name. Rows naming a plan task are kept whatever their step. A section that
+ *  starts to read another step adds it here, or it reads none of its rows. */
+const BOARD_STEPS: ReadonlySet<string> = new Set([
+  ...RESTART_STEPS, SPEND_PER_MERGED_DAILY_STEP, SELECTOR_SHADOW_UNREPLAYABLE_LEDGER_STEP, ...PROJECTION_STEP_READS,
+  ...ESCALATION_SIGNAL_STEPS, ...PROPOSAL_VERDICT_STEPS, "daemon.headroom", "daemon.headroom.degraded", "dispatch.indeterminate",
+  "sweep.disposed", "lane.idle_summary", "learnings.injected", "automerge.hold_engaged", "automerge.hold_released",
+  COST_ANOMALY_STEP, IMAGE_DRIFT_STEP, TOKEN_REFRESHED_STEP, TOKEN_REFRESH_FAILED_STEP,
+]);
+/** Whether some section reads rows of `step` by its name or prefix. */
+export function boardReadsStep(step: string): boolean {
+  return BOARD_STEPS.has(step) || BOARD_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
+}
+
+const BOARD_ROW_FIELD = /"(ts|step|run_id|task_id|task)"\s*:\s*"([^"\\]*)"/g;
+const TASK_ID_SHAPE = /-T\d/;
+
+/** W1-T19269: picks the ledger lines the board parses. The window held 8 million rows and 5 GB of text on 2026-12-27, and
+ *  parsing all of it ran `rmd status` out of a 7 GB heap; about one row in eight is read by any section.
+ *  A line is parsed when it names a plan task or a task-shaped id, has a step in {@link boardReadsStep}, is a model call
+ *  with token counts, or is the newest row, or newest `daemon.` row, met so far. A line it cannot judge is parsed.
+ *  The host-lock check compares every run's row times, so those are held as numbers: `runTimeRows` gives it stand-ins. */
+export function boardRowFilter(planTaskIds: ReadonlySet<string>, locks: ReadonlyArray<{ lock: InflightLockInfo }>): {
+  keep: (line: string) => boolean;
+  runTimeRows: () => Array<Record<string, unknown>>;
+} {
+  let newestMs = -Infinity;
+  let newestDaemonMs = -Infinity;
+  const timesByRun = new Map<string, number[]>();
+  const keep = (line: string): boolean => {
+    let ts: string | undefined;
+    let step: string | undefined;
+    let runId: string | undefined;
+    let repeated = false;
+    let read = false;
+    for (const [, field, value] of line.matchAll(BOARD_ROW_FIELD)) {
+      if (field === "ts") { repeated ||= ts !== undefined; ts = value; }
+      else if (field === "run_id") { repeated ||= runId !== undefined; runId = value; }
+      else if (field === "step") { repeated ||= step !== undefined; step = value; read ||= boardReadsStep(value!); }
+      else read ||= planTaskIds.has(value!) || TASK_ID_SHAPE.test(value!);
+    }
+    if (repeated) {
+      // A nested object repeats a field, so only the parsed row says which value is the row's own.
+      let row: Record<string, unknown> | null;
+      try {
+        row = JSON.parse(line) as Record<string, unknown> | null;
+      } catch {
+        // deliberate: a torn line is kept, so the ledger reader parses it too and counts it as torn.
+        return true;
+      }
+      ts = typeof row?.ts === "string" ? row.ts : undefined;
+      step = typeof row?.step === "string" ? row.step : undefined;
+      runId = typeof row?.run_id === "string" ? row.run_id : undefined;
+    }
+    const ms = ts === undefined ? NaN : Date.parse(ts);
+    if (Number.isFinite(ms)) {
+      if (ms >= newestMs) { newestMs = ms; read = true; }
+      if (step?.startsWith("daemon.") && ms >= newestDaemonMs) { newestDaemonMs = ms; read = true; }
+      if (locks.length > 0 && runId !== undefined && step !== HOST_LOCK_SILENT_STEP) {
+        const times = timesByRun.get(runId);
+        if (times) times.push(ms);
+        else timesByRun.set(runId, [ms]);
+      }
+    }
+    return read || step === undefined || !line.trimEnd().endsWith("}") ||
+      (line.includes('"tokens"') && line.includes('"model"') && line.includes('"effort"'));
+  };
+  /** The two rows with the widest gap of any run, and the newest row of each lock's run: all the check uses. */
+  const runTimeRows = (): Array<Record<string, unknown>> => {
+    let widest: [number, number] | undefined;
+    for (const times of timesByRun.values()) {
+      times.sort((a, b) => a - b);
+      for (let i = 1; i < times.length; i++) {
+        if (widest === undefined || times[i]! - times[i - 1]! > widest[1] - widest[0]) widest = [times[i - 1]!, times[i]!];
+      }
+    }
+    const row = (run_id: string, ms: number) => ({ run_id, ts: fixedClock(ms).iso() });
+    return [
+      ...(widest ?? []).map((ms) => row("widest gap of any run", ms)),
+      ...locks.flatMap(({ lock }) => (timesByRun.get(lock.run_id) ?? []).slice(-1).map((ms) => row(lock.run_id, ms))),
+    ];
+  };
+  return { keep, runTimeRows };
+}
 interface RestartCostSection {
   bootsPerDay: number | null;
   byCause: Record<string, number>;
@@ -2434,7 +2536,9 @@ export function deriveOperatorItems(
 
 function readOperatorReleaseRecordsForBoard(root: string, plan: Plan | undefined, lines: ReadonlyArray<Record<string, unknown>>): { ids: ReadonlySet<string>; reason?: string } {
   try {
-    const releases = resolveReleases({ readLedgerLines: () => lines.map(line => JSON.stringify(line)),
+    // The resolver takes text and reads this step alone, so no other row is written out and parsed again.
+    const approvals = lines.filter(line => line.step === "ratify.approved").map(line => JSON.stringify(line));
+    const releases = resolveReleases({ readLedgerLines: () => approvals,
       readDurableReleases: () => readOperatorReleaseRecords(join(root, "state")) }, plan);
     const error = releases.durableUnreadable ?? releases.ledgerUnreadable;
     return { ids: releases.ids, ...(error === undefined ? {} : { reason: `operator release state is unreadable (${error})` }) };
@@ -2529,14 +2633,21 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   // Read rotations: rotateLedger can shed unretained steps completely from readLedgerLines' one
   // file. Seek the three measured steps; every rung takes the NEWEST row.
   // Why: 0 live `daemon.summary` rows against 524 in rotations — docs/forensics/status-board.md
+  // A host whose usage reads work writes no `daemon.headroom.degraded`, so its read runs to the end of the window.
+  let stoppedEarly = false;
+  const plan = deps.plan ?? tryLoadDefaultPlan(deps.repoDir);
+  const catalog = deps.opsBoardCatalog;
+  const hostWrittenLocks = readHostWrittenLocks(join(root, "state", "inflight"), deps.localHost ?? hostname());
+  const rowFilter = boardRowFilter(new Set([...(plan?.tasks ?? []), ...(catalog?.plan?.tasks ?? [])].map((task) => task.id)), hostWrittenLocks);
   const readLedger =
     deps.readLedger ??
     ((ledgerPath: string) =>
       readLedgerUnionBounded(ledgerPath, {
+        keep: rowFilter.keep,
         satisfied: (stepsSeen) =>
-          stepsSeen.has("daemon.summary") &&
+          (stoppedEarly = stepsSeen.has("daemon.summary") &&
           stepsSeen.has("daemon.headroom.degraded") &&
-          stepsSeen.has("dispatch.indeterminate"),
+          stepsSeen.has("dispatch.indeterminate")),
       }));
   const resolveOriginMainSha = deps.resolveOriginMainSha ?? defaultResolveOriginMainSha;
   const crashLoopWindow = deps.crashLoopWindow ?? DEFAULT_CRASHLOOP_WINDOW;
@@ -2593,10 +2704,8 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   };
 
   // W1-T2446: share the merge-credit projection with LATCHES to correct held-claim text.
-  const plan = deps.plan ?? tryLoadDefaultPlan(deps.repoDir);
   // W1-T6253: one index for the projection and both sections, and none at all while the rows' generation is unchanged.
   const ledgerIndex = buildLedgerIndex(lines);
-  const catalog = deps.opsBoardCatalog;
   const { projections: catalogProjections, unknownReason: ghUnknownReason } = projectPlanOnce(catalog?.plan ?? plan, deps.github, ledgerPath, lines, now, ledgerIndex);
   // Legacy sections consume the public plan only. Private projections reach only the explicit field whitelist.
   const projections = catalogProjections === undefined || catalog === undefined ? catalogProjections
@@ -2651,7 +2760,7 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   const queueHeadLimit = deps.queueHeadLimit ?? 5;
 
   const blockedPrSections = deriveBlockedPrSections(lines, deps.github, queueHeadLimit);
-  const hostLocks = deriveHostLockSilentBlockers(join(root, "state", "inflight"), lines, nowMs, deps.localHost ?? hostname());
+  const hostLocks = deriveHostLockSilentBlockers(hostWrittenLocks, deps.readLedger ? lines : rowFilter.runTimeRows(), nowMs);
   const blockers = deriveBlockers(plan, lines, projections, blockedPrSections, ledgerIndex, hostLocks);
   // W1-T1205: dispatcher-equivalent hasPushedRunBranch; ONE unbatched sweep per render.
   const readPushedRunBranches = deps.readPushedRunBranches ?? defaultReadPushedRunBranches;
@@ -2684,12 +2793,14 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
 
   // ── W1-T4939: IDLE LANE — the same `lines` window, one more pure fold, no second ledger read. ──
   const idleLane = deriveIdleLane(lines, nowMs);
-  const history = deps.readLedger ? lines : readLedgerUnionBounded(ledgerPath, {
+  // A read that reached the end of the window already holds every row the next two sections read.
+  const wholeWindow = deps.readLedger !== undefined || !stoppedEarly;
+  const history = wholeWindow ? lines : readLedgerUnionBounded(ledgerPath, {
     keep: (line) => RESTART_HISTORY_NEEDLES.some((quotedStep) => line.includes(quotedStep)),
   });
   const spendPerMerged = latestSpendPerMergedRow(history);
   const restartCost = deriveRestartCost(history, nowMs);
-  const selectorShadowUnreplayable = readSelectorShadowUnreplayable(ledgerPath, { nowMs, rows: deps.readLedger ? lines : undefined });
+  const selectorShadowUnreplayable = readSelectorShadowUnreplayable(ledgerPath, { nowMs, rows: wholeWindow ? lines : undefined });
 
   // W1-T931: NEEDS ME is another pure fold of that window, without another ledger read.
   const needsMe = deriveNeedsMe(lines, blockedPrSections.mergeHeld, projections, plan, operatorReleases.ids, operatorReleases.reason, nowMs);

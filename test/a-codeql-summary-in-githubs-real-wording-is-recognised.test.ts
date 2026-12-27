@@ -19,6 +19,8 @@ const run = (prNumber: number, title: string, summary: string, conclusion = 'suc
 const SAFE = {state: 'safe', mergeAllowed: true, reason: 'trusted-complete-exact-head-below-security-threshold'};
 const BLOCKED = {state: 'blocked', mergeAllowed: false, reason: 'new-high-or-critical-security-alert'};
 const UNKNOWN = {state: 'unknown', mergeAllowed: false, reason: 'security-analysis-failed-or-unrecognized'};
+/** W1-T14224: a layout the parser does not know. It grants nothing, as before; only its reason says so. */
+const UNREAD = {...UNKNOWN, reason: 'codeql-summary-wording-unrecognized'};
 const TITLE_12390 = '37 new alerts including 5 medium severity security vulnerabilities';
 
 test("W1-T9926: a plural quality-only CodeQL summary is below the security threshold", () => {
@@ -62,13 +64,17 @@ test("W1-T9926: a real-wording summary with a wrong total, a foreign link or an 
     [12411, '3 new alerts', PLURAL_12411.replace(' * 1 note\n', ' * 1 warning\n'), 'warning and warnings are one level, listed twice'],
     [12390, '3 new alerts', PLURAL_12411, 'a foreign PR link on the plural summary'],
     [12411, TITLE_12390, OTHER_12390, 'a foreign PR link on the Other Alerts summary'],
+  ] as const) {
+    assert.deepEqual(classify(run(pr, title, summary)), UNKNOWN, why);
+  }
+  for (const [pr, title, summary, why] of [
     [12390, TITLE_12390, OTHER_12390.replace(TOO_LARGE, '_Alerts were suppressed by policy._'), 'an unknown italic paragraph'],
     [12390, TITLE_12390, OTHER_12390.replace(TOO_LARGE, TOO_LARGE + '\n\n' + TOO_LARGE), 'the note twice'],
     [12411, '3 new alerts', PLURAL_12411.replace('\nSee annotations', '\nThese alerts are safe to merge.\n\nSee annotations'), 'prose in a plural summary'],
     [12390, TITLE_12390, OTHER_12390.replace('Other Alerts:', 'Ignored Alerts:'), 'an unknown section heading'],
     [12390, TITLE_12390, OTHER_12390.replace(' * 31 notes', ' * 31 notices'), 'an unknown level word'],
   ] as const) {
-    assert.deepEqual(classify(run(pr, title, summary)), UNKNOWN, why);
+    assert.deepEqual(classify(run(pr, title, summary)), UNREAD, why);
   }
   assert.equal(classify(run(12411, '3 new alerts', PLURAL_12411, 'neutral')).state, 'unknown', 'a neutral check stays unknown');
   assert.equal(classify(run(12390, TITLE_12390, OTHER_12390, 'neutral')).state, 'unknown');

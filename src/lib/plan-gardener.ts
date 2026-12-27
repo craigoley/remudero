@@ -395,10 +395,13 @@ export function retirementCandidates(inv: PlanInventory, repoRoot: string): Plan
     // W1-T16657: a held rebuild of a task that has since merged asks a moot question; it is withdrawn. Only a REBUILD of a
     // task id retires: a rebuild of a plan filing names no task, and a held follow-up is not a rebuild at all.
     const original = rebuiltTaskId(t);
-    const built = original === undefined ? undefined : inv.all.find((o) => o.id === original && (o.status === "merged" || o.status === "done"));
+    // W1-T16836: an original that was retired or withdrawn will never be built, so the rebuild of it is as moot.
+    const built = original === undefined ? undefined : inv.all.find((o) => o.id === original
+      && (o.status === "merged" || o.status === "done" || (o.retirement !== undefined && ABANDONED_RETIREMENTS.has(o.retirement))));
     if (built !== undefined) {
+      const state = built.status === "merged" || built.status === "done" ? built.status : built.retirement;
       out.push({ class: "retire", target: t.id, retirement: "withdrawn",
-        reason: `It is a held rebuild of ${built.id}, which is ${built.status}, so the question it holds is moot.` });
+        reason: `It is a held rebuild of ${built.id}, which is ${state}, so the question it holds is moot.` });
       continue;
     }
     const subject = followupSubject(t);
