@@ -197,6 +197,7 @@ import {
   buildAnalyticsRoute,
   coldAnalyticsSnapshot,
   createAnalyticsSnapshotCache,
+  endAnalyticsWorkers,
   type AnalyticsSnapshot,
   type AnalyticsSnapshotCache,
   type AnalyticsSnapshotCacheDeps,
@@ -3833,7 +3834,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     for (const cache of analyticsCaches) cache.pause();
     const before = liveThreads();
     const heaps = await Promise.all(before.map((worker) => readWorkerHeaps([worker], WORKER_SHED_HEAP_READ_MS)));
-    await Promise.all([readModel?.pause?.(), deps.boardSnapshotSource?.pause?.()]);
+    await Promise.all([endAnalyticsWorkers(), readModel?.pause?.(), deps.boardSnapshotSource?.pause?.()]);
     const left = new Set(liveThreads().map((worker) => worker.thread));
     const shed = heaps.filter((_, i) => !left.has(before[i]!.thread)).flat();
     const outcome = { workers: shed.reduce((n, reading) => n + reading.entries, 0), heapBytes: shed.reduce((n, reading) => n + reading.bytes, 0) };

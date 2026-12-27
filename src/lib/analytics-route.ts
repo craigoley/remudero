@@ -2293,8 +2293,12 @@ export function readAnalyticsCheckpoint(stateDir: string): AnalyticsCheckpoint |
   return carried;
 }
 
+function temporaryPath(target: string): string {
+  return `${target}.tmp-${process.pid}`;
+}
+
 function writeJsonAtomic(target: string, value: unknown): void {
-  const temporary = `${target}.tmp-${process.pid}`;
+  const temporary = temporaryPath(target);
   try {
     writeFileSync(temporary, JSON.stringify(value));
     renameSync(temporary, target);
@@ -2931,18 +2935,33 @@ export function serveAnalyticsRefresh(
 
 if (!isMainThread && (workerData as { kind?: unknown } | undefined)?.kind === ANALYTICS_REFRESH_WORKER_KIND) serveAnalyticsRefresh(parentPort);
 
-type AnalyticsWorkerCall = (
-  request: { op: "flush" | "shed"; stateDir: string } | { op: "refresh"; stateDir: string; yieldAtMs: number },
-  signal?: AbortSignal,
-) => Promise<AnalyticsWorkerResult>;
+interface AnalyticsWorkerHandle {
+  run(
+    request: { op: "flush" | "shed"; stateDir: string } | { op: "refresh"; stateDir: string; yieldAtMs: number },
+    signal?: AbortSignal,
+  ): Promise<AnalyticsWorkerResult>;
+  running(): boolean;
+  /** Ends the thread, and with it every checkpoint and fold it holds; the next refresh starts one from disk. */
+  end(): Promise<void>;
+}
 
 /** One PERSISTENT worker per module URL for every cache in this process. It respawns after it dies; every pending call
  *  settles exactly once, and the worker holds the process open only while a call is pending. */
-const analyticsWorkers = new Map<string, AnalyticsWorkerCall>();
+const analyticsWorkers = new Map<string, AnalyticsWorkerHandle>();
 
-function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
+/**
+ * Ends every analytics thread of this process and resolves once each has exited. MEASURED 2026-12-27 on core: a shed
+ * freed the 3 MiB snapshot while the thread kept a median of 601 MiB. Pause the caches first: a refresh that is still
+ * running fails. A save cut short leaves the saved file whole (it is renamed into place), and its temporary is removed.
+ */
+export async function endAnalyticsWorkers(): Promise<void> {
+  await Promise.all([...analyticsWorkers.values()].map((worker) => worker.end()));
+}
+
+function startAnalyticsWorker(url: URL): AnalyticsWorkerHandle {
   let worker: Worker | undefined;
   let nextId = 1;
+  const stateDirs = new Set<string>();
   const pending = new Map<number, { resolve: (result: AnalyticsWorkerResult) => void; reject: (error: Error) => void }>();
   const track = (): void => void (pending.size > 0 ? worker?.ref() : worker?.unref());
   const failAll = (from: Worker, reason: string): void => {
@@ -2965,7 +2984,14 @@ function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
     worker = spawned;
     return spawned;
   };
-  return (request, signal) => new Promise<AnalyticsWorkerResult>((resolve, reject) => {
+  const end = async (): Promise<void> => {
+    const ending = worker;
+    if (ending === undefined) return;
+    failAll(ending, "analytics worker ended");
+    await ending.terminate();
+    for (const stateDir of stateDirs) for (const target of [checkpointPath(stateDir), progressPath(stateDir)]) rmSync(temporaryPath(target), { force: true });
+  };
+  const run: AnalyticsWorkerHandle["run"] = (request, signal) => new Promise<AnalyticsWorkerResult>((resolve, reject) => {
     let target: Worker;
     try {
       target = worker ?? spawn();
@@ -2974,6 +3000,7 @@ function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
       return;
     }
     const id = nextId++;
+    stateDirs.add(request.stateDir);
     const onAbort = (): void => {
       if (!pending.delete(id)) return;
       track();
@@ -2989,18 +3016,21 @@ function startAnalyticsWorker(url: URL): AnalyticsWorkerCall {
     if (signal?.aborted) onAbort();
     else signal?.addEventListener("abort", onAbort, { once: true });
   });
+  return { run, running: () => worker !== undefined, end };
 }
 
 /** W1-T13685: the refresh engine on the shared analytics worker. This thread holds no checkpoint and no fold. */
 export function createWorkerAnalyticsRefreshEngine(stateDir: string, workerUrl?: URL): AnalyticsRefreshEngine {
   const url = workerUrl ?? bundledWorkerUrl(import.meta.url);
-  let call = analyticsWorkers.get(url.href);
-  if (call === undefined) analyticsWorkers.set(url.href, (call = startAnalyticsWorker(url)));
-  const run = call;
+  let started = analyticsWorkers.get(url.href);
+  if (started === undefined) analyticsWorkers.set(url.href, (started = startAnalyticsWorker(url)));
+  const thread = started;
+  // No thread holds nothing to write or drop: neither ask starts one.
+  const ask = (op: "flush" | "shed"): Promise<unknown> => thread.running() ? thread.run({ op, stateDir }) : Promise.resolve();
   return {
     // The worker reads its own copy at its first refresh; this thread keeps only the snapshot, not the checkpoint.
     boot: () => bootSnapshot(readAnalyticsCheckpoint(stateDir)),
-    refresh: (signal, yieldAtMs) => run({ op: "refresh", stateDir, yieldAtMs }, signal).then((result): AnalyticsRefreshOutcome => {
+    refresh: (signal, yieldAtMs) => thread.run({ op: "refresh", stateDir, yieldAtMs }, signal).then((result): AnalyticsRefreshOutcome => {
       if (result.kind === "partial") return result;
       if (result.kind !== "snapshot") throw new Error(`analytics worker answered a refresh with ${result.kind}`);
       return {
@@ -3010,11 +3040,11 @@ export function createWorkerAnalyticsRefreshEngine(stateDir: string, workerUrl?:
         ...(result.anchorKept !== undefined ? { anchorKept: result.anchorKept } : {}),
       };
     }),
-    flush: () => void run({ op: "flush", stateDir }).catch((error: unknown) => {
+    flush: () => void ask("flush").catch((error: unknown) => {
       // Reason: a stop cannot wait; a lost flush leaves the older checkpoint, which the next boot resumes from.
       void error;
     }),
-    shed: () => void run({ op: "shed", stateDir }).catch((error: unknown) => {
+    shed: () => void ask("shed").catch((error: unknown) => {
       // Reason: a dead worker holds nothing to shed; the next refresh respawns it and reads from disk.
       void error;
     }),
