@@ -61,7 +61,7 @@ async function dispatch(t: TestContext, pointerPresent: boolean, retry = false) 
 }
 
 test("taskRecordMarker stamps absent for an unresolved record and present for a resolved one", () => {
-  const task = parseTasksFromYaml(PLAN)[0]!;
+  const task = parseTasksFromYaml(PLAN, PLAN_PATH)[0]!;
   const contract = opsTaskRecordContract({ outcome: "found", catalog: "ops", task });
   assert.ok(contract);
   assert.deepEqual(taskRecordMarker(undefined, undefined), { task_record: "absent" });
