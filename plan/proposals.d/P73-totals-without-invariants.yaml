@@ -33,6 +33,9 @@
 # a quiet window is not a repaired writer (DR-18(i)). The 33 union ships price $31.462 / 229 turns against the window's $24.756.
 # R151: the closure table prints docs as 4 merged of 1 attempt and design as 1 of 0, a member above its own total under
 # a population-floor refusal; types and classes agree a second cycle (40 runs, $21.714 each), a quiet window, not a repair.
+# R152: the class table holds 39 runs against the type table's 40 at the same $24.401 and 60 turns, so one zero-cost
+# run reaches one table only; closure prints docs as 2 merged of 1 attempt. The 37 union ships price $34.492 / 54 turns
+# against the window's $24.401.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: open
