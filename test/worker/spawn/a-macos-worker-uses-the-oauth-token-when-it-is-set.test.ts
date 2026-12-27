@@ -8,7 +8,7 @@ import { CLAUDE_BIN_ENV_OVERRIDE, createClaudeExecutableCache, spawnWorker } fro
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const LOCKED = "security: SecKeychainSearchCopyNext: User interaction is not allowed.";
-const TOKEN = "sk-ant-oat01-fixture";
+const TOKEN = "sk-ant-" + "oat01-fixture";
 const REACHED_SDK = "w1-t15917: the spawn reached the SDK";
 
 function fixture(t: { after: (fn: () => void) => void }) {

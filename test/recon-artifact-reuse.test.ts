@@ -306,7 +306,7 @@ test("BEHAVIORAL: absent → reused → plan_sha-invalidated, across three real 
 // ── files_digest INVALIDATION (the OTHER key component) ─────────────────────────────────────
 
 test("BEHAVIORAL: a change to the task's own declared files invalidates the artifact by files_digest, not plan_sha", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-recon-artifact-files-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-recon-artifact-files-root-"));
   const { seed } = gitFixture(root);
 
   try {

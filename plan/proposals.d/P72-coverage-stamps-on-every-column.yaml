@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R123: triage reads 17 runs at $0.000 and 0 turns while G-17 prices `triage.synthesized` at $0.83; weekly burn
 # leaves 43 runs unresolved.
+# R150: 25 of 33 union ships print 2 turns or fewer, including W1-T16433 (1 turn, $2.413), W1-T16453 (1 turn, $2.214) and W1-T17080
+# (2 turns, $2.123); implement averages 3.276 turns against R149's 21.767, so the turn column's input population changed unstamped.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open

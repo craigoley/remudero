@@ -99,6 +99,22 @@ test("W1-T19028: the compressed file keeps its executable tokens", () => {
   assert.throws(() => assertSameExecutableCode(changed, actual), /executable tokens/);
 });
 
+test("W1-T19383: comment compression preserves executable code", (t) => {
+  assertMeasurablyCompressed(t, "W1-T19383: comment compression preserves executable code");
+});
+
+test("W1-T19383: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/review.ts";
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  const actual = snapshot(source);
+  const before = preCompressionSource(sourcePath, "W1-T19383: the compressed file keeps its executable tokens");
+  if (before !== undefined) assertSameExecutableCode(actual, snapshot(before));
+
+  const changed = snapshot(source.replace('const REVIEW_CONTEXT = "remudero-review"',
+    'const REVIEW_CONTEXT = "changed-review-context"'));
+  assert.throws(() => assertSameExecutableCode(changed, actual), /executable tokens/);
+});
+
 function assertCompression(source: string, before: string | undefined) {
   const actual = snapshot(source);
   if (before !== undefined) {

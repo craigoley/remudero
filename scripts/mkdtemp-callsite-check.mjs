@@ -59,21 +59,50 @@ function skipString(text, i, quote) {
   return i;
 }
 
+function regexLiteralEnd(text, start) {
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i++) {
+    const c = text[i];
+    if (c === "\\") i++;
+    else if (c === "[") inClass = true;
+    else if (c === "]") inClass = false;
+    else if (c === "/" && !inClass) return i + 1;
+    if (/[\r\n\u2028\u2029]/.test(text[i])) break;
+  }
+  return start;
+}
+
+function makeLexicalSkipper(text) {
+  let previous = "";
+  return (i) => {
+    const c = text[i];
+    if (c === "/") {
+      if (text[i + 1] === "/") {
+        const nl = text.indexOf("\n", i);
+        return nl === -1 ? text.length : nl;
+      }
+      if (text[i + 1] === "*") {
+        const end = text.indexOf("*/", i + 2);
+        return end === -1 ? text.length : end + 2;
+      }
+      const canStartRegex = previous === "" || "(,=:[!&|?{};".includes(previous);
+      previous = c;
+      return canStartRegex ? regexLiteralEnd(text, i) : i;
+    }
+    // Comments and whitespace leave the previous significant character intact.
+    if (!/\s/.test(c)) previous = c;
+    if (c === '"' || c === "'" || c === "`") return skipString(text, i, c) + 1;
+    return i;
+  };
+}
+
 function matchClose(text, openIdx) {
+  const skip = makeLexicalSkipper(text);
   let depth = 0;
   for (let i = openIdx; i < text.length; i++) {
+    const end = skip(i);
+    if (end !== i) { i = end - 1; continue; }
     const c = text[i];
-    if (c === '"' || c === "'" || c === "`") { i = skipString(text, i, c); continue; }
-    if (c === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i);
-      i = nl === -1 ? text.length : nl;
-      continue;
-    }
-    if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end === -1 ? text.length - 1 : end + 1;
-      continue;
-    }
     if (c === "(" || c === "[" || c === "{") depth++;
     else if (c === ")" || c === "]" || c === "}") {
       depth--;
@@ -85,22 +114,14 @@ function matchClose(text, openIdx) {
 
 function splitTopLevelArgs(text) {
   if (text.trim() === "") return [];
+  const skip = makeLexicalSkipper(text);
   const args = [];
   let depth = 0;
   let last = 0;
   for (let i = 0; i < text.length; i++) {
+    const end = skip(i);
+    if (end !== i) { i = end - 1; continue; }
     const c = text[i];
-    if (c === '"' || c === "'" || c === "`") { i = skipString(text, i, c); continue; }
-    if (c === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i);
-      i = nl === -1 ? text.length : nl;
-      continue;
-    }
-    if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      i = end === -1 ? text.length - 1 : end + 1;
-      continue;
-    }
     if (c === "(" || c === "[" || c === "{") { depth++; continue; }
     if (c === ")" || c === "]" || c === "}") { depth--; continue; }
     if (c === "," && depth === 0) {
@@ -178,44 +199,23 @@ export function allowlistKey(file, arg) {
 
 const MKDTEMP_RE = /\bmkdtempSync\s*\(/g;
 
-/** Ranges in `text` that sit inside a string, template literal, or comment. A `mkdtempSync`
- *  occurrence there is quoted for humans, not a real call, so the scan below must skip these
- *  ranges or false-positive on prose that merely discusses the shape. */
-function stringAndCommentRanges(text) {
+/** Half-open ranges occupied by strings, template literals, comments, and regex literals. */
+function excludedRanges(text) {
+  const skip = makeLexicalSkipper(text);
   const ranges = [];
-  let i = 0;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"' || c === "'" || c === "`") {
-      const end = skipString(text, i, c);
-      ranges.push([i, end + 1]);
-      i = end + 1;
-      continue;
-    }
-    if (c === "/" && text[i + 1] === "/") {
-      const nl = text.indexOf("\n", i);
-      const end = nl === -1 ? text.length : nl;
-      ranges.push([i, end]);
-      i = end;
-      continue;
-    }
-    if (c === "/" && text[i + 1] === "*") {
-      const end = text.indexOf("*/", i + 2);
-      const stop = end === -1 ? text.length : end + 2;
-      ranges.push([i, stop]);
-      i = stop;
-      continue;
-    }
-    i++;
+  for (let i = 0; i < text.length; i++) {
+    const end = skip(i);
+    if (end === i) continue;
+    ranges.push([i, end]);
+    i = end - 1;
   }
   return ranges;
 }
 
-/** Every `mkdtempSync` call in `text` as {line, arg, classification} rows; occurrences inside
- *  strings or comments are excluded — see stringAndCommentRanges. */
+/** Every `mkdtempSync` call in `text` as {line, arg, classification} rows outside excluded ranges. */
 export function scanFile(text) {
   const rows = [];
-  const excluded = stringAndCommentRanges(text);
+  const excluded = excludedRanges(text);
   const inExcluded = (off) => excluded.some(([a, b]) => off >= a && off < b);
   MKDTEMP_RE.lastIndex = 0;
   let m;

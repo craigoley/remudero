@@ -23,7 +23,7 @@
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { channel } from "node:diagnostics_channel";
-import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, futimesSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statfsSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync, type Stats } from "node:fs";
+import { chmodSync, closeSync, constants, existsSync, fchmodSync, fstatSync, ftruncateSync, futimesSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statfsSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync, type Stats } from "node:fs";
 import { availableParallelism, hostname, loadavg, tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleepAsync } from "node:timers/promises";
@@ -36,6 +36,8 @@ import { defaultIsPidAlive } from "./drain-lock.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { isHolderStale, reclaimStaleLock, writeAtomic } from "./fs-race-safe.js";
 import { sameHost } from "./host-identity.js";
+import { readTestSlotRecordText, sharedTestSlotDir, STATIC_RECORD, staticRecordNameFromEnv, staticRecordUnchanged,
+  TEST_SLOT_DIR_ENV, TEST_SLOT_PARENT_ENV } from "./static-record-launch.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { observeSlotCapacity, publishSlotCapacity, retireOwnedSlotCapacity, SlotCapacityCleanupError } from "./test-slot-capacity.js";
 import { acquireSlotMutation, createGuardHolderProbe, slotMutationPending, type GuardHolderEvidence, type OrphanGuardRecovery } from "./test-slot-mutation.js";
@@ -43,14 +45,9 @@ import { observeTestSlotParent } from "./test-slot-parent.js";
 import { describeQueuePosition, estimateQueueEta, readHoldHistory, readTestSlotQueue, recordTestSlotHold, takeTestSlotTicket, testSlotQueueDir,
   type HoldRecord, type OwnTicket, type QueueEta, type QueueHolderView, type QueuedTicket, type TestSlotTicket, type TicketJudge } from "./test-slot-queue.js";
 
-/** Names the slot directory every container and the host share (the scratch mount's bind). */
-export const TEST_SLOT_DIR_ENV = "RMD_TEST_SLOT_DIR";
+export { HOST_SCRATCH_RMD_DIR, TEST_SLOT_DIR_ENV, TEST_SLOT_PARENT_ENV } from "./static-record-launch.js";
 /** Overrides the host-wide slot count. */
 export const TEST_SLOTS_ENV = "RMD_TEST_SLOTS";
-/** A descendant's claim to its live parent's slot; never an injected environment argument. */
-export const TEST_SLOT_PARENT_ENV = "RMD_TEST_SLOT_PARENT";
-/** The host side of the scratch mount (deploy/scratch-mounts.sh `scratch_root`/rmd). */
-export const HOST_SCRATCH_RMD_DIR = "/mnt/scratch/rmd";
 /** Added to the niceness of whatever starts a test child: 10 for a proof of a review the daemon runs, above housekeeping. */
 export const TEST_RUN_NICENESS = 10;
 /** Cores left for the daemon, serve and reviews before any test concurrency is granted. */
@@ -753,25 +750,14 @@ const TEST_PROCESS_TMP_ROOT = tmpdir();
  */
 export function resolveTestSlotDir(
   env: NodeJS.ProcessEnv = process.env,
-  isDir: (path: string) => boolean = (path) => {
-    try {
-      return statSync(path).isDirectory();
-    } catch {
-      // Absent or unreadable both mean "this is not the host scratch mount"; the next rung answers.
-      return false;
-    }
-  },
+  isDir?: (path: string) => boolean,
 ): TestSlotDir {
+  const shared = sharedTestSlotDir(env, isDir);
+  if (shared) return shared;
   // Native suite children retain private fixture admission even when their author owns a slot.
-  const configured = env.NODE_TEST_CONTEXT && env[TEST_SLOT_PARENT_ENV] ? undefined : env[TEST_SLOT_DIR_ENV];
-  if (configured) return { dir: configured, scope: "configured" };
-  if (env.NODE_TEST_CONTEXT) {
-    testProcessSlotDir ??= mkdtempSync(join(TEST_PROCESS_TMP_ROOT, `${RMD_TMP_PREFIX}test-slots-`));
-    if (testFileSlotScope !== undefined) testFileSlotDirs.set(testFileSlotScope, testProcessSlotDir);
-    return { dir: testProcessSlotDir, scope: "test-process" };
-  }
-  if (isDir(HOST_SCRATCH_RMD_DIR)) return { dir: join(HOST_SCRATCH_RMD_DIR, "test-slots"), scope: "host-scratch" };
-  return { dir: "/tmp/rmd-test-slots", scope: "local" };
+  testProcessSlotDir ??= mkdtempSync(join(TEST_PROCESS_TMP_ROOT, `${RMD_TMP_PREFIX}test-slots-`));
+  if (testFileSlotScope !== undefined) testFileSlotDirs.set(testFileSlotScope, testProcessSlotDir);
+  return { dir: testProcessSlotDir, scope: "test-process" };
 }
 
 /** One slot's holder record. */
@@ -1954,27 +1940,6 @@ export function parseTestSlotHolder(raw: string): TestSlotHolder | null {
 function readTestSlotHolder(path: string, expected?: { dev: number; ino: number }): TestSlotHolder | null {
   const text = readTestSlotRecordText(path, expected);
   return text === null ? null : parseTestSlotHolder(text);
-}
-
-/** Open first, refuse links/devices, and read only the bounded original descriptor. */
-function readTestSlotRecordText(path: string, expected?: { dev: number; ino: number }): string | null {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-  try {
-    const before = fstatSync(fd);
-    if (expected && (before.dev !== expected.dev || before.ino !== expected.ino)) return null;
-    if (!before.isFile() || before.size < 1 || before.size > 1024 * 1024) return null;
-    const bytes = Buffer.alloc(before.size);
-    let offset = 0;
-    while (offset < bytes.length) {
-      const n = readSync(fd, bytes, offset, bytes.length - offset, offset);
-      if (n < 1) return null;
-      offset += n;
-    }
-    const after = fstatSync(fd), current = lstatSync(path);
-    if (!current.isFile() || before.dev !== current.dev || before.ino !== current.ino ||
-        before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) return null;
-    return bytes.toString("utf8");
-  } finally { closeSync(fd); }
 }
 
 /** Recheck after the audit callback too: telemetry cannot give a replacement or late beat deletion authority. */
@@ -3577,7 +3542,6 @@ export interface StaticAdmission {
 /** One peak a static admission's scan counted: a slot's, or a static record's with when (if ever) it was admitted. */
 interface CountedPeak { bytes: number; slot: boolean; admittedAtMs?: number }
 
-const STATIC_RECORD = /^static-[0-9a-f-]{36}\.json$/;
 const SLOT_RECORD = /^slot-[1-9][0-9]*\.json$/;
 
 /**
@@ -3713,9 +3677,7 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
         const path = join(dir, name);
         let removed = false;
         try {
-          const current = lstatSync(path), text = current.isFile() ? readTestSlotRecordText(path, current) : null;
-          if (current.dev === judgedStat.dev && current.ino === judgedStat.ino && current.size === judgedStat.size &&
-            current.mtimeMs === judgedStat.mtimeMs && text === judgedText) {
+          if (staticRecordUnchanged(path, judgedStat, judgedText)) {
             unlinkSync(path);
             removed = true;
           }
@@ -3804,6 +3766,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
   headroomOf: () => number | undefined): Generator<number, StaticAdmission | { slotReason: string }> {
   const clock = opts.clock ?? systemClock;
   const log = opts.log ?? ((line: string) => void process.stderr.write(`${line}\n`));
+  const launchName = staticRecordNameFromEnv(log);
   const startedAt = clock.now(), startedIso = clock.iso();
   const waited = (): number => clock.now() - startedAt;
   const host = opts.hostname ?? hostname, bootId = opts.bootId ?? (() => readBootId());
@@ -3819,20 +3782,35 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     return { outcome: "open", executionAllowed: true, waitedMs: 0, release: () => {},
       note: `static admission OPEN: slot directory unresolved (${String((error as Error)?.message ?? error)}); no peak could be counted` };
   }
-  const ownName = `static-${randomUUID()}.json`, ownPath = join(dir, ownName);
+  const ownName = launchName ?? `static-${randomUUID()}.json`, ownPath = join(dir, ownName);
   const pid = opts.pid ?? process.pid;
   let unrecorded: string | undefined;
+  let ownRecord: { st: Stats; text: string } | undefined;
   const write = (admittedAt?: string): void => {
     const body: TestSlotHolder & { admittedAt?: string } = { pid, host: host(), bootId: bootId(), pidNs: pidNamespace(), startedAt: startedIso,
       heartbeatAt: clock.iso(), label, processStart: testSlotProcessFacts(pid)?.start, memoryBytes: opts.memoryBytes, ...(opts.holdsMerge ? { holdsMerge: true as const } : {}), ...(admittedAt ? { admittedAt } : {}) };
     const temp = join(dir, `.${ownName}.tmp`);
-    // Exclusive, link-refusing creation: a foreign file or symlink already at this name is never written through.
+    const text = JSON.stringify(body);
+    // Publish a complete record exclusively. A later admission mark can replace only this writer's record.
     const fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-    try { writeSync(fd, JSON.stringify(body)); fchmodSync(fd, 0o644); } finally { closeSync(fd); }
-    renameSync(temp, ownPath);
+    let renamed = false;
+    try {
+      let st: Stats;
+      try { writeSync(fd, text); fchmodSync(fd, 0o644); st = fstatSync(fd); } finally { closeSync(fd); }
+      if (ownRecord) {
+        if (!staticRecordUnchanged(ownPath, ownRecord.st, ownRecord.text)) throw new Error("static record changed before admission");
+        renameSync(temp, ownPath);
+        renamed = true;
+      } else {
+        linkSync(temp, ownPath);
+      }
+      ownRecord = { st, text };
+    } finally {
+      if (!renamed) unlinkSync(temp);
+    }
   };
   const unlinkOwn = (): void => {
-    try { unlinkSync(ownPath); }
+    try { if (ownRecord && staticRecordUnchanged(ownPath, ownRecord.st, ownRecord.text)) unlinkSync(ownPath); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") log(JSON.stringify({ step: "test_slot.static_release_failed", label, error: String(error) })); }
   };
   process.on("exit", unlinkOwn);
@@ -3851,9 +3829,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
   const removeDead = ({ name, st, text, held }: StaticRead, rung: string, reason: string): boolean => {
     const path = join(dir, name), gone = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
     try {
-      const now = lstatSync(path);
-      if (now.dev !== st.dev || now.ino !== st.ino || now.size !== st.size || now.mtimeMs !== st.mtimeMs ||
-        readTestSlotRecordText(path, now) !== text) return false;
+      if (!staticRecordUnchanged(path, st, text)) return false;
     } catch (error) {
       return gone(error); // Unverifiable keeps today's handling; already gone is not counted.
     }

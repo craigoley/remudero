@@ -15,9 +15,12 @@ test("criterion 2: a green sibling test turned red is refused as affected-suite-
 });
 
 test("criterion 2: the next strike's prompt carries the refused suite and test", async t => {
-  const run = await runRound(t, [fx => fx.writeSource("lost", 1), fx => fx.writeSource("lost", 2)]);
-  assert.equal(run.prompts.length, 2);
-  assert.ok(run.prompts[1]!.includes(`${sibling} :: adoption scan > ${passingTitle}`));
+  // W1-T19175: each red commit first gets one repair turn in its own session; here that turn commits nothing.
+  const unrepaired = () => {};
+  const run = await runRound(t, [fx => fx.writeSource("lost", 1), unrepaired, fx => fx.writeSource("lost", 2), unrepaired]);
+  assert.equal(run.prompts.length, 4);
+  assert.equal(run.rows.filter(row => row.step === "fix.dispatch").length, 2);
+  assert.ok(run.prompts[2]!.includes(`${sibling} :: adoption scan > ${passingTitle}`));
 });
 
 test("criterion 2: tests cancelled by a throwing hook count as a regression", async t => {
