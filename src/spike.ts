@@ -253,7 +253,7 @@ async function main(): Promise<void> {
   // Determine push path that won + ensure branch is on origin (orchestrator fallback).
   const pushedByWorker = /git push|pushed|→ origin|-> origin/i.test(transcript(impl2)) && !!report?.prUrl;
   let pushPath = "git push (in-sandbox, HTTPS via gh credential helper)";
-  let branchOnOrigin = false;
+  let branchOnOrigin: boolean;
   try {
     hostWorktreeGit(worktreePath, ["ls-remote", "--exit-code", "origin", branch], { stdio: "ignore" });
     branchOnOrigin = true;
@@ -264,7 +264,6 @@ async function main(): Promise<void> {
     log("PUSH FALLBACK", "worker in-sandbox push did not land branch → orchestrator pushes outside sandbox");
     gitPushRunBranch(worktreePath, { setUpstream: true });
     pushPath = "orchestrator git push OUTSIDE sandbox (in-sandbox push did not land the branch)";
-    branchOnOrigin = true;
   }
   kv("verdict5.push_path", pushPath);
   kv("verdict5.pushed_by_worker", pushedByWorker);

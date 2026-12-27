@@ -747,6 +747,10 @@ function filesHeldFromRounds(row: Readonly<Record<string, unknown>>, input: Conf
 export const CONFLICT_ROUND_UNJUDGED_REASON =
   "merge-conflict round: decided on the conflict's head, base and files, not on a CI progress verdict";
 
+/** BACKSTOP (W1-T19465): conflict rounds at one head that may end without a push before the pull request waits for an answer.
+ *  Main moves many times an hour, so the two-round rule at one base alone would let a repair that keeps failing start again. */
+export const CONFLICT_ROUNDS_WITHOUT_PUSH_BACKSTOP = 3;
+
 /** The conflict facts one merge-conflict round is decided on. */
 export interface ConflictRoundFacts {
   taskId?: string; prNumber?: number; headSha: string; baseSha?: string; conflictedFiles: readonly string[];
@@ -764,6 +768,9 @@ export interface ConflictRoundFacts {
  * W1-T18600: a round at this head whose finished work was refused for editing a file that still conflicts escalates at
  * once, whatever the base: the next round has to edit the same file. A grant from the operator or a
  * changed task record releases it; an instruction of the pull request's owner holds until the head moves.
+ *
+ * W1-T19465: {@link CONFLICT_ROUNDS_WITHOUT_PUSH_BACKSTOP} rounds at this head escalate whatever the base and the files.
+ * A round whose worker never ran, or that asked for a design answer or more files, is not one of them.
  */
 export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: readonly Record<string, unknown>[]):
   | { verdict: "continue"; reason: string; judge_skipped: "conflict-round" }
@@ -773,6 +780,7 @@ export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: 
   const granted = new Set(input.grantedFiles);
   const dispatched = new Map<string, string | undefined>();
   const stuck: { id: string; reason?: string }[] = [];
+  const conflictRounds = new Set<string>(), unpushed = new Set<string>();
   let ownerHeld: { id: string; why: string } | undefined;
   for (const row of ledger) {
     const rowPr = rowPrNumber(row);
@@ -781,10 +789,13 @@ export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: 
     const id = stringValue(row.round_id);
     if (id === undefined || row.head_sha !== input.headSha) continue;
     if (row.step === "fix.dispatch" && row.mode === "merge-conflict") {
+      conflictRounds.add(id);
       const rowFiles = Array.isArray(row.conflicted_files) ? row.conflicted_files.filter((p): p is string => typeof p === "string") : [];
       if ((stringValue(row.base_sha) ?? null) === base && JSON.stringify(sorted(rowFiles)) === files)
         dispatched.set(id, dispatched.get(id) ?? stringValue(row.reason));
     }
+    if (row.step === "fix.done" && conflictRounds.has(id) && !NON_MODEL_FIX_ENDS.has(String(row.subtype)) &&
+        row.fix_outcome !== "NEEDS_DESIGN" && row.fix_outcome !== "NEEDS_SCOPE") unpushed.add(id);
     if (row.step === "fix.commit_refused") {
       const held = filesHeldFromRounds(row, input, granted);
       if (held.length > 0) ownerHeld = { id, why: PROTECTED_FILE_REFUSALS.get(String(row.reason))!(held.join(", ")) };
@@ -799,6 +810,11 @@ export function conflictRoundProgressVerdict(input: ConflictRoundFacts, ledger: 
     return { verdict: "escalate", loop: "conflict", judge_skipped: "conflict-round",
       reason: `merge-conflict round ${ownerHeld.id} finished at head ${input.headSha} and was not pushed: ${ownerHeld.why}, ` +
         "and the conflict is in that file. Resolve it by hand" };
+  }
+  if (stuck.length < 2 && unpushed.size >= CONFLICT_ROUNDS_WITHOUT_PUSH_BACKSTOP) {
+    return { verdict: "escalate", loop: "conflict", judge_skipped: "conflict-round",
+      reason: `${unpushed.size} merge-conflict rounds (${[...unpushed].join(", ")}) each ended with the PR still at head ${input.headSha}, ` +
+        "against a main that moved between them, so another round is not expected to end differently" };
   }
   if (stuck.length < 2) return { verdict: "continue", reason: CONFLICT_ROUND_UNJUDGED_REASON, judge_skipped: "conflict-round" };
   const [a, b] = stuck.slice(-2);

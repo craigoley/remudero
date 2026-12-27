@@ -584,10 +584,6 @@ export function selectAdaptiveReviewWidth(
     // is the LARGEST shed reason at 347 of 670 rows, ahead of cpu-pressure's 111, with
     // `effective_width` at the floor in 310 samples against 289 at base — while the rows themselves
     // show host telemetry perfectly readable (`cpu_psi 3.16`, `mem_available_mib 26516`).
-    // W1-T3031: the SAME three readings `hostTelemetryAvailable` conjoins, named individually so
-    // the row can say WHICH one was absent. Derived from the observation, never from the boolean —
-    // a list computed off `hostTelemetryAvailable` could only ever say "all" or "none".
-    const absentReadings = absentHostReadings(observation);
     const hostTelemetryAvailable =
       finite(observation.memAvailableMib) &&
       finite(observation.cpuPsiFullAvg10Pct) &&
@@ -699,6 +695,9 @@ export function selectAdaptiveReviewWidth(
     ...(finite(observation.memoryPsiSomeAvg10Pct) ? { memoryPsiSomeAvg10Pct: observation.memoryPsiSomeAvg10Pct } : {}),
     // W1-T3031: EMPTY on the healthy path (design iii), so a reader can filter on it directly
     // rather than having to distinguish "complete" from "not recorded".
+    // W1-T3031: the SAME three readings `hostTelemetryAvailable` conjoins, named individually so
+    // the row can say WHICH one was absent. Derived from the observation, never from the boolean —
+    // a list computed off `hostTelemetryAvailable` could only ever say "all" or "none".
     absentHostReadings: absentHostReadings(observation),
     providerFresh: observation.provider.fresh,
     providerCacheLapsed: observation.provider.cacheLapsed === true,

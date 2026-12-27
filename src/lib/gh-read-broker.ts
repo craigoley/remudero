@@ -377,14 +377,14 @@ export class GhSharedPace {
   }
 
   private reclaimIfStale(lock: string, nowMs: number): boolean {
-    let pid = Number.NaN;
-    let atMs = Number.NaN;
+    let pid: number;
+    let atMs: number;
     try {
       [pid, atMs] = readFileSync(join(lock, "owner"), "utf8").trim().split(/\s+/).map(Number);
     } catch {
       // Between the owner's mkdir and its owner file, or not a lock this code wrote: it is taken only once the
       // directory entry itself is older than any upstream call can run (real time: the entry's mtime is the OS's).
-      let mtimeMs = Number.NaN;
+      let mtimeMs: number;
       try {
         mtimeMs = statSync(lock).mtimeMs;
       } catch {

@@ -3,7 +3,7 @@ import { createTargetWipMemory } from "../../lib/target-wip-ownership.js";
 import { pendingImprovementActions } from "../../lib/improvement-thread.js";
 import type { RatifyCliGateway } from "../../lib/panel-graph.js";
 /** The daemon CLI handler moved from src/run-task.ts (W1-T9333). The wrapper supplies DaemonCommandHost. */
-import type { DispatchReadPurpose, tickReadProducer, TickReadFacts, TickReadInput, TickReadRequest } from "../../lib/tick-read-worker.js";
+import type { DispatchReadPurpose, tickReadProducer, TickReadFacts, TickReadRequest } from "../../lib/tick-read-worker.js";
 import { endLiveGardenPasses, registeredGardenEnabled, registeredGardenTargetArgs } from "../../lib/garden-registry.js";
 import { lowerDaemonChild } from "../../lib/daemon-child-priority.js";
 import { startReadPlane, startReadPlaneTelemetry, onePassPerGeneration, freshReadGeneration, joinableRead, keepLastServe, type ReadGeneration } from "../../lib/read-plane.js";
@@ -97,7 +97,7 @@ import { runsBundled } from "../../lib/child-entry-argv.js";
 import { installOwnBundleStackMap } from "../../lib/bundle-stack-map.js";
 import { childMeasurementCadenceSpawn, childWipeTestCadenceSpawn, measurementCadenceChildRunner, wipeTestCadenceChildRunner } from "../../lib/measurement-cadence.js";
 import { createLogRequestPass, liveLogRequestPorts } from "../../lib/log-request-answers.js";
-import { loadPlan, type Plan } from "../../lib/plan.js";
+import { type Plan } from "../../lib/plan.js";
 import { createPlanTaskMover, opsCatalogOutcomeReader, planTaskMovePorts, type PlanTaskMoveFlag, type PlanTaskMoveSwitch } from "../../lib/plan-task-move-janitor.js";
 import { catalogFilingReader, opsFilingBinding, type CatalogFilingReaderOpts, type OpsFilingBinding } from "../../lib/dispatch-filing-catalogs.js";
 import { filingDatesFromPlanHistory } from "../../lib/dispatch-value.js";
@@ -115,7 +115,7 @@ import {
   bootSweepDispatchClaimsAsync, dispatchClaimRef, realBootSweepHostProbe, releaseLandedDispatchClaims, listHeldDispatchClaims, claimMintedByRerun, sweepSilentDispatchClaims, gitClaimRunnerAsync,
   type BootSweepInputs, type DispatchClaimReserverAsync,
 } from "../../lib/dispatch-claim.js";
-import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type LedgerSnapshot, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
+import { type ProjectPlanPhases, loadCreditStore, saveCreditStore, recordCredit, refusesAsPlanOnly, buildCommitTrailerIndex, planCreditOverridePath, projectPlan, independentBlockReleasesFrom, readLedgerLines, readLedgerSnapshot, buildLedgerIndex, createDispatchBreakerCache, evaluateDispatchBreakerCorroboratedDetailed, hasRepeatedTaskAttributableLifetimeDispatches, type LedgerLines, type DispatchBreakerDetail, type GitHub, type PrRef, type StatusProjection, taskIdFromRunBranch } from "../../lib/status.js";
 import { addedLinesFromPullFiles, DEFAULT_SWEEP_POLICY, productionFixPressure, readIdleLightCadence, readObservedReviewMedianMs, wakeOnProceedingHandedOffHeadJudgment, watchRiskGoAheads, withSweepTaskReaders, type OpenPrView } from "../../lib/sweep.js";
 import { startMainEntryWatch } from "../../lib/main-entry.js";
 import { createLiveSetKeeper, createPlanCopyBook, daemonHolderSource, observedPlanSync, startDaemonMemoryCensus } from "../../lib/daemon-memory-census.js";
@@ -142,7 +142,6 @@ import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
 import { askedOnce, startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { mainEvidenceReader } from "../../lib/stall-verifier.js";
-import { step } from "../../lib/git-push.js";
 import { ensureWorkerKeychain, sweepStaleWorkerHomes, workerKeychainPaths } from "../../lib/worker-home.js";
 import { acquireDrainLock, DrainLockError } from "../../lib/drain-lock.js";
 import { createLedgerRotationCache } from "../../lib/ledger-rotation-cache.js";
@@ -2419,7 +2418,7 @@ export async function daemonCommand(
     inline: (input: TickReadRequest) => (inlineProducer ??= planReaders.inlineTickRead(readOptions, { log }))(input),
   });
   let readPlaneStopped: Promise<void> | undefined;
-  const stopReadPlane = (): Promise<void> => (readPlaneStopped ??= readPlane?.stop() ?? Promise.resolve());
+  const stopReadPlane = (): Promise<void> => (readPlaneStopped ??= readPlane ? readPlane.stop() : Promise.resolve());
   // W1-T12754: a full pass that misses the published generation joins the tick's read in flight.
   const readTickFacts = readPlane && planReaders.tickRead(readPlane.read);
   const readTick = readTickFacts && joinableRead(readTickFacts, clockFromMillisFn(deps.now));

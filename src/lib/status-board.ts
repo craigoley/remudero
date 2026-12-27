@@ -99,7 +99,6 @@ import {
   isDispatchBreakerTripped,
   projectPlan,
   PROJECTION_STEP_READS,
-  readLedgerLines,
   type DeriveDeps,
   type GhFailureReason,
   type GitHub,

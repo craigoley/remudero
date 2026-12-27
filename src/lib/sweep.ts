@@ -155,7 +155,7 @@ import { isWorkerProviderId, type Config, type WorkerProviderId, fixStrikeCap, o
 import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "./review-sticky-provider.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
 import { defaultGitCaptureAsync, gitPushEmptyCommit, gitPushRunBranchAsync, worktreePushExec, worktreePushExecAsync, runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
-import { ghExec, ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBlockError, paceGhEntryAsync, type GhJsonReadOptions } from "./github-transport.js";
+import { ghJson, ghJsonAsync, ghLinesAsync, ghTextAsync, GhPaceWouldBlockError, paceGhEntryAsync, type GhJsonReadOptions } from "./github-transport.js";
 import { readReviewEvidenceRecord } from "./review-evidence-record.js";
 import { withdrawStaleConflictedJudgePr } from "./machine-filing-judge.js";
 import type { AdmissionObserver, AdmissionSettings, AdmissionRead } from "./contributor-admission.js";
@@ -418,10 +418,8 @@ import {
   fixEscalationDedupKey,
   matchDuplicateEscalation,
   openEscalationStandDownReason,
-  clearedConflictEscalationCause,
   CONFLICT_EVIDENCE_MISSING_REASON_CODE,
   CONFLICT_NOT_ADMITTED_REASON_CODE,
-  escalate,
   escalateAsync,
   ghIssueGateway,
   ghIssueGatewayAsync,
@@ -1799,7 +1797,6 @@ export interface BuildSweepEffectsDeps {
   /** W1-T4004 — the baseline executor's read-only pre/post-write worktree observation.  Kept
    * injectable so tests can prove a moved or dirty head declines before the generator/push seam. */
   readBaselineRatchetWorktreeStateImpl?: typeof readBaselineRatchetWorktreeState;
-  dispatchFixCatchOutcomeImpl?: typeof dispatchFixCatchOutcome;
   worktreeRemoveImpl?: typeof worktreeRemove;
   /** Review cleanup is awaited; general repair callers retain their synchronous port. */
   reviewWorktreeRemoveImpl?: (repoDir: string, worktreePath: string) => void | Promise<void>;
@@ -3501,7 +3498,6 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     commitGeneratorOutputImpl: commitGeneratorOutputViaGit = requiredSweepRuntime("commitGeneratorOutputImpl"),
     readPackageScriptsImpl: readPackageScriptsFor = requiredSweepRuntime("readPackageScriptsImpl"),
     readBaselineRatchetWorktreeStateImpl: readBaselineRatchetWorktreeStateForBuild = readBaselineRatchetWorktreeState,
-    dispatchFixCatchOutcomeImpl: dispatchFixCatchOutcomeForBuild = dispatchFixCatchOutcome,
     worktreeRemoveImpl: worktreeRemoveForBuild = worktreeRemove,
     planRepairGitImpl: planRepairGit = defaultPlanRepairGit,
     worktreeAddImpl: worktreeAddForBuild = worktreeAdd,
@@ -23976,7 +23972,8 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
   let stalled = false;
   let standDown: Record<string, unknown> | undefined;
   let dispatched = false;
-  let ciHead: unknown;
+  let silentEndHead: unknown;
+  let silentConflict = false;
   let amendmentNumber: number | undefined;
   let awaitingAmendment: number | undefined;
   for (const line of lines) {
@@ -23987,7 +23984,9 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
       dispatched = true;
       stalled = false;
       awaitingAmendment = undefined;
-      ciHead = line.mode === "ci-log" ? line.head_sha : undefined;
+      // A review round may still be followed by its review; these two modes leave nothing behind a round that pushed nothing.
+      silentEndHead = line.mode === "ci-log" || line.mode === "merge-conflict" ? line.head_sha : undefined;
+      silentConflict = line.mode === "merge-conflict";
     } else if (line.step === "fix.scope_amendment") {
       const n = Number(line.amendmentNumber ?? line.amendment_number);
       if (Number.isSafeInteger(n) && n > 0) amendmentNumber = n;
@@ -24020,8 +24019,11 @@ function readFixRungEnd(lines: Array<Record<string, unknown>>, taskId: string | 
       stalled = true; // W1-T5920: the FLAKE round's requeue never landed — nothing will move this head
     } else if (line.step === "fix.done" && (line.flake_claim === "refuted" || line.flake_claim === "repeated")) {
       stalled = true;
-    } else if (line.step === "fix.done" && line.flake_claim === undefined && ciHead !== undefined && line.head_sha === ciHead &&
-        line.subtype === "success" && (line.pushed_head_sha === undefined || line.pushed_head_sha === ciHead)) {
+    } else if (line.step === "fix.done" && line.base_red_claim === "refuted") {
+      stalled = true; // the worker blamed main, main is green, and the round pushed nothing (#24821 sat in conflict 70 minutes)
+    } else if (line.step === "fix.done" && line.flake_claim === undefined && silentEndHead !== undefined && line.head_sha === silentEndHead &&
+        !(silentConflict && (line.fix_outcome === "NEEDS_DESIGN" || line.fix_outcome === "NEEDS_SCOPE")) && // that question owns the head
+        line.subtype === "success" && (line.pushed_head_sha === undefined || line.pushed_head_sha === silentEndHead)) {
       stalled = true;
     }
   }
@@ -37654,7 +37656,6 @@ async function runSweepPinned(
     const spentRefreshHeads = refreshSpentHeads(ledgerLines), recordedPendingGuards = new Set<string>();
     // Reuse the existing history traversal; observation adds no ledger read or GitHub request.
     for (const line of ledgerLines) {
-      const key = `${String(line.pr_number)}@${String(line.head_sha)}`;
       if (line.step === "sweep.update_branch.pending_guard" && line.guard_version === CI_REFRESH_GUARD_VERSION
         && line.outcome === "guarded" && line.counterfactual_selected_without_pending_guard === true)
         recordedPendingGuards.add(JSON.stringify([line.pr_url, line.pr_number, line.head_sha]));

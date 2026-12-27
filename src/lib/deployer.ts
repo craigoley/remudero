@@ -23,7 +23,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { writeAtomic } from "./fs-race-safe.js";
-import { isAbsolute, join } from "node:path";
+import { basename, isAbsolute, join } from "node:path";
 import { stopDetail } from "./fleet-control.js";
 import { appendLedger } from "./ledger.js";
 import { createHash } from "node:crypto";
@@ -107,6 +107,8 @@ export interface TriggerInputs {
   /** W1-T4267: expected-versus-live Docker limits from the watchdog tick; undefined is UNKNOWN, never drift. */
   resourcePolicyDrift?: ResourcePolicyDrift[];
   mountPlanDrift?: MountPlanDrift[]; // W1-T6110: scratch binds read by the tick; undefined is UNKNOWN
+  /** W1-T19456: launch settings main changed since the running container was created; undefined is UNKNOWN, never drift. */
+  launchDrift?: readonly string[];
   /** Is the image for the newest image-input commit published? `undefined` is UNKNOWN and never recycles. */
   imagePublished?: boolean;
   /** The newest commit on origin/main touching {@link IMAGE_BAKED_PATHS}, named in the reason. */
@@ -336,6 +338,69 @@ export function readMountPlanDrift(
     );
   } catch {
     return undefined; // no plan file, scratch off or unusable, no bash, or no such container
+  }
+}
+
+/** W1-T19456: the scripts that supply launch arguments. resource-policy.sh and scratch-mounts.sh have their own drift readers. */
+export const LAUNCH_SETTING_FILES = ["deploy/recycle-container.sh", "deploy/app-private-key-mount.sh", "deploy/claude-directory.sh",
+  "deploy/codex-sessions-mount.sh", "deploy/launch-instance-name.sh", "deploy/runtime-env-vars.sh"] as const;
+
+const codeLines = (script: string): string[] =>
+  script.split("\n").map((line) => line.trim()).filter((line) => line !== "" && !line.startsWith("#") && !line.startsWith("echo "));
+
+/**
+ * W1-T19456: the lines of recycle-container.sh that decide how a container is created: the block from `DOCKER_RUN_ARGS=(` to
+ * its `docker run`, every assignment to a name the block uses, and every assignment to a name those fill its lists with.
+ * Undefined when the script has no such block. In the 60 days to 2026-12-27, 11 of 30 commits to LAUNCH_SETTING_FILES changed a compared line.
+ */
+export function launchSettings(script: string): string[] | undefined {
+  const lines = codeLines(script);
+  const start = lines.findIndex((line) => line.startsWith("DOCKER_RUN_ARGS=("));
+  const end = lines.findIndex((line) => line.startsWith('docker run "${DOCKER_RUN_ARGS[@]}"'));
+  if (start < 0 || end < start) return undefined;
+  const block = lines.slice(start, end + 1);
+  const names = (from: readonly string[]) => new Set(from.flatMap((line) => [...line.matchAll(/\$\{?#?([A-Za-z_]\w*)/g)].map((m) => m[1]!)));
+  const assigning = (wanted: ReadonlySet<string>) => lines.filter((line) => {
+    const name = /^([A-Za-z_]\w*)\+?=/.exec(line)?.[1];
+    return name !== undefined && wanted.has(name);
+  });
+  const fills = assigning(names(block));
+  const sources = assigning(names(fills.filter((line) => /^\w+_ARGS\+?=/.test(line))));
+  return [...new Set([...block, ...fills, ...sources])];
+}
+
+/** W1-T19456: the launch lines `after` has and `before` lacks, and the other way round, each named by its file. Undefined is UNKNOWN. */
+export function launchDriftFrom(file: string, before: string, after: string): string[] | undefined {
+  const read = file === LAUNCH_SETTING_FILES[0] ? launchSettings : codeLines;
+  const [was, is] = [read(before), read(after)];
+  if (was === undefined || is === undefined) return undefined;
+  return [...is.filter((line) => !was.includes(line)).map((line) => `${file} +${line}`),
+    ...was.filter((line) => !is.includes(line)).map((line) => `${file} -${line}`)];
+}
+
+/** W1-T19456: what main changed in the launch settings since `container` was created, from the copy of the launch scripts that
+ *  recycle-container.sh kept and the label that ties it to this container. No copy, no label or another launch's label is
+ *  UNKNOWN, and replaces nothing. */
+export function readLaunchDrift(
+  exec: (cmd: string, args: string[]) => string,
+  installPath: string,
+  stateDir: string,
+  container: string,
+): string[] | undefined {
+  const record = join(stateDir, "state", "launch-settings", container);
+  const text = (path: string): string => (existsSync(path) ? readFileSync(path, "utf8") : "");
+  try {
+    const id = text(join(record, "id")).trim();
+    if (id === "" || exec("docker", ["inspect", container, "--format", '{{index .Config.Labels "rmd.launch"}}']).trim() !== id) return undefined;
+    const drift: string[] = [];
+    for (const file of LAUNCH_SETTING_FILES) {
+      const found = launchDriftFrom(file, text(join(record, basename(file))), text(join(installPath, file)));
+      if (found === undefined) return undefined;
+      drift.push(...found);
+    }
+    return drift;
+  } catch {
+    return undefined; // no such container, no docker or an unreadable copy: UNKNOWN
   }
 }
 
@@ -1248,6 +1313,7 @@ export function decideDeployTrigger(i: TriggerInputs): Decision {
       recycle: "automatic mount-plan recycle",
       details: (i.mountPlanDrift ?? []).map(({ target, expected, actual }) => `${target} expected=${expected} actual=${actual ?? "absent"}`),
     },
+    { noun: "launch settings drift", recycle: "automatic launch-settings recycle", details: (i.launchDrift ?? []).slice(0, 3) },
   ].filter((d) => d.details.length > 0);
   if (i.imageDriftOnly === true && createDrift.length > 0) {
     const what = createDrift.map((d) => `${d.noun} (${d.details.join(", ")})`).join("; ");
@@ -1760,6 +1826,7 @@ export interface DeployDeps {
   /** W1-T13981: raise the running container's limits to `drift`'s expected values; throws when one does not take. */
   raiseResourcePolicy?: (drift: readonly ResourcePolicyDrift[]) => void;
   mountPlanDrift?: () => MountPlanDrift[] | undefined; // W1-T6110; undefined means UNKNOWN
+  launchDrift?: () => string[] | undefined; // W1-T19456; undefined means UNKNOWN
   // ── SERVE POLICY CONVERGENCE (serve-policy-convergence.ts) ── wired for the primary instance only.
   /** remudero-serve's live HostConfig against the serve role's policy; undefined is UNKNOWN. */
   servePolicyDrift?: () => ResourcePolicyDrift[] | undefined;
@@ -2181,6 +2248,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
   const imageBakedCommitsBehind = deps.imageBakedCommitsBehind?.();
   let resourcePolicyDrift = opts.imageDriftOnly === true ? deps.resourcePolicyDrift?.() : undefined;
   const mountPlanDrift = opts.imageDriftOnly === true ? deps.mountPlanDrift?.() : undefined;
+  const launchDrift = opts.imageDriftOnly === true ? deps.launchDrift?.() : undefined;
   const imageDrift = opts.imageDriftOnly === true && (imageBakedCommitsBehind ?? 0) > 0;
   const newestBakedSha = imageDrift ? deps.newestBakedSha?.() : undefined;
   const imagePublished = newestBakedSha ? deps.imagePublished?.(newestBakedSha) : undefined;
@@ -2223,6 +2291,7 @@ export function runDeployCycle(deps: DeployDeps, opts: DeployOpts = {}): DeployR
     imageBakedCommitsBehind,
     resourcePolicyDrift,
     mountPlanDrift,
+    ...(launchDrift ? { launchDrift } : {}),
     imageDriftOnly: opts.imageDriftOnly,
     ...(newestBakedSha ? { newestBakedSha, imagePublished } : {}),
     imageRecycleManual: deps.imageRecycleManual?.(),
@@ -3205,6 +3274,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       applyResourcePolicyLive(exec, o.installPath, process.env.RMD_RESOURCE_POLICY_CONTAINER || imageShaContainer, drift),
     mountPlanDrift: () => // the launcher's own scratch_plan, from the checkout the recycle launches with
       readMountPlanDrift(exec, o.installPath, o.stateRoot, process.env.RMD_RESOURCE_POLICY_CONTAINER || imageShaContainer),
+    launchDrift: () => readLaunchDrift(exec, o.installPath, o.stateRoot, process.env.RMD_RESOURCE_POLICY_CONTAINER || imageShaContainer),
     newestBakedSha: () => drive((function* (): DeploySteps<string | undefined> {
       let newestBaked: string | undefined;
       try {

@@ -1838,6 +1838,12 @@
       "grepHint": "Fix round: security-policy verdict and no-log cause — sites on main"
     },
     {
+      "path": "docs/recon/fix-round-task-trailer-source-and-pr-body-fallback.md",
+      "title": "Trace fix-round task-trailer sourcing and the PR-body fallback point",
+      "summary": "Fix-round task attribution belongs in harness commit-message construction.",
+      "grepHint": "Trace fix-round task-trailer sourcing and the PR-body fallback point"
+    },
+    {
       "path": "docs/recon/followup-w1-t16119-ops-blob-move-receipt.md",
       "title": "W1-T16119 acceptance proof and move receipt",
       "summary": "Comparison result: the checkpoint's hash mismatch is confirmed and explained.",

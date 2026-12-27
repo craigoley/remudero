@@ -19,7 +19,7 @@ import { type FixOutcome as TypedFixOutcome } from "../../lib/fix-outcome.js";
 import { type FixRoundReapplyPorts } from "../../lib/fix-round-reapply.js";
 import { fixRoundBranchClaim, productionFixProgressJudge, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { ghExec, ghJsonAsync, ghTextAsync } from "../../lib/github-transport.js";
-import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup } from "../../lib/task-lookup.js";
+import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsPlanForLookup, type TaskLookupResult } from "../../lib/task-lookup.js";
 import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
 import { WORKER_CHANGED_NOTHING_REASON } from "../../lib/porcelain-status.js";
@@ -1121,6 +1121,7 @@ export interface RunTaskContext {
   opsCriteriaAtOpen?: CanonicalOpsCriteriaAtOpen;
   /** W1-T14795: an ops-catalog task's own contract, inlined in place of a record pointer its worker cannot open. */
   opsTaskContract?: TaskRecordContract;
+  taskRecordLookup?: TaskLookupResult;
   /** Starts the model trials' sealed copies of this build, once its worker's prompt is ready; `resumed` when that prompt continues earlier work. */
   buildTrialPair?: (live: SealedLiveWork, resumed: boolean) => void;
   /** W1-T12936: Core public-plan criteria pinned at one commit, for a target whose own plan lacks the task. */
@@ -2708,6 +2709,20 @@ export interface DispatchTaskRecord<T extends Task> {
   promptTask: T;
 }
 
+function logTaskRecordAbsence(
+  taskId: string,
+  resolution: { resolver: string; reason?: string },
+  log: RunTaskContext["log"],
+  say: RunTaskContext["say"],
+): void {
+  try {
+    log(TASK_RECORD_ABSENT_STEP, { task_id: taskId, ...resolution });
+  } catch (error) {
+    const reason = String((error as Error)?.message ?? error);
+    say(`task record absence: ledger append failed (${reason})`);
+  }
+}
+
 /** W1-T15349: the ONE record decision for a dispatch's briefs. An ops record is decided first (never in the worker's tree);
  *  a core record path is named only if it is in the checkout. Inlined criteria pass {@link visibleCriteria}. Never throws. */
 export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops" }>(
@@ -2715,6 +2730,7 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
   planPath: string,
   worktreePath: string,
   opsLookupContract?: TaskRecordContract,
+  recordExists?: (path: string) => boolean,
 ): DispatchTaskRecord<T> {
   // An ops blob label marks an ops record even when the lookup did not.
   const ops = opsLookupContract ?? (task.catalog === "ops" || isOpsCatalogSourceLabel(task.sourcePath)
@@ -2737,7 +2753,7 @@ export function dispatchTaskRecord<T extends Task & { catalog?: "public" | "ops"
     }
     const candidate = workerVisibleRecordPath(selectedWorkerPlan, alternateWorkerRecordPath) ??
       workerVisibleRecordPath(workerPlanPath, workerRecordPath);
-    if (taskRecordInBase(worktreePath, candidate) === "present") recordPath = candidate;
+    if (taskRecordInBase(worktreePath, candidate, recordExists) === "present") recordPath = candidate;
   }
 
   const recordAbsent = workerRecordPath === undefined && alternateWorkerRecordPath === undefined;
@@ -4682,6 +4698,12 @@ export async function runTask(
     ? await findTaskInCatalogs(taskId, { byId: plan.byId, stateDir: join(config.root, "state"),
       allowOpsSourceLabelLookup: !opts.skipGitSync })
     : { outcome: "found" as const, task: selected, catalog: "public" as const };
+  if (lookup.outcome !== "found") {
+    logTaskRecordAbsence(taskId, {
+      resolver: lookup.outcome,
+      ...(lookup.outcome === "unreadable" ? { reason: lookup.reason } : {}),
+    }, log, say);
+  }
   if (lookup.outcome === "unreadable") throw new Error(`task catalog unreadable (${lookup.reason})`);
   const task: RunTaskContext["task"] = lookup.outcome === "found" ? lookup.task : selectTask(plan, taskId);
   const opsCriteriaAtOpen = lookup.outcome === "found" && lookup.catalog === "ops"
@@ -4888,6 +4910,7 @@ export async function runTask(
       task,
       opsCriteriaAtOpen,
       opsTaskContract: opsTaskRecordContract(lookup),
+      taskRecordLookup: lookup,
       coreCriteriaAtOpen,
       taskId,
       workerAbandonMs,
@@ -6141,6 +6164,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     const { workerRecordPath, recordPath, recordAbsent, opsContract, workerContract, promptTask } =
       dispatchTaskRecord(task, planPath, worktreePath, opsTaskContract);
+    if (!opsContract && recordPath === undefined) {
+      const lookup = ctx.taskRecordLookup;
+      logTaskRecordAbsence(taskId, {
+        resolver: lookup && lookup.outcome !== "found" ? lookup.outcome
+          : workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
+        ...(lookup?.outcome === "unreadable" ? { reason: lookup.reason } : {}),
+      }, log, say);
+    }
     const reconRecordContext = workerContract?.pointerUnopenable
       ? renderTaskRecordContext({ taskId, recordPath, contract: workerContract })
       : "";
@@ -6335,12 +6366,6 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const learningsDir = projectLearningsHome(repoDir); // W1-T2506: follows the TARGET repo, not the plan's checkout
     // W1-T2632: reuse the recon path so implement can locate the task even when OBSERVED is empty.
     // W1-T2241/W1-T2512: the four recon outcomes are exclusive. Masking prevents the other three producers.
-    if (!opsContract && recordPath === undefined) {
-      log(TASK_RECORD_ABSENT_STEP, {
-        task_id: taskId,
-        resolver: workerRecordPath === undefined ? "taskRecordPath" : "workerVisibleRecordPath",
-      });
-    }
     const reconContext = reconMasked
       ? reconMaskedContextNote(taskId, recordPath, promptTask.acceptance ?? [], workerContract, recordAbsent)
       : reusedReconArtifact

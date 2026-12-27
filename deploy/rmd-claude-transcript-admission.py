@@ -411,14 +411,14 @@ class Invocation:
             try:
                 os.kill(self.pid, number)
             except OSError:
-                pass
+                pass  # it exited first: nothing is left to signal
         elif self.state == "pending":
             self.settle("cancelled", "cancelled before admission")
             if self.process is not None and self.process.poll() is None:
                 try:
                     self.process.send_signal(signal.SIGTERM)
                 except OSError:
-                    pass
+                    pass  # it exited first: nothing is left to signal
 
     def kill_session(self):
         for pid in session_members(self.cfg, self.sid):
@@ -426,7 +426,7 @@ class Invocation:
                 try:
                     os.kill(pid, signal.SIGKILL)
                 except OSError:
-                    pass
+                    pass  # it exited first: nothing is left to signal
 
     def track(self):
         """Hold the shared lock until the invocation's whole session has exited."""
@@ -531,7 +531,7 @@ def refuse_client(conn, reason):
         while conn.recv(65536):
             pass
     except OSError:
-        pass
+        pass  # the peer has gone or is silent: the caller closes the connection
 
 
 def handle_client(cfg, conn):
@@ -607,7 +607,7 @@ def handle_client(cfg, conn):
         try:
             conn.close()
         except OSError:
-            pass
+            pass  # the descriptor is released even when close reports an error
         if inv is not None:
             with PENDING_LOCK:
                 PENDING.pop(inv.token, None)
@@ -620,7 +620,7 @@ def terminate_unadmitted(inv):
         try:
             inv.process.send_signal(signal.SIGTERM)
         except OSError:
-            pass
+            pass  # it exited first: the wait below still reaps it
         try:
             inv.process.wait(5)
         except subprocess.TimeoutExpired:
@@ -679,12 +679,12 @@ def handle_shim(cfg, conn):
         try:
             conn.sendall(("no %s\n" % reason.replace("\n", " ")).encode("utf-8"))
         except OSError:
-            pass
+            pass  # the shim has gone: the refusal is already settled above
     finally:
         try:
             conn.close()
         except OSError:
-            pass
+            pass  # the descriptor is released even when close reports an error
 
 
 # --- sockets -----------------------------------------------------------------------------------------
@@ -727,7 +727,7 @@ def serve(cfg):
         try:
             os.unlink(path)
         except OSError:
-            pass
+            pass  # already gone, or replaced at the next start
 
 
 def evidence(cfg):

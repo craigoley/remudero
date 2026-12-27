@@ -155,6 +155,12 @@ export const CENSUS_POPULATION: readonly CensusPopulationMember[] = [
       "suite before the push, and CI runs it as an ordinary test/rules suite.",
   ),
   refusedForPredicate(
+    "test/rules/python-closes-its-files-and-explains-ignored-errors.test.ts",
+    "a",
+    "W1-T19438's Python suite. git ls-files enumerates tracked *.py files, never a src/ file. The census precheck asks this " +
+      "suite before the push of a branch that changes one, and CI runs it as an ordinary test/rules suite.",
+  ),
+  refusedForPredicate(
     "test/node-24-runtime-compatibility.test.ts",
     "c",
     "W1-T5882's Node 24 suite. It walks tracked src/, scripts/ and bin/ via git ls-files and asserts every nested `node --test` " +
