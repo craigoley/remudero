@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -13,6 +13,7 @@ import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { withGhShim } from "#test/helpers/gh-shim.js";
 
 const TASK_ID = "W1-T990226";
 const DECLARED = ["src/lib/ci-parity.ts", "src/lib/task-linter.ts", "scripts/diff-class.mjs"];
@@ -299,7 +300,7 @@ test("a missing saved build is named before a fresh worker starts", async () => 
   } finally { f.cleanup(); }
 });
 
-test("a saved patch that conflicts with main leaves the fresh build clean and names the conflict", async () => {
+test("a saved patch that conflicts with main leaves main's file clean and names the conflict", async () => {
   const f = fixture();
   try {
     const amendment = amendmentIo(f);
@@ -315,12 +316,159 @@ test("a saved patch that conflicts with main leaves the fresh build clean and na
     await dispatch(f, (async (args) => {
       spawns++;
       assert.equal(readFileSync(join(args.cwd, path), "utf8"), "export const fromMain = true;\n");
-      assert.equal(existsSync(join(args.cwd, LEFT_OUT)), false);
-      assert.equal(execFileSync("git", ["-C", args.cwd, "status", "--porcelain"], { encoding: "utf8" }), "");
-      return worker(spawns === 1 ? "RECON REPORT\nOBSERVED: fresh\n" : "REPORT\nfresh build has no edits\n");
+      for (const kept of Object.keys(IMPORTING).filter((file) => file !== path)) {
+        assert.equal(readFileSync(join(args.cwd, kept), "utf8"), IMPORTING[kept as keyof typeof IMPORTING], kept);
+      }
+      if (spawns === 1) return worker("RECON REPORT\nOBSERVED: saved work is present\n");
+      assert.match(args.prompt, /Recovered build work/);
+      assert.ok(args.prompt.includes(`Main has changed the same places in: ${path}.`));
+      assert.ok(args.prompt.includes("+export const parity = RULE_SUITES;"), "the edit to make again is shown");
+      return worker("REPORT\nCOMMIT_MESSAGE: feat(ci): share the rule-suite roster\n");
     }) as typeof spawnWorker);
     assert.equal(spawns, 2);
-    assert.match(String(f.rows().findLast((r) => r.step === "implement.scope_recovery_fresh")?.reason), /apply/);
+    const restored = f.rows().findLast((r) => r.step === "implement.scope_restored");
+    assert.deepEqual(restored?.clashed_paths, [path]);
+    assert.deepEqual(restored?.ungranted_paths, []);
+    assert.equal(f.rows().some((r) => r.step === "implement.scope_recovery_fresh"), false);
+  } finally { f.cleanup(); }
+});
+
+const REFUSED = { implementScopeAmendment: () => ({ kind: "refused" as const, reason: "ops-landing-failed", detail: "not for a prompt" }) };
+const DECLARED_ONLY = Object.fromEntries(DECLARED.map((path) => [path, `export const RULE_SUITES = [${JSON.stringify(path)}];\n`]));
+
+test("a build that was refused the file it asked for goes on with its saved work and is told why", async () => {
+  const f = fixture();
+  try {
+    const first = await dispatch(f, writingSpawn(IMPORTING) as typeof spawnWorker, REFUSED);
+    assert.equal(first.result.verdict, "no_pr");
+    let spawns = 0;
+    const { created } = await dispatch(f, (async (args) => {
+      spawns++;
+      for (const path of DECLARED) assert.equal(readFileSync(join(args.cwd, path), "utf8"), IMPORTING[path as keyof typeof IMPORTING]);
+      assert.equal(existsSync(join(args.cwd, LEFT_OUT)), false, "the harness never writes a file the task may not change");
+      if (spawns === 1) return worker("RECON REPORT\nOBSERVED: saved work is present\n");
+      assert.ok(args.prompt.includes(`also changed ${LEFT_OUT}, which this task may not change`));
+      assert.ok(args.prompt.includes("not granted (ops-landing-failed)"));
+      assert.equal(args.prompt.includes("not for a prompt"), false);
+      for (const [path, text] of Object.entries(DECLARED_ONLY)) writeFileSync(join(args.cwd, path), text);
+      return worker("REPORT\nCOMMIT_MESSAGE: feat(ci): share the rule-suite roster\n");
+    }) as typeof spawnWorker, REFUSED);
+    assert.equal(spawns, 2);
+    assert.equal(created.length, 1, "the second build opens its pull request");
+    assert.deepEqual(f.rows().findLast((r) => r.step === "implement.scope_restored")?.ungranted_paths, [LEFT_OUT]);
+  } finally { f.cleanup(); }
+});
+
+test("a saved build is not used again once its pull request is open", async () => {
+  const f = fixture();
+  const pull = join(f.root, "pull.json");
+  try {
+    await dispatch(f, writingSpawn(IMPORTING) as typeof spawnWorker, REFUSED);
+    const pointer = join(dirname(saved(f).path), "latest.json");
+    assert.ok(existsSync(pointer), "control: the build saved its work");
+    let atOpen: boolean | undefined;
+    const sha = "c".repeat(40);
+    const open = () => dispatch(f, writingSpawn(DECLARED_ONLY) as typeof spawnWorker, { ...REFUSED, handOffAtPrOpen: true, readHeadShaForProvenance: () => sha, prCreateExec: (_command, args) => {
+      atOpen = existsSync(pointer);
+      const branch = args.map((arg) => /run-W1-T\d+-\d+/.exec(arg)?.[0]).find(Boolean);
+      writeFileSync(pull, JSON.stringify({ headRefName: branch, body: `Remudero-Task: ${TASK_ID}` }));
+      return JSON.stringify({ html_url: "https://github.com/acme/remudero/pull/8", number: 8 });
+    } });
+    await withGhShim([{ when: "pr view", stdoutFile: pull },
+      { when: "/pulls/8", stdout: JSON.stringify({ number: 8, state: "open", merged: false, head: { sha } }) },
+      { when: "/check-runs", stdout: JSON.stringify({ check_runs: [{ name: "ci", status: "queued" }] }) },
+      { when: "/status", stdout: JSON.stringify({ statuses: [] }) }], open, { kind: "scope-pr" });
+    assert.ok(f.rows().some((r) => r.step === "pr.opened"), "control: the pull request opened");
+    assert.equal(atOpen, true, "the save is kept until then");
+    assert.equal(existsSync(pointer), false);
+  } finally { f.cleanup(); }
+});
+
+test("a request closed without being granted keeps the saved work, and an open one still waits", async () => {
+  const f = fixture();
+  try {
+    const amendment = amendmentIo(f);
+    await dispatch(f, writingSpawn(IMPORTING) as typeof spawnWorker, { implementScopeAmendmentPortsIo: amendment.io });
+    let spawns = 0;
+    const next = (state: "open" | "closed") => dispatch(f, (async (args) => {
+      spawns++;
+      assert.equal(readFileSync(join(args.cwd, DECLARED[0]!), "utf8"), IMPORTING[DECLARED[0]! as keyof typeof IMPORTING]);
+      if (spawns === 2) assert.match(args.prompt, /the request was closed without being granted/);
+      for (const [path, text] of Object.entries(DECLARED_ONLY)) if (spawns === 2) writeFileSync(join(args.cwd, path), text);
+      return worker(spawns === 1 ? "RECON REPORT\nOBSERVED: saved work\n" : "REPORT\nCOMMIT_MESSAGE: feat(ci): share the rule-suite roster\n");
+    }) as typeof spawnWorker, { implementScopeAmendmentState: async () => state, ...REFUSED });
+    assert.equal((await next("open")).result.verdict, "blocked_inflight");
+    assert.equal(spawns, 0);
+    assert.equal((await next("closed")).created.length, 1);
+    assert.equal(spawns, 2);
+  } finally { f.cleanup(); }
+});
+
+/** A later run of the task that wrote DECLARED_ONLY and was handed off at a daemon restart. */
+function handOff(f: ReturnType<typeof fixture>) {
+  const branch = `run-${TASK_ID}-1791807256528`;
+  f.seed.git("checkout", "-q", "-b", branch);
+  for (const [path, text] of Object.entries(DECLARED_ONLY)) {
+    mkdirSync(dirname(join(f.seed.dir, path)), { recursive: true });
+    writeFileSync(join(f.seed.dir, path), text);
+    f.seed.git("add", path);
+  }
+  f.seed.git("commit", "-qm", "wip: the later run");
+  const head = f.seed.git("rev-parse", "HEAD").trim();
+  f.seed.git("push", "-q", "origin", branch);
+  f.seed.git("checkout", "-q", "main");
+  appendFileSync(join(f.root, "state", "ledger.ndjson"), `${JSON.stringify({ ts: new Date().toISOString(), task_id: TASK_ID, run_id: "later",
+    step: "run.freshness_handoff", waiting_on: "worker", branch, head_sha: head })}\n`);
+}
+
+test("a restored checkpoint is not overwritten by an older saved build", async () => {
+  const f = fixture();
+  try {
+    await dispatch(f, writingSpawn(IMPORTING) as typeof spawnWorker, REFUSED);
+    handOff(f);
+    let spawns = 0;
+    await dispatch(f, (async (args) => {
+      spawns++;
+      for (const [path, text] of Object.entries(DECLARED_ONLY)) assert.equal(readFileSync(join(args.cwd, path), "utf8"), text, path);
+      assert.doesNotMatch(args.prompt, /Recovered build work|The run before this one was told/);
+      return worker(spawns === 1 ? "RECON REPORT\nOBSERVED: later work\n" : "REPORT\nCOMMIT_MESSAGE: feat(ci): share the rule-suite roster\n");
+    }) as typeof spawnWorker, REFUSED);
+    assert.equal(spawns, 2);
+    assert.equal(f.rows().findLast((r) => r.step === "implement.checkpoint_restored")?.scope_recovery_superseded, true);
+  } finally { f.cleanup(); }
+});
+
+test("a run that goes on from a checkpoint is still told what the saved build lost", async () => {
+  const f = fixture();
+  try {
+    await dispatch(f, writingSpawn(IMPORTING) as typeof spawnWorker, REFUSED);
+    await dispatch(f, (async () => worker("RECON REPORT\nOBSERVED: nothing done yet\n")) as typeof spawnWorker, REFUSED);
+    handOff(f);
+    const prompts: string[] = [];
+    await dispatch(f, (async (args) => {
+      prompts.push(args.prompt);
+      return worker(prompts.length === 1 ? "RECON REPORT\nOBSERVED: later work\n" : "REPORT\nCOMMIT_MESSAGE: feat(ci): share the rule-suite roster\n");
+    }) as typeof spawnWorker, REFUSED);
+    assert.ok(prompts[1]?.includes(`also changed ${LEFT_OUT}, which this task may not change`));
+    assert.match(prompts[1]!, /The run before this one was told the following/);
+  } finally { f.cleanup(); }
+});
+
+test("a granted build does not wait for a test that its own proof admitted", async () => {
+  const f = fixture();
+  try {
+    const amendment = amendmentIo(f);
+    await dispatch(f, writingSpawn(IMPORTING) as typeof spawnWorker, { implementScopeAmendmentPortsIo: amendment.io });
+    const recovery = saved(f);
+    const pointerPath = join(dirname(recovery.path), "latest.json");
+    const pointer = JSON.parse(readFileSync(pointerPath, "utf8"));
+    // The save lists every committed file. The record never names a test that the harness admitted by its proof's title.
+    writeFileSync(pointerPath, JSON.stringify({ ...pointer, paths: [...pointer.paths, "test/admitted-by-title.test.ts"] }));
+    mergeAmendment(f, amendment.prs[0]!.head);
+    let spawns = 0;
+    await dispatch(f, (async () => worker(++spawns === 1 ? "RECON REPORT\nOBSERVED: saved work\n" : "REPORT\nCOMMIT_MESSAGE: feat(ci): share the rule-suite roster\n")) as typeof spawnWorker,
+      { implementScopeAmendmentState: async () => "merged" });
+    assert.equal(spawns, 2);
   } finally { f.cleanup(); }
 });
 
