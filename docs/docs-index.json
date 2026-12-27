@@ -2276,6 +2276,12 @@
       "grepHint": "Review-reuse follow-up (W1-T14745)"
     },
     {
+      "path": "docs/research/w1-t14813-record-locate.md",
+      "title": "W1-T14813 refusal-cluster acceptance record",
+      "summary": "The `craigoley/remudero-ops` catalog holds the authoritative W1-T14813 record and all six acceptance criteria.",
+      "grepHint": "W1-T14813 refusal-cluster acceptance record"
+    },
+    {
       "path": "docs/research/w1-t15250-authoritative-task-record.md",
       "title": "W1-T15250 task record and acceptance reconciliation",
       "summary": "Authoritative record: W1-T15250 was filed in the `craigoley/remudero-ops` catalog",
