@@ -63,9 +63,13 @@ test("W1-T19401 criterion 1: the EXECUTED-SUITES line names a changed function t
 });
 
 test("W1-T19401 criterion 2: a function within the limit still adds its suites and is not named", (t) => {
-  const { printed, said } = changed(t, (l) => { l[4] = "  return 2;"; });
-  assert.deepEqual(printed, [RARE]);
-  assert.equal(said, 'EXECUTED-SUITES: {"added":1}');
+  const alone = changed(t, (l) => { l[4] = "  return 2;"; });
+  assert.deepEqual(alone.printed, [RARE]);
+  assert.equal(alone.said, 'EXECUTED-SUITES: {"added":1}');
+  // Changed beside one past the limit, it still adds its suite and only the other is named.
+  const beside = changed(t, (l) => { l[1] = "  return n + 1;"; l[4] = "  return 2;"; });
+  assert.deepEqual(beside.printed, [RARE]);
+  assert.equal(beside.said, `EXECUTED-SUITES: {"added":1,"overLimit":[{"function":"src/a.ts#busy","suites":${EXECUTED_SUITE_LIMIT + 1}}]}`);
 });
 
 test("W1-T19401 criterion 3: an arrow function is named by its constant, and an unnamed one by its line", (t) => {
