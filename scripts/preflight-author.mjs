@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { affectedSelectionOrFull, buildAffectedSuitesGraph, changedSymbols, fullRunTrigger, isPlanOnlyDiff,
   planOnlySelectionOrFull, readAffectedSuitesInput, readMapCanNarrow, readPlanOnlyListing, readReadMapInput, symbollessSourceFiles } from '../src/lib/affected-suites.ts';
 import { authorCiSplit, callerReachableSuites, readAuthorCiContract } from '../src/lib/ci-parity.ts';
@@ -789,16 +789,45 @@ export function authorPublicationIdentity({ headRef, headSha, baseSha, publicati
   }
 }
 
+/** BACKSTOP: a catalog read may not hold the preflight; an unanswered read leaves every scope unreadable (unenforced). */
+export const AUTHOR_TRAILER_OPS_READ_MS = 60_000;
+
+const TRAILER_OPS_CHILD_SOURCE = `import { commitTaskTrailersAtRange, planTaskFilesResolver, readCommitTrailerOpsScopes } from ${JSON.stringify(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'acceptance-author-gate.mjs')).href)};
+const [root, baseSha, headSha] = process.argv.slice(1);
+const trailerCommits = commitTaskTrailersAtRange({ baseSha, headSha, root }) ?? [];
+const scopes = await readCommitTrailerOpsScopes({ trailerCommits, taskFilesForId: planTaskFilesResolver(root), baseSha, headSha, root });
+console.log(JSON.stringify([...scopes]));`;
+
+/**
+ * W1-T16438: the `[taskId, CanonicalTaskScope]` entries the gate's shared resolver reads for the branch's trailers,
+ * from a child (the preflight is synchronous; the ops read is not). A child that cannot answer yields no entries, so
+ * the gate names each scope unenforced rather than passing silently.
+ */
+export function readTrailerOpsScopesInChild({ root, baseSha, headSha }, { spawn = spawnSync, env = process.env } = {}) {
+  const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', TRAILER_OPS_CHILD_SOURCE, root, baseSha, headSha],
+    { encoding: 'utf8', timeout: AUTHOR_TRAILER_OPS_READ_MS, env });
+  try {
+    const entries = JSON.parse(String(child.stdout).trim().split('\n').at(-1));
+    return Array.isArray(entries) ? entries : [];
+  } catch {
+    return [];
+  }
+}
+
 /**
  * W1-T14669 — judge the branch's commit trailers over `baseSha..headSha` as CI's squash-trailer-gate does.
  * INVARIANT one-trailer-gate: the rule is evaluateCommitTrailerGate's alone. A range or task catalog that cannot be
  * read is `unreadable`, never a pass. Commit messages and the catalog are read only when the gate asks for them.
+ * W1-T16438: a trailer the public plan lacks is judged by its ops-catalog scope, through the SAME resolver CI uses
+ * (acceptance-author-gate.mjs readCommitTrailerOpsScopes). Its reads are asynchronous and this function is not, so
+ * `readOpsScopes` (a child read by default: readTrailerOpsScopesInChild) answers them before the gate
+ * judges, and only when the gate first asks. With no reader the scope is `unreadable`: named as unenforced, as in CI.
  */
-export function authorCommitTrailers({ root, headSha, baseSha }, git) {
+export function authorCommitTrailers({ root, headSha, baseSha }, git, { readOpsScopes } = {}) {
   const unreadable = (what) => ({ state: 'unreadable', message: `commit trailers NOT judged: ${what} could not be read` });
   const changedPaths = changedPathsAtRange({ baseSha, headSha, root, git });
   if (changedPaths === undefined) return unreadable(`the changed paths of ${baseSha}...${headSha}`);
-  let messagesUnread = false, catalog;
+  let messagesUnread = false, catalog, opsScopes;
   const asked = new Set();
   const trailerCommits = { *[Symbol.iterator]() {
     const read = commitTaskTrailersAtRange({ baseSha, headSha, root, git });
@@ -809,6 +838,10 @@ export function authorCommitTrailers({ root, headSha, baseSha }, git) {
     asked.add(taskId);
     catalog ??= { filesFor: planTaskFilesResolver(root) };
     return catalog.filesFor?.(taskId);
+  }, opsScopeForId: (taskId) => {
+    if (!catalog?.filesFor || !readOpsScopes) return { outcome: 'unreadable' };
+    opsScopes ??= new Map(readOpsScopes({ root, baseSha, headSha }));
+    return opsScopes.get(taskId) ?? { outcome: 'unreadable' };
   } });
   if (messagesUnread) return unreadable(`the commit messages of ${baseSha}..${headSha}`);
   if (catalog && !catalog.filesFor) {
@@ -1063,7 +1096,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
   testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {},
   // W1-T17941: a test names its own reader, so no suite reads the live catalog.
-  readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild } = {}) {
+  readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild,
+  // W1-T16438: likewise, a test names its own ops reader, so no suite reads the live ops catalog.
+  readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild } = {}) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1270,7 +1305,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       throw new Error('coverage blanking refused before selection; see coverageBlankingPrecheck findings');
     }
     delete receipt.affectedTestsNotRunReason;
-    receipt.commitTrailers = authorCommitTrailers({ root, headSha: receipt.headSha, baseSha: receipt.baseSha }, git);
+    receipt.commitTrailers = authorCommitTrailers({ root, headSha: receipt.headSha, baseSha: receipt.baseSha }, git, { readOpsScopes });
     console.log(`commit trailers: ${receipt.commitTrailers.state}; ${receipt.commitTrailers.message}`);
     if (receipt.commitTrailers.state !== 'passed') {
       receipt.affectedTestsNotRunReason = `commit trailers ${receipt.commitTrailers.state}; no selection, dependency, census, heavy slot, static or test phase was started`;

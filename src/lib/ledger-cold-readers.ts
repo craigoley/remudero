@@ -94,7 +94,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/agent-view.ts": "panelLedgerRows",
     "src/lib/analytics-route.ts": "deriveAnalyticsSnapshotFromLedger scanAnalyticsLedger",
     "src/lib/approval-jobs.ts": "judgeApproval",
-    "src/lib/autonomy.ts": "mineAutonomyLedgerLines",
+    "src/lib/autonomy.ts": "ledgerUnion",
     "src/lib/bakeoff-trigger.ts": "readAuditedBakeoffLedger runDeploymentBakeoff",
     "src/lib/benchmark-cohort.ts": "createReadStream",
     "src/lib/benchmark-run.ts": "receiptOrphanedAssignments reportSilentHostLocks",
@@ -200,7 +200,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/routing-experiment-result.ts": "recordRoutingExperimentResults",
     "src/lib/routing-experiments.ts": "routingAbCommand",
     "src/lib/routing-policy-estimate.ts": "recordRoutingPolicyEstimates",
-    "src/lib/rule-efficacy.ts": "ruleEfficacyReport",
+    "src/lib/rule-efficacy.ts": "ledgerUnion",
     "src/lib/run-child.ts": "settleRunChildBacklog",
     "src/lib/selector-shadow-gardener.ts": "readSelectorShadowObservations",
     "src/lib/serve-policy-convergence.ts": "serveImageSwapFirstSeenMsFromLedger",
@@ -217,13 +217,13 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
       "readOpenEscalationHistory contradictoryPrior expeditePastWipHistoryReader terminalKeysInArchives",
     "src/lib/test-gardener.ts": "readTestGardenFlakeRows",
     "src/lib/triage-lane-outcomes.ts": "fold",
-    "src/lib/verdict-calibration.ts": "mineVerdictRows",
+    "src/lib/verdict-calibration.ts": "ledgerUnion",
     "src/lib/wipe-test.ts": "readWipeTestPairRowsAsync",
     "src/run-task.ts": "prOwnerRecoverCommonPorts followupLedgerUnionNdjson reapBranchesCommand reservationReapJournal " +
       "readRetroTriggerLedger triageClaimSweepForPass wipeTestSandboxFetchDurations " +
       "projectDispatchLedgerRow grepAnchorTrue rowsWithArchivedVerifyHumanVerdicts " +
       "rowsWithArchivedVerifyHumanVerdictsAsync skillEffectivenessCommand skillLifecycleCommand run " +
-      "readClaimFlow claimAllowedByFlow",
+      "readClaimFlow claimAllowedByFlow releaseLedgerLines",
   }),
   ...declare("full-history", READ_PORT, {
     "scripts/private-routing-daily-review.mjs": "dailyRoutingReview",

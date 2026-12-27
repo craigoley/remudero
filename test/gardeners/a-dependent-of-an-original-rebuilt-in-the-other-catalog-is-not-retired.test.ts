@@ -199,14 +199,27 @@ test("W1-T16853 criterion 3: with no merged held rebuild, a withdrawn or retired
   const retire = (target: string, on: string) => ({ class: "retire", target, retirement: "retired", reason: `It depends on ${on}, which will never be built.` });
   for (const retirement of ["withdrawn", "retired"] as const) {
     const gone = record(ORIGINAL, { status: "blocked", retirement });
-    // Its held rebuild is still queued, held, blocked, retired or withdrawn: in the other catalog, and in its own.
-    for (const state of ["queued", "held", "blocked", "retired", "withdrawn"] as const) {
+    // Its held rebuild is already blocked, retired or withdrawn: in the other catalog, and in its own.
+    for (const state of ["blocked", "retired", "withdrawn"] as const) {
       const rebuild = heldRebuild(REBUILD, original, state);
       const across = publicWorld(t, { [ORIGINAL]: gone });
       assert.deepEqual(candidatesOver(across, { [REBUILD]: rebuild, [DEPENDENT]: dependent(DEPENDENT, ORIGINAL) }),
         [retire(DEPENDENT, ORIGINAL)], `${retirement}, rebuild ${state} in ops`);
       const same = publicWorld(t, { [ORIGINAL]: gone, [REBUILD]: rebuild, "W1-T14200": dependent("W1-T14200", ORIGINAL) });
       assert.deepEqual(candidatesOver(same), [retire("W1-T14200", ORIGINAL)], `${retirement}, rebuild ${state} public`);
+    }
+    // W1-T16836: its held rebuild is still open (queued or held), so the question it holds is moot and it is withdrawn too.
+    const moot = { class: "retire", target: REBUILD, retirement: "withdrawn",
+      reason: `It is a held rebuild of ${ORIGINAL}, which is ${retirement}, so the question it holds is moot.` };
+    const byTarget = (actions: readonly PlanGardenAction[]) => [...actions].sort((a, b) => a.target.localeCompare(b.target));
+    for (const state of ["queued", "held"] as const) {
+      const rebuild = heldRebuild(REBUILD, original, state);
+      const across = publicWorld(t, { [ORIGINAL]: gone });
+      assert.deepEqual(byTarget(candidatesOver(across, { [REBUILD]: rebuild, [DEPENDENT]: dependent(DEPENDENT, ORIGINAL) })),
+        byTarget([moot, retire(DEPENDENT, ORIGINAL)] as PlanGardenAction[]), `${retirement}, rebuild ${state} in ops, withdrawn too`);
+      const same = publicWorld(t, { [ORIGINAL]: gone, [REBUILD]: rebuild, "W1-T14200": dependent("W1-T14200", ORIGINAL) });
+      assert.deepEqual(byTarget(candidatesOver(same)),
+        byTarget([moot, retire("W1-T14200", ORIGINAL)] as PlanGardenAction[]), `${retirement}, rebuild ${state} public, withdrawn too`);
     }
     // No held rebuild at all.
     const none = publicWorld(t, { [ORIGINAL]: gone, "W1-T14200": dependent("W1-T14200", ORIGINAL) });
