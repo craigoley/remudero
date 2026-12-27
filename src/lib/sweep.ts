@@ -520,6 +520,7 @@ import {
   readTaskShard,
   readTaskShardAtMain,
   supersededContract,
+  taskShardQuery,
   taskAwaitsAmendment,
   openerPagedNobody,
   unwrittenStaleProofEscalation,
@@ -7583,7 +7584,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         });
       let shardRelPath: string | undefined;
       let original = "";
-      if (resolved.target === publicTaskRepository) {
+      let repairBase = "origin/main";
+      const publicRepair = resolved.target === publicTaskRepository;
+      if (publicRepair) {
         try {
           shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))
             .filter((f) => isTaskShardName(f, taskId) && /\.ya?ml$/.test(f))
@@ -7599,20 +7602,24 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
       } else {
         try {
-          const shard = await readTaskShardAtMain(repairRepoDir, taskId, planRepairGitAsync(repairRepoDir));
+          const git = planRepairGitAsync(repairRepoDir);
+          const { sha, files } = await readOpsCheckoutAtMain(repairRepoDir, taskShardQuery(repairRepoDir, taskId), git);
+          repairBase = sha;
+          const [shard] = files;
           if (shard) {
-            shardRelPath = shard.relPath;
-            original = shard.text;
+            const [path, file] = shard;
+            shardRelPath = path;
+            original = file.text;
           } else {
-            const monolith = (await readOpsCheckoutAtMain(repairRepoDir, { paths: ["plan/tasks.yaml"] },
-              planRepairGitAsync(repairRepoDir))).files.get("plan/tasks.yaml");
-            if (monolith?.text.includes(`id: ${taskId}\n`)) {
-              shardRelPath = "plan/tasks.yaml";
-              original = monolith.text;
+            const monolith = "plan/tasks.yaml";
+            const listed = await git(["ls-tree", "--name-only", sha, "--", monolith]);
+            if (listed.trim() === monolith) {
+              original = await git(["show", `${sha}:${monolith}`]);
+              if (original.includes(`id: ${taskId}\n`)) shardRelPath = monolith;
             }
           }
         } catch (error) {
-          planRepairLog("lookup_unreadable", { code: "ops-unreadable", error: String((error as Error)?.message ?? error) });
+          planRepairLog("lookup_unreadable", { code: "ops-shard-unreadable", error: String((error as Error)?.message ?? error) });
           return true;
         }
       }
@@ -7621,17 +7628,19 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return true;
       }
       const branch = `plan-repair/${taskId}`;
-      try {
-        planRepairGit("git", ["-C", repairRepoDir, "fetch", "origin", "--quiet"]);
-      } catch {
-        /* best-effort — a stale local view still lets the probe below run */
+      if (publicRepair) {
+        try {
+          planRepairGit("git", ["-C", repairRepoDir, "fetch", "origin", "--quiet"]);
+        } catch {
+          /* best-effort — a stale local view still lets the probe below run */
+        }
       }
       const existing = probeExistingPlanPr(ghJsonForBuild, repairOwner, repairRepo, branch);
       if (existing) {
         planRepairLog("deduped", { plan_repair_pr: existing.prUrl });
         return true;
       }
-      if (resolved.target === publicTaskRepository) {
+      if (publicRepair) {
         original = readFileSync(join(repairRepoDir, shardRelPath), "utf8");
       }
       const marker =
@@ -7653,7 +7662,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         } catch {
           /* no stale local branch to clear — the common case */
         }
-        worktreeAddForBuild(repairRepoDir, worktreePath, branch, "origin/main", { log });
+        worktreeAddForBuild(repairRepoDir, worktreePath, branch, repairBase, { log });
         writeFileSync(join(worktreePath, shardRelPath), flagged);
         planRepairGit("git", ["-C", worktreePath, "add", shardRelPath]);
         const commitMessage = buildPlanPrCommitMessage({
