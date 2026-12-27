@@ -41,6 +41,12 @@ const NOW_MS = Date.parse("2026-09-23T12:00:00.000Z");
 
 type Row = { step: string } & Record<string, unknown>;
 
+/** Lists every row but the slow-accept one: a loaded machine adds that to any delivery, and it has a suite of its own. */
+const listing = (rows: Row[]) => (step: string, extra?: Record<string, unknown>): void => {
+  const row: Row = { step, ...extra };
+  if (row.step !== "github.wake.slow") rows.push(row);
+};
+
 /** A handler on a real service, one tmp marker path, and every ledger row it logs. */
 async function withWake(counters: WakeCounters | undefined, run: (h: Harness) => Promise<void>): Promise<Row[]> {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}wake-counts-`));
@@ -52,7 +58,7 @@ async function withWake(counters: WakeCounters | undefined, run: (h: Harness) =>
     markerPath,
     dedup: createDeliveryDedupStore(100),
     counters,
-    log: (step, extra) => void rows.push({ step, ...extra }),
+    log: listing(rows),
   });
   const server = createService({ tokens: { read: "read", write: "write" }, routes: [route] });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -205,7 +211,7 @@ test("the served gateway counts a routine delivery and flushes its summary when 
     tokens: { read: "wake-read", write: "wake-write" },
     pollMs: 50,
     githubEventWake: { secret: SECRET, repository: REPOSITORY },
-    log: (step, extra) => void rows.push({ step, ...extra }),
+    log: listing(rows),
   };
   const server = buildServeServer(deps);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

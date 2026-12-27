@@ -53,6 +53,28 @@ export function hashInstallInputs(
   return hash.digest("hex");
 }
 
+/** The scripts npm runs by itself during an install (npm 11, `npm help scripts`, "npm ci" and "npm install"). */
+const INSTALL_SCRIPTS = ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare", "dependencies"];
+
+/**
+ * W1-T19328: {@link hashInstallInputs} with the scripts left out that an install never runs, so a changed command line for a
+ * test names the same install. Only a package.json that defines none of {@link INSTALL_SCRIPTS} has its scripts left out: one
+ * that does may start any other script from it. Every other field counts, and a file that does not parse counts whole.
+ */
+export function hashInstallEffect(repoDir: string): string {
+  return hashInstallInputs(repoDir, { readFile: (path) => {
+    if (!existsSync(path)) return "";
+    const text = readFileSync(path, "utf8");
+    if (!path.endsWith("package.json")) return text;
+    try {
+      const { scripts, ...rest } = JSON.parse(text) as { scripts?: Record<string, unknown> };
+      return Object.keys(scripts ?? {}).some((name) => INSTALL_SCRIPTS.includes(name)) ? text : JSON.stringify(rest);
+    } catch {
+      return text; // Reason: npm will say what is wrong with it; until then any change to it means another install.
+    }
+  } });
+}
+
 /** Where the last-successful-install hash is persisted — inside `node_modules` itself
  * (never committed, and naturally invalidated if `node_modules` is ever wiped wholesale). */
 export function installHashMarkerPath(repoDir: string): string {

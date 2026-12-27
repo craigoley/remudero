@@ -23,7 +23,7 @@ import {
   type PlanCoherenceFinding,
   type PlanCoherenceShardEntry,
 } from "./plan-coherence.js";
-import { parseTasksFromYaml, type Task, type SymptomQuery } from "./plan.js";
+import { parseTasksFromYaml, type Task } from "./plan.js";
 import { systemClock } from "./clock.js";
 import { findExportDefinition, isExportReachable } from "./reachability.js";
 import { REPLAY_RESULT_STEP } from "./replay.js";
@@ -33,7 +33,7 @@ import { lintTask, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
 import { notionalSpendUsd } from "./spend-rows.js";
-import { ledgerRowsForSync, openLedgerUnion, readLedgerUnionRawLinesSync, realLedgerFs, type LedgerGrepFsDeps, type LedgerRowsForSyncResult } from "./ledger-union.js";
+import { ledgerRowsForSync, openLedgerUnion, type LedgerRowsForSyncResult } from "./ledger-union.js";
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
@@ -1829,15 +1829,6 @@ export function buildGather(opts: {
   );
   const publicById = publicPlanById(opts.planCoherence);
   if (publicById !== undefined) publicPlanByHarvest.set(followups, publicById);
-  if (planCoherence.kind !== "unexamined" && opts.planCoherence?.shards.ok && opts.github) {
-    const blobs = [opts.planCoherence.monolith, ...opts.planCoherence.shards.entries];
-    const tasks = blobs.flatMap(({ path, text }) => {
-      const raw = parseYaml(text) as unknown[];
-      return parseTasksFromYaml(JSON.stringify(raw.filter((entry) => entry !== null &&
-        typeof entry === "object" && "symptom_query" in entry)), path);
-    });
-    if (tasks.length > 0) followups.fixRemeasurement = { tasks, github: opts.github, now: opts.now ?? systemClock.now() };
-  }
   return {
     sinceTs: opts.sinceTs,
     totalRuns: scoped.length,
@@ -2832,103 +2823,8 @@ export interface FollowupHarvest {
   candidates: FollowupCandidate[];
   deduped: FollowupCandidate[];
   harvestLines: LedgerLine[];
-  fixRemeasurement?: { tasks: Task[]; github: ShippedGithub; now: number };
   /** W1-T17172: each candidate's {@link FollowupEvidence}, by entryId; set only by {@link attachFollowupEvidence}. */
   evidence?: Record<string, FollowupEvidence>;
-}
-
-// Equal windows around merge compare event counts; 1–7 days is the task's observation window.
-const FIX_REMEASURE_DAY_MS = 86_400_000;
-
-function readFixCorpus(stateDir: string, query: SymptomQuery, from: number, merged: number, now: number,
-  deps: Parameters<typeof recordFollowupHarvest>[1]): { rows: Array<{ row: LedgerRecord; matched: boolean }>; reason?: string } {
-  const fs = deps.symptomFs ?? realLedgerFs;
-  const problems = new Set<string>();
-  const pattern = new RegExp(query.pattern);
-  let horizon = false, afterControl = false, retainedRows = 0, bytes = 0;
-  const read = readLedgerUnionRawLinesSync(stateDir, {
-    since: msToIso(from), requireArchives: true, refuseIncomplete: true,
-    keep: (line) => {
-      let row: LedgerRecord;
-      try { row = JSON.parse(line) as LedgerRecord; }
-      catch (error) {
-        const reason = `malformed-row: ${String(error)}`;
-        problems.add(reason);
-        return false;
-      }
-      const ts = typeof row?.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-      if (!Number.isFinite(ts) || ts > now) { problems.add("invalid-or-future-timestamp"); return false; }
-      if (ts <= from) horizon = true;
-      if (ts >= merged) afterControl = true;
-      if (ts < from || (row.step !== "fix.remeasured" && !pattern.test(line))) return false;
-      bytes += Buffer.byteLength(line);
-      retainedRows++;
-      // PRIMARY CONTROL: a broad symptom query cannot retain more than the retro's existing budgets.
-      if (retainedRows > (deps.maxFixRows ?? RETRO_LEDGER_MAX_ROWS) || bytes > (deps.maxFixBytes ?? RETRO_LEDGER_MAX_BYTES)) {
-        problems.add("retention-budget"); return false;
-      }
-      return true;
-    },
-  }, { ...fs, readFileSync: (path) => {
-    try { return fs.readFileSync(path); }
-    catch (error) { problems.add(`unreadable-ledger: ${String(error)}`); throw error; }
-  } });
-  if (!read.ok || !read.liveFileRead || read.unclassified.length > 0) problems.add("incomplete-ledger-corpus");
-  if (!horizon || !afterControl) problems.add("window-positive-control-missing");
-  return { rows: read.rawLines.map((line) => ({ row: JSON.parse(line) as LedgerRecord, matched: pattern.test(line) })),
-    ...(problems.size > 0 ? { reason: [...problems].sort().join("; ") } : {}) };
-}
-
-function remeasureFixes(harvest: FollowupHarvest, deps: Parameters<typeof recordFollowupHarvest>[1]): void {
-  const context = harvest.fixRemeasurement;
-  if (context === undefined) return;
-  const write = deps.writeLedger ?? appendLedger;
-  const report = deps.reportFix ?? ((message: string) => console.log(message));
-  for (const task of context.tasks) {
-    const query = task.symptom_query;
-    if (query === undefined) continue;
-    try {
-      const unavailable = context.github.unavailable?.();
-      if (unavailable !== undefined) throw new Error(unavailable);
-      const pr = context.github.findMergedByTrailer(task.id);
-      if (pr === null) continue;
-      const raw = deps.readMergedPr ? deps.readMergedPr(pr.url) : JSON.parse(ghExec([
-        "pr", "view", pr.url, "--json", "state,mergedAt,body,headRefName",
-      ], { encoding: "utf8" }));
-      const receipt = raw as { state?: string; mergedAt?: string; body?: string; headRefName?: string } | null;
-      if (receipt?.state !== "MERGED" || typeof receipt.mergedAt !== "string" ||
-        !(receipt.body?.split("\n").some((line) => line.trim() === `Remudero-Task: ${task.id}`) ||
-          receipt.headRefName?.startsWith(`run-${task.id}-`))) throw new Error("PR merge identity is not confirmed");
-      // expiring-fixture: exempt -- merge fixtures age against the injected retro clock, fixed in tests.
-      const merged = Date.parse(receipt.mergedAt);
-      if (!Number.isFinite(merged)) throw new Error("PR merge timestamp is invalid");
-      const age = context.now - merged;
-      if (age < FIX_REMEASURE_DAY_MS || age > 7 * FIX_REMEASURE_DAY_MS) continue;
-      const key = JSON.stringify([task.repo, task.id, pr.url, receipt.mergedAt, query]);
-      const corpus = readFixCorpus(dirname(deps.ledgerPath), query, merged - age, merged, context.now, deps);
-      if (corpus.reason !== undefined) throw new Error(corpus.reason);
-      if (corpus.rows.some(({ row }) => row.step === "fix.remeasured" && row.key === key)) continue;
-      let before = 0, after = 0;
-      for (const { row, matched } of corpus.rows) {
-        if (row.step === "fix.remeasured" || row.step === "fix.unmeasured" || !matched) continue;
-        if (Date.parse(row.ts!) < merged) before++; else after++;
-      }
-      const moved = query.direction === "decrease" ? after < before : after > before;
-      const observation: LedgerLine = { run_id: `RETRO-${context.now}`, task_id: task.id, step: "fix.remeasured",
-        task: task.id, repo: task.repo, before, after, moved, key, pr_url: pr.url, merged_at: receipt.mergedAt,
-        ts: msToIso(context.now), symptom_query: query, window_ms: age };
-      write(deps.ledgerPath, observation);
-      const text = `${task.id}: symptom ${before} -> ${after} (${query.direction}); ${moved ? "worked" : "unmoved"}`;
-      report(`[retro] ${text}`);
-      if (!moved) harvest.candidates.push({ entryId: `fix:${key}`, type: "task", taskId: task.id,
-        runId: observation.run_id, prUrl: pr.url, text: `Investigate another remedy for ${text}` });
-    } catch (error) {
-      const reason = String((error as Error)?.message ?? error);
-      write(deps.ledgerPath, { run_id: `RETRO-${context.now}`, task_id: task.id, task: task.id,
-        step: "fix.unmeasured", reason, ts: msToIso(context.now) });
-      report(`[retro] ${task.id}: symptom unmeasured (${reason})`);
-    }
-  }
 }
 
 /** Significant words only (>=3 chars), so "a"/"is"/"to" noise cannot inflate overlap. */
@@ -3151,16 +3047,9 @@ export async function attachFollowupEvidence(harvest: FollowupHarvest, stateDir:
 }
 
 /** Append harvest lines so neither candidate nor dedup match re-mints. Real retros only. */
-export function recordFollowupHarvest(harvest: FollowupHarvest, deps: LedgerWriterDeps & {
-  readMergedPr?: (url: string) => unknown;
-  reportFix?: (message: string) => void;
-  symptomFs?: LedgerGrepFsDeps;
-  maxFixRows?: number;
-  maxFixBytes?: number;
-}): void {
+export function recordFollowupHarvest(harvest: FollowupHarvest, deps: LedgerWriterDeps): void {
   const writeLedger = deps.writeLedger ?? appendLedger;
   for (const line of harvest.harvestLines) writeLedger(deps.ledgerPath, line);
-  remeasureFixes(harvest, deps);
 }
 
 /** Each line a CANDIDATE citing its origin, never a filing instruction (§12 rule 27, W1-T2456). */

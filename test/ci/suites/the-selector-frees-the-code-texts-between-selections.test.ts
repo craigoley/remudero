@@ -1,6 +1,7 @@
 // W1-T18478: core's daemon kept the text of every tracked code file between two selections, 210 MiB for each version of
 // the code it had last read. The texts are now free to go once no selection uses them, and are read again a few at a time.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs, { mkdirSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
@@ -8,6 +9,7 @@ import { test } from "node:test";
 import { affectedGraphFileParses, buildAffectedSuitesGraph, readAffectedSuitesInput, readAffectedSuitesInputAsync } from "#src/lib/affected-suites.js";
 import { fullCollection } from "#src/lib/daemon-memory-policy.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const FILES = 250;
 const TEXT_BYTES = 40_000;
@@ -27,26 +29,53 @@ function checkout(kind: string): GitRepo {
   return repo;
 }
 
-/** The live heap once the current job, which keeps a dereferenced text alive, has ended. */
-async function heapAfterCollection(): Promise<number> {
+/** Let the current job, which keeps a dereferenced text alive, end; then collect all that is free. */
+async function collected(): Promise<void> {
+  await new Promise((resume) => setImmediate(resume));
+  fullCollection();
+}
+
+/**
+ * The live heap before a selection, while its input is in use, and after it, with each selection's reads from the disk. In a
+ * process of its own: CI runs hundreds of suites in one, and what they allocate or free meanwhile is no part of this.
+ */
+const MEASURE = `
+import { buildAffectedSuitesGraph, readAffectedSuitesInput } from "#src/lib/affected-suites.js";
+import { fullCollection } from "#src/lib/daemon-memory-policy.js";
+const dir = process.env.FIXTURE_DIR;
+const heap = async () => {
   await new Promise((resume) => setImmediate(resume));
   fullCollection();
   return process.memoryUsage().heapUsed;
+};
+const before = await heap();
+let input = readAffectedSuitesInput(dir, []);
+const first = input.diskReads;
+buildAffectedSuitesGraph(input.files, [], ${JSON.stringify(ALIASES)});
+const inUse = (await heap()) - before;
+const second = readAffectedSuitesInput(dir, []).diskReads;
+input = undefined;
+const after = (await heap()) - before;
+console.log(JSON.stringify({ first, inUse, second, after, third: readAffectedSuitesInput(dir, []).diskReads }));
+`;
+
+interface Measured { first: number; inUse: number; second: number; after: number; third: number }
+
+function measure(dir: string): Measured {
+  return JSON.parse(execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", MEASURE],
+    { cwd: REPO_ROOT, encoding: "utf8", env: { ...process.env, FIXTURE_DIR: dir } })) as Measured;
 }
 
-test("W1-T18478: the code texts are free to go once no selection uses them, and are shared while one does", async () => {
+test("W1-T18478: the code texts are free to go once no selection uses them, and are shared while one does", () => {
   const repo = checkout("texts-between");
   try {
-    const before = await heapAfterCollection();
-    let input: ReturnType<typeof readAffectedSuitesInput> | undefined = readAffectedSuitesInput(repo.dir, []);
-    assert.equal(input.diskReads, FILES);
-    buildAffectedSuitesGraph(input.files, [], ALIASES);
-    assert.ok((await heapAfterCollection()) - before > FILES * TEXT_BYTES * 0.9, "control: the texts are held while an input is in use");
-    assert.equal(readAffectedSuitesInput(repo.dir, []).diskReads, 0, "a second selection shares them");
-    input = undefined;
-    const kept = (await heapAfterCollection()) - before;
-    assert.ok(kept < (FILES * TEXT_BYTES) / 10, `${kept} bytes kept of ${FILES * TEXT_BYTES} bytes of text`);
-    assert.equal(readAffectedSuitesInput(repo.dir, []).diskReads, FILES, "and the next selection reads them again");
+    const all = FILES * TEXT_BYTES;
+    const run = measure(repo.dir);
+    assert.equal(run.first, FILES);
+    assert.ok(run.inUse > all * 0.9, `control: the texts are held while an input is in use, ${run.inUse} of ${all} bytes`);
+    assert.equal(run.second, 0, "a second selection shares them");
+    assert.ok(run.after < all / 10, `${run.after} bytes kept of ${all} bytes of text`);
+    assert.equal(run.third, FILES, "and the next selection reads them again");
   } finally {
     repo.cleanup();
   }
@@ -56,7 +85,7 @@ test("W1-T18478: a file read again after its text was freed is not parsed again,
   const repo = checkout("parsed-once");
   try {
     const first = buildAffectedSuitesGraph(readAffectedSuitesInput(repo.dir, []).files, [], ALIASES).importers;
-    await heapAfterCollection();
+    await collected();
     const parsed = affectedGraphFileParses();
     const again = readAffectedSuitesInput(repo.dir, []);
     assert.equal(again.diskReads, FILES, "control: the texts had been freed");

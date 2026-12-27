@@ -19,7 +19,7 @@
     - test/fleet-heartbeat.test.ts
     - test/a-restart-budget-that-runs-out-says-so.test.ts
   priority: 4
-  status: queued
+  status: merged
   # backlog gardener: band=4 evidence=b6e8ddfc5abae9e8
   # backlog gardener: placed=2026-12-13T20:43:45.725Z
   attempts: 0
