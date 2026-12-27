@@ -135,7 +135,7 @@ test("W1-T16026 criterion 2: a round without the refusal keeps the prompt and wr
   assert.ok(spawn);
   // The CI log envelope generates a fresh boundary every time. Hold its value constant for the byte comparison.
   const prompt = spawn.prompt.replace(/(<\/?untrusted_external_data[^>]* boundary=")[\w-]+(?=">)/g, "$1fixture");
-  assert.equal(createHash("sha256").update(prompt).digest("hex"), "1aa8c819578b2fba32ea12cfd5db64676cbdfe0101ba705d6bac1d68a34f00ac");
+  assert.equal(createHash("sha256").update(prompt).digest("hex"), "badbcd15a3afb61a40a1f606442b007a1d98b0fa3b934b7905139decfd34b1b3");
   assert.deepEqual(spawn.tools, ["Read", "Write", "Edit", "Grep", "Glob"]);
   assert.equal(spawn.cwd, h.repo.dir);
   assert.equal(spawn.permissionMode, "bypassPermissions");

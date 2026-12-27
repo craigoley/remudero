@@ -715,6 +715,8 @@ export function renderFixPrompt(opts: {
         "line, anchored exactly like PR_URL: `COMMIT_MESSAGE: <type>(<scope>): <subject>` —",
         "Conventional Commits, lower-case subject, at most 100 CHARACTERS total. A longer or",
         "missing line is refused unless you state FIXED with saved edits; then the harness derives a subject.",
+        "To delete a file, you cannot run rm: report one anchored `DELETE_FILE: <repo-relative path>` line per file.",
+        "The harness deletes it before committing, only for a path inside this round's declared files; any other path refuses the commit.",
         "The harness owns this pull request and its body. Do not edit either or use gh, the REST API, or a GitHub connector.",
         "The harness keeps the body in step with the pushed diff. Review judges the task's acceptance criteria.",
         "A body that no longer matches the change is never a reason for NEEDS_DESIGN. Report the outcome",
