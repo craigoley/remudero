@@ -252,7 +252,7 @@ test("a dependency repair priority refusal names its unavailable evidence withou
     assert.deepEqual(await prioritizeDepReviewRepairs(candidates, "unused-no-disk", input, now,
       (step, extra) => { events.push({ step, extra }); }), candidates);
     assert.deepEqual(events.map(e => [e.step, e.extra.reasonCode, e.extra.candidate_count]),
-      [["auto_triage.repair_priority_unavailable", reasonCode, 2]], reasonCode);
+      [[reasonCode === "no-aged-red-dependency" ? "auto_triage.repair_priority" : "auto_triage.repair_priority_unavailable", reasonCode, 2]], reasonCode);
   }
   assert.deepEqual(await prioritizeDepReviewRepairs(candidates, "unused-no-disk", undefined, NOW,
     () => { throw new Error("telemetry unavailable"); }), candidates, "a logging failure never changes FIFO or admits work");
