@@ -357,8 +357,8 @@ const lapKey = (lap: SettledRefreshLap): string => `${lap.pr_url}\u0000${lap.ref
  * one refresh waiting, since its next one ends the lap before it.
  */
 function rawSettledLaps(rows: readonly LapRow[]): SettledRefreshLap[] {
-  const refreshes: Array<{ url: string; at: string; priorHeadSha: unknown; end?: string }> = [];
-  const waiting = new Map<string, (typeof refreshes)[number]>();
+  const openedLaps: Array<{ url: string; at: string; priorHeadSha: unknown; end?: string }> = [];
+  const waiting = new Map<string, (typeof openedLaps)[number]>();
   // A row that carries only a number is about every waiting PR with that number, whichever repository it is in.
   const urlsByNumber = new Map<number, Set<string>>();
   for (const row of rows) {
@@ -366,19 +366,19 @@ function rawSettledLaps(rows: readonly LapRow[]): SettledRefreshLap[] {
     const urls = typeof row.pr_url === "string" ? [row.pr_url]
       : row.pr_url === undefined && typeof row.pr_number === "number" ? urlsByNumber.get(row.pr_number) ?? [] : [];
     for (const url of urls) {
-      const refresh = waiting.get(url);
-      if (refresh === undefined || !endsRefreshLap(row, refresh.priorHeadSha)) continue;
-      refresh.end = row.ts;
+      const openLap = waiting.get(url);
+      if (openLap === undefined || !endsRefreshLap(row, openLap.priorHeadSha)) continue;
+      openLap.end = row.ts;
       waiting.delete(url);
     }
     if (row.step !== OWN_FILE_REFRESH_STEP || typeof row.pr_url !== "string") continue;
-    const refresh = { url: row.pr_url, at: row.ts, priorHeadSha: row.prior_head_sha };
-    refreshes.push(refresh);
-    waiting.set(refresh.url, refresh);
-    const number = prNumberOf(refresh.url);
-    if (number !== undefined) urlsByNumber.set(number, (urlsByNumber.get(number) ?? new Set()).add(refresh.url));
+    const openLap = { url: row.pr_url, at: row.ts, priorHeadSha: row.prior_head_sha };
+    openedLaps.push(openLap);
+    waiting.set(openLap.url, openLap);
+    const number = prNumberOf(openLap.url);
+    if (number !== undefined) urlsByNumber.set(number, (urlsByNumber.get(number) ?? new Set()).add(openLap.url));
   }
-  return refreshes.flatMap(({ url, at, end }) => {
+  return openedLaps.flatMap(({ url, at, end }) => {
     const ms = end === undefined ? NaN : Date.parse(end) - Date.parse(at);
     return Number.isFinite(ms) && ms >= 0 ? [{ pr_url: url, refreshed_at: at, lap_ms: ms }] : [];
   });
