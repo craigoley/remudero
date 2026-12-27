@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Config } from "./config-schema.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { CASH_TRIAL_ID, DEFAULT_CASH_TRIAL_POLICY, cashTrialModels, cashTrialSpawnFields, readCashTrialReadiness } from "./cash-trial.js";
-import { readLedgerUnionRawLinesSync } from "./ledger-union.js";
+import { ledgerRowsFor } from "./ledger-union.js";
 import { lunaBuildCanaryEligible, type LunaBuildCanaryDecision, type LunaBuildCanaryPolicy } from "./luna-build-canary.js";
 
 export const KIMI_BUILD_CANARY_ID = "kimi-build-canary";
@@ -66,30 +66,13 @@ export function kimiBuildCanaryStopReason(evidence: KimiBuildCanaryEvidence, pol
   return `Kimi first-attempt PR rate ${(kimiRate * 100).toFixed(0)}% is below ${policy.minRelativeSuccess} x control ${(controlRate * 100).toFixed(0)}%`;
 }
 
-export function readKimiBuildCanaryRows(stateDir: string, windowMs: number, nowMs = systemClock.now()):
-  { rows: Row[]; unavailableReason?: string } {
-  const startMs = nowMs - windowMs;
-  const read = readLedgerUnionRawLinesSync(stateDir, {
-    sinceTs: fixedClock(startMs).iso(),
-    pattern: /"step":"(?:implement\.kimi_canary(?:_escalated)?|retry\.success|verdict)"/,
-    refuseIncomplete: true,
-  });
-  if (read.unread.length > 0 || !read.liveFileRead || read.unclassified.length > 0) {
-    return { rows: [], unavailableReason: "ledger source unreadable or incomplete" };
-  }
-  const rows: Row[] = [];
-  for (const line of read.rawLines) {
-    let row: Row;
-    try {
-      row = JSON.parse(line) as Row;
-    } catch (error) {
-      // A corrupt row is not an absent one: the caller holds the Kimi arm on this reason.
-      return { rows: [], unavailableReason: `a ledger row is not valid JSON: ${String(error)}` };
-    }
-    const tsMs = typeof row.ts === "string" ? Date.parse(row.ts) : Number.NaN;
-    if (Number.isFinite(tsMs) && tsMs >= startMs) rows.push(row);
-  }
-  return { rows };
+export async function readKimiBuildCanaryRows(stateDir: string, windowMs: number, nowMs = systemClock.now()):
+  Promise<{ rows: Row[]; unavailableReason?: string }> {
+  const { rows, ok } = await ledgerRowsFor(stateDir, {
+    since: fixedClock(nowMs - windowMs).iso(),
+    steps: ["implement.kimi_canary", "implement.kimi_canary_escalated", "retry.success", "verdict"],
+  }, { refuseIncomplete: true });
+  return ok ? { rows } : { rows: [], unavailableReason: "ledger source unreadable or incomplete" };
 }
 
 export async function decideKimiBuildCanary(input: {
@@ -116,7 +99,7 @@ export async function decideKimiBuildCanary(input: {
   if (!input.harnessCommits) return decision("held", "the harness must own implement git effects for the cash tool surface");
   const models = cashTrialModels({ ...DEFAULT_CASH_TRIAL_POLICY, models: [] }, await readCashTrialReadiness(input.stateDir));
   if (!models.includes(KIMI_BUILD_CANARY_MODEL)) return decision("held", "Kimi deployment is not ready with a reconciled invoice and a tool-bearing bake-off");
-  const read = readKimiBuildCanaryRows(input.stateDir, policy.windowDays * 86_400_000);
+  const read = await readKimiBuildCanaryRows(input.stateDir, policy.windowDays * 86_400_000);
   if (read.unavailableReason) return decision("held", `canary evidence unavailable: ${read.unavailableReason}`);
   const evidence = summarizeKimiBuildCanary(read.rows);
   const stop = kimiBuildCanaryStopReason(evidence, policy);

@@ -211,7 +211,7 @@ test("Kimi evidence ignores unfinished runs and counts mount rescues and escalat
   assert.deepEqual(summarizeKimiBuildCanary(rows), { kimi: { runs: 20, prs: 19 }, control: { runs: 20, prs: 20 } });
 });
 
-test("Kimi reads the ledger union and holds on incomplete or corrupt evidence", async () => {
+test("Kimi reads the ledger union and holds on incomplete evidence", async () => {
   const ledger = writeLedger([...readyRows(), ...evidenceRows(12, 16)]);
   try {
     const input = { task: { id: taskInArm("kimi"), type: "implement", risk: "low" }, routeClass: "src", mountProvider: undefined,
@@ -220,10 +220,12 @@ test("Kimi reads the ledger union and holds on incomplete or corrupt evidence", 
     assert.equal((await decideKimiBuildCanary(input))?.arm, "held");
     assert.equal(await decideKimiBuildCanary({ ...input, mountProvider: "cash" }), undefined);
     const old = { ts: new Date(Date.now() - 9 * 86_400_000).toISOString(), run_id: "old", step: "verdict" };
-    writeFileSync(ledger.path, [...readyRows().map(row => JSON.stringify(row)), JSON.stringify(old), '{"step":"verdict",'].join("\n"));
-    assert.match(readKimiBuildCanaryRows(ledger.dir, 7 * 86_400_000).unavailableReason!, /not valid JSON/);
-    assert.match((await decideKimiBuildCanary(input))!.reason, /canary evidence unavailable: a ledger row is not valid JSON/);
-    rmSync(ledger.path);
-    assert.equal(readKimiBuildCanaryRows(ledger.dir, 7 * 86_400_000).unavailableReason, "ledger source unreadable or incomplete");
+    writeFileSync(ledger.path, [...readyRows(), old, ...evidenceRows(1, 1, 1)].map(row => `${JSON.stringify(row)}\n`).join(""));
+    const read = await readKimiBuildCanaryRows(ledger.dir, 7 * 86_400_000);
+    assert.equal(read.unavailableReason, undefined);
+    assert.equal(read.rows.length, 6, "only the canary's own steps inside the window");
+    mkdirSync(join(ledger.dir, `ledger.${new Date().toISOString().replace(/[:.]/g, "-")}.ndjson.gz`));
+    assert.equal((await readKimiBuildCanaryRows(ledger.dir, 7 * 86_400_000)).unavailableReason, "ledger source unreadable or incomplete");
+    assert.equal((await decideKimiBuildCanary(input))?.arm, "held");
   } finally { rmSync(ledger.dir, { recursive: true, force: true }); }
 });

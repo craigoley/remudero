@@ -171,6 +171,13 @@ modules:
     evidence:
       - 'const terminals = new Set(rows.filter((r) => r.step === "verdict" || r.step === "worker.attempt" || SPEND_STEP_ROLES[r.step ?? ""] === "produced").map((r) => r.selection_assignment_id).filter((id) => typeof id === "string"));'
     reason: 'The terminal-missing percentage matches verdicts to observed assignments by id, so a run with no assignment is in neither side.'
+  - module: src/lib/kimi-build-canary.ts
+    source: per-module-read
+    class: needs-operator
+    use: rate
+    evidence:
+      - 'else if (row.step === "verdict") opened.set(runId, typeof row.pr_url === "string" && row.pr_url.length > 0 && row.verdict !== "failed");'
+    reason: 'Every armed run with a verdict is in the first-attempt PR rate, as in luna-build-canary.ts, and only the operator can say whether that rate covers arm admission or implement attempts.'
   - module: src/lib/knowledge-gaps.ts
     source: s13
     class: needs-change
