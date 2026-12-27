@@ -12,12 +12,12 @@ const EMITTER_FAILURE = { name: "emitter-checks", ok: false, detail: "emitter-ch
 
 const cacheError = (path: string) => `error TS5033: Could not write file '${path}': open ${path}: permission denied.`;
 
-async function replay(t: TestContext, options: { extraFailure?: boolean; source?: string; originalError?: (buildInfo: string) => string } = {}) {
+async function replay(t: TestContext, options: { extraFailure?: boolean; source?: string; originalError?: (buildInfo: string) => string; compilerMissing?: boolean } = {}) {
   const cwd = mkdtempSync(join(tmpdir(), "rmd-preopen-typecheck-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   mkdirSync(join(cwd, ".git"));
   mkdirSync(join(cwd, "node_modules", ".bin"), { recursive: true });
-  symlinkSync(join(REPO_ROOT, "node_modules", ".bin", "tsc"), join(cwd, "node_modules", ".bin", "tsc"));
+  if (!options.compilerMissing) symlinkSync(join(REPO_ROOT, "node_modules", ".bin", "tsc"), join(cwd, "node_modules", ".bin", "tsc"));
   writeFileSync(join(cwd, "tsconfig.json"), JSON.stringify({ compilerOptions: { types: [] }, files: ["source.ts"] }));
   writeFileSync(join(cwd, "source.ts"), options.source ?? "export const value: string = 'ok';\n");
   // #10645 records TS5033 on a linked checkout's gitdir build info. Rebase its path onto the fixture.
@@ -96,6 +96,15 @@ void rejects(() => create());
   assert.match(prompt, /TS5033/);
   assert.match(prompt, /source\.ts.*error TS2322/);
   assert.deepEqual(calls, ["preflight", "typecheck"]);
+
+  const missing = await replay(t, { compilerMissing: true });
+  assert.equal(missing.result.kind, "fail");
+  assert.equal(missing.result.typecheckRecovered, undefined);
+  assert.deepEqual(missing.result.failedSteps, ["typecheck"]);
+  const missingPrompt = renderPreopenGatePrompt(missing.result.failedSteps, true, missing.result.failedDetail);
+  assert.match(missingPrompt, /TS5033/);
+  assert.match(missingPrompt, /typecheck: SPAWN FAILURE.*ENOENT/);
+  assert.deepEqual(missing.calls, ["preflight", "typecheck"]);
 });
 
 test("a source diagnostic beside a cache error goes straight back to the worker", async (t) => {

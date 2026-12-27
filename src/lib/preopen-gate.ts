@@ -919,8 +919,8 @@ export function defaultRunGate(
         "--input-type=module", "-e", RECHECK_TYPECHECK, pathToFileURL(join(harnessRoot, "src/lib/commit-message.ts")).href])
         .then<GateRun, GateRun>(() => stopped() ? result : { ...result, typecheckRecovered: true }, (error: { code?: unknown; stdout?: string }) => {
           const output = error.stdout;
-          if (stopped() || error.code !== 1 || !output || !TS_DIAGNOSTIC.test(output)) return result;
-          // The original verdict still stands. Give the worker the diagnostic from the fresh cache as well.
+          if (stopped() || error.code !== 1 || output === undefined || !output.startsWith("typecheck: ")) return result;
+          // Keep the original verdict and show why the recheck failed, including compiler launch failures.
           const { failedDetail } = result.summary;
           const typecheck = retainedGateDetail([failedDetail?.typecheck, output].join("\n"), home);
           return { ...result, summary: { ...result.summary, failedDetail: { ...failedDetail, typecheck } } };
