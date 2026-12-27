@@ -42914,7 +42914,7 @@ import { RUN_CHILD_FALLBACK_STEP, createDetachedWorkHost, decideReviewPath, revi
   type FreshTreeEntry, type FreshTreeExit, type FreshTreeReview, type ReviewerCodeStartGate, type RunChildHandle, type RunChildPending, type SpawnRunChildPorts } from "./lib/run-child.js";
 export type { FreshTreeEntry, FreshTreeExit } from "./lib/run-child.js";
 import { createSweepFixAdmissionController, productionFixAdmissionResidents, installDetachedWorkHost, liveReviewOfHead, readFixDispatchEnvelope, runFixDispatchChild, timedFixStage, type FixDispatchChildPorts } from "./lib/sweep.js";
-import { classEstimate, classTypical } from "./lib/host-memory-learning.js";
+import { classEstimate, classSurvival, classTypical } from "./lib/host-memory-learning.js";
 import { type RunChildMode } from "./lib/policy.js";
 import {
   escalateRunChildContract, type RunChildContractEscalation, type RunChildModeDecision, type RunChildModeEvidence,
@@ -44068,7 +44068,7 @@ async function runFixDispatchWork(work: DetachedWorkSpec, ctx: { runId: string; 
       surface: "full", controllerId: randomUUID(), queueDepth: 1, hostWorkerBudget: DEFAULT_SWEEP_POLICY.reviewCapacity.hostWorkerBudget,
       activeWorkers: activeWorkerCount(), readActiveWorkers: activeWorkerCount, reviewReservations: 0,
       readPressure: ports.readFixPressure ?? (() => productionFixPressure(DEFAULT_SWEEP_POLICY.memoryFloorMib, ledgerPath(), classEstimate("fix").estimateMib)),
-      readEstimate: classEstimate, readTypical: classTypical, readResidents: () => productionFixAdmissionResidents(cfg().root),
+      readEstimate: classEstimate, readTypical: classTypical, readSurvival: classSurvival, readResidents: () => productionFixAdmissionResidents(cfg().root),
       log: ports.log ?? log,
     }).claim(pr)),
     ...(ctx.onPhase === undefined ? {} : { onPhase: ctx.onPhase }),

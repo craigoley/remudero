@@ -26574,6 +26574,8 @@ export interface LiveHostedChild {
   rssMib?: number;
   /** Its fix admission lock reads `charge_released`, so its projected growth was released. */
   chargeReleased: boolean;
+  /** How long its entry has been held, which says how much of its growth is likely behind it (W1-T19471). */
+  ageMs?: number;
 }
 
 /** W1-T9498: what one refresh charged against the headroom, as the capacity row and a refusal show it. */
@@ -26592,9 +26594,11 @@ export interface FixAdmissionCharge {
   /** W1-T15115: what the live hosted children have yet to grow into, which the fits rung subtracts; and how many live. */
   liveChildChargeMib: number;
   liveChildCount: number;
+  /** W1-T19471: what they still grow by together, set only on the fits-measured-growth rung. */
+  liveChildGrowthMib?: number;
 }
 
-export type FixAdmissionRung = "fits" | "typical" | "typical-beside-live" | "nothing-live" | "none";
+export type FixAdmissionRung = "fits" | "fits-measured-growth" | "typical" | "typical-beside-live" | "nothing-live" | "none";
 
 /** W1-T9498: the charge of `count` reservations of one class, once. MemAvailable already holds a running worker's resident memory, so a reservation with a live tree is
  * charged max(0, estimate - resident) (host-memory-shadow.ts's NO DOUBLE COUNT). Trees are not tied to reservations, so the smallest residents pair first, never
@@ -26624,6 +26628,31 @@ export function liveHostedChildChargeMib(
     if (!child.chargeReleased) charge += Math.max(0, estimates[child.workerClass] - resident);
   }
   return charge;
+}
+
+/** W1-T19471: what the live children still grow by together, as the host memory budget charges it (evaluateShadowMemory): what each one's class typically still
+ * grows at its age, and once for all of them the largest spike past that. Undefined when one of them has no measured growth. */
+export function liveHostedGrowthMib(
+  live: readonly LiveHostedChild[],
+  estimates: { readonly [K in FixAdmissionClass]: number },
+  readTypical: (workerClass: FixAdmissionClass) => LearnedEstimate,
+  readSurvival: (workerClass: FixAdmissionClass, ageMs: number) => Survival,
+): number | undefined {
+  let growthMib = 0;
+  let spikeMib = 0;
+  for (const child of live) {
+    if (child.residentMib === undefined) return undefined;
+    if (child.workerClass === "fix") growthMib += fixSwapMib(child.residentMib, child.rssMib);
+    if (child.chargeReleased) continue;
+    const typicalPeak = readTypical(child.workerClass);
+    const survival = child.ageMs === undefined ? undefined : readSurvival(child.workerClass, child.ageMs);
+    if (typicalPeak.samples === 0 || survival === undefined || "unmeasured" in survival) return undefined;
+    const left = Math.max(0, estimates[child.workerClass] - child.residentMib);
+    const typical = Math.min(left, Math.max(0, typicalPeak.estimateMib - child.residentMib));
+    growthMib += typical * survival.factor;
+    spikeMib = Math.max(spikeMib, (left - typical) * survival.factor);
+  }
+  return growthMib + spikeMib;
 }
 
 /** W1-T15115: the pids of this host's fix admission holders whose charge went back at their CI wait
@@ -26776,7 +26805,7 @@ export function productionFixAdmissionResidents(
       const pids = released ??= readChargeReleasedPids();
       chargeReleased = pids.size > 0 && recorded.some((pid) => pids.has(pid));
     }
-    return [{ id: entry.id, workerClass, ...("unread" in resident ? {} : {
+    return [{ id: entry.id, workerClass, ageMs: entry.ageMs, ...("unread" in resident ? {} : {
       residentMib: resident.mib, ...(resident.rssMib === undefined ? {} : { rssMib: resident.rssMib }),
     }), chargeReleased }];
   });
@@ -26800,12 +26829,15 @@ export function productionFixAdmissionReaders(deps: Pick<SweepDeps, "readFixPres
   live = deps.fixProgressJudge !== undefined): {
   readEstimate?: (workerClass: FixAdmissionClass) => LearnedEstimate;
   readTypical?: (workerClass: FixAdmissionClass) => LearnedEstimate;
+  /** W1-T19471: how much of a class peaks later than an age. Absent, the fits-measured-growth rung stays closed. */
+  readSurvival?: (workerClass: FixAdmissionClass, ageMs: number) => Survival;
   readResidents?: () => FixAdmissionResidents;
 } {
   if (deps.readFixPressure || !live) return {};
   return {
     readEstimate: (workerClass) => classEstimate(workerClass),
     readTypical: (workerClass) => classTypical(workerClass),
+    readSurvival: (workerClass, ageMs) => classSurvival(workerClass, ageMs),
     readResidents: () => productionFixAdmissionResidents(dirname(dirname(deps.ledgerPath))),
   };
 }
@@ -27318,6 +27350,8 @@ export function createSweepFixAdmissionController(input: {
   /** W1-T9498: a class's learned estimate. Default: the class default, unmeasured. */
   readEstimate?: (workerClass: FixAdmissionClass) => LearnedEstimate;
   readTypical?: (workerClass: FixAdmissionClass) => LearnedEstimate;
+  /** W1-T19471: how much of a class peaks later than an age. Absent, the fits-measured-growth rung stays closed. */
+  readSurvival?: (workerClass: FixAdmissionClass, ageMs: number) => Survival;
   /** W1-T9498: the live trees' residency. Default: unread, so every reservation is charged its whole estimate. */
   readResidents?: () => FixAdmissionResidents;
   readActiveWorkers?: () => number;
@@ -27505,6 +27539,18 @@ export function createSweepFixAdmissionController(input: {
       return;
     }
     const live = reservations === 0 ? liveTrees() : undefined;
+    // W1-T19471 — FITS MEASURED GROWTH. One fix at its whole estimate beside what the live children still grow by together, only while nothing is reserved here and
+    // no live fix is short of its typical peak at an age before most reach it, so starts never pile up on a reading that does not hold them yet. The fits rung keeps
+    // each child's whole estimate, 5.8 GiB p50 on 2026-12-26 and 27, when free memory fell 2.5 GiB p50 in the next 10 min.
+    if (live && liveChildren !== undefined && input.readTypical && input.readSurvival && (live.pendingFix ?? 0) === 0) {
+      const growthMib = liveHostedGrowthMib(liveChildren, estimates, input.readTypical, input.readSurvival);
+      if (growthMib !== undefined && left + unclaimedOwnMib - growthMib >= fix.estimateMib) {
+        charge.admissionRung = "fits-measured-growth";
+        charge.liveChildGrowthMib = growthMib;
+        available = 1;
+        return;
+      }
+    }
     if (live && live.fix.length === 0 && left >= charge.fixTypicalMib) charge.admissionRung = "typical";
     else if (live && live.fix.length + live.review.length === 0 && activeWorkers === 0 &&
       charge.headroomMib > 0 && charge.fixTypicalMib > charge.headroomMib) charge.admissionRung = "nothing-live";
@@ -27632,6 +27678,7 @@ export function createSweepFixAdmissionController(input: {
       fix_typical_mib: state.charge?.fixTypicalMib,
       admission_rung: state.charge?.admissionRung,
       ...(state.charge?.admissionRung === "typical-beside-live" ? { live_fix_resident_mib: state.charge.liveFixResidentMib } : {}),
+      ...(state.charge?.liveChildGrowthMib === undefined ? {} : { live_child_growth_mib: state.charge.liveChildGrowthMib }),
       ...(state.charge ? { live_child_charge_mib: state.charge.liveChildChargeMib, live_child_count: state.charge.liveChildCount } : {}),
       ...order,
     });
@@ -27725,7 +27772,7 @@ export function createSweepFixAdmissionController(input: {
 
 export function fixAdmissionCauseProbe(readers: Pick<
   Parameters<typeof createSweepFixAdmissionController>[0],
-  "hostWorkerBudget" | "readPressure" | "readActiveWorkers" | "readEstimate" | "readTypical" | "readResidents">): "clear" | "present" {
+  "hostWorkerBudget" | "readPressure" | "readActiveWorkers" | "readEstimate" | "readTypical" | "readSurvival" | "readResidents">): "clear" | "present" {
   let reading: SweepFixCapacitySnapshot | { reason: unknown };
   try {
     reading = createSweepFixAdmissionController({ ...readers, surface: "full", queueDepth: 1,
