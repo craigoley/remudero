@@ -1,18 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
-import { test } from "node:test";
-import { regenerateOrientation } from "../src/lib/orientation.js";
-import { buildGather } from "../src/lib/retro.js";
-import type { Task } from "../src/lib/plan.js";
+import { join } from "node:path";
+import { afterEach, test } from "node:test";
+import { regenerateOrientation } from "#src/lib/orientation.js";
+import { buildGather } from "#src/lib/retro.js";
+import type { Task } from "#src/lib/plan.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // commitlint (W1-T136 class) — same subprocess pattern as test/commit-message.test.ts.
-const __dirname = dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = join(__dirname, "..");
 const COMMITLINT_CONFIG = join(REPO_ROOT, "commitlint.config.mjs");
+const worktrees = new Set<string>();
+afterEach(() => {
+  for (const dir of worktrees) rmSync(dir, { recursive: true, force: true });
+  worktrees.clear();
+});
 
 function lint(message: string) {
   return spawnSync(
@@ -59,6 +62,7 @@ function fixtureTask(overrides: Partial<Task> = {}): Task {
 
 function makeWorktree(): string {
   const dir = mkdtempSync(join(tmpdir(), "rmd-orientation-"));
+  worktrees.add(dir);
   const env = {
     ...process.env,
     GIT_AUTHOR_NAME: "t",
@@ -231,20 +235,23 @@ function worktreeWithRecoveredRecord() {
 
 test("W1-T17181 criterion 1: a recovered-record section survives the next regeneration byte-for-byte", () => {
   const { worktreePath, refreshed } = worktreeWithRecoveredRecord();
-  // A second record at the very end of the page, with no trailing newline.
-  const tail = "## Recovered record 4 — W1-T16731\n\nsource locator";
+  // A human edit can supply CRLF and extra trailing blank lines; retain those bytes too.
+  const tail = "## Recovered record 4 — W1-T16731\r\n\r\nsource locator  \r\n\r\n\r\n";
   commitPage(worktreePath, `${readFileSync(pagePathOf(worktreePath), "utf8")}\n\n${tail}`);
 
   regenerateOrientation(refreshed);
 
   const page = readFileSync(pagePathOf(worktreePath), "utf8");
-  assert.ok(page.includes(`\n\n${RECOVERED_RECORD}\n\n${tail}\n\n## Next runnable task\n`), page);
+  assert.ok(page.includes(`\n\n${RECOVERED_RECORD}\n\n${tail}## Next runnable task\n`), page);
   assert.equal(page.split(RECOVERED_RECORD).length, 2, "the record appears exactly once");
   assert.equal(page.split(tail).length, 2, "the trailing record appears exactly once");
 });
 
 test("W1-T17181 criterion 2: current state and next task refresh while the recovered record remains", () => {
   const { worktreePath, refreshed } = worktreeWithRecoveredRecord();
+  writeFileSync(join(worktreePath, "MASTER-PLAN.md"), MASTER_PLAN_V1.replace(
+    "PROVENANCE OR IT DOESN'T GO IN A PROMPT.", "REFRESHED invariant from the current plan.",
+  ));
 
   const result = regenerateOrientation(refreshed);
 
@@ -255,6 +262,8 @@ test("W1-T17181 criterion 2: current state and next task refresh while the recov
   assert.match(page, /W1-T2 → https:\/\/github\.com\/o\/r\/pull\/2/);
   assert.match(page, /\*\*W1-T8\*\* — A different, unrelated later task/);
   assert.doesNotMatch(page, /W1-T7/, "the stale next task is gone");
+  assert.match(page, /REFRESHED invariant from the current plan/);
+  assert.doesNotMatch(page, /PROVENANCE OR IT DOESN'T GO IN A PROMPT/);
 });
 
 test("W1-T17181 criterion 3: unchanged inputs and preserved record produce no second commit", () => {
@@ -263,11 +272,14 @@ test("W1-T17181 criterion 3: unchanged inputs and preserved record produce no se
   const inputs = { worktreePath, generatedAt: "SAME", gather: buildGather({ ledgerNdjson: LEDGER_PASS_1, learningsMd: "# L\n" }) };
 
   const first = regenerateOrientation(inputs);
+  const head = execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], { encoding: "utf8" });
   const second = regenerateOrientation(inputs);
 
   assert.equal(first.committed, true);
   assert.equal(second.committed, false);
   assert.equal(second.content, first.content);
+  assert.equal(second.diff, undefined);
+  assert.equal(execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], { encoding: "utf8" }), head);
   assert.ok(readFileSync(pagePathOf(worktreePath), "utf8").includes(RECOVERED_RECORD), "the record is still there");
 });
 

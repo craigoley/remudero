@@ -48,7 +48,8 @@ function recoveredRecordSections(page: string): string[] {
   const sections: string[][] = [];
   let current: string[] | undefined;
   let fence: string | undefined;
-  for (const line of page.split("\n")) {
+  for (const rawLine of page.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+    const line = rawLine.replace(/\r?\n$/, "");
     // A generated heading ends a section even inside an unclosed fence, so a record never swallows the page.
     const generated = line === NEXT_TASK_HEADING || line.startsWith("## Never-do invariants");
     if (generated || (!fence && /^##? /.test(line))) {
@@ -56,12 +57,12 @@ function recoveredRecordSections(page: string): string[] {
       current = /^## .*\brecovered record\b/i.test(line) ? [] : undefined;
       if (current) sections.push(current);
     }
-    current?.push(line);
+    current?.push(rawLine);
     const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
     if (!fence) fence = mark;
     else if (mark?.startsWith(fence) && line.trim() === mark) fence = undefined;
   }
-  return sections.map((lines) => lines.join("\n").replace(/\n+$/, ""));
+  return sections.map((lines) => lines.join(""));
 }
 
 /**
@@ -79,7 +80,11 @@ export function regenerateOrientation(opts: RegenerateOrientationOpts): Regenera
   const standingRules = extractStandingRules(readFileSync(join(worktreePath, "MASTER-PLAN.md"), "utf8"));
   const pagePath = join(worktreePath, REL_PATH);
   const previous = existsSync(pagePath) ? readFileSync(pagePath, "utf8") : "";
-  const recovered = recoveredRecordSections(previous).map((section) => `${section}\n\n`).join("");
+  const recovered = recoveredRecordSections(previous).map((section) => {
+    // Add a separator only where missing; existing line endings and blank lines belong to the record.
+    if (section.endsWith("\n\n") || section.endsWith("\r\n\r\n")) return section;
+    return section + (section.endsWith("\n") ? "\n" : "\n\n");
+  }).join("");
   // A function replacer: record text holding `$&` must not be read as a replacement pattern.
   const content = renderOrientation({ generatedAt, gather, nextTask, standingRules }).replace(
     `\n${NEXT_TASK_HEADING}\n`,
