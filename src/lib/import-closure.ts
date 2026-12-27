@@ -30,7 +30,7 @@ async function readImportGraph(gitText: GitText, rev: string): Promise<ImportGra
     const reread = [...text.matchAll(/\bfrom\s*["']([^"']+)["']/g)].map((m) => `import "${m[1]}";`).join("\n");
     files.set(rest.slice(0, at), `${files.get(rest.slice(0, at)) ?? ""}${text}\n${reread}\n`);
   }
-  const { dependencies } = await buildAffectedSuitesGraphInTurns(files, paths);
+  const { dependencies } = await buildAffectedSuitesGraphInTurns(files, paths, undefined, { cutTexts: true });
   // The graph's own names are cut from the searched text and would keep all of it in memory, so the listed names stand in.
   const listed = new Map(paths.map((path) => [path, path]));
   return new Map(paths.map((path) => [path, [...(dependencies.get(path) ?? [])].flatMap((name) => listed.get(name) ?? [])]));
