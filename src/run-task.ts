@@ -21963,6 +21963,23 @@ export function buildSuccessorAlertHandler(opts: {
   };
 }
 
+export function buildRoutingTableCopyAlertHandler(opts: Parameters<typeof buildSuccessorAlertHandler>[0]):
+  NonNullable<import("./lib/routing-table-copies.js").RoutingTableCopiesOptions["alert"]> {
+  return (alert) => {
+    const { owner, repo } = (opts.resolveOwnerRepo ?? resolveOwnerRepo)();
+    const detail = alert.differences.map((difference) =>
+      `${difference.capability}: ${alert.repository} leads with ${difference.repositoryModel ?? "no model"}; core leads with ${difference.coreModel}.`).join("\n");
+    return (opts.successorEscalate ?? tryEscalate)({
+      class: "MANUAL", taskId: "MODEL-CATALOG",
+      summary: `${alert.repository}'s routing table hides core's leads (${alert.key})`,
+      detail,
+      options: [{ label: "Review repository routing", detail: "The repository may pin these models on purpose. Review the difference." }],
+      recommendation: "Review repository routing",
+      consequence: "The daily watch reports the difference and leaves both routing tables unchanged.",
+    }, { issues: (opts.issueGateway ?? ghIssueGateway)(owner, repo), ledgerPath: opts.ledgerPath, runId: opts.runId });
+  };
+}
+
 /** Tell a person that the model `task` waits for can be used now. The text names the task only: the model can be private. */
 export function buildWantedModelAlertHandler(opts: Parameters<typeof buildSuccessorAlertHandler>[0]): (task: string) => string | null {
   return (task) => {
@@ -22135,6 +22152,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         alertWanted: successorAlerts && buildWantedModelAlertHandler(successorAlerts) });
       const successorWatchReading = await successorWatch({
         config: configFor(),
+        routingTables: { checkoutRoot: repoRoot, stateDir: join(root, "state"),
+          alert: successorAlerts && buildRoutingTableCopyAlertHandler(successorAlerts) },
         routedModels: routedModelIdsFromCheckout(repoRoot),
         statePath: join(root, "state", "model-successor-watch.json"),
         now: () => cadenceClock.date(),
