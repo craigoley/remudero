@@ -1933,6 +1933,20 @@ export const REVIEW_NOTES_FAILED_STEP = "review.notes_failed";
 export const REVIEW_FOLLOW_UP_FILED_STEP = "review.follow_up_filed";
 export const REVIEW_FOLLOW_UP_FILING_FAILED_STEP = "review.follow_up_filing_failed";
 
+/** W1-T18309: undefined when the destination's origin/main holds exactly this page, else why that was not shown. A
+ *  re-review that renders a landed page again leaves the landing nothing to push, which is not a failed write. */
+async function destinationPageUnproven(stateDir: string, relPath: string, content: string): Promise<string | undefined> {
+  const named = planDestinationRepository(stateDir);
+  if (named.outcome !== "named") return "no private plan destination is named";
+  try {
+    const held = await hostWorktreeGitAsync(named.checkoutDir, ["cat-file", "blob", `origin/main:${relPath}`], { maxBuffer: 64 * 1024 * 1024 });
+    return held === content ? undefined : "its main holds a different page";
+  } catch (error) {
+    // Unread is not held: the refusal is recorded, carrying why.
+    return `its main could not be read (${String((error as Error)?.message ?? error).trim()})`;
+  }
+}
+
 export async function publishOpsReviewFindings(stateDir: string, record: OpsReviewRecord,
   target: { prNumber: number | undefined; capped: boolean }, log: (step: string, extra?: Record<string, unknown>) => void,
   land: typeof landReviewFindingsAsync = landReviewFindingsAsync, say?: (line: string) => void): Promise<"landed" | "queued" | "refused" | "not_failed"> {
@@ -1942,8 +1956,8 @@ export async function publishOpsReviewFindings(stateDir: string, record: OpsRevi
     return "refused";
   };
   if (target.prNumber === undefined) return refuse("the review names no pull request number");
-  const landed = await land(stateDir, { prNumber: target.prNumber, headSha: record.head_sha,
-    content: opsReviewFindingsMarkdown(record) }).catch((error: unknown): LandFeedbackResult => ({ landed: false, files: [], error: String(error) }));
+  const content = opsReviewFindingsMarkdown(record);
+  const landed = await land(stateDir, { prNumber: target.prNumber, headSha: record.head_sha, content }).catch((error: unknown): LandFeedbackResult => ({ landed: false, files: [], error: String(error) }));
   const expectedPath = reviewFindingsRelPath(target.prNumber, record.head_sha);
   const pathRefusal = landed.refused?.find(refusal => refusal.path === expectedPath);
   if (pathRefusal !== undefined) return refuse(pathRefusal.reason);
@@ -1951,7 +1965,11 @@ export async function publishOpsReviewFindings(stateDir: string, record: OpsRevi
     say?.(`remudero-review: findings for ${record.head_sha.slice(0, 7)} wait for the daemon's next private landing`);
     return "queued";
   }
-  if (!landed.landed) return refuse(landed.error ?? "the findings landing produced no pull request");
+  if (!landed.landed) {
+    if (landed.error !== undefined) return refuse(landed.error);
+    const unproven = await destinationPageUnproven(stateDir, expectedPath, content);
+    if (unproven !== undefined) return refuse(`the findings landing produced no pull request, and ${unproven}`);
+  }
   say?.(`remudero-review: findings for ${record.head_sha.slice(0, 7)} landed privately${landed.prUrl ? ` (${landed.prUrl})` : ""}`);
   return "landed";
 }
@@ -4244,9 +4262,9 @@ export interface ReviewCommandDeps {
   /** W1-T4933: brings an explicit target's managed checkout install in line with its lockfile before proofs run; default {@link stagedInstall}. */
   refreshSubjectInstall?: (repoDir: string) => void;
   /** The freshness gate's reading taken immediately before this review began; see
-   *  {@link reviewerFreshnessForPublication}. Absent, the operator CLI keeps the just-in-time read. */
+   *  {@link reviewerFreshnessForPublication}. Absent, a review judged by this code takes its own at start. */
   reviewStartFreshness?: ReviewerCodeFreshness;
-  /** W1-T9727: set by `--judge-at-own-start` (the fresh-tree child): with no handed reading, take one at start. */
+  /** W1-T9727: set by `--judge-at-own-start` (the fresh-tree child); names its admission on the refusal row. */
   judgeAtOwnStart?: boolean;
 }
 
@@ -4696,8 +4714,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   const readArgs = flagValue(rest, REVIEW_RECORD_ONLY_FLAG) === undefined ? args : recordOnlyViewArgs(args);
   // W1-T15037: the own-start reading comes before the first gh read, whose read-cadence lock can wait for many
   // minutes; main moving during that wait is the same case as the W1-T9727 admission wait, not stale code.
+  // W1-T19230: a review with no gate before it takes one too, or a merge during its reviewer's minutes refuses the finished
+  // verdict. A caller that replaces the worktree or the reviewer and names no reader runs its own steps; this code's age is moot.
+  const judgedByThisCode = deps.judgeAtOwnStart === true || deps.reviewerCodeFreshness !== undefined ||
+    (deps.materialize === undefined && deps.runReview === undefined);
   const ownStartReading = deps.reviewStartFreshness ??
-    (deps.judgeAtOwnStart === true ? await ownStartFreshness(reviewerCodeFreshnessDep) : undefined);
+    (judgedByThisCode ? await ownStartFreshness(reviewerCodeFreshnessDep) : undefined);
   const raw = await (deps.fetchView ?? ghJsonAsync)(readArgs);
   exit.step = "setup";
   // Reject closed PRs from the live REST row before building a worktree. The guarded post checks again.
@@ -5189,7 +5211,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       reason: startFreshness.reason,
     });
   }
-  // W1-T12227: a fresh-tree child stale at its own start ends before its pending status and its reviewer; its gate retries.
+  // W1-T12227: a review stale at its own start ends before its pending status and its reviewer; a gate retries its child.
   if (!shadow && deps.reviewStartFreshness === undefined && startFreshness?.status === "stale") {
     console.error(`rmd review: reviewer code ${startFreshness.codeSha.slice(0, 12)} is behind origin/main ` +
       `${startFreshness.originMainSha.slice(0, 12)} at its own start; no pending status and no reviewer`);

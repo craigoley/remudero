@@ -64,7 +64,7 @@ usage:
   rmd board [--repo <owner/repo> ...]   # Print what is open, and what is red, across every fleet repository.
   rmd repair-ladder [--json]   # Report the repair ladder's live state and price each paid fallback rung; changes nothing.
   rmd triage-outcomes [--json]   # Count the triage lane's terminal outcomes per provider and model; routes nothing.
-  rmd census-membership [--base <ref>] [--files]   # List census suites affected by this diff.
+  rmd census-membership [--base <ref>] [--files] [--full]   # List census suites affected by this diff.
   rmd caller-sweep <symbol> [<symbol>...] [--files]   # List test suites reachable from a symbol.
   rmd ci-learning [--days N] [--force]   # Stage a marked, parked shard for each repaired CI failure in the window.
   rmd rule-efficacy [--no-escalate]   # Count repeat incidents after each rule citation.
@@ -654,10 +654,10 @@ W1-T3547: folds the rows the triage lane already writes (triage.start, triage.sy
 List census suites affected by this diff.
 
 ```
-rmd census-membership [--base <ref>] [--files]
+rmd census-membership [--base <ref>] [--files] [--full]
 ```
 
-W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set.
+W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set. W1-T19193: each list stops at ten names and counts the rest, and paths that join the same suites are listed together; `--full` prints every name. The `--files` stdout list is never cut.
 
 ### `rmd caller-sweep`
 

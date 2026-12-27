@@ -19,6 +19,7 @@ import { realLedgerFs, resolveLedgerUnion, rotationStampIso, type LedgerGrepFsDe
 import * as cadence from "#src/lib/measurement-cadence.js";
 import type { MeasurementCadenceDigestUnion, MeasurementCadenceReportOpts, MeasurementCadenceRunResult } from "#src/lib/measurement-cadence.js";
 import { AUTONOMY_LEDGER_PATTERN, mineAutonomyLedgerLines } from "#src/lib/autonomy.js";
+import { HAND_RUN_OPERATOR_LEDGER_PATTERN } from "#src/lib/hand-run-census.js";
 import { ruleEfficacyLedgerPattern, ruleEfficacyReport } from "#src/lib/rule-efficacy.js";
 import { mineVerdictRows, VERDICT_MINING_LEDGER_PATTERN } from "#src/lib/verdict-calibration.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -44,7 +45,9 @@ const SERVED_SOURCES = [
 const MERGE_HISTORY_DIR = join("cache", "rotation-digests", "measurement-cadence-merge-history");
 /** W1-T19259: rule efficacy, verdict calibration and autonomy rate, kept in a digest set of their own. */
 const MERGE_HISTORY_SOURCES = [ruleEfficacyLedgerPattern()!.source, VERDICT_MINING_LEDGER_PATTERN.source, AUTONOMY_LEDGER_PATTERN.source];
-const ALL_SERVED_SOURCES = [...SERVED_SOURCES, ...MERGE_HISTORY_SOURCES];
+/** W1-T19260: the hand-run count's operator rows, in the same set. */
+const HAND_RUN_SOURCE = HAND_RUN_OPERATOR_LEDGER_PATTERN.source;
+const ALL_SERVED_SOURCES = [...SERVED_SOURCES, ...MERGE_HISTORY_SOURCES, HAND_RUN_SOURCE];
 const ROTATIONS = {
   old: "ledger.2026-10-20T00-00-00-000Z.ndjson.gz",
   nov: "ledger.2026-11-20T06-00-00-000Z.ndjson.gz",
