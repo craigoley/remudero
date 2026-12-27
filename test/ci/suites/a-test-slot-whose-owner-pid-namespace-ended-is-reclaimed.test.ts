@@ -234,7 +234,7 @@ test("the default namespace probe reads the real namespace init", { skip: proces
   try { initNamespace = readlinkSync("/proc/1/ns/pid"); } catch { /* PID 1 may be unreadable to this runner. */ }
   if (refused !== undefined || initNamespace !== readlinkSync("/proc/self/ns/pid")) {
     assert.equal(evidence.state, "unknown", evidence.reason);
-    if (refused !== undefined) assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+    if (refused !== undefined) assert.equal(evidence.reason, `procfs-view-unproven: ${refused}; recover this slot from a host-namespace sweep; the check is deliberately not loosened`);
     else if (initNamespace === undefined) assert.match(evidence.reason, /observation unreadable: .*(EACCES|EPERM)/);
     else assert.match(evidence.reason, /pid 1 namespace does not match waiter and record/);
     return;

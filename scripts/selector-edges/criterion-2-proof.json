@@ -1,0 +1,33 @@
+{
+  "suite": "test/fix-lane/criterion-2-proof.test.ts",
+  "edges": [
+    {
+      "path": "src/lib/measurement-cadence.ts",
+      "recordedBy": "coverage run 52096334369"
+    },
+    {
+      "path": "src/lib/plan-task-migration.ts",
+      "recordedBy": "coverage run 52096435830"
+    },
+    {
+      "path": "src/lib/plan-task-move-janitor.ts",
+      "recordedBy": "coverage run 52096435830"
+    },
+    {
+      "path": "src/lib/untasked-review.ts",
+      "recordedBy": "coverage run 52096435830"
+    },
+    {
+      "path": "src/measurement-cadence-child.ts",
+      "recordedBy": "coverage run 52096334369"
+    },
+    {
+      "path": "test/ledger/the-measurement-cadence-runs-the-fix-lineage-replay-daily.test.ts",
+      "recordedBy": "coverage run 52096334369"
+    },
+    {
+      "path": "test/plan/the-plan-mover-runs-again-only-when-what-it-reads-changed.test.ts",
+      "recordedBy": "coverage run 52096435830"
+    }
+  ]
+}

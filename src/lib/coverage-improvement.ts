@@ -113,7 +113,7 @@ export function parseLcovFileRecords(lcovText: string): LcovFileRecord[] {
  * {@link rankCoverageDebt}) — the gate itself does not scope to `src/`, and this module's tier
  * classification must agree with the gate it is downstream of.
  */
-export function aggregateBranchesPct(records: readonly LcovFileRecord[]): number {
+function aggregateBranchesPct(records: readonly LcovFileRecord[]): number {
   let brf = 0;
   let brh = 0;
   for (const r of records) {

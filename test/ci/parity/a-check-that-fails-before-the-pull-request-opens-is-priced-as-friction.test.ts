@@ -70,7 +70,7 @@ test("the costliest pre-open failure is drafted against the code that hands it b
     tasks: [], receipts: new Set(), escalated: new Set(), ownerSearch: OWNED, nowMs: NOW });
   assert.equal(next?.origin, "ci-friction:preopen:census-precheck-counts");
   assert.ok(next?.decision.kind === "draft");
-  assert.deepEqual(next.decision.owner.files, ["src/lib/preopen-gate.ts"]);
+  assert.deepEqual(next.decision.owner.files, ["scripts/census-precheck.mjs", "src/lib/preopen-gate.ts"], "the count a worker runs, then the code that hands the failure back");
   const shard = ciFrictionShardYaml({ price: next.price, rung: 1, owner: next.decision.owner, rounds: remedyRoundsOf(rounds) }, "W1-T990001");
   assert.deepEqual(ciFrictionRecordVerdict(shard, `plan/tasks.d/W1-T990001-${ciFrictionShardStem("preopen:census-precheck-counts")}.yaml`), { ok: true, reason: "" });
   assert.match(shard.replace(/\s+/g, " "), /self-healed without spending another model round/);

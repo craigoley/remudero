@@ -130,6 +130,15 @@ export function cpuLaneBound(cpuCount: number, cpu: LaneCpuReading | undefined):
   return Math.floor(Math.max(0, cpuCount - Math.max(0, cpu.baselineCpus)) / cpu.perLaneCpus);
 }
 
+/**
+ * W1-T19408 — a measured zero is not an unlearned figure. A build that waits on a model uses no more CPU than the idle
+ * baseline, so its running median can be exactly 0, and {@link cpuLaneBound} has no quotient to give. True only then, and
+ * only while the baseline leaves the host CPU: the number of lanes then says nothing about the CPU they take.
+ */
+export function lanesUseNoCpu(cpuCount: number, cpu: LaneCpuReading): boolean {
+  return cpu.baselineCpus !== null && cpu.perLaneCpus === 0 && cpu.baselineCpus < cpuCount;
+}
+
 export type LaneBinding = "pressure" | "container" | "host" | "growth" | "unread" | "wip" | "cpu" | "fixed";
 
 export interface LaneTarget {
@@ -663,6 +672,7 @@ export function readCgroupCpuUsageUsec(path = "/sys/fs/cgroup/cpu.stat", read: (
 }
 
 let publishedCpuLaneBound: number | null = null;
+let publishedNoLaneCpu = false;
 let publishedPerLaneCpus: Readonly<Record<string, number>> = {};
 
 /** W1-T11129 — the daemon publishes each lane class's learned per-lane CPU with the bound, for audit. Unlearned is absent. */
@@ -992,9 +1002,11 @@ export function hostMemorySharedPayload(snapshot: SharedHostMemory, review: {
   };
 }
 
-/** W1-T11129 — the daemon publishes the learned CPU lane bound each reading; review capacity reads it as its hold. */
-export function publishLaneCpuBound(bound: number | null): void {
+/** W1-T11129 — the daemon publishes the learned CPU lane bound each reading; review capacity reads it as its hold.
+ *  W1-T19408 — with it, whether the same reading measured that a lane uses no CPU ({@link lanesUseNoCpu}). */
+export function publishLaneCpuBound(bound: number | null, noLaneCpu = false): void {
   publishedCpuLaneBound = bound !== null && Number.isFinite(bound) ? bound : null;
+  publishedNoLaneCpu = noLaneCpu;
 }
 
 /**
@@ -1008,7 +1020,7 @@ export function publishLaneCpuBound(bound: number | null): void {
 export function readLaneCpu(
   learner: LaneCpuLearnerState, ports: Pick<LaneGovernorPorts, "cpuCount" | "cpuUsageUsec">, nowMs: number, lanes: readonly RunningLane[],
   closes = false,
-): { learner: LaneCpuLearnerState; cpu: LaneCpuReading; bound: number | null } {
+): { learner: LaneCpuLearnerState; cpu: LaneCpuReading; bound: number | null; noLaneCpu: boolean } {
   let usageUsec: number | null = null;
   try { usageUsec = ports.cpuUsageUsec?.() ?? null; }
   catch {
@@ -1018,11 +1030,12 @@ export function readLaneCpu(
   if (usageUsec === null) {
     const kept: LaneCpuLearnerState = { ...learner };
     delete kept.last;
-    return { learner: kept, cpu: { baselineCpus: null, perLaneCpus: null }, bound: null };
+    return { learner: kept, cpu: { baselineCpus: null, perLaneCpus: null }, bound: null, noLaneCpu: false };
   }
   const next = learnLaneCpu(learner, { atMs: nowMs, usageUsec, lanes, closes });
   const cpu = laneCpuReading(next, DISPATCH_LANE_CPU_CLASS);
-  return { learner: next, cpu, bound: cpuLaneBound(ports.cpuCount(), cpu) };
+  const cpuCount = ports.cpuCount();
+  return { learner: next, cpu, bound: cpuLaneBound(cpuCount, cpu), noLaneCpu: lanesUseNoCpu(cpuCount, cpu) };
 }
 
 /** W1-T11129 — a container's cpu.weight over the sum of every running container's weights (its own included). */
@@ -1062,6 +1075,11 @@ export function readCpuWeightShare(stateDir: string, nowMs: number, read: (path:
 /** The last published learned CPU lane bound, or undefined while unlearned or unread. */
 export function publishedLaneCpuBound(): number | undefined {
   return publishedCpuLaneBound === null ? undefined : publishedCpuLaneBound;
+}
+
+/** W1-T19408 — whether the last published reading measured that a build lane uses no CPU; false while unlearned or unread. */
+export function publishedLanesUseNoCpu(): boolean {
+  return publishedNoLaneCpu;
 }
 
 /** The real ports over a daemon state directory (`<root>/state`, the ledger's directory). `memory` overrides the

@@ -104,6 +104,7 @@ import { defaultOpenFileCountAsync, reapStaleClones, reapStaleClonesAsync, type 
 import { type ObjectReapDeps, type ObjectReapResult } from "../../lib/object-reaper.js";
 import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
+import { decideKimiBuildCanary, kimiBuildCanarySpawnFields } from "../../lib/kimi-build-canary.js";
 import { learnedJudgeForHead } from "../../lib/risk-judge-exam-run.js";
 import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
 import { captureSettledRiskInput, recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
@@ -727,7 +728,7 @@ export type PrCreateCommand = { command: "gh"; args: string[]; options: { cwd: s
 /** W1-T10752: a restore ends on main (never the checkpoint's own stale base). `reconciled: "merge"` means main's merge into
  *  the checkpoint is open in the worktree (MERGE_HEAD is `mainSha`), `mainConflicts` naming the paths a worker must resolve. */
 export type BoundaryCheckpointRestore =
-  { base: "main"; headSha: string; dropped?: true; reconciled?: "merge"; mainSha?: string; mainConflicts?: string[]; reason?: string } & { sourceBranchAbsent?: true };
+  { base: "main"; headSha: string; dropped?: true; merged?: true; reconciled?: "merge"; mainSha?: string; mainConflicts?: string[]; reason?: string } & { sourceBranchAbsent?: true };
 
 export type AddedTestsAtHead = { kind: "read"; files: readonly string[] } | { kind: "unreadable"; reason: string };
 
@@ -1591,11 +1592,12 @@ function checkpointUndeclaredFields(undeclared: readonly string[]): { undeclared
 }
 
 async function commitAndPushRestartCheckpoint(
-  helperHost: Pick<RunTaskHelperHost, "commitWorkerEdits" | "worktreeHasUncommittedChanges">, worktreePath: string,
+  helperHost: Pick<RunTaskHelperHost, "commitWorkerEdits" | "worktreeHasUncommittedChanges" | "execFilePromise">, worktreePath: string,
   task: { files?: readonly string[]; acceptance?: readonly AcceptanceCriterion[] },
   taskId: string,
   waitingOn: string,
-  seams: { push?: typeof gitPushRunBranchAsync; hasUncommittedChanges?: RunTaskCommandHost["worktreeHasUncommittedChanges"] } = {},
+  seams: { push?: typeof gitPushRunBranchAsync; hasUncommittedChanges?: RunTaskCommandHost["worktreeHasUncommittedChanges"];
+    mergedMainSha?: string; typecheck?: (cwd: string) => Promise<unknown> } = {},
 ): Promise<{ undeclared: readonly string[] }> {
   const { commitWorkerEdits, worktreeHasUncommittedChanges } = helperHost;
   let undeclared: readonly string[] = [];
@@ -1605,6 +1607,13 @@ async function commitAndPushRestartCheckpoint(
       {}, task.acceptance, { checkpoint: true });
     if (!checkpoint.committed && checkpoint.reason !== WORKER_CHANGED_NOTHING_REASON) throw new Error(`restart checkpoint refused: ${checkpoint.reason ?? checkpoint.undeclared.join(", ")}`);
     undeclared = checkpoint.undeclared;
+  }
+  if (seams.mergedMainSha) {
+    try {
+      await (seams.typecheck ?? ((cwd: string) => helperHost.execFilePromise("npm", ["run", "typecheck"], { cwd, encoding: "utf8" })))(worktreePath);
+    } catch (error) {
+      throw new Error(`restart checkpoint refused: typecheck failed after merging main ${seams.mergedMainSha}: ${String((error as Error)?.message ?? error)}`);
+    }
   }
   await pushRestartCheckpoint(worktreePath, seams.push);
   return { undeclared };
@@ -2021,7 +2030,7 @@ export async function restoreBoundaryCheckpoint(
   const merged = (await git(["commit-tree", probe.tree, "-p", checkpoint.headSha, "-p", mainSha, "-m",
     `${checkpointCommitSubject("merge main into the restored checkpoint")}\n\nRemudero-Task: ${taskId}`])).trim();
   await git(["reset", "--hard", "--quiet", merged]);
-  return { base: "main", headSha: merged, ...absence };
+  return { base: "main", headSha: merged, merged: true, mainSha, ...absence };
 }
 
 function diffFileChangesFromPatch(diff: string): DiffFileChange[] {
@@ -5395,6 +5404,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       ...(lunaCanary.evidence ? { evidence: lunaCanary.evidence } : {}) });
   }
   let lunaCanaryAttempts = 0;
+  const kimiCanary = await decideKimiBuildCanary({ task, routeClass: implementRouteClass(task, taskClass),
+    mountProvider: implementMount.provider, lunaCanary, config, harnessCommits: implementCashTools !== undefined,
+    stateDir: dirname(ledgerPath) });
+  if (kimiCanary) log("implement.kimi_canary", { canary: kimiCanary.id, arm: kimiCanary.arm, reason: kimiCanary.reason,
+    luna_arm: kimiCanary.lunaArm, ...(kimiCanary.evidence ? { evidence: kimiCanary.evidence } : {}) });
+  let kimiCanaryAttempts = 0;
 
   /** A blocked auction cannot run the shell-backed subscription probes on cash. Prove the shell-less cash boundary, require a
    *  cash equivalent for every later spawn and pin it, so a recovered subscription cannot inherit the proof. */
@@ -5446,8 +5461,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
   // W1-T8676: the boundary checkpoint this run restored, which `failOnWorkerError` keeps through a worker error.
   let restoredCheckpoint: WorkerBoundaryCheckpoint | undefined;
-  /** W1-T10752: main's merge into the restored checkpoint, open in the worktree; its paths gate the pre-open check. */
-  let restoredReconcile: { mainSha: string; paths: string[] } | undefined;
+  /** W1-T10752: main's merge into the restored checkpoint; unresolved paths gate the pre-open check. */
+  let restoredReconcile: { mainSha: string; paths: string[]; merged?: true } | undefined;
   let reopenedRefusedBuild = false;
   let reconcilePrompt = "";
   let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
@@ -6064,8 +6079,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             base: restored.base, restored_head_sha: restored.headSha, ...(refusedBuild ? { refused_open_corrected: true } : {}),
             ...(restored.sourceBranchAbsent ? { source_branch_absent: true } : {}),
             ...(restored.reconciled ? { reconciled: restored.reconciled, main_conflicts: restored.mainConflicts, merge_unreadable: restored.reason } : {}) });
-          if (restored.reconciled && restored.mainSha) {
-            restoredReconcile = { mainSha: restored.mainSha, paths: restored.mainConflicts ?? [] };
+          if ((restored.reconciled || restored.merged) && restored.mainSha) {
+            restoredReconcile = { mainSha: restored.mainSha, paths: restored.mainConflicts ?? [], ...(restored.merged ? { merged: true } : {}) };
             if (restoredReconcile.paths.length > 0) {
               reconcilePrompt = `\nThis task's restored checkpoint ${checkpoint.headSha} was merged with current main ${restored.mainSha}, and the merge is open in your worktree ` +
                 `with conflicts in: ${restoredReconcile.paths.join(", ")}. Resolving them is part of this task: edit each file to the intended result with no conflict markers` +
@@ -6523,7 +6538,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (!freshness && !recycle) return undefined;
       let undeclared: readonly string[] = [];
       try {
-        ({ undeclared } = await commitAndPushRestartCheckpoint(worktreePath, task, taskId, waitingOn));
+        ({ undeclared } = await commitAndPushRestartCheckpoint(worktreePath, task, taskId, waitingOn, { mergedMainSha: restoredReconcile?.merged ? restoredReconcile.mainSha : undefined }));
       } catch (error) {
         log("verdict", { verdict: "no_pr", reason: "restart_checkpoint_failed", waiting_on: waitingOn,
           detail: String((error as Error)?.message ?? error), branch, cost_usd: costUsd, ...terminalVerdictFields(impl) });
@@ -6546,6 +6561,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       if (attemptMount !== implementMount) log("implement.step_up", { from: implementMount.model, to: attemptMount.model });
       // W1-T14549: only the Luna arm's FIRST attempt asks the economy tier; every later attempt routes as on main.
       const lunaFirst = lunaCanary?.arm === "luna" && lunaCanaryAttempts++ === 0 && attemptMount === implementMount;
+      const kimiFirst = kimiCanary?.arm === "kimi" && kimiCanaryAttempts++ === 0 && attemptMount === implementMount;
       let lunaStart: string | undefined;
       impl = await accountImplement(
         // `spawn` (opts.spawn ?? spawnWorker), as for recon, not the raw import: identical in production, and it lets tests drive
@@ -6570,6 +6586,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...(attemptMount === implementMount ? cashTrialSpawn : {}),
+          ...(kimiFirst ? kimiBuildCanarySpawnFields(kimiCanary, implementCashTools) : {}),
           ...(lunaFirst
             ? { economyFirst: { codexCapability: "economy" as const, reason: "build-economy-first" as const,
               onDecision: (reason: string) => { lunaStart = reason; } } } : {}),
@@ -6617,6 +6634,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           start_reason: lunaStart ?? "not-decided", ...(lunaCanary!.evidence ? { evidence: lunaCanary!.evidence } : {}) });
       }
       const attemptOutcome = implementAttemptOutcome(impl);
+      if (kimiFirst && !attemptOutcome.success) {
+        log("implement.kimi_canary_escalated", { failed_assignment_id: impl.selectionAssignmentId ?? null,
+          from_model: impl.servedModel ?? impl.model ?? null, to_mount: implementMount.model });
+      }
       if (lunaFirst && lunaStart === "economy-first" && !attemptOutcome.success) {
         log("implement.luna_canary_escalated", { failed_assignment_id: impl.selectionAssignmentId ?? null,
           from_model: impl.servedModel ?? impl.model ?? null, to_mount: implementMount.model });

@@ -114,9 +114,9 @@ test("W1-T12890 criterion 1: a procfs view that is not the waiter's whole namesp
   assert.equal(probeRecordedPidNamespace(holder(), fakeHost(() => view())).state, "ended");
   // An ancestor namespace's procfs: /proc/self is numbered there, and NSpid has two entries.
   assertKept(t, "ancestor procfs", fakeHost(() => view({ selfLink: "4077", selfStatus: "NSpid:\t4077\t77\n" })),
-    /procfs view unproven: \/proc\/self names 4077, not this process 77/);
+    /procfs-view-unproven: \/proc\/self names 4077, not this process 77.*; recover this slot from a host-namespace sweep; the check is deliberately not loosened/);
   assertKept(t, "ancestor procfs, coincident pid", fakeHost(() => view({ selfStatus: "NSpid:\t77\t12\n" })),
-    /procfs view unproven: \/proc\/self NSpid is 77 12/);
+    /procfs-view-unproven: \/proc\/self NSpid is 77 12.*; recover this slot from a host-namespace sweep; the check is deliberately not loosened/);
   // A descendant namespace's (nested) procfs does not number the waiter at all: /proc/self dangles.
   assertKept(t, "nested procfs", fakeHost(() => { throw failure("ENOENT"); }), /procfs view unreadable: .*ENOENT/);
   // The same procfs with every other process hidden finds no member of a live namespace.
@@ -200,7 +200,7 @@ test("W1-T12890 criterion 3: ambiguous procfs evidence stays unknown and keeps t
   // A rejected view after a clean scan is reported as rejected.
   let late = 0;
   const lateHidden = fakeHost(() => view({}, ++late % 2 === 0 ? withProcOptions("hidepid=2") : ROOT_MOUNTS));
-  assertKept(t, "view hidden after the scan", lateHidden, /procfs view unproven: .*hidepid=2/);
+  assertKept(t, "view hidden after the scan", lateHidden, /procfs-view-unproven: .*hidepid=2.*; recover this slot from a host-namespace sweep; the check is deliberately not loosened/);
 });
 
 test("W1-T12890 criterion 4: a beating record is not probed and a changed record survives the recheck", t => {
@@ -241,7 +241,7 @@ test("W1-T12890: the default seam reads this host's real procfs view", { skip: p
     assert.equal(evidence.state, "live", evidence.reason);
   } else {
     assert.equal(evidence.state, "unknown", evidence.reason);
-    if (refused !== undefined) assert.equal(evidence.reason, `procfs view unproven: ${refused}`);
+    if (refused !== undefined) assert.equal(evidence.reason, `procfs-view-unproven: ${refused}; recover this slot from a host-namespace sweep; the check is deliberately not loosened`);
     else if (initNamespace === undefined) assert.match(evidence.reason, /observation unreadable: .*(EACCES|EPERM)/);
     else assert.match(evidence.reason, /pid 1 namespace does not match waiter and record/);
   }
