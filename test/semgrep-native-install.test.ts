@@ -24,7 +24,7 @@ function parseLock(raw: string): Map<string, Pin> {
     const match = /^([a-z0-9]+(?:-[a-z0-9]+)*)==([0-9][a-z0-9.]*(?:\+[a-z0-9]+(?:[.-][a-z0-9]+)*)?) --hash=sha256:([a-f0-9]{64})$/.exec(line);
     assert.ok(match, `unpinned or unsupported lock entry: ${line}`);
     const [, name, version, sha256] = match;
-    assert.ok(!version!.includes("+") || (name === "semgrep" && version === "1.181.0+remudero.1"), "only the reviewed distinct source recipe has a local version");
+    assert.ok(!version!.includes("+") || (name === "semgrep" && version === "1.190.0+remudero.1"), "only the reviewed distinct source recipe has a local version");
     assert.ok(!entries.has(name!), `duplicate package: ${name}`);
     entries.set(name!, { version: version!, sha256: sha256! });
   }
@@ -46,10 +46,10 @@ test("native Semgrep locks every build and runtime entry with an exact version a
   const build = parseLock(read(buildPath));
   const runtime = parseLock(read(runtimePath));
   assert.deepEqual([...build.keys()], ["packaging", "pip", "setuptools", "wheel"]);
-  assert.equal(runtime.size, 66, "complete reviewed Linux closure, not only direct dependencies");
+  assert.equal(runtime.size, 67, "complete reviewed Linux closure, not only direct dependencies");
   assert.deepEqual(runtime.get("semgrep"), {
-    version: "1.181.0+remudero.1",
-    sha256: "95b93c166f3ebaad3b407bfd4bf573499e1560b46c6500980e8d9acfc96fae52",
+    version: "1.190.0+remudero.1",
+    sha256: "e10e1aaf1079f14d7aa5b9c27edbf0be1da9a1fcdf13829d741fcfb409cc9ada",
   });
   assert.deepEqual(runtime.get("peewee"), {
     version: "3.18.3",
@@ -58,23 +58,40 @@ test("native Semgrep locks every build and runtime entry with an exact version a
   for (const [name, pin] of build) if (runtime.has(name)) assert.deepEqual(runtime.get(name), pin);
   assert.equal(runtime.get("mcp")!.version, "1.30.0");
   assert.equal(runtime.get("pyjwt")!.version, "2.15.1");
-  for (const name of ["cryptography", "mcp", "pyjwt", "ruamel-yaml-clib", "opentelemetry-sdk"]) {
+  for (const name of ["cryptography", "mcp", "pyjwt", "structlog", "opentelemetry-sdk"]) {
     assert.ok(runtime.has(name), `transitive/extra missing: ${name}`);
+  }
+});
+
+/** The lowest version that patches each advisory the 1.181 runtime carried. */
+const PATCHED: Record<string, [version: string, advisories: string]> = {
+  "opentelemetry-api": ["1.45.2", "GHSA-xcq7-p3pf-p88h, GHSA-mf5v-w3w3-f6cg"],
+  wcmatch: ["13.0.0", "GHSA-53pm-wgxf-c6qf, GHSA-5fhc-4v76-7q52"],
+};
+
+test("W1-T19446 criterion 1: the locked Semgrep runtime holds no version below its patched one", () => {
+  const runtime = parseLock(read(runtimePath));
+  const parts = (version: string): number[] => version.split(".").map(Number);
+  for (const [name, [patched, advisories]] of Object.entries(PATCHED)) {
+    const locked = runtime.get(name)!.version;
+    const [have, need] = [parts(locked), parts(patched)];
+    const first = need.findIndex((value, index) => have[index] !== value);
+    assert.ok(first < 0 || have[first]! > need[first]!, `${name} ${locked} must be at least ${patched}: ${advisories}`);
   }
 });
 
 test("native Semgrep lock dialect rejects missing hashes, includes, ranges and duplicate packages", () => {
   const good = "semgrep==1.167.0 --hash=sha256:" + "a".repeat(64) + "\n";
   assert.equal(parseLock(good).size, 1); // Positive control before negative census.
-  assert.equal(parseLock(good.replace("1.167.0", "1.181.0+remudero.1")).size, 1);
+  assert.equal(parseLock(good.replace("1.167.0", "1.190.0+remudero.1")).size, 1);
   for (const bad of [
     "", good.trimEnd(), "semgrep==1.167.0\n", good.replace("==", ">="),
     good.replace("sha256:", "md5:"), good.replace(/a{64}/, "a".repeat(63)),
     "-r other.txt\n", "--extra-index-url https://example.invalid\n",
     "semgrep @ https://example.invalid/file.whl\n", good + good,
     good.replace("semgrep", "Semgrep"), good.replace("\n", " ; python_version > '3'\n"),
-    good.replace("1.167.0", "1.181.0+"), good.replace("1.167.0", "1.181.0+unapproved.1"),
-    good.replace("semgrep==1.167.0", "other==1.181.0+remudero.1"),
+    good.replace("1.167.0", "1.190.0+"), good.replace("1.167.0", "1.190.0+unapproved.1"),
+    good.replace("semgrep==1.167.0", "other==1.190.0+remudero.1"),
   ]) assert.throws(() => parseLock(bad));
 });
 
@@ -111,7 +128,7 @@ test("native Semgrep installs into a fresh environment then verifies offline has
   const checkIndex = run.indexOf("HASH_BOUND_INSTALL_AND_MCP_CONTROLS_COMPLETE");
   const publishIndex = run.indexOf('>> "$GITHUB_PATH"');
   assert.ok(checkIndex > run.indexOf("--install-root") && publishIndex > checkIndex);
-  assert.ok(run.includes('= "1.181.0"'), "CLI/protocol version is distinct from the reviewed local distribution version");
+  assert.ok(run.includes('= "1.190.0"'), "CLI/protocol version is distinct from the reviewed local distribution version");
   assert.doesNotMatch(run, /install-semgrep-pro|sudo|docker|uv tool|pipx|curl/);
 });
 
@@ -125,16 +142,19 @@ test("W1-T12956 criterion 3 in test/semgrep-native-install.test.ts: W1-T12492 cr
     ["wheel", { version: "0.48.0", sha256: "3217dcc807155e45db462d7ef2431f5ddda0d7273b700d05a67b271ceb1287ab" }],
   ]);
   const reviewedRuntime = [
-    ["opentelemetry-api", "1.37.0", "accf2024d3e89faec14302213bc39550ec0f4095d1cf5ca688e1bfb1c8612f47"],
-    ["opentelemetry-exporter-otlp-proto-common", "1.37.0", "53038428449c559b0c564b8d718df3314da387109c4d36bd1b94c9a641b0292e"],
-    ["opentelemetry-exporter-otlp-proto-http", "1.37.0", "54c42b39945a6cc9d9a2a33decb876eabb9547e0dcb49df090122773447f1aef"],
-    ["opentelemetry-instrumentation", "0.58b0", "50f97ac03100676c9f7fc28197f8240c7290ca1baa12da8bfbb9a1de4f34cc45"],
-    ["opentelemetry-instrumentation-requests", "0.58b0", "672a0be0bb5b52bea0c11820b35e27edcf4cd22d34abe4afc59a92a80519f8a8"],
-    ["opentelemetry-instrumentation-threading", "0.58b0", "eacc072881006aceb5b9b6831bcdce718c67ef6f31ac0b32bd6a23a94d979b4a"],
-    ["opentelemetry-proto", "1.37.0", "8ed8c066ae8828bbf0c39229979bdf583a126981142378a9cbe9d6fd5701c6e2"],
-    ["opentelemetry-sdk", "1.37.0", "8f3c3c22063e52475c5dbced7209495c2c16723d016d39287dfc215d1771257c"],
-    ["opentelemetry-semantic-conventions", "0.58b0", "5564905ab1458b96684db1340232729fce3b5375a06e140e8904c78e4f815b28"],
-    ["opentelemetry-util-http", "0.58b0", "6c6b86762ed43025fbd593dc5f700ba0aa3e09711aedc36fd48a13b23d8cb1e7"],
+    ["opentelemetry-api", "1.45.3", "7b9fcabfdfda5167446caa86641f085915fc1eb7ea9cbd23038c861f6a3c02bf"],
+    ["opentelemetry-exporter-http-transport", "0.66b3", "6816f65f30d5ea6e3d89ead9d17a5e3f7553cb45af2e820c42d16a19f6ec59ed"],
+    ["opentelemetry-exporter-otlp-common", "0.66b3", "3e0e1880e48b709352b0f902034d8c557ffb3258540f2337fb00e37281fbcac0"],
+    ["opentelemetry-exporter-otlp-proto-common", "1.45.3", "6e063da136fe9a1df233eebcb528146c09c887d7e3a17df3c60c68d7d3dca3d3"],
+    ["opentelemetry-exporter-otlp-proto-http", "1.45.3", "47ab5cfa0957f9fb606c02700d32fb7d76c93a95ed2a4ed3acacb477ff5743d6"],
+    ["opentelemetry-instrumentation", "0.66b3", "fed05fca3f372e28ef6d66e0ae128c33cdd822b6926fd9d6ca2a24948b0d3447"],
+    ["opentelemetry-instrumentation-logging", "0.66b3", "be774857e9cca1cfa07afbd8310fbf80746b410c4c298e0774d3722cc016b363"],
+    ["opentelemetry-instrumentation-requests", "0.66b3", "746e127859cd9ed72289cf195c3ee5400d490f7e9f03062ee52605d09e1b5651"],
+    ["opentelemetry-instrumentation-threading", "0.66b3", "09fa1112d55752c3f79d6a1d1c770bdb09ec40c32f400f3c08726609802d8457"],
+    ["opentelemetry-proto", "1.45.3", "2d73eba02afff4d353d07b6c185762cdbf7af8376dd9a6674296e32a9992e6d2"],
+    ["opentelemetry-sdk", "1.45.3", "0d6b4bbcdbc9ef2c1bda5dfcbdd7a57e9a7d2ed36318e31ac7df48bfb46f235d"],
+    ["opentelemetry-semantic-conventions", "0.66b3", "49efda5c92de23ea4e4b52307ec920eebbcab5b77a1b036321371f5a6f75f005"],
+    ["opentelemetry-util-http", "0.66b3", "cc8ac5b422e1f4d999b97818f5c3a7818735a6bc1010c53279cdc2bfd835a62c"],
   ] as const;
   for (const [name, version, sha256] of reviewedRuntime) assert.deepEqual(runtime.get(name), { version, sha256 });
 

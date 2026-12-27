@@ -15,20 +15,22 @@ unit controls and a source PR's required-CI success are not evidence that the sc
 installed or that a whole-repository scan completed.
 
 The operator-approved replacement is the distinctly versioned source distribution
-`1.181.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.181.0` and
-MCP `1.30.0`. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
+`1.190.0+remudero.1`, with CLI/protocol/unchanged CE engine version `1.190.0` and
+MCP `1.30.0`. It followed the same source distribution of 1.181.0 (W1-T19446), whose
+exact pins held OpenTelemetry, protobuf and wcmatch below their patched versions. This is not a relabelled or edited upstream wheel. Ordinary `pip check`
 remains mandatory in addition to the separately staged original and built audits.
 
 ## Scoped downstream source preparation
 
 `.github/semgrep/prepare-source-build.py` prepares a distinctly versioned
-`semgrep==1.181.0+remudero.1` distribution. It hash-checks the exact original sdist
+`semgrep==1.190.0+remudero.1` distribution. It hash-checks the exact original sdist
 and Linux x86_64 wheel against `source-build-policy.json`. The only source changes
-are the pyproject distribution version and the exact MCP requirement to 1.30.0.
+are the pyproject distribution version and the requirements in the policy's
+`dependencyPatches`: MCP to exactly 1.30.0 and wcmatch to exactly 13.0.2.
 Python/package payloads are sourced from the sdist and must match the upstream
 wheel's installed `.data/purelib` payloads. The approved CE engine and its complete
 native-library inventory retain their original bytes and modes. The engine is not
-recompiled; the Python protocol/engine version remains 1.181.0, separately recorded
+recompiled; the Python protocol/engine version remains 1.190.0, separately recorded
 from the local distribution version.
 
 Preparation is inert: no package import, build hook, child process, network request,
@@ -39,8 +41,8 @@ obtaining and verifying the approved archives:
 
 ```sh
 python3 -I -S .github/semgrep/prepare-source-build.py \
-  --source-archive /private/inputs/semgrep-1.181.0.tar.gz \
-  --engine-donor /private/inputs/semgrep-1.181.0-cp310.cp311.cp312.cp313.cp314.py310.py311.py312.py313.py314-none-manylinux_2_34_x86_64.whl \
+  --source-archive /private/inputs/semgrep-1.190.0.tar.gz \
+  --engine-donor /private/inputs/semgrep-1.190.0-cp310.cp311.cp312.cp313.cp314.cp315.py310.py311.py312.py313.py314.py315-none-manylinux_2_34_x86_64.whl \
   --output-dir /private/owned-parent/new-build
 ```
 
@@ -48,7 +50,9 @@ The output includes a wheel, explicit source patch, patched pyproject, payload-o
 manifest, original licenses and a `SOURCE_ASSEMBLED_NOT_RUNTIME_QUALIFIED` receipt.
 DEFLATE level, ordering, timestamps and modes are fixed. Reproduce twice on the
 same recorded Python/zlib profile and compare full wheel hashes; no cross-profile
-bit-identity is claimed. The existing 256-MiB artifact bound remains intact.
+bit-identity is claimed. The 256-MiB artifact bound remains for every member but one:
+the auditor reads `semgrep-core` of the exact approved wheel (256.4 MiB in 1.190.0) up to
+288 MiB, and refuses the same member in any other artifact.
 
 Preparation itself changes no runtime or findings/merge policy. Scan's separate
 `source-runtime-qualification.py --install-root` composition first runs all seven
@@ -95,7 +99,7 @@ the reviewed member. No general startup-hook, foreign-metadata, namespace, tool,
 stdlib, collision, dependency or RECORD guard is disabled.
 
 The initial 117-case layout inventory retained the original 107 controls and added
-ten exact layout controls. The complete inventory now contains 168 literal controls,
+ten exact layout controls. The complete inventory now contains 169 literal controls,
 including metadata declaration and trusted source-recipe controls. Synthetic tuple
 controls are not original-artifact proof; real
 approved-archive positives and wrong-owner/version/hash/path/body/destination
@@ -185,7 +189,7 @@ Each is checked against its independent workflow SHA256 before execution; unit
 controls additionally bind their complete source inventory. A mutable checkout,
 symlink, wrong digest or unknown recipe cannot replace those committed bytes.
 
-The added recipe accepts only the reviewed local distribution and MCP 1.30.0 pins.
+The recipe accepts only the reviewed local distribution, MCP 1.30.0 and wcmatch 13.0.2 pins.
 Source assembly occurs in the isolated parent, after checking the recorded Linux
 x86_64, CPython 3.12.15 and zlib 1.3 profile. The exact whole-wheel hash must match
 before the wheel joins the original-artifact population. Raw TLS acquisition is
@@ -196,7 +200,8 @@ The trusted staging was merged before the separate lock/Scan adoption change. It
 workflow, auditor, recipe, assembler and policy remain unchanged by adoption; a new
 need to change them requires another governed staging change before use. Original and built
 metadata audits, offline hash installation, standard `pip check` and installed
-version/engine checks remain mandatory. Source controls, relocated private Python
+version/engine checks remain mandatory. A Semgrep version refresh (W1-T19446) changes the
+recipe and the lock together: the recipe accepts one version, so either half alone refuses to install. Source controls, relocated private Python
 checks and inert artifact audits do not qualify the production runner, MCP startup,
 HTTP authentication, repository scans or the pilot.
 

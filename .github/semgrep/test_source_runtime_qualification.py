@@ -159,7 +159,7 @@ class SourceQualificationControls(unittest.TestCase):
         inspect(table)
 
     def healthy_mcp_observations(self):
-        return {"versions": {"semgrep": "1.181.0+remudero.1", "mcp": "1.30.0"},
+        return {"versions": {"semgrep": "1.190.0+remudero.1", "mcp": "1.30.0"},
                 "initialized": True, "upstreamLifespan": True, "languages": True, "shutdown": True,
                 "listenerClosed": True, "disallowedLoopbackDenied": True, "tools": sorted(qualifier.MCP_TOOLS),
                 "localIdentityRead": True, "identityListenerClosed": True, "languageSentinels": True,

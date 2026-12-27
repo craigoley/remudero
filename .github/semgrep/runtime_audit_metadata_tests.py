@@ -14,6 +14,7 @@ import platform
 import os
 import sys
 import tempfile
+import types
 import zipfile
 from unittest.mock import patch
 
@@ -36,6 +37,23 @@ def attach_metadata_cases(case, H):
             self.assertEqual(sys.platform, "linux")
             self.assertEqual(sys.version_info[:2], (3, 12))
             self.assertIs(self.c.provenance["linuxQualification"], False)
+
+        def test_only_the_approved_engine_member_may_pass_the_archive_bound(self):
+            def scan(path, approved, size=1 << 15):
+                fixture, sink = H.wheel("semgrep", files={path: b"\0" * size}), io.BytesIO()
+                with zipfile.ZipFile(io.BytesIO(fixture.raw)) as source, zipfile.ZipFile(sink, "w") as packed:
+                    for info in source.infolist():
+                        packed.writestr(info, source.read(info), zipfile.ZIP_DEFLATED)
+                raw = sink.getvalue()
+                recipe = types.SimpleNamespace(SOURCE_WHEEL_SHA256=hashlib.sha256(raw).hexdigest() if approved else "0" * 64)
+                with patch.multiple(self.p, MAX_ARCHIVE=1 << 14, MAX_ENGINE=1 << 15, _source_recipe=lambda: recipe):
+                    return self.p.scan_wheel(fixture.filename, raw, self.api)
+            engine = "semgrep/bin/semgrep-core"
+            self.assertEqual(scan(engine, True)["name"], "semgrep")
+            for case in ((engine, False), ("semgrep/bin/other", True), (engine, True, (1 << 15) + 1)):
+                with self.assertRaises(self.p.AuditBlocked) as raised:
+                    scan(*case)
+                self.assertEqual(raised.exception.code, "EXPANSION_BOUND")
 
         def test_synthetic_wheel_has_actual_crc_and_byte_correct_record(self):
             fixture = H.wheel("attack", files={"attack/data.txt": b"positive bytes\n"})
@@ -79,7 +97,8 @@ def attach_metadata_cases(case, H):
 
         def recipe_pins(self):
             r = self.recipe()
-            return {"semgrep": (r.SOURCE_VERSION, r.SOURCE_WHEEL_SHA256), "mcp": r.MCP_PIN}
+            return {"semgrep": (r.SOURCE_VERSION, r.SOURCE_WHEEL_SHA256), "mcp": r.MCP_PIN,
+                    "wcmatch": r.WCMATCH_PIN}
 
         def recipe_receipt(self):
             r = self.recipe()
@@ -89,7 +108,7 @@ def attach_metadata_cases(case, H):
                     "wheelSha256": r.SOURCE_WHEEL_SHA256, "buildProfile": dict(r.ASSEMBLY_PROFILE),
                     "builderSha256": r.ASSEMBLER_SHA256, "policySha256": r.POLICY_SHA256,
                     "sourceArchiveSha256": r.SOURCE_ARCHIVE[1], "engineDonorArchiveSha256": r.DONOR_ARCHIVE[1],
-                    "upstreamVersion": "1.181.0", "distributionVersion": r.SOURCE_VERSION, "engineVersion": "1.181.0",
+                    "upstreamVersion": "1.190.0", "distributionVersion": r.SOURCE_VERSION, "engineVersion": "1.190.0",
                     **{k: False for k in ("engineRecompiled", "candidateExecution", "buildHooksExecuted",
                        "networkAccessUsed", "runtimeQualified", "dependencyClosureQualified",
                        "wholeCorpusQualified", "published")}, "pythonProtocolVersionUnchanged": True,
@@ -98,7 +117,7 @@ def attach_metadata_cases(case, H):
         def test_source_recipe_01_exact_pins(self):
             r = self.recipe()
             self.assertTrue(r.select_recipe(self.recipe_pins())["sourceBuilt"])
-            self.assertEqual(r.select_recipe(self.recipe_pins())["cliVersion"], "1.181.0")
+            self.assertEqual(r.select_recipe(self.recipe_pins())["cliVersion"], "1.190.0")
 
         def test_source_recipe_02_legacy_closure(self):
             r = self.recipe()
@@ -118,10 +137,13 @@ def attach_metadata_cases(case, H):
                 pins["mcp"] = pin
                 with self.assertRaisesRegex(r.RecipeBlocked, "^SOURCE_RECIPE_MCP$"):
                     r.select_recipe(pins)
+            for pin in (("8.5.2", r.WCMATCH_PIN[1]), ("13.0.2", "0" * 64), None):
+                with self.assertRaisesRegex(r.RecipeBlocked, "^SOURCE_RECIPE_WCMATCH$"):
+                    r.select_recipe({**self.recipe_pins(), "wcmatch": pin})
 
         def test_source_recipe_05_unknown_version(self):
             r = self.recipe()
-            for version in ("1.181.0", "1.181.0+remudero.2", "1.182.0", None):
+            for version in ("1.190.0", "1.190.0+remudero.2", "1.191.0", None):
                 with self.assertRaisesRegex(r.RecipeBlocked, "^RUNTIME_RECIPE$"):
                     r.select_recipe({"semgrep": (version, r.SOURCE_WHEEL_SHA256)})
 
@@ -145,8 +167,8 @@ def attach_metadata_cases(case, H):
             parent = pathlib.Path(self.p.__file__).parent
             r.verify_code_bytes((parent / "prepare-source-build.py").read_bytes(),
                                 (parent / "source-build-policy.json").read_bytes())
-            self.assertEqual(r.ASSEMBLER_SHA256, "96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274")
-            self.assertEqual(r.POLICY_SHA256, "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a")
+            self.assertEqual(r.ASSEMBLER_SHA256, "2c5dfb711d40ead30ab57a862d1d993afe4440e1fa1ffba3c9f188fe18f717ae")
+            self.assertEqual(r.POLICY_SHA256, "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4")
             with patch.object(self.p, "_regular", return_value=H.payload(self.c)):
                 with self.assertRaises(self.p.AuditBlocked) as raised:
                     self.p._source_recipe()
@@ -166,7 +188,7 @@ def attach_metadata_cases(case, H):
             r = self.recipe()
             builder = pathlib.Path(self.p.__file__).with_name("prepare-source-build.py").read_bytes()
             with patch.object(r, "_regular", side_effect=lambda path, limit:
-                              builder if path.name == "prepare-source-build.py" else b'{"dependencyPatch":"waiver"}'):
+                              builder if path.name == "prepare-source-build.py" else b'{"dependencyPatches":"waiver"}'):
                 with self.assertRaisesRegex(r.RecipeBlocked, "^SOURCE_POLICY_HASH$"):
                     r.load_assembler()
 
@@ -175,7 +197,8 @@ def attach_metadata_cases(case, H):
             builder, policy = r.load_assembler()
             self.assertEqual(builder.POLICY_SHA256, r.POLICY_SHA256)
             self.assertEqual(policy["distributionVersion"], r.SOURCE_VERSION)
-            self.assertEqual(policy["dependencyPatch"], {"from": "mcp==1.29.0", "to": "mcp==1.30.0"})
+            self.assertEqual(policy["dependencyPatches"], [{"from": "mcp==1.29.0", "to": "mcp==1.30.0"},
+                                                           {"from": "wcmatch~=8.3", "to": "wcmatch==13.0.2"}])
             self.assertNotIn("semgrep", sys.modules)
 
         def test_source_recipe_12_exact_profile(self):
@@ -236,29 +259,29 @@ def attach_metadata_cases(case, H):
 
         def test_source_recipe_20_fixed_raw_inputs(self):
             r = self.recipe()
-            self.assertEqual(r.SOURCE_ARCHIVE, ("semgrep-1.181.0.tar.gz", "4c0905288ccf9ee5330e766f1c677a31642a4cc0aac5a95097e7563f3f3a92fa"))
-            self.assertEqual(r.DONOR_ARCHIVE[1], "c142ec04a2ed144970cb0a92f6877651dd3c088505eec737bb7f4db7ae5f0ffa")
+            self.assertEqual(r.SOURCE_ARCHIVE, ("semgrep-1.190.0.tar.gz", "fd5ce38bb72040db2abd2c90345342120084f121de451f1a18dc91bda112a699"))
+            self.assertEqual(r.DONOR_ARCHIVE[1], "6a93bd55b979c9bbb9297bc30d6df287e38ddb77fc4102ea03247075d751cadb")
             self.assertNotIn("+remudero", r.DONOR_ARCHIVE[0])
 
         def test_source_recipe_21_version_layers(self):
             r = self.recipe()
             recipe = r.select_recipe(self.recipe_pins())
-            self.assertEqual(recipe["distributionVersion"], "1.181.0+remudero.1")
-            self.assertEqual(recipe["cliVersion"], "1.181.0")
-            self.assertEqual(recipe["engineSha256"], "14f4b18720d881156bc0cc507b19130aa8d8db0882a5a479fb3919aadefca857")
+            self.assertEqual(recipe["distributionVersion"], "1.190.0+remudero.1")
+            self.assertEqual(recipe["cliVersion"], "1.190.0")
+            self.assertEqual(recipe["engineSha256"], "71d358f17dded0321e3d1abd45184932b77ba3f77b89648036dc3e7a94b542e6")
             self.assertEqual(r.select_recipe({"semgrep": ("1.180.0", "a" * 64)})["cliVersion"], "1.180.0")
 
         def test_source_recipe_22_new_metadata_graph(self):
             # Metadata-only positive; this synthetic wheel is NOT the approved
             # source-built artifact and cannot satisfy its whole SHA binding.
-            fixture = H.wheel("semgrep", "1.181.0+remudero.1", ["mcp==1.30.0"])
+            fixture = H.wheel("semgrep", "1.190.0+remudero.1", ["mcp==1.30.0"])
             before = fixture.raw
             self.positive(fixture, H.wheel("mcp", "1.30.0"))
             self.blocked("DEPENDENCY_CLOSURE", fixture, H.wheel("mcp", "1.29.0"))
             self.assertEqual(fixture.raw, before)
 
         def test_source_recipe_23_original_donor_graph(self):
-            fixture = H.wheel("semgrep", "1.181.0", ["mcp==1.29.0"])
+            fixture = H.wheel("semgrep", "1.190.0", ["mcp==1.29.0"])
             before = fixture.raw
             self.positive(fixture, H.wheel("mcp", "1.29.0"))
             self.blocked("DEPENDENCY_CLOSURE", fixture, H.wheel("mcp", "1.30.0"))

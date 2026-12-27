@@ -23,10 +23,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROFILE = {"python": "3.12.15", "platform": "linux", "machine": "x86_64", "zlib": "1.3"}
 AUDIT_SOURCES = {
-    "runtime-compatibility-audit.py": "20d9df86414f802954d0600d01f47f9125f7787cc9277a1a7a0abf8c2ca5586c",
-    "runtime_source_recipe.py": "6d1d2cc20e1a2fe225f913d9df815771b4e047c872bdaabbb59eceea52bcb35d",
-    "prepare-source-build.py": "96eb19457f4799979e691459ad19ba761ab498d6576470db7c77eb5708171274",
-    "source-build-policy.json": "5cf435e3bb81a52e1583ea00008d0e46a3c0ec64d920fe6720d59f88870bd83a",
+    "runtime-compatibility-audit.py": "3669f7295b7afe57a16a2989751dfcb90b1db9a7b8aab0e2a0da38cbaa64bf3a",
+    "runtime_source_recipe.py": "4824ef7a88ed5d4b41166ea66d9317cc9c8376a4dddaf0466494bd398c63ec49",
+    "prepare-source-build.py": "2c5dfb711d40ead30ab57a862d1d993afe4440e1fa1ffba3c9f188fe18f717ae",
+    "source-build-policy.json": "11298b5abb9ca8f75dcc03b5268f15aee5aff14007aa62c1ff8d6beb623dcbb4",
 }
 PHASES = ("unit", "download", "original", "build", "built", "install", "verify")
 PHASE_SECONDS = {"unit": 180, "download": 300, "original": 90, "build": 180,
@@ -239,7 +239,7 @@ def validate_language_response(response):
 
 def validate_mcp_observations(observed):
     need(type(observed) is dict, "MCP_OBSERVATIONS_UNKNOWN")
-    need(observed.get("versions") == {"semgrep": "1.181.0+remudero.1", "mcp": "1.30.0"},
+    need(observed.get("versions") == {"semgrep": "1.190.0+remudero.1", "mcp": "1.30.0"},
          "MCP_INSTALLED_IDENTITY")
     for name in ("initialized", "upstreamLifespan", "languages", "shutdown", "listenerClosed",
                  "disallowedLoopbackDenied", "localIdentityRead", "identityListenerClosed", "languageSentinels"):
@@ -309,7 +309,7 @@ async def probe_installed_mcp(root):
     prefix = pathlib.Path(sys.prefix).resolve()
     need(prefix == root / "runtime-env" and sys.flags.isolated, "MCP_PRIVATE_INSTALLED_PREFIX")
     versions = {name: importlib.metadata.version(name) for name in ("semgrep", "mcp")}
-    need(versions == {"semgrep": "1.181.0+remudero.1", "mcp": "1.30.0"}, "MCP_INSTALLED_IDENTITY")
+    need(versions == {"semgrep": "1.190.0+remudero.1", "mcp": "1.30.0"}, "MCP_INSTALLED_IDENTITY")
     for name in versions:
         need(pathlib.Path(importlib.metadata.distribution(name).locate_file(name + "/__init__.py"))
              .resolve().is_relative_to(prefix), "MCP_IMPORT_OUTSIDE_PREFIX")
