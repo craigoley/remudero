@@ -5377,10 +5377,10 @@ export function evaluateDenyFloor(obs: {
 /** W1-T16452: on darwin, grant unix-socket binds under `workerTmpdir` and nowhere else. Every other platform gets the
  * input back: the SDK ignores `allowUnixSockets` on Linux, and `allowAllUnixSockets` would open every socket. */
 function grantWorkerTmpdirUnixSockets(settings: unknown, workerTmpdir: string | undefined, platform: NodeJS.Platform): unknown {
-  if (platform !== "darwin" || workerTmpdir === undefined) return settings;
   const policy = settings as { sandbox?: { network?: Record<string, unknown> } } | null;
-  if (!policy?.sandbox) return settings;
-  return { ...policy, sandbox: { ...policy.sandbox, network: { ...policy.sandbox.network, allowUnixSockets: [workerTmpdir] } } };
+  const sandbox = policy?.sandbox;
+  if (platform !== "darwin" || workerTmpdir === undefined || !sandbox) return settings;
+  return { ...policy, sandbox: { ...sandbox, network: { ...sandbox.network, allowUnixSockets: [workerTmpdir] } } };
 }
 
 /** Render the committed worker-settings TEMPLATE into a concrete settings file, returning its path. The template ships
@@ -5403,7 +5403,8 @@ export function renderWorkerSettings(opts: {
     if ((parsed as { sandbox?: { network?: { allowAllUnixSockets?: unknown } } } | null)?.sandbox?.network?.allowAllUnixSockets === true) {
       throw new WorkerSettingsError("`sandbox.network.allowAllUnixSockets` must not be true, so this settings file is not rendered.");
     }
-    const granted = grantWorkerTmpdirUnixSockets(parsed, opts.workerTmpdir, opts.platform ?? process.platform);
+    const platform = opts.platform ?? process.platform; // the spawn re-grants from the child's own env
+    const granted = grantWorkerTmpdirUnixSockets(parsed, opts.workerTmpdir ?? claudeScratchRoot({ platform }) ?? undefined, platform);
     if (granted !== parsed) rendered = JSON.stringify(granted, null, 2);
   } catch (error) {
     if (runtimeInstanceRegistryPrivateFile() !== undefined) throw new InstanceRegistryRuntimeError("worker_policy_unqualified");

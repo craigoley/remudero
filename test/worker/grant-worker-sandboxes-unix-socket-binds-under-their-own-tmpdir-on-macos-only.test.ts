@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { WorkerSettingsError, validateWorkerSettings } from "#src/lib/settings.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { createClaudeExecutableCache, renderWorkerSettings, spawnWorker, type SpawnWorkerArgs } from "#src/lib/worker.js";
+import { claudeScratchRoot } from "#src/lib/worker-scratch.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const TEMPLATE = join(REPO_ROOT, "settings", "worker.json");
@@ -40,7 +41,9 @@ test("a darwin render grants unix-socket binds under the worker TMPDIR only", (t
   assert.doesNotThrow(() => validateWorkerSettings(granted));
 
   assert.equal(render(dir, "linux.json", { platform: "linux", workerTmpdir }), plain, "linux writes no unix-socket key");
-  assert.equal(render(dir, "untold.json", { platform: "darwin" }), plain, "no TMPDIR, no grant");
+  // No caller in src passes `workerTmpdir`: the default is what a production render grants.
+  const untold = JSON.parse(render(dir, "untold.json", { platform: "darwin" })) as Rendered;
+  assert.deepEqual(untold.sandbox.network.allowUnixSockets, [claudeScratchRoot({ platform: "darwin" })]);
 });
 
 /** The settings the SDK is handed by a real `spawnWorker`, with a fake SDK and no keychain read. */
