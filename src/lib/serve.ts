@@ -3827,7 +3827,10 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   // W1-T9508, memory tier 2: the read-model worker and board projection exit while a memory-deferred handoff waits;
   // serve answers from held bodies with their as-of. `pause` is a non-blocking `stop` that also pauses a pending
   // respawn. Each thread's heap is read BEFORE exit, so the reply sizes what was shed.
+  // W1-T19390: asked before every fork, so no analytics refresh of this generation runs beside its successor's start.
+  const analyticsCaches = [analyticsCache, ...routeAssembly.instanceAnalyticsCaches];
   const shedWorkers = async (): Promise<WorkerShedOutcome> => {
+    for (const cache of analyticsCaches) cache.pause();
     const before = liveThreads();
     const heaps = await Promise.all(before.map((worker) => readWorkerHeaps([worker], WORKER_SHED_HEAP_READ_MS)));
     await Promise.all([readModel?.pause?.(), deps.boardSnapshotSource?.pause?.()]);
@@ -3866,6 +3869,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     restoreWorkers: (reason) => {
       readModel?.resume?.();
       deps.boardSnapshotSource?.resume?.();
+      for (const cache of analyticsCaches) cache.resume();
       deps.log?.("serve.workers_restored", { reason });
     },
     probes: [planLoadedProbe(() => deps.board.plan, consoleSha), githubAuthProbe(() => githubAuth.settled), gatewayPrimedProbe(github), readModelWarmProbe(readModel)],

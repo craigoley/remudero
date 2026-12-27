@@ -183,7 +183,7 @@ const PLAN_IDS = ["W1-T24", "W1-T395", "W1-T999", "W1-T413", "W1-T400"];
 
 /** A real `Plan` over those ids — `projectPlan` takes the loader's shape, not a bare array. */
 function planOfIds(tag: string): Plan {
-  const dir = mkdtempSync(join(tmpdir(), `drain-gateway-plan-${tag}-`));
+  const dir = mkdtempSync(join(tmpdir(), `rmd-drain-gateway-plan-${tag}-`));
   const f = join(dir, "tasks.yaml");
   writeFileSync(
     f,

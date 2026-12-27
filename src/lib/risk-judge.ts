@@ -564,6 +564,49 @@ export function scrubRiskJudgeText(text: string): RiskJudgeScrubResult {
   return { text: scrubRiskJudgeString(text, findings), findings: [...findings] };
 }
 
+/** W1-T19380 -- what the credential rule found in a change's own added lines. */
+interface AddedCredentialScan {
+  /** `path:line` of each hit; the value itself is never kept. */
+  places: string[];
+  /** Files whose added lines were not seen: GitHub sent no patch, or the view was cut at its cap. */
+  unread: number;
+  cut: boolean;
+}
+
+/** W1-T19380 -- the credential rule over the ADDED lines of the whole diff. The rule above sees only what a judge is given,
+ *  and most rulings are made on the description alone: #24584 was stopped at one head and let go at the next, which had only
+ *  taken main in, because the description tier answered 0.6 and then 0.7. This asks no model, so no confidence decides it. */
+export function scanAddedLinesForCredentials(view: RiskJudgeChangeView): AddedCredentialScan {
+  const places: string[] = [];
+  let unread = 0;
+  for (const file of view.files) {
+    if (file.patch === undefined) {
+      if (file.additions > 0) unread++;
+      continue;
+    }
+    let line = 0;
+    for (const text of file.patch.split("\n")) {
+      const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(text);
+      if (hunk) line = Number(hunk[1]);
+      else if (text.startsWith("+")) {
+        if (scrubRiskJudgeText(text.slice(1)).findings.length > 0) places.push(`${file.path}:${line}`);
+        line++;
+      } else if (text.startsWith(" ")) line++;
+    }
+  }
+  return { places, unread, cut: view.truncated };
+}
+
+const addedCredentialVerdict = (places: readonly string[]): RiskJudgeVerdict => ({
+  verdict: "high",
+  confidence: 1,
+  gateConsequence: "STOP",
+  reasons: [
+    `deterministic security finding: this change adds a credential-shaped value at ${places.join(", ")}; autonomous landing is not permitted. ` +
+      "If the value is real, revoke it. If it is made up, write it so that it no longer has a credential's shape.",
+  ],
+});
+
 function scrubRiskJudgeValue(value: unknown, findings: Set<RiskJudgeScrubFinding>): unknown {
   if (typeof value === "string") return scrubRiskJudgeString(value, findings);
   if (Array.isArray(value)) return value.map((item) => scrubRiskJudgeValue(item, findings));
@@ -1488,6 +1531,9 @@ export interface RiskJudgeOrchestratorDeps extends RiskJudgeDeps {
    *  {@link needsDiffTier} names is judged a second time with the diff in the input, and the second verdict
    *  decides. Omitted (the default), the description-tier verdict stands exactly as before. */
   diffSource?: RiskJudgeDiffSource;
+  /** W1-T19380 -- the change's whole view, for the credential rule. It is read before every ruling, whatever tier decides, so a
+   *  caller passes the read it already shares with `diffSource`. Every caller that judges a pull request passes it. */
+  wholeChange?: () => RiskJudgeChangeView | Promise<RiskJudgeChangeView>;
   computedFacts?: () => Promise<RiskJudgeComputedFacts>;
   /** W1-T19178 — files of the judged head as text; a path absent from the result is not in the head. Wired, an objection
    *  that names no fault is looked at again with the code it lacks. Omitted, it stands as it is. */
@@ -1684,7 +1730,20 @@ export async function runRiskJudge(
     input = boundRiskJudgePlanText(boundRiskJudgeComputedFacts(input, deps.diffSource.inputBudgetChars), deps.diffSource.inputBudgetChars);
   }
   const digest = input.planContextDigest === undefined ? {} : { plan_context_digest: input.planContextDigest };
-  const tier1 = await assessRisk(input, deps);
+  let scan: AddedCredentialScan | undefined;
+  let scanFields: Record<string, unknown> = {};
+  if (deps.wholeChange !== undefined) {
+    try {
+      scan = scanAddedLinesForCredentials(await deps.wholeChange());
+      if (scan.unread > 0 || scan.cut) scanFields = { credential_scan_unread_files: scan.unread, credential_scan_cut: scan.cut };
+    } catch (error) {
+      // Not a clean scan, and the row says so. The judge reads the same view, so its ruling is unavailable for the same cause.
+      scanFields = { credential_scan_unread: scrubRiskJudgeText(String((error as Error)?.message ?? error)).text };
+    }
+    if (deps.signal?.aborted) return cancelledRiskJudgeResult();
+  }
+  const added = scan !== undefined && scan.places.length > 0 ? addedCredentialVerdict(scan.places) : undefined;
+  const tier1 = added ?? await assessRisk(input, deps);
   if (deps.signal?.aborted) return cancelledRiskJudgeResult();
   // W1-T7724, W1-T17149: a verdict needsDiffTier names is judged again with the diff; the second verdict decides.
   let verdict = tier1;
@@ -1706,7 +1765,7 @@ export async function runRiskJudge(
     }
   }
   let look: ObjectionLook | undefined;
-  if (deps.diffSource !== undefined && deps.headFiles !== undefined && verdict.availability !== "unavailable" &&
+  if (added === undefined && deps.diffSource !== undefined && deps.headFiles !== undefined && verdict.availability !== "unavailable" &&
     planRiskJudgeAction(verdict, config).kind === "escalate") {
     look = await settleObjection(input, verdict, evidence, { ...deps, diffSource: deps.diffSource, headFiles: deps.headFiles }, config);
     if (deps.signal?.aborted) return cancelledRiskJudgeResult();
@@ -1744,7 +1803,8 @@ export async function runRiskJudge(
     reason: action.reason,
     // W1-T7724: which evidence decided. A diff-tier row also carries the description-tier verdict it replaced
     // and what the diff showed; ONE row per judgment, so readers of the decision per head are unchanged.
-    evidence_tier: evidenceTier,
+    evidence_tier: added === undefined ? evidenceTier : "credential-scan",
+    ...scanFields,
     ...(evidence === undefined
       ? {}
       : {
@@ -1777,7 +1837,7 @@ export async function runRiskJudge(
   // W1-T4672: the typed-choice call runs IN SHADOW here — after the session judge's own
   // decision is final and ledgered, never before it, so a typed-shadow failure (rejection
   // or thrown error, both caught inside the helper) can never delay or alter `action`.
-  if (deps.typedJudge) {
+  if (deps.typedJudge && added === undefined) {
     await runTypedRiskJudgmentShadow(deps.typedJudge, input, verdict, log);
   }
 

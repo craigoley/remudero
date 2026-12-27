@@ -133,8 +133,10 @@ test("acceptance 1 (wired): autoTriageCheck's decision is byte-identical with an
   const { config, cleanup } = fixtureConfig();
   try {
     const policy = loadDefaultPolicy();
-    const withExplicitEmpty = await autoTriageCheck({ config, policy, ratifications: new Map() });
-    const withDefault = await autoTriageCheck({ config, policy });
+    // The fixture's own feedback, never the checkout's: that queue is re-read from a fetched origin/main,
+    // so a filing that lands between the two calls made them differ (observed 2026-12-27, #24714).
+    const withExplicitEmpty = await autoTriageCheck({ config, feedbackRoot: config.root, policy, ratifications: new Map() });
+    const withDefault = await autoTriageCheck({ config, feedbackRoot: config.root, policy });
     assert.deepEqual(withExplicitEmpty, withDefault);
   } finally {
     cleanup();
