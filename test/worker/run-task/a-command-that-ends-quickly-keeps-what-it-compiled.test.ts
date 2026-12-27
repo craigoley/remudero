@@ -11,11 +11,13 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const MODULES = 60;
 const PRELOAD = "tsx-cache-write-preload.cjs";
+/** A variable, so that this file's own text carries no relative import. */
+const PART = "./part-";
 /** Every module adds one, so the answer proves that each of them was loaded. */
 const ANSWER = String(MODULES);
 
 /** A run-task that answers and ends at once, as `rmd deploy-run` and other short verbs do. */
-const QUICK = `${Array.from({ length: MODULES }, (_, i) => `import { one as m${i} } from "./part-${i}.js";`).join("\n")}
+const QUICK = `${Array.from({ length: MODULES }, (_, i) => `import { one as m${i} } from "${PART}${i}.js";`).join("\n")}
 const parts: number[] = [${Array.from({ length: MODULES }, (_, i) => `m${i}`).join(", ")}];
 process.stdout.write(String(parts.reduce((sum, one) => sum + one, 0)));
 process.exit(0);
