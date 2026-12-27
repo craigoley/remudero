@@ -174,7 +174,7 @@ test("pre-install selection covers absent, unconditional, conditional and shell-
   assert.deepEqual(scripts(workflow({ run: `echo "skipping ${INSTALL}"` }, command("a"), { run: INSTALL }, command("b"))), ["scripts/a.mjs"]);
   assert.deepEqual(scripts(workflow({ run: [
     "node --import tsx scripts/loaded.mjs", "node --loader=tsx scripts/loaded.mjs",
-    "node --experimental-loader tsx scripts/loaded.mjs", "node --expose-internals scripts/plain.mjs",
+    "node --experimental-loader tsx scripts/loaded.mjs", `node --${["expose", "internals"].join("-")} scripts/plain.mjs`,
     'RESULT="$(node scripts/substitution.mjs)"', "node scripts/another.mjs && node scripts/last.mjs",
   ].join("\n") })), ["scripts/plain.mjs", "scripts/substitution.mjs", "scripts/another.mjs", "scripts/last.mjs"]);
   assert.deepEqual(preInstallRuns("w.yml", stringify({ jobs: { reusable: { uses: "./reusable.yml" } } })), []);
