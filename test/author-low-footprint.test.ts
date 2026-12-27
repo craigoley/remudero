@@ -5,9 +5,18 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {captureStepSync} from '#scripts/lib/author-step-capture.mjs';
 
 const subject = '#scripts/lib/author-low-footprint.mjs';
+type AuthorModule = {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
+type CaptureStep = (file: string, args: string[], opts: object) => object;
+async function loadAuthor() {
+  const authorPath = '#scripts/preflight-author.mjs';
+  return await import(authorPath) as AuthorModule;
+}
+async function loadCapture() {
+  const capturePath = '#scripts/lib/author-step-capture.mjs';
+  return (await import(capturePath) as {captureStepSync: CaptureStep}).captureStepSync;
+}
 const {lowFootprintOptions, lowFootprintSandbox, nativeAuthorCommand, runLowFootprintAuthor} = await import(subject) as {
   lowFootprintOptions: (args: string[]) => {scratchBytes: number; minimumFreeBytes: number; files: string[]};
   lowFootprintSandbox: (path: string) => string;
@@ -137,9 +146,8 @@ test('low-footprint modeled image lifecycle verifies capacity and identity befor
 
 test('low-footprint portable workflow keeps native test failures and incomplete output refused', async t => {
   const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
-  const authorPath = '#scripts/preflight-author.mjs', capturePath = '#scripts/lib/author-step-capture.mjs';
-  const author = await import(authorPath) as {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
-  const {captureStepSync} = await import(capturePath) as {captureStepSync: (file: string, args: string[], opts: object) => object};
+  const author = await loadAuthor();
+  const captureStepSync = await loadCapture() as (file: string, args: string[], opts: object) => {stdout: string};
   for (const kind of ['pass', 'fail', 'incomplete', 'skipped', 'changed', 'cleanup-failed', 'capture-threw']) {
     const f = makeRuntimeFixture(kind === 'fail'); t.after(() => f.cleanup());
     const volume = mkdtempSync(join(tmpdir(), 'rmd-lf-portable-'));
@@ -157,7 +165,7 @@ test('low-footprint portable workflow keeps native test failures and incomplete 
         assert.ok(argv.includes('--max-old-space-size=512'));
         assert.equal((opts as {env: {NODE_OPTIONS: string}}).env.NODE_OPTIONS, '--max-old-space-size=512');
         if (kind === 'capture-threw') throw new Error('fixture capture unavailable');
-        const result = captureStepSync(argv[2]!, argv.slice(3), opts) as {stdout: string};
+        const result = captureStepSync(argv[2]!, argv.slice(3), opts);
         if (kind === 'changed') {
           writeFileSync(join(f.dir, 'src/changed.ts'), 'export const changed = true;\n');
           f.git('add', 'src/changed.ts'); f.git('commit', '-m', 'test: changed during validation');
@@ -179,8 +187,7 @@ test('low-footprint portable workflow keeps native test failures and incomplete 
 test('low-footprint author never uses an unslotted fallback after capacity refusal', async t => {
   const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
   const f = makeRuntimeFixture(); t.after(() => f.cleanup());
-  const authorPath = '#scripts/preflight-author.mjs';
-  const author = await import(authorPath) as {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
+  const author = await loadAuthor();
   let images = 0, released = 0;
   assert.equal(await runLowFootprintAuthor(args, {root: f.dir, platform: 'darwin', ...author,
     publicationIdentity: author.authorPublicationIdentity, commitTrailers: author.authorCommitTrailers,
@@ -196,8 +203,7 @@ type Verdict = {state: string; message: string};
 async function driveTrailerGate(t: {after: (fn: () => void) => void}, deps: {publication?: Verdict; trailers?: unknown}, withJudge = true) {
   const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
   const f = makeRuntimeFixture(); t.after(() => f.cleanup());
-  const authorPath = '#scripts/preflight-author.mjs';
-  const author = await import(authorPath) as {authorEnvironment: Function; completeTestResult: Function};
+  const author = await loadAuthor();
   const calls: string[] = [], seen: object[] = [];
   const volume = mkdtempSync(join(tmpdir(), 'rmd-lf-trailers-'));
   t.after(() => rmSync(volume, {recursive: true, force: true}));
@@ -247,8 +253,8 @@ test('W1-T16439 criterion 2: low-footprint takes its commit-trailer verdict from
 test('W1-T16439 criterion 3: low-footprint still reaches scoped-pass when publication identity and commit trailers both pass', async t => {
   const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
   const f = makeRuntimeFixture(); t.after(() => f.cleanup());
-  const authorPath = '#scripts/preflight-author.mjs';
-  const author = await import(authorPath) as {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
+  const author = await loadAuthor();
+  const captureStepSync = await loadCapture();
   const volume = mkdtempSync(join(tmpdir(), 'rmd-lf-trailer-pass-'));
   t.after(() => rmSync(volume, {recursive: true, force: true}));
   const passed = {state: 'passed', message: 'fixture trailers ok'};
@@ -265,7 +271,7 @@ test('W1-T16439 criterion 3: low-footprint still reaches scoped-pass when public
       makeScratch: () => ({dir: volume, volume, imageBytes: 0, writableCapacityBytes: 32 * 1024 ** 2,
         release: () => rmSync(volume, {recursive: true})}),
       capture: (_file: string, argv: string[], opts: object) =>
-        (captureStepSync as (file: string, args: string[], opts: object) => object)(argv[2]!, argv.slice(3), opts),
+        captureStepSync(argv[2]!, argv.slice(3), opts),
     });
   } finally { console.log = log; }
   assert.equal(status, 0);
