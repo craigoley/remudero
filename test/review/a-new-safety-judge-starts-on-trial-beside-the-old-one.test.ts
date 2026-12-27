@@ -121,6 +121,16 @@ test("W1-T19191 criterion 4: a missed confirmed fault or more false alarms bring
   assert.equal(withoutLearnedJudge({ ...state, learned: learned() }, false, ago(0)).barredLimit, undefined);
 });
 
+test("W1-T19191 criterion 3: a good trial ends with the learned judge live, and a later week keeps it", async (t) => {
+  const { location, store, run } = host(t, { learned: learned() });
+  writeFileSync(join(location.stateDir, "ledger.ndjson"), pairs(TRIAL_MIN_PAIRS).map((row) => JSON.stringify({ ...row, ts: ago(2) }) + "\n").join(""));
+  await run(() => HIGH, 95);
+  const { learned: now } = store.readState();
+  assert.deepEqual([now?.phase, now?.name, now?.since], ["live", "limit 0.6", ago(20)]);
+  await run(() => HIGH, 95);
+  assert.equal(store.readState().learned?.phase, "live");
+});
+
 /** A checkout's store with one learned judge, 48 healthy changes and one confirmed fault. */
 function host(t: TestContext, state: Partial<ExamState>) {
   const root = mkdtempSync(join(tmpdir(), "rmd-risk-trial-"));
