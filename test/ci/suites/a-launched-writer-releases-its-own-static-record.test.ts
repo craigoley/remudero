@@ -84,7 +84,7 @@ test("W1-T19092 criterion 2: a normal exit releases the launched record and a si
   assert.equal(row.name, row.requested);
   assert.deepEqual(readdirSync(f.dir), [row.name]);
   assert.deepEqual(JSON.parse(readFileSync(join(f.dir, row.name), "utf8")), row.record);
-  assert.match(killed.stderr, /"step":"test_slot.static_record_kept"/);
+  assert.ok(killed.stderr.includes(`static-record-launch: kept ${row.name} after child ${row.pid} died from SIGKILL`), killed.stderr);
 });
 
 test("W1-T19092 criterion 3: a foreign record under the chosen name is not removed by the launcher", t => {
@@ -215,8 +215,10 @@ test("the CLI reports usage and an unavailable executable with distinct statuses
   const usage = f.run(["--import", loader, launcher]);
   assert.equal(usage.status, 2);
   assert.match(usage.stderr, /usage: static-record-launch/);
-  const failed = f.run(["--import", loader, launcher, "--", join(f.dir, "missing")]);
+  const missing = join(f.dir, "missing");
+  const failed = f.run(["--import", loader, launcher, "--", missing]);
   assert.equal(failed.status, 127);
-  assert.match(failed.stderr, /"step":"test_slot.static_launch_failed"/);
+  assert.ok(failed.stderr.includes(`static-record-launch: could not start ${JSON.stringify(missing)}`), failed.stderr);
+  assert.match(failed.stderr, /ENOENT/);
   assert.deepEqual(readdirSync(f.dir), []);
 });

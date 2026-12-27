@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, statSync, unlinkSync, type Stats } from "node:fs";
 import { constants as osConstants, hostname } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const TEST_SLOT_DIR_ENV = "RMD_TEST_SLOT_DIR";
 export const TEST_SLOT_PARENT_ENV = "RMD_TEST_SLOT_PARENT";
@@ -95,7 +96,7 @@ export async function spawnWithStaticRecordName(
     const child = spawn(file, args, { cwd, env: childEnv, shell: false, stdio: "inherit" });
     const [status, signal] = await once(child, "exit") as [number | null, NodeJS.Signals | null];
     if (signal !== null) {
-      log(JSON.stringify({ step: "test_slot.static_record_kept", name, pid: child.pid, signal }));
+      log(`static-record-launch: kept ${name} after child ${child.pid} died from ${signal}`);
       return 128 + osConstants.signals[signal];
     }
     if (dir && child.pid !== undefined && status !== null) {
@@ -108,7 +109,7 @@ export async function spawnWithStaticRecordName(
     }
     return status ?? 1;
   } catch (error) {
-    log(JSON.stringify({ step: "test_slot.static_launch_failed", file, error: String(error) }));
+    log(`static-record-launch: could not start ${JSON.stringify(file)}: ${String(error)}`);
     return 127;
   }
 }
@@ -121,4 +122,6 @@ async function main([separator, file, ...args]: string[]): Promise<number> {
   return spawnWithStaticRecordName(file, args);
 }
 
-if (import.meta.main) void main(process.argv.slice(2)).then(status => { process.exitCode = status; });
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  void main(process.argv.slice(2)).then(status => { process.exitCode = status; });
+}
