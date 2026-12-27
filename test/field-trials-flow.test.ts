@@ -232,11 +232,11 @@ function repoStore(pulls: RawPull[], opts: { commits?: Record<string, string>; d
 }
 
 function sumStage(snapshot: FieldTrialsFlowSnapshot, label: string, stage: string) {
-  const out = { denominator: 0, reached: 0, missingJoin: 0, censored: 0, humanTouched: 0, missingReasons: {} as Record<string, number> };
+  const out = { denominator: 0, reached: 0, missingJoin: 0, censored: 0, humanReviewed: 0, missingReasons: {} as Record<string, number> };
   for (const [key, partition] of Object.entries(snapshot.families.funnel)) {
     if (!key.startsWith(`${label}|`)) continue;
     const cell = partition.cells.stages[stage]!;
-    for (const field of ["denominator", "reached", "missingJoin", "censored", "humanTouched"] as const) out[field] += cell[field];
+    for (const field of ["denominator", "reached", "missingJoin", "censored", "humanReviewed"] as const) out[field] += cell[field];
     for (const [reason, n] of Object.entries(cell.missingReasons)) out.missingReasons[reason] = (out.missingReasons[reason] ?? 0) + n;
   }
   return out;
@@ -471,6 +471,23 @@ test("field trials distinguish merge deployment verification and censored work",
     caseFiles: [caseFileFor("T1-deployed", "T1-deployed-run-1", "T1-deployed-asg", 31, T(10))] });
   const joined = sumStage(verified, "core", "verified");
   assert.deepEqual([joined.reached, joined.missingReasons], [1, { "case-file-missing": 1 }], "only the case-file join verifies a task");
+});
+
+test("W1-T19294: the funnel counts a person's GitHub review and never counts a hand command", () => {
+  const { sources, github } = deployScenario();
+  const core = sources.find((source) => source.label === "core")!;
+  const command = { ...core.ledger.rows.find((item) => item.taskId === "T1-deployed")!, step: "cli.invoked", ts: T(1), actor: "operator" };
+  const withCommand = sources.map((source) => source === core
+    ? { ...source, ledger: { ...source.ledger, rows: [...source.ledger.rows, command] } } : source);
+  const before = buildFieldTrialsFlowSnapshot({ asOf: T(10), sources: withCommand, github });
+  for (const partition of Object.values(before.families.funnel)) for (const [stage, cell] of Object.entries(partition.cells.stages)) {
+    assert.deepEqual([stage, cell.humanReviewed, cell.humanTouched], [stage, 0, null], "a touch by command is not recorded, which is not a count of 0");
+  }
+  const reviewed = structuredClone(github);
+  const pull = Object.values(reviewed.repos).flatMap((store) => Object.values(store.pulls)).find((item) => item.number === 31)!;
+  pull.detail = detail({ reviews: { total: 1, human: 1, changesRequested: 0, approvals: 1, truncated: false } });
+  const after = buildFieldTrialsFlowSnapshot({ asOf: T(10), sources: withCommand, github: reviewed });
+  assert.deepEqual(["pr", "review", "merge", "deployment"].map((stage) => sumStage(after, "core", stage).humanReviewed), [0, 1, 1, 1]);
 });
 
 test("field trials adoption separates source merge from served model exposure", () => {

@@ -138,6 +138,8 @@ function validateEscalationOptionKinds(e: Escalation): void {
 export interface Escalation {
   class: EscalationClass;
   taskId: string;
+  /** Earlier task IDs for matching open issues in the same repository. */
+  taskIdAliases?: readonly string[];
   runId?: string;
   /** Short human summary; becomes the issue title. */
   summary: string;
@@ -1624,6 +1626,7 @@ function matchesHeadDimension(e: EscalationDedupKey, candidate: string | undefin
 export interface EscalationDedupKey {
   class: EscalationClass;
   taskId: string;
+  taskIdAliases?: readonly string[];
   summary: string;
   detail: string;
   headSha?: string;
@@ -1729,12 +1732,14 @@ export function matchDuplicateEscalation(e: EscalationDedupKey, open: OpenIssue[
   const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
   return open.find((issue) => {
     const body = normalizeCandidateBody(escalationBodyInLegacyOrder(issue.body ?? ""));
-    if (TASK_LINE_RE.exec(body)?.[1] !== e.taskId) return false;
+    const taskId = TASK_LINE_RE.exec(body)?.[1];
+    if (taskId === undefined || (taskId !== e.taskId && e.taskIdAliases?.includes(taskId) !== true)) return false;
+    const key = taskId === e.taskId ? e : { ...e, taskId };
     if (prRef) {
       // W1-T195: taskId + PR must match; head/cause veto only when both values exist and disagree.
       if (candidatePrRef(issue.title, body) !== prRef) return false;
       const candidateHead = HEAD_SHA_LINE_RE.exec(body)?.[1];
-      if (matchesHeadDimension(e, candidateHead, issue.title, body) === false) return false;
+      if (matchesHeadDimension(key, candidateHead, issue.title, body) === false) return false;
       if (!matchesOptionalDimension(e.cause, CAUSE_LINE_RE.exec(body)?.[1])) return false;
       // W1-T3579: contract disagreements permit a new issue; missing revisions preserve legacy dedup.
       // Keep the named predicate: absence and disagreement must not collapse into `!chain?.`.
@@ -1749,7 +1754,7 @@ export function matchDuplicateEscalation(e: EscalationDedupKey, open: OpenIssue[
     if (e.cause !== undefined || candidateCause !== undefined) {
       return matchesOptionalDimension(e.cause, candidateCause);
     }
-    return titleCarriesSameSummary(e, issue.title, body);
+    return titleCarriesSameSummary(key, issue.title, body);
   });
 }
 

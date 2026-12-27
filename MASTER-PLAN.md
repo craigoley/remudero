@@ -3066,6 +3066,18 @@ higher-thinking mount than the coding agents; relative, config-validated, flywhe
   or placeholder IDs must not be treated as a completed mapping or dispatched as follow-on tasks.
 - P25-RATIFICATION-SCAFFOLD (W1-T15086) — initial plan ratification entry, awaiting operator review.
   It records no approval. Background: P25, the ratification inbox (W1-T110, W1-T111).
+  - P25 follow-up merge-status research (W1-T19355, checked 2026-12-27): **W1-T11097 is merged**.
+    GitHub's [PR #16284](https://github.com/craigoley/remudero/pull/16284) API reports
+    `merged: true`, `merged_at: 2026-11-03T03:30:40Z`, and merge commit
+    `d771fb89d64321b3f18b939a87eefcbaa5513644`. Its body carries the exact trailer
+    `Remudero-Task: W1-T11097`; its head is `run-W1-T11097-1793650800343`.
+    Repository corroboration: `git show d771fb89d64321b3f18b939a87eefcbaa5513644`
+    contains that trailer and the shipped ladder scope-refusal change in
+    `src/lib/flow-remedy-gardener.ts`, with
+    `test/gardeners/a-ladder-remedy-it-cannot-scope-escalates-instead-of-filing.test.ts`.
+    This establishes the prerequisite's merge status, not approval to file a new follow-up;
+    the scaffold remains awaiting operator review. P25 remains closed with its shipped
+    ratification inbox work W1-T110/#368, W1-T111/#373 and W1-T192/#457.
   - P25-RATIFICATION-SOURCE: followup:W1-T9267-1795514054103:2026-11-24T10:03:06.744Z:1
 - record-location W1-T16731: see [the recovered task record](docs/forensics/recovered-task-records.md#recovered-record-4--w1-t16731).
 - record-location W1-T14651 (W1-T15149): no task record for W1-T14651 landed. No `plan/tasks.d/*T14651*` file exists at any ref, and `plan/tasks.yaml` has no such `- id:`.
