@@ -1938,9 +1938,13 @@ export const REVIEW_FOLLOW_UP_FILING_FAILED_STEP = "review.follow_up_filing_fail
 async function destinationPageUnproven(stateDir: string, relPath: string, content: string): Promise<string | undefined> {
   const named = planDestinationRepository(stateDir);
   if (named.outcome !== "named") return "no private plan destination is named";
-  return new Promise((resolve) => execFile("git", ["-C", named.checkoutDir, "cat-file", "blob", `origin/main:${relPath}`],
-    { maxBuffer: 64 * 1024 * 1024 }, (error, stdout) => resolve(error ? `its main could not be read (${error.message.trim()})`
-      : stdout === content ? undefined : "its main holds a different page")));
+  try {
+    const held = await hostWorktreeGitAsync(named.checkoutDir, ["cat-file", "blob", `origin/main:${relPath}`], { maxBuffer: 64 * 1024 * 1024 });
+    return held === content ? undefined : "its main holds a different page";
+  } catch (error) {
+    // Unread is not held: the refusal is recorded, carrying why.
+    return `its main could not be read (${String((error as Error)?.message ?? error).trim()})`;
+  }
 }
 
 export async function publishOpsReviewFindings(stateDir: string, record: OpsReviewRecord,
