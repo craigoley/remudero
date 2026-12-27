@@ -566,7 +566,9 @@ export function ratchetVerdict({ writeOnly, baseline, baseBaseline, baseWriteOnl
   const recorded = Object.keys(baseline.recordOnly);
   const missing = writeOnly.filter((step) => !debt.has(step) && !Object.hasOwn(baseline.recordOnly, step));
   const noLongerWriteOnly = baseline.writeOnly.filter((step) => !current.has(step)).sort();
-  const unrecorded = baseWriteOnly === null ? missing : missing.filter((step) => !atBase.has(step));
+  // W1-T19382: a step the base's list held is missing here because this diff took its row out, so it is not inherited.
+  const dropped = (step) => baseBaseline !== null && (baseBaseline.writeOnly.includes(step) || Object.hasOwn(baseBaseline.recordOnly, step));
+  const unrecorded = baseWriteOnly === null ? missing : missing.filter((step) => !atBase.has(step) || dropped(step));
   const stale = baseWriteOnly === null ? noLongerWriteOnly : noLongerWriteOnly.filter((step) => atBase.has(step));
   const inherited = [...missing, ...noLongerWriteOnly].filter((step) => !unrecorded.includes(step) && !stale.includes(step)).sort();
   const grown = (baseBaseline !== null ? baseline.writeOnly.filter((step) => !baseBaseline.writeOnly.includes(step)) :

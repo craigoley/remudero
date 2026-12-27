@@ -209,3 +209,23 @@ test("a count of saved edits asks the worker only for the ledger steps its own e
   assert.equal(seen.status, 1, seen.output);
   assert.match(seen.output, /write-only-ledger-step: BLOCKED — 1 unrecorded.*steps: build\.left_unread$/m);
 });
+
+test("an unread ledger step whose recorded row a branch takes out is that branch's to answer for", (t) => {
+  const repo = gitRepo({ scope: t });
+  const list = (writeOnly: string[], recordOnly: Tree) => ({ "scripts/write-only-ledger-step-baseline.json": `${JSON.stringify({ _comment: "", writeOnly, recordOnly }, null, 2)}\n` });
+  write(repo.dir, { "src/old.ts": 'log("debt.unread", {});\nlog("recorded.unread", {});\nlog("main.left_unread", {});\n', ...list(["debt.unread"], { "recorded.unread": "a record" }) });
+  repo.git("add", "-A");
+  repo.git("commit", "--quiet", "-m", "the base");
+  repo.git("switch", "--quiet", "-c", "work");
+  const verdict = (rows: Tree) => {
+    write(repo.dir, rows);
+    repo.git("add", "-A");
+    repo.git("commit", "--quiet", "--allow-empty", "-m", "the change");
+    const lines: string[] = [];
+    const status = ledgerSteps(["--root", repo.dir, "--base", "main"], { log: (line: string) => lines.push(line) });
+    return { status, refused: /^WRITE-ONLY[^\n]*\n((?: {2}\S+\n)*)/m.exec(lines.join("\n"))?.[1]?.trim().split(/\s+/) ?? [] };
+  };
+  assert.deepEqual(verdict({}), { status: 0, refused: [] }, "main's unlisted step is still main's");
+  assert.deepEqual(verdict(list([], { "recorded.unread": "a record" })), { status: 1, refused: ["debt.unread"] });
+  assert.deepEqual(verdict(list(["debt.unread"], {})), { status: 1, refused: ["recorded.unread"] });
+});

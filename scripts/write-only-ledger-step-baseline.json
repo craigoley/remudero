@@ -1579,6 +1579,7 @@
     "sweep.plan_merge.deferred": "W1-T14034: an audit row naming why a mergeable plan PR got no direct merge attempt in this light pass; the pass decides from live mergeability, selection, budget, and claim state, so nothing reads this row.",
     "sweep.repair_superseded": "W1-T14607: records each empty main-repair PR the sweep closed as superseded by main, with its preserved head; the close is complete in the pass and nothing reads this audit receipt.",
     "sweep.resequence_close_dropped": "W1-T15185: the receipt for a kept resequence close the reversal dropped because its task has a newer open pull request; the kept file is removed with it, so nothing re-reads the row.",
+    "sweep.review_evidence_recovery_failed": "W1-T12159: says why a review already posted on a pull request was not adopted, once for each head and reason; the fleet then runs its own review, so nothing waits on the row.",
     "sweep.review_expedited": "W1-T15195: an audit row for each expedited review admission, recording its reason and share of the live review width.",
     "sweep.strike_ladder.close_unconfirmed": "W1-T11611: says that a judged rebuild's close was not confirmed at the judged head. It counts no rebuild, and the next pass reads the pull request again, so nothing reads this row.",
     "sweep.superseded_red_refresh": "W1-T14053: an audit row naming a blocked head whose newest required checks passed despite an older failed run, before its one update-branch request; the decision is made from the current rollup and nothing reads this row.",
