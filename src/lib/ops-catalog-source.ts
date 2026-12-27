@@ -435,6 +435,7 @@ function readBlobFile(files: BlobFiles, blobSha: string, maxBytes: number): Kept
     // The derived heap bound applies before the read, so a file the heap cannot hold is never loaded.
     if (stat.size > maxBytes) return undefined;
     bytes = fs.readFileSync(fd);
+    if (bytes.length > maxBytes) return undefined;
   } catch (error) {
     void error; // An unreadable file is a miss: the blob is fetched from GitHub, as with no cache.
     return undefined;
@@ -1087,7 +1088,7 @@ export type OpsCatalogLastGood =
   | { outcome: "none"; reason: OpsCatalogLastGoodMiss };
 
 /** The kept record, read through one descriptor that does not follow a link (the loadGrowth discipline). */
-function readLastGoodRecord(path: string, maxBytes: number): { record?: { repository: string; acceptedAt: number; binding: OpsCatalogBinding }; miss?: OpsCatalogLastGoodMiss } {
+function readLastGoodRecord(path: string, maxBytes: number): { record?: { repository: string; acceptedAt: number; binding: OpsCatalogBinding; bytes: number }; miss?: OpsCatalogLastGoodMiss } {
   let fd: number;
   try { fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
   catch (error) {
@@ -1097,7 +1098,9 @@ function readLastGoodRecord(path: string, maxBytes: number): { record?: { reposi
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size > maxBytes) return { miss: "record_malformed" };
-    const raw = rec(JSON.parse(fs.readFileSync(fd, "utf8")));
+    const bytes = fs.readFileSync(fd);
+    if (bytes.length > maxBytes) return { miss: "record_malformed" };
+    const raw = rec(JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes)));
     const b = rec(raw.binding), blobs = rec(b.shardBlobs);
     if (raw.version !== 1 || typeof raw.repository !== "string" || !count(raw.acceptedAt)) throw new Refusal("malformed");
     if (typeof b.repositoryId !== "number" || !Number.isSafeInteger(b.repositoryId) || b.repositoryId < 1
@@ -1108,7 +1111,7 @@ function readLastGoodRecord(path: string, maxBytes: number): { record?: { reposi
     const shardBlobs = Object.fromEntries(names.sort().map((n) => [n, sha(blobs[n])]));
     const binding: OpsCatalogBinding = { repositoryId: b.repositoryId, ref: b.ref, commit: sha(b.commit), tasksYamlBlob: sha(b.tasksYamlBlob),
       shardTreeSha: b.shardTreeSha, shardBlobs };
-    return { record: { repository: raw.repository, acceptedAt: raw.acceptedAt, binding } };
+    return { record: { repository: raw.repository, acceptedAt: raw.acceptedAt, binding, bytes: bytes.length } };
   } catch (error) {
     void error; // An unreadable descriptor, JSON or field damage: the record names no snapshot, so the read stays refused.
     return { miss: "record_malformed" };
@@ -1130,7 +1133,7 @@ export async function readLastGoodOpsCatalogSnapshot(
   // W1-T16868: a blobs-only read keeps no last good record, so it has none to answer from.
   const stateDir = opts.blobsOnly === true ? undefined : blobStateDir(api, opts);
   if (stateDir === undefined) return { outcome: "none", reason: "no_state_dir" };
-  // The record and each blob it names are judged on the derived heap bound, never a fixed count or size (W1-T14638).
+  // The record and all blobs it names share the derived heap bound, never a fixed count or size.
   const heapBytes = opsCatalogHeapByteBound((opts.bounds?.heap ?? getHeapStatistics)());
   const read = readLastGoodRecord(opsCatalogLastGoodFile(stateDir, target.repository), heapBytes);
   const record = read.record;
@@ -1142,7 +1145,7 @@ export async function readLastGoodOpsCatalogSnapshot(
   let bytes = 0;
   for (const [label, blobSha] of [["tasks.yaml", binding.tasksYamlBlob], ...Object.entries(binding.shardBlobs).map(([n, s]) => [`tasks.d/${n}`, s])]) {
     // readBlobFile verifies the bytes against the sha and strict UTF-8; a file failing either is removed.
-    const blob = readBlobFile(files, blobSha!, heapBytes);
+    const blob = readBlobFile(files, blobSha!, heapBytes - record.bytes - bytes);
     if (!blob) return { outcome: "none", reason: "blob_missing" };
     blobs.push({ label: label!, text: blob.text });
     bytes += blob.bytes;
