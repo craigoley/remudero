@@ -15,7 +15,8 @@ import {
   resolveRuleBodyPointer,
 } from "../src/lib/learnings.js";
 import { buildRuleHeadlinesPart, followRuleBodyPointer } from "../src/run-task.js";
-import { computeMeaningHash, verifyDoctrineReword } from "../src/lib/doctrine-lifecycle.js";
+import { computeMeaningHash, slugifyRuleId, verifyDoctrineReword } from "#src/lib/doctrine-lifecycle.js";
+import { resolveMergedRuleId } from "#src/lib/knowledge-gardener.js";
 
 // ── W1-T3323: CLAUDE.md is an INDEX and doctrine/ holds the evidence ─────────────────────────────
 //
@@ -191,6 +192,32 @@ test("W1-T3323 (2): every rule the pre-migration file carried is still resolvabl
   const headlines = new Set(resolved.map((r) => r.headline));
   const lost = manifest.rules.filter((r) => !headlines.has(r.headline)).map((r) => r.headline.slice(0, 70));
   assert.deepEqual(lost, [], "rules present before the migration and absent after it");
+});
+
+test("W1-T18259 criterion 1: the changed headline has a matching refreeze reason and meaning hash", () => {
+  const frozen = manifest.rules.find((rule) => rule.id === "run-the-shipped-local-gate-before-your-first-push-not-every-comm");
+  assert.ok(frozen, "the original first-push rule must remain in the manifest");
+  const live = indexRules().find((rule) =>
+    parseRuleBodyPointer(rule.body)?.target === "doctrine/before-you-push/preflight-before-first-push.md");
+  assert.ok(live, "the author-preflight rule must be present in the live index");
+  assert.equal(frozen.headline, live.headline);
+  assert.match(frozen.refrozenAt ?? "", /^\d{4}-\d{2}-\d{2}$/);
+  assert.match(frozen.refrozenReason ?? "", /full-parity/);
+  assert.match(frozen.refrozenReason ?? "", /scripts\/preflight-author\.mjs/);
+  assert.match(frozen.refrozenReason ?? "", /hosted checks/);
+  assert.equal(frozen.meaningHash, computeMeaningHash(live.headline));
+});
+
+test("W1-T18259 criterion 3: the refrozen rule keeps its id and meaning hash consistent", () => {
+  const live = indexRules().find((rule) =>
+    parseRuleBodyPointer(rule.body)?.target === "doctrine/before-you-push/preflight-before-first-push.md");
+  assert.ok(live);
+  const frozen = manifest.rules.find((rule) => rule.headline === live.headline);
+  assert.ok(frozen, "the refrozen row must describe the current first-push headline");
+  assert.equal(frozen.id, "run-the-shipped-local-gate-before-your-first-push-not-every-comm");
+  assert.equal(frozen.meaningHash, "b4eacf1a3b12dd865fee3b71e56c05fc8b64fc0b960a446e4c148de553d2e69b");
+  assert.equal(frozen.meaningHash, computeMeaningHash(frozen.headline));
+  assert.equal(resolveMergedRuleId(REPO_ROOT, frozen.id), slugifyRuleId(live.headline));
 });
 
 test("W1-T3323 (3): each body is byte-identical to the one frozen before the move, OR its row records why (W1-T4097)", () => {

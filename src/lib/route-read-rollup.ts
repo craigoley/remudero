@@ -23,13 +23,14 @@
  * p50/p99 histogram, stale view responses by source and phase, and each push stream's subscribers
  * and handovers. Totals are cumulative counters, so a window is the difference of two reads.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { IncomingMessage } from "node:http";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import type { Route, SseRoute } from "./service.js";
-import type { SourcePhase, ViewBody } from "./views.js";
+import { VIEW_BATCH_PATH, type SourcePhase, type ViewBody } from "./views.js";
 
 export const ROUTE_READS_STEP = "serve.route_reads";
 export const ROUTE_READS_PATH = "/v1/route-reads";
@@ -40,6 +41,18 @@ export const ROUTE_READS_GATE_DAYS = 7;
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const isoAt = (ms: number): string => fixedClock(ms).iso();
+
+export function createRetirementReadTracker(reads: Pick<RouteReadRollup, "count">): { onAnswer: (view: string) => void; wrap: (route: Route) => Route } {
+  const callers = new AsyncLocalStorage<RouteReadCaller>();
+  return {
+    onAnswer: (view) => {
+      const caller = callers.getStore();
+      if (caller) reads.count(`/v1/views/${view}`, caller);
+    },
+    wrap: (route) => route.path !== VIEW_BATCH_PATH ? route : { ...route,
+      handler: (req, res, context) => callers.run(routeReadCaller(req), () => route.handler(req, res, context)) },
+  };
+}
 
 export type RouteReadCaller = "console" | "fleet";
 const CALLERS: readonly RouteReadCaller[] = ["console", "fleet"];

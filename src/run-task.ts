@@ -3153,7 +3153,8 @@ export function handedOffHeadRiskJudge(
     return {
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
-        gatesState: { review_state: pr.reviewState, checks_state: pr.checksState, owner: "sweep (handed-off head)" },
+        gatesState: { review_state: pr.reviewState, owner: "sweep (handed-off head)",
+          checks_state: pr.checksState === "pending" ? "still running; this head merges only if every required check passes" : pr.checksState },
         planContext: riskJudgePlanContext(pr.taskId, task),
         planContextDigest: riskJudgePlanContextDigest(task),
       },
@@ -8350,6 +8351,13 @@ export class GeneratorRecoveryOverlapError extends RmdError {
   }
 }
 
+class GeneratorForeignIndexError extends RmdError {
+  constructor(readonly paths: readonly string[]) {
+    super("git", GENERIC_EXIT_CODE, `generator commit refused: staged paths outside its scope: ${paths.join(", ")}`, { paths: [...paths] });
+    this.name = "GeneratorForeignIndexError";
+  }
+}
+
 /** W1-T15824: one path's content digest — `git hash-object`, or the literal `deleted` when the file is gone. */
 function carriedPathDigest(cwd: string, git: (cwd: string, args: string[]) => string, path: string): string {
   let st;
@@ -8382,7 +8390,7 @@ export function carriedSourceEditDigests(cwd: string, git: (cwd: string, args: s
   return out;
 }
 
-/** W1-T2551: the real, `git`-backed implementation of {@link runFixRung}'s `deps.commitGeneratorOutput` — `git add -A` then `git commit`, the ONLY write
+/** W1-T2551: the real, `git`-backed implementation of {@link runFixRung}'s `deps.commitGeneratorOutput` — stage and commit, the ONLY write
  * this pair ever makes to the worktree beyond whatever the generator itself already wrote (acceptance criterion 5: the rung commits the generator's OWN
  * output, never a hand-composed edit). `changed: false`, no commit made, when `git add -A` staged nothing. W1-T3243: a REFUSED commit (e.g.
  * `hooks/pre-commit` rejecting the generator's own output) must not leave `git add -A`'s staging behind — the same shape and same fix as this file's
@@ -8397,8 +8405,18 @@ export function commitGeneratorOutputViaGit(opts: {
   git?: (cwd: string, args: string[]) => string;
   /** W1-T15824: digests taken before the generator ran ({@link carriedSourceEditDigests}); those paths are never committed. */
   carried?: ReadonlyMap<string, string>;
+  /** Exact paths admitted by the caller after observing the generator output. */
+  paths?: readonly string[];
 }): { sha: string; changed: boolean } {
   const git = opts.git ?? hostWorktreeGit;
+  const { paths } = opts;
+  if (paths?.length === 0) return { sha: "", changed: false };
+  if (paths) {
+    const admitted = new Set(paths);
+    const foreign = git(opts.cwd, ["diff", "--cached", "--no-renames", "--name-only", "-z"])
+      .split("\0").filter((path) => path !== "" && !admitted.has(path));
+    if (foreign.length > 0) throw new GeneratorForeignIndexError(foreign);
+  }
   const carried = opts.carried !== undefined && opts.carried.size > 0 ? opts.carried : undefined;
   if (carried) {
     const rewritten = [...carried].filter(([path, before]) => carriedPathDigest(opts.cwd, git, path) !== before).map(([path]) => path);
@@ -8414,8 +8432,14 @@ export function commitGeneratorOutputViaGit(opts: {
       `commitGeneratorOutputViaGit: snapshot.error ${String((e as Error)?.message ?? e)}\n`,
     );
   }
-  const placeholders = sandboxPlaceholderPaths(opts.cwd, git(opts.cwd, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
-  git(opts.cwd, addAllArgs(placeholders));
+  let checkIndex = paths !== undefined || carried !== undefined;
+  if (paths) {
+    git(opts.cwd, ["--literal-pathspecs", "add", "-A", "--", ...paths]);
+  } else {
+    const placeholders = sandboxPlaceholderPaths(opts.cwd, git(opts.cwd, ["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]));
+    git(opts.cwd, addAllArgs(placeholders));
+    checkIndex ||= placeholders.size > 0;
+  }
   if (carried) {
     try {
       // W1-T15824: a carried edit is unstaged again, so the commit holds only what the generator changed.
@@ -8431,7 +8455,7 @@ export function commitGeneratorOutputViaGit(opts: {
       throw resetError;
     }
   }
-  const staged = carried || placeholders.size > 0 ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
+  const staged = checkIndex ? git(opts.cwd, ["diff", "--cached", "--name-only"]) : git(opts.cwd, ["status", "--porcelain=v1"]);
   if (staged.trim().length === 0) return { sha: "", changed: false };
   try {
     git(opts.cwd, ["commit", "-m", opts.message]);
@@ -10808,7 +10832,7 @@ export async function coveragePrecheck(wt: string, ports: CoveragePrecheckPorts 
     const passes = [tiers.fast.length > 0 ? tiers.fast : tiers.slow];
     if (tiers.fast.length > 0 && tiers.slow.length > 0) passes.push([...tiers.fast, ...tiers.slow]);
     return await judgeCoverage({
-      ...judge, narrow, narrowUnreadable, selection, passes, own: own.ran,
+      ...judge, narrow, narrowUnreadable, selection, passes, own: own.ran, onlyGaps: site === COVERAGE_BUILD_PUSH_SITE,
       head: () => (ports.head ?? ((w) => hostWorktreeGitAsync(w, ["rev-parse", "HEAD"]).then((t) => t.trim())))(wt),
       isUncovered: (output) => COVERAGE_UNCOVERED_HEADLINE.test(output),
       refusalText: coverageRefusalText,
@@ -40023,9 +40047,20 @@ function renderMainRepairRevertBody(request: MainRepairRevertRequest, criteria: 
     `Remudero-Task: ${taskId}`,
   ].join("\n");
 }
+/** W1-T19293: the merge base of a revert worktree's HEAD with origin/main; undefined when git cannot name one. */
+export async function revertMergeBaseOf(worktreePath: string): Promise<string | undefined> {
+  try {
+    return (await hostWorktreeGitAsync(worktreePath, ["merge-base", "origin/main", "HEAD"])).trim() || undefined;
+  } catch (e) {
+    void e; // the caller names the unreadable merge base in its refusal
+    return undefined;
+  }
+}
+
 /** W1-T6403 — ONE revert PR of the offending merge: `git revert --no-edit <sha>` on a fresh branch off origin/main, the branch pushed (never forced, never
  * to main) and the PR opened over REST through `fetch`. A revert that does not apply cleanly is aborted and refused with its conflicting paths.
- * A surviving proof candidate is required before the branch is pushed, graded or not. Inconclusive proofs retain their criteria. */
+ * A surviving proof candidate is required before the branch is pushed, graded or not. Inconclusive proofs retain their criteria.
+ * With no readable merge base there is no diff to prove the revert by, so it is refused as retryable, ungraded (W1-T19293). */
 export async function openMainRepairRevertPr(
   owner: string,
   repo: string,
@@ -40036,6 +40071,7 @@ export async function openMainRepairRevertPr(
   fetch: GhApiFetcher = (args) => ghJsonAsync(args),
   testFiles: readonly string[] = [],
   repairProofGrader?: (worktreePath: string) => BaseProofGrader | undefined,
+  readMergeBase: (worktreePath: string) => Promise<string | undefined> | string | undefined = revertMergeBaseOf,
 ): Promise<MainRepairRevertOutcome> {
   const taskId = mainRepairTaskId(request.offendingSha);
   const log = (step: string, extra: Record<string, unknown> = {}) =>
@@ -40061,6 +40097,9 @@ export async function openMainRepairRevertPr(
         refused: `git revert of ${request.offendingSha} did not apply cleanly on origin/main: ${String((error as Error)?.message ?? error).split("\n")[0]}`,
         conflictPaths,
       };
+    }
+    if ((await readMergeBase(worktreePath)) === undefined) {
+      return { refused: `the merge base of the revert of ${request.offendingSha} with origin/main could not be read`, retryable: true };
     }
     const grade = repairProofGrader
       ? repairProofGrader(worktreePath)

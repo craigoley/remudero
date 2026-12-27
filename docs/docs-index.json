@@ -182,6 +182,12 @@
       "grepHint": "Code changes that merged without a semantic review, re-reviewed on 2026-11-22"
     },
     {
+      "path": "docs/audits/plan-move-ownership-inputs.md",
+      "title": "Plan-move ownership inputs",
+      "summary": "The plan mover reads each open PR's changed files, but ownership compares them with the task record's own path, not its declared `files:`.",
+      "grepHint": "Plan-move ownership inputs"
+    },
+    {
       "path": "docs/audits/pr-20794-stage-timing.md",
       "title": "PR #20794 flow gardener stage timing",
       "summary": "GitHub timestamps give 117.5 minutes open to merge. The reported 300-minute total is UNVERIFIED from the daemon ledger.",
@@ -714,6 +720,12 @@
       "title": "dispatch-overlap.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from",
       "grepHint": "dispatch-overlap.ts forensics"
+    },
+    {
+      "path": "docs/forensics/docs-cost-anomaly-recurrence.md",
+      "title": "Docs cost anomaly recurrence",
+      "summary": "Docs-class cost anomalies recur: four distinct runs produced six findings in the",
+      "grepHint": "Docs cost anomaly recurrence"
     },
     {
       "path": "docs/forensics/doctor.md",
@@ -1790,6 +1802,12 @@
       "grepHint": "Why `automerge.direct_merge_update_failed` rose from 2 rows to 17 (W1-T18298)"
     },
     {
+      "path": "docs/recon/expedite-yield-filing-fallback.md",
+      "title": "Measure how often the expedite yield fires with both ready waits unknown, and whether a filing-date fallback would flip the pick",
+      "summary": "Both dependency-ready waits were unknown in 12 of 88 one-lane yields (13.6%). A filing-date fallback would have kept the ordinary head first in all 12 cases.",
+      "grepHint": "Measure how often the expedite yield fires with both ready waits unknown, and whether a filing-date fallback would flip the pick"
+    },
+    {
       "path": "docs/recon/fact-history-memory.md",
       "title": "What the fact history costs a now@core instance, and what each reader needs of it (W1-T6369)",
       "summary": "STATUS: recon only. No `src/` file changes in this task, no production storage change and no cache release.",
@@ -2274,6 +2292,12 @@
       "title": "Review-reuse follow-up (W1-T14745)",
       "summary": "The pinned catalog commit is `7fd4c0510a990f2781caf51ea05feae69a1e7327`. [Catalog record](https://github.com/craigoley/remudero-ops/blob/7fd4c0510a990f2781caf5…",
       "grepHint": "Review-reuse follow-up (W1-T14745)"
+    },
+    {
+      "path": "docs/research/w1-t14813-record-locate.md",
+      "title": "W1-T14813 refusal-cluster acceptance record",
+      "summary": "The `craigoley/remudero-ops` catalog holds the authoritative W1-T14813 record and all six acceptance criteria.",
+      "grepHint": "W1-T14813 refusal-cluster acceptance record"
     },
     {
       "path": "docs/research/w1-t15250-authoritative-task-record.md",

@@ -96,6 +96,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -212,6 +213,7 @@ jobs:
           # leaves no such ref. It self-clears on a re-run, so it reads as noise — it cost four CI
           # cycles across #1658, #1659 and #1677 in one day.
           fetch-depth: 0
+          filter: blob:none
       - name: Retry the checkout once after a stalled fetch (W1-T13825)
         # Runs only when the bounded checkout above failed or timed out. No continue-on-error here, so
         # a real checkout failure (bad ref, auth) still fails the job on its second try.
@@ -223,6 +225,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -1050,6 +1053,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           fetch-depth: 0
+          filter: blob:none
       - name: Retry the checkout once after a stalled fetch (W1-T13825)
         # No continue-on-error here, so a real checkout failure still fails the job on its second try.
         if: steps.checkout.outcome == 'failure'
@@ -1060,6 +1064,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -1407,6 +1412,7 @@ jobs:
         id: checkout
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         id: setup-node
         with:
@@ -2033,6 +2039,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -2107,6 +2114,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -2198,6 +2206,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           fetch-depth: 0
+          filter: blob:none
       - name: Retry the checkout once after a stalled fetch (W1-T13825)
         # Runs only when the bounded checkout above failed or timed out. No continue-on-error here, so
         # a real checkout failure (bad ref, auth) still fails the job on its second try.
@@ -2209,6 +2218,7 @@ jobs:
           GIT_HTTP_LOW_SPEED_TIME: "120"
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -3154,6 +3164,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc
@@ -3303,6 +3314,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          filter: blob:none
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: .nvmrc

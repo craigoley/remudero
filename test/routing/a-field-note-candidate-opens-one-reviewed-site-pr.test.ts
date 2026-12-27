@@ -277,6 +277,8 @@ test("W1-T10832: a field-note candidate keeps exactly one site import PR open", 
       decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" },
       // W1-T16225: a ledger with no first reviews withholds the Cross-lab review artifact, and the row says so.
       crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" },
+      // W1-T16371: no replay group reaches the public case minimum, and the row says so.
+      fixLineage: { state: "not-written", reason: "no-row-reaches-the-case-minimum" },
       modelTrials: NO_TRIAL_RESULT }, "the refresh row records the opened PR");
     assert.equal(github.state.prs.length, 1);
     const [pr] = github.state.prs;
@@ -547,6 +549,7 @@ test("W1-T10832: a refused or unchanged stage opens no PR", async (t) => {
       verifiedOutcome: { state: "not-written", reason: "site-derive-script-unreadable: ENOENT" },
       decisionModels: { state: "not-written", reason: "no-row-reaches-the-settled-minimum" },
       crossLabReview: { state: "not-written", reason: "no-row-reaches-the-first-review-minimum" },
+      fixLineage: { state: "not-written", reason: "no-row-reaches-the-case-minimum" },
       modelTrials: NO_TRIAL_RESULT },
       "the field-trials.refresh row records unchanged without a PR");
     assert.deepEqual(github.calls, [], "unchanged is never treated as staged: no branch, no PR");
