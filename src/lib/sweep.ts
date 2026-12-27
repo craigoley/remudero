@@ -411,6 +411,7 @@ import {
   buildEscalationJudgePrompt,
   editEscalationMachineFields,
   escalationBodyInLegacyOrder,
+  escalationCheckField,
   escalationCause,
   escalationContractRevision,
   escalationHeadSha,
@@ -5501,6 +5502,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           cause,
           ...contractRevisionFor(pr),
           summary: `PR ${pr.prUrl} needs a clarification — ${stallIdentity ?? stalledStageEscalationSummary(reason)}`,
+          ...(question.checks === undefined ? {} : { checks: question.checks }),
           detail:
             `${context}The CLARIFICATION-QUESTION rung (W1-T78, ratifies P22's new rung) reconciled open PR #${pr.prNumber} ` +
             `to BLOCKED-AMBIGUOUS: ${reason}.\n\n${question.question}${ask ? `\n\n${renderClarificationAsk(ask)}` : ""}`,
@@ -18129,6 +18131,8 @@ export interface ClarificationQuestion {
   taskId: string;
   prNumber: number;
   prUrl: string;
+  /** The metadata-only checks the repair rung observed. */
+  checks?: readonly string[];
   /** The single, specific decision the operator must make. */
   question: string;
   /** The unmet criterion's claim text driving the block ("" for the contradictory/terminal rows — no single criterion to point at). */
@@ -35035,7 +35039,7 @@ async function runSweepPinned(
                     await deps.escalate(
                       pr,
                       `metadata-only required checks ${metadataChecks.join(", ")} need title/body repair: ${result.reason}`,
-                      renderClarificationQuestion(pr, result.reason, pr.strikeHistory ?? []),
+                      { ...renderClarificationQuestion(pr, result.reason, pr.strikeHistory ?? []), checks: metadataChecks },
                     );
                   }
                   acted = false;
@@ -42900,6 +42904,10 @@ export interface EscalationReconcileCandidate {
    *  today's close path byte-identical. */
   askType?: AskType;
   condition?: EscalationConditionEvidence;
+  fleetDefault?: { option: string; openedAtMs: number };
+  /** A GitHub issue's comment thread must be read before any close. */
+  thread?: { personReplied?: boolean };
+  requiresOperator?: true;
   /** W1-T18684: the task's own record says it was withdrawn or retired, and the issue asks only about that task. */
   retirement?: TaskRetirementEvidence;
   /** The referent's state, derived by the caller via the #737/#741-corrected deriveStatus. */
@@ -42937,6 +42945,8 @@ export interface EscalationReconcileDeps {
   ledgerPath: string;
   runId: string;
   appendLine?: typeof appendLedger;
+  answerFleetDefault?: FleetDefaultAnswer;
+  clock?: Pick<Clock, "now">;
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** dryRun leaves no trace (no `gh`, no ledger line) — mirrors runSweep/runCreditBackfill. */
   dryRun?: boolean;
@@ -42946,6 +42956,18 @@ export interface EscalationReconcileDeps {
    *  from "everything open was dropped". Optional and defaulted: a caller that omits it gets
    *  exactly the line it got before, never a crash and never a fabricated zero. */
   intake?: { issuesSeen: number; droppedNoTaskTrailer: number; droppedNoReferent: number };
+}
+
+type FleetDefaultAnswer = (
+  issue: Pick<EscalationReconcileCandidate, "issueUrl" | "issueNumber" | "taskId"> & NonNullable<EscalationReconcileCandidate["fleetDefault"]>,
+  deps: Pick<EscalateDeps, "ledgerPath" | "runId">,
+) => boolean;
+
+let installedFleetDefaultAnswer: FleetDefaultAnswer | undefined;
+
+/** The tick reader wires the answer writer in every process that can build these candidates. */
+export function installFleetDefaultAnswerSink(answer: FleetDefaultAnswer): void {
+  installedFleetDefaultAnswer = answer;
 }
 
 /** The closing citation posted on a reconciled issue — NAMES THE RESOLUTION, the merged PR or the
@@ -43038,7 +43060,10 @@ export function renderTaskRetiredCloseComment(c: EscalationReconcileCandidate, r
 
 /** The checks a metadata-only clarification escalation names, or undefined when they cannot be read exactly. */
 export function escalationNamedChecks(body: string | undefined): string[] | undefined {
-  const lists = [...(body ?? "").matchAll(/metadata-only required checks (.+?) need title\/body repair/g)].map((m) => m[1]!);
+  const field = escalationCheckField(body);
+  const lists = field === undefined
+    ? [...(body ?? "").matchAll(/metadata-only required checks (.+?) need title\/body repair/g)].map((m) => m[1]!)
+    : [field];
   if (lists.length === 0 || lists.some((list) => list !== lists[0])) return undefined;
   const names = lists[0]!.split(", ");
   if (names.some((name) => !/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/.test(name)) || new Set(names).size !== names.length) return undefined;
@@ -43074,6 +43099,30 @@ export function renderConditionClearedCloseComment(
   ].join("\n");
 }
 
+/** The no-op declaration is age-gated independently of the referent's state. */
+export function dueFleetDefault(c: EscalationReconcileCandidate, nowMs: number): EscalationReconcileCandidate["fleetDefault"] {
+  const choice = c.fleetDefault;
+  return choice && nowMs - choice.openedAtMs >= STALE_ESCALATION_REJUDGE_DWELL_MS ? choice : undefined;
+}
+
+async function applyFleetDefault(
+  c: EscalationReconcileCandidate, choice: NonNullable<EscalationReconcileCandidate["fleetDefault"]>,
+  deps: EscalationReconcileDeps, close: () => Promise<void>,
+): Promise<boolean> {
+  const key = createHash("sha256").update(c.issueUrl).digest("hex");
+  const held = acquireInflightLock(join(dirname(deps.ledgerPath), "fleet-default"), key, { run_id: deps.runId });
+  try {
+    if (readLiveLedgerRows(deps.ledgerPath).some((row) => row.step === "sweep.escalation_closed" && row.issue_url === c.issueUrl)) return false;
+    const record = deps.answerFleetDefault ?? installedFleetDefaultAnswer;
+    if (!record) throw new Error("fleet default answer sink is unavailable");
+    if (!record({ ...c, ...choice }, deps)) return false;
+    await close();
+    return true;
+  } finally {
+    held.release();
+  }
+}
+
 /** Reconcile OPEN needs-human issues against their referent's CURRENT derived state. A separate
  *  entry point mirroring {@link runCreditBackfill}: its input domain is one OPEN issue per
  *  candidate, disjoint from `runSweep`'s open PRs. Best-effort and per-issue throw-contained, so
@@ -43085,6 +43134,7 @@ export async function runEscalationReconcile(
   const appendLine = deps.appendLine ?? appendLedger;
   const log = deps.log ?? (() => {});
   const maxCloses = deps.maxCloses ?? MAX_ESCALATION_CLOSES_PER_CYCLE;
+  const nowMs = (deps.clock ?? systemClock).now();
 
   const results: EscalationReconcileResult[] = [];
   let closed = 0;
@@ -43096,14 +43146,15 @@ export async function runEscalationReconcile(
       continue;
     }
     // An instance episode owns a set of refusals; a single terminal PR cannot establish its recovery.
-    if (/^PRIMARY-SHADOW-[a-f0-9]{64}$/.test(c.taskId)) {
+    if (c.requiresOperator || (c.thread && c.thread.personReplied !== false) || /^PRIMARY-SHADOW-[a-f0-9]{64}$/.test(c.taskId)) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }
     // STILL LIVE: the referent is neither merged nor closed-without-merging — leave the escalation untouched (an open PR, or a task with no PR yet, is a live decision).
     const cleared = escalationConditionCleared(c);
     const retired = cleared ? undefined : escalationTaskRetired(c);
-    if (!c.derived.merged && !c.derived.closed && !cleared && !retired) {
+    const fleetDefault = c.thread?.personReplied === false ? dueFleetDefault(c, nowMs) : undefined;
+    if (!c.derived.merged && !c.derived.closed && !cleared && !retired && !fleetDefault) {
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
       continue;
     }
@@ -43120,12 +43171,33 @@ export async function runEscalationReconcile(
     }
     // W1-T347: a question-typed issue is MOOTED by a terminal referent, never resolved by one.
     // Action-typed and untyped (the legacy pre-W1-T346 corpus) issues keep today's comment.
-    const comment = cleared
+    const comment = fleetDefault
+      ? `The fleet recorded the recommended option **${fleetDefault.option}** after the escalation dwell. This option requires no action.`
+      : cleared
       ? renderConditionClearedCloseComment(c, cleared)
       : retired ? renderTaskRetiredCloseComment(c, retired)
       : c.askType === "question" ? renderMootedCloseComment(c) : renderReconcileCloseComment(c);
-    try {
+    const resolution = fleetDefault ? "fleet-default" : c.derived.merged ? "merged" : c.derived.closed ? "closed" : retired ? "task-retired" : "condition-cleared";
+    const prUrl = cleared ? cleared.prUrl : c.derived.prUrl;
+    const prNumber = cleared ? cleared.prNumber : c.derived.prNumber;
+    const close = async () => {
       await deps.closeIssue(c.issueUrl, comment);
+      appendLine(deps.ledgerPath, {
+        run_id: deps.runId, task_id: c.taskId, step: "sweep.escalation_closed", issue_url: c.issueUrl,
+        resolution, pr_url: prUrl, pr_number: prNumber, source: c.derived.source,
+        ...(cleared ? { head_sha: cleared.head, checks: cleared.checks } : {}),
+        ...(retired ? { retirement: retired.reason } : {}),
+      });
+    };
+    try {
+      if (fleetDefault) {
+        if (!await applyFleetDefault(c, fleetDefault, deps, close)) {
+          results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "left-live" });
+          continue;
+        }
+      } else {
+        await close();
+      }
     } catch (e) {
       // PER-ISSUE THROW CONTAINMENT (W1-T99): one failed close never strands the rest, and an uncounted failure retries next cycle rather than consuming a cap slot forever.
       log("sweep.escalation_close_failed", {
@@ -43136,22 +43208,6 @@ export async function runEscalationReconcile(
       results.push({ issueUrl: c.issueUrl, taskId: c.taskId, outcome: "close-failed" });
       continue;
     }
-    // W1-T162: name the resolution kind in the ledger too, not just the GitHub comment — "merged" (or a task credited via correction) vs. "closed" (closed without merging).
-    const resolution = c.derived.merged ? "merged" : c.derived.closed ? "closed" : retired ? "task-retired" : "condition-cleared";
-    const prUrl = cleared ? cleared.prUrl : c.derived.prUrl;
-    const prNumber = cleared ? cleared.prNumber : c.derived.prNumber;
-    appendLine(deps.ledgerPath, {
-      run_id: deps.runId,
-      task_id: c.taskId,
-      step: "sweep.escalation_closed",
-      issue_url: c.issueUrl,
-      resolution,
-      pr_url: prUrl,
-      pr_number: prNumber,
-      source: c.derived.source,
-      ...(cleared ? { head_sha: cleared.head, checks: cleared.checks } : {}),
-      ...(retired ? { retirement: retired.reason } : {}),
-    });
     log("sweep.escalation_closed", {
       issue_url: c.issueUrl,
       task_id: c.taskId,
