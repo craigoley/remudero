@@ -731,8 +731,9 @@ test("W1-T15364: the selector still selects every suite it selected before the r
     }
   }
   const unrelated = selectAffectedSuites(["src/a.ts"], ledgerRotationInput);
-  assert.deepEqual(unrelated.suites, ["test/b.test.ts", "test/census.test.ts"]);
-  assert.deepEqual(unrelated.narrow, ["test/census.test.ts"], "it names src/a.ts by a relative path (W1-T18546)");
+  // The census names src/a.ts by a relative path (W1-T18546); the ledger rotation suite declares that it reads src/ (W1-T19282).
+  assert.deepEqual(unrelated.suites, ["test/b.test.ts", "test/census.test.ts", ledgerRotationSuite]);
+  assert.deepEqual(unrelated.narrow, ["test/census.test.ts", ledgerRotationSuite]);
 });
 
 const planBaseReaderSuite = "test/plan/plan-base-reader.test.ts";
