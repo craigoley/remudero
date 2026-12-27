@@ -279,7 +279,13 @@ export function taskMergeTimes(log: string): Map<string, string> {
 }
 export const AFTER_CHECK_MERGE_LOG_ARGS: readonly string[] = ["log", "--grep=^Remudero-Task:", "--format=%x1e%cI%n%B%x1d", "--name-only", "HEAD"];
 
-interface AfterCheckState { day?: string; judged: Record<string, Pick<AfterCheckVerdict, "verdict" | "why" | "shared_with">> }
+/** The counts of the last scorecard, or its error: what {@link afterCheckDigestValue} reads, so the digest opens no ledger file. */
+type Scorecard = Record<string, unknown>;
+type JudgedVerdict = Pick<AfterCheckVerdict, "verdict" | "why" | "shared_with"> & { /** The UTC day the verdict was given. A verdict stored before W1-T19273 has none. */ day?: string };
+interface AfterCheckState { day?: string; judged: Record<string, JudgedVerdict>; scorecard?: Scorecard }
+
+/** The state file {@link afterCheckPass} keeps beside the ledger. */
+export const AFTER_CHECK_STATE_FILE = "after-checks.json";
 
 function readState(path: string): AfterCheckState {
   try {
@@ -307,7 +313,7 @@ export interface AfterCheckPorts {
 /** The daily pass: one verdict row for each record whose windows are complete, then one scorecard row. A pass that fails says
  *  so in its scorecard row and waits for the next day; it never throws, because the plan garden's own work runs beside it. */
 export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; run: () => Promise<void> } {
-  const path = join(ports.stateDir, "after-checks.json");
+  const path = join(ports.stateDir, AFTER_CHECK_STATE_FILE);
   const today = (): string => ports.clock.iso().slice(0, 10);
   let doneDay: string | undefined;
   const due = (): boolean => doneDay !== today() && (doneDay = readState(path).day) !== today();
@@ -345,7 +351,7 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       ports.record(AFTER_CHECK_VERDICT_STEP, { checked_task: r.id, checked_step: r.check.step, ...(r.check.match === undefined ? {} : { match: r.check.match }),
         ...(r.check.has === undefined ? {} : { has: r.check.has }), ...(chance === undefined ? {} : { appears_when: chance }),
         ...(r.mergedMs === undefined ? {} : { merged_at: fixedClock(r.mergedMs).iso() }), ...verdict });
-      state.judged[r.id] = { verdict: verdict.verdict, ...(verdict.why === undefined ? {} : { why: verdict.why }), shared_with: verdict.shared_with };
+      state.judged[r.id] = { verdict: verdict.verdict, ...(verdict.why === undefined ? {} : { why: verdict.why }), shared_with: verdict.shared_with, day: today() };
     }
     // Windows reach a week back from a merge, so a later fix can share the step of a record that was judged alone.
     for (const r of named) {
@@ -376,9 +382,45 @@ export function afterCheckPass(ports: AfterCheckPorts): { due: () => boolean; ru
       const day = today();
       const state = readState(path);
       const outcome = await measure(state).catch((e: unknown) => ({ error: String((e as Error)?.message ?? e) }));
-      writeAtomic(path, JSON.stringify({ day, judged: state.judged }));
+      const scorecard = { day, window_days: SCORECARD_DAYS, ...outcome };
+      writeAtomic(path, JSON.stringify({ day, judged: state.judged, scorecard }));
       doneDay = day;
-      ports.record(AFTER_CHECK_SCORECARD_STEP, { day, window_days: SCORECARD_DAYS, ...outcome });
+      ports.record(AFTER_CHECK_SCORECARD_STEP, scorecard);
     },
   };
+}
+
+const isCount = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
+
+/**
+ * The value of the digest's after-check line (W1-T19273), read only from the state file the daily pass keeps beside the ledger,
+ * so it is the same after the ledger rotates and opens no archive. It does not use {@link readState}, which turns an unreadable
+ * file into an empty one: here a missing file, an unreadable one and a failed pass are each named, and none reads as zero.
+ * Report only: it files nothing and changes no verdict.
+ */
+export function afterCheckDigestValue(stateDir: string, nowMs: number): string {
+  const file = AFTER_CHECK_STATE_FILE;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(join(stateDir, file), "utf8"));
+  } catch (e) {
+    const missing = (e as NodeJS.ErrnoException)?.code === "ENOENT";
+    return missing ? `NOT MEASURED - ${file} is missing, the daily pass has not written it (not zero)`
+      : `NOT MEASURED - ${file} is unreadable: ${String((e as Error)?.message ?? e)} (not zero)`;
+  }
+  const state = raw as Partial<AfterCheckState> | null;
+  if (state === null || typeof state !== "object") return `NOT MEASURED - ${file} is unreadable: not an object (not zero)`;
+  const card = state.scorecard;
+  if (card === undefined || card === null || typeof card !== "object") return `NOT MEASURED - ${file} holds no scorecard yet, the daily pass has not run since it began recording one (not zero)`;
+  if (card.error !== undefined) return `NOT MEASURED - the last after-check pass failed: ${String(card.error)} (not zero)`;
+  const { merged, named, window_days: days, never_ran: neverRan } = card;
+  if (!isCount(merged) || !isCount(named) || !isCount(days)) return `NOT MEASURED - the scorecard in ${file} is unreadable: its counts are not numbers (not zero)`;
+  const today = fixedClock(nowMs).iso().slice(0, 10);
+  const yesterday = fixedClock(nowMs - DAY_HOURS * HOUR_MS).iso().slice(0, 10);
+  const judged = state.judged !== null && typeof state.judged === "object" ? state.judged : {};
+  const fresh = Object.entries(judged).filter(([, v]) => v?.verdict === "did_not_fall" && typeof v.day === "string" && v.day >= yesterday).map(([id]) => id).sort();
+  const stale = typeof state.day === "string" && state.day < yesterday ? `; last pass ${state.day}, not today (${today})` : "";
+  return `${named} of ${merged} merged records in ${days} days name one` +
+    (fresh.length === 0 ? "" : `; did not fall since yesterday: ${fresh.join(", ")}`) +
+    (isCount(neverRan) && neverRan > 0 ? `; never ran: ${neverRan}` : "") + stale;
 }

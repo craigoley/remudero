@@ -1382,6 +1382,7 @@ import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashI
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
+import { examineRiskJudge, type RiskExamHost } from "./lib/risk-judge-exam-run.js";
 import { printedReviewTriageScores, reviewMounts, reviewTriageCandidates, triagePullRequest } from "./lib/review-triage.js";
 import { ciRiskReadoutCommand } from "./lib/ci-risk-readout.js";
 import {
@@ -21556,11 +21557,16 @@ export function buildLedgerCompactionDaemonHooks(deps: {
       const lastFiredAtMs = lastLedgerCompactionFiredAtMs(readLedgerRawLines(ledgerPath));
       const nowMs = clock.now();
       judgedCorpusKey = ledgerCorpusKey(pressure, sized, nowMs);
-      // Names, sizes and gzip trailers only; kept so a pass the pricing declines is remembered under what it selected.
+      judgedSelectionKey = undefined;
+      const seen = { corpusKey: judgedCorpusKey, lastNothingEligible, lastDeclined };
+      const unselected = decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER, seen);
+      // The key opens every archive for its gzip trailer, and it can only turn a pass that would fire into a wait.
+      if (!unselected.fire) return unselected;
+      // Kept so a pass the pricing declines is remembered under what it selected.
       judgedSelectionKey = ledgerCompactionSelectionKey(stateDir, pressure, nowMs,
         { readdir: readdirSync, sizeOf: (path) => statSync(path).size });
       return decideLedgerCompaction(pressure, lastFiredAtMs, nowMs, DEFAULT_LEDGER_COMPACTION_TRIGGER,
-        { corpusKey: judgedCorpusKey, lastNothingEligible, selectionKey: judgedSelectionKey, lastDeclined });
+        { ...seen, selectionKey: judgedSelectionKey });
     });
   const run =
     deps.run ??
@@ -22055,6 +22061,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
   reviewerCalibration?: (config: Config, clock: Clock) => ReviewerCalibrationPorts;
   /** W1-T15448: the cadence's live-and-shadow pair scoring; defaults to the ledger beside `config`. */
   scoreShadowPairs?: (ledgerPath: string, runId: string, clock: Clock) => Promise<number>;
+  /** W1-T19189: how the risk judge's exam asks its questions and reads the subscription's use. A fixture injects fakes. */
+  riskJudgeExam?: RiskExamHost;
   /** W1-T17917: the registered model trials. Production passes none and the committed registrations govern. */
   modelTrials?: readonly ModelTrial[];
   /** False on a restarted child attempt: its run already recorded this fire. */
@@ -22237,6 +22245,10 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       // W1-T15448: this fire's outcome rows decide live-and-shadow pairs; score them now, not at the next full review.
       noteMeasurementCadencePhase("shadow_pairs");
       await (deps.scoreShadowPairs ?? scoreShadowPairsFromLedger)(ledgerPathFor(config), `REVIEWER-CALIBRATION-${cadenceClock.now()}`, cadenceClock);
+      // W1-T19189: last, because a pass of the risk judge's exam can take 20 minutes. It changes no live judge.
+      noteMeasurementCadencePhase("risk_judge_exam");
+      await examineRiskJudge(config, repoRoot, cadenceClock, deps.riskJudgeExam ?? {
+        spawn: ledgeredNonDispatchSpawn("risk-judge-exam"), usage: () => readUsageSnapshotPreferSdk(config) });
       return { ...report, successorWatch: successorWatchReading };
     });
   return { checkMeasurementCadence: check, runMeasurementCadence: run };
@@ -29007,7 +29019,7 @@ async function deployCommand(rest: string[]): Promise<number> {
  */
 async function deployRunCommand(rest: string[]): Promise<number> {
   markLedgerProcessActor("host_automation");
-  const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only"]);
+  const badArg = unknownArgError("deploy-run", rest, ["--state-root", "--selected-registry-shadow", "--selected-registry-pin"], ["--dry-run", "--image-drift-only", "--serve-only"]);
   if (badArg) {
     console.error(badArg + "\n" + usageOf("deploy-run"));
     return 2;
@@ -29081,11 +29093,13 @@ async function deployRunCommand(rest: string[]): Promise<number> {
   };
   // W1-T3245: `--image-drift-only` is the WATCHDOG TICK's reading — recycle for a new image,
   // never restart for mount staleness, which the daemon's own freshness exit already owns.
-  const result = runDeployCycle(deps, {
+  // W1-T19292: `--serve-only` is that tick while it puts the deploy off: only the serve step below runs.
+  const serveOnly = rest.includes("--serve-only");
+  const result = serveOnly ? undefined : runDeployCycle(deps, {
     dryRun: rest.includes("--dry-run"),
     imageDriftOnly: rest.includes("--image-drift-only"),
   });
-  console.log(`### rmd deploy-run — ${result.deployed ? "DEPLOYED" : "no-op"}: ${result.reason}`);
+  if (result) console.log(`### rmd deploy-run — ${result.deployed ? "DEPLOYED" : "no-op"}: ${result.reason}`);
   const serve = runServePolicyCycle({ ...deps, ...realServePolicyDeps({ installPath: assessment.installRoot, stateRoot: effectiveConfig.root,
     selectedRegistryObservation: effectiveConfig.selectedRegistryMode?.mode === "shadow" ? {
       settings: effectiveConfig.selectedRegistryMode, input: { envPath: selectedInstanceRegistryEnvPath() },
@@ -29093,10 +29107,10 @@ async function deployRunCommand(rest: string[]): Promise<number> {
     } : undefined,
   }, lifecycleExec) }, {
     dryRun: rest.includes("--dry-run"),
-    imageDriftOnly: rest.includes("--image-drift-only"),
+    imageDriftOnly: serveOnly || rest.includes("--image-drift-only"),
   });
   console.log(`### rmd deploy-run — serve ${serve.replaced ? "REPLACED" : "no-op"}: ${serve.reason}`);
-  if (result.blocker) {
+  if (result?.blocker) {
     // W1-T3694 — legible without tailing a ledger: a stale-running daemon the tick declined to
     // act on names both shas right here, in the one place an operator or an alarm already reads.
     console.log(
@@ -29104,7 +29118,7 @@ async function deployRunCommand(rest: string[]): Promise<number> {
         `(running ${result.blocker.runningHead}, origin/main ${result.blocker.originMain})`,
     );
   }
-  return /^(?:dirty-tree-conflict|health-check-failed)/.test(result.reason) ? 1 : 0;
+  return result && /^(?:dirty-tree-conflict|health-check-failed)/.test(result.reason) ? 1 : 0;
 }
 
 /**
