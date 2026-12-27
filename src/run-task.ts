@@ -1922,14 +1922,14 @@ export { classifyUpdateBranchFailure, detectReviewFalseBlock, detectCiLogVerdict
 export type FreshTreeReviewSeams = {
   /** `git -C <repoDir> …`, returning stdout. Throws on a non-zero exit, like `execFileSync`.
    *  Used for the FETCH and for proving a prior detached reviewer tree is safe to reuse — the
-   *  worktree itself is still cut by {@link addWorktree} below. */
-  git: (args: string[]) => string;
+   *  worktree itself is still cut by {@link addWorktree} below. Awaited, so the daemon's own seam never holds its loop. */
+  git: (args: string[]) => string | Promise<string>;
   /** THE REVIEW PATH'S OWN DETACHED-WORKTREE HELPER (`ReviewWorktreeDeps.addWorktree`,
    *  composition-root.ts), reused rather than re-spelled. `worktree-sites.ts` pins EXACTLY four
    *  raw `git worktree add` sites and refuses a fifth, correctly: this needs the same throwaway
    *  detached tree that helper already cuts for proof execution, just at the BASE revision instead
    *  of the PR head. One helper, two revisions — not a new hole in the census. */
-  addWorktree: (repoDir: string, worktreePath: string, revision: string) => void;
+  addWorktree: (repoDir: string, worktreePath: string, revision: string) => void | Promise<void>;
   /** Run `rmd review <pr> …` with `cwd` at the fresh worktree. Resolves to the exit code; on a
    *  non-zero exit it first hands `onFailure` the child's bounded stderr tail (W1-T4055). */
   spawnReview: (worktree: string, args: string[], onFailure?: (failure: string) => void,
@@ -1950,7 +1950,7 @@ export type FreshTreeReviewSeams = {
     repoDir: string,
     worktreePath: string,
     revision: string,
-  ) => "absent" | "reusable" | "unsafe";
+  ) => FreshTreeState | Promise<FreshTreeState>;
   /**
    * Make a new or safely reused tree runnable. The production default links the canonical dependency install and records its generated link in git's common
    * exclude. `false` is a preparation refusal, never permission to run an incomplete reviewer tree.
@@ -1961,6 +1961,9 @@ export type FreshTreeReviewSeams = {
   /** W1-T12227: on a store miss, build the tree's compiled entries, ledgered here; W1-T18553: the review waits for them. */
   storeFill?: StoreFill;
 }
+
+/** What sits at a stable reviewer path: nothing registered, an exact clean detached checkout, or anything else. */
+type FreshTreeState = "absent" | "reusable" | "unsafe";
 
 type StoreFill = { log: StoreLog; build?: OwnTreeFillOptions["build"]; waitMs?: number };
 /** W1-T12227: the `source` a fresh-tree review's fill ledgers on child_entry.store_build_requested. */
@@ -1978,12 +1981,12 @@ function selectedRegistryIntentForConfig(config: Config) {
  * `listRegisteredWorktrees`: that helper is correctly fail-soft for the reaper, but it turns an
  * unreadable registry into `[]`. Here an unreadable registry must be a fail-closed skip, not an
  * invitation to repeat `git worktree add` at a path whose ownership we cannot see. */
-function inspectFreshReviewerWorktree(
+async function inspectFreshReviewerWorktree(
   repoDir: string,
   worktreePath: string,
   revision: string,
-  git: (args: string[]) => string,
-): "absent" | "reusable" | "unsafe" {
+  git: FreshTreeReviewSeams["git"],
+): Promise<FreshTreeState> {
   // `git worktree list` canonicalizes its path through a mount/symlink; the configured worktree
   // root need not. Canonicalize the parent when the leaf is absent (the first-run case), otherwise
   // the second process sees its own registered `/private/...` tree as different from `/var/...` and repeats the very collision this recovery exists to prevent.
@@ -1997,14 +2000,14 @@ function inspectFreshReviewerWorktree(
     return leafExists ? canonical : join(canonical, basename(path));
   };
   const expectedPath = canonicalPath(worktreePath);
-  const blocks = git(["-C", repoDir, "worktree", "list", "--porcelain"])
+  const blocks = (await git(["-C", repoDir, "worktree", "list", "--porcelain"]))
     .split("\n\n")
     .map((block) => block.split("\n"));
   const block = blocks.find((lines) => lines.some((line) => line.startsWith("worktree ") && canonicalPath(line.slice("worktree ".length)) === expectedPath));
   if (!block) return "absent";
   // A registered checkout that Git cannot read must skip even when its registered HEAD differs.
-  const actualHead = git(["-C", worktreePath, "rev-parse", "HEAD"]).trim();
-  const porcelain = git(["-C", worktreePath, "status", "--porcelain", "-uno"]);
+  const actualHead = (await git(["-C", worktreePath, "rev-parse", "HEAD"])).trim();
+  const porcelain = await git(["-C", worktreePath, "status", "--porcelain", "-uno"]);
   const listedHead = block.find((line) => line.startsWith("HEAD "))?.slice("HEAD ".length);
   // A `branch` line says it is not detached. A stale reviewer must never make an existing ref its
   // recovery surface even when the ref happens to resolve to the requested commit today.
@@ -2071,9 +2074,9 @@ export function buildFreshTreeReviewRunner(
       if (worktree === undefined) {
         // The fetch is what makes origin/main resolvable here at all; the daemon's own freshness
         // read already fetched, but this must not DEPEND on that having happened.
-        deps.git(["-C", repoDir, "fetch", "--quiet", "origin", "main"]);
+        await deps.git(["-C", repoDir, "fetch", "--quiet", "origin", "main"]);
         try {
-          worktree = prepareFreshOriginMainTree(repoDir, deps, "reviewer", sha);
+          worktree = await prepareFreshOriginMainTree(repoDir, deps, "reviewer", sha);
         } catch (err) {
           // Often another child's cut that is still checking out (the cut race); nothing is cached.
           if (!(err instanceof UnprovenFreshTreeError)) throw err;
@@ -2087,7 +2090,7 @@ export function buildFreshTreeReviewRunner(
       let started = false;
       const run = async () => {
         started = true;
-        if (freshTreeInspector(deps)(repoDir, reviewerTree, sha) !== "reusable") {
+        if (await freshTreeInspector(deps)(repoDir, reviewerTree, sha) !== "reusable") {
           prepared.delete(sha);
           throw new Error(`cached reviewer worktree at ${reviewerTree} is no longer an exact clean detached checkout of ${sha}`);
         }
@@ -2161,20 +2164,39 @@ function makeTreeRunnable(repoDir: string, deps: FreshTreeTools, prefix: string,
  *  A directory at that path which THIS repository does not register (another clone's tree over a shared mount, or
  *  debris a reaper has not reached) is never touched and never re-added over: the tree is cut at a per-attempt
  *  sibling instead, so a leftover cannot block every cut until main moves (the 2026-11-18 W1-T12032 approve). */
-function prepareFreshOriginMainTree(repoDir: string, deps: FreshTreeTools, prefix: string, sha: string): string {
+async function prepareFreshOriginMainTree(repoDir: string, deps: FreshTreeTools, prefix: string, sha: string): Promise<string> {
   const worktree = `${deps.worktreeRoot}/${prefix}-${sha.slice(0, 12)}`;
-  const existing = freshTreeInspector(deps)(repoDir, worktree, sha);
+  // INVARIANT one-cut-at-a-time-per-path: git is awaited, so a second review at this sha can arrive while the first is
+  // still checking the tree out. It waits for that cut and then reads the finished tree, as it did while a cut was one step.
+  const earlier = freshTreeCuts.get(worktree);
+  const cut = (async () => {
+    await earlier?.catch(() => { /* deliberate: the earlier caller reports its own failure; this one reads the tree afresh */ });
+    return cutFreshOriginMainTree(repoDir, deps, prefix, sha, worktree);
+  })();
+  freshTreeCuts.set(worktree, cut);
+  try {
+    return await cut;
+  } finally {
+    if (freshTreeCuts.get(worktree) === cut) freshTreeCuts.delete(worktree);
+  }
+}
+
+/** The newest cut in this process at each stable reviewer path, until it settles. */
+const freshTreeCuts = new Map<string, Promise<string>>();
+
+async function cutFreshOriginMainTree(repoDir: string, deps: FreshTreeTools, prefix: string, sha: string, worktree: string): Promise<string> {
+  const existing = await freshTreeInspector(deps)(repoDir, worktree, sha);
   if (existing === "unsafe") {
     throw new UnprovenFreshTreeError(`${prefix} worktree at ${worktree} is not an exact clean detached checkout of ${sha}`);
   }
   if (existing === "absent" && pathOccupied(worktree)) {
     const sibling = perAttemptTreePath(deps, prefix, sha);
     process.stderr.write(`prepareFreshOriginMainTree: ${worktree} is occupied by a directory this repository does not register; cutting ${sibling}\n`);
-    deps.addWorktree(repoDir, sibling, sha);
+    await deps.addWorktree(repoDir, sibling, sha);
     makeTreeRunnable(repoDir, deps, prefix, sibling);
     return sibling;
   }
-  if (existing === "absent") deps.addWorktree(repoDir, worktree, sha);
+  if (existing === "absent") await deps.addWorktree(repoDir, worktree, sha);
   makeTreeRunnable(repoDir, deps, prefix, worktree);
   return worktree;
 }
@@ -2196,11 +2218,11 @@ async function inPerAttemptTree<T>(repoDir: string, deps: FreshTreeTools, prefix
   let cut: string | undefined;
   try {
     const path = perAttemptTreePath(deps, prefix, sha);
-    deps.addWorktree(repoDir, path, sha);
+    await deps.addWorktree(repoDir, path, sha);
     cut = path;
     makeTreeRunnable(repoDir, deps, prefix, path);
     return await (deps.withWorktreeLease ?? withReviewerWorktreeLease)(path, async () => {
-      if (freshTreeInspector(deps)(repoDir, path, sha) !== "reusable") {
+      if (await freshTreeInspector(deps)(repoDir, path, sha) !== "reusable") {
         throw new Error(`${prefix} worktree at ${path} is no longer an exact clean detached checkout of ${sha}`);
       }
       return action(path);
@@ -2259,8 +2281,8 @@ export function fleetRatifyGateway(
       log: (step, fields) => appendLedger(ledgerPath, { run_id: `RATIFY-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields }), ...storeFill }),
     freshTree: freshOriginMainTreeRunner(repoDir, {
       // inspectFreshReviewerWorktree passes `-C <dir>` first; the leaf takes the dir apart.
-      git: (args) => hostWorktreeGit(args[1] ?? repoDir, args.slice(2)),
-      addWorktree: (dir, path, revision) => realDeps().reviewWorktree.addWorktree(dir, path, revision),
+      git: (args) => hostWorktreeGitAsync(args[1] ?? repoDir, args.slice(2)),
+      addWorktree: realReviewWorktreeAsync().addWorktree,
       worktreeRoot: join(repoDir, "..", "worktrees"),
       ...tree,
     }),
@@ -2504,7 +2526,7 @@ export function buildReviewerHealthRoute(
       // A registered checkout can be locked against recovery. Build from the same main on a sibling.
       if (!(error instanceof UnprovenFreshTreeError)) throw error;
       const path = perAttemptTreePath(tree, prefix, sha);
-      tree.addWorktree(repoDir, path, sha);
+      await tree.addWorktree(repoDir, path, sha);
       try {
         makeTreeRunnable(repoDir, tree, prefix, path);
         return path;
@@ -2905,7 +2927,7 @@ export function buildSweepEffects(
 
   export function fixRungTaskFor(
   */
-  return buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => execFileSync("git", args, { encoding: "utf8", stdio: "pipe" }).toString() }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
+  return buildSweepEffectsFromModule(sweepCommandHost({ freshTreeGit: (args) => hostWorktreeGitAsync(args[1]!, args.slice(2)) }), { ...deps, feedbackLandingStateRoot: deps.feedbackLandingStateRoot ?? deps.config.root });
 }
 
 /** W1-T17259: a judgment that holds a reviewed, green head's merge waits for memory with the reviews, not the advisory lanes.

@@ -68,7 +68,7 @@ const readSweepPrAtAct: GhApiFetcher = (args, onRateLimit) => ghJsonAsync(args, 
   /\/commits\/[^/]+\/status(?:es\?|$)/.test(args[1] ?? "") ? { fresh: true } : {});
 
 export interface SweepCommandHost {
-  readonly freshTreeGit?: (args: string[]) => string;
+  readonly freshTreeGit?: (args: string[]) => string | Promise<string>;
   readonly commandViews?: HostFn;
   readonly buildSweepEffects: (deps: Parameters<typeof buildSweepEffects>[1]) => ReturnType<typeof buildSweepEffects>;
   readonly USAGE: string;
