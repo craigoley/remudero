@@ -24,7 +24,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // Built at run time, so this file holds no line that CI's own leak-grep would refuse.
 const SECRETS = ["AKIA" + "A".repeat(16), "-----BEGIN " + "RSA PRIVATE KEY-----", "ghp" + "_" + "A".repeat(36), "xoxb" + "-" + "1".repeat(10),
-  "AIza" + "A".repeat(35), "sk_live" + "_" + "A".repeat(24), "npm" + "_" + "A".repeat(36)];
+  "AIza" + "A".repeat(35), "sk_live" + "_" + "A".repeat(24), "npm" + "_" + "A".repeat(36), "sk-ant" + "-" + "A".repeat(12)];
 const KEY = SECRETS[0]!;
 const REFUSED = /^pre-push: secret-scan REFUSED this push, nothing was pushed/m;
 
