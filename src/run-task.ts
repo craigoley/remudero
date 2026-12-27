@@ -12597,6 +12597,9 @@ async function depReviewCommand(prArg: string, rest: string[] = [], deps: DepRev
     // a stop files the judge's own issue.
     if (armOutcome === "risk-refused") {
       console.log(`dep-review: the merge waits for the risk judge's ruling on this head: ${view.url}`);
+    } else if (armOutcome === "direct-merge-updated") {
+      // W1-T19314: the update made a new head, and the sweep brings that one here again.
+      console.log(`dep-review: the branch was updated, so the new head is reviewed next: ${view.url}`);
     } else if (!armOutcomeArmed(armOutcome)) {
       const stuck = buildDepReviewArmUnreachableEscalation({
         prUrl: view.url,
