@@ -145,8 +145,9 @@ function host(gh: ReturnType<typeof fakeGithub>, ledger: Array<Record<string, un
     log: (step) => void logs.push(step),
     policy: DEFAULT_SWEEP_POLICY,
     pacer,
-    ghJsonImpl: gh.readJson,
-    ghBufferImpl: gh.readZip,
+    ghJsonImpl: () => assert.fail("the pull made a read that holds the daemon's loop"),
+    readJsonImpl: async (args) => gh.readJson(args),
+    readBufferImpl: async (args) => gh.readZip(args),
   });
   const pass = (surface?: "light" | "full") =>
     runSweep(
@@ -345,7 +346,7 @@ test("W1-T2927: the transport is the CI upload that already exists, with no writ
 });
 
 test("W1-T2927: the default zip read is the real GitHub CLI transport", { concurrency: false }, () => {
-  // `ghBufferImpl` omitted means this reader: it must really spawn the CLI, here the shared shim.
+  // A garden pass reads through this one: it must really spawn the CLI, here the shared shim.
   const shim = ghShim([{ when: "/artifacts/9401/zip", stdout: "zip-bytes" }]);
   const previousPath = process.env.PATH;
   process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
@@ -356,6 +357,25 @@ test("W1-T2927: the default zip read is the real GitHub CLI transport", { concur
   } finally {
     process.env.PATH = previousPath;
   }
+});
+
+test("the verdict pull leaves the daemon's loop free while GitHub answers", async () => {
+  const text = gateRun(["--report", join(FIXTURES, "above-baseline.json"), "--baseline", BASELINE], "940001");
+  assert.ok(text);
+  const gh = fakeGithub([{ id: 9401, runId: "940001", zip: artifactZip("ledger.ndjson", text) }]);
+  // GitHub answers each read only after the loop has turned: a pull that did not wait would find no artifact and no bytes.
+  let turns = 0;
+  const later = <T>(value: T) => new Promise<T>((resolve) => setImmediate(() => { turns++; resolve(value); }));
+  const effects = buildSweepEffects({
+    owner: OWNER, repo: REPO, config: { root: REPO } as never, ledgerPath: "/dev/null/ledger.ndjson", runId: "verdict-pull",
+    plan: { tasks: [], byId: new Map() } as never, log: (step, fields) => assert.fail(`${step} ${JSON.stringify(fields)}`), policy: DEFAULT_SWEEP_POLICY,
+    ghJsonImpl: () => assert.fail("the pull made a read that holds the daemon's loop"),
+    readJsonImpl: (args) => later(gh.readJson(args)),
+    readBufferImpl: (args) => later(gh.readZip(args)),
+  });
+  const rows = await effects.pullMutationVerdicts!(new Set());
+  assert.deepEqual(rows.map((row) => row.run_id), ["940001"]);
+  assert.equal(turns, 2, "the listing and the download each gave the loop a turn");
 });
 
 test("W1-T2927: a throwing pull never fails the sweep pass", async () => {
