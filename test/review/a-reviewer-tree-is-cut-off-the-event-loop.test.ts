@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { buildSweepEffects, type SweepCommandHost } from "#src/cli/commands/sweep.js";
 import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
@@ -72,14 +72,18 @@ test("two reviews that need one tree at the same time cut it once and share it",
 });
 
 test("a review waiting behind a cut that fails makes its own attempt", async (t) => {
-  let first = true;
   const d = daemon(t);
+  const review = (pr: string) => buildFreshTreeReviewRunner(d.repo.dir, d.seams)(pr, [], { originMainSha: d.sha });
   const add = d.seams.addWorktree;
+  // The second review starts inside the first one's cut, so which of them fails never depends on whose git answers first.
+  const second: { code?: Promise<number | undefined> } = {};
   d.seams.addWorktree = async (dir, path, revision) => {
-    if (first) { first = false; await nextTurn(); throw new Error("disk full"); }
-    return add(dir, path, revision);
+    if (second.code !== undefined) return add(dir, path, revision);
+    second.code = review("8");
+    await delay(200); // long enough for the second review to reach the cut it must wait for
+    throw new Error("disk full");
   };
-  const codes = await Promise.all(["7", "8"].map((pr) =>
-    buildFreshTreeReviewRunner(d.repo.dir, d.seams)(pr, [], { originMainSha: d.sha })));
-  assert.deepEqual(codes, [undefined, 0]);
+  const firstCode = await review("7");
+  assert.deepEqual({ firstCode, secondCode: await second.code }, { firstCode: undefined, secondCode: 0 });
+  assert.equal(d.reviewed.length, 1);
 });
