@@ -4170,10 +4170,15 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     (deps.planRepairGitImpl ?? defaultGitCaptureAsync)("git", ["-C", dir, ...args]);
   // W1-T14215: an ops task file is read at its snapshot's bound commit; with no binding, at origin/main (W1-T14617).
   const opsShardsRead = new Map<string, ParkedPrShard>();
+  // Track each draft's shard even if another pass reads the same path before this one checks it.
+  const opsEditBases = new WeakSet<ParkedPrShard>();
   const readOpsShard = async (checkoutDir: string, taskId: string, bound: OpsBoundShard | undefined) => {
     const shard = await (bound ? readOpsShardAtBoundCommit(checkoutDir, bound, planRepairGitAsync(checkoutDir))
       : readTaskShardAtMain(checkoutDir, taskId, planRepairGitAsync(checkoutDir)));
-    if (shard) opsShardsRead.set(join(checkoutDir, shard.relPath), shard);
+    if (shard) {
+      opsEditBases.add(shard);
+      opsShardsRead.set(join(checkoutDir, shard.relPath), shard);
+    }
     return shard;
   };
   const staleOpsEdit = async (checkoutDir: string, relPaths: readonly string[], editBase?: ParkedPrShard) => {
@@ -6950,8 +6955,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             reason: `the task file cannot be read at ${at} in ${target.owner}/${target.repo}: ${String((error as Error)?.message ?? error)}` };
         }
       },
-      staleEditBeforeReserve: async (target, shard) => target === publicTaskRepository ? undefined
-        : staleOpsEdit(target.checkoutDir, [shard.relPath], shard),
+      staleEditBeforeReserve: async (target, shard) => opsEditBases.has(shard)
+        ? staleOpsEdit(target.checkoutDir, [shard.relPath], shard) : undefined,
       // Task ids are one global sequence: the id is minted in the public repository, held by the target's landing branch.
       // W1-T13830: the reservation is awaited (W1-T13183), so its git runs off the daemon loop.
       // W1-T13944: `beforePush` records each reservation push in the split's claim before it is made.
