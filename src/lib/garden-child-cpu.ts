@@ -75,6 +75,18 @@ const realPorts = (): GardenChildCpuPorts => ({
   close: (fd) => closeSync(fd),
 });
 
+/** What this process has used so far, itself and in the descendants it waited for. */
+export function processCpu({ cpuUsage, readStat }: Pick<GardenChildCpuPorts, "cpuUsage" | "readStat"> = realPorts()): GardenChildCpu {
+  const { user, system } = cpuUsage();
+  let descendantCpuMs: number | null = null;
+  try {
+    descendantCpuMs = descendantCpuMsFromStat(readStat()) ?? null;
+  } catch {
+    // deliberate: without /proc the descendants are unmeasured, which null says; the process's own CPU still stands.
+  }
+  return { cpuMs: (user + system) / 1000, descendantCpuMs };
+}
+
 /**
  * Takes the report descriptor out of this process's environment, so no descendant inherits it, and returns the call
  * that reports this pass's CPU there. Without the variable, or when the descriptor is not a pipe, the call does
@@ -94,14 +106,7 @@ export function gardenChildCpuReporter(ports: Partial<GardenChildCpuPorts> = {})
       // deliberate: no open descriptor 3 means the parent opened no report pipe, so there is nothing to report to.
       return false;
     }
-    const { user, system } = io.cpuUsage();
-    let descendantCpuMs: number | null = null;
-    try {
-      descendantCpuMs = descendantCpuMsFromStat(io.readStat()) ?? null;
-    } catch {
-      // deliberate: without /proc the descendants are unmeasured, which null says; the child's own CPU still stands.
-    }
-    const report: GardenChildCpu = { cpuMs: (user + system) / 1000, descendantCpuMs };
+    const report = processCpu(io);
     try {
       io.write(GARDEN_CPU_FD, `${JSON.stringify(report)}\n`);
       return true;

@@ -122,10 +122,11 @@ import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTri
 import { loadDefaultPolicy } from "./policy.js";
 import { assertLiveSpawnAllowed } from "./spawn-guard.js";
 import { noteReviewLaneChild } from "./review-lane-children.js";
-import { validateWorkerSettings, validateWorkerSettingsFile } from "./settings.js";
+import { validateWorkerSettings, validateWorkerSettingsFile, WorkerSettingsError } from "./settings.js";
 import { resolveWorkerPolicyPaths } from "./worker-policy-paths.js";
 import { assertInstanceRegistryWorkerEnvironment, captureInstanceRegistryRuntimeFile, InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile } from "./instance-registry-selection.js";
-import { DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
+import { removeOwnedTree, RMD_TMP_PREFIX } from "./tmp.js";
+import { claudeScratchRoot, DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS, reapWorkerScratch, sweepStaleWorkerScratch } from "./worker-scratch.js";
 import { assertLiveWriteAllowed, isTestRunner } from "./live-write-guard.js";
 // W1-T2777: share ensureInstallFresh's hash primitive; parallel implementations drift. See lib/install-hash.ts.
 import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedInstallInputsHash, lockedPackagesHash } from "./install-hash.js";
@@ -3870,6 +3871,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   // on runId alone was not enough either: every fix spawn in one run shared a home, so one teardown tore the directory from
   // under a live sibling. runId stays the FIRST path component, so reclamation is unaffected, and only THIS call site opts in
   // (W1-T18, W1-T170, W1-T2463, W1-T2800).
+  let ownScratch: string | undefined; // this spawn's darwin temp base, reaped beside its home
+  let spawnSettingsFile: string | undefined;
   try {
     // Keychain-unlock gate, macOS only: guarantee the DEDICATED always-unlocked worker keychain before any spawn and point
     // the redirected HOME's slot at it, so a LOCKED login keychain can no longer kill the spawn "Not logged in" at $0. A
@@ -3985,8 +3988,21 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
+    ownScratch = ownDarwinSpawnTmpdir(childEnv, platform); // W1-T16452
+    const ownSocketDir = platform === "darwin" ? claudeScratchRoot({ env: childEnv, platform })! : undefined;
+    // W1-T16452: the caller's file is a per-run template. A darwin spawn renders its own copy carrying its own TMPDIR grant,
+    // and from here `args.settingsFile` names that copy, so the policy below is read from the file this spawn runs under.
+    if (ownSocketDir !== undefined && privateSettings === undefined) {
+      spawnSettingsFile = renderWorkerSettings({ templatePath: args.settingsFile, hooksDir: "",
+        outPath: `${args.settingsFile}.${randomUUID()}.json`, workerTmpdir: ownSocketDir, platform });
+      args = { ...args, settingsFile: spawnSettingsFile };
+    }
+    if (selectedPolicy === undefined) validateWorkerSettingsFile(args.settingsFile); // a captured policy has its own recheck
     const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
       { root: config.root, operatorHome: realHome });
+    // A selected registry's policy is not read from that file; the private policy file the SDK gets is serialized from this
+    // object (createPrivateRegistryWorkerPolicy), so the same one grant is written here. `workerPolicy` is a fresh clone.
+    if (ownSocketDir !== undefined && privateSettings !== undefined) grantUnixSocketsUnder(workerPolicy, ownSocketDir);
     const options: Options = {
       cwd: args.cwd,
       permissionMode: selectedPolicy && args.permissionMode !== "plan" ? DENY_FLOOR_FALLBACK_MODE : args.permissionMode,
@@ -4258,9 +4274,12 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     // discarded until `logHomeReap` surfaced it. Capture the usage cache BEFORE the reap deletes it — see {@link
     // captureWorkerUsageProjection} (W1-T170, W1-T2441, W1-T2463, W1-T2516).
     captureWorkerUsageProjection(config.root, workerHome);
+    // Set only when this spawn rendered its own copy; never the caller's file. Never throws; a missing copy is already retired.
+    if (spawnSettingsFile !== undefined) removeOwnedTree(spawnSettingsFile);
     // The logger is wrapped so a caller-supplied `logHomeReap` can never turn this previously-bulletproof teardown into a new
     // failure mode.
     const homeReapResult = reapWorkerHome(workerHomeRoot, workerHome);
+    if (ownScratch !== undefined) removeOwnedTree(ownScratch); // never throws; a leftover is the stale-scratch sweep's
     try {
       (args.logHomeReap ?? defaultLogHomeReap)(homeReapResult, { runId: args.runId, taskId: args.taskId });
     } catch {
@@ -5371,6 +5390,23 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
+/** W1-T16452: on darwin, give this spawn a sandbox TMPDIR of its own. The CLI's default `claude-<uid>` root is shared by
+ * every worker of one user, so a spawn whose caller set no CLAUDE_CODE_TMPDIR gets a base of its own inside it (where the
+ * stale-scratch sweep reaches a crash's leftover). Returns the directory made here, for the caller to remove. Not
+ * elsewhere: Linux ignores `allowUnixSockets`, so no grant is written there. */
+function ownDarwinSpawnTmpdir(childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
+  if (platform !== "darwin" || childEnv.CLAUDE_CODE_TMPDIR) return undefined;
+  const shared = claudeScratchRoot({ env: childEnv, platform })!;
+  fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
+  return childEnv.CLAUDE_CODE_TMPDIR = fs.mkdtempSync(join(fs.realpathSync(shared), `${RMD_TMP_PREFIX}w-`));
+}
+
+/** W1-T16452: replace any unix-socket grant in `settings` with exactly `dir`, so binds are allowed there and nowhere else. */
+function grantUnixSocketsUnder(settings: unknown, dir: string): void {
+  const sandbox = (settings as { sandbox?: { network?: Record<string, unknown> } } | null)?.sandbox;
+  if (sandbox) sandbox.network = { ...sandbox.network, allowUnixSockets: [dir] };
+}
+
 /** Render the committed worker-settings TEMPLATE into a concrete settings file, returning its path. The template ships
  * `${HOOKS_DIR}` so the public tree carries no absolute machine path; the real hooks dir is substituted at runtime and
  * written outside the tree, because workers run with cwd set to a worktree and the hook path must therefore be absolute. */
@@ -5378,14 +5414,26 @@ export function renderWorkerSettings(opts: {
   templatePath: string;
   hooksDir: string;
   outPath: string;
+  workerTmpdir?: string;
+  platform?: NodeJS.Platform;
 }): string {
   const template = readFileSync(opts.templatePath, "utf8");
-  const rendered = template.split("${HOOKS_DIR}").join(opts.hooksDir);
+  const source = template.split("${HOOKS_DIR}").join(opts.hooksDir);
+  const platform = opts.platform ?? process.platform;
+  let rendered = source;
+  if (platform === "darwin" && opts.workerTmpdir !== undefined) {
+    const parsed: unknown = JSON.parse(source);
+    grantUnixSocketsUnder(parsed, opts.workerTmpdir);
+    rendered = JSON.stringify(parsed, null, 2) + "\n";
+  }
   // Validate JSON before writing so a bad substitution fails loud. TRAP: a settings file that fails validation is SILENTLY
   // ignored by `claude -p`.
   try {
     const parsed: unknown = JSON.parse(rendered);
     if (runtimeInstanceRegistryPrivateFile() !== undefined) validateWorkerSettings(parsed);
+    if ((parsed as { sandbox?: { network?: { allowAllUnixSockets?: unknown } } } | null)?.sandbox?.network?.allowAllUnixSockets === true) {
+      throw new WorkerSettingsError("`sandbox.network.allowAllUnixSockets` must not be true, so this settings file is not rendered.");
+    }
   } catch (error) {
     if (runtimeInstanceRegistryPrivateFile() !== undefined) throw new InstanceRegistryRuntimeError("worker_policy_unqualified");
     throw error;

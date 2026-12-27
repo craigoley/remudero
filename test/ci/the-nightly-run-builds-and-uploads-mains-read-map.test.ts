@@ -51,8 +51,8 @@ if [ "$1" = scripts/test-tier-manifest.mjs ]; then
 fi
 if [ "$1" = --test ]; then
   [ "$RMD_READ_MAP_ROOT" = "$PWD" ]
-  [ "$7" = test/one.test.ts ]
-  [ "$8" = test/two.test.ts ]
+  [ "\${@: -2:1}" = test/one.test.ts ]
+  [ "\${@: -1}" = test/two.test.ts ]
   mkdir -p "$RMD_READ_MAP_DIR"
   touch "$RMD_READ_MAP_DIR/record.json"
   [ "$mode" = pass ]
@@ -120,7 +120,7 @@ test("W1-T13164 criterion 1: nightly takes eight uninstrumented shards and uploa
 test("W1-T13164 criterion 2: red shards, failed builders and timed-out builders upload no evidence", (t) => {
   const upload = step(shards, "Upload the passing shard's records");
   const record = step(shards, "Record the files each passing suite reads");
-  assert.equal(upload.if, `steps.${record.id}.outcome == 'success'`);
+  assert.equal(upload.if, `\${{ !cancelled() && steps.${step(shards, "Keep the passing suites' records").id}.outputs.upload == 'true' }}`);
   assert.equal(run(t, record, "red").result.status, 1);
   assert.match(run(t, record, "empty").result.stdout, /selected no test files/);
   for (const mode of ["red", "late"] as const) {
