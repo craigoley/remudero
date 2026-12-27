@@ -3366,6 +3366,22 @@ EOF
 fi
 LAUNCH_CHECKOUT_COLD=false
 [ -e "${LAUNCH_CHECKOUT}/.git" ] || LAUNCH_CHECKOUT_COLD=true
+# W1-T19456: keeps a copy of the scripts this launch takes its settings from and prints its id, which the container carries as
+# a label. deploy-run compares the copy with the install checkout's scripts, so a setting main has changed since is found
+# (readLaunchDrift in src/lib/deployer.ts; its LAUNCH_SETTING_FILES names the same files). A script that is absent is kept as
+# an empty file. Without a full copy there is no label.
+record_launch_settings() {
+  local record="${STATE_DIR}/state/launch-settings/${CONTAINER_NAME}" file id
+  [ -f "${SCRIPT_DIR:-}/recycle-container.sh" ] || return 1
+  { mkdir -p "${record}" && : > "${record}/id"; } 2>/dev/null || return 1
+  for file in recycle-container.sh app-private-key-mount.sh claude-directory.sh codex-sessions-mount.sh launch-instance-name.sh runtime-env-vars.sh; do
+    { : > "${record}/${file}"; } 2>/dev/null || return 1
+    [ ! -f "${SCRIPT_DIR}/${file}" ] || cat "${SCRIPT_DIR}/${file}" > "${record}/${file}" || return 1
+  done
+  id="$(cat "${record}"/*.sh | cksum | tr ' ' '-')" || return 1
+  printf '%s\n' "${id}" > "${record}/id" || return 1
+  printf '%s\n' "${id}"
+}
 DOCKER_RUN_ARGS=(
   -d --name "${CONTAINER_NAME}"
   --restart=on-failure:5
@@ -3380,6 +3396,7 @@ DOCKER_RUN_ARGS=(
   -v "${STATE_DIR}:${STATE_MOUNT_DEST}"
   -v "${CRED_DIR}:${CRED_MOUNT_DEST}"
 )
+if LAUNCH_RECORD_ID="$(record_launch_settings)"; then DOCKER_RUN_ARGS+=(--label "rmd.launch=${LAUNCH_RECORD_ID}"); fi
 if [ "${#CLAUDE_ACCOUNT_MOUNT_ARGS[@]}" -gt 0 ]; then
   DOCKER_RUN_ARGS+=("${CLAUDE_ACCOUNT_MOUNT_ARGS[@]}")
 fi
