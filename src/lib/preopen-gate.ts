@@ -910,9 +910,10 @@ export function readGateSummary(
   const unwritableBuildInfo = typeof typecheckDetail === "string" ? unwritableTypecheckBuildInfo(typecheckDetail) : undefined;
   const failedSteps = failed.map((s) => {
     const name = typeof s.name === "string" && s.name ? s.name : "(unnamed step)";
+    if (name === "project:unavailable") environmentSteps.push(name);
     if (typeof s.detail === "string" && s.detail.trim() !== "") {
       if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
-      else if (gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
+      else if (name !== "project:unavailable" && gateStepIsEnvironment(s.detail)) environmentSteps.push(name);
       let detail = redactProofOutput(s.detail).split(home).join("$GATE_HOME");
       if (hostHome !== "/") detail = detail.split(hostHome).join("$HOME");
       failedDetail[name] = gateDetailTail(detail);
