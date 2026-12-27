@@ -1360,7 +1360,6 @@ import {
 import { withWhyMeJudgmentInput } from "./lib/inbox-why-me.js";
 import { readPersistedInbox } from "./lib/fleet-lane.js";
 import { EMPTY_RELEASE_AUDIT_STATE, isReleaseAuditLine, releaseAutomatedShard, runReleaseAudit, type ReleaseAuditState } from "./lib/verify-human-release.js";
-import { censusHandRuns } from "./lib/hand-run-census.js";
 import { gunzipSync } from "node:zlib";
 import { getHeapStatistics } from "node:v8";
 import {
@@ -14955,54 +14954,6 @@ export function worktreeCommand(rest: string[], opts: { repoDir?: string } = {})
 // imported/re-exported below.
 
 /**
- * `rmd hand-runs` (W1-T2697) — print the hand-run census on demand: which exact verb sequence has the OPERATOR (never a worker, never the daemon —
- * `src/lib/ledger.ts`'s `actor` stamp) hand-typed on at least the policy floor of distinct days, over the ledger UNION (never the live file alone —
- * W1-T1013). READ-ONLY: this is `censusHandRuns` (src/lib/hand-run-census.ts) alone, never the writer half (`handRunCensus`, wired into
- * `runMeasurementCadenceReport`'s own cadence instead) — printing a census must never itself propose a routine.
- */
-export function handRunsCommand(rest: string[], opts: { stateDir?: string } = {}): number {
-  const badArg = unknownArgError("hand-runs", rest, [], []);
-  if (badArg) {
-    console.error(badArg);
-    console.error(`usage: ${commandSyntax("hand-runs")}\n` + usageOf("hand-runs"));
-    return 2;
-  }
-
-  // Same injected-and-defaulted seam `ledgerGrepCommand`/`emissionsCommand` use, for the same
-  // reason: a test drives this against a synthetic state root instead of this host's real one.
-  const stateDir =
-    opts.stateDir ??
-    (() => {
-      try {
-        return join(loadConfig().root, "state");
-      } catch {
-        // unreadable config — reported by name just below, never guessed at.
-        return undefined;
-      }
-    })();
-  if (stateDir === undefined) {
-    console.error("rmd hand-runs: cannot resolve a state dir — unreadable config");
-    return 1;
-  }
-
-  const result = censusHandRuns(stateDir);
-  if (result.status === "refused") {
-    console.error(`rmd hand-runs: refused — ${result.refusedReason}`);
-    return 1;
-  }
-
-  console.log(`operator rows: ${result.operatorRowCount}`);
-  console.log(`recurrences:   ${result.recurrences.length}`);
-  for (const r of result.recurrences) {
-    console.log("");
-    console.log(`sequence: ${r.sequence.join(" → ")}`);
-    console.log(`days (${r.distinctDays.length}): ${r.distinctDays.join(", ")}`);
-    console.log(`sessions: ${r.sessionCount}`);
-  }
-  return 0;
-}
-
-/**
  * `rmd rule-efficacy [--no-escalate]` — W1-T418's repeat-incident rate: for each rule in lib/rule-efficacy.ts's signature table, the count of same-class
  * ledger rows strictly AFTER the rule's effective (citing) date, over the ledger UNION (lib/ledger-grep.ts) — never the live file alone. HOST-SIDE ONLY:
  * the ledger lives on the daemon host, so this is meaningless off-host (a fresh checkout with no `state/ledger.*.gz` reads every measurable rule
@@ -15265,7 +15216,7 @@ export interface BoardCommandOptions {
 /** The repository set `rmd board` surveys when no `--repo` flag narrows it: `config.fleetRepos`
  *  when the operator configured one (design (i) — "a fourth repo must need no code change"),
  *  else {@link DEFAULT_FLEET_REPOS}. An unreadable config (the empty-checkout CI shape every
- *  other diagnostic verb here already guards — see `handRunsCommand`'s own note) is not a fleet
+ *  other diagnostic verb here already guards) is not a fleet
  *  with no repos; it falls back the same as an absent field, never crashing a report-only verb. */
 function defaultFleetRepos(deps: BoardCommandOptions): readonly string[] {
   try {
@@ -22116,7 +22067,6 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
   bakeoff?: { rawSpawn?: typeof spawnWorker; repoClone?: (args: string[]) => void | Promise<void> };
   /** Keep the production escalation path injectable so cadence fixtures never create GitHub issues. */
   successorEscalate?: typeof tryEscalate;
-  handRunCensus?: MeasurementCadenceReportOpts["handRunCensus"];
   measurementReport?: typeof runMeasurementCadenceReportAsync;
   /** W1-T12145: the calibration pass's ports. Production builds the live ones; a fixture injects fakes and starts no reviewer. */
   reviewerCalibration?: (config: Config, clock: Clock) => ReviewerCalibrationPorts;
@@ -22253,12 +22203,6 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
         // on a tick this function's own caller (daemon.ts) already decided `fire: true` for.
         proofDebt: deps.proofDebtInput ? deps.proofDebtInput() : defaultProofDebtCadenceInput(repoRoot),
         ...planReconcileOption,
-        handRunCensus: {
-          ...deps.handRunCensus,
-          root: repoRoot,
-          ledgerPath: ledgerPathFor(configFor()),
-          runId: coverageRunId,
-        },
         coverageImprovement: {
           root: repoRoot,
           ledgerPath: ledgerPathFor(configFor()),
@@ -43291,12 +43235,6 @@ const COMMANDS: readonly CommandSpec[] = [
     detail: "W1-T16040: reads every ci_risk.scored row (W1-T16022) in the ledger union, keeps each head's newest scored row, and joins it to that head's first ci.yml run that is still going or ended success or failure, the label the history table was fitted on (a cancelled, skipped or timed-out run is passed over). It prints the heads counted apart (diff unreadable, CI still running, no CI run, CI unreadable), then AUC with a seeded 1,000-draw bootstrap interval, the top score decile's failure rate beside the base rate, and the Brier score; below 20 heads in either class it says insufficient. --since limits rows to that ISO time on; --json prints the raw shape. It writes nothing of its own (no ledger row, no state file; the dispatcher's one cli.invoked row per invocation is every verb's), and no gate or route reads it. Exit 0 printed, 1 no instance config, 2 bad usage.",
   },
   {
-    name: "hand-runs",
-    syntax: "rmd hand-runs",
-    summary: "Print which verb sequence the operator keeps hand-running, on demand.",
-    detail: "W1-T2697: the ledger records every rmd verb but never who ran it — a worker subprocess, the daemon's own in-process loop, and an operator's bare `./bin/rmd` are now distinguished by the `actor` field every appendLedger call stamps at write time (a pre-stamp row reads `unknown`, never guessed). This prints the hand-run census: over the archive+live ledger UNION (never the live file alone — W1-T1013), operator rows are grouped into sessions by their writing process and a thirty-minute gap, each session reduced to its ordered step sequence, and any sequence of length >= 2 recurring across at least the policy floor of DISTINCT CALENDAR DAYS (never session count) is printed with its days and session count. The same census, when the daemon's own cadence supplies a run id, additionally proposes each unproposed recurrence as ONE `plan/feedback/` entry (deduped by sequence signature against the ledger union, `hand_run.census_proposed`) — this command never does that itself. READ-ONLY: writes no ledger line, no feedback entry, no state file.",
-  },
-  {
     name: "decisions",
     syntax: "rmd decisions probe --candidate <name> --input-file <file> --questions-file <file> [--role <role>] | rmd decisions triage-scores",
     summary: "Ask one decision model one question set about one input, and print the row it wrote.",
@@ -44544,7 +44482,6 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["ledger-compact", (rest) => ledgerCompactCommand(rest)],
   ["read-model", (rest) => readModelCommand(rest)],
   ["ci-risk-readout", async (rest) => await ciRiskReadoutCommand(rest, { resolveStateDir: instanceStateDirIfConfigured, syntax: commandSyntax("ci-risk-readout"), resolveSelf: resolveOwnerRepo })],
-  ["hand-runs", (rest) => handRunsCommand(rest)],
   ["field-trials", async (rest) => await fieldTrialsCommand(rest, (input) => buildFieldTrialsFlowSnapshot(input), { repoRoot })],
   ["ci-failures", (rest) => ciFailuresCommand(rest)],
   ["board", (rest) => boardCommand(rest)],

@@ -62,7 +62,6 @@
   "src/lib/github-transport.ts": 500,
   "src/lib/glance.ts": 85,
   "src/lib/grep-zero-cause.ts": 175,
-  "src/lib/hand-run-census.ts": 500,
   "src/lib/headroom.ts": 327,
   "src/lib/host-parity.ts": 536,
   "src/lib/image-drift.ts": 172,
