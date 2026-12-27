@@ -9,6 +9,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashInstallInputs, installHashMarkerPath } from "#src/lib/install-hash.js";
+import { SERVE_CPU_LEVEL_FILE } from "#src/lib/serve-cpu-level.js";
 import { runServeSupervisor, serveArgsOf } from "#src/lib/serve-supervisor-main.js";
 import { SERVE_HANDOFF_SPACING_BASE_MS, type ServeSupervisor, type ServeSupervisorOptions } from "#src/lib/serve-supervisor.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -108,4 +109,24 @@ test("the core gateway launches under the serve supervisor with its generations 
   assert.equal(off.status, 0, off.out);
   assert.doesNotMatch(off.out, /rmd-serve-gens|serve-supervisor-main/, "RMD_SERVE_SUPERVISOR=off is today's launch, exactly");
   assert.match(off.out, /remudero:latest \.\/bin\/rmd serve --host 0\.0\.0\.0 --port 4317/);
+});
+
+test("W1-T19215: the supervisor reads serve's own level from the folder of its ledger", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}level-`)), before = process.env.HOME;
+  process.env.HOME = home;
+  t.after(() => { process.env.HOME = before; });
+  for (const dir of [join(home, ".config", "remudero"), join(home, "root", "state"), join(home, "repo", "node_modules")]) mkdirSync(dir, { recursive: true });
+  writeFileSync(join(home, ".config", "remudero", "config.json"), JSON.stringify({ claudeBin: "/bin/true", root: join(home, "root") }));
+  writeFileSync(join(home, "root", "state", SERVE_CPU_LEVEL_FILE), '{"day":"2026-12-25","cores":0.6}');
+  writeFileSync(join(home, "repo", "package.json"), "{}\n");
+  writeFileSync(join(home, "repo", "package-lock.json"), "lock");
+  let built: ServeSupervisorOptions | undefined;
+  await runServeSupervisor(["--", "serve"], {
+    env: { RMD_SERVE_GENS_DIR: join(home, "gens") }, cwd: join(home, "repo"), run: async () => "", headSha: () => "abc123", log: () => {}, onSignal: () => {},
+    create: (options) => {
+      built = options;
+      return { start: async () => {}, requestHandoff: async () => {}, shutdown: async () => {}, activeSha: () => undefined };
+    },
+  });
+  assert.equal(built!.cpuBudget!.level!(Date.parse("2026-12-26T12:00:00.000Z"))!.cores, 0.6);
 });

@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
+import { createFixtureIdleSignal } from "./fixture-idle-signal.js";
 import { rawCallSites } from "./raw-call-sites.js";
 import { startLoopStallProfiler, type LoopLagReading, type LoopStallProfiler, type LoopStallProfilerOptions,
   type StallLog, type LagIntervalReading, type SyncSpawnEntry, type SyncSpawnCallerTotal } from "./loop-stall-profiler.js";
@@ -520,6 +521,7 @@ export function keepLastServe<F extends () => Promise<unknown>, G extends object
   return Object.assign(stamp(fullPass), { lastServe: fullPass.lastServe });
 }
 
+/** `idle` is always set here; it is optional so that a plane a caller substitutes need not carry one (W1-T19082). */
 export function startReadPlane<I, O>(options: {
   workerUrl: URL;
   workerInput: unknown;
@@ -527,7 +529,9 @@ export function startReadPlane<I, O>(options: {
   log: (step: string, extra?: Record<string, unknown>) => void;
   spawn?: () => Worker;
   clock?: Clock;
-}): { read(input: I): Promise<ReadGeneration<O>>; stop(): Promise<void> } {
+}): { read(input: I): Promise<ReadGeneration<O>>; stop(): Promise<void>;
+  idle?: ReturnType<typeof createFixtureIdleSignal> } {
+  const idle = createFixtureIdleSignal("read-plane");
   const now = (options.clock ?? systemClock).now;
   let thread: Worker | undefined;
   let stopped = false;
@@ -565,6 +569,7 @@ export function startReadPlane<I, O>(options: {
     return held;
   };
   return {
+    idle,
     read(input) {
       const id = ++generation;
       const captured = structuredClone(input);

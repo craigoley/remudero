@@ -3,6 +3,9 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # 7 of 8 trailered hand-branch code merges in R34's window carried no trailer in the squash commit.
+# R147: W1-T19223's #24499 adds the task line to a direct squash merge of a run branch (src/lib/squash-task-line.ts),
+# a partial remedy under another name. #24501 (W1-T19227) and #24507 (W1-T19228) merged after it naming their task only
+# in the title, and the gather credits neither. The falsifier is unchanged; the record stays open.
 id: P58
 title: 'The attribution surface the fleet writes (PR body) is not the one main keeps (squash commit)'
 status: open

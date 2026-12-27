@@ -15,11 +15,12 @@
  */
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.js";
 import { appendLedger } from "./ledger.js";
 import { ledgerPathFor } from "./ledger-path.js";
+import { readServeCpuLevel } from "./serve-cpu-level.js";
 import { buildSlotChildEntries, createSlotPreparer, prepareSlotDeps, runCommand, type RunCommand } from "./serve-slots.js";
 import { startGithubHookListener } from "./github-hook-listener.js";
 import {
@@ -111,6 +112,7 @@ export async function runServeSupervisor(argv: readonly string[], opts: Supervis
     // W1-T13277: between generations, serve's port answers 503 with the restarting state, not a refused connection.
     restartingAnswer: true,
     ...(hookListener ? { hookListener } : {}),
+    cpuBudget: { level: (now) => readServeCpuLevel(dirname(ledgerPathFor(loadConfig())), now) },
     log,
   });
   const onSignal = opts.onSignal ?? ((signal, handler) => void process.once(signal, handler));

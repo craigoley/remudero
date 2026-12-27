@@ -253,6 +253,13 @@ function stepPatternAsLineSubstring(pattern: RegExp): string {
   return `"step":"${inner}"`;
 }
 
+/** The one pattern {@link ruleEfficacyReport} reads the ledger by: every measurable rule's steps, ORed together. */
+export function ruleEfficacyLedgerPattern(signatures: readonly RuleSignature[] = RULE_SIGNATURES): RegExp | undefined {
+  const sources = signatures.filter(isMeasurable).filter((s) => declaredChannel(s) === "ledger")
+    .flatMap((s) => (s.stepPatterns ?? []).map((p) => `(?:${stepPatternAsLineSubstring(p)})`));
+  return sources.length > 0 ? new RegExp(sources.join("|")) : undefined;
+}
+
 /**
  * ENTRY EXPORT. Compute {@link RuleEfficacyReport} for `signatures` (defaults to
  * {@link RULE_SIGNATURES}) against the ledger UNION under `stateDir` — never the live file
@@ -274,6 +281,8 @@ export function ruleEfficacyReport(
   /** W1-T2958 — the CI channel's corpus, APPENDED LAST so no positional caller shifts. Absent means
    *  NOT SUPPLIED, never "no red found": such a rule renders UNMEASURABLE, not PREVENTING. */
   ciObservations?: readonly CiFailureObservation[],
+  /** W1-T19259: the union read, for a caller that answers {@link ruleEfficacyLedgerPattern} from kept digests. */
+  ledgerUnion: (stateDir: string, pattern: RegExp, fsDeps?: LedgerGrepFsDeps) => LedgerUnionResult = resolveLedgerUnion,
 ): RuleEfficacyReport {
   for (const sig of signatures) {
     if (sig.measurable && sig.signatureKind !== "VIOLATION" && sig.signatureKind !== "ACTIVITY") {
@@ -286,9 +295,8 @@ export function ruleEfficacyReport(
   let parsedMatches: { ts: string; step: string }[] = [];
   if (ledgerSignatures.length > 0) {
     // ONE union read for every measurable rule's step patterns, ORed together — the ledger is
-    // walked once, not once per rule.
-    const combinedSource = ledgerSignatures.flatMap((s) => (s.stepPatterns ?? []).map((p) => `(?:${stepPatternAsLineSubstring(p)})`)).join("|");
-    ledger = resolveLedgerUnion(stateDir, new RegExp(combinedSource), fsDeps);
+    // walked once, not once per rule. A channel rule with no pattern keeps the empty one, as before.
+    ledger = ledgerUnion(stateDir, ruleEfficacyLedgerPattern(signatures) ?? new RegExp(""), fsDeps);
     if (ledger.ok) {
       parsedMatches = ledger.matches.map(parseLedgerLine).filter((l): l is { ts: string; step: string } => l !== null);
     }
