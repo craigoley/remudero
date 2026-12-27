@@ -722,6 +722,12 @@
       "grepHint": "dispatch-overlap.ts forensics"
     },
     {
+      "path": "docs/forensics/docs-cost-anomaly-recurrence.md",
+      "title": "Docs cost anomaly recurrence",
+      "summary": "Docs-class cost anomalies recur: four distinct runs produced six findings in the",
+      "grepHint": "Docs cost anomaly recurrence"
+    },
+    {
       "path": "docs/forensics/doctor.md",
       "title": "doctor.ts forensics",
       "summary": "The measured forensics, incident narratives and design arguments removed from `src/lib/doctor.ts`",
