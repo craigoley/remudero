@@ -122,6 +122,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/field-trials-flow.ts": "readControlledLedgerRows",
     "src/lib/field-trials-site-aggregates.ts": "draftingCalls",
     "src/lib/fix-learnings-shadow.ts": "fixLearningsInjection",
+    "src/lib/fix-lineage-replay.ts": "readFixLineageLedger",
     "src/lib/fix-scope-history.ts": "readFixScopeHistory",
     "src/lib/fix-self-check.ts": "selfCheckBoundMs",
     "src/lib/flake-incident-gardener.ts": "readFlakeIncidentRows",
