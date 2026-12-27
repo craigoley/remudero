@@ -61,6 +61,10 @@ test("W1-T19328: every change that an install could see still reinstalls", async
     assert.equal(await prepare(), "installed", what);
     assert.equal(installs(), 2, what);
   }
+  // Control: beside all these, the one change that no install sees is told apart.
+  const script = await slot(t);
+  write(script.dir, { ...BASE, scripts: { test: "node --test", lint: "eslint ." } });
+  assert.equal(await script.prepare(), "reused", "a script that no install runs");
   const own = { ...BASE, scripts: { postinstall: "npm run setup", setup: "node one.mjs" } };
   const { dir, prepare } = await slot(t, own);
   write(dir, { ...own, scripts: { ...own.scripts, setup: "node two.mjs" } });
