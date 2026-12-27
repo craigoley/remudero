@@ -275,6 +275,7 @@ import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import {
   GITDIR_RECORD_PREFIX,
   HOST_GIT_CONFIG,
+  HOST_GIT_MAX_BUFFER,
   hostWorktreeGit,
   hostWorktreeGitAsync,
   originUrlAtCut,
@@ -8020,6 +8021,25 @@ export function listRegisteredWorktrees(repoDir: string): RegisteredWorktree[] {
   }
 }
 
+/** How long the awaited reaper waits for one `git` read. A read stopped here is no answer, so the tree is kept. */
+const REAP_GIT_READ_TIMEOUT_MS = 60_000;
+
+async function reapGitRead(repoDir: string, args: string[]): Promise<string> {
+  return (await execFileRouted("git", ["-C", repoDir, ...args],
+    { encoding: "utf8", maxBuffer: HOST_GIT_MAX_BUFFER, timeout: REAP_GIT_READ_TIMEOUT_MS, env: process.env })).stdout;
+}
+
+/** {@link listRegisteredWorktrees} off the event loop. Git's own refusal is still an empty list. A read that git never
+ * finished is `undefined`: it proves no tree unregistered. */
+async function listRegisteredWorktreesAsync(repoDir: string): Promise<RegisteredWorktree[] | undefined> {
+  try {
+    return parseRegisteredWorktrees(await reapGitRead(repoDir, ["worktree", "list", "--porcelain"]));
+  } catch (e) {
+    // Reason: only a numeric code is git's exit status; a stopped or unstarted child carries another kind of code.
+    return typeof (e as { code?: unknown }).code === "number" ? [] : undefined;
+  }
+}
+
 /** Remove the sibling run.lock (idempotent) — called on terminal verdict / on reap. */
 export function removeRunLock(worktreePath: string): void {
   try {
@@ -8367,6 +8387,8 @@ export type WorktreeKeepReason =
   /** Removal itself failed — best-effort, the rest of the pass continues. */
   | "removal-failed"
   | "locked"
+  /** Another pass in this process is already deciding or removing this tree. */
+  | "reap-in-progress"
   /** The entry's own `.git` is present but could not be read or parsed, so whether an admin record exists in some parent clone
    * is UNKNOWABLE. An ambiguous signal keeps; it never destroys — the same doctrine `activity-unknown` applies one gate
    * above. See {@link planWorktreeRemoval}. */
@@ -8384,46 +8406,106 @@ export type WorktreeKeepReason =
  * are never descended into and the walk stops at {@link ACTIVITY_WALK_ENTRY_CAP}. `complete: false` means DO NOT TRUST
  * `mtimeMs` — treat it as unknown-and-keep, because a partial max is the value that destroys live work (W1-T378, W1-T350;
  * docs/forensics/worker.md). */
-export function newestActivityMs(
-  dir: string,
-  opts: { entryCap?: number; skipDirs?: ReadonlySet<string> } = {},
-): { mtimeMs: number; complete: boolean } {
+export function newestActivityMs(dir: string, opts: ActivityWalkOpts = {}): TreeActivity {
+  return settleReapStepsNow(activityWalk(dir, opts, {
+    mtimes: (paths) => paths.map((path) => {
+      try {
+        return statSync(path).mtimeMs;
+      } catch (e) {
+        return failedActivityRead(e); // carries "gone" or "unreadable" to the walk
+      }
+    }),
+    list: (dirs) => dirs.map((path) => {
+      try {
+        return fs.readdirSync(path, { withFileTypes: true });
+      } catch (e) {
+        return failedActivityRead(e); // carries "gone" or "unreadable" to the walk
+      }
+    }),
+  }));
+}
+
+/** {@link newestActivityMs} off the event loop: the same walk, its reads awaited a batch at a time. */
+export function newestActivityMsAsync(dir: string, opts: ActivityWalkOpts = {}): Promise<TreeActivity> {
+  return settleReapStepsAwaited(activityWalk(dir, opts, {
+    mtimes: (paths) => Promise.all(paths.map((path) => fs.promises.stat(path).then((s) => s.mtimeMs, failedActivityRead))),
+    list: (dirs) => Promise.all(dirs.map((path) => fs.promises.readdir(path, { withFileTypes: true }).catch(failedActivityRead))),
+  }));
+}
+
+type TreeActivity = { mtimeMs: number; complete: boolean };
+type ActivityWalkOpts = { entryCap?: number; skipDirs?: ReadonlySet<string> };
+type FailedActivityRead = "gone" | "unreadable";
+type ActivityDirEntry = { name: string; isDirectory: () => boolean; isSymbolicLink: () => boolean };
+type MaybeAwaited<T> = T | Promise<T>;
+
+/** GONE is not UNREADABLE: a path that vanished has nothing left to protect, any other failure is unknown. */
+const failedActivityRead = (e: unknown): FailedActivityRead =>
+  (e as NodeJS.ErrnoException)?.code === "ENOENT" ? "gone" : "unreadable";
+
+/** How many directories or files one step of the walk reads, so an awaited walk never floods the file thread pool. */
+const ACTIVITY_WALK_BATCH = 64;
+
+/** One step of a pass whose driver, not the pass, decides whether an answer is awaited. */
+function* reapAnswer<T>(answer: MaybeAwaited<T>): Generator<unknown, T, unknown> {
+  return (yield answer) as T;
+}
+
+/** Drive a pass whose every answer is already a value. */
+function settleReapStepsNow<T>(pass: Generator<unknown, T, unknown>): T {
+  let step = pass.next();
+  while (!step.done) step = pass.next(step.value);
+  return step.value;
+}
+
+/** Drive the same pass with each answer awaited. A rejection is thrown INTO the pass, where a synchronous throw would be. */
+async function settleReapStepsAwaited<T>(pass: Generator<unknown, T, unknown>): Promise<T> {
+  let step = pass.next();
+  while (!step.done) {
+    let answer: unknown;
+    try {
+      answer = await step.value;
+    } catch (e) {
+      step = pass.throw(e); // rethrown at the step that asked
+      continue;
+    }
+    step = pass.next(answer);
+  }
+  return step.value;
+}
+
+function* activityWalk(dir: string, opts: ActivityWalkOpts, reads: {
+  mtimes: (paths: string[]) => MaybeAwaited<Array<number | FailedActivityRead>>;
+  list: (dirs: string[]) => MaybeAwaited<Array<ActivityDirEntry[] | FailedActivityRead>>;
+}): Generator<unknown, TreeActivity, unknown> {
   const entryCap = opts.entryCap ?? ACTIVITY_WALK_ENTRY_CAP;
   const skipDirs = opts.skipDirs ?? ACTIVITY_SKIP_DIRS;
   // THE ROOT'S OWN MTIME IS THE FLOOR, not a starting zero: a just-created, still-empty entry has nothing to walk, and a zero
   // floor would read as maximally ancient — reaping the create-before-lock race the age gate exists to protect.
-  let newest: number;
-  try {
-    newest = statSync(dir).mtimeMs;
-  } catch (e) {
-    // GONE is not UNREADABLE. A dir that vanished mid-pass has nothing left to protect, so it stays reapable: `complete:
-    // true` with age 0. Any other failure is unknown and must keep.
-    return { mtimeMs: 0, complete: (e as NodeJS.ErrnoException)?.code === "ENOENT" };
-  }
+  const [root] = yield* reapAnswer(reads.mtimes([dir]));
+  if (typeof root !== "number") return { mtimeMs: 0, complete: root === "gone" };
+  let newest = root;
   let visited = 0;
   const stack: string[] = [dir];
   while (stack.length > 0) {
-    const cur = stack.pop() as string;
-    let entries: Array<{ name: string; isDirectory: () => boolean; isSymbolicLink: () => boolean }>;
-    try {
-      entries = fs.readdirSync(cur, { withFileTypes: true });
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") continue; // vanished mid-walk — not unreadable
-      return { mtimeMs: newest, complete: false }; // unreadable ⇒ unknown, never "old"
-    }
-    for (const e of entries) {
-      if (++visited > entryCap) return { mtimeMs: newest, complete: false };
-      if (e.isSymbolicLink()) continue; // never follow — the node_modules symlink alone would leave the repo
-      const p = join(cur, e.name);
-      if (e.isDirectory()) {
-        if (!skipDirs.has(e.name)) stack.push(p);
-        // A directory's OWN mtime still counts: it advances when a file is created or deleted in it.
+    const dirs = stack.splice(-ACTIVITY_WALK_BATCH);
+    const listings = yield* reapAnswer(reads.list(dirs));
+    const paths: string[] = [];
+    for (const [i, entries] of listings.entries()) {
+      if (entries === "gone") continue; // vanished mid-walk — not unreadable
+      if (entries === "unreadable") return { mtimeMs: newest, complete: false }; // unknown, never "old"
+      for (const e of entries) {
+        if (++visited > entryCap) return { mtimeMs: newest, complete: false };
+        if (e.isSymbolicLink()) continue; // never follow — the node_modules symlink alone would leave the repo
+        const p = join(dirs[i], e.name);
+        if (e.isDirectory() && !skipDirs.has(e.name)) stack.push(p);
+        paths.push(p); // A directory's OWN mtime counts too: it advances when a file is created or deleted in it.
       }
-      try {
-        const m = statSync(p).mtimeMs;
-        if (m > newest) newest = m;
-      } catch {
+    }
+    while (paths.length > 0) {
+      for (const m of yield* reapAnswer(reads.mtimes(paths.splice(-ACTIVITY_WALK_BATCH)))) {
         // A single vanished entry mid-walk is someone else's cleanup, not an unreadable tree.
+        if (typeof m === "number" && m > newest) newest = m;
       }
     }
   }
@@ -8554,15 +8636,18 @@ function canonicalIdentity(
  * Canonical paths are equality keys only; removals and ledger rows retain original paths.
  * A CANONICALIZATION FAILURE IS NOT EVIDENCE OF ANYTHING: return `undecidable`, never `unregistered`
  * or a raw-string fallback. Ambiguous evidence keeps (W1-T378/W1-T381). */
-function resolveWorktreeRegistration(
+function* resolveWorktreeRegistration(
   entryPath: string,
-  realpath: (p: string) => string = realpathSync,
-): WorktreeRegistrationLookup {
+  realpath: (p: string) => string,
+  registeredWorktrees: WorktreeReapPorts["registeredWorktrees"],
+): Generator<unknown, WorktreeRegistrationLookup, unknown> {
   const repoDir = resolveWorktreeRepoDir(entryPath);
   if (!repoDir) return { kind: "unregistered" };
   const candidate = canonicalIdentity(entryPath, realpath);
   if (candidate.kind === "unresolvable") return { kind: "undecidable" };
-  for (const entry of listRegisteredWorktrees(repoDir)) {
+  const listed = yield* reapAnswer(registeredWorktrees(repoDir));
+  if (listed === undefined) return { kind: "undecidable" };
+  for (const entry of listed) {
     const registered = canonicalIdentity(entry.path, realpath);
     if (registered.kind === "unresolvable") return { kind: "undecidable" };
     if (registered.identity === candidate.identity) return { kind: "registered", repoDir, branch: entry.branch };
@@ -8646,6 +8731,41 @@ function executeWorktreeRemoval(
   }
 }
 
+/** {@link executeWorktreeRemoval} off the event loop. `lastLook` runs in the same turn that starts the removal, so nothing
+ * in this process can take the tree between the two; its reason, when it gives one, is returned and the tree is left. */
+async function removeReapedTreeAsync(
+  entryPath: string,
+  plan: Exclude<WorktreeRemovalPlan, { kind: "keep" }>,
+  initializing: boolean,
+  lastLook: () => ReapStandDown | undefined,
+): Promise<ReapStandDown | undefined> {
+  if (plan.kind === "git-remove") {
+    let refused: ReapStandDown | undefined;
+    const beforeSpawn = (): void => {
+      refused = lastLook();
+      if (refused !== undefined) throw new Error(`the reap stood down: ${refused}`);
+    };
+    try {
+      await hostWorktreeGitAsync(plan.repoDir,
+        ["worktree", "remove", "--force", ...(initializing ? ["--force"] : []), entryPath], { beforeSpawn });
+    } catch (e) {
+      if (refused === undefined) throw e;
+    }
+    return refused;
+  }
+  const refused = lastLook();
+  if (refused !== undefined) return refused;
+  await fs.promises.rm(entryPath, { recursive: true, force: true });
+  if (plan.repoDir) {
+    try {
+      await reapGitRead(plan.repoDir, ["worktree", "prune"]);
+    } catch {
+      // Best-effort, as in the synchronous removal: the tree IS gone, and the next pass collects the record.
+    }
+  }
+  return undefined;
+}
+
 /** Default {@link WorktreeReapOpts.branchIsLiveUpstream}: does `branch` still exist on `origin`? FAIL CLOSED on anything
  * ambiguous — a network hiccup or unexpected exit code reports "still live", never grounds to reap. Only git's own not-found
  * signal, exit 2, says the branch is gone. */
@@ -8660,45 +8780,129 @@ function defaultBranchIsLiveUpstream(branch: string, repoDir: string): boolean {
   }
 }
 
+/** {@link defaultBranchIsLiveUpstream} off the event loop, failing closed the same way. */
+async function defaultBranchIsLiveUpstreamAsync(branch: string, repoDir: string): Promise<boolean> {
+  try {
+    await reapGitRead(repoDir, ["ls-remote", "--exit-code", "--heads", "origin", branch]);
+    return true;
+  } catch (e) {
+    return (e as { code?: unknown }).code !== 2; // `execFile` reports the exit status as `code`
+  }
+}
+
+/** One `ls-remote` per repository for a whole pass. It can only KEEP a tree: a listed branch, or a listing that failed, is
+ * live. A branch it does not list may have been pushed since, so {@link worktreeReapPass} asks about it again by name. */
+function upstreamHeadsListing(): (branch: string, repoDir: string) => Promise<boolean> {
+  const byRepo = new Map<string, Promise<ReadonlySet<string> | undefined>>();
+  return async (branch, repoDir) => {
+    let listing = byRepo.get(repoDir);
+    if (listing === undefined) {
+      listing = reapGitRead(repoDir, ["ls-remote", "--heads", "origin"]).then(
+        (out) => new Set(out.split("\n").map((line) => line.split("\t")[1] ?? "")),
+        () => undefined, // Reason: an unread remote proves no branch gone, so every branch of this repository stays live.
+      );
+      byRepo.set(repoDir, listing);
+    }
+    const heads = await listing;
+    return heads === undefined || heads.has(`refs/heads/${branch}`);
+  };
+}
+
+/** Why a removal stood down at the last look: a keep reason, or the tree was already gone. */
+type ReapStandDown = WorktreeKeepReason | "vanished";
+
+/** What one reap pass reads and destroys. The GATES live once, in {@link worktreeReapPass}; only these answers differ
+ * between the synchronous reaper and the awaited one. */
+interface WorktreeReapPorts {
+  /** Answers are awaited, so other work in this process runs between two gates. */
+  awaited: boolean;
+  registeredWorktrees: (repoDir: string) => MaybeAwaited<RegisteredWorktree[] | undefined>;
+  /** The live-branch gate's answer; `branchIsLiveUpstream` confirms a "gone" before an awaited pass removes. */
+  branchLooksLive: (branch: string, repoDir: string) => MaybeAwaited<boolean>;
+  branchIsLiveUpstream: (branch: string, repoDir: string) => MaybeAwaited<boolean>;
+  newestActivity: (dir: string) => MaybeAwaited<TreeActivity>;
+  removeTree: (entryPath: string, plan: Exclude<WorktreeRemovalPlan, { kind: "keep" }>, initializing: boolean,
+    lastLook: () => ReapStandDown | undefined) => MaybeAwaited<ReapStandDown | undefined>;
+}
+
+/** Trees a pass in this process is deciding on or removing now. Two overlapping passes never both reap one. */
+const treesBeingReaped = new Set<string>();
+
+/** Yield each entry while this pass holds its claim; an entry another pass holds goes to `onHeld` instead. */
+function* claimReapEntries<T extends { path: string }>(entries: readonly T[], onHeld: (entry: T) => void): Generator<T, void> {
+  for (const entry of entries) {
+    const tree = resolve(entry.path);
+    if (treesBeingReaped.has(tree)) {
+      onHeld(entry);
+      continue;
+    }
+    treesBeingReaped.add(tree);
+    try {
+      yield entry;
+    } finally {
+      treesBeingReaped.delete(tree);
+    }
+  }
+}
+
+/** The reason in a worktree's own admin `locked` file, or undefined when git holds no lock on it. */
+function worktreeGitLockReason(entryPath: string): string | undefined {
+  const gitdir = readFileSync(join(entryPath, ".git"), "utf8").match(/^gitdir:\s*(.+?)\s*$/m)![1];
+  try {
+    return readFileSync(join(resolve(entryPath, gitdir), "locked"), "utf8").replace(/\n$/, "");
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    return undefined;
+  }
+}
+
 /** Cadence reaper for `root` — the backstop for pruneStaleRuns' three coverage holes above. Fail-closed throughout: a live pid
  * is NEVER reaped, a branch still live upstream is NEVER reaped however old, and a per-entry failure never blocks the pass.
  * HOW an entry is removed lives in {@link planWorktreeRemoval}; a bare `rmSync` here is what stranded records as `prunable`
  * on 2026-07-31 (W1-T175). */
 export function reapStaleWorktrees(root: string, opts: WorktreeReapOpts = {}): WorktreeReapSummary {
-  const pass = worktreeReapPass(root, opts);
-  let next = pass.next();
-  while (!next.done) {
-    opts.onCandidate?.(next.value);
-    next = pass.next();
-  }
-  return next.value;
+  const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
+  return settleReapStepsNow(worktreeReapPass(root, opts, {
+    awaited: false,
+    registeredWorktrees: listRegisteredWorktrees,
+    branchLooksLive: branchIsLiveUpstream,
+    branchIsLiveUpstream,
+    newestActivity: opts.newestActivity ?? newestActivityMs,
+    removeTree: (entryPath, plan, initializing, lastLook) => {
+      const refused = lastLook();
+      if (refused === undefined) executeWorktreeRemoval(entryPath, plan, initializing);
+      return refused;
+    },
+  }));
 }
 
-export type AsyncWorktreeReapOpts = Omit<WorktreeReapOpts, "onCandidate"> & {
-  onCandidate?: (path: string) => void | Promise<void>;
+export type AsyncWorktreeReapOpts = Omit<WorktreeReapOpts, "onCandidate" | "branchIsLiveUpstream"> & {
+  onCandidate?: (path: string) => MaybeAwaited<void>;
+  branchIsLiveUpstream?: (branch: string, repoDir: string) => MaybeAwaited<boolean>;
 };
 
-/** Same gates and removals as the synchronous reaper, awaiting observation before removal. */
+/** The same gates as the synchronous reaper, with its git calls, its activity walk and its removals off the event loop. What
+ * may change while an answer is awaited is read again in the turn that starts the removal. */
 export async function reapStaleWorktreesAsync(root: string, opts: AsyncWorktreeReapOpts = {}): Promise<WorktreeReapSummary> {
-  const pass = worktreeReapPass(root, opts);
-  let next = pass.next();
-  while (!next.done) {
-    await opts.onCandidate?.(next.value);
-    next = pass.next();
-  }
-  return next.value;
+  return settleReapStepsAwaited(worktreeReapPass(root, opts, {
+    awaited: true,
+    registeredWorktrees: listRegisteredWorktreesAsync,
+    branchLooksLive: opts.branchIsLiveUpstream ?? upstreamHeadsListing(),
+    branchIsLiveUpstream: opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstreamAsync,
+    newestActivity: opts.newestActivity ?? newestActivityMsAsync,
+    removeTree: removeReapedTreeAsync,
+  }));
 }
 
 function* worktreeReapPass(
   root: string,
-  opts: Omit<WorktreeReapOpts, "onCandidate">,
-): Generator<string, WorktreeReapSummary> {
+  opts: AsyncWorktreeReapOpts,
+  ports: WorktreeReapPorts,
+): Generator<unknown, WorktreeReapSummary, unknown> {
   const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
   const ownPidNs = (opts.pidNamespace ?? readPidNamespace)();
   const maxAgeMs = opts.maxAgeMs ?? DEFAULT_WORKTREE_REAP_GRACE_MS;
   const now = opts.now ?? (() => Date.now());
-  const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
-  const newestActivity = opts.newestActivity ?? ((d: string) => newestActivityMs(d));
   const processCwdCensus = opts.processCwdCensus
     ?? ((path: string) => readBoundedProcessCwdCensus(path, { skipNamespaceInit: true, readOwnPidNs: () => ownPidNs }));
   const dryRun = opts.dryRun ?? false;
@@ -8726,7 +8930,34 @@ function* worktreeReapPass(
     return { reaped, reapedLocks, kept, keptReasons }; // unreadable root — best-effort, never throws
   }
 
-  for (const { name, path: entryPath } of entries) {
+  // Who holds the tree now. LIVE pid or review: never reaped, the same guard pruneStaleRuns applies.
+  const holderOf = (entryPath: string): { keep?: WorktreeKeepReason; confirmedDead: boolean; foreign: boolean } => {
+    const reviewHold = reviewWorktreeHoldState(entryPath);
+    if (reviewHold !== "unheld") {
+      return { keep: reviewHold === "held" ? "live-review" : "review-ownership-unknown", confirmedDead: false, foreign: false };
+    }
+    const lockRead = readRunLock(entryPath);
+    if (lockRead.kind !== "live") return { confirmedDead: false, foreign: false };
+    if (isPidAlive(lockRead.info.pid, lockRead.info)) return { keep: "live-pid", confirmedDead: false, foreign: false };
+    // The lock's OWN pid, confirmed dead by the predicate just used, outranks the activity probe: an mtime records THAT a
+    // write happened, never WHO made it. Same staleness shape drain-lock.ts's `reclaimStaleLock` uses (W1-T381).
+    // W1-T14319: "confirmed dead" needs the lock's pid to be probeable HERE — written in this reaper's own pid namespace. A
+    // sibling container sharing the worktrees root has its own namespace, so its live pid reads absent from here; such a
+    // lock (or a pre-W1-T14319 lock naming no namespace) is a FOREIGN holder, never a dead one.
+    const confirmedDead = ownPidNs !== undefined && lockRead.info.pidNs === ownPidNs;
+    return { confirmedDead, foreign: !confirmedDead };
+  };
+  // AGE GATE: measured against the newest mtime ANYWHERE IN THE TREE, never the root's own. An INCOMPLETE probe means
+  // liveness is unknown and keeps, whatever the lock says (W1-T378). Recent activity may rescue a tree whose lock is ABSENT
+  // or foreign, never one whose own lock names a pid already confirmed dead: that only ever WITHDRAWS a rescue, so it cannot
+  // newly reap a tree whose run is alive (W1-T381).
+  const ageKeep = (holder: ReturnType<typeof holderOf>, activity: TreeActivity): WorktreeKeepReason | undefined => {
+    if (!activity.complete) return "activity-unknown";
+    if (holder.confirmedDead || now() - activity.mtimeMs >= maxAgeMs) return undefined;
+    return holder.foreign ? "foreign-holder" : "recent-activity";
+  };
+
+  for (const { name, path: entryPath } of claimReapEntries(entries, (held) => keep(held.name, "reap-in-progress"))) {
     if (name.endsWith(".lock")) continue; // widowed-lock pass below, after dirs settle
     let isDir: boolean;
     try {
@@ -8735,33 +8966,18 @@ function* worktreeReapPass(
       continue; // vanished between readdir and stat — someone else's cleanup won the race
     }
     if (!isDir) continue;
-    yield entryPath;
+    yield* reapAnswer(opts.onCandidate?.(entryPath));
 
-    const reviewHold = reviewWorktreeHoldState(entryPath);
-    if (reviewHold !== "unheld") {
-      keep(name, reviewHold === "held" ? "live-review" : "review-ownership-unknown");
+    const holder = holderOf(entryPath);
+    if (holder.keep !== undefined) {
+      keep(name, holder.keep);
       continue;
     }
-
-    const lockRead = readRunLock(entryPath);
-    if (lockRead.kind === "live" && isPidAlive(lockRead.info.pid, lockRead.info)) {
-      keep(name, "live-pid"); // LIVE pid — never reaped, the same guard pruneStaleRuns applies
-      continue;
-    }
-    // The lock's OWN pid, confirmed dead by the predicate the live-pid guard just used, outranks the activity probe: an mtime
-    // records THAT a write happened, never WHO made it. Same staleness shape drain-lock.ts's `reclaimStaleLock` uses
-    // (W1-T381). W1-T14319: "confirmed dead" needs the lock's pid to be probeable HERE — written in this reaper's own pid
-    // namespace. A sibling container sharing the worktrees root has its own namespace, so its live pid reads absent from
-    // here; such a lock (or a pre-W1-T14319 lock naming no namespace) is a FOREIGN holder, never a dead one.
-    const lockUnprobed = lockRead.kind === "live" && !isPidAlive(lockRead.info.pid, lockRead.info);
-    const sameNamespace = lockRead.kind === "live" && ownPidNs !== undefined && lockRead.info.pidNs === ownPidNs;
-    const lockNamesDeadPid = lockUnprobed && sameNamespace;
-    const lockIsForeign = lockUnprobed && !sameNamespace;
 
     // Not a live-pid worktree. A registered branch still live upstream — an open, unmerged PR — is fail-closed KEPT
     // regardless of age. The sweep-W1-T154 falsifier: a `sweep-*` dir writes no lock at all, so lock state alone cannot tell
     // it from debris; only the branch signal can.
-    const lookup = resolveWorktreeRegistration(entryPath, opts.realpath ?? realpathSync);
+    const lookup = yield* resolveWorktreeRegistration(entryPath, opts.realpath ?? realpathSync, ports.registeredWorktrees);
     // W1-T2950: an undecidable registration is NOT a proven absence of one — it keeps, before any age or activity gate can
     // reach a removal decision on evidence that was never established.
     if (lookup.kind === "undecidable") {
@@ -8769,31 +8985,31 @@ function* worktreeReapPass(
       continue;
     }
     const registration = lookup.kind === "registered" ? { repoDir: lookup.repoDir, branch: lookup.branch } : null;
-    if (registration?.branch && branchIsLiveUpstream(registration.branch, registration.repoDir)) {
+    const branch = registration?.branch;
+    if (registration && branch && (yield* reapAnswer(ports.branchLooksLive(branch, registration.repoDir)))) {
       keep(name, "live-branch");
       continue;
     }
-    const additionalReason = opts.keepReason?.(entryPath, registration?.branch);
+    const additionalReason = opts.keepReason?.(entryPath, branch);
     if (additionalReason !== undefined) {
       keep(name, additionalReason);
       continue;
     }
 
     // Terminal by every available signal: no live pid, and git either no longer registers this directory, registers it on a
-    // detached HEAD, or its branch is confirmed gone upstream. AGE GATE: measured against the newest mtime ANYWHERE IN THE
-    // TREE, never the root's own. An INCOMPLETE probe means liveness is unknown and keeps, regardless of `lockNamesDeadPid` —
-    // only "confirmed dead" overrides the rescue below (W1-T378, W1-T381).
-    const activity = newestActivity(entryPath);
-    if (!activity.complete) {
-      keep(name, "activity-unknown");
+    // detached HEAD, or its branch is confirmed gone upstream.
+    const activityReason = ageKeep(holder, yield* reapAnswer(ports.newestActivity(entryPath)));
+    if (activityReason !== undefined) {
+      keep(name, activityReason);
       continue;
     }
-    // Recent activity may rescue a tree whose lock is ABSENT or names a LIVE pid, never one whose own lock names a pid
-    // already confirmed dead above. This only ever WITHDRAWS a rescue the guard would otherwise grant, so it cannot newly
-    // reap a tree whose run is alive (W1-T381).
-    if (!lockNamesDeadPid && now() - activity.mtimeMs < maxAgeMs) {
-      keep(name, lockIsForeign ? "foreign-holder" : "recent-activity");
-      continue;
+    if (ports.awaited) {
+      // The pass's one listing is by now older than the walk: ask about THIS branch again, as late as an awaited read can be.
+      if (registration && branch && (yield* reapAnswer(ports.branchIsLiveUpstream(branch, registration.repoDir)))) {
+        keep(name, "live-branch");
+        continue;
+      }
+      if (!existsSync(entryPath)) continue; // removed while an answer was awaited — someone else's cleanup won the race
     }
     // HOW to remove it, decided BEFORE anything is destroyed: a linked worktree must die through its parent, or its record is
     // stranded `prunable`. `registration` is the live-branch gate's own lookup.
@@ -8803,41 +9019,41 @@ function* worktreeReapPass(
       continue;
     }
     try {
-      let initializing = false;
-      if (removalPlan.repoDir) {
-        const gitdir = readFileSync(join(entryPath, ".git"), "utf8").match(/^gitdir:\s*(.+?)\s*$/m)![1];
-        let lockReason: string | undefined;
+      const lockReason = removalPlan.repoDir ? worktreeGitLockReason(entryPath) : undefined;
+      if (lockReason !== undefined && lockReason !== "initializing") {
+        keep(name, "locked");
+        continue;
+      }
+      // The gates that must hold at the instant of removal, in their order above.
+      const lastLook = (): ReapStandDown | undefined => {
+        if (ports.awaited) {
+          if (!existsSync(entryPath)) return "vanished";
+          const holderNow = holderOf(entryPath);
+          // Only a tree about to be removed reaches this second walk, and the first has just warmed its reads.
+          const changed = holderNow.keep ?? opts.keepReason?.(entryPath, branch)
+            ?? ageKeep(holderNow, (opts.newestActivity ?? newestActivityMs)(entryPath));
+          if (changed !== undefined) return changed;
+          if (removalPlan.repoDir && worktreeGitLockReason(entryPath) !== lockReason) return "locked";
+        }
+        // The kernel reports canonical cwds. A tree that vanished mid-pass has nothing left to occupy.
+        let canonicalPath: string | undefined;
         try {
-          lockReason = readFileSync(join(resolve(entryPath, gitdir), "locked"), "utf8").replace(/\n$/, "");
+          canonicalPath = realpathSync(entryPath);
         } catch (e) {
           if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
         }
-        if (lockReason !== undefined) {
-          if (lockReason !== "initializing") {
-            keep(name, "locked");
-            continue;
-          }
-          initializing = true;
-        }
-      }
-      // The kernel reports canonical cwds. A tree that vanished mid-pass has nothing left to occupy.
-      let canonicalPath: string | undefined;
-      try {
-        canonicalPath = realpathSync(entryPath);
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-      }
-      const cwdCensus = canonicalPath === undefined ? undefined : processCwdCensus(canonicalPath);
-      if (cwdCensus?.state === "occupied") {
-        keep(name, "live-cwd");
-        continue;
-      }
-      if (cwdCensus?.state === "unknown" && cwdCensus.reason !== "proc_absent") {
-        keep(name, "cwd-unknown");
+        const cwdCensus = canonicalPath === undefined ? undefined : processCwdCensus(canonicalPath);
+        if (cwdCensus?.state === "occupied") return "live-cwd";
+        return cwdCensus?.state === "unknown" && cwdCensus.reason !== "proc_absent" ? "cwd-unknown" : undefined;
+      };
+      const standDown = dryRun ? lastLook()
+        : yield* reapAnswer(ports.removeTree(entryPath, removalPlan, lockReason !== undefined, lastLook));
+      if (standDown === "vanished") continue;
+      if (standDown !== undefined) {
+        keep(name, standDown);
         continue;
       }
       if (!dryRun) {
-        executeWorktreeRemoval(entryPath, removalPlan, initializing);
         removeRunLock(entryPath); // clear the sibling lock so it can't linger widowed
         // The base record is a sibling FILE on disk, so its cleanup belongs INSIDE the dryRun guard: removing it during a
         // survey would destroy state while claiming only to look. One orphan per reap otherwise (W1-T406 x W1-T405 merge
@@ -8872,27 +9088,27 @@ function* worktreeReapPass(
   return { reaped, reapedLocks, kept, keptReasons };
 }
 
-/** The worktree-reap RUNG: resolve `config`'s worktreesDir, run {@link reapStaleWorktrees}, ledger the outcome. Shared by `rmd
+/** The worktree-reap RUNG: resolve `config`'s worktreesDir, run {@link reapStaleWorktreesAsync}, ledger the outcome. Shared by `rmd
  * sweep` and the daemon's per-poll hook so both run the EXACT same rung. When a caller also knows
  * the canonical repository, it runs the config-lock backstop on the same cadence. The two guards
  * are isolated: a malformed worktrees root must not suppress config-lock reclamation, and vice
  * versa. */
-export function runWorktreeReapRung(
+export async function runWorktreeReapRung(
   config: Config,
   log: (step: string, extra?: Record<string, unknown>) => void,
   deps: {
     configLockRepoDir?: string;
     configLock?: ConfigLockReclaimOpts;
     reclaimConfigLock?: typeof reclaimStaleConfigLock;
-    reap?: (root: string, opts: WorktreeReapOpts) => WorktreeReapSummary;
+    reap?: (root: string, opts: WorktreeReapOpts) => MaybeAwaited<WorktreeReapSummary>;
     pidNamespace?: () => string | undefined;
   } = {},
-): WorktreeReapSummary {
+): Promise<WorktreeReapSummary> {
   let reapSummary: WorktreeReapSummary = { reaped: [], reapedLocks: [], kept: [] };
   try {
-    const reap = deps.reap ?? reapStaleWorktrees;
+    const reap = deps.reap ?? reapStaleWorktreesAsync;
     const opts = deps.pidNamespace === undefined ? {} : { pidNamespace: deps.pidNamespace };
-    reapSummary = reap(worktreesDir(config), opts);
+    reapSummary = await reap(worktreesDir(config), opts);
     if (reapSummary.reaped.length || reapSummary.reapedLocks.length) log("worktree.reaped", { ...reapSummary });
     // Indeterminate activity or process cwd can keep an otherwise reapable tree indefinitely.
     // Report those decisions even when nothing was reaped. Ordinary keeps stay quiet.
