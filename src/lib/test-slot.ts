@@ -1165,7 +1165,7 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
     try { view = viewOf(); } catch (error) { return { proven: false, reason: `procfs view unreadable: ${String(error)}` }; }
     const refused = verifyProcfsView(view);
     return refused === undefined ? { proven: true, key: `${view.procDev}\n${view.mountinfo}` } :
-      { proven: false, reason: `procfs view unproven: ${refused}` };
+      { proven: false, reason: `procfs-view-unproven: ${refused}; recover this slot from a host-namespace sweep; the check is deliberately not loosened` };
   };
   try {
     const waiterNs = read("/proc/self/ns/pid");
