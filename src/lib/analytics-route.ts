@@ -2554,6 +2554,10 @@ export interface AnalyticsSnapshotCache {
   stop(): void;
   shed(): void;
   restore(reason: string): Promise<void>;
+  /** W1-T19390: stops a running refresh and starts none until {@link resume}: a server being replaced shares its memory limit with its successor. */
+  pause(): void;
+  /** Ends a {@link pause}: a refresh it stopped or held back starts now, a scheduled one when it was due. */
+  resume(): void;
 }
 
 function freezeAnalyticsSnapshot(value: AnalyticsSnapshot): AnalyticsSnapshot {
@@ -3031,6 +3035,9 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
   let started = false;
   let stopped = false;
   let shedPending = false;
+  let paused = false;
+  /** When the next refresh is due, by `clock`: a pause cancels its timer and keeps this. */
+  let dueAt: number | undefined;
   // W1-T13685: the engine holds the checkpoint and the fold. Off the loop, a worker thread holds them and this thread
   // receives only each finished snapshot; serve folded, serialized and wrote the ~85 MB checkpoint on its request loop.
   const engine = deps.offThread === true && deps.readSnapshot === undefined
@@ -3053,6 +3060,8 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
 
   const scheduleNext = (delayMs: number): void => {
     if (!started || stopped) return;
+    dueAt = clock.now() + delayMs;
+    if (paused) return;
     let handle: AnalyticsTimer;
     handle = arm(() => {
       if (timer === handle) timer = undefined;
@@ -3063,13 +3072,15 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
 
   const refresh = (): Promise<void> => {
     if (inFlight) return inFlight;
-    if (stopped) return Promise.resolve();
+    if (paused) dueAt = clock.now(); // asked for during a pause: it runs at the resume
+    if (stopped || paused) return Promise.resolve();
     cancelTimer();
     const refreshController = new AbortController();
     controller = refreshController;
     const beganAt = clock.now();
     let timedOut = false;
     let continueAfterMs: number | undefined;
+    let interrupted = false;
     log("serve.analytics_refresh.started", { retained_as_of: value.asOf, timeout_ms: refreshTimeoutMs });
 
     const safetyTimer = arm(() => {
@@ -3112,9 +3123,10 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
         });
       })
       .catch((error: unknown) => {
-        // Timeout has its own terminal row above. A lifecycle stop is expected cleanup. Every
+        // Timeout has its own terminal row above. A lifecycle stop or a pause is expected cleanup. Every
         // other failure is explicit and retains the prior snapshot.
-        if (!timedOut && !(stopped && refreshController.signal.aborted)) {
+        interrupted = !timedOut && refreshController.signal.aborted;
+        if (!timedOut && !interrupted) {
           log("serve.analytics_refresh.failed", {
             duration_ms: Math.max(0, clock.now() - beganAt),
             retained_as_of: value.asOf,
@@ -3130,7 +3142,7 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
         if (controller === refreshController) controller = undefined;
         if (inFlight === operation) inFlight = undefined;
         // A partial fold continues after a pause as long as its leg, not the 15-minute interval.
-        scheduleNext(continueAfterMs ?? refreshIntervalMs);
+        scheduleNext(interrupted ? 0 : continueAfterMs ?? refreshIntervalMs);
       });
     inFlight = operation;
     return operation;
@@ -3164,6 +3176,18 @@ export function createAnalyticsSnapshotCache(deps: AnalyticsSnapshotCacheDeps): 
       if (!shedPending) return Promise.resolve();
       log("serve.analytics_restore", { reason });
       return refresh();
+    },
+    pause: () => {
+      if (stopped || paused) return;
+      paused = true;
+      cancelTimer();
+      controller?.abort(new Error("analytics refresh paused while serve is being replaced"));
+    },
+    resume: () => {
+      if (!paused) return;
+      paused = false;
+      // A stopped refresh that has not settled yet schedules its own successor when it does.
+      if (inFlight === undefined && dueAt !== undefined) scheduleNext(Math.max(0, dueAt - clock.now()));
     },
   };
 }
