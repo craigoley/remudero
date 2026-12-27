@@ -58,7 +58,7 @@ function lineFilter(pattern: RegExp): (line: string) => boolean {
   };
 }
 
-function parseLines(path: string, text: string, out: Array<Record<string, unknown>>, keepLine?: (line: string) => boolean): void {
+function parseLines(path: string, text: string, out: Array<Record<string, unknown>>, keepLine?: (line: string) => boolean, onTorn?: () => void): void {
   for (const raw of text.split("\n")) {
     const line = raw.trim();
     if (!line) continue;
@@ -67,6 +67,7 @@ function parseLines(path: string, text: string, out: Array<Record<string, unknow
     try {
       out.push(JSON.parse(line) as Record<string, unknown>);
     } catch {
+      onTorn?.();
       console.error(`ledger: dropping unparseable line in ${path}: ${line}`);
     }
   }
@@ -89,7 +90,7 @@ function tentativeRow(text: string, keepLine?: (line: string) => boolean): Recor
   }
 }
 
-export function createLiveLedgerTail(path: string, retainMs: number, opts: { keepUntimed?: boolean; keepLine?: RegExp; onKeep?: (rows: ReadonlyArray<Record<string, unknown>> | undefined) => void } = {}): LiveLedgerTail {
+export function createLiveLedgerTail(path: string, retainMs: number, opts: { keepUntimed?: boolean; keepLine?: RegExp; onTorn?: () => void; onKeep?: (rows: ReadonlyArray<Record<string, unknown>> | undefined) => void } = {}): LiveLedgerTail {
   const keepUntimed = opts.keepUntimed === true;
   const keepLine = opts.keepLine && lineFilter(opts.keepLine);
   let identity: string | undefined;
@@ -174,7 +175,7 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
         appended.push(pendingRow);
         start = pendingBytes.length + 1;
       }
-      parseLines(path, chunk.subarray(start, end).toString("utf8"), appended, keepLine);
+      parseLines(path, chunk.subarray(start, end).toString("utf8"), appended, keepLine, opts.onTorn);
       offset += end;
       if (appended.length > 0) opts.onKeep?.(appended);
       const cutoff = nowMs - retainMs;
@@ -206,20 +207,20 @@ export function createLiveLedgerTail(path: string, retainMs: number, opts: { kee
 }
 
 /** W1-T11260: one tail per live ledger path, so a pass parses only bytes appended since the last read. */
-const shared = new Map<string, { read: LiveLedgerTail; size: () => { entries: number; approx_bytes: number } }>();
+const shared = new Map<string, { read: LiveLedgerTail; torn: () => number; size: () => { entries: number; approx_bytes: number } }>();
 
 function createSharedTail(path: string) {
-  let texts = createKeptTexts(), entries = 0, bytes = 0;
-  const read = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, onKeep: (rows) => {
+  let texts = createKeptTexts(), entries = 0, bytes = 0, torn = 0;
+  const read = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, onTorn: () => { torn++; }, onKeep: (rows) => {
     if (rows === undefined) {
       texts = createKeptTexts();
-      entries = bytes = 0;
+      entries = bytes = torn = 0;
     } else {
       bytes += texts.share(rows);
       entries += rows.length;
     }
   } });
-  return { read, size: () => ({ entries, approx_bytes: entries === 0 ? 0 : bytes + texts.bytes() }) };
+  return { read, torn: () => torn, size: () => ({ entries, approx_bytes: entries === 0 ? 0 : bytes + texts.bytes() }) };
 }
 
 /**
@@ -243,6 +244,12 @@ export function readLiveLedgerRows(path: string): ReadonlyArray<Readonly<Record<
 export function liveLedgerRowsNow(path: string): ReadonlyArray<Readonly<Record<string, unknown>>> {
   return shared.has(path) ? readLiveLedgerRows(path)
     : createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true })(0);
+}
+
+/** The shared rows and the torn lines dropped among them, where this process already keeps them; undefined where it does not. */
+export function keptLiveLedgerRows(path: string): { rows: ReadonlyArray<Record<string, unknown>>; torn: number } | undefined {
+  const tail = shared.get(path);
+  return tail && { rows: tail.read(0), torn: tail.torn() };
 }
 
 /** What the shared rows take in the heap, over every file, for the memory census. */
