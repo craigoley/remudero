@@ -1168,6 +1168,114 @@ function readJsonFixtureIsoManifest(): JsonFixtureIsoRow[] {
   return JSON.parse(readFileSync(joinPath(PROJECT_ROOT, "scripts/json-fixture-iso-classification.json"), "utf8"));
 }
 
+const INERT_SHIFT_DAYS = 400;
+const INERT_CONSUMERS_BY_FIXTURE: Readonly<Record<string, readonly string[]>> = {
+  "test/fixtures/account-usage/claude-json.json": [
+    "test/account-usage.test.ts",
+    "test/account-identity-is-readable.test.ts",
+    "test/host-view.test.ts",
+    "test/every-view-body-matches-its-schema.test.ts",
+    "test/a-credit-edge-is-ledgered-with-no-reader.test.ts",
+    "test/the-capacity-read-cannot-say-which-account-it-measured.test.ts",
+    "test/the-fleet-cannot-tell-it-has-crossed-into-credits.test.ts",
+  ],
+  "test/fixtures/rest-pulls-list/pulls-state-closed.json": ["test/rest-list-merged-at.test.ts"],
+  "test/fixtures/onboard/expected-inventory.json": ["test/onboard-inventory.test.ts"],
+};
+
+function assertInertConsumerGreen(file: string, passed: boolean): void {
+  assert.equal(passed, true, `${file}: inert consumer went red at +${INERT_SHIFT_DAYS} days; record for threshold-live follow-up`);
+}
+
+let inertMeasurement: {
+  results: Array<{ file: string; passed: boolean }>;
+  replayPassed: boolean;
+  before: Map<string, Buffer>;
+  after: Map<string, Buffer>;
+} | undefined;
+
+function measureInertConsumers(): NonNullable<typeof inertMeasurement> {
+  // Either proof can run alone; a full-file run shares the expensive child runs.
+  if (inertMeasurement) return inertMeasurement;
+  const rows = readJsonFixtureIsoManifest();
+  assertJsonFixtureIsoManifest(rows, readTrackedJsonFixtureIsoCounts());
+  const inertRows = rows.filter(row => row.classification === "inert");
+  assert.deepEqual(inertRows.map(row => row.file).sort(), Object.keys(INERT_CONSUMERS_BY_FIXTURE).sort());
+  const files = [...new Set(inertRows.flatMap(row => {
+    const consumers = INERT_CONSUMERS_BY_FIXTURE[row.file]!;
+    for (const evidence of row.evidence) {
+      assert.ok(consumers.includes(evidence.split(":")[0]!), `${row.file}: unmeasured consumer ${evidence}`);
+    }
+    return consumers;
+  }))];
+  assert.equal(files.length, 9, "all nine inert consumers must actually run");
+  const fixtures = execFileSync("git", ["ls-files", "-z", "--", "test/fixtures", "contracts/*-fixtures.json"], {
+    cwd: REPO_ROOT, encoding: "utf8",
+  }).split("\0").filter(Boolean);
+  assert.ok(rows.every(row => fixtures.includes(row.file)), "the byte comparison includes every manifest fixture");
+  const snapshot = () => new Map(fixtures.map(file => [file, readFileSync(joinPath(REPO_ROOT, file))]));
+  const before = snapshot();
+  const results = files.map(file => ({ file, passed: runSuiteShifted(REPO_ROOT, file, INERT_SHIFT_DAYS) }));
+  assert.equal(rows.find(row => row.file === CONTRACT_JSON_FIXTURE)?.classification, "exempt-by-design");
+  const replayPassed = runSuiteShifted(REPO_ROOT, "test/contract-manifest-fixtures.test.ts", 0);
+  inertMeasurement = { results, replayPassed, before, after: snapshot() };
+  return inertMeasurement;
+}
+
+test("W1-T17396 criterion 1: every inert consumer suite stays green under a +400 day shift", () => {
+  const { results, replayPassed } = measureInertConsumers();
+  for (const { file, passed } of results) assertInertConsumerGreen(file, passed);
+  assert.equal(replayPassed, true, "the exempt-by-design contract replay stays green unshifted");
+});
+
+test("W1-T17396 criterion 2: a shifted-red inert consumer fails the check and names the file", () => {
+  const file = "test/inert-red.test.ts";
+  const root = shiftedRoot({ [file]: [
+    'import { test } from "node:test";',
+    'import assert from "node:assert/strict";',
+    `test("inert consumer becomes clock-sensitive", () => assert.ok(Date.now() - performance.timeOrigin < ${DAY}));`,
+  ].join("\n") });
+  try {
+    assertInertConsumerGreen(file, runSuiteShifted(root, file, 0));
+    const passed = runSuiteShifted(root, file, INERT_SHIFT_DAYS);
+    assert.throws(() => assertInertConsumerGreen(file, passed), {
+      name: "AssertionError",
+      message: /test\/inert-red\.test\.ts: inert consumer went red at \+400 days/,
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T17396 criterion 3: a temporary fixture stamped 400 days back goes red under the same shift", () => {
+  const file = "test/clock-aged.test.ts";
+  // Children shift from the host clock, even when this enclosing suite is itself shifted.
+  const stamp = new Date(performance.timeOrigin + performance.now() - INERT_SHIFT_DAYS * DAY).toISOString();
+  const root = shiftedRoot({
+    "test/dated.json": JSON.stringify({ lastActivityAt: stamp }),
+    [file]: [
+      'import { test } from "node:test";',
+      'import assert from "node:assert/strict";',
+      'import { readFileSync } from "node:fs";',
+      'const fixture = JSON.parse(readFileSync(new URL("./dated.json", import.meta.url), "utf8"));',
+      `test("fixture has not crossed its age threshold", () => assert.ok(Date.now() - Date.parse(fixture.lastActivityAt) < ${(INERT_SHIFT_DAYS + 1) * DAY}));`,
+    ].join("\n"),
+  });
+  try {
+    const before = readFileSync(joinPath(root, "test/dated.json"));
+    assert.deepEqual(runSuiteShifted(root, file, 0, { measure: true }), { passed: true, pass: 1, tests: 1 });
+    assert.deepEqual(runSuiteShifted(root, file, INERT_SHIFT_DAYS, { measure: true }), { passed: false, pass: 0, tests: 1 });
+    assert.deepEqual(readFileSync(joinPath(root, "test/dated.json")), before);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T17396 criterion 4: the shifted runs leave every fixture byte-identical", () => {
+  const { before, after } = measureInertConsumers();
+  for (const [file, bytes] of before) assert.deepEqual(after.get(file), bytes, `${file}: shifted runs changed fixture bytes`);
+});
+
 function readTrackedJsonFixtureIsoCounts(): Map<string, number> {
   const paths = execFileSync("git", ["ls-files", "-z", "--", "test/**/*.json", "contracts/*-fixtures.json"], {
     cwd: PROJECT_ROOT,
