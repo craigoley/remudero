@@ -1318,13 +1318,27 @@ async function readReviewHostedJobLog(argv: string[]): Promise<string> {
   return lines.join("\n");
 }
 
+/** W1-T18311: the transient read failures the ledger recorded as `review.hosted_ci.unavailable`. */
+const TRANSIENT_HOSTED_READ = /in-process read failed to reach GitHub|HTTP 5\d\d|TLS handshake timeout|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up/i;
+/** Retry one idempotent GET; a failure that persists, or is not transient, throws to the caller's recording catch. */
+async function retryHostedRead<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      if (attempt >= 3 || !TRANSIENT_HOSTED_READ.test(String(error))) throw error;
+      await new Promise(done => setTimeout(done, 500 * attempt));
+    }
+  }
+}
+
 /** W1-T11200: share the fix lane's exact-head, file-receipt reader with the review judge. */
 export async function reviewHostedCiFileEvidence(
   args: { owner: string; repo: string; headSha: string; criteria: readonly AcceptanceCriterion[];
     headCheckoutDir?: string; log: (step: string, extra?: Record<string, unknown>) => void },
   read: HostedFixProofReader = (headSha, proofs) => readHostedFixProofResults({
     owner: args.owner, repo: args.repo, headSha, proofs,
-  }, { json: ghJsonAsync, text: readReviewHostedJobLog }),
+  }, { json: argv => retryHostedRead(() => ghJsonAsync(argv)), text: argv => retryHostedRead(() => readReviewHostedJobLog(argv)) }),
 ): Promise<ReadonlyMap<string, "passed" | "failed"> | undefined> {
   try {
     const files = new Set<string>();
