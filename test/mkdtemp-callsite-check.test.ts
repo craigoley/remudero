@@ -7,7 +7,7 @@
  * exactly as `hooks/pre-commit` will.
  */
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -20,17 +20,21 @@ import test from "node:test";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = join(__dirname, "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "mkdtemp-callsite-check.mjs");
+type RefusedCallsite = { file: string; line: number; arg: string; classification: string };
 type ScanSummary = {
-  refused: Array<{ file: string; line: number; arg: string; classification: string }>;
+  refused: RefusedCallsite[];
   scanned: number;
   allowedCount: number;
 };
 const mod = (await import(pathToFileURL(SCRIPT).href)) as {
   ALLOWLIST_PATH: string;
   RMD_TMP_PREFIX: string;
+  allowlistKey: (file: string, arg: string) => string;
   checkMkdtempCallsites: (repoRoot: string, opts?: { scan?: (root: string) => ScanSummary }) => ScanSummary;
   classifyMkdtempFirstArg: (expr: string) => string;
+  collectRefusableCallsites: (repoRoot: string) => { rows: RefusedCallsite[]; scanned: number };
   formatRefusal: (row: { file: string; line: number; arg: string; classification: string }) => string;
+  loadAllowlist: (repoRoot: string) => Set<string>;
   main: (opts?: {
     repoRoot?: string;
     out?: (s: string) => void;
@@ -158,6 +162,37 @@ test("W1-T2773 scanFile: strings, comments, and unbalanced calls cannot confuse 
     [],
     "an unterminated string remains an exclusion through EOF",
   );
+});
+
+test("W1-T16931 criterion 1: a call-like expression inside an apostrophe-bearing regex literal is ignored", () => {
+  const text = String.raw`const pattern = /[/]\/mkdtempSync(join(tmpdir(), "fake-"))'/gi;`;
+  assert.deepEqual(scanFile(text), []);
+});
+
+test("W1-T16931 criterion 3: ordinary strings and comments still exclude call-like text", () => {
+  const arg = 'join(tmpdir(), "rmd-real-")';
+  const text = [
+    "const pattern = /'/;",
+    'const example = "mkdtempSync(join(tmpdir(), bare))";',
+    "`mkdtempSync(join(tmpdir(), bare))`;",
+    "// mkdtempSync(join(tmpdir(), bare))",
+    "/* mkdtempSync(join(tmpdir(), bare)) */",
+    `mkdtempSync(${arg});`,
+  ].join("\n");
+  assert.deepEqual(scanFile(text), [{ line: 6, arg, classification: "sanctioned-literal" }]);
+});
+
+test("W1-T16931 criterion 4: a real call outside excluded lexical ranges is still scanned and classified", () => {
+  const regexArg = `/[/,)']/.test(name) ? local : fallback`;
+  const prefixArg = 'join(tmpdir(), "rmd-real-")';
+  const text = [
+    `mkdtempSync(${regexArg}, "utf8");`,
+    `const ratio = total / mkdtempSync(${prefixArg}).length / factor;`,
+  ].join("\n");
+  assert.deepEqual(scanFile(text), [
+    { line: 1, arg: regexArg, classification: "non-tmpdir" },
+    { line: 2, arg: prefixArg, classification: "sanctioned-literal" },
+  ]);
 });
 
 // ── main(): the exit-code contract, driven through the same argv path pre-commit will use ───
@@ -291,6 +326,22 @@ test("W1-T2773/W1-T2786 main: an allowlisted `<file><TAB><observed-prefix>` bypa
   const out: string[] = [], err: string[] = [];
   const rc = main({ repoRoot: root, out: (s: string) => out.push(s), err: (s: string) => err.push(s) });
   assert.equal(rc, 0, `allowlisted callsite must not red; err:\n${err.join("\n")}`);
+});
+
+test("W1-T16931 criterion 2: a real allowlisted callsite after an apostrophe-bearing regex literal remains recognized", (t) => {
+  const file = "test/bare.test.ts";
+  const key = `${file}\tlegacy-`;
+  const root = makeFixtureRepo({
+    [file]: "const apostrophe = /* pattern */ /'/;\n" +
+      'const d = mkdtempSync(join(tmpdir(), "legacy-"));\n',
+    [ALLOWLIST_PATH]: `${key} # existing exemption\n`,
+  });
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  const observed = mod.collectRefusableCallsites(root).rows;
+  assert.deepEqual(observed.map((row) => mod.allowlistKey(row.file, row.arg)), [key]);
+  assert.deepEqual(mod.loadAllowlist(root), new Set([key]));
+  assert.deepEqual(checkMkdtempCallsites(root).refused, []);
 });
 
 test("W1-T2773 programmatic and CLI boundaries preserve the scanner's success and failure contracts", () => {
